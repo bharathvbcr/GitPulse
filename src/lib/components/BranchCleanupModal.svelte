@@ -217,6 +217,7 @@
   });
 
   function toggleBranch(fullRef: string) {
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive local collection
     const next = new Set(selectedRefs);
     if (next.has(fullRef)) {
       next.delete(fullRef);
@@ -230,6 +231,7 @@
     if (allSelected) {
       selectedRefs = new Set();
     } else {
+      // eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive local collection
       const next = new Set<string>();
       for (const b of selectableBranches) {
         next.add(b.full_ref);
@@ -317,7 +319,6 @@
   >
     <!-- Card Container -->
     <!-- Justified: the click stops the scrim dismiss from firing when the pointer lands on the dialog. The dialog is focused by trapFocus; this handler activates nothing. -->
-    <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_noninteractive_element_interactions -->
     <div
       class="w-full max-w-4xl gp-card shadow-float rounded-2xl flex flex-col max-h-[85vh] overflow-hidden focus:outline-hidden gp-gpu"
       in:scale={cardScale()}

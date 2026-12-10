@@ -93,6 +93,7 @@
    */
   export function adoptResolutions(next: ConflictDocument, current: ConflictDocument | null): ConflictDocument {
     if (!current || !sameConflictSource(next, current)) return next;
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive local collection
     const carried = new Map<number, ConflictResolutionChoice>();
     for (const seg of current.segments) {
       const chunk = seg.Conflict;
@@ -159,12 +160,12 @@
   // place, so a deep proxy over it would only cost.
   let draft = $state.raw<ConflictDraft | null>(null);
   let sessionVersion = $state(0);
-  let retained = $derived.by(() => { sessionVersion; return $repoStore.currentPath ? conflictSessions.summaries($repoStore.currentPath) : []; });
+  let retained = $derived.by(() => { Array.of(sessionVersion); return $repoStore.currentPath ? conflictSessions.summaries($repoStore.currentPath) : []; });
   let storageNotice = $state(conflictSessions.warning);
   let recoveryOpen = $state(false);
   let recoveryFile = $state<string | null>(null);
   let recoveryVersion = $state(0);
-  let recoveryDraft = $derived.by(() => { sessionVersion; return recoveryOpen && recoveryFile && $repoStore.currentPath ? conflictSessions.get($repoStore.currentPath, recoveryFile) : null; });
+  let recoveryDraft = $derived.by(() => { Array.of(sessionVersion); return recoveryOpen && recoveryFile && $repoStore.currentPath ? conflictSessions.get($repoStore.currentPath, recoveryFile) : null; });
   let recoveryVersions = $derived(recoveryDraft ? recoveryDraft.recovery.length ? recoveryDraft.recovery : [{ snapshot: recoveryDraft.snapshot, state: recoveryDraft.state }] : []);
   let recoveryText = $derived(recoveryVersions[recoveryVersion] ? JSON.stringify(recoveryVersions[recoveryVersion], null, 2) : "");
   $effect(() => conflictSessions.subscribeWarning(value => { storageNotice = value; }));
@@ -191,6 +192,7 @@
   let loadGuard: AsyncGuard | null = null;
   let previewGuard: AsyncGuard | null = null;
   let saveGuard: AsyncGuard | null = null;
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive local collection
   const customTimers = new Map<string, ReturnType<typeof setTimeout>>();
   let blockPage = $state(0);
   const PAGE_SIZE = 25;
@@ -711,7 +713,7 @@
         {/each}
         {#if recoveryDraft}
           <p>These choices belong to an earlier source or operation. Compare them with the current file before copying a custom replacement.</p>
-          <select class="gp-select" aria-label="Retained source version" bind:value={recoveryVersion}>{#each recoveryVersions as version, index}<option value={index}>Version {index + 1} · {version.snapshot.revision.slice(0, 12)}</option>{/each}</select>
+          <select class="gp-select" aria-label="Retained source version" bind:value={recoveryVersion}>{#each recoveryVersions as version, index (index)}<option value={index}>Version {index + 1} · {version.snapshot.revision.slice(0, 12)}</option>{/each}</select>
           {#if recoveryText.length > 250_000}<p role="status">Showing 250,000 of {recoveryText.length.toLocaleString()} characters. Copy this version for the complete recovery.</p>{/if}
           <pre class="source-code">{recoveryText.slice(0, 250_000)}</pre>
           <button class="gp-btn" data-variant="ghost" data-size="sm" onclick={() => copyRecovery(recoveryVersions[recoveryVersion])}>Copy recovery version</button>

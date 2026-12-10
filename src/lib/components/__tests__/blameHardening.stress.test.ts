@@ -223,10 +223,10 @@ describe("BlameViewer SWR Hardening & Concurrency Stress Tests", () => {
 
   describe("File Switching vs Same-File SWR Lifecycle", () => {
     it("drops selection and resets scroll when switching files, but preserves them on revalidation", () => {
-      let state = {
+      const state = {
         blameLines: [mockLine(1), mockLine(2)],
         listScroll: 300,
-        selection: { kind: "band", id: "older" } as any,
+        selection: { kind: "band", id: "older" } as { kind: string; id: string } | null,
         loadedSubject: "/repo\0fileA.ts",
       };
 

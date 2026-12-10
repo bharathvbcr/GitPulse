@@ -150,6 +150,7 @@ const GLOBAL_ACTIONS = ["open", "clone", "settings", "shortcuts", "diagnostics",
 
 /** Menu titles must not turn path control characters into accelerators or extra rows. */
 export function menuText(value: string, max = 240): string {
+  // eslint-disable-next-line no-control-regex -- intentional control/ANSI escape matching
   const text = value.replace(/[\u0000-\u001f\u007f]/g, " ");
   return Array.from(text).length > max ? Array.from(text).slice(0, max - 1).join("") + "…" : text;
 }
@@ -253,6 +254,7 @@ function cleanField(value: string | null | undefined, maxChars: number): string 
 
 function cleanRequestId(prefix: "term" | "run" | "inbox", rawSuffix: string): string | null {
   if (typeof rawSuffix !== "string") return null;
+  // eslint-disable-next-line no-control-regex -- intentional control/ANSI escape matching
   const suffix = rawSuffix.replace(/[\u0000-\u001f\u007f-\u009f]/g, "");
   if (!suffix) return null;
   const id = `${prefix}:${suffix}`;

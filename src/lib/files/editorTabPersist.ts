@@ -19,6 +19,7 @@ export const MAX_EDITOR_TABS = 40;
 export const MAX_EDITOR_REPOS = 24;
 
 const MAX_PATH = 1024;
+// eslint-disable-next-line no-control-regex -- intentional control/ANSI escape matching
 const CONTROL = /[\u0000-\u001F\u007F]/;
 
 export interface PersistedEditorTab {

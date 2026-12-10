@@ -86,6 +86,7 @@
   });
   let agentEdits = $derived($currentRepoPath ? maviStore.touchedIn($currentRepoPath) : []);
   let agentThreads = $derived.by(() => {
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive local collection
     const byKey = new Map<string, { key: string; title: string; working: boolean; files: number; waiting: boolean }>();
     for (const edit of agentEdits) {
       const entry = byKey.get(edit.key) ?? { key: edit.key, title: edit.title, working: edit.working, files: 0, waiting: false };
@@ -392,7 +393,7 @@
         </div>
       {:else}
         <div class="space-y-1.5 pr-0.5">
-          {#each statuses as s}
+          {#each statuses as s, _idx (_idx)}
             {@const isSelected = selectedFile === s.path}
             {@const kind = classifyFileChange(s)}
             <div
@@ -554,7 +555,7 @@
             </div>
           {:else}
             <div class="space-y-1.5">
-              {#each recentCommits as c}
+              {#each recentCommits as c, _idx (_idx)}
                 <button
                   type="button"
                   onclick={() => repoStore.inspectCommitInHistory(c.id)}

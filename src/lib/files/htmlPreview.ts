@@ -607,7 +607,7 @@ function scanHtmlTokens(html: string): HtmlToken[] {
 
     // Closing tag: </name ...>
     if (lt + 1 < len && html.charCodeAt(lt + 1) === 47) {
-      let nameIdx = lt + 2;
+      const nameIdx = lt + 2;
       if (nameIdx < len && isTagNameStart(html.charCodeAt(nameIdx))) {
         let nameEnd = nameIdx + 1;
         while (nameEnd < len && isTagNameChar(html.charCodeAt(nameEnd))) nameEnd++;

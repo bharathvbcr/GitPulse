@@ -66,6 +66,7 @@
   }
 
   /** Names the repositories a wave and this board belong to; an unread name falls back to its id, never to another repository's. */
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive local collection
   const asked = new Set<string>();
   function learnName(id: string) {
     if (asked.has(id)) return;

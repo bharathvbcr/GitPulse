@@ -1253,6 +1253,7 @@
    * suites again from inside its own completion — and a trigger marked only
    * on success would restart them after every failure.
    */
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive local collection
   const autoRunAttempted = new Set<string>();
 
   /**
@@ -1853,7 +1854,7 @@
           <input type="search" aria-label="Search coverage files" placeholder="Search files…" bind:value={fileQuery} class="gp-field w-full" />
           <div class="flex gap-1">
             <select aria-label="Filter coverage language" bind:value={languageFilter} class="gp-select flex-1 min-w-0">
-              <option value="">All languages</option>{#each filterLanguages as language}<option value={language}>{language}</option>{/each}
+              <option value="">All languages</option>{#each filterLanguages as language, _idx (_idx)}<option value={language}>{language}</option>{/each}
             </select>
             <select aria-label="Filter coverage gaps" bind:value={coverageFilter} class="gp-select flex-1 min-w-0">
               <option value="all">All files</option><option value="missed">With missed lines</option><option value="below80">Below 80%</option>
@@ -2070,7 +2071,7 @@
                   </div>
                 {:else}
                   <p class="text-meta text-textMuted">
-                    Then runs: {#each view.pipeline.steps.filter((step) => step.kind === "generate") as step (step.command)}<code class="font-mono text-textPrimary/80">{step.command}</code>{" "}{/each}
+                    Then runs: {#each view.pipeline.steps.filter((step) => step.kind === "generate") as step (step.command)}<code class="mr-1 font-mono text-textPrimary/80">{step.command}</code>{/each}
                   </p>
                 {/if}
                 {#if view.durationHint}
@@ -2195,7 +2196,7 @@
             </p>
             {#if aiGeneration.warnings.length > 0}
               <ul class="space-y-1">
-                {#each aiGeneration.warnings as warning}
+                {#each aiGeneration.warnings as warning, _idx (_idx)}
                   <li class="text-warn leading-relaxed">{warning}</li>
                 {/each}
               </ul>

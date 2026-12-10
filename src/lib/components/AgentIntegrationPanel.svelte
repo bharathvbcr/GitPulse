@@ -99,6 +99,7 @@
         loadError = fresh.mismatch;
         return;
       }
+      // eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive local collection
       plans = new Map(plans).set(host, fresh);
       loadError = null;
     } catch (error) {
@@ -122,6 +123,7 @@
         return;
       }
       applied = outcome;
+      // eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive local collection
       plans = new Map(plans).set(host, outcome);
       loadErrorTone = "danger";
       loadError = outcome.available ? null : (outcome.reason ?? "Couldn't apply the integration.");

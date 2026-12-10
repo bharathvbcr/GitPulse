@@ -108,8 +108,7 @@
   // A reload (a watcher event, a write, a page of older history) may have
   // changed a note: answers are dropped with the rows they were read beside.
   $effect(() => {
-    rows;
-    $currentRepoPath;
+    Array.of<unknown>(rows, $currentRepoPath);
     untrack(() => commitHover.reset());
   });
 

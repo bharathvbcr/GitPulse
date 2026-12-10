@@ -1281,6 +1281,7 @@
       const attach = tabState.tabs.find((tab) => tab.id === id)?.attachSessionId;
       if (attach) reclaimAdoptedSession(attach);
     }
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive local collection
     const next = new Set(deferredTabs);
     for (const id of ids) next.delete(id);
     deferredTabs = next;
@@ -1353,6 +1354,7 @@
         const stored = globalThis.localStorage?.getItem(key);
         const parsed = parsePersistedSplitWorkspace(stored);
         if (!parsed || parsed.groups.length === 0) return;
+        // eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive local collection
         const paneIdMap = new Map<string, string>();
         // After a restore the saved ids belong to the old page; this page's
         // tab-N ids are fresh, so identity would pair a leaf with whatever
@@ -1360,6 +1362,7 @@
         if (restoredIdMap) for (const [oldId, newId] of restoredIdMap) paneIdMap.set(oldId, newId);
         else for (const id of ids) paneIdMap.set(id, id);
         let nextState = tabState;
+        // eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive local collection
         const usedCurrentTabs = new Set<string>();
         const allPersistedLeaves = parsed.groups.flatMap((group) => leafPaneIds(group.tree));
         for (const leafId of allPersistedLeaves) {
@@ -2729,6 +2732,7 @@
    * its tab holds a slot (`admitTab`), and a tab refused one is closed and
    * its request left to wait (`refuseTab`).
    */
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive local collection
   const admitting = new Set<string>();
   /** Bumped on a refusal, so the opener runs again once a slot frees. */
   let refusals = $state(0);
@@ -2904,6 +2908,7 @@
   }
 
   /** Ids with a close question already on screen, so a second press does not ask twice. */
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive local collection
   const closing = new Set<string>();
 
   /** What the last batch close or Stop children left running because it is protected; dismissible. */
@@ -3548,12 +3553,15 @@
     return measuredScrollbarWidth;
   }
   /** What each session was last told, as a key. An entry is the backend's answer "known": a refused or failed report leaves none. */
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive local collection
   const reportedSplitGrids = new Map<string, string>();
   /** The `split_grid_seq`s the child events have told this view for each parent: which of the backend's unseen children its layout holds. */
   const splitSeqBook = new SplitSeqBook();
   /** The key the backend refused as unknown, per session: the same key is not sent again until the retry, a child event or a changed layout. */
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive local collection
   const refusedSplitGrids = new Map<string, string>();
   /** Sessions whose refused report has had its one timed retry. */
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive local collection
   const retriedSplitGrids = new Set<string>();
   /** The wait before that retry: the registry may adopt the session a moment after the view knows it. */
   const SPLIT_GRID_RETRY_MS = 1000;
@@ -3562,6 +3570,7 @@
   function reportSplitChildGrids() {
     splitGridTimer = null;
     const canvas = panesContainerEl;
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive local collection
     const live = new Set<string>();
     for (const tab of tabState.tabs) {
       const instance = sessions[tab.id];

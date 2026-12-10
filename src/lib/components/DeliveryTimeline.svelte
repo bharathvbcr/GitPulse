@@ -192,7 +192,7 @@
            no focus to preserve, so there is no identity worth keying — and an
            unkeyed block cannot raise `each_key_duplicate` at all. The row list
            below is keyed, because its rows hold a focusable button. -->
-      {#each rows as row}
+      {#each rows as row, _idx (_idx)}
         <span
           class="h-1.5 flex-1 rounded-sm min-w-[3px] {barClass(row.phase)}"
           data-delivery-strip-seg={row.phase}

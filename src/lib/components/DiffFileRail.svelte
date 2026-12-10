@@ -179,6 +179,7 @@
   });
 
   function toggleDir(path: string): void {
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive local collection
     const next = new Set(collapsed);
     if (next.has(path)) next.delete(path);
     else next.add(path);

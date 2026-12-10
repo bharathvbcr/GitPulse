@@ -5,6 +5,8 @@ import { createRepoPanelCache } from "../panels/repoPanelCache";
 import { createPulseStore, DEFAULT_PULSE_WINDOW } from "./pulseStore";
 import type { DoraReport, KnowledgeReport, PulseReport } from "./types";
 
+type PulseState = ReturnType<typeof createPulseStore> extends { subscribe(run: (value: infer T) => void): unknown } ? T : never;
+
 function createMockReport(overrides: Partial<PulseReport> = {}): PulseReport {
   return {
     commits: [],
@@ -23,7 +25,7 @@ function createMockReport(overrides: Partial<PulseReport> = {}): PulseReport {
 describe("pulseStore", () => {
   it("initializes with empty state", () => {
     const store = createPulseStore();
-    let state: any;
+    let state!: PulseState;
     store.subscribe((s) => (state = s))();
     expect(state.report).toBeNull();
     expect(state.loading).toBe(false);
@@ -36,7 +38,7 @@ describe("pulseStore", () => {
     const fetchReport = vi.fn().mockResolvedValue(mockReport);
     const store = createPulseStore({ fetchReport });
 
-    let state: any;
+    let state!: PulseState;
     const unsub = store.subscribe((s) => (state = s));
 
     await store.load("/path/to/repo", 1000);
@@ -63,7 +65,7 @@ describe("pulseStore", () => {
 
     const store = createPulseStore({ fetchReport, cache });
 
-    const emitted: any[] = [];
+    const emitted: PulseState[] = [];
     const unsub = store.subscribe((s) => emitted.push(s));
 
     const loadPromise = store.load("/path/to/repo");
@@ -96,7 +98,7 @@ describe("pulseStore", () => {
     });
 
     const store = createPulseStore({ fetchReport });
-    let state: any;
+    let state!: PulseState;
     const unsub = store.subscribe((s) => (state = s));
 
     const p1 = store.load("/first");
@@ -129,7 +131,7 @@ describe("pulseStore", () => {
       return secondPromise;
     });
     const store = createPulseStore({ fetchReport });
-    let state: any;
+    let state!: PulseState;
     const unsub = store.subscribe((s) => (state = s));
 
     await store.load("/first");
@@ -153,7 +155,7 @@ describe("pulseStore", () => {
     });
     const fetchReport = vi.fn().mockReturnValue(fetchPromise);
     const store = createPulseStore({ fetchReport });
-    let state: any;
+    let state!: PulseState;
     const unsub = store.subscribe((s) => (state = s));
 
     const pending = store.load("/path/to/repo");
@@ -172,7 +174,7 @@ describe("pulseStore", () => {
     const fetchReport = vi.fn().mockRejectedValue(new Error("Git log failed"));
     const store = createPulseStore({ fetchReport });
 
-    let state: any;
+    let state!: PulseState;
     const unsub = store.subscribe((s) => (state = s));
 
     await store.load("/bad/path");
@@ -229,7 +231,7 @@ describe("pulseStore", () => {
     const fetchDora = vi.fn().mockResolvedValue(mockDora);
     const store = createPulseStore({ fetchReport, fetchKnowledge, fetchDora });
 
-    let state: any;
+    let state!: PulseState;
     store.subscribe((s) => (state = s));
 
     await store.load("/path/to/repo");

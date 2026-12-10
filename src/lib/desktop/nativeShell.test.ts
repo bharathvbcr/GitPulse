@@ -4,7 +4,7 @@ import { dispatchNativeMenu as _dispatchNativeMenu } from "./nativeActions";
 import { subscribeNativeShell, syncRecentMenu, takePendingOpen } from "./nativeShell";
 import { terminalDropZones } from "../terminal/dropZoneRegistry";
 
-type NativeListener = (event: any) => unknown;
+type NativeListener = (event: { payload: unknown }) => unknown;
 
 const dispatchNativeMenu = vi.mocked(_dispatchNativeMenu);
 const invokeMock = vi.fn();
@@ -234,14 +234,14 @@ describe("native shell integration", () => {
 
   it("disposes already-mounted listeners when registration fails", async () => {
     const registrationFailure = new Error("listener setup failed");
-    vi.spyOn(tauriEvent, "listen").mockImplementation(async (channel: string, listener: NativeListener) => {
+    vi.spyOn(tauriEvent, "listen").mockImplementation(async (channel, listener) => {
       if (channel === "gitpulse-open-error") throw registrationFailure;
       if (channel === "gitpulse-menu") {
-        menuListener = listener;
+        menuListener = listener as unknown as NativeListener;
         return unlistenMenu;
       }
       if (channel === "gitpulse-open-repo") {
-        openRepoListener = listener;
+        openRepoListener = listener as unknown as NativeListener;
         return unlistenOpenRepo;
       }
       return () => {};

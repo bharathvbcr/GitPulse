@@ -69,7 +69,7 @@ describe("TaskRefine renders", () => {
     expect(editorForm).toMatch(/onchange=\{markDirty\}/);
     // The handler's one exemption is a staging box marked data-ephemeral; every
     // other change, a refine checkbox included, would still mark the sheet.
-    const markDirty = /function markDirty\(event: Event\) \{[\s\S]*?\n  \}/.exec(editor)?.[0] ?? "";
+    const markDirty = /function markDirty\(event: Event\) \{[\s\S]*?\n {2}\}/.exec(editor)?.[0] ?? "";
     expect(markDirty).toMatch(/closest\("\[data-ephemeral\]"\)\) return;\s*dirty = true;/);
     expect(readFileSync(join(here, "TaskRefine.svelte"), "utf8")).not.toMatch(/data-ephemeral/);
     const root = /^<section class="refine".*$/m.exec(readFileSync(join(here, "TaskRefine.svelte"), "utf8"))?.[0] ?? "";

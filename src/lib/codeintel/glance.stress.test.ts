@@ -121,7 +121,6 @@ describe("engine prose folding survives hostile shapes", () => {
       }
       const ratio = cpuLarge / cpuSmallBatch;
       if (process.env.GITPULSE_PERF_REPORT) {
-        // eslint-disable-next-line no-console
         console.log(
           `PERF whitespace scaling: ratio ${ratio.toFixed(3)} (${reps} reps, ` +
             `large ${cpuLarge.toFixed(0)}ms, small batch ${cpuSmallBatch.toFixed(0)}ms)`,

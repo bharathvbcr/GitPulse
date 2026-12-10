@@ -159,6 +159,7 @@ function readPanes(store: Storage | null, known: ReadonlySet<string>): { keys: (
     if (!value || typeof value !== "object") return null;
     const { keys, focused } = value as { keys?: unknown; focused?: unknown };
     if (!Array.isArray(keys) || keys.length === 0) return null;
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive local collection
     const seen = new Set<string>();
     const out: (string | null)[] = [];
     for (const key of keys.slice(0, MAX_MAVI_PANES)) {
@@ -918,6 +919,7 @@ class MaviStore {
     try {
       const summary = this.summaryOf(record);
       const timeline = this.timelines[key];
+      // eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive local collection
       const touched = new Set<string>(summary?.touched ?? []);
       if (timeline) {
         for (const tf of Object.values(timeline.turnFiles)) {

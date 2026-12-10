@@ -32,6 +32,7 @@ export function normalizeTerminalSearchQuery(
 ): string {
   if (typeof query !== "string") return "";
   if (!Number.isFinite(limit) || limit <= 0) return "";
+  // eslint-disable-next-line no-control-regex -- intentional control/ANSI escape matching
   return Array.from(query.replace(/[\x00-\x1f\x7f-\x9f]/g, ""))
     .slice(0, Math.floor(limit))
     .join("")

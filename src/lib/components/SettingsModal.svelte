@@ -216,7 +216,8 @@
       });
     }
   });
-  let themePreference = $state<ThemePreference>(themeStore.preference());
+  const storedThemePreference = themeStore.preferenceState;
+  let themePreference = $derived<ThemePreference>(isOpen ? themeStore.preference() : $storedThemePreference);
   // Only the very first open shows "Checking…"; later opens keep the last known
   // state while the read-back runs, so the toggle does not blink disabled.
   let launchAtLogin = $state<LaunchAtLogin>({ state: "loading" });
@@ -599,22 +600,8 @@
     if (!isOpen) query = "";
   });
 
-  // The theme preference is a snapshot, and ⌘-shortcuts and the native View
-  // menu change it from outside this modal. Re-reading on open keeps the
-  // segment from reporting a choice the app is no longer honouring — a
-  // control that reads as selected while something else is in force is the
-  // same failure as a setting that does nothing.
-  $effect(() => {
-    if (isOpen) themePreference = themeStore.preference();
-  });
-
-  // And while it is open: applying a theme preset switches the window to the
-  // preset's own appearance from inside this modal, and the segment has to
-  // say so rather than keep showing the choice that preset replaced.
-  const storedThemePreference = themeStore.preferenceState;
-  $effect(() => {
-    themePreference = $storedThemePreference;
-  });
+  // The theme preference is derived above from `isOpen` and `$storedThemePreference`
+  // so reopening or applying a theme preset stays in sync with the active appearance.
 
   /**
    * Arrow-key movement for the category rail.

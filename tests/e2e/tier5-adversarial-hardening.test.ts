@@ -1,5 +1,4 @@
 import { describe, it, expect, afterAll } from "vitest";
-import path from "node:path";
 import {
   createTempManager,
   SCHEMA_CONSTANTS,
@@ -83,7 +82,7 @@ describe("Tier 5: Adversarial Hardening & Fault Injection", () => {
     const sync = new CondvarLedgerIngestSync();
     let acquiredCount = 0;
 
-    const workers = Array.from({ length: 15 }, async (_, i) => {
+    const workers = Array.from({ length: 15 }, async () => {
       const ok = await sync.acquire("/adv-ledger", 300);
       if (ok) {
         acquiredCount++;

@@ -107,7 +107,7 @@ describe("the status vocabulary covers the contract", () => {
  * is visible here rather than silently agreed with.
  */
 describe("the Rust classifier follows the contract's order", () => {
-  const fn = /let status = match action\.as_str\(\) \{([\s\S]*?)\n        \};/.exec(rust);
+  const fn = /let status = match action\.as_str\(\) \{([\s\S]*?)\n {8}\};/.exec(rust);
 
   it("found the classifier", () => {
     expect(fn, "from_decision's match on action not found").not.toBeNull();

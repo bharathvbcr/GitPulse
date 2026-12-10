@@ -300,6 +300,7 @@ export function parseOsc7501(payload: string): AgentOscStatus | null {
   return { state, detail: extractHerdrKvDetail(slice) };
 }
 
+// eslint-disable-next-line no-control-regex -- intentional control/ANSI escape matching
 const ANSI_ESCAPE_RE = /\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-_])/g;
 const LOOPBACK_URL_RE =
   /https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]):(\d{1,5})(?:\/[^\s"'`<>|)\\]*)?/i;

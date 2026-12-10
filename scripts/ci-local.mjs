@@ -191,6 +191,20 @@ export const GATES = [
     why: "the ratchet-and-allow-list gate for the design rules; ci.yml does not run it",
   },
   {
+    id: "frontend-lint",
+    name: "Frontend lint (ESLint)",
+    program: "bun",
+    args: ["run", "lint"],
+    covers: ["bun run lint"],
+  },
+  {
+    id: "frontend-format",
+    name: "Frontend format check (Prettier)",
+    program: "bun",
+    args: ["run", "format:check"],
+    covers: ["bun run format:check"],
+  },
+  {
     id: "svelte-check",
     name: "Frontend Svelte and TypeScript check",
     program: "bun",

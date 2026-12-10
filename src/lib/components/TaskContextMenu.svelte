@@ -83,7 +83,7 @@
 
   $effect(() => {
     if (!menuEl) return;
-    shown.length;
+    Array.of(shown.length);
     const timer = window.setTimeout(() => { allRows()[0]?.focus(); }, 0);
     return () => window.clearTimeout(timer);
   });

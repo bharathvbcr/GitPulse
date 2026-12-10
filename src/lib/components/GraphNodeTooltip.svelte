@@ -200,7 +200,7 @@
 
   {#if refs.length > 0}
     <div class="flex flex-wrap gap-1 bg-background px-3 py-2">
-      {#each visibleRefs as ref}
+      {#each visibleRefs as ref, _idx (_idx)}
         <span class="gp-chip h-auto min-w-0 whitespace-normal py-0.5 font-mono" data-tone="neutral">
           {#if ref.kind === "tag"}
             <Tag size={9} class="shrink-0 text-warn" />

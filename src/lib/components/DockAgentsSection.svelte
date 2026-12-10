@@ -202,6 +202,7 @@
   }
 
   function toggleRepoCollapsed(key: string) {
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive local collection
     const next = new Set(collapsedGroupKeys);
     if (next.has(key)) next.delete(key);
     else next.add(key);

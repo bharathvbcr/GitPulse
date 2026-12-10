@@ -410,19 +410,13 @@
 
   // Anything the frame reads repaints it.
   $effect(() => {
-    rows;
-    gutter.width;
-    viewportHeight;
-    selectedCommitId;
-    headId;
-    cardRow;
+    Array.of<unknown>(rows, gutter.width, viewportHeight, selectedCommitId, headId, cardRow);
     schedulePaint();
   });
 
   const accent = $derived($interfaceStore.accent);
   $effect(() => {
-    $themeStore;
-    accent;
+    Array.of<unknown>($themeStore, accent);
     cachedTheme = null;
     graphCache.invalidate();
     schedulePaint();
@@ -531,7 +525,6 @@
   {/if}
 
   <div class="relative min-h-0 flex-1" class:hidden={rows.length === 0}>
-    <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
     <!-- Justified: this is the ARIA listbox pattern with
          aria-activedescendant — the list itself takes focus and moves a
          cursor over its options on the arrow keys; svelte-check classifies a

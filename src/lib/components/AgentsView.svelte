@@ -579,6 +579,7 @@
   }
 
   function setExpanded(id: string, open: boolean) {
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive local collection
     const next = new Set(collapsed);
     if (open) next.delete(id);
     else next.add(id);
@@ -586,6 +587,7 @@
   }
 
   function setRepoExpanded(key: string, open: boolean) {
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive local collection
     const next = new Set(collapsedRepos);
     if (open) next.delete(key);
     else next.add(key);

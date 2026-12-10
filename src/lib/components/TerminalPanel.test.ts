@@ -161,7 +161,7 @@ describe("TerminalPanel session ownership", () => {
     const synchronous = effect.slice(0, effect.indexOf("void tick()")).replace(/^\s*\/\/.*$/gm, "");
     expect(synchronous).toContain("const id = revealedId;");
     expect(synchronous).toContain("untrack(() => {");
-    const tracked = synchronous.replace(/untrack\(\(\) => \{[\s\S]*?\n    \}\);/, "");
+    const tracked = synchronous.replace(/untrack\(\(\) => \{[\s\S]*?\n {4}\}\);/, "");
     expect(tracked).not.toMatch(/\b(unread|sessions|browsers|visible|mode|activeId)\b/);
     expect(effect.slice(effect.indexOf("void tick()"))).toContain("revealTab(id)");
   });

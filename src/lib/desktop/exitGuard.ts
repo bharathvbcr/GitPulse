@@ -9,6 +9,7 @@ export function gitActionCount(activity: Activity): number {
 export function waitForGitIdle(activity: Readable<Activity>, timeoutMs = 120_000): Promise<void> {
   if (gitActionCount(get(activity)) === 0) return Promise.resolve();
   return new Promise((resolve, reject) => {
+    // eslint-disable-next-line prefer-const -- assigned after timer callback captures it
     let stop: (() => void) | undefined;
     let settled = false;
     const timer = setTimeout(() => {

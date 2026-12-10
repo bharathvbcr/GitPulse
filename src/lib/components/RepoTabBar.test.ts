@@ -135,7 +135,7 @@ describe("RepoTabBar", () => {
     // Native `title` on the tab shell is gone (the card says more and is
     // placed by the popover owner); the card is portaled and closes on drag.
     const tab = source.slice(source.indexOf("{#snippet repoTab"), source.indexOf("{#snippet stackHead"));
-    expect(tab).not.toMatch(/\n    title=\{/);
+    expect(tab).not.toMatch(/\n {4}title=\{/);
     expect(tab).toContain("onpointerenter={(e) => onTabEnter(e, tab.id)}");
     expect(tab).toContain("closeCard();");
     expect(source).toContain("const CARD_INTENT_MS = 500;");

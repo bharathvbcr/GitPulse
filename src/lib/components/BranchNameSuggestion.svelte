@@ -106,7 +106,7 @@
     {#if branchError}
       <div class="gp-notice" data-tone="danger" role="alert">{branchError}</div>
     {/if}
-    {#each branchWarnings as warning}
+    {#each branchWarnings as warning, _idx (_idx)}
       <div class="gp-notice" data-tone="warn" role="status">{warning}</div>
     {/each}
   </div>

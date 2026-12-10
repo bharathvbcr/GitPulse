@@ -133,7 +133,7 @@
   // names it, it is not this form's to retry: the attempt is listed (or was
   // refused) and the checkout's occupancy has changed.
   $effect(() => {
-    $pendingPreparationsChanged;
+    Array.of($pendingPreparationsChanged);
     untrack(() => {
       if (!pending || busy || pendingPreparationFor(pending.task_id)?.id === pending.id) return;
       pending = null;

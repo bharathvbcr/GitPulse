@@ -35,7 +35,7 @@ describe("StatusApp resize", () => {
     });
     const deliveries: Array<(entries: FakeEntry[]) => void> = [];
     const send = vi.fn().mockResolvedValue(undefined);
-    let height = 180;
+    const height = 180;
     const host = {
       getBoundingClientRect: () => ({ height }),
     } as unknown as Element & { getBoundingClientRect(): { height: number } };

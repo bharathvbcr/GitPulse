@@ -360,7 +360,7 @@ export function consumePendingChildSpawns(
   repoPath: string,
   options: PathIdentityOptions = { caseInsensitive: isCaseInsensitiveFs() },
 ): TerminalChildSpawnedPayload[] {
-  let matched: TerminalChildSpawnedPayload[] = [];
+  const matched: TerminalChildSpawnedPayload[] = [];
   pendingChildSpawns.update((list) => {
     const keep: TerminalChildSpawnedPayload[] = [];
     for (const item of list) {

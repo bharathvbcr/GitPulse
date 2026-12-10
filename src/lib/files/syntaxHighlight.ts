@@ -442,7 +442,7 @@ export function tokenizeLineWithCarry(
     }
 
     // Punctuation and Operators
-    if (/[\{\}\(\)\[\];,.]/.test(char)) {
+    if (/[{}()[\];,.]/.test(char)) {
       tokens.push({ text: char, type: "punctuation" });
       i++;
       continue;
@@ -597,7 +597,7 @@ function tokenizeJsonLine(line: string): SyntaxToken[] {
       continue;
     }
 
-    if (/[\{\}\[\]:,]/.test(char)) {
+    if (/[{}[\]:,]/.test(char)) {
       tokens.push({ text: char, type: "punctuation" });
       i++;
       continue;

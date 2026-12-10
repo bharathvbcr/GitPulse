@@ -209,6 +209,7 @@
 
   const authors = $derived.by(() => {
     if (!report) return [];
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive local collection
     const map = new Map<string, string>();
     for (const c of report.commits) {
       if (!map.has(c.author_email)) {

@@ -450,6 +450,7 @@ export function paneShown(state: {
 
 function sanitizeInlineToken(raw: string, maxChars: number): string {
   return raw
+    // eslint-disable-next-line no-control-regex -- intentional control/ANSI escape matching
     .replace(/[\x00-\x1f\x7f]+/g, " ")
     .replace(/\s+/g, " ")
     .trim()
@@ -461,9 +462,10 @@ function sanitizeInlineToken(raw: string, maxChars: number): string {
  * single-line multimodal `@path` prompt reference for `claude` / `agy`.
  */
 export function formatPickedElementReference(pngPath: string, pick: BrowserElementPick): string {
+  // eslint-disable-next-line no-control-regex -- intentional control/ANSI escape matching
   const cleanPath = pngPath.replace(/[\x00-\x1f\x7f]+/g, "").trim();
   const formattedPath = /\s/.test(cleanPath) ? `"${cleanPath}"` : cleanPath;
-  const cleanUrl = sanitizeInlineToken(pick.url, 512).replace(/[\[\]]/g, "");
+  const cleanUrl = sanitizeInlineToken(pick.url, 512).replace(/[[\]]/g, "");
   const cleanSelector = (sanitizeInlineToken(pick.selector || pick.tag || "element", 128) || "element")
     .replace(/[<>[\]]/g, "");
   const cleanText = sanitizeInlineToken(pick.text, 140).replace(/"/g, "'");

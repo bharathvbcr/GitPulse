@@ -237,7 +237,7 @@
   $effect(() => () => clearTimers());
 
   $effect(() => {
-    activeTab;
+    Array.of(activeTab);
     const active = scroller?.querySelector("[data-active-view='true']");
     if (active instanceof HTMLElement) {
       active.scrollIntoView({ block: "nearest", inline: "nearest" });

@@ -30,6 +30,7 @@
 
   let groups = $derived.by(() => {
     const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive local collection
     const byTarget = new Map<string, { label: string; ssh: boolean; records: ThreadRecord[] }>();
     for (const record of maviStore.records) {
       const label = targetLabel(record.target);

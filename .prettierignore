@@ -1,0 +1,17 @@
+node_modules/
+dist/
+dist-ssr/
+build/
+coverage/
+src-tauri/
+crates/
+apps/mobile/android/
+apps/mobile/ios/
+apps/mobile/.expo/
+.svelte-kit/
+tests/fixtures/
+scripts/fixtures/
+*.lock
+bun.lock
+package-lock.json
+Cargo.lock

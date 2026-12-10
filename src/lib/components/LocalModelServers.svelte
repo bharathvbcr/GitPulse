@@ -157,14 +157,14 @@
         </div>
       {:else}
         <div class="space-y-2">
-          {#each ai.endpoints.filter((e) => e.reachable) as endpoint}
+          {#each ai.endpoints.filter((e) => e.reachable) as endpoint, _idx (_idx)}
             <div class="rounded-xl bg-background p-3 space-y-2">
               <div class="flex items-center gap-2 text-textPrimary font-medium">
                 <Server size={13} class="text-accent" />
                 <span class="font-mono text-meta">{endpoint.base_url}</span>
               </div>
               <div class="grid grid-cols-1 gap-1">
-                {#each endpoint.models as model}
+                {#each endpoint.models as model, _idx (_idx)}
                   <button
                     onclick={() => pick({ base_url: endpoint.base_url, model })}
                     class="gp-row justify-between text-left"

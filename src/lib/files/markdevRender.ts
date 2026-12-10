@@ -97,7 +97,7 @@ export function calculateDocumentStats(text: string): DocumentStats {
   const lines = text.split(/\r?\n/);
   const withoutCode = text.replace(/```[\s\S]*?```/g, " ");
   const words = withoutCode
-    .replace(/[#>*_\-\[\]\(\)`]/g, " ")
+    .replace(/[#>*_\-[\]()`]/g, " ")
     .split(/\s+/)
     .filter(Boolean);
 

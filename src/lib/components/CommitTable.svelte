@@ -704,8 +704,7 @@
   }
 
   $effect(() => {
-    graphViewportWidth;
-    graphContentWidth;
+    Array.of<unknown>(graphViewportWidth, graphContentWidth);
     const viewport = graphViewport;
     if (!viewport) return;
     // `graphViewport` is $state holding a DOM node. Svelte 5 proxies that
@@ -724,23 +723,11 @@
 
   const selectedCommitId = $derived($repoStore.selectedCommitId);
   $effect(() => {
-    filteredRows;
-    startIndex;
-    endIndex;
-    containerHeight;
-    graphContentWidth;
-    graphViewportWidth;
-    selectedCommitId;
-    currentId;
+    Array.of<unknown>(filteredRows, startIndex, endIndex, containerHeight, graphContentWidth, graphViewportWidth, selectedCommitId, currentId);
     // The canvas ring must not wait on the async diff round-trip: selecting
     // updates graphStore synchronously, repoStore's selectedCommitId only after
     // the diff resolves (or never, when it fails). Both are dependencies.
-    $graphStore.selectedCommit;
-    $graphStore.headId;
-    $densityStore;
-    $interfaceStore.density;
-    $interfaceStore.showGraphAvatars;
-    $interfaceStore.graphWidthMode;
+    Array.of<unknown>($graphStore.selectedCommit, $graphStore.headId, $densityStore, $interfaceStore.density, $interfaceStore.showGraphAvatars, $interfaceStore.graphWidthMode);
     renderer.setGlobalDensity($interfaceStore.density);
     // Density flips change the gutter width and can shift layout around it;
     // the cached pointer rects must not survive the shift or hit-testing
@@ -838,8 +825,7 @@
   // throw away every cached graph tile on a dock resize or a surface switch.
   const graphAccent = $derived($interfaceStore.accent);
   $effect(() => {
-    $themeStore;
-    graphAccent;
+    Array.of<unknown>($themeStore, graphAccent);
     cachedTheme = null;
     gutterRect = null;
     rootRect = null;
@@ -854,8 +840,7 @@
   // preference write and throw away every cached graph tile.
   const showGithubAvatars = $derived($interfaceStore.showGithubAvatars);
   $effect(() => {
-    $githubAvatarsVersion;
-    showGithubAvatars;
+    Array.of<unknown>($githubAvatarsVersion, showGithubAvatars);
     graphCache.invalidate();
     schedulePaint();
   });

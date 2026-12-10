@@ -96,4 +96,5 @@
     <button type="button" class="gp-md-notice-dismiss" onclick={() => (notice = null)} aria-label="Dismiss">×</button>
   </div>
 {/if}
+<!-- eslint-disable-next-line svelte/no-at-html-tags -- sanitized markdown HTML from prepareMarkdownHtml -->
 <div bind:this={container} class="gp-markdown {className}">{@html prepared}</div>

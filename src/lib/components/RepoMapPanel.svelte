@@ -874,6 +874,7 @@
 
   function toggleRow(key: string) {
     if (filtering) return;
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive local collection
     const next = new Set(collapsed);
     if (!next.delete(key)) next.add(key);
     collapsed = next;

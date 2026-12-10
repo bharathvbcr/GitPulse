@@ -129,6 +129,7 @@ export function frame(index, cols, rows) {
  * @param {string} text
  */
 export function countDsrReplies(text) {
+  // eslint-disable-next-line no-control-regex -- intentional control/ANSI escape matching
   return (text.match(/\u001b\[\d+;\d+R/g) ?? []).length;
 }
 

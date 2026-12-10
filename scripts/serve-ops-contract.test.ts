@@ -58,7 +58,7 @@ function literalEnd(text: string, i: number): number {
     let depth = 0;
     for (let j = i; j < text.length - 1; j++) {
       const pair = text.slice(j, j + 2);
-      if (pair === "/*") (depth++, j++);
+      if (pair === "/*") { depth++; j++; }
       else if (pair === "*/") {
         j++;
         if (--depth === 0) return j + 1;

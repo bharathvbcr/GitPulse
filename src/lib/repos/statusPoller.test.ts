@@ -111,8 +111,7 @@ describe("createStatusPoller", () => {
   });
 
   it("discards a poll whose snapshotRun advanced while cmd_get_status was in flight", async () => {
-    let h!: ReturnType<typeof harness>;
-    h = harness({
+    const h: ReturnType<typeof harness> = harness({
       invoke: async () => {
         h.bumpSnapshotRun();
         return [{ path: "stale.ts", status_code: "M", is_staged: false, is_conflicted: false, additions: 1, deletions: 0 }];

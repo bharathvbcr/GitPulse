@@ -646,7 +646,7 @@ describe("RepoMapPanel navigator tree", () => {
     expect(template).not.toMatch(/\b(?:text|bg|border)-(?:amber|rose|emerald|red|green|yellow)-\d/);
     expect(template).not.toMatch(/dark:/);
     // The view tablist is another owner's block (header segmented tabs).
-    const outsideTablist = template.replace(/<!-- View switcher[\s\S]*?(?=\n  \{#if actionNote\})/, "");
+    const outsideTablist = template.replace(/<!-- View switcher[\s\S]*?(?=\n {2}\{#if actionNote\})/, "");
     expect(outsideTablist.length).toBeLessThan(template.length);
     expect(outsideTablist).not.toMatch(/(?:^|\s)border-[btlr](?:\s|")/);
   });

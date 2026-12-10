@@ -361,6 +361,7 @@ const TERMINAL_REPLY = new RegExp(
  * program turns on application cursor keys, which menus commonly do. Text
  * inside a paste still counts, because only the sequences are removed.
  */
+// eslint-disable-next-line no-control-regex -- intentional control/ANSI escape matching
 const CSI_KEY = /\x1b(?:\[[0-?]*[ -/]*[@-~]|O[A-DHF])/g;
 
 /**

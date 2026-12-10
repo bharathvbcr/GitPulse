@@ -436,6 +436,7 @@
   });
 
   const blameMatchesByRow = $derived.by(() => {
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive local collection
     const map = new Map<number, LineMatchRange[]>();
     if (!blameSearchOpen || !blameDebouncedQuery.trim()) return map;
     for (let i = 0; i < blameMatches.length; i += 1) {
@@ -911,7 +912,7 @@
                 >{grouped ? "" : $timestampFormat.text(line.timestamp)}</span>
                 <span class="w-8 px-2 text-right text-faint text-micro select-none shrink-0">{line.line_no}</span>
                 <span class={hitBadgeClass(coverageHits.get(line.line_no))}>{coverageHits.get(line.line_no) ?? "·"}</span>
-                <span class="gp-diff-text px-3 whitespace-pre text-textPrimary {coverageHitClass(coverageHits.get(line.line_no))}">{#if contentSpans}{#each contentSpans as span}<span class={span.match === 'active' ? 'rounded-sm bg-warn text-onWarn' : span.match === 'match' ? 'rounded-sm bg-warn/30' : ''}>{span.text}</span>{/each}{:else}{line.content}{/if}</span>
+                <span class="gp-diff-text px-3 whitespace-pre text-textPrimary {coverageHitClass(coverageHits.get(line.line_no))}">{#if contentSpans}{#each contentSpans as span, _idx (_idx)}<span class={span.match === 'active' ? 'rounded-sm bg-warn text-onWarn' : span.match === 'match' ? 'rounded-sm bg-warn/30' : ''}>{span.text}</span>{/each}{:else}{line.content}{/if}</span>
               </div>
             {/if}
           {/snippet}
@@ -927,7 +928,6 @@
           projected here, freshest tone winning each bucket and the intensity
           saying how much of the bucket that tone really is.
         -->
-        <!-- svelte-ignore a11y_no_static_element_interactions -->
         <!-- Justified: pointer-only by design and marked presentation so
              assistive tech skips it, exactly as the diff map is. It activates
              nothing a keyboard cannot already do — the list scrolls, and every

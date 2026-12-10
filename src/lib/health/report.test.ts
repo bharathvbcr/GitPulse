@@ -809,6 +809,7 @@ describe("formatHealthReport producer-owned fields", () => {
   const evil = (tag: string) => `${tag}\nINJECTED ${tag}\r\u2028\u2029\u0085\u009b31m\u001b[2J\u202e`;
   const assertContained = (text: string) => {
     expect(text.split("\n").filter((row) => /^\s*INJECTED/.test(row))).toEqual([]);
+    // eslint-disable-next-line no-control-regex -- intentional control/ANSI escape matching
     expect(text).not.toMatch(/[\r\u2028\u2029\u0085\u009b\u001b\u202e]/);
     expect(text).toContain("\\nINJECTED");
   };

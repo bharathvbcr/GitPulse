@@ -98,7 +98,7 @@
       <div class="flex text-micro text-textMuted h-4 relative">
         <div class="w-6 shrink-0"></div>
         <div class="flex-1 flex relative">
-          {#each monthLabels as month}
+          {#each monthLabels as month, _idx (_idx)}
             <span
               class="absolute truncate"
               style="left: {month.weekIndex * 13.5}px;"
@@ -126,7 +126,6 @@
               {#each week.days as day, dIdx (dIdx)}
                 {#if day}
                   <!-- Justified: interactive calendar cell navigates to history on click -->
-                  <!-- svelte-ignore a11y_click_events_have_key_events -->
                   <div
                     role="gridcell"
                     tabindex="0"

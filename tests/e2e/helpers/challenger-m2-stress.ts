@@ -1,7 +1,6 @@
 import { get, writable } from "svelte/store";
 import {
   createRepoStore,
-  facetForChange,
   type BranchInfo,
   type FileStatus,
   type InvokeFn,
@@ -231,7 +230,7 @@ async function testHydrationFaultIsolation() {
   let statusErrorCaught = false;
   try {
     await hStatusFail.store.loadFileStatusFacet("/test/repo");
-  } catch (err: any) {
+  } catch (err: unknown) {
     statusErrorCaught = true;
     assert(err.message.includes("cmd_get_status catastrophic failure"), "Expected status error caught");
   }

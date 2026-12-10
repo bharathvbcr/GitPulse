@@ -164,6 +164,7 @@
   let forkTarget: MutationTarget | null = null;
   let forkTimer: ReturnType<typeof setTimeout> | null = null;
   /** Rows with a lock or unlock in flight: a second click waits for the first, whose answer decides which one it is. */
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive local collection
   const locking = new Set<string>();
   let mergeTimer: ReturnType<typeof setTimeout> | null = null;
   let aiSummaries = $state<Record<string, string>>({});
@@ -861,6 +862,7 @@
   }
 
   function toggleBatchSelect(path: string, checked: boolean) {
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive local collection
     const next = new Set(batchSelected);
     if (checked) next.add(path);
     else next.delete(path);
@@ -1423,7 +1425,7 @@
           <!-- Portless / Localhost routes badge -->
           {#if wt.active_routes && wt.active_routes.length > 0}
             <div class="flex items-center gap-1 flex-wrap pt-0.5 min-w-0">
-              {#each wt.active_routes as route}
+              {#each wt.active_routes as route, _idx (_idx)}
                 <button
                   type="button"
                   onclick={() => void openRoute(wt, route.url)}

@@ -184,7 +184,7 @@
 
       <div bind:this={listEl}>
       <div class="p-4 space-y-2 max-h-80 overflow-y-auto scroll-py-8" data-dialog-body use:scrollEdgeFade>
-        {#each items as commit}
+        {#each items as commit, _idx (_idx)}
           {@const idx = items.indexOf(commit)}
           <!-- Justified: Alt+ArrowUp/ArrowDown on the row (focused programmatically
                after a move, tabindex -1) is a shortcut for the row's own Move up /

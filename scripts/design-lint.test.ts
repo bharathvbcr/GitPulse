@@ -734,7 +734,7 @@ describe("design-lint CLI against a scratch repository", () => {
     run("--baseline");
     const r = run("--list", "--rule", "1");
     expect(r.out).toContain("src/a.svelte:1:");
-    expect(r.out.match(/rule 1  /g)?.length).toBe(2);
+    expect(r.out.match(/rule 1 {2}/g)?.length).toBe(2);
   });
 
   it("rejects an unknown flag with exit 2", () => {

@@ -76,7 +76,7 @@ describe("openTab", () => {
 
 describe("closeTab", () => {
   it("activates the right neighbor, then the left, then empties", () => {
-    let ws = emptyWorkspace();
+    const ws = emptyWorkspace();
     const a = mustOpen(ws, "/r/a");
     const b = mustOpen(a.workspace, "/r/b");
     const c = mustOpen(b.workspace, "/r/c");
@@ -178,7 +178,7 @@ describe("pin close-others and recents", () => {
   });
 
   it("reopens the most recently closed tab", () => {
-    let ws = mustOpen(emptyWorkspace(), "/r/a").workspace;
+    const ws = mustOpen(emptyWorkspace(), "/r/a").workspace;
     const closed = closeTab(ws, ws.tabs[0].id);
     const reopened = reopenLastClosed(closed.workspace, opts);
     expect(reopened.ok).toBe(true);

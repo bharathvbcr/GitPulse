@@ -18,6 +18,7 @@ describe("paste markers inside the clipboard", () => {
     // Bounded on adversarial nesting.
     let deep = "x";
     for (let i = 0; i < 200; i++) deep = `\x1b[20${deep.includes(PASTE_START) ? PASTE_END : PASTE_START}1~${deep}`;
+    // eslint-disable-next-line no-control-regex -- intentional control/ANSI escape matching
     expect(stripPasteMarkers(deep)).not.toMatch(/\x1b\[20[01]~/);
   });
 });

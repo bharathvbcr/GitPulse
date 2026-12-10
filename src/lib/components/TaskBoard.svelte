@@ -254,7 +254,7 @@
   // `JSON.stringify(facet)`, not `facet`: the Filters selects write a field in
   // place, which reading the object alone does not track, so a filter change
   // used to leave a selection it had hidden — for a bulk Delete to act on.
-  $effect(() => { boardKey; JSON.stringify(facet); search; selected = new Set(); selectionAnchor = null; menu = null; });
+  $effect(() => { Array.of<unknown>(boardKey, JSON.stringify(facet), search); selected = new Set(); selectionAnchor = null; menu = null; });
   // An undo offer belongs to the board it was made on. A pending deletion is
   // not withdrawn by a scope change: it is still the reader's to undo.
   $effect(() => { JSON.stringify(scope); untrack(() => offerUndo(null)); });
@@ -760,6 +760,7 @@
     : null);
   /** The ranked cards by id, and per column in the order the ranking gives. */
   const ranked = $derived.by(() => {
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive local collection
     const byId = new Map<string, RankedCard>();
     const byStatus: Partial<Record<TaskStatus, TaskCard[]>> = {};
     for (const hit of ranking?.cards ?? []) {
@@ -1265,7 +1266,7 @@
     if (!initialized || !active) return;
     // Keyed on what the store is asked, not the text: a keystroke that only
     // changes the ranking or a filter re-reads nothing.
-    boardKey;
+    Array.of<unknown>(boardKey);
     const target = untrack(() => scope), current = untrack(() => plan);
     // Another scope or search: what was held belongs to the old one, and so does a paging click waiting its turn.
     if (untrack(() => loadedKey) !== boardKey) { forgetHeld(); deferredPaging = null; }
@@ -1297,7 +1298,7 @@
   }
   const hasReadNotes = $derived(Boolean(verdictError || lineageError || $boardAgents.error));
   $effect(() => {
-    checkoutToken;
+    Array.of<unknown>(checkoutToken);
     void checkoutKey;
     if (!initialized || !active) return;
     const list = untrack(() => repositories.slice());
@@ -1311,7 +1312,7 @@
   // Retry calls refresh(), which does not change the scope, so the effect
   // never re-ran and the board stayed on a membership it had not read.
   $effect(() => {
-    membershipToken;
+    Array.of<unknown>(membershipToken);
     if (scope.kind !== "workspace") {
       workspaceMemberIds = null;
       return;
@@ -2752,7 +2753,7 @@
         {#if dueLabel(chrome.due) && cardFields.has("due")}<span class="gp-chip due" data-kind="label" data-tone={chrome.due === "overdue" ? "danger" : "warn"} data-due={chrome.due}>{dueLabel(chrome.due)}</span>{/if}
       </div>
     {/if}
-    {#if face.labels.length && cardFields.has("labels")}<div class="labels">{#each face.labels as label}<span class="gp-chip" data-kind="label" data-tone="neutral">{label}</span>{/each}{#if chrome.extraLabels}<span class="gp-chip" data-kind="label" data-tone="neutral">+{chrome.extraLabels}</span>{/if}</div>{/if}
+    {#if face.labels.length && cardFields.has("labels")}<div class="labels">{#each face.labels as label, _idx (_idx)}<span class="gp-chip" data-kind="label" data-tone="neutral">{label}</span>{/each}{#if chrome.extraLabels}<span class="gp-chip" data-kind="label" data-tone="neutral">+{chrome.extraLabels}</span>{/if}</div>{/if}
     {@render matchHint(card)}
   </button>
 {/snippet}
@@ -3119,21 +3120,21 @@
         </select>
         <select class="gp-select" aria-label="Filter by type" bind:value={facet.kind}>
           <option value="all">All types</option>
-          {#each facetOptions.kinds as kind}<option value={kind}>{kind}</option>{/each}
+          {#each facetOptions.kinds as kind, _idx (_idx)}<option value={kind}>{kind}</option>{/each}
         </select>
         <select class="gp-select" aria-label="Filter by owner" bind:value={facet.owner}>
           <option value="all">All owners</option>
           <option value="">Unassigned</option>
-          {#each facetOptions.owners as owner}<option value={owner}>{owner}</option>{/each}
+          {#each facetOptions.owners as owner, _idx (_idx)}<option value={owner}>{owner}</option>{/each}
         </select>
         <select class="gp-select" aria-label="Filter by label" bind:value={facet.label}>
           <option value="all">All labels</option>
-          {#each facetOptions.labels as label}<option value={label}>{label}</option>{/each}
+          {#each facetOptions.labels as label, _idx (_idx)}<option value={label}>{label}</option>{/each}
         </select>
         <select class="gp-select" aria-label="Filter by severity" bind:value={facet.severity}>
           <option value="all">Any severity</option>
           <option value="">No severity</option>
-          {#each facetOptions.severities as severity}<option value={severity}>{severity}</option>{/each}
+          {#each facetOptions.severities as severity, _idx (_idx)}<option value={severity}>{severity}</option>{/each}
         </select>
         <select class="gp-select" aria-label="Filter by due date" bind:value={facet.due}>
           <option value="all">Any due date</option>
@@ -3146,7 +3147,7 @@
           onchange={(event) => { search = setQueryControl(search, "status", event.currentTarget.value ? `status:${event.currentTarget.value}` : ""); }}>
           <option value="">Any status</option>
           <option value="open">Not done</option>
-          {#each STATUSES as status}<option value={status}>{STATUS_LABELS[status]}</option>{/each}
+          {#each STATUSES as status, _idx (_idx)}<option value={status}>{STATUS_LABELS[status]}</option>{/each}
           {#if statusControl === null}<option value="several" disabled>Several, set in the search</option>{/if}
         </select>
         <label class="range" title={rangeControl === null ? "The search holds several date ranges; change them there." : "Tasks due on or between these days"}>Due
@@ -3228,7 +3229,7 @@
         {/if}
         {#if parsedQuery.problems.length}
           <ul class="query-problems" role="status" aria-live="polite" data-testid="task-query-problems">
-            {#each parsedQuery.problems as problem}<li><AlertTriangle size={11} aria-hidden="true" /> {problem}</li>{/each}
+            {#each parsedQuery.problems as problem, _idx (_idx)}<li><AlertTriangle size={11} aria-hidden="true" /> {problem}</li>{/each}
           </ul>
         {/if}
         {#if showSearchHelp}

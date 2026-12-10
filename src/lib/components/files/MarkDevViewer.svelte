@@ -601,7 +601,7 @@
           <span>Document outline</span>
         </div>
         <div class="space-y-1">
-          {#each outline as h}
+          {#each outline as h, _idx (_idx)}
             <button
               type="button"
               onclick={() => scrollToHeading(h.id)}

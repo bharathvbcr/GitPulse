@@ -1913,7 +1913,7 @@
               <span>Recent repositories</span>
             </div>
             <div class="space-y-1.5">
-              {#each $repoStore.recentRepos as repo}
+              {#each $repoStore.recentRepos as repo, _idx (_idx)}
                 <button
                   onclick={() => repoStore.openRepo(repo)}
                   class="w-full px-3.5 py-2 rounded-full bg-surface border border-edge hover:border-accent/65 shadow-xs hover:shadow-card flex items-center justify-between text-xs text-textPrimary transition-colors text-left"

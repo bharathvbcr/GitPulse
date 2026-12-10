@@ -1202,6 +1202,8 @@ async function runSmoke(opts) {
     });
   };
 
+  /** @type {unknown} */
+  let cleanupError = null;
   try {
     await Promise.race([runScenarios(), overallTimeout]);
   } catch (error) {
@@ -1258,11 +1260,12 @@ async function runSmoke(opts) {
         if (process.platform === "win32" && (code === "EBUSY" || code === "EPERM" || code === "ENOTEMPTY")) {
           console.warn(`Warning: could not fully remove E2E work root ${workRoot} (${code}); continuing.`);
         } else {
-          throw error;
+          cleanupError = error;
         }
       }
     }
   }
+  if (cleanupError) throw cleanupError;
   return exitCode;
 }
 

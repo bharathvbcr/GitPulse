@@ -537,7 +537,7 @@ describe("TerminalSession bypass prompt and status announcements", () => {
   it("keeps each effect's comment on the effect it describes", () => {
     // The refit comment sits directly on the effect that reveals the tab.
     expect(source).toMatch(
-      /terminal must not paint a stale grid in between\.\n   \*\/\n  \$effect\(\(\) => \{\n    if \(active\) reveal\(\);/,
+      /terminal must not paint a stale grid in between\.\n {3}\*\/\n {2}\$effect\(\(\) => \{\n {4}if \(active\) reveal\(\);/,
     );
   });
 

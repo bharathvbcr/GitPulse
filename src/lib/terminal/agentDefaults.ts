@@ -25,7 +25,7 @@
  */
 
 import type { LauncherKind } from "./tabs";
-import { DEFAULT_LIVE_RUNS, MAX_LIVE_RUNS } from "../workbench/vocabulary";
+import { MAX_LIVE_RUNS } from "../workbench/vocabulary";
 import { isTerminalSessionLimit } from "./sessionLimit";
 
 /**

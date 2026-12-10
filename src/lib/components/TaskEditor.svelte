@@ -191,6 +191,7 @@
   const group = `task-sheet-${id}`;
   const pathOpts = { caseInsensitive: isCaseInsensitiveFs() };
   const known = $derived.by(() => {
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive local collection
     const map = new Map(repositories.map((repo) => [repo.id, repo]));
     for (const extra of extras) map.set(extra.id, extra);
     return [...map.values()];
@@ -967,7 +968,7 @@
                   <div class="criteria-list-view" hidden={rawCriteria}>
                     {#if criteriaRows.length > 0}
                       <ol class="subtasks-list" data-testid="task-subtasks-list" aria-label="Acceptance criteria">
-                        {#each criteriaRows as item, index}
+                        {#each criteriaRows as item, index (index)}
                           <li class="subtask-item" data-testid="task-subtask-item-{index}">
                             <span class="subtask-n tabular-nums" aria-hidden="true">{index + 1}</span>
                             <!-- A text box one line tall that grows with its text, so a
@@ -1081,8 +1082,8 @@
               {:else if section.id === "schedule"}
                 <fieldset disabled={enhancementBusy}>
                   <div class="pair">
-                    <label>Status<select class="gp-select" bind:value={draft.status}>{#each STATUSES as status}<option value={status}>{STATUS_LABELS[status]}</option>{/each}</select></label>
-                    <label>Priority<select class="gp-select" bind:value={draft.priority}>{#each PRIORITY_LABELS as name, level}<option value={level}>{name}</option>{/each}</select></label>
+                    <label>Status<select class="gp-select" bind:value={draft.status}>{#each STATUSES as status, _idx (_idx)}<option value={status}>{STATUS_LABELS[status]}</option>{/each}</select></label>
+                    <label>Priority<select class="gp-select" bind:value={draft.priority}>{#each PRIORITY_LABELS as name, level (level)}<option value={level}>{name}</option>{/each}</select></label>
                   </div>
                   <div class="pair">
                     <label>Type
@@ -1091,12 +1092,12 @@
                         <button type="button" class="gp-btn kind-preset" disabled={enhancementBusy} onclick={() => { customKind = false; draft.kind = "feature"; dirty = true; }}>Use preset</button>
                       {:else}
                         <select class="gp-select" value={draft.kind} onchange={(e) => onKindSelect(e.currentTarget.value)}>
-                          {#each KIND_OPTIONS as kind}<option value={kind}>{kind}</option>{/each}
+                          {#each KIND_OPTIONS as kind, _idx (_idx)}<option value={kind}>{kind}</option>{/each}
                           <option value="__custom__">Custom…</option>
                         </select>
                       {/if}
                     </label>
-                    <label>Severity<select class="gp-select" bind:value={draft.severity}><option value={null}>None</option>{#each SEVERITY_OPTIONS as severity}<option value={severity.value}>{severity.label}</option>{/each}</select></label>
+                    <label>Severity<select class="gp-select" bind:value={draft.severity}><option value={null}>None</option>{#each SEVERITY_OPTIONS as severity, _idx (_idx)}<option value={severity.value}>{severity.label}</option>{/each}</select></label>
                   </div>
                   <!-- The plan's optional home group. It was set once, from the
                        scope a task was created in, and nothing could change it.

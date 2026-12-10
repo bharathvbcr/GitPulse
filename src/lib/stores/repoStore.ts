@@ -543,6 +543,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     }
   }
 
+  // eslint-disable-next-line prefer-const -- assigned after watchCoordinator captures it
   let mutationRunner!: ReturnType<typeof createMutationRunner>;
 
   const watchCoordinator = createWatchCoordinator({

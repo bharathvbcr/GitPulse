@@ -111,9 +111,10 @@ bun run test -- scripts/architecture-docs-contract.test.ts scripts/documented-co
 bun run ci:local
 ```
 
-This validates the current host. Run it before opening a pull request; the
-platform jobs in `.github/workflows/ci.yml` and `.github/workflows/coverage.yml`
-must still pass on their respective operating systems.
+This validates the current host (including `bun run lint` and `bun run format:check`;
+run `bun run format` to auto-format JS, TS, TSX, MJS, and Svelte files). Run it before
+opening a pull request; the platform jobs in `.github/workflows/ci.yml` and
+`.github/workflows/coverage.yml` must still pass on their respective operating systems.
 
 The Rust test gate builds an instrumented copy of the crate (about 50 GiB in
 `<cargo target>/llvm-cov-target`). The runner deletes it itself once the coverage floor has
@@ -262,6 +263,8 @@ flowchart TD
 | Command | Purpose |
 | --- | --- |
 | `bun run check` | Runs `svelte-check` (TypeScript 6 compatibility API for Svelte) and stable TypeScript 7 `tsc` type validation on `tsconfig.node.json` |
+| `bun run lint` | Runs ESLint 9 across `src/`, `scripts/`, `packages/waylode-core/`, `apps/mobile/`, `harness/`, `tests/`, and `eslint.config.mjs` |
+| `bun run format:check` | Verifies Prettier formatting across JS, MJS, TS, TSX, and Svelte files (run `bun run format` to auto-format) |
 | `bun run test` | Runs the Vitest frontend unit and integration test suite (2,000+ tests) |
 | `bun run test:tz` | Runs local-time frontend tests (due dates, pulse metrics, commit cadence) across `America/New_York`, `Pacific/Auckland`, and `Asia/Kolkata` to catch timezone and DST regressions |
 | `bun run gusset:check` | Runs `go/cmd/gusset-check` (`Go 1.27.4`) against DevCouncil's umbrella archive when sibling `DevCouncil` and `gusset` checkouts are present |

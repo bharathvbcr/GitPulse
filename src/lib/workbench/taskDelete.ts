@@ -41,6 +41,7 @@ const RETRYABLE_CODES = new Set(["transport_error", "worker_error", "store_error
 
 export function displayTitle(title: unknown, cap = 80): string {
   if (typeof title !== "string") return "(untitled)";
+  // eslint-disable-next-line no-control-regex -- intentional control/ANSI escape matching
   const cleaned = title.replace(/[\u0000-\u001F\u007F]/g, " ").replace(/\s+/g, " ").trim();
   if (!cleaned) return "(untitled)";
   if (!Number.isFinite(cap) || cap < 8) return cleaned.slice(0, 8);

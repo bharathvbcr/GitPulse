@@ -10,7 +10,7 @@
   export interface EmptyStateAction {
     label: string;
     onClick: () => void;
-    icon?: any;
+    icon?: typeof import("@lucide/svelte").FolderOpen;
     variant?: "primary" | "secondary";
     /** The action cannot run now. Pair it with `title` so the reason is readable. */
     disabled?: boolean;

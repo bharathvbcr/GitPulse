@@ -231,8 +231,7 @@ describe("a family learned after the first open", () => {
     let atFirstRead: { paths: string[]; families: (string | null)[] } | null = null;
     const reads: string[] = [];
     const base = makeInvoke();
-    let store: ReturnType<typeof createRepoStore>;
-    store = createRepoStore(
+    const store: ReturnType<typeof createRepoStore> = createRepoStore(
       deps(
         makeInvoke({
           cmd_get_status: async (cmd, args) => {

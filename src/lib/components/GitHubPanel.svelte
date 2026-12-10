@@ -1155,7 +1155,7 @@
     {/if}
     {#if (ctx.warnings?.length ?? 0) > 0}
       <div class="gp-notice flex-col! gap-1!" data-tone="warn">
-        {#each ctx.warnings as warning}
+        {#each ctx.warnings as warning, _idx (_idx)}
           <div>{warning}</div>
         {/each}
       </div>

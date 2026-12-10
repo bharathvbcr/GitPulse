@@ -129,7 +129,7 @@
   ]);
 
   function getConventionalType(msg: string): { type: string; tone: ChipTone } | null {
-    const match = msg.match(/^([a-zA-Z]+)(\([^\)]+\))?(!)?:\s/);
+    const match = msg.match(/^([a-zA-Z]+)(\([^)]+\))?(!)?:\s/);
     if (!match) return null;
     const type = match[1].toLowerCase();
     return { type, tone: CONVENTIONAL_TONES.get(type) ?? "neutral" };
@@ -313,7 +313,7 @@
         data-row-refs
         use:wrappedChildren={{ key: refs, onCount: (n) => (wrappedRefs = n) }}
       >
-        {#each refs as r}
+        {#each refs as r, _idx (_idx)}
           {#if r.kind === "head"}
             <span class="gp-chip {refChipFit("HEAD")} font-mono font-semibold" data-tone="accent">
               <Compass size={10} class="shrink-0" />

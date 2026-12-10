@@ -76,6 +76,7 @@
     lines: AnnotatedDiffLine[];
     hunkMetaByHeaderLine: Map<AnnotatedDiffLine, HunkExpansionMeta>;
   } {
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive local collection
     const hunkMetaByHeaderLine = new Map<AnnotatedDiffLine, HunkExpansionMeta>();
     const hasExpansions = expandedAbove.size > 0 || expandedBelow.size > 0;
     const out: AnnotatedDiffLine[] = [];
@@ -731,6 +732,7 @@
    * Keyed by path, which is a pure function of the path, so the map never
    * goes stale and is bounded by the number of files in the diff.
    */
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive local collection
   const languageByPath = new Map<string, SupportedLanguage>();
   function languageForLine(index: number): SupportedLanguage {
     const path = languagePathForLine(outline, index, $repoStore.selectedFilePath) ?? "";
@@ -810,6 +812,7 @@
   );
 
   const matchesByLine = $derived.by(() => {
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive local collection
     const map = new Map<number, LineMatch[]>();
     for (const match of search.matches) {
       const bucket = map.get(match.lineIndex);
@@ -1057,6 +1060,7 @@
             void getNeighbors(repo, uniqueTargets)
               .then((rows) => {
                 if (!guard.isLive()) return;
+                // eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive local collection
                 const nextCounts = new Map<string, { callers: number; callees: number; incomplete: boolean }>();
                 for (const row of rows) {
                   nextCounts.set(row.target, {
@@ -1118,6 +1122,7 @@
   );
   const reviewComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
   const reviewCommentsByFile = $derived.by(() => {
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive local collection
     const counts = new Map<string, number>();
     for (const c of reviewComments) {
       counts.set(c.filePath, (counts.get(c.filePath) ?? 0) + 1);
@@ -1295,15 +1300,18 @@
         });
         const split = raw.split(/\r?\n/);
         if (split.length > 0 && split[split.length - 1] === "") split.pop();
+        // eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive local collection
         const nextCache = new Map(fileContextCache);
         nextCache.set(meta.filePath, split);
         fileContextCache = nextCache;
       }
       if (direction === "above") {
+        // eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive local collection
         const next = new Map(expandedAbove);
         next.set(meta.key, (next.get(meta.key) ?? 0) + CONTEXT_EXPAND_STEP);
         expandedAbove = next;
       } else {
+        // eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive local collection
         const next = new Map(expandedBelow);
         next.set(meta.key, (next.get(meta.key) ?? 0) + CONTEXT_EXPAND_STEP);
         expandedBelow = next;
@@ -1995,6 +2003,7 @@
     // A selection nobody can act on is a trap: in whitespace mode the bar's
     // stage buttons are off, so no line is offered for selecting at all.
     if (whitespaceView || !lineSelectable(index)) return;
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive local collection
     const next = new Set(selectedLines);
     if (next.has(index)) next.delete(index);
     else next.add(index);
@@ -2005,6 +2014,7 @@
     if (whitespaceView) return;
     const lo = Math.min(from, to);
     const hi = Math.max(from, to);
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive local collection
     const next = new Set<number>();
     for (let i = lo; i <= hi; i++) {
       if (lineSelectable(i)) next.add(i);
@@ -3041,7 +3051,6 @@
         <!-- Minimap: ticks, file boundaries and the viewport band, all
              projected from the list actually on screen. -->
         {#if ticks.length > 0 && !showingImage && !showEmpty && !pending && !diffError}
-          <!-- svelte-ignore a11y_no_static_element_interactions -->
           <!-- Justified: pointer-only by design, and marked presentation so
                assistive tech skips it. Everything it does has a keyboard
                route — Alt+PageUp/PageDown step changes, the list itself
@@ -3259,7 +3268,7 @@
        drag. Both layouts render through this one snippet, so the marker
        cannot be present on some rows and missing on others. -->
   <span class="gp-diff-text min-w-0 {wrapping ? 'whitespace-pre-wrap wrap-break-word' : 'whitespace-pre'}"
-    >{#each rowSpans(line, index) as span}<!-- Justified: Cmd/Ctrl+click navigates to symbol definition without adding thousands of tab stops. --><!-- svelte-ignore a11y_no_static_element_interactions --><!-- svelte-ignore a11y_click_events_have_key_events --><span
+    >{#each rowSpans(line, index) as span, _idx (_idx)}<!-- Justified: Cmd/Ctrl+click navigates to symbol definition without adding thousands of tab stops. --><!-- svelte-ignore a11y_no_static_element_interactions --><!-- svelte-ignore a11y_click_events_have_key_events --><span
         class="{syntaxActive ? tokenClass(span.token) : ''} {span.changed
           ? line.type === 'del'
             ? 'rounded-sm bg-danger/35 font-semibold'

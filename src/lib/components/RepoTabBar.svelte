@@ -1107,10 +1107,12 @@
       offscreen = new Set();
       return;
     }
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive local collection
     const hidden = new Map<Element, boolean>();
     const observer = new IntersectionObserver(
       (entries) => {
         for (const entry of entries) hidden.set(entry.target, entry.intersectionRatio < 0.98);
+        // eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive local collection
         const next = new Set<string>();
         for (const [element, isHidden] of hidden) {
           const key = isHidden && element.isConnected ? unitKeyOf(element) : null;
@@ -1955,7 +1957,7 @@
             <div class="px-3 py-2 text-textMuted">No recent repositories</div>
           {:else}
             <div class="overflow-y-auto min-h-0 flex-1 overscroll-contain space-y-0.5">
-              {#each $repoStore.recentRepos as path}
+              {#each $repoStore.recentRepos as path, _idx (_idx)}
                 <div class="flex items-center gap-1 px-0.5">
                   <button
                     type="button"
@@ -2045,7 +2047,6 @@
   {@const jumpDigit = jumpDigitFor(stops.indexOf(cardTab.id), stops.length)}
   <!-- Justified: pointer enter/leave only keep the card open while it is under
        the pointer; it holds no controls. -->
-  <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
   <div
     use:portal={"body"}
     use:popover={cardPlacement}

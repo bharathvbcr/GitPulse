@@ -231,6 +231,7 @@ describe("projectAgentPlane under arbitrary mixtures", () => {
       const taskGaps = plane.gaps.filter((gap) => gap.label === "Tasks");
       expect(taskGaps.length).toBeLessThanOrEqual(1);
       expect(plane.failed + plane.skipped + plane.read).toBe(plane.requested);
+      // eslint-disable-next-line no-control-regex -- intentional control/ANSI escape matching
       expect(planeHeadline(plane, plane.rows.length)).not.toMatch(/\u0000/);
     }
     expect(rowsSeen).toBeGreaterThan(100);

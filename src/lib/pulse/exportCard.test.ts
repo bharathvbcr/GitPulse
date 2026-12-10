@@ -56,7 +56,6 @@ describe("generatePulseSvgCard structure", () => {
 
   it("emits pure ASCII so no renderer has to guess an encoding", () => {
     const svg = card({ repoName: "café-résumé", authorScope: "Ünal Öztürk" });
-    // eslint-disable-next-line no-control-regex
     expect(/^[\x20-\x7E\n]*$/.test(svg)).toBe(true);
     expect(svg).toContain("&#8212;"); // em dash, as a character reference
   });

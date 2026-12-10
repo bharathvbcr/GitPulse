@@ -35,7 +35,7 @@
   const open = $derived(options.length > 0);
   const listId = $derived(`${id}-suggestions`);
   // A new list starts with nothing chosen, so Enter never takes one by accident.
-  $effect(() => { options; active = -1; });
+  $effect(() => { Array.of(options); active = -1; });
 
   function track() {
     caret = input?.selectionStart ?? value.length;

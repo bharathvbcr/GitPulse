@@ -69,7 +69,7 @@ const settingsItem = {
   muted_task_ids: [],
 };
 
-let pendingActivated = scenario === "all" || scenario === "native-activation";
+const pendingActivated = scenario === "all" || scenario === "native-activation";
 let acked = false;
 
 mockIPCWithEvents((cmd, args) => {

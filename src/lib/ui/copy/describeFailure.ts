@@ -30,7 +30,9 @@ export const DETAIL_MAX_CHARS = 240;
 export const OBJECT_MAX_CHARS = 80;
 
 const ELLIPSIS = "…";
+// eslint-disable-next-line no-control-regex -- intentional control/ANSI escape matching
 const ANSI_ESCAPE = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
+// eslint-disable-next-line no-control-regex -- intentional control/ANSI escape matching
 const CONTROL_OR_SPACE = /[\s\u0000-\u001f\u007f]+/g;
 const TRAILING_STOP = /[\s.!?:;,]+$/;
 

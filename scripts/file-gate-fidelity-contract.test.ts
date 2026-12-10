@@ -58,7 +58,7 @@ function production(source: string): string {
 function fnBody(source: string, name: string): string | null {
   const signature = new RegExp(`fn ${name}\\s*[(<]`).exec(source);
   if (!signature) return null;
-  let index = source.indexOf("{", signature.index);
+  const index = source.indexOf("{", signature.index);
   if (index === -1) return null;
   let depth = 0;
   for (let cursor = index; cursor < source.length; cursor += 1) {

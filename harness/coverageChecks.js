@@ -111,7 +111,6 @@ export async function runCoverageChecks(ctx) {
     if (row.after) row.after();
     return done({ command: cmd, exit_code: row.exit ?? 0, stdout_tail: row.out ?? "", stderr_tail: row.err ?? "", ...(row.raw ?? {}) });
   };
-  const flatText = node => flat(node);
   const leave = async () => {
     resetKnobs();
     setMode("measured");

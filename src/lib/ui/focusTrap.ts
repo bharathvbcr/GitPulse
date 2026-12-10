@@ -128,7 +128,7 @@ export function trapFocus(node: HTMLElement, options: TrapFocusOptions = {}) {
     return { update(_next: TrapFocusOptions) {}, destroy() {} };
   }
 
-  let previous = isHtmlElement(document.activeElement)
+  const previous = isHtmlElement(document.activeElement)
     ? document.activeElement
     : null;
   let config = options;

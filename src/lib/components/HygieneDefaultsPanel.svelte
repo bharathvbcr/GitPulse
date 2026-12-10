@@ -11,14 +11,13 @@
   import { Clock } from "@lucide/svelte";
   import SettingToggle from "./SettingToggle.svelte";
   import {
-    DEFAULT_HYGIENE_DEFAULTS,
     RETENTION_CHOICES,
     readDefaults,
     saveDefaults,
     type HygieneDefaults,
   } from "../storage/hygiene/preferences";
 
-  let defaults = $state<HygieneDefaults>({ ...DEFAULT_HYGIENE_DEFAULTS });
+  let defaults = $derived<HygieneDefaults>(readDefaults(storage()));
   let unsaved = $state(false);
 
   function storage() {
@@ -33,12 +32,6 @@
     defaults = next;
     unsaved = !saveDefaults(storage(), next);
   }
-
-  // Re-read whenever the panel becomes visible: a Storage page in another tab
-  // writes the same record, and a stale copy here would overwrite it on edit.
-  $effect(() => {
-    defaults = readDefaults(storage());
-  });
 </script>
 
 <section aria-label="Hygiene defaults" class="space-y-3 text-xs">

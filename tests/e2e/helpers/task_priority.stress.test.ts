@@ -32,14 +32,11 @@ import {
 } from "./test-utils";
 import {
   inferTaskPriority,
-  inferTaskSeverity,
 } from "@/lib/workbench/issueTask";
 import {
   parsePriority,
   numericPriority,
   priorityLabel,
-  DEFAULT_PRIORITY,
-  PRIORITY_LABELS,
   type Priority,
 } from "@/lib/workbench/taskPriority";
 import {
@@ -48,7 +45,6 @@ import {
 import { TaskBatch } from "@/lib/workbench/taskActions";
 import {
   task,
-  taskWrite,
   WorkbenchError,
   type Task,
   type TaskStatus,

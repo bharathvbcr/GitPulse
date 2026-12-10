@@ -172,6 +172,7 @@ function createBufferedSilentLogger(viteLogs: string[]): Logger {
   const warnedMessages = new Set<string>();
   const pushLog = (level: "warn" | "error", msg: string) => {
     if (viteLogs.length >= 20) return;
+    // eslint-disable-next-line no-control-regex -- intentional control/ANSI escape matching
     const clean = msg.replace(/\u001b\[[0-9;]*m/g, "").trim();
     if (clean) viteLogs.push(`[${level}] ${clean}`);
   };

@@ -294,6 +294,7 @@
 
   function togglePin(branchName: string, e?: MouseEvent) {
     e?.stopPropagation();
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive local collection
     const next = new Set(pinnedNames);
     if (next.has(branchName)) {
       next.delete(branchName);
@@ -317,7 +318,9 @@
     let raw: string | null = null;
     try {
       raw = localStorage.getItem(pinnedKey(path));
-    } catch {}
+    } catch {
+      // localStorage unavailable
+    }
     // Apply the parsed result UNCONDITIONALLY: a repo with no stored entry
     // parses to an empty set that must overwrite whatever pins the previous
     // repo left in state — otherwise they leak across repos and later get
@@ -828,7 +831,7 @@
   });
 
   $effect(() => {
-    menuShape;
+    Array.of(menuShape);
     const el = menuEl;
     if (!menu || !el) return;
     // Initial open (or a refresh that left focus outside) routes keys into
@@ -1259,7 +1262,6 @@
   children with roving tabindex; faking it announces broken structure to
   screen readers. Rows stay real buttons so native semantics carry instead.
 -->
-<!-- svelte-ignore a11y_no_noninteractive_tabindex a11y_no_static_element_interactions -->
 <!-- Justified: `tree` is a composite widget role, so it is *required* to be
      focusable and to handle arrow keys (WAI-ARIA Authoring Practices, Tree
      View). The rule models `tree` as non-interactive, which is wrong here;
@@ -1549,7 +1551,6 @@
 {/if}
 
 {#if menu}
-  <!-- svelte-ignore a11y_no_static_element_interactions a11y_click_events_have_key_events -->
   <!-- Justified: `menu` is an interactive role the rule does not model. The
        menu is keyboard-operable — it is opened from the tree's keydown
        handler and closes on Escape; each item is a real <button>. -->

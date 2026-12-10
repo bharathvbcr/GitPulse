@@ -99,6 +99,7 @@
     class="w-full rounded-xl shadow-lg border border-edgeSoft overflow-hidden bg-surface [&>svg]:block [&>svg]:w-full [&>svg]:h-auto"
   >
     <!-- Justified: Pure SVG generated locally from repository metrics without external content -->
+    <!-- eslint-disable-next-line svelte/no-at-html-tags -- locally generated SVG without external content -->
     {@html svgContent}
   </div>
 

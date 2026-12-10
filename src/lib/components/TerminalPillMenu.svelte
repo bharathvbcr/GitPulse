@@ -80,6 +80,7 @@
   let menuEl = $state<HTMLDivElement | null>(null);
   let searchInputEl = $state<HTMLInputElement | null>(null);
   /** Per-open deduplication so filtering past the first 8 sessions polls newly visible rows without re-reading earlier ones. */
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive local collection
   const polledSessionKeys = new Set<string>();
   let leasesPolled = false;
 
@@ -487,7 +488,7 @@
 >
   {#snippet highlightedText(text: string)}
     {#if isSearching}
-      {#each highlightSearchText(text, searchResults.query) as chunk}
+      {#each highlightSearchText(text, searchResults.query) as chunk, _idx (_idx)}
         {#if chunk.matched}<mark class="rounded-xs bg-accent/20 text-textPrimary">{chunk.text}</mark>{:else}{chunk.text}{/if}
       {/each}
     {:else}
@@ -526,7 +527,7 @@
           <span class="text-accent shrink-0 text-micro" title="Child session spawned by parent agent" data-testid="terminal-pill-session-child">↳</span>
         {/if}
         <span class="min-w-0 flex-1 truncate font-medium text-textPrimary" data-testid="terminal-pill-session-title">
-          <span class="sr-only">Switch to {" "}</span>{@render highlightedText(session.displayTitle ?? session.agentLabel)}
+          <span class="sr-only">Switch to&nbsp;</span>{@render highlightedText(session.displayTitle ?? session.agentLabel)}
         </span>
         {#if session.childAlias}
           <span class="gp-chip shrink-0 font-mono" data-tone="neutral" data-testid="terminal-pill-session-alias">{session.childAlias}</span>

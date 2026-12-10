@@ -153,7 +153,7 @@ describe("Run setup from Settings (SO-3)", () => {
   const wizard = read("onboarding/SetupWizard.svelte");
 
   it("closes Settings before it asks for the wizard", () => {
-    const body = /function runToolsSetup\(\) \{([\s\S]*?)\n  \}/.exec(settings)?.[1] ?? "";
+    const body = /function runToolsSetup\(\) \{([\s\S]*?)\n {2}\}/.exec(settings)?.[1] ?? "";
     expect(body.indexOf("onClose?.()")).toBeGreaterThanOrEqual(0);
     expect(body.indexOf("onClose?.()")).toBeLessThan(body.indexOf("gitpulse:setup-tools"));
   });

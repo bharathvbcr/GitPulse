@@ -2972,6 +2972,7 @@
     const host = container;
     const eraseGuard = createEraseGuard();
     /** Pending arm expiries, cleared with the view so none outlives it. */
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive local collection
     const armTimers = new Set<ReturnType<typeof setTimeout>>();
     const expireLater = (gen: number, ms: number) => {
       const timer = setTimeout(() => { armTimers.delete(timer); eraseGuard.expire(gen); }, ms);
@@ -3624,7 +3625,7 @@
 
   /** Theme flips re-resolve the palette from CSS variables. */
   $effect(() => {
-    $themeStore;
+    Array.of<unknown>($themeStore);
     applyTheme();
   });
 
@@ -3660,8 +3661,7 @@
   });
 
   $effect(() => {
-    query;
-    caseSensitive;
+    Array.of<unknown>(query, caseSensitive);
     if (!findOpen || !active) return;
     const timer = setTimeout(() => runFind(false, true), 120);
     return () => clearTimeout(timer);

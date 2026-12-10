@@ -28,6 +28,7 @@
   const id = initial?.id ?? newID();
   const pathOpts = { caseInsensitive: isCaseInsensitiveFs() };
   const known = $derived.by(() => {
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive local collection
     const map = new Map(repositories.map((repo) => [repo.id, repo]));
     for (const extra of extras) map.set(extra.id, extra);
     return [...map.values()];

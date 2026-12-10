@@ -5,12 +5,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
-  MAX_COLUMN_PAGES,
   MAX_RELOAD_PAGES,
   pagesLoaded,
-  readOn,
-  readToEnd,
-  reloadPaged,
   reloadSize,
   samePage,
   sameRecords,
@@ -424,9 +420,9 @@ describe("Part 3: TaskBoard Search Query Mutations & Multi-Column Page Invariant
       title: `${status} task #${i} with search keywords signal blast ci host-load`,
       description: `Description for ${status} task ${i}`,
       status,
-      priority: (i % 4) as any,
-      severity: "medium" as any,
-      kind: "bug" as any,
+      priority: (i % 4) as 0 | 1 | 2 | 3,
+      severity: "medium",
+      kind: "bug",
       owner: null,
       position: i * 1000,
       revision: 1,
@@ -477,8 +473,8 @@ describe("Part 3: TaskBoard Search Query Mutations & Multi-Column Page Invariant
     }
 
     // Simulate reload after query change or refresh
-    async reloadBoard(query: string): Promise<Record<TaskStatus, number>> {
-      const loadedPagesResult: Record<TaskStatus, number> = {} as any;
+    async reloadBoard(_query: string): Promise<Record<TaskStatus, number>> {
+      const loadedPagesResult = {} as Record<TaskStatus, number>;
 
       for (const status of STATUSES) {
         const loadedCount = this.columns[status].loadedCards.length;
