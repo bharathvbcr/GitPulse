@@ -591,6 +591,168 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/setup.sh", () => {
   it("the devcontainer setup calls the same installer", () => {
     expect(readFileSync(path.join(root, ".devcontainer/setup.sh"), "utf8")).toContain("scripts/cloud/setup.sh");
   });
+
+  it("delegates to install-radar.sh when --with-radar is passed, preserving non-blocking exit-0 default", () => {
+    const s = sandbox();
+    s.stub("cargo", cargoOk);
+    const hookSrc = path.join(s.dir, "prebuilt-waylode-hook");
+    writeFileSync(hookSrc, '#!/bin/bash\nif [ "$1" = --version ]; then echo "waylode-hook 9.9.9"; exit 0; fi\n');
+    chmodSync(hookSrc, 0o755);
+
+    const r = s.run(setup, ["--with-radar"], { WAYLODE_HOOK_BIN: hookSrc });
+    expect(r.status).toBe(0);
+    expect(r.stdout).toMatch(/devmap: AVAILABLE/);
+    expect(r.stdout).toMatch(/waylode-hook: AVAILABLE waylode-hook 9\.9\.9/);
+    expect(existsSync(path.join(s.home, "bin/waylode-hook"))).toBe(true);
+    expect(existsSync(path.join(s.home, ".local/share/waylode/plugin/plugins/waylode/hooks/hooks.json"))).toBe(true);
+
+    // Failure without --strict still exits 0 so cloud sessions are never blocked.
+    const sFail = sandbox();
+    const failEnv = { WAYLODE_HOOK_BIN: path.join(sFail.dir, "missing-waylode-hook") };
+    const rFail = sFail.run(setup, ["--with-radar"], failEnv, false);
+    expect(rFail.status).toBe(0);
+    expect(rFail.stdout).toMatch(/devmap: UNAVAILABLE/);
+    expect(rFail.stdout).toMatch(/waylode-hook: UNAVAILABLE/);
+    expect(sFail.run(setup, ["--with-radar", "--strict"], failEnv, false).status).toBe(1);
+  });
+});
+
+describe.skipIf(process.platform === "win32")("scripts/install-radar.sh", () => {
+  const radar = path.join(root, "scripts/install-radar.sh");
+
+  function copyStandalone(dir: string): string {
+    const standalone = path.join(dir, "standalone/install-radar.sh");
+    mkdirSync(path.dirname(standalone), { recursive: true });
+    copyFileSync(radar, standalone);
+    chmodSync(standalone, 0o755);
+    return standalone;
+  }
+
+  function makeCargoStub(logPath: string): string {
+    return [
+      `echo "$*" >> "${logPath}"`,
+      `root=""`,
+      `bins=()`,
+      `while [ $# -gt 0 ]; do`,
+      `  if [ "$1" = --root ]; then root="$2"; shift 2; continue; fi`,
+      `  if [ "$1" = --bin ]; then bins+=("$2"); shift 2; continue; fi`,
+      `  shift`,
+      `done`,
+      `mkdir -p "$root/bin"`,
+      `for b in "\${bins[@]}"; do`,
+      `  printf '#!/bin/bash\\nif [ "$1" = --version ]; then echo "%s 9.9.9"; exit 0; fi\\n' "$b" > "$root/bin/$b"`,
+      `  chmod +x "$root/bin/$b"`,
+      `done`,
+    ].join("\n");
+  }
+
+  it("installs waylode-hook and stages the minimal plugin bundle without a repo checkout, and is idempotent", () => {
+    const s = sandbox();
+    const cargoLog = path.join(s.dir, "cargo.log");
+    s.stub("cargo", makeCargoStub(cargoLog));
+    const standalone = copyStandalone(s.dir);
+
+    const first = s.run(standalone, [], { DEVMAP_BIN_DIR: "", DEVMAP_STATE_DIR: "" });
+    expect(first.status).toBe(0);
+    expect(first.stdout).toMatch(/waylode-hook: AVAILABLE waylode-hook 9\.9\.9/);
+    expect(first.stdout).toMatch(/claude-plugin: SKIPPED/);
+    expect(first.stdout).toMatch(/claude plugin marketplace add/);
+    expect(first.stdout).toMatch(/claude plugin install waylode@waylode/);
+
+    const binPath = path.join(s.home, ".local/bin/waylode-hook");
+    const pluginDir = path.join(s.home, ".local/share/waylode/plugin");
+    expect(existsSync(binPath)).toBe(true);
+    expect(lstatSync(binPath).mode & 0o777).toBe(0o755);
+    expect(existsSync(path.join(pluginDir, ".claude-plugin/marketplace.json"))).toBe(true);
+    expect(existsSync(path.join(pluginDir, "plugins/waylode/.claude-plugin/plugin.json"))).toBe(true);
+    expect(existsSync(path.join(pluginDir, "plugins/waylode/plugin.json"))).toBe(true);
+    const hooks = JSON.parse(readFileSync(path.join(pluginDir, "plugins/waylode/hooks/hooks.json"), "utf8"));
+    expect(hooks.hooks.PreToolUse).toHaveLength(2);
+    expect(hooks.hooks.PreToolUse[0].hooks[0].command).toBe("waylode-hook collision-guard");
+    expect(hooks.hooks.PreToolUse[1].hooks[0].command).toBe("waylode-hook command-gate");
+
+    // Second run is idempotent and does not invoke cargo again.
+    const second = s.run(standalone, [], { DEVMAP_BIN_DIR: "", DEVMAP_STATE_DIR: "" });
+    expect(second.status).toBe(0);
+    expect(readFileSync(cargoLog, "utf8").trim().split("\n")).toHaveLength(1);
+  });
+
+  it("registers the plugin idempotently when the claude CLI is present and installs waylode-mcp with --with-mcp", () => {
+    const s = sandbox();
+    const cargoLog = path.join(s.dir, "cargo.log");
+    const claudeLog = path.join(s.dir, "claude.log");
+    s.stub("cargo", makeCargoStub(cargoLog));
+    s.stub("claude", `echo "$*" >> "${claudeLog}"\necho "ok"`);
+    const standalone = copyStandalone(s.dir);
+
+    const r = s.run(standalone, ["--with-mcp"], { DEVMAP_BIN_DIR: "", DEVMAP_STATE_DIR: "" });
+    expect(r.status).toBe(0);
+    expect(r.stdout).toMatch(/claude-plugin: REGISTERED waylode@waylode/);
+    expect(r.stdout).toMatch(/waylode-mcp: AVAILABLE waylode-mcp 9\.9\.9/);
+    expect(existsSync(path.join(s.home, ".local/bin/waylode-mcp"))).toBe(true);
+    expect(existsSync(path.join(s.home, ".local/share/waylode/plugin/plugins/waylode/.mcp.json"))).toBe(true);
+
+    const calls = readFileSync(claudeLog, "utf8").trim().split("\n");
+    expect(calls[0]).toContain(`plugin marketplace add ${path.join(s.home, ".local/share/waylode/plugin")}`);
+    expect(calls[1]).toBe("plugin install waylode@waylode");
+  });
+
+  it("uses /usr/local/bin and /usr/local/share/waylode/plugin when run as root", () => {
+    const s = sandbox();
+    const cargoLog = path.join(s.dir, "cargo.log");
+    s.stub("cargo", makeCargoStub(cargoLog));
+    s.stub("id", "echo 0");
+    const standalone = copyStandalone(s.dir);
+    const sysroot = path.join(s.dir, "sysroot");
+
+    const r = s.run(standalone, [], { WAYLODE_SYSROOT: sysroot });
+    expect(r.status).toBe(0);
+    const bin = path.join(sysroot, "usr/local/bin/waylode-hook");
+    const hooks = path.join(sysroot, "usr/local/share/waylode/plugin/plugins/waylode/hooks/hooks.json");
+    expect(existsSync(bin)).toBe(true);
+    expect(lstatSync(bin).mode & 0o777).toBe(0o755);
+    expect(existsSync(hooks)).toBe(true);
+    expect(lstatSync(hooks).mode & 0o777).toBe(0o644);
+  });
+
+  it("stages two temporary worktrees in --demo, invokes collision-guard, prints warning + status, and cleans up on exit", () => {
+    const s = sandbox();
+    const standalone = copyStandalone(s.dir);
+    const seenPayload = path.join(s.dir, "payload.json");
+    const demoDirFile = path.join(s.dir, "demo-dir.txt");
+    const hookSrc = path.join(s.dir, "stub-waylode-hook");
+    writeFileSync(
+      hookSrc,
+      [
+        "#!/bin/bash",
+        'if [ "$1" = --version ]; then echo "waylode-hook 9.9.9"; exit 0; fi',
+        'if [ "$1" = collision-guard ]; then',
+        `  payload="$(cat)"`,
+        `  printf '%s' "$payload" > "${seenPayload}"`,
+        `  cwd="$(printf '%s' "$payload" | sed -n 's/.*"cwd":"\\([^"]*\\)".*/\\1/p')"`,
+        `  printf '%s' "$(dirname "$cwd")" > "${demoDirFile}"`,
+        `  echo '{"hookSpecificOutput":{"permissionDecision":"ask","permissionDecisionReason":"src/demo.rs is being edited in demo-lane-a. Editing it here will conflict when these branches meet. (Symbol check stayed at file level: no symbol index.)"}}'`,
+        "  exit 0",
+        "fi",
+      ].join("\n"),
+    );
+    chmodSync(hookSrc, 0o755);
+
+    const r = s.run(standalone, ["--demo"], { WAYLODE_HOOK_BIN: hookSrc });
+    expect(r.status).toBe(0);
+    expect(r.stdout).toMatch(/demo: staged two worktrees/);
+    expect(r.stdout).toMatch(/demo: collision-guard status: FileLevel/);
+    expect(r.stdout).toMatch(/permissionDecisionReason/);
+
+    const payload = JSON.parse(readFileSync(seenPayload, "utf8"));
+    expect(payload.hook_event_name).toBe("PreToolUse");
+    expect(payload.tool_name).toBe("Edit");
+    expect(payload.tool_input.file_path).toMatch(/wt-b\/src\/demo\.rs$/);
+
+    const demoDir = readFileSync(demoDirFile, "utf8").trim();
+    expect(demoDir.length).toBeGreaterThan(0);
+    expect(existsSync(demoDir)).toBe(false);
+  });
 });
 
 describe("supply-chain pins (OpenSSF Scorecard: PinnedDependencies, BinaryArtifacts)", () => {
