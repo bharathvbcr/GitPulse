@@ -148,6 +148,17 @@ describe("DiffViewer source contracts", () => {
     expect(source).toContain("data-diff-history-toggle");
   });
 
+  it("shows Discard file only for unstaged working-tree files and wires DiffFileRail discard", () => {
+    expect(source).toContain("let canDiscardSelectedFile = $derived(");
+    expect(source).toContain("isWorkingTreeFile &&");
+    expect(source).toContain("!isStaged &&");
+    expect(source).toContain("hasUnstagedChanges(s)");
+    expect(source).toContain("{#if canDiscardSelectedFile}");
+    expect(source).toContain("<span>Discard file</span>");
+    expect(source).toContain("await confirmAndDiscardFile(path)");
+    expect(source).toContain("onDiscard={(entry) => void confirmAndDiscardFile(entry.path)}");
+  });
+
   it("compiles", () => {
     const { warnings } = compile(source, { generate: "client", filename: "DiffViewer.svelte" });
     expect(warnings.filter((w) => w.code !== "css-unused-selector")).toEqual([]);

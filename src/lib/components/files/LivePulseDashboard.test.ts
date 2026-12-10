@@ -112,12 +112,9 @@ describe("LivePulseDashboard", () => {
     expect(source).not.toContain("cmd_get_head_id");
   });
 
-  it("discards against the repository it asked about, and keeps every index outcome", () => {
+  it("discards through the shared confirmAndDiscardFile helper, and keeps every index outcome", () => {
     const discard = functionBody(source, "discardFile");
-    expect(discard.indexOf("repoStore.captureTarget()")).toBeGreaterThan(-1);
-    expect(discard.indexOf("repoStore.captureTarget()")).toBeLessThan(discard.indexOf("await askConfirm("));
-    expect(discard).toContain("repoStore.discardChanges(path, target)");
-    expect(discard).toContain("reportFailure(");
+    expect(discard).toContain("return await confirmAndDiscardFile(path);");
     for (const [fn, call] of [
       ["stageAll", "repoStore.stageAll()"],
       ["unstageAll", "repoStore.unstageAll()"],

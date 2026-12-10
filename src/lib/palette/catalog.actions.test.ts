@@ -5,6 +5,7 @@ import { interfaceStore } from "../stores/interfaceStore";
 import { repoStore, type RepoState } from "../stores/repoStore";
 import { openConflicts } from "../ui/workConflicts";
 import { copyText } from "../desktop/clipboard";
+import { confirmAndDiscardFile } from "../files/discardFile";
 import { toastStore } from "../stores/toastStore";
 import { completePrompt, cancelPrompt, promptState } from "../stores/modalStore";
 import { buildCommands } from "./catalog";
@@ -12,6 +13,7 @@ import { buildCommands } from "./catalog";
 vi.mock("../codeintel/openSuspects", () => ({ openSuspectsFor: vi.fn() }));
 vi.mock("../ui/workConflicts", () => ({ openConflicts: vi.fn() }));
 vi.mock("../desktop/clipboard", () => ({ copyText: vi.fn() }));
+vi.mock("../files/discardFile", () => ({ confirmAndDiscardFile: vi.fn() }));
 
 const snapshot = (patch: Partial<RepoState> = {}): RepoState => ({ ...get(repoStore), ...patch });
 const ready = (patch: Partial<RepoState> = {}) =>
@@ -129,5 +131,53 @@ describe("palette commands that hand off to the stores and views", () => {
     vi.mocked(copyText).mockResolvedValueOnce(false);
     await find(ready(), "terminal_flicker").action();
     expect(toast).toHaveBeenLastCalledWith(expect.objectContaining({ kind: "warning" }));
+  });
+
+  it("discards the active unstaged working-tree file through confirmAndDiscardFile and disables otherwise", async () => {
+    const clean = ready({ operation: { operation: null, probeFailed: false } });
+    const noFile = find(clean, "discard_current_file");
+    expect(noFile.category).toBe("Git actions");
+    expect(noFile.label).toBe("Discard changes in current file…");
+    expect(noFile.disabledReason).toBe("Select an unstaged file first.");
+
+    const commitDiff = find(
+      ready({
+        operation: { operation: null, probeFailed: false },
+        selectedCommitId: "abc1234",
+        selectedFilePath: "src/a.ts",
+      }),
+      "discard_current_file",
+    );
+    expect(commitDiff.disabledReason).toContain("commit and compare diffs cannot be discarded");
+
+    const stagedOnly = find(
+      ready({
+        operation: { operation: null, probeFailed: false },
+        selectedCommitId: null,
+        selectedIsStaged: true,
+        selectedFilePath: "src/a.ts",
+        statuses: [{ path: "src/a.ts", status_code: "M ", is_staged: true, is_conflicted: false, additions: 1, deletions: 0 }],
+      }),
+      "discard_current_file",
+    );
+    expect(stagedOnly.disabledReason).toBe("The selected file has no unstaged changes to discard.");
+
+    const unstaged = find(
+      ready({
+        operation: { operation: null, probeFailed: false },
+        selectedCommitId: null,
+        selectedIsStaged: false,
+        selectedFilePath: "src/a.ts",
+        statuses: [{ path: "src/a.ts", status_code: " M", is_staged: false, is_conflicted: false, additions: 3, deletions: 1 }],
+      }),
+      "discard_current_file",
+    );
+    expect(unstaged.disabledReason).toBeUndefined();
+    vi.mocked(confirmAndDiscardFile).mockResolvedValueOnce({ ok: true });
+    await unstaged.action();
+    expect(confirmAndDiscardFile).toHaveBeenCalledWith("src/a.ts", {
+      target: { tabId: "tab-1", path: "/repo" },
+      repoPath: "/repo",
+    });
   });
 });

@@ -106,8 +106,8 @@
     Pin,
     PinOff,
     Plus,
-    RotateCcw,
     Search,
+    Undo2,
   } from "@lucide/svelte";
   import { askConfirm } from "../stores/modalStore";
   import { reportFailure } from "../stores/mutationOutcome";
@@ -121,6 +121,8 @@
   import { floatingPanelDismiss } from "../ui/panelDismiss";
   import { popover, popoverExit, restoreFocusTo, type PopoverOptions } from "../ui/popover";
   import { portal } from "../dom/portal";
+  import { focusAdjacentToMenuOpener } from "../ui/focusTrap";
+  import { confirmAndDiscardFile } from "../files/discardFile";
   import { springEasing } from "../ui/transitions";
 
   /* --- Mode, collapse and the slide ------------------------------------------ */
@@ -142,18 +144,6 @@
     reportFailure(outcome, "Couldn't force push");
   }
 
-  async function handleDiscardFile(filePath: string) {
-    const target = repoStore.captureTarget();
-    const confirmed = await askConfirm({
-      title: "Discard file changes",
-      message: `Permanently discard all unstaged changes in ${filePath}? Untracked files will be removed. This cannot be undone.`,
-      confirmLabel: "Discard file",
-      destructive: true,
-    });
-    if (!confirmed) return;
-    const outcome = await repoStore.discardChanges(filePath, target);
-    reportFailure(outcome, "Couldn't discard file changes");
-  }
   /**
    * What the docked column draws. It follows `collapsed` at once on an expand
    * (the column widens first, then the panel slides in) and a beat late on a
@@ -555,6 +545,84 @@
   }
   function unstageAll() {
     void repoStore.unstageAll();
+  }
+
+  let unstagedMenuPath = $state<string | null>(null);
+  let unstagedMenuAnchor = $state<{ x: number; y: number } | null>(null);
+  let unstagedMenuEl = $state<HTMLDivElement | null>(null);
+  let unstagedMenuOpener: HTMLElement | null = null;
+
+  function openUnstagedMenu(path: string, event: MouseEvent) {
+    event.preventDefault();
+    event.stopPropagation();
+    const active = document.activeElement;
+    const anchor = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
+    unstagedMenuOpener =
+      active instanceof HTMLElement && active !== document.body ? active : anchor;
+    unstagedMenuPath = path;
+    unstagedMenuAnchor = { x: event.clientX, y: event.clientY };
+  }
+
+  function closeUnstagedMenu(options?: { restoreFocus?: boolean }) {
+    const opener = unstagedMenuOpener;
+    unstagedMenuPath = null;
+    unstagedMenuAnchor = null;
+    unstagedMenuOpener = null;
+    if (options?.restoreFocus) restoreFocusTo(opener);
+  }
+
+  const unstagedMenuDismissal = $derived({
+    anchor: { kind: "point" as const, x: unstagedMenuAnchor?.x ?? 0, y: unstagedMenuAnchor?.y ?? 0 },
+    estimate: { width: 196, height: 112 },
+    revision: unstagedMenuPath ?? undefined,
+    dismiss: { inside: "[data-sidebar-unstaged-menu]", resize: true, escape: "none" as const },
+    onDismiss: () => closeUnstagedMenu(),
+  });
+
+  $effect(() => {
+    if (!unstagedMenuPath || !unstagedMenuEl) return;
+    const timer = window.setTimeout(() => {
+      unstagedMenuEl?.querySelector<HTMLElement>('[role="menuitem"]')?.focus();
+    }, 0);
+    return () => window.clearTimeout(timer);
+  });
+
+  function handleUnstagedMenuKeydown(event: KeyboardEvent) {
+    if (event.key === "Tab") {
+      event.preventDefault();
+      if (unstagedMenuEl) focusAdjacentToMenuOpener(unstagedMenuEl, unstagedMenuOpener, event.shiftKey);
+      closeUnstagedMenu();
+      return;
+    }
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      closeUnstagedMenu({ restoreFocus: true });
+      return;
+    }
+    const items = unstagedMenuEl
+      ? [...unstagedMenuEl.querySelectorAll<HTMLElement>('[role="menuitem"]')]
+      : [];
+    if (items.length === 0) return;
+    const current = items.findIndex((item) => item === document.activeElement);
+    let next: number | null = null;
+    if (event.key === "ArrowDown") next = (current + 1 + items.length) % items.length;
+    else if (event.key === "ArrowUp") next = (current - 1 + items.length) % items.length;
+    else if (event.key === "Home") next = 0;
+    else if (event.key === "End") next = items.length - 1;
+    if (next === null) return;
+    event.preventDefault();
+    items[next]?.focus();
+  }
+
+  function stageFromUnstagedMenu(path: string) {
+    closeUnstagedMenu();
+    void repoStore.stageFile(path);
+  }
+
+  function discardFromUnstagedMenu(path: string) {
+    closeUnstagedMenu();
+    void confirmAndDiscardFile(path);
   }
 
   function pathClass(conflicted: boolean): string {
@@ -1031,7 +1099,11 @@
                   {#if f}
                     {@const parts = formatPathParts(f.path)}
                     <div class="pb-0.5" style="height: {CHANGE_ROW_HEIGHT}px">
-                      <div class="h-full px-2 py-1.5 rounded-full flex items-center gap-1.5 hover:bg-surfaceHover group transition-colors">
+                      <!-- svelte-ignore a11y_no_static_element_interactions -->
+                      <div
+                        class="h-full px-2 py-1.5 rounded-full flex items-center gap-1.5 hover:bg-surfaceHover group transition-colors"
+                        oncontextmenu={(e) => openUnstagedMenu(f.path, e)}
+                      >
                         <LanguageLogo filePath={f.path} size={13} class="shrink-0" />
                         <button
                           type="button"
@@ -1051,14 +1123,14 @@
                           type="button"
                           onclick={(e) => {
                             e.stopPropagation();
-                            void handleDiscardFile(f.path);
+                            void confirmAndDiscardFile(f.path);
                           }}
-                          title="Discard file"
-                          aria-label="Discard file"
+                          title="Discard changes"
+                          aria-label="Discard changes"
                           data-testid="sidebar-discard-file-btn"
                           class="p-0.5 rounded-full opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:bg-background hover:text-danger shrink-0"
                         >
-                          <RotateCcw size={12} />
+                          <Undo2 size={12} />
                         </button>
                         <button
                           type="button"
@@ -1373,6 +1445,46 @@
     >
       <ArrowUpFromLine size={12} class="shrink-0" />
       <span>Force Push with Lease…</span>
+    </button>
+  </div>
+{/if}
+
+{#if unstagedMenuPath && unstagedMenuAnchor}
+  {@const menuPath = unstagedMenuPath}
+  <div
+    bind:this={unstagedMenuEl}
+    use:portal={"body"}
+    use:popover={unstagedMenuDismissal}
+    out:popoverExit
+    data-sidebar-unstaged-menu
+    role="menu"
+    aria-label={`File actions for ${menuPath}`}
+    tabindex="-1"
+    onkeydown={handleUnstagedMenuKeydown}
+    class="fixed min-w-48 max-h-[calc(100vh-1rem)] overflow-y-auto gp-menu gp-pop text-xs text-textPrimary py-1"
+    style="z-index: {LAYERS.MENU}"
+  >
+    <div class="px-2.5 py-1 text-micro text-textMuted font-mono truncate max-w-xs font-semibold">
+      {menuPath}
+    </div>
+    <div class="gp-menu-sep" role="separator"></div>
+    <button
+      type="button"
+      role="menuitem"
+      class="gp-menu-item text-ok"
+      onclick={() => stageFromUnstagedMenu(menuPath)}
+    >
+      <Plus size={13} />
+      <span>Stage file</span>
+    </button>
+    <button
+      type="button"
+      role="menuitem"
+      class="gp-menu-item text-danger"
+      onclick={() => discardFromUnstagedMenu(menuPath)}
+    >
+      <Undo2 size={13} />
+      <span>Discard changes…</span>
     </button>
   </div>
 {/if}

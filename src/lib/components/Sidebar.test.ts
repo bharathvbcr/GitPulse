@@ -40,6 +40,22 @@ describe("Sidebar", () => {
     // asserted at source level like DiffViewer.test.ts does.
     expect(source).toContain('title="Unstage file"');
     expect(source).toContain('title="Stage file"');
+    expect(source).toContain('title="Discard changes"');
+    expect(source).toContain('aria-label="Discard changes"');
+  });
+
+  it("exposes single-file discard button and context menu only on unstaged rows", () => {
+    expect(source).toContain("void confirmAndDiscardFile(f.path)");
+    expect(source).toContain("oncontextmenu={(e) => openUnstagedMenu(f.path, e)}");
+    expect(source).toContain("data-sidebar-unstaged-menu");
+    expect(source).toContain("<span>Stage file</span>");
+    expect(source).toContain("<span>Discard changes…</span>");
+    const stagedSection = source.slice(
+      source.indexOf("items={filteredStaged}"),
+      source.indexOf("items={filteredUnstaged}"),
+    );
+    expect(stagedSection).not.toContain("confirmAndDiscardFile");
+    expect(stagedSection).not.toContain("openUnstagedMenu");
   });
 });
 
@@ -304,20 +320,20 @@ describe("Sidebar quick actions", () => {
     expect(source).toContain("Force push (with lease)");
     expect(source).toContain('data-testid="sidebar-push-menu-btn"');
     expect(source).toContain('data-testid="sidebar-force-push-item"');
-    const fn = source.slice(source.indexOf("async function handleForcePush("), source.indexOf("async function handleDiscardFile("));
+    const fn = source.slice(source.indexOf("async function handleForcePush("), source.indexOf("\"Couldn't force push\""));
     expect(fn).toContain("askConfirm(");
     expect(fn).toContain("destructive: true");
     expect(fn).toContain("repoStore.push(undefined, undefined, true, target)");
   });
 
-  it("offers hover Discard file on unstaged rows behind destructive confirmation", () => {
-    expect(source).toContain('data-testid="sidebar-discard-file-btn"');
-    expect(source).toContain('title="Discard file"');
-    const fn = source.slice(source.indexOf("async function handleDiscardFile("), source.indexOf("function triggerRefresh("));
-    expect(fn).toContain("repoStore.captureTarget()");
-    expect(fn).toContain("askConfirm(");
-    expect(fn).toContain("destructive: true");
-    expect(fn).toContain("repoStore.discardChanges(filePath, target)");
+  it("offers a single hover discard control on unstaged rows routed through the shared helper", () => {
+    // One discard control per row: the shared confirmAndDiscardFile helper
+    // (src/lib/files/discardFile.ts) owns target capture, the destructive
+    // confirmation and the Mavi-edit warning; see discardFile.test.ts.
+    expect(source.match(/data-testid="sidebar-discard-file-btn"/g)?.length).toBe(1);
+    const btn = source.slice(source.indexOf("void confirmAndDiscardFile(f.path)"), source.indexOf('data-testid="sidebar-discard-file-btn"'));
+    expect(btn).toContain('title="Discard changes"');
+    expect(source).not.toContain("handleDiscardFile");
   });
 
   it("shows busy spinners, aria-busy, and progressive tooltips on collapsed rail sync buttons", () => {
