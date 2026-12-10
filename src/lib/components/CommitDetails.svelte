@@ -21,8 +21,14 @@
     Bug,
     GitBranchPlus,
     RotateCcw,
+    Undo2,
   } from "@lucide/svelte";
-  import { createBranchAt, resetKeepTo } from "../branches/commitActions";
+  import {
+    cherryPickCommit,
+    createBranchAt,
+    resetKeepTo,
+    revertCommit,
+  } from "../branches/commitActions";
   import { historySelectionLabel, labelFor } from "../views/historyList";
   import {
     suspectsQuery,
@@ -158,6 +164,9 @@
   // What the list that selected this commit calls it (a reflog selector), for
   // the branch-here and reset-here prompts.
   let actionLabel = $derived(labelFor($historySelectionLabel, selectedCommit?.id));
+  let selectedParentIds = $derived(
+    details?.parent_ids ?? selectedCommit?.parent_ids ?? [],
+  );
   let readDetails = $derived(details !== null && details.id === selectedCommit?.id ? details : null);
   let headerSummary = $derived(
     offGraph && readDetails ? readDetails.summary : (selectedCommit?.summary ?? ""),
@@ -496,6 +505,32 @@
           aria-label="Create a branch at this commit"
         >
           <GitBranchPlus size={13} /> Branch
+        </button>
+        <button
+          type="button"
+          class="flex items-center gap-1 rounded px-1 py-0.5 text-textMuted hover:bg-surfaceHover hover:text-textPrimary"
+          onclick={() =>
+            void cherryPickCommit(selectedCommit.id, {
+              parentIds: selectedParentIds,
+              summary: headerSummary,
+            })}
+          title="Cherry-pick this commit onto the current branch"
+          aria-label="Cherry-pick this commit"
+        >
+          <GitCommit size={13} /> Cherry-pick
+        </button>
+        <button
+          type="button"
+          class="flex items-center gap-1 rounded px-1 py-0.5 text-textMuted hover:bg-surfaceHover hover:text-textPrimary"
+          onclick={() =>
+            void revertCommit(selectedCommit.id, {
+              parentIds: selectedParentIds,
+              summary: headerSummary,
+            })}
+          title="Revert this commit on the current branch"
+          aria-label="Revert this commit"
+        >
+          <Undo2 size={13} /> Revert
         </button>
         <button
           type="button"
