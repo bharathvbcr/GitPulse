@@ -10,8 +10,9 @@ const source = readFileSync(
 
 describe("PulseHeatmap", () => {
   it("keyboard-activates a day the same way a click does", () => {
-    expect(source).toContain("handleDayKey");
-    expect(source).toContain('event.key === "Enter"');
+    expect(source).toContain('import AccessibleDataGrid from "../a11y/AccessibleDataGrid.svelte"');
+    expect(source).toContain("onActivate={(day) => {");
+    expect(source).toContain("handleDayClick(day)");
   });
 
   it("switches between commits and lines changed through the shared segmented control", () => {

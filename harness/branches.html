@@ -446,7 +446,7 @@ if(params.has("check")) {
     // checked-out branch is at the far end.
     current = "team-09/topic-3";
     branches = manyBranches();await repoStore.refresh();await settle();
-    const scroller = document.querySelector('[role="tree"] .will-change-scroll');
+    const scroller = document.querySelector('[role="tree"].will-change-scroll, [role="tree"] .will-change-scroll');
     const inView = el => {const e = el.getBoundingClientRect(), s = scroller.getBoundingClientRect();return e.top >= s.top - 0.5 && e.bottom <= s.bottom + 0.5;};
     // The keyboard-selected row: headers, tags and branch rows all take
     // `bg-surfaceHover` when selected (the hover tint is the distinct
