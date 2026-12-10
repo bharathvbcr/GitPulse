@@ -34,6 +34,7 @@
   import LazyMount from "./LazyMount.svelte";
   import { loadHostLoadSegment, loadLanguageSegment, loadSlotHost } from "./lazyLoaders";
   import LiveSpendHud from "./LiveSpendHud.svelte";
+  import SupervisionShadowHost from "./SupervisionShadowHost.svelte";
   import type { UIExtensionSlotId } from "../ui/slotRegistry";
 
   let {
@@ -201,49 +202,55 @@
     <!-- Live-update health. Absent when the watcher is working, which is
          the overwhelmingly common case. -->
     {#if watchLabel}
-      <span
-        class="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded border border-warn/65 bg-warn/10 px-1.5 py-0.2 font-medium text-warn"
-        role="status"
-        title={describeWatch(watchState)}
-      >
-        <RadioTower size={11} class="shrink-0" />
-        <span>{watchLabel}</span>
-      </span>
+      <SupervisionShadowHost display="inline-flex">
+        <span
+          class="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded border border-warn/65 bg-warn/10 px-1.5 py-0.2 font-medium text-warn"
+          role="status"
+          title={describeWatch(watchState)}
+        >
+          <RadioTower size={11} class="shrink-0" />
+          <span>{watchLabel}</span>
+        </span>
+      </SupervisionShadowHost>
     {/if}
 
     <!-- The status poll has stopped answering, so the file list and counts
          below are the last ones read, not current ones. Absent while it answers. -->
     {#if statusUnavailableSince !== null}
-      <span
-        class="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded border border-warn/65 bg-warn/10 px-1.5 py-0.2 font-medium text-warn"
-        title="git status has not answered since {statusUnavailableSince
-          ? new Date(statusUnavailableSince).toLocaleTimeString()
-          : ''}; the file list and counts may be out of date. The Diagnostics log has the error."
-        role="status"
-        data-testid="status-unavailable"
-      >
-        <AlertTriangle size={11} class="shrink-0" />
-        <span>Status unavailable</span>
-      </span>
+      <SupervisionShadowHost display="inline-flex">
+        <span
+          class="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded border border-warn/65 bg-warn/10 px-1.5 py-0.2 font-medium text-warn"
+          title="git status has not answered since {statusUnavailableSince
+            ? new Date(statusUnavailableSince).toLocaleTimeString()
+            : ''}; the file list and counts may be out of date. The Diagnostics log has the error."
+          role="status"
+          data-testid="status-unavailable"
+        >
+          <AlertTriangle size={11} class="shrink-0" />
+          <span>Status unavailable</span>
+        </span>
+      </SupervisionShadowHost>
     {/if}
 
     <!-- Parked operation: merge / rebase / cherry-pick / revert / bisect -->
     {#if operationMarker}
-      <button
-        type="button"
-        onclick={openConflicts}
-        class="inline-flex items-center gap-1 px-1.5 py-0.2 rounded border font-medium transition-colors {operationState.probeFailed
-          ? 'border-warn/65 bg-warn/10 text-warn hover:bg-warn/20'
-          : 'border-accent/35 bg-accent/10 text-accent hover:bg-accent/20'}"
-        title={operationTip}
-      >
-        {#if operationState.probeFailed}
-          <HelpCircle size={11} class="shrink-0" />
-        {:else}
-          <GitMerge size={11} class="shrink-0" />
-        {/if}
-        <span class="font-mono text-micro">{operationMarker}</span>
-      </button>
+      <SupervisionShadowHost display="inline-flex">
+        <button
+          type="button"
+          onclick={openConflicts}
+          class="inline-flex items-center gap-1 px-1.5 py-0.2 rounded border font-medium transition-colors {operationState.probeFailed
+            ? 'border-warn/65 bg-warn/10 text-warn hover:bg-warn/20'
+            : 'border-accent/35 bg-accent/10 text-accent hover:bg-accent/20'}"
+          title={operationTip}
+        >
+          {#if operationState.probeFailed}
+            <HelpCircle size={11} class="shrink-0" />
+          {:else}
+            <GitMerge size={11} class="shrink-0" />
+          {/if}
+          <span class="font-mono text-micro">{operationMarker}</span>
+        </button>
+      </SupervisionShadowHost>
     {/if}
 
     <!-- Sync status (Ahead / Behind) -->

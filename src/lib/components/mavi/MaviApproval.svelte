@@ -20,6 +20,7 @@
   import { KEYMAP_ACTION_EVENT } from "../../stores/keymapStore";
   import { shortcutTextLabel } from "../../ui/platformCopy";
   import MaviHunks from "./MaviHunks.svelte";
+  import SupervisionShadowHost from "../SupervisionShadowHost.svelte";
 
   let {
     tool,
@@ -129,6 +130,7 @@
   });
 </script>
 
+<SupervisionShadowHost display="block">
 <!-- Justified: Cmd/Ctrl+Enter, Cmd/Ctrl+Backspace and Escape on the card are
      shortcuts for its Allow / Deny buttons, which stay the keyboard route; the
      card takes focus only programmatically (tabindex -1, the composer's Review). -->
@@ -236,6 +238,7 @@
     </footer>
   </div>
 </section>
+</SupervisionShadowHost>
 
 <style>
   .mavi-approval {

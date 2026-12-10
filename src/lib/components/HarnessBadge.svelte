@@ -21,6 +21,7 @@
   } from "../harness/availability";
   import { MANVI_FOCUS_TARGETS, manviFocusHint, type ManviFocusId } from "../ui/manviFocus";
   import { openManviFocus } from "../ui/openManviFocus";
+  import SupervisionShadowHost from "./SupervisionShadowHost.svelte";
   import { ShieldCheck, ShieldAlert, ShieldQuestion, Sparkles, RefreshCw, CircleAlert, Cloud } from "@lucide/svelte";
   import {
     claudeCredentialProblem,
@@ -286,6 +287,7 @@
 {/snippet}
 
 {#if $interfaceStore.showHarnessBadges}
+<SupervisionShadowHost display="inline-flex">
 <div class="flex items-center gap-1.5" data-testid="manvi-status" data-variant={variant}>
   <!-- One chip for Manvi: its tone is the permission mode, so connected,
        unavailable, "a rule fired" and "not probed yet" stay distinct states.
@@ -331,14 +333,18 @@
     {/if}
   </button>
 
-  <!-- Screen readers get the model state whether or not the menu is open. -->
-  <span id="{instanceId}-model-status" class="sr-only" role="status" aria-live="polite" aria-atomic="true">{manviModelStatus}</span>
-
   {#if verdict && verdictInline}
     {@render verdictButton(true)}
   {/if}
+</div>
+</SupervisionShadowHost>
 
-  {#if open}
+<!-- Screen readers get the model state whether or not the menu is open.
+     Kept in light DOM so aria-describedby on the portaled menu's model
+     select resolves across the same tree. -->
+<span id="{instanceId}-model-status" class="sr-only" role="status" aria-live="polite" aria-atomic="true">{manviModelStatus}</span>
+
+{#if open}
     <div
       bind:this={menuEl}
       use:portal={"body"}
@@ -452,5 +458,4 @@
       </div>
     </div>
   {/if}
-</div>
 {/if}
