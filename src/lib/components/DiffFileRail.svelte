@@ -52,6 +52,8 @@
   import { hostPlatform } from "../stores/platformStore";
   import { shortcutTextLabel } from "../ui/platformCopy";
   import { LAYERS } from "../ui/layers";
+  import { densityStore } from "../stores/densityStore";
+  import { rowHeight } from "../ui/density";
   import EmptyState from "./EmptyState.svelte";
   import VirtualList from "./VirtualList.svelte";
   import ScrollCue from "./ScrollCue.svelte";
@@ -109,7 +111,7 @@
   } = $props();
 
   /** Row height for the windowed file list; must match the row's own height. */
-  const ROW_HEIGHT = 22;
+  const ROW_HEIGHT = $derived(rowHeight("diffFileRail", $densityStore));
   /**
    * Below this the list fits on screen and windowing only costs a wrapper.
    * Above it, every row is a DOM node and a tab stop.
@@ -483,7 +485,7 @@
     {#if row?.kind === "dir"}
       <button
         type="button"
-        class="flex w-full items-center gap-1 py-0.5 pr-2 text-left text-meta text-textMuted hover:bg-surfaceHover"
+        class="flex min-h-6 w-full items-center gap-1 py-0.5 pr-2 text-left text-meta text-textMuted hover:bg-surfaceHover"
         style="height: {ROW_HEIGHT}px; padding-left: {8 + row.depth * 10}px"
         aria-expanded={!collapsed.has(row.path)}
         title={row.path}
@@ -505,7 +507,7 @@
       {@const commentCount = commentCounts?.get(row.entry.path) ?? 0}
       <button
         type="button"
-        class="flex w-full items-center gap-1.5 py-0.5 pr-2 text-left text-meta hover:bg-surfaceHover {active
+        class="flex min-h-6 w-full items-center gap-1.5 py-0.5 pr-2 text-left text-meta hover:bg-surfaceHover {active
           ? 'bg-accent/10 text-accent'
           : isViewed ? 'text-textMuted/65' : 'text-textMuted'}"
         style="height: {ROW_HEIGHT}px; padding-left: {8 + row.depth * 10}px"
