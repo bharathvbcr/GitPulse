@@ -26,6 +26,7 @@ const host = vi.hoisted(() => ({
     exit: null,
     exit_ok: true,
     last_turn: null,
+    reconnecting: false,
   }) as MaviSummary),
 }));
 
@@ -106,6 +107,7 @@ describe("MaviStore worktree lifecycle", () => {
         exit: "0",
         exit_ok: true,
         last_turn: null,
+        reconnecting: false,
       } as MaviSummary);
     });
   });
@@ -301,6 +303,7 @@ describe("Mavi worktree UI & Git status rendering", () => {
             attention: "",
             needsAction: false,
             edited: 2,
+            costUsd: null,
             lastActivityAt: 1000,
           },
           {
@@ -317,6 +320,7 @@ describe("Mavi worktree UI & Git status rendering", () => {
             attention: "",
             needsAction: false,
             edited: null,
+            costUsd: null,
             lastActivityAt: 500,
           },
         ],
