@@ -64,6 +64,10 @@
   import { toastStore } from "../stores/toastStore";
   import { refreshDevmap } from "../codeintel/client";
   import { isStaleSourceFreshness } from "../codeintel/inlineNavigation";
+  import {
+    armDiffReturnRestore,
+    diffReturnBookmark,
+  } from "../diff/returnBookmark";
   import { describeError } from "../ui/copy/describeFailure";
   import { isSurfaceShortcutEligible, isSurfaceShortcutVisible } from "../ui/shortcutGuards";
   import { copyText } from "../desktop/clipboard";
@@ -543,6 +547,27 @@
     } finally {
       refreshingDevmap = false;
     }
+  }
+
+  const returnBookmark = $derived(
+    $diffReturnBookmark && $diffReturnBookmark.repoPath === $currentRepoPath
+      ? $diffReturnBookmark
+      : null,
+  );
+
+  function backToDiff() {
+    const bookmark = armDiffReturnRestore($currentRepoPath);
+    if (!bookmark) return;
+    if (bookmark.commitId) {
+      void repoStore.selectCommitDiff(bookmark.commitId);
+    } else if (
+      bookmark.filePath &&
+      bookmark.sourceTab === "history" &&
+      (bookmark.sourceSection === "diff" || bookmark.sourceSection === null)
+    ) {
+      void repoStore.selectFileDiff(bookmark.filePath, bookmark.isStaged);
+    }
+    repoStore.setActiveTab(bookmark.sourceTab, bookmark.sourceSection ?? undefined);
   }
 
   // A request to search made from elsewhere (the command palette) must be
@@ -1237,6 +1262,22 @@
         </button>
 
         <div class="h-3.5 w-1 rounded-full bg-border/50 shrink-0" aria-hidden="true"></div>
+
+        {#if returnBookmark}
+        <button
+          type="button"
+          onclick={backToDiff}
+          class="gp-btn px-1.5! text-micro flex items-center gap-1 text-accent"
+          data-size="sm"
+          data-testid="file-back-to-diff"
+          title={returnBookmark.filePath
+            ? `Return to diff (${returnBookmark.filePath})`
+            : "Return to saved diff position"}
+        >
+          <ArrowLeft size={11} />
+          <span>Back to Diff</span>
+        </button>
+        {/if}
 
         <button
           type="button"

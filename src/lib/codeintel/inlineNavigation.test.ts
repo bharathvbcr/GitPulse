@@ -1,11 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   extractIdentifierAt,
+  extractIdentifierAtCaret,
   extractIdentifierFromPointerEvent,
   isStaleSourceFreshness,
   loadFileSymbolIntelligence,
   pickIdentifierOnLine,
   resolveSymbolDefinition,
+  resolveSymbolDefinitionDetailed,
   resolveSymbolDefinitionResult,
 } from "./inlineNavigation";
 
@@ -279,5 +281,124 @@ describe("inlineNavigation", () => {
         {} as Document,
       ),
     ).toEqual({ name: "computeScore", startCol: 1, endCol: 12 });
+  });
+
+  it("extracts the exact clicked identifier from pointer coordinates and ignores punctuation/keywords", () => {
+    const lineText = "const result = computeScore(alpha, beta);";
+    const textNode = { nodeType: 3, textContent: lineText } as unknown as Node;
+    const spanEl = {
+      contains: (node: Node) => node === textNode,
+    } as unknown as HTMLElement;
+
+    // Clicking on the second identifier (`beta`, indices 35..38) via caretPositionFromPoint.
+    const docWithCaretPos = {
+      caretPositionFromPoint: () => ({ offsetNode: textNode, offset: 36 }),
+    };
+    expect(
+      extractIdentifierFromPointerEvent(
+        { clientX: 240, clientY: 10, target: spanEl, currentTarget: spanEl },
+        docWithCaretPos,
+      ),
+    ).toEqual({ name: "beta", startCol: 36, endCol: 39 });
+
+    // Clicking on punctuation `,` (index 33, right after `alpha`) returns null instead of falling back.
+    const docOnComma = {
+      caretPositionFromPoint: () => ({ offsetNode: textNode, offset: 33 }),
+    };
+    expect(
+      extractIdentifierFromPointerEvent(
+        { clientX: 210, clientY: 10, target: spanEl, currentTarget: spanEl },
+        docOnComma,
+      ),
+    ).toBeNull();
+
+    // Clicking on keyword `const` (index 2) returns null.
+    const docOnKeyword = {
+      caretPositionFromPoint: () => ({ offsetNode: textNode, offset: 2 }),
+    };
+    expect(
+      extractIdentifierFromPointerEvent(
+        { clientX: 12, clientY: 10, target: spanEl, currentTarget: spanEl },
+        docOnKeyword,
+      ),
+    ).toBeNull();
+
+    // Falls back to caretRangeFromPoint when caretPositionFromPoint is unavailable.
+    const docWithCaretRange = {
+      caretRangeFromPoint: () =>
+        ({ startContainer: textNode, startOffset: 17 }) as unknown as Range,
+    };
+    expect(
+      extractIdentifierFromPointerEvent(
+        { clientX: 120, clientY: 10, target: spanEl, currentTarget: spanEl },
+        docWithCaretRange,
+      ),
+    ).toEqual({ name: "computeScore", startCol: 16, endCol: 27 });
+
+    expect(extractIdentifierAtCaret(lineText, 13)).toBeNull(); // space before `=`
+    expect(extractIdentifierAtCaret(lineText, 35)?.name).toBe("beta");
+  });
+
+  it("returns structured resolved, unavailable, and not_found results with freshness and source_span", async () => {
+    mocks.searchSymbols.mockResolvedValueOnce({
+      available: true,
+      source_freshness: { fresh: false, reason: "DevMap index is behind working tree" },
+      items: [
+        {
+          symbol_name: "resolveSymbolDefinition",
+          file_path: "src/lib/codeintel/inlineNavigation.ts",
+          kind: "function",
+          span_start_line: 167,
+          span_end_line: 198,
+          source_span: "export async function resolveSymbolDefinition() {}",
+          source_unavailable_reason: null,
+          source_span_omitted_bytes: 0,
+          score: 100,
+        },
+      ],
+    });
+    const resolved = await resolveSymbolDefinitionDetailed(
+      "/repo",
+      "resolveSymbolDefinition",
+      "src/lib/components/DiffViewer.svelte",
+    );
+    expect(resolved).toEqual({
+      status: "resolved",
+      symbolName: "resolveSymbolDefinition",
+      filePath: "src/lib/codeintel/inlineNavigation.ts",
+      line: 167,
+      endLine: 198,
+      kind: "function",
+      sourceSpan: "export async function resolveSymbolDefinition() {}",
+      sourceUnavailableReason: null,
+      sourceSpanOmittedBytes: 0,
+      sourceFreshness: { fresh: false, reason: "DevMap index is behind working tree" },
+    });
+
+    mocks.searchSymbols.mockResolvedValueOnce({
+      available: false,
+      reason: "DevMap index not built for this repository",
+      source_freshness: { fresh: null, reason: "missing index" },
+      items: [],
+    });
+    const unavailable = await resolveSymbolDefinitionDetailed("/repo", "foo");
+    expect(unavailable).toEqual({
+      status: "unavailable",
+      symbolName: "foo",
+      reason: "DevMap index not built for this repository",
+      sourceFreshness: { fresh: null, reason: "missing index" },
+    });
+
+    mocks.searchSymbols.mockResolvedValueOnce({
+      available: true,
+      source_freshness: { fresh: true },
+      items: [],
+    });
+    const notFound = await resolveSymbolDefinitionDetailed("/repo", "missingSymbol");
+    expect(notFound).toEqual({
+      status: "not_found",
+      symbolName: "missingSymbol",
+      sourceFreshness: { fresh: true },
+    });
   });
 });

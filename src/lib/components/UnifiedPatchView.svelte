@@ -14,11 +14,22 @@
     type UnifiedDiffLine,
     type UnifiedFileStatus,
   } from "../diff/unifiedPatch";
+  import {
+    extractIdentifierFromPointerEvent,
+    resolveSymbolDefinitionDetailed,
+    type ResolvedSymbolPeek,
+    type SymbolPeekResult,
+  } from "../codeintel/inlineNavigation";
+  import { saveDiffReturnBookmark } from "../diff/returnBookmark";
   import type { AddReviewCommentInput, ReviewComment, ReviewCommentSide } from "../diff/reviewComments";
-  import { extractIdentifierFromPointerEvent } from "../codeintel/inlineNavigation";
+  import { requestReveal } from "../files/revealRequests";
+  import { currentRepoPath, repoStore } from "../stores/repoStore";
+  import type { PopoverAnchor } from "../ui/popover";
+  import SymbolPeekPopover from "./SymbolPeekPopover.svelte";
 
   interface Props {
     patch: string;
+    repoPath?: string | null;
     truncated?: boolean;
     redacted?: boolean;
     totalBytes?: number;
@@ -32,6 +43,7 @@
 
   let {
     patch,
+    repoPath = null,
     truncated = false,
     redacted = false,
     totalBytes,
@@ -43,14 +55,113 @@
     onSymbolClick,
   }: Props = $props();
 
+  const activeRepoPath = $derived(repoPath ?? $currentRepoPath ?? "");
+
+  let peekOpen = $state(false);
+  let peekLoading = $state(false);
+  let peekSymbolName = $state("");
+  let peekFilePath = $state("");
+  let peekLineNumber = $state(0);
+  let peekResult = $state<SymbolPeekResult | null>(null);
+  let peekAnchor = $state<PopoverAnchor | null>(null);
+  let peekGuard: AsyncGuard | null = null;
+
+  function closeSymbolPeek(): void {
+    peekGuard?.cancel();
+    peekGuard = null;
+    peekOpen = false;
+    peekLoading = false;
+  }
+
+  async function openSymbolPeek(
+    symbolName: string,
+    filePath: string,
+    anchor: PopoverAnchor,
+    lineNumber = 0,
+  ): Promise<void> {
+    const repo = activeRepoPath;
+    if (!repo || !symbolName) return;
+    peekGuard?.cancel();
+    const guard = createAsyncGuard();
+    peekGuard = guard;
+    peekSymbolName = symbolName;
+    peekFilePath = filePath;
+    peekLineNumber = lineNumber;
+    peekAnchor = anchor;
+    peekResult = null;
+    peekLoading = true;
+    peekOpen = true;
+
+    const resolved = await resolveSymbolDefinitionDetailed(repo, symbolName, filePath);
+    if (!guard.isLive()) return;
+    peekResult = resolved;
+    peekLoading = false;
+  }
+
+  function retrySymbolPeek(): void {
+    if (!peekSymbolName || !peekAnchor) return;
+    void openSymbolPeek(peekSymbolName, peekFilePath, peekAnchor, peekLineNumber);
+  }
+
   function handlePatchLineClick(event: MouseEvent, filePath: string, lineNumber: number): void {
-    if (!onSymbolClick || !(event.metaKey || event.ctrlKey) || event.altKey) return;
-    const ident = extractIdentifierFromPointerEvent(event);
-    if (!ident) return;
+    if (!(event.metaKey || event.ctrlKey) || event.altKey) return;
+    if (!activeRepoPath && !onSymbolClick) return;
+    const extracted = extractIdentifierFromPointerEvent(event);
+    if (!extracted) return;
     event.preventDefault();
     event.stopPropagation();
-    onSymbolClick(ident.name, { filePath, lineNumber });
+    if (!activeRepoPath) {
+      // No repository to resolve against here: hand the jump straight to the host.
+      onSymbolClick?.(extracted.name, { filePath, lineNumber });
+      return;
+    }
+    void openSymbolPeek(
+      extracted.name,
+      filePath,
+      {
+        kind: "point",
+        x: event.clientX,
+        y: event.clientY + 10,
+      },
+      lineNumber,
+    );
   }
+
+  function openPeekInCode(resolved: ResolvedSymbolPeek): void {
+    const repo = activeRepoPath;
+    const state = $repoStore;
+    if (repo) {
+      const activeTab = state.activeTab;
+      saveDiffReturnBookmark({
+        repoPath: repo,
+        sourceTab: activeTab,
+        sourceSection: state.viewSections[activeTab] ?? null,
+        filePath: peekFilePath || null,
+        commitId: null,
+        isStaged: false,
+        unifiedScroll: 0,
+        splitScroll: 0,
+        viewMode: "unified",
+      });
+    }
+    if (onSymbolClick) {
+      // The host owns cross-tab navigation (return stack with PR context,
+      // DevMap build/refresh notices), so let it perform the jump.
+      const symbolName = peekSymbolName || resolved.symbolName;
+      const context = { filePath: peekFilePath, lineNumber: peekLineNumber };
+      closeSymbolPeek();
+      onSymbolClick(symbolName, context);
+      return;
+    }
+    closeSymbolPeek();
+    requestReveal(resolved.filePath, resolved.line, 1);
+    repoStore.selectFilePath(resolved.filePath);
+    repoStore.setActiveTab("code", "explorer");
+  }
+
+  $effect(() => () => {
+    peekGuard?.cancel();
+  });
 
   let draftAnchor = $state<{
     filePath: string;
@@ -384,11 +495,11 @@
                         <span class="w-10 shrink-0 px-1.5 text-right select-none opacity-60">{line.oldLine ?? ""}</span>
                         <span class="w-10 shrink-0 pr-2 pl-1.5 text-right select-none opacity-60">{line.newLine ?? ""}</span>
                         <span class="w-5 shrink-0 text-center select-none">{line.kind === "add" ? "+" : line.kind === "del" ? "-" : line.kind === "meta" ? "\\" : " "}</span>
-                        <!-- Justified: Cmd/Ctrl+click navigates to symbol definition without adding thousands of tab stops. -->
+                        <!-- Justified: Cmd/Ctrl+click opens the inline symbol definition peek without adding thousands of tab stops. -->
                         <!-- svelte-ignore a11y_no_static_element_interactions -->
                         <!-- svelte-ignore a11y_click_events_have_key_events -->
                         <span
-                          class="px-1.5 flex-1 {onSymbolClick && line.kind !== 'meta' ? 'cursor-text' : ''}"
+                          class="px-1.5 flex-1 {(onSymbolClick || activeRepoPath) && line.kind !== 'meta' ? 'cursor-text' : ''}"
                           data-diff-line-text
                           onclick={(e) => {
                             if (line.kind !== "meta") handlePatchLineClick(e, file.path, lineNum);
@@ -467,4 +578,16 @@
       {/each}
     </div>
   {/if}
+
+  <SymbolPeekPopover
+    open={peekOpen}
+    repoPath={activeRepoPath}
+    symbolName={peekSymbolName}
+    anchor={peekAnchor}
+    loading={peekLoading}
+    result={peekResult}
+    onClose={closeSymbolPeek}
+    onOpenInCode={openPeekInCode}
+    onRetry={retrySymbolPeek}
+  />
 </div>

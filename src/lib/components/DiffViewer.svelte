@@ -384,10 +384,19 @@
     extractIdentifierFromPointerEvent,
     isStaleSourceFreshness,
     pickIdentifierOnLine,
+    resolveSymbolDefinitionDetailed,
     resolveSymbolDefinitionResult,
+    type ResolvedSymbolPeek,
+    type SymbolPeekResult,
   } from "../codeintel/inlineNavigation";
   import { requestReveal } from "../files/revealRequests";
   import { symbolNavigationStore } from "../stores/symbolNavigationStore";
+  import {
+    consumeDiffReturnRestore,
+    saveDiffReturnBookmark,
+  } from "../diff/returnBookmark";
+  import SymbolPeekPopover from "./SymbolPeekPopover.svelte";
+  import type { PopoverAnchor } from "../ui/popover";
   import { hunkSymbolLabels, type HunkLineRange } from "../diff/symbolGroups";
   import { openSuspectsFor } from "../codeintel/openSuspects";
   import { previewMarkers } from "../codeintel/previewStore";
@@ -1749,13 +1758,134 @@
     repoStore.setActiveTab("code");
   }
 
+  let peekOpen = $state(false);
+  let peekLoading = $state(false);
+  let peekSymbolName = $state("");
+  let peekResult = $state<SymbolPeekResult | null>(null);
+  let peekAnchor = $state<PopoverAnchor | null>(null);
+  let peekOriginLine: number | undefined = undefined;
+  let peekGuard: AsyncGuard | null = null;
+
+  function closeSymbolPeek(): void {
+    peekGuard?.cancel();
+    peekGuard = null;
+    peekOpen = false;
+    peekLoading = false;
+  }
+
+  function defaultKeyboardPeekAnchor(): PopoverAnchor {
+    const rect = bodyEl?.getBoundingClientRect();
+    if (rect) {
+      return {
+        kind: "point",
+        x: Math.round(rect.left + Math.min(220, rect.width * 0.25)),
+        y: Math.round(rect.top + Math.min(120, rect.height * 0.2)),
+      };
+    }
+    return { kind: "point", x: 160, y: 160 };
+  }
+
+  /**
+   * Opens the inline definition peek for `symbolName`. Missing or stale DevMap
+   * results also raise the Build / Refresh DevMap notice so the index action
+   * stays one click away while the popover explains the state.
+   */
+  async function peekDiffSymbol(
+    symbolName: string,
+    anchor: PopoverAnchor = defaultKeyboardPeekAnchor(),
+    originLineNumber?: number,
+  ): Promise<void> {
+    const repo = $currentRepoPath;
+    if (!repo || !symbolName) return;
+    const currentPath = activeViewedPath ?? currentSection?.path ?? currentFilePath ?? "";
+    peekGuard?.cancel();
+    const guard = createAsyncGuard();
+    peekGuard = guard;
+    peekSymbolName = symbolName;
+    peekAnchor = anchor;
+    peekOriginLine = originLineNumber ?? activeDiffOriginLine();
+    peekResult = null;
+    peekLoading = true;
+    peekOpen = true;
+
+    const resolved = await resolveSymbolDefinitionDetailed(repo, symbolName, currentPath);
+    if (!guard.isLive()) return;
+    peekResult = resolved;
+    peekLoading = false;
+    if (resolved.status === "unavailable") {
+      devmapJumpNotice = { kind: "unavailable", symbolName, reason: resolved.reason, busy: false };
+    } else if (resolved.status === "not_found" && isStaleSourceFreshness(resolved.sourceFreshness)) {
+      devmapJumpNotice = {
+        kind: "stale_not_found",
+        symbolName,
+        reason: resolved.sourceFreshness.reason || "DevMap index is behind the working tree.",
+        busy: false,
+      };
+    } else {
+      devmapJumpNotice = null;
+    }
+  }
+
+  function retryDiffSymbolPeek(): void {
+    if (!peekSymbolName || !peekAnchor) return;
+    void peekDiffSymbol(peekSymbolName, peekAnchor, peekOriginLine);
+  }
+
+  function openPeekInCode(resolved: ResolvedSymbolPeek): void {
+    const repo = $currentRepoPath;
+    const state = $repoStore;
+    if (repo) {
+      const activeTab = state.activeTab;
+      const sourceSection = state.viewSections[activeTab] ?? (activeTab === "history" ? "diff" : null);
+      saveDiffReturnBookmark({
+        repoPath: repo,
+        sourceTab: activeTab,
+        sourceSection,
+        filePath: activeViewedPath ?? currentSection?.path ?? currentFilePath ?? state.selectedFilePath ?? null,
+        commitId: currentCommitId ?? state.selectedCommitId ?? null,
+        isStaged,
+        unifiedScroll,
+        splitScroll,
+        viewMode,
+      });
+      // Also record the origin on the cross-tab return stack so the Code
+      // view's Back to Diff bar and Alt+Left restore this exact spot.
+      symbolNavigationStore.push({
+        repoPath: repo,
+        tab: "history",
+        section: "diff",
+        filePath: activeViewedPath ?? currentSection?.path ?? currentFilePath ?? "",
+        lineNumber: peekOriginLine,
+        symbolName: resolved.symbolName,
+        unifiedScroll,
+        splitScroll,
+        viewMode,
+        selectedLines: [...selectedLines],
+        sourceFreshness: resolved.sourceFreshness,
+        staleReason: resolved.sourceFreshness.reason ?? null,
+      });
+    }
+    closeSymbolPeek();
+    requestReveal(resolved.filePath, resolved.line, 1);
+    repoStore.selectFilePath(resolved.filePath);
+    repoStore.setActiveTab("code", "explorer");
+  }
+
   function handleDiffTokenClick(event: MouseEvent, line: AnnotatedDiffLine, spanText: string): void {
     if (!(event.metaKey || event.ctrlKey) || event.altKey) return;
-    const ident = extractIdentifierFromPointerEvent(event, spanText);
-    if (!ident) return;
+    const extracted = extractIdentifierFromPointerEvent(event, spanText);
+    if (!extracted) return;
     event.preventDefault();
     event.stopPropagation();
-    void jumpToDiffSymbol(ident.name, line.newNo ?? line.oldNo);
+    void peekDiffSymbol(
+      extracted.name,
+      {
+        kind: "point",
+        x: event.clientX,
+        y: event.clientY + 10,
+      },
+      line.newNo ?? line.oldNo,
+    );
   }
 
   function activeDiffIdentifier(): string | null {
@@ -1794,6 +1924,7 @@
   });
 
   $effect(() => () => {
+    peekGuard?.cancel();
     if (pendingDiffGdTimer !== null) clearTimeout(pendingDiffGdTimer);
   });
 
@@ -2399,13 +2530,25 @@
   $effect(() => {
     void viewSelectionKey;
     untrack(() => {
+      const restored = consumeDiffReturnRestore(
+        $currentRepoPath,
+        $repoStore.selectedFilePath,
+        $repoStore.selectedCommitId,
+      );
       selectedLines = new Set();
       isDragging = false;
       dragAnchor = null;
-      unifiedScroll = 0;
-      splitScroll = 0;
+      if (restored) {
+        viewMode = restored.viewMode;
+        unifiedScroll = restored.unifiedScroll;
+        splitScroll = restored.splitScroll;
+      } else {
+        unifiedScroll = 0;
+        splitScroll = 0;
+      }
       forceWrapOverride = false;
       commentComposer = null;
+      closeSymbolPeek();
     });
   });
 
@@ -3468,6 +3611,18 @@
       </div>
     </div>
   {/if}
+
+  <SymbolPeekPopover
+    open={peekOpen}
+    repoPath={$currentRepoPath ?? ""}
+    symbolName={peekSymbolName}
+    anchor={peekAnchor}
+    loading={peekLoading}
+    result={peekResult}
+    onClose={closeSymbolPeek}
+    onOpenInCode={openPeekInCode}
+    onRetry={retryDiffSymbolPeek}
+  />
 </div>
 
 <!-- ---------------------------------------------------------------------- -->

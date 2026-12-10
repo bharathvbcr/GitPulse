@@ -61,4 +61,11 @@ describe("UnifiedPatchView", () => {
     expect(source).toContain("data-diff-line-text");
     expect(source).toContain("handlePatchLineClick");
   });
+
+  it("wires Cmd/Ctrl+Click pointer identifier extraction and SymbolPeekPopover", () => {
+    expect(source).toContain("extractIdentifierFromPointerEvent");
+    expect(source).toContain("resolveSymbolDefinitionDetailed");
+    expect(source).toContain("SymbolPeekPopover");
+    expect(source).toContain("handlePatchLineClick");
+  });
 });

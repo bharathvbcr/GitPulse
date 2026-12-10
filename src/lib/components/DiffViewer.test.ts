@@ -183,7 +183,12 @@ describe("DiffViewer source contracts", () => {
 
   it("wires DevMap inline Go-to-Definition (Cmd-click, F12, gd) and caller/callee pills", () => {
     expect(source).toContain("resolveSymbolDefinitionResult");
+    expect(source).toContain("resolveSymbolDefinition");
+    expect(source).toContain("resolveSymbolDefinitionDetailed");
     expect(source).toContain("extractIdentifierFromPointerEvent");
+    expect(source).toContain("SymbolPeekPopover");
+    expect(source).toContain("saveDiffReturnBookmark");
+    expect(source).toContain("consumeDiffReturnRestore");
     expect(source).toContain("handleDiffTokenClick");
     expect(source).toContain('data-testid="diff-symbol-pills"');
     expect(source).toContain('data-testid="diff-devmap-notice"');
