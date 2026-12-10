@@ -94,10 +94,9 @@
   const reportMods = (message: string) => toastStore.error(message);
   import DropOverlay from "./lib/components/DropOverlay.svelte";
   import {
+    initToolsOnLaunch,
     onboardingStore,
     openSetupWizard,
-    refreshToolConfig,
-    refreshToolsStatus,
   } from "./lib/tools/onboardingStore";
   import { markChecklistItem } from "./lib/tools/gettingStartedStore";
 
@@ -860,8 +859,7 @@
     track(() => window.removeEventListener("gitpulse:setup-tools", openToolsSetup));
     window.addEventListener("waylode:open-palette", openCommandPalette);
     track(() => window.removeEventListener("waylode:open-palette", openCommandPalette));
-    void refreshToolsStatus();
-    void refreshToolConfig();
+    void initToolsOnLaunch();
 
     let appBracketPrefix: "[" | "]" | null = null;
     let appBracketTimer: ReturnType<typeof setTimeout> | null = null;

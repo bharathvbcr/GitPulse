@@ -84,9 +84,27 @@ pub async fn cmd_agent_connect_resolve_conflict(
 
 /// Probe whether `devmap` / `manvi` are installed, which path answered, and
 /// whether a sibling checkout can feed an in-app install.
+///
+/// When `force_refresh` is `Some(false)`, returns a lightweight cached snapshot
+/// backed by `tool_capability` without invalidating the cache, evaluating
+/// install ladders, or spawning `probe_version` subprocesses. When `Some(true)`,
+/// invalidates `tool_capability` and performs full ladder + version assessment.
+/// When omitted (`None`), runs full status for backward compatibility.
 #[tauri::command(async)]
-pub async fn cmd_external_tools_status() -> Result<crate::tool_install::ToolsStatus, IpcError> {
-    off_thread(|| Ok(crate::tool_install::status_all())).await
+pub async fn cmd_external_tools_status(
+    force_refresh: Option<bool>,
+) -> Result<crate::tool_install::ToolsStatus, IpcError> {
+    off_thread(move || {
+        Ok(match force_refresh {
+            Some(false) => crate::tool_install::status_all_lightweight(),
+            Some(true) => {
+                crate::tool_capability::invalidate_all();
+                crate::tool_install::status_all()
+            }
+            None => crate::tool_install::status_all(),
+        })
+    })
+    .await
 }
 
 /// Install or force-update `devmap` (optionally with its analysis suite) or `manvi` via the install ladder.
