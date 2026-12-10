@@ -4317,6 +4317,18 @@
     else (browsers[id] ?? filePanes[id])?.reveal();
   }
 
+  /** Focuses a tab's session without refitting or bypassing an active layout hold. */
+  function focusTab(id: string) {
+    const session = sessions[id];
+    if (session) session.focus();
+    else (browsers[id] ?? filePanes[id])?.reveal();
+  }
+
+  /** Holds fits on every affected terminal session before a split layout mutation. */
+  function holdSplitFits(paneIds: Iterable<string>) {
+    for (const paneId of paneIds) sessions[paneId]?.holdFits("split");
+  }
+
   /**
    * ⌥⇧⌘1–4 / Ctrl+Alt+Shift+1–4 switch dock sections. Checked from both the
    * panel's keydown and the xterm hook (`onChord`), so a chord typed with a
@@ -4565,6 +4577,7 @@
     focusTabStrip = false;
     const nextTree = splitPane(splitRoot, first, second, direction, position, 0.5);
     const owner = findGroupForPane(splitGroups, first);
+    holdSplitFits(leafPaneIds(nextTree));
     applyGroupsAndCoLocate(
       upsertSplitGroup(splitGroups, nextTree, {
         groupId: owner?.id,
@@ -4660,6 +4673,7 @@
       nextState = setTabInitialCommand(nextState, createdId, options.initialCommand);
     }
     const nextTree = splitPane(baseTree, anchorPaneId, createdId, direction, position, 0.5);
+    holdSplitFits(leafPaneIds(nextTree));
     applyGroupsAndCoLocate(
       upsertSplitGroup(splitGroups, nextTree, {
         groupId: owner?.id,
@@ -4841,6 +4855,7 @@
 
   function closeSplit() {
     if (!activeGroup) return;
+    holdSplitFits(leafPaneIds(activeGroup.tree));
     zoomedPaneId = null;
     ungroupPair(activeGroup.id);
   }
@@ -4960,26 +4975,37 @@
   function toggleZoomPane() {
     if (!splitRoot || !activeId || !hasPane(splitRoot, activeId)) return;
     zoomedPaneId = zoomedPaneId === activeId ? null : activeId;
-    const cause: ResizeCause = zoomedPaneId ? "zoom" : "unzoom";
-    void tick().then(() => {
-      if (activeId) revealTab(activeId, cause);
-    });
+    if (zoomedPaneId) {
+      void tick().then(() => {
+        if (activeId) revealTab(activeId, "zoom");
+      });
+    } else {
+      void tick().then(() => {
+        if (activeId) focusTab(activeId);
+      });
+    }
   }
 
   function zoomSplitPane(id: string) {
     if (!splitRoot || !hasPane(splitRoot, id)) return;
     if (activeId !== id) selectTab(id);
     zoomedPaneId = zoomedPaneId === id ? null : id;
-    const cause: ResizeCause = zoomedPaneId ? "zoom" : "unzoom";
-    void tick().then(() => {
-      revealTab(id, cause);
-    });
+    if (zoomedPaneId) {
+      void tick().then(() => {
+        revealTab(id, "zoom");
+      });
+    } else {
+      void tick().then(() => {
+        focusTab(id);
+      });
+    }
   }
 
   function removePaneFromSplit(id: string) {
     const ownerGroup = findGroupForPane(splitGroups, id);
     if (!ownerGroup) return;
     const remainingIds = leafPaneIds(ownerGroup.tree).filter((leafId) => leafId !== id);
+    holdSplitFits(leafPaneIds(ownerGroup.tree));
     if (zoomedPaneId === id || remainingIds.length < 2) zoomedPaneId = null;
     applyGroupsAndCoLocate(removePaneFromGroups(splitGroups, id));
     if (activeId === id && remainingIds.length > 0) {
