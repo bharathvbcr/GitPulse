@@ -42,7 +42,7 @@
 </script>
 
 <script lang="ts">
-  import { AlertTriangle, CheckCircle2, ScanSearch } from "@lucide/svelte";
+  import { TriangleAlert, CircleCheck, ScanSearch } from "@lucide/svelte";
   import { invoke } from "../ipc/invoke";
   import { describeFailure } from "../ui/copy/describeFailure";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
@@ -121,7 +121,7 @@
     </div>
     {#if outgoing.kind === "unknown"}
       <div class="gp-notice mb-2" data-tone="unknown" role="status">
-        <AlertTriangle size={14} class="shrink-0" style="color: var(--gp-notice-ink)" />
+        <TriangleAlert size={14} class="shrink-0" style="color: var(--gp-notice-ink)" />
         <span class="min-w-0 flex-1">Couldn't check for unpushed commits. {outgoing.reason}</span>
       </div>
     {/if}
@@ -143,7 +143,7 @@
             <div class="text-textMuted">{finding.detail}</div>
           </div>
         {:else}
-          <div class="flex items-center gap-2 py-3 text-textMuted"><CheckCircle2 size={15} class="text-ok" /> No commit-message findings.</div>
+          <div class="flex items-center gap-2 py-3 text-textMuted"><CircleCheck size={15} class="text-ok" /> No commit-message findings.</div>
         {/each}
       </div>
     {/if}

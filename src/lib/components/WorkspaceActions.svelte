@@ -30,7 +30,7 @@
   import { portal } from "../dom/portal";
   import { LAYERS } from "../ui/layers";
   import { markEnter, markExit } from "../ui/headerMotion";
-  import { CloudDownload, AlertTriangle, CircleCheck, X } from "@lucide/svelte";
+  import { CloudDownload, TriangleAlert, CircleCheck, X } from "@lucide/svelte";
 
   let running = $state<"fetch" | "pull" | null>(null);
   let progress = $state<{ done: number; total: number } | null>(null);
@@ -228,7 +228,7 @@
         <CircleCheck size={11} />
         <span class="max-[1099px]:sr-only">All clean</span>
       {:else}
-        <AlertTriangle size={11} class="shrink-0" />
+        <TriangleAlert size={11} class="shrink-0" />
         <span class="max-[1099px]:sr-only">{wip.repos.length} with work</span>
       {/if}
     </button>

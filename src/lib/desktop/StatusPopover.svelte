@@ -1,6 +1,6 @@
 <script lang="ts">
   import { slide } from "svelte/transition";
-  import { AlertCircle, Archive, ArrowDown, ArrowUp, ArrowUpRight, Bell, Bot, Check, ChevronDown, ChevronRight, CircleAlert, Command, Copy, FileDiff, FolderOpen, GitBranch, Globe, HeartPulse, History, Layers, LayoutGrid, Moon, Power, RefreshCw, Settings2, ShieldAlert, Sun, Terminal } from "@lucide/svelte";
+  import { Archive, ArrowDown, ArrowUp, ArrowUpRight, Bell, Bot, Check, ChevronDown, ChevronRight, CircleAlert, Command, Copy, FileDiff, FolderOpen, GitBranch, Globe, HeartPulse, History, Layers, LayoutGrid, Moon, Power, RefreshCw, Settings2, ShieldAlert, Sun, Terminal } from "@lucide/svelte";
   import Logo from "../components/Logo.svelte";
   import LauncherIcon from "../components/LauncherIcon.svelte";
   import type { TabKind } from "../terminal/tabs";
@@ -185,7 +185,7 @@
           <section class="agent-requests" aria-label="Agents waiting for action" data-testid="status-agent-requests">
             <div class="requests-head">
               <span class="gp-chip" data-tone={hasErrorRequest ? "danger" : "warn"} data-kind="label">
-                {#if hasErrorRequest}<AlertCircle size={11} />{:else}<ShieldAlert size={11} />{/if}
+                {#if hasErrorRequest}<CircleAlert size={11} />{:else}<ShieldAlert size={11} />{/if}
                 <span>{agentsWaitingCount} waiting for action</span>
               </span>
               <button
@@ -223,7 +223,7 @@
                   </span>
                   <span class="request-meta">
                     <span class="gp-chip" data-tone={req.urgency === "error" ? "danger" : "warn"} data-size="inline">
-                      {#if req.urgency === "error"}<AlertCircle size={10} />{:else}<ShieldAlert size={10} />{/if}
+                      {#if req.urgency === "error"}<CircleAlert size={10} />{:else}<ShieldAlert size={10} />{/if}
                       <span>{req.reason}</span>
                     </span>
                     <ArrowUpRight size={11} />

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { AlertTriangle, LoaderCircle, Rocket, Tag } from "@lucide/svelte";
+  import { TriangleAlert, LoaderCircle, Rocket, Tag } from "@lucide/svelte";
   import { describeFailure } from "../ui/copy/describeFailure";
   import { ipcErrorKind } from "../ipc/invoke";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
@@ -190,7 +190,7 @@
       </div>
       {#if error}
         <div class="gp-notice" data-tone="danger" role="alert" data-secret-scan-blocked={secretScanBlocked || undefined}>
-          <AlertTriangle size={14} class="shrink-0" style="color: var(--gp-notice-ink)" />
+          <TriangleAlert size={14} class="shrink-0" style="color: var(--gp-notice-ink)" />
           <span class="min-w-0 flex-1 {secretScanBlocked ? 'whitespace-pre-wrap font-mono text-micro' : ''}">{error}</span>
         </div>
         {#if secretScanBlocked}

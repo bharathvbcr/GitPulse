@@ -15,7 +15,7 @@
    * false for every repository that has nothing to fix.
    */
   import { invoke } from "../ipc/invoke";
-  import { AlertTriangle, ShieldCheck } from "@lucide/svelte";
+  import { TriangleAlert, ShieldCheck } from "@lucide/svelte";
   import { untrack } from "svelte";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
@@ -122,7 +122,7 @@
   </div>
 {:else if notice === "extend"}
   <div class="gp-notice" data-tone="warn">
-    <AlertTriangle size={11} class="shrink-0 mt-px" style="color: var(--gp-notice-ink)" />
+    <TriangleAlert size={11} class="shrink-0 mt-px" style="color: var(--gp-notice-ink)" />
     <div class="min-w-0 flex-1">
       <p class="text-meta leading-snug">
         This repository was approved before Waylode covered worktrees, so only its main

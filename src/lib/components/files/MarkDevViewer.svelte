@@ -4,7 +4,7 @@
   import {
     Eye,
     Code,
-    Columns,
+    Columns2,
     Rows2,
     ExternalLink,
     Copy,
@@ -401,7 +401,7 @@
       {#if layout.splitDirection === "vertical"}
         <Rows2 size={12} />
       {:else}
-        <Columns size={12} />
+        <Columns2 size={12} />
       {/if}
       <span class={modeLabelClass}>Split</span>
     </button>

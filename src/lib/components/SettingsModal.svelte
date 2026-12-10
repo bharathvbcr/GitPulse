@@ -31,14 +31,14 @@
     Lock,
     Copy,
     Check,
-    AlertTriangle,
+    TriangleAlert,
     RotateCcw,
     Search,
     Keyboard,
     X,
     Puzzle,
     SquareTerminal,
-    Sliders,
+    SlidersVertical,
     ArrowUp,
     ArrowDown,
     EyeOff,
@@ -802,7 +802,7 @@
     features: ToggleRight,
     mods: Puzzle,
     terminal: SquareTerminal,
-    profiles: Sliders,
+    profiles: SlidersVertical,
     graph: GitBranch,
     diff: FileCode,
     analysis: FlaskConical,
@@ -1863,7 +1863,7 @@
                       class:text-warn={apple !== null && !appleReady(apple)}
                       class:text-textMuted={apple === null || appleReady(apple)}>
                       {#if apple !== null && !appleReady(apple)}
-                        <AlertTriangle size={12} class="shrink-0 mt-px" />
+                        <TriangleAlert size={12} class="shrink-0 mt-px" />
                       {/if}
                       <!-- Already specific to the cause. A build compiled without
                            the bridge says exactly that, and never blames the Mac:
@@ -1950,7 +1950,7 @@
                       <div
                         class="flex items-start gap-1.5 text-warn text-micro mb-2"
                       >
-                        <AlertTriangle size={12} class="shrink-0 mt-px" />
+                        <TriangleAlert size={12} class="shrink-0 mt-px" />
                         <span>{mcpError}</span>
                       </div>
                     {:else if !mcpInfo}
@@ -2277,7 +2277,7 @@
                       {/if}
                       {#if installGuidance.warning}
                         <p class="flex items-start gap-1.5 text-warn leading-relaxed">
-                          <AlertTriangle size={12} class="shrink-0 mt-0.5" />
+                          <TriangleAlert size={12} class="shrink-0 mt-0.5" />
                           <span>{installGuidance.warning}</span>
                         </p>
                       {/if}

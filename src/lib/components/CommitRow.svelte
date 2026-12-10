@@ -17,8 +17,8 @@
     Copy,
     Check,
     Plus,
-    Filter,
-    GitCommit,
+    Funnel,
+    GitCommitHorizontal,
     Undo2,
     Hash,
     RotateCcw,
@@ -494,7 +494,7 @@
       class="gp-menu-item"
       onclick={() => { closeMenu(); void repoStore.cherryPick([row.id]); }}
     >
-      <GitCommit size={12} class="text-textMuted" />
+      <GitCommitHorizontal size={12} class="text-textMuted" />
       <span>Cherry-pick onto current branch</span>
     </button>
     <button
@@ -510,7 +510,7 @@
       class="gp-menu-item"
       onclick={filterByAuthor}
     >
-      <Filter size={12} class="text-textMuted" />
+      <Funnel size={12} class="text-textMuted" />
       <span>Filter by this author</span>
     </button>
   </div>

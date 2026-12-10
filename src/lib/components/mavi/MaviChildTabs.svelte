@@ -6,7 +6,7 @@
    * on screen; "Ask Mavi to read it" has the agent read the tab and say what
    * it needs, so the person need not leave the thread to find out.
    */
-  import { SquareTerminal, ShieldQuestion, CircleCheck, CircleX, X } from "@lucide/svelte";
+  import { SquareTerminal, ShieldQuestionMark, CircleCheck, CircleX, X } from "@lucide/svelte";
   import { childTabs, type ChildCard } from "../../mavi/childTabs.svelte";
   import { sessionByNativeId, terminalSessions } from "../../terminal/sessionRegistry";
   import { focusTerminalSession } from "../../terminal/sessionFocus";
@@ -55,7 +55,7 @@
       <section class="mavi-child gp-card" data-state={card.state} data-session={card.sessionId}>
         <header class="flex items-center gap-2 text-xs">
           {#if card.state === "needs_input"}
-            <ShieldQuestion size={14} class="text-warn shrink-0" aria-hidden="true" />
+            <ShieldQuestionMark size={14} class="text-warn shrink-0" aria-hidden="true" />
           {:else if card.state === "done"}
             <CircleCheck size={14} class="text-textMuted shrink-0" aria-hidden="true" />
           {:else}

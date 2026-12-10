@@ -10,7 +10,7 @@
    * Answered or declined, the same card stays in the timeline with what was
    * chosen, so the conversation shows what the agent was told.
    */
-  import { MessageCircleQuestion, Check, X } from "@lucide/svelte";
+  import { MessageCircleQuestionMark, Check, X } from "@lucide/svelte";
   import type { ToolItem } from "../../mavi/types";
   import { answersFromResult, buildAnswers, parseQuestions, type Pick } from "../../mavi/questions";
 
@@ -77,7 +77,7 @@
   tabindex="-1"
 >
   <header class="flex items-center gap-2 text-xs">
-    <MessageCircleQuestion size={14} class="{open ? 'text-warn' : 'text-textMuted'} shrink-0" aria-hidden="true" />
+    <MessageCircleQuestionMark size={14} class="{open ? 'text-warn' : 'text-textMuted'} shrink-0" aria-hidden="true" />
     <span class="font-medium text-textPrimary">
       {open ? "The agent is asking you" : declined ? "You declined to answer" : "You answered"}
     </span>

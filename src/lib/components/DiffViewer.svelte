@@ -277,7 +277,7 @@
     History,
     MessageSquare,
     MessageSquarePlus,
-    AlertTriangle,
+    TriangleAlert,
     Palette,
     PanelLeftOpen,
     PictureInPicture2,
@@ -2820,7 +2820,7 @@
 
   {#if truncatedSource}
     <div class="gp-notice flex shrink-0 items-center gap-2 font-sans" data-tone="warn" role="status">
-      <AlertTriangle size={13} class="shrink-0" style="color: var(--gp-notice-ink)" />
+      <TriangleAlert size={13} class="shrink-0" style="color: var(--gp-notice-ink)" />
       <span>
         {#if cutByBackend}
           <!-- The backend says WHY. This asserted "larger than we read in one
@@ -2860,7 +2860,7 @@
        reach the next file except by leaving for the Graph. -->
   {#if filesError}
     <div class="gp-notice flex shrink-0 items-center gap-2 font-sans" data-tone="unknown" role="status">
-      <AlertTriangle size={13} class="shrink-0" style="color: var(--gp-notice-ink)" />
+      <TriangleAlert size={13} class="shrink-0" style="color: var(--gp-notice-ink)" />
       <span class="min-w-0 truncate">
         {filesFailure?.headline}
         {filesFailure?.detail ?? ""}
@@ -2967,7 +2967,7 @@
         {:else if diffError}
           <div class="flex flex-1 items-center justify-center px-4 font-sans">
             <div class="gp-notice flex items-center gap-2" data-tone="unknown" role="alert">
-              <AlertTriangle size={13} class="shrink-0" style="color: var(--gp-notice-ink)" />
+              <TriangleAlert size={13} class="shrink-0" style="color: var(--gp-notice-ink)" />
               <span class="min-w-0">
                 {diffFailure?.headline}
                 {diffFailure?.detail ?? ""}

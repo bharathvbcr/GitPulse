@@ -25,7 +25,7 @@
    * agent defaults through unchanged.
    */
   import { onMount } from "svelte";
-  import { AlertTriangle } from "@lucide/svelte";
+  import { TriangleAlert } from "@lucide/svelte";
   import { agentDefaultsStore, loadAgentDefaults, saveAgentDefaults } from "../stores/agentDefaultsStore";
   import {
     MAX_FALLBACK_MODELS,
@@ -196,7 +196,7 @@
   {@const model = modelChoiceOf(view.defaults, launcher, slot).model}
   {#if view.modelListing[launcher] === "listed" && listedModel(catalogs[launcher], model) === false}
     <div class="flex items-start gap-1.5 text-warn text-micro" data-testid={slot === "models" ? `agent-models-${launcher}-unlisted` : `agent-commit-models-${launcher}-unlisted`}>
-      <AlertTriangle size={12} class="shrink-0 mt-px" />
+      <TriangleAlert size={12} class="shrink-0 mt-px" />
       <span>
         {#if slot === "models"}"{model}" is not in the list your account returned. Antigravity would start with its default model instead.{:else}The commit model "{model}" is not in the list your account returned. Antigravity would start commits with its default model instead.{/if}
       </span>
@@ -295,7 +295,7 @@
           {/if}
           {#if errors[row.kind]}
             <div class="flex items-start gap-1.5 text-warn text-micro">
-              <AlertTriangle size={12} class="shrink-0 mt-px" />
+              <TriangleAlert size={12} class="shrink-0 mt-px" />
               <span data-testid={`agent-models-${row.kind}-error`}>{errors[row.kind]}</span>
             </div>
           {/if}

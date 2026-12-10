@@ -1,7 +1,7 @@
 <script lang="ts">
   import { toastStore, type ToastItem, type ToastKind } from "../stores/toastStore";
   import { notificationRoutingStore, SEVERITY_LABELS } from "../notifications/routing";
-  import { BellOff, CheckCircle2, Info, AlertTriangle, AlertCircle, X } from "@lucide/svelte";
+  import { BellOff, CircleCheck, Info, TriangleAlert, CircleAlert, X } from "@lucide/svelte";
   import { fly, fade } from "svelte/transition";
   import { LAYERS } from "../ui/layers";
   import { motionExitMs, motionMs } from "../motion/tokens";
@@ -10,10 +10,10 @@
 
   const KIND_CONFIG: Record<
     ToastKind,
-    { icon: typeof CheckCircle2; border: string; text: string; iconColor: string }
+    { icon: typeof CircleCheck; border: string; text: string; iconColor: string }
   > = {
     success: {
-      icon: CheckCircle2,
+      icon: CircleCheck,
       border: "border-ok/35",
       text: "text-ok",
       iconColor: "text-ok",
@@ -25,13 +25,13 @@
       iconColor: "text-accent",
     },
     warning: {
-      icon: AlertTriangle,
+      icon: TriangleAlert,
       border: "border-warn/35",
       text: "text-warn",
       iconColor: "text-warn",
     },
     error: {
-      icon: AlertCircle,
+      icon: CircleAlert,
       border: "border-danger/35",
       text: "text-danger",
       iconColor: "text-danger",
