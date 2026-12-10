@@ -21,7 +21,9 @@
     CircleX,
     Info,
     LoaderCircle,
+    Search,
     TriangleAlert,
+    X,
   } from "@lucide/svelte";
   import MarkdownBody from "../MarkdownBody.svelte";
   import MaviAttachmentBar from "./MaviAttachmentBar.svelte";
@@ -30,7 +32,7 @@
   import MaviSessionSummary from "./MaviSessionSummary.svelte";
   import MaviQuestion from "./MaviQuestion.svelte";
   import { ASK_TOOL, encodeAnswers, parseQuestions } from "../../mavi/questions";
-  import { toRows } from "../../mavi/rows";
+  import { toRows, type Row } from "../../mavi/rows";
   import { sharedContextLabel, splitSharedContext } from "../../mavi/sharedContext";
   import { allTurnTotals } from "../../mavi/changes";
   import {
@@ -50,7 +52,14 @@
     type ScrollMetrics,
   } from "../../mavi/scrollPin";
   import { LAYERS } from "../../ui/layers";
-  import type { ThreadState, ThreadWorkSummary, TurnEndItem } from "../../mavi/types";
+  import type {
+    MaviHistorySearchHit,
+    MaviHistorySearchResult,
+    ThreadHistoryMeta,
+    ThreadState,
+    ThreadWorkSummary,
+    TurnEndItem,
+  } from "../../mavi/types";
 
   let {
     thread,
@@ -65,12 +74,17 @@
     workSummary = null,
     summarizing = false,
     summaryError = null,
+    searchable = false,
+    historyMeta = null,
     onAnswer,
     onShowTurn,
     onOpenFile,
     onOpenAttachment,
     onRegenerateSummary,
     onDismissSummary,
+    onSearchHistory,
+    onJumpToTurn,
+    onLoadLatestHistory,
   }: {
     thread: ThreadState;
     root: string | null;
@@ -84,18 +98,149 @@
     workSummary?: ThreadWorkSummary | null;
     summarizing?: boolean;
     summaryError?: string | null;
+    searchable?: boolean;
+    historyMeta?: ThreadHistoryMeta | null;
     onAnswer: (requestId: string, decision: "allow" | "deny", message?: string) => Promise<void>;
     onShowTurn: (turn: number) => void;
     onOpenFile: (path: string) => void;
     onOpenAttachment?: (relPath: string) => void;
     onRegenerateSummary?: () => void;
     onDismissSummary?: () => void;
+    onSearchHistory?: (query: string) => Promise<MaviHistorySearchResult>;
+    onJumpToTurn?: (turn: number) => Promise<boolean>;
+    onLoadLatestHistory?: () => Promise<void>;
   } = $props();
 
   let scroller: HTMLDivElement | undefined = $state();
   let lane: HTMLDivElement | undefined = $state();
   let pin = $state(createScrollPinState({ autoScroll: untrack(() => autoScroll) }));
   let openThinking = $state<Record<string, boolean>>({});
+  let searchQuery = $state("");
+  let searchHits = $state<MaviHistorySearchHit[]>([]);
+  let searching = $state(false);
+  let searchError = $state<string | null>(null);
+  let searchDone = $state(false);
+  let highlightedTurn = $state<number | null>(null);
+  let searchTimer: ReturnType<typeof setTimeout> | undefined;
+  let highlightTimer: ReturnType<typeof setTimeout> | undefined;
+  let searchSeq = 0;
+
+  interface SnippetSegment {
+    readonly text: string;
+    readonly match: boolean;
+  }
+
+  /** Parses non-HTML `\x1e` / `\x1f` FTS5 snippet highlight markers into safe text segments. */
+  function parseSnippet(raw: string): SnippetSegment[] {
+    const segments: SnippetSegment[] = [];
+    let pos = 0;
+    while (pos < raw.length) {
+      const openIdx = raw.indexOf("\x1e", pos);
+      if (openIdx === -1) {
+        segments.push({ text: raw.slice(pos), match: false });
+        break;
+      }
+      if (openIdx > pos) {
+        segments.push({ text: raw.slice(pos, openIdx), match: false });
+      }
+      const closeIdx = raw.indexOf("\x1f", openIdx + 1);
+      if (closeIdx === -1) {
+        segments.push({ text: raw.slice(openIdx + 1), match: true });
+        break;
+      }
+      segments.push({ text: raw.slice(openIdx + 1, closeIdx), match: true });
+      pos = closeIdx + 1;
+    }
+    return segments;
+  }
+
+  function rowTurn(row: Row): number {
+    if (row.kind === "item") return row.item.turn;
+    if (row.kind === "tools") return row.tools[0]?.turn ?? 0;
+    return row.tool.turn;
+  }
+
+  function clearSearchTimers() {
+    if (searchTimer !== undefined) {
+      clearTimeout(searchTimer);
+      searchTimer = undefined;
+    }
+    if (highlightTimer !== undefined) {
+      clearTimeout(highlightTimer);
+      highlightTimer = undefined;
+    }
+  }
+
+  async function executeSearch(query: string) {
+    const trimmed = query.trim();
+    const seq = ++searchSeq;
+    if (!trimmed || !onSearchHistory) {
+      searchHits = [];
+      searching = false;
+      searchError = null;
+      searchDone = false;
+      return;
+    }
+    searching = true;
+    searchError = null;
+    try {
+      const result = await onSearchHistory(trimmed);
+      if (seq !== searchSeq) return;
+      searchHits = result.hits;
+      searchDone = true;
+    } catch (err) {
+      if (seq !== searchSeq) return;
+      searchHits = [];
+      searchError = err instanceof Error ? err.message : String(err);
+      searchDone = true;
+    } finally {
+      if (seq === searchSeq) searching = false;
+    }
+  }
+
+  function handleSearchInput(value: string) {
+    searchQuery = value;
+    if (searchTimer !== undefined) clearTimeout(searchTimer);
+    if (!value.trim()) {
+      void executeSearch("");
+      return;
+    }
+    searchTimer = setTimeout(() => {
+      searchTimer = undefined;
+      void executeSearch(value);
+    }, 180);
+  }
+
+  function clearSearch() {
+    if (searchTimer !== undefined) {
+      clearTimeout(searchTimer);
+      searchTimer = undefined;
+    }
+    searchQuery = "";
+    searchHits = [];
+    searchError = null;
+    searchDone = false;
+    searching = false;
+    searchSeq += 1;
+  }
+
+  async function jumpToHit(hit: MaviHistorySearchHit) {
+    if (onJumpToTurn) {
+      await onJumpToTurn(hit.turn);
+    }
+    await tick();
+    if (!scroller) return;
+    const target = scroller.querySelector<HTMLElement>(`[data-turn="${hit.turn}"]`);
+    if (target) {
+      target.scrollIntoView({ block: "center", behavior: "smooth" });
+    }
+    highlightedTurn = hit.turn;
+    if (highlightTimer !== undefined) clearTimeout(highlightTimer);
+    highlightTimer = setTimeout(() => {
+      highlightedTurn = null;
+      highlightTimer = undefined;
+    }, 2000);
+  }
 
   let rows = $derived(toRows(thread.items, root));
   /** Every turn's footer totals, in one pass. */
@@ -131,7 +276,10 @@
     }, Math.max(16, delayMs));
   }
 
-  onDestroy(clearJumpTimer);
+  onDestroy(() => {
+    clearJumpTimer();
+    clearSearchTimers();
+  });
 
   function readMetrics(el: HTMLElement): ScrollMetrics {
     return {
@@ -290,13 +438,107 @@
 
 <svelte:window onpointerup={onPointerRelease} onpointercancel={onPointerRelease} ontouchend={onPointerRelease} />
 
-<div class="mavi-timeline-wrap relative flex-1 min-h-0">
+<div class="mavi-timeline-wrap relative flex-1 min-h-0 flex flex-col">
+  {#if searchable && onSearchHistory}
+    <div class="mavi-search-bar flex flex-col gap-1.5" data-testid="mavi-history-search-bar">
+      <div class="mavi-search-input-wrap flex items-center gap-1.5">
+        <Search size={12} class="text-textMuted shrink-0" aria-hidden="true" />
+        <input
+          type="search"
+          class="mavi-search-input flex-1 min-w-0 bg-transparent text-xs text-textPrimary placeholder:text-textMuted focus:outline-none"
+          placeholder="Search conversation history…"
+          aria-label="Search conversation history"
+          data-testid="mavi-history-search-input"
+          value={searchQuery}
+          oninput={(e) => handleSearchInput(e.currentTarget.value)}
+          onkeydown={(e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              if (searchTimer !== undefined) {
+                clearTimeout(searchTimer);
+                searchTimer = undefined;
+              }
+              void executeSearch(searchQuery);
+            } else if (e.key === "Escape" && searchQuery) {
+              e.preventDefault();
+              clearSearch();
+            }
+          }}
+        />
+        {#if searching}
+          <LoaderCircle size={12} class="text-textMuted shrink-0 animate-spin" aria-hidden="true" />
+        {:else if searchQuery}
+          <button
+            type="button"
+            class="gp-icon-btn"
+            aria-label="Clear search"
+            onclick={clearSearch}
+          >
+            <X size={12} aria-hidden="true" />
+          </button>
+        {/if}
+      </div>
+      {#if searchQuery.trim() && (searchDone || searchError)}
+        <div class="mavi-search-results" data-testid="mavi-history-search-results">
+          {#if searchError}
+            <p class="text-meta text-danger px-2 py-1">{searchError}</p>
+          {:else if searchHits.length === 0}
+            <p class="text-meta text-textMuted px-2 py-1">No matching turns found.</p>
+          {:else}
+            <div class="flex items-center justify-between px-2 py-1 text-micro text-textMuted">
+              <span>{searchHits.length} {searchHits.length === 1 ? "match" : "matches"}</span>
+              <span>Click a match to jump to its turn</span>
+            </div>
+            <ul class="mavi-search-list flex flex-col gap-0.5 max-h-48 overflow-y-auto">
+              {#each searchHits as hit (hit.seq)}
+                <li>
+                  <button
+                    type="button"
+                    class="mavi-search-hit w-full text-left flex flex-col gap-0.5 rounded-md px-2 py-1.5"
+                    data-testid="mavi-history-search-hit"
+                    data-turn-hit={hit.turn}
+                    onclick={() => void jumpToHit(hit)}
+                  >
+                    <div class="flex items-center gap-1.5 text-micro text-textMuted">
+                      <span class="gp-chip" data-tone="accent">Turn {hit.turn}</span>
+                      <span>{hit.entryKind}</span>
+                    </div>
+                    <p class="text-xs text-textPrimary leading-snug break-words">
+                      {#each parseSnippet(hit.snippet) as part, idx (idx)}
+                        {#if part.match}<mark class="mavi-search-mark">{part.text}</mark>{:else}{part.text}{/if}
+                      {/each}
+                    </p>
+                  </button>
+                </li>
+              {/each}
+            </ul>
+          {/if}
+        </div>
+      {/if}
+    </div>
+  {/if}
+  {#if historyMeta?.hasNewer && onLoadLatestHistory}
+    <div class="mavi-history-slice flex items-center justify-between gap-2 text-meta text-textMuted" data-testid="mavi-history-slice-banner">
+      <span>
+        Viewing turns {historyMeta.minTurn ?? 0}–{historyMeta.maxTurn ?? 0} of {historyMeta.totalTurns}
+      </span>
+      <button
+        type="button"
+        class="gp-btn"
+        data-variant="secondary"
+        data-size="sm"
+        onclick={() => void onLoadLatestHistory?.()}
+      >
+        Back to latest
+      </button>
+    </div>
+  {/if}
   <!-- Justified: the wheel, touch, pointer and key listeners only observe the
        reader's intent to scroll up or cancel an active jump; they handle nothing themselves. -->
   <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
   <div
     bind:this={scroller}
-    class="mavi-timeline h-full overflow-y-auto"
+    class="mavi-timeline flex-1 min-h-0 overflow-y-auto"
     style:overflow-anchor={pin.pinned ? "none" : "auto"}
     onscroll={onScroll}
     onscrollend={onScrollEnd}
@@ -313,8 +555,10 @@
         <p class="text-xs text-textMuted py-8 text-center">The conversation starts with your first message.</p>
       {/if}
       {#each rows as row (row.key)}
+        {@const turnNum = rowTurn(row)}
+        {@const isHit = highlightedTurn !== null && turnNum === highlightedTurn}
         {#if row.kind === "tools"}
-          <div class="mavi-row">
+          <div class="mavi-row" class:mavi-row-highlight={isHit} data-turn={turnNum}>
             <MaviToolGroup
               tools={row.tools}
               summary={row.summary}
@@ -328,7 +572,7 @@
             />
           </div>
         {:else if row.kind === "approval"}
-          <div class="mavi-row">
+          <div class="mavi-row" class:mavi-row-highlight={isHit} data-turn={turnNum}>
             {#if row.tool.name === ASK_TOOL && parseQuestions(row.tool.input)}
               <MaviQuestion
                 tool={row.tool}
@@ -345,7 +589,7 @@
             {/if}
           </div>
         {:else if row.kind === "question"}
-          <div class="mavi-row"><MaviQuestion tool={row.tool} /></div>
+          <div class="mavi-row" class:mavi-row-highlight={isHit} data-turn={turnNum}><MaviQuestion tool={row.tool} /></div>
         {:else if row.item.kind === "user"}
           {@const parts = splitSharedContext(row.item.text)}
           {#snippet sharedFrom()}
@@ -357,7 +601,7 @@
             {/each}
           {/snippet}
           {#if messageStyle === "editorial"}
-            <div class="mavi-row mavi-user-editorial flex flex-col gap-2 {textClass} text-textPrimary">
+            <div class="mavi-row mavi-user-editorial flex flex-col gap-2 {textClass} text-textPrimary" class:mavi-row-highlight={isHit} data-turn={turnNum}>
               {#if row.item.attachments?.length}
                 <MaviAttachmentBar attachments={row.item.attachments} readonly {root} onOpenFile={onOpenAttachment ?? onOpenFile} />
               {/if}
@@ -367,7 +611,7 @@
               {/if}
             </div>
           {:else}
-            <div class="mavi-row mavi-user-row">
+            <div class="mavi-row mavi-user-row" class:mavi-row-highlight={isHit} data-turn={turnNum}>
               <div class="mavi-user flex flex-col gap-2 {textClass} text-textPrimary">
                 {#if row.item.attachments?.length}
                   <MaviAttachmentBar attachments={row.item.attachments} readonly {root} onOpenFile={onOpenAttachment ?? onOpenFile} />
@@ -380,7 +624,7 @@
             </div>
           {/if}
         {:else if row.item.kind === "assistant"}
-          <div class="mavi-row {textClass} text-textPrimary">
+          <div class="mavi-row {textClass} text-textPrimary" class:mavi-row-highlight={isHit} data-turn={turnNum}>
             {#if row.item.final && !row.item.streaming}
               <MarkdownBody source={row.item.text} class="{textClass} text-textPrimary select-text" />
             {:else}
@@ -389,13 +633,13 @@
           </div>
         {:else if row.item.kind === "thinking" && showThinking}
           {#if row.item.streaming}
-            <div class="mavi-row flex items-center gap-1.5 text-meta text-textMuted">
+            <div class="mavi-row flex items-center gap-1.5 text-meta text-textMuted" class:mavi-row-highlight={isHit} data-turn={turnNum}>
               <Brain size={12} class="shrink-0" aria-hidden="true" />
               <span class="animate-pulse">Thinking…</span>
             </div>
           {:else if row.item.text.trim()}
             {@const thoughtOpen = !!openThinking[row.item.id]}
-            <div class="mavi-row">
+            <div class="mavi-row" class:mavi-row-highlight={isHit} data-turn={turnNum}>
               <button
                 type="button"
                 class="mavi-thinking-head flex items-center gap-1.5 w-full text-left text-meta text-textMuted"
@@ -416,6 +660,8 @@
         {:else if row.item.kind === "notice"}
           <div
             class="mavi-row gp-notice whitespace-pre-wrap"
+            class:mavi-row-highlight={isHit}
+            data-turn={turnNum}
             data-tone={row.item.tone === "error" ? "danger" : row.item.tone === "warn" ? "warn" : "info"}
             role={row.item.tone === "error" ? "alert" : "status"}
           >
@@ -428,7 +674,7 @@
           {@const end = row.item}
           {@const turnTotal = totals.get(end.turn)}
           {@const files = thread.turnFiles[end.turn]}
-          <div class="mavi-row mavi-turn-end flex flex-wrap items-center gap-2 text-meta text-textMuted">
+          <div class="mavi-row mavi-turn-end flex flex-wrap items-center gap-2 text-meta text-textMuted" class:mavi-row-highlight={isHit} data-turn={turnNum}>
             {#if end.interrupted}
               <CircleStop size={12} class="text-warn shrink-0" aria-hidden="true" />
             {:else if end.ok}
@@ -578,5 +824,50 @@
     max-height: 14rem;
     overflow-y: auto;
     margin: 4px 0 0;
+  }
+  .mavi-search-bar {
+    padding: 6px 16px;
+    border-bottom: 1px solid var(--gp-edge-soft);
+    background: rgb(var(--c-surface) / 0.55);
+  }
+  .mavi-search-input-wrap {
+    max-width: var(--mavi-lane-max, 52rem);
+    width: 100%;
+    margin: 0 auto;
+    padding: 4px 8px;
+    border-radius: var(--gp-r-md);
+    border: 1px solid var(--gp-edge);
+    background: rgb(var(--c-bg) / 0.85);
+  }
+  .mavi-search-results {
+    max-width: var(--mavi-lane-max, 52rem);
+    width: 100%;
+    margin: 0 auto;
+    padding: 4px;
+    border-radius: var(--gp-r-md);
+    border: 1px solid var(--gp-edge-soft);
+    background: rgb(var(--c-surface) / 0.9);
+  }
+  .mavi-search-hit {
+    transition: background-color var(--gp-dur-fast) var(--gp-ease-effect);
+  }
+  .mavi-search-hit:hover {
+    background: rgb(var(--c-surface-hover) / 0.65);
+  }
+  .mavi-search-mark {
+    background: rgb(var(--c-accent) / 0.25);
+    color: inherit;
+    border-radius: var(--gp-r-sm);
+    padding: 0 2px;
+  }
+  .mavi-history-slice {
+    padding: 6px 16px;
+    border-bottom: 1px solid var(--gp-edge-soft);
+    background: rgb(var(--c-accent) / 0.08);
+  }
+  .mavi-row-highlight {
+    border-radius: var(--gp-r-md);
+    background: rgb(var(--c-accent) / 0.1);
+    transition: background-color var(--gp-dur-fast) var(--gp-ease-effect);
   }
 </style>

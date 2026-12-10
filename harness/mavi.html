@@ -29,7 +29,7 @@
     document.documentElement.classList.remove("dark");
     document.documentElement.classList.add("light");
   }
-  const calls = { answers: [], sends: [], setModes: [], diffs: [], stops: [], summarizes: [], errors: [] };
+  const calls = { answers: [], sends: [], setModes: [], diffs: [], stops: [], summarizes: [], historySearches: [], historyForgets: [], errors: [] };
   let liveSeq = 1000;
   const show = () => { const el = document.getElementById("result"); el.textContent = JSON.stringify(calls); };
   addEventListener("error", e => { calls.errors.push(e.message); show(); });
@@ -154,8 +154,8 @@
   }
 
   localStorage.setItem("gitpulse.mavi.threads.v1", JSON.stringify(scenario === "empty" ? [] : [
-    { key: "k-main", sessionId: MAIN_SESSION, title: "Back off retries when the gateway times out", target: { kind: "local", root: ROOT }, mode: "ask", model: null, conversationId: scenario === "moved" ? "7c0e6c1a-4d1f-4c55-9b0e-2f8f5a1d3b21" : null, createdAt: 1, lastActivityAt: Date.now() - 20_000, seenAt: 0, movedToTerminalAt: scenario === "moved" ? Date.now() - 5_000 : null },
-    { key: "k-done", sessionId: DONE_SESSION, title: "Why is the nightly build slow?", target: { kind: "local", root: ROOT }, mode: "inspect", model: null, conversationId: null, createdAt: 1, lastActivityAt: Date.now() - 3_500_000, seenAt: 0 },
+    { key: "k-main", sessionId: MAIN_SESSION, title: "Back off retries when the gateway times out", target: { kind: "local", root: ROOT }, mode: "ask", model: null, conversationId: "7c0e6c1a-4d1f-4c55-9b0e-2f8f5a1d3b21", createdAt: 1, lastActivityAt: Date.now() - 20_000, seenAt: 0, movedToTerminalAt: scenario === "moved" ? Date.now() - 5_000 : null },
+    { key: "k-done", sessionId: DONE_SESSION, title: "Why is the nightly build slow?", target: { kind: "local", root: ROOT }, mode: "inspect", model: null, conversationId: "2b0e6c1a-4d1f-4c55-9b0e-2f8f5a1d3b22", createdAt: 1, lastActivityAt: Date.now() - 3_500_000, seenAt: 0 },
     { key: "k-ssh", sessionId: null, title: "Profile the ingest worker", target: { kind: "ssh", host: "gpu-box", dir: "~/ingest" }, mode: "edit", model: null, conversationId: "1f0e6c1a-4d1f-4c55-9b0e-2f8f5a1d3b99", createdAt: 1, lastActivityAt: Date.now() - 86_400_000, seenAt: Date.now() },
   ]));
   if (noRepo) {
@@ -258,6 +258,95 @@
       case "cmd_agent_defaults_save":
         if (args?.defaults && typeof args.defaults === "object") savedAgentDefaults = args.defaults;
         return agentDefaultsView();
+      case "cmd_mavi_history_page": {
+        const req = args?.request ?? {};
+        const conv = req.conversationId ?? "";
+        const rawLines =
+          conv === "1f0e6c1a-4d1f-4c55-9b0e-2f8f5a1d3b99"
+            ? [
+                JSON.stringify({ type: "mavi_user", text: "Profile the ingest worker CPU spikes on gpu-box", turn: 1, at: Date.now() - 86_400_000 }),
+                JSON.stringify({ type: "assistant", message: { id: "ssh-a1", role: "assistant", content: [{ type: "text", text: "Captured a flamegraph showing JSON parsing in `batch_decode` taking 64% of CPU time." }] } }),
+                JSON.stringify({ type: "result", subtype: "success", duration_ms: 12000, total_cost_usd: 0.12, usage: {} }),
+              ]
+            : conv === "2b0e6c1a-4d1f-4c55-9b0e-2f8f5a1d3b22"
+              ? doneLines()
+              : isLong
+                ? longMainLines()
+                : mainLines();
+        let turn = 0;
+        const indexed = rawLines.map((line, i) => {
+          try {
+            const parsed = JSON.parse(line);
+            if (parsed.type === "mavi_user") turn = typeof parsed.turn === "number" ? parsed.turn : turn + 1;
+          } catch {}
+          return { seq: i + 1, line, turn, at_ms: Date.now() };
+        });
+        const totalTurns = turn;
+        const filtered = indexed.filter((e) => {
+          if (typeof req.fromTurn === "number" && e.turn < req.fromTurn) return false;
+          if (typeof req.toTurn === "number" && e.turn > req.toTurn) return false;
+          return true;
+        });
+        const minTurn = filtered.length ? filtered[0].turn : null;
+        const maxTurn = filtered.length ? filtered[filtered.length - 1].turn : null;
+        return {
+          entries: filtered.map(({ seq, line, at_ms }) => ({ seq, line, at_ms })),
+          totalTurns,
+          minTurn,
+          maxTurn,
+          hasOlder: minTurn !== null && minTurn > 1,
+          hasNewer: maxTurn !== null && maxTurn < totalTurns,
+          fromCache: true,
+          backfilled: false,
+        };
+      }
+      case "cmd_mavi_history_search": {
+        const req = args?.request ?? {};
+        const query = String(req.query ?? "").trim();
+        calls.historySearches.push(query);
+        show();
+        const rawLines =
+          req.conversationId === "2b0e6c1a-4d1f-4c55-9b0e-2f8f5a1d3b22"
+            ? doneLines()
+            : isLong
+              ? longMainLines()
+              : mainLines();
+        const lowerQ = query.toLowerCase();
+        let turn = 0;
+        const hits = [];
+        rawLines.forEach((line, i) => {
+          try {
+            const parsed = JSON.parse(line);
+            if (parsed.type === "mavi_user") turn = typeof parsed.turn === "number" ? parsed.turn : turn + 1;
+            const text =
+              parsed.type === "mavi_user"
+                ? parsed.text ?? ""
+                : parsed.type === "assistant"
+                  ? (parsed.message?.content ?? []).map((b) => b.text ?? "").join(" ")
+                  : "";
+            const idx = lowerQ ? text.toLowerCase().indexOf(lowerQ) : -1;
+            if (idx >= 0) {
+              const start = Math.max(0, idx - 36);
+              const end = Math.min(text.length, idx + query.length + 48);
+              const snippet = `${start > 0 ? "…" : ""}${text.slice(start, idx)}\x1e${text.slice(idx, idx + query.length)}\x1f${text.slice(idx + query.length, end)}${end < text.length ? "…" : ""}`;
+              hits.push({
+                seq: i + 1,
+                turn,
+                atMs: Date.now(),
+                entryKind: parsed.type === "mavi_user" ? "user" : "assistant",
+                snippet,
+                rank: -1.0,
+              });
+            }
+          } catch {}
+        });
+        return { hits, totalTurns: turn };
+      }
+      case "cmd_mavi_history_forget": {
+        calls.historyForgets.push(args?.request?.conversationId ?? "");
+        show();
+        return true;
+      }
       case "cmd_mavi_ssh_hosts":
         return ["devbox", "gpu-box", "build-01"];
       case "cmd_mavi_ssh_probe":

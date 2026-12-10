@@ -754,6 +754,8 @@
           workSummary={record.workSummary ?? null}
           summarizing={!!maviStore.summarizing[record.key]}
           summaryError={maviStore.summaryErrors[record.key] ?? null}
+          searchable={!!record.conversationId}
+          historyMeta={maviStore.historyMeta[record.key] ?? null}
           onRegenerateSummary={() =>
             void maviStore.summarize(record.key, {
               engine: maviPrefs.summaryEngine,
@@ -764,6 +766,9 @@
           onShowTurn={showTurn}
           onOpenFile={showFile}
           onOpenAttachment={openAttachmentFile}
+          onSearchHistory={(query) => maviStore.searchHistory(record.key, query)}
+          onJumpToTurn={(turn) => maviStore.loadHistoryTurn(record.key, turn)}
+          onLoadLatestHistory={() => maviStore.loadLatestHistory(record.key)}
         />
       {/key}
       {#if maviStore.errors[record.key]}

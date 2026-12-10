@@ -96,6 +96,49 @@ pub(crate) fn check(root: &Path, conversation: &str) -> MaviConversationCheck {
     }
 }
 
+/// Returns the local `.jsonl` transcript path along with its file size and
+/// modified time (Unix ms) when saved for `root`, or `None` when absent.
+pub(crate) fn local_transcript_meta(
+    root: &Path,
+    conversation: &str,
+) -> Result<Option<(std::path::PathBuf, u64, i64)>, String> {
+    match locate_claude_transcript_in(&claude_config_dirs(), conversation, Some(root)) {
+        ClaudeTranscriptLocation::Found {
+            path,
+            in_checkout_project: true,
+        } => {
+            let meta = std::fs::metadata(&path)
+                .map_err(|e| format!("Couldn't inspect the transcript: {e}"))?;
+            let mtime_ms = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            Ok(Some((path, meta.len(), mtime_ms)))
+        }
+        ClaudeTranscriptLocation::Found { .. } => {
+            Err("Claude Code saved this conversation for another directory.".into())
+        }
+        ClaudeTranscriptLocation::Absent => Ok(None),
+        ClaudeTranscriptLocation::Unknown(why) => {
+            Err(format!("Couldn't look for the transcript: {why}"))
+        }
+    }
+}
+
+/// Reads and converts the transcript of `conversation` saved for `root` without
+/// the 4,000-line UI cap, returning `(history, file_size, mtime_ms)` for the
+/// local SQLite transcript index.
+pub(crate) fn load_all(root: &Path, conversation: &str) -> Result<(History, u64, i64), String> {
+    let Some((path, size, mtime_ms)) = local_transcript_meta(root, conversation)? else {
+        return Err("Claude Code saved no conversation with this id.".into());
+    };
+    let (text, cut) = read_tail(&path, MAX_READ_BYTES)
+        .map_err(|e| format!("Couldn't read the transcript: {e}"))?;
+    Ok((convert_with_limit(&text, cut, None), size, mtime_ms))
+}
+
 /// Reads and converts the transcript of `conversation` saved for `root`.
 pub(crate) fn load(root: &Path, conversation: &str) -> Result<History, String> {
     let path = match locate_claude_transcript_in(&claude_config_dirs(), conversation, Some(root)) {
@@ -233,6 +276,25 @@ const REMOTE_READ_DEADLINE: std::time::Duration = std::time::Duration::from_secs
 /// [`MAX_READ_BYTES`], as a local read). An error is a reason to show; the
 /// resume itself goes on.
 pub(crate) fn load_remote(host: &str, dir: &str, conversation: &str) -> Result<RemoteLoad, String> {
+    load_remote_with_limit(host, dir, conversation, Some(MAX_LINES))
+}
+
+/// Reads and converts the remote transcript without the 4,000-line UI cap so
+/// full history can be persisted into the local SQLite index.
+pub(crate) fn load_remote_all(
+    host: &str,
+    dir: &str,
+    conversation: &str,
+) -> Result<RemoteLoad, String> {
+    load_remote_with_limit(host, dir, conversation, None)
+}
+
+fn load_remote_with_limit(
+    host: &str,
+    dir: &str,
+    conversation: &str,
+    max_lines: Option<usize>,
+) -> Result<RemoteLoad, String> {
     use super::ssh;
     if !ssh::is_uuid(conversation) {
         return Err("A conversation id is a UUID.".into());
@@ -263,7 +325,9 @@ pub(crate) fn load_remote(host: &str, dir: &str, conversation: &str) -> Result<R
         return Err("Couldn't read the transcript from the host.".into());
     }
     let (text, cut) = parse_remote_tail(&bytes, MAX_READ_BYTES)?;
-    Ok(RemoteLoad::Loaded(convert(&text, cut)))
+    Ok(RemoteLoad::Loaded(convert_with_limit(
+        &text, cut, max_lines,
+    )))
 }
 
 struct ExtractedPrompt {
@@ -378,6 +442,10 @@ fn timestamp_ms(entry: &Value) -> Option<u64> {
 /// Converts transcript text into timeline lines. Pure, so it is tested
 /// against real transcript shapes.
 pub(crate) fn convert(text: &str, cut: bool) -> History {
+    convert_with_limit(text, cut, Some(MAX_LINES))
+}
+
+fn convert_with_limit(text: &str, cut: bool, max_lines: Option<usize>) -> History {
     let mut out: Vec<String> = Vec::new();
     let mut turns: u32 = 0;
     let mut open = false;
@@ -458,9 +526,11 @@ pub(crate) fn convert(text: &str, cut: bool) -> History {
         close(&mut out, interrupted);
     }
     let mut truncated = cut;
-    if out.len() > MAX_LINES {
-        out.drain(..out.len() - MAX_LINES);
-        truncated = true;
+    if let Some(limit) = max_lines {
+        if out.len() > limit {
+            out.drain(..out.len() - limit);
+            truncated = true;
+        }
     }
     let mut lines = Vec::with_capacity(out.len() + 2);
     lines.push(wire::synthetic(

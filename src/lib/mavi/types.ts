@@ -312,3 +312,72 @@ export interface ThreadWorkSummary {
   readonly truncated?: boolean;
   readonly warnings?: readonly string[];
 }
+
+export interface HistoryPageRequest {
+  readonly conversationId: string;
+  readonly repoPath?: string;
+  readonly host?: string;
+  readonly dir?: string;
+  readonly fromTurn?: number;
+  readonly toTurn?: number;
+  readonly beforeSeq?: number;
+  readonly limit?: number;
+  readonly allowBackfill?: boolean;
+}
+
+export interface MaviHistoryPage {
+  readonly entries: MaviEntry[];
+  readonly totalTurns: number;
+  readonly minTurn: number | null;
+  readonly maxTurn: number | null;
+  readonly hasOlder: boolean;
+  readonly hasNewer: boolean;
+  readonly fromCache: boolean;
+  readonly backfilled: boolean;
+}
+
+export interface HistorySearchRequest {
+  readonly conversationId: string;
+  readonly repoPath?: string;
+  readonly host?: string;
+  readonly dir?: string;
+  readonly query: string;
+  readonly limit?: number;
+}
+
+export interface MaviHistorySearchHit {
+  readonly seq: number;
+  readonly turn: number;
+  readonly atMs: number;
+  readonly entryKind: string;
+  readonly snippet: string;
+  readonly rank: number;
+}
+
+export interface MaviHistorySearchResult {
+  readonly hits: MaviHistorySearchHit[];
+  readonly totalTurns: number;
+}
+
+export interface HistoryForgetRequest {
+  readonly conversationId: string;
+  readonly repoPath?: string;
+  readonly host?: string;
+  readonly dir?: string;
+}
+
+export interface ThreadHistoryMeta {
+  readonly totalTurns: number;
+  readonly minTurn: number | null;
+  readonly maxTurn: number | null;
+  readonly hasOlder: boolean;
+  readonly hasNewer: boolean;
+  readonly fromCache: boolean;
+  readonly backfilled: boolean;
+}
+
+export interface TranscriptRange {
+  readonly fromTurn?: number;
+  readonly toTurn?: number;
+}
+

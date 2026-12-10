@@ -189,6 +189,9 @@ struct Core {
     /// started itself (a background task reporting back), which never pass
     /// through `Working`. The notifier counts them (`super::alerts::step`).
     turn_ends: u64,
+    /// Live entries buffered before the agent emits `system/init` with its
+    /// `conversation_id`, flushed to the SQLite index once known.
+    pending_index: Vec<(String, u64)>,
 }
 
 /// Builds a fresh `Command` to re-establish a dropped SSH session, passing the
@@ -235,6 +238,7 @@ pub(crate) struct Session {
     /// offering, so the hub hears status changes in the order they happened.
     alert: Mutex<super::alerts::Tracker>,
     emit: Emit,
+    index: Option<super::index::IndexWriter>,
 }
 
 pub(crate) enum Msg {
@@ -279,7 +283,7 @@ impl Session {
         emit: Emit,
         history: super::history::History,
     ) -> Result<Arc<Session>, String> {
-        Self::spawn_with_reconnect(id, target, mode, model, command, emit, history, None)
+        Self::spawn_with_reconnect(id, target, mode, model, command, emit, history, None, None)
     }
 
     /// Starts `command` with an optional bounded auto-reconnect policy for
@@ -294,6 +298,7 @@ impl Session {
         emit: Emit,
         history: super::history::History,
         reconnect: Option<ReconnectPolicy>,
+        index: Option<super::index::IndexWriter>,
     ) -> Result<Arc<Session>, String> {
         let resumed = history.resumed.clone();
         command
@@ -356,9 +361,11 @@ impl Session {
                 reconnecting: false,
                 last_turn: None,
                 turn_ends: 0,
+                pending_index: Vec::new(),
             }),
             alert: Mutex::new(super::alerts::Tracker::default()),
             emit,
+            index,
         });
         // Earlier turns of a resumed conversation go first in the ring, so a
         // page replays them like any other lines, and the next turn continues
@@ -401,6 +408,7 @@ impl Session {
         config: crate::remote::codex_app_server::CodexLaunchConfig,
         emit: Emit,
         resumed: Option<String>,
+        index: Option<super::index::IndexWriter>,
     ) -> Result<Arc<Session>, String> {
         let (ctrl_tx, ctrl_rx) =
             tokio::sync::mpsc::unbounded_channel::<super::codex::BackendControl>();
@@ -413,12 +421,14 @@ impl Session {
             emit,
             resumed.clone(),
             ctrl_tx,
+            index,
         )?;
         super::codex::spawn_codex_driver(config, model, resumed, msg_tx, ctrl_rx)?;
         Ok(session)
     }
 
     /// Starts a Mavi session backed by `AcpClient` (`MaviBackend::Acp`).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_acp(
         id: String,
         target: MaviTarget,
@@ -427,6 +437,7 @@ impl Session {
         config: crate::acp::AcpLaunchConfig,
         cwd: String,
         emit: Emit,
+        index: Option<super::index::IndexWriter>,
     ) -> Result<Arc<Session>, String> {
         let (ctrl_tx, ctrl_rx) =
             tokio::sync::mpsc::unbounded_channel::<super::codex::BackendControl>();
@@ -439,6 +450,7 @@ impl Session {
             emit,
             None,
             ctrl_tx,
+            index,
         )?;
         super::codex::spawn_acp_driver(config, cwd, model, msg_tx, ctrl_rx)?;
         Ok(session)
@@ -454,6 +466,7 @@ impl Session {
         emit: Emit,
         resumed: Option<String>,
         ctrl_tx: tokio::sync::mpsc::UnboundedSender<super::codex::BackendControl>,
+        index: Option<super::index::IndexWriter>,
     ) -> Result<(Arc<Session>, mpsc::Sender<Msg>), String> {
         let now = now_ms();
         let session = Arc::new(Session {
@@ -497,9 +510,11 @@ impl Session {
                 reconnecting: false,
                 last_turn: None,
                 turn_ends: 0,
+                pending_index: Vec::new(),
             }),
             alert: Mutex::new(super::alerts::Tracker::default()),
             emit,
+            index,
         });
         let (tx, rx) = mpsc::channel::<Msg>();
         *session.events.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx.clone());
@@ -769,8 +784,51 @@ impl Session {
     }
 
     fn emit_entries(&self, entries: Vec<MaviEntry>) {
-        if !entries.is_empty() {
-            (self.emit)(EVENT, json!({"id": self.id, "entries": entries}));
+        if entries.is_empty() {
+            return;
+        }
+        self.mirror_to_index(&entries);
+        (self.emit)(EVENT, json!({"id": self.id, "entries": entries}));
+    }
+
+    /// Mirrors live kept entries into the local SQLite transcript index
+    /// asynchronously. Pre-init entries are buffered until `conversation_id`
+    /// arrives from `system/init` (or `resumed`).
+    fn mirror_to_index(&self, entries: &[MaviEntry]) {
+        let Some(writer) = &self.index else {
+            return;
+        };
+        let kept: Vec<(String, u64)> = entries
+            .iter()
+            .filter(|e| !e.line.contains("\"type\":\"stream_event\""))
+            .map(|e| (e.line.clone(), e.at_ms))
+            .collect();
+        if kept.is_empty() {
+            return;
+        }
+        let flush_batch = {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            let conv_id = core
+                .conversation_id
+                .clone()
+                .or_else(|| self.resumed.clone());
+            if let Some(id) = conv_id {
+                let mut batch = std::mem::take(&mut core.pending_index);
+                batch.extend(kept);
+                Some((id, batch))
+            } else {
+                const MAX_PENDING_INDEX: usize = 256;
+                for item in kept {
+                    if core.pending_index.len() >= MAX_PENDING_INDEX {
+                        core.pending_index.remove(0);
+                    }
+                    core.pending_index.push(item);
+                }
+                None
+            }
+        };
+        if let Some((conv_id, batch)) = flush_batch {
+            writer.append(conv_id, self.target.clone(), batch);
         }
     }
 
@@ -2226,6 +2284,7 @@ read hold
             emit,
             super::super::history::History::default(),
             Some(policy),
+            None,
         )
         .unwrap();
 
@@ -2306,6 +2365,7 @@ exit 255
             emit,
             super::super::history::History::default(),
             Some(policy),
+            None,
         )
         .unwrap();
         let switched = session.set_mode("inspect".into(), "plan").unwrap();
@@ -2359,6 +2419,7 @@ exit 255
             emit,
             super::super::history::History::default(),
             Some(policy),
+            None,
         )
         .unwrap();
         wait_for(&seen, |s| {
@@ -2400,6 +2461,7 @@ exit 255
             emit2,
             super::super::history::History::default(),
             Some(policy2),
+            None,
         )
         .unwrap();
         wait_for(&seen2, |s| {
@@ -2481,6 +2543,7 @@ exit 255
             emit,
             super::super::history::History::default(),
             Some(policy),
+            None,
         )
         .unwrap();
         assert!(
@@ -3270,6 +3333,7 @@ done
             Some("gpt-5-codex".into()),
             cfg,
             emit,
+            None,
             None,
         )
         .unwrap();
