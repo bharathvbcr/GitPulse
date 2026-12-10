@@ -1,4 +1,5 @@
 <script lang="ts">
+  import TextAreaField from "./TextAreaField.svelte";
   /**
    * The prompt box under an agent terminal (see `terminal/agentComposer.ts`).
    *
@@ -83,19 +84,19 @@
 
 <div class="shrink-0 px-2 pb-2 flex flex-col gap-1" data-testid="agent-composer">
   <div class="flex items-end gap-1.5">
-    <textarea
-      bind:this={field}
+    <TextAreaField
+      bind:textarea={field}
       bind:value={text}
-      rows="3"
-      class="gp-field-multi flex-1 min-w-0 text-xs font-mono resize-none leading-snug"
-      aria-label={label}
+      rows={3}
+      class="flex-1 min-w-0 text-xs font-mono resize-none leading-snug"
+      ariaLabel={label}
       placeholder={`${label}. Return sends, Shift+Return adds a line, Escape goes back to the session.`}
-      spellcheck="true"
+      spellcheck={true}
       {disabled}
-      data-testid="agent-composer-input"
+      testId="agent-composer-input"
       oninput={() => { if (note?.tone === "error") note = null; }}
       onkeydown={onKeydown}
-    ></textarea>
+    />
     <button
       type="button"
       class="gp-btn shrink-0 flex items-center gap-1"

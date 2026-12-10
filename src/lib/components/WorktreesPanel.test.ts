@@ -398,7 +398,7 @@ describe("WorktreesPanel DevMap seeding and sparse-cone provisioning", () => {
     expect(source).toContain("let sparsePathsInput = $state(\"\");");
     expect(source).toContain("Seed the code map index (copy-on-write clone, then built here)");
     expect(source).toContain("Link to the main code map instead of copying it (Waylode only)");
-    expect(source).toContain('aria-label="Sparse checkout paths"');
+    expect(source).toContain('label="Sparse checkout paths"');
     expect(source).toContain("seedDevmap,");
     expect(source).toContain("zeroCopyDevmap,");
     expect(source).toContain("sparsePaths: sparsePaths.length > 0 ? sparsePaths : null,");

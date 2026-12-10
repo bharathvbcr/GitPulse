@@ -1,4 +1,5 @@
 <script lang="ts">
+  import SelectField from "../SelectField.svelte";
   import { untrack } from "svelte";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { pulseStore } from "../../pulse/pulseStore";
@@ -476,12 +477,12 @@
         <div class="flex items-center justify-between gap-3 flex-wrap">
           <label class="text-meta text-textMuted flex items-center gap-2">
             <span>Author scope</span>
-            <select class="gp-select" bind:value={authorFilter}>
+            <SelectField ariaLabel="Author scope" bind:value={authorFilter}>
               <option value="all">All contributors (every local and remote branch)</option>
               {#each authors as [email, name] (email)}
                 <option value={email}>{name} &lt;{email}&gt;</option>
               {/each}
-            </select>
+            </SelectField>
           </label>
           {#if locState.status === "partial"}
             <span class="text-meta text-warn">LOC is a partial language scan, not a complete count.</span>

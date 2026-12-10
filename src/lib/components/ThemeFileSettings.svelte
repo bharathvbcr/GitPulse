@@ -1,4 +1,5 @@
 <script lang="ts">
+  import TextField from "./TextField.svelte";
   import { Check, Copy, Download, FileUp, Save, X } from "@lucide/svelte";
   import { interfaceStore } from "../stores/interfaceStore";
   import { themeStore } from "../stores/themeStore";
@@ -202,12 +203,11 @@
     onchange={onPick}
   />
   <div class="flex flex-wrap items-center gap-2">
-    <input
-      type="text"
-      class="gp-field min-w-0 flex-1"
+    <TextField
+      class="min-w-0 flex-1"
       bind:value={name}
-      maxlength="64"
-      aria-label="Theme name"
+      maxlength={64}
+      ariaLabel="Theme name"
       placeholder="Theme name"
       data-save-theme-name
     />

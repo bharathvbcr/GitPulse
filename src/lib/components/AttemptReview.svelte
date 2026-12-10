@@ -1,4 +1,5 @@
 <script lang="ts">
+  import TextAreaField from "./TextAreaField.svelte";
   import { onDestroy } from "svelte";
   import type { TaskRun } from "../workbench/client";
   import { describeFailure } from "../ui/copy/describeFailure";
@@ -93,7 +94,13 @@
     <Toggle checked={view.gate_on === true} disabled={busy || view.gate_on === null} label="Require a review before agent runs are merged in this repository" onchange={(next) => void toggle(next)} />
     {#if view.gate_error}<div class="gp-notice" data-tone="unknown" role="alert">Couldn't check whether reviews are required, so merges of agent runs are refused. {view.gate_error}</div>{/if}
     {#if undecided}
-      <textarea class="gp-field gp-field-multi w-full" rows="2" aria-label="Review note" placeholder="Note (required to merge without review)" bind:value={note}></textarea>
+      <TextAreaField
+        class="w-full"
+        rows={2}
+        ariaLabel="Review note"
+        placeholder="Note (required to merge without review)"
+        bind:value={note}
+      />
       <div class="actions flex flex-wrap items-center gap-2">
         <button class="gp-btn" data-variant="primary" type="button" onclick={() => decide("approve")} disabled={busy} title="Approves exactly this commit range. A later commit needs a new review.">Approve for merge</button>
         <button class="gp-btn" type="button" onclick={() => decide("request_changes")} disabled={busy}>Request changes</button>

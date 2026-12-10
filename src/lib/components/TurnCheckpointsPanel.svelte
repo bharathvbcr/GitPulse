@@ -1,4 +1,5 @@
 <script lang="ts">
+  import TextField from "./TextField.svelte";
   import { ArrowLeft, Filter, History, RefreshCw, ShieldAlert } from "@lucide/svelte";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { describeError } from "../ui/copy/describeFailure";
@@ -246,11 +247,11 @@
   {:else}
     <div class="shrink-0 flex items-center gap-1 px-2 py-1.5">
       <Filter size={11} class="shrink-0 text-textMuted" />
-      <input
+      <TextField
+        unstyled
         bind:value={query}
-        type="text"
         placeholder="Filter turns…"
-        aria-label="Filter turn checkpoints"
+        ariaLabel="Filter turn checkpoints"
         class="flex-1 min-w-0 bg-transparent text-micro text-text outline-none placeholder:text-textMuted"
       />
       <button

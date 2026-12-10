@@ -605,7 +605,8 @@ describe("RepoMapPanel navigator tree", () => {
 
   it("filters through the same visibility function the keyboard uses, with a real field class", () => {
     expect(source).toContain("visibleAreaRows(areaRows, collapsed, treeFilter)");
-    expect(nav).toContain('class="gp-field w-full"');
+    expect(nav).toContain("<TextField");
+    expect(nav).toContain('class="w-full"');
     expect(nav).toContain("bind:value={treeFilter}");
     expect(template).not.toContain("gp-input");
   });

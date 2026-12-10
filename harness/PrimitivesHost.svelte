@@ -3,6 +3,10 @@
   import Checkbox from "../src/lib/components/Checkbox.svelte";
   import Slider from "../src/lib/components/Slider.svelte";
   import Dialog from "../src/lib/components/Dialog.svelte";
+  import TextField from "../src/lib/components/TextField.svelte";
+  import SelectField from "../src/lib/components/SelectField.svelte";
+  import NumberField from "../src/lib/components/NumberField.svelte";
+  import TextAreaField from "../src/lib/components/TextAreaField.svelte";
 
   /**
    * The shared primitives with nothing around them, so each check drives one
@@ -26,6 +30,10 @@
   let sheet = $state(false);
   let locked = $state(false);
   let closes = $state(0);
+  let textVal = $state("main");
+  let selectVal = $state("shell");
+  let numVal = $state(5000);
+  let areaVal = $state("Initial note");
 </script>
 
 <div class="flex w-96 flex-col gap-4 p-6">
@@ -57,6 +65,43 @@
   </div>
   <div data-testid="slider">
     <Slider label="Level" min={0} max={100} step={5} bind:value={level} format={(n) => `${n}%`} oninput={() => (inputs += 1)} />
+  </div>
+  <div data-testid="form-primitives" class="flex flex-col gap-3">
+    <TextField
+      label="Worktree path"
+      requirement="required"
+      description="Absolute directory path on disk"
+      testId="prim-text-field"
+      bind:value={textVal}
+    />
+    <SelectField
+      label="Default new tab"
+      requirement="optional"
+      description="Used when opening a new terminal"
+      testId="prim-select-field"
+      bind:value={selectVal}
+      options={[
+        { value: "shell", label: "Shell" },
+        { value: "claude", label: "Claude" },
+      ]}
+    />
+    <NumberField
+      label="Shell scrollback"
+      description="Lines kept per shell tab"
+      min={500}
+      max={50000}
+      step={100}
+      testId="prim-number-field"
+      bind:value={numVal}
+    />
+    <TextAreaField
+      label="Release notes"
+      description="Markdown is supported"
+      error="Too short"
+      rows={3}
+      testId="prim-textarea-field"
+      bind:value={areaVal}
+    />
   </div>
   <div class="flex gap-2">
     <button type="button" id="open-md" class="gp-btn" onclick={() => (md = true)}>Open md</button>

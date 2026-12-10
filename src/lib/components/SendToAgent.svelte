@@ -1,4 +1,5 @@
 <script lang="ts">
+  import TextAreaField from "./TextAreaField.svelte";
   /**
    * "Send to agent": a CI result, or a person's note, back into the agent that
    * pushed the branch.
@@ -193,16 +194,16 @@
     <section class="panel gp-card" aria-label="Send a message to the agent" data-testid="send-to-agent-panel">
       <label class="note">
         <span>{signal ? "Add a note (optional)" : "Message"}</span>
-        <textarea
-          class="gp-field gp-field-multi"
-          rows="3"
+        <TextAreaField
+          ariaLabel="send to agent note"
+          rows={3}
           maxlength={AGENT_NOTE_MAX_CHARS}
           bind:value={note}
           oninput={edited}
           onkeydown={onNoteKeydown}
-          data-testid="send-to-agent-note"
+          testId="send-to-agent-note"
           placeholder={signal ? "Anything to add for the agent" : "What should the agent hear?"}
-        ></textarea>
+        />
       </label>
       {#if maybeDelivered}
         <div class="gp-notice" data-tone="warn" role="note" data-testid="send-to-agent-edit-warning">
@@ -276,7 +277,7 @@
   .open{align-self:flex-start}
   .panel{display:flex;flex-direction:column;gap:10px;padding:14px 16px;font-size:var(--text-xs)}
   .note{display:flex;flex-direction:column;gap:4px;color:rgb(var(--c-text-muted))}
-  textarea{min-width:0;width:100%;font:inherit}
+  .panel :global(textarea){min-width:0;width:100%;font:inherit}
   .preview-frame{min-width:0;border:1px solid var(--gp-edge);border-radius:var(--gp-r-sm);overflow:hidden;background:var(--mac-fill-bg,rgb(var(--c-bg)))}
   .preview-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 8px;background:rgb(var(--c-surface) / 0.65)}
   .caption{margin:0;color:rgb(var(--c-text-muted));font-size:var(--text-meta)}

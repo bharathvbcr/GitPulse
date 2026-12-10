@@ -1,4 +1,5 @@
 <script lang="ts">
+  import TextField from "./TextField.svelte";
   /**
    * Names a branch for the work in progress with the selected model (a local
    * server, or Claude through Manvi), beside the
@@ -79,10 +80,10 @@
         <span>{isSuggesting ? "Thinking…" : "Suggest a name"}</span>
       </button>
       {#if branchSuggestion}
-        <input
+        <TextField
           bind:value={branchSuggestion}
-          aria-label="Suggested branch name"
-          class="gp-field flex-1 min-w-0 font-mono"
+          ariaLabel="Suggested branch name"
+          class="flex-1 min-w-0 font-mono"
           onkeydown={(event) => {
             // Inside the worktree form, Enter would submit it; the buttons are the explicit choices.
             if (event.key === "Enter") event.preventDefault();

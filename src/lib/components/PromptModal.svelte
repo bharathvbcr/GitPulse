@@ -1,4 +1,5 @@
 <script lang="ts">
+  import TextField from "./TextField.svelte";
   import { tick } from "svelte";
   import { fade, scale } from "svelte/transition";
   import { backdropFade, backdropFadeOut, cardScale } from "../ui/transitions";
@@ -93,13 +94,13 @@
         {/if}
 
         {#if !isConfirm}
-          <input
-            bind:this={inputEl}
+          <TextField
+            ariaLabel={options.title}
+            bind:input={inputEl}
             bind:value
-            type="text"
             placeholder={options.mode === "text" ? options.placeholder ?? "" : ""}
-            class="gp-field w-full"
-            aria-invalid={problem ? "true" : undefined}
+            class="w-full"
+            invalid={Boolean(problem)}
             oninput={() => {
               typed = true;
               promptError.set(null);

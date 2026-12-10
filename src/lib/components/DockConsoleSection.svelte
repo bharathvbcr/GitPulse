@@ -12,6 +12,8 @@
 </script>
 
 <script lang="ts">
+  import SelectField from "./SelectField.svelte";
+  import TextField from "./TextField.svelte";
   import { tick, untrack } from "svelte";
   import {
     AlertCircle,
@@ -628,12 +630,11 @@
             class="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted"
             aria-hidden="true"
           />
-          <input
-            type="text"
-            class="gp-field w-full pl-7! pr-7!"
-            data-size="sm"
-            data-testid="dock-console-suggestions-search"
-            aria-label="Search suggestions"
+          <TextField
+            class="w-full pl-7! pr-7!"
+            size="sm"
+            testId="dock-console-suggestions-search"
+            ariaLabel="Search suggestions"
             placeholder="Search commands, scripts, or reasons…"
             bind:value={suggestionQuery}
           />
@@ -1139,8 +1140,9 @@
   <div class="flex items-center gap-2">
     <div class="flex-1 flex items-center gap-2 px-3 py-1.5 rounded-xl bg-background border border-border focus-within:border-(--field-focus-edge) transition-colors font-mono min-w-0">
       <span class="text-accent font-semibold select-none">$</span>
-      <input
-        bind:this={inputEl}
+      <TextField
+        unstyled
+        bind:input={inputEl}
         bind:value={commandInput}
         oninput={handleInput}
         onfocus={() => {
@@ -1151,8 +1153,7 @@
           inputFocused = false;
         }}
         onkeydown={handleKeyDown}
-        type="text"
-        aria-label="Console command"
+        ariaLabel="Console command"
         placeholder="Enter command (e.g. git status, cargo check)…"
         disabled={running}
         class="flex-1 min-w-0 bg-transparent text-xs text-textPrimary placeholder:text-faint focus:outline-hidden disabled:opacity-50"
@@ -1181,18 +1182,18 @@
       {/if}
     </div>
 
-    <select
-      aria-label="Command timeout"
-      data-testid="dock-console-timeout"
+    <SelectField
+      ariaLabel="Command timeout"
+      testId="dock-console-timeout"
       bind:value={selectedTimeoutSecs}
       disabled={running}
-      class="gp-select shrink-0"
-      data-size="sm"
+      class="shrink-0"
+      size="sm"
     >
       {#each TIMEOUT_OPTIONS as opt (opt.value)}
         <option value={opt.value}>{opt.label}</option>
       {/each}
-    </select>
+    </SelectField>
 
     <button
       type="button"

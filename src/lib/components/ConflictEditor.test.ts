@@ -291,7 +291,7 @@ describe("ConflictEditor custom draft lifecycle", () => {
   });
 
   it("locks every resolution mutator until writing and staging have both settled", () => {
-    expect(openingTagContaining("select", "bind:value={selectedFile}"))
+    expect(openingTagContaining("SelectField", "bind:value={selectedFile}"))
       .toContain("disabled={isSaving}");
     for (const label of [
       "Accept all current (ours)",
@@ -303,7 +303,7 @@ describe("ConflictEditor custom draft lifecycle", () => {
     const comparison = readFileSync(new URL("./ConflictComparison.svelte", import.meta.url), "utf8");
     expect(comparison).toContain("<button {disabled} aria-pressed={chunk.resolution === accept}");
     expect(comparison).toContain("<button {disabled} aria-pressed={chunk.resolution === both}");
-    expect(openingTagContaining("textarea", "Type the exact content this conflict"))
+    expect(openingTagContaining("TextAreaField", "Type the exact content this conflict"))
       .toContain("disabled={isSaving}");
 
     const save = source.slice(
@@ -347,14 +347,14 @@ describe("ConflictEditor materials", () => {
     expect(menu).not.toMatch(/(?:^|;)\s*background(?:-color)?:\s*rgb\(\s*var\(--c-/);
     // The custom resolution box is the shared multi-line field; its macOS glass
     // fill comes from the same owner rule as the select below.
-    expect(source).toMatch(/<textarea class="gp-field-multi"/);
-    const box = source.match(/\btextarea \{([^}]*)\}/)?.[1] ?? "";
+    expect(source).toMatch(/<TextAreaField\b/);
+    const box = source.match(/:global\(textarea\) \{([^}]*)\}/)?.[1] ?? "";
     expect(box).not.toMatch(/background(?:-color)?:|border(?:-radius)?:/);
     expect(appCss).toMatch(/html\.macos :where\([^)]*\.gp-field-multi[^)]*\) \{\s*background-color: var\(--mac-fill-bg\);/);
     // The mobile file picker is the shared select, which takes the macOS glass
     // fill from its owner in app.css rather than an opaque scoped background.
-    expect(source).toContain('class="gp-select mobile-file-select"');
-    const picker = source.match(/\.mobile-file-select \{([^}]*)\}/g)?.join(" ") ?? "";
+    expect(source).toContain('class="mobile-file-select"');
+    const picker = source.match(/:global\(\.mobile-file-select\) \{([^}]*)\}/g)?.join(" ") ?? "";
     expect(picker).not.toMatch(/background(?:-color)?:/);
     expect(appCss).toMatch(/html\.macos :where\([^)]*\.gp-select[^)]*\) \{\s*background-color: var\(--mac-fill-bg\);/);
   });

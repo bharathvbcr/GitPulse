@@ -521,7 +521,7 @@ describe("AgentsView F11 attention UX and SSR rendering", () => {
   });
 
   it("wires search keyboard shortcuts, Columns popover, empty search recovery, and Enter primary action in AgentsView", () => {
-    expect(source).toContain('data-testid="agents-search"');
+    expect(source).toContain('testId="agents-search"');
     expect(source).toContain('placeholder="Search agents, repositories, branches…"');
     expect(source).toContain('aria-label="Clear search"');
     expect(source).toContain('event.key !== "/"');

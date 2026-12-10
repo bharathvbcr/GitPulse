@@ -1,4 +1,6 @@
 <script lang="ts">
+  import NumberField from "./NumberField.svelte";
+  import SelectField from "./SelectField.svelte";
   /**
    * One of the two disk guards beyond the level: how soon the disk is
    * projected to fill ("fill") and the free space a coverage build needs
@@ -108,10 +110,12 @@
 <div class="space-y-1.5 text-meta" data-testid={`host-load-guard-${guard}`}>
   <div class="flex items-center gap-2">
     <label class="text-textPrimary flex-1 min-w-0" for={`gp-host-load-guard-${guard}`}>{spec.label}</label>
-    <select
+    <SelectField
+      ariaLabel={spec.label}
       id={`gp-host-load-guard-${guard}`}
-      class="gp-select text-meta" data-size="sm"
-      data-testid={`host-load-guard-${guard}-mode`}
+      class="text-meta"
+      size="sm"
+      testId={`host-load-guard-${guard}-mode`}
       disabled={busy || !settings || !settings.enabled}
       value={stored?.mode ?? "off"}
       onchange={(event) => chooseMode(event.currentTarget)}
@@ -119,7 +123,7 @@
       {#each ["off", "shed", "refuse"] as const as mode (mode)}
         <option value={mode}>{guard === "coverage" && mode === "shed" ? "Say so, never refuse" : MODE_LABELS[mode]}</option>
       {/each}
-    </select>
+    </SelectField>
   </div>
   <p class="text-textMuted text-micro leading-snug">{spec.description}</p>
   {#if fillState}
@@ -130,13 +134,14 @@
       {#each fields as { field, label, unit, step } (field)}
         <label class="flex items-center gap-1.5 text-textMuted text-micro">
           <span class={field === "severe_within_min" && stored.mode !== "refuse" ? "opacity-50" : ""}>{label}</span>
-          <input
-            type="number"
+          <NumberField
+            ariaLabel={label}
             inputmode="decimal"
             min="0"
             {step}
-            class="gp-field text-meta w-24 text-right" data-size="sm"
-            data-testid={`host-load-guard-${guard}-${field}`}
+            class="text-meta w-24 text-right"
+            size="sm"
+            testId={`host-load-guard-${guard}-${field}`}
             disabled={busy || !settings?.enabled || (field === "severe_within_min" && stored.mode !== "refuse")}
             value={(stored as unknown as Record<Field, number>)[field]}
             onchange={(event) => chooseNumber(event.currentTarget, field)}

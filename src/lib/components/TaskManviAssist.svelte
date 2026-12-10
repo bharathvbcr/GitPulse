@@ -1,4 +1,6 @@
 <script lang="ts">
+  import SelectField from "./SelectField.svelte";
+  import TextAreaField from "./TextAreaField.svelte";
   /**
    * One Manvi section for the task sheet and Quick Enhance.
    * Model choice lives in Local model servers; this surface only summarizes it.
@@ -730,11 +732,11 @@
     </div>
     <label class="notes-label">
       <span class="sr-only">{compose ? "What do you need?" : "Improve this task"}</span>
-      <textarea
-        class="gp-field-multi"
+      <TextAreaField
+        ariaLabel="Paste a rough idea, reproduction steps, or what you already know."
         value={notes}
-        maxlength="65536"
-        rows="4"
+        maxlength={65536}
+        rows={4}
         placeholder="Paste a rough idea, reproduction steps, or what you already know."
         disabled={disabled || acting}
         oninput={(event) => onNotes(event.currentTarget.value)}
@@ -745,7 +747,7 @@
             void generate();
           }
         }}
-      ></textarea>
+      />
     </label>
     <!-- What the notes will write, drawn by the sheet, which owns the save.
          It sits under the box it describes, above the model controls. -->
@@ -843,9 +845,9 @@
     <div class="history-row">
       <label class="history-label">
         <span class="sr-only">Suggestion</span>
-        <select
-          class="gp-select"
-          data-testid="task-assist-history"
+        <SelectField
+          ariaLabel="Suggestion"
+          testId="task-assist-history"
           value={selectedId}
           disabled={controlsLocked || (!entries.length && !selectedId)}
           title={controlsLocked
@@ -853,7 +855,7 @@
             : proposal
               ? $timestampFormat.title(proposal.created_at)
               : ""}
-          aria-describedby="assist-history-count-{uid}"
+          ariaDescribedBy="assist-history-count-{uid}"
           onchange={(event) => void pick(event.currentTarget.value)}
         >
           {#if historyLoading && !entries.length}
@@ -864,7 +866,7 @@
           {#each historyOptions as option (option.id)}
             <option value={option.id}>{option.label}</option>
           {/each}
-        </select>
+        </SelectField>
       </label>
       <button type="button" class="gp-btn" disabled={historyLoading || controlsLocked} onclick={() => history()}>Refresh</button>
       <!-- An `<option>` cannot be a button, so paging is a sibling. The count
@@ -911,7 +913,13 @@
                 {#if proposal.edited_fields.includes(field)}<small>Original suggestion</small><pre>{proposal.original_proposed?.[field]}</pre>{/if}
                 <small>{proposal.edited_fields.includes(field) ? "Edited suggestion" : "Suggestion"}</small>
                 <pre class="suggestion">{proposal.proposed[field]}</pre>
-                {#if editing}<label oninput={(event) => event.stopPropagation()} onchange={(event) => event.stopPropagation()}>Revised {field}<textarea class="gp-field-multi" bind:value={revisionDraft[field]} rows={field === "title" ? 2 : 5} maxlength={field === "title" ? 300 : 65536} disabled={acting || lockedFields.includes(field)}></textarea></label>{/if}
+                {#if editing}<label oninput={(event) => event.stopPropagation()} onchange={(event) => event.stopPropagation()}>Revised {field}<TextAreaField
+                  ariaLabel="Revised"
+                  bind:value={revisionDraft[field]}
+                  rows={field === "title" ? 2 : 5}
+                  maxlength={field === "title" ? 300 : 65536}
+                  disabled={acting || lockedFields.includes(field)}
+                /></label>{/if}
               </div>
             {/each}
           {/if}
@@ -956,7 +964,7 @@
   .assist-hint,.meta{margin:4px 0 0;font-size:var(--text-meta);color:rgb(var(--c-text-muted));line-height:1.45}
   .notes-label{display:block;margin:8px 0}
   pre{width:100%;padding:8px;border:1px solid var(--gp-edge);border-radius:var(--gp-r-sm);background:rgb(var(--c-bg) / 0.6);color:inherit;min-width:0}
-  textarea{resize:vertical;width:100%;min-width:0}
+  .manvi-assist :global(textarea){resize:vertical;width:100%;min-width:0}
   .field-picks{margin:0 0 8px}
   .engine-picks{margin:0 0 8px}
   .engine-badge{margin-left:5px;font-size:var(--text-micro);opacity:.75}
@@ -971,7 +979,7 @@
   /* The picker takes the row's slack so a long label ellipsises rather than
      pushing Refresh and Load more onto their own line. */
   .history-label{flex:1;min-width:8rem;margin:0}
-  .history-label select{width:100%}
+  .history-label :global(select){width:100%}
   .field-review{margin:12px 0}
   .check{margin:0}
   .advanced-hidden{display:none}

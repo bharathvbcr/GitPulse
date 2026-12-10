@@ -1,4 +1,6 @@
 <script lang="ts">
+  import TextAreaField from "./TextAreaField.svelte";
+  import TextField from "./TextField.svelte";
   import { onMount, untrack, type Snippet } from "svelte";
   import { AlertTriangle, Bug, CheckCircle2, ListPlus, LoaderCircle, RefreshCw } from "@lucide/svelte";
   import { bindForegroundChanges } from "../runtime/foreground";
@@ -367,16 +369,27 @@
 
   {#if reportOpen}
     <div class="gp-card mb-3 space-y-2 p-3">
-      <input class="gp-field w-full" maxlength="256" placeholder="Issue title" aria-label="Issue title" bind:value={issueTitle} />
-      <textarea
-        class="gp-field gp-field-multi min-h-20 w-full"
-        maxlength="65536"
+      <TextField
+        class="w-full"
+        maxlength={256}
+        placeholder="Issue title"
+        ariaLabel="Issue title"
+        bind:value={issueTitle}
+      />
+      <TextAreaField
+        class="min-h-20 w-full"
+        maxlength={65536}
         placeholder="What happened, what you expected, and how to reproduce it"
-        aria-label="Issue description"
+        ariaLabel="Issue description"
         bind:value={issueBody}
-      ></textarea>
+      />
       <div class="flex gap-2">
-        <input class="gp-field min-w-0 flex-1" placeholder="Labels, comma-separated" aria-label="Issue labels" bind:value={issueLabels} />
+        <TextField
+          class="min-w-0 flex-1"
+          placeholder="Labels, comma-separated"
+          ariaLabel="Issue labels"
+          bind:value={issueLabels}
+        />
         <button type="button" class="gp-btn" data-variant="primary" onclick={reportIssue} disabled={!issueTitle.trim() || working}>
           {#if reporting}<LoaderCircle size={13} class="animate-spin" />{:else}<Bug size={13} />{/if} Report issue
         </button>

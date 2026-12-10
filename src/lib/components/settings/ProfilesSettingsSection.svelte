@@ -1,4 +1,6 @@
 <script lang="ts">
+  import TextAreaField from "../TextAreaField.svelte";
+  import TextField from "../TextField.svelte";
   import { Download, Upload, Check } from "@lucide/svelte";
   import { interfaceStore } from "../../stores/interfaceStore";
   import { featureStore } from "../../features/featureStore";
@@ -132,12 +134,12 @@
   <section class="gp-card p-4 flex flex-col gap-3">
     <h3 class="gp-label">Portable Profile Export &amp; Import</h3>
     <div class="flex flex-wrap items-center gap-2">
-      <input
-        type="text"
+      <TextField
+        ariaLabel="Profile name"
         bind:value={profileName}
         placeholder="Profile name"
-        class="gp-field text-xs w-44"
-        data-size="sm"
+        class="text-xs w-44"
+        size="sm"
       />
       <button type="button" class="gp-btn" data-size="sm" onclick={exportProfile}>
         <Download size={12} />
@@ -150,20 +152,22 @@
     </div>
 
     {#if exportedJson}
-      <textarea
+      <TextAreaField
+        label="Exported profile JSON"
         readonly
         value={exportedJson}
         rows={6}
-        class="w-full rounded-lg border border-edge bg-background/60 p-2 font-mono text-micro text-textPrimary"
-      ></textarea>
+        class="w-full font-mono text-micro"
+      />
     {/if}
 
-    <textarea
+    <TextAreaField
+      label="Import profile JSON"
       bind:value={importJson}
       rows={4}
       placeholder="Paste waylode-profile/1 or waylode-tools-export/1 JSON to import…"
-      class="w-full rounded-lg border border-edge bg-background/60 p-2 font-mono text-micro text-textPrimary"
-    ></textarea>
+      class="w-full font-mono text-micro"
+    />
     <div class="flex items-center gap-2">
       <button
         type="button"

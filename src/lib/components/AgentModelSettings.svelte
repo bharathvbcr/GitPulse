@@ -1,4 +1,6 @@
 <script lang="ts">
+  import SelectField from "./SelectField.svelte";
+  import TextField from "./TextField.svelte";
   /**
    * Which model each agent CLI starts with when GitPulse starts it in a
    * terminal — a task terminal attempt and a new agent tab alike.
@@ -214,10 +216,12 @@
       {@const id = `${prefix}-${row.kind}-${field}`}
       <label for={id} class="text-micro text-textMuted">{FIELD_LABELS[field]}</label>
       {#if field === "effort"}
-        <select
+        <SelectField
+          ariaLabel={FIELD_LABELS[field]}
           {id}
-          class="gp-select text-meta min-w-0" data-size="sm"
-          data-testid={id}
+          class="text-meta min-w-0"
+          size="sm"
+          testId={id}
           disabled={busy}
           value={choice.effort ?? ""}
           onchange={(event) => void commit(row.kind, field, event.currentTarget, slot)}
@@ -226,16 +230,17 @@
           {#each view.effortLevels as level (level)}
             <option value={level}>{level}</option>
           {/each}
-        </select>
+        </SelectField>
       {:else}
         {@const suggestions = suggestionsFor(row.kind, field)}
-        <input
+        <TextField
+          ariaLabel={FIELD_LABELS[field]}
           {id}
-          type="text"
-          spellcheck="false"
+          spellcheck={false}
           autocomplete="off"
-          class="gp-field text-meta min-w-0 font-mono" data-size="sm"
-          data-testid={id}
+          class="text-meta min-w-0 font-mono"
+          size="sm"
+          testId={id}
           disabled={busy}
           placeholder={inherits
             ? "Same as above"

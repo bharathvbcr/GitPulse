@@ -1,6 +1,6 @@
 import { execFile, spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { constants, tmpdir } from "node:os";
 import path from "node:path";
@@ -11,6 +11,9 @@ import { createServer } from "vite";
 const run = promisify(execFile);
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 export const BROWSER_HARNESSES = Object.freeze(["diagnostics", "devmap", "pull-requests", "search", "conflicts", "uncommitted", "diff-history", "sidebar-graph", "reflog", "coverage", "health", "blame", "branches", "hygiene", "palette", "status", "tasks", "task-materials", "task-runs", "onboarding", "firebase", "delivery", "terminal", "impact", "secrets", "markdown", "html-preview", "svg-preview", "repo-tabs", "scroll-cue", "agent-composer", "agents", "agent-capacity", "repo-churn", "diff", "file-tree", "file-viewer", "github-panel", "fleet", "tab-switch", "send-to-agent", "frame-rate", "mutation-routing", "browser-session", "primitives", "settings", "appearance", "hidden-pane", "overview"]);
+
+/** Runtime axe-core form-control label rules enforced on every browser harness verdict. */
+export const AXE_LABEL_RULES = Object.freeze(["label", "select-name", "aria-input-field-name"]);
 
 /**
  * How long one page may take, from server start to verdict.
@@ -493,7 +496,13 @@ async function runHarness(harness, engine, nativeBinary = null, sharedViteCacheD
   /** When the server finished starting, for the timing line. */
   let listening = "";
   /** @type {import('vite').Plugin} */
-  const receiver = { name: "gitpulse-browser-verdict" };
+  const receiver = {
+    name: "gitpulse-browser-verdict",
+    transformIndexHtml(html) {
+      const axeHook = `<script src="/__gp_axe.js"></script><script>(function(){var rules=${JSON.stringify([...AXE_LABEL_RULES])};var origFetch=window.fetch.bind(window);window.fetch=async function(input,init){var url=typeof input==="string"?input:(input&&typeof input==="object"&&"url"in input?input.url:"");if(url&&url.indexOf("/__gp_result/")!==-1&&init&&String(init.method||"GET").toUpperCase()==="POST"){try{var raw=document.documentElement.getAttribute("data-gp-result");if(raw){var data=JSON.parse(decodeURIComponent(raw));if(data&&Array.isArray(data.results)){var axeRow;if(window.axe&&typeof window.axe.run==="function"){var res=await window.axe.run(document,{runOnly:{type:"rule",values:rules}});var viols=res.violations.map(function(v){return{id:v.id,help:v.help,nodes:v.nodes.map(function(n){return n.target.join(" ")+" ("+n.html.slice(0,120)+")";})};});axeRow={name:"axe-core label audit ("+rules.join(", ")+")",pass:viols.length===0,violations:viols.length?viols:undefined};}else{axeRow={name:"axe-core label audit ("+rules.join(", ")+")",pass:false,detail:"window.axe not loaded"};}data.results.push(axeRow);document.documentElement.setAttribute("data-gp-result",encodeURIComponent(JSON.stringify(data)));init=Object.assign({},init,{body:document.documentElement.outerHTML});}}}catch(err){console.error("axe-core verdict hook failed:",err);}}return origFetch(input,init);};})();</script>`;
+      return html.includes("</head>") ? html.replace("</head>", `${axeHook}</head>`) : `${axeHook}${html}`;
+    },
+  };
   /** @type {(err: Error) => void} */
   let rejectCompleted = () => {};
   const startDeadline = () => {
@@ -507,6 +516,11 @@ async function runHarness(harness, engine, nativeBinary = null, sharedViteCacheD
     rejectCompleted = reject;
     if (engine !== "webview") startDeadline();
     receiver.configureServer = (server) => {
+      const axeSource = readFileSync(path.join(REPO_ROOT, "node_modules/axe-core/axe.min.js"), "utf8");
+      server.middlewares.use("/__gp_axe.js", (_request, response) => {
+        response.setHeader("Content-Type", "application/javascript; charset=utf-8");
+        response.end(axeSource);
+      });
       server.middlewares.use((request, _response, next) => { requests++; lastRequest = request.url ?? "unknown"; next(); });
       server.middlewares.use(reportPath.replace("/__gp_result/", "/__gp_progress/"), (request, response) => {
         let body = "";

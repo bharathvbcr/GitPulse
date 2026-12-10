@@ -1,4 +1,5 @@
 <script lang="ts">
+  import TextField from "./TextField.svelte";
   import { AlertTriangle, LoaderCircle, Rocket, Tag } from "@lucide/svelte";
   import { describeFailure } from "../ui/copy/describeFailure";
   import { ipcErrorKind } from "../ipc/invoke";
@@ -172,14 +173,21 @@
         <span class="font-mono">{$repoStore.defaultBranch ?? "unknown"}</span>,
         {uncommitted === 0 ? "no uncommitted files" : `${uncommitted} uncommitted file${uncommitted === 1 ? "" : "s"}`}.
       </p>
-      <input
-        class="gp-field w-full font-mono"
+      <TextField
+        class="w-full font-mono"
         placeholder="v1.2.3"
-        aria-label="Release tag"
+        ariaLabel="Release tag"
         value={releaseTag}
         oninput={(event) => editTag(event.currentTarget.value)}
       />
-      <input class="gp-field w-full" maxlength="4096" placeholder="Release message" aria-label="Release message" bind:value={releaseMessage} oninput={() => (messageEdited = true)} />
+      <TextField
+        class="w-full"
+        maxlength={4096}
+        placeholder="Release message"
+        ariaLabel="Release message"
+        bind:value={releaseMessage}
+        oninput={() => (messageEdited = true)}
+      />
       <div class="rounded-lg bg-surfaceHover p-2">
         <Checkbox
           checked={releaseConfirmed}

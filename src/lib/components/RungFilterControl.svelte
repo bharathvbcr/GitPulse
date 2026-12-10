@@ -1,4 +1,5 @@
 <script lang="ts">
+  import SelectField from "./SelectField.svelte";
   /**
    * min_rung control + RungHistogram "what you did not see" line (A4).
    *
@@ -46,16 +47,16 @@
     title={histLine ?? undefined}
   >
     <span class="shrink-0">Min confidence</span>
-    <select
-      class="gp-select font-mono"
-      data-size="sm"
+    <SelectField
+      class="font-mono"
+      size="sm"
       bind:value={minRung}
-      aria-label="Minimum confidence for impact results"
+      ariaLabel="Minimum confidence for impact results"
     >
       {#each RUNG_OPTIONS as opt (opt.value)}
         <option value={opt.value}>{opt.label}</option>
       {/each}
-    </select>
+    </SelectField>
     {#if filteredOut > 0}
       <span class="shrink-0 tabular-nums text-faint">
         −{filteredOut.toLocaleString()}

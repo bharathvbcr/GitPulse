@@ -1,4 +1,6 @@
 <script lang="ts">
+  import SelectField from "../SelectField.svelte";
+  import TextField from "../TextField.svelte";
   import { fade, scale } from "svelte/transition";
   import { FolderGit2, Plug, RefreshCw, X } from "@lucide/svelte";
   import {
@@ -74,20 +76,19 @@
       </header>
       <div class="flex-1 overflow-y-auto p-4 flex flex-col gap-3">
         <div class="flex items-center gap-2 flex-wrap">
-          <select class="gp-select" bind:value={sourceKind} aria-label="Import source">
+          <SelectField bind:value={sourceKind} ariaLabel="Import source">
             <option value="">All sources</option>
             <option value="cursor">Cursor</option>
             <option value="vscode">VS Code (.code-workspace)</option>
             <option value="gitkraken">GitKraken</option>
             <option value="claude">Claude Code MCP</option>
             <option value="codex">Codex MCP</option>
-          </select>
-          <input
-            type="text"
-            class="gp-field flex-1"
+          </SelectField>
+          <TextField
+            class="flex-1"
             placeholder="Optional .code-workspace or config path"
             bind:value={customPath}
-            aria-label="Custom workspace file path"
+            ariaLabel="Custom workspace file path"
           />
           <button
             type="button"

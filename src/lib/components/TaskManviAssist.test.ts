@@ -164,6 +164,6 @@ describe("TaskManviAssist", () => {
 
   it("keeps typing in a revised suggestion from marking the task sheet dirty", () => {
     // The sheet marks itself dirty from any input inside its form, and dirty blocks Accept.
-    expect(source).toContain("<label oninput={(event) => event.stopPropagation()} onchange={(event) => event.stopPropagation()}>Revised {field}<textarea");
+    expect(source).toContain("<label oninput={(event) => event.stopPropagation()} onchange={(event) => event.stopPropagation()}>Revised {field}<TextAreaField");
   });
 });

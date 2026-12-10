@@ -37,7 +37,7 @@ describe("CommitComposer", () => {
     // renders can't show a clash; assert the id is derived, not a literal.
     expect(source).toContain("const instanceId = $props.id();");
     expect(source).toContain("`${instanceId}-commit-message-keys`");
-    expect(source).toContain("aria-describedby={keysId}");
+    expect(source).toContain("ariaDescribedBy={keysId}");
     expect(source).toContain("<span id={keysId}");
     expect(source).not.toContain('id="commit-message-keys"');
     expect(source).not.toContain('aria-describedby="commit-message-keys"');
@@ -51,7 +51,7 @@ describe("CommitComposer", () => {
   });
 
   it("returns focus to the message box when the identity prompt goes away", () => {
-    expect(source).toContain("bind:this={messageEl}");
+    expect(source).toContain("bind:textarea={messageEl}");
     const fn = source.slice(source.indexOf("async function focusMessage()"));
     const body = fn.slice(0, fn.indexOf("\n  }"));
     expect(body).toContain("await tick();");

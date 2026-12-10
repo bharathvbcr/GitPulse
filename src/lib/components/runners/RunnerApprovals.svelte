@@ -1,4 +1,6 @@
 <script lang="ts">
+  import SelectField from "../SelectField.svelte";
+  import TextField from "../TextField.svelte";
   import { KeyRound } from "@lucide/svelte";
   import Toggle from "../Toggle.svelte";
   import {
@@ -144,19 +146,19 @@
                 onchange={(next) => void onToggleSignin(approval.id, next, next ? rowAccount(approval) || null : null)}
               />
               {#if namedAccounts.length > 0}
-                <select
-                  class="gp-select text-micro"
-                  aria-label="Sign-in account for this host"
+                <SelectField
+                  class="text-micro"
+                  ariaLabel="Sign-in account for this host"
                   value={rowAccount(approval)}
                   disabled={busy === `signin:${approval.id}`}
                   onchange={(event) => pickAccount(approval, event.currentTarget.value)}
-                  data-testid="approval-signin-account"
+                  testId="approval-signin-account"
                 >
                   <option value="">Unnamed token</option>
                   {#each namedAccounts as account (account.name)}
                     <option value={account.name}>{account.name}</option>
                   {/each}
-                </select>
+                </SelectField>
               {/if}
             </div>
           </li>
@@ -184,18 +186,17 @@
   >
     <div class="gp-label">Approve a host or folder</div>
     <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
-      <select class="gp-select" bind:value={grantRunnerId} aria-label="Runner to approve" data-testid="approval-runner-select">
+      <SelectField bind:value={grantRunnerId} ariaLabel="Runner to approve" testId="approval-runner-select">
         {#each runners as runner (runner.id)}
           <option value={runner.id}>{runner.label} ({runner.alias})</option>
         {/each}
-      </select>
-      <input
-        type="text"
-        class="gp-field font-mono text-micro"
+      </SelectField>
+      <TextField
+        class="font-mono text-micro"
         placeholder="Absolute folder on the host (blank approves the whole host)"
         bind:value={grantFolder}
-        aria-label="Folder on the host"
-        data-testid="approval-folder-input"
+        ariaLabel="Folder on the host"
+        testId="approval-folder-input"
       />
     </div>
     <div class="flex justify-end">
@@ -227,27 +228,26 @@
       saved Claude API key is stored the same way.
     </p>
     <div class="flex items-center gap-2">
-      <input
-        type="text"
-        class="gp-field w-36 font-mono text-micro"
+      <TextField
+        class="w-36 font-mono text-micro"
         placeholder="Account name"
         autocomplete="off"
-        spellcheck="false"
-        maxlength="32"
+        spellcheck={false}
+        maxlength={32}
         bind:value={tokenAccount}
-        aria-label="Sign-in account name (blank saves the unnamed token)"
-        aria-invalid={tokenAccountError ? "true" : undefined}
-        data-testid="signin-token-account"
+        ariaLabel="Sign-in account name (blank saves the unnamed token)"
+        invalid={Boolean(tokenAccountError)}
+        testId="signin-token-account"
       />
-      <input
+      <TextField
         type="password"
-        class="gp-field flex-1 font-mono text-micro"
+        class="flex-1 font-mono text-micro"
         placeholder="Paste the setup token"
         autocomplete="off"
-        spellcheck="false"
+        spellcheck={false}
         bind:value={token}
-        aria-label="Claude sign-in token"
-        data-testid="signin-token-input"
+        ariaLabel="Claude sign-in token"
+        testId="signin-token-input"
       />
       <button
         type="submit"

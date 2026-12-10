@@ -1,4 +1,6 @@
 <script lang="ts">
+  import TextAreaField from "./TextAreaField.svelte";
+  import TextField from "./TextField.svelte";
   /**
    * The crash dialog: shown at most once per launch, in the main window, when
    * the last session ended in a crash and the person has not turned the offer
@@ -291,13 +293,14 @@
         {#if step === "review"}
           <label class="flex flex-col gap-1">
             <span class="font-medium">Title (editable)</span>
-            <input
-              class="gp-field w-full"
-              maxlength="256"
-              spellcheck="false"
+            <TextField
+              ariaLabel="Title (editable)"
+              class="w-full"
+              maxlength={256}
+              spellcheck={false}
               bind:value={title}
               disabled={busy}
-              data-testid="crash-report-title-input"
+              testId="crash-report-title-input"
             />
           </label>
           <label class="flex flex-col gap-1">
@@ -306,13 +309,14 @@
                 ? "Report (editable; secrets are already removed and your home folder is shown as ~)"
                 : "Report (editable; secrets are already removed and account folders such as /Users/name are shown as ~, but other local paths may still appear)"}
             </span>
-            <textarea
-              class="gp-field gp-field-multi font-mono text-micro min-h-[16rem] w-full"
-              spellcheck="false"
+            <TextAreaField
+              ariaLabel="crash report text"
+              class="font-mono text-micro min-h-[16rem] w-full"
+              spellcheck={false}
               bind:value={text}
               disabled={busy}
-              data-testid="crash-report-text"
-            ></textarea>
+              testId="crash-report-text"
+            />
           </label>
           <Checkbox
             label="Include recent logs (up to 200 lines from the crashed session, redacted)"

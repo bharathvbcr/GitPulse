@@ -1,4 +1,5 @@
 <script lang="ts">
+  import TextField from "./TextField.svelte";
   import { onMount } from "svelte";
   import { scale } from "svelte/transition";
   import { X } from "@lucide/svelte";
@@ -107,7 +108,12 @@
         <fieldset disabled={loading || saving || pending !== null}>
           <Checkbox label="Suggest clearer task titles and descriptions automatically" checked={enabled} onchange={(next) => { enabled = next; }} />
           <Checkbox label="Use a provider and model for this profile" checked={override} onchange={(next) => { override = next; }} />
-          {#if override}<div class="pair"><label>Automatic provider<input class="gp-field" bind:value={provider} maxlength="128" placeholder="Provider name" /></label><label>Automatic model<input class="gp-field" bind:value={model} maxlength="512" placeholder="Model name" /></label></div>
+          {#if override}<div class="pair"><label>Automatic provider<TextField
+            ariaLabel="Automatic provider"
+            bind:value={provider}
+            maxlength={128}
+            placeholder="Provider name"
+          /></label><label>Automatic model<TextField ariaLabel="Automatic model" bind:value={model} maxlength={512} placeholder="Model name" /></label></div>
           {:else if configured}<p>Manvi selection: {configured}</p>{:else}<div class="my-2 w-48"><Skeleton variant="text" height="0.75rem" /></div>{/if}
           <div class="actions"><button class="gp-btn" data-variant="primary" type="button" onclick={() => save()} disabled={override && (!provider.trim() || !model.trim())}>Save automatic settings</button><button class="gp-btn" data-variant="secondary" type="button" onclick={() => save(true)} disabled={!settings.enabled}>Stop automatic suggestions</button></div>
         </fieldset>

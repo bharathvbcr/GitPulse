@@ -1,4 +1,6 @@
 <script lang="ts">
+  import SelectField from "./SelectField.svelte";
+  import TextAreaField from "./TextAreaField.svelte";
   import { onDestroy } from "svelte";
   import { Check, Clipboard, LoaderCircle, Terminal, RefreshCw } from "@lucide/svelte";
   import { formatCoverageAgentPrompt, type CoverageExclusionNotice, type CoverageAgentFocus } from "../coverage/report";
@@ -112,9 +114,9 @@
   <div class="flex flex-wrap items-center gap-x-2 gap-y-1.5">
     <Terminal size={13} class="shrink-0 text-textMuted" />
     <span class="gp-label shrink-0">Agent</span>
-    <select aria-label="Coverage coding agent" bind:value={launcher} class="gp-select max-w-40">
+    <SelectField ariaLabel="Coverage coding agent" bind:value={launcher} class="max-w-40">
       {#each PROMPT_LAUNCHERS as kind (kind)}<option value={kind}>{PROVIDER_LABELS[kind]}</option>{/each}
-    </select>
+    </SelectField>
     <button
       type="button"
       class="gp-btn"
@@ -150,7 +152,13 @@
     <details class="text-meta {previewOpen ? 'w-full' : 'ml-auto shrink-0'}" bind:open={previewOpen}>
       <summary class="gp-chip w-fit cursor-pointer hover:text-textPrimary" data-tone="neutral" data-kind="label">Preview prompt</summary>
       <p class="my-2 text-textMuted">Includes this checkout’s path, accepted report locations and coverage snapshot. The agent runs tests using its configured permissions; artifacts appear after Rescan.</p>
-      <textarea aria-label="Coverage agent prompt" readonly value={prompt} spellcheck={false} class="gp-field gp-field-multi h-48 w-full resize-y p-3 font-mono text-meta leading-relaxed"></textarea>
+      <TextAreaField
+        ariaLabel="Coverage agent prompt"
+        readonly
+        value={prompt}
+        spellcheck={false}
+        class="h-48 w-full resize-y p-3 font-mono text-meta leading-relaxed"
+      />
     </details>
   </div>
   {#if recentSession}

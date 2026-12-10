@@ -1,4 +1,5 @@
 <script lang="ts">
+  import SelectField from "./SelectField.svelte";
   /**
    * The host-load sensor's kill switch (`host_load.enabled`), on by default,
    * the launch-refusal switch, and a reset for the per-input thresholds below
@@ -110,11 +111,12 @@
   />
   <div class="space-y-1 pt-1">
     <label class="text-textPrimary" for="gp-host-load-profile">Memory profile</label>
-    <select
+    <SelectField
+      ariaLabel="Memory profile"
       id="gp-host-load-profile"
-      class="gp-select text-meta w-full min-w-0"
-      data-size="sm"
-      data-testid="host-load-profile"
+      class="text-meta w-full min-w-0"
+      size="sm"
+      testId="host-load-profile"
       disabled={busy || !readOk}
       value={settings.profile}
       onchange={(event) => void save({ profile: asProfileChoice(event.currentTarget.value) })}
@@ -122,7 +124,7 @@
       {#each PROFILE_CHOICES as choice (choice.value)}
         <option value={choice.value}>{choice.label}</option>
       {/each}
-    </select>
+    </SelectField>
     <p class="text-textMuted text-micro leading-snug" data-testid="host-load-profile-note">
       Sizes how much Waylode keeps ready in memory. Every terminal you can see always keeps its GPU drawing
       (up to 8, about 49 MB each), whatever you pick here. Only terminals that are out of sight are limited:

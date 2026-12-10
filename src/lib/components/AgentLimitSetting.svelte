@@ -1,4 +1,5 @@
 <script lang="ts">
+  import NumberField from "./NumberField.svelte";
   /**
    * One whole-number limit among the agent defaults: how many agents run at
    * once, how many terminal sessions may be open. Both rows use this control
@@ -99,15 +100,16 @@
     <label class="text-textPrimary text-meta flex-1 min-w-0" for={`gp-${testid}`}>
       {label}
     </label>
-    <input
+    <NumberField
+      ariaLabel={label}
       id={`gp-${testid}`}
-      type="number"
       inputmode="numeric"
       min="1"
       {max}
       step="1"
-      class="gp-field text-meta w-16 text-right" data-size="sm"
-      data-testid={testid}
+      class="text-meta w-16 text-right"
+      size="sm"
+      testId={testid}
       disabled={busy}
       value={current}
       onchange={(event) => void choose(event.currentTarget)}

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import TextField from "./TextField.svelte";
   /**
    * Chip editor for task labels. Comma paste and Enter commit a chip;
    * Backspace on an empty field removes the last chip.
@@ -53,7 +54,9 @@
       <button type="button" class="gp-icon-btn" data-size="sm" aria-label={`Remove ${label}`} {disabled} onclick={() => remove(index)}>×</button>
     </span>
   {/each}
-  <input
+  <TextField
+    ariaLabel={placeholder || "Add label"}
+    unstyled
     class="draft"
     value={draft}
     {disabled}
@@ -75,5 +78,5 @@
 <style>
   .label-input{display:flex;flex-wrap:wrap;gap:6px;align-items:center;min-height:34px;padding:4px;border:1px solid var(--gp-edge);border-radius:var(--gp-r-md);background:rgb(var(--c-bg) / 0.6)}
   .label-input.disabled{opacity:.5}
-  .draft{flex:1;min-width:7rem;border:0;background:transparent;padding:4px;margin:0;color:rgb(var(--c-text));-webkit-text-fill-color:rgb(var(--c-text));font-size:var(--text-xs);outline:none}.draft::placeholder{-webkit-text-fill-color:rgb(var(--c-text-faint))}.label-input:focus-within{border-color:rgb(var(--c-accent) / 0.65);box-shadow:var(--ring-focus)}
+  .label-input :global(.draft){flex:1;min-width:7rem;border:0;background:transparent;padding:4px;margin:0;color:rgb(var(--c-text));-webkit-text-fill-color:rgb(var(--c-text));font-size:var(--text-xs);outline:none}.label-input :global(.draft::placeholder){-webkit-text-fill-color:rgb(var(--c-text-faint))}.label-input:focus-within{border-color:rgb(var(--c-accent) / 0.65);box-shadow:var(--ring-focus)}
 </style>

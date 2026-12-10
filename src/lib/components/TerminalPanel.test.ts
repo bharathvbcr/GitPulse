@@ -643,7 +643,7 @@ describe("TerminalPanel session failures are visible in Shell mode", () => {
 
     // P1.8: @container split-pane narrow header responsiveness + inline rename + Console active summary return
     expect(source).toContain("@container split-pane");
-    expect(source).toContain('data-testid="terminal-inline-rename-input"');
+    expect(source).toContain('testId="terminal-inline-rename-input"');
     expect(headerSource).toContain("→ Shell");
 
     // P2.9: Sessions across repositories Active & Split #slot badges
@@ -667,7 +667,7 @@ describe("TerminalPanel session failures are visible in Shell mode", () => {
     expect(source).toContain('data-testid="terminal-tab-group-unsplit"');
     expect(source).toContain('data-testid="terminal-pair-switcher"');
     expect(source).toContain('data-testid="terminal-pair-switcher-btn"');
-    expect(source).toContain('data-testid="terminal-group-rename-input"');
+    expect(source).toContain('testId="terminal-group-rename-input"');
     expect(source).toContain('data-testid="terminal-preset-shell-pair"');
     expect(source).toContain('data-testid="terminal-preset-agent-shell-pair"');
     expect(source).toContain("upsertSplitGroup(");

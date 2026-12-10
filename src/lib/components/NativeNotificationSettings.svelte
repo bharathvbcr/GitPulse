@@ -1,4 +1,5 @@
 <script lang="ts">
+  import TextField from "./TextField.svelte";
   import { formatClockMinutes, parseClockMinutes } from "../format";
   import Checkbox from "./Checkbox.svelte";
   import { onMount } from "svelte";
@@ -90,7 +91,7 @@
       <Checkbox label="Play a sound" checked={draft.sound} onchange={(next) => { if (draft) draft.sound = next; }} />
       <Checkbox label="Notify while Waylode is hidden or minimized" checked={draft.background} onchange={(next) => { if (draft) draft.background = next; }} />
       <Checkbox label="Quiet hours in this computer’s local time" checked={quiet} onchange={(next) => (quiet = next)} />
-      {#if quiet}<div class="times"><label>From <input class="gp-field" type="time" bind:value={start} /></label><label>Until <input class="gp-field" type="time" bind:value={end} /></label></div>{/if}
+      {#if quiet}<div class="times"><label>From <TextField ariaLabel="From" type="time" bind:value={start} /></label><label>Until <TextField ariaLabel="Until" type="time" bind:value={end} /></label></div>{/if}
       {#if taskID || scope.kind !== "global"}<Checkbox label={`Mute this ${taskID ? "task" : scope.kind}`} checked={muted} onchange={toggleMute} />{/if}
       {#if draft && muteCount > 0}<div><p>{muteCount} saved scope mutes, including any deleted tasks or workspaces.</p><button class="gp-btn" type="button" onclick={() => { if (draft) draft = { ...draft, muted_workspace_ids: [], muted_repository_ids: [], muted_task_ids: [] }; }}>Clear saved scope mutes</button></div>{/if}
     </fieldset>
@@ -102,5 +103,5 @@
 </details>
 
 <style>
-  .native-settings{margin:12px 0;padding:10px;border:1px solid rgb(var(--c-border));border-radius:var(--gp-r-md);font-size: var(--text-xs)}summary{cursor:pointer}fieldset{border:0;padding:12px 0;display:grid;gap:9px}label{display:flex;align-items:center;gap:7px}.times{display:flex;gap:12px}p{color:rgb(var(--c-text-muted));line-height:1.5}button{margin-right:8px;cursor:pointer}button:disabled{opacity:.5}input{accent-color:rgb(var(--c-accent))}[role=alert]{color:rgb(var(--c-danger))}
+  .native-settings{margin:12px 0;padding:10px;border:1px solid rgb(var(--c-border));border-radius:var(--gp-r-md);font-size: var(--text-xs)}summary{cursor:pointer}fieldset{border:0;padding:12px 0;display:grid;gap:9px}label{display:flex;align-items:center;gap:7px}.times{display:flex;gap:12px}p{color:rgb(var(--c-text-muted));line-height:1.5}button{margin-right:8px;cursor:pointer}button:disabled{opacity:.5}.native-settings :global(input){accent-color:rgb(var(--c-accent))}[role=alert]{color:rgb(var(--c-danger))}
 </style>

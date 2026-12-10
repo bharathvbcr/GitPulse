@@ -2,6 +2,7 @@ import "../src/app.css";
 import { mount, tick } from "svelte";
 import PrimitivesHost from "./PrimitivesHost.svelte";
 import { createChecks } from "./checks";
+import { runAxeLabelAudit } from "./a11y";
 
 /**
  * The shared primitives (Toggle, Slider, Dialog) as real DOM. Vitest never runs
@@ -289,6 +290,32 @@ export async function checkPrimitives() {
     const lockedOutro = await closeBy(() => q("#locked-finish").click());
     check("locked: only its own footer button closes it, with both outros, and focus returns", () =>
       !dialog() && lockedOutro.scrim && lockedOutro.card && active() === locked.opener);
+
+    // ---- Typed form primitives (TextField, SelectField, NumberField, TextAreaField) ----
+    const primText = q<HTMLInputElement>('[data-testid="prim-text-field"]');
+    const primSelect = q<HTMLSelectElement>('[data-testid="prim-select-field"]');
+    const primNumber = q<HTMLInputElement>('[data-testid="prim-number-field"]');
+    const primArea = q<HTMLTextAreaElement>('[data-testid="prim-textarea-field"]');
+    check("TextField binds a visible <label for> and links description via aria-describedby", () => {
+      const label = document.querySelector<HTMLLabelElement>(`label[for="${CSS.escape(primText.id)}"]`);
+      return !!label && label.textContent?.trim() === "Worktree path"
+        && document.getElementById(primText.getAttribute("aria-describedby") ?? "")?.textContent?.trim() === "Absolute directory path on disk";
+    });
+    check("SelectField wears gp-select and binds a visible <label for>", () => {
+      const label = document.querySelector<HTMLLabelElement>(`label[for="${CSS.escape(primSelect.id)}"]`);
+      return primSelect.classList.contains("gp-select") && !!label && label.textContent?.trim() === "Default new tab";
+    });
+    check("NumberField is type=number with min/max/step and binds a visible <label for>", () => {
+      const label = document.querySelector<HTMLLabelElement>(`label[for="${CSS.escape(primNumber.id)}"]`);
+      return primNumber.type === "number" && primNumber.min === "500" && primNumber.max === "50000" && !!label;
+    });
+    check("TextAreaField connects description + error via aria-describedby and sets aria-invalid", () => {
+      const ids = (primArea.getAttribute("aria-describedby") ?? "").split(/\s+/).filter(Boolean);
+      return primArea.getAttribute("aria-invalid") === "true" && ids.length === 2
+        && ids.every((id) => !!document.getElementById(id));
+    });
+    const axeForm = await runAxeLabelAudit(q('[data-testid="form-primitives"]'));
+    check(`form primitives pass axe-core label rules (${axeForm.summary})`, () => axeForm.ok);
 
     check("no animation is left running when the page is done", () => finiteAnimations().length === 0);
   } catch (error) {

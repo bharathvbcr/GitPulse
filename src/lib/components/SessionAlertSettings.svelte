@@ -1,4 +1,5 @@
 <script lang="ts">
+  import TextField from "./TextField.svelte";
   import { formatClockMinutes, parseClockMinutes } from "../format";
   /**
    * Notifications for agent sessions running in a terminal tab.
@@ -197,8 +198,8 @@
       <Checkbox label="Quiet hours in this computer's local time" checked={quiet} onchange={(next) => (quiet = next)} />
       {#if quiet}
         <div class="flex gap-3 pl-6">
-          <label class="flex items-center gap-1">From <input class="gp-field" type="time" bind:value={start} /></label>
-          <label class="flex items-center gap-1">Until <input class="gp-field" type="time" bind:value={end} /></label>
+          <label class="flex items-center gap-1">From <TextField ariaLabel="From" type="time" bind:value={start} /></label>
+          <label class="flex items-center gap-1">Until <TextField ariaLabel="Until" type="time" bind:value={end} /></label>
         </div>
       {/if}
     </fieldset>

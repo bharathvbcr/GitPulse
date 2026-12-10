@@ -1,4 +1,5 @@
 <script lang="ts">
+  import TextField from "./TextField.svelte";
   import { harnessStore } from "../stores/harnessStore";
   import { onMount, tick, untrack } from "svelte";
   import { currentRepoPath, repoStore, type BranchInfo, type TagInfo } from "../stores/repoStore";
@@ -1350,8 +1351,9 @@
   <div class="px-1 {gapBand}">
     <div class="gp-field flex items-center gap-1 px-2! focus-within:border-(--field-focus-edge)">
       <Search size={11} class="text-textMuted shrink-0" />
-      <input
-        type="text"
+      <TextField
+        ariaLabel="Filter branches"
+        unstyled
         bind:value={query}
         oninput={(e) => applyFilter(e.currentTarget.value)}
         placeholder="Filter branches…"
@@ -1444,11 +1446,11 @@
         void submitCreate();
       }}
     >
-      <input
+      <TextField
+        ariaLabel="New branch name"
         bind:value={createName}
         placeholder="feat/name"
-        aria-label="New branch name"
-        class="gp-field flex-1 min-w-0 text-meta! font-mono"
+        class="flex-1 min-w-0 text-meta! font-mono"
       />
       <button
         type="button"

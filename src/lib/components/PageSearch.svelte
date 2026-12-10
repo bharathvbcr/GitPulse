@@ -1,4 +1,5 @@
 <script lang="ts">
+  import TextField from "./TextField.svelte";
   /**
    * The search field in the view bar. One field for every page: it asks the
    * page search registry (`search/pageSearch.svelte.ts`) what the view and
@@ -173,8 +174,9 @@
   data-page-search={inPalette ? "palette" : provider?.kind}
 >
   <Search size={13} class="shrink-0 text-textMuted" aria-hidden="true" />
-  <input
-    bind:this={input}
+  <TextField
+    unstyled
+    bind:input={input}
     {value}
     {oninput}
     {onkeydown}
@@ -183,12 +185,11 @@
       focused = false;
       paletteText = "";
     }}
-    type="text"
     maxlength={MAX_QUERY_LENGTH}
     autocomplete="off"
-    spellcheck="false"
+    spellcheck={false}
     role="combobox"
-    aria-label={label}
+    ariaLabel={label}
     aria-expanded={cardOpen}
     aria-controls={cardOpen ? "page-palette-listbox" : undefined}
     aria-autocomplete="list"

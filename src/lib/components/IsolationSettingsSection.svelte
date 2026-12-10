@@ -1,4 +1,6 @@
 <script lang="ts">
+  import SelectField from "./SelectField.svelte";
+  import TextField from "./TextField.svelte";
   import { onMount } from "svelte";
   import { AlertTriangle, RefreshCw, Shield, ShieldAlert, ShieldCheck } from "@lucide/svelte";
   import SettingSegment from "./SettingSegment.svelte";
@@ -231,9 +233,9 @@
       {#if view.policy.egress.mode === "allowlist"}
         <label class="flex flex-col gap-1">
           <span class="text-micro text-textMuted">Allowed egress domains (comma-separated)</span>
-          <input
-            type="text"
-            class="gp-field text-xs"
+          <TextField
+            ariaLabel="Allowed egress domains (comma-separated)"
+            class="text-xs"
             value={view.policy.egress.allowed_domains.join(", ")}
             placeholder="api.anthropic.com, api.openai.com, github.com"
             onchange={(e) => void updateDomains((e.currentTarget as HTMLInputElement).value)}
@@ -250,9 +252,10 @@
           <span>Container engine</span>
         </label>
         <div class="flex items-center gap-1.5">
-          <select
+          <SelectField
+            ariaLabel="Container engine"
             id="isolation-runtime-select"
-            class="gp-select text-xs"
+            class="text-xs"
             value={view.policy.runtime}
             disabled={view.saving}
             onchange={(e) =>
@@ -261,7 +264,7 @@
             {#each Object.entries(RUNTIME_LABELS) as [kind, label] (kind)}
               <option value={kind}>{label}</option>
             {/each}
-          </select>
+          </SelectField>
           <button
             type="button"
             class="gp-btn"

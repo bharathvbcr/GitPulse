@@ -1,4 +1,5 @@
 <script lang="ts">
+  import TextAreaField from "./TextAreaField.svelte";
   import { onDestroy, untrack } from "svelte";
   import { describeFailure } from "../ui/copy/describeFailure";
   import EmptyState from "./EmptyState.svelte";
@@ -87,7 +88,7 @@
       <strong>{item.kind === "permission" ? "Permission request" : "Question"} · {labels[item.state]}</strong>
       <p>Repository {item.repository_id} · saved task revision {item.source_revision} · policy revision {item.policy_revision}</p>
       <p>{item.cwd}</p>
-      <textarea class="payload gp-field gp-field-multi" readonly rows="8" aria-label="Complete agent request" value={item.payload}></textarea>
+      <TextAreaField class="payload" readonly rows={8} ariaLabel="Complete agent request" value={item.payload} />
       <details><summary>Request identity</summary><p>Run {item.run_id} · session {item.session_id}</p><p>Provider task {item.provider_thread_id} · turn {item.provider_turn_id} · request {item.protocol_request_id}</p><p>SHA-256 {item.payload_digest}</p></details>
       <p>Expires {new Date(item.expires_at * 1000).toLocaleString()}</p>
       {#if item.reason}<p>{item.reason}</p>{/if}
@@ -97,14 +98,20 @@
           {#if item.kind === "question"}
             {#if questions[item.id]?.length}
               {#each questions[item.id] as question (question.id)}
-                <label>{question.question}<textarea class="gp-field gp-field-multi" value={structured[item.id]?.[question.id] ?? ""} oninput={(event) => { structured[item.id] = {...structured[item.id], [question.id]:event.currentTarget.value}; }} maxlength="4096" rows="3"></textarea></label>
+                <label>{question.question}<TextAreaField
+                  ariaLabel={question.question}
+                  value={structured[item.id]?.[question.id] ?? ""}
+                  oninput={(event) => { structured[item.id] = {...structured[item.id], [question.id]:event.currentTarget.value}; }}
+                  maxlength={4096}
+                  rows={3}
+                /></label>
                 {#each question.options as option}
                   <button class="gp-btn" type="button" title={option.description} onclick={() => { structured[item.id] = {...structured[item.id], [question.id]:option.label}; }}>{option.label}</button>
                 {/each}
               {/each}
               <button class="gp-btn" type="button" onclick={() => decide(item, "answer")} disabled={!questions[item.id].every((q) => structured[item.id]?.[q.id]?.trim())}>Save answers</button>
             {:else}
-              <label>Answer<textarea class="gp-field gp-field-multi" bind:value={answers[item.id]} maxlength="16384" rows="3"></textarea></label><button class="gp-btn" type="button" onclick={() => decide(item, "answer")} disabled={!answers[item.id]?.trim()}>Save answer</button>
+              <label>Answer<TextAreaField ariaLabel="Answer" bind:value={answers[item.id]} maxlength={16384} rows={3} /></label><button class="gp-btn" type="button" onclick={() => decide(item, "answer")} disabled={!answers[item.id]?.trim()}>Save answer</button>
             {/if}
           {:else}<button class="gp-btn" type="button" onclick={() => decide(item, "allow_once")}>Allow once</button>{/if}
           <button class="gp-btn" type="button" onclick={() => decide(item, "deny")}>Deny request</button>
@@ -122,10 +129,10 @@
   h4{margin:0}
   p{margin:0;color:rgb(var(--c-text-muted));line-height:1.5;overflow-wrap:anywhere}
   article{display:flex;flex-direction:column;gap:6px;padding:12px;border-radius:var(--gp-r-md);background:var(--mac-fill-bg,rgb(var(--c-bg)))}
-  .payload{font-family:monospace;max-height:280px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-size:var(--text-meta)}
+  .agent-decisions :global(.payload){font-family:monospace;max-height:280px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-size:var(--text-meta)}
   fieldset{padding:0;border:0}
   fieldset button{margin:4px 6px 4px 0}
   label{display:grid;gap:6px}
-  textarea{font:inherit;width:100%}
+  .agent-decisions :global(textarea){font:inherit;width:100%}
   summary{cursor:pointer}
 </style>

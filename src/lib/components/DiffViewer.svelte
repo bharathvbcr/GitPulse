@@ -239,6 +239,7 @@
 </script>
 
 <script lang="ts">
+  import TextAreaField from "./TextAreaField.svelte";
   import { onMount, tick, untrack } from "svelte";
   import type { FileBlob } from "../files/types";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
@@ -3105,10 +3106,10 @@
       {#if commentComposer.snippet}
         <pre class="max-h-20 overflow-auto rounded border border-edge bg-background px-2 py-1 font-mono text-micro text-textMuted">{commentComposer.snippet}</pre>
       {/if}
-      <textarea
-        class="gp-field-multi w-full min-h-14 font-sans text-xs"
+      <TextAreaField
+        class="w-full min-h-14 font-sans text-xs"
         placeholder="Write review feedback for the agent…"
-        aria-label={`Review comment for ${commentComposer.filePath}:${commentComposer.startLine}`}
+        ariaLabel={`Review comment for ${commentComposer.filePath}:${commentComposer.startLine}`}
         bind:value={commentDraftNote}
         onkeydown={(e) => {
           if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
@@ -3119,7 +3120,7 @@
             commentComposer = null;
           }
         }}
-      ></textarea>
+      />
       <div class="flex items-center justify-end gap-2">
         <button
           type="button"

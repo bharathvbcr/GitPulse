@@ -3,6 +3,7 @@
 </script>
 
 <script lang="ts">
+  import TextField from "./TextField.svelte";
   import {
     AlertCircle,
     ArrowRight,
@@ -442,13 +443,12 @@
       <div class="flex flex-wrap items-center gap-2 pt-0.5" data-testid="dock-agents-toolbar">
         <div class="relative min-w-44 flex-1">
           <Search size={12} class="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted" aria-hidden="true" />
-          <input
-            bind:this={searchInputEl}
-            type="text"
-            class="gp-field w-full pl-7! pr-7!"
-            data-size="sm"
-            data-testid="dock-agents-search"
-            aria-label="Search dock agents"
+          <TextField
+            bind:input={searchInputEl}
+            class="w-full pl-7! pr-7!"
+            size="sm"
+            testId="dock-agents-search"
+            ariaLabel="Search dock agents"
             placeholder="Search agents, repositories, branches…"
             bind:value={searchQuery}
             onkeydown={onSearchKeydown}

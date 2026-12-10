@@ -42,6 +42,8 @@
 </script>
 
 <script lang="ts">
+  import SelectField from "./SelectField.svelte";
+  import TextField from "./TextField.svelte";
   import { Copy, Flame, LoaderCircle, RefreshCw, Rocket, Server } from "@lucide/svelte";
   import { keyedList } from "../ui/eachKeys";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
@@ -722,8 +724,9 @@
       <div class="flex flex-wrap items-end gap-2 mb-2">
         <label class="flex flex-col gap-1 text-meta text-textMuted">
           Project
-          <select
-            class="gp-select text-xs"
+          <SelectField
+            ariaLabel="Firebase project"
+            class="text-xs"
             value={selectedAlias}
             onchange={(event) => selectProject(event.currentTarget.value)}
           >
@@ -733,14 +736,15 @@
                 {item.alias} — {item.project_id}{item.alias === status.default_alias ? " (default)" : ""}
               </option>
             {/each}
-          </select>
+          </SelectField>
         </label>
 
         <label class="flex flex-col gap-1 text-meta text-textMuted">
           Backend
           {#if knownBackends.length > 0}
-            <select
-              class="gp-select text-xs font-mono"
+            <SelectField
+              ariaLabel="Backend"
+              class="text-xs font-mono"
               value={selectedBackend}
               onchange={(event) => selectBackend(event.currentTarget.value)}
             >
@@ -750,13 +754,14 @@
                   {item.id}{item.location ? ` — ${item.location}` : ""}
                 </option>
               {/each}
-            </select>
+            </SelectField>
           {:else}
             <!-- Before a listing has run there is nothing to pick from, and a
                  user who knows the id should not have to make a gated call to
                  type it. -->
-            <input
-              class="gp-field text-xs font-mono"
+            <TextField
+              ariaLabel="Backend"
+              class="text-xs font-mono"
               placeholder="backend id"
               value={selectedBackend}
               oninput={(event) => selectBackend(event.currentTarget.value.trim())}
@@ -977,8 +982,9 @@
           <div class="flex flex-wrap items-end gap-2">
             <label class="flex flex-col gap-1 text-meta text-textMuted">
               Commit
-              <input
-                class="gp-field text-xs font-mono w-[26rem] max-w-full"
+              <TextField
+                ariaLabel="Commit"
+                class="text-xs font-mono w-[26rem] max-w-full"
                 placeholder="full 40-character commit SHA"
                 value={deploySha}
                 oninput={(event) => {

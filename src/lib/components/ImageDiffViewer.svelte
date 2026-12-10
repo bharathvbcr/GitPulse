@@ -3,6 +3,7 @@
 </script>
 
 <script lang="ts">
+  import Slider from "./Slider.svelte";
   import { Grid3x3, Image, Moon, Sun, TriangleAlert } from "@lucide/svelte";
   import { themeStore } from "../stores/themeStore";
   import { isSvgFile } from "../files/svgPreview";
@@ -220,14 +221,15 @@
           </div>
         </div>
         {@render absentNotes()}
-        <input
-          type="range"
-          min="0"
-          max="100"
-          bind:value={swipePosition}
-          aria-label="Swipe comparison divider"
-          class="w-full accent-accent"
-        />
+        <div class="w-full">
+          <Slider
+            ariaLabel="Swipe comparison divider"
+            min={0}
+            max={100}
+            bind:value={swipePosition}
+            format={(n) => `${n}%`}
+          />
+        </div>
       </div>
     {:else}
       <div class="flex flex-col items-center gap-4 w-md">
@@ -243,14 +245,15 @@
           {/if}
         </div>
         {@render absentNotes()}
-        <input
-          type="range"
-          min="0"
-          max="100"
-          bind:value={opacity}
-          aria-label="After-image opacity"
-          class="w-full accent-accent"
-        />
+        <div class="w-full">
+          <Slider
+            ariaLabel="After-image opacity"
+            min={0}
+            max={100}
+            bind:value={opacity}
+            format={(n) => `${n}%`}
+          />
+        </div>
       </div>
     {/if}
   </div>

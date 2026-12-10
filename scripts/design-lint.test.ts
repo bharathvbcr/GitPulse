@@ -421,8 +421,8 @@ describe("design-lint precision: the tricky negatives, one by one", () => {
 });
 
 describe("design-lint registry", () => {
-  it("has one entry per rule 1-19, rule 14 being the single banned-terms entry", () => {
-    expect(RULES.map((r) => r.id)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]);
+  it("has one entry per rule 1-20, rule 14 being the single banned-terms entry", () => {
+    expect(RULES.map((r) => r.id)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]);
     for (const r of RULES) expect(Boolean(r.run) !== Boolean(r.runRepo), `rule ${r.id} has exactly one of run and runRepo`).toBe(true);
     expect(new Set(RULES.map((r) => r.name)).size).toBe(RULES.length);
     for (const r of RULES) expect(r.summary).not.toBe("");
@@ -463,6 +463,26 @@ describe("design-lint rule 19: page width cap", () => {
 
   it("does not treat a share of the parent, full or none as a cap", () => {
     expect(rule19('<PageHeader title="x" /><span class="max-w-full max-w-[40%] max-w-none max-w-[var(--w)]"></span>')).toEqual([]);
+  });
+});
+
+describe("design-lint rule 20: raw form controls", () => {
+  const rule20 = (src: string, file = "src/lib/components/NewPanel.svelte") => lintSource(file, src).filter((v) => v.rule === 20);
+
+  it("flags raw <input>, <select>, and <textarea> outside shared primitives", () => {
+    expect(rule20('<input type="text" />')).toHaveLength(1);
+    expect(rule20('<input type="number" />')[0].message).toContain("NumberField");
+    expect(rule20('<input type="range" />')[0].message).toContain("Slider");
+    expect(rule20('<input type="checkbox" />')[0].message).toContain("Checkbox");
+    expect(rule20("<select><option>a</option></select>")[0].message).toContain("SelectField");
+    expect(rule20("<textarea></textarea>")[0].message).toContain("TextAreaField");
+  });
+
+  it("allows native radio and file inputs, and exempts base primitive files", () => {
+    expect(rule20('<input type="radio" name="g" /><input type="file" />')).toEqual([]);
+    for (const primitive of ["TextField.svelte", "SelectField.svelte", "NumberField.svelte", "TextAreaField.svelte", "Checkbox.svelte", "Slider.svelte", "FindField.svelte"]) {
+      expect(rule20('<input type="text" /><select></select><textarea></textarea>', `src/lib/components/${primitive}`)).toEqual([]);
+    }
   });
 });
 
@@ -934,6 +954,7 @@ describe("the committed gate config", () => {
       "14:src/lib/secrets/agentPrompt.ts:project",
       "14:src/lib/components/BrowserSession.svelte:Reload",
       "12:src/lib/components/HarnessBadge.svelte:<select>",
+      "20:src/lib/components/HarnessBadge.svelte:<select>",
     ]);
   });
 

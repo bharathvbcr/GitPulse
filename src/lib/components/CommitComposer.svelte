@@ -1,4 +1,5 @@
 <script lang="ts">
+  import TextAreaField from "./TextAreaField.svelte";
   import { tick, untrack } from "svelte";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import {
@@ -437,17 +438,17 @@
     />
   {/if}
 
-  <textarea
-    bind:this={messageEl}
+  <TextAreaField
+    bind:textarea={messageEl}
     value={commitMessage}
     oninput={(e) => commitDraft.set((e.currentTarget as HTMLTextAreaElement).value)}
     onkeydown={onMessageKeydown}
-    aria-label="Commit message"
-    aria-describedby={keysId}
+    ariaLabel="Commit message"
+    ariaDescribedBy={keysId}
     placeholder="Commit message (e.g. feat: add auth)…"
-    rows="3"
-    class="gp-field-multi w-full resize-none font-mono"
-  ></textarea>
+    rows={3}
+    class="w-full resize-none font-mono"
+  />
   <span id={keysId} class="sr-only">Cmd/Ctrl Enter commits staged files. Cmd/Ctrl Shift Enter stages everything and commits.</span>
 
   {#if generation}

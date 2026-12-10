@@ -1,4 +1,8 @@
 <script lang="ts">
+  import NumberField from "../NumberField.svelte";
+  import SelectField from "../SelectField.svelte";
+  import TextAreaField from "../TextAreaField.svelte";
+  import TextField from "../TextField.svelte";
   import { fade, scale } from "svelte/transition";
   import { Check, ExternalLink, GitPullRequest, Import, LoaderCircle, MessageSquarePlus, RefreshCw, X } from "@lucide/svelte";
   import {
@@ -288,13 +292,13 @@
               </button>
             </div>
             <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
-              <select class="gp-select" bind:value={manualKind} aria-label="Forge kind">
+              <SelectField bind:value={manualKind} ariaLabel="Forge kind">
                 <option value="git_lab">GitLab</option>
                 <option value="bitbucket">Bitbucket</option>
                 <option value="git_hub">GitHub</option>
-              </select>
-              <input type="text" class="gp-field" placeholder="Host (gitlab.com)" bind:value={manualHost} aria-label="Forge host" />
-              <input type="text" class="gp-field" placeholder="owner/repo" bind:value={manualFullPath} aria-label="Forge repository path" />
+              </SelectField>
+              <TextField placeholder="Host (gitlab.com)" bind:value={manualHost} ariaLabel="Forge host" />
+              <TextField placeholder="owner/repo" bind:value={manualFullPath} ariaLabel="Forge repository path" />
             </div>
             <div class="flex justify-end">
               <button
@@ -345,12 +349,12 @@
 
               <form class="gp-card p-3 bg-background/60 flex flex-col gap-2" onsubmit={handlePostNote}>
                 <div class="gp-label">Post review note on {forgePrNoun(manualKind)} {selectedPrNumber !== null ? `!${selectedPrNumber}` : "(select one above)"}</div>
-                <textarea
-                  class="gp-field-multi min-h-20"
+                <TextAreaField
+                  class="min-h-20"
                   placeholder="Write a review note…"
                   bind:value={noteBody}
-                  aria-label="Review note body"
-                ></textarea>
+                  ariaLabel="Review note body"
+                />
                 <div class="flex items-center justify-between gap-2">
                   {#if lastReceipt}
                     <span class="text-micro text-textMuted">Last note #{lastReceipt.id} posted.</span>
@@ -397,24 +401,32 @@
               </div>
               <label class="text-micro text-textMuted flex items-center gap-1.5">
                 <span>Limit</span>
-                <input type="number" min="1" max="50" class="gp-field w-16" bind:value={fetchLimit} />
+                <NumberField ariaLabel="Limit" min="1" max="50" class="w-16" bind:value={fetchLimit} />
               </label>
             </div>
 
             {#if trackerKind === "linear"}
-              <input
-                type="text"
-                class="gp-field"
+              <TextField
                 placeholder="Linear team key (optional, e.g. ENG)"
                 bind:value={linearTeamKey}
-                aria-label="Linear team key"
-                data-testid="linear-team-input"
+                ariaLabel="Linear team key"
+                testId="linear-team-input"
               />
             {:else}
               <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                <input type="url" class="gp-field" placeholder="https://org.atlassian.net" bind:value={jiraBaseUrl} aria-label="Jira site URL" />
-                <input type="text" class="gp-field" placeholder="JQL query" bind:value={jiraJql} aria-label="Jira JQL" />
-                <input type="email" class="gp-field" placeholder="Atlassian email (optional)" bind:value={jiraEmail} aria-label="Jira email" />
+                <TextField
+                  type="url"
+                  placeholder="https://org.atlassian.net"
+                  bind:value={jiraBaseUrl}
+                  ariaLabel="Jira site URL"
+                />
+                <TextField placeholder="JQL query" bind:value={jiraJql} ariaLabel="Jira JQL" />
+                <TextField
+                  type="email"
+                  placeholder="Atlassian email (optional)"
+                  bind:value={jiraEmail}
+                  ariaLabel="Jira email"
+                />
               </div>
             {/if}
 

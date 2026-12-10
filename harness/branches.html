@@ -19,6 +19,7 @@ import { interfaceStore } from "../src/lib/stores/interfaceStore";
 import ToastContainer from "../src/lib/components/ToastContainer.svelte";
 import Tooltip from "../src/lib/components/Tooltip.svelte";
 import { promptState, completePrompt } from "../src/lib/stores/modalStore";
+import { runAxeLabelAudit } from "./a11y";
 const params = new URLSearchParams(location.search);
 await setThemeAndLand(themeStore, params.get("theme") === "light" ? "light" : "dark");
 const results = [], crashes = [], merges = [], copies = [], unexpected = [], transfers = [];
@@ -594,6 +595,8 @@ if(params.has("check")) {
     const consent=()=>wtHost.querySelector('[data-testid="worktree-hooks-consent"]');
     const submitWorktree=async path=>{const field=wtHost.querySelector('form input[placeholder="/absolute/path for the worktree"]');field.value=path;field.dispatchEvent(new Event("input",{bubbles:true}));await settle();field.form.requestSubmit();await waitFor(()=>wtCreates.length&&wtCreates.at(-1).targetPath===path);};
     wtButton("Create worktree").click();await settle();
+    const wtAxe=await runAxeLabelAudit(wtHost);
+    check(`new worktree form passes axe-core label rules (${wtAxe.summary})`,wtAxe.ok);
     check("a new worktree starts with hooks off and build-cache sharing on, and no consent box",
       formBox("Run repository hooks")?.checked===false&&formBox("Share build caches")?.checked===true&&!consent());
     await submitWorktree("/fixture/wt-plain");

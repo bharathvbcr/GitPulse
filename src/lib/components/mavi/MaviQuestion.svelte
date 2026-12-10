@@ -1,4 +1,6 @@
 <script lang="ts">
+  import Checkbox from "../Checkbox.svelte";
+  import TextField from "../TextField.svelte";
   /**
    * An `AskUserQuestion` from the agent, answered in place.
    *
@@ -92,25 +94,33 @@
       {#if open}
         <div class="mt-1 flex flex-col gap-1">
           {#each q.options as option (option.label)}
-            <label class="mavi-option flex items-start gap-2 text-xs">
-              <input
-                type={q.multiSelect ? "checkbox" : "radio"}
-                name="q{i}-{tool.id}"
+            {#if q.multiSelect}
+              <Checkbox
+                label={option.label}
+                description={option.description}
                 checked={pickOf(i).labels.includes(option.label)}
-                onchange={() => choose(i, option.label, q.multiSelect)}
+                onchange={() => choose(i, option.label, true)}
               />
-              <span>
-                <span class="text-textPrimary">{option.label}</span>
-                {#if option.description}<span class="block text-meta text-textMuted">{option.description}</span>{/if}
-              </span>
-            </label>
+            {:else}
+              <label class="mavi-option flex items-start gap-2 text-xs">
+                <input
+                  type="radio"
+                  name="q{i}-{tool.id}"
+                  checked={pickOf(i).labels.includes(option.label)}
+                  onchange={() => choose(i, option.label, false)}
+                />
+                <span>
+                  <span class="text-textPrimary">{option.label}</span>
+                  {#if option.description}<span class="block text-meta text-textMuted">{option.description}</span>{/if}
+                </span>
+              </label>
+            {/if}
           {/each}
-          <input
-            class="gp-field w-full text-xs"
-            type="text"
-            aria-label="Other answer for: {q.question}"
+          <TextField
+            class="w-full text-xs"
+            ariaLabel="Other answer for: {q.question}"
             placeholder="Other (type your own answer)"
-            maxlength="2000"
+            maxlength={2000}
             value={pickOf(i).other}
             oninput={(e) => typeOther(i, e.currentTarget.value, q.multiSelect)}
           />

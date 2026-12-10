@@ -1,4 +1,5 @@
 <script lang="ts">
+  import TextField from "../TextField.svelte";
   import { onMount } from "svelte";
   import { Activity, FileCode, RefreshCw, Search } from "@lucide/svelte";
   import {
@@ -99,13 +100,13 @@
 
   {#if tab === "fts"}
     <form class="flex items-center gap-2" onsubmit={handleFtsSearch}>
-      <input
+      <TextField
         type="search"
-        class="gp-field flex-1"
+        class="flex-1"
         placeholder="Which agent session touched auth.rs and why?"
         bind:value={query}
-        aria-label="Search cross-session transcripts and ledger"
-        data-testid="fts-search-input"
+        ariaLabel="Search cross-session transcripts and ledger"
+        testId="fts-search-input"
       />
       <button
         type="submit"
@@ -157,13 +158,12 @@
   {:else}
     <div class="flex items-center justify-between gap-2 flex-wrap">
       <div class="flex items-center gap-2 flex-1 min-w-48">
-        <input
-          type="text"
-          class="gp-field flex-1"
+        <TextField
+          class="flex-1"
           placeholder="Filter by tool name…"
           bind:value={toolFilter}
-          aria-label="Filter MCP calls by tool name"
-          data-testid="mcp-inspector-filter"
+          ariaLabel="Filter MCP calls by tool name"
+          testId="mcp-inspector-filter"
         />
         <button
           type="button"

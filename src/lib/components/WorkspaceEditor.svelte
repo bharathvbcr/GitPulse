@@ -1,4 +1,6 @@
 <script lang="ts">
+  import TextAreaField from "./TextAreaField.svelte";
+  import TextField from "./TextField.svelte";
   import { askConfirm } from "../stores/modalStore";
   import { untrack } from "svelte";
   import { isCaseInsensitiveFs } from "../repos/paths";
@@ -71,10 +73,15 @@
   <form onsubmit={(e) => { e.preventDefault(); void save(); }}>
     <div class="sheet-body">
     <fieldset disabled={saving || adding || confirming || pending !== null}>
-      <label>Name<input class="gp-field" bind:value={draft.name} required maxlength="300" /></label>
-      <label>Description<textarea class="gp-field-multi" bind:value={draft.description} rows="3" maxlength="16384" ></textarea></label>
-      <label>Icon<input class="gp-field" bind:value={draft.icon} maxlength="64" placeholder="Optional emoji" /></label>
-      <label>Color<input class="gp-field" bind:value={draft.color} maxlength="64" placeholder="Optional color name" /></label>
+      <label>Name<TextField ariaLabel="Name" bind:value={draft.name} required maxlength={300} /></label>
+      <label>Description<TextAreaField ariaLabel="Description" bind:value={draft.description} rows={3} maxlength={16384} /></label>
+      <label>Icon<TextField ariaLabel="Icon" bind:value={draft.icon} maxlength={64} placeholder="Optional emoji" /></label>
+      <label>Color<TextField
+        ariaLabel="Color"
+        bind:value={draft.color}
+        maxlength={64}
+        placeholder="Optional color name"
+      /></label>
       <SettingToggle label="Pinned" description="Keep this workspace at the top of the navigator." checked={draft.pinned} onchange={(next) => { draft.pinned = next; }} />
       <SettingToggle label="Archived" description="Hide this workspace unless Show archived workspaces is on. Unrelated to the task Archive, which holds completed tasks." checked={draft.archived} onchange={(next) => { draft.archived = next; }} />
       <fieldset><legend>Repositories</legend><p>A repository can belong to several workspaces.</p>{#each known as repo (repo.id)}<label class="check"><Checkbox ariaLabel={repo.name} checked={draft.repository_ids.includes(repo.id)} onchange={(next) => { draft.repository_ids = next ? [...new Set([...draft.repository_ids, repo.id])] : draft.repository_ids.filter((id) => id !== repo.id); }} />{repo.name}</label>{/each}

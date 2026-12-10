@@ -1,4 +1,5 @@
 <script lang="ts">
+  import SelectField from "./SelectField.svelte";
   import Checkbox from "./Checkbox.svelte";
   import ListPreviewToggle from "./ListPreviewToggle.svelte";
   import { LIST_PREVIEW_ROWS, previewSlice } from "../ui/previewList";
@@ -155,10 +156,15 @@
 
   <div class="space-y-2 rounded-xl bg-surface/50 p-3 text-xs text-textSecondary">
     <label class="flex flex-wrap items-center gap-2"><Clock size={12} /> Previews in this repository keep output modified within
-      <select aria-label="Retention for this repository" class="gp-select" bind:value={override.retentionDays} onchange={persistOverride} disabled={busy || executing}>
+      <SelectField
+        ariaLabel="Retention for this repository"
+        bind:value={override.retentionDays}
+        onchange={persistOverride}
+        disabled={busy || executing}
+      >
         <option value={null}>Use the default · {defaults.retentionDays} days</option>
         {#each RETENTION_CHOICES as days (days)}<option value={days}>{days} days</option>{/each}
-      </select>
+      </SelectField>
       <span class="text-textMuted">{retention.source === "default" ? "Inherited from your hygiene default." : `Only this repository. The default stays ${defaults.retentionDays} days.`}</span>
     </label>
     <label class="flex items-center gap-2"><Checkbox ariaLabel="Review shared caches weekly" checked={defaults.reviewSharedCaches} onchange={(next) => { defaults.reviewSharedCaches = next; persistDefaults(); }} />Review shared caches weekly while a Storage page is open</label>

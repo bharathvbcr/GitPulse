@@ -1,4 +1,5 @@
 <script lang="ts">
+  import TextField from "../TextField.svelte";
   /**
    * Threads, grouped by where they run, each with one status. The most urgent
    * status sorts first within a group ("Needs you" above "Working" above
@@ -157,13 +158,12 @@
     <div class="mavi-rail-search">
       <div class="relative flex items-center">
         <Search size={12} class="mavi-search-icon text-faint pointer-events-none" aria-hidden="true" />
-        <input
-          type="text"
+        <TextField
           bind:value={query}
-          class="gp-field w-full pl-7 {query.length > 0 ? 'pr-7' : ''}"
-          data-size="sm"
+          class="w-full pl-7 {query.length > 0 ? 'pr-7' : ''}"
+          size="sm"
           placeholder="Filter threads…"
-          aria-label="Filter threads"
+          ariaLabel="Filter threads"
         />
         {#if query.length > 0}
           <span class="mavi-search-clear">
@@ -219,12 +219,12 @@
                   finishRename(true);
                 }}
               >
-                <input
-                  bind:this={renameField}
+                <TextField
+                  bind:input={renameField}
                   bind:value={draftTitle}
-                  class="gp-field w-full text-xs"
-                  aria-label="Thread name"
-                  maxlength="200"
+                  class="w-full text-xs"
+                  ariaLabel="Thread name"
+                  maxlength={200}
                   onblur={() => finishRename(true)}
                   onkeydown={(e) => {
                     if (e.key === "Escape") {

@@ -1,4 +1,6 @@
 <script lang="ts">
+  import SelectField from "./SelectField.svelte";
+  import TextField from "./TextField.svelte";
   import { tick, untrack } from "svelte";
   import { fade, scale } from "svelte/transition";
   import { themeStore, type ThemePreference } from "../stores/themeStore";
@@ -975,8 +977,9 @@
               size={13}
               class="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted"
             />
-            <input
-              bind:this={searchInputEl}
+            <TextField
+              unstyled
+              bind:input={searchInputEl}
               type="search"
               bind:value={query}
               onkeydown={(e) => {
@@ -989,7 +992,7 @@
                 }
               }}
               placeholder={`Search settings ${shortcutTextLabel("(⌘F)", $hostPlatform.os)}`}
-              aria-label="Search settings"
+              ariaLabel="Search settings"
               class="w-full rounded-lg border border-edge bg-surfaceHover/40 py-1.5 pl-8 pr-7 text-xs text-textPrimary placeholder:text-textMuted focus:border-(--field-focus-edge) focus:outline-hidden"
             />
             {#if query}
@@ -1656,24 +1659,22 @@
                   </div>
                   <div data-setting="preferred-editor" hidden={!shown("preferred-editor")}>
                     <div class="text-textPrimary text-meta font-medium mb-2">External editor</div>
-                    <select
-                      aria-label="External editor"
-                      data-testid="preferred-editor-select"
-                      class="gp-select"
+                    <SelectField
+                      ariaLabel="External editor"
+                      testId="preferred-editor-select"
                       value={selectedEditorSegment}
                       onchange={(e) => selectEditorSegment((e.currentTarget as HTMLSelectElement).value as EditorSegmentValue)}
                     >
                       {#each EDITOR_SEGMENT_OPTIONS as option (option.value)}
                         <option value={option.value}>{option.label}</option>
                       {/each}
-                    </select>
+                    </SelectField>
                     {#if selectedEditorSegment === "custom"}
                       <div class="mt-2 space-y-1">
-                        <input
-                          type="text"
-                          aria-label="Custom editor command template"
-                          data-testid="preferred-editor-custom-input"
-                          class="gp-field w-full font-mono text-meta"
+                        <TextField
+                          ariaLabel="Custom editor command template"
+                          testId="preferred-editor-custom-input"
+                          class="w-full font-mono text-meta"
                           placeholder="nvim --server /tmp/nvim.pipe --remote +&#123;line&#125; &#123;file&#125;"
                           value={customEditorTemplate}
                           oninput={(e) => updateCustomEditorTemplate((e.currentTarget as HTMLInputElement).value)}

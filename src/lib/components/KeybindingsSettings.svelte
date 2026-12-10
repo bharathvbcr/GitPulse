@@ -1,4 +1,6 @@
 <script lang="ts">
+  import TextAreaField from "./TextAreaField.svelte";
+  import TextField from "./TextField.svelte";
   import {
     AlertTriangle,
     Check,
@@ -174,17 +176,14 @@
             onselect={(preset) => keymapStore.applyPreset(preset)}
           />
         </div>
-        <label class="flex flex-col gap-1 text-meta text-textMuted">
-          <span>Leader key chord</span>
-          <input
-            type="text"
-            class="gp-field font-mono text-xs"
-            value={$keymapStore.leaderKey}
-            placeholder="Ctrl+Space"
-            data-testid="keybindings-leader-input"
-            onchange={(e) => keymapStore.setLeaderKey((e.currentTarget as HTMLInputElement).value)}
-          />
-        </label>
+        <TextField
+          label="Leader key chord"
+          class="font-mono text-xs"
+          value={$keymapStore.leaderKey}
+          placeholder="Ctrl+Space"
+          testId="keybindings-leader-input"
+          onchange={(e) => keymapStore.setLeaderKey((e.currentTarget as HTMLInputElement).value)}
+        />
       </div>
 
       {#if conflicts.length > 0}
@@ -228,12 +227,12 @@
             </div>
             <div class="flex items-center gap-1.5 shrink-0">
               {#if isRecording}
-                <input
-                  type="text"
+                <TextField
+                  ariaLabel="Record keybinding for {entry.label}"
                   readonly
                   value="Press keys… (Esc cancels)"
-                  class="gp-field w-44 text-center font-mono text-micro text-accent"
-                  data-testid="keybindings-record-input"
+                  class="w-44 text-center font-mono text-micro text-accent"
+                  testId="keybindings-record-input"
                   onkeydown={(e) => handleRecordKeydown(e, activeScope, entry.id)}
                   onblur={() => (recordingAction = null)}
                 />
@@ -307,12 +306,13 @@
         </div>
       </div>
 
-      <textarea
-        class="gp-field-multi w-full min-h-24 font-mono text-micro"
+      <TextAreaField
+        ariaLabel="Dotfiles config JSON to import"
+        class="w-full min-h-24 font-mono text-micro"
         placeholder="Paste Waylode config JSON here to import…"
         bind:value={importJsonText}
-        data-testid="config-import-textarea"
-      ></textarea>
+        testId="config-import-textarea"
+      />
 
       <div class="flex items-center gap-2 flex-wrap">
         <button

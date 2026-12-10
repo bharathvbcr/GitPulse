@@ -1,4 +1,5 @@
 <script lang="ts">
+  import TextField from "./TextField.svelte";
   import { onMount, tick, untrack } from "svelte";
   import { get } from "svelte/store";
   import { fade, scale } from "svelte/transition";
@@ -418,10 +419,22 @@
           <button type="button" class="palette-close" onclick={close} aria-label="Close command palette"><X size={15} /></button>
         </div>
         <div class="palette-search"><Search size={20} class="text-accent shrink-0" />
-          <input bind:this={inputEl} bind:value={dialogQuery} type="text" maxlength={MAX_QUERY_LENGTH} autocomplete="off" spellcheck="false"
-            placeholder={currentMode.hint} aria-label="Search commands and repositories" role="combobox" aria-expanded="true" aria-autocomplete="list"
-            aria-controls={listboxId} aria-describedby="{idp}-status {idp}-detail"
-            aria-activedescendant={activeCommand ? `${idp}-option-${highlighted}` : undefined} />
+          <TextField
+            unstyled
+            bind:input={inputEl}
+            bind:value={dialogQuery}
+            maxlength={MAX_QUERY_LENGTH}
+            autocomplete="off"
+            spellcheck={false}
+            placeholder={currentMode.hint}
+            ariaLabel="Search commands and repositories"
+            role="combobox"
+            aria-expanded="true"
+            aria-autocomplete="list"
+            aria-controls={listboxId}
+            ariaDescribedBy="{idp}-status {idp}-detail"
+            aria-activedescendant={activeCommand ? `${idp}-option-${highlighted}` : undefined}
+          />
           {#if query}<button type="button" class="palette-clear" onclick={() => { dialogQuery = ""; inputEl?.focus(); }} aria-label="Clear search"><X size={14} /></button>{/if}
         </div>
         {@render modesNav()}
@@ -444,8 +457,8 @@
   .palette-repo { gap:5px; max-width:40%; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
   .palette-close,.palette-clear { padding:5px; border-radius: var(--gp-r-full); color:var(--color-textMuted); }
   .palette-search { gap:12px; padding:19px 0 17px; }
-  input { min-width:0; width:100%; background:transparent; border:0; border-radius: var(--gp-r-xs); font-size: var(--text-lg); color:var(--color-textPrimary); }
-  input::placeholder { color:var(--color-textMuted); font-size: var(--text-sm); }
+  .palette-search :global(input) { min-width:0; width:100%; background:transparent; border:0; border-radius: var(--gp-r-xs); font-size: var(--text-lg); color:var(--color-textPrimary); }
+  .palette-search :global(input::placeholder) { color:var(--color-textMuted); font-size: var(--text-sm); }
   .palette-modes { display:flex; gap:3px; overflow-x:auto; padding-bottom:12px; }
   .palette-modes button { display:flex; align-items:center; gap:5px; padding:5px 7px; font-size:var(--text-micro); white-space:nowrap; border-radius: var(--gp-r-full); color:var(--color-textMuted); }
   .palette-modes button[aria-pressed="true"] { background:var(--mac-fill-surface-hover, rgb(var(--c-surface-hover))); color:var(--color-accent); }

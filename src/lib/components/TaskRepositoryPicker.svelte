@@ -1,4 +1,5 @@
 <script lang="ts">
+  import TextField from "./TextField.svelte";
   /**
    * The task sheet's repository control: one trigger that links repositories
    * and picks the primary among them.
@@ -220,13 +221,13 @@
   >
     <p class="repo-summary" class:needs={summary.linked === 0}>{label}</p>
     {#if offerFilter}
-      <input
-        class="gp-field repo-filter"
+      <TextField
+        class="repo-filter"
         type="search"
         bind:value={filter}
-        aria-label="Filter repositories"
+        ariaLabel="Filter repositories"
         placeholder="Filter repositories"
-        maxlength="200"
+        maxlength={200}
         oninput={(e) => e.stopPropagation()}
       />
     {/if}
@@ -308,7 +309,7 @@
   .repo-popup{width:min(360px,92vw);padding:10px;font-size:var(--text-xs);color:rgb(var(--c-text))}
   .repo-summary{margin:0 0 6px;font-size:var(--text-meta);color:rgb(var(--c-text-muted))}
   .repo-summary.needs{color:rgb(var(--c-text))}
-  .repo-filter{margin-bottom:6px;width:100%}
+  .repo-popup :global(.repo-filter){margin-bottom:6px;width:100%}
   /* Only the rows scroll. The summary and the filter above them are how the
      picker stays readable at any catalog size, so they must not scroll away. */
   .repo-list{max-height:220px;overflow:auto;margin:2px 0 4px}
@@ -330,5 +331,5 @@
   .check{display:flex;flex-direction:row;align-items:center;margin:5px 0;gap:7px}
   .open-mark{color:rgb(var(--c-text-muted));font-size:var(--text-micro);margin-left:6px}
   small{color:rgb(var(--c-text-muted));font-size:var(--text-meta)}
-  input[type="search"]{min-width:0}
+  .repo-popup :global(input[type="search"]){min-width:0}
 </style>

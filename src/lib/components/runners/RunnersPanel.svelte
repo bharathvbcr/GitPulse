@@ -1,4 +1,7 @@
 <script lang="ts">
+  import NumberField from "../NumberField.svelte";
+  import SelectField from "../SelectField.svelte";
+  import TextField from "../TextField.svelte";
   import { onMount } from "svelte";
   import {
     Cloud,
@@ -513,29 +516,24 @@
 
       <form class="gp-card p-3 flex flex-col gap-2 bg-background/60" onsubmit={handleAddRunner}>
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
-          <input
-            type="text"
-            class="gp-field"
+          <TextField
             placeholder="SSH Host alias (e.g. devbox)"
             bind:value={newAlias}
-            aria-label="SSH Host alias"
-            data-testid="runner-alias-input"
+            ariaLabel="SSH Host alias"
+            testId="runner-alias-input"
           />
-          <input
-            type="text"
-            class="gp-field"
+          <TextField
             placeholder="Label (optional)"
             bind:value={newLabel}
-            aria-label="Runner label"
+            ariaLabel="Runner label"
           />
         </div>
-        <input
-          type="text"
-          class="gp-field font-mono text-micro"
+        <TextField
+          class="font-mono text-micro"
           placeholder="Pinned host public key (e.g. ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA…)"
           bind:value={newHostKey}
-          aria-label="Pinned SSH host public key"
-          data-testid="runner-hostkey-input"
+          ariaLabel="Pinned SSH host public key"
+          testId="runner-hostkey-input"
         />
         <div class="flex items-center justify-between gap-2">
           <span class="text-micro text-textMuted">Out-of-band host key required (no TOFU).</span>
@@ -633,43 +631,41 @@
       <form class="gp-card p-3 flex flex-col gap-2 bg-background/60" onsubmit={handleStartSession}>
         <div class="gp-label">Launch remote session</div>
         <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
-          <select class="gp-select" bind:value={startRunnerId} aria-label="Target runner" data-testid="runner-start-select">
+          <SelectField bind:value={startRunnerId} ariaLabel="Target runner" testId="runner-start-select">
             <option value="">Select runner…</option>
             {#each runners as runner (runner.id)}
               <option value={runner.id}>{runner.label} ({runner.alias})</option>
             {/each}
-          </select>
-          <select class="gp-select" bind:value={startLauncher} aria-label="Remote launcher">
+          </SelectField>
+          <SelectField bind:value={startLauncher} ariaLabel="Remote launcher">
             {#each RUNNER_LAUNCHERS as l (l)}
               <option value={l}>{l}</option>
             {/each}
-          </select>
-          <select class="gp-select" bind:value={startMode} aria-label="Permission mode">
+          </SelectField>
+          <SelectField bind:value={startMode} ariaLabel="Permission mode">
             {#each RUNNER_PERMISSION_MODES as mode (mode)}
               <option value={mode}>{mode}</option>
             {/each}
-          </select>
+          </SelectField>
         </div>
         {#if startChoices.length > 0}
-          <select
-            class="gp-select"
+          <SelectField
             bind:value={startAccount}
-            aria-label="Claude sign-in account for this session"
-            data-testid="runner-start-account"
+            ariaLabel="Claude sign-in account for this session"
+            testId="runner-start-account"
           >
             <option value="">Sign-in account: the host's setting</option>
             {#each startChoices as name (name)}
               <option value={name}>Sign-in account: {name}</option>
             {/each}
-          </select>
+          </SelectField>
         {/if}
         <div class="flex items-center gap-2">
-          <input
-            type="text"
-            class="gp-field flex-1"
+          <TextField
+            class="flex-1"
             placeholder="Optional initial prompt for remote agent…"
             bind:value={startPrompt}
-            aria-label="Remote session prompt"
+            ariaLabel="Remote session prompt"
           />
           <button
             type="submit"
@@ -716,14 +712,33 @@
       <form class="gp-card p-3 flex flex-col gap-2 bg-background/60" onsubmit={handleSaveCloudConfig}>
         <div class="gp-label">BYOK AWS Config (<code class="font-mono">cloud-vms.json</code>)</div>
         <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
-          <input type="text" class="gp-field" placeholder="AWS CLI profile (no keys)" bind:value={cfgProfile} aria-label="AWS CLI profile" data-testid="cloud-profile-input" />
-          <input type="text" class="gp-field" placeholder="Region (us-east-1)" bind:value={cfgRegion} aria-label="AWS region" />
-          <input type="text" class="gp-field" placeholder="Owner tag" bind:value={cfgOwnerTag} aria-label="Owner tag" />
+          <TextField
+            placeholder="AWS CLI profile (no keys)"
+            bind:value={cfgProfile}
+            ariaLabel="AWS CLI profile"
+            testId="cloud-profile-input"
+          />
+          <TextField placeholder="Region (us-east-1)" bind:value={cfgRegion} ariaLabel="AWS region" />
+          <TextField placeholder="Owner tag" bind:value={cfgOwnerTag} ariaLabel="Owner tag" />
         </div>
         <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
-          <input type="text" class="gp-field" placeholder="Instance type (t3.large)" bind:value={cfgInstanceType} aria-label="Instance type" />
-          <input type="number" min="1" class="gp-field" placeholder="Monthly cap ($)" bind:value={budgetCapDollars} aria-label="Monthly budget cap USD" />
-          <input type="number" min="60" class="gp-field" placeholder="Idle TTL (s)" bind:value={cfgIdleSeconds} aria-label="Idle destroy seconds" />
+          <TextField
+            placeholder="Instance type (t3.large)"
+            bind:value={cfgInstanceType}
+            ariaLabel="Instance type"
+          />
+          <NumberField
+            min="1"
+            placeholder="Monthly cap ($)"
+            bind:value={budgetCapDollars}
+            ariaLabel="Monthly budget cap USD"
+          />
+          <NumberField
+            min="60"
+            placeholder="Idle TTL (s)"
+            bind:value={cfgIdleSeconds}
+            ariaLabel="Idle destroy seconds"
+          />
         </div>
         <div class="flex justify-end">
           <button type="submit" class="gp-btn" data-size="sm" disabled={busyId === "save-cloud-cfg"} data-testid="cloud-config-save">
@@ -740,18 +755,23 @@
           </p>
         {/if}
         <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
-          <input type="text" class="gp-field" placeholder="VM alias" bind:value={vmAlias} aria-label="VM alias" />
-          <input type="text" class="gp-field" placeholder="VM label" bind:value={vmLabel} aria-label="VM label" />
-          <select class="gp-select" bind:value={vmSize} aria-label="VM size" data-testid="vm-size-select">
+          <TextField placeholder="VM alias" bind:value={vmAlias} ariaLabel="VM alias" />
+          <TextField placeholder="VM label" bind:value={vmLabel} ariaLabel="VM label" />
+          <SelectField bind:value={vmSize} ariaLabel="VM size" testId="vm-size-select">
             {#each VM_SIZES as size (size)}
               <option value={size}>{size}</option>
             {/each}
-          </select>
+          </SelectField>
         </div>
         <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
-          <input type="text" class="gp-field" placeholder="Region" bind:value={vmRegion} aria-label="VM region" />
-          <input type="number" min="60" class="gp-field" placeholder="Idle TTL (s)" bind:value={vmIdleSeconds} aria-label="VM idle TTL" />
-          <input type="number" min="1" class="gp-field" placeholder="Est. ¢/hr (only for an unpriced instance type)" bind:value={vmHourlyCents} aria-label="Estimated hourly cents" />
+          <TextField placeholder="Region" bind:value={vmRegion} ariaLabel="VM region" />
+          <NumberField min="60" placeholder="Idle TTL (s)" bind:value={vmIdleSeconds} ariaLabel="VM idle TTL" />
+          <NumberField
+            min="1"
+            placeholder="Est. ¢/hr (only for an unpriced instance type)"
+            bind:value={vmHourlyCents}
+            ariaLabel="Estimated hourly cents"
+          />
         </div>
         <div class="flex justify-end">
           <button

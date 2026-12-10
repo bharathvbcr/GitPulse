@@ -5,6 +5,8 @@
 </script>
 
 <script lang="ts">
+  import SelectField from "./SelectField.svelte";
+  import TextField from "./TextField.svelte";
   /**
    * Remotes, submodules and the stash stack in one place.
    *
@@ -417,11 +419,11 @@
       <div class="mb-3 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-xl border border-edge p-2.5 text-meta text-textSecondary">
         <label class="inline-flex items-center gap-1.5">
           Pull by
-          <select class="gp-select" data-size="sm" bind:value={pullStrategy} disabled={busy !== null}>
+          <SelectField ariaLabel="Pull by" size="sm" bind:value={pullStrategy} disabled={busy !== null}>
             <option value="config">{pullRebaseConfig ? `pull.rebase (${pullRebaseConfig})` : "git's default (merge)"}</option>
             <option value="merge">Merging (--no-rebase)</option>
             <option value="rebase">Rebasing local commits (--rebase)</option>
-          </select>
+          </SelectField>
         </label>
         <button type="button" class="gp-btn" data-size="sm" disabled={busy !== null || !$repoStore.currentBranch} onclick={() => void pull()}>
           {#if busy === "pull"}<Loader2 size={11} class="animate-spin" />{:else}<Download size={11} />{/if} Pull
@@ -430,12 +432,17 @@
         <span title="Off by default. Fetches this repository in the background; background tabs are fetched less often, and nothing runs while the window is hidden or the app is busy.">
           <Checkbox label="Auto-fetch every" checked={autoFetchOn} onchange={(next) => setAutoFetch(next, autoFetchMinutes)} />
         </span>
-        <select class="gp-select" data-size="sm" value={autoFetchMinutes} disabled={!autoFetchOn} aria-label="Auto-fetch interval"
-          onchange={(event) => setAutoFetch(true, Number(event.currentTarget.value))}>
+        <SelectField
+          size="sm"
+          value={autoFetchMinutes}
+          disabled={!autoFetchOn}
+          ariaLabel="Auto-fetch interval"
+          onchange={(event) => setAutoFetch(true, Number(event.currentTarget.value))}
+        >
           {#each [5, 10, 15, 30, 60, 120, 240].filter((m) => m >= MIN_AUTO_FETCH_MINUTES && m <= MAX_AUTO_FETCH_MINUTES) as minutes (minutes)}
             <option value={minutes}>{minutes} min</option>
           {/each}
-        </select>
+        </SelectField>
       </div>
 
       {#if remotesTruncated}
@@ -555,10 +562,10 @@
                     submitSetUrl(remote.name);
                   }}
                 >
-                  <input
-                    class="gp-field min-w-0 flex-1 font-mono text-meta!"
+                  <TextField
+                    class="min-w-0 flex-1 font-mono text-meta!"
                     bind:value={editUrl}
-                    aria-label="New URL for {remote.name}"
+                    ariaLabel="New URL for {remote.name}"
                     placeholder="https://github.com/owner/repo.git"
                   />
                   {#if remote.has_credentials}
@@ -583,10 +590,10 @@
                     submitRename(remote.name);
                   }}
                 >
-                  <input
-                    class="gp-field min-w-0 flex-1 font-mono text-meta!"
+                  <TextField
+                    class="min-w-0 flex-1 font-mono text-meta!"
                     bind:value={renameTo}
-                    aria-label="New name for {remote.name}"
+                    ariaLabel="New name for {remote.name}"
                     placeholder="upstream"
                   />
                   <button type="submit" class="gp-btn" data-variant="primary" data-size="sm" disabled={busy !== null}>
@@ -619,16 +626,16 @@
         }}
       >
         <div class="flex flex-wrap items-center gap-1.5">
-          <input
-            class="gp-field w-28 font-mono text-meta!"
+          <TextField
+            class="w-28 font-mono text-meta!"
             bind:value={addName}
-            aria-label="Remote name"
+            ariaLabel="Remote name"
             placeholder="origin"
           />
-          <input
-            class="gp-field min-w-0 flex-1 font-mono text-meta!"
+          <TextField
+            class="min-w-0 flex-1 font-mono text-meta!"
             bind:value={addUrl}
-            aria-label="Remote URL"
+            ariaLabel="Remote URL"
             placeholder="https://github.com/owner/repo.git"
           />
           <button type="submit" class="gp-btn" data-variant="primary" data-size="sm" disabled={busy !== null}>
@@ -788,7 +795,14 @@
       <form class="mb-3 space-y-2" onsubmit={(event) => { event.preventDefault(); void saveStash(); }}>
         <label class="block text-meta text-textSecondary">
           Stash message
-          <input class="gp-field mt-1 w-full" bind:value={stashMessage} maxlength={4096} placeholder="What are you setting aside?" disabled={busy !== null} />
+          <TextField
+            ariaLabel="Stash message"
+            class="mt-1 w-full"
+            bind:value={stashMessage}
+            maxlength={4096}
+            placeholder="What are you setting aside?"
+            disabled={busy !== null}
+          />
         </label>
         <div class="flex flex-wrap gap-3 text-meta text-textSecondary">
           <Checkbox label="Include untracked files" checked={includeUntracked} disabled={busy !== null} onchange={(next) => (includeUntracked = next)} />

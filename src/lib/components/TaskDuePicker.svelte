@@ -1,4 +1,5 @@
 <script lang="ts">
+  import TextField from "./TextField.svelte";
   /**
    * The task sheet's due date: one trigger, one popover, one grammar.
    *
@@ -210,14 +211,14 @@
   >
     <div class="phrase-row">
       <WandSparkles size={12} class="shrink-0 text-textMuted" aria-hidden="true" />
-      <input
+      <TextField
+        unstyled
         class="phrase"
-        type="text"
         bind:value={phrase}
-        maxlength="32"
-        aria-label="Type a date in words"
+        maxlength={32}
+        ariaLabel="Type a date in words"
         placeholder="friday 5pm"
-        data-testid="task-due-phrase"
+        testId="task-due-phrase"
         onkeydown={(event) => {
           if (event.key !== "Enter") return;
           event.preventDefault();
@@ -256,12 +257,12 @@
 
     <div class="cal-time">
       <Clock size={13} class="shrink-0 text-textMuted" aria-hidden="true" />
-      <input
-        class="gp-field time"
+      <TextField
+        class="time"
         type="time"
         value={time}
-        aria-label="Time"
-        data-testid="task-due-time"
+        ariaLabel="Time"
+        testId="task-due-time"
         oninput={(event) => pickTime(event.currentTarget.value)}
       />
       <button type="button" class="gp-btn" data-size="sm" disabled={value === null} data-testid="task-due-clear" onclick={clear}>Clear</button>
@@ -288,8 +289,8 @@
 
   .due-popup{position:fixed;width:min(286px,92vw);padding:10px;font-size:var(--text-xs);color:rgb(var(--c-text))}
   .phrase-row{display:flex;align-items:center;gap:6px;border:1px solid var(--gp-edge);border-radius:var(--gp-r-sm);background:rgb(var(--c-bg) / 0.6);padding:5px 8px;margin-bottom:9px}
-  .phrase{flex:1;min-width:0;border:0;background:none;color:inherit;font:inherit;font-size:var(--text-xs);outline:none}
-  .phrase::placeholder{color:rgb(var(--c-text-muted) / 0.7)}
+  .phrase-row :global(.phrase){flex:1;min-width:0;border:0;background:none;color:inherit;font:inherit;font-size:var(--text-xs);outline:none}
+  .phrase-row :global(.phrase::placeholder){color:rgb(var(--c-text-muted) / 0.7)}
   /* The reading is a button, not a label: seeing what was understood and
      accepting it are the same gesture. */
   .reading{flex-shrink:0;font-size:var(--text-micro);color:rgb(var(--c-accent));white-space:nowrap}
@@ -309,6 +310,6 @@
   .day[data-selected="true"]{background:rgb(var(--c-accent));color:rgb(var(--c-on-accent));font-weight:600;border-color:rgb(var(--c-accent))}
 
   .cal-time{display:flex;align-items:center;gap:6px;margin-top:10px}
-  .time{flex:1;min-width:0}
+  .cal-time :global(.time){flex:1;min-width:0}
   .cal-quick{display:flex;flex-wrap:wrap;gap:4px;margin-top:8px}
 </style>

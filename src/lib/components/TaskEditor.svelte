@@ -1,4 +1,7 @@
 <script lang="ts">
+  import SelectField from "./SelectField.svelte";
+  import TextAreaField from "./TextAreaField.svelte";
+  import TextField from "./TextField.svelte";
   import { onDestroy, onMount, tick, untrack } from "svelte";
   import { bounded } from "../workbench/taskActions";
   import { DEFAULT_PRIORITY, PRIORITY_LABELS } from "../workbench/taskPriority";
@@ -933,10 +936,25 @@
               {:else if section.id === "title"}
                 <fieldset disabled={enhancementBusy}>
                   <label class:flash={flash.includes("title")}>Title
-                    <input class="gp-field" name="task-title" bind:value={draft.title} disabled={enhancementBusy} required maxlength="300" placeholder={current ? "What needs doing" : `A short name, or paste notes above and let them fill it`} />
+                    <TextField
+                      ariaLabel="Title"
+                      name="task-title"
+                      bind:value={draft.title}
+                      disabled={enhancementBusy}
+                      required
+                      maxlength={300}
+                      placeholder={current ? "What needs doing" : `A short name, or paste notes above and let them fill it`}
+                    />
                   </label>
                   <label class:flash={flash.includes("description")}>Description
-                    <textarea class="gp-field-multi" bind:value={draft.description} disabled={enhancementBusy} rows="6" maxlength="65536" placeholder="Context, reproduction steps, links. A “- [ ] item” checklist here can move into Acceptance criteria."></textarea>
+                    <TextAreaField
+                      ariaLabel="Description"
+                      bind:value={draft.description}
+                      disabled={enhancementBusy}
+                      rows={6}
+                      maxlength={65536}
+                      placeholder="Context, reproduction steps, links. A “- [ ] item” checklist here can move into Acceptance criteria."
+                    />
                   </label>
                 </fieldset>
               {:else if section.id === "criteria"}
@@ -973,20 +991,24 @@
                             <!-- A text box one line tall that grows with its text, so a
                                  long criterion is read whole rather than scrolled
                                  sideways. Enter never adds a line: a criterion is one. -->
-                            <textarea
+                            <TextAreaField
+                              unstyled
                               class="subtask-text"
-                              rows="1"
+                              rows={1}
                               value={item}
-                              maxlength="4096"
+                              maxlength={4096}
                               disabled={enhancementBusy}
-                              aria-label="Criterion {index + 1}"
+                              ariaLabel="Criterion {index + 1}"
                               title="Edit in place. Alt+↑/↓ reorders; Backspace on an empty row removes it."
-                              use:growToFit={[item, rawCriteria]}
+                              attach={(node) => {
+                                const action = growToFit(node, [item, rawCriteria]);
+                                return () => action?.destroy?.();
+                              }}
                               oninput={(event) => editCriterion(index, event.currentTarget.value)}
                               onblur={(event) => { if (!event.currentTarget.value.trim()) removeSubtaskItem(index); }}
                               onkeydown={(event) => onCriterionKeydown(event, index)}
                               onpaste={(event) => onCriterionPaste(event, index)}
-                            ></textarea>
+                            />
                             <!-- The reorder Alt+↑/↓ does, for a reader who uses the
                                  pointer. mousedown is held so a click does not first
                                  blur a cleared row, whose removal would shift the
@@ -1030,15 +1052,15 @@
                       </ol>
                     {/if}
                     <div class="subtask-add-row" data-testid="task-subtask-add-row">
-                      <input
-                        class="gp-field subtask-add-input"
-                        data-size="sm"
-                        data-testid="task-subtask-add-input"
+                      <TextField
+                        class="subtask-add-input"
+                        size="sm"
+                        testId="task-subtask-add-input"
                         data-ephemeral
                         bind:value={newSubtask}
                         disabled={enhancementBusy || criteriaList.length >= MAX_SUBTASKS}
-                        maxlength="4096"
-                        aria-label="New acceptance criterion"
+                        maxlength={4096}
+                        ariaLabel="New acceptance criterion"
                         placeholder={criteriaList.length >= MAX_SUBTASKS ? `The list is full (${MAX_SUBTASKS})` : "Add a criterion — paste several lines to add each"}
                         onkeydown={onSubtaskKeydown}
                         onpaste={onSubtaskPaste}
@@ -1056,15 +1078,16 @@
                   </div>
                   <label class="criteria-raw-label" hidden={!rawCriteria}>
                     <span class="sr-only">Acceptance criteria</span>
-                    <textarea
+                    <TextAreaField
+                      ariaLabel="Acceptance criteria"
                       id="task-criteria-{id}"
-                      class="gp-field-multi criteria-textarea"
-                      data-testid="task-criteria"
+                      class="criteria-textarea"
+                      testId="task-criteria"
                       bind:value={criteria}
-                      rows="5"
-                      maxlength="65536"
+                      rows={5}
+                      maxlength={65536}
                       placeholder="One verifiable criterion per line"
-                    ></textarea>
+                    />
                   </label>
                 </fieldset>
               {:else if section.id === "logs"}
@@ -1074,40 +1097,57 @@
                     <button type="button" class="gp-btn" onclick={() => void copyLogs()} disabled={!hasLogs || copying || saving} aria-label="Copy raw logs">Copy logs</button>
                   </div>
                   <fieldset disabled={enhancementBusy}>
-                    <label>Raw logs<textarea class="gp-field-multi logs-field" data-testid="task-logs" value={draft.logs ?? ""} rows="8" spellcheck="false" wrap="off" placeholder="Paste rustc, pytest, or terminal output. ANSI codes are stripped; the text is kept." oninput={(event) => setLogs(event.currentTarget.value)} onpaste={onLogsPaste}></textarea></label>
+                    <label>Raw logs<TextAreaField
+                      ariaLabel="Raw logs"
+                      class="logs-field"
+                      testId="task-logs"
+                      value={draft.logs ?? ""}
+                      rows={8}
+                      spellcheck={false}
+                      wrap="off"
+                      placeholder="Paste rustc, pytest, or terminal output. ANSI codes are stripped; the text is kept."
+                      oninput={(event) => setLogs(event.currentTarget.value)}
+                      onpaste={onLogsPaste}
+                    /></label>
                   </fieldset>
                   {#if logNotice}<p class="meta" role="status">{logNotice}</p>{/if}
                 </div>
               {:else if section.id === "schedule"}
                 <fieldset disabled={enhancementBusy}>
                   <div class="pair">
-                    <label>Status<select class="gp-select" bind:value={draft.status}>{#each STATUSES as status}<option value={status}>{STATUS_LABELS[status]}</option>{/each}</select></label>
-                    <label>Priority<select class="gp-select" bind:value={draft.priority}>{#each PRIORITY_LABELS as name, level}<option value={level}>{name}</option>{/each}</select></label>
+                    <label>Status<SelectField ariaLabel="Status" bind:value={draft.status}>{#each STATUSES as status}<option value={status}>{STATUS_LABELS[status]}</option>{/each}</SelectField></label>
+                    <label>Priority<SelectField ariaLabel="Priority" bind:value={draft.priority}>{#each PRIORITY_LABELS as name, level}<option value={level}>{name}</option>{/each}</SelectField></label>
                   </div>
                   <div class="pair">
                     <label>Type
                       {#if customKind || kindIsCustom}
-                        <input class="gp-field" bind:value={draft.kind} required maxlength="64" placeholder="Custom type" />
+                        <TextField ariaLabel="Type" bind:value={draft.kind} required maxlength={64} placeholder="Custom type" />
                         <button type="button" class="gp-btn kind-preset" disabled={enhancementBusy} onclick={() => { customKind = false; draft.kind = "feature"; dirty = true; }}>Use preset</button>
                       {:else}
-                        <select class="gp-select" value={draft.kind} onchange={(e) => onKindSelect(e.currentTarget.value)}>
+                        <SelectField ariaLabel="Type" value={draft.kind} onchange={(e) => onKindSelect(e.currentTarget.value)}>
                           {#each KIND_OPTIONS as kind}<option value={kind}>{kind}</option>{/each}
                           <option value="__custom__">Custom…</option>
-                        </select>
+                        </SelectField>
                       {/if}
                     </label>
-                    <label>Severity<select class="gp-select" bind:value={draft.severity}><option value={null}>None</option>{#each SEVERITY_OPTIONS as severity}<option value={severity.value}>{severity.label}</option>{/each}</select></label>
+                    <label>Severity<SelectField ariaLabel="Severity" bind:value={draft.severity}><option value={null}>None</option>{#each SEVERITY_OPTIONS as severity}<option value={severity.value}>{severity.label}</option>{/each}</SelectField></label>
                   </div>
                   <!-- The plan's optional home group. It was set once, from the
                        scope a task was created in, and nothing could change it.
                        An archived workspace is offered only while it is the
                        current choice, so saving never silently clears it. -->
-                  <label>Home workspace<select class="gp-select" bind:value={draft.home_workspace_id}><option value={null}>None</option>{#each workspaces.filter((space) => !space.archived || space.id === draft.home_workspace_id) as space (space.id)}<option value={space.id}>{space.name}{space.archived ? " (archived)" : ""}</option>{/each}</select></label>
+                  <label>Home workspace<SelectField ariaLabel="Home workspace" bind:value={draft.home_workspace_id}><option value={null}>None</option>{#each workspaces.filter((space) => !space.archived || space.id === draft.home_workspace_id) as space (space.id)}<option value={space.id}>{space.name}{space.archived ? " (archived)" : ""}</option>{/each}</SelectField></label>
                   <!-- Owner is one field, so it sits beside Due rather than taking
                        a numbered section of its own. Written on one line: the
                        label's first child has to be the name. -->
                   <div class="pair">
-                    <label>Owner<input class="gp-field" value={draft.owner ?? ""} oninput={(e) => { draft.owner = e.currentTarget.value || null; }} maxlength="300" placeholder="Unassigned" /></label>
+                    <label>Owner<TextField
+                      ariaLabel="Owner"
+                      value={draft.owner ?? ""}
+                      oninput={(e) => { draft.owner = e.currentTarget.value || null; }}
+                      maxlength={300}
+                      placeholder="Unassigned"
+                    /></label>
                     <div class="due-field">
                       <span class="field-label">Due</span>
                       <!-- `disabled` is passed rather than inherited: the popover is
@@ -1200,9 +1240,9 @@
   .tab-badge{margin-left:5px;padding:0 4px;border-radius:var(--gp-r-full);font-size:var(--text-micro);line-height:14px;background:rgb(var(--c-surface-hover) / 0.8);color:rgb(var(--c-text-muted))}
   .tab-badge[data-asking]{background:rgb(var(--c-warn) / 0.2);color:rgb(var(--c-warn));font-weight:600}
   .tab-dot{margin-left:4px;width:5px;height:5px;border-radius:var(--gp-r-full);background:rgb(var(--c-accent));display:inline-block}
-  .flash :is(input,textarea){animation:gp-task-flash var(--gp-dur-emphasis) ease-out 2}
+  .flash :global(:is(input,textarea)){animation:gp-task-flash var(--gp-dur-emphasis) ease-out 2}
   @keyframes gp-task-flash{from{border-color:rgb(var(--c-accent));box-shadow:0 0 0 3px rgb(var(--c-accent) / 0.18)}to{border-color:rgb(var(--c-border));box-shadow:none}}
-  @media (prefers-reduced-motion: reduce){.flash :is(input,textarea){animation:none}}
+  @media (prefers-reduced-motion: reduce){.flash :global(:is(input,textarea)){animation:none}}
   /* `--gp-task-sheet-w` (app.css) is the one owner of this width: the strip
      of open-task tabs above the sheet reads the same token, and these used to
      be two literals that could drift apart. */
@@ -1229,18 +1269,18 @@
   [data-testid="task-assist-body"][hidden],[data-testid="task-logs-body"][hidden]{display:none}
   .logs-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;margin:0 0 8px}
   .logs-head p{margin:0;flex:1}
-  .logs-field{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:var(--text-meta);white-space:pre;overflow:auto}
+  .task-editor :global(.logs-field){font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:var(--text-meta);white-space:pre;overflow:auto}
   /* The last field in a section carries the section's own bottom gap, not a
      second one of its own. */
   .step fieldset > :last-child{margin-bottom:0}
   .due-field{display:flex;flex-direction:column;gap:6px;margin-bottom:13px;min-width:0;flex:1}
   .field-label{color:rgb(var(--c-text-muted));font-size:var(--text-meta)}
-  header,footer,.pair,.header-actions{display:flex;gap:10px;align-items:center}header{padding:16px 18px;justify-content:space-between;flex-shrink:0;padding-bottom:10px;background:rgb(var(--c-surface) / 0.82)}h2{font-size:var(--text-base);font-weight:600;margin:0}small,.meta,.notifications-label{color:rgb(var(--c-text-muted));font-size:var(--text-meta)}form{font-size:var(--text-xs);min-width:0}fieldset{border:0;padding:0;min-width:0}label{display:flex;flex-direction:column;gap:6px;margin-bottom:13px;flex:1}.pair{align-items:flex-start}input,textarea,select{width:100%;min-width:0}textarea{resize:vertical}
+  header,footer,.pair,.header-actions{display:flex;gap:10px;align-items:center}header{padding:16px 18px;justify-content:space-between;flex-shrink:0;padding-bottom:10px;background:rgb(var(--c-surface) / 0.82)}h2{font-size:var(--text-base);font-weight:600;margin:0}small,.meta,.notifications-label{color:rgb(var(--c-text-muted));font-size:var(--text-meta)}form{font-size:var(--text-xs);min-width:0}fieldset{border:0;padding:0;min-width:0}label{display:flex;flex-direction:column;gap:6px;margin-bottom:13px;flex:1}.pair{align-items:flex-start}form :global(input),form :global(textarea),form :global(select){width:100%;min-width:0}form :global(textarea){resize:vertical}
   /* Only a control that carries no field primitive is drawn here. This rule used
      to restyle every input, so its scoped selector outranked gp-field and
      gp-select and squared the editor's one-line pills into 8px rectangles.
      A criterion row's input is bare on purpose: the row is the field. */
-  :where(input,textarea,select):not(.gp-field):not(.gp-field-multi):not(.gp-select):not(.subtask-text){padding:8px;border:1px solid var(--gp-edge);border-radius:var(--gp-r-md);background:rgb(var(--c-bg) / 0.6);color:inherit}button:disabled{opacity:.5}footer{flex-shrink:0;flex-wrap:wrap;padding:10px 18px 16px}.footer-note{margin:0;flex:1;min-width:8rem;color:rgb(var(--c-text-muted))}
+  form :global(:where(input,textarea,select):not(.gp-field):not(.gp-field-multi):not(.gp-select):not(.subtask-text)){padding:8px;border:1px solid var(--gp-edge);border-radius:var(--gp-r-md);background:rgb(var(--c-bg) / 0.6);color:inherit}button:disabled{opacity:.5}footer{flex-shrink:0;flex-wrap:wrap;padding:10px 18px 16px}.footer-note{margin:0;flex:1;min-width:8rem;color:rgb(var(--c-text-muted))}
   .error{color:rgb(var(--c-danger))}p{font-size:var(--text-xs);margin:10px 0}.notifications-row{margin:12px 0 16px}.kind-preset{margin-top:6px;align-self:flex-start}
   .criteria-tools{display:flex;align-items:center;gap:6px;margin:0 0 8px}
   .criteria-summary{flex:1;min-width:0;margin:0}
@@ -1250,8 +1290,8 @@
   .subtask-item:focus-within{border-color:rgb(var(--c-accent) / 0.65)}
   .subtask-n{flex-shrink:0;min-width:1.2em;padding-top:4px;text-align:right;font-size:var(--text-micro);color:rgb(var(--c-text-muted))}
   /* The row is the field: no second border inside the bordered row. */
-  .subtask-item .subtask-text{flex:1;min-width:0;padding:3px 2px;border:0;border-radius:var(--gp-r-xs);background:transparent;color:inherit;font:inherit;font-size:var(--text-meta);line-height:1.4;resize:none;overflow:hidden;overflow-wrap:anywhere}
-  .subtask-item .subtask-text:focus{outline:none}
+  .subtask-item :global(.subtask-text){flex:1;min-width:0;padding:3px 2px;border:0;border-radius:var(--gp-r-xs);background:transparent;color:inherit;font:inherit;font-size:var(--text-meta);line-height:1.4;resize:none;overflow:hidden;overflow-wrap:anywhere}
+  .subtask-item :global(.subtask-text:focus){outline:none}
   .subtask-moves{display:inline-flex;flex-shrink:0;opacity:.6}
   .subtask-item:hover .subtask-moves,.subtask-item:focus-within .subtask-moves{opacity:1}
   .subtask-move{background:transparent;border:0;cursor:pointer;padding:2px;display:inline-flex;align-items:center;color:rgb(var(--c-text-muted));border-radius:var(--gp-r-xs)}
@@ -1261,7 +1301,7 @@
   .subtask-item:hover .subtask-remove,.subtask-remove:focus-visible{opacity:1}
   .subtask-remove:hover{color:rgb(var(--c-text))}
   .subtask-add-row{display:flex;gap:6px;align-items:center}
-  .subtask-add-input{flex:1;font-size:var(--text-meta)}
+  .subtask-add-row :global(.subtask-add-input){flex:1;font-size:var(--text-meta)}
   .criteria-raw-label{margin-bottom:0}
   .criteria-list-view[hidden],.criteria-raw-label[hidden]{display:none}
 

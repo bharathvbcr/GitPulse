@@ -1,4 +1,5 @@
 <script lang="ts">
+  import TextField from "./TextField.svelte";
   /**
    * The Agents plane: the agent checkouts, terminals and task attempts the
    * open repositories are holding.
@@ -859,14 +860,13 @@
       {/if}
       <div class="relative min-w-64 flex-1 max-w-80" data-width-cap="toolbar search field">
         <Search size={12} class="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted" aria-hidden="true" />
-        <input
-          bind:this={searchInput}
-          type="text"
+        <TextField
+          bind:input={searchInput}
           role="searchbox"
-          class="gp-field w-full pl-7 pr-8"
-          data-testid="agents-search"
+          class="w-full pl-7 pr-8"
+          testId="agents-search"
           placeholder="Search agents, repositories, branches…"
-          aria-label="Search agents, repositories, branches"
+          ariaLabel="Search agents, repositories, branches"
           bind:value={searchQuery}
           onkeydown={(event) => {
             if (event.key === "Escape" && searchQuery !== "") {

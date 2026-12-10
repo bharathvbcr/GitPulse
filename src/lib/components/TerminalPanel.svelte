@@ -1,4 +1,6 @@
 <script lang="ts">
+  import SelectField from "./SelectField.svelte";
+  import TextField from "./TextField.svelte";
   import { composeMaviThread, showMaviThread } from "../mavi/navigate";
   import { continueInMavi } from "../mavi/handoff";
   import { MAVI_MODES } from "../mavi/client";
@@ -5306,14 +5308,14 @@
         tabindex="0"
         onkeydown={onSessionListKey}
       >
-        <input
+        <TextField
           type="search"
-          aria-label="Search terminal sessions"
+          ariaLabel="Search terminal sessions"
           placeholder="Search sessions"
           bind:value={sessionListQuery}
-          maxlength="128"
+          maxlength={128}
           oninput={() => (sessionListHighlight = null)}
-          class="gp-field w-full mb-1.5"
+          class="w-full mb-1.5"
         />
         {#if sessionListMessage}
           <p class="mb-1 text-textMuted" data-testid="session-list-notice">{sessionListMessage}</p>
@@ -5655,14 +5657,14 @@
             <span aria-hidden="true" class="w-0.5 h-3.5 rounded-full bg-accent shrink-0"></span>
           {/if}
           {#if isRenamingThisTab}
-            <input
-              bind:this={inlineRenameInput}
+            <TextField
+              bind:input={inlineRenameInput}
               bind:value={inlineRenameDraft}
               data-inline-rename
-              data-testid="terminal-inline-rename-input"
-              aria-label="Rename terminal tab"
-              maxlength="64"
-              class="gp-field h-6 px-1.5 py-0 min-w-20 w-36 text-micro"
+              testId="terminal-inline-rename-input"
+              ariaLabel="Rename terminal tab"
+              maxlength={64}
+              class="h-6 px-1.5 py-0 min-w-20 w-36 text-micro"
               onpointerdown={(event) => event.stopPropagation()}
               onclick={(event) => event.stopPropagation()}
               onkeydown={(event) => {
@@ -5824,14 +5826,14 @@
               >⇄{linked}</span>
             {/if}
             {#if inlineRenameGroupId === segment.group.id}
-              <input
-                bind:this={inlineRenameGroupInput}
+              <TextField
+                bind:input={inlineRenameGroupInput}
                 bind:value={inlineRenameGroupDraft}
                 data-inline-rename
-                data-testid="terminal-group-rename-input"
-                aria-label="Rename terminal pair"
-                maxlength="48"
-                class="gp-field h-6 px-1.5 py-0 min-w-16 w-28 text-micro"
+                testId="terminal-group-rename-input"
+                ariaLabel="Rename terminal pair"
+                maxlength={48}
+                class="h-6 px-1.5 py-0 min-w-16 w-28 text-micro"
                 onpointerdown={(event) => event.stopPropagation()}
                 onclick={(event) => event.stopPropagation()}
                 onkeydown={(event) => {
@@ -6310,14 +6312,14 @@
         tabindex="-1"
         onkeydown={handleLauncherSearchKey}
       >
-        <input
-          bind:this={launcherSearchInput}
+        <TextField
+          bind:input={launcherSearchInput}
           type="search"
-          aria-label="Search session types"
+          ariaLabel="Search session types"
           placeholder="Search session types"
           bind:value={launcherQuery}
-          maxlength="128"
-          class="gp-field w-full mb-1"
+          maxlength={128}
+          class="w-full mb-1"
         />
         <div class="max-h-48 overflow-auto" role="listbox" aria-label="Session types">
           {#each filteredLaunchers as launcher, index (launcher.kind)}
@@ -7588,15 +7590,15 @@
       {/if}
         {#if sessionSearchOpen && mode === "shell"}
           <div class="terminal-popover px-3 py-2 bg-surface" aria-label="Find terminal session">
-            <input
-              bind:this={sessionSearchInput}
+            <TextField
+              bind:input={sessionSearchInput}
               type="search"
-              aria-label="Search this repository's terminals"
+              ariaLabel="Search this repository's terminals"
               placeholder="Search this repository's terminals"
               bind:value={sessionQuery}
-              maxlength="128"
+              maxlength={128}
               onkeydown={handleSessionSearchKey}
-              class="gp-field w-full mb-1.5"
+              class="w-full mb-1.5"
             />
             <div class="max-h-40 overflow-auto" role="listbox" aria-label="Matching terminals">
               {#each filteredTabs as tab, index (tab.id)}
@@ -7624,7 +7626,13 @@
         {/if}
         {#if tabOptions && mode === "shell" && activeId}
           <form class="terminal-popover px-3 py-1.5 flex flex-wrap items-center gap-2 bg-surface" onsubmit={saveTabName}>
-            <input aria-label="Terminal tab name" bind:value={renameValue} maxlength="64" placeholder="Use automatic title" class="gp-field min-w-0 w-36" />
+            <TextField
+              ariaLabel="Terminal tab name"
+              bind:value={renameValue}
+              maxlength={64}
+              placeholder="Use automatic title"
+              class="min-w-0 w-36"
+            />
             <button type="submit" class="gp-btn" data-size="sm">Rename</button>
             {#if activeTab}
               <button
@@ -7686,9 +7694,9 @@
                   Prompt box: {$interfaceStore.terminalAgentComposer ? "On" : "Off"}
                 </button>
               {/if}
-              <select aria-label="Terminal output actions" onchange={outputAction} class="gp-select">
+              <SelectField ariaLabel="Terminal output actions" onchange={outputAction}>
                 <option value="">Output actions</option><option value="selection">Copy selection</option><option value="copy-md">Copy as Markdown</option><option value="last-copy">Copy last command output</option><option value="last-cmd">Copy last command</option><option value="run-last-new-shell">Run in new split shell</option><option value="last-split">Open last output in split</option><option value="copy">Copy retained output</option><option value="export">Export retained output…</option>
-              </select>
+              </SelectField>
             {/if}
           </form>
         {/if}
@@ -8045,14 +8053,14 @@
                   <span class="text-accent shrink-0" title={parentTitleForTab(tab) ? `Child of ${parentTitleForTab(tab)}` : "Child session spawned by parent agent"}>↳</span>
                 {/if}
                 {#if isRenamingThisPane}
-                  <input
-                    bind:this={inlineRenameInput}
+                  <TextField
+                    bind:input={inlineRenameInput}
                     bind:value={inlineRenameDraft}
                     data-inline-rename
-                    data-testid="terminal-inline-rename-input"
-                    aria-label="Rename split pane"
-                    maxlength="64"
-                    class="gp-field h-5 px-1.5 py-0 min-w-16 w-36 text-micro"
+                    testId="terminal-inline-rename-input"
+                    ariaLabel="Rename split pane"
+                    maxlength={64}
+                    class="h-5 px-1.5 py-0 min-w-16 w-36 text-micro"
                     onpointerdown={(event) => event.stopPropagation()}
                     onclick={(event) => event.stopPropagation()}
                     onkeydown={(event) => {
@@ -8400,12 +8408,12 @@
           {/if}
         </div>
         {#if splitRoot}
-          <input
-            type="text"
-            class="gp-field w-full text-xs"
+          <TextField
+            ariaLabel="Recipe name (optional)"
+            class="w-full text-xs"
             placeholder="Recipe name (optional)…"
             bind:value={recipeNameDraft}
-            data-testid="terminal-recipe-name-input"
+            testId="terminal-recipe-name-input"
           />
         {/if}
         <div class="max-h-48 overflow-y-auto space-y-1">

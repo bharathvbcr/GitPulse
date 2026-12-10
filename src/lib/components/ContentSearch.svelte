@@ -22,6 +22,7 @@
 </script>
 
 <script lang="ts">
+  import TextField from "./TextField.svelte";
   import Checkbox from "./Checkbox.svelte";
   /**
    * Repository-wide content search, in Explorer's side column (Code →
@@ -242,7 +243,12 @@
     onsubmit={(event) => { event.preventDefault(); void run(); }}
   >
     <div class="flex items-center gap-1.5 min-w-0">
-      <input class="gp-field flex-1 min-w-0 font-mono" placeholder="Revision (optional)" aria-label="Revision to search" bind:value={revision} />
+      <TextField
+        class="flex-1 min-w-0 font-mono"
+        placeholder="Revision (optional)"
+        ariaLabel="Revision to search"
+        bind:value={revision}
+      />
       {#if running}
         <button type="button" class="gp-btn shrink-0 px-2.5! text-meta! flex items-center gap-1" data-size="sm" onclick={cancel}><X size={12} /> Cancel</button>
       {:else}

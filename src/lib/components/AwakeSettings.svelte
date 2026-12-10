@@ -1,4 +1,6 @@
 <script lang="ts">
+  import NumberField from "./NumberField.svelte";
+  import TextField from "./TextField.svelte";
   import {
     AlertTriangle,
     BatteryCharging,
@@ -742,12 +744,12 @@
       />
       <div class="flex items-center gap-2">
         <label class="text-micro text-textMuted" for="awake-custom-duration-mins">Custom (minutes, 1–1440)</label>
-        <input
+        <NumberField
+          ariaLabel="Custom (minutes, 1–1440)"
           id="awake-custom-duration-mins"
-          type="number"
           min={1}
           max={1440}
-          class="gp-field w-24"
+          class="w-24"
           bind:value={customMinutesDraft}
           disabled={busy}
           onchange={() => void commitCustomDuration()}
@@ -1014,12 +1016,11 @@
       <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
         <label class="flex flex-col gap-1 text-micro text-textMuted">
           <span>Enable Low Power Mode at (%)</span>
-          <input
-            type="number"
+          <NumberField
             min={AWAKE_LIMITS.minBatteryLowPowerFloor}
             max={AWAKE_LIMITS.maxBatteryLowPowerFloor}
-            class="gp-field w-28"
-            aria-label="Battery Low Power Mode floor percentage"
+            class="w-28"
+            ariaLabel="Battery Low Power Mode floor percentage"
             bind:value={batteryLpmDraft}
             disabled={busy}
             onchange={() => void commitBatteryFloors()}
@@ -1027,12 +1028,11 @@
         </label>
         <label class="flex flex-col gap-1 text-micro text-textMuted">
           <span>End session &amp; sleep at (%)</span>
-          <input
-            type="number"
+          <NumberField
             min={AWAKE_LIMITS.minBatteryEndFloor}
             max={AWAKE_LIMITS.maxBatteryEndFloor}
-            class="gp-field w-28"
-            aria-label="Battery end floor percentage"
+            class="w-28"
+            ariaLabel="Battery end floor percentage"
             bind:value={batteryEndDraft}
             disabled={busy}
             onchange={() => void commitBatteryFloors()}
@@ -1135,14 +1135,13 @@
       <div class="flex flex-col gap-2">
         <label class="flex items-center gap-2 text-meta">
           <span class="w-28 shrink-0 text-textPrimary font-medium">Hotspot SSID</span>
-          <input
-            type="text"
-            class="gp-field min-w-0 flex-1"
+          <TextField
+            class="min-w-0 flex-1"
             placeholder="e.g. Bharath’s iPhone"
             maxlength={64}
-            spellcheck="false"
+            spellcheck={false}
             autocomplete="off"
-            aria-label="iPhone Hotspot SSID"
+            ariaLabel="iPhone Hotspot SSID"
             bind:value={hotspotSsidDraft}
             disabled={busy}
             onchange={() => void commitHotspotSsid()}
@@ -1160,12 +1159,12 @@
 
         <label class="flex items-center gap-2 text-meta">
           <span class="w-28 shrink-0 text-textPrimary font-medium">Keychain password</span>
-          <input
+          <TextField
             type="password"
-            class="gp-field min-w-0 flex-1"
+            class="min-w-0 flex-1"
             placeholder={KEEP_AWAKE_COPY.hotspotPasswordPlaceholder}
             autocomplete="new-password"
-            aria-label="iPhone Hotspot Keychain password"
+            ariaLabel="iPhone Hotspot Keychain password"
             bind:value={hotspotPasswordDraft}
             disabled={busy || secretBusy}
           />
