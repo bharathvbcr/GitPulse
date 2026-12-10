@@ -51,13 +51,28 @@ pub struct IdleTrimReport {
     pub ref_cache_evicted: usize,
     pub docs_vault_evicted: usize,
     pub sqlite_trimmed: usize,
+    pub watchers_retired: usize,
     pub os_allocator_trimmed: bool,
 }
 
 /// Runs a best-effort, non-blocking idle memory trim pass across caches,
-/// already-open idle SQLite connections, and the OS heap allocator.
+/// already-open idle SQLite connections, pre-hibernation file watchers, and
+/// the OS heap allocator.
 #[cfg(feature = "gui")]
 pub fn run_idle_trim<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> IdleTrimReport {
+    run_idle_trim_for_epoch(app, crate::watcher::lifecycle::current_epoch())
+}
+
+/// Like [`run_idle_trim`], retiring only watch sessions whose lifecycle epoch
+/// is at or before `max_watcher_epoch` so a rapid wake never loses post-wake
+/// watches.
+#[cfg(feature = "gui")]
+pub fn run_idle_trim_for_epoch<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    max_watcher_epoch: u64,
+) -> IdleTrimReport {
+    let watchers_retired =
+        crate::watcher::lifecycle::retire_hibernated_watchers(max_watcher_epoch).retired;
     let ref_cache_evicted = crate::engine::ref_cache::trim_idle();
     let docs_vault_evicted = crate::docs::trim_idle_cache();
     let sqlite_trimmed = trim_idle_sqlite_stores(app);
@@ -66,6 +81,7 @@ pub fn run_idle_trim<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> IdleTrimRe
         ref_cache_evicted,
         docs_vault_evicted,
         sqlite_trimmed,
+        watchers_retired,
         os_allocator_trimmed,
     }
 }
@@ -128,12 +144,14 @@ mod tests {
             ref_cache_evicted: 3,
             docs_vault_evicted: 2,
             sqlite_trimmed: 1,
+            watchers_retired: 4,
             os_allocator_trimmed: true,
         };
         let json = serde_json::to_value(&report).unwrap();
         assert_eq!(json["ref_cache_evicted"], 3);
         assert_eq!(json["docs_vault_evicted"], 2);
         assert_eq!(json["sqlite_trimmed"], 1);
+        assert_eq!(json["watchers_retired"], 4);
         assert_eq!(json["os_allocator_trimmed"], true);
     }
 
