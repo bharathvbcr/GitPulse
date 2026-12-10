@@ -45,6 +45,8 @@ function presenceOf(record: ThreadRecord, summary: Pick<MaviSummary, "phase"> | 
       return "Working";
     case "approval":
       return "Waiting for you";
+    case "rate_limited":
+      return "Rate limited";
     case "idle":
     case "ready":
       return "Running, idle";

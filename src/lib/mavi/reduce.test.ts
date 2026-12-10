@@ -463,3 +463,72 @@ describe("mavi_mode", () => {
     expect(state.items).toHaveLength(countBefore);
   });
 });
+
+describe("rate_limit_event and recovery lifecycle", () => {
+  it("populates structured rateLimit state and info notice, ignoring allowed status", () => {
+    const state = emptyThread();
+    applyLine(
+      state,
+      JSON.stringify({ type: "rate_limit_event", rate_limit_info: { status: "allowed", resetsAt: 1_900_000_000 } }),
+      1,
+      1000,
+    );
+    expect(state.rateLimit).toBeNull();
+    expect(state.items).toHaveLength(0);
+
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "rate_limit_event",
+        backend: "codex",
+        rate_limit_info: { status: "rejected", resetsAt: 1_900_000_000, retry_after_seconds: 120, message: "Usage limit reached" },
+      }),
+      2,
+      2000,
+    );
+    expect(state.rateLimit).toEqual({
+      status: "rejected",
+      resetAtMs: 1_900_000_000_000,
+      retryAfterMs: 120_000,
+      message: "Usage limit reached",
+      backend: "codex",
+      observedAtMs: 2000,
+    });
+    expect(state.items.at(-1)).toMatchObject({
+      kind: "notice",
+      tone: "info",
+      text: "Codex reached its usage limit. Auto-resume is scheduled.",
+    });
+
+    applyLine(state, JSON.stringify({ type: "mavi_rate_limit_resumed", manual: false }), 3, 3000);
+    expect(state.rateLimit).toBeNull();
+    expect(state.items.at(-1)).toMatchObject({
+      kind: "notice",
+      tone: "info",
+      text: "Usage limit cleared. Auto-resuming session.",
+    });
+  });
+
+  it("clears rateLimit on cancel and emits error notice on exhaustion", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "rate_limit_event", rate_limit_info: { status: "rejected" } }), 1, 1000);
+    expect(state.rateLimit).not.toBeNull();
+    applyLine(state, JSON.stringify({ type: "mavi_rate_limit_cancelled" }), 2, 2000);
+    expect(state.rateLimit).toBeNull();
+    expect(state.items.at(-1)).toMatchObject({ kind: "notice", tone: "info" });
+
+    applyLine(state, JSON.stringify({ type: "rate_limit_event", rate_limit_info: { status: "rejected" } }), 3, 3000);
+    applyLine(
+      state,
+      JSON.stringify({ type: "mavi_rate_limit_exhausted", attempts: 3, max_attempts: 3, message: "Limit still active." }),
+      4,
+      4000,
+    );
+    expect(state.rateLimit).toBeNull();
+    expect(state.items.at(-1)).toMatchObject({
+      kind: "notice",
+      tone: "error",
+      text: "Auto-resume stopped after 3 of 3 automatic retries. Limit still active.",
+    });
+  });
+});

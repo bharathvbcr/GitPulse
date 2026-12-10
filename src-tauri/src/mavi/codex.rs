@@ -312,6 +312,11 @@ pub fn translate_codex_notification(notif: &CodexNotification) -> TranslatedCode
             let subtype = if is_error { status } else { "success" };
             let cost = extract_cost_usd(params);
             out.cost_usd = cost;
+            if status == "failed" {
+                if let Some(rl_line) = codex_rate_limit_line(params) {
+                    out.lines.push(rl_line);
+                }
+            }
             let mut result_obj = json!({
                 "type": "result",
                 "subtype": subtype,
@@ -323,10 +328,171 @@ pub fn translate_codex_notification(notif: &CodexNotification) -> TranslatedCode
             }
             out.lines.push(result_obj.to_string());
         }
+        "error"
+        | "turn/error"
+        | "codex/event/error"
+        | "codex/event/rate_limit"
+        | "rate_limit"
+        | "account/rateLimits/updated" => {
+            if let Some(rl_line) = codex_rate_limit_line(params) {
+                out.lines.push(rl_line);
+            }
+        }
         _ => {}
     }
 
     out
+}
+
+/// Returns a normalized `rate_limit_event` JSON line when a Codex notification
+/// or error payload indicates a usage-limit, rate-limit, or quota-exceeded block.
+pub(crate) fn codex_rate_limit_line(params: &Value) -> Option<String> {
+    let err_obj = params
+        .get("error")
+        .or_else(|| params.pointer("/turn/error"))
+        .or_else(|| params.get("rateLimits"))
+        .or_else(|| params.get("rate_limits"))
+        .unwrap_or(params);
+
+    let code = err_obj
+        .get("codexErrorInfo")
+        .or_else(|| err_obj.get("codex_error_info"))
+        .or_else(|| err_obj.get("code"))
+        .or_else(|| err_obj.get("type"))
+        .or_else(|| params.get("code"))
+        .and_then(|v| {
+            v.as_str()
+                .or_else(|| v.get("type").and_then(Value::as_str))
+                .or_else(|| v.get("code").and_then(Value::as_str))
+        })
+        .unwrap_or_default();
+
+    let message = err_obj
+        .get("message")
+        .or_else(|| params.get("message"))
+        .and_then(Value::as_str)
+        .or_else(|| err_obj.as_str())
+        .unwrap_or_default();
+
+    let http_status = err_obj
+        .get("httpStatusCode")
+        .or_else(|| err_obj.get("status"))
+        .or_else(|| params.get("httpStatusCode"))
+        .and_then(Value::as_u64);
+
+    let lower_code = code.to_ascii_lowercase();
+    let lower_msg = message.to_ascii_lowercase();
+
+    let is_rate_limit = http_status == Some(429)
+        || matches!(
+            lower_code.as_str(),
+            "usagelimitexceeded"
+                | "usage_limit_exceeded"
+                | "ratelimitexceeded"
+                | "rate_limit_exceeded"
+                | "toomanyrequests"
+                | "too_many_requests"
+                | "quotaexceeded"
+                | "quota_exceeded"
+                | "rejected"
+        )
+        || lower_code.contains("rate_limit")
+        || lower_code.contains("ratelimit")
+        || lower_code.contains("usage_limit")
+        || lower_code.contains("usagelimit")
+        || lower_msg.contains("rate limit")
+        || lower_msg.contains("rate-limit")
+        || lower_msg.contains("usage limit")
+        || lower_msg.contains("quota exceeded")
+        || lower_msg.contains("too many requests")
+        || lower_msg.contains("429");
+
+    if !is_rate_limit {
+        return None;
+    }
+
+    let mut info = serde_json::Map::new();
+    info.insert("status".into(), Value::String("rejected".into()));
+    for key in [
+        "resetsAt",
+        "resets_at",
+        "reset_at",
+        "resetAt",
+        "reset_at_ms",
+        "resetAtMs",
+    ] {
+        if let Some(v) = err_obj.get(key).or_else(|| params.get(key)) {
+            if let Some(ms) = super::wire::parse_timestamp_ms(v) {
+                info.insert("reset_at_ms".into(), json!(ms));
+                break;
+            }
+        }
+    }
+    for key in [
+        "retry_after_ms",
+        "retryAfterMs",
+        "retry_after_seconds",
+        "retryAfterSeconds",
+        "retry_after",
+        "retryAfter",
+    ] {
+        if let Some(v) = err_obj.get(key).or_else(|| params.get(key)) {
+            info.insert(key.into(), v.clone());
+            break;
+        }
+    }
+    if !info.contains_key("retry_after_ms")
+        && !info.contains_key("retryAfterMs")
+        && !info.contains_key("retry_after")
+        && !info.contains_key("retryAfter")
+        && !info.contains_key("retry_after_seconds")
+        && !info.contains_key("retryAfterSeconds")
+    {
+        if let Some(ms) = extract_retry_after_from_text(message) {
+            info.insert("retry_after_ms".into(), json!(ms));
+        }
+    }
+    if !message.trim().is_empty() {
+        info.insert("message".into(), Value::String(message.trim().to_owned()));
+    }
+
+    Some(
+        json!({
+            "type": "rate_limit_event",
+            "backend": "codex",
+            "rate_limit_info": Value::Object(info),
+        })
+        .to_string(),
+    )
+}
+
+/// Extracts a retry-after duration from human-readable rate-limit text like
+/// `"Please try again in 45s"` or `"try again in 2 minutes"`.
+fn extract_retry_after_from_text(text: &str) -> Option<u64> {
+    let lower = text.to_ascii_lowercase();
+    for needle in ["try again in ", "retry in ", "retry after ", "wait "] {
+        if let Some(idx) = lower.find(needle) {
+            let tail = &lower[idx + needle.len()..];
+            let token: String = tail
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == ' ')
+                .collect();
+            let candidate = token
+                .split_whitespace()
+                .take(2)
+                .collect::<Vec<_>>()
+                .join("");
+            if let Some(ms) = super::wire::parse_duration_str_ms(&candidate) {
+                return Some(ms);
+            }
+            if let Some(first) = token.split_whitespace().next() {
+                if let Some(ms) = super::wire::parse_duration_str_ms(first) {
+                    return Some(ms);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Translates a `CodexApprovalRequest` into Mavi's `control_request` (`can_use_tool`)
@@ -643,7 +809,13 @@ pub(crate) fn spawn_codex_driver(
                                     Some(tid);
                             }
                             Err(err) => {
-                                let _ = msg_tx.send(super::session::Msg::Stderr(err.to_string()));
+                                let err_text = err.to_string();
+                                let _ = msg_tx.send(super::session::Msg::Stderr(err_text.clone()));
+                                if let Some(rl_line) =
+                                    codex_rate_limit_line(&json!({ "message": err_text }))
+                                {
+                                    let _ = msg_tx.send(super::session::Msg::Line(rl_line));
+                                }
                                 let _ = msg_tx.send(super::session::Msg::Line(
                                     json!({
                                         "type": "result",
@@ -1100,5 +1272,47 @@ mod tests {
                 request_id: "tc-9".into()
             }
         );
+    }
+
+    #[test]
+    fn translates_codex_usage_limit_failures_into_rate_limit_event() {
+        let notif = CodexNotification {
+            method: "turn/completed".into(),
+            params: json!({
+                "status": "failed",
+                "error": {
+                    "codexErrorInfo": "usageLimitExceeded",
+                    "message": "Usage limit exceeded. Please try again in 2m.",
+                    "resetsAt": 1795890600
+                }
+            }),
+        };
+        let out = translate_codex_notification(&notif);
+        assert_eq!(out.lines.len(), 2);
+        let prep = wire::prepare(out.lines[0].clone());
+        match prep.signal {
+            Signal::RateLimited {
+                reset_at_ms,
+                retry_after_ms,
+                status,
+                message,
+            } => {
+                assert_eq!(reset_at_ms, Some(1_795_890_600_000));
+                assert_eq!(retry_after_ms, Some(120_000));
+                assert_eq!(status.as_deref(), Some("rejected"));
+                assert!(message.unwrap().contains("Usage limit exceeded"));
+            }
+            other => panic!("expected RateLimited, got {other:?}"),
+        }
+        let result_val: Value = serde_json::from_str(&out.lines[1]).unwrap();
+        assert_eq!(result_val["type"], "result");
+        assert_eq!(result_val["is_error"], true);
+
+        // Non-rate-limit errors must not emit rate_limit_event.
+        let normal_err = CodexNotification {
+            method: "error".into(),
+            params: json!({ "message": "Syntax error in prompt" }),
+        };
+        assert!(translate_codex_notification(&normal_err).lines.is_empty());
     }
 }

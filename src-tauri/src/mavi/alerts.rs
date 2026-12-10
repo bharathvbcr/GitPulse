@@ -39,6 +39,8 @@ pub(crate) enum Standing {
     Waiting,
     /// The last turn finished with nothing left running.
     Done,
+    /// Paused on a provider usage or rate limit while auto-resume is pending.
+    RateLimited,
     /// The last turn failed, or the agent exited on its own with an error.
     Failed,
     /// The agent ended cleanly (exit 0, or stopped here).
@@ -51,11 +53,12 @@ fn standing_of(summary: &MaviSummary, questions_only: bool) -> Standing {
         MaviPhase::Ended => Standing::Failed,
         MaviPhase::Approval if summary.pending > 0 && questions_only => Standing::Question,
         MaviPhase::Approval if summary.pending > 0 => Standing::Permission,
+        MaviPhase::RateLimited => Standing::RateLimited,
         MaviPhase::Idle => match summary.last_turn.as_deref() {
             Some("ok") if summary.background_tasks > 0 => Standing::Waiting,
             Some("ok") => Standing::Done,
             Some("failed") => Standing::Failed,
-            // An interrupt is something the person did, not news for them.
+            // An interrupt or cancelled rate-limit wait is not an error alert.
             _ => Standing::Quiet,
         },
         MaviPhase::Ready | MaviPhase::Working | MaviPhase::Approval => Standing::Quiet,
@@ -107,6 +110,7 @@ pub(crate) fn step(
         Standing::Question => "elicitation_dialog",
         Standing::Waiting => "turn_finished",
         Standing::Done => "agent_completed",
+        Standing::RateLimited => return (next, None),
         Standing::Failed => "error",
         Standing::Ended => "session_ended",
         Standing::Quiet => "prompt_submitted",
@@ -199,6 +203,7 @@ mod tests {
             exit: None,
             exit_ok,
             last_turn: last_turn.map(str::to_owned),
+            rate_limit: None,
         }
     }
 
@@ -388,6 +393,46 @@ mod tests {
             ..status
         };
         assert!(super::notice(&bad, "error").is_none());
+    }
+
+    #[test]
+    fn rate_limit_pause_suppresses_error_until_retry_budget_exhausted() {
+        let events = run_with_ends(
+            &[
+                (summary(MaviPhase::Working, 0, None, false), false),
+                (
+                    summary(MaviPhase::RateLimited, 0, Some("rate_limited"), false),
+                    false,
+                ),
+                // Re-emitting status during countdown emits nothing.
+                (
+                    summary(MaviPhase::RateLimited, 0, Some("rate_limited"), false),
+                    false,
+                ),
+                // Auto-resume succeeds and finishes cleanly.
+                (
+                    summary(MaviPhase::Working, 0, Some("rate_limited"), false),
+                    false,
+                ),
+                (summary(MaviPhase::Idle, 0, Some("ok"), false), false),
+            ],
+            &[false, true, false, false, true],
+        );
+        assert_eq!(events, ["prompt_submitted", "agent_completed"]);
+
+        // Exhausting retries transitions to Idle + failed -> single error alert.
+        let exhausted = run_with_ends(
+            &[
+                (summary(MaviPhase::Working, 0, None, false), false),
+                (
+                    summary(MaviPhase::RateLimited, 0, Some("rate_limited"), false),
+                    false,
+                ),
+                (summary(MaviPhase::Idle, 0, Some("failed"), false), false),
+            ],
+            &[false, true, true],
+        );
+        assert_eq!(exhausted, ["error"]);
     }
 
     fn notice_place(summary: &MaviSummary) -> Option<String> {

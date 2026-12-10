@@ -12,7 +12,17 @@ export type MaviTarget =
 export type MaviBackend = "claude" | "codex" | "acp";
 
 /** The host's phase for a thread (`Phase` in session.rs). */
-export type MaviPhase = "ready" | "idle" | "working" | "approval" | "ended";
+export type MaviPhase = "ready" | "idle" | "working" | "approval" | "rate_limited" | "ended";
+
+/** Host-owned rate-limit cooldown metadata (`MaviRateLimit` in session.rs). */
+export interface MaviRateLimit {
+  readonly resume_at_ms: number | null;
+  readonly reset_at_ms: number | null;
+  readonly attempt: number;
+  readonly max_attempts: number;
+  readonly auto_resume: boolean;
+  readonly message: string | null;
+}
 
 /** `Summary` in session.rs: what the host keeps without a replay. */
 export interface MaviSummary {
@@ -33,8 +43,10 @@ export interface MaviSummary {
   readonly exit: string | null;
   /** Ended cleanly: exit code 0, or stopped on the person's request. */
   readonly exit_ok: boolean;
-  /** How the last turn ended: "ok", "failed" or "interrupted"; null before any. */
+  /** How the last turn ended: "ok", "failed", "interrupted", or "rate_limited"; null before any. */
   readonly last_turn: string | null;
+  /** Active rate-limit cooldown metadata when `phase === "rate_limited"`. */
+  readonly rate_limit?: MaviRateLimit | null;
 }
 
 export interface MaviEntry {
@@ -259,6 +271,16 @@ export interface TurnFiles {
   readonly reason: string | null;
 }
 
+/** Structured rate-limit state observed in the timeline stream. */
+export interface ThreadRateLimit {
+  readonly status: string | null;
+  readonly resetAtMs: number | null;
+  readonly retryAfterMs: number | null;
+  readonly message: string | null;
+  readonly backend: string | null;
+  readonly observedAtMs: number | null;
+}
+
 export interface ThreadState {
   items: TimelineItem[];
   /** The newest turn number seen. */
@@ -270,6 +292,8 @@ export interface ThreadState {
   agentVersion: string | null;
   /** The agent's one-line account of what it is doing now. */
   activity: string | null;
+  /** Structured rate-limit state from the stream; cleared on resume/cancel/exit. */
+  rateLimit: ThreadRateLimit | null;
   /** Cumulative cost the agent last reported. */
   costUsd: number;
   /** What Claude Code last listed as running in the background (`background_tasks_changed`). */

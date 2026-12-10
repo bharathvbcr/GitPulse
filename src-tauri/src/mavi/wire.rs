@@ -87,6 +87,13 @@ pub(crate) enum Signal {
     StatusPermissionMode(String),
     /// The agent's `system/init`, carrying its conversation id.
     Init { session_id: String },
+    /// The provider hit a usage or rate limit (`type: rate_limit_event`).
+    RateLimited {
+        reset_at_ms: Option<u64>,
+        retry_after_ms: Option<u64>,
+        status: Option<String>,
+        message: Option<String>,
+    },
     /// Nothing for the host to do.
     None,
 }
@@ -100,6 +107,284 @@ fn sanitize_control_error(raw: &str) -> Option<String> {
         return None;
     }
     Some(trimmed.chars().take(MAX_CONTROL_ERROR_CHARS).collect())
+}
+
+/// Converts a civil date (year, month 1..=12, day 1..=31) to days since Unix epoch (1970-01-01).
+fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = month as u64;
+    let d = day as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe as i64 - 719_468)
+}
+
+/// Parses an RFC3339 / ISO-8601 timestamp (e.g. `2026-12-09T16:15:35Z` or with `+HH:MM` / `-HH:MM` offset)
+/// into Unix epoch milliseconds.
+pub(crate) fn parse_rfc3339_ms(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if s.len() < 20 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || (bytes[10] != b'T' && bytes[10] != b't' && bytes[10] != b' ')
+    {
+        return None;
+    }
+    if bytes[13] != b':' || bytes[16] != b':' {
+        return None;
+    }
+    let year: i64 = s[0..4].parse().ok()?;
+    let month: u32 = s[5..7].parse().ok()?;
+    let day: u32 = s[8..10].parse().ok()?;
+    let hour: u32 = s[11..13].parse().ok()?;
+    let minute: u32 = s[14..16].parse().ok()?;
+    let second: u32 = s[17..19].parse().ok()?;
+    if hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let mut rest = &s[19..];
+    let mut frac_ms: u64 = 0;
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let digits_len = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits_len == 0 {
+            return None;
+        }
+        let frac = &after_dot[..digits_len];
+        let mut ms_str = String::with_capacity(3);
+        for ch in frac.chars().take(3) {
+            ms_str.push(ch);
+        }
+        while ms_str.len() < 3 {
+            ms_str.push('0');
+        }
+        frac_ms = ms_str.parse().ok()?;
+        rest = &after_dot[digits_len..];
+    }
+    let offset_secs: i64 = if rest.eq_ignore_ascii_case("z") {
+        0
+    } else if (rest.starts_with('+') || rest.starts_with('-'))
+        && rest.len() == 6
+        && rest.as_bytes()[3] == b':'
+    {
+        let sign: i64 = if rest.starts_with('+') { 1 } else { -1 };
+        let oh: i64 = rest[1..3].parse().ok()?;
+        let om: i64 = rest[4..6].parse().ok()?;
+        if oh > 23 || om > 59 {
+            return None;
+        }
+        sign * (oh * 3600 + om * 60)
+    } else {
+        return None;
+    };
+    let days = days_from_civil(year, month, day)?;
+    let total_secs = days
+        .checked_mul(86_400)?
+        .checked_add(i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second))?
+        .checked_sub(offset_secs)?;
+    if total_secs < 0 {
+        return None;
+    }
+    (total_secs as u64).checked_mul(1000)?.checked_add(frac_ms)
+}
+
+/// Parses a Unix timestamp (seconds or milliseconds) or RFC3339 string into Unix ms.
+pub(crate) fn parse_timestamp_ms(val: &Value) -> Option<u64> {
+    if let Some(n) = val.as_u64() {
+        return normalize_epoch_ms(n);
+    }
+    if let Some(f) = val.as_f64() {
+        if f.is_finite() && f > 0.0 {
+            return normalize_epoch_ms(f as u64);
+        }
+    }
+    if let Some(s) = val.as_str() {
+        let trimmed = s.trim();
+        if let Ok(n) = trimmed.parse::<u64>() {
+            return normalize_epoch_ms(n);
+        }
+        if let Ok(f) = trimmed.parse::<f64>() {
+            if f.is_finite() && f > 0.0 {
+                return normalize_epoch_ms(f as u64);
+            }
+        }
+        return parse_rfc3339_ms(trimmed);
+    }
+    None
+}
+
+fn normalize_epoch_ms(n: u64) -> Option<u64> {
+    if n >= 1_000_000_000_000 {
+        Some(n)
+    } else if n >= 1_000_000_000 {
+        n.checked_mul(1000)
+    } else {
+        None
+    }
+}
+
+/// Parses a duration string like `"45"`, `"45s"`, `"2m"`, `"1m30s"`, `"500ms"` into milliseconds.
+pub(crate) fn parse_duration_str_ms(raw: &str) -> Option<u64> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = s.parse::<f64>() {
+        if secs.is_finite() && secs > 0.0 {
+            return Some((secs * 1000.0).round() as u64);
+        }
+        return None;
+    }
+    if let Some(ms_part) = s.strip_suffix("ms") {
+        if let Ok(ms) = ms_part.trim().parse::<f64>() {
+            if ms.is_finite() && ms > 0.0 {
+                return Some(ms.round() as u64);
+            }
+        }
+        return None;
+    }
+    let mut total_ms: u64 = 0;
+    let mut matched = false;
+    let mut num_buf = String::new();
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch.is_ascii_digit() || ch == '.' {
+            num_buf.push(ch);
+        } else if ch.is_ascii_alphabetic() {
+            let mut unit = String::new();
+            unit.push(ch);
+            while let Some(&next) = chars.peek() {
+                if next.is_ascii_alphabetic() {
+                    unit.push(next);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            let Ok(v) = num_buf.parse::<f64>() else {
+                return None;
+            };
+            num_buf.clear();
+            if !v.is_finite() || v < 0.0 {
+                return None;
+            }
+            let mult = match unit.as_str() {
+                "h" | "hr" | "hrs" | "hour" | "hours" => 3_600_000.0,
+                "m" | "min" | "mins" | "minute" | "minutes" => 60_000.0,
+                "s" | "sec" | "secs" | "second" | "seconds" => 1_000.0,
+                "ms" => 1.0,
+                _ => return None,
+            };
+            total_ms = total_ms.saturating_add((v * mult).round() as u64);
+            matched = true;
+        }
+    }
+    if matched && total_ms > 0 {
+        Some(total_ms)
+    } else {
+        None
+    }
+}
+
+fn parse_retry_after_ms(obj: &Value) -> Option<u64> {
+    for key in ["retry_after_ms", "retryAfterMs"] {
+        if let Some(v) = obj.get(key) {
+            if let Some(n) = v.as_u64().filter(|&n| n > 0) {
+                return Some(n);
+            }
+            if let Some(f) = v.as_f64().filter(|f| f.is_finite() && *f > 0.0) {
+                return Some(f.round() as u64);
+            }
+        }
+    }
+    for key in [
+        "retry_after_seconds",
+        "retryAfterSeconds",
+        "retry_after",
+        "retryAfter",
+    ] {
+        if let Some(v) = obj.get(key) {
+            if let Some(n) = v.as_u64().filter(|&n| n > 0) {
+                return Some(n.saturating_mul(1000));
+            }
+            if let Some(f) = v.as_f64().filter(|f| f.is_finite() && *f > 0.0) {
+                return Some((f * 1000.0).round() as u64);
+            }
+            if let Some(s) = v.as_str() {
+                if let Some(ms) = parse_duration_str_ms(s) {
+                    return Some(ms);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_reset_from(obj: &Value) -> Option<u64> {
+    for key in [
+        "resetsAt",
+        "resets_at",
+        "reset_at",
+        "resetAt",
+        "reset_at_ms",
+        "resetAtMs",
+        "resets_at_ms",
+        "resetsAtMs",
+    ] {
+        if let Some(v) = obj.get(key) {
+            if let Some(ms) = parse_timestamp_ms(v) {
+                return Some(ms);
+            }
+        }
+    }
+    None
+}
+
+fn classify_rate_limit(value: &Value) -> Signal {
+    let info = value.get("rate_limit_info");
+    let status = info
+        .and_then(|i| i.get("status"))
+        .or_else(|| value.get("status"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if matches!(status.as_deref(), Some("allowed" | "allowed_warning")) {
+        return Signal::None;
+    }
+    let reset_at_ms = info
+        .and_then(parse_reset_from)
+        .or_else(|| parse_reset_from(value));
+    let retry_after_ms = info
+        .and_then(parse_retry_after_ms)
+        .or_else(|| parse_retry_after_ms(value));
+    let raw_message = info
+        .and_then(|i| {
+            i.get("message")
+                .or_else(|| i.get("error"))
+                .or_else(|| i.get("reason"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| {
+            value
+                .get("message")
+                .or_else(|| value.get("error"))
+                .and_then(Value::as_str)
+        });
+    let message = raw_message.and_then(sanitize_control_error);
+    Signal::RateLimited {
+        reset_at_ms,
+        retry_after_ms,
+        status,
+        message,
+    }
 }
 
 /// Classifies one complete line. A line that is not JSON is `None`. The page
@@ -210,6 +495,7 @@ pub(crate) fn classify(line: &str) -> (Signal, Option<Value>) {
                 None => Signal::None,
             }
         }
+        "rate_limit_event" => classify_rate_limit(&value),
         _ => Signal::None,
     };
     (signal, Some(value))
@@ -1996,5 +2282,46 @@ mod tests {
             classify(r#"{"type":"control_response","response":{"subtype":"success"}}"#).0,
             Signal::None
         );
+    }
+
+    #[test]
+    fn classifies_rate_limit_events_and_ignores_allowed_statuses() {
+        // Non-blocking statuses must be ignored.
+        assert_eq!(
+            classify(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1795890000}}"#).0,
+            Signal::None
+        );
+        assert_eq!(
+            classify(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","resetsAt":1795890000}}"#).0,
+            Signal::None
+        );
+
+        // Blocked status with epoch seconds and message.
+        let blocked = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1795890000,"message":"Usage limit reached"}}"#;
+        assert_eq!(
+            classify(blocked).0,
+            Signal::RateLimited {
+                reset_at_ms: Some(1_795_890_000_000),
+                retry_after_ms: None,
+                status: Some("rejected".into()),
+                message: Some("Usage limit reached".into()),
+            }
+        );
+
+        // RFC3339 timestamp and retry_after duration string.
+        let iso = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rate_limited","reset_at":"2026-12-09T16:15:35Z","retry_after":"1m30s"}}"#;
+        match classify(iso).0 {
+            Signal::RateLimited {
+                reset_at_ms,
+                retry_after_ms,
+                status,
+                ..
+            } => {
+                assert_eq!(status.as_deref(), Some("rate_limited"));
+                assert_eq!(retry_after_ms, Some(90_000));
+                assert!(reset_at_ms.is_some());
+            }
+            other => panic!("expected RateLimited, got {other:?}"),
+        }
     }
 }

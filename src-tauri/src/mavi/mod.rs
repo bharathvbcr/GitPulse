@@ -792,6 +792,37 @@ pub async fn cmd_mavi_stop(state: tauri::State<'_, MaviState>, id: String) -> Re
     .await
 }
 
+/// Resumes a rate-limited Mavi thread immediately and clears its cooldown timer.
+#[tauri::command(async)]
+pub async fn cmd_mavi_rate_limit_resume(
+    state: tauri::State<'_, MaviState>,
+    id: String,
+) -> Result<MaviSummary, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || Ok(state.get(&id)?.resume_rate_limit()?)).await
+}
+
+/// Cancels a pending auto-resume timer and leaves the thread idle.
+#[tauri::command(async)]
+pub async fn cmd_mavi_rate_limit_cancel(
+    state: tauri::State<'_, MaviState>,
+    id: String,
+) -> Result<MaviSummary, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || Ok(state.get(&id)?.cancel_rate_limit()?)).await
+}
+
+/// Enables or disables automatic resumption on usage limits for a Mavi thread.
+#[tauri::command(async)]
+pub async fn cmd_mavi_rate_limit_set_auto_resume(
+    state: tauri::State<'_, MaviState>,
+    id: String,
+    enabled: bool,
+) -> Result<MaviSummary, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || Ok(state.get(&id)?.set_auto_resume(enabled)?)).await
+}
+
 /// Every thread this window's host knows, live or ended.
 #[tauri::command(async)]
 pub async fn cmd_mavi_list(

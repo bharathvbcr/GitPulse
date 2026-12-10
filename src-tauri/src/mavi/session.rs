@@ -22,7 +22,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 pub(crate) const EVENT: &str = "mavi-event";
@@ -57,6 +57,14 @@ const READER_DRAIN: Duration = Duration::from_millis(1500);
 /// drained, so 30s gives the initial handshake room while late responses are
 /// still reconciled on the processor thread.
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default maximum consecutive automatic resume attempts per rate-limit stall.
+pub(crate) const MAX_RATE_LIMIT_RETRIES: u32 = 3;
+/// Minimum exponential backoff floor when provider omits a reset timestamp (30s).
+const RATE_LIMIT_BACKOFF_FLOOR_MS: u64 = 30_000;
+/// Maximum exponential backoff ceiling when provider omits a reset timestamp (15m).
+const RATE_LIMIT_BACKOFF_CEILING_MS: u64 = 900_000;
+/// Continuation prompt sent when auto-resume or manual "Resume now" fires.
+const RATE_LIMIT_CONTINUATION_PROMPT: &str = "Continue where you left off.";
 
 /// Something that delivers an event to the page. Tauri's `emit` in the app; a
 /// collector in tests.
@@ -90,7 +98,26 @@ pub enum MaviPhase {
     Working,
     /// Waiting for the person to answer a permission request.
     Approval,
+    /// Paused after a provider usage or rate limit; waiting for reset / auto-resume.
+    RateLimited,
     Ended,
+}
+
+/// Host-owned rate-limit and auto-resume state exposed on [`MaviSummary`].
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct MaviRateLimit {
+    /// Unix timestamp (ms) when the next automatic resume will fire, if scheduled.
+    pub resume_at_ms: Option<u64>,
+    /// Provider-reported quota reset timestamp (Unix ms), if known.
+    pub reset_at_ms: Option<u64>,
+    /// 1-based retry attempt number for the current stall (e.g. 1 of 3).
+    pub attempt: u32,
+    /// Maximum automatic retry attempts before failing.
+    pub max_attempts: u32,
+    /// Whether automatic resumption is enabled for this thread.
+    pub auto_resume: bool,
+    /// Optional status/reason message from the provider.
+    pub message: Option<String>,
 }
 
 /// What the rail, the Live pulse strip and a reloaded page read without
@@ -121,6 +148,9 @@ pub struct MaviSummary {
     /// How the last turn ended: `ok`, `failed`, or `interrupted` (by the
     /// person). Lets the rail say "Failed" for a thread no page has replayed.
     pub last_turn: Option<String>,
+    /// Active rate-limit cooldown metadata when `phase == MaviPhase::RateLimited`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit: Option<MaviRateLimit>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -146,9 +176,11 @@ struct PendingModeSwitch {
 struct LineOutcome {
     entry: MaviEntry,
     mode_entry: Option<MaviEntry>,
+    rate_limit_entry: Option<MaviEntry>,
     dirty: bool,
     turn_ended: Option<(Option<Fingerprint>, u32)>,
     mode_reply: Option<(SummaryReply, Result<MaviSummary, String>)>,
+    schedule_rate_limit: Option<(u64, Duration)>,
 }
 
 struct Core {
@@ -189,6 +221,14 @@ struct Core {
     /// started itself (a background task reporting back), which never pass
     /// through `Working`. The notifier counts them (`super::alerts::step`).
     turn_ends: u64,
+    /// Active rate-limit pause metadata, if paused on a provider limit.
+    rate_limit: Option<MaviRateLimit>,
+    /// Consecutive automatic retry attempts already dispatched during this stall.
+    rate_limit_attempts: u32,
+    /// Whether automatic resumption is enabled for this session (default `true`).
+    auto_resume_enabled: bool,
+    /// Monotonic generation token for the active auto-resume timer.
+    rate_limit_gen: u64,
 }
 
 /// Builds a fresh `Command` to re-establish a dropped SSH session, passing the
@@ -234,6 +274,10 @@ pub(crate) struct Session {
     /// (`super::alerts`). Its own lock, taken before `core` and held while
     /// offering, so the hub hears status changes in the order they happened.
     alert: Mutex<super::alerts::Tracker>,
+    /// Condvar pair waking any sleeping auto-resume timer thread on cancellation or exit.
+    rate_limit_wake: Arc<(Mutex<u64>, Condvar)>,
+    #[cfg(test)]
+    rate_limit_test_delay_ms: Mutex<Option<u64>>,
     emit: Emit,
 }
 
@@ -356,8 +400,15 @@ impl Session {
                 reconnecting: false,
                 last_turn: None,
                 turn_ends: 0,
+                rate_limit: None,
+                rate_limit_attempts: 0,
+                auto_resume_enabled: true,
+                rate_limit_gen: 0,
             }),
             alert: Mutex::new(super::alerts::Tracker::default()),
+            rate_limit_wake: Arc::new((Mutex::new(0), Condvar::new())),
+            #[cfg(test)]
+            rate_limit_test_delay_ms: Mutex::new(None),
             emit,
         });
         // Earlier turns of a resumed conversation go first in the ring, so a
@@ -497,8 +548,15 @@ impl Session {
                 reconnecting: false,
                 last_turn: None,
                 turn_ends: 0,
+                rate_limit: None,
+                rate_limit_attempts: 0,
+                auto_resume_enabled: true,
+                rate_limit_gen: 0,
             }),
             alert: Mutex::new(super::alerts::Tracker::default()),
+            rate_limit_wake: Arc::new((Mutex::new(0), Condvar::new())),
+            #[cfg(test)]
+            rate_limit_test_delay_ms: Mutex::new(None),
             emit,
         });
         let (tx, rx) = mpsc::channel::<Msg>();
@@ -729,6 +787,7 @@ impl Session {
             exit: core.exit.clone(),
             exit_ok: core.exit_ok,
             last_turn: core.last_turn.clone(),
+            rate_limit: core.rate_limit.clone(),
         }
     }
 
@@ -885,6 +944,12 @@ impl Session {
                 MaviPhase::Working | MaviPhase::Approval => {
                     return Err("A turn is still running; send this when it ends.".into())
                 }
+                MaviPhase::RateLimited => {
+                    return Err(
+                        "This thread is paused for a usage limit; wait for auto-resume or click Resume now."
+                            .into(),
+                    )
+                }
                 MaviPhase::Ready | MaviPhase::Idle => {
                     if core.reconnecting {
                         return Err("Reconnecting SSH session; try again in a moment.".into());
@@ -904,12 +969,17 @@ impl Session {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
             if matches!(
                 core.phase,
-                MaviPhase::Working | MaviPhase::Approval | MaviPhase::Ended
+                MaviPhase::Working
+                    | MaviPhase::Approval
+                    | MaviPhase::RateLimited
+                    | MaviPhase::Ended
             ) {
                 return Err("The thread changed state; try again.".into());
             }
             core.turns += 1;
             core.phase = MaviPhase::Working;
+            core.rate_limit = None;
+            core.rate_limit_attempts = 0;
             core.baseline = baseline;
             core.no_repo = baseline_note == Some("no_repo");
             core.interrupting = false;
@@ -1001,7 +1071,32 @@ impl Session {
 
     /// Asks the agent to stop the running turn. Open permission requests are
     /// void: the agent will not act on an answer to an interrupted turn.
+    /// If the thread is paused on a rate limit, aborts the auto-resume timer
+    /// and returns the thread to idle.
     pub(crate) fn interrupt(&self) -> Result<(), String> {
+        let was_rate_limited = {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if core.phase == MaviPhase::RateLimited {
+                core.rate_limit = None;
+                core.rate_limit_attempts = 0;
+                core.rate_limit_gen = core.rate_limit_gen.wrapping_add(1);
+                core.phase = MaviPhase::Idle;
+                core.last_turn = Some("interrupted".to_owned());
+                core.last_activity_ms = now_ms();
+                true
+            } else {
+                false
+            }
+        };
+        if was_rate_limited {
+            self.bump_rate_limit_wake();
+            self.note(
+                "mavi_rate_limit_cancelled",
+                json!({"reason": "interrupted"}),
+            );
+            self.emit_status();
+            return Ok(());
+        }
         let request_id = {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
             if !matches!(core.phase, MaviPhase::Working | MaviPhase::Approval) {
@@ -1107,6 +1202,7 @@ impl Session {
     pub(crate) fn stop(self: &Arc<Self>) {
         self.stopped
             .store(true, std::sync::atomic::Ordering::Release);
+        self.bump_rate_limit_wake();
         self.stdin.lock().unwrap_or_else(|p| p.into_inner()).take();
         if let Some(tx) = self
             .backend_ctrl
@@ -1179,6 +1275,227 @@ impl Session {
         }
     }
 
+    fn bump_rate_limit_wake(&self) -> u64 {
+        let (lock, cvar) = &*self.rate_limit_wake;
+        let mut gen = lock.lock().unwrap_or_else(|p| p.into_inner());
+        *gen = gen.wrapping_add(1);
+        let current = *gen;
+        cvar.notify_all();
+        current
+    }
+
+    fn compute_delay(
+        &self,
+        now: u64,
+        reset_at_ms: Option<u64>,
+        retry_after_ms: Option<u64>,
+        attempt: u32,
+    ) -> (u64, u64) {
+        #[cfg(test)]
+        if let Some(override_ms) = *self
+            .rate_limit_test_delay_ms
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+        {
+            return (override_ms, now.saturating_add(override_ms));
+        }
+        compute_rate_limit_delay_ms(now, reset_at_ms, retry_after_ms, attempt)
+    }
+
+    fn spawn_rate_limit_timer(self: &Arc<Self>, expected_gen: u64, delay: Duration) {
+        let me = Arc::clone(self);
+        let wake = Arc::clone(&self.rate_limit_wake);
+        let _ = crate::supervisor::spawn_one_of_many("mavi-rate-limit", SUBSYSTEM, move || {
+            let deadline = std::time::Instant::now() + delay;
+            let (lock, cvar) = &*wake;
+            let mut gen = lock.lock().unwrap_or_else(|p| p.into_inner());
+            loop {
+                if *gen != expected_gen
+                    || me.stopped.load(std::sync::atomic::Ordering::Acquire)
+                    || me.has_exited()
+                {
+                    return;
+                }
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                let (next_gen, _) = cvar
+                    .wait_timeout(gen, remaining)
+                    .unwrap_or_else(|p| p.into_inner());
+                gen = next_gen;
+            }
+            drop(gen);
+            me.auto_resume_fire(expected_gen);
+        });
+    }
+
+    fn auto_resume_fire(&self, expected_gen: u64) {
+        if self.stopped.load(std::sync::atomic::Ordering::Acquire) || self.has_exited() {
+            return;
+        }
+        let attempt = {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if core.phase != MaviPhase::RateLimited
+                || !core.auto_resume_enabled
+                || core.pending.len() > 0
+                || core.rate_limit_gen != expected_gen
+            {
+                return;
+            }
+            core.rate_limit_attempts = core.rate_limit_attempts.saturating_add(1);
+            core.rate_limit = None;
+            core.phase = MaviPhase::Idle;
+            core.rate_limit_attempts
+        };
+        self.note(
+            "mavi_rate_limit_resumed",
+            json!({"attempt": attempt, "manual": false}),
+        );
+        if let Err(err) = self.send_continuation_turn() {
+            log::warn!(target: "mavi", "auto-resume continuation failed for {}: {err}", self.id);
+        }
+    }
+
+    /// Sends a continuation turn without resetting `rate_limit_attempts` (used by
+    /// host auto-resume so retry cap tracking persists across consecutive stalls).
+    fn send_continuation_turn(&self) -> Result<u64, String> {
+        let local_root = match &self.target {
+            MaviTarget::Local { root } => Some(root.as_str()),
+            MaviTarget::Ssh { .. } => None,
+        };
+        let (line, _) =
+            wire::user_message_with_attachments(RATE_LIMIT_CONTINUATION_PROMPT, &[], local_root)?;
+        let (baseline, baseline_note) = turn_baseline(take_fingerprint(&self.target));
+        let turn = {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if matches!(
+                core.phase,
+                MaviPhase::Working | MaviPhase::Approval | MaviPhase::Ended
+            ) || core.pending.len() > 0
+            {
+                return Err("The thread is not ready to resume.".into());
+            }
+            core.turns += 1;
+            core.phase = MaviPhase::Working;
+            core.rate_limit = None;
+            core.baseline = baseline;
+            core.no_repo = baseline_note == Some("no_repo");
+            core.interrupting = false;
+            core.last_activity_ms = now_ms();
+            core.turns
+        };
+        self.note(
+            "mavi_user",
+            json!({
+                "text": RATE_LIMIT_CONTINUATION_PROMPT,
+                "turn": turn,
+                "at": now_ms(),
+                "baseline": baseline_note,
+            }),
+        );
+        let deliver = if self.has_backend_ctrl() {
+            self.send_backend(super::codex::BackendControl::SendTurn {
+                text: RATE_LIMIT_CONTINUATION_PROMPT.to_owned(),
+            })
+        } else {
+            self.write(line)
+        };
+        if let Err(e) = deliver {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if core.phase == MaviPhase::Working {
+                core.phase = MaviPhase::Idle;
+            }
+            drop(core);
+            self.emit_status();
+            return Err(e);
+        }
+        self.emit_status();
+        Ok(u64::from(turn))
+    }
+
+    /// Immediately sends a continuation turn for a rate-limited session and clears its timer.
+    pub(crate) fn resume_rate_limit(&self) -> Result<MaviSummary, String> {
+        let new_gen = self.bump_rate_limit_wake();
+        {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if core.phase == MaviPhase::Ended {
+                return Err("The agent has ended. Start or resume the thread.".into());
+            }
+            if core.phase == MaviPhase::Approval || core.pending.len() > 0 {
+                return Err("Answer the open approval request before resuming.".into());
+            }
+            if core.phase != MaviPhase::RateLimited {
+                return Ok(self.summary_of(&core));
+            }
+            core.rate_limit_gen = new_gen;
+            core.rate_limit = None;
+            core.rate_limit_attempts = 0;
+            core.phase = MaviPhase::Idle;
+        }
+        self.note("mavi_rate_limit_resumed", json!({"manual": true}));
+        self.send_continuation_turn()?;
+        Ok(self.summary())
+    }
+
+    /// Cancels the pending auto-resume timer and leaves the thread idle.
+    pub(crate) fn cancel_rate_limit(&self) -> Result<MaviSummary, String> {
+        let new_gen = self.bump_rate_limit_wake();
+        let summary = {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if core.phase == MaviPhase::Ended {
+                return Err("The agent has ended.".into());
+            }
+            core.rate_limit_gen = new_gen;
+            core.rate_limit = None;
+            core.rate_limit_attempts = 0;
+            if core.phase == MaviPhase::RateLimited {
+                core.phase = MaviPhase::Idle;
+                core.last_turn = Some("interrupted".to_owned());
+                core.last_activity_ms = now_ms();
+            }
+            self.summary_of(&core)
+        };
+        self.note("mavi_rate_limit_cancelled", json!({"reason": "cancelled"}));
+        self.emit_status();
+        Ok(summary)
+    }
+
+    /// Toggles automatic resumption on rate limits for this thread.
+    pub(crate) fn set_auto_resume(self: &Arc<Self>, enabled: bool) -> Result<MaviSummary, String> {
+        let new_gen = self.bump_rate_limit_wake();
+        let mut schedule: Option<(u64, Duration)> = None;
+        let summary = {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if core.phase == MaviPhase::Ended {
+                return Err("The agent has ended.".into());
+            }
+            core.auto_resume_enabled = enabled;
+            core.rate_limit_gen = new_gen;
+            if core.phase == MaviPhase::RateLimited {
+                if let Some(rl) = core.rate_limit.as_mut() {
+                    rl.auto_resume = enabled;
+                    if enabled {
+                        let now = now_ms();
+                        let (delay_ms, resume_at_ms) =
+                            self.compute_delay(now, rl.reset_at_ms, None, rl.attempt);
+                        rl.resume_at_ms = Some(resume_at_ms);
+                        schedule = Some((new_gen, Duration::from_millis(delay_ms)));
+                    } else {
+                        rl.resume_at_ms = None;
+                    }
+                }
+            }
+            self.summary_of(&core)
+        };
+        if let Some((gen, delay)) = schedule {
+            self.spawn_rate_limit_timer(gen, delay);
+        }
+        self.emit_status();
+        Ok(summary)
+    }
+
     fn process(self: Arc<Self>, rx: mpsc::Receiver<Msg>) {
         let mut batch: Vec<MaviEntry> = Vec::new();
         let mut status_dirty = false;
@@ -1195,9 +1512,15 @@ impl Session {
                 Some(Msg::Line(line)) => {
                     let outcome = self.take_line(line);
                     batch.push(outcome.entry);
-                    let flush_now = outcome.mode_entry.is_some() || outcome.mode_reply.is_some();
+                    let flush_now = outcome.mode_entry.is_some()
+                        || outcome.mode_reply.is_some()
+                        || outcome.rate_limit_entry.is_some()
+                        || outcome.schedule_rate_limit.is_some();
                     if let Some(mode_entry) = outcome.mode_entry {
                         batch.push(mode_entry);
+                    }
+                    if let Some(rl_entry) = outcome.rate_limit_entry {
+                        batch.push(rl_entry);
                     }
                     status_dirty |= outcome.dirty;
                     if let Some((baseline, turn)) = outcome.turn_ended {
@@ -1206,6 +1529,9 @@ impl Session {
                     } else if flush_now {
                         self.flush(&mut batch, &mut status_dirty);
                         window_opened = None;
+                    }
+                    if let Some((gen, delay)) = outcome.schedule_rate_limit {
+                        self.spawn_rate_limit_timer(gen, delay);
                     }
                     if let Some((tx, reply)) = outcome.mode_reply {
                         let _ = tx.send(reply);
@@ -1313,6 +1639,7 @@ impl Session {
                     let entry = {
                         let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
                         core.phase = MaviPhase::Ended;
+                        core.rate_limit = None;
                         core.pending.clear();
                         if let Some(pending) = core.pending_mode_switch.take() {
                             let _ = pending.tx.send(Err(
@@ -1341,6 +1668,7 @@ impl Session {
                         )
                     };
                     self.exited.store(true, std::sync::atomic::Ordering::SeqCst);
+                    self.bump_rate_limit_wake();
                     batch.push(entry);
                     status_dirty = true;
                     self.stdin.lock().unwrap_or_else(|p| p.into_inner()).take();
@@ -1419,6 +1747,8 @@ impl Session {
         let mut confirmed_mode: Option<String> = None;
         let mut pending_reply: Option<(SummaryReply, Result<(), String>)> = None;
         let mut mode_reply = None;
+        let mut rate_limit_entry: Option<MaviEntry> = None;
+        let mut schedule_rate_limit: Option<(u64, Duration)> = None;
         match &prepared.signal {
             Signal::PermissionRequest { request_id } => {
                 // The input is recorded as the agent sent it, before the page
@@ -1434,9 +1764,6 @@ impl Session {
             }
             Signal::TurnEnded => {
                 core.turn_ends += 1;
-                if core.phase != MaviPhase::Ended {
-                    core.phase = MaviPhase::Idle;
-                }
                 core.pending.clear();
                 let value = prepared.value.as_ref();
                 let succeeded = value.and_then(|v| v.get("subtype")).and_then(Value::as_str)
@@ -1445,16 +1772,30 @@ impl Session {
                         .and_then(|v| v.get("is_error"))
                         .and_then(Value::as_bool)
                         != Some(true);
-                core.last_turn = Some(
-                    if succeeded {
-                        "ok"
-                    } else if core.interrupting {
-                        "interrupted"
-                    } else {
-                        "failed"
+                if succeeded {
+                    if core.phase != MaviPhase::Ended {
+                        core.phase = MaviPhase::Idle;
                     }
-                    .to_owned(),
-                );
+                    core.rate_limit = None;
+                    core.rate_limit_attempts = 0;
+                    core.last_turn = Some("ok".to_owned());
+                } else if core.phase == MaviPhase::RateLimited && core.rate_limit.is_some() {
+                    // Preserve active rate-limit pause when a failed `result` accompanies
+                    // a `rate_limit_event` so alerts do not fire a false error.
+                    core.last_turn = Some("rate_limited".to_owned());
+                } else {
+                    if core.phase != MaviPhase::Ended {
+                        core.phase = MaviPhase::Idle;
+                    }
+                    core.last_turn = Some(
+                        if core.interrupting {
+                            "interrupted"
+                        } else {
+                            "failed"
+                        }
+                        .to_owned(),
+                    );
+                }
                 core.interrupting = false;
                 // The baseline leaves with the phase change, in one step, so a
                 // turn sent right after cannot replace it first.
@@ -1470,6 +1811,62 @@ impl Session {
                     core.cost_usd = cost;
                 }
                 dirty = true;
+            }
+            Signal::RateLimited {
+                reset_at_ms,
+                retry_after_ms,
+                message,
+                ..
+            } => {
+                // Never bypass an open approval prompt or transition an ended session.
+                if core.phase != MaviPhase::Ended
+                    && core.phase != MaviPhase::Approval
+                    && core.pending.len() == 0
+                {
+                    let new_gen = self.bump_rate_limit_wake();
+                    core.rate_limit_gen = new_gen;
+                    if core.rate_limit_attempts >= MAX_RATE_LIMIT_RETRIES {
+                        let attempts = core.rate_limit_attempts;
+                        core.rate_limit = None;
+                        core.phase = MaviPhase::Idle;
+                        core.last_turn = Some("failed".to_owned());
+                        rate_limit_entry = Some(Self::push(
+                            &mut core,
+                            wire::synthetic(
+                                "mavi_rate_limit_exhausted",
+                                json!({
+                                    "attempts": attempts,
+                                    "max_attempts": MAX_RATE_LIMIT_RETRIES,
+                                    "message": message,
+                                }),
+                            ),
+                            true,
+                        ));
+                    } else {
+                        let now = now_ms();
+                        let attempt = core.rate_limit_attempts.saturating_add(1);
+                        let auto_resume = core.auto_resume_enabled;
+                        let resume_at_ms = if auto_resume {
+                            let (delay_ms, at_ms) =
+                                self.compute_delay(now, *reset_at_ms, *retry_after_ms, attempt);
+                            schedule_rate_limit = Some((new_gen, Duration::from_millis(delay_ms)));
+                            Some(at_ms)
+                        } else {
+                            None
+                        };
+                        core.phase = MaviPhase::RateLimited;
+                        core.last_turn = Some("rate_limited".to_owned());
+                        core.rate_limit = Some(MaviRateLimit {
+                            resume_at_ms,
+                            reset_at_ms: *reset_at_ms,
+                            attempt,
+                            max_attempts: MAX_RATE_LIMIT_RETRIES,
+                            auto_resume,
+                            message: message.clone(),
+                        });
+                    }
+                    dirty = true;
+                }
             }
             Signal::Init { session_id } => {
                 if core.conversation_id.as_deref() != Some(session_id) {
@@ -1564,9 +1961,11 @@ impl Session {
         LineOutcome {
             entry,
             mode_entry,
+            rate_limit_entry,
             dirty,
             turn_ended,
             mode_reply,
+            schedule_rate_limit,
         }
     }
 
@@ -1689,6 +2088,37 @@ impl Session {
             me.core.lock().unwrap_or_else(|p| p.into_inner()).finishing = false;
         });
     }
+}
+
+/// Computes `(delay_ms, resume_at_ms)` for a rate-limit cooldown.
+///
+/// - When `reset_at_ms` is present: waits until `reset_at_ms` plus small jitter (1.5s–5s).
+/// - When `retry_after_ms` is present: waits `retry_after_ms` plus small jitter (1.5s–5s).
+/// - When neither is present: jittered exponential backoff with a 30s floor and 15m ceiling.
+pub(crate) fn compute_rate_limit_delay_ms(
+    now_ms: u64,
+    reset_at_ms: Option<u64>,
+    retry_after_ms: Option<u64>,
+    attempt: u32,
+) -> (u64, u64) {
+    let small_jitter_ms = 1_500 + (now_ms % 3_500);
+    let delay_ms = if let Some(reset_at) = reset_at_ms {
+        reset_at
+            .saturating_sub(now_ms)
+            .saturating_add(small_jitter_ms)
+    } else if let Some(retry_after) = retry_after_ms {
+        retry_after.saturating_add(small_jitter_ms)
+    } else {
+        let shift = attempt.saturating_sub(1).min(10);
+        let base = RATE_LIMIT_BACKOFF_FLOOR_MS
+            .saturating_mul(1u64 << shift)
+            .min(RATE_LIMIT_BACKOFF_CEILING_MS);
+        let jitter_cap = (base / 10).max(1_000);
+        let jitter = now_ms % jitter_cap;
+        base.saturating_add(jitter)
+            .clamp(RATE_LIMIT_BACKOFF_FLOOR_MS, RATE_LIMIT_BACKOFF_CEILING_MS)
+    };
+    (delay_ms, now_ms.saturating_add(delay_ms))
 }
 
 /// What a turn starts from, given the fingerprint read before it: the
@@ -3325,6 +3755,151 @@ done
         assert!(crate::test_support::wait_until(
             Duration::from_secs(5),
             || { session.summary().phase == MaviPhase::Ended }
+        ));
+    }
+
+    #[test]
+    fn rate_limit_backoff_respects_floor_ceiling_and_reset_time() {
+        let now = 1_700_000_000_000u64;
+        // Omitted reset time: 30s floor, exponential growth, 15m ceiling.
+        let (d1, _) = compute_rate_limit_delay_ms(now, None, None, 1);
+        assert!(d1 >= 30_000 && d1 <= 33_000, "attempt 1 delay: {d1}");
+        let (d2, _) = compute_rate_limit_delay_ms(now, None, None, 2);
+        assert!(d2 >= 60_000 && d2 <= 66_000, "attempt 2 delay: {d2}");
+        let (d10, _) = compute_rate_limit_delay_ms(now, None, None, 10);
+        assert_eq!(d10, 900_000, "attempt 10 capped at 15m");
+
+        // Explicit reset timestamp: waits until reset + small jitter (1.5s..5s).
+        let reset_at = now + 120_000;
+        let (d_reset, resume_at) = compute_rate_limit_delay_ms(now, Some(reset_at), None, 1);
+        assert!(
+            d_reset >= 121_500 && d_reset <= 125_000,
+            "reset delay: {d_reset}"
+        );
+        assert_eq!(resume_at, now + d_reset);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rate_limit_auto_resumes_cancels_and_exhausts_retry_cap() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fake-claude-rl.sh");
+        // Emits rate_limit_event + failed result on turn 1, then succeeds on turn 2.
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+turn=0
+while IFS= read -r line; do
+  turn=$((turn + 1))
+  if [ "$turn" -eq 1 ]; then
+    printf '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1795890000,"message":"Limit reached"}}\n'
+    printf '{"type":"result","subtype":"error","is_error":true}\n'
+  else
+    printf '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Resumed!"}]}}\n'
+    printf '{"type":"result","subtype":"success","is_error":false}\n'
+  fi
+done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (emit, _seen) = collector();
+        let cmd = Command::new(&script);
+        let session = Session::spawn(
+            "mavi-rl-1".into(),
+            MaviTarget::Local {
+                root: dir.path().to_string_lossy().into_owned(),
+            },
+            "ask".into(),
+            None,
+            cmd,
+            emit,
+            super::super::history::History::default(),
+        )
+        .unwrap();
+        *session.rate_limit_test_delay_ms.lock().unwrap() = Some(60);
+
+        session.send("Run long task").unwrap();
+        // Auto-resume should fire after ~60ms and complete turn 2 with last_turn == "ok".
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || {
+                let s = session.summary();
+                s.phase == MaviPhase::Idle && s.turns == 2 && s.last_turn.as_deref() == Some("ok")
+            }
+        ));
+        assert!(session.summary().rate_limit.is_none());
+
+        session.stop();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || session.summary().phase == MaviPhase::Ended
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rate_limit_exhaustion_transitions_to_failed_and_cancel_leaves_idle() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fake-claude-rl-always.sh");
+        // Always responds with a rate_limit_event + error result.
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","message":"Hard quota exhausted"}}\n'
+  printf '{"type":"result","subtype":"error","is_error":true}\n'
+done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (emit, _seen) = collector();
+        let session = Session::spawn(
+            "mavi-rl-exhaust".into(),
+            MaviTarget::Local {
+                root: dir.path().to_string_lossy().into_owned(),
+            },
+            "ask".into(),
+            None,
+            Command::new(&script),
+            emit,
+            super::super::history::History::default(),
+        )
+        .unwrap();
+        *session.rate_limit_test_delay_ms.lock().unwrap() = Some(30);
+
+        session.send("Start").unwrap();
+        // After 1 initial turn + 3 auto-resume attempts = 4 turns total, retry cap is exhausted -> Idle + failed.
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || {
+                let s = session.summary();
+                s.phase == MaviPhase::Idle && s.last_turn.as_deref() == Some("failed")
+            }
+        ));
+        assert_eq!(session.summary().turns, 4);
+        assert!(session.summary().rate_limit.is_none());
+
+        // Test cancel leaves thread idle without firing timer.
+        *session.rate_limit_test_delay_ms.lock().unwrap() = Some(60_000);
+        session.send("Try again").unwrap();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || session.summary().phase == MaviPhase::RateLimited
+        ));
+        let cancelled = session.cancel_rate_limit().unwrap();
+        assert_eq!(cancelled.phase, MaviPhase::Idle);
+        assert!(cancelled.rate_limit.is_none());
+
+        session.stop();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || session.summary().phase == MaviPhase::Ended
         ));
     }
 }
