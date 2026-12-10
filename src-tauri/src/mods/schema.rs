@@ -208,8 +208,26 @@ pub fn validate_manifest_value(val: &Value) -> Result<ModManifest, Vec<String>> 
     if manifest.palette_commands.len() > MAX_PALETTE_COMMANDS {
         errors.push("Too many palette_commands".into());
     }
+    let mut seen_cmd_ids = std::collections::HashSet::new();
+    for cmd in &manifest.palette_commands {
+        let trimmed = cmd.id.trim();
+        if trimmed.is_empty() {
+            errors.push("Palette command id must not be empty".into());
+        } else if !seen_cmd_ids.insert(trimmed) {
+            errors.push(format!("Duplicate palette_commands id '{}'", cmd.id));
+        }
+    }
     if manifest.slots.len() > MAX_SLOTS {
         errors.push("Too many slot contributions".into());
+    }
+    let mut seen_slot_ids = std::collections::HashSet::new();
+    for slot in &manifest.slots {
+        let trimmed = slot.id.trim();
+        if trimmed.is_empty() {
+            errors.push("Slot contribution id must not be empty".into());
+        } else if !seen_slot_ids.insert(trimmed) {
+            errors.push(format!("Duplicate slots id '{}'", slot.id));
+        }
     }
 
     if errors.is_empty() {
@@ -312,5 +330,49 @@ mod tests {
         let parsed = validate_manifest_value(&json).unwrap();
         assert_eq!(parsed.id, "nord-clean");
         assert_eq!(parsed.css_file.as_deref(), Some("theme.css"));
+    }
+
+    #[test]
+    fn rejects_empty_and_duplicate_palette_command_and_slot_ids() {
+        let dup_cmds = serde_json::json!({
+            "schema": MOD_SCHEMA_ID,
+            "id": "dup-cmds",
+            "name": "Dup Commands",
+            "version": "1.0.0",
+            "palette_commands": [
+                { "id": "go", "label": "Go 1", "action_id": "view.code" },
+                { "id": "go", "label": "Go 2", "action_id": "view.work" },
+                { "id": "   ", "label": "Blank", "action_id": "view.history" }
+            ]
+        });
+        let errs = validate_manifest_value(&dup_cmds).unwrap_err();
+        let joined = errs.join("\n");
+        assert!(
+            joined.contains("Duplicate palette_commands id 'go'"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("Palette command id must not be empty"),
+            "{joined}"
+        );
+
+        let dup_slots = serde_json::json!({
+            "schema": MOD_SCHEMA_ID,
+            "id": "dup-slots",
+            "name": "Dup Slots",
+            "version": "1.0.0",
+            "slots": [
+                { "id": "badge", "slot": "status.left", "node": { "kind": "text", "text": "a" } },
+                { "id": "badge", "slot": "status.right", "node": { "kind": "text", "text": "b" } },
+                { "id": "", "slot": "status.left", "node": { "kind": "text", "text": "c" } }
+            ]
+        });
+        let errs = validate_manifest_value(&dup_slots).unwrap_err();
+        let joined = errs.join("\n");
+        assert!(joined.contains("Duplicate slots id 'badge'"), "{joined}");
+        assert!(
+            joined.contains("Slot contribution id must not be empty"),
+            "{joined}"
+        );
     }
 }
