@@ -1446,3 +1446,115 @@ fn restore_turn_checkpoint_works_for_linked_worktree_without_detaching_head() {
         "refs/heads/other"
     );
 }
+
+#[test]
+fn list_turn_checkpoint_files_detects_renames_with_m_flag() {
+    let dir = init();
+    let content = (0..40)
+        .map(|i| format!("stable line number {i:02}\n"))
+        .collect::<String>();
+    std::fs::write(dir.path().join("before.txt"), &content).unwrap();
+    git_ok(dir.path(), &["add", "before.txt"]);
+    git_ok(dir.path(), &["commit", "-q", "-m", "add before"]);
+
+    // Rename before.txt -> after.txt with one minor edit so -M pairs it.
+    std::fs::remove_file(dir.path().join("before.txt")).unwrap();
+    std::fs::write(
+        dir.path().join("after.txt"),
+        format!("{content}one extra line\n"),
+    )
+    .unwrap();
+    let r = rig(5_000_000);
+    let captured = take(&dir, &r.cfg);
+    assert_eq!(captured.outcome, CaptureOutcome::Captured, "{captured:?}");
+    let id = captured.id.unwrap();
+
+    let listed = list_turn_checkpoint_files(&path_of(&dir), &id, None).unwrap();
+    assert!(!listed.truncated);
+    assert_eq!(listed.files.len(), 1, "{:?}", listed.files);
+    let renamed = &listed.files[0];
+    assert_eq!(renamed.path, "after.txt");
+    assert_eq!(renamed.old_path.as_deref(), Some("before.txt"));
+    assert_eq!(renamed.status_code, "R");
+    assert_eq!(renamed.additions, 1);
+    assert_eq!(renamed.deletions, 0);
+}
+
+#[test]
+fn diff_turn_checkpoint_file_pairs_renames_and_redacts_secrets() {
+    let dir = init();
+    let tok = secret();
+    let base_body = (0..30)
+        .map(|i| format!("config line {i:02}\n"))
+        .collect::<String>();
+    std::fs::write(dir.path().join("old_cfg.txt"), &base_body).unwrap();
+    git_ok(dir.path(), &["add", "old_cfg.txt"]);
+    git_ok(dir.path(), &["commit", "-q", "-m", "add cfg"]);
+
+    // Rename old_cfg.txt -> new_cfg.txt (staged so tracked capture admits it)
+    // and embed a secret-like token in both the renamed file and tracked.txt.
+    std::fs::remove_file(dir.path().join("old_cfg.txt")).unwrap();
+    std::fs::write(
+        dir.path().join("new_cfg.txt"),
+        format!("{base_body}TOKEN={tok}\n"),
+    )
+    .unwrap();
+    git_ok(dir.path(), &["add", "new_cfg.txt"]);
+    std::fs::write(dir.path().join("tracked.txt"), format!("base\nAPI={tok}\n")).unwrap();
+
+    let r = rig(5_100_000);
+    let captured = take(&dir, &r.cfg);
+    assert_eq!(captured.outcome, CaptureOutcome::Captured, "{captured:?}");
+    let id = captured.id.unwrap();
+
+    // Even without passing old_path, rename pairing detects old_cfg.txt -> new_cfg.txt.
+    let renamed_diff =
+        diff_turn_checkpoint_file(&path_of(&dir), &id, None, "new_cfg.txt", None).unwrap();
+    assert!(
+        renamed_diff.text.contains("rename from old_cfg.txt")
+            && renamed_diff.text.contains("rename to new_cfg.txt"),
+        "expected paired rename patch, got:\n{}",
+        renamed_diff.text
+    );
+    assert!(renamed_diff.redacted, "expected secret redaction flag");
+    assert!(
+        !renamed_diff.text.contains(&tok),
+        "raw secret leaked in renamed file diff"
+    );
+
+    // Tracked modified file is also redacted.
+    let tracked_diff =
+        diff_turn_checkpoint_file(&path_of(&dir), &id, None, "tracked.txt", None).unwrap();
+    assert!(tracked_diff.redacted);
+    assert!(!tracked_diff.text.contains(&tok));
+}
+
+#[test]
+fn diff_turn_checkpoint_file_avoids_256kb_combined_cap() {
+    let dir = init();
+    // Create three 120 KB files (>360 KB combined, exceeding the 256 KB combined diff cap).
+    let chunk = "a".repeat(120) + "\n";
+    let body = chunk.repeat(1050); // ~127 KB each
+    assert!(body.len() * 3 > MAX_DIFF_BYTES);
+    for name in ["file_a.txt", "file_b.txt", "file_c.txt"] {
+        std::fs::write(dir.path().join(name), &body).unwrap();
+    }
+
+    let r = rig(5_200_000);
+    let captured = take(&dir, &r.cfg);
+    assert_eq!(captured.outcome, CaptureOutcome::Captured, "{captured:?}");
+    let id = captured.id.unwrap();
+
+    // Combined diff hits the 256 KB cap.
+    let combined = diff_turn_checkpoint(&path_of(&dir), &id, None).unwrap();
+    assert!(combined.truncated, "expected combined diff to be truncated");
+
+    // Per-file listing returns all 3 files and per-file diff reads the last file untruncated.
+    let listed = list_turn_checkpoint_files(&path_of(&dir), &id, None).unwrap();
+    assert_eq!(listed.files.len(), 3);
+    let last_diff =
+        diff_turn_checkpoint_file(&path_of(&dir), &id, None, "file_c.txt", None).unwrap();
+    assert!(!last_diff.truncated);
+    assert!(last_diff.text.contains("file_c.txt"));
+    assert!(last_diff.text.len() > 120 * 1024);
+}

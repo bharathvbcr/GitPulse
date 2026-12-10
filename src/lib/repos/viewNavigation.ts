@@ -180,6 +180,71 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
     });
   }
 
+  function selectTurnDiff(
+    turnId: string,
+    againstTurnId: string | null,
+    checkpointRef: string,
+  ): Promise<void> {
+    if (doorClosed("history", "diff")) return Promise.resolve();
+    return diffSelection.select({
+      read: async (invoke, repoPath) => {
+        const diff = await invoke<{
+          patch: string;
+          truncated: boolean;
+          redacted: boolean;
+        }>("cmd_diff_turn_checkpoint", {
+          repoPath,
+          id: turnId,
+          against: againstTurnId,
+        });
+        return {
+          text: diff.patch,
+          truncated: diff.truncated,
+          truncation_reason: diff.truncated
+            ? "larger than the combined turn diff cap — open a file in the rail for the full diff"
+            : null,
+          redacted: diff.redacted,
+        };
+      },
+      filePath: null,
+      commitId: null,
+      turnId,
+      turnAgainstId: againstTurnId,
+      turnCheckpointRef: checkpointRef,
+      isStaged: false,
+      kind: "turn",
+      history: "always",
+    });
+  }
+
+  function selectTurnFileDiff(
+    turnId: string,
+    againstTurnId: string | null,
+    checkpointRef: string,
+    filePath: string,
+    oldPath: string | null = null,
+  ): Promise<void> {
+    if (doorClosed("history", "diff")) return Promise.resolve();
+    return diffSelection.select({
+      read: (invoke, repoPath) =>
+        invoke<DiffPayload & { redacted?: boolean }>("cmd_diff_turn_checkpoint_file", {
+          repoPath,
+          id: turnId,
+          against: againstTurnId,
+          filePath,
+          oldPath,
+        }),
+      filePath,
+      commitId: null,
+      turnId,
+      turnAgainstId: againstTurnId,
+      turnCheckpointRef: checkpointRef,
+      isStaged: false,
+      kind: "turn",
+      history: "always",
+    });
+  }
+
   async function previewUncommitted(
     repoPath?: string,
     isStaged?: boolean,
@@ -219,9 +284,13 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
       selectedFilePath: file?.path ?? null,
       selectedCommitId: null,
       selectedCompareBase: null,
+      selectedTurnId: null,
+      selectedTurnAgainstId: null,
+      selectedTurnCheckpointRef: null,
       selectedDiff: null,
       selectedDiffTruncated: false,
       selectedDiffTruncationReason: null,
+      selectedDiffRedacted: false,
       selectedDiffError: null,
       selectedDiffPending: Boolean(file),
       selectedIsStaged: side,
@@ -247,6 +316,10 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
         selectedFilePath: filePath,
         selectedCommitId: null,
         selectedCompareBase: null,
+        selectedTurnId: null,
+        selectedTurnAgainstId: null,
+        selectedTurnCheckpointRef: null,
+        selectedDiffRedacted: false,
         selectionKind: "file",
         selectedDiffPending: false,
       });
@@ -282,6 +355,8 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
       selectComparison(base, target, null),
     selectCompareFileDiff: (base: string, target: string, filePath: string) =>
       selectComparison(base, target, filePath),
+    selectTurnDiff,
+    selectTurnFileDiff,
     setActiveTab: (tab: ViewTab, section?: string) => {
       if (doorClosed(tab, section)) return;
       deps.bumpOpenEpoch();
@@ -356,10 +431,14 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
         selectedDiffPending: false,
         selectedCommitId: commitId,
         selectedCompareBase: null,
+        selectedTurnId: null,
+        selectedTurnAgainstId: null,
+        selectedTurnCheckpointRef: null,
         selectedFilePath: null,
         selectedDiff: null,
         selectedDiffTruncated: false,
         selectedDiffTruncationReason: null,
+        selectedDiffRedacted: false,
         selectedDiffError: null,
         selectedIsStaged: false,
         selectionKind: "commit",

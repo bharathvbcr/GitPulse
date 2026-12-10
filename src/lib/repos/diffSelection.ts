@@ -31,7 +31,11 @@ export interface DiffSelectionSpec {
    * literal `scripts/check-ipc-contract.mjs` can match against the Rust
    * registry; a name passed through this module as data would hide it.
    */
-  read(invoke: InvokeFn, repoPath: string, ignoreWhitespace: boolean): Promise<DiffPayload>;
+  read(
+    invoke: InvokeFn,
+    repoPath: string,
+    ignoreWhitespace: boolean,
+  ): Promise<DiffPayload & { redacted?: boolean }>;
   filePath: string | null;
   commitId: string | null;
   /**
@@ -39,6 +43,10 @@ export interface DiffSelectionSpec {
    * is how every other kind of selection clears a comparison it replaces.
    */
   compareBase?: string | null;
+  /** Turn checkpoint fields for a "turn" selection; omitted clears them on every other selection kind. */
+  turnId?: string | null;
+  turnAgainstId?: string | null;
+  turnCheckpointRef?: string | null;
   isStaged: boolean;
   kind: SelectionKind;
   /**
@@ -86,6 +94,9 @@ export function createDiffSelection(deps: DiffSelectionDeps) {
       filePath: string | null;
       commitId: string | null;
       compareBase: string | null;
+      turnId: string | null;
+      turnAgainstId: string | null;
+      turnCheckpointRef: string | null;
       isStaged: boolean;
       ignoreWhitespace: boolean;
     },
@@ -94,6 +105,9 @@ export function createDiffSelection(deps: DiffSelectionDeps) {
       session.selectedFilePath === target.filePath &&
       session.selectedCommitId === target.commitId &&
       session.selectedCompareBase === target.compareBase &&
+      session.selectedTurnId === target.turnId &&
+      session.selectedTurnAgainstId === target.turnAgainstId &&
+      session.selectedTurnCheckpointRef === target.turnCheckpointRef &&
       session.selectedIsStaged === target.isStaged &&
       session.selectedIgnoreWhitespace === target.ignoreWhitespace &&
       session.selectedDiff !== null;
@@ -113,6 +127,7 @@ export function createDiffSelection(deps: DiffSelectionDeps) {
       selectedDiff: null,
       selectedDiffTruncated: false,
       selectedDiffTruncationReason: null,
+      selectedDiffRedacted: false,
       selectedDiffError: formatError(err),
       selectedDiffPending: false,
     }));
@@ -136,10 +151,16 @@ export function createDiffSelection(deps: DiffSelectionDeps) {
       const ignoreWhitespace = session.selectedIgnoreWhitespace;
       const token = selectionGeneration.next();
       const compareBase = spec.compareBase ?? null;
+      const turnId = spec.turnId ?? null;
+      const turnAgainstId = spec.turnAgainstId ?? null;
+      const turnCheckpointRef = spec.turnCheckpointRef ?? null;
       beginFetch(session, {
         filePath: spec.filePath,
         commitId: spec.commitId,
         compareBase,
+        turnId,
+        turnAgainstId,
+        turnCheckpointRef,
         isStaged: spec.isStaged,
         ignoreWhitespace,
       });
@@ -147,6 +168,9 @@ export function createDiffSelection(deps: DiffSelectionDeps) {
         selectedFilePath: spec.filePath,
         selectedCommitId: spec.commitId,
         selectedCompareBase: compareBase,
+        selectedTurnId: turnId,
+        selectedTurnAgainstId: turnAgainstId,
+        selectedTurnCheckpointRef: turnCheckpointRef,
         selectedIsStaged: spec.isStaged,
         selectionKind: spec.kind,
       };
@@ -175,6 +199,7 @@ export function createDiffSelection(deps: DiffSelectionDeps) {
           selectedDiff: diff.text,
           selectedDiffTruncated: diff.truncated,
           selectedDiffTruncationReason: diff.truncation_reason ?? null,
+          selectedDiffRedacted: diff.redacted === true,
           selectedDiffPending: false,
           selectedDiffError: null,
           ...(spec.worktree ? { selectedIgnoreWhitespace: ignoreWhitespace } : {}),

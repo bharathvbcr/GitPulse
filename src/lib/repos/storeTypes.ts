@@ -63,7 +63,7 @@ export type ResetMode = "soft" | "mixed" | "keep" | "hard";
 export type IndexAction = "stage" | "unstage";
 
 /** How the current selection was created; decides what a preference flip may refetch. */
-export type SelectionKind = "file" | "commit" | "range" | "compare";
+export type SelectionKind = "file" | "commit" | "range" | "compare" | "turn";
 
 export interface FileStatus {
   path: string;
@@ -216,6 +216,12 @@ export interface RepoSession {
    * set only while `selectionKind` is "compare". Every other selection clears it.
    */
   selectedCompareBase: string | null;
+  /** Active turn checkpoint id while `selectionKind` is "turn"; cleared by other selections. */
+  selectedTurnId: string | null;
+  /** Optional earlier turn id diffed against while `selectionKind` is "turn"; null means Since HEAD. */
+  selectedTurnAgainstId: string | null;
+  /** Exact `refs/gitpulse/turns/...` ref while `selectionKind` is "turn". */
+  selectedTurnCheckpointRef: string | null;
   selectedFilePath: string | null;
   /** Which worktree side `selectedDiff` was fetched from; false for commit diffs. */
   selectedIsStaged: boolean;
@@ -239,6 +245,8 @@ export interface RepoSession {
   selectedDiffTruncated: boolean;
   /** Why it is a prefix, when it is; null when whole. See `DiffPayload`. */
   selectedDiffTruncationReason: string | null;
+  /** True when secret redaction replaced credential-like spans in `selectedDiff`. */
+  selectedDiffRedacted: boolean;
   /**
    * True while a newly selected diff is still being fetched.
    *
@@ -376,6 +384,12 @@ export interface RepoState {
   selectedCommitId: string | null;
   /** See the session field: the comparison's base while selectionKind is "compare". */
   selectedCompareBase: string | null;
+  /** Active turn checkpoint id while `selectionKind` is "turn". */
+  selectedTurnId: string | null;
+  /** Optional earlier turn id diffed against while `selectionKind` is "turn"; null means Since HEAD. */
+  selectedTurnAgainstId: string | null;
+  /** Exact `refs/gitpulse/turns/...` ref while `selectionKind` is "turn". */
+  selectedTurnCheckpointRef: string | null;
   selectedFilePath: string | null;
   selectedIsStaged: boolean;
   selectedIgnoreWhitespace: boolean;
@@ -391,6 +405,8 @@ export interface RepoState {
   selectedDiffTruncated: boolean;
   /** Why it is a prefix, when it is; null when whole. See `DiffPayload`. */
   selectedDiffTruncationReason: string | null;
+  /** True when secret redaction replaced credential-like spans in `selectedDiff`. */
+  selectedDiffRedacted: boolean;
   /**
    * True while a newly selected diff is still being fetched.
    *
