@@ -7,7 +7,6 @@
 
 pub mod codex_app_server;
 pub mod config;
-pub mod manvi_tickets;
 pub mod pty_gate;
 pub mod ptyd_handoff;
 pub mod revocations;
