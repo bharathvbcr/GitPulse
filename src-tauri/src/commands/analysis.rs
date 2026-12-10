@@ -59,9 +59,57 @@ pub async fn cmd_get_pulse_snapshots(
     .await
 }
 
+type CoverageFlights =
+    crate::singleflight::SingleFlight<String, Result<CoverageReport, CommandError>>;
+
+/// Fleet polling and UI panels can request a coverage scan of the same
+/// repository concurrently; coalesce them into one scan per repository.
+fn coverage_flights() -> &'static CoverageFlights {
+    static FLIGHTS: std::sync::OnceLock<CoverageFlights> = std::sync::OnceLock::new();
+    FLIGHTS.get_or_init(CoverageFlights::default)
+}
+
+fn scan_coverage_once<F>(
+    flights: &CoverageFlights,
+    repo_path: &str,
+    scan: F,
+) -> Result<CoverageReport, CommandError>
+where
+    F: FnOnce() -> Result<CoverageReport, CommandError>,
+{
+    flights.run(repo_path.to_string(), scan)
+}
+
 #[tauri::command(async)]
 pub async fn cmd_scan_coverage(repo_path: String) -> Result<CoverageReport, IpcError> {
-    off_thread(move || CoverageScanner::scan(&repo_path)).await
+    off_thread(move || {
+        scan_coverage_once(coverage_flights(), &repo_path, || {
+            CoverageScanner::scan(&repo_path)
+        })
+    })
+    .await
+}
+
+type FileCoverageFlights =
+    crate::singleflight::SingleFlight<(String, String), Result<FileCoverage, CommandError>>;
+
+/// Concurrent detail lookups for the same `(repo_path, file_path)` join one
+/// in-flight lookup instead of running duplicate reads.
+fn file_coverage_flights() -> &'static FileCoverageFlights {
+    static FLIGHTS: std::sync::OnceLock<FileCoverageFlights> = std::sync::OnceLock::new();
+    FLIGHTS.get_or_init(FileCoverageFlights::default)
+}
+
+fn file_coverage_once<F>(
+    flights: &FileCoverageFlights,
+    repo_path: &str,
+    file_path: &str,
+    lookup: F,
+) -> Result<FileCoverage, CommandError>
+where
+    F: FnOnce() -> Result<FileCoverage, CommandError>,
+{
+    flights.run((repo_path.to_string(), file_path.to_string()), lookup)
 }
 
 #[tauri::command(async)]
@@ -69,7 +117,12 @@ pub async fn cmd_get_file_coverage(
     repo_path: String,
     file_path: String,
 ) -> Result<FileCoverage, IpcError> {
-    off_thread(move || CoverageScanner::file_coverage(&repo_path, &file_path)).await
+    off_thread(move || {
+        file_coverage_once(file_coverage_flights(), &repo_path, &file_path, || {
+            CoverageScanner::file_coverage(&repo_path, &file_path)
+        })
+    })
+    .await
 }
 
 type DepsFlights =
@@ -297,3 +350,103 @@ pub async fn cmd_hygiene_execute(
 #[cfg(test)]
 #[path = "analysis_deps_flight_tests.rs"]
 mod deps_flight_tests;
+
+#[cfg(test)]
+mod coverage_flight_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn failing_coverage() -> Result<CoverageReport, CommandError> {
+        Err(CommandError::from("coverage scan stub".to_string()))
+    }
+
+    fn failing_file_coverage() -> Result<FileCoverage, CommandError> {
+        Err(CommandError::from("file coverage stub".to_string()))
+    }
+
+    #[test]
+    fn concurrent_coverage_scans_of_one_repository_share_one_run() {
+        let flights = Arc::new(CoverageFlights::default());
+        let runs = Arc::new(AtomicUsize::new(0));
+        let leader = {
+            let (flights, runs) = (Arc::clone(&flights), Arc::clone(&runs));
+            std::thread::spawn(move || {
+                scan_coverage_once(&flights, "/repo", || {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    crate::test_support::wait_until(Duration::from_secs(30), || {
+                        flights.followers(&"/repo".to_string()) > 0
+                            || runs.load(Ordering::SeqCst) > 1
+                    });
+                    failing_coverage()
+                })
+            })
+        };
+        assert!(
+            crate::test_support::wait_until(Duration::from_secs(30), || {
+                runs.load(Ordering::SeqCst) > 0
+            }),
+            "the leader's coverage scan never started"
+        );
+        let follower = scan_coverage_once(&flights, "/repo", || {
+            runs.fetch_add(1, Ordering::SeqCst);
+            failing_coverage()
+        });
+        assert!(follower.is_err());
+        assert!(leader.join().unwrap().is_err());
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn coverage_scans_of_different_repositories_run_independently() {
+        let flights = CoverageFlights::default();
+        let runs = AtomicUsize::new(0);
+        for repo in ["/a", "/b"] {
+            let _ = scan_coverage_once(&flights, repo, || {
+                runs.fetch_add(1, Ordering::SeqCst);
+                failing_coverage()
+            });
+        }
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn concurrent_file_coverage_lookups_coalesce_per_repo_and_file() {
+        let flights = Arc::new(FileCoverageFlights::default());
+        let runs = Arc::new(AtomicUsize::new(0));
+        let key = ("/repo".to_string(), "src/lib.rs".to_string());
+        let leader = {
+            let (flights, runs, key) = (Arc::clone(&flights), Arc::clone(&runs), key.clone());
+            std::thread::spawn(move || {
+                file_coverage_once(&flights, "/repo", "src/lib.rs", || {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    crate::test_support::wait_until(Duration::from_secs(30), || {
+                        flights.followers(&key) > 0 || runs.load(Ordering::SeqCst) > 1
+                    });
+                    failing_file_coverage()
+                })
+            })
+        };
+        assert!(
+            crate::test_support::wait_until(Duration::from_secs(30), || {
+                runs.load(Ordering::SeqCst) > 0
+            }),
+            "the leader's file coverage lookup never started"
+        );
+        let follower = file_coverage_once(&flights, "/repo", "src/lib.rs", || {
+            runs.fetch_add(1, Ordering::SeqCst);
+            failing_file_coverage()
+        });
+        assert!(follower.is_err());
+        assert!(leader.join().unwrap().is_err());
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+        // A different file in the same repository must not coalesce with the first.
+        let _ = file_coverage_once(&flights, "/repo", "src/other.rs", || {
+            runs.fetch_add(1, Ordering::SeqCst);
+            failing_file_coverage()
+        });
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+    }
+}
