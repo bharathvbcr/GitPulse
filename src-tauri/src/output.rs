@@ -124,6 +124,152 @@ impl BoundedOutput {
     }
 }
 
+/// RAII guard that enables `O_NONBLOCK` on a Unix file descriptor and restores
+/// its original status flags on drop so inherited descriptors (such as a parent
+/// terminal) are never left non-blocking.
+#[cfg(unix)]
+pub(crate) struct NonBlockingGuard {
+    fd: std::os::fd::RawFd,
+    restore_flags: Option<libc::c_int>,
+}
+
+#[cfg(unix)]
+impl NonBlockingGuard {
+    pub(crate) fn enter(fd: std::os::fd::RawFd) -> io::Result<Self> {
+        // SAFETY: `F_GETFL` reads the descriptor's status flags without mutating state.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if (flags & libc::O_NONBLOCK) != 0 {
+            return Ok(Self {
+                fd,
+                restore_flags: None,
+            });
+        }
+        // SAFETY: `F_SETFL` sets `O_NONBLOCK` on an open descriptor; `Drop` restores `flags`.
+        if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            fd,
+            restore_flags: Some(flags),
+        })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for NonBlockingGuard {
+    fn drop(&mut self) {
+        if let Some(flags) = self.restore_flags {
+            // SAFETY: best-effort restoration of the descriptor's original status flags.
+            let _ = unsafe { libc::fcntl(self.fd, libc::F_SETFL, flags) };
+        }
+    }
+}
+
+/// Converts a positive remaining duration into a `poll(2)` millisecond timeout,
+/// rounding sub-millisecond remainders up to 1 ms so `poll` waits instead of
+/// busy-spinning.
+#[cfg(unix)]
+pub(crate) fn poll_timeout_ms(remaining: Duration) -> libc::c_int {
+    let millis = remaining.as_millis();
+    if millis == 0 {
+        return 1;
+    }
+    millis.min(libc::c_int::MAX as u128) as libc::c_int
+}
+
+/// Writes `bytes` to a Unix file descriptor using `O_NONBLOCK` and `poll(2)`,
+/// bounded by `max_bytes` and `timeout`, without spawning a worker thread.
+///
+/// Restores the descriptor's original status flags before returning so a parent
+/// terminal or shared pipe is never left non-blocking.
+#[cfg(unix)]
+pub fn write_fd_bounded(
+    fd: std::os::fd::RawFd,
+    bytes: &[u8],
+    max_bytes: usize,
+    timeout: Duration,
+) -> io::Result<()> {
+    if max_bytes == 0 || timeout.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "empty output budget",
+        ));
+    }
+    if bytes.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "output record exceeded its byte bound",
+        ));
+    }
+    if bytes.is_empty() {
+        return Ok(());
+    }
+
+    let _guard = NonBlockingGuard::enter(fd)?;
+    let deadline = Instant::now() + timeout;
+    let mut remaining = bytes;
+
+    while !remaining.is_empty() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "output deadline exceeded; delivery is uncertain",
+            ));
+        }
+
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        // SAFETY: `pfd` is a valid stack-allocated `pollfd` for one descriptor.
+        let rc = unsafe { libc::poll(&mut pfd, 1, poll_timeout_ms(left)) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if rc == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "output deadline exceeded; delivery is uncertain",
+            ));
+        }
+        if (pfd.revents & libc::POLLNVAL) != 0 {
+            return Err(io::Error::from_raw_os_error(libc::EBADF));
+        }
+
+        // SAFETY: `remaining` is a live byte slice and `fd` is open.
+        let wrote = unsafe { libc::write(fd, remaining.as_ptr().cast(), remaining.len()) };
+        if wrote > 0 {
+            remaining = &remaining[wrote as usize..];
+            continue;
+        }
+        if wrote == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "failed to write whole buffer",
+            ));
+        }
+        let err = io::Error::last_os_error();
+        if matches!(
+            err.kind(),
+            io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+        ) {
+            continue;
+        }
+        return Err(err);
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::BoundedOutput;
@@ -344,5 +490,107 @@ mod tests {
             .any(|d| d.subsystem == "output writer"
                 && d.stopped
                 && d.reason.contains("injected output writer panic")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_fd_bounded_delivers_payload_and_restores_blocking_flag() {
+        use super::write_fd_bounded;
+        use std::fs::File;
+        use std::io::Read;
+        use std::os::fd::{AsRawFd, FromRawFd};
+
+        let (mut reader, writer) = crate::procguard::with_inheritance_lock(|| {
+            let mut fds = [-1; 2];
+            // SAFETY: pipe initializes two owned descriptors on success.
+            assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+            unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) }
+        });
+
+        let flags_before = unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_GETFL) };
+        assert_eq!(flags_before & libc::O_NONBLOCK, 0);
+
+        write_fd_bounded(
+            writer.as_raw_fd(),
+            b"hello hook\n",
+            64,
+            Duration::from_secs(1),
+        )
+        .unwrap();
+
+        let flags_after = unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_GETFL) };
+        assert_eq!(
+            flags_after & libc::O_NONBLOCK,
+            0,
+            "write_fd_bounded must restore original blocking flag"
+        );
+
+        assert_eq!(
+            write_fd_bounded(writer.as_raw_fd(), &[0u8; 65], 64, Duration::from_secs(1))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        drop(writer);
+        let mut buf = Vec::new();
+        reader.read_to_end(&mut buf).unwrap();
+        assert_eq!(buf, b"hello hook\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_fd_bounded_times_out_on_undrained_pipe_and_restores_flags() {
+        use super::write_fd_bounded;
+        use std::fs::File;
+        use std::os::fd::{AsRawFd, FromRawFd};
+
+        let (_reader, writer) = crate::procguard::with_inheritance_lock(|| {
+            let mut fds = [-1; 2];
+            // SAFETY: pipe initializes two owned descriptors on success.
+            assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+            unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) }
+        });
+
+        // Payload larger than any OS pipe buffer (typically 64 KiB on Linux, 16-64 KiB on macOS).
+        let big = vec![b'x'; 512 * 1024];
+        let started = Instant::now();
+        let err = write_fd_bounded(
+            writer.as_raw_fd(),
+            &big,
+            1024 * 1024,
+            Duration::from_millis(60),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < crate::test_support::coverage_relaxed(Duration::from_secs(1)));
+
+        let flags_after = unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_GETFL) };
+        assert_eq!(
+            flags_after & libc::O_NONBLOCK,
+            0,
+            "write_fd_bounded must restore original blocking flag after timeout"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_fd_bounded_reports_broken_pipe_on_closed_reader() {
+        use super::write_fd_bounded;
+        use std::fs::File;
+        use std::os::fd::{AsRawFd, FromRawFd};
+
+        let writer = crate::procguard::with_inheritance_lock(|| {
+            let mut fds = [-1; 2];
+            // SAFETY: pipe initializes two owned descriptors on success.
+            assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+            let reader = unsafe { File::from_raw_fd(fds[0]) };
+            drop(reader);
+            unsafe { File::from_raw_fd(fds[1]) }
+        });
+
+        let err = write_fd_bounded(writer.as_raw_fd(), b"gone\n", 64, Duration::from_secs(1))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
     }
 }

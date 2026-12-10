@@ -77,7 +77,7 @@ mod notify_input;
 mod notify_outcome;
 use notify_drops::{DropSnapshot, NotifyDrops};
 pub use notify_input::SESSION_END_HOST_TIMEOUT;
-#[cfg(not(unix))]
+#[cfg(all(not(unix), test))]
 use notify_outcome::send_unsupported as notify_send;
 pub use notify_outcome::{diagnostic, Diagnostic, HookError, SendError};
 pub mod signal_guard;
@@ -173,10 +173,131 @@ pub fn read_input(reader: impl std::io::Read + Send + 'static) -> Result<HookInp
     read_input_within(reader, BUDGET)
 }
 
-fn read_input_within(
-    reader: impl std::io::Read + Send + 'static,
+/// Non-blocking `poll(2)` reader over a raw Unix file descriptor clamped to
+/// [`TOTAL_BUDGET`]. Restores the descriptor's original status flags on drop.
+#[cfg(unix)]
+pub(super) struct PollFdReader {
+    fd: std::os::fd::RawFd,
+    deadline: std::time::Instant,
+    _guard: crate::output::NonBlockingGuard,
+}
+
+#[cfg(unix)]
+impl PollFdReader {
+    pub(super) fn new(fd: std::os::fd::RawFd, budget: Duration) -> std::io::Result<Self> {
+        let budget = clamp_to_total(budget, STARTED.get().copied());
+        if budget.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "hook stdin deadline exceeded",
+            ));
+        }
+        let guard = crate::output::NonBlockingGuard::enter(fd)?;
+        Ok(Self {
+            fd,
+            deadline: std::time::Instant::now() + budget,
+            _guard: guard,
+        })
+    }
+}
+
+#[cfg(unix)]
+impl std::io::Read for PollFdReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let left = self
+                .deadline
+                .saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "hook stdin deadline exceeded",
+                ));
+            }
+            let mut pfd = libc::pollfd {
+                fd: self.fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `pfd` is a valid stack-allocated `pollfd` for one descriptor.
+            let rc = unsafe { libc::poll(&mut pfd, 1, crate::output::poll_timeout_ms(left)) };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if rc == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "hook stdin deadline exceeded",
+                ));
+            }
+            if (pfd.revents & libc::POLLNVAL) != 0 {
+                return Err(std::io::Error::from_raw_os_error(libc::EBADF));
+            }
+
+            // SAFETY: `buf` is a valid mutable slice and `self.fd` is open.
+            let n = unsafe { libc::read(self.fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if n >= 0 {
+                return Ok(n as usize);
+            }
+            let err = std::io::Error::last_os_error();
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+            ) {
+                continue;
+            }
+            return Err(err);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn read_input_from_fd(fd: std::os::fd::RawFd, budget: Duration) -> Result<HookInput, String> {
+    let reader = match PollFdReader::new(fd, budget) {
+        Ok(reader) => reader,
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+            return Err(
+                "hook stdin deadline exceeded or reader could not run; no decision".to_string(),
+            );
+        }
+        Err(e) => return Err(format!("could not read hook stdin: {e}")),
+    };
+    let mut bytes = Vec::new();
+    match reader
+        .take(MAX_INPUT_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+    {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+            return Err(
+                "hook stdin deadline exceeded or reader could not run; no decision".to_string(),
+            );
+        }
+        Err(e) => return Err(format!("could not read hook stdin: {e}")),
+    }
+    if bytes.len() > MAX_INPUT_BYTES {
+        return Err("hook stdin exceeded its 4 MiB limit".into());
+    }
+    let input = std::str::from_utf8(&bytes).map_err(|e| format!("hook stdin is not UTF-8: {e}"))?;
+    parse_input(input)
+}
+
+fn read_input_within<R: std::io::Read + Send + 'static>(
+    reader: R,
     budget: Duration,
 ) -> Result<HookInput, String> {
+    #[cfg(unix)]
+    if std::any::TypeId::of::<R>() == std::any::TypeId::of::<std::io::Stdin>() {
+        drop(reader);
+        return read_input_from_fd(libc::STDIN_FILENO, budget);
+    }
     within_budget(budget, move || {
         let mut bytes = Vec::new();
         reader
@@ -2826,20 +2947,27 @@ fn judged_by_app_in(dir: PathBuf, cwd: &str, command: &str) -> Option<ScopedVerd
         cwd: cwd.to_string(),
         command: command.to_string(),
     };
-    // Detached at the deadline, like every other wait on another process here.
-    let answer = within_budget(GATE_APP_DEADLINE + Duration::from_millis(100), move || {
-        reach_owner(&dir, GATE_APP_DEADLINE)
-            .ok_or_else(|| "no GitPulse is answering".to_string())?
-            .gate(&request, GATE_APP_DEADLINE)
-    });
+    // Socket timeouts bound the exchange directly on the calling thread without
+    // spawning a redundant worker thread.
+    let budget = clamp_to_total(GATE_APP_DEADLINE, STARTED.get().copied());
+    let deadline = std::time::Instant::now() + budget;
+    let answer = if budget.is_zero() {
+        Err("the app missed its deadline".to_string())
+    } else {
+        reach_owner(&dir, budget)
+            .ok_or_else(|| "no GitPulse is answering".to_string())
+            .and_then(|owner| {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err("the app missed its deadline".to_string());
+                }
+                owner.gate(&request, remaining)
+            })
+    };
     let reply = match answer {
-        Some(Ok(reply)) => reply,
-        Some(Err(why)) => {
+        Ok(reply) => reply,
+        Err(why) => {
             log::debug!(target: "hooks", "command gate: judging it here, the app did not: {why}");
-            return None;
-        }
-        None => {
-            log::debug!(target: "hooks", "command gate: judging it here, the app missed its deadline");
             return None;
         }
     };
@@ -5753,7 +5881,7 @@ pub fn dispatch(
         "collision-guard" => Ok(run_collision_guard(input)),
         "command-gate" => Ok(run_command_gate(input)),
         "session-brief" => Ok(run_session_brief(input)),
-        "notify" => run_notify(argument, input, notify_send, notify_outcome::TRANSPORT_AVAILABLE),
+        "notify" => run_notify_direct(argument, input),
         "deliver" => deliver::run(input),
         "peer-inbox" => Ok(run_peer_inbox(input)),
         "stop-or-notify" => run_stop_or_notify(input),
@@ -6305,13 +6433,11 @@ fn deliver_within(
 
 fn peer_inbox_in_default(input: &HookInput) -> Option<PeerInboxReady> {
     peer_inbox_in_default_with(input, |active| {
-        let _ = run_notify_within(
+        let _ = run_notify_direct_within(
             Some("prompt_submitted"),
             active,
-            notify_send,
             &notify_drops::PROCESS_DROPS,
             Some(Duration::from_millis(300)),
-            notify_outcome::TRANSPORT_AVAILABLE,
         );
     })
 }
@@ -6555,13 +6681,11 @@ pub fn run_stop_or_notify(input: &HookInput) -> Result<HookOutput, HookError> {
         }
     }
     let (event, notify_input) = stop_notify_target(input);
-    run_notify_within(
+    run_notify_direct_within(
         Some(event),
         &notify_input,
-        notify_send,
         &notify_drops::PROCESS_DROPS,
         Some(Duration::from_millis(800)),
-        notify_outcome::TRANSPORT_AVAILABLE,
     )
 }
 
@@ -6677,6 +6801,68 @@ pub(crate) const SESSION_END_NOTIFY_BUDGET: Duration = Duration::from_millis(300
 /// own notification settings, which report whether the socket is listening and
 /// how many reports it has accepted — a place the user looks when they wonder
 /// why nothing arrives, rather than one that interrupts them when they do not.
+/// Production `notify` path: runs the deadline-bounded socket exchange directly
+/// on the calling thread via [`crate::deadline::DeadlineStream`] without
+/// spawning a redundant `within_budget_typed` worker thread.
+fn run_notify_direct(argument: Option<&str>, input: &HookInput) -> Result<HookOutput, HookError> {
+    if argument == Some("turn_finished") {
+        if let Some(root) = trusted_hook_root(input) {
+            let _ = upsert_hook_peers_fanout(&root, input, "idle");
+        }
+    } else if argument == Some("session_ended") {
+        if let Some(root) = trusted_hook_root(input) {
+            let owned_input = input.clone();
+            let _ = within_budget(Duration::from_millis(200), move || {
+                let _ = upsert_hook_peers_fanout(&root, &owned_input, "exited");
+            });
+        }
+    }
+    let out = run_notify_direct_within(argument, input, &notify_drops::PROCESS_DROPS, None);
+    if argument == Some("tool_finished") {
+        report_agent_touched_file(input);
+    }
+    out
+}
+
+fn run_notify_direct_within(
+    argument: Option<&str>,
+    input: &HookInput,
+    drops: &NotifyDrops,
+    send_budget: Option<Duration>,
+) -> Result<HookOutput, HookError> {
+    let Some(event) = argument.and_then(crate::alerts::bridge::event) else {
+        return Err(format!(
+            "unknown notify event '{}'; expected one of {}",
+            argument.unwrap_or_default(),
+            crate::alerts::bridge::EVENTS
+                .iter()
+                .map(|event| event.name)
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+        .into());
+    };
+    if event.role != crate::alerts::bridge::Role::Banner && session_env().is_none() {
+        return Ok(HookOutput::silent());
+    }
+    let path =
+        notify_outcome::socket_for_send(notify_outcome::TRANSPORT_AVAILABLE, socket_path_from_env)?;
+    let payload = notify_payload(event, input);
+    let send_budget = send_budget.unwrap_or_else(|| notify_input::budgets_for(event.name).1);
+    let send_budget = clamp_to_total(send_budget, STARTED.get().copied());
+    match notify_send_within(&path, &payload, send_budget) {
+        Ok(()) => Ok(HookOutput::silent()),
+        Err(SendError::NoReply) => Err(missed_reply(
+            event.name,
+            drops,
+            &path,
+            session_env().as_deref(),
+        )),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(test)]
 fn run_notify(
     argument: Option<&str>,
     input: &HookInput,
@@ -6725,6 +6911,7 @@ fn run_notify(
 /// every platform. Taking the platform constant here instead made every
 /// injected-sender test on Windows answer "unsupported" before reaching the
 /// closure it was written to observe.
+#[cfg(test)]
 fn run_notify_within(
     argument: Option<&str>,
     input: &HookInput,
@@ -6766,6 +6953,7 @@ fn socket_path_from_env() -> Option<std::path::PathBuf> {
 /// [`run_notify_within`] with the transport's availability and the path lookup
 /// passed in, so a macOS test can drive the order that matters on Windows: the
 /// transport is checked before the path is resolved.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn run_notify_with(
     argument: Option<&str>,
@@ -7100,16 +7288,37 @@ fn notify_payload(event: &crate::alerts::bridge::Event, input: &HookInput) -> St
     Value::Object(report).to_string()
 }
 
-/// Sends one report down the notification socket. On a platform with no such
-/// transport the stand-in is [`notify_outcome::send_unsupported`], which says so
-/// instead of failing.
+/// Sends one report down the notification socket within `budget`, bounding the
+/// exchange directly with [`crate::deadline::DeadlineStream`].
 #[cfg(unix)]
-fn notify_send(path: &std::path::Path, payload: &str) -> Result<(), SendError> {
+fn notify_send_within(
+    path: &std::path::Path,
+    payload: &str,
+    budget: Duration,
+) -> Result<(), SendError> {
+    if budget.is_zero() {
+        return Err(SendError::NoReply);
+    }
     let stream = std::os::unix::net::UnixStream::connect(path)
         // A connect that fails is a failure, never a missed reply: nothing was
         // sent, and `EAGAIN` here is a full accept backlog, not a timeout.
         .map_err(|e| SendError::Failed(format!("{}: {e}", path.display())))?;
-    exchange(stream, payload, NOTIFY_BUDGET)
+    exchange(stream, payload, budget)
+}
+
+#[cfg(not(unix))]
+fn notify_send_within(
+    path: &std::path::Path,
+    payload: &str,
+    _budget: Duration,
+) -> Result<(), SendError> {
+    notify_outcome::send_unsupported(path, payload)
+}
+
+/// Sends one report down the notification socket using [`NOTIFY_BUDGET`].
+#[cfg(all(unix, test))]
+fn notify_send(path: &std::path::Path, payload: &str) -> Result<(), SendError> {
+    notify_send_within(path, payload, NOTIFY_BUDGET)
 }
 
 /// One report and its answer over a connected socket, inside one deadline.
@@ -16758,5 +16967,74 @@ mod hook_peer_identity_tests {
         let without: HookPeerRecord =
             serde_json::from_value(serde_json::json!({ "pid": 7, "proc_start_ns": 9 })).unwrap();
         assert_eq!(without.proc_identity, None);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod poll_fd_reader_tests {
+    use super::*;
+    use std::fs::File;
+    use std::io::Write;
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    #[test]
+    fn stalled_pipe_times_out_within_budget_without_worker_thread_and_restores_flags() {
+        let (reader, _writer) = crate::procguard::with_inheritance_lock(|| {
+            let mut fds = [-1; 2];
+            // SAFETY: pipe initializes two owned descriptors on success.
+            assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+            unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) }
+        });
+
+        let flags_before = unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_GETFL) };
+        assert_eq!(flags_before & libc::O_NONBLOCK, 0);
+
+        LAST_WORKER_CPU.set(None);
+        let started = std::time::Instant::now();
+        let err = read_input_from_fd(reader.as_raw_fd(), Duration::from_millis(60))
+            .expect_err("stalled pipe must time out");
+        assert!(err.contains("deadline exceeded"), "{err}");
+        assert!(started.elapsed() < crate::test_support::coverage_relaxed(Duration::from_secs(1)));
+        assert_eq!(
+            LAST_WORKER_CPU.get(),
+            None,
+            "Unix poll(2) stdin read must not spawn a within_budget worker thread"
+        );
+
+        let flags_after = unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_GETFL) };
+        assert_eq!(
+            flags_after & libc::O_NONBLOCK,
+            0,
+            "PollFdReader must restore original blocking flag on drop"
+        );
+    }
+
+    #[test]
+    fn ready_pipe_parses_json_without_worker_thread_and_restores_flags() {
+        let (reader, mut writer) = crate::procguard::with_inheritance_lock(|| {
+            let mut fds = [-1; 2];
+            // SAFETY: pipe initializes two owned descriptors on success.
+            assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+            unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) }
+        });
+
+        writer
+            .write_all(br#"{"hook_event_name":"PreToolUse","session_id":"s1","tool_name":"Bash"}"#)
+            .unwrap();
+        drop(writer);
+
+        LAST_WORKER_CPU.set(None);
+        let input = read_input_from_fd(reader.as_raw_fd(), Duration::from_secs(1))
+            .expect("ready pipe should parse");
+        assert_eq!(input.session_id, "s1");
+        assert_eq!(input.tool_name, "Bash");
+        assert_eq!(
+            LAST_WORKER_CPU.get(),
+            None,
+            "Unix poll(2) stdin read must not spawn a within_budget worker thread"
+        );
+
+        let flags_after = unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_GETFL) };
+        assert_eq!(flags_after & libc::O_NONBLOCK, 0);
     }
 }
