@@ -127,20 +127,46 @@ fn strip_host_agy_flag(raw_args: &[String]) -> (bool, Vec<String>) {
 /// Runs one hook invocation and returns its exit code, which
 /// [`hooks::diagnostic`] fixes at 0 for every outcome it reports.
 fn decide() -> i32 {
-    waylode_lib::logging::init();
+    // Defer log file locking and start-marker writes until a line is actually
+    // logged so quiet hook runs do not touch `waylode-hook.log.lock`.
+    waylode_lib::logging::init_for_headless_tick();
     waylode_lib::logging::install_panic_hook();
-    // A host that decides a hook has taken too long kills it, and the git or
-    // harness subprocess a check was in the middle of would otherwise carry
-    // on unattached. The cost is one pipe and one thread, well under the
-    // startup this file is written to protect. Not logged at startup like the
-    // servers do: stderr is the host's debug channel and a line on every
-    // matching tool call would drown the ones that matter.
-    let _ = waylode_lib::procguard::install_signal_handlers();
 
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
-    let (flag_is_agy, args) = strip_host_agy_flag(&raw_args);
+    decide_with(
+        &raw_args,
+        hooks::is_antigravity_env(),
+        hooks::is_notify_noop,
+        || {
+            // A host that decides a hook has taken too long kills it, and the
+            // git or harness subprocess a check was in the middle of would
+            // otherwise carry on unattached. Installed only after argument
+            // parsing and early no-op exits so quiet exits avoid spawning the
+            // `procguard-shutdown` watcher thread. Not logged at startup like
+            // the servers do: stderr is the host's debug channel and a line on
+            // every matching tool call would drown the ones that matter.
+            let _ = waylode_lib::procguard::install_signal_handlers();
+        },
+        emit,
+        emit_stderr,
+        run_term_cli,
+        run_hook_invocation,
+    )
+}
 
-    let antigravity_env = flag_is_agy || hooks::is_antigravity_env();
+#[allow(clippy::too_many_arguments)]
+fn decide_with(
+    raw_args: &[String],
+    env_is_agy: bool,
+    is_notify_noop: impl FnOnce(Option<&str>) -> bool,
+    install_signals: impl FnOnce(),
+    mut emit_out: impl FnMut(String),
+    mut emit_err: impl FnMut(String),
+    run_term: impl FnOnce(&[String]) -> i32,
+    run_hook: impl FnOnce(String, Option<String>, bool, bool) -> i32,
+) -> i32 {
+    let (flag_is_agy, args) = strip_host_agy_flag(raw_args);
+    let antigravity_env = flag_is_agy || env_is_agy;
 
     let Some(subcommand) = args.first().cloned() else {
         // Exit 2, the host's "block", not 0: a host that does not know the
@@ -152,7 +178,7 @@ fn decide() -> i32 {
             SUBCOMMANDS.join(", ")
         );
         log::warn!(target: "hook", "{reason}");
-        emit_stderr(format!("{reason}\n"));
+        emit_err(format!("{reason}\n"));
         return 2;
     };
 
@@ -163,7 +189,7 @@ fn decide() -> i32 {
     // subcommand check so it is never reported as an unknown subcommand, and
     // it reads no stdin: there is none to read.
     if IDENTITY_FLAGS.contains(&subcommand.as_str()) {
-        emit(hooks::identity());
+        emit_out(hooks::identity());
         return 0;
     }
 
@@ -171,32 +197,49 @@ fn decide() -> i32 {
     // on stdout and exit 0, with no stdin read and no "unknown subcommand"
     // warning. Only a person asks; no host sends it.
     if HELP_FLAGS.contains(&subcommand.as_str()) {
-        emit(hooks::usage());
+        emit_out(hooks::usage());
         return 0;
     }
 
     if subcommand == "term" {
-        return run_term_cli(&args[1..]);
+        return run_term(&args[1..]);
     }
 
     if !SUBCOMMANDS.contains(&subcommand.as_str()) {
         log::warn!(target: "hook", "unknown hook subcommand {subcommand:?}; no decision");
         if antigravity_env {
-            emit("{}\n".to_string());
+            emit_out("{}\n".to_string());
         }
         return 0;
     }
 
+    // `notify` takes the matcher's name as a second argument, because a
+    // `Notification` payload does not say which matcher routed it. A known
+    // non-banner `notify` outside a Waylode terminal is a silent no-op and
+    // exits before installing signal handlers or reading stdin.
+    let argument = args.get(1).cloned();
+    if subcommand == "notify" && is_notify_noop(argument.as_deref()) {
+        if antigravity_env {
+            emit_out("{}\n".to_string());
+        }
+        return 0;
+    }
+
+    install_signals();
+    run_hook(subcommand, argument, flag_is_agy, antigravity_env)
+}
+
+fn run_hook_invocation(
+    subcommand: String,
+    argument: Option<String>,
+    flag_is_agy: bool,
+    antigravity_env: bool,
+) -> i32 {
     // An unparseable payload is reported on stderr and dropped. Guessing at a
     // decision from input we could not read would be the worst of both worlds:
     // neither a check that ran nor an admission that one did not. Exiting 0
     // with no stdout leaves the host's own permission flow exactly as it was
     // (or `"{}"` on Antigravity, which never accepts empty stdout).
-    //
-    // `notify` takes the matcher's name as a second argument, because a
-    // `Notification` payload does not say which matcher routed it. It is taken
-    // first because it also decides whether stdin is read at all.
-    let argument = args.get(1).cloned();
     let worktree_hook =
         [hooks::worktree::CREATE, hooks::worktree::REMOVE].contains(&subcommand.as_str());
     if worktree_hook {
@@ -289,13 +332,13 @@ fn decide() -> i32 {
 /// deliver it on, and exiting non-zero would block the user's tool call over a
 /// message we could not send.
 fn emit(payload: String) {
-    let result = waylode_lib::output::BoundedOutput::new(
+    let result = waylode_lib::output::write_bounded_once(
         io::stdout(),
         "waylode-hook-stdout",
+        payload.as_bytes(),
         hooks::MAX_INPUT_BYTES,
         std::time::Duration::from_secs(1),
-    )
-    .and_then(|output| output.write(payload.as_bytes()));
+    );
     if let Err(error) = result {
         log::warn!(target: "hook", "could not deliver hook stdout: {error}; no retry");
     }
@@ -308,13 +351,13 @@ fn emit(payload: String) {
 /// has already happened and it is the host that decides what an unread
 /// reminder is worth.
 fn emit_stderr(payload: String) {
-    let result = waylode_lib::output::BoundedOutput::new(
+    let result = waylode_lib::output::write_bounded_once(
         io::stderr(),
         "waylode-hook-stderr",
+        payload.as_bytes(),
         hooks::MAX_INPUT_BYTES,
         std::time::Duration::from_secs(1),
-    )
-    .and_then(|output| output.write(payload.as_bytes()));
+    );
     if let Err(error) = result {
         log::warn!(target: "hook", "could not deliver the wake message: {error}; no retry");
     }
@@ -1682,5 +1725,91 @@ mod tests {
             strip_host_agy_flag(&vec_args(&["peer-inbox"])),
             (false, vec_args(&["peer-inbox"]))
         );
+    }
+
+    #[test]
+    fn early_exits_and_notify_noops_skip_signal_handler_installation() {
+        let cases: &[(&[&str], bool, bool, i32, &str)] = &[
+            (&[], false, false, 2, ""),
+            (&["--version"], false, false, 0, "waylode-hook "),
+            (&["--help"], false, false, 0, "waylode-hook: "),
+            (&["-h"], false, false, 0, "waylode-hook: "),
+            (&["unknown-subcommand"], false, false, 0, ""),
+            (&["unknown-subcommand"], true, false, 0, "{}\n"),
+            (&["notify", "tool_finished"], false, true, 0, ""),
+            (
+                &["--host=agy", "notify", "tool_finished"],
+                false,
+                true,
+                0,
+                "{}\n",
+            ),
+        ];
+
+        for (raw, env_is_agy, notify_noop, expected_code, expected_out_prefix) in cases {
+            let mut signals_installed = false;
+            let mut hook_ran = false;
+            let mut stdout = String::new();
+            let mut stderr = String::new();
+            let code = decide_with(
+                &vec_args(raw),
+                *env_is_agy,
+                |_| *notify_noop,
+                || signals_installed = true,
+                |s| stdout.push_str(&s),
+                |s| stderr.push_str(&s),
+                |_| panic!("term should not run for {raw:?}"),
+                |_, _, _, _| {
+                    hook_ran = true;
+                    0
+                },
+            );
+            assert_eq!(code, *expected_code, "exit code mismatch for {raw:?}");
+            assert!(
+                !signals_installed,
+                "signal handlers should not be installed for early exit {raw:?}"
+            );
+            assert!(!hook_ran, "hook body should not run for early exit {raw:?}");
+            if expected_out_prefix.is_empty() {
+                assert!(
+                    stdout.is_empty(),
+                    "expected empty stdout for {raw:?}, got {stdout:?}"
+                );
+            } else {
+                assert!(
+                    stdout.starts_with(expected_out_prefix),
+                    "expected stdout starting with {expected_out_prefix:?} for {raw:?}, got {stdout:?}"
+                );
+            }
+            if *expected_code == 2 {
+                assert!(stderr.contains("no subcommand"), "stderr: {stderr:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn active_hook_invocations_install_signal_handlers_before_running() {
+        for raw in [
+            vec_args(&["command-gate"]),
+            vec_args(&["notify", "permission_prompt"]),
+            vec_args(&["notify", "unknown_event"]),
+        ] {
+            let events = std::cell::RefCell::new(Vec::new());
+            let code = decide_with(
+                &raw,
+                false,
+                |_| false,
+                || events.borrow_mut().push("signals"),
+                |_| {},
+                |_| {},
+                |_| panic!("term should not run for {raw:?}"),
+                |_, _, _, _| {
+                    events.borrow_mut().push("hook");
+                    0
+                },
+            );
+            assert_eq!(code, 0, "{raw:?}");
+            assert_eq!(events.into_inner(), vec!["signals", "hook"], "{raw:?}");
+        }
     }
 }

@@ -246,6 +246,20 @@ fn notify_wants_input(argument: Option<&str>) -> bool {
     }
 }
 
+/// Whether `notify` for `argument` is a silent no-op outside a Waylode
+/// terminal: a known non-banner event with no valid Waylode session in the
+/// environment. Unknown events return `false` so they still flow through
+/// dispatch and report the drift error.
+pub fn is_notify_noop(argument: Option<&str>) -> bool {
+    is_notify_noop_with(argument, session_env().is_some())
+}
+
+fn is_notify_noop_with(argument: Option<&str>, has_session: bool) -> bool {
+    argument
+        .and_then(crate::alerts::bridge::event)
+        .is_some_and(|event| event.role != crate::alerts::bridge::Role::Banner && !has_session)
+}
+
 /// Hard cap on the SessionStart brief, in bytes.
 ///
 /// The host caps hook strings at 10,000 characters and spills the rest to a
@@ -2826,20 +2840,32 @@ fn judged_by_app_in(dir: PathBuf, cwd: &str, command: &str) -> Option<ScopedVerd
         cwd: cwd.to_string(),
         command: command.to_string(),
     };
-    // Detached at the deadline, like every other wait on another process here.
-    let answer = within_budget(GATE_APP_DEADLINE + Duration::from_millis(100), move || {
-        reach_owner(&dir, GATE_APP_DEADLINE)
-            .ok_or_else(|| "no GitPulse is answering".to_string())?
-            .gate(&request, GATE_APP_DEADLINE)
-    });
-    let reply = match answer {
-        Some(Ok(reply)) => reply,
-        Some(Err(why)) => {
-            log::debug!(target: "hooks", "command gate: judging it here, the app did not: {why}");
-            return None;
-        }
-        None => {
-            log::debug!(target: "hooks", "command gate: judging it here, the app missed its deadline");
+    // `run_command_gate` already runs inside an outer `within_budget` worker,
+    // and both `reach_owner` and `gate` enforce socket timeouts, so calling
+    // them directly avoids spawning a nested OS thread per tool call.
+    let started = std::time::Instant::now();
+    let Some(owner) = reach_owner(&dir, GATE_APP_DEADLINE) else {
+        log::debug!(
+            target: "hooks",
+            "command gate: judging it here, the app did not: no GitPulse is answering"
+        );
+        return None;
+    };
+    let remaining = GATE_APP_DEADLINE.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
+        log::debug!(
+            target: "hooks",
+            "command gate: judging it here, the app missed its deadline"
+        );
+        return None;
+    }
+    let reply = match owner.gate(&request, remaining) {
+        Ok(reply) => reply,
+        Err(why) => {
+            log::debug!(
+                target: "hooks",
+                "command gate: judging it here, the app did not: {why}"
+            );
             return None;
         }
     };
@@ -13615,6 +13641,27 @@ done
         }
 
         #[test]
+        fn a_peer_that_never_sends_greeting_falls_back_after_one_deadline() {
+            let (_dir, repo, _) = scoped_hook_fixture(false);
+            let profile = profile();
+            let socket = profile.path().canonicalize().unwrap().join("instance.sock");
+            let listener = UnixListener::bind(&socket).expect("bind");
+            let held = std::thread::spawn(move || {
+                let (_stream, _) = listener.accept().expect("accept");
+                thread::sleep(Duration::from_secs(4));
+            });
+            let started = std::time::Instant::now();
+            let got = judged_by_app_in(profile.path().to_path_buf(), &repo, "ls");
+            let waited = started.elapsed();
+            assert!(got.is_none());
+            assert!(
+                waited < GATE_APP_DEADLINE + Duration::from_millis(600),
+                "waited {waited:?} on a peer that never greeted"
+            );
+            drop(held);
+        }
+
+        #[test]
         fn no_app_at_all_is_not_an_error_and_not_a_wait() {
             let (_dir, repo, _) = scoped_hook_fixture(false);
             let profile = profile();
@@ -16758,5 +16805,19 @@ mod hook_peer_identity_tests {
         let without: HookPeerRecord =
             serde_json::from_value(serde_json::json!({ "pid": 7, "proc_start_ns": 9 })).unwrap();
         assert_eq!(without.proc_identity, None);
+    }
+
+    #[test]
+    fn is_notify_noop_only_matches_known_non_banner_events_outside_waylode() {
+        assert!(is_notify_noop_with(Some("tool_finished"), false));
+        assert!(is_notify_noop_with(Some("permission_request"), false));
+        assert!(is_notify_noop_with(Some("turn_finished"), false));
+        assert!(is_notify_noop_with(Some("prompt_submitted"), false));
+
+        assert!(!is_notify_noop_with(Some("tool_finished"), true));
+        assert!(!is_notify_noop_with(Some("permission_prompt"), false));
+        assert!(!is_notify_noop_with(Some("idle_prompt"), false));
+        assert!(!is_notify_noop_with(Some("unknown_event"), false));
+        assert!(!is_notify_noop_with(None, false));
     }
 }

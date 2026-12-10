@@ -362,3 +362,130 @@ fn mcp_output_failure_interrupts_an_idle_input_reader() {
     drop(input);
     drop(held_reader);
 }
+
+#[test]
+fn quiet_hook_runs_defer_log_file_and_lock_creation() {
+    for args in [
+        &["--version"][..],
+        &["--help"][..],
+        &["notify", "tool_finished"][..],
+        &["--host=agy", "notify", "tool_finished"][..],
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_waylode-hook"))
+            .args(args)
+            .env(waylode_lib::logging::LOG_DIR_ENV, dir.path())
+            .env_remove(waylode_lib::alerts::bridge::SESSION_ENV)
+            .env_remove(waylode_lib::alerts::bridge::LEGACY_SESSION_ENV)
+            .stdin(Stdio::null())
+            .output_locked()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0), "args={args:?}");
+        if args.contains(&"--host=agy") {
+            assert_eq!(String::from_utf8_lossy(&output.stdout), "{}\n");
+        }
+        assert!(
+            !dir.path().join("waylode-hook.log").exists(),
+            "quiet run {args:?} unexpectedly created waylode-hook.log"
+        );
+        assert!(
+            !dir.path().join("waylode-hook.log.lock").exists(),
+            "quiet run {args:?} unexpectedly created waylode-hook.log.lock"
+        );
+    }
+
+    // A run that logs a warning still writes the start marker and the log line.
+    let dir = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_waylode-hook"))
+        .arg("not-a-real-subcommand")
+        .env(waylode_lib::logging::LOG_DIR_ENV, dir.path())
+        .stdin(Stdio::null())
+        .output_locked()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let log = fs::read_to_string(dir.path().join("waylode-hook.log"))
+        .expect("logging run must create waylode-hook.log");
+    assert!(log.contains("unknown hook subcommand"), "{log}");
+}
+
+#[cfg(unix)]
+#[test]
+fn write_bounded_once_handles_ok_broken_and_stalled_pipes_without_leaving_nonblock() {
+    use std::io::{Read, Write};
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    let make_pipe = || {
+        waylode_lib::procguard::with_inheritance_lock(|| {
+            let mut fds = [-1; 2];
+            assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+            let reader = unsafe { File::from_raw_fd(fds[0]) };
+            let writer = unsafe { File::from_raw_fd(fds[1]) };
+            (reader, writer)
+        })
+    };
+
+    // 1. Complete write + O_NONBLOCK restored.
+    let (mut reader, writer) = make_pipe();
+    let writer_dup = writer.try_clone().unwrap();
+    waylode_lib::output::write_bounded_once(
+        writer,
+        "cli-once-ok",
+        b"payload\n",
+        64,
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    let flags = unsafe { libc::fcntl(writer_dup.as_raw_fd(), libc::F_GETFL) };
+    assert_eq!(flags & libc::O_NONBLOCK, 0);
+    drop(writer_dup);
+    let mut got = Vec::new();
+    reader.read_to_end(&mut got).unwrap();
+    assert_eq!(got, b"payload\n");
+
+    // 2. Closed pipe -> BrokenPipe + O_NONBLOCK restored.
+    let (reader, writer) = make_pipe();
+    drop(reader);
+    let writer_dup = writer.try_clone().unwrap();
+    let err = waylode_lib::output::write_bounded_once(
+        writer,
+        "cli-once-broken",
+        b"gone\n",
+        64,
+        Duration::from_secs(1),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+    let flags = unsafe { libc::fcntl(writer_dup.as_raw_fd(), libc::F_GETFL) };
+    assert_eq!(flags & libc::O_NONBLOCK, 0);
+
+    // 3. Stalled pipe -> TimedOut + O_NONBLOCK restored.
+    let (_reader, mut writer) = make_pipe();
+    let fd = writer.as_raw_fd();
+    let orig = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    assert_eq!(
+        unsafe { libc::fcntl(fd, libc::F_SETFL, orig | libc::O_NONBLOCK) },
+        0
+    );
+    loop {
+        match writer.write(&[b'z'; 4096]) {
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(e) => panic!("fill pipe: {e}"),
+        }
+    }
+    assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFL, orig) }, 0);
+    let writer_dup = writer.try_clone().unwrap();
+    let started = Instant::now();
+    let err = waylode_lib::output::write_bounded_once(
+        writer,
+        "cli-once-stalled",
+        b"blocked\n",
+        64,
+        Duration::from_millis(60),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    assert!(started.elapsed() < Duration::from_secs(1));
+    let flags = unsafe { libc::fcntl(writer_dup.as_raw_fd(), libc::F_GETFL) };
+    assert_eq!(flags & libc::O_NONBLOCK, 0);
+}
