@@ -224,7 +224,7 @@ fn command_line_arguments_are_answered_without_serving() {
         assert_eq!(
             stdout,
             format!(
-                "waylode-mcp {}\ncommands: tools, describe, call, read, trust\n",
+                "waylode-mcp {}\ncommands: tools, describe, call, read, trust, connect, demo\n",
                 env!("CARGO_PKG_VERSION")
             ),
             "{flag}"
@@ -1237,5 +1237,116 @@ fn a_refusal_over_the_byte_bound_still_gets_a_bounded_answer() {
         reply.to_string().len() < 6 * 8 * 1024 + 4096,
         "the reply is {} bytes",
         reply.to_string().len()
+    );
+}
+
+#[test]
+fn connect_one_shot_plans_and_applies_hooks_idempotently() {
+    let dir = std::env::temp_dir().join(format!(
+        "waylode-connect-it-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let claude_dir = dir.join(".claude");
+    std::fs::create_dir_all(&claude_dir).expect("create temp .claude dir");
+    let settings_path = claude_dir.join("settings.json");
+    std::fs::write(&settings_path, r#"{"theme":"dark"}"#).expect("seed settings.json");
+    let home = dir.to_string_lossy().into_owned();
+    let hook_bin =
+        std::path::Path::new(env!("CARGO_BIN_EXE_waylode-mcp")).with_file_name(if cfg!(windows) {
+            "waylode-hook.exe"
+        } else {
+            "waylode-hook"
+        });
+    let hook_env = hook_bin.to_string_lossy().into_owned();
+    let env_vars: Vec<(&str, &std::ffi::OsStr)> = if hook_bin.is_file() {
+        vec![
+            ("HOME", std::ffi::OsStr::new(&home)),
+            ("WAYLODE_HOOK_PATH", std::ffi::OsStr::new(&hook_env)),
+        ]
+    } else {
+        vec![("HOME", std::ffi::OsStr::new(&home))]
+    };
+
+    // Dry-run read-only plan does not modify settings.json.
+    let (code, stdout, stderr) = run_one_shot_with(
+        &["connect", "--hooks-only", "--json"],
+        None,
+        false,
+        &env_vars,
+    );
+    if hook_bin.is_file() {
+        assert_eq!(code, Some(0), "connect dry-run failed: {stderr}");
+        let plan: serde_json::Value =
+            serde_json::from_str(&stdout).expect("valid ConnectPlan JSON");
+        assert_eq!(plan["available"], true);
+        let actions = plan["actions"].as_array().expect("actions array");
+        assert!(
+            actions.iter().any(|a| a["id"] == "wire_hooks:claude"
+                && a["kind"] == "wire_hooks"
+                && a["state"] == "todo"),
+            "expected todo wire_hooks:claude action: {actions:?}"
+        );
+        assert!(
+            actions.iter().all(|a| a["kind"] != "register"),
+            "hooks-only must not include MCP register actions: {actions:?}"
+        );
+        let unchanged = std::fs::read_to_string(&settings_path).expect("read settings.json");
+        assert_eq!(unchanged, r#"{"theme":"dark"}"#);
+
+        // Apply hooks-only and confirm settings preservation + idempotency.
+        let (apply_code, apply_out, apply_err) = run_one_shot_with(
+            &["connect", "--hooks-only", "--apply", "--json"],
+            None,
+            false,
+            &env_vars,
+        );
+        assert_eq!(apply_code, Some(0), "connect --apply failed: {apply_err}");
+        let outcome: serde_json::Value =
+            serde_json::from_str(&apply_out).expect("valid ConnectOutcome JSON");
+        assert!(
+            outcome["plan"]["actions"]
+                .as_array()
+                .expect("actions")
+                .iter()
+                .all(|a| a["state"] == "done"),
+            "all actions must be done after apply: {outcome}"
+        );
+        let saved: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&settings_path).expect("read written settings.json"),
+        )
+        .expect("valid settings.json");
+        assert_eq!(saved["theme"], "dark");
+        assert!(saved["hooks"]["PreToolUse"].is_array());
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn demo_one_shot_runs_collision_guard_and_cleans_up() {
+    let (code, stdout, stderr) = run_one_shot(&["demo", "--json"]);
+    assert_eq!(code, Some(0), "demo --json failed: {stderr}\n{stdout}");
+    let report: serde_json::Value =
+        serde_json::from_str(&stdout).expect("demo --json must emit valid JSON");
+    assert_eq!(report["file"], "src/checkout.rs");
+    assert_eq!(report["worktree_a_branch"], "lane-a");
+    assert_eq!(report["worktree_b_branch"], "lane-b");
+    assert_eq!(report["temp_dir_cleaned"], true);
+    let warning = report["warning"].as_str().unwrap_or("");
+    assert!(
+        warning.contains("src/checkout.rs") && warning.contains("lane-a"),
+        "expected collision warning naming file and sibling branch, got: {warning}"
+    );
+    let fidelity = report["analysis_fidelity"].as_str().unwrap_or("");
+    assert!(
+        matches!(
+            fidelity,
+            "SharedSymbol" | "ContendedLine" | "DisjointSymbols" | "FileLevel"
+        ),
+        "unexpected analysis_fidelity: {fidelity}"
     );
 }

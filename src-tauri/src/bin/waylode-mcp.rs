@@ -1061,6 +1061,8 @@ USAGE:
     waylode-mcp call <tool> [key=value ...] [--json <object|-|@file>] [--write]
                      [--compact] [--timeout-ms N]
     waylode-mcp read <uri> [--compact] [--timeout-ms N]
+    waylode-mcp connect [--apply] [--hooks-only] [--json]
+    waylode-mcp demo [--json]
 {TRUST_FORMS}
 
 With no arguments it speaks JSON-RPC (MCP) over stdin and stdout until stdin
@@ -1080,6 +1082,16 @@ deferred under load is deferred here too.
     waylode-mcp read waylode://server/manifest
 
 {TRUST_PARAGRAPH}
+
+`connect` inspects and (with --apply) connects installed coding agents to
+Waylode: linking binaries into ~/.local/bin, registering the MCP server, and
+wiring Claude Code collision and lifecycle hooks. Without --apply it prints a
+read-only plan; --hooks-only wires collision hooks without modifying MCP
+registrations; --json emits structured ConnectPlan / ConnectOutcome JSON.
+
+`demo` stages two temporary Git worktrees, runs `waylode-hook collision-guard`
+against a conflicting edit, displays the collision warning with its analysis
+fidelity, and removes the temporary repository.
 
 A key=value is typed by the tool's schema: a string property takes the text as
 it is, any other type takes JSON (limit=20, include=true, paths='[\"a\"]').
@@ -1371,7 +1383,9 @@ fn exit_reaping(code: i32) -> ! {
 // ---------------------------------------------------------------------------
 
 /// The first arguments that select a one-shot command instead of serving.
-const CLI_COMMANDS: [&str; 5] = ["tools", "describe", "call", "read", "trust"];
+const CLI_COMMANDS: [&str; 7] = [
+    "tools", "describe", "call", "read", "trust", "connect", "demo",
+];
 
 /// Exit statuses of the one-shot commands. Distinct, so a caller chaining
 /// `&&` never reads "could not look" as "looked and found nothing".
@@ -1409,6 +1423,14 @@ enum CliCommand {
         uri: String,
         compact: bool,
         timeout: Duration,
+    },
+    Connect {
+        apply: bool,
+        hooks_only: bool,
+        json: bool,
+    },
+    Demo {
+        json: bool,
     },
 }
 
@@ -1650,7 +1672,43 @@ fn parse_command(
         },
         "call" => parse_call(rest, catalog, read),
         "read" => parse_read(rest),
+        "connect" => parse_connect(rest),
+        "demo" => parse_demo(rest),
         other => Err(format!("unknown command {other:?}")),
+    }
+}
+
+fn parse_connect(rest: &[String]) -> Result<CliCommand, String> {
+    let mut apply = false;
+    let mut hooks_only = false;
+    let mut json = false;
+    for arg in rest {
+        match arg.as_str() {
+            "--apply" => apply = true,
+            "--hooks-only" => hooks_only = true,
+            "--json" => json = true,
+            other => {
+                return Err(format!(
+                    "`connect` takes only --apply, --hooks-only, and --json, got {other:?}"
+                ));
+            }
+        }
+    }
+    Ok(CliCommand::Connect {
+        apply,
+        hooks_only,
+        json,
+    })
+}
+
+fn parse_demo(rest: &[String]) -> Result<CliCommand, String> {
+    match rest {
+        [] => Ok(CliCommand::Demo { json: false }),
+        [flag] if flag == "--json" => Ok(CliCommand::Demo { json: true }),
+        _ => Err(format!(
+            "`demo` takes only --json, got {:?}",
+            rest.join(" ")
+        )),
     }
 }
 
@@ -1889,6 +1947,230 @@ fn execute(command: CliCommand, catalog: &[Value]) -> CliOutput {
                 Bounded::TimedOut => timed_out_outcome(&uri, timeout),
             }
         }
+        CliCommand::Connect {
+            apply,
+            hooks_only,
+            json,
+        } => execute_connect(apply, hooks_only, json),
+        CliCommand::Demo { json } => execute_demo(json),
+    }
+}
+
+fn format_connect_action_state(
+    state: waylode_lib::agent_connect::ConnectActionState,
+) -> &'static str {
+    use waylode_lib::agent_connect::ConnectActionState;
+    match state {
+        ConnectActionState::Todo => "todo",
+        ConnectActionState::Done => "done",
+        ConnectActionState::Blocked => "blocked",
+    }
+}
+
+fn format_connect_action_kind(kind: waylode_lib::agent_connect::ConnectActionKind) -> &'static str {
+    use waylode_lib::agent_connect::ConnectActionKind;
+    match kind {
+        ConnectActionKind::Link => "link",
+        ConnectActionKind::Register => "register",
+        ConnectActionKind::WireHooks => "wire_hooks",
+    }
+}
+
+fn format_connect_plan(plan: &waylode_lib::agent_connect::ConnectPlan) -> String {
+    let mut out = String::new();
+    if !plan.available {
+        out.push_str(&format!("Waylode connect unavailable: {}\n", plan.reason));
+        return out;
+    }
+    out.push_str("Waylode agent connect plan (read-only)\n");
+    if !plan.mcp_path.is_empty() {
+        out.push_str(&format!("  waylode-mcp:  {}\n", plan.mcp_path));
+    }
+    if !plan.hook_path.is_empty() {
+        out.push_str(&format!("  waylode-hook: {}\n", plan.hook_path));
+    }
+    if !plan.agents_found.is_empty() {
+        out.push_str(&format!(
+            "  agents found: {}\n",
+            plan.agents_found.join(", ")
+        ));
+    }
+    out.push('\n');
+    for action in &plan.actions {
+        out.push_str(&format!(
+            "[{}] ({}) {}\n  target: {}\n",
+            format_connect_action_state(action.state),
+            format_connect_action_kind(action.kind),
+            action.title,
+            action.target
+        ));
+        if !action.detail.is_empty() {
+            out.push_str(&format!("  detail: {}\n", action.detail));
+        }
+        for cmd in &action.commands {
+            out.push_str(&format!("  run:    {cmd}\n"));
+        }
+    }
+    if plan.has_work() {
+        out.push_str("\nRun `waylode-mcp connect --apply` to apply pending [todo] actions.\n");
+    } else {
+        out.push_str("\nNothing to apply.\n");
+    }
+    out
+}
+
+fn format_connect_outcome(outcome: &waylode_lib::agent_connect::ConnectOutcome) -> String {
+    let mut out = String::new();
+    if !outcome.plan.available {
+        out.push_str(&format!(
+            "Waylode connect unavailable: {}\n",
+            outcome.plan.reason
+        ));
+        return out;
+    }
+    out.push_str("Waylode agent connect results\n\n");
+    for res in &outcome.results {
+        let status = if res.ok { "ok" } else { "failed" };
+        out.push_str(&format!("[{status}] {}: {}\n", res.id, res.message));
+    }
+    out.push_str("\nCurrent state:\n");
+    for action in &outcome.plan.actions {
+        out.push_str(&format!(
+            "  [{}] ({}) {}\n",
+            format_connect_action_state(action.state),
+            format_connect_action_kind(action.kind),
+            action.title
+        ));
+    }
+    out
+}
+
+fn execute_connect(apply: bool, hooks_only: bool, json_out: bool) -> CliOutput {
+    use waylode_lib::agent_connect::{self, ConnectActionState, ConnectOptions};
+    let options = ConnectOptions { hooks_only };
+    if apply {
+        let outcome = agent_connect::apply_for_this_app_with_options(options);
+        let has_blocked = outcome
+            .plan
+            .actions
+            .iter()
+            .any(|a| a.state == ConnectActionState::Blocked);
+        let all_ok = outcome.results.iter().all(|r| r.ok);
+        let code = if outcome.plan.available && all_ok && !has_blocked {
+            exit_status::OK
+        } else {
+            exit_status::TOOL_ERROR
+        };
+        let stdout = if json_out {
+            match serde_json::to_value(&outcome) {
+                Ok(v) => pretty(&v),
+                Err(e) => {
+                    return CliOutput {
+                        code: exit_status::TOOL_ERROR,
+                        stdout: String::new(),
+                        stderr: format!("waylode-mcp: failed to serialize outcome: {e}\n"),
+                    };
+                }
+            }
+        } else {
+            format_connect_outcome(&outcome)
+        };
+        CliOutput {
+            code,
+            stdout,
+            stderr: String::new(),
+        }
+    } else {
+        let plan = agent_connect::plan_for_this_app_with_options(options);
+        let code = if plan.available {
+            exit_status::OK
+        } else {
+            exit_status::TOOL_ERROR
+        };
+        let stdout = if json_out {
+            match serde_json::to_value(&plan) {
+                Ok(v) => pretty(&v),
+                Err(e) => {
+                    return CliOutput {
+                        code: exit_status::TOOL_ERROR,
+                        stdout: String::new(),
+                        stderr: format!("waylode-mcp: failed to serialize plan: {e}\n"),
+                    };
+                }
+            }
+        } else {
+            format_connect_plan(&plan)
+        };
+        CliOutput {
+            code,
+            stdout,
+            stderr: String::new(),
+        }
+    }
+}
+
+fn format_demo_report(report: &waylode_lib::agent_connect::DemoReport) -> String {
+    format!(
+        "Waylode collision radar demo\n\
+         \n\
+           staged worktrees: {} and {} (temporary repo)\n\
+           conflicting file: {}\n\
+           hook runner:      {}\n\
+           decision:         {}\n\
+           analysis:         {}\n\
+         \n\
+         Warning:\n\
+           {}\n\
+         \n\
+         Cleanup: {}\n",
+        report.worktree_a_branch,
+        report.worktree_b_branch,
+        report.file,
+        report.hook_runner,
+        report.decision,
+        report.analysis_fidelity,
+        report.warning,
+        if report.temp_dir_cleaned {
+            "temporary repository removed"
+        } else {
+            "temporary repository cleanup incomplete"
+        }
+    )
+}
+
+fn execute_demo(json_out: bool) -> CliOutput {
+    match waylode_lib::agent_connect::run_collision_demo() {
+        Ok(report) => {
+            let stdout = if json_out {
+                match serde_json::to_value(&report) {
+                    Ok(v) => pretty(&v),
+                    Err(e) => {
+                        return CliOutput {
+                            code: exit_status::TOOL_ERROR,
+                            stdout: String::new(),
+                            stderr: format!("waylode-mcp: failed to serialize demo report: {e}\n"),
+                        };
+                    }
+                }
+            } else {
+                format_demo_report(&report)
+            };
+            let code = if report.temp_dir_cleaned && !report.warning.is_empty() {
+                exit_status::OK
+            } else {
+                exit_status::TOOL_ERROR
+            };
+            CliOutput {
+                code,
+                stdout,
+                stderr: String::new(),
+            }
+        }
+        Err(why) => CliOutput {
+            code: exit_status::TOOL_ERROR,
+            stdout: String::new(),
+            stderr: format!("waylode-mcp: demo failed: {why}\n"),
+        },
     }
 }
 
@@ -3362,9 +3644,53 @@ mod cli_tests {
         );
         assert_eq!(
             lines.next(),
-            Some("commands: tools, describe, call, read, trust")
+            Some("commands: tools, describe, call, read, trust, connect, demo")
         );
         assert_eq!(lines.next(), None);
+    }
+
+    #[test]
+    fn connect_and_demo_are_routed_and_parsed_cleanly() {
+        assert_eq!(
+            invocation(&args(&["connect"])),
+            Invocation::Command(args(&["connect"]))
+        );
+        assert_eq!(
+            invocation(&args(&["demo"])),
+            Invocation::Command(args(&["demo"]))
+        );
+        let noop_read = |_: &str, _: Duration| -> Result<String, String> { Err("unused".into()) };
+        assert_eq!(
+            parse_command(&args(&["connect"]), &[], &noop_read).unwrap(),
+            CliCommand::Connect {
+                apply: false,
+                hooks_only: false,
+                json: false,
+            }
+        );
+        assert_eq!(
+            parse_command(
+                &args(&["connect", "--hooks-only", "--apply", "--json"]),
+                &[],
+                &noop_read
+            )
+            .unwrap(),
+            CliCommand::Connect {
+                apply: true,
+                hooks_only: true,
+                json: true,
+            }
+        );
+        assert!(parse_command(&args(&["connect", "--bogus"]), &[], &noop_read).is_err());
+        assert_eq!(
+            parse_command(&args(&["demo"]), &[], &noop_read).unwrap(),
+            CliCommand::Demo { json: false }
+        );
+        assert_eq!(
+            parse_command(&args(&["demo", "--json"]), &[], &noop_read).unwrap(),
+            CliCommand::Demo { json: true }
+        );
+        assert!(parse_command(&args(&["demo", "--apply"]), &[], &noop_read).is_err());
     }
 
     #[cfg(unix)]

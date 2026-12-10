@@ -213,12 +213,17 @@ fn plan_is_side_effect_free_and_lists_links_and_registrations() {
     let plan = build_plan(&env(&fx, &runner, &both));
     assert!(plan.available && plan.has_work());
     assert_eq!(plan.agents_found, ["claude", "codex"]);
-    assert_eq!(plan.actions.len(), 6);
+    assert_eq!(plan.actions.len(), 7);
+    assert_eq!(
+        action(&plan, "wire_hooks:claude").kind,
+        ConnectActionKind::WireHooks
+    );
     assert!(plan
         .actions
         .iter()
         .all(|a| a.state == ConnectActionState::Todo));
     assert!(!fx.home.join(".local").exists(), "a plan must not write");
+    assert!(!fx.home.join(".claude").exists(), "a plan must not write");
     assert!(runner.adds().is_empty(), "a plan must not register");
 }
 
@@ -1350,5 +1355,162 @@ fn foreign_dangling_symlink_is_blocked_and_apply_link_rechecks_target() {
     assert_eq!(
         std::fs::read_link(&stale_waylode).unwrap(),
         fx.bundle.join("waylode-hook")
+    );
+}
+
+#[test]
+fn wire_hooks_merges_claude_settings_preserving_existing_entries_and_is_idempotent() {
+    let fx = fixture();
+    let claude_dir = fx.home.join(".claude");
+    std::fs::create_dir_all(&claude_dir).unwrap();
+    let settings_path = claude_dir.join("settings.json");
+    std::fs::write(
+        &settings_path,
+        serde_json::json!({
+            "theme": "dark",
+            "hooks": {
+                "PreToolUse": [
+                    {
+                        "matcher": "^CustomTool$",
+                        "hooks": [{ "type": "command", "command": "my-custom-hook" }]
+                    }
+                ]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let runner = FakeRunner::new(vec![("/fake/bin/claude", false, NOT_FOUND)]);
+    let only_claude = |n: &str| (n == "claude").then(|| "/fake/bin/claude".to_string());
+    let plan = build_plan(&env(&fx, &runner, &only_claude));
+    let wire = action(&plan, "wire_hooks:claude");
+    assert_eq!(wire.kind, ConnectActionKind::WireHooks);
+    assert_eq!(wire.state, ConnectActionState::Todo);
+
+    let first = apply(&env(&fx, &runner, &only_claude));
+    assert!(first.results.iter().all(|r| r.ok), "{:?}", first.results);
+    assert_eq!(
+        action(&first.plan, "wire_hooks:claude").state,
+        ConnectActionState::Done
+    );
+
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
+    assert_eq!(saved["theme"], "dark", "unrelated user keys preserved");
+    let pre_tool_use = saved["hooks"]["PreToolUse"].as_array().unwrap();
+    assert!(
+        pre_tool_use.iter().any(|g| g["matcher"] == "^CustomTool$"),
+        "existing user hook group preserved"
+    );
+    assert!(
+        pre_tool_use.iter().any(|g| {
+            g["hooks"].as_array().is_some_and(|hs| {
+                hs.iter().any(|h| {
+                    h["command"]
+                        .as_str()
+                        .is_some_and(|c| c.contains("collision-guard"))
+                })
+            })
+        }),
+        "waylode collision-guard hook must be wired: {pre_tool_use:?}"
+    );
+
+    // Second apply is a no-op for wire_hooks:claude and keeps the file identical.
+    let before = std::fs::read_to_string(&settings_path).unwrap();
+    let second = apply(&env(&fx, &runner, &only_claude));
+    assert_eq!(
+        action(&second.plan, "wire_hooks:claude").state,
+        ConnectActionState::Done
+    );
+    let after = std::fs::read_to_string(&settings_path).unwrap();
+    assert_eq!(before, after, "second apply must be idempotent");
+}
+
+#[test]
+fn wire_hooks_is_done_when_waylode_plugin_already_provides_hooks() {
+    let fx = fixture();
+    let runner = FakeRunner::new(vec![("/fake/bin/claude", false, NOT_FOUND)]).with_plugins(
+        true,
+        r#"[{"id":"waylode@waylode","enabled":true,"mcpServers":{"waylode":{"command":"waylode-mcp"}}}]"#,
+    );
+    let only_claude = |n: &str| (n == "claude").then(|| "/fake/bin/claude".to_string());
+    let plan = build_plan(&env(&fx, &runner, &only_claude));
+    let wire = action(&plan, "wire_hooks:claude");
+    assert_eq!(wire.state, ConnectActionState::Done);
+    assert!(wire.detail.contains("plugin"), "{}", wire.detail);
+    assert!(!fx.home.join(".claude/settings.json").exists());
+}
+
+#[test]
+fn wire_hooks_blocks_and_leaves_corrupt_or_non_object_settings_alone() {
+    let fx = fixture();
+    let claude_dir = fx.home.join(".claude");
+    std::fs::create_dir_all(&claude_dir).unwrap();
+    let settings_path = claude_dir.join("settings.json");
+    std::fs::write(&settings_path, "{ not valid json").unwrap();
+
+    let runner = FakeRunner::new(vec![("/fake/bin/claude", false, NOT_FOUND)]);
+    let only_claude = |n: &str| (n == "claude").then(|| "/fake/bin/claude".to_string());
+    let plan = build_plan(&env(&fx, &runner, &only_claude));
+    assert_eq!(
+        action(&plan, "wire_hooks:claude").state,
+        ConnectActionState::Blocked
+    );
+    let _ = apply(&env(&fx, &runner, &only_claude));
+    assert_eq!(
+        std::fs::read_to_string(&settings_path).unwrap(),
+        "{ not valid json"
+    );
+
+    // Non-object `hooks` field is also blocked.
+    std::fs::write(&settings_path, r#"{"hooks": ["not-an-object"]}"#).unwrap();
+    let plan2 = build_plan(&env(&fx, &runner, &only_claude));
+    assert_eq!(
+        action(&plan2, "wire_hooks:claude").state,
+        ConnectActionState::Blocked
+    );
+}
+
+#[test]
+fn hooks_only_wires_collision_hooks_without_modifying_mcp_registrations() {
+    let fx = fixture();
+    let runner = FakeRunner::new(vec![
+        ("/fake/bin/claude", false, NOT_FOUND),
+        ("/fake/bin/codex", false, NOT_FOUND),
+    ]);
+    let options = ConnectOptions { hooks_only: true };
+    let plan = build_plan_with_options(&env(&fx, &runner, &both), options);
+    assert!(plan.available && plan.has_work());
+    assert!(
+        plan.actions
+            .iter()
+            .all(|a| a.kind != ConnectActionKind::Register),
+        "hooks_only must skip all MCP register actions: {:?}",
+        plan.actions
+    );
+    assert_eq!(
+        action(&plan, "wire_hooks:claude").kind,
+        ConnectActionKind::WireHooks
+    );
+
+    let outcome = apply_with_options(&env(&fx, &runner, &both), options);
+    assert!(
+        outcome.results.iter().all(|r| r.ok),
+        "{:?}",
+        outcome.results
+    );
+    assert!(
+        runner.adds().is_empty(),
+        "hooks_only apply must not call `mcp add`: {:?}",
+        runner.adds()
+    );
+    assert!(
+        fx.home.join(".claude/settings.json").exists(),
+        "hooks_only apply must write Claude hooks"
+    );
+    assert_eq!(
+        action(&outcome.plan, "wire_hooks:claude").state,
+        ConnectActionState::Done
     );
 }
