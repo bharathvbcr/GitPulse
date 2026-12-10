@@ -1345,6 +1345,7 @@ pub fn apply_background_boot_tray<R: Runtime>(
     }
     crate::workbench::external_changes::note_main_window_on_screen(false);
     crate::sysload::sampler::set_app_hibernated(true);
+    crate::workbench::change_bus::shared().set_hibernated(true);
     #[cfg(target_os = "macos")]
     apply_dock_policy(
         app,
@@ -1451,6 +1452,7 @@ pub fn reveal_main<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
             // until `Destroyed` completes instead of reviving a dying window.
             desktop.hibernation.request_wake_after_destroy();
             crate::sysload::sampler::set_app_hibernated(false);
+            crate::workbench::change_bus::shared().set_hibernated(false);
             return Ok(());
         }
     }
@@ -1468,6 +1470,7 @@ pub fn reveal_main<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
         }
     }
     crate::sysload::sampler::set_app_hibernated(false);
+    crate::workbench::change_bus::shared().set_hibernated(false);
     if kept_off_screen() {
         crate::workbench::external_changes::note_main_window_on_screen(true);
         return Ok(());

@@ -67,8 +67,6 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MONITOR_TICK: Duration = Duration::from_secs(2);
-const IDLE_TICK: Duration = Duration::from_secs(15);
-const IDLE_AUTO_AGENTS_TICK: Duration = Duration::from_secs(5);
 const SUDOERS_CACHE_TTL: Duration = Duration::from_secs(60);
 const PRIMARY_WIFI_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -1235,7 +1233,33 @@ impl AwakeManager {
     fn monitor_loop(self: Arc<Self>) {
         let config_dir = { self.lock_inner().config_dir.clone() };
         let mut sensor = OsSensor::new(&config_dir);
+
+        // Subscribe to WorkbenchChangeBus for store commits, config changes,
+        // and shutdown so idle monitoring does not poll SQLite on a fixed timer.
+        let bus_manager = Arc::clone(&self);
+        let _bus_waker = crate::workbench::change_bus::shared().register_waker(
+            "waylode-awake-monitor",
+            crate::workbench::change_bus::EventKinds::STORE_COMMITTED
+                | crate::workbench::change_bus::EventKinds::CONFIG_CHANGED
+                | crate::workbench::change_bus::EventKinds::SHUTDOWN,
+            move |event| {
+                if event == crate::workbench::change_bus::ChangeEvent::Shutdown {
+                    bus_manager.shutdown_flag.store(true, Ordering::Release);
+                }
+                bus_manager.notify_monitor();
+            },
+        );
+        // Wake whenever sysload::sampler observes an agent-activity transition.
+        let sampler_manager = Arc::clone(&self);
+        let _sampler_waker = crate::sysload::sampler::register_activity_listener(move || {
+            sampler_manager.notify_monitor();
+        });
+
         while !self.shutdown_flag.load(Ordering::Acquire) {
+            let seen_gen = *self
+                .wake_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             if self.audio_reconnect_pending.swap(false, Ordering::AcqRel) {
                 self.restore_reconnected_audio();
             }
@@ -1246,19 +1270,43 @@ impl AwakeManager {
                 self.idle_tick();
             }
 
-            let still_active = self.lock_inner().session.is_some();
-            let timeout = if still_active {
-                MONITOR_TICK
-            } else if crate::tool_config::awake_settings().auto_agents_enabled {
-                IDLE_AUTO_AGENTS_TICK
-            } else {
-                IDLE_TICK
-            };
-            let guard = self
+            let timeout = self.next_monitor_timeout(Instant::now());
+            let mut guard = self
                 .wake_lock
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let _ = self.wake_cvar.wait_timeout(guard, timeout);
+            if *guard != seen_gen || self.shutdown_flag.load(Ordering::Acquire) {
+                continue;
+            }
+            match timeout {
+                Some(duration) if duration.is_zero() => {}
+                Some(duration) => {
+                    let _ = self.wake_cvar.wait_timeout(guard, duration);
+                }
+                None => {
+                    guard = self
+                        .wake_cvar
+                        .wait(guard)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    drop(guard);
+                }
+            }
+        }
+    }
+
+    /// Computes the next wake timeout for the monitor loop: [`MONITOR_TICK`]
+    /// while a session is active, the pending `brightness.reassert_if_due`
+    /// deadline if one is scheduled, or `None` when completely idle (blocking
+    /// until a bus, sampler, config, audio, or shutdown wake).
+    fn next_monitor_timeout(&self, now: Instant) -> Option<Duration> {
+        let inner = self.lock_inner();
+        if inner.session.is_some() {
+            Some(MONITOR_TICK)
+        } else {
+            inner
+                .brightness
+                .next_reassert_at()
+                .map(|at| at.saturating_duration_since(now))
         }
     }
 
@@ -2615,6 +2663,20 @@ mod tests {
         let parsed_auto = parse_session_cli_args(&auto).unwrap();
         assert_eq!(parsed_auto.auto_agents, Some(true));
         assert_eq!(parsed_auto.screen_awake, Some(true));
+    }
+
+    #[test]
+    fn next_monitor_timeout_is_none_when_idle_and_monitor_tick_when_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = AwakeManager::new(dir.path().to_path_buf());
+        let now = Instant::now();
+        assert_eq!(
+            mgr.next_monitor_timeout(now),
+            None,
+            "idle monitor must block indefinitely without fixed polling timers"
+        );
+        mgr.lock_inner().session = Some(AwakeSession::default());
+        assert_eq!(mgr.next_monitor_timeout(now), Some(MONITOR_TICK));
     }
 
     #[test]

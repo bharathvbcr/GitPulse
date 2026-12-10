@@ -344,7 +344,9 @@ pub fn run() {
         ))
         .manage(crate::watcher::WatcherState::default())
         .manage(desktop::DesktopState::default())
-        .manage(workbench::WorkbenchState::default())
+        .manage(workbench::WorkbenchState::with_bus(
+            workbench::change_bus::shared().clone(),
+        ))
         .manage(mavi::MaviState::default())
         .manage(mods::ModsState::load_default())
         .setup(|app| {

@@ -387,6 +387,11 @@ impl BrightnessSampler {
         outcome
     }
 
+    /// Next scheduled post-wake brightness reassert instant, if any.
+    pub fn next_reassert_at(&self) -> Option<Instant> {
+        self.post_wake_reassert_at
+    }
+
     /// Re-asserts restored brightness once 2 seconds after wake (in case macOS
     /// auto-brightness or WindowServer overwrote the initial restore).
     pub fn reassert_if_due(
