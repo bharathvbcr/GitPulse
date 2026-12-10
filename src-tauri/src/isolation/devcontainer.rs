@@ -900,15 +900,78 @@ pub fn evaluate_devcontainer(spec: &DevcontainerSpec, strict: bool) -> Devcontai
 }
 
 /// Discovers and audits `.devcontainer/devcontainer.json` or `.devcontainer.json` in `repo_root`.
+///
+/// Candidate paths are resolved through [`crate::engine::git_cli::sandbox_join_canonical`] so
+/// symlinks cannot escape `repo_root`, and opened with [`crate::fs_entry::open_nofollow_pinned`]
+/// (`O_NOFOLLOW | O_NONBLOCK`) with a descriptor-level `metadata().is_file()` check to block
+/// TOCTOU symlink swaps and non-regular files (such as FIFOs or device nodes).
 pub fn audit_devcontainer_in_repo(
     repo_root: &Path,
     strict: bool,
 ) -> Result<DevcontainerAudit, String> {
-    let candidates = [
-        repo_root.join(".devcontainer").join("devcontainer.json"),
-        repo_root.join(".devcontainer.json"),
-    ];
-    let Some(found_path) = candidates.into_iter().find(|p| p.is_file()) else {
+    const CANDIDATES: [&str; 2] = [".devcontainer/devcontainer.json", ".devcontainer.json"];
+
+    let mut opened: Option<(std::path::PathBuf, std::fs::File)> = None;
+    for rel in CANDIDATES {
+        let resolved = match crate::engine::git_cli::sandbox_join_canonical(repo_root, rel) {
+            Ok(path) => path,
+            Err(err) => {
+                if crate::engine::git_cli::is_sandbox_symlink_escape(&err) {
+                    return Err(format!(
+                        "devcontainer path '{rel}' escapes repository via symlink"
+                    ));
+                }
+                return Err(format!(
+                    "devcontainer path '{rel}' could not be resolved safely within repository"
+                ));
+            }
+        };
+
+        let file = match crate::fs_entry::open_nofollow_pinned(&resolved) {
+            Ok(file) => file,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                continue;
+            }
+            Err(err) => {
+                #[cfg(unix)]
+                if err.raw_os_error() == Some(libc::ELOOP) {
+                    return Err(format!("refusing symlink at devcontainer path '{rel}'"));
+                }
+                #[cfg(unix)]
+                if matches!(err.raw_os_error(), Some(libc::ENXIO | libc::EOPNOTSUPP)) {
+                    return Err(format!("devcontainer path '{rel}' is not a regular file"));
+                }
+                return Err(format!(
+                    "failed to open devcontainer path '{rel}': {}",
+                    err.kind()
+                ));
+            }
+        };
+
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("failed to stat devcontainer path '{rel}': {}", e.kind()))?;
+        #[cfg(windows)]
+        let is_reparse_point = {
+            use std::os::windows::fs::MetadataExt;
+            meta.file_attributes() & 0x400 != 0
+        };
+        #[cfg(not(windows))]
+        let is_reparse_point = false;
+        if is_reparse_point || !meta.is_file() {
+            return Err(format!("devcontainer path '{rel}' is not a regular file"));
+        }
+
+        opened = Some((resolved, file));
+        break;
+    }
+
+    let Some((found_path, file)) = opened else {
         return Ok(DevcontainerAudit {
             found: false,
             path: None,
@@ -920,8 +983,7 @@ pub fn audit_devcontainer_in_repo(
             safe_features: Vec::new(),
         });
     };
-    let file = std::fs::File::open(&found_path)
-        .map_err(|e| format!("failed to open {}: {e}", found_path.display()))?;
+
     let mut raw = String::new();
     let bytes_read = file
         .take((MAX_DEVCONTAINER_BYTES + 1) as u64)
@@ -1277,5 +1339,176 @@ mod tests {
             .findings
             .iter()
             .any(|f| f.severity == FindingSeverity::Block));
+    }
+
+    #[test]
+    fn audits_normal_in_repo_devcontainer_and_handles_absent_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+
+        // Repository without devcontainer config returns found=false, admitted=true.
+        let empty = audit_devcontainer_in_repo(repo, true).unwrap();
+        assert!(!empty.found);
+        assert!(empty.admitted);
+        assert!(empty.path.is_none());
+        assert!(empty.findings.is_empty());
+
+        // Fallback `.devcontainer.json` in repo root works.
+        std::fs::write(
+            repo.join(".devcontainer.json"),
+            r#"{ "image": "mcr.microsoft.com/devcontainers/base:ubuntu" }"#,
+        )
+        .unwrap();
+        let root_audit = audit_devcontainer_in_repo(repo, true).unwrap();
+        assert!(root_audit.found);
+        assert!(root_audit.admitted);
+        assert_eq!(
+            root_audit.safe_image.as_deref(),
+            Some("mcr.microsoft.com/devcontainers/base:ubuntu")
+        );
+
+        // `.devcontainer/devcontainer.json` takes precedence over `.devcontainer.json`.
+        std::fs::create_dir_all(repo.join(".devcontainer")).unwrap();
+        std::fs::write(
+            repo.join(".devcontainer").join("devcontainer.json"),
+            r#"{ "image": "mcr.microsoft.com/devcontainers/rust:1" }"#,
+        )
+        .unwrap();
+        let nested_audit = audit_devcontainer_in_repo(repo, true).unwrap();
+        assert!(nested_audit.found);
+        assert!(nested_audit.admitted);
+        assert_eq!(
+            nested_audit.safe_image.as_deref(),
+            Some("mcr.microsoft.com/devcontainers/rust:1")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_escape_at_devcontainer_file_dir_and_root_json() {
+        use std::os::unix::fs::symlink;
+
+        let outer = tempfile::tempdir().unwrap();
+        let outside = outer.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let canary_json = r#"{"canary_secret_key":"inert-canary-value","image":"canary-image"}"#;
+        let outside_canary = outside.join("canary.json");
+        std::fs::write(&outside_canary, canary_json).unwrap();
+        std::fs::write(outside.join("devcontainer.json"), canary_json).unwrap();
+
+        let assert_fails_closed = |label: &str, res: Result<DevcontainerAudit, String>| {
+            let err = res.expect_err(&format!("{label} must fail closed"));
+            assert!(
+                !err.contains("canary_secret_key")
+                    && !err.contains("canary-image")
+                    && !err.contains("inert-canary-value"),
+                "{label} leaked outside content in error: {err}"
+            );
+        };
+
+        // 1. Symlinked `.devcontainer/devcontainer.json` -> outside/canary.json
+        let repo_file_link = outer.path().join("repo-file-link");
+        std::fs::create_dir_all(repo_file_link.join(".devcontainer")).unwrap();
+        symlink(
+            &outside_canary,
+            repo_file_link
+                .join(".devcontainer")
+                .join("devcontainer.json"),
+        )
+        .unwrap();
+        assert_fails_closed(
+            "symlinked .devcontainer/devcontainer.json",
+            audit_devcontainer_in_repo(&repo_file_link, true),
+        );
+
+        // 2. Symlinked `.devcontainer` directory -> outside/
+        let repo_dir_link = outer.path().join("repo-dir-link");
+        std::fs::create_dir_all(&repo_dir_link).unwrap();
+        symlink(&outside, repo_dir_link.join(".devcontainer")).unwrap();
+        assert_fails_closed(
+            "symlinked .devcontainer directory",
+            audit_devcontainer_in_repo(&repo_dir_link, true),
+        );
+
+        // 3. Symlinked `.devcontainer.json` -> outside/canary.json
+        let repo_root_link = outer.path().join("repo-root-link");
+        std::fs::create_dir_all(&repo_root_link).unwrap();
+        symlink(&outside_canary, repo_root_link.join(".devcontainer.json")).unwrap();
+        assert_fails_closed(
+            "symlinked .devcontainer.json",
+            audit_devcontainer_in_repo(&repo_root_link, true),
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_dangling_symlinks_cleanly_without_falling_through() {
+        use std::os::unix::fs::symlink;
+
+        let outer = tempfile::tempdir().unwrap();
+        let nonexistent_target = outer
+            .path()
+            .join("missing-host-secret-dir")
+            .join("secret.json");
+
+        // Dangling `.devcontainer` symlink must fail closed rather than falling through to `.devcontainer.json`.
+        let repo_dangling_dir = outer.path().join("repo-dangling-dir");
+        std::fs::create_dir_all(&repo_dangling_dir).unwrap();
+        std::fs::write(
+            repo_dangling_dir.join(".devcontainer.json"),
+            r#"{ "image": "ubuntu:24.04" }"#,
+        )
+        .unwrap();
+        symlink(&nonexistent_target, repo_dangling_dir.join(".devcontainer")).unwrap();
+        let err = audit_devcontainer_in_repo(&repo_dangling_dir, true)
+            .expect_err("dangling .devcontainer symlink must fail closed");
+        assert!(
+            !err.contains("missing-host-secret-dir"),
+            "error must not leak symlink target: {err}"
+        );
+
+        // Dangling `.devcontainer/devcontainer.json` symlink must also fail closed cleanly.
+        let repo_dangling_file = outer.path().join("repo-dangling-file");
+        std::fs::create_dir_all(repo_dangling_file.join(".devcontainer")).unwrap();
+        std::fs::write(
+            repo_dangling_file.join(".devcontainer.json"),
+            r#"{ "image": "ubuntu:24.04" }"#,
+        )
+        .unwrap();
+        symlink(
+            &nonexistent_target,
+            repo_dangling_file
+                .join(".devcontainer")
+                .join("devcontainer.json"),
+        )
+        .unwrap();
+        let err = audit_devcontainer_in_repo(&repo_dangling_file, true)
+            .expect_err("dangling .devcontainer/devcontainer.json symlink must fail closed");
+        assert!(
+            !err.contains("missing-host-secret-dir"),
+            "error must not leak symlink target: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_non_regular_fifo_without_blocking() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let devcontainer_dir = dir.path().join(".devcontainer");
+        std::fs::create_dir_all(&devcontainer_dir).unwrap();
+        let fifo_path = devcontainer_dir.join("devcontainer.json");
+        let c_path = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: valid NUL-terminated path passed to mkfifo.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+
+        let err = audit_devcontainer_in_repo(dir.path(), true)
+            .expect_err("FIFO devcontainer.json must be rejected as non-regular");
+        assert!(
+            err.contains("not a regular file"),
+            "unexpected error for FIFO: {err}"
+        );
     }
 }

@@ -25,19 +25,28 @@ pub async fn cmd_isolation_probe_backends() -> Result<Vec<BackendProbe>, IpcErro
     off_thread(|| Ok(probe_all_backends())).await
 }
 
+fn audit_devcontainer_for_repo(
+    repo_path: &str,
+    strict: Option<bool>,
+    policy: &IsolationPolicy,
+) -> Result<DevcontainerAudit, CommandError> {
+    let trimmed = repo_path.trim();
+    if trimmed.is_empty() {
+        return Err(CommandError::plain("repo_path must not be empty"));
+    }
+    let repo = validate_repo(trimmed)?;
+    let strict_mode = strict.unwrap_or(!policy.break_glass_devcontainer);
+    audit_devcontainer_in_repo(&repo, strict_mode).map_err(CommandError::plain)
+}
+
 #[tauri::command(async)]
 pub async fn cmd_isolation_audit_devcontainer(
     repo_path: String,
     strict: Option<bool>,
 ) -> Result<DevcontainerAudit, IpcError> {
     off_thread(move || {
-        let trimmed = repo_path.trim();
-        if trimmed.is_empty() {
-            return Err(CommandError::plain("repo_path must not be empty"));
-        }
         let policy = effective_isolation_policy().map_err(CommandError::plain)?;
-        let strict_mode = strict.unwrap_or(!policy.break_glass_devcontainer);
-        audit_devcontainer_in_repo(Path::new(trimmed), strict_mode).map_err(CommandError::plain)
+        audit_devcontainer_for_repo(&repo_path, strict, &policy)
     })
     .await
 }
