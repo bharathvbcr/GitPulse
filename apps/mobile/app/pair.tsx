@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import { ActivityIndicator, StyleSheet, Text, TextInput, View } from "react-native";
 import { CameraView, useCameraPermissions } from "expo-camera";
 import { FreshnessBanner } from "@/components/FreshnessBanner";
+import { WaylodeCrypto } from "@waylode/crypto";
 import {
   derivePairingSafetyCode,
   parsePairingQrPayload,
@@ -112,6 +113,14 @@ export default function PairAndDevicesScreen() {
     setError(null);
     setStatusMessage(null);
     try {
+      // Persist the pinned host Ed25519 key for the native push extensions (NSE/FCM)
+      // before enrollment so encrypted wake previews can be verified offline.
+      if (pendingPair.host_ed25519_pub_b64) {
+        await WaylodeCrypto.pinHostEd25519PubKey(
+          pendingPair.host_id,
+          pendingPair.host_ed25519_pub_b64,
+        );
+      }
       const enrolledHost = await pairHost(pendingPair);
       setStatusMessage(
         `Relay confirmed DeviceCertificate v2 issuance for host ${enrolledHost.hostId} (verified safety code ${derivedSafetyCode ?? "n/a"}).`,

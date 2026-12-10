@@ -17,7 +17,7 @@ export interface NotificationActionSpec {
   readonly identifier: typeof ACTION_DENY_ID | typeof ACTION_DENY_AND_INTERRUPT_ID;
   readonly buttonTitle: "Deny" | "Deny & Stop";
   readonly options: {
-    readonly opensAppToForeground: false;
+    readonly opensAppToForeground: true;
     readonly isDestructive: true;
     readonly isAuthenticationRequired: true;
   };
@@ -34,7 +34,7 @@ export const APPROVAL_NOTIFICATION_ACTIONS: readonly NotificationActionSpec[] = 
     identifier: ACTION_DENY_ID,
     buttonTitle: "Deny",
     options: Object.freeze({
-      opensAppToForeground: false,
+      opensAppToForeground: true,
       isDestructive: true,
       isAuthenticationRequired: true,
     }),
@@ -43,7 +43,7 @@ export const APPROVAL_NOTIFICATION_ACTIONS: readonly NotificationActionSpec[] = 
     identifier: ACTION_DENY_AND_INTERRUPT_ID,
     buttonTitle: "Deny & Stop",
     options: Object.freeze({
-      opensAppToForeground: false,
+      opensAppToForeground: true,
       isDestructive: true,
       isAuthenticationRequired: true,
     }),
@@ -88,6 +88,40 @@ export interface WithNsePluginOptions {
   androidPackage?: string;
 }
 
+interface XcodeProjectLike {
+  pbxTargetByName?: (name: string) => unknown;
+  findTargetKey?: (name: string) => string | undefined;
+  addTarget: (
+    name: string,
+    type: string,
+    subfolder?: string,
+    bundleId?: string,
+  ) => { uuid: string };
+  addPbxGroup: (
+    filePathsArray: string[],
+    name: string,
+    path?: string,
+  ) => { uuid: string } | undefined;
+  getFirstProject?: () => { firstProject?: { mainGroup?: string } } | undefined;
+  addToPbxGroup?: (fileRef: string, groupKey: string) => void;
+  addBuildPhase?: (
+    filePathsArray: string[],
+    buildPhaseType: string,
+    comment: string,
+    target?: string,
+    optionsOrFolderType?: string,
+  ) => unknown;
+  addFramework?: (
+    path: string,
+    opt?: { target?: string; customFramework?: boolean; embed?: boolean; link?: boolean },
+  ) => unknown;
+  getFirstTarget?: () => { uuid: string } | undefined;
+  addTargetDependency?: (target: string, dependencyTargets: string[]) => unknown;
+  pbxNativeTargetSection?: () => Record<string, unknown>;
+  pbxXCBuildConfigurationSection?: () => Record<string, unknown>;
+  hash?: { project?: { objects?: { XCConfigurationList?: Record<string, unknown> } } };
+}
+
 export interface ConfigPluginManifestResult {
   iosExtensionName: string;
   iosBundleIdentifier: string;
@@ -105,6 +139,7 @@ export function describePushExtensionsPlan(
   options: WithNsePluginOptions = {},
 ): ConfigPluginManifestResult {
   assertNoLockScreenApproveActions(NOTIFICATION_CATEGORIES);
+  const androidPackage = options.androidPackage ?? "com.gitpulse.mobile";
   return {
     iosExtensionName: "WaylodeNotificationService",
     iosBundleIdentifier:
@@ -112,8 +147,8 @@ export function describePushExtensionsPlan(
     iosAppGroup: options.appGroup ?? "group.com.gitpulse.mobile",
     iosUsesHermes: false,
     iosMemoryBudgetMb: 24,
-    androidMessagingServiceClass: "com.gitpulse.mobile.push.WaylodeMessagingService",
-    androidActionReceiverClass: "com.gitpulse.mobile.push.WaylodeNotificationActionReceiver",
+    androidMessagingServiceClass: `${androidPackage}.push.WaylodeMessagingService`,
+    androidActionReceiverClass: `${androidPackage}.push.WaylodeNotificationActionReceiver`,
     androidBudgetSeconds: 10,
     androidAlwaysPostsVisibleNotification: true,
     notificationCategories: NOTIFICATION_CATEGORIES,
@@ -159,11 +194,17 @@ export function withWaylodePushExtensions<T extends ExpoConfig>(
         cfg: ExpoConfig,
         params: [string, (c: { modRequest: { projectRoot: string; platformProjectRoot: string } }) => Promise<unknown> | unknown],
       ) => ExpoConfig;
+      withXcodeProject?: (
+        cfg: ExpoConfig,
+        mod: (c: { modResults: XcodeProjectLike }) => unknown,
+      ) => ExpoConfig;
       withAndroidManifest?: (
         cfg: ExpoConfig,
         mod: (c: { modResults: { manifest: { application?: Array<Record<string, unknown>> } } }) => unknown,
       ) => ExpoConfig;
     };
+
+    const androidPackage = options.androidPackage ?? "com.gitpulse.mobile";
 
     if (configPlugins.withDangerousMod) {
       // Copy Swift NSE sources + entitlements + Info.plist into ios/WaylodeNotificationService/
@@ -195,11 +236,12 @@ export function withWaylodePushExtensions<T extends ExpoConfig>(
       ]);
 
       // Copy Kotlin FirebaseMessagingService + BroadcastReceiver into android/app/src/main/java/...
+      // Rewriting the package declaration to match `options.androidPackage`.
       nextConfig = configPlugins.withDangerousMod(nextConfig, [
         "android",
         async (modConfig) => {
           const templateDir = path.resolve(__dirname, "templates/android");
-          const pkgPath = (options.androidPackage ?? "com.gitpulse.mobile").replaceAll(".", "/");
+          const pkgPath = androidPackage.replaceAll(".", "/");
           const targetDir = path.join(
             modConfig.modRequest.platformProjectRoot,
             "app/src/main/java",
@@ -213,7 +255,13 @@ export function withWaylodePushExtensions<T extends ExpoConfig>(
           ]) {
             const src = path.join(templateDir, filename);
             if (fs.existsSync(src)) {
-              fs.copyFileSync(src, path.join(targetDir, filename));
+              const content = fs
+                .readFileSync(src, "utf8")
+                .replace(
+                  /^package\s+com\.gitpulse\.mobile\.push\b/m,
+                  `package ${androidPackage}.push`,
+                );
+              fs.writeFileSync(path.join(targetDir, filename), content, "utf8");
             }
           }
           return modConfig;
@@ -221,7 +269,125 @@ export function withWaylodePushExtensions<T extends ExpoConfig>(
       ]);
     }
 
+    if (configPlugins.withXcodeProject) {
+      nextConfig = configPlugins.withXcodeProject(nextConfig, (modConfig) => {
+        const xcodeProject = modConfig.modResults;
+        const extName = plan.iosExtensionName;
+        const entitlementsRelPath = `${extName}/WaylodeNotificationService.entitlements`;
+        const infoPlistRelPath = `${extName}/Info.plist`;
+        const xcframeworkRelPath =
+          "../modules/waylode-crypto/ios/Frameworks/WaylodeProtocol.xcframework";
+
+        const nativeTargets = xcodeProject.pbxNativeTargetSection?.() ?? {};
+        let targetUuid: string | undefined;
+        for (const [key, entry] of Object.entries(nativeTargets)) {
+          if (key.endsWith("_comment") || !entry || typeof entry !== "object") continue;
+          const rawName = (entry as { name?: string }).name;
+          if (typeof rawName === "string" && rawName.replace(/^"|"$/g, "") === extName) {
+            targetUuid = key;
+            break;
+          }
+        }
+
+        if (!targetUuid) {
+          const created = xcodeProject.addTarget(
+            extName,
+            "app_extension",
+            extName,
+            plan.iosBundleIdentifier,
+          );
+          targetUuid = created.uuid;
+
+          const pbxGroup = xcodeProject.addPbxGroup(
+            [
+              "NotificationService.swift",
+              "Info.plist",
+              "WaylodeNotificationService.entitlements",
+            ],
+            extName,
+            extName,
+          );
+          const mainGroupKey = xcodeProject.getFirstProject?.()?.firstProject?.mainGroup;
+          if (mainGroupKey && pbxGroup?.uuid) {
+            xcodeProject.addToPbxGroup?.(pbxGroup.uuid, mainGroupKey);
+          }
+
+          xcodeProject.addBuildPhase?.(
+            ["NotificationService.swift"],
+            "PBXSourcesBuildPhase",
+            "Sources",
+            targetUuid,
+          );
+          xcodeProject.addBuildPhase?.([], "PBXResourcesBuildPhase", "Resources", targetUuid);
+          xcodeProject.addBuildPhase?.([], "PBXFrameworksBuildPhase", "Frameworks", targetUuid);
+
+          // Link pure Rust WaylodeProtocol.xcframework into the NSE target (NEVER React Native / Hermes).
+          xcodeProject.addFramework?.(xcframeworkRelPath, {
+            target: targetUuid,
+            customFramework: true,
+            embed: false,
+            link: true,
+          });
+
+          // Establish target dependency and embed the .appex in the main app target.
+          const mainTargetUuid = xcodeProject.getFirstTarget?.()?.uuid;
+          if (mainTargetUuid && mainTargetUuid !== targetUuid) {
+            xcodeProject.addTargetDependency?.(mainTargetUuid, [targetUuid]);
+            xcodeProject.addBuildPhase?.(
+              [`${extName}.appex`],
+              "PBXCopyFilesBuildPhase",
+              "Embed App Extensions",
+              mainTargetUuid,
+              "app_extension",
+            );
+          }
+        }
+
+        // Apply App Group entitlements, Info.plist, bundle ID, and framework search paths to NSE build configs.
+        if (targetUuid) {
+          const updatedTargets = xcodeProject.pbxNativeTargetSection?.() ?? {};
+          const targetObj = updatedTargets[targetUuid] as
+            | { buildConfigurationList?: string }
+            | undefined;
+          const configLists = xcodeProject.hash?.project?.objects?.XCConfigurationList ?? {};
+          const configList = targetObj?.buildConfigurationList
+            ? (configLists[targetObj.buildConfigurationList] as
+                | { buildConfigurations?: Array<{ value: string }> }
+                | undefined)
+            : undefined;
+          const buildConfigs = xcodeProject.pbxXCBuildConfigurationSection?.() ?? {};
+
+          for (const ref of configList?.buildConfigurations ?? []) {
+            const cfg = buildConfigs[ref.value] as
+              | { buildSettings?: Record<string, unknown> }
+              | undefined;
+            if (!cfg?.buildSettings) continue;
+            cfg.buildSettings.CODE_SIGN_ENTITLEMENTS = `"${entitlementsRelPath}"`;
+            cfg.buildSettings.INFOPLIST_FILE = `"${infoPlistRelPath}"`;
+            cfg.buildSettings.PRODUCT_BUNDLE_IDENTIFIER = `"${plan.iosBundleIdentifier}"`;
+            cfg.buildSettings.SWIFT_VERSION = "5.0";
+            cfg.buildSettings.TARGETED_DEVICE_FAMILY = `"1,2"`;
+            cfg.buildSettings.FRAMEWORK_SEARCH_PATHS = [
+              `"$(inherited)"`,
+              `"$(PROJECT_DIR)/../modules/waylode-crypto/ios/Frameworks"`,
+            ];
+          }
+        }
+
+        return modConfig;
+      });
+    }
+
     if (configPlugins.withAndroidManifest) {
+      const appAndroidPackage = config.android?.package ?? "com.gitpulse.mobile";
+      const useFullyQualifiedAndroidNames = androidPackage !== appAndroidPackage;
+      const serviceManifestName = useFullyQualifiedAndroidNames
+        ? `${androidPackage}.push.WaylodeMessagingService`
+        : ".push.WaylodeMessagingService";
+      const receiverManifestName = useFullyQualifiedAndroidNames
+        ? `${androidPackage}.push.WaylodeNotificationActionReceiver`
+        : ".push.WaylodeNotificationActionReceiver";
+
       nextConfig = configPlugins.withAndroidManifest(nextConfig, (modConfig) => {
         const app = modConfig.modResults.manifest.application?.[0];
         if (app) {
@@ -229,12 +395,12 @@ export function withWaylodePushExtensions<T extends ExpoConfig>(
           const hasService = services.some(
             (s) =>
               (s.$ as Record<string, string> | undefined)?.["android:name"] ===
-              ".push.WaylodeMessagingService",
+              serviceManifestName,
           );
           if (!hasService) {
             services.push({
               $: {
-                "android:name": ".push.WaylodeMessagingService",
+                "android:name": serviceManifestName,
                 "android:exported": "false",
               },
               "intent-filter": [
@@ -250,12 +416,12 @@ export function withWaylodePushExtensions<T extends ExpoConfig>(
           const hasReceiver = receivers.some(
             (r) =>
               (r.$ as Record<string, string> | undefined)?.["android:name"] ===
-              ".push.WaylodeNotificationActionReceiver",
+              receiverManifestName,
           );
           if (!hasReceiver) {
             receivers.push({
               $: {
-                "android:name": ".push.WaylodeNotificationActionReceiver",
+                "android:name": receiverManifestName,
                 "android:exported": "false",
               },
             });

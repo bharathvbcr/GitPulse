@@ -303,6 +303,7 @@ export interface PairingQrPayload {
   readonly host_label?: string;
   readonly relay_url: string;
   readonly host_x25519_pub_b64: string;
+  readonly host_ed25519_pub_b64?: string;
   readonly pairing_token: string;
   readonly safety_code: string;
   readonly expires_at_ms: number;
@@ -613,6 +614,14 @@ export function parsePairingQrPayload(raw: string, nowMs: number = Date.now()): 
   }
   if (!X25519_PUB_B64_RE.test(obj.host_x25519_pub_b64 as string)) {
     throw invalid("host_x25519_pub_b64", "must be base64 of exactly 32 bytes");
+  }
+  if (obj.host_ed25519_pub_b64 !== undefined) {
+    if (
+      typeof obj.host_ed25519_pub_b64 !== "string" ||
+      !X25519_PUB_B64_RE.test(obj.host_ed25519_pub_b64)
+    ) {
+      throw invalid("host_ed25519_pub_b64", "must be base64 of exactly 32 bytes");
+    }
   }
   if (!PAIRING_TOKEN_RE.test(obj.pairing_token as string)) {
     throw invalid("pairing_token", "must be base64url, 22 to 128 characters");
