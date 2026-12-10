@@ -157,7 +157,7 @@
     </div>
     {#if scopes && budget}
     <div class="gp-card p-3 space-y-2" aria-label="Reclaim more">
-      <strong>Reclaim more (build caches and agent scratch builds are on by default)</strong>
+      <strong>Reclaim more (build caches, agent scratch builds, and internal Git refs are on by default)</strong>
       {#if scheduleWait}<p role="status" class="gp-notice" data-tone="warn" data-testid="scheduled-wait">{scheduleWait}</p>{/if}
       {#if scopesAwaitPreview}<p role="status" class="gp-notice" data-tone="warn">No run, scheduled or manual, uses these scopes until you inspect saved roots with this exact set. Saving a change to them clears that.</p>{/if}
       <label class="flex items-center gap-2"><Checkbox ariaLabel="Reclaim build caches in idle linked worktrees" checked={scopes.worktree_caches} onchange={(next) => setScope("worktree_caches", next)} />Reclaim build caches in idle linked worktrees</label>
@@ -173,6 +173,9 @@
       <label class="flex items-center gap-2"><Checkbox ariaLabel="Prune shared Rust build caches above cap" checked={scopes.shared_build_caches} onchange={(next) => setScope("shared_build_caches", next)} />Prune shared Rust build caches above cap</label>
       <p class="text-textMuted">Evicts least-recently-used blobs, manifests, and stale staging files inside <span class="font-mono">gitpulse/build-cache</span> down to 80% of the per-repository cap below. Skips any cache locked by an active <span class="font-mono">waylode-rustc</span> build.</p>
       <label>Per-repository build-cache cap <select aria-label="Shared build-cache cap" class="gp-select ml-1" value={scopes.build_cache_max_bytes} onchange={(e) => setScope("build_cache_max_bytes", Number(e.currentTarget.value))}>{#each withCurrent(BUILD_CACHE_CAP_CHOICES, scopes.build_cache_max_bytes) as bytes}<option value={bytes}>{humanBytes(bytes)}</option>{/each}</select></label>
+      <label class="flex items-center gap-2"><Checkbox ariaLabel="Prune internal Git refs" checked={scopes.prune_internal_refs} onchange={(next) => setScope("prune_internal_refs", next)} />Prune internal Git refs</label>
+      <p class="text-textMuted">Sweeps expired or over-cap internal refs strictly under <span class="font-mono">refs/gitpulse/proposals/*</span> (default cap {scopes.max_proposals_per_branch} per branch hash) and <span class="font-mono">refs/gitpulse/backups/*</span> (default cap {scopes.max_backup_refs_per_repo} per repository) using CAS-safe <span class="font-mono">update-ref</span>. Never touches branches, tags, <span class="font-mono">HEAD</span>, <span class="font-mono">ops/*</span>, <span class="font-mono">turns/*</span>, working trees, or uncommitted files.</p>
+      <label>Retention for internal Git refs <select aria-label="Internal Git ref retention days" class="gp-select ml-1" value={scopes.internal_ref_retention_days} onchange={(e) => setScope("internal_ref_retention_days", Number(e.currentTarget.value))}>{#each withCurrent(IDLE_DAY_CHOICES, scopes.internal_ref_retention_days) as days}<option value={days}>{days} days</option>{/each}</select></label>
     </div>
     <div class="gp-card p-3 space-y-2" aria-label="Build-cache clones">
       <strong>Build-cache clones</strong>

@@ -1919,10 +1919,14 @@ fn worktree_caches_and_agent_scratch_are_on_by_default_and_absent_from_saved_sta
     let config = CleanerConfig::default();
     assert!(config.scopes.worktree_caches);
     assert!(config.scopes.agent_scratch_builds);
+    assert!(config.scopes.prune_internal_refs);
     assert!(!config.scopes.per_tree_vetoes);
     assert!(!config.scopes.prune_worktrees);
     assert!(config.scopes.any());
     assert_eq!(config.scopes.worktree_idle_days, 7);
+    assert_eq!(config.scopes.internal_ref_retention_days, 7);
+    assert_eq!(config.scopes.max_proposals_per_branch, 20);
+    assert_eq!(config.scopes.max_backup_refs_per_repo, 50);
     assert_eq!(
         config.clone_budget.max_target_clones,
         super::DEFAULT_MAX_TARGET_CLONES
@@ -1952,10 +1956,15 @@ fn worktree_caches_and_agent_scratch_are_on_by_default_and_absent_from_saved_sta
 /// omitted field now means on.
 #[test]
 fn turning_each_default_on_scope_off_round_trips_through_save_and_load() {
-    for field in ["worktree_caches", "agent_scratch_builds"] {
+    for field in [
+        "worktree_caches",
+        "agent_scratch_builds",
+        "prune_internal_refs",
+    ] {
         let off = |scopes: &mut super::ReclaimScopes| match field {
             "worktree_caches" => scopes.worktree_caches = false,
-            _ => scopes.agent_scratch_builds = false,
+            "agent_scratch_builds" => scopes.agent_scratch_builds = false,
+            _ => scopes.prune_internal_refs = false,
         };
         let mut scopes = super::ReclaimScopes::default();
         off(&mut scopes);
@@ -1978,7 +1987,8 @@ fn turning_each_default_on_scope_off_round_trips_through_save_and_load() {
 fn scopes_field(scopes: &super::ReclaimScopes, field: &str) -> bool {
     match field {
         "worktree_caches" => scopes.worktree_caches,
-        _ => scopes.agent_scratch_builds,
+        "agent_scratch_builds" => scopes.agent_scratch_builds,
+        _ => scopes.prune_internal_refs,
     }
 }
 
@@ -2086,13 +2096,15 @@ fn a_version_1_preview_that_omitted_the_agent_scope_needs_a_fresh_inspect() {
     assert!(!used.any(), "an unseen scope was approved: {used:?}");
 }
 
-/// A version 1 file that wrote every scope field explicitly keeps its approval.
+/// A version 1 file that wrote every scope field explicitly (including
+/// `prune_internal_refs: false`) keeps its approval.
 #[test]
 fn a_version_1_preview_that_wrote_every_field_keeps_its_approval() {
     let (_temp, cleaner, _root) = fixture();
     let set = serde_json::json!({
         "worktree_caches": true, "agent_scratch_builds": false,
         "shared_build_caches": false,
+        "prune_internal_refs": false,
         "per_tree_vetoes": false, "prune_worktrees": false,
         "worktree_idle_days": 7
     });
@@ -2100,13 +2112,14 @@ fn a_version_1_preview_that_wrote_every_field_keeps_its_approval() {
     let saved = cleaner.read().unwrap();
     assert!(saved.config.scopes.worktree_caches);
     assert!(!saved.config.scopes.agent_scratch_builds);
+    assert!(!saved.config.scopes.prune_internal_refs);
     assert_eq!(saved.previewed_scopes, Some(saved.config.scopes));
     assert!(cleaner.state().unwrap().scopes_previewed);
     let used = saved
         .config
         .scopes
         .effective(saved.previewed_scopes, 0, super::current_time());
-    assert!(used.worktree_caches && !used.agent_scratch_builds);
+    assert!(used.worktree_caches && !used.agent_scratch_builds && !used.prune_internal_refs);
 }
 
 fn legacy_state_bytes(version: u64) -> Vec<u8> {
@@ -4657,6 +4670,60 @@ fn a_version_2_preview_without_shared_build_caches_requires_fresh_preview() {
     );
 }
 
+/// A version 3 preview predates `prune_internal_refs` (version 4), so the
+/// migrated state pins it off in the preview and approves nothing until a
+/// person inspects again.
+#[test]
+fn a_version_3_preview_without_prune_internal_refs_requires_fresh_preview() {
+    let (_temp, cleaner, _root) = fixture();
+    let set = serde_json::json!({
+        "worktree_caches": true,
+        "agent_scratch_builds": true,
+        "per_tree_vetoes": false,
+        "prune_worktrees": false,
+        "worktree_idle_days": 7,
+        "agent_scratch_days": 7
+    });
+    let mut state = serde_json::to_value(Saved::default()).unwrap();
+    state["config"]["version"] = 3.into();
+    state["config"]["scopes"] = set.clone();
+    state["previewed_scopes"] = set;
+    fs::create_dir_all(&cleaner.dir).unwrap();
+    fs::write(
+        cleaner.dir.join("state.json"),
+        serde_json::to_vec(&state).unwrap(),
+    )
+    .unwrap();
+
+    let saved = cleaner.read().unwrap();
+    assert_eq!(saved.config.version, VERSION);
+    assert!(
+        saved.config.scopes.prune_internal_refs,
+        "omitted v4 field defaults to true"
+    );
+    let previewed = saved.previewed_scopes.unwrap();
+    assert!(
+        previewed.shared_build_caches,
+        "a version 3 preview keeps its own shared_build_caches default"
+    );
+    assert!(
+        !previewed.prune_internal_refs,
+        "v3 previewed_scopes pins prune_internal_refs to false"
+    );
+    assert!(
+        !cleaner.state().unwrap().scopes_previewed,
+        "fresh preview is required before scheduled deletion"
+    );
+    let used = saved
+        .config
+        .scopes
+        .effective(saved.previewed_scopes, 0, super::current_time());
+    assert!(
+        !used.any(),
+        "unseen v4 scope must not be approved: {used:?}"
+    );
+}
+
 #[cfg(unix)]
 fn age_build_cache_file(path: &Path, days: u64) {
     let past = std::time::SystemTime::now() - std::time::Duration::from_secs(days * 86_400);
@@ -4818,4 +4885,334 @@ fn scheduled_run_skips_locked_build_cache_without_failing_run() {
         run.items[0].message.contains("lock") || run.items[0].message.contains("in use"),
         "{run:?}"
     );
+}
+
+/// Version 2 saved states load cleanly under the current version and require a
+/// fresh preview before activating `prune_internal_refs`.
+#[test]
+fn version_2_saved_state_migrates_and_requires_preview_for_internal_refs() {
+    let (_temp, cleaner, _root) = fixture();
+    cleaner.ensure_dir().unwrap();
+    let now = super::current_time();
+    let v2_preview = serde_json::json!({
+        "worktree_caches": true,
+        "per_tree_vetoes": false,
+        "prune_worktrees": false,
+        "worktree_idle_days": 7,
+        "agent_scratch_builds": true,
+        "agent_scratch_days": 7
+    });
+    let mut state = serde_json::to_value(Saved::default()).unwrap();
+    state["config"]["version"] = 2.into();
+    state["config"].as_object_mut().unwrap().remove("scopes");
+    state["previewed_scopes"] = v2_preview;
+    state["previewed_at"] = now.into();
+    fs::write(
+        cleaner.dir.join("state.json"),
+        serde_json::to_vec(&state).unwrap(),
+    )
+    .unwrap();
+
+    let saved = cleaner.read().unwrap();
+    assert_eq!(saved.config.version, VERSION);
+    assert!(saved.config.scopes.prune_internal_refs);
+    let previewed = saved.previewed_scopes.unwrap();
+    assert!(
+        !previewed.prune_internal_refs,
+        "version 2 preview must pin omitted prune_internal_refs off"
+    );
+    assert!(
+        !cleaner.state().unwrap().scopes_previewed,
+        "migrated version 2 state must require a fresh preview"
+    );
+    let effective = saved
+        .config
+        .scopes
+        .effective(saved.previewed_scopes, saved.previewed_at, now);
+    assert!(
+        !effective.prune_internal_refs,
+        "prune_internal_refs must not activate without preview approval"
+    );
+
+    // Retention validation enforces the 7-day minimum and cap bounds.
+    let mut bad_days = CleanerConfig::default();
+    bad_days.scopes.internal_ref_retention_days = 6;
+    assert!(bad_days.validate().is_err());
+    let mut bad_cap = CleanerConfig::default();
+    bad_cap.scopes.max_backup_refs_per_repo = 0;
+    assert!(bad_cap.validate().is_err());
+}
+
+/// Hygiene runner previews and prunes expired/over-cap proposal refs across
+/// all branch hashes and backup refs across discovered repositories, while
+/// preserving active branches, tags, sibling internal refs, and uncommitted files.
+#[cfg(unix)]
+#[test]
+fn hygiene_runner_sweeps_internal_refs_across_repos_and_preserves_active_state() {
+    let _serial = crate::storage::hygiene::tests::serial();
+    let (_temp, cleaner, root) = fixture();
+    let repo_a = repo(&root, "repo-a");
+    let repo_b = repo(&root, "repo-b");
+
+    let git = |r: &Path, args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(r)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    let init_commit = |r: &Path| -> String {
+        git(r, &["config", "user.name", "Test"]);
+        git(r, &["config", "user.email", "test@example.com"]);
+        fs::write(r.join("README.md"), "hello\n").unwrap();
+        git(r, &["add", "README.md"]);
+        git(r, &["commit", "-m", "init"]);
+        git(r, &["rev-parse", "HEAD"])
+    };
+
+    let head_a = init_commit(&repo_a);
+    let head_b = init_commit(&repo_b);
+
+    let make_dated_commit = |r: &Path, parent: &str, msg: &str, ts: i64| -> String {
+        let tree = git(r, &["rev-parse", "HEAD^{tree}"]);
+        let date = format!("{ts} +0000");
+        let out = std::process::Command::new("git")
+            .args(["commit-tree", &tree, "-p", parent, "-m", msg])
+            .env("GIT_AUTHOR_DATE", &date)
+            .env("GIT_COMMITTER_DATE", &date)
+            .current_dir(r)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    let now = super::current_time() as i64;
+    let old_ts = now - 10 * 86_400;
+    let fresh_ts = now - 3_600;
+
+    // Repo A: expired proposals on two distinct branch hashes + 1 fresh proposal,
+    // plus 1 expired backup ref, 3 fresh backup refs (cap 2 -> 1 excess).
+    let prop_main_old = make_dated_commit(&repo_a, &head_a, "p-main-old", old_ts);
+    let prop_rel_old = make_dated_commit(&repo_a, &head_a, "p-rel-old", old_ts);
+    let prop_main_fresh = make_dated_commit(&repo_a, &head_a, "p-main-fresh", fresh_ts);
+    let prop_main_old_ref =
+        crate::engine::land_proposals::proposal_ref_name("main", &prop_main_old).unwrap();
+    let prop_rel_old_ref =
+        crate::engine::land_proposals::proposal_ref_name("release", &prop_rel_old).unwrap();
+    let prop_main_fresh_ref =
+        crate::engine::land_proposals::proposal_ref_name("main", &prop_main_fresh).unwrap();
+    git(&repo_a, &["update-ref", &prop_main_old_ref, &prop_main_old]);
+    git(&repo_a, &["update-ref", &prop_rel_old_ref, &prop_rel_old]);
+    git(
+        &repo_a,
+        &["update-ref", &prop_main_fresh_ref, &prop_main_fresh],
+    );
+
+    let b_old = format!("refs/gitpulse/backups/old-a-{old_ts}");
+    let b_f1 = format!("refs/gitpulse/backups/f1-{}", fresh_ts - 200);
+    let b_f2 = format!("refs/gitpulse/backups/f2-{}", fresh_ts - 100);
+    let b_f3 = format!("refs/gitpulse/backups/f3-{fresh_ts}");
+    for r in [&b_old, &b_f1, &b_f2, &b_f3] {
+        git(&repo_a, &["update-ref", r, &head_a]);
+    }
+    // Active refs, sibling namespaces, and uncommitted work in Repo A must stay intact.
+    git(&repo_a, &["tag", "v1.0.0"]);
+    git(&repo_a, &["update-ref", "refs/gitpulse/ops/keep", &head_a]);
+    git(
+        &repo_a,
+        &["update-ref", "refs/gitpulse/turns/keep", &head_a],
+    );
+    fs::write(repo_a.join("dirty.txt"), "uncommitted work\n").unwrap();
+
+    // Repo B: 1 expired backup ref.
+    let b_repo_b_old = format!("refs/gitpulse/backups/old-b-{old_ts}");
+    git(&repo_b, &["update-ref", &b_repo_b_old, &head_b]);
+
+    let scopes = super::ReclaimScopes {
+        worktree_caches: false,
+        per_tree_vetoes: false,
+        prune_worktrees: false,
+        worktree_idle_days: 7,
+        agent_scratch_builds: false,
+        agent_scratch_days: 7,
+        prune_internal_refs: true,
+        internal_ref_retention_days: 7,
+        max_proposals_per_branch: 2,
+        max_backup_refs_per_repo: 2,
+        ..super::ReclaimScopes::none()
+    };
+    let saved_config = scoped(&cleaner, &root, scopes);
+
+    // 1. Before preview, a run must not delete any internal refs.
+    let _pre_run = run_now(&cleaner, &saved_config, "pre-preview-refs");
+    assert_eq!(
+        git(&repo_a, &["rev-parse", &prop_main_old_ref]),
+        prop_main_old
+    );
+    assert_eq!(git(&repo_b, &["rev-parse", &b_repo_b_old]), head_b);
+
+    // 2. Preview inspects both repos and records approval without deleting refs.
+    let inv = cleaner.inventory().unwrap();
+    let ref_candidates: Vec<_> = inv
+        .candidates
+        .iter()
+        .filter(|c| c.scope == super::SCOPE_INTERNAL_REFS)
+        .collect();
+    assert_eq!(ref_candidates.len(), 2, "{inv:?}");
+    assert!(cleaner.state().unwrap().scopes_previewed);
+    assert_eq!(
+        git(&repo_a, &["rev-parse", &prop_main_old_ref]),
+        prop_main_old
+    );
+
+    // 3. Run after preview deletes expired/over-cap refs across both repos.
+    let run = run_now(&cleaner, &saved_config, "sweep-refs-run");
+    assert_eq!(run.status, "completed", "{run:?}");
+
+    let remaining_a_props = git(
+        &repo_a,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            crate::engine::land_proposals::PROPOSAL_REF_PREFIX,
+        ],
+    );
+    assert_eq!(remaining_a_props, prop_main_fresh_ref);
+
+    let remaining_a_backups: std::collections::BTreeSet<_> = git(
+        &repo_a,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            crate::engine::worktree::BACKUP_REF_PREFIX,
+        ],
+    )
+    .lines()
+    .map(str::to_string)
+    .collect();
+    assert!(!remaining_a_backups.contains(&b_old));
+    assert!(!remaining_a_backups.contains(&b_f1));
+    assert!(remaining_a_backups.contains(&b_f2));
+    assert!(remaining_a_backups.contains(&b_f3));
+
+    let remaining_b_backups = git(
+        &repo_b,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            crate::engine::worktree::BACKUP_REF_PREFIX,
+        ],
+    );
+    assert!(remaining_b_backups.is_empty());
+
+    // Active branches, tags, sibling refs, and uncommitted files are untouched.
+    assert_eq!(git(&repo_a, &["rev-parse", "HEAD"]), head_a);
+    assert_eq!(git(&repo_a, &["rev-parse", "refs/tags/v1.0.0"]), head_a);
+    assert_eq!(
+        git(&repo_a, &["rev-parse", "refs/gitpulse/ops/keep"]),
+        head_a
+    );
+    assert_eq!(
+        git(&repo_a, &["rev-parse", "refs/gitpulse/turns/keep"]),
+        head_a
+    );
+    assert_eq!(
+        fs::read_to_string(repo_a.join("dirty.txt")).unwrap(),
+        "uncommitted work\n"
+    );
+}
+
+#[cfg(unix)]
+static INTERNAL_REF_SHED_CALLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// When `DeferredUnderLoad` fires during the internal Git ref sweep, the runner
+/// retries via `DEFERRAL_BACKOFF`, marks the row `unexamined` without failing
+/// the run, and brings the schedule forward via `retry_sooner_after_shedding`.
+#[cfg(unix)]
+#[test]
+fn internal_ref_sweep_defers_under_load_and_reschedules_without_failing() {
+    let _serial = crate::storage::hygiene::tests::serial();
+    let (temp, _old, root) = fixture();
+    let mut service = Cleaner::new(
+        crate::engine::process::canonicalize_plain(temp.path())
+            .unwrap()
+            .join("ref-shed-state"),
+    );
+    INTERNAL_REF_SHED_CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
+    service.internal_refs_override = Some(|_repo, _scopes, dry_run| {
+        if dry_run {
+            Ok((
+                crate::engine::land_proposals::SweepReport {
+                    deleted_expired: 2,
+                    ..Default::default()
+                },
+                crate::engine::worktree::BackupRefSweepReport::default(),
+            ))
+        } else {
+            INTERNAL_REF_SHED_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(shed())
+        }
+    });
+    let cleaner = Arc::new(service);
+    let _r = repo(&root, "loaded-refs");
+    let now = super::current_time();
+    let mut c = config(&cleaner, &root);
+    c.enabled = true;
+    c.interval_hours = 24;
+    c.next_run_at = now + 86_400;
+    c.scopes = super::ReclaimScopes {
+        worktree_caches: false,
+        per_tree_vetoes: false,
+        prune_worktrees: false,
+        worktree_idle_days: 7,
+        agent_scratch_builds: false,
+        agent_scratch_days: 7,
+        prune_internal_refs: true,
+        internal_ref_retention_days: 7,
+        max_proposals_per_branch: 20,
+        max_backup_refs_per_repo: 50,
+        ..super::ReclaimScopes::none()
+    };
+    let saved = cleaner.save_with_background(c, |_| Ok(())).unwrap();
+    let inv = cleaner.inventory().unwrap();
+    assert!(inv
+        .candidates
+        .iter()
+        .any(|cand| cand.scope == super::SCOPE_INTERNAL_REFS));
+
+    let mut run = journaled_run(&cleaner, "shed-internal-refs-run");
+    let _run_lock = cleaner.lock("run.lock").unwrap();
+    cleaner
+        .perform_with_gate(&saved.config, &mut run, |_, _, _| Ok(()))
+        .unwrap();
+    drop(_run_lock);
+
+    // 1 initial attempt + 3 DEFERRAL_BACKOFF retries = 4 calls.
+    assert_eq!(
+        INTERNAL_REF_SHED_CALLS.load(std::sync::atomic::Ordering::SeqCst),
+        1 + super::DEFERRAL_BACKOFF.len()
+    );
+    assert_eq!(run.status, "completed_with_skips", "{run:?}");
+    assert_eq!(run.unexamined, 1, "{run:?}");
+    let row = run
+        .items
+        .iter()
+        .find(|item| item.path == super::INTERNAL_REFS_PATH)
+        .expect("internal-refs row should be recorded");
+    assert_eq!(row.status, "unexamined", "{row:?}");
+
+    let moved = cleaner
+        .retry_sooner_after_shedding(&saved.config, &run, now)
+        .unwrap();
+    assert_eq!(moved, Some(now + super::DEFERRAL_RETRY_FIRST_SECS));
 }

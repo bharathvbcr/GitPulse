@@ -209,7 +209,7 @@ Locked-in candidates get their own group. Wait for the owner's yes, and take the
 
 ## 5. Land
 
-Choose the Waylode landing tool matching your batch size — both default to preserving worktrees (`remove_worktree(s): false`) and refuse to delete locked or `archive/**` branches while saving backup refs under `refs/gitpulse/backups/<branch>-<ts>`:
+Choose the Waylode landing tool matching your batch size — both default to preserving worktrees (`remove_worktree(s): false`) and refuse to delete locked or `archive/**` branches while saving backup refs under `refs/gitpulse/backups/<branch>-<ts>` (pruned asynchronously off the merge hot path by scheduled repository hygiene under `prune_internal_refs`: default/minimum 7-day retention, 50 backup refs per repository, and 20 conflict proposals per branch hash under `refs/gitpulse/proposals/*`):
 
 1. **Multi-branch batch (2+ candidates) — `waylode_worktree_merge_batch` (`LandQueue`):**
    - Pass `lanes: [{ branch, worktree_path?, source_oid: <pinned sha>, squash: false, commit_message?, hot_files?, verify_in_scratch? }]`, `target_branch: <default>`, and `remove_worktrees: false`. `verify_in_scratch: true` checks the combined candidate out in a scratch worktree and runs the repository's CI steps there before landing: a failure, or a repository with no CI steps, refuses the landing, and a pass advances `refs/gitpulse/green/<target>` (read each lane's `green_ref_note`, which also names a cold-scratch fallback). The check takes as long as the repository's gate, so run your own gate first and use it when you want the landing recorded as verified.
@@ -217,7 +217,7 @@ Choose the Waylode landing tool matching your batch size — both default to pre
    - Inspect `landed_count`, `failed_count`, and per-lane `outcomes` (`landed`, `already_landed`, `conflict`, `held`, `failed`).
 2. **Single branch — `waylode_worktree_merge`:**
    - Pass `branch`, `target_branch: <default>`, `squash: false`, and `remove_worktree: false` (keeps the worktree and branch intact until Step 6 verifies and backs up).
-   - Guards `gitpulse.lockedBranch` and `archive/**` automatically and writes a backup ref (`refs/gitpulse/backups/<branch>-<ts>`) before any destructive ref move.
+   - Guards `gitpulse.lockedBranch` and `archive/**` automatically and writes a backup ref (`refs/gitpulse/backups/<branch>-<ts>`) before any destructive ref move; expired or over-cap backup refs are reclaimed during scheduled or manual hygiene sweeps (`prune_internal_refs`, 7-day TTL, 50 per repository) rather than on the merge write path.
    - Both tools serialize under `<common>/gitpulse/mutation.lock` (`flock`), record `land_identities` (`(target_ref, source_oid) -> landed_oid`, `revertOf`-aware) in `.devcouncil/ledger.sqlite`, and advance checkouts holding `<default>` via `git read-tree -m -u` while preserving strictly disjoint uncommitted edits and failing closed on all 5 data-loss guards (APFS case-folding, existing/ignored destination paths, `160000` gitlinks, untruncated dirty scan, per-holder `index.lock`/repo-op checks, and `pre_cached_digest` rollback).
 3. **Restack remaining stacked children (optional, non-locked only):**
    - If a lower branch in a stack landed and an unmerged, non-locked child branch was stacked on it (`waylode_stack_info`), ask the owner before calling `waylode_stack_restack` (`branch`, `onto: <default>`, `fork_point: <old parent tip>`) so the upper branch replays cleanly onto the new default tip without rewriting locked branches.

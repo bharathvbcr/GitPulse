@@ -33,7 +33,7 @@ use crate::engine::git_writer::{
     absent_oid_for_len, is_full_oid, validate_ref_name, SNAPSHOT_IDENTITY_ARGS,
 };
 use crate::engine::object_quarantine::ObjectQuarantine;
-use crate::engine::process::{DEFAULT_TIMEOUT, MAX_OUTPUT_BYTES};
+use crate::engine::process::{ProcessObserver, DEFAULT_TIMEOUT, MAX_OUTPUT_BYTES};
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -651,6 +651,13 @@ pub struct SweepReport {
     pub skipped: usize,
     pub cas_conflicts: usize,
     pub already_gone: usize,
+}
+
+impl SweepReport {
+    /// Total proposal refs reclaimed (or eligible to reclaim in a dry-run preview).
+    pub fn total_reclaimable(&self) -> usize {
+        self.deleted_expired.saturating_add(self.deleted_excess)
+    }
 }
 
 // ── Quarantined Git Plumbing Helpers ─────────────────────────────────────────
@@ -1768,6 +1775,166 @@ impl ProposalSweeper {
 
         Ok(report)
     }
+
+    /// Sweeps (or previews when `dry_run` is true) expired and over-cap proposals
+    /// across every branch hash under `refs/gitpulse/proposals/` using current
+    /// wall-clock time.
+    pub fn sweep_all(&self, repo: &Path, dry_run: bool) -> Result<SweepReport, CommandError> {
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or(Duration::ZERO)
+            .as_secs() as i64;
+        self.sweep_all_at(repo, now_unix, dry_run)
+    }
+
+    /// Sweeps (or previews when `dry_run` is true) expired and over-cap proposals
+    /// across every branch hash under `refs/gitpulse/proposals/` at explicit `now_unix`.
+    pub fn sweep_all_at(
+        &self,
+        repo: &Path,
+        now_unix: i64,
+        dry_run: bool,
+    ) -> Result<SweepReport, CommandError> {
+        self.sweep_all_with_hook(repo, now_unix, dry_run, None, None, |_, _| {})
+    }
+
+    /// Sweeps (or previews when `dry_run` is true) expired and over-cap proposals
+    /// across every branch hash under `refs/gitpulse/proposals/`, respecting
+    /// optional cancellation and wall-clock deadline and invoking `before_delete`
+    /// right before each CAS delete.
+    pub(crate) fn sweep_all_with_hook(
+        &self,
+        repo: &Path,
+        now_unix: i64,
+        dry_run: bool,
+        cancel: Option<&dyn ProcessObserver>,
+        deadline: Option<Instant>,
+        mut before_delete: impl FnMut(&str, &str),
+    ) -> Result<SweepReport, CommandError> {
+        if cancel.is_some_and(ProcessObserver::cancelled) {
+            return Err("Cleanup cancelled".into());
+        }
+        if deadline.is_some_and(|limit| Instant::now() >= limit) {
+            return Ok(SweepReport::default());
+        }
+
+        let raw = git_text(
+            repo,
+            &[
+                "for-each-ref",
+                "--format=%(refname)%00%(objectname)%00%(objecttype)%00%(symref)%00%(committerdate:unix)",
+                PROPOSAL_REF_PREFIX,
+            ],
+        )?;
+
+        struct Candidate {
+            ref_name: String,
+            oid: String,
+            committer_unix: i64,
+        }
+
+        let mut report = SweepReport::default();
+        let mut expired_candidates: Vec<Candidate> = Vec::new();
+        let mut by_branch: BTreeMap<String, Vec<Candidate>> = BTreeMap::new();
+        let ttl_secs = self.ttl.as_secs();
+
+        for line in raw.lines() {
+            if line.is_empty() {
+                continue;
+            }
+            let mut parts = line.split('\0');
+            let ref_name = parts.next().unwrap_or_default();
+            let oid = parts.next().unwrap_or_default().trim();
+            let obj_type = parts.next().unwrap_or_default().trim();
+            let symref = parts.next().unwrap_or_default().trim();
+            let committer_unix_str = parts.next().unwrap_or_default().trim();
+
+            if !symref.is_empty()
+                || obj_type != "commit"
+                || !is_valid_proposal_ref(ref_name)
+                || !is_full_lowercase_oid(oid)
+            {
+                report.skipped += 1;
+                continue;
+            }
+            let Ok(committer_unix) = committer_unix_str.parse::<i64>() else {
+                report.skipped += 1;
+                continue;
+            };
+            let Some(branch_hash) = ref_name
+                .strip_prefix(PROPOSAL_REF_PREFIX)
+                .and_then(|rest| rest.split_once('/'))
+                .map(|(hash, _)| hash.to_string())
+            else {
+                report.skipped += 1;
+                continue;
+            };
+
+            let expired =
+                now_unix > committer_unix && (now_unix - committer_unix) as u64 > ttl_secs;
+            let candidate = Candidate {
+                ref_name: ref_name.to_string(),
+                oid: oid.to_string(),
+                committer_unix,
+            };
+            if expired {
+                expired_candidates.push(candidate);
+            } else {
+                by_branch.entry(branch_hash).or_default().push(candidate);
+            }
+        }
+
+        let mut excess_candidates: Vec<Candidate> = Vec::new();
+        for mut survivors in by_branch.into_values() {
+            survivors.sort_by(|a, b| {
+                b.committer_unix
+                    .cmp(&a.committer_unix)
+                    .then_with(|| b.oid.cmp(&a.oid))
+                    .then_with(|| a.ref_name.cmp(&b.ref_name))
+            });
+            let keep_count = self.max_per_branch.min(survivors.len());
+            report.kept += keep_count;
+            excess_candidates.extend(survivors.into_iter().skip(keep_count));
+        }
+
+        if dry_run {
+            report.deleted_expired = expired_candidates.len();
+            report.deleted_excess = excess_candidates.len();
+            return Ok(report);
+        }
+
+        for candidate in expired_candidates {
+            if cancel.is_some_and(ProcessObserver::cancelled) {
+                return Err("Cleanup cancelled".into());
+            }
+            if deadline.is_some_and(|limit| Instant::now() >= limit) {
+                return Ok(report);
+            }
+            before_delete(&candidate.ref_name, &candidate.oid);
+            match cas_delete_proposal_ref(repo, &candidate.ref_name, &candidate.oid)? {
+                CasDeleteOutcome::Deleted => report.deleted_expired += 1,
+                CasDeleteOutcome::AlreadyGone => report.already_gone += 1,
+                CasDeleteOutcome::Moved => report.cas_conflicts += 1,
+            }
+        }
+
+        for excess in excess_candidates {
+            if cancel.is_some_and(ProcessObserver::cancelled) {
+                return Err("Cleanup cancelled".into());
+            }
+            if deadline.is_some_and(|limit| Instant::now() >= limit) {
+                return Ok(report);
+            }
+            before_delete(&excess.ref_name, &excess.oid);
+            match cas_delete_proposal_ref(repo, &excess.ref_name, &excess.oid)? {
+                CasDeleteOutcome::Deleted => report.deleted_excess += 1,
+                CasDeleteOutcome::AlreadyGone => report.already_gone += 1,
+                CasDeleteOutcome::Moved => report.cas_conflicts += 1,
+            }
+        }
+
+        Ok(report)
+    }
 }
 
 enum CasDeleteOutcome {
@@ -2781,6 +2948,140 @@ mod tests {
         assert_eq!(
             spawns, 5,
             "52 MiB proposal should chunk into 2 cat-file --batch calls (5 total spawns), got {spawns}"
+        );
+    }
+
+    #[test]
+    fn sweep_all_previews_and_prunes_across_multiple_branch_hashes_with_cas_safety() {
+        let git = |repo: &Path, args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git(repo, &["init", "-b", "main"]);
+        git(repo, &["config", "user.name", "Test"]);
+        git(repo, &["config", "user.email", "test@example.com"]);
+        std::fs::write(repo.join("a.txt"), "base\n").unwrap();
+        git(repo, &["add", "a.txt"]);
+        git(repo, &["commit", "-m", "init"]);
+        let base_oid = git(repo, &["rev-parse", "HEAD"]);
+
+        let make_commit = |msg: &str, ts: i64| -> String {
+            let tree = git(repo, &["rev-parse", "HEAD^{tree}"]);
+            let date = format!("{ts} +0000");
+            let out = std::process::Command::new("git")
+                .args(["commit-tree", &tree, "-p", &base_oid, "-m", msg])
+                .env("GIT_AUTHOR_DATE", &date)
+                .env("GIT_COMMITTER_DATE", &date)
+                .current_dir(repo)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        let now = 1_750_000_000i64;
+        let old_ts = now - (10 * 86_400);
+        let fresh_ts_1 = now - 3_600;
+        let fresh_ts_2 = now - 1_800;
+        let fresh_ts_3 = now - 600;
+
+        // Branch A: 1 expired + 3 fresh (cap 2 -> 1 excess)
+        let a_exp = make_commit("a-exp", old_ts);
+        let a_f1 = make_commit("a-f1", fresh_ts_1);
+        let a_f2 = make_commit("a-f2", fresh_ts_2);
+        let a_f3 = make_commit("a-f3", fresh_ts_3);
+        let a_exp_ref = proposal_ref_name("main", &a_exp).unwrap();
+        let a_f1_ref = proposal_ref_name("main", &a_f1).unwrap();
+        let a_f2_ref = proposal_ref_name("main", &a_f2).unwrap();
+        let a_f3_ref = proposal_ref_name("main", &a_f3).unwrap();
+        for (r, oid) in [
+            (&a_exp_ref, &a_exp),
+            (&a_f1_ref, &a_f1),
+            (&a_f2_ref, &a_f2),
+            (&a_f3_ref, &a_f3),
+        ] {
+            git(repo, &["update-ref", r, oid]);
+        }
+
+        // Branch B: 1 expired + 1 fresh (both under cap)
+        let b_exp = make_commit("b-exp", old_ts);
+        let b_f1 = make_commit("b-f1", fresh_ts_2);
+        let b_exp_ref = proposal_ref_name("release", &b_exp).unwrap();
+        let b_f1_ref = proposal_ref_name("release", &b_f1).unwrap();
+        git(repo, &["update-ref", &b_exp_ref, &b_exp]);
+        git(repo, &["update-ref", &b_f1_ref, &b_f1]);
+
+        // Unrelated sibling refs must never be touched.
+        git(repo, &["update-ref", "refs/gitpulse/ops/keep-1", &base_oid]);
+        git(
+            repo,
+            &["update-ref", "refs/gitpulse/turns/keep-1", &base_oid],
+        );
+        git(repo, &["tag", "v1.0.0"]);
+
+        let sweeper =
+            ProposalSweeper::new(Duration::from_secs(7 * 86_400), 2, PROPOSAL_SWEEP_TIMEOUT);
+
+        // 1. Dry-run preview reports exact counts without deleting anything.
+        let preview = sweeper.sweep_all_at(repo, now, true).unwrap();
+        assert_eq!(preview.deleted_expired, 2);
+        assert_eq!(preview.deleted_excess, 1);
+        assert_eq!(preview.kept, 3);
+        assert_eq!(preview.total_reclaimable(), 3);
+        assert!(read_exact_proposal_ref(repo, &a_exp_ref).unwrap().is_some());
+        assert!(read_exact_proposal_ref(repo, &b_exp_ref).unwrap().is_some());
+        assert!(read_exact_proposal_ref(repo, &a_f1_ref).unwrap().is_some());
+
+        // 2. Real sweep with concurrent CAS overwrite on `b_exp_ref` preserves it.
+        let replacement = make_commit("replacement", now - 10);
+        let report = sweeper
+            .sweep_all_with_hook(repo, now, false, None, None, |ref_name, _| {
+                if ref_name == b_exp_ref {
+                    git(repo, &["update-ref", &b_exp_ref, &replacement]);
+                }
+            })
+            .unwrap();
+        assert_eq!(report.deleted_expired, 1);
+        assert_eq!(report.cas_conflicts, 1);
+        assert_eq!(report.deleted_excess, 1);
+        assert_eq!(report.kept, 3);
+
+        assert!(read_exact_proposal_ref(repo, &a_exp_ref).unwrap().is_none());
+        assert!(read_exact_proposal_ref(repo, &a_f1_ref).unwrap().is_none());
+        assert!(read_exact_proposal_ref(repo, &a_f2_ref).unwrap().is_some());
+        assert!(read_exact_proposal_ref(repo, &a_f3_ref).unwrap().is_some());
+        assert_eq!(
+            read_exact_proposal_ref(repo, &b_exp_ref)
+                .unwrap()
+                .unwrap()
+                .0,
+            replacement
+        );
+        assert!(read_exact_proposal_ref(repo, &b_f1_ref).unwrap().is_some());
+
+        // Sibling internal refs, branch, and tag remain untouched.
+        assert_eq!(git(repo, &["rev-parse", "refs/heads/main"]), base_oid);
+        assert_eq!(git(repo, &["rev-parse", "refs/tags/v1.0.0"]), base_oid);
+        assert_eq!(
+            git(repo, &["rev-parse", "refs/gitpulse/ops/keep-1"]),
+            base_oid
+        );
+        assert_eq!(
+            git(repo, &["rev-parse", "refs/gitpulse/turns/keep-1"]),
+            base_oid
         );
     }
 }

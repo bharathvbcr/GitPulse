@@ -13,14 +13,15 @@ use std::time::{Duration, Instant};
 
 /// Policy version. Version 2 flipped the default of `worktree_caches` and
 /// `agent_scratch_builds` from off to on. Version 3 adds `shared_build_caches`
-/// (on by default) and `build_cache_max_bytes` (default 4 GiB). Files written
-/// at an older version omit newer scope fields, so `config.scopes` reads them
-/// at the new defaults while `previewed_scopes` pins them off
-/// (`pin_older_scope_defaults`): the preview never covered the new set, so
-/// nothing runs until a person inspects again. It is rewritten at version 3.
-/// Older builds refuse a version 3 file ("newer than this build supports")
-/// rather than misread it.
-const VERSION: u32 = 3;
+/// (on by default) and `build_cache_max_bytes` (default 4 GiB). Version 4 adds
+/// `prune_internal_refs` (on by default, 7-day retention, 20 proposals per
+/// branch hash, 50 backup refs per repository). Files written at an older
+/// version omit newer scope fields, so `config.scopes` reads them at the new
+/// defaults while `previewed_scopes` pins them off (`pin_older_scope_defaults`):
+/// the preview never covered the new set, so nothing runs until a person
+/// inspects again. It is rewritten at version 4. Older builds refuse a newer
+/// file ("newer than this build supports") rather than misread it.
+const VERSION: u32 = 4;
 /// The oldest policy version this build still reads (and migrates).
 const OLDEST_READABLE_VERSION: u64 = 1;
 const MAX_STATE_BYTES: u64 = 1024 * 1024;
@@ -161,6 +162,33 @@ pub struct ReclaimScopes {
         skip_serializing_if = "is_default_build_cache_max_bytes"
     )]
     pub build_cache_max_bytes: u64,
+    /// Sweep expired or over-cap internal Git refs strictly under
+    /// `refs/gitpulse/proposals/*` and `refs/gitpulse/backups/*` across
+    /// discovered repositories using read-only `for-each-ref` and CAS
+    /// `update-ref --no-deref -d`. Never touches `refs/heads/*`, `refs/tags/*`,
+    /// `HEAD`, `refs/gitpulse/ops/*`, `refs/gitpulse/turns/*`, working trees,
+    /// indexes, or uncommitted files. On by default (policy version 4), gated on
+    /// a preview of the current scope set.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub prune_internal_refs: bool,
+    /// Retention for `prune_internal_refs`. 7 to 3650 days (default 7, minimum 7).
+    #[serde(
+        default = "default_internal_ref_retention_days",
+        skip_serializing_if = "is_default_internal_ref_days"
+    )]
+    pub internal_ref_retention_days: u32,
+    /// Maximum retained conflict proposals per target branch hash (default 20).
+    #[serde(
+        default = "default_max_proposals_per_branch",
+        skip_serializing_if = "is_default_max_proposals_per_branch"
+    )]
+    pub max_proposals_per_branch: u32,
+    /// Maximum retained branch backup refs per repository (default 50).
+    #[serde(
+        default = "default_max_backup_refs_per_repo",
+        skip_serializing_if = "is_default_max_backup_refs_per_repo"
+    )]
+    pub max_backup_refs_per_repo: u32,
 }
 /// `git worktree list`, one of the three read-only questions (with `check-ignore`
 /// and `ls-files` in `agent.rs`) the cleaner asks that are admitted while the
@@ -189,6 +217,24 @@ fn default_build_cache_max_bytes() -> u64 {
 fn is_default_build_cache_max_bytes(bytes: &u64) -> bool {
     *bytes == default_build_cache_max_bytes()
 }
+fn default_internal_ref_retention_days() -> u32 {
+    7
+}
+fn is_default_internal_ref_days(days: &u32) -> bool {
+    *days == default_internal_ref_retention_days()
+}
+fn default_max_proposals_per_branch() -> u32 {
+    crate::engine::land_proposals::PROPOSAL_MAX_PER_BRANCH as u32
+}
+fn is_default_max_proposals_per_branch(max: &u32) -> bool {
+    *max == default_max_proposals_per_branch()
+}
+fn default_max_backup_refs_per_repo() -> u32 {
+    crate::engine::worktree::BACKUP_REF_MAX_PER_REPO as u32
+}
+fn is_default_max_backup_refs_per_repo(max: &u32) -> bool {
+    *max == default_max_backup_refs_per_repo()
+}
 fn default_true() -> bool {
     true
 }
@@ -209,6 +255,10 @@ impl Default for ReclaimScopes {
             agent_scratch_days: default_agent_scratch_days(),
             shared_build_caches: true,
             build_cache_max_bytes: default_build_cache_max_bytes(),
+            prune_internal_refs: true,
+            internal_ref_retention_days: default_internal_ref_retention_days(),
+            max_proposals_per_branch: default_max_proposals_per_branch(),
+            max_backup_refs_per_repo: default_max_backup_refs_per_repo(),
         }
     }
 }
@@ -221,6 +271,7 @@ impl ReclaimScopes {
             worktree_caches: false,
             agent_scratch_builds: false,
             shared_build_caches: false,
+            prune_internal_refs: false,
             ..Self::default()
         }
     }
@@ -233,6 +284,7 @@ impl ReclaimScopes {
             || self.prune_worktrees
             || self.agent_scratch_builds
             || self.shared_build_caches
+            || self.prune_internal_refs
     }
     /// Whether a preview taken at `previewed_at` no longer covers the agent
     /// scratch scope at `now`. A scope that is off has nothing to lapse.
@@ -264,6 +316,9 @@ impl ReclaimScopes {
                 worktree_idle_days: self.worktree_idle_days,
                 agent_scratch_days: self.agent_scratch_days,
                 build_cache_max_bytes: self.build_cache_max_bytes,
+                internal_ref_retention_days: self.internal_ref_retention_days,
+                max_proposals_per_branch: self.max_proposals_per_branch,
+                max_backup_refs_per_repo: self.max_backup_refs_per_repo,
                 ..ReclaimScopes::none()
             }
         }
@@ -371,6 +426,13 @@ impl CleanerConfig {
         if !(1..=1024u64.pow(4)).contains(&self.scopes.build_cache_max_bytes) {
             return Err("Shared build-cache byte cap is outside its supported bounds".into());
         }
+        devmap_query::hygiene::validate_retention(self.scopes.internal_ref_retention_days, true)
+            .map_err(|e| format!("Internal Git ref retention days: {e}"))?;
+        if !(1..=1000).contains(&self.scopes.max_proposals_per_branch)
+            || !(1..=1000).contains(&self.scopes.max_backup_refs_per_repo)
+        {
+            return Err("Internal Git ref cap is outside its supported bounds (1..=1000)".into());
+        }
         if self.clone_budget.max_target_clones > 1000
             || self.clone_budget.max_private_bytes > 1024u64.pow(5)
         {
@@ -412,6 +474,8 @@ const SCOPE_REPOSITORY: &str = "repository";
 const SCOPE_WORKTREE_CACHE: &str = "worktree-cache";
 const SCOPE_PRUNE_WORKTREE: &str = "prune-worktree";
 const SCOPE_BUILD_CACHE: &str = "build-cache";
+const SCOPE_INTERNAL_REFS: &str = "internal-refs";
+const INTERNAL_REFS_PATH: &str = "refs/gitpulse/{proposals,backups}";
 fn repository_scope() -> String {
     SCOPE_REPOSITORY.into()
 }
@@ -593,6 +657,18 @@ pub struct CleanerState {
 type ActivityCheck = fn(&Path) -> Result<(), String>;
 #[cfg(test)]
 type QuietCheck = fn(&str) -> Result<(), CommandError>;
+#[cfg(test)]
+type InternalRefsSweepOverride = fn(
+    &Path,
+    ReclaimScopes,
+    bool,
+) -> Result<
+    (
+        crate::engine::land_proposals::SweepReport,
+        crate::engine::worktree::BackupRefSweepReport,
+    ),
+    CommandError,
+>;
 
 pub struct Cleaner {
     dir: PathBuf,
@@ -620,6 +696,10 @@ pub struct Cleaner {
     /// reads, as a test supplies them in place of the real ones.
     #[cfg(test)]
     long_lived_machine: Option<(PathBuf, Vec<PathBuf>)>,
+    /// Replaces internal Git ref sweeping so a test can inject host-load
+    /// deferral (`IpcErrorKind::DeferredUnderLoad`) deterministically.
+    #[cfg(test)]
+    internal_refs_override: Option<InternalRefsSweepOverride>,
 }
 
 /// The parts of the machine the agent scratch scopes read, as a test supplies
@@ -680,6 +760,8 @@ impl Cleaner {
             agent_machine: None,
             #[cfg(test)]
             long_lived_machine: None,
+            #[cfg(test)]
+            internal_refs_override: None,
         }
     }
     /// The home directory the long-lived report lists under.
@@ -785,6 +867,11 @@ impl Cleaner {
             // changes or Git objects; active `waylode-rustc` builds are protected by
             // `LOCK_EX | LOCK_NB` and the modification-time grace window.
             SCOPE_BUILD_CACHE => Ok(()),
+            // Internal Git ref sweeping uses only read-only `for-each-ref` and
+            // CAS `update-ref --no-deref -d` strictly under
+            // `refs/gitpulse/{proposals,backups}/`; it never touches working
+            // trees, indexes, or uncommitted files.
+            SCOPE_INTERNAL_REFS => Ok(()),
             // Scratch output is ignored by git, so a dirty tree elsewhere is
             // no reason to keep it; an active task lease is.
             super::agent::SCOPE_REPOSITORY | super::agent::SCOPE_CLAUDE => {
@@ -838,6 +925,87 @@ impl Cleaner {
                 return Ok(());
             }
             std::thread::sleep((until - now).min(Duration::from_millis(200)));
+        }
+    }
+    /// Runs (or dry-run previews) internal Git ref sweeping for `repo` strictly
+    /// under `refs/gitpulse/proposals/` and `refs/gitpulse/backups/`.
+    fn sweep_internal_refs(
+        &self,
+        repo: &Path,
+        scopes: ReclaimScopes,
+        dry_run: bool,
+        deadline: Option<Instant>,
+    ) -> Result<
+        (
+            crate::engine::land_proposals::SweepReport,
+            crate::engine::worktree::BackupRefSweepReport,
+        ),
+        CommandError,
+    > {
+        #[cfg(test)]
+        if let Some(override_fn) = self.internal_refs_override {
+            return override_fn(repo, scopes, dry_run);
+        }
+        let ttl = Duration::from_secs(u64::from(scopes.internal_ref_retention_days) * 86_400);
+        let now_unix = current_time() as i64;
+        let cancel = super::Cancellation(&self.cancel);
+        let sweeper = crate::engine::land_proposals::ProposalSweeper::new(
+            ttl,
+            scopes.max_proposals_per_branch as usize,
+            crate::engine::land_proposals::PROPOSAL_SWEEP_TIMEOUT,
+        );
+        let proposals = sweeper.sweep_all_with_hook(
+            repo,
+            now_unix,
+            dry_run,
+            Some(&cancel),
+            deadline,
+            |_, _| {},
+        )?;
+        let backups = crate::engine::worktree::prune_branch_backup_refs_with_hook(
+            repo,
+            ttl,
+            scopes.max_backup_refs_per_repo as usize,
+            now_unix,
+            dry_run,
+            Some(&cancel),
+            deadline,
+            |_, _| {},
+        )?;
+        Ok((proposals, backups))
+    }
+    /// [`Self::sweep_internal_refs`], retried with [`DEFERRAL_BACKOFF`] while
+    /// the run's wait budget lasts when the host-load governor sheds it.
+    fn sweep_internal_refs_with_backoff(
+        &self,
+        config: &CleanerConfig,
+        run_id: &str,
+        repo: &Path,
+        scopes: ReclaimScopes,
+        deadline: Instant,
+        waited: &mut Duration,
+    ) -> Result<
+        (
+            crate::engine::land_proposals::SweepReport,
+            crate::engine::worktree::BackupRefSweepReport,
+        ),
+        CommandError,
+    > {
+        let mut pauses = DEFERRAL_BACKOFF.iter();
+        loop {
+            match self.sweep_internal_refs(repo, scopes, false, Some(deadline)) {
+                Err(error) if shed_under_load(&error) => {
+                    let Some(pause) = pauses
+                        .next()
+                        .filter(|pause| *waited + **pause <= DEFERRAL_WAIT_BUDGET)
+                    else {
+                        return Err(error);
+                    };
+                    self.pause(*pause, config, run_id)?;
+                    *waited += *pause;
+                }
+                other => return other,
+            }
         }
     }
     /// After a run some of whose checks the host shed, brings an enabled
@@ -1505,6 +1673,9 @@ impl Cleaner {
                     &mut result,
                 );
             }
+            if scopes.prune_internal_refs && !result.incomplete_repos.contains(repo_path) {
+                self.internal_ref_candidates(&repo, scopes, start, &mut result);
+            }
             if let Some(agent) = agent.as_mut() {
                 // Every checkout of this repository: its own and each linked
                 // worktree under the roots. Sessions build in all of them (a
@@ -1866,6 +2037,91 @@ impl Cleaner {
                         format!("{repo_path}: stale worktrees could not be listed"),
                     )
                 }
+            }
+        }
+    }
+    /// Dry-run preview of expired or over-cap internal Git refs strictly under
+    /// `refs/gitpulse/proposals/` and `refs/gitpulse/backups/` for one
+    /// discovered repository.
+    fn internal_ref_candidates(
+        &self,
+        repo: &Path,
+        scopes: ReclaimScopes,
+        start: Instant,
+        result: &mut CleanerInventory,
+    ) {
+        let Some(repo_path) = repo.to_str() else {
+            return;
+        };
+        if start.elapsed() > Duration::from_secs(120)
+            || self.cancel.load(Ordering::SeqCst)
+            || result.candidates.len() >= 512
+        {
+            result.partial = true;
+            result.scopes_complete = false;
+            push_issue(
+                &mut result.issues,
+                "Inventory budget reached or cancelled".into(),
+            );
+            return;
+        }
+        let deadline = start + Duration::from_secs(120);
+        match self.sweep_internal_refs(repo, scopes, true, Some(deadline)) {
+            Ok((proposals, backups)) => {
+                let proposal_reclaimable = proposals.total_reclaimable();
+                let backup_reclaimable = backups.total_reclaimable();
+                if proposal_reclaimable == 0 && backup_reclaimable == 0 {
+                    return;
+                }
+                let mut evidence = Vec::new();
+                if proposals.deleted_expired > 0 {
+                    evidence.push(format!(
+                        "{} expired proposal ref(s) (> {}d)",
+                        proposals.deleted_expired, scopes.internal_ref_retention_days
+                    ));
+                }
+                if proposals.deleted_excess > 0 {
+                    evidence.push(format!(
+                        "{} over-cap proposal ref(s) (cap {}/branch)",
+                        proposals.deleted_excess, scopes.max_proposals_per_branch
+                    ));
+                }
+                if backups.deleted_expired > 0 {
+                    evidence.push(format!(
+                        "{} expired backup ref(s) (> {}d)",
+                        backups.deleted_expired, scopes.internal_ref_retention_days
+                    ));
+                }
+                if backups.deleted_excess > 0 {
+                    evidence.push(format!(
+                        "{} over-cap backup ref(s) (cap {}/repo)",
+                        backups.deleted_excess, scopes.max_backup_refs_per_repo
+                    ));
+                }
+                result.candidates.push(CleanerCandidate {
+                    repo_path: repo_path.into(),
+                    path: INTERNAL_REFS_PATH.into(),
+                    provider: "Internal Git refs".into(),
+                    bytes: 0,
+                    scope: SCOPE_INTERNAL_REFS.into(),
+                    private_bytes: None,
+                    branch: None,
+                    evidence,
+                });
+            }
+            Err(e) => {
+                result.partial = true;
+                result.scopes_complete = false;
+                if shed_under_load(&e) {
+                    result.shed_repos = result.shed_repos.saturating_add(1);
+                }
+                push_issue(
+                    &mut result.issues,
+                    format!(
+                        "{repo_path}: internal Git refs could not be inspected: {}",
+                        e.message()
+                    ),
+                );
             }
         }
     }
@@ -2238,6 +2494,44 @@ impl Cleaner {
                         report.pruned_tmp_files,
                         report.pruned_bytes
                     );
+                    return Ok(());
+                }
+                if candidate.scope == SCOPE_INTERNAL_REFS {
+                    attempted_targets += 1;
+                    row.status = "running".into();
+                    run.items.push(row.clone());
+                    if let Err(error) = self.record(run) {
+                        journal_failed = true;
+                        return Err(error);
+                    }
+                    let _mutation_lock = self.lock("mutation.lock")?;
+                    self.still_authorized(config, &run.id)?;
+                    if discovery::roots(&config.exclusions, true)?
+                        .iter()
+                        .any(|p| Path::new(&candidate.repo_path).starts_with(p))
+                    {
+                        return Err("Target is excluded".into());
+                    }
+                    let deadline = started + Duration::from_secs(300);
+                    let (proposals, backups) = self.sweep_internal_refs_with_backoff(
+                        config,
+                        &run.id,
+                        Path::new(&candidate.repo_path),
+                        scopes,
+                        deadline,
+                        &mut waited_on_host,
+                    )?;
+                    let cas_conflicts = proposals
+                        .cas_conflicts
+                        .saturating_add(backups.cas_conflicts);
+                    let kept = proposals.kept.saturating_add(backups.kept);
+                    row.status = "completed".into();
+                    row.message = format!(
+                        "Swept {} proposal ref(s) and {} backup ref(s) ({kept} kept, {cas_conflicts} concurrent update(s) preserved).",
+                        proposals.total_reclaimable(),
+                        backups.total_reclaimable(),
+                    );
+                    row.bytes_after = Some(0);
                     return Ok(());
                 }
                 if candidate.scope == SCOPE_PRUNE_WORKTREE {
@@ -2746,14 +3040,16 @@ fn adopt_legacy_policy_for_profile(target_dir: &Path) {
 /// Reads an older policy file's omitted fields in its recorded preview as they
 /// meant in that version: off. Version 1 left `worktree_caches` and
 /// `agent_scratch_builds` off by default; version 2 did not have
-/// `shared_build_caches`. Without pinning them off in `previewed_scopes`, an
-/// older preview would deserialize with the new default-on values and approve
-/// unseen scopes. Only the preview is pinned: `config.scopes` takes the new
-/// defaults for omitted fields, so `ReclaimScopes::effective` approves nothing
-/// until a person inspects again.
+/// `shared_build_caches`; versions 1 to 3 did not have `prune_internal_refs`.
+/// Without pinning them off in `previewed_scopes`, an older preview would
+/// deserialize with the new default-on values and approve unseen scopes. Only
+/// the preview is pinned: `config.scopes` takes the new defaults for omitted
+/// fields, so `ReclaimScopes::effective` approves nothing until a person
+/// inspects again.
 fn pin_older_scope_defaults(value: &mut serde_json::Value, version: u64) {
     const OFF_BEFORE_VERSION_2: [&str; 2] = ["worktree_caches", "agent_scratch_builds"];
     const OFF_BEFORE_VERSION_3: [&str; 1] = ["shared_build_caches"];
+    const OFF_BEFORE_VERSION_4: [&str; 1] = ["prune_internal_refs"];
     let Some(previewed) = value
         .get_mut("previewed_scopes")
         .and_then(|p| p.as_object_mut())
@@ -2769,6 +3065,13 @@ fn pin_older_scope_defaults(value: &mut serde_json::Value, version: u64) {
     }
     if version < 3 {
         for field in OFF_BEFORE_VERSION_3 {
+            previewed
+                .entry(field)
+                .or_insert(serde_json::Value::Bool(false));
+        }
+    }
+    if version < 4 {
+        for field in OFF_BEFORE_VERSION_4 {
             previewed
                 .entry(field)
                 .or_insert(serde_json::Value::Bool(false));
@@ -2901,6 +3204,7 @@ fn veto_key(candidate: &CleanerCandidate, scopes: ReclaimScopes) -> String {
     match candidate.scope.as_str() {
         SCOPE_BUILD_CACHE => candidate.path.clone(),
         SCOPE_PRUNE_WORKTREE => candidate.path.clone(),
+        SCOPE_INTERNAL_REFS => format!("{}\0{}", candidate.repo_path, SCOPE_INTERNAL_REFS),
         super::agent::SCOPE_SESSION => candidate.path.clone(),
         super::agent::SCOPE_REPOSITORY | super::agent::SCOPE_CLAUDE => candidate.repo_path.clone(),
         SCOPE_REPOSITORY if scopes.per_tree_vetoes => format!(
