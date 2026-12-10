@@ -891,6 +891,10 @@ struct OrchestratedRecord {
     token_hash: Option<[u8; 32]>,
     parent_session_id: Option<String>,
     repo_path: String,
+    /// Immutable canonical worktree root authorized when this session was spawned.
+    /// Never mutated by shell `cd` telemetry; used by `Exec` and `Send` to detect
+    /// out-of-bounds working directories before writing to the PTY.
+    authorized_worktree_root: std::path::PathBuf,
     cwd: String,
     launcher: String,
     title: Option<String>,
@@ -1197,10 +1201,9 @@ impl OrchestrationRegistry {
         child_meta: Option<ChildSpawnMeta>,
     ) -> Result<(), String> {
         let digest = hash_token(token)?;
-        let canonical_repo = std::fs::canonicalize(repo_path)
-            .unwrap_or_else(|_| repo_path.to_path_buf())
-            .to_string_lossy()
-            .into_owned();
+        let authorized_worktree_root =
+            std::fs::canonicalize(repo_path).unwrap_or_else(|_| repo_path.to_path_buf());
+        let canonical_repo = authorized_worktree_root.to_string_lossy().into_owned();
         let size = bounded_pty_size(rows, cols);
         let (
             parent_session_id,
@@ -1246,6 +1249,7 @@ impl OrchestrationRegistry {
                 token_hash: Some(digest),
                 parent_session_id,
                 repo_path: canonical_repo,
+                authorized_worktree_root,
                 cwd: cwd.to_string_lossy().into_owned(),
                 launcher: effective_launcher,
                 title,
@@ -1426,6 +1430,7 @@ impl OrchestrationRegistry {
                 OrchestratedRecord {
                     token_hash: decoded_hash,
                     parent_session_id: snap.parent_session_id.clone(),
+                    authorized_worktree_root: std::path::PathBuf::from(&canonical_repo),
                     repo_path: canonical_repo,
                     cwd: snap.cwd.clone(),
                     launcher: effective_launcher,
@@ -2251,6 +2256,10 @@ pub enum OrchestrateCall {
         title: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_lines: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        isolate_worktree: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree_branch: Option<String>,
     },
     OpenFile {
         repo_path: String,
@@ -2676,6 +2685,7 @@ impl OrchestrateCall {
                 pattern,
                 title,
                 max_lines,
+                worktree_branch,
                 ..
             } => {
                 check_common(
@@ -2691,6 +2701,9 @@ impl OrchestrateCall {
                     if dir.len() > 1024 || dir.contains('\0') {
                         return Err("orchestrate cwd is invalid".into());
                     }
+                }
+                if let Some(branch) = worktree_branch {
+                    validate_worktree_branch(branch)?;
                 }
                 if command.is_empty() || command.len() > MAX_SEND_BYTES {
                     return Err("orchestrate command is empty or exceeds 16 KiB".into());
@@ -3145,6 +3158,58 @@ pub(crate) fn authorize_host_mutation(
         ));
     }
     Ok(())
+}
+
+/// Resolves the effective isolation policy for an orchestrated child launcher.
+///
+/// Orchestrated `shell` children default to at least [`IsolationPosture::Contained`]
+/// so they launch inside Waylode's OS sandbox (Seatbelt on macOS, Bubblewrap on Linux)
+/// unless the workspace policy explicitly sets `allow_unsandboxed_child_shells: true`.
+/// Non-shell agent launchers keep the workspace posture unchanged, preserving
+/// provider-first containment and `protocols/isolation/v1.schema.json` defaults.
+pub(crate) fn effective_child_isolation_policy(
+    launcher: &str,
+    workspace_policy: &crate::isolation::policy::IsolationPolicy,
+) -> crate::isolation::policy::IsolationPolicy {
+    let mut policy = workspace_policy.clone();
+    if launcher == "shell"
+        && policy.posture == crate::isolation::policy::IsolationPosture::Native
+        && !policy.allow_unsandboxed_child_shells
+    {
+        policy.posture = crate::isolation::policy::IsolationPosture::Contained;
+    }
+    policy
+}
+
+/// Verifies that a child session's live working directory remains within its
+/// immutable canonical `authorized_worktree_root`.
+pub(crate) fn validate_cwd_within_worktree(
+    live_cwd: &str,
+    authorized_root: &Path,
+) -> Result<std::path::PathBuf, String> {
+    let trimmed = live_cwd.trim();
+    if trimmed.is_empty() {
+        return Err(format!(
+            "worktree boundary violation: shell cwd is empty; expected a directory inside authorized worktree '{}'",
+            authorized_root.display()
+        ));
+    }
+    let canonical_root =
+        std::fs::canonicalize(authorized_root).unwrap_or_else(|_| authorized_root.to_path_buf());
+    let canonical_cwd = std::fs::canonicalize(Path::new(trimmed)).map_err(|err| {
+        format!(
+            "worktree boundary violation: cannot verify live shell cwd '{trimmed}' inside authorized worktree '{}': {err}",
+            canonical_root.display()
+        )
+    })?;
+    if !canonical_cwd.starts_with(&canonical_root) {
+        return Err(format!(
+            "worktree boundary violation: shell cwd '{}' is outside authorized worktree root '{}'; return inside the authorized worktree before running commands",
+            canonical_cwd.display(),
+            canonical_root.display()
+        ));
+    }
+    Ok(canonical_cwd)
 }
 
 fn authorize_caller(
@@ -3746,6 +3811,8 @@ thread_local! {
     /// Makes `spawn_child_internal` fail at the last point before it announces
     /// the child, where `write_input` of the first command can fail for real.
     pub(crate) static FAIL_BEFORE_ANNOUNCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Optional per-thread workspace IsolationPolicy override for deterministic unit tests.
+    pub(crate) static TEST_POLICY_OVERRIDE: std::cell::RefCell<Option<crate::isolation::policy::IsolationPolicy>> = const { std::cell::RefCell::new(None) };
 }
 
 /// A place in the view's layout for a split child that is not yet in the view,
@@ -3991,9 +4058,19 @@ fn spawn_child_internal(
     // Posture checks run before anything that records or creates state for the
     // child (the pool hash, a lane worktree and its branch), so a refused spawn
     // leaves the host as it found it.
+    #[cfg(test)]
+    let effective_policy = TEST_POLICY_OVERRIDE
+        .with(|slot| slot.borrow().clone())
+        .map(Ok)
+        .unwrap_or_else(crate::isolation::effective::effective_isolation_policy)?;
+    #[cfg(not(test))]
     let effective_policy = crate::isolation::effective::effective_isolation_policy()?;
+    // Compute parent_posture from the workspace policy (before child-shell elevation)
+    // so an authorized external or Native parent can still request isolate_worktree: true
+    // for a contained child shell without a false refusal.
     let parent_posture = caller.isolation_posture(effective_policy.posture);
-    enforce_child_spawn_posture(parent_posture, effective_policy.posture)?;
+    let child_policy = effective_child_isolation_policy(&launcher, &effective_policy);
+    enforce_child_spawn_posture(parent_posture, child_policy.posture)?;
     let want_isolate = params.isolate_worktree.unwrap_or(false) || params.worktree_branch.is_some();
     if want_isolate {
         // A lane worktree is a host Git mutation outside any sandbox.
@@ -4079,12 +4156,12 @@ fn spawn_child_internal(
     let resolved_cwd_str = resolved_cwd.to_string_lossy().into_owned();
     let spawn_repo_str = target_wt_root.to_string_lossy().into_owned();
 
-    let shared_cwd_warning = if !want_isolate && launcher != "shell" {
+    let shared_cwd_warning = if !want_isolate {
         let inner = state.orchestration.lock();
         let peers: Vec<&str> = inner
             .sessions
             .iter()
-            .filter(|(_, rec)| !rec.ended && rec.cwd == resolved_cwd_str && rec.launcher != "shell")
+            .filter(|(_, rec)| !rec.ended && rec.cwd == resolved_cwd_str)
             .map(|(sid, _)| sid.as_str())
             .collect();
         (!peers.is_empty()).then(|| {
@@ -4156,12 +4233,12 @@ fn spawn_child_internal(
         matches!(launcher.as_str(), "claude" | "agy" | "codex" | "grok").then(|| "ask".to_owned())
     });
     let (args, child_isolation) =
-        if effective_policy.posture != crate::isolation::policy::IsolationPosture::Native {
+        if child_policy.posture != crate::isolation::policy::IsolationPosture::Native {
             crate::workbench::terminal_command::apply_isolation_posture(
                 program.as_deref(),
                 resolved_agent_mode.as_deref(),
-                &resolved_cwd,
-                &effective_policy,
+                &target_wt_root,
+                &child_policy,
                 args,
             )?
         } else {
@@ -5109,6 +5186,8 @@ pub(crate) fn execute_with_shell_reads(
             split,
             title,
             max_lines,
+            isolate_worktree,
+            worktree_branch,
         } => {
             let repo_buf = canonical_trusted_repo(&repo_path)?;
             let canonical_repo = repo_buf.to_string_lossy().into_owned();
@@ -5146,6 +5225,10 @@ pub(crate) fn execute_with_shell_reads(
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let dir = tel.cwd.clone().unwrap_or_else(|| rec.cwd.clone());
+                let authorized_root = rec.authorized_worktree_root.clone();
+                drop(tel);
+                drop(inner);
+                validate_cwd_within_worktree(&dir, &authorized_root)?;
                 (resolved_cid, false, dir)
             } else {
                 let res = spawn_child_internal(
@@ -5167,8 +5250,8 @@ pub(crate) fn execute_with_shell_reads(
                         name: None,
                         labels: None,
                         outlive_parent: None,
-                        isolate_worktree: None,
-                        worktree_branch: None,
+                        isolate_worktree,
+                        worktree_branch,
                         pool_id: None,
                     },
                 )?;
@@ -5728,6 +5811,7 @@ pub(crate) fn execute_with_shell_reads(
             let (
                 launcher,
                 effective_cwd,
+                authorized_worktree_root,
                 bracketed_paste_mode,
                 needs_input_open,
                 human_busy,
@@ -5758,6 +5842,7 @@ pub(crate) fn execute_with_shell_reads(
                 (
                     rec.launcher.clone(),
                     tel.cwd.clone().unwrap_or_else(|| rec.cwd.clone()),
+                    rec.authorized_worktree_root.clone(),
                     tel.bracketed_paste_mode,
                     tel.agent_prompt.is_some(),
                     human_busy,
@@ -5766,6 +5851,7 @@ pub(crate) fn execute_with_shell_reads(
             };
 
             if !is_pure_interrupt {
+                validate_cwd_within_worktree(&effective_cwd, &authorized_worktree_root)?;
                 if needs_input_open {
                     return Err(
                         "child_needs_human_input: child session is blocked waiting on a human approval or prompt dialog"
@@ -8843,6 +8929,8 @@ pub(crate) mod tests {
                 split: Some(false),
                 title: Some("ephemeral-run".into()),
                 max_lines: Some(40),
+                isolate_worktree: None,
+                worktree_branch: None,
             },
         )
         .expect("ephemeral exec");
@@ -8873,6 +8961,8 @@ pub(crate) mod tests {
                 split: Some(false),
                 title: Some("worker-1".into()),
                 max_lines: None,
+                isolate_worktree: None,
+                worktree_branch: None,
             },
         )
         .expect("exec shell 1 start");
@@ -8896,6 +8986,8 @@ pub(crate) mod tests {
                 split: Some(false),
                 title: Some("worker-2".into()),
                 max_lines: None,
+                isolate_worktree: None,
+                worktree_branch: None,
             },
         )
         .expect("exec shell 2 start");
@@ -8920,6 +9012,8 @@ pub(crate) mod tests {
                 split: None,
                 title: None,
                 max_lines: None,
+                isolate_worktree: None,
+                worktree_branch: None,
             },
         )
         .expect("exec shell 1 follow-up");
@@ -10348,6 +10442,490 @@ pub(crate) mod tests {
         assert_eq!(
             sandbox_flags, 1,
             "codex must not receive duplicate --sandbox flags: {final_args:?}"
+        );
+    }
+
+    #[test]
+    fn child_shell_defaults_to_os_sandbox_containment_and_preserves_provider_first() {
+        use crate::isolation::policy::{IsolationPolicy, IsolationPosture, SandboxOwner};
+
+        let repo_dir = tempfile::tempdir().unwrap();
+        let target_wt_root = repo_dir.path().canonicalize().unwrap();
+
+        // Default workspace policy stays Native, but orchestrated `shell` elevates to Contained.
+        let workspace_default = IsolationPolicy::default();
+        assert_eq!(workspace_default.posture, IsolationPosture::Native);
+        let shell_policy = effective_child_isolation_policy("shell", &workspace_default);
+        assert_eq!(shell_policy.posture, IsolationPosture::Contained);
+
+        // Explicit workspace opt-in keeps child shells Native.
+        let opt_out = IsolationPolicy {
+            allow_unsandboxed_child_shells: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            effective_child_isolation_policy("shell", &opt_out).posture,
+            IsolationPosture::Native
+        );
+
+        // Container posture is never downgraded.
+        let container_policy = IsolationPolicy {
+            posture: IsolationPosture::Container,
+            ..Default::default()
+        };
+        assert_eq!(
+            effective_child_isolation_policy("shell", &container_policy).posture,
+            IsolationPosture::Container
+        );
+
+        // Non-shell agent launchers keep workspace posture unchanged.
+        for agent in ["claude", "codex", "agy", "grok"] {
+            assert_eq!(
+                effective_child_isolation_policy(agent, &workspace_default).posture,
+                IsolationPosture::Native,
+                "agent launcher '{agent}' should not be elevated when workspace policy is Native"
+            );
+        }
+
+        // An external or Native parent can still request `isolate_worktree: true` even though
+        // the spawned child shell is elevated to Contained.
+        let external = CallerIdentity::External("mcp-9999".to_owned());
+        let parent_posture = external.isolation_posture(workspace_default.posture);
+        assert_eq!(parent_posture, IsolationPosture::Native);
+        assert!(enforce_child_spawn_posture(parent_posture, shell_policy.posture).is_ok());
+        assert!(authorize_host_mutation(parent_posture, "create_worktree").is_ok());
+
+        // On macOS and Linux, apply_isolation_posture produces a Waylode OS sandbox spec
+        // bound to target_wt_root.
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let (_, child_isolation) = crate::workbench::terminal_command::apply_isolation_posture(
+                None,
+                None,
+                &target_wt_root,
+                &shell_policy,
+                None,
+            )
+            .expect("contained child shell must resolve OS sandbox spec");
+            let spec = child_isolation.expect("child_isolation must be Some for contained shell");
+            assert_eq!(spec.posture, IsolationPosture::Contained);
+            let expected_owner = if cfg!(target_os = "macos") {
+                SandboxOwner::WaylodeSeatbelt
+            } else {
+                SandboxOwner::WaylodeBwrap
+            };
+            assert_eq!(spec.owner, expected_owner);
+            assert_eq!(
+                spec.repo_root.as_deref(),
+                Some(target_wt_root.to_string_lossy().as_ref())
+            );
+            assert!(
+                spec.allow_write
+                    .iter()
+                    .any(|p| p == target_wt_root.to_string_lossy().as_ref()),
+                "allow_write must include target_wt_root: {:?}",
+                spec.allow_write
+            );
+            // Missing OS sandbox binary must fail closed.
+            let err = crate::isolation::os_sandbox::wrap_command_with_binary_check(
+                "/bin/sh",
+                &[],
+                &spec,
+                |_| false,
+            )
+            .unwrap_err();
+            assert!(err.contains("Fail-closed"), "{err}");
+
+            // Provider-first containment is preserved: provider-owned sandboxes never nest.
+            let contained_policy = IsolationPolicy {
+                posture: IsolationPosture::Contained,
+                ..Default::default()
+            };
+            for (provider, expected_provider_owner) in [
+                ("codex", SandboxOwner::ProviderCodex),
+                ("claude", SandboxOwner::ProviderClaude),
+                ("agy", SandboxOwner::ProviderAgy),
+            ] {
+                let (_, spec) = crate::workbench::terminal_command::apply_isolation_posture(
+                    Some(provider),
+                    Some("ask"),
+                    &target_wt_root,
+                    &contained_policy,
+                    None,
+                )
+                .expect("provider containment spec");
+                let spec = spec.expect("provider spec");
+                assert_eq!(spec.owner, expected_provider_owner);
+                assert!(!spec.owner.is_waylode_os_sandbox());
+            }
+        }
+    }
+
+    #[test]
+    fn runtime_cwd_boundary_rejects_escaped_exec_and_send_while_allowing_pure_interrupt() {
+        let (_trusted, repo) = init_trusted_repo();
+        let repo_path = Path::new(&repo);
+        let subdir = repo_path.join("src");
+        let outside = tempfile::tempdir().unwrap();
+        let outside_canon = outside.path().canonicalize().unwrap();
+
+        // Direct unit checks on validate_cwd_within_worktree.
+        assert!(validate_cwd_within_worktree(&repo, repo_path).is_ok());
+        assert!(validate_cwd_within_worktree(&subdir.to_string_lossy(), repo_path).is_ok());
+        assert!(validate_cwd_within_worktree("", repo_path).is_err());
+        let escaped_err =
+            validate_cwd_within_worktree(&outside_canon.to_string_lossy(), repo_path).unwrap_err();
+        assert!(
+            escaped_err.contains("worktree boundary violation"),
+            "{escaped_err}"
+        );
+
+        #[cfg(unix)]
+        {
+            let link_out = repo_path.join("escape_link");
+            std::os::unix::fs::symlink(&outside_canon, &link_out).unwrap();
+            let sym_err =
+                validate_cwd_within_worktree(&link_out.to_string_lossy(), repo_path).unwrap_err();
+            assert!(sym_err.contains("worktree boundary violation"), "{sym_err}");
+        }
+
+        // Integration checks against OrchestrateCall::Exec and OrchestrateCall::Send.
+        let state = TerminalSessions::default();
+        let ui = TestUiSink::default();
+        let parent = "term-92001-1";
+        let parent_token = state.orchestration.register_test_parent(parent, repo_path);
+        let child = "term-92001-2";
+        let child_token = mint_session_token().unwrap();
+        state
+            .orchestration
+            .register_session(
+                child,
+                &child_token,
+                repo_path,
+                repo_path,
+                "shell",
+                24,
+                80,
+                crate::terminal::new_shared_telemetry(),
+                Some(ChildSpawnMeta {
+                    parent_session_id: parent.into(),
+                    launcher: "shell".into(),
+                    title: Some("guard-test".into()),
+                    name: None,
+                    labels: BTreeMap::new(),
+                    outlive_parent: false,
+                    pool_id: None,
+                    pool_token_hash: None,
+                }),
+            )
+            .unwrap();
+
+        // Simulate the shell executing `cd <outside>` via live OSC 7 telemetry.
+        {
+            let inner = state.orchestration.lock();
+            let rec = inner.sessions.get(child).unwrap();
+            assert_eq!(rec.authorized_worktree_root, repo_path);
+            rec.telemetry.0.lock().unwrap().cwd =
+                Some(outside_canon.to_string_lossy().into_owned());
+        }
+
+        // Exec must reject before calling gate_lines or writing to the PTY.
+        let exec_err = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Exec {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent.into()),
+                caller_token: Some(parent_token.clone()),
+                external_caller_id: None,
+                child_session_id: Some(child.into()),
+                cwd: None,
+                command: "pwd".into(),
+                timeout_ms: Some(1_000),
+                pattern: None,
+                keep_open: Some(true),
+                split: None,
+                title: None,
+                max_lines: None,
+                isolate_worktree: None,
+                worktree_branch: None,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            exec_err.contains("worktree boundary violation"),
+            "Exec must reject escaped cwd: {exec_err}"
+        );
+
+        // Send with a normal command must reject before calling gate_lines or writing to the PTY.
+        let send_err = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Send {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent.into()),
+                caller_token: Some(parent_token.clone()),
+                external_caller_id: None,
+                child_session_id: child.into(),
+                input: "echo hi\n".into(),
+                append_newline: Some(false),
+                submit: None,
+                key: None,
+                allow_raw_multiline: None,
+                if_idle: None,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            send_err.contains("worktree boundary violation"),
+            "Send must reject escaped cwd: {send_err}"
+        );
+
+        // Pure interrupt (`\x03`) must bypass the worktree boundary check so callers can
+        // cancel runaway processes even after the shell left the worktree.
+        let interrupt_err = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Send {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent.into()),
+                caller_token: Some(parent_token),
+                external_caller_id: None,
+                child_session_id: child.into(),
+                input: "\x03".into(),
+                append_newline: Some(false),
+                submit: Some(false),
+                key: None,
+                allow_raw_multiline: None,
+                if_idle: None,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            !interrupt_err.contains("worktree boundary violation"),
+            "pure interrupt must not be blocked by worktree boundary guard: {interrupt_err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shell_spawns_emit_shared_cwd_warning_and_exec_supports_isolate_worktree() {
+        use crate::isolation::policy::IsolationPolicy;
+
+        let (_trusted, repo) = init_trusted_repo();
+        // Create an initial commit so `git worktree add` can branch from HEAD.
+        let mut commit_cmd = std::process::Command::new("git");
+        crate::test_support::pin_git(&mut commit_cmd);
+        let out = commit_cmd
+            .current_dir(&repo)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "add",
+                ".",
+            ])
+            .output_locked()
+            .unwrap();
+        assert!(out.status.success());
+        let mut commit_cmd2 = std::process::Command::new("git");
+        crate::test_support::pin_git(&mut commit_cmd2);
+        let out2 = commit_cmd2
+            .current_dir(&repo)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-q",
+                "-m",
+                "init",
+            ])
+            .output_locked()
+            .unwrap();
+        assert!(out2.status.success());
+
+        // Exec validates worktree_branch identically to Spawn.
+        assert!(OrchestrateCall::Exec {
+            repo_path: repo.clone(),
+            caller_session_id: None,
+            caller_token: None,
+            external_caller_id: Some("mcp-9202".into()),
+            child_session_id: None,
+            cwd: None,
+            command: "pwd".into(),
+            timeout_ms: Some(5_000),
+            pattern: None,
+            keep_open: Some(false),
+            split: Some(false),
+            title: None,
+            max_lines: None,
+            isolate_worktree: Some(true),
+            worktree_branch: Some("../invalid-branch".into()),
+        }
+        .validate()
+        .is_err());
+
+        // On Linux hosts without `/usr/bin/bwrap`, opt into unsandboxed child shells for this
+        // test thread so we can exercise live shell spawns, shared_cwd_warning, and worktree
+        // provisioning end-to-end.
+        let needs_opt_out = cfg!(target_os = "linux")
+            && !Path::new(crate::isolation::os_sandbox::LINUX_BWRAP).is_file();
+        if needs_opt_out {
+            TEST_POLICY_OVERRIDE.with(|slot| {
+                *slot.borrow_mut() = Some(IsolationPolicy {
+                    allow_unsandboxed_child_shells: true,
+                    ..Default::default()
+                });
+            });
+        }
+        struct ResetOverride;
+        impl Drop for ResetOverride {
+            fn drop(&mut self) {
+                TEST_POLICY_OVERRIDE.with(|slot| {
+                    *slot.borrow_mut() = None;
+                });
+            }
+        }
+        let _reset = ResetOverride;
+
+        let state = TerminalSessions::default();
+        let ui = TestUiSink::default();
+        let ext = Some("mcp-9202".to_string());
+
+        // First non-isolated child shell in `repo`: no peer yet.
+        let first = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Spawn {
+                repo_path: repo.clone(),
+                caller_session_id: None,
+                caller_token: None,
+                external_caller_id: ext.clone(),
+                launcher: Some("shell".into()),
+                cwd: None,
+                command: None,
+                prompt: None,
+                title: Some("shell-1".into()),
+                split: Some(false),
+                rows: None,
+                cols: None,
+                agent: None,
+                name: None,
+                labels: None,
+                outlive_parent: None,
+                isolate_worktree: None,
+                worktree_branch: None,
+                pool_id: None,
+            },
+        )
+        .expect("spawn first shell");
+        let first_id = first["child_session_id"].as_str().unwrap().to_string();
+        assert!(
+            first["shared_cwd_warning"].is_null(),
+            "first shell should have no shared_cwd_warning: {first}"
+        );
+
+        // Second non-isolated child shell in the same cwd must warn naming the first shell.
+        let second = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Spawn {
+                repo_path: repo.clone(),
+                caller_session_id: None,
+                caller_token: None,
+                external_caller_id: ext.clone(),
+                launcher: Some("shell".into()),
+                cwd: None,
+                command: None,
+                prompt: None,
+                title: Some("shell-2".into()),
+                split: Some(false),
+                rows: None,
+                cols: None,
+                agent: None,
+                name: None,
+                labels: None,
+                outlive_parent: None,
+                isolate_worktree: None,
+                worktree_branch: None,
+                pool_id: None,
+            },
+        )
+        .expect("spawn second shell");
+        let warning = second["shared_cwd_warning"]
+            .as_str()
+            .expect("second non-isolated shell must receive shared_cwd_warning");
+        assert!(
+            warning.contains(&first_id),
+            "shared_cwd_warning must list peer '{first_id}': {warning}"
+        );
+        assert!(
+            warning.contains("isolate_worktree: true"),
+            "shared_cwd_warning must recommend isolate_worktree: {warning}"
+        );
+
+        // Exec with isolate_worktree + worktree_branch provisions a lane worktree.
+        let branch = "agent/exec-isolated-lane";
+        let expected_wt = crate::engine::worktree::resolve_worktree_path_for_branch_with_layout(
+            &repo,
+            branch,
+            crate::engine::worktree::WorktreeLayout::Lane,
+        )
+        .map_err(|e| e.into_message())
+        .unwrap();
+        let exec_res = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Exec {
+                repo_path: repo.clone(),
+                caller_session_id: None,
+                caller_token: None,
+                external_caller_id: ext.clone(),
+                child_session_id: None,
+                cwd: None,
+                command: "pwd".into(),
+                timeout_ms: Some(10_000),
+                pattern: None,
+                keep_open: Some(false),
+                split: Some(false),
+                title: Some("exec-isolated".into()),
+                max_lines: Some(40),
+                isolate_worktree: Some(true),
+                worktree_branch: Some(branch.into()),
+            },
+        )
+        .expect("exec with isolate_worktree");
+        assert!(expected_wt.is_dir(), "lane worktree should exist");
+        let expected_canon = expected_wt.canonicalize().unwrap();
+        let reported_cwd = Path::new(exec_res["cwd"].as_str().unwrap())
+            .canonicalize()
+            .unwrap();
+        assert_eq!(reported_cwd, expected_canon, "{exec_res}");
+
+        let _ = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Close {
+                repo_path: repo.clone(),
+                caller_session_id: None,
+                caller_token: None,
+                external_caller_id: ext.clone(),
+                child_session_id: first_id,
+            },
+        );
+        let _ = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Close {
+                repo_path: repo.clone(),
+                caller_session_id: None,
+                caller_token: None,
+                external_caller_id: ext,
+                child_session_id: second["child_session_id"].as_str().unwrap().to_string(),
+            },
         );
     }
 }

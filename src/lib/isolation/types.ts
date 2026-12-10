@@ -72,6 +72,7 @@ export interface IsolationPolicy {
   writable_roots: string[];
   allow_devcontainer: boolean;
   break_glass_devcontainer: boolean;
+  allow_unsandboxed_child_shells?: boolean;
 }
 
 /**
