@@ -91,8 +91,10 @@ pub fn global() -> Arc<AwakeManager> {
         .clone()
 }
 
-/// Attaches the Tauri app handle, reconciles leftover `session.json` state,
-/// refreshes a stale LaunchAgent backstop if present, and starts the monitor loop.
+/// Registers the `AwakeManager` singleton, bundle ID, and summary sink
+/// synchronously on the caller's thread, then spawns a supervised background
+/// worker to refresh any stale LaunchAgent backstop, reconcile leftover
+/// `session.json` state, start the monitor loop, and publish the initial summary.
 #[cfg(feature = "gui")]
 pub fn init_and_start<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Arc<AwakeManager> {
     let manager = global();
@@ -106,21 +108,32 @@ pub fn init_and_start<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Arc<Awake
         });
     }));
 
-    if let Err(err) = backstop::refresh_if_stale() {
-        log::warn!(target: "awake", "backstop LaunchAgent refresh warning: {}", err.message());
-        manager.push_warning(err.message().to_string());
+    let worker_manager = Arc::clone(&manager);
+    if let Err(error) = crate::supervisor::spawn_once(
+        "awake-startup",
+        "keep awake startup",
+        move || {
+            if let Err(err) = backstop::refresh_if_stale() {
+                log::warn!(target: "awake", "backstop LaunchAgent refresh warning: {}", err.message());
+                worker_manager.push_warning(err.message().to_string());
+            }
+
+            worker_manager.reconcile_on_startup();
+            worker_manager.ensure_monitor_started();
+            worker_manager.publish_summary();
+        },
+    ) {
+        log::warn!(target: "awake", "keep awake startup worker did not start: {error}");
     }
 
-    manager.reconcile_on_startup();
-    manager.ensure_monitor_started();
-    manager.publish_summary();
     manager
 }
 
-/// Whether an active Keep Awake session or persisted dirty journal requires
-/// cleanup before the app may quit.
+/// Whether an active Keep Awake session, in-flight startup reconciliation, or
+/// persisted dirty journal requires cleanup before the app may quit.
 pub fn needs_quit_cleanup() -> bool {
-    is_session_active() || global().has_persisted_dirty_state()
+    let mgr = global();
+    is_session_active() || mgr.is_reconciling() || mgr.has_persisted_dirty_state()
 }
 
 /// Ends any active Keep Awake session before app quit proceeds.
@@ -179,6 +192,7 @@ struct AwakeInner {
     warnings: Vec<String>,
     last_published_summary: Option<Option<AwakeSummary>>,
     monitor_started: bool,
+    foreign_sleep_checked: bool,
 }
 
 impl AwakeInner {
@@ -216,28 +230,62 @@ impl AwakeInner {
             warnings: Vec::new(),
             last_published_summary: None,
             monitor_started: false,
+            foreign_sleep_checked: false,
         }
+    }
+}
+
+struct ReconcileGuard<'a>(&'a AtomicBool);
+
+impl<'a> ReconcileGuard<'a> {
+    fn enter(flag: &'a AtomicBool) -> Self {
+        flag.store(true, Ordering::Release);
+        Self(flag)
+    }
+}
+
+impl Drop for ReconcileGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 
 /// Process-wide coordinator for Keep Awake sessions, safety floors, and hardware recovery.
 pub struct AwakeManager {
+    /// Serializes session lifecycle mutations (`reconcile_on_startup`, `start`,
+    /// `end` / `end_for_quit`). Always acquired before `inner`.
+    lifecycle_lock: Mutex<()>,
     inner: Mutex<AwakeInner>,
     wake_lock: Mutex<u64>,
     wake_cvar: Condvar,
     shutdown_flag: AtomicBool,
     audio_reconnect_pending: AtomicBool,
+    reconcile_in_flight: AtomicBool,
+    startup_reconciled: AtomicBool,
 }
 
 impl AwakeManager {
     pub fn new(config_dir: PathBuf) -> Self {
         Self {
+            lifecycle_lock: Mutex::new(()),
             inner: Mutex::new(AwakeInner::new(config_dir)),
             wake_lock: Mutex::new(0),
             wake_cvar: Condvar::new(),
             shutdown_flag: AtomicBool::new(false),
             audio_reconnect_pending: AtomicBool::new(false),
+            reconcile_in_flight: AtomicBool::new(false),
+            startup_reconciled: AtomicBool::new(false),
         }
+    }
+
+    fn lock_lifecycle(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.lifecycle_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn is_reconciling(&self) -> bool {
+        self.reconcile_in_flight.load(Ordering::Acquire)
     }
 
     fn cached_sudoers_installed(&self) -> bool {
@@ -309,36 +357,59 @@ impl AwakeManager {
         }
     }
 
-    /// Reconciles leftover `session.json` state from a crash/reboot and probes foreign sleep overrides.
+    /// Reconciles leftover `session.json` state from a crash/reboot.
+    ///
+    /// Fast-paths without acquiring the recovery flock or spawning `pmset`
+    /// subprocesses when no `session.json` file exists on disk.
     pub fn reconcile_on_startup(&self) {
-        let config_dir = { self.lock_inner().config_dir.clone() };
+        let sleep_guard = platform_sleep_guard();
+        self.reconcile_on_startup_with(&sleep_guard);
+    }
+
+    fn reconcile_on_startup_with(&self, sleep_guard: &dyn SleepGuarding) {
+        let _reconcile_guard = ReconcileGuard::enter(&self.reconcile_in_flight);
+        let _lifecycle = self.lock_lifecycle();
+        self.reconcile_on_startup_locked(sleep_guard);
+    }
+
+    fn reconcile_on_startup_locked(&self, sleep_guard: &dyn SleepGuarding) {
+        let config_dir = {
+            let inner = self.lock_inner();
+            if inner.session.is_some() {
+                self.startup_reconciled.store(true, Ordering::Release);
+                return;
+            }
+            inner.config_dir.clone()
+        };
         let dir = awake_dir(&config_dir);
+
+        // Fast path: when no `session.json` exists, skip both the recovery
+        // flock and `pmset` probes. Foreign `SleepDisabled` state is checked
+        // lazily when Keep Awake starts or when status is inspected.
+        if let Err(err) = std::fs::symlink_metadata(store::session_path(&dir)) {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                SESSION_ACTIVE.store(false, Ordering::Release);
+                self.startup_reconciled.store(true, Ordering::Release);
+                return;
+            }
+        }
+
         let lock = match RecoveryLockHandle::acquire_blocking(&config_dir) {
             Ok(lock) => lock,
             Err(err) => {
                 let mut inner = self.lock_inner();
                 inner.last_error = Some(format!("Startup recovery lock failed: {err}"));
+                self.startup_reconciled.store(true, Ordering::Release);
                 return;
             }
         };
 
         let current_boot = current_boot_session();
-        let sleep_guard = platform_sleep_guard();
 
         match load_state(&dir) {
             Ok(None) => {
-                let foreign = sleep_guard
-                    .probe_status()
-                    .ok()
-                    .is_some_and(|live| is_foreign_sleep_disabled(live, None));
                 drop(lock);
                 SESSION_ACTIVE.store(false, Ordering::Release);
-                if foreign {
-                    self.push_warning(
-                        "SleepDisabled is already set to 1 outside Waylode; Waylode will not overwrite foreign sleep configuration."
-                            .to_string(),
-                    );
-                }
             }
             Ok(Some(mut sess)) => {
                 let mut warnings = Vec::new();
@@ -354,7 +425,7 @@ impl AwakeManager {
                     let outcome = Self::restore_session_hardware(
                         &mut sess,
                         &current_boot,
-                        &sleep_guard,
+                        sleep_guard,
                         &lock,
                         &mut warnings,
                         &mut disconnected_audio,
@@ -440,6 +511,7 @@ impl AwakeManager {
                 inner.last_error = Some(format!("Startup awake state check failed: {err}"));
             }
         }
+        self.startup_reconciled.store(true, Ordering::Release);
     }
 
     pub fn status(&self) -> Result<AwakeSnapshot, String> {
@@ -492,11 +564,20 @@ impl AwakeManager {
             return Err("Lid-closed Keep Awake is only supported on macOS.".into());
         }
 
+        let _lifecycle = self.lock_lifecycle();
         self.ensure_monitor_started();
+
+        // If `start()` was invoked before the background startup worker ran
+        // reconciliation, recover any leftover crash journal first so it is
+        // never clobbered or lost.
+        if !self.startup_reconciled.load(Ordering::Acquire) && self.lock_inner().session.is_none() {
+            let sleep_guard = platform_sleep_guard();
+            self.reconcile_on_startup_locked(&sleep_guard);
+        }
 
         // Replace any running session cleanly first.
         if self.lock_inner().session.is_some() {
-            let outcome = self.end(EndReason::User);
+            let outcome = self.end_locked(EndReason::User);
             if !outcome.lets_quit_go() {
                 return Err(
                     "Could not replace the existing Keep Awake session cleanly; recovery is still pending."
@@ -568,6 +649,22 @@ impl AwakeManager {
                         uc.pid
                     ));
                 }
+            }
+        }
+
+        // Lazily check foreign `SleepDisabled` state when Keep Awake starts
+        // rather than spawning `pmset` on every idle app launch.
+        if !self.lock_inner().foreign_sleep_checked {
+            let foreign = sleep_guard
+                .probe_status()
+                .ok()
+                .is_some_and(|live| is_foreign_sleep_disabled(live, None));
+            self.lock_inner().foreign_sleep_checked = true;
+            if foreign {
+                start_warnings.push(
+                    "SleepDisabled is already set to 1 outside Waylode; Waylode will not overwrite foreign sleep configuration."
+                        .to_string(),
+                );
             }
         }
 
@@ -826,6 +923,11 @@ impl AwakeManager {
     }
 
     pub fn end(&self, reason: EndReason) -> EndOutcome {
+        let _lifecycle = self.lock_lifecycle();
+        self.end_locked(reason)
+    }
+
+    fn end_locked(&self, reason: EndReason) -> EndOutcome {
         let (config_dir, sess_opt, was_dimmed) = {
             let mut inner = self.lock_inner();
             let sess = inner.session.take();
@@ -2659,5 +2761,148 @@ mod tests {
                 Some(EndOutcome::Restored)
             );
         }
+    }
+
+    struct CountingSleepGuard {
+        probe_calls: std::sync::atomic::AtomicUsize,
+        restore_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CountingSleepGuard {
+        fn new() -> Self {
+            Self {
+                probe_calls: std::sync::atomic::AtomicUsize::new(0),
+                restore_calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl SleepGuarding for CountingSleepGuard {
+        fn probe_status(&self) -> Result<sleep_guard::PmsetLiveStatus, SleepGuardError> {
+            self.probe_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(sleep_guard::PmsetLiveStatus::default())
+        }
+
+        fn run_command(
+            &self,
+            cmd: PmsetCommand,
+            _lock: &RecoveryLockHandle,
+        ) -> Result<(), SleepGuardError> {
+            if matches!(cmd, PmsetCommand::RestoreSleep) {
+                self.restore_calls.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn reconcile_on_startup_fast_paths_without_pmset_when_no_session_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = AwakeManager::new(dir.path().to_path_buf());
+        let guard = CountingSleepGuard::new();
+
+        mgr.reconcile_on_startup_with(&guard);
+
+        assert_eq!(
+            guard.probe_calls.load(Ordering::SeqCst),
+            0,
+            "idle startup must not spawn pmset probes when session.json is absent"
+        );
+        assert_eq!(guard.restore_calls.load(Ordering::SeqCst), 0);
+        assert!(mgr.startup_reconciled.load(Ordering::Acquire));
+        assert!(!mgr.is_reconciling());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reconcile_on_startup_serializes_with_end_for_quit_during_dirty_recovery() {
+        use std::sync::mpsc;
+
+        struct BlockingRestoreGuard {
+            entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+            release_rx: Mutex<Option<mpsc::Receiver<()>>>,
+            restore_calls: std::sync::atomic::AtomicUsize,
+        }
+
+        impl SleepGuarding for BlockingRestoreGuard {
+            fn probe_status(&self) -> Result<sleep_guard::PmsetLiveStatus, SleepGuardError> {
+                Ok(sleep_guard::PmsetLiveStatus::default())
+            }
+
+            fn run_command(
+                &self,
+                cmd: PmsetCommand,
+                _lock: &RecoveryLockHandle,
+            ) -> Result<(), SleepGuardError> {
+                if matches!(cmd, PmsetCommand::RestoreSleep) {
+                    self.restore_calls.fetch_add(1, Ordering::SeqCst);
+                    if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                        let _ = rx.recv();
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = Arc::new(AwakeManager::new(dir.path().to_path_buf()));
+        let mut sess = AwakeSession {
+            session_id: "dirty-crash-1".into(),
+            boot_session: "prior-boot".into(),
+            ..AwakeSession::default()
+        };
+        sess.runtime.sleep_disabled_by_us = true;
+        save_state(&awake_dir(dir.path()), &sess).unwrap();
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let guard = Arc::new(BlockingRestoreGuard {
+            entered_tx: Mutex::new(Some(entered_tx)),
+            release_rx: Mutex::new(Some(release_rx)),
+            restore_calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+
+        let mgr_reconcile = Arc::clone(&mgr);
+        let guard_reconcile = Arc::clone(&guard);
+        let reconcile_thread = std::thread::spawn(move || {
+            mgr_reconcile.reconcile_on_startup_with(guard_reconcile.as_ref());
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("reconcile must enter restore_sleep");
+        assert!(
+            mgr.is_reconciling(),
+            "is_reconciling must be true while startup recovery is in flight"
+        );
+
+        let (quit_tx, quit_rx) = mpsc::channel();
+        let mgr_quit = Arc::clone(&mgr);
+        let quit_thread = std::thread::spawn(move || {
+            let outcome = mgr_quit.end_for_quit();
+            let _ = quit_tx.send(outcome);
+        });
+
+        // `end_for_quit` must block behind `lifecycle_lock` until recovery finishes.
+        assert!(
+            quit_rx.recv_timeout(Duration::from_millis(150)).is_err(),
+            "end_for_quit must wait for in-flight startup reconciliation"
+        );
+
+        release_tx.send(()).unwrap();
+        reconcile_thread.join().unwrap();
+        let quit_outcome = quit_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("end_for_quit must complete after reconciliation finishes");
+        quit_thread.join().unwrap();
+
+        assert_eq!(quit_outcome, EndOutcome::Restored);
+        assert_eq!(guard.restore_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(load_state(&awake_dir(dir.path())).unwrap(), None);
+        assert!(!mgr.is_reconciling());
+        assert!(mgr.startup_reconciled.load(Ordering::Acquire));
     }
 }

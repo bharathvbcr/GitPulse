@@ -42,6 +42,7 @@
 //!    its edits through `PostToolUse`.
 
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 const PLUGIN_JSON: &str = include_str!("../../../plugins/waylode/plugin.json");
@@ -404,18 +405,63 @@ fn check_existing_ancestors_no_symlink(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn write_regular_file(path: &Path, contents: &[u8], executable: bool) -> Result<(), String> {
+fn expected_mode_matches(meta: &std::fs::Metadata, executable: bool) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let expected = if executable { 0o755 } else { 0o644 };
+        (meta.permissions().mode() & 0o777) == expected
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (meta, executable);
+        true
+    }
+}
+
+fn read_regular_no_follow(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+/// Atomically writes `contents` to `path` with the requested executable bit,
+/// returning `Ok(true)` if a temp file was written and fsynced or `Ok(false)`
+/// if the existing regular file already matched both permissions and contents.
+fn write_regular_file(path: &Path, contents: &[u8], executable: bool) -> Result<bool, String> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() || meta.is_dir() {
+        if meta.file_type().is_symlink() || meta.is_dir() || !meta.is_file() {
             return Err(format!(
                 "refusing to overwrite non-regular entry at {}",
                 path.display()
             ));
+        }
+        if expected_mode_matches(&meta, executable)
+            && meta.len() == contents.len() as u64
+            && read_regular_no_follow(path).is_ok_and(|existing| existing == contents)
+        {
+            return Ok(false);
         }
     }
     let parent = path
@@ -462,7 +508,7 @@ fn write_regular_file(path: &Path, contents: &[u8], executable: bool) -> Result<
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("could not replace {}: {e}", path.display()));
     }
-    Ok(())
+    Ok(true)
 }
 
 fn rewrite_agy_hooks_for(
@@ -725,6 +771,105 @@ pub(crate) fn resolve_antigravity_config_dir(
     Ok(home.join(".gemini").join("config"))
 }
 
+struct ManagedPluginFile {
+    rel_key: String,
+    path: PathBuf,
+    contents: Vec<u8>,
+    executable: bool,
+}
+
+fn build_producer_marker_body(files: &[ManagedPluginFile]) -> String {
+    let mut hasher = Sha256::new();
+    for file in files {
+        hasher.update(file.rel_key.as_bytes());
+        hasher.update([0u8, u8::from(file.executable)]);
+        hasher.update((file.contents.len() as u64).to_le_bytes());
+        hasher.update(&file.contents);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    format!("{PRODUCER_MARKER_BODY}manifest_sha256={hex}\n")
+}
+
+fn is_non_symlink_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
+}
+
+fn is_synced_bundle_current(
+    plugin_dir: &Path,
+    expected_marker_body: &str,
+    files: &[ManagedPluginFile],
+) -> bool {
+    let marker_path = plugin_dir.join(PRODUCER_MARKER);
+    let Ok(marker_meta) = std::fs::symlink_metadata(&marker_path) else {
+        return false;
+    };
+    if marker_meta.file_type().is_symlink()
+        || !marker_meta.is_file()
+        || !expected_mode_matches(&marker_meta, false)
+        || marker_meta.len() != expected_marker_body.len() as u64
+    {
+        return false;
+    }
+    if !read_regular_no_follow(&marker_path)
+        .is_ok_and(|existing| existing == expected_marker_body.as_bytes())
+    {
+        return false;
+    }
+
+    let bin_dir = plugin_dir.join("bin");
+    let skills_root = plugin_dir.join("skills");
+    if !is_non_symlink_dir(&bin_dir) || !is_non_symlink_dir(&skills_root) {
+        return false;
+    }
+
+    let Ok(existing_skills) = std::fs::read_dir(&skills_root) else {
+        return false;
+    };
+    for entry in existing_skills {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        let keep = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| SKILLS.iter().any(|(skill_name, _)| *skill_name == n));
+        if !keep {
+            return false;
+        }
+    }
+
+    for file in files {
+        let mut cur = file.path.parent();
+        while let Some(dir) = cur {
+            if dir == plugin_dir {
+                break;
+            }
+            if !is_non_symlink_dir(dir) {
+                return false;
+            }
+            cur = dir.parent();
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&file.path) else {
+            return false;
+        };
+        if meta.file_type().is_symlink()
+            || !meta.is_file()
+            || !expected_mode_matches(&meta, file.executable)
+            || meta.len() != file.contents.len() as u64
+        {
+            return false;
+        }
+    }
+
+    true
+}
+
 /// Synchronizes `<gemini_config>/plugins/waylode` deterministically, honoring
 /// `ANTIGRAVITY_HOME` when provided, and removes any legacy managed
 /// `<gemini_config>/plugins/gitpulse` directory marked with `.gitpulse-managed`.
@@ -735,6 +880,16 @@ pub(crate) fn sync_under_home_with(
     mcp_bin: Option<&Path>,
     hook_bin: Option<&Path>,
 ) -> Result<(), String> {
+    sync_under_home_with_write_count(home_root, agy_home, enabled, mcp_bin, hook_bin).map(|_| ())
+}
+
+fn sync_under_home_with_write_count(
+    home_root: Option<&Path>,
+    agy_home: Option<&Path>,
+    enabled: bool,
+    mcp_bin: Option<&Path>,
+    hook_bin: Option<&Path>,
+) -> Result<usize, String> {
     let config_dir = resolve_antigravity_config_dir(home_root, agy_home)?;
     let plugins_dir = config_dir.join("plugins");
     let plugin_dir = plugins_dir.join("waylode");
@@ -743,7 +898,8 @@ pub(crate) fn sync_under_home_with(
     cleanup_legacy_gitpulse_plugin(&plugins_dir);
 
     if !enabled {
-        return remove_managed_plugin(&plugin_dir);
+        remove_managed_plugin(&plugin_dir)?;
+        return Ok(0);
     }
 
     let (Some(mcp_bin), Some(hook_bin)) = (mcp_bin, hook_bin) else {
@@ -764,19 +920,9 @@ pub(crate) fn sync_under_home_with(
         return Err(reason.into());
     }
 
-    let _already_owned = verify_owned_or_absent(&plugin_dir)?;
-    ensure_non_symlink_dir(&config_dir)?;
-    ensure_non_symlink_dir(&plugins_dir)?;
-    ensure_non_symlink_dir(&plugin_dir)?;
-
-    write_regular_file(
-        &plugin_dir.join(PRODUCER_MARKER),
-        PRODUCER_MARKER_BODY.as_bytes(),
-        false,
-    )?;
+    let already_owned = verify_owned_or_absent(&plugin_dir)?;
 
     let bin_dir = plugin_dir.join("bin");
-    ensure_non_symlink_dir(&bin_dir)?;
     let (mcp_wrapper_name, hook_wrapper_name, mcp_rel_cmd) = if cfg!(windows) {
         (
             "waylode-mcp.cmd",
@@ -788,14 +934,6 @@ pub(crate) fn sync_under_home_with(
     };
     let wrapper_mcp = bin_dir.join(mcp_wrapper_name);
     let wrapper_hook = bin_dir.join(hook_wrapper_name);
-    write_regular_file(&wrapper_mcp, build_mcp_wrapper(mcp_bin).as_bytes(), true)?;
-    write_regular_file(&wrapper_hook, build_hook_wrapper(hook_bin).as_bytes(), true)?;
-
-    write_regular_file(
-        &plugin_dir.join("plugin.json"),
-        PLUGIN_JSON.as_bytes(),
-        false,
-    )?;
 
     let mut mcp_json = serde_json::to_string_pretty(&json!({
         "mcpServers": {
@@ -807,7 +945,6 @@ pub(crate) fn sync_under_home_with(
     }))
     .map_err(|e| e.to_string())?;
     mcp_json.push('\n');
-    write_regular_file(&plugin_dir.join("mcp.json"), mcp_json.as_bytes(), false)?;
 
     let mut mcp_config_json = serde_json::to_string_pretty(&json!({
         "mcpServers": {
@@ -818,20 +955,81 @@ pub(crate) fn sync_under_home_with(
     }))
     .map_err(|e| e.to_string())?;
     mcp_config_json.push('\n');
-    write_regular_file(
-        &plugin_dir.join("mcp_config.json"),
-        mcp_config_json.as_bytes(),
-        false,
-    )?;
 
     let rewritten_hooks = rewrite_agy_hooks_for(HOOKS_JSON, &wrapper_hook, cfg!(windows))?;
-    write_regular_file(
-        &plugin_dir.join("hooks.json"),
-        rewritten_hooks.as_bytes(),
-        false,
-    )?;
-
     let skills_root = plugin_dir.join("skills");
+
+    let mut managed_files = Vec::with_capacity(6 + SKILLS.len() + SKILL_SUBFILES.len());
+    managed_files.push(ManagedPluginFile {
+        rel_key: format!("bin/{mcp_wrapper_name}"),
+        path: wrapper_mcp,
+        contents: build_mcp_wrapper(mcp_bin).into_bytes(),
+        executable: true,
+    });
+    managed_files.push(ManagedPluginFile {
+        rel_key: format!("bin/{hook_wrapper_name}"),
+        path: wrapper_hook,
+        contents: build_hook_wrapper(hook_bin).into_bytes(),
+        executable: true,
+    });
+    managed_files.push(ManagedPluginFile {
+        rel_key: "plugin.json".to_owned(),
+        path: plugin_dir.join("plugin.json"),
+        contents: PLUGIN_JSON.as_bytes().to_vec(),
+        executable: false,
+    });
+    managed_files.push(ManagedPluginFile {
+        rel_key: "mcp.json".to_owned(),
+        path: plugin_dir.join("mcp.json"),
+        contents: mcp_json.into_bytes(),
+        executable: false,
+    });
+    managed_files.push(ManagedPluginFile {
+        rel_key: "mcp_config.json".to_owned(),
+        path: plugin_dir.join("mcp_config.json"),
+        contents: mcp_config_json.into_bytes(),
+        executable: false,
+    });
+    managed_files.push(ManagedPluginFile {
+        rel_key: "hooks.json".to_owned(),
+        path: plugin_dir.join("hooks.json"),
+        contents: rewritten_hooks.into_bytes(),
+        executable: false,
+    });
+    for (skill_name, skill_body) in SKILLS {
+        managed_files.push(ManagedPluginFile {
+            rel_key: format!("skills/{skill_name}/SKILL.md"),
+            path: skills_root.join(skill_name).join("SKILL.md"),
+            contents: for_antigravity(skill_name, skill_body).into_bytes(),
+            executable: false,
+        });
+    }
+    for (skill_name, rel_path, contents) in SKILL_SUBFILES {
+        managed_files.push(ManagedPluginFile {
+            rel_key: format!("skills/{skill_name}/{rel_path}"),
+            path: skills_root.join(skill_name).join(rel_path),
+            contents: contents.as_bytes().to_vec(),
+            executable: false,
+        });
+    }
+
+    let expected_marker_body = build_producer_marker_body(&managed_files);
+    if already_owned && is_synced_bundle_current(&plugin_dir, &expected_marker_body, &managed_files)
+    {
+        return Ok(0);
+    }
+
+    ensure_non_symlink_dir(&config_dir)?;
+    ensure_non_symlink_dir(&plugins_dir)?;
+    ensure_non_symlink_dir(&plugin_dir)?;
+
+    let mut writes = 0usize;
+    let marker_path = plugin_dir.join(PRODUCER_MARKER);
+    if !already_owned && write_regular_file(&marker_path, PRODUCER_MARKER_BODY.as_bytes(), false)? {
+        writes += 1;
+    }
+
+    ensure_non_symlink_dir(&bin_dir)?;
     ensure_non_symlink_dir(&skills_root)?;
     // Remove stale managed skill directories left behind by older/renamed versions.
     if let Ok(existing) = std::fs::read_dir(&skills_root) {
@@ -852,27 +1050,23 @@ pub(crate) fn sync_under_home_with(
             }
         }
     }
-    for (skill_name, skill_body) in SKILLS {
-        let skill_dir = skills_root.join(skill_name);
-        ensure_non_symlink_dir(&skill_dir)?;
-        write_regular_file(
-            &skill_dir.join("SKILL.md"),
-            for_antigravity(skill_name, skill_body).as_bytes(),
-            false,
-        )?;
-    }
-    for (skill_name, rel_path, contents) in SKILL_SUBFILES {
-        let skill_dir = skills_root.join(skill_name);
-        let subfile = skill_dir.join(rel_path);
-        if let Some(parent) = subfile.parent() {
-            if parent != skill_dir {
+
+    for file in &managed_files {
+        if let Some(parent) = file.path.parent() {
+            if parent != plugin_dir && parent != bin_dir && parent != skills_root {
                 ensure_non_symlink_dir(parent)?;
             }
         }
-        write_regular_file(&subfile, contents.as_bytes(), false)?;
+        if write_regular_file(&file.path, &file.contents, file.executable)? {
+            writes += 1;
+        }
     }
 
-    Ok(())
+    if write_regular_file(&marker_path, expected_marker_body.as_bytes(), false)? {
+        writes += 1;
+    }
+
+    Ok(writes)
 }
 
 /// Whether Waylode's Antigravity plugin is staged, read without touching the disk's state.
@@ -1670,5 +1864,99 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".waylode-tmp-"))
             .collect();
         assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+    }
+
+    #[test]
+    fn write_regular_file_skips_unchanged_files_and_rewrites_on_content_or_mode_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("script.sh");
+
+        assert!(
+            write_regular_file(&target, b"#!/bin/sh\necho ok\n", true).unwrap(),
+            "initial write must create and fsync the file"
+        );
+        assert!(
+            !write_regular_file(&target, b"#!/bin/sh\necho ok\n", true).unwrap(),
+            "identical content and permissions must skip temp-file write and fsync"
+        );
+        assert!(
+            write_regular_file(&target, b"#!/bin/sh\necho v2\n", true).unwrap(),
+            "changed content must rewrite the file"
+        );
+        #[cfg(unix)]
+        {
+            assert!(
+                write_regular_file(&target, b"#!/bin/sh\necho v2\n", false).unwrap(),
+                "changed permissions must rewrite the file"
+            );
+            assert!(
+                !write_regular_file(&target, b"#!/bin/sh\necho v2\n", false).unwrap(),
+                "matching non-executable permissions must skip rewrite"
+            );
+        }
+    }
+
+    #[test]
+    fn second_sync_with_identical_inputs_performs_zero_writes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let bin_dir = tmp.path().join("bins");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let mcp = make_dummy_bin(&bin_dir, "waylode-mcp");
+        let hook = make_dummy_bin(&bin_dir, "waylode-hook");
+
+        let first_writes =
+            sync_under_home_with_write_count(Some(&home), None, true, Some(&mcp), Some(&hook))
+                .expect("initial sync");
+        assert!(first_writes > 0, "initial sync must stage plugin files");
+
+        let plugin_dir = home.join(".gemini/config/plugins/waylode");
+        let marker = std::fs::read_to_string(plugin_dir.join(PRODUCER_MARKER)).unwrap();
+        assert!(
+            marker.contains("manifest_sha256="),
+            "producer marker must record deterministic manifest digest: {marker}"
+        );
+
+        let second_writes =
+            sync_under_home_with_write_count(Some(&home), None, true, Some(&mcp), Some(&hook))
+                .expect("idempotent second sync");
+        assert_eq!(
+            second_writes, 0,
+            "second sync with identical inputs must perform zero temp-file writes and zero fsyncs"
+        );
+
+        // Moving one helper binary updates only the affected wrapper + marker,
+        // skipping all unchanged skills and manifests.
+        let moved_dir = tmp.path().join("moved-bins");
+        std::fs::create_dir_all(&moved_dir).unwrap();
+        let moved_mcp = make_dummy_bin(&moved_dir, "waylode-mcp");
+        let update_writes = sync_under_home_with_write_count(
+            Some(&home),
+            None,
+            true,
+            Some(&moved_mcp),
+            Some(&hook),
+        )
+        .expect("incremental sync after binary move");
+        assert_eq!(
+            update_writes, 2,
+            "moving waylode-mcp should rewrite only its wrapper and .waylode-managed"
+        );
+
+        // Symlinked managed file is still refused even when .waylode-managed matches.
+        #[cfg(unix)]
+        {
+            let hooks = plugin_dir.join("hooks.json");
+            let decoy = tmp.path().join("decoy.json");
+            std::fs::write(&decoy, "{}").unwrap();
+            std::fs::remove_file(&hooks).unwrap();
+            std::os::unix::fs::symlink(&decoy, &hooks).unwrap();
+            assert!(
+                sync_under_home_with(Some(&home), None, true, Some(&moved_mcp), Some(&hook))
+                    .is_err(),
+                "symlinked managed file must still be refused"
+            );
+        }
     }
 }

@@ -385,19 +385,25 @@ pub fn run() {
                 let terminals = app.state::<terminal::TerminalSessions>().inner().clone();
                 procguard::set_shutdown_hook(move || teardown::run(&terminals));
             }
-            // Run synchronously after single-instance ownership is established
-            // and before hooks/MCP/terminals open, so filename migration never
-            // races live readers or revocations. Dual-read still finds any
-            // record past the cap, so a failure never blocks startup.
-            match repository_trust::persistent_root() {
-                Ok(root) => {
-                    if let Err(error) = repository_trust::migrate_store(&root) {
-                        log::warn!(target: "trust", "repository trust migration failed: {error}", error = error.message());
+            // Run off the main thread once single-instance ownership is
+            // established. `with_store_lock` serializes against live revokes,
+            // and dual-read still finds any record before migration finishes
+            // (or past the cap), so startup never waits on trust store I/O.
+            if let Err(error) = supervisor::spawn_once(
+                "trust-store-migrate",
+                "repository trust migration",
+                || match repository_trust::persistent_root() {
+                    Ok(root) => {
+                        if let Err(error) = repository_trust::migrate_store(&root) {
+                            log::warn!(target: "trust", "repository trust migration failed: {error}", error = error.message());
+                        }
                     }
-                }
-                Err(error) => {
-                    log::warn!(target: "trust", "repository trust migration skipped: {error}", error = error.message());
-                }
+                    Err(error) => {
+                        log::warn!(target: "trust", "repository trust migration skipped: {error}", error = error.message());
+                    }
+                },
+            ) {
+                log::warn!(target: "trust", "repository trust migration did not start: {error}");
             }
             // The cleaner and launch-at-login agents each record one fixed
             // executable path, rewritten only on a Settings save. Compare them
@@ -570,7 +576,13 @@ pub fn run() {
                 log::warn!(target: "leases", "build lease links not installed: could not start: {error}");
             }
             alerts::bridge::apply(tool_config::session_alerts().hook_bridge);
-            workbench::agy_plugin::apply_from_settings();
+            if let Err(error) = supervisor::spawn_once(
+                "agy-plugin-sync",
+                "antigravity plugin sync",
+                workbench::agy_plugin::apply_from_settings,
+            ) {
+                log::warn!(target: "workbench", "Antigravity plugin sync did not start: {error}");
+            }
             if !mods::is_safe_mode() {
                 if let Ok(root) = mods::mods_root_dir() {
                     if let Ok(w) = mods::watcher::ModWatcher::start(app.handle().clone(), &root) {
