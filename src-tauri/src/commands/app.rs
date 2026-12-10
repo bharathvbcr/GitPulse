@@ -597,6 +597,59 @@ pub async fn cmd_review_gate_save(repo_path: String, enabled: bool) -> Result<()
     .await
 }
 
+fn resolve_optional_common_dir(
+    repo_path: Option<&str>,
+    repo_common_dir: Option<&str>,
+) -> Result<Option<String>, CommandError> {
+    if let Some(dir) = repo_common_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(Some(dir.to_string()));
+    }
+    let Some(path) = repo_path.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let canon = crate::engine::git_cli::validate_repo(path)?;
+    let common = crate::engine::git_cli::resolve_git_common_dir(&canon)?;
+    let common_str = common
+        .to_str()
+        .ok_or_else(|| CommandError::from("repository common Git directory is not valid UTF-8"))?;
+    Ok(Some(common_str.to_string()))
+}
+
+/// Returns the global default and per-repository turn checkpoint capture policy.
+#[tauri::command(async)]
+pub async fn cmd_turn_checkpoint_policy(
+    repo_path: Option<String>,
+) -> Result<crate::tool_config::TurnCheckpointPolicyView, IpcError> {
+    off_thread(move || {
+        let common_dir = resolve_optional_common_dir(repo_path.as_deref(), None)?;
+        Ok(crate::tool_config::turn_checkpoint_policy_view(common_dir))
+    })
+    .await
+}
+
+/// Saves the global default and/or a per-repository turn checkpoint capture policy.
+#[tauri::command(async)]
+pub async fn cmd_turn_checkpoint_policy_save(
+    default_enabled: Option<bool>,
+    repo_path: Option<String>,
+    repo_common_dir: Option<String>,
+    repo_enabled: Option<bool>,
+    clear_repo_override: Option<bool>,
+) -> Result<crate::tool_config::TurnCheckpointPolicyView, IpcError> {
+    off_thread(move || {
+        let common_dir =
+            resolve_optional_common_dir(repo_path.as_deref(), repo_common_dir.as_deref())?;
+        crate::tool_config::save_turn_checkpoint_policy(
+            default_enabled,
+            common_dir.as_deref(),
+            repo_enabled,
+            clear_repo_override.unwrap_or(false),
+        )
+        .map_err(CommandError::from)
+    })
+    .await
+}
+
 /// The features turned off in Settings → Features (`tools.json` `features`).
 #[tauri::command(async)]
 pub async fn cmd_features() -> Result<crate::tool_config::FeaturesView, IpcError> {

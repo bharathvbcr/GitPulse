@@ -2,6 +2,8 @@
  * IPC helpers and pure formatters for `refs/gitpulse/turns/` checkpoint browsing.
  */
 import { invoke } from "../ipc/invoke";
+import type { Guarded } from "../ipc/policy";
+import type { OpSnapshotList, OpUndoOutcome, OpUndoPlan } from "../ops/model";
 
 /** Mirrors `Omissions` in src-tauri/src/engine/turn_checkpoint.rs: what a checkpoint left out. */
 export interface Omissions {
@@ -67,6 +69,34 @@ export interface TurnCheckpointRestore {
   forced: boolean;
 }
 
+export interface TurnCheckpointFilesRestore extends TurnCheckpointRestore {
+  restored_paths: string[];
+}
+
+export interface TurnCheckpointPolicyView {
+  default_enabled: boolean;
+  repos: Record<string, boolean>;
+  repo_common_dir: string | null;
+  repo_override: boolean | null;
+  effective_enabled: boolean;
+}
+
+export interface SaveTurnCheckpointPolicyInput {
+  defaultEnabled?: boolean | null;
+  repoPath?: string | null;
+  repoCommonDir?: string | null;
+  repoEnabled?: boolean | null;
+  clearRepoOverride?: boolean;
+}
+
+export interface TurnSessionGroup {
+  key: string;
+  sessionId: string | null;
+  label: string;
+  dayLabel: string;
+  entries: TurnCheckpointSummary[];
+}
+
 export async function listTurnCheckpoints(
   repoPath: string,
   limit = 50,
@@ -92,6 +122,72 @@ export async function restoreTurnCheckpoint(
     worktreePath: options.worktreePath ?? null,
     checkpointRef,
     force: options.force ?? false,
+  });
+}
+
+export async function restoreTurnCheckpointFiles(
+  repoPath: string,
+  checkpointRef: string,
+  paths: readonly string[],
+  options: { worktreePath?: string | null; force?: boolean } = {},
+): Promise<TurnCheckpointFilesRestore> {
+  return invoke<TurnCheckpointFilesRestore>("cmd_restore_turn_checkpoint_files", {
+    repoPath,
+    worktreePath: options.worktreePath ?? null,
+    checkpointRef,
+    paths: [...paths],
+    force: options.force ?? false,
+  });
+}
+
+export async function getTurnCheckpointPolicy(
+  repoPath: string | null = null,
+): Promise<TurnCheckpointPolicyView> {
+  return invoke<TurnCheckpointPolicyView>("cmd_turn_checkpoint_policy", {
+    repoPath,
+  });
+}
+
+export async function saveTurnCheckpointPolicy(
+  input: SaveTurnCheckpointPolicyInput,
+): Promise<TurnCheckpointPolicyView> {
+  return invoke<TurnCheckpointPolicyView>("cmd_turn_checkpoint_policy_save", {
+    defaultEnabled: input.defaultEnabled ?? null,
+    repoPath: input.repoPath ?? null,
+    repoCommonDir: input.repoCommonDir ?? null,
+    repoEnabled: input.repoEnabled ?? null,
+    clearRepoOverride: input.clearRepoOverride ?? false,
+  });
+}
+
+/**
+ * Undoes a pre-restore op snapshot recorded by a full or selective checkpoint
+ * restore via `cmd_list_op_snapshots` and `cmd_undo_op_snapshot`.
+ */
+export async function undoTurnCheckpointRestore(
+  repoPath: string,
+  seq: number,
+  confirmDirty = true,
+): Promise<Guarded<OpUndoOutcome>> {
+  const list = await invoke<OpSnapshotList>("cmd_list_op_snapshots", {
+    repoPath,
+    limit: 50,
+  });
+  const snap = list.entries.find((entry) => entry.seq === seq);
+  if (!snap) {
+    throw new Error(`Op snapshot #${seq} is no longer available.`);
+  }
+  const plan: OpUndoPlan = {
+    seq: snap.seq,
+    expected_refs: snap.refs.map((r) => ({
+      refname: r.refname,
+      expected_oid: r.current_oid,
+    })),
+    confirm_dirty: confirmDirty,
+  };
+  return invoke<Guarded<OpUndoOutcome>>("cmd_undo_op_snapshot", {
+    repoPath,
+    plan,
   });
 }
 
@@ -174,3 +270,85 @@ export function formatRelativeTurnTime(
   const days = Math.floor(hours / 24);
   return `${days}d ago`;
 }
+
+function formatDayBucket(epochSeconds: number, nowSeconds: number): string {
+  if (!Number.isFinite(epochSeconds) || epochSeconds <= 0) return "";
+  const nowDate = new Date(nowSeconds * 1000);
+  const entryDate = new Date(epochSeconds * 1000);
+  const startOfNow = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate()).getTime();
+  const startOfEntry = new Date(
+    entryDate.getFullYear(),
+    entryDate.getMonth(),
+    entryDate.getDate(),
+  ).getTime();
+  const dayDiff = Math.round((startOfNow - startOfEntry) / 86_400_000);
+  if (dayDiff === 0) return "Today";
+  if (dayDiff === 1) return "Yesterday";
+  return entryDate.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+}
+
+/**
+ * Groups turn checkpoints by `session_id` while preserving the order of first
+ * appearance (newest first).
+ */
+export function groupTurnsBySession(
+  entries: readonly TurnCheckpointSummary[],
+  nowSeconds = Math.floor(Date.now() / 1000),
+): TurnSessionGroup[] {
+  const groups = new Map<string, TurnSessionGroup>();
+  for (const entry of entries) {
+    const sid = entry.session_id?.trim() || null;
+    const key = sid ? `session:${sid}` : "session:__unassigned__";
+    let group = groups.get(key);
+    if (!group) {
+      const label = sid ? `Session ${sid.slice(0, 8)}` : "Unassigned session";
+      const dayLabel = formatDayBucket(entry.created_at, nowSeconds);
+      group = {
+        key,
+        sessionId: sid,
+        label,
+        dayLabel,
+        entries: [],
+      };
+      groups.set(key, group);
+    }
+    group.entries.push(entry);
+  }
+  return Array.from(groups.values());
+}
+
+/** Extracts a readable repository name from a canonical common `.git` path. */
+export function repoDisplayNameFromCommonDir(commonDir: string): string {
+  const normalized = commonDir.replace(/\\/g, "/").replace(/\/+$/, "");
+  const parts = normalized.split("/").filter(Boolean);
+  if (parts.length === 0) return commonDir;
+  const last = parts[parts.length - 1];
+  if (last === ".git" && parts.length >= 2) {
+    return parts[parts.length - 2];
+  }
+  return last.replace(/\.git$/, "") || last;
+}
+
+/** Computes the next selected turn index for keyboard navigation in the drawer. */
+export function nextTurnIndexForKey(
+  currentIndex: number,
+  total: number,
+  key: string,
+): number | null {
+  if (total <= 0) return null;
+  switch (key) {
+    case "ArrowDown":
+    case "j":
+      return currentIndex < 0 ? 0 : Math.min(total - 1, currentIndex + 1);
+    case "ArrowUp":
+    case "k":
+      return currentIndex <= 0 ? 0 : currentIndex - 1;
+    case "Home":
+      return 0;
+    case "End":
+      return total - 1;
+    default:
+      return null;
+  }
+}
+

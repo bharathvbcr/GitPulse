@@ -11,9 +11,16 @@ import {
   filterTurnCheckpoints,
   formatOmissionSummary,
   formatRelativeTurnTime,
+  getTurnCheckpointPolicy,
+  groupTurnsBySession,
   listTurnCheckpoints,
+  nextTurnIndexForKey,
+  repoDisplayNameFromCommonDir,
   restoreTurnCheckpoint,
+  restoreTurnCheckpointFiles,
+  saveTurnCheckpointPolicy,
   totalOmittedFiles,
+  undoTurnCheckpointRestore,
   type Omissions,
   type TurnCheckpointSummary,
 } from "./turnCheckpoints";
@@ -132,5 +139,115 @@ describe("turnCheckpoints helpers", () => {
     expect(formatRelativeTurnTime(now - 300, now)).toBe("5m ago");
     expect(formatRelativeTurnTime(now - 7_200, now)).toBe("2h ago");
     expect(formatRelativeTurnTime(now - 172_800, now)).toBe("2d ago");
+  });
+
+  it("calls policy, selective file restore, and undo commands with exact parameter names", async () => {
+    invoke.mockReset();
+    invoke.mockResolvedValueOnce({ default_enabled: false, repos: {}, repo_common_dir: null, repo_override: null, effective_enabled: false });
+    invoke.mockResolvedValueOnce({ default_enabled: true, repos: { "/tmp/repo/.git": false }, repo_common_dir: "/tmp/repo/.git", repo_override: false, effective_enabled: false });
+    invoke.mockResolvedValueOnce({ restored_paths: ["src/a.ts"], op_snapshot_seq: 9 });
+    invoke.mockResolvedValueOnce({
+      entries: [
+        {
+          seq: 9,
+          op_ref: "refs/gitpulse/ops/9",
+          snapshot_oid: "abc",
+          created_at: 1,
+          command: "turn_checkpoint.restore_files",
+          head_ref: "refs/heads/main",
+          head_oid: "111",
+          stash_oid: null,
+          refs: [{ refname: "refs/heads/main", current_oid: "111", saved_oid: "111" }],
+        },
+      ],
+      total: 1,
+      truncated: false,
+    });
+    invoke.mockResolvedValueOnce({ policy: {}, output: { seq: 9, restored_refs: 1 } });
+
+    await getTurnCheckpointPolicy("/tmp/repo");
+    await saveTurnCheckpointPolicy({
+      defaultEnabled: true,
+      repoPath: "/tmp/repo",
+      repoEnabled: false,
+    });
+    await restoreTurnCheckpointFiles(
+      "/tmp/repo",
+      "refs/gitpulse/turns/key/001",
+      ["src/a.ts"],
+      { force: true },
+    );
+    await undoTurnCheckpointRestore("/tmp/repo", 9);
+
+    expect(invoke.mock.calls).toEqual([
+      ["cmd_turn_checkpoint_policy", { repoPath: "/tmp/repo" }],
+      [
+        "cmd_turn_checkpoint_policy_save",
+        {
+          defaultEnabled: true,
+          repoPath: "/tmp/repo",
+          repoCommonDir: null,
+          repoEnabled: false,
+          clearRepoOverride: false,
+        },
+      ],
+      [
+        "cmd_restore_turn_checkpoint_files",
+        {
+          repoPath: "/tmp/repo",
+          worktreePath: null,
+          checkpointRef: "refs/gitpulse/turns/key/001",
+          paths: ["src/a.ts"],
+          force: true,
+        },
+      ],
+      ["cmd_list_op_snapshots", { repoPath: "/tmp/repo", limit: 50 }],
+      [
+        "cmd_undo_op_snapshot",
+        {
+          repoPath: "/tmp/repo",
+          plan: {
+            seq: 9,
+            expected_refs: [{ refname: "refs/heads/main", expected_oid: "111" }],
+            confirm_dirty: true,
+          },
+        },
+      ],
+    ]);
+  });
+
+  it("groups turns by session preserving newest-first order", () => {
+    const now = Math.floor(new Date(2026, 11, 9, 15, 0, 0).getTime() / 1000);
+    const yesterday = Math.floor(new Date(2026, 11, 8, 15, 0, 0).getTime() / 1000);
+    const turns = [
+      sampleTurn({ id: "t-1", session_id: "a4f91c2e-1", created_at: now - 600 }),
+      sampleTurn({ id: "t-2", session_id: "a4f91c2e-1", created_at: now - 1200 }),
+      sampleTurn({ id: "t-3", session_id: "7b20e19d-2", created_at: yesterday }),
+      sampleTurn({ id: "t-4", session_id: null, created_at: yesterday }),
+    ];
+    const groups = groupTurnsBySession(turns, now);
+    expect(groups.map((g) => ({ label: g.label, day: g.dayLabel, ids: g.entries.map((e) => e.id) }))).toEqual([
+      { label: "Session a4f91c2e", day: "Today", ids: ["t-1", "t-2"] },
+      { label: "Session 7b20e19d", day: "Yesterday", ids: ["t-3"] },
+      { label: "Unassigned session", day: "Yesterday", ids: ["t-4"] },
+    ]);
+  });
+
+  it("extracts readable repository display names from canonical common dirs", () => {
+    expect(repoDisplayNameFromCommonDir("/Users/dev/waylode/.git")).toBe("waylode");
+    expect(repoDisplayNameFromCommonDir("/Users/dev/monorepo.git/")).toBe("monorepo");
+    expect(repoDisplayNameFromCommonDir("C:\\repos\\service\\.git")).toBe("service");
+  });
+
+  it("computes keyboard navigation indices cleanly", () => {
+    expect(nextTurnIndexForKey(0, 4, "ArrowDown")).toBe(1);
+    expect(nextTurnIndexForKey(3, 4, "ArrowDown")).toBe(3);
+    expect(nextTurnIndexForKey(2, 4, "j")).toBe(3);
+    expect(nextTurnIndexForKey(2, 4, "ArrowUp")).toBe(1);
+    expect(nextTurnIndexForKey(0, 4, "k")).toBe(0);
+    expect(nextTurnIndexForKey(2, 4, "Home")).toBe(0);
+    expect(nextTurnIndexForKey(1, 4, "End")).toBe(3);
+    expect(nextTurnIndexForKey(1, 4, "Enter")).toBeNull();
+    expect(nextTurnIndexForKey(-1, 0, "ArrowDown")).toBeNull();
   });
 });
