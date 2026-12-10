@@ -1,12 +1,33 @@
 (function () {
-  // Blocking theme boot: mirrors src/lib/stores/themeStore.ts (key
-  // "gitpulse_theme_preference", values light | dark | system-default) so the
+  // Blocking theme boot: mirrors src/lib/stores/interfaceStore.ts (key
+  // "gitpulse_interface_prefs".themePreference, with fallback to legacy
+  // "gitpulse_theme_preference", values light | dark | system) so the
   // resolved class is on <html> before first paint. The store stays the
   // runtime owner; this only prevents the launch flash. The boot plate in
   // index.html reads that class, so it is theme-correct from the first frame.
   var root = document.documentElement;
   try {
-    var pref = localStorage.getItem("gitpulse_theme_preference");
+    var pref = null;
+    var rawPrefs = localStorage.getItem("gitpulse_interface_prefs");
+    if (rawPrefs) {
+      try {
+        var parsedPrefs = JSON.parse(rawPrefs);
+        if (
+          parsedPrefs &&
+          typeof parsedPrefs === "object" &&
+          (parsedPrefs.themePreference === "light" ||
+            parsedPrefs.themePreference === "dark" ||
+            parsedPrefs.themePreference === "system")
+        ) {
+          pref = parsedPrefs.themePreference;
+        }
+      } catch (e) {
+        /* fall back to legacy key below */
+      }
+    }
+    if (pref === null) {
+      pref = localStorage.getItem("gitpulse_theme_preference");
+    }
     var dark =
       pref === "dark" ||
       (pref !== "light" && !(window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches));

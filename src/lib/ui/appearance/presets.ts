@@ -17,6 +17,7 @@ import type { BackdropId } from "./backdrops";
 import { THEME_SCHEMA_ID, validateTheme, type GitPulseTheme } from "./themeSchema";
 import { APPEARANCE_DEFAULTS, type AppearancePrefs } from "./apply";
 import { themeToPatch } from "./themeFile";
+import { withThemeForAppearance } from "./validate";
 
 export interface ThemePreset {
   readonly id: string;
@@ -341,11 +342,7 @@ export function themeSelectionPatch(
 ): Partial<AppearancePrefs> {
   return {
     customTheme: theme,
-    customThemeByAppearance: {
-      dark: current?.customThemeByAppearance?.dark ?? null,
-      light: current?.customThemeByAppearance?.light ?? null,
-      [theme.appearance]: theme,
-    },
+    customThemeByAppearance: withThemeForAppearance(theme, current?.customThemeByAppearance),
     customAccent: "",
     accent: DEFAULT_ACCENT,
     ...(theme.shape === undefined ? {} : { radiusScale: theme.shape.radiusScale }),

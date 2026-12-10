@@ -52,7 +52,7 @@ import {
 import { setUserTransparencyReduced } from "../transparencyPreference";
 import { DEFAULT_MONO_STACK, DEFAULT_UI_STACK, fontStack, normalizeFamily } from "./fonts";
 import { derivedPalette, measureFloor } from "./materialModel";
-import { ANSI_COLOR_KEYS, RADIUS_SCALE_RANGE, THEME_SYNTAX_KEYS, validateTheme, type AnsiColorKey, type GitPulseTheme } from "./themeSchema";
+import { ANSI_COLOR_KEYS, RADIUS_SCALE_RANGE, THEME_SYNTAX_KEYS, type AnsiColorKey, type GitPulseTheme } from "./themeSchema";
 import { backdropCssValue, builtinBackdropUrl, isBackdropId, isBuiltinBackdrop, type BackdropId } from "./backdrops";
 import {
   DEFAULT_BRAND_LOGO_PALETTE,
@@ -64,11 +64,29 @@ import {
   type BrandLogoStyle,
 } from "./brandLogo";
 import { readSavedThemes } from "./savedThemes";
+import {
+  FLOAT_BLUR_MAX,
+  FLOAT_BLUR_SHIPPED,
+  SHIPPED_RADIUS_SCALE,
+  WALLPAPER_INTENSITY_RANGE,
+  clampFloatBlur,
+  clampRadiusScale,
+  clampWallpaperIntensity,
+  isFieldLevel,
+  normalizeCustomThemeSlots,
+  resolveActiveCustomTheme,
+  sanitizeMaterialIntensity,
+  type FieldLevel,
+} from "./validate";
 
-export type FieldLevel = "off" | "subtle" | "vivid";
-export function isFieldLevel(value: unknown): value is FieldLevel {
-  return value === "off" || value === "subtle" || value === "vivid";
-}
+export {
+  FLOAT_BLUR_MAX,
+  FLOAT_BLUR_SHIPPED,
+  SHIPPED_RADIUS_SCALE,
+  WALLPAPER_INTENSITY_RANGE,
+  isFieldLevel,
+  type FieldLevel,
+};
 
 /** The part of the interface preferences this module reads. */
 export interface AppearancePrefs {
@@ -120,12 +138,6 @@ export interface AppearancePrefs {
   /** Brand mark palette and `--brand-gradient` selection. */
   readonly logoPalette: BrandLogoPalette;
 }
-
-export const FLOAT_BLUR_SHIPPED = 34;
-/** The wallpaper intensity slider's range. Never above 1: intensity only fades. */
-export const WALLPAPER_INTENSITY_RANGE = { min: 0.1, max: 1 } as const;
-export const FLOAT_BLUR_MAX = 40;
-export const SHIPPED_RADIUS_SCALE = 1;
 
 export const APPEARANCE_DEFAULTS: AppearancePrefs = {
   accent: DEFAULT_ACCENT,
@@ -196,63 +208,31 @@ function finite(value: unknown, fallback: number): number {
   return typeof value === "number" && Number.isFinite(value) ? value : fallback;
 }
 
-/** A stored theme is untrusted input like an imported one: it goes through the validator again. */
-function readTheme(value: unknown): GitPulseTheme | null {
-  if (value === null || value === undefined) return null;
-  const checked = validateTheme(value);
-  return checked.ok ? checked.theme : null;
-}
-
-/** A stored intensity: the per-appearance pair, or the single number older builds wrote (it seeds both). */
-function readIntensity(value: unknown): Readonly<Record<Appearance, number>> {
-  if (typeof value === "object" && value !== null) {
-    const pair = value as Readonly<Record<string, unknown>>;
-    return { light: clamp(finite(pair.light, 0), 0, 1), dark: clamp(finite(pair.dark, 0), 0, 1) };
-  }
-  const single = clamp(finite(value, 0), 0, 1);
-  return { light: single, dark: single };
-}
-
 /** Reads stored appearance preferences; anything unrecognised becomes its default. */
 export function sanitizeAppearance(raw: Readonly<Record<string, unknown>>): AppearancePrefs {
   const custom = typeof raw.customAccent === "string" ? parseHex(raw.customAccent) : null;
   const fontUi = normalizeFamily(raw.fontUi);
   const fontMono = normalizeFamily(raw.fontMono);
-  const singleTheme = readTheme(raw.customTheme);
-  const rawByApp =
-    typeof raw.customThemeByAppearance === "object" && raw.customThemeByAppearance !== null
-      ? (raw.customThemeByAppearance as Readonly<Record<string, unknown>>)
-      : {};
-  const darkTheme = readTheme(rawByApp.dark);
-  const lightTheme = readTheme(rawByApp.light);
-  const customThemeByAppearance: Record<Appearance, GitPulseTheme | null> = {
-    dark: darkTheme?.appearance === "dark" ? darkTheme : singleTheme?.appearance === "dark" ? singleTheme : null,
-    light: lightTheme?.appearance === "light" ? lightTheme : singleTheme?.appearance === "light" ? singleTheme : null,
-  };
+  const { customTheme, customThemeByAppearance } = normalizeCustomThemeSlots(
+    raw.customTheme,
+    raw.customThemeByAppearance,
+  );
   return {
     accent: isAccentId(raw.accent) ? raw.accent : APPEARANCE_DEFAULTS.accent,
     customAccent: custom ? formatHex(custom) : "",
-    customTheme: singleTheme,
+    customTheme,
     customThemeByAppearance,
     fontUi: fontUi ?? "",
     fontMono: fontMono ?? "",
     density: isDensity(raw.density) ? raw.density : APPEARANCE_DEFAULTS.density,
-    radiusScale: clamp(
-      finite(raw.radiusScale, SHIPPED_RADIUS_SCALE),
-      RADIUS_SCALE_RANGE.min,
-      RADIUS_SCALE_RANGE.max,
-    ),
-    materialIntensity: readIntensity(raw.materialIntensity),
-    floatBlur: Math.round(clamp(finite(raw.floatBlur, FLOAT_BLUR_SHIPPED), 0, FLOAT_BLUR_MAX)),
+    radiusScale: clampRadiusScale(raw.radiusScale, SHIPPED_RADIUS_SCALE),
+    materialIntensity: sanitizeMaterialIntensity(raw.materialIntensity),
+    floatBlur: clampFloatBlur(raw.floatBlur, FLOAT_BLUR_SHIPPED),
     fieldLevel: isFieldLevel(raw.fieldLevel) ? raw.fieldLevel : APPEARANCE_DEFAULTS.fieldLevel,
     fieldHue: normalizeHue(finite(raw.fieldHue, 0)),
     reduceTransparency: raw.reduceTransparency === true,
     backdrop: isBackdropId(raw.backdrop) ? raw.backdrop : APPEARANCE_DEFAULTS.backdrop,
-    wallpaperIntensity: clamp(
-      finite(raw.wallpaperIntensity, APPEARANCE_DEFAULTS.wallpaperIntensity),
-      WALLPAPER_INTENSITY_RANGE.min,
-      WALLPAPER_INTENSITY_RANGE.max,
-    ),
+    wallpaperIntensity: clampWallpaperIntensity(raw.wallpaperIntensity, APPEARANCE_DEFAULTS.wallpaperIntensity),
     wallpaperMotion: raw.wallpaperMotion === true,
     savedThemes: readSavedThemes(raw.savedThemes),
     logoStyle: isBrandLogoStyle(raw.logoStyle) ? raw.logoStyle : APPEARANCE_DEFAULTS.logoStyle,
@@ -449,15 +429,8 @@ export function planAppearance(prefs: AppearancePrefs, context: AppearanceContex
   // Palette and accent. Resolve per-appearance custom theme first, falling back to
   // single-slot `customTheme` and then to the highest-priority enabled Mod theme
   // for this appearance.
-  const pairSlot = prefs.customThemeByAppearance?.[theme] ?? null;
   const fallbackSingle = prefs.customTheme;
-  const modTheme = [...(context.modThemes ?? [])].reverse().find((t) => t.appearance === theme) ?? null;
-  const customTheme =
-    pairSlot && pairSlot.appearance === theme
-      ? pairSlot
-      : fallbackSingle !== null && fallbackSingle.appearance === theme
-        ? fallbackSingle
-        : modTheme;
+  const customTheme = resolveActiveCustomTheme(prefs, theme, context.modThemes);
   const themeActive = customTheme !== null && customTheme.appearance === theme;
   if (customTheme === null && fallbackSingle !== null && fallbackSingle.appearance !== theme) {
     notes.push({

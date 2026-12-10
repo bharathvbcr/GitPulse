@@ -46,7 +46,7 @@ Configure visual appearance in **Settings → Appearance** (see [macOS appearanc
 
 In **Settings → Profiles & Sync**, export or import:
 
-- **UI Profiles (`waylode-profile/1`)**: portable JSON snapshots of your allow-listed appearance, layout, keybinding overrides, and `disabledFeatures` settings.
+- **UI Profiles (`waylode-profile/2`)**: structured JSON snapshots organized into `appearance`, `themes`, `layout`, `keymap`, and `disabledFeatures` sections, capturing your full workspace appearance (including light/dark/system mode, material, blur, field, built-in backdrop, logo, and custom/saved themes), layout geometry (sidebar width/collapse, panel modes, pane heights, view order), keybinding overrides, and `disabledFeatures`. Custom raster wallpapers (`backdrop: "custom"`) stay in local IndexedDB and are never exported or imported. Legacy `waylode-profile/1` documents are automatically upgraded in memory on import; note that this is a one-way schema version bump and older Waylode builds will reject `waylode-profile/2` files.
 - **Tool Settings (`waylode-tools-export/1`)**: portable `tools.json` settings (secrets and protection modes are never exported or imported).
 
 ## More Coming Soon
