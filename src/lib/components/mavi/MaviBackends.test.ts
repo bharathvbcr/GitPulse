@@ -64,7 +64,7 @@ describe("Mavi multi-backend UI", () => {
     const codexHtml = render(MaviNewThread, {
       props: {
         initialAgent: "codex",
-        onCreated: () => {},
+        onStarted: () => {},
       },
     }).body;
     expect(codexHtml).toContain('data-testid="mavi-start-mode-pill"');
@@ -74,7 +74,7 @@ describe("Mavi multi-backend UI", () => {
     const acpHtml = render(MaviNewThread, {
       props: {
         initialAgent: "acp:opencode",
-        onCreated: () => {},
+        onStarted: () => {},
       },
     }).body;
     expect(acpHtml).toContain('data-testid="mavi-start-mode-pill"');
@@ -84,7 +84,7 @@ describe("Mavi multi-backend UI", () => {
     const agyHtml = render(MaviNewThread, {
       props: {
         initialAgent: "agy",
-        onCreated: () => {},
+        onStarted: () => {},
       },
     }).body;
     expect(agyHtml).not.toContain('data-testid="mavi-start-mode-pill"');
@@ -104,8 +104,7 @@ describe("Mavi multi-backend UI", () => {
     };
     const html = render(MaviRail, {
       props: {
-        activeKey: "x",
-        onSelect: () => {},
+        onOpen: () => {},
         onNew: () => {},
       },
     }).body;
@@ -117,6 +116,7 @@ describe("Mavi multi-backend UI", () => {
   });
 
   it("shows the active backend badge in MaviPane header and disables live mode switching for non-Claude threads", () => {
+    const noop = () => {};
     const codexRec = makeRecord("x", "codex", { title: "Codex refactor" });
     maviStore.records = [codexRec];
     maviStore.summaries = { "mavi-x": makeSummary("mavi-x", "codex") };
@@ -128,9 +128,16 @@ describe("Mavi multi-backend UI", () => {
         paneId: "p1",
         threadKey: "x",
         focused: true,
-        canClose: false,
-        canSplit: true,
-        showCustomize: false,
+        paneCount: 1,
+        onFocus: noop,
+        onSplit: noop,
+        onClose: noop,
+        onShowChanges: noop,
+        onToggleChanges: noop,
+        onShowFile: noop,
+        onShowTurn: noop,
+        onOpenCustomize: noop,
+        onRequestEnd: noop,
       },
     }).body;
     expect(codexPane).toContain('data-testid="mavi-header-backend"');
@@ -149,9 +156,16 @@ describe("Mavi multi-backend UI", () => {
         paneId: "p1",
         threadKey: "c",
         focused: true,
-        canClose: false,
-        canSplit: true,
-        showCustomize: false,
+        paneCount: 1,
+        onFocus: noop,
+        onSplit: noop,
+        onClose: noop,
+        onShowChanges: noop,
+        onToggleChanges: noop,
+        onShowFile: noop,
+        onShowTurn: noop,
+        onOpenCustomize: noop,
+        onRequestEnd: noop,
       },
     }).body;
     expect(claudePane).toContain('data-testid="mavi-header-backend"');
