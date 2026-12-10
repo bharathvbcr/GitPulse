@@ -468,20 +468,16 @@ jobs:
       - name: Build Tauri Desktop Application
         id: tauri
         uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
-          # No updater plugin is configured in tauri.conf.json, so there is no
-          # latest.json to publish. v1 renamed the v0 updater-json input; the
-          # old key is ignored and the default (true) would upload an updater
-          # manifest the moment the plugin appears, without anyone deciding to.
-          #
-          # Still accurate as of the opt-in release check (src-tauri/src/updates):
-          # that feature only compares published tags via `git ls-remote` and
-          # links the user to the release page. It downloads nothing and installs
-          # nothing, so it needs neither signed update artifacts nor a manifest.
-          # Flipping this to true requires adding tauri-plugin-updater AND a
-          # signing keypair (TAURI_SIGNING_PRIVATE_KEY) first.
-          uploadUpdaterJson: false
-          uploadUpdaterSignatures: false
+          # tauri-plugin-updater is configured in src-tauri/tauri.conf.json.
+          # Signing keys (TAURI_SIGNING_PRIVATE_KEY) produce .sig files alongside
+          # updater bundles; channel-specific manifests (latest.json / beta.json)
+          # are generated and verified during release finalization.
+          uploadUpdaterJson: true
+          uploadUpdaterSignatures: true
           # `--` hands the rest to cargo: the shipping build resolves exactly
           # the committed Cargo.lock, not whatever it would resolve today.
           args: ${{ matrix.args }} ${{ steps.bundle_args.outputs.args }} -- --locked
@@ -518,7 +514,14 @@ jobs:
           for (const src of installers) {
             fs.copyFileSync(src, path.join(outDir, path.basename(src)));
           }
+          const sigDir = path.join(process.env.RUNNER_TEMP, "updater-signatures");
+          fs.mkdirSync(sigDir, { recursive: true });
+          const sigs = paths.filter((p) => typeof p === "string" && p.endsWith(".sig"));
+          for (const src of sigs) {
+            fs.copyFileSync(src, path.join(sigDir, path.basename(src)));
+          }
           console.log("Staged installers:", fs.readdirSync(outDir).sort().join(", "));
+          console.log("Staged updater signatures:", fs.readdirSync(sigDir).sort().join(", ") || "(none)");
           NODE
 
       - name: Upload Built Installers Artifact
@@ -533,6 +536,14 @@ jobs:
           # are not repeated (checked on a stand-in workflow with this needs
           # graph, run 47701378742). Once the artifacts expire, the builds
           # have to be re-run as well.
+          retention-days: 7
+
+      - name: Upload Updater Signatures Artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: updater-signatures-${{ matrix.platform }}
+          path: ${{ runner.temp }}/updater-signatures
+          if-no-files-found: ignore
           retention-days: 7
 
   # macOS is built as three jobs, not as a leg of the matrix above. One job
@@ -864,6 +875,9 @@ jobs:
       # compiles nothing and needs no dist/. The extra arguments are the bundle
       # targets for this version (see "Bundle Targets For This Version").
       - name: Bundle Without Compiling
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           set -euo pipefail
           read -r -a extra <<< "$(node scripts/check-release-assets.mjs --bundle-args macos-latest)"
@@ -896,7 +910,14 @@ jobs:
             stdio: "inherit",
             env: { ...process.env, COPYFILE_DISABLE: "1" },
           });
+          const sigDir = path.join(process.env.RUNNER_TEMP, "updater-signatures");
+          fs.mkdirSync(sigDir, { recursive: true });
+          const bundleSig = path.join(macosBundleDir, "Waylode.app.tar.gz.sig");
+          if (fs.existsSync(bundleSig)) {
+            fs.copyFileSync(bundleSig, path.join(sigDir, `Waylode_${version}_universal.app.tar.gz.sig`));
+          }
           console.log("Staged installers:", fs.readdirSync(outDir).sort().join(", "));
+          console.log("Staged updater signatures:", fs.readdirSync(sigDir).sort().join(", ") || "(none)");
           NODE
 
       # Named like a matrix leg's artifact: `publish` downloads release-assets-*.
@@ -906,6 +927,14 @@ jobs:
           name: release-assets-macos-latest
           path: ${{ runner.temp }}/release-assets
           if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload Updater Signatures Artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: updater-signatures-macos-latest
+          path: ${{ runner.temp }}/updater-signatures
+          if-no-files-found: ignore
           retention-days: 7
 
   publish:
@@ -1169,6 +1198,14 @@ jobs:
           command -v 7z
           command -v gh
 
+      - name: Download Updater Signatures
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          pattern: updater-signatures-*
+          path: ${{ runner.temp }}/updater-signatures
+          merge-multiple: true
+
       - name: Verify Draft Assets And Apply Changelog Notes
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -1176,9 +1213,25 @@ jobs:
           RELEASE_COMMIT: ${{ needs.preflight.outputs.commit }}
           RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
           RELEASE_DOWNLOAD_DIR: ${{ runner.temp }}/bundles
+          UPDATER_SIGNATURES_DIR: ${{ runner.temp }}/updater-signatures
+          UPDATER_MANIFEST_DIR: ${{ runner.temp }}/updater-manifest
         run: |
           set -euo pipefail
           node scripts/release-state.mjs finalize
+          if [ -d "$UPDATER_SIGNATURES_DIR" ] && compgen -G "$UPDATER_SIGNATURES_DIR/*.sig" > /dev/null; then
+            VERSION="${RELEASE_TAG#v}"
+            MANIFEST_PATH="$(node scripts/generate-updater-manifest.mjs \
+              --version "$VERSION" \
+              --tag "$RELEASE_TAG" \
+              --repo "$GH_REPO" \
+              --signatures-dir "$UPDATER_SIGNATURES_DIR" \
+              --out-dir "$UPDATER_MANIFEST_DIR" \
+              --validate)"
+            echo "Generated signed channel updater manifest: $MANIFEST_PATH"
+            gh release upload "$RELEASE_TAG" "$MANIFEST_PATH" "$UPDATER_SIGNATURES_DIR"/*.sig --clobber --repo "$GH_REPO"
+          else
+            echo "::notice::No .sig updater signatures were staged (configure TAURI_SIGNING_PRIVATE_KEY to publish signed updater manifests)."
+          fi
           # A beta ships no rpm (see "Bundle Targets For This Version").
           if [[ "$RELEASE_TAG" == *-beta.* ]]; then
             installers="All ten installers (a beta ships no .rpm)"

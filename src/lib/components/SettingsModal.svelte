@@ -57,10 +57,12 @@
     describeInstallGuidance,
     describeUpdateCheck,
     formatChecksumsCommand,
+    installAppUpdate,
     isBetaVersion,
     isDismissed,
     lastUpdateCheck,
     updateCheckInFlight,
+    type AppUpdateInstallOutcome,
     type UpdateCheck,
     type UpdateStatus,
   } from "../updates/updateCheck";
@@ -658,7 +660,10 @@
   let manualUpdateResult = $state<UpdateCheck | null>(null);
   let updateOpenError = $state<string | null>(null);
   let checkingUpdate = $state(false);
-  let updateBusy = $derived(checkingUpdate || $updateCheckInFlight);
+  let installingUpdate = $state(false);
+  let installOutcome = $state<AppUpdateInstallOutcome | null>(null);
+  let updateInstallError = $state<string | null>(null);
+  let updateBusy = $derived(checkingUpdate || installingUpdate || $updateCheckInFlight);
   let activeUpdateChannel = $derived($interfaceStore.includeBetaUpdates ? "beta" : "stable");
   let displayedUpdate = $derived.by(() => {
     const candidate = manualUpdateResult ?? $lastUpdateCheck;
@@ -699,12 +704,15 @@
     void activeUpdateChannel;
     manualUpdateResult = null;
     updateOpenError = null;
+    installOutcome = null;
+    updateInstallError = null;
   });
 
   $effect(() => {
     // Clear any prior external-open error when a new update result lands.
     void displayedUpdate;
     updateOpenError = null;
+    updateInstallError = null;
   });
 
   $effect(() => {
@@ -777,6 +785,20 @@
   function skipAvailableUpdate() {
     if (!displayedUpdate?.checked || !displayedUpdate.updateAvailable) return;
     interfaceStore.dismissUpdateVersion(displayedUpdate.latestVersion);
+  }
+
+  async function runInAppUpdateInstall() {
+    if (updateBusy || !displayedUpdate?.canInstallInApp) return;
+    installingUpdate = true;
+    installOutcome = null;
+    updateInstallError = null;
+    try {
+      installOutcome = await installAppUpdate();
+    } catch (error) {
+      updateInstallError = formatError(error);
+    } finally {
+      installingUpdate = false;
+    }
   }
 
   /**
@@ -2244,16 +2266,38 @@
                     <div class="mt-1 rounded-lg border border-edge bg-background/60 p-3 flex flex-col gap-2 text-micro">
                       <div class="flex items-center justify-between gap-2">
                         <span class="font-medium text-textPrimary">{installGuidance.title}</span>
-                        {#if displayedUpdate.checksumsUrl}
-                          <button
-                            type="button"
-                            onclick={() => openExternalUrl(displayedUpdate.checksumsUrl ?? "")}
-                            class="underline underline-offset-2 text-textMuted hover:text-textPrimary"
-                          >
-                            SHA256SUMS.txt
-                          </button>
-                        {/if}
+                        <div class="flex items-center gap-2">
+                          {#if displayedUpdate.canInstallInApp}
+                            <button
+                              type="button"
+                              onclick={runInAppUpdateInstall}
+                              disabled={updateBusy}
+                              class="gp-btn"
+                              data-size="sm"
+                            >
+                              {installingUpdate ? "Installing…" : "Download & install update"}
+                            </button>
+                          {/if}
+                          {#if displayedUpdate.checksumsUrl}
+                            <button
+                              type="button"
+                              onclick={() => openExternalUrl(displayedUpdate.checksumsUrl ?? "")}
+                              class="underline underline-offset-2 text-textMuted hover:text-textPrimary"
+                            >
+                              SHA256SUMS.txt
+                            </button>
+                          {/if}
+                        </div>
                       </div>
+                      {#if installOutcome?.installed}
+                        <p class="text-ok leading-relaxed" role="status">
+                          Waylode {installOutcome.version} has been verified and installed. Restart Waylode to finish updating.
+                        </p>
+                      {:else if updateInstallError}
+                        <p class="text-danger leading-relaxed" role="alert">
+                          {updateInstallError}
+                        </p>
+                      {/if}
                       <p class="text-textMuted leading-relaxed">{installGuidance.steps}</p>
                       {#if checksumsCommand}
                         <div class="flex items-center justify-between gap-2 rounded border border-edge bg-surface px-2 py-1.5 font-mono text-meta text-textPrimary">

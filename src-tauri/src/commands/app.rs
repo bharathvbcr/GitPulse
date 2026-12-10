@@ -25,11 +25,16 @@ use crate::ipc_error::CommandError;
 /// immediately.
 #[tauri::command(async)]
 pub async fn cmd_check_app_update(
+    app: tauri::AppHandle,
     include_betas: Option<bool>,
     manual: Option<bool>,
 ) -> crate::updates::UpdateCheck {
     let channel = crate::updates::Channel::from_include_betas(include_betas.unwrap_or(false));
     let manual = manual.unwrap_or(false);
+    let install_method = crate::updates::detect_install_method();
+    if crate::updates::supports_in_app_updater(install_method) {
+        return crate::updates::check_via_updater(&app, channel, install_method).await;
+    }
     off_thread(move || {
         Ok(crate::updates::check_for_update_with_options(
             channel, manual,
@@ -38,6 +43,24 @@ pub async fn cmd_check_app_update(
     .await
     .map_err(|e| e.message)
     .unwrap_or_else(|err| crate::updates::UpdateCheck::failed_on(channel, err))
+}
+
+/// Downloads, verifies the minisign signature against the pinned public key in
+/// `tauri.conf.json`, and installs a signed update for supported desktop
+/// bundles (`macos_app`, `linux_appimage`, `windows_installer`).
+///
+/// Refuses package-managed (`linux_deb`, `linux_rpm`), translocated macOS,
+/// dev, and unknown installs so they stay on the manual upgrade path.
+#[tauri::command(async)]
+pub async fn cmd_install_app_update(
+    app: tauri::AppHandle,
+    include_betas: Option<bool>,
+) -> Result<crate::updates::AppUpdateInstallOutcome, IpcError> {
+    let channel = crate::updates::Channel::from_include_betas(include_betas.unwrap_or(false));
+    let install_method = crate::updates::detect_install_method();
+    crate::updates::install_via_updater(&app, channel, install_method)
+        .await
+        .map_err(IpcError::from)
 }
 
 /// MCP 2.0 / Agent Plugins 1.0 installer facts: binary path, plugin manifests, tool catalog.

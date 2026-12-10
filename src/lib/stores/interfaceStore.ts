@@ -1,5 +1,6 @@
 import { writable } from "svelte/store";
 import { createDeferredWrite, flushOnPageHide } from "../async/deferredWrite";
+import { APP_VERSION } from "../diagnostics/diagnostics";
 import {
   clampTerminalFontSize,
   clampTerminalScrollback,
@@ -664,6 +665,17 @@ export function migrateBellAsksForReader(stored: unknown, storedRev: unknown): b
   return typeof storedRev === "number" && storedRev >= BELL_ASKS_FOR_READER_REV;
 }
 
+const BETA_VERSION_RE = /^\d+\.\d+\.\d+-beta\.[1-9]\d*$/;
+
+/**
+ * Default value for `includeBetaUpdates`: `-beta.N` builds default to `true`
+ * so beta users stay current on prerelease feeds without manual reconfiguration,
+ * while stable builds default to `false`.
+ */
+export function defaultIncludeBetaUpdates(version: string = APP_VERSION): boolean {
+  return BETA_VERSION_RE.test(version.trim());
+}
+
 const DEFAULTS: InterfacePrefs = {
   ...APPEARANCE_DEFAULTS,
   accent: DEFAULT_ACCENT,
@@ -735,7 +747,7 @@ const DEFAULTS: InterfacePrefs = {
   lastUpdateCheckAt: 0,
   offerCrashReports: true,
   dismissedUpdateVersion: "",
-  includeBetaUpdates: false,
+  includeBetaUpdates: defaultIncludeBetaUpdates(),
   autoRunCoverage: false,
   autoScanGithubAlerts: true,
   bellAsksForReader: false,
@@ -1016,8 +1028,12 @@ function readPrefs(): InterfacePrefs {
       checkForUpdates: parsed.checkForUpdates === true,
       // The one opt-out here: only an explicit `false` turns the offer off.
       offerCrashReports: parsed.offerCrashReports !== false,
-      // Same rule: only an explicit `true` puts a user on the beta channel.
-      includeBetaUpdates: parsed.includeBetaUpdates === true,
+      // `-beta.N` builds default to `true` when unset so beta users stay on the
+      // beta feed; an explicit boolean (`true` or `false`) is always honored.
+      includeBetaUpdates:
+        typeof parsed.includeBetaUpdates === "boolean"
+          ? parsed.includeBetaUpdates
+          : defaultIncludeBetaUpdates(),
       // Same rule, and it matters more here: this one runs the repository's
       // test suites and writes files into the working tree.
       autoRunCoverage: parsed.autoRunCoverage === true,

@@ -106,6 +106,43 @@ pub struct UpdateCheck {
     /// Direct URL to the release's `Waylode_<version>_SHA256SUMS.txt` file
     /// when `update_available` is true.
     pub checksums_url: Option<String>,
+    /// True when the running bundle supports signed in-app updates through
+    /// `tauri-plugin-updater` (`macos_app`, `linux_appimage`, `windows_installer`).
+    pub can_install_in_app: bool,
+}
+
+/// Outcome of a signed in-app update installation through `tauri-plugin-updater`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppUpdateInstallOutcome {
+    pub installed: bool,
+    pub version: String,
+    pub channel: String,
+    pub install_method: String,
+    pub restart_required: bool,
+}
+
+/// Bundle installation methods that support signed in-app binary replacement
+/// through `tauri-plugin-updater`. Package-managed (`linux_deb`, `linux_rpm`),
+/// translocated macOS, dev, and unknown installs stay on manual guidance.
+pub const UPDATER_SUPPORTED_INSTALL_METHODS: &[&str] =
+    &["macos_app", "linux_appimage", "windows_installer"];
+
+/// Whether `install_method` routes through `tauri-plugin-updater`.
+pub fn supports_in_app_updater(install_method: &str) -> bool {
+    UPDATER_SUPPORTED_INSTALL_METHODS.contains(&install_method)
+}
+
+/// Pinned build-time signed updater manifest endpoint for `channel`.
+///
+/// Built solely from the compile-time `REPOSITORY_URL` constant so no user
+/// tokens, repository paths, or runtime host overrides can ever be injected.
+pub fn updater_manifest_url(channel: Channel) -> String {
+    let base = REPOSITORY_URL.trim_end_matches(".git");
+    match channel {
+        Channel::Stable => format!("{base}/releases/latest/download/latest.json"),
+        Channel::Beta => format!("{base}/releases/download/beta/beta.json"),
+    }
 }
 
 impl UpdateCheck {
@@ -115,6 +152,7 @@ impl UpdateCheck {
     }
 
     pub(crate) fn failed_on(channel: Channel, error: String) -> Self {
+        let install_method = detect_install_method();
         Self {
             current_version: CURRENT_VERSION.to_string(),
             latest_version: String::new(),
@@ -124,9 +162,10 @@ impl UpdateCheck {
             error: Some(error),
             channel: channel.label().to_string(),
             arch: std::env::consts::ARCH.to_string(),
-            install_method: detect_install_method().to_string(),
+            install_method: install_method.to_string(),
             recommended_asset: None,
             checksums_url: None,
+            can_install_in_app: supports_in_app_updater(install_method),
         }
     }
 }
@@ -176,13 +215,13 @@ pub fn classify_install_method(
             }
             let system_path = exe.is_some_and(|p| {
                 let s = p.to_string_lossy();
-                s.starts_with("/usr/") || s.starts_with("/opt/")
+                (s.starts_with("/usr/") && !s.starts_with("/usr/local/")) || s.starts_with("/opt/")
             });
             if system_path {
                 if has_dpkg_package {
                     return "linux_deb";
                 }
-                if has_rpm_db && !has_dpkg_db {
+                if has_rpm_db {
                     return "linux_rpm";
                 }
                 if has_dpkg_db {
@@ -204,12 +243,32 @@ pub fn classify_install_method(
     }
 }
 
+fn has_dpkg_waylode_package_in(dpkg_info_dir: &Path) -> bool {
+    if dpkg_info_dir.join("waylode.list").exists()
+        || dpkg_info_dir.join("waylode:amd64.list").exists()
+        || dpkg_info_dir.join("waylode:arm64.list").exists()
+    {
+        return true;
+    }
+    std::fs::read_dir(dpkg_info_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .any(|entry| {
+            entry.file_name().to_str().is_some_and(|name| {
+                name == "waylode.list"
+                    || (name.starts_with("waylode:") && name.ends_with(".list"))
+            })
+        })
+}
+
 /// Detects how the running Waylode executable was installed on this host.
 /// Read-only and subprocess-free.
 pub fn detect_install_method() -> &'static str {
     let exe = std::env::current_exe().ok();
     let appimage_env = std::env::var_os("APPIMAGE").is_some_and(|v| !v.is_empty());
-    let has_dpkg_package = Path::new("/var/lib/dpkg/info/waylode.list").exists();
+    let has_dpkg_package = has_dpkg_waylode_package_in(Path::new("/var/lib/dpkg/info"));
     let has_dpkg_db = Path::new("/var/lib/dpkg/status").exists();
     let has_rpm_db =
         Path::new("/var/lib/rpm").exists() || Path::new("/usr/lib/sysimage/rpm").exists();
@@ -226,8 +285,9 @@ pub fn detect_install_method() -> &'static str {
 
 /// Exact release asset filename matching `scripts/check-release-assets.mjs`
 /// for `(version, os, arch, install_method)`, or `None` when no installer
-/// asset applies (e.g. a dev build, an unsupported arch, or a beta `.rpm`
-/// which the release workflow omits because RPM forbids `-` in versions).
+/// asset applies (e.g. a dev build, an unsupported arch, an unknown Linux
+/// install, or a beta `.rpm` which the release workflow omits because RPM
+/// forbids `-` in versions).
 pub fn recommended_asset_for(
     version: Version,
     os: &str,
@@ -247,7 +307,7 @@ pub fn recommended_asset_for(
                 Some(format!("Waylode-{version}-1.x86_64.rpm"))
             }
         }
-        ("linux", "x86_64", _) => Some(format!("Waylode_{version}_amd64.deb")),
+        ("linux", "x86_64", "linux_deb") => Some(format!("Waylode_{version}_amd64.deb")),
         ("linux", "aarch64", "linux_appimage") => {
             Some(format!("Waylode_{version}_aarch64.AppImage"))
         }
@@ -258,7 +318,7 @@ pub fn recommended_asset_for(
                 Some(format!("Waylode-{version}-1.aarch64.rpm"))
             }
         }
-        ("linux", "aarch64", _) => Some(format!("Waylode_{version}_arm64.deb")),
+        ("linux", "aarch64", "linux_deb") => Some(format!("Waylode_{version}_arm64.deb")),
         ("windows", "x86_64", _) => Some(format!("Waylode_{version}_x64-setup.exe")),
         ("windows", "aarch64", _) => Some(format!("Waylode_{version}_arm64-setup.exe")),
         _ => None,
@@ -652,6 +712,7 @@ fn announce(channel: Channel, current_version: &str, tag: &str, version: Version
             install_method,
         ),
         checksums_url: Some(release_checksums_url(tag, version)),
+        can_install_in_app: supports_in_app_updater(install_method),
     }
 }
 
@@ -702,6 +763,7 @@ fn evaluate_detailed(
         install_method: install_method.to_string(),
         recommended_asset: None,
         checksums_url: None,
+        can_install_in_app: supports_in_app_updater(install_method),
     };
     let Some((_, newest)) = tags.first() else {
         // Only betas published so far is an answer for the stable channel,
@@ -1206,6 +1268,114 @@ pub fn check_for_update_with_options(channel: Channel, manual: bool) -> UpdateCh
             run_isolated_ls_remote(REPOSITORY_URL, budget)
         }),
     ))
+}
+
+#[cfg(feature = "gui")]
+fn build_channel_updater(
+    app: &tauri::AppHandle,
+    channel: Channel,
+) -> Result<tauri_plugin_updater::Updater, String> {
+    use tauri_plugin_updater::UpdaterExt as _;
+    let endpoint = url::Url::parse(&updater_manifest_url(channel))
+        .map_err(|e| format!("invalid updater manifest URL: {e}"))?;
+    app.updater_builder()
+        .endpoints(vec![endpoint])
+        .map_err(|e| format!("failed to configure updater endpoint: {e}"))?
+        .timeout(CHECK_TIMEOUT)
+        .build()
+        .map_err(|e| format!("failed to initialize updater: {e}"))
+}
+
+/// Checks for a signed update through `tauri-plugin-updater` against the
+/// channel's pinned manifest (`latest.json` for stable, `beta.json` for beta).
+#[cfg(feature = "gui")]
+pub async fn check_via_updater(
+    app: &tauri::AppHandle,
+    channel: Channel,
+    install_method: &str,
+) -> UpdateCheck {
+    let updater = match build_channel_updater(app, channel) {
+        Ok(updater) => updater,
+        Err(error) => return UpdateCheck::failed_on(channel, error),
+    };
+    match updater.check().await {
+        Ok(Some(update)) => {
+            let tag = format!("{RELEASE_TAG_PREFIX}{}", update.version);
+            let parsed = parse_version(&update.version);
+            UpdateCheck {
+                current_version: CURRENT_VERSION.to_string(),
+                latest_version: update.version.clone(),
+                update_available: true,
+                release_url: release_tag_url(&tag),
+                checked: true,
+                error: None,
+                channel: channel.label().to_string(),
+                arch: std::env::consts::ARCH.to_string(),
+                install_method: install_method.to_string(),
+                recommended_asset: parsed.and_then(|v| {
+                    recommended_asset_for(v, std::env::consts::OS, std::env::consts::ARCH, install_method)
+                }),
+                checksums_url: parsed.map(|v| release_checksums_url(&tag, v)),
+                can_install_in_app: true,
+            }
+        }
+        Ok(None) => UpdateCheck {
+            current_version: CURRENT_VERSION.to_string(),
+            latest_version: CURRENT_VERSION.to_string(),
+            update_available: false,
+            release_url: releases_url(),
+            checked: true,
+            error: None,
+            channel: channel.label().to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            install_method: install_method.to_string(),
+            recommended_asset: None,
+            checksums_url: None,
+            can_install_in_app: true,
+        },
+        Err(error) => UpdateCheck::failed_on(channel, format!("signed update check failed: {error}")),
+    }
+}
+
+/// Downloads, verifies the minisign signature against the pinned public key in
+/// `tauri.conf.json`, and installs a signed update for supported bundle types.
+#[cfg(feature = "gui")]
+pub async fn install_via_updater(
+    app: &tauri::AppHandle,
+    channel: Channel,
+    install_method: &str,
+) -> Result<AppUpdateInstallOutcome, CommandError> {
+    if !supports_in_app_updater(install_method) {
+        return Err(CommandError::from(format!(
+            "in-app updates are not supported for install method '{install_method}'; use the manual upgrade instructions instead"
+        )));
+    }
+    let updater = build_channel_updater(app, channel).map_err(CommandError::from)?;
+    let Some(update) = updater
+        .check()
+        .await
+        .map_err(|e| CommandError::from(format!("signed update check failed: {e}")))?
+    else {
+        return Ok(AppUpdateInstallOutcome {
+            installed: false,
+            version: CURRENT_VERSION.to_string(),
+            channel: channel.label().to_string(),
+            install_method: install_method.to_string(),
+            restart_required: false,
+        });
+    };
+    let version = update.version.clone();
+    update
+        .download_and_install(|_, _| {}, || {})
+        .await
+        .map_err(|e| CommandError::from(format!("signed update installation failed: {e}")))?;
+    Ok(AppUpdateInstallOutcome {
+        installed: true,
+        version,
+        channel: channel.label().to_string(),
+        install_method: install_method.to_string(),
+        restart_required: true,
+    })
 }
 
 #[cfg(test)]
@@ -2455,6 +2625,93 @@ mod tests {
             recommended_asset_for(stable, "macos", "aarch64", "dev_build"),
             None
         );
+        // Unknown Linux installs must never be misrouted to .deb.
+        assert_eq!(
+            recommended_asset_for(stable, "linux", "x86_64", "unknown"),
+            None
+        );
+        assert_eq!(
+            recommended_asset_for(stable, "linux", "aarch64", "unknown"),
+            None
+        );
+    }
+
+    #[test]
+    fn linux_classification_handles_rpm_with_dpkg_db_and_usr_local_and_multiarch() {
+        // RPM host that also has /var/lib/dpkg/status (e.g. dpkg installed for
+        // cross-packaging) must classify as linux_rpm when waylode is not in dpkg.
+        assert_eq!(
+            classify_install_method(
+                "linux",
+                Some(Path::new("/usr/bin/waylode")),
+                false,
+                false,
+                false,
+                true,
+                true
+            ),
+            "linux_rpm"
+        );
+        // Manual installs under /usr/local/bin must stay unknown even when dpkg/rpm exist.
+        assert_eq!(
+            classify_install_method(
+                "linux",
+                Some(Path::new("/usr/local/bin/waylode")),
+                false,
+                false,
+                false,
+                true,
+                false
+            ),
+            "unknown"
+        );
+        assert_eq!(
+            classify_install_method(
+                "linux",
+                Some(Path::new("/usr/local/bin/waylode")),
+                false,
+                false,
+                false,
+                false,
+                true
+            ),
+            "unknown"
+        );
+        // Multi-arch dpkg info directory detection (`waylode:amd64.list`, `waylode:arm64.list`).
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!has_dpkg_waylode_package_in(dir.path()));
+        std::fs::write(dir.path().join("waylode:amd64.list"), "/usr/bin/waylode\n").unwrap();
+        assert!(has_dpkg_waylode_package_in(dir.path()));
+    }
+
+    #[test]
+    fn updater_routing_and_pinned_channel_manifest_urls() {
+        for supported in ["macos_app", "linux_appimage", "windows_installer"] {
+            assert!(
+                supports_in_app_updater(supported),
+                "{supported} must route through tauri-plugin-updater"
+            );
+        }
+        for manual in [
+            "linux_deb",
+            "linux_rpm",
+            "macos_translocated",
+            "dev_build",
+            "unknown",
+        ] {
+            assert!(
+                !supports_in_app_updater(manual),
+                "{manual} must stay on manual upgrade guidance"
+            );
+        }
+
+        let stable_url = updater_manifest_url(Channel::Stable);
+        let beta_url = updater_manifest_url(Channel::Beta);
+        assert!(stable_url.starts_with("https://"));
+        assert!(stable_url.ends_with("/releases/latest/download/latest.json"));
+        assert!(beta_url.starts_with("https://"));
+        assert!(beta_url.ends_with("/releases/download/beta/beta.json"));
+        assert_ne!(stable_url, beta_url);
     }
 
     #[test]

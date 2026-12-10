@@ -62,8 +62,19 @@ const writeGrants = (block: string) => grantsAt(block, 4) ?? [];
  */
 const workflowWriteGrants = (text: string) => grantsAt(text, 0) ?? ["no workflow-level permissions block"];
 
-/** True when a job block names a token: a secret, a token variable, or the `github.token` expression. */
-const holdsToken = (block: string) => /secrets\.|GH_TOKEN|GITHUB_TOKEN|github\.token/.test(block);
+/**
+ * True when a job block names a GitHub token or non-signing secret.
+ * `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` are
+ * offline bundle-signing secrets used by read-only build jobs and cannot
+ * write to GitHub Releases.
+ */
+const holdsToken = (block: string) => {
+  const withoutSigningSecrets = block.replace(
+    /secrets\.TAURI_SIGNING_PRIVATE_KEY(?:_PASSWORD)?\b/g,
+    "",
+  );
+  return /secrets\.|GH_TOKEN|GITHUB_TOKEN|github\.token/.test(withoutSigningSecrets);
+};
 
 /** A job's steps, in order. */
 const steps = (block: string) => block.slice(block.indexOf("\n    steps:\n")).split(/\n(?= {6}- )/).slice(1);
@@ -246,10 +257,11 @@ describe("release workflow contracts", () => {
     expect(job("preflight")).toContain("run: bun run release:notes -- --tag \"$RELEASE_TAG\"");
   });
 
-  it("uses tauri-action v1's uploadUpdaterJson input, not the v0 name", () => {
-    // v1 renamed includeUpdaterJson; the old key is ignored and the default
-    // (true) would start publishing latest.json without a decision.
-    expect(workflow).toContain("uploadUpdaterJson: false");
+  it("uses tauri-action v1's uploadUpdaterJson and uploadUpdaterSignatures inputs with signing secrets", () => {
+    expect(workflow).toContain("uploadUpdaterJson: true");
+    expect(workflow).toContain("uploadUpdaterSignatures: true");
+    expect(workflow).toContain("TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}");
+    expect(workflow).toContain("scripts/generate-updater-manifest.mjs");
     expect(workflow).not.toMatch(/^\s*includeUpdaterJson:/m);
   });
 });
@@ -276,7 +288,8 @@ it("keeps compile jobs contents:read without tauri-action upload tokens and uplo
   expect(release).not.toContain("releaseId:");
   expect(release).not.toMatch(/^\s+tagName:/m);
   expect(release).not.toMatch(/^\s+releaseCommitish:/m);
-  expect(release).toContain("uploadUpdaterJson: false");
+  expect(release).toContain("uploadUpdaterJson: true");
+  expect(release).toContain("uploadUpdaterSignatures: true");
 
   const publish = workflow.slice(workflow.indexOf("\n  publish:"), workflow.indexOf("\n  attest:"));
   expect(publish).toContain("needs: [preflight, tests, prepare, release, macos-bundle]");
@@ -600,7 +613,10 @@ it("builds macOS as one frontend, two compiles that embed it, and a bundle that 
   const uploaded = (name: string) => [...job(name).matchAll(/uses: actions\/upload-artifact@[^\n]*\n {8}with:\n {10}name: ([^\n]+)\n/g)].map(match => match[1]);
   expect(uploaded("macos-frontend")).toEqual(["macos-frontend-dist"]);
   expect(uploaded("macos-arch")).toEqual(["macos-bins-${{ matrix.triple }}"]);
-  expect(uploaded("macos-bundle")).toEqual(["release-assets-macos-latest"]);
+  expect(uploaded("macos-bundle")).toEqual([
+    "release-assets-macos-latest",
+    "updater-signatures-macos-latest",
+  ]);
   expect(arch).toContain(`          name: ${uploaded("macos-frontend")[0]}\n          path: \${{ runner.temp }}/frontend\n`);
   expect(uploaded("macos-arch")[0].startsWith("macos-bins-")).toBe(true);
   expect(job("publish")).toContain("pattern: release-assets-*");
