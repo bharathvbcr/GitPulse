@@ -54,5 +54,10 @@ describe("remote Mavi threads offer only the remote modes (spec 004 T-06)", () =
     // chooseSsh is the only place a thread moves to ssh: a second assignment
     // (a draft restore, say) would skip the Ask-first fallback above.
     expect(start.match(/where = "ssh"/g)).toHaveLength(1);
+    // SSH controls are gated on non-Antigravity backends (Claude, Codex, ACP),
+    // never restricted to Claude Code alone.
+    expect(start).toContain('where === "ssh" && agent !== "agy"');
+    expect(start).not.toContain('where === "ssh" && agent === "claude"');
+    expect(start).toContain('disabled={agent === "agy"}');
   });
 });

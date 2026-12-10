@@ -7,6 +7,7 @@ import { invoke } from "../ipc/invoke";
 import type {
   MaviAttachmentInfo,
   MaviAttachmentInput,
+  MaviBackend,
   MaviConversationCheck,
   MaviEntry,
   MaviEventPayload,
@@ -59,6 +60,10 @@ export interface StartRequest {
   resume?: string;
   /** The page's `ThreadRecord.key`: names the thread that owns terminal tabs its agent starts. */
   threadKey?: string;
+  /** Backend runtime (`claude` default, `codex`, or `acp`). */
+  backend?: MaviBackend;
+  /** Custom ACP launcher profile id in `tools.json` when `backend === "acp"`. */
+  launcherId?: string;
 }
 
 export type Probe = MaviProbe;
@@ -81,7 +86,15 @@ export const maviClient = {
   events: (id: string, after: number) => invoke<MaviReplay>("cmd_mavi_events", { id, after }),
   fileDiff: (id: string, path: string) => invoke<MaviFileDiff>("cmd_mavi_file_diff", { id, path }),
   sshHosts: () => invoke<string[]>("cmd_mavi_ssh_hosts"),
-  sshProbe: (host: string, dir: string) => invoke<MaviProbe>("cmd_mavi_ssh_probe", { host, dir }),
+  sshProbe: (host: string, dir: string, backend?: MaviBackend, launcherId?: string) =>
+    invoke<MaviProbe>(
+      "cmd_mavi_ssh_probe",
+      backend
+        ? launcherId
+          ? { host, dir, backend, launcherId }
+          : { host, dir, backend }
+        : { host, dir },
+    ),
   conversationCheck: (repoPath: string, conversationId: string) =>
     invoke<MaviConversationCheck>("cmd_mavi_conversation_check", { repoPath, conversationId }),
   summarize: (request: SummarizeRequest) => invoke<MaviWorkSummary>("cmd_mavi_summarize", { request }),

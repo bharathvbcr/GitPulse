@@ -68,6 +68,27 @@ describe("maviClient", () => {
     ]);
   });
 
+  it("forwards backend and launcherId on start and sshProbe for Codex and ACP", async () => {
+    const codexReq = { host: "devbox", dir: "~/app", mode: "ask" as const, backend: "codex" as const };
+    const acpReq = {
+      host: "devbox",
+      dir: "/srv/app",
+      mode: "edit" as const,
+      backend: "acp" as const,
+      launcherId: "opencode",
+    };
+    await maviClient.start(codexReq);
+    await maviClient.start(acpReq);
+    await maviClient.sshProbe("devbox", "~/app", "codex");
+    await maviClient.sshProbe("devbox", "/srv/app", "acp", "opencode");
+    expect(calls.invoke).toEqual([
+      ["cmd_mavi_start", { request: codexReq }],
+      ["cmd_mavi_start", { request: acpReq }],
+      ["cmd_mavi_ssh_probe", { host: "devbox", dir: "~/app", backend: "codex" }],
+      ["cmd_mavi_ssh_probe", { host: "devbox", dir: "/srv/app", backend: "acp", launcherId: "opencode" }],
+    ]);
+  });
+
   it("orders the modes from least authority to most, Bypass last", () => {
     expect(MAVI_MODES.map((m) => m.id)).toEqual(["inspect", "ask", "edit", "auto_review", "preapproved", "bypass"]);
   });

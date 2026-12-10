@@ -330,9 +330,15 @@ impl CodexAppServerClient {
     /// and starts the background NDJSON JSON-RPC reader task.
     pub fn spawn(config: CodexLaunchConfig) -> Result<Self, CodexError> {
         let mut cmd = Command::new(&config.program);
-        cmd.args(&config.args)
-            .current_dir(&config.cwd)
-            .stdin(Stdio::piped())
+        cmd.args(&config.args).current_dir(&config.cwd);
+        Self::spawn_command(config, cmd)
+    }
+
+    /// Spawns a pre-built `Command` (for example, a confined `ssh` invocation
+    /// running `codex app-server` on a remote host) without setting a local
+    /// `current_dir`, and starts the background NDJSON JSON-RPC reader task.
+    pub fn spawn_command(config: CodexLaunchConfig, mut cmd: Command) -> Result<Self, CodexError> {
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
 

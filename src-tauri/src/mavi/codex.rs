@@ -540,6 +540,7 @@ pub(crate) enum BackendControl {
 /// and feeding translated Mavi `Msg` events back to `Session::process`.
 pub(crate) fn spawn_codex_driver(
     config: CodexLaunchConfig,
+    command: Option<std::process::Command>,
     model: Option<String>,
     resume_thread_id: Option<String>,
     msg_tx: std::sync::mpsc::Sender<super::session::Msg>,
@@ -559,7 +560,11 @@ pub(crate) fn spawn_codex_driver(
             return;
         };
         rt.block_on(async move {
-            let client = match CodexAppServerClient::spawn(config) {
+            let spawned = match command {
+                Some(cmd) => CodexAppServerClient::spawn_command(config, cmd),
+                None => CodexAppServerClient::spawn(config),
+            };
+            let client = match spawned {
                 Ok(c) => {
                     let _ = ready_tx.send(Ok(()));
                     Arc::new(c)
@@ -705,6 +710,7 @@ pub(crate) fn spawn_codex_driver(
 /// feeding translated Mavi `Msg` events back to `Session::process`.
 pub(crate) fn spawn_acp_driver(
     config: AcpLaunchConfig,
+    command: Option<std::process::Command>,
     cwd: String,
     model: Option<String>,
     msg_tx: std::sync::mpsc::Sender<super::session::Msg>,
@@ -724,7 +730,11 @@ pub(crate) fn spawn_acp_driver(
             return;
         };
         rt.block_on(async move {
-            let client = match AcpClient::spawn(config, None) {
+            let spawned = match command {
+                Some(cmd) => AcpClient::spawn_command(config, cmd, None),
+                None => AcpClient::spawn(config, None),
+            };
+            let client = match spawned {
                 Ok(c) => {
                     let _ = ready_tx.send(Ok(()));
                     Arc::new(c)

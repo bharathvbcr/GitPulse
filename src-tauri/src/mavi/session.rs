@@ -399,6 +399,7 @@ impl Session {
         mode: String,
         model: Option<String>,
         config: crate::remote::codex_app_server::CodexLaunchConfig,
+        command: Option<Command>,
         emit: Emit,
         resumed: Option<String>,
     ) -> Result<Arc<Session>, String> {
@@ -414,17 +415,19 @@ impl Session {
             resumed.clone(),
             ctrl_tx,
         )?;
-        super::codex::spawn_codex_driver(config, model, resumed, msg_tx, ctrl_rx)?;
+        super::codex::spawn_codex_driver(config, command, model, resumed, msg_tx, ctrl_rx)?;
         Ok(session)
     }
 
     /// Starts a Mavi session backed by `AcpClient` (`MaviBackend::Acp`).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_acp(
         id: String,
         target: MaviTarget,
         mode: String,
         model: Option<String>,
         config: crate::acp::AcpLaunchConfig,
+        command: Option<Command>,
         cwd: String,
         emit: Emit,
     ) -> Result<Arc<Session>, String> {
@@ -440,7 +443,7 @@ impl Session {
             None,
             ctrl_tx,
         )?;
-        super::codex::spawn_acp_driver(config, cwd, model, msg_tx, ctrl_rx)?;
+        super::codex::spawn_acp_driver(config, command, cwd, model, msg_tx, ctrl_rx)?;
         Ok(session)
     }
 
