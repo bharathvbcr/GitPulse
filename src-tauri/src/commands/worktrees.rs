@@ -606,7 +606,7 @@ pub async fn cmd_worktree_merge_batch(
             &repo_path,
             target_branch.as_deref(),
             &lanes,
-            remove_worktrees.unwrap_or(false),
+            remove_worktrees,
             &|repo, argv| guard(repo, argv),
         )
     })
@@ -618,7 +618,7 @@ pub(crate) fn worktree_merge_batch_guarded(
     repo_path: &str,
     target_branch: Option<&str>,
     lanes: &[WorktreeMergeBatchLane],
-    remove_worktrees: bool,
+    remove_worktrees: Option<bool>,
     judge: WorktreeGate<'_>,
 ) -> Result<WorktreeMergeBatchResult, CommandError> {
     if lanes.is_empty() {
@@ -779,44 +779,92 @@ pub(crate) fn worktree_merge_batch_guarded(
                     let mut branch_deleted = false;
                     let mut branch_error = None;
 
-                    if remove_worktrees {
+                    let explicit_wt_path = lane
+                        .worktree_path
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let resolved_lane_path =
+                        if explicit_wt_path.is_none() && remove_worktrees.is_none() {
+                            crate::engine::worktree::branch_gitpulse_lane_path(
+                                repo_path,
+                                &landed.branch,
+                            )
+                        } else {
+                            None
+                        };
+                    let effective_wt_path = explicit_wt_path.or(resolved_lane_path.as_deref());
+                    let should_remove = remove_worktrees.unwrap_or_else(|| {
+                        effective_wt_path
+                            .is_some_and(crate::engine::worktree::is_gitpulse_lane_path)
+                    });
+
+                    if should_remove {
                         let mut safe_to_delete_branch = true;
-                        if let Some(wt_path) = lane
-                            .worktree_path
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
+                        match crate::engine::worktree::check_branch_locked_in(&repo, &landed.branch)
                         {
-                            let clean = crate::engine::worktree::user_changed_paths(wt_path)
-                                .map(|(dirty, truncated)| dirty.is_empty() && !truncated)
-                                .unwrap_or(false);
-                            if !clean {
-                                removal_error = Some(
-                                    "The worktree has uncommitted changes or could not be checked, so it was kept."
-                                        .to_string(),
-                                );
+                            Ok(Some(reason)) => {
+                                removal_error = Some(reason);
                                 safe_to_delete_branch = false;
-                            } else {
-                                let remove_argv =
-                                    crate::engine::worktree::remove_worktree_argv(wt_path, false);
-                                let remove_refs: Vec<&str> =
-                                    remove_argv.iter().map(String::as_str).collect();
-                                match judge(repo_path, &remove_refs) {
-                                    Ok(v) => {
-                                        fold.record(v);
-                                        match crate::engine::worktree::remove_worktree(
-                                            repo_path, wt_path, false,
-                                        ) {
-                                            Ok(_) => worktree_removed = true,
+                            }
+                            Err(err) => {
+                                removal_error = Some(format!(
+                                    "Could not read locked-in branches, so worktree and branch were kept: {}",
+                                    err.message()
+                                ));
+                                safe_to_delete_branch = false;
+                            }
+                            Ok(None) => {}
+                        }
+                        if safe_to_delete_branch {
+                            if let Some(wt_path) = effective_wt_path {
+                                if let Some(hold) = crate::engine::worktree::agent_hold(
+                                    repo_path,
+                                    wt_path,
+                                    Some(&landed.branch),
+                                    true,
+                                ) {
+                                    removal_error = Some(hold);
+                                    safe_to_delete_branch = false;
+                                } else {
+                                    let clean =
+                                        crate::engine::worktree::user_changed_paths(wt_path)
+                                            .map(|(dirty, truncated)| {
+                                                dirty.is_empty() && !truncated
+                                            })
+                                            .unwrap_or(false);
+                                    if !clean {
+                                        removal_error = Some(
+                                            "The worktree has uncommitted changes or could not be checked, so it was kept."
+                                                .to_string(),
+                                        );
+                                        safe_to_delete_branch = false;
+                                    } else {
+                                        let remove_argv =
+                                            crate::engine::worktree::remove_worktree_argv(
+                                                wt_path, false,
+                                            );
+                                        let remove_refs: Vec<&str> =
+                                            remove_argv.iter().map(String::as_str).collect();
+                                        match judge(repo_path, &remove_refs) {
+                                            Ok(v) => {
+                                                fold.record(v);
+                                                match crate::engine::worktree::remove_worktree(
+                                                    repo_path, wt_path, false,
+                                                ) {
+                                                    Ok(_) => worktree_removed = true,
+                                                    Err(err) => {
+                                                        removal_error =
+                                                            Some(err.message().to_string());
+                                                        safe_to_delete_branch = false;
+                                                    }
+                                                }
+                                            }
                                             Err(err) => {
-                                                removal_error = Some(err.message().to_string());
+                                                removal_error = Some(err);
                                                 safe_to_delete_branch = false;
                                             }
                                         }
-                                    }
-                                    Err(err) => {
-                                        removal_error = Some(err);
-                                        safe_to_delete_branch = false;
                                     }
                                 }
                             }
@@ -824,28 +872,49 @@ pub(crate) fn worktree_merge_batch_guarded(
 
                         if safe_to_delete_branch {
                             let force_del = lane.squash.unwrap_or(false);
-                            match GitWriter::delete_branch_argv(&landed.branch, force_del) {
-                                Ok(del_argv) => {
-                                    let del_refs: Vec<&str> =
-                                        del_argv.iter().map(String::as_str).collect();
-                                    match judge(repo_path, &del_refs) {
-                                        Ok(v) => {
-                                            fold.record(v);
-                                            match GitWriter::delete_branch(
-                                                repo_path,
-                                                &landed.branch,
-                                                force_del,
-                                            ) {
-                                                Ok(_) => branch_deleted = true,
-                                                Err(err) => {
-                                                    branch_error = Some(err.message().to_string());
-                                                }
-                                            }
-                                        }
-                                        Err(err) => branch_error = Some(err),
+                            let backup_ok = if force_del {
+                                match crate::engine::worktree::create_branch_backup_ref(
+                                    &repo,
+                                    &landed.branch,
+                                    &landed.source_oid,
+                                ) {
+                                    Ok(_) => true,
+                                    Err(err) => {
+                                        branch_error = Some(format!(
+                                            "Could not create safety backup ref before deleting branch: {}",
+                                            err.message()
+                                        ));
+                                        false
                                     }
                                 }
-                                Err(err) => branch_error = Some(err.message().to_string()),
+                            } else {
+                                true
+                            };
+                            if backup_ok {
+                                match GitWriter::delete_branch_argv(&landed.branch, force_del) {
+                                    Ok(del_argv) => {
+                                        let del_refs: Vec<&str> =
+                                            del_argv.iter().map(String::as_str).collect();
+                                        match judge(repo_path, &del_refs) {
+                                            Ok(v) => {
+                                                fold.record(v);
+                                                match GitWriter::delete_branch(
+                                                    repo_path,
+                                                    &landed.branch,
+                                                    force_del,
+                                                ) {
+                                                    Ok(_) => branch_deleted = true,
+                                                    Err(err) => {
+                                                        branch_error =
+                                                            Some(err.message().to_string());
+                                                    }
+                                                }
+                                            }
+                                            Err(err) => branch_error = Some(err),
+                                        }
+                                    }
+                                    Err(err) => branch_error = Some(err.message().to_string()),
+                                }
                             }
                         }
                     }
@@ -2004,7 +2073,7 @@ mod tests {
                     verify_in_scratch: None,
                 },
             ],
-            false,
+            Some(false),
             &|r, argv| crate::harness::guard_command(r, argv),
         )
         .expect("worktree_merge_batch_guarded");
@@ -2084,7 +2153,7 @@ mod tests {
             repo.to_str().unwrap(),
             Some("main"),
             std::slice::from_ref(&lane),
-            false,
+            Some(false),
             &|r, argv| crate::harness::guard_command(r, argv),
         )
         .expect("initial land");
@@ -2107,7 +2176,7 @@ mod tests {
             repo.to_str().unwrap(),
             Some("main"),
             std::slice::from_ref(&lane),
-            true,
+            Some(true),
             &|r, argv| crate::harness::guard_command(r, argv),
         )
         .expect("retry returns isolated outcome");
@@ -2129,5 +2198,205 @@ mod tests {
             .is_ok(),
             "branch lane/reverted must still exist"
         );
+    }
+
+    #[test]
+    fn worktree_merge_batch_defaults_to_teardown_for_gitpulse_lanes_only_and_honors_explicit_false()
+    {
+        let dir = tempfile::tempdir().expect("temp repo");
+        let root = crate::engine::process::canonicalize_plain(dir.path()).unwrap();
+        let repo = root.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        crate::test_support::git_in(&repo, &["init", "-b", "main", "."]);
+        crate::test_support::git_in(&repo, &["config", "user.name", "Tester"]);
+        crate::test_support::git_in(&repo, &["config", "user.email", "test@example.com"]);
+        std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+        crate::test_support::git_in(&repo, &["add", "base.txt"]);
+        crate::test_support::git_in(&repo, &["commit", "-m", "init"]);
+        crate::test_support::trust_repo(&repo);
+
+        let lanes_dir = repo.join(".gitpulse/worktrees");
+        std::fs::create_dir_all(&lanes_dir).unwrap();
+
+        // 1. Clean agent lane inside .gitpulse/worktrees/ -> removed by default.
+        let clean_lane = lanes_dir.join("clean-lane");
+        crate::test_support::git_in(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "agent/clean-lane",
+                clean_lane.to_str().unwrap(),
+            ],
+        );
+        crate::test_support::trust_repo(&clean_lane);
+        std::fs::write(clean_lane.join("clean.txt"), "clean\n").unwrap();
+        crate::test_support::git_in(&clean_lane, &["add", "clean.txt"]);
+        crate::test_support::git_in(&clean_lane, &["commit", "-q", "-m", "clean lane"]);
+
+        // 2. Dirty agent lane inside .gitpulse/worktrees/ -> preserved with removal_error.
+        let dirty_lane = lanes_dir.join("dirty-lane");
+        crate::test_support::git_in(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "agent/dirty-lane",
+                dirty_lane.to_str().unwrap(),
+            ],
+        );
+        crate::test_support::trust_repo(&dirty_lane);
+        std::fs::write(dirty_lane.join("dirty.txt"), "dirty\n").unwrap();
+        crate::test_support::git_in(&dirty_lane, &["add", "dirty.txt"]);
+        crate::test_support::git_in(&dirty_lane, &["commit", "-q", "-m", "dirty lane"]);
+        std::fs::write(dirty_lane.join("uncommitted.txt"), "wip\n").unwrap();
+
+        // 3. Locked (archive/) agent lane -> preserved with removal_error.
+        let locked_lane = lanes_dir.join("locked-lane");
+        crate::test_support::git_in(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "archive/locked-lane",
+                locked_lane.to_str().unwrap(),
+            ],
+        );
+        crate::test_support::trust_repo(&locked_lane);
+        std::fs::write(locked_lane.join("locked.txt"), "locked\n").unwrap();
+        crate::test_support::git_in(&locked_lane, &["add", "locked.txt"]);
+        crate::test_support::git_in(&locked_lane, &["commit", "-q", "-m", "locked lane"]);
+
+        // 4. Non-agent worktree outside .gitpulse/worktrees/ -> preserved by default.
+        let external_wt = root.join("external-wt");
+        crate::test_support::git_in(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat/external",
+                external_wt.to_str().unwrap(),
+            ],
+        );
+        crate::test_support::trust_repo(&external_wt);
+        std::fs::write(external_wt.join("ext.txt"), "ext\n").unwrap();
+        crate::test_support::git_in(&external_wt, &["add", "ext.txt"]);
+        crate::test_support::git_in(&external_wt, &["commit", "-q", "-m", "external wt"]);
+
+        // 5. Clean agent lane merged with explicit remove_worktrees = Some(false) -> retained.
+        let kept_lane = lanes_dir.join("kept-lane");
+        crate::test_support::git_in(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "agent/kept-lane",
+                kept_lane.to_str().unwrap(),
+            ],
+        );
+        crate::test_support::trust_repo(&kept_lane);
+        std::fs::write(kept_lane.join("kept.txt"), "kept\n").unwrap();
+        crate::test_support::git_in(&kept_lane, &["add", "kept.txt"]);
+        crate::test_support::git_in(&kept_lane, &["commit", "-q", "-m", "kept lane"]);
+
+        let workbench = crate::workbench::WorkbenchState::default();
+        let make_lane = |wt: &std::path::Path, branch: &str| WorktreeMergeBatchLane {
+            worktree_path: Some(wt.to_string_lossy().into_owned()),
+            branch: branch.to_string(),
+            source_oid: None,
+            squash: Some(true),
+            commit_message: None,
+            hot_files: None,
+            verify_in_scratch: None,
+        };
+
+        // Omitted remove_worktrees (None):
+        let res = worktree_merge_batch_guarded(
+            &workbench,
+            repo.to_str().unwrap(),
+            Some("main"),
+            &[
+                make_lane(&clean_lane, "agent/clean-lane"),
+                make_lane(&dirty_lane, "agent/dirty-lane"),
+                make_lane(&locked_lane, "archive/locked-lane"),
+                make_lane(&external_wt, "feat/external"),
+            ],
+            None,
+            &|r, argv| crate::harness::guard_command(r, argv),
+        )
+        .expect("default batch merge");
+
+        assert!(
+            res.outcomes[0].ok && res.outcomes[0].worktree_removed,
+            "{:?}",
+            res.outcomes[0]
+        );
+        assert!(!clean_lane.exists(), "clean agent lane must be removed");
+
+        assert!(
+            res.outcomes[1].ok && !res.outcomes[1].worktree_removed,
+            "{:?}",
+            res.outcomes[1]
+        );
+        assert!(
+            res.outcomes[1].removal_error.is_some(),
+            "{:?}",
+            res.outcomes[1]
+        );
+        assert!(dirty_lane.exists(), "dirty agent lane must be preserved");
+
+        assert!(
+            res.outcomes[2].ok && !res.outcomes[2].worktree_removed,
+            "{:?}",
+            res.outcomes[2]
+        );
+        assert!(
+            res.outcomes[2].removal_error.is_some(),
+            "{:?}",
+            res.outcomes[2]
+        );
+        assert!(locked_lane.exists(), "locked agent lane must be preserved");
+
+        assert!(
+            res.outcomes[3].ok && !res.outcomes[3].worktree_removed,
+            "{:?}",
+            res.outcomes[3]
+        );
+        assert!(
+            res.outcomes[3].removal_error.is_none(),
+            "{:?}",
+            res.outcomes[3]
+        );
+        assert!(
+            external_wt.exists(),
+            "non-agent worktree must be preserved by default"
+        );
+
+        // Explicit remove_worktrees = Some(false):
+        let kept = worktree_merge_batch_guarded(
+            &workbench,
+            repo.to_str().unwrap(),
+            Some("main"),
+            &[make_lane(&kept_lane, "agent/kept-lane")],
+            Some(false),
+            &|r, argv| crate::harness::guard_command(r, argv),
+        )
+        .expect("explicit false batch merge");
+        assert!(
+            kept.outcomes[0].ok && !kept.outcomes[0].worktree_removed,
+            "{:?}",
+            kept.outcomes[0]
+        );
+        assert!(kept_lane.exists(), "explicit false must retain agent lane");
     }
 }

@@ -1026,6 +1026,36 @@ pub fn is_gitpulse_lane(kind: &str) -> bool {
     kind.eq_ignore_ascii_case(GITPULSE_LANE_KIND)
 }
 
+/// Returns `true` when `path` points to a GitPulse-managed agent lane worktree
+/// under `<repo>/.gitpulse/worktrees/<slug>`.
+pub fn is_gitpulse_lane_path(path: &str) -> bool {
+    agent_layout(path)
+        .is_some_and(|layout| is_gitpulse_lane(&layout.kind) && !layout.slug.is_empty())
+}
+
+/// Resolves the checked-out worktree path for `branch` when it lives inside
+/// `<repo>/.gitpulse/worktrees/<slug>`. Returns `None` for non-agent worktrees,
+/// the main checkout, branches without a checked-out worktree, or on read errors
+/// (fail-closed so callers default to keeping unknown worktrees).
+pub fn branch_gitpulse_lane_path(repo_path: &str, branch: &str) -> Option<String> {
+    let entries = list_worktrees_lite(repo_path).ok()?;
+    entries
+        .into_iter()
+        .find(|entry| {
+            !entry.is_main
+                && !entry.is_bare
+                && entry.branch.as_deref() == Some(branch)
+                && is_gitpulse_lane_path(&entry.path)
+        })
+        .map(|entry| entry.path)
+}
+
+/// Returns `true` when `branch` is checked out in a GitPulse-managed agent lane
+/// worktree under `<repo>/.gitpulse/worktrees/<slug>`.
+pub fn branch_is_gitpulse_lane(repo_path: &str, branch: &str) -> bool {
+    branch_gitpulse_lane_path(repo_path, branch).is_some()
+}
+
 /// GitPulse's task-worktree container relative to the main checkout, in the
 /// `/`-separated form an `info/exclude` pattern takes. Always
 /// `.<GITPULSE_LANE_KIND>/<WORKTREES_SEGMENT>`; a test holds the two together.
@@ -3739,7 +3769,7 @@ fn scan_worktree(
                     reason = reason.message()
                 )),
                 ..WorktreeScan::default()
-            }
+            };
         }
     };
     let dirty = Some(count_status_entries(status.as_bytes()));
@@ -5701,7 +5731,7 @@ pub(crate) fn merge_and_teardown_configured(
             return Err(format!(
                 "The expected branch tip '{tip}' is not a full commit id; nothing was merged."
             )
-            .into())
+            .into());
         }
     };
     let family = resolve_worktree_family(repo_path, worktree_path)?;
@@ -5854,17 +5884,19 @@ pub(crate) fn merge_and_teardown_configured(
 
     // From here the merge has landed. Nothing below returns `Err`: what it
     // cannot finish is reported on the result.
-    let (after_oid, after_error) =
-        match git_text(&repo, &["rev-parse", "--verify", target_ref.as_str()]) {
-            Ok(tip) => (Some(tip.trim().to_string()), None),
-            Err(e) => (
-                None,
-                Some(format!(
-                    "the new tip of {target} could not be read ({}), so the worktree and the branch were kept",
-                    e.message()
-                )),
-            ),
-        };
+    let (after_oid, after_error) = match git_text(
+        &repo,
+        &["rev-parse", "--verify", target_ref.as_str()],
+    ) {
+        Ok(tip) => (Some(tip.trim().to_string()), None),
+        Err(e) => (
+            None,
+            Some(format!(
+                "the new tip of {target} could not be read ({}), so the worktree and the branch were kept",
+                e.message()
+            )),
+        ),
+    };
 
     // What the destructive steps below may destroy is what was merged.
     let unchanged_since_merge = |repo: &Path, worktree_present: bool| -> Result<(), CommandError> {
@@ -6808,7 +6840,7 @@ fn squash_merge_with_message_locked(
                         squash_msg.display()
                     )
                     .into(),
-                ))
+                ));
             }
         }
         return Ok(());
@@ -6944,7 +6976,7 @@ fn worktree_records(repo: &Path) -> Result<Vec<(PathBuf, PathBuf)>, CommandError
             Err(e) => {
                 return Err(
                     format!("could not read {}: {e}", record.join("gitdir").display()).into(),
-                )
+                );
             }
         };
         if pointer.len() > 4096 {
@@ -8970,7 +9002,7 @@ pub(crate) fn merge_worktree_pipeline_verified(
             if safe_to_delete_branch {
                 if let Some(ref wt_path) = source_wt_path {
                     let still_clean = user_changed_paths(wt_path)
-                        .map(|(dirty, _)| dirty.is_empty())
+                        .map(|(dirty, truncated)| dirty.is_empty() && !truncated)
                         .unwrap_or(false);
                     if still_clean {
                         let remove_argv = remove_worktree_argv(wt_path, true);

@@ -1,11 +1,11 @@
 import type { CleanerConfig, CloneBudget, ReclaimScopes } from "./globalTypes";
 
-/** The backend's defaults (policy version 2: worktree caches and agent scratch builds on, the rest off). The wire omits `scopes` and `clone_budget` while they sit at them, and omits `agent_scratch_builds` while it is on, so an explicit `false` is always present on the wire. A default is never a run's approval: no run uses a scope until a person has previewed the set. */
+/** The backend's defaults (policy version 3: worktree caches, stale linked worktrees, and agent scratch builds on, per_tree_vetoes off). The wire omits `scopes` and `clone_budget` while they sit at them, and omits `agent_scratch_builds` while it is on, so an explicit `false` is always present on the wire. A default is never a run's approval: no run uses a scope until a person has previewed the set. */
 export type ResolvedScopes = Required<ReclaimScopes>;
 export const DEFAULT_SCOPES: ResolvedScopes = Object.freeze({
   worktree_caches: true,
   per_tree_vetoes: false,
-  prune_worktrees: false,
+  prune_worktrees: true,
   worktree_idle_days: 7,
   agent_scratch_builds: true,
   agent_scratch_days: 7,

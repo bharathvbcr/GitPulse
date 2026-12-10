@@ -150,21 +150,22 @@ four times, after which the saved interval applies; a run that examined
 everything resets this. The check keeps its own admission class: it is never
 promoted to a user action to get past the governor.
 
-### Reclaim scopes (two on by default, none used before a preview)
+### Reclaim scopes (three on by default, none used before a preview)
 
 Four settings widen what the scheduled cleaner deletes. Build caches in idle
-linked worktrees (`worktree_caches`) and agent scratch builds
-(`agent_scratch_builds`) are on by default; the per-directory uncommitted-work
-veto and stale-worktree removal are off. On or off, no run — scheduled, in-app,
+linked worktrees (`worktree_caches`), stale-worktree removal
+(`prune_worktrees`), and agent scratch builds (`agent_scratch_builds`) are on
+by default (policy version 3); the per-directory uncommitted-work veto
+(`per_tree_vetoes`) is off. On or off, no run — scheduled, in-app,
 manual, headless or steward-driven — uses any of them until a person has
 previewed the current set with **Inspect saved roots**. A new install therefore
-shows the scopes on with the "inspect first" notice, and removes nothing until
-that preview. A state file written before the default changed (policy version 1)
-reads a scope field it omitted at the new default (on) in the saved policy,
-while a field its recorded preview omitted reads as off, so an old preview never
-approves a scope it did not show: the install shows both scopes ticked and
-removes nothing until a person inspects again. A version 1 file that wrote
-every field explicitly keeps its approval. The preview
+shows the three scopes on with the "inspect first" notice, and removes nothing
+until that preview. A state file written before a default changed (policy
+version 1 or 2) reads a scope field it omitted at the new default (on) in the
+saved policy, while a field its recorded preview omitted reads as off, so an
+old preview never approves a scope it did not show: the install shows the
+default-on scopes ticked and removes nothing until a person inspects again. An
+older file that wrote every field explicitly keeps its approval. The preview
 is recorded in `hygiene/state.json` only by that command, never from the saved
 policy, and any change to the set clears it, so turning a scope off and on
 again needs a fresh preview. Changing the roots or the exclusions clears it
@@ -295,8 +296,14 @@ sessions, shells and builds alike), unlocked, clean, holding no task lease
 (the task store is per checkout, so both the main checkout's and the worktree's
 own are read), and integrated or idle past the threshold (a detached HEAD must
 be integrated), with what removing each frees in clone-private bytes. A check
-that could not run makes the worktree not stale and names the check. Nothing is
-removed except by a click, which goes through the guarded worktree removal.
+that could not run makes the worktree not stale and names the check. The
+scanner runs under a 30-second time budget rather than a fixed worktree-count
+cap, prioritizing prunable records first and then the oldest-modified
+`.gitpulse/worktrees/` agent lanes before other linked worktrees; if the scan
+budget expires, any remaining unexamined worktrees are reported in the report's
+`issues`. Nothing is removed from the report view except by a click, which goes
+through the guarded worktree removal; scheduled pruning uses the same checks
+once `scopes.prune_worktrees` has been previewed.
 
 ### Build-cache clones
 
@@ -315,13 +322,14 @@ worktrees exceed it. It is never enforced at creation, where measuring it would
 walk every worktree.
 
 New policy fields are written to `state.json` only once they differ from their
-defaults. This build writes policy version 2, and an older build (version 1)
-refuses a version 2 file ("newer than this build supports") and stops cleaning
-until this build is installed again: the two scope defaults flipped from off to
-on, and an older reader would otherwise misread what an omitted field means.
-Version 2 reads a version 1 file, pins the omitted fields of its recorded preview
-off (its saved scopes take the new defaults), and writes it back as version 2 on
-the next save. When the Waylode profile has no `hygiene/state.json` and the
+defaults. This build writes policy version 3, and an older build (version 1 or
+version 2) refuses a version 3 file ("newer than this build supports") and
+stops cleaning until this build is installed again: the scope defaults flipped
+from off to on (`worktree_caches` and `agent_scratch_builds` in version 2, and
+`prune_worktrees` in version 3), and an older reader would otherwise misread
+what an omitted field means. Version 3 reads a version 1 or version 2 file,
+pins the omitted fields of its recorded preview off (its saved scopes take the
+new defaults), and writes it back as version 3 on the next save. When the Waylode profile has no `hygiene/state.json` and the
 pre-rename `GitPulse` profile has a valid one, it is copied once into the Waylode
 profile (the old file is left in place); an invalid or newer one is
 skipped. Nothing is adopted while `WAYLODE_TOOL_CONFIG` is set. A scope turned off is written explicitly

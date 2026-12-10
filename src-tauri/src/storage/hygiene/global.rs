@@ -12,14 +12,15 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Policy version. Version 2 flipped the default of `worktree_caches` and
-/// `agent_scratch_builds` from off to on. A file written at version 1 omits a
-/// scope field at its old default of off, so it reads those fields at the new
-/// default (on) in `config.scopes`, while its recorded preview keeps them
-/// pinned off (`pin_version_1_scope_defaults`): the preview never covered the
-/// new set, so nothing runs until a person inspects again. It is rewritten at
-/// version 2. A build that only knows version 1 refuses a version 2 file
-/// ("newer than this build supports") rather than misread it.
-const VERSION: u32 = 2;
+/// `agent_scratch_builds` from off to on; version 3 also flips
+/// `prune_worktrees` from off to on. Older files omit scope fields that were
+/// off at their version's default, so they read those fields at the new
+/// default (on) in `config.scopes`, while their recorded preview keeps them
+/// pinned off (`pin_older_version_scope_defaults`): the preview never covered
+/// the new set, so nothing runs until a person inspects again. Rewritten at
+/// version 3. An older build refuses a newer version file ("newer than this
+/// build supports") rather than misread it.
+const VERSION: u32 = 3;
 /// The oldest policy version this build still reads (and migrates).
 const OLDEST_READABLE_VERSION: u64 = 1;
 const MAX_STATE_BYTES: u64 = 1024 * 1024;
@@ -67,15 +68,15 @@ pub struct CleanerConfig {
     pub retention_days: u32,
     pub max_run_bytes: u64,
     pub max_targets: u32,
-    /// Behaviour that makes the cleaner delete more. `worktree_caches` and
-    /// `agent_scratch_builds` are on by default (owner decision, policy
-    /// version 2); `per_tree_vetoes` and `prune_worktrees` are off. On or
-    /// off, no run uses a scope until a person has previewed the exact current
-    /// set in the app (`Saved::previewed_scopes`). Omitted from the saved
-    /// state while at the defaults. A file written at version 1 reads its
-    /// omitted scope fields at the new defaults (on), with its recorded preview
-    /// pinned off so they need a fresh inspect, and a version 1 build refuses a
-    /// version 2 file outright.
+    /// Behaviour that makes the cleaner delete more. `worktree_caches`,
+    /// `prune_worktrees`, and `agent_scratch_builds` are on by default (policy
+    /// version 3); `per_tree_vetoes` is off. On or off, no run uses a scope
+    /// until a person has previewed the exact current set in the app
+    /// (`Saved::previewed_scopes`). Omitted from the saved state while at the
+    /// defaults. Older state files (version 1 or 2) read omitted scope fields
+    /// at the new defaults (on), with their recorded preview pinned off so
+    /// they need a fresh inspect, and an older build refuses a newer version
+    /// file outright.
     #[serde(default, skip_serializing_if = "ReclaimScopes::is_default")]
     pub scopes: ReclaimScopes,
     /// How many linked worktrees may hold a cloned build cache. Read by
@@ -112,8 +113,10 @@ pub struct ReclaimScopes {
     pub per_tree_vetoes: bool,
     /// Remove linked worktrees the stale-worktree report calls stale (no
     /// process inside, clean, unlocked, integrated or idle past
-    /// `worktree_idle_days`) with `git worktree remove`, never forced.
-    #[serde(default)]
+    /// `worktree_idle_days`) with `git worktree remove`, never forced. On by
+    /// default (policy version 3); always written when scopes are serialized,
+    /// so an explicit off reads back off.
+    #[serde(default = "default_true")]
     pub prune_worktrees: bool,
     /// Idle days for the two worktree scopes. 7 to 3650: the scheduled
     /// minimum DevCouncil's retention policy sets.
@@ -179,7 +182,7 @@ impl Default for ReclaimScopes {
         Self {
             worktree_caches: true,
             per_tree_vetoes: false,
-            prune_worktrees: false,
+            prune_worktrees: true,
             worktree_idle_days: default_worktree_idle_days(),
             agent_scratch_builds: true,
             agent_scratch_days: default_agent_scratch_days(),
@@ -193,6 +196,7 @@ impl ReclaimScopes {
     pub(crate) fn none() -> Self {
         Self {
             worktree_caches: false,
+            prune_worktrees: false,
             agent_scratch_builds: false,
             ..Self::default()
         }
@@ -659,7 +663,9 @@ impl Cleaner {
         if let Some(error) = &found.error {
             push_issue(
                 issues,
-                format!("Claude configuration directories could not all be listed, so the long-lived data list may miss some: {error}"),
+                format!(
+                    "Claude configuration directories could not all be listed, so the long-lived data list may miss some: {error}"
+                ),
             );
         }
         found.dirs
@@ -1038,9 +1044,14 @@ impl Cleaner {
                 // work because of it, and this run frees what the saved
                 // scopes allow.
                 match self.bring_forward_for_disk(remedy_due, now) {
-                    Ok(Some(_)) => log::info!("Cleaner schedule brought forward: the disk is the reason the host is shedding work"),
+                    Ok(Some(_)) => log::info!(
+                        "Cleaner schedule brought forward: the disk is the reason the host is shedding work"
+                    ),
                     Ok(None) => {}
-                    Err(e) => log::warn!("Cleaner could not be brought forward for the disk: {e}", e = e.message()),
+                    Err(e) => log::warn!(
+                        "Cleaner could not be brought forward for the disk: {e}",
+                        e = e.message()
+                    ),
                 }
             }
             Ok(state)
@@ -1052,7 +1063,9 @@ impl Cleaner {
                     // waiting, not one every 30 seconds.
                     set(Some(reason));
                     if !WAITING_LOGGED.swap(true, Ordering::Relaxed) {
-                        log::info!("Scheduled cleaner is waiting: the host is shedding background work for a reason other than the disk");
+                        log::info!(
+                            "Scheduled cleaner is waiting: the host is shedding background work for a reason other than the disk"
+                        );
                     }
                 } else {
                     set(None);
@@ -1239,7 +1252,9 @@ impl Cleaner {
             };
             push_issue(
                 &mut inventory.issues,
-                format!("This inspection did not finish every enabled reclaim scope, so it does not count as their preview and no run uses them yet. {advice}"),
+                format!(
+                    "This inspection did not finish every enabled reclaim scope, so it does not count as their preview and no run uses them yet. {advice}"
+                ),
             );
         }
         // After the approval is settled and outside every scope: this only adds
@@ -1906,7 +1921,9 @@ impl Cleaner {
             };
             push_issue(
                 &mut run.issues,
-                format!("Agent scratch removal was skipped: {why}, so it does not count as approved. Nothing was examined or removed for it. Preview it again in Waylode."),
+                format!(
+                    "Agent scratch removal was skipped: {why}, so it does not count as approved. Nothing was examined or removed for it. Preview it again in Waylode."
+                ),
             );
         }
         if config.scopes.any() && !scopes.any() && !lapsed {
@@ -2396,7 +2413,7 @@ fn read_bounded(path: &Path) -> Result<Vec<u8>, CommandError> {
 fn parse_saved(bytes: &[u8]) -> Result<Saved, CommandError> {
     let mut value: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|e| format!("Cleaner state is invalid: {e}"))?;
-    let mut older_version = false;
+    let mut older_version: Option<u64> = None;
     if let Some(raw_version) = value.get("config").and_then(|c| c.get("version")) {
         let Some(version) = raw_version.as_u64() else {
             return Err("Unsupported cleaner policy version (non-integer version)".into());
@@ -2413,14 +2430,16 @@ fn parse_saved(bytes: &[u8]) -> Result<Saved, CommandError> {
             )
             .into());
         }
-        older_version = version < u64::from(VERSION);
+        if version < u64::from(VERSION) {
+            older_version = Some(version);
+        }
     }
-    if older_version {
-        pin_version_1_scope_defaults(&mut value);
+    if let Some(version) = older_version {
+        pin_older_version_scope_defaults(&mut value, version);
     }
     let mut saved: Saved =
         serde_json::from_value(value).map_err(|e| format!("Cleaner state is invalid: {e}"))?;
-    if older_version {
+    if older_version.is_some() {
         saved.config.version = VERSION;
     }
     saved.config.validate()?;
@@ -2506,25 +2525,33 @@ fn adopt_legacy_policy_for_profile(target_dir: &Path) {
     }
 }
 
-/// Reads a version 1 file's omitted fields in its recorded preview as they
-/// meant then: off. Version 1 left a field out of `previewed_scopes` at its
-/// default, which was off; version 2's default is on, so without this an
-/// all-off set a person previewed would read as the on set and approve it
-/// unseen. Only the preview is pinned. `config.scopes` takes the new defaults
-/// for omitted fields (owner decision), so an existing install shows both
-/// scopes ticked, yet its preview no longer equals the set and
+/// Reads an older policy file's omitted fields in its recorded preview as they
+/// meant at that version: off. Version 1 left `worktree_caches`,
+/// `agent_scratch_builds`, and `prune_worktrees` off by default; version 2
+/// flipped the first two on while keeping `prune_worktrees` off; version 3
+/// flips `prune_worktrees` on as well. Without pinning omitted preview fields
+/// to `false`, an older preview would read as the new default-on set and
+/// approve it unseen. Only the preview is pinned: `config.scopes` takes the
+/// new defaults for omitted fields, so an existing install shows the new
+/// default-on scopes ticked, yet its preview no longer equals the set and
 /// `ReclaimScopes::effective` approves nothing until a person inspects again.
-fn pin_version_1_scope_defaults(value: &mut serde_json::Value) {
-    const OFF_BEFORE_VERSION_2: [&str; 2] = ["worktree_caches", "agent_scratch_builds"];
+fn pin_older_version_scope_defaults(value: &mut serde_json::Value, version: u64) {
     let Some(previewed) = value
         .get_mut("previewed_scopes")
         .and_then(|p| p.as_object_mut())
     else {
         return;
     };
-    for field in OFF_BEFORE_VERSION_2 {
+    if version < 2 {
+        for field in ["worktree_caches", "agent_scratch_builds"] {
+            previewed
+                .entry(field)
+                .or_insert(serde_json::Value::Bool(false));
+        }
+    }
+    if version < 3 {
         previewed
-            .entry(field)
+            .entry("prune_worktrees")
             .or_insert(serde_json::Value::Bool(false));
     }
 }
@@ -2950,7 +2977,7 @@ mod schema_version_tests {
         let state_path = dir.path().join("state.json");
         std::fs::write(
             &state_path,
-            r#"{"config":{"version":3,"future_setting":true},"history":[],"future_top_level":1}"#,
+            r#"{"config":{"version":4,"future_setting":true},"history":[],"future_top_level":1}"#,
         )
         .unwrap();
         let cleaner = Cleaner::new(dir.path().to_path_buf());
@@ -2959,7 +2986,7 @@ mod schema_version_tests {
             .expect_err("future hygiene state version must fail closed");
         let msg = err.into_message();
         assert!(
-            msg.contains("schema version 3") && msg.contains("newer than this build supports"),
+            msg.contains("schema version 4") && msg.contains("newer than this build supports"),
             "expected version mismatch error before deny_unknown_fields, got: {msg}"
         );
     }
