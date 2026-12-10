@@ -776,5 +776,24 @@ describe("AgentsView F11 attention UX and SSR rendering", () => {
       interfaceStore.setAgentsFilter("all");
     }
   });
+
+  it("wraps gap notes in a persistent polite status region without role='status' on ul or li", () => {
+    // Persistent wrapper stays mounted before noteGroups is populated so screen
+    // readers announce dynamically inserted gap notes (WCAG 4.1.3) while
+    // preserving native ul > li list semantics (WCAG 1.3.1).
+    expect(source).toMatch(
+      /<div role="status" aria-live="polite"[^>]*>\s*\{#if noteGroups\.length > 0\}/,
+    );
+    const gapsBlock = source.slice(
+      source.indexOf('data-testid="agents-gaps"'),
+      source.indexOf("</section>", source.indexOf('data-testid="agents-gaps"')),
+    );
+    const ulMatch = gapsBlock.match(/<ul\b[^>]*>[\s\S]*?<\/ul>/);
+    expect(ulMatch).not.toBeNull();
+    expect(ulMatch![0]).not.toContain('role="status"');
+
+    const html = render(AgentsView).body;
+    expect(html).toContain('<div role="status" aria-live="polite"');
+  });
 });
 

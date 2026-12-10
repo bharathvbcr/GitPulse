@@ -10,9 +10,10 @@
 //! - Refuses an empty `active_lane_ids` sweep unless `allow_empty_active == true` so
 //!   an unpopulated caller (such as a UI button) cannot accidentally kill live lanes.
 
-use crate::isolation::backend::ContainerBackend;
+use crate::isolation::backend::{ephemeral_env_dir, sanitize_env_lane_id, ContainerBackend};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 static BOOT_ID: OnceLock<String> = OnceLock::new();
@@ -125,7 +126,177 @@ pub fn reconcile_managed_lanes(
         }
     }
 
+    let env_sweep = sweep_orphaned_env_files(active_lane_ids);
+    report.errors.extend(env_sweep.errors);
+
     Ok(report)
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct EnvSweepReport {
+    pub removed: Vec<PathBuf>,
+    pub kept: Vec<PathBuf>,
+    pub errors: Vec<String>,
+}
+
+/// Parses `waylode-env-<lane>-<pid>-<seq>.env` from the right so hyphenated
+/// lane identifiers are preserved intact.
+pub(crate) fn parse_env_file_name(file_name: &str) -> Option<(&str, u32)> {
+    let stem = file_name
+        .strip_prefix("waylode-env-")?
+        .strip_suffix(".env")?;
+    let (rest, seq_str) = stem.rsplit_once('-')?;
+    if seq_str.is_empty() || seq_str.parse::<u64>().is_err() {
+        return None;
+    }
+    let (lane_part, pid_str) = rest.rsplit_once('-')?;
+    if lane_part.is_empty() || pid_str.is_empty() {
+        return None;
+    }
+    let pid = pid_str.parse::<u32>().ok()?;
+    Some((lane_part, pid))
+}
+
+#[cfg(unix)]
+fn process_exists(pid: u32) -> bool {
+    let Ok(pid) = i32::try_from(pid) else {
+        return false;
+    };
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: signal 0 only checks whether the process exists.
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(windows)]
+fn process_exists(pid: u32) -> bool {
+    pid != 0 && crate::sysload::winproc::sys::process_exists(pid)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn process_exists(_pid: u32) -> bool {
+    true
+}
+
+/// Scans both the private ephemeral env subdirectory and legacy `std::env::temp_dir()`
+/// for orphaned `waylode-env-*.env` files belonging to inactive lanes or dead processes.
+pub(crate) fn sweep_orphaned_env_files(active_lane_ids: &HashSet<String>) -> EnvSweepReport {
+    let private_dir = ephemeral_env_dir();
+    let legacy_dir = std::env::temp_dir();
+    sweep_orphaned_env_files_in_dirs(
+        &[private_dir.as_path(), legacy_dir.as_path()],
+        active_lane_ids,
+        process_exists,
+    )
+}
+
+/// Sweeps `waylode-env-*.env` regular files across `dirs` without following symlinks.
+///
+/// Any matching regular file whose lane is not in `active_lane_ids` OR whose
+/// owning PID is no longer alive is deleted. `NotFound` errors are ignored to
+/// remain safe under concurrent sweeps or container teardown.
+pub(crate) fn sweep_orphaned_env_files_in_dirs(
+    dirs: &[&Path],
+    active_lane_ids: &HashSet<String>,
+    is_pid_alive: impl Fn(u32) -> bool,
+) -> EnvSweepReport {
+    let mut report = EnvSweepReport::default();
+    let sanitized_active: HashSet<String> = active_lane_ids
+        .iter()
+        .map(|id| sanitize_env_lane_id(id))
+        .collect();
+    let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
+
+    for dir in dirs {
+        if !seen_dirs.insert((*dir).to_path_buf()) {
+            continue;
+        }
+        // Refuse to traverse a symlinked private subdirectory; `std::env::temp_dir()`
+        // itself may be a platform symlink (e.g. `/tmp` -> `/private/tmp` on macOS),
+        // so only skip if the leaf entry is a symlink and not `temp_dir()`.
+        let is_legacy_temp = *dir == std::env::temp_dir().as_path();
+        if !is_legacy_temp {
+            match std::fs::symlink_metadata(dir) {
+                Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => continue,
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    report
+                        .errors
+                        .push(format!("failed to inspect env dir {}: {e}", dir.display()));
+                    continue;
+                }
+            }
+        }
+
+        let entries = match std::fs::read_dir(dir) {
+            Ok(iter) => iter,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                report
+                    .errors
+                    .push(format!("failed to read env dir {}: {e}", dir.display()));
+                continue;
+            }
+        };
+
+        for entry_res in entries {
+            let entry = match entry_res {
+                Ok(e) => e,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    report
+                        .errors
+                        .push(format!("failed to read env dir entry: {e}"));
+                    continue;
+                }
+            };
+            let file_name_os = entry.file_name();
+            let Some(file_name) = file_name_os.to_str() else {
+                continue;
+            };
+            let Some((lane_part, pid)) = parse_env_file_name(file_name) else {
+                continue;
+            };
+
+            let path = entry.path();
+            let meta = match std::fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    report
+                        .errors
+                        .push(format!("failed to stat {}: {e}", path.display()));
+                    continue;
+                }
+            };
+            // Never follow or remove symlinks or non-regular files.
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                continue;
+            }
+
+            let lane_active =
+                active_lane_ids.contains(lane_part) || sanitized_active.contains(lane_part);
+            if lane_active && is_pid_alive(pid) {
+                report.kept.push(path);
+            } else {
+                match std::fs::remove_file(&path) {
+                    Ok(()) => report.removed.push(path),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => report.errors.push(format!(
+                        "failed to remove orphan env file {}: {e}",
+                        path.display()
+                    )),
+                }
+            }
+        }
+    }
+
+    report
 }
 
 #[cfg(test)]
@@ -282,5 +453,100 @@ mod tests {
         assert_eq!(orbstack.list_calls.load(Ordering::Relaxed), 0);
         assert_eq!(colima.list_calls.load(Ordering::Relaxed), 0);
         assert_eq!(rancher.list_calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn parse_env_file_name_handles_hyphenated_lanes_and_rejects_non_matching() {
+        assert_eq!(
+            parse_env_file_name("waylode-env-lane-alpha-1-4242-7.env"),
+            Some(("lane-alpha-1", 4242))
+        );
+        assert_eq!(
+            parse_env_file_name("waylode-env-simple-100-1.env"),
+            Some(("simple", 100))
+        );
+        assert_eq!(parse_env_file_name("waylode-env-no-pid.env"), None);
+        assert_eq!(parse_env_file_name("other-env-lane-100-1.env"), None);
+        assert_eq!(parse_env_file_name("waylode-env-lane-abc-1.env"), None);
+    }
+
+    #[test]
+    fn sweeps_orphaned_env_files_across_private_and_legacy_dirs_without_following_symlinks() {
+        let base = std::env::temp_dir().join(format!(
+            "waylode-reconcile-sweep-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let private_dir = base.join("private");
+        let legacy_dir = base.join("legacy");
+        std::fs::create_dir_all(&private_dir).unwrap();
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+
+        let live_pid = 1001u32;
+        let dead_pid = 9999u32;
+
+        let keep_private = private_dir.join(format!("waylode-env-lane-live-{live_pid}-1.env"));
+        let drop_inactive_private =
+            private_dir.join(format!("waylode-env-lane-dead-{live_pid}-2.env"));
+        let drop_dead_pid_private =
+            private_dir.join(format!("waylode-env-lane-live-{dead_pid}-3.env"));
+        let keep_legacy = legacy_dir.join(format!("waylode-env-lane-live-{live_pid}-4.env"));
+        let drop_legacy = legacy_dir.join(format!("waylode-env-lane-old-{dead_pid}-5.env"));
+        let unrelated = legacy_dir.join("unrelated.env");
+
+        for p in [
+            &keep_private,
+            &drop_inactive_private,
+            &drop_dead_pid_private,
+            &keep_legacy,
+            &drop_legacy,
+            &unrelated,
+        ] {
+            std::fs::write(p, "SECRET=1\n").unwrap();
+        }
+
+        #[cfg(unix)]
+        let (sentinel, symlink_entry) = {
+            let sentinel = base.join("sentinel-do-not-delete.txt");
+            std::fs::write(&sentinel, "keep").unwrap();
+            let symlink_entry =
+                private_dir.join(format!("waylode-env-lane-dead-{dead_pid}-99.env"));
+            std::os::unix::fs::symlink(&sentinel, &symlink_entry).unwrap();
+            (sentinel, symlink_entry)
+        };
+
+        let active = HashSet::from(["lane-live".to_owned()]);
+        let sweep = sweep_orphaned_env_files_in_dirs(
+            &[private_dir.as_path(), legacy_dir.as_path()],
+            &active,
+            |pid| pid == live_pid,
+        );
+
+        assert!(sweep.errors.is_empty(), "errors={:?}", sweep.errors);
+        assert!(keep_private.exists(), "active live private env file kept");
+        assert!(keep_legacy.exists(), "active live legacy env file kept");
+        assert!(unrelated.exists(), "unrelated file untouched");
+        assert!(
+            !drop_inactive_private.exists(),
+            "inactive lane env file removed"
+        );
+        assert!(!drop_dead_pid_private.exists(), "dead pid env file removed");
+        assert!(!drop_legacy.exists(), "legacy orphan env file removed");
+        assert_eq!(sweep.kept.len(), 2);
+        assert_eq!(sweep.removed.len(), 3);
+
+        #[cfg(unix)]
+        {
+            assert!(
+                sentinel.exists(),
+                "symlink target must never be followed or deleted"
+            );
+            assert!(
+                std::fs::symlink_metadata(&symlink_entry).is_ok(),
+                "symlink entry itself must not be removed"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -1,7 +1,57 @@
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
+const srcDir = fileURLToPath(new URL("../../", import.meta.url));
 const css = readFileSync(new URL("../../app.css", import.meta.url), "utf8");
+
+function collectSvelteFiles(dir: string): string[] {
+  const out: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) out.push(...collectSvelteFiles(full));
+    else if (entry.isFile() && entry.name.endsWith(".svelte")) out.push(full);
+  }
+  return out;
+}
+
+/**
+ * Removes `@layer ... { ... }` blocks from a stylesheet so remaining rules are
+ * guaranteed to be unlayered (which outrank `@layer utilities` forced-colors).
+ */
+function stripLayeredBlocks(stylesheet: string): string {
+  let out = "";
+  let i = 0;
+  while (i < stylesheet.length) {
+    const layerIdx = stylesheet.indexOf("@layer", i);
+    if (layerIdx === -1) {
+      out += stylesheet.slice(i);
+      break;
+    }
+    out += stylesheet.slice(i, layerIdx);
+    const braceIdx = stylesheet.indexOf("{", layerIdx);
+    const semiIdx = stylesheet.indexOf(";", layerIdx);
+    if (braceIdx === -1 || (semiIdx !== -1 && semiIdx < braceIdx)) {
+      i = semiIdx === -1 ? stylesheet.length : semiIdx + 1;
+      continue;
+    }
+    let depth = 0;
+    let j = braceIdx;
+    for (; j < stylesheet.length; j += 1) {
+      if (stylesheet[j] === "{") depth += 1;
+      else if (stylesheet[j] === "}") {
+        depth -= 1;
+        if (depth === 0) {
+          j += 1;
+          break;
+        }
+      }
+    }
+    i = j;
+  }
+  return out;
+}
 
 function block(header: string): string {
   const start = css.indexOf(header);
@@ -187,6 +237,32 @@ describe("focus is visible when the system paints the colours", () => {
         expect(src, `${rel} should not suppress input focus with outline: none`).not.toMatch(styleCheck);
       }
     }
+  });
+
+  it("moves the gp-field edge to --field-focus-edge when a wrapped input takes focus", () => {
+    const fieldUtility = block("@utility gp-field {");
+    expect(fieldUtility).toMatch(/&:focus-within\s*\{[^}]*border-color:\s*var\(--field-focus-edge\)/);
+  });
+
+  it("forbids unlayered :focus outline suppression in Svelte component stylesheets", () => {
+    // Unlayered component CSS outranks `@layer utilities`, so an unlayered
+    // `:focus { outline: none }` would erase the forced-colors Highlight outline.
+    const violations: string[] = [];
+    const styleTagRe = /<style\b[^>]*>([\s\S]*?)<\/style>/gi;
+    const focusOutlineNoneRe = /([^{};]*:focus(?:-(?:visible|within))?[^{};]*)\{([^}]*)\}/gi;
+    for (const file of collectSvelteFiles(srcDir)) {
+      const source = readFileSync(file, "utf8");
+      for (const styleMatch of source.matchAll(styleTagRe)) {
+        const stripped = stripLayeredBlocks(styleMatch[1].replace(/\/\*[\s\S]*?\*\//g, ""));
+        for (const ruleMatch of stripped.matchAll(focusOutlineNoneRe)) {
+          const body = ruleMatch[2];
+          if (/\boutline(?:-style)?\s*:\s*(?:none|0)(?:\s|;|$)/i.test(body)) {
+            violations.push(`${file.slice(srcDir.length)}: ${ruleMatch[1].trim()} { ${body.trim()} }`);
+          }
+        }
+      }
+    }
+    expect(violations).toEqual([]);
   });
 });
 

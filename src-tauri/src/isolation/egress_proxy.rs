@@ -26,7 +26,7 @@ use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, Semaphore};
 use url::Url;
@@ -625,13 +625,202 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+/// Parses a single HTTP header line strictly, rejecting lines without `:` or
+/// with empty names, ASCII whitespace, or control characters in the header name.
+fn parse_header_line(line: &str) -> Result<(&str, &str), &'static str> {
+    let Some((name, val)) = line.split_once(':') else {
+        return Err("malformed HTTP header line (missing ':')");
+    };
+    if name.is_empty()
+        || name
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return Err("malformed HTTP header name");
+    }
+    Ok((name, val))
+}
+
+fn validate_header_lines(head_lines: &[String]) -> Result<(), &'static str> {
+    for line in head_lines.iter().skip(1) {
+        parse_header_line(line)?;
+    }
+    Ok(())
+}
+
+/// Formats a canonical HTTP `Host` header value from a host, scheme, and optional
+/// port, wrapping bare IPv6 literal hosts in brackets and omitting default ports.
+fn format_host_header_parts(host: &str, scheme: &str, port: Option<u16>) -> String {
+    let raw_host = host.trim().trim_end_matches('.');
+    let formatted_host =
+        if raw_host.contains(':') && !(raw_host.starts_with('[') && raw_host.ends_with(']')) {
+            format!("[{raw_host}]")
+        } else {
+            raw_host.to_owned()
+        };
+    let is_default_port = matches!(
+        (scheme.to_ascii_lowercase().as_str(), port),
+        ("http", Some(80)) | ("https", Some(443)) | (_, None)
+    );
+    if is_default_port {
+        formatted_host
+    } else {
+        format!("{formatted_host}:{}", port.unwrap_or_default())
+    }
+}
+
+fn format_host_header(parsed_url: &Url) -> String {
+    format_host_header_parts(
+        parsed_url.host_str().unwrap_or_default(),
+        parsed_url.scheme(),
+        parsed_url.port(),
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestBodyFraming {
+    None,
+    ContentLength(u64),
+    Chunked,
+}
+
+/// Determines the single-request HTTP/1.1 body framing from validated request
+/// headers, rejecting conflicting `Transfer-Encoding` + `Content-Length`,
+/// conflicting/invalid `Content-Length` values, or unsupported transfer codings.
+fn parse_request_body_framing(head_lines: &[String]) -> Result<RequestBodyFraming, &'static str> {
+    let mut content_length: Option<u64> = None;
+    let mut saw_transfer_encoding = false;
+    let mut transfer_codings: Vec<String> = Vec::new();
+
+    for line in head_lines.iter().skip(1) {
+        let (name, val) = parse_header_line(line)?;
+        let trimmed_name = name.trim();
+        if trimmed_name.eq_ignore_ascii_case("transfer-encoding") {
+            saw_transfer_encoding = true;
+            for coding in val.split(',') {
+                let c = coding.trim();
+                if !c.is_empty() {
+                    transfer_codings.push(c.to_ascii_lowercase());
+                }
+            }
+        } else if trimmed_name.eq_ignore_ascii_case("content-length") {
+            for part in val.split(',') {
+                let trimmed = part.trim();
+                if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err("invalid Content-Length header");
+                }
+                let parsed = trimmed
+                    .parse::<u64>()
+                    .map_err(|_| "Content-Length overflow")?;
+                if let Some(prev) = content_length {
+                    if prev != parsed {
+                        return Err("conflicting Content-Length headers");
+                    }
+                } else {
+                    content_length = Some(parsed);
+                }
+            }
+        }
+    }
+
+    if saw_transfer_encoding {
+        if content_length.is_some() {
+            return Err("ambiguous request with both Transfer-Encoding and Content-Length");
+        }
+        if transfer_codings.last().map(String::as_str) != Some("chunked") {
+            return Err("unsupported Transfer-Encoding (must end with chunked)");
+        }
+        return Ok(RequestBodyFraming::Chunked);
+    }
+
+    match content_length {
+        Some(n) if n > 0 => Ok(RequestBodyFraming::ContentLength(n)),
+        _ => Ok(RequestBodyFraming::None),
+    }
+}
+
+/// Forwards a single `Transfer-Encoding: chunked` request body from `reader`
+/// (consuming any buffered bytes first) to `upstream`, stopping immediately
+/// after the terminal `0`-length chunk and its trailers so pipelined requests
+/// are never forwarded.
+async fn forward_chunked_body(
+    reader: &mut BufReader<TcpStream>,
+    upstream: &mut TcpStream,
+) -> Result<(), String> {
+    const MAX_CHUNK_LINE_BYTES: usize = 8 * 1024;
+    let mut total_trailer_bytes = 0usize;
+
+    loop {
+        let Some((size_line, _)) = read_bounded_line(reader, MAX_CHUNK_LINE_BYTES).await? else {
+            return Err("unexpected EOF while reading chunk size".into());
+        };
+        let size_token = size_line
+            .trim_end_matches(&['\r', '\n'][..])
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim();
+        if size_token.is_empty() || !size_token.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("invalid chunk size in Transfer-Encoding: chunked body".into());
+        }
+        let chunk_size = u64::from_str_radix(size_token, 16)
+            .map_err(|_| "chunk size overflow in chunked body".to_owned())?;
+
+        upstream
+            .write_all(size_line.as_bytes())
+            .await
+            .map_err(|e| format!("upstream chunk size write error: {e}"))?;
+
+        if chunk_size == 0 {
+            loop {
+                let remaining = MAX_REQUEST_HEAD_BYTES.saturating_sub(total_trailer_bytes);
+                if remaining == 0 {
+                    return Err("chunked trailers exceed 64 KiB cap".into());
+                }
+                let Some((trailer, n)) = read_bounded_line(reader, remaining).await? else {
+                    return Err("unexpected EOF while reading chunked trailers".into());
+                };
+                total_trailer_bytes += n;
+                upstream
+                    .write_all(trailer.as_bytes())
+                    .await
+                    .map_err(|e| format!("upstream chunk trailer write error: {e}"))?;
+                if trailer == "\r\n" || trailer == "\n" {
+                    return Ok(());
+                }
+            }
+        }
+
+        let mut chunk_reader = (&mut *reader).take(chunk_size);
+        let copied = tokio::io::copy(&mut chunk_reader, upstream)
+            .await
+            .map_err(|e| format!("upstream chunk payload write error: {e}"))?;
+        if copied < chunk_size {
+            return Err("unexpected EOF while forwarding chunk payload".into());
+        }
+
+        let mut crlf = [0u8; 2];
+        reader
+            .read_exact(&mut crlf)
+            .await
+            .map_err(|e| format!("unexpected EOF reading chunk CRLF: {e}"))?;
+        if crlf != *b"\r\n" {
+            return Err("malformed chunk terminator (expected CRLF)".into());
+        }
+        upstream
+            .write_all(&crlf)
+            .await
+            .map_err(|e| format!("upstream chunk CRLF write error: {e}"))?;
+    }
+}
+
 fn check_proxy_authorization(head_lines: &[String], expected_token: Option<&str>) -> bool {
     let Some(expected) = expected_token else {
         return true;
     };
     for line in head_lines.iter().skip(1) {
-        if let Some((name, val)) = line.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("proxy-authorization") {
+        if let Ok((name, val)) = parse_header_line(line) {
+            if name.eq_ignore_ascii_case("proxy-authorization") {
                 let v = val.trim();
                 if let Some(bearer) = v
                     .strip_prefix("Bearer ")
@@ -720,7 +909,19 @@ async fn handle_client(
     let target = parts.next().unwrap_or_default().to_owned();
     let version = parts.next().unwrap_or("HTTP/1.1").to_owned();
 
-    let mut client = reader.into_inner();
+    if let Err(reason) = validate_header_lines(&head_lines) {
+        audit.record(EgressAuditEntry {
+            timestamp_secs: now_secs(),
+            method,
+            target_host: String::new(),
+            target_origin: String::new(),
+            decision: EgressDecision::BlockedInvalidTarget,
+            credential_injected: false,
+            detail: reason.into(),
+        });
+        let _ = write_error_response(reader.get_mut(), 400, "Bad Request", reason).await;
+        return Ok(());
+    }
 
     if !check_proxy_authorization(&head_lines, auth_token.as_deref().map(String::as_str)) {
         audit.record(EgressAuditEntry {
@@ -733,7 +934,7 @@ async fn handle_client(
             detail: "missing or invalid Proxy-Authorization token".into(),
         });
         let _ = write_error_response(
-            &mut client,
+            reader.get_mut(),
             407,
             "Proxy Authentication Required",
             "Proxy authentication required",
@@ -743,6 +944,7 @@ async fn handle_client(
     }
 
     if method.eq_ignore_ascii_case("CONNECT") {
+        let mut client = reader.into_inner();
         let (host, port) = split_host_port(&target, 443);
         let origin = format!("https://{host}:{port}");
         let host_decision = evaluate_egress_host(&policy, &host, allow_loopback_for_test);
@@ -824,8 +1026,8 @@ async fn handle_client(
                 credential_injected: false,
                 detail: "invalid absolute proxy URL".into(),
             });
-            let _ =
-                write_error_response(&mut client, 400, "Bad Request", "Invalid proxy URL").await;
+            let _ = write_error_response(reader.get_mut(), 400, "Bad Request", "Invalid proxy URL")
+                .await;
             return Ok(());
         }
     };
@@ -849,7 +1051,7 @@ async fn handle_client(
             detail: format!("blocked HTTP request to {host}"),
         });
         let _ = write_error_response(
-            &mut client,
+            reader.get_mut(),
             403,
             "Forbidden",
             "Blocked by Waylode egress policy",
@@ -872,7 +1074,7 @@ async fn handle_client(
                     detail,
                 });
                 let _ = write_error_response(
-                    &mut client,
+                    reader.get_mut(),
                     403,
                     "Forbidden",
                     "Blocked by Waylode egress policy",
@@ -881,6 +1083,23 @@ async fn handle_client(
                 return Ok(());
             }
         };
+
+    let body_framing = match parse_request_body_framing(&head_lines) {
+        Ok(framing) => framing,
+        Err(reason) => {
+            audit.record(EgressAuditEntry {
+                timestamp_secs: now_secs(),
+                method,
+                target_host: host,
+                target_origin: origin,
+                decision: EgressDecision::BlockedInvalidTarget,
+                credential_injected: false,
+                detail: reason.into(),
+            });
+            let _ = write_error_response(reader.get_mut(), 400, "Bad Request", reason).await;
+            return Ok(());
+        }
+    };
 
     let injected_headers = matching_credential_headers(&policy, &secrets, &origin);
     audit.record(EgressAuditEntry {
@@ -901,32 +1120,41 @@ async fn handle_client(
         Some(q) => format!("{}?{q}", parsed_url.path()),
         None => parsed_url.path().to_owned(),
     };
+    let canonical_host = format_host_header(&parsed_url);
     let mut outbound_req = format!("{method} {path_and_query} {version}\r\n");
+    outbound_req.push_str(&format!("Host: {canonical_host}\r\n"));
 
     let injected_names: Vec<String> = injected_headers
         .iter()
-        .map(|(k, _)| k.to_ascii_lowercase())
+        .map(|(k, _)| k.trim().to_ascii_lowercase())
         .collect();
-    let mut saw_connection = false;
     for header in head_lines.iter().skip(1) {
-        let lower = header.to_ascii_lowercase();
-        if lower.starts_with("proxy-connection:") || lower.starts_with("proxy-authorization:") {
+        let Ok((raw_name, val)) = parse_header_line(header) else {
+            let _ = write_error_response(
+                reader.get_mut(),
+                400,
+                "Bad Request",
+                "malformed HTTP header line",
+            )
+            .await;
+            return Ok(());
+        };
+        let lower_name = raw_name.trim().to_ascii_lowercase();
+        if matches!(
+            lower_name.as_str(),
+            "host"
+                | "connection"
+                | "keep-alive"
+                | "proxy-connection"
+                | "proxy-authorization"
+                | "upgrade"
+        ) || injected_names.contains(&lower_name)
+        {
             continue;
         }
-        if let Some((name, _)) = header.split_once(':') {
-            if injected_names.contains(&name.trim().to_ascii_lowercase()) {
-                continue;
-            }
-            if name.trim().eq_ignore_ascii_case("connection") {
-                saw_connection = true;
-            }
-        }
-        outbound_req.push_str(header);
-        outbound_req.push_str("\r\n");
+        outbound_req.push_str(&format!("{}:{val}\r\n", raw_name.trim()));
     }
-    if !saw_connection {
-        outbound_req.push_str("Connection: close\r\n");
-    }
+    outbound_req.push_str("Connection: close\r\n");
     for (name, val) in &injected_headers {
         outbound_req.push_str(&format!("{name}: {val}\r\n"));
     }
@@ -937,7 +1165,30 @@ async fn handle_client(
         .await
         .map_err(|e| format!("upstream write error: {e}"))?;
 
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    match body_framing {
+        RequestBodyFraming::None => {}
+        RequestBodyFraming::ContentLength(len) => {
+            let mut limited = (&mut reader).take(len);
+            let copied = tokio::io::copy(&mut limited, &mut upstream)
+                .await
+                .map_err(|e| format!("upstream body write error: {e}"))?;
+            if copied < len {
+                return Err("client closed before sending declared Content-Length body".into());
+            }
+        }
+        RequestBodyFraming::Chunked => {
+            forward_chunked_body(&mut reader, &mut upstream).await?;
+        }
+    }
+
+    upstream
+        .shutdown()
+        .await
+        .map_err(|e| format!("upstream shutdown error: {e}"))?;
+
+    let mut client = reader.into_inner();
+    let _ = tokio::io::copy(&mut upstream, &mut client).await;
+    let _ = client.shutdown().await;
     Ok(())
 }
 
@@ -1234,6 +1485,265 @@ mod tests {
             .any(|e| e.decision == EgressDecision::BlockedUnauthorized));
 
         let _ = tokio::join!(t1, t2);
+        proxy.shutdown();
+    }
+
+    #[test]
+    fn canonical_host_header_formats_default_ports_and_brackets_ipv6() {
+        assert_eq!(
+            format_host_header_parts("api.example.com.", "http", None),
+            "api.example.com"
+        );
+        assert_eq!(
+            format_host_header_parts("api.example.com", "http", Some(80)),
+            "api.example.com"
+        );
+        assert_eq!(
+            format_host_header_parts("api.example.com", "http", Some(8080)),
+            "api.example.com:8080"
+        );
+        assert_eq!(format_host_header_parts("::1", "http", None), "[::1]");
+        assert_eq!(
+            format_host_header_parts("::1", "http", Some(8080)),
+            "[::1]:8080"
+        );
+        assert_eq!(
+            format_host_header_parts("[::1]", "http", Some(8080)),
+            "[::1]:8080"
+        );
+    }
+
+    #[test]
+    fn check_proxy_authorization_rejects_padded_header_names() {
+        let leading_space = vec![
+            "GET http://127.0.0.1:8080/ HTTP/1.1".to_owned(),
+            " Proxy-Authorization: Bearer tok".to_owned(),
+        ];
+        let trailing_space = vec![
+            "GET http://127.0.0.1:8080/ HTTP/1.1".to_owned(),
+            "Proxy-Authorization : Bearer tok".to_owned(),
+        ];
+        let valid = vec![
+            "GET http://127.0.0.1:8080/ HTTP/1.1".to_owned(),
+            "Proxy-Authorization: Bearer tok".to_owned(),
+        ];
+        assert!(!check_proxy_authorization(&leading_space, Some("tok")));
+        assert!(!check_proxy_authorization(&trailing_space, Some("tok")));
+        assert!(check_proxy_authorization(&valid, Some("tok")));
+    }
+
+    #[tokio::test]
+    async fn proxy_rewrites_spoofed_host_strips_hop_headers_and_rejects_malformed_headers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let upstream_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            sock.read_to_end(&mut buf).await.unwrap();
+            let req_str = String::from_utf8_lossy(&buf).into_owned();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                req_str.len(),
+                req_str
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let policy = EgressPolicy {
+            mode: EgressMode::Allowlist,
+            allowed_domains: vec!["127.0.0.1".into()],
+            deny_raw_ips: true,
+            inject_credential_origins: vec![format!("http://127.0.0.1:{port}")],
+            credential_bindings: vec![CredentialBinding {
+                env_var: "API_KEY".into(),
+                allowed_origins: vec![format!("http://127.0.0.1:{port}")],
+                header_name: "x-api-key".into(),
+                header_prefix: None,
+            }],
+        };
+        let mut secrets = ProxySecretStore::default();
+        secrets
+            .secrets_by_env
+            .insert("API_KEY".into(), "top-secret-val".into());
+
+        let proxy = start_egress_proxy_for_test(policy, secrets, Some("ses-tok".into()))
+            .await
+            .unwrap();
+
+        // 1. Padded Proxy-Authorization and colonless headers return 400 Bad Request.
+        for bad_header in [
+            " Proxy-Authorization: Bearer ses-tok",
+            "Proxy-Authorization : Bearer ses-tok",
+            "MalformedHeaderWithoutColon",
+        ] {
+            let mut c = TcpStream::connect(proxy.addr).await.unwrap();
+            let req = format!(
+                "GET http://127.0.0.1:{port}/v1/test HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{bad_header}\r\n\r\n"
+            );
+            c.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = String::new();
+            c.read_to_string(&mut resp).await.unwrap();
+            assert!(
+                resp.starts_with("HTTP/1.1 400"),
+                "expected 400 for '{bad_header}', got: {resp}"
+            );
+        }
+
+        // 2. Spoofed Host and Connection: keep-alive / hop-by-hop headers are normalized.
+        let mut c = TcpStream::connect(proxy.addr).await.unwrap();
+        let req = format!(
+            "GET http://127.0.0.1:{port}/v1/test HTTP/1.1\r\n\
+             Host: evil.attacker.example\r\n\
+             Proxy-Authorization: Bearer ses-tok\r\n\
+             Connection: keep-alive\r\n\
+             Keep-Alive: timeout=30\r\n\
+             Proxy-Connection: keep-alive\r\n\
+             Upgrade: h2c\r\n\
+             X-Custom: keep-me\r\n\r\n"
+        );
+        c.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = String::new();
+        c.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200"), "resp={resp}");
+        assert!(
+            resp.contains(&format!("Host: 127.0.0.1:{port}\r\n")),
+            "expected canonical Host header, resp={resp}"
+        );
+        assert!(
+            !resp.contains("evil.attacker.example"),
+            "spoofed Host leaked: {resp}"
+        );
+        assert!(
+            resp.contains("Connection: close\r\n"),
+            "expected Connection: close, resp={resp}"
+        );
+        assert!(
+            !resp.to_ascii_lowercase().contains("keep-alive"),
+            "keep-alive leaked: {resp}"
+        );
+        assert!(
+            !resp.to_ascii_lowercase().contains("proxy-connection"),
+            "proxy-connection leaked: {resp}"
+        );
+        assert!(
+            !resp.to_ascii_lowercase().contains("upgrade:"),
+            "upgrade leaked: {resp}"
+        );
+        assert!(!resp.contains("ses-tok"), "proxy auth token leaked: {resp}");
+        assert!(
+            resp.contains("X-Custom: keep-me\r\n"),
+            "custom header dropped: {resp}"
+        );
+        assert!(
+            resp.contains("x-api-key: top-secret-val\r\n"),
+            "injected credential missing: {resp}"
+        );
+
+        upstream_task.await.unwrap();
+        proxy.shutdown();
+    }
+
+    #[tokio::test]
+    async fn proxy_blocks_pipelined_requests_and_preserves_content_length_and_chunked_bodies() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        // Accept 3 connections (GET pipelined, POST Content-Length pipelined, PUT chunked pipelined).
+        let upstream_task = tokio::spawn(async move {
+            let mut captured = Vec::new();
+            for _ in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                sock.read_to_end(&mut buf).await.unwrap();
+                let req_str = String::from_utf8_lossy(&buf).into_owned();
+                captured.push(req_str.clone());
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    req_str.len(),
+                    req_str
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+            captured
+        });
+
+        let policy = EgressPolicy {
+            mode: EgressMode::Allowlist,
+            allowed_domains: vec!["127.0.0.1".into()],
+            deny_raw_ips: true,
+            ..Default::default()
+        };
+        let proxy = start_egress_proxy_for_test(policy, ProxySecretStore::default(), None)
+            .await
+            .unwrap();
+
+        // 1. Pipelined GET: second request on same connection must never reach upstream.
+        {
+            let mut c = TcpStream::connect(proxy.addr).await.unwrap();
+            let pipelined = format!(
+                "GET http://127.0.0.1:{port}/first HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: keep-alive\r\n\r\n\
+                 GET http://127.0.0.1:{port}/smuggled-second HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+            );
+            c.write_all(pipelined.as_bytes()).await.unwrap();
+            let mut resp = String::new();
+            c.read_to_string(&mut resp).await.unwrap();
+            assert!(resp.contains("GET /first HTTP/1.1"), "resp={resp}");
+            assert!(
+                !resp.contains("smuggled-second"),
+                "pipelined GET leaked to upstream: {resp}"
+            );
+        }
+
+        // 2. POST with Content-Length buffered in BufReader + pipelined tail.
+        {
+            let mut c = TcpStream::connect(proxy.addr).await.unwrap();
+            let body = "hello world";
+            let req = format!(
+                "POST http://127.0.0.1:{port}/upload HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}\
+                 GET http://127.0.0.1:{port}/smuggled-after-post HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n",
+                body.len(),
+                body
+            );
+            c.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = String::new();
+            c.read_to_string(&mut resp).await.unwrap();
+            assert!(resp.ends_with("hello world"), "resp={resp}");
+            assert!(
+                !resp.contains("smuggled-after-post"),
+                "pipelined request after POST leaked: {resp}"
+            );
+        }
+
+        // 3. PUT with Transfer-Encoding: chunked buffered in BufReader + pipelined tail.
+        {
+            let mut c = TcpStream::connect(proxy.addr).await.unwrap();
+            let req = format!(
+                "PUT http://127.0.0.1:{port}/chunked HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n\
+                 5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n\
+                 GET http://127.0.0.1:{port}/smuggled-after-chunked HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+            );
+            c.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = String::new();
+            c.read_to_string(&mut resp).await.unwrap();
+            assert!(
+                resp.contains("5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"),
+                "chunked body was not preserved: {resp}"
+            );
+            assert!(
+                !resp.contains("smuggled-after-chunked"),
+                "pipelined request after chunked PUT leaked: {resp}"
+            );
+        }
+
+        let captured = upstream_task.await.unwrap();
+        assert_eq!(captured.len(), 3);
+        for req in &captured {
+            assert!(
+                !req.contains("smuggled"),
+                "smuggled bytes reached upstream: {req}"
+            );
+        }
         proxy.shutdown();
     }
 }

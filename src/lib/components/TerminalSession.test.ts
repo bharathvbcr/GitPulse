@@ -608,9 +608,15 @@ describe("TerminalSession bypass prompt and status announcements", () => {
   });
 
   it("routes context-menu Paste through native files, clipboard images, and planPaste with focus restoration", () => {
-    const fnIdx = source.indexOf("async function pasteFromContextMenu()");
+    const fnIdx = source.indexOf("async function pasteFromClipboard(");
     expect(fnIdx).toBeGreaterThan(-1);
-    const fnBody = source.slice(fnIdx, source.indexOf("export async function exportOutput()", fnIdx));
+    const menuIdx = source.indexOf("async function pasteFromContextMenu()", fnIdx);
+    expect(menuIdx).toBeGreaterThan(fnIdx);
+    const fnBody = source.slice(fnIdx, menuIdx);
+    const menuBody = source.slice(menuIdx, source.indexOf("export async function exportOutput()", menuIdx));
+    // Context-menu Paste delegates to the shared clipboard pipeline.
+    expect(menuBody).toContain("await pasteFromClipboard({ focus: true });");
+    expect(menuBody).not.toContain("insertText(");
 
     // Checks native clipboard files before reading web clipboard content.
     expect(fnBody).toContain('invoke<string[]>("cmd_terminal_clipboard_files")');
@@ -622,7 +628,7 @@ describe("TerminalSession bypass prompt and status announcements", () => {
     // Dispatches images and plain text through the shared helpers rather than insertText directly.
     expect(fnBody).not.toContain("readClipboardText(");
     expect(fnBody).toContain("pasteImageFile(read.blob, current)");
-    expect(fnBody).toContain("pastePlainText(read.text, current)");
+    expect(fnBody).toContain("pastePlainText(read.text, current, options)");
 
     // Guards against disposed, exited, or replaced sessions after every await and restores focus.
     const guardMatches = fnBody.match(/if \(disposed \|\| exited \|\| term !== current\) return;/g) ?? [];
@@ -630,14 +636,14 @@ describe("TerminalSession bypass prompt and status announcements", () => {
     expect(fnBody).toContain("if (active) current.focus();");
 
     // Shared pastePlainText and pasteImageFile live in component script scope and focus the terminal.
-    const plainIdx = source.indexOf("function pastePlainText(raw: string, current: XTerm)");
+    const plainIdx = source.indexOf("function pastePlainText(raw: string, current: XTerm, options?: { focus?: boolean })");
     const imageIdx = source.indexOf("function pasteImageFile(imageBlob: Blob, current: XTerm)");
     expect(plainIdx).toBeGreaterThan(-1);
     expect(imageIdx).toBeGreaterThan(-1);
     expect(plainIdx).toBeLessThan(fnIdx);
     expect(imageIdx).toBeLessThan(fnIdx);
     const plainBody = source.slice(plainIdx, imageIdx);
-    expect(plainBody).toContain("current.paste(plan.text);\n      current.focus();");
+    expect(plainBody).toContain("current.paste(plan.text);\n      if (options?.focus !== false) current.focus();");
     expect(plainBody).toContain("if (disposed || exited || term !== current) return;");
   });
 
@@ -1050,5 +1056,42 @@ describe("TerminalSession reveal focus guard", () => {
     expect(ackIdx).toBeLessThan(guardIdx);
     expect(revealBody).toContain('activeEl.closest("[data-terminal-acknowledge]") !== null');
     expect(revealBody).toContain("if (!insideAck) declineButton?.focus({ preventScroll: true });");
+  });
+});
+
+describe("TerminalSession guarded clipboard paste", () => {
+  it("routes handleViewChord paste only inside the terminal container and dispatches pasteFromClipboard", () => {
+    const viewChordStart = source.indexOf("export function handleViewChord(event: KeyboardEvent): boolean");
+    expect(viewChordStart).toBeGreaterThan(-1);
+    const viewChordBody = source.slice(viewChordStart, source.indexOf("export function clearScrollback()", viewChordStart));
+    expect(viewChordBody).toContain('if (chord === "paste")');
+    expect(viewChordBody).toContain("!container || !(event.target instanceof Node) || !container.contains(event.target)");
+    expect(viewChordBody).toContain("void pasteFromClipboard();");
+  });
+
+  it("hoists pastePlainText, guards async clipboard reads against teardown/exit, and routes context-menu paste through it", () => {
+    const mountIdx = source.indexOf("onMount(() => {");
+    const pastePlainIdx = source.indexOf("function pastePlainText(");
+    expect(pastePlainIdx).toBeGreaterThan(-1);
+    expect(pastePlainIdx).toBeLessThan(mountIdx);
+
+    const clipboardStart = source.indexOf("async function pasteFromClipboard(");
+    const contextMenuStart = source.indexOf("async function pasteFromContextMenu()");
+    const exportStart = source.indexOf("export async function exportOutput()");
+    expect(clipboardStart).toBeGreaterThan(-1);
+    expect(contextMenuStart).toBeGreaterThan(clipboardStart);
+    expect(exportStart).toBeGreaterThan(contextMenuStart);
+
+    const clipboardBody = source.slice(clipboardStart, contextMenuStart);
+    expect(clipboardBody).toContain("if (disposed || exited || !current) return;");
+    expect(clipboardBody).toContain("const read = await readClipboardContent();");
+    expect(clipboardBody).toContain("if (disposed || exited || term !== current) return;");
+    expect(clipboardBody).toContain("Clipboard paste is unavailable in this environment.");
+    expect(clipboardBody).toContain("Couldn't read clipboard for paste.");
+    expect(clipboardBody).toContain("pastePlainText(read.text, current, options)");
+
+    const contextMenuBody = source.slice(contextMenuStart, exportStart);
+    expect(contextMenuBody).toContain("await pasteFromClipboard({ focus: true });");
+    expect(contextMenuBody).not.toContain("insertText(");
   });
 });

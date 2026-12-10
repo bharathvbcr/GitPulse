@@ -768,8 +768,8 @@ export function createHydrationController(deps: HydrationDeps) {
           }
           if (facet === "all") {
             sessionBook.hydratedAt.set(id, now());
-            deps.onContentRevision(path, `${generation}:${run}`);
           }
+          deps.onContentRevision(path, `${generation}:${run}`);
           void fetchBranchStats(id, path, generation);
         }
       }

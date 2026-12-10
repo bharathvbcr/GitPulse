@@ -312,13 +312,23 @@ export function isReaderInput(data: string): boolean {
 }
 
 /**
+ * Strips automatic terminal replies (focus, cursor-position, device-attribute,
+ * mode, OSC, and mouse reports) from an `onData` payload, leaving only
+ * user-entered characters and keystrokes.
+ */
+export function stripTerminalReplies(data: string): string {
+  if (!data) return "";
+  return data.replace(TERMINAL_REPLY, "");
+}
+
+/**
  * Whether data xterm sent to the PTY is purely an automatic terminal reply
  * (focus, mouse, cursor and attribute reports). Such data is not typing and
  * must not open the echo window of the output write queue.
  */
 export function isTerminalReplyOnly(data: string): boolean {
   if (!data) return true;
-  return data.replace(TERMINAL_REPLY, "").length === 0;
+  return stripTerminalReplies(data).length === 0;
 }
 
 /**

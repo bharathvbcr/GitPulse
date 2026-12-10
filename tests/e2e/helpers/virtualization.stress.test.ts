@@ -450,11 +450,15 @@ describe("Feature 10 Adversarial Stress: TaskBoard & FleetView Virtualization", 
       expect(compiled.js).toBeDefined();
     });
 
-    it("6.2: FleetView.svelte imports VirtualList and wires fleetRowHeight with threshold > 30 and fixed table layout", () => {
+    it("6.2: FleetView.svelte uses virtualWindow spacer-row virtualization with threshold > 30, colgroup, and fixed table layout", () => {
       const source = readFileSync(join(SRC_COMPONENTS, "FleetView.svelte"), "utf8");
 
-      // Verify VirtualList import
-      expect(source).toMatch(/import\s+VirtualList\s+from\s+["']\.\/VirtualList\.svelte["']/);
+      // Verify VirtualList wrapper is removed in favor of native spacer-row virtualization
+      expect(source).not.toMatch(/import\s+VirtualList\s+from\s+["']\.\/VirtualList\.svelte["']/);
+      expect(source).toContain("clampScrollTop");
+      expect(source).toContain("computeWindow");
+      expect(source).toContain("ensureNonEmptyWindow");
+      expect(source).toContain("observeResize");
 
       // Verify fleet row height derivation (36 compact / 44 spacious)
       expect(source).toContain("fleetRowHeight");
@@ -463,10 +467,14 @@ describe("Feature 10 Adversarial Stress: TaskBoard & FleetView Virtualization", 
       expect(source).toContain("fleetRowHeight = $derived($interfaceStore.fleetCompact ? FLEET_ROW_COMPACT : FLEET_ROW_SPACIOUS)");
 
       // Verify threshold > 30 in flat list mode
-      expect(source).toContain("visibleRows.length > 30");
+      expect(source).toContain("!banded && visibleRows.length > 30");
 
-      // Verify HTML table layout preservation
-      expect(source).toContain('table class="w-full text-[11px] border-collapse table-fixed"');
+      // Verify semantic HTML table layout preservation with colgroup and spacer rows
+      expect(source).toContain('class="w-full text-meta border-collapse table-fixed"');
+      expect(source).toContain("<colgroup>");
+      expect(source).toContain('aria-hidden="true" data-testid="fleet-spacer-top"');
+      expect(source).toContain('aria-hidden="true" data-testid="fleet-spacer-bottom"');
+      expect(source).toContain("{#each visibleSlice as row, offset (row.path)}");
 
       // Verify AST compiles cleanly
       const compiled = compile(source, { filename: "FleetView.svelte" });

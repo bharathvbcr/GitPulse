@@ -95,7 +95,7 @@
       check("a quote inside a list item stays inside it", () => page().querySelector("ol > li > blockquote"));
       check("task items are disabled checkboxes, one checked", () => {
         const boxes = [...page().querySelectorAll('input[type="checkbox"]')];
-        return boxes.length === 2 && boxes.every(b => b.disabled) && boxes.filter(b => b.checked).length === 1;
+        return boxes.length === 3 && boxes.every(b => b.disabled) && boxes.filter(b => b.checked).length === 1;
       });
       check("the table has its header and alignment", () => {
         const ths = page().querySelectorAll("table th");
@@ -128,6 +128,17 @@
       check("callouts are told apart by colour", () => {
         const [note, warning] = page().querySelectorAll(".callout");
         return css(note, "border-left-color") !== css(warning, "border-left-color");
+      });
+      check("checked tasks are dimmed and struck through while unchecked and nested child tasks reset", () => {
+        const [openBox, checkedBox, nestedOpenBox] = page().querySelectorAll('input[type="checkbox"]');
+        const openLi = openBox.closest("li");
+        const checkedLi = checkedBox.closest("li");
+        const nestedLi = nestedOpenBox.closest("li");
+        return css(checkedLi, "text-decoration-line").includes("line-through") &&
+          css(checkedLi, "color") !== css(openLi, "color") &&
+          css(openLi, "text-decoration-line") === "none" &&
+          css(nestedLi, "text-decoration-line") === "none" &&
+          css(nestedLi, "color") === css(openLi, "color");
       });
       check("heading anchors stay out of the way until hovered", () => css(page().querySelector(".anchor"), "opacity") === "0");
       check("a long line wraps inside the page instead of widening it", () => page().scrollWidth <= page().clientWidth + 1);
@@ -192,6 +203,74 @@
       check("a commit message's relative link is refused, with the reason", () => /nothing to resolve against/.test(notice(commit())));
       check("a commit message renders compact", () => commit().classList.contains("gp-markdown-compact") && px(commit().querySelector("h1"), "font-size") < px(h1, "font-size"));
 
+      // --- audio and video embeds ----------------------------------------
+      answer = () => ({
+        ...rendered,
+        headings: [],
+        frontmatter: [],
+        html: [
+          '<p><audio class="media-embed" controls src="#" data-withheld-src="https://media.example.com/clip.mp3"><source src="https://evil.example/leak.mp3" type="audio/mpeg"><track src="captions.vtt"></audio></p>',
+          '<p><video class="media-embed" controls src="#" data-withheld-src="https://video.example.com/demo.mp4" width="640"><source src="./local-fallback.mp4"><track kind="subtitles" src="sub.vtt"></video></p>',
+          '<p><audio class="media-embed" controls src="./voice-note.mp3"></audio></p>',
+          '<p><video class="media-embed" controls src="http://insecure.example.com/demo.mp4"></video></p>',
+          '<p><video class="media-embed" controls src="file:///etc/passwd"></video></p>',
+        ].join("\n"),
+      });
+      host.update({ text: "media embeds", commitBody: "media embeds" });
+      await until(() => page().querySelectorAll("button.gp-md-withheld-media").length === 2, 2000);
+      await settle();
+      check("no raw audio, video, source, or track elements remain before user activation", () =>
+        page().querySelectorAll("audio, video, source, track").length === 0);
+      check("withheld remote audio and video render as click-to-load cards with host and Load label", () => {
+        const cards = [...page().querySelectorAll("button.gp-md-withheld-media")];
+        return cards.length === 2 &&
+          cards[0].getAttribute("type") === "button" &&
+          cards[0].getAttribute("data-withheld-media-kind") === "audio" &&
+          cards[0].getAttribute("data-withheld-media-src") === "https://media.example.com/clip.mp3" &&
+          cards[0].textContent.includes("media.example.com") &&
+          cards[0].textContent.includes("Load") &&
+          cards[1].getAttribute("data-withheld-media-kind") === "video" &&
+          cards[1].getAttribute("data-withheld-media-src") === "https://video.example.com/demo.mp4" &&
+          cards[1].textContent.includes("video.example.com") &&
+          cards[1].textContent.includes("Load");
+      });
+      check("local, plain HTTP, and file: media render as muted placeholder pills with reasons", () => {
+        const pills = [...page().querySelectorAll(".gp-md-missing-media")];
+        return pills.length === 3 &&
+          /local file/i.test(pills[0].textContent) && /voice-note\.mp3/.test(pills[0].title) &&
+          /plain HTTP/i.test(pills[1].textContent) && /plain http/i.test(pills[1].title) &&
+          /local file/i.test(pills[2].textContent) && /file:\/\//.test(pills[2].title);
+      });
+      check("media placeholders stay inside the viewer without horizontal overflow", () =>
+        page().scrollWidth <= page().clientWidth + 1);
+      {
+        const audioCard = page().querySelector('button.gp-md-withheld-media[data-withheld-media-kind="audio"]');
+        clickable(audioCard);
+        await settle();
+        const audio = page().querySelector("audio.media-embed");
+        check("clicking a withheld audio card loads an audio player with controls and no-referrer", () =>
+          audio !== null &&
+          audio.getAttribute("src") === "https://media.example.com/clip.mp3" &&
+          audio.hasAttribute("controls") &&
+          audio.getAttribute("referrerpolicy") === "no-referrer" &&
+          audio.getBoundingClientRect().height > 0);
+
+        const videoCard = page().querySelector('button.gp-md-withheld-media[data-withheld-media-kind="video"]');
+        const enter = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+        videoCard.dispatchEvent(enter);
+        await settle();
+        const video = page().querySelector("video.media-embed");
+        check("pressing Enter on a withheld video card loads a video player with playsinline and no-referrer", () =>
+          enter.defaultPrevented &&
+          video !== null &&
+          video.getAttribute("src") === "https://video.example.com/demo.mp4" &&
+          video.hasAttribute("controls") &&
+          video.hasAttribute("playsinline") &&
+          video.getAttribute("referrerpolicy") === "no-referrer");
+        check("loaded media players do not overflow the viewer", () =>
+          page().scrollWidth <= page().clientWidth + 1);
+      }
+
       // --- a table wider than the page ------------------------------------
       // One prose column beside single-word ones, cells holding links, code
       // and emphasis, and one token longer than any pane: the table must keep
@@ -208,9 +287,49 @@ ${row(["tokio", "1.40.0", "1.41.1", "maintained", "none", "", "cancelling_the_to
 </tbody></table>`;
       answer = () => ({ ...rendered, headings: [], frontmatter: [], html: `${wide}
 <ul><li><p>In a list item:</p>${wide}</li></ul>
-<div class="callout" data-callout="note" data-callout-type="note"><div class="callout-title"><span class="callout-title-inner">Note</span></div><div class="callout-content">${wide}</div></div>` });
+<div class="callout" data-callout="note" data-callout-type="note"><div class="callout-title"><span class="callout-title-inner">Note</span></div><div class="callout-content">${wide}</div></div>
+<div class="markdown-embed"><div class="markdown-embed-title"><a class="internal-link" href="Spec.md">Spec</a></div><div class="markdown-embed-content"><p>Embedded note body.</p></div></div>
+<details class="callout" data-callout="tip" data-callout-type="tip" open><summary class="callout-title"><span class="callout-title-inner">Expandable tip</span></summary><div class="callout-content"><p>Open foldable callout body.</p></div></details>
+<details class="callout" data-callout="note" data-callout-type="note"><summary class="callout-title"><span class="callout-title-inner">Collapsed note</span></summary><div class="callout-content"><p>Hidden until opened.</p></div></details>
+<p><a class="internal-link embed-link" href="Missing%20Note.md">Missing Note</a>
+<a class="embed-link pdf-embed" href="spec.pdf">spec.pdf</a></p>
+<audio class="media-embed" controls src="clip.mp3"></audio>` });
       host.update({ text: "wide table", commitBody: "wide table" });
       await until(() => [page(), commit()].every(root => root.querySelectorAll("table").length === 3), 2000); await settle();
+      check("transcluded markdown embeds are framed with a border and muted title", () => {
+        const embed = page().querySelector(".markdown-embed");
+        const title = embed?.querySelector(".markdown-embed-title");
+        const body = embed?.querySelector(".markdown-embed-content > :last-child");
+        return px(embed, "border-left-width") >= 2 &&
+          px(embed, "padding-left") >= 8 &&
+          parseFloat(css(title, "font-weight")) >= 600 &&
+          px(body, "margin-bottom") === 0;
+      });
+      // Foldable callouts and embeds are Obsidian-vault markup: the kitchen
+      // sink renders as strict GFM (no vault), so their styles are checked
+      // against renderer-shaped markup injected here instead.
+      check("foldable callouts show a rotating chevron, pointer cursor, and flush collapsed summary", () => {
+        const [openCallout, closedCallout] = page().querySelectorAll("details.callout");
+        const openSummary = openCallout.querySelector("summary");
+        const closedSummary = closedCallout.querySelector("summary");
+        const openAfter = getComputedStyle(openSummary, "::after");
+        const closedAfter = getComputedStyle(closedSummary, "::after");
+        return openCallout.open && !closedCallout.open &&
+          css(openSummary, "cursor") === "pointer" &&
+          css(openSummary.querySelector(".callout-title-inner"), "flex-grow") === "1" &&
+          px(closedSummary, "margin-bottom") === 0 &&
+          parseFloat(openAfter.borderRightWidth) > 0 &&
+          parseFloat(openAfter.borderBottomWidth) > 0 &&
+          openAfter.transform !== closedAfter.transform;
+      });
+      check("embeds carry their link/pdf markers and block media layout", () => {
+        const embedLink = page().querySelector(".embed-link:not(.pdf-embed)");
+        const pdfEmbed = page().querySelector(".pdf-embed");
+        const mediaEmbed = page().querySelector(".media-embed");
+        return getComputedStyle(embedLink, "::before").content.includes("↪") &&
+          getComputedStyle(pdfEmbed, "::before").content.includes("PDF") &&
+          css(mediaEmbed, "display") === "block";
+      });
       const brokenWords = root => [...root.querySelectorAll("table :is(th, td)")].flatMap(cell => {
         const out = [], walker = document.createTreeWalker(cell, NodeFilter.SHOW_TEXT);
         for (let node = walker.nextNode(); node; node = walker.nextNode()) {

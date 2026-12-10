@@ -222,4 +222,22 @@ describe("terminal view controls", () => {
       expect(terminalViewChord(key("c", { ctrlKey: true }), os)).toBeNull();
     }
   });
+
+  it("maps Ctrl+Shift+V to paste on non-macOS hosts while leaving Cmd+V and plain Ctrl+V untouched", () => {
+    for (const os of ["linux", "windows", undefined]) {
+      expect(terminalViewChord(key("V", { ctrlKey: true, shiftKey: true }), os)).toBe("paste");
+      expect(terminalViewChord(key("v", { ctrlKey: true, shiftKey: true }), os)).toBe("paste");
+      expect(terminalViewChord(key("v", { ctrlKey: true }), os)).toBeNull();
+      expect(terminalViewChord(key("v", { metaKey: true }), os)).toBeNull();
+      expect(terminalViewChord(key("V", { metaKey: true, shiftKey: true }), os)).toBeNull();
+      expect(terminalViewChord(key("v", { ctrlKey: true, altKey: true }), os)).toBeNull();
+      expect(terminalViewChord(key("V", { ctrlKey: true, shiftKey: true, isComposing: true }), os)).toBeNull();
+      expect(terminalViewChord(key("V", { ctrlKey: true, shiftKey: true, keyCode: 229 }), os)).toBeNull();
+    }
+
+    expect(terminalViewChord(key("V", { ctrlKey: true, shiftKey: true }), "macos")).toBeNull();
+    expect(terminalViewChord(key("v", { metaKey: true }), "macos")).toBeNull();
+    expect(terminalViewChord(key("V", { metaKey: true, shiftKey: true }), "macos")).toBeNull();
+    expect(terminalViewChord(key("v", { ctrlKey: true }), "macos")).toBeNull();
+  });
 });

@@ -332,6 +332,7 @@
   import { foregroundName, isProvablyIdle, parseTerminalContext, readSessionContext, type ContextRead } from "../terminal/sessionContext";
   import { isEditingElsewhere, resolveTerminalFocusEscapeAction, shouldPreserveFocusOnReveal, terminalFocusShortcuts } from "../keyboard/terminalFocus";
   import { planInsert, planPaste } from "../terminal/pasteGuard";
+  import { applyBroadcastIntent, keyIntentFromOnData, type BroadcastIntent } from "../terminal/broadcastRouter";
   import { composerHold, submitComposedPrompt, type ComposerOutcome } from "../terminal/agentComposer";
   import AgentComposer from "./AgentComposer.svelte";
   import { askConfirm } from "../stores/modalStore";
@@ -522,7 +523,7 @@
     onSendToAgent,
     onRunInNewShell,
     onAgentStatus,
-    onPtyInput,
+    onBroadcastIntent,
     initialCommand,
     title,
     userNamed = false,
@@ -621,8 +622,8 @@
     ) => boolean;
     /** Reveals a repository-relative directory (or root when `""`) in the Explorer sidebar. */
     onRevealDirectory?: (dirPath: string) => void;
-    /** Optional broadcast hook fired when the user types into this PTY. */
-    onPtyInput?: (data: string, binary: boolean) => void;
+    /** Optional broadcast hook fired when the user emits a verified input intent into this PTY. */
+    onBroadcastIntent?: (intent: BroadcastIntent) => void;
     /** Opens a read-only Markdown/text snippet inside a split `TerminalFilePane` beside this terminal. */
     onOpenSnippetSplit?: (title: string, content: string) => boolean;
     /** Sends a reference or formatted failing-command payload to the active/paired agent session. */
@@ -1569,18 +1570,20 @@
       if (!isTerminalReplyOnly(data)) lastKeystrokeAt = performance.now();
       if (nativeSessionId && sessionActivity.input(nativeSessionId, data)) reportAttentionAnswered(nativeSessionId);
       lifecycle?.write(data);
-      onPtyInput?.(data, false);
+      if (suppressBroadcastDepth === 0) {
+        const intent = keyIntentFromOnData(data);
+        if (intent) onBroadcastIntent?.(intent);
+      }
     });
     created.onBinary((data) => {
       lifecycle?.write(data, true);
-      onPtyInput?.(data, true);
     });
     // The renderer benches (scripts/tui-redraw-bench.mjs) ask for frame
     // pacing from inside the session. The answer goes back as the terminal's
     // own reply, not as typing; see diagnostics/frameProbe.ts.
     created.parser.registerOscHandler(FRAME_PROBE_OSC, (payload) => {
       const reply = handleFrameProbeCommand(frameProbe, payload);
-      if (reply) created.input(reply, false);
+      if (reply) withoutBroadcastEmission(() => created.input(reply, false));
       return true;
     });
     created.parser.registerOscHandler(7, (payload) => {
@@ -2783,16 +2786,20 @@
     if (options.focusTerminal !== false && active) term?.focus();
   }
 
-  function pastePlainText(raw: string, current: XTerm) {
+  function pastePlainText(raw: string, current: XTerm, options?: { focus?: boolean }) {
     const plan = planPaste(raw, current.modes.bracketedPasteMode);
+    const deliver = () => {
+      withoutBroadcastEmission(() => current.paste(plan.text));
+      if (plan.text) onBroadcastIntent?.({ kind: "paste", text: plan.text });
+    };
     if (!plan.question) {
-      current.paste(plan.text);
-      current.focus();
+      deliver();
+      if (options?.focus !== false) current.focus();
       return;
     }
     void askConfirm({ ...plan.question, confirmLabel: "Paste" }).then((confirmed) => {
       if (disposed || exited || term !== current) return;
-      if (confirmed) current.paste(plan.text);
+      if (confirmed) deliver();
       current.focus();
     });
   }
@@ -2826,10 +2833,13 @@
       });
   }
 
-  async function pasteFromContextMenu() {
-    contextMenu = null;
-    contextHtmlTarget = null;
-    contextSvgTarget = null;
+  /**
+   * Reads the OS clipboard (native file paths first, then image or text) and
+   * runs it through the same pipeline as DOM `paste` events, so keyboard
+   * (`Ctrl+Shift+V`) and context-menu pastes share the bracketed-paste
+   * stripping, confirmation guard and file/image handling.
+   */
+  async function pasteFromClipboard(options?: { focus?: boolean }) {
     const current = term;
     if (disposed || exited || !current) return;
 
@@ -2859,10 +2869,17 @@
       return;
     }
     if (read.kind === "text") {
-      pastePlainText(read.text, current);
+      pastePlainText(read.text, current, options);
       return;
     }
     if (active) current.focus();
+  }
+
+  async function pasteFromContextMenu() {
+    contextMenu = null;
+    contextHtmlTarget = null;
+    contextSvgTarget = null;
+    await pasteFromClipboard({ focus: true });
   }
 
   export async function exportOutput() {
@@ -2888,6 +2905,16 @@
     return insertChecked(text, options) === null;
   }
 
+  let suppressBroadcastDepth = 0;
+  function withoutBroadcastEmission<T>(fn: () => T): T {
+    suppressBroadcastDepth += 1;
+    try {
+      return fn();
+    } finally {
+      suppressBroadcastDepth -= 1;
+    }
+  }
+
   /**
    * `insertText` that says why it did nothing: null when the text went in, the
    * reason otherwise. A block with line breaks goes in only as one bracketed
@@ -2899,14 +2926,18 @@
     if (term) {
       const plan = planInsert(text, { bracketed: term.modes.bracketedPasteMode, shell: launcher === "shell" });
       if (plan.kind === "refuse") return plan.reason;
-      if (plan.kind === "paste") term.paste(plan.text);
-      else term.input(plan.text, true);
+      withoutBroadcastEmission(() => {
+        if (plan.kind === "paste") term!.paste(plan.text);
+        else term!.input(plan.text, true);
+      });
+      onBroadcastIntent?.({ kind: "insert", text: plan.text });
       if (options?.focus !== false) term.focus();
       return null;
     }
     if (lifecycle) {
       if (/[\r\n]/.test(text)) return "That session has no terminal to paste a block of lines into yet.";
       lifecycle.write(text);
+      onBroadcastIntent?.({ kind: "insert", text });
       return null;
     }
     return "That session is not ready for input yet.";
@@ -2948,11 +2979,22 @@
     return !disposed && !exited;
   }
 
-  /** Writes raw bytes directly to this PTY (used by split broadcast input without re-emitting onData). */
-  export function sendRawInput(data: string, binary = false): boolean {
-    if (disposed || exited || !lifecycle) return false;
-    lifecycle.write(data, binary);
-    return true;
+  /** Applies a typed broadcast intent from a sibling pane without re-emitting onBroadcastIntent. */
+  export function receiveBroadcastIntent(intent: BroadcastIntent): boolean {
+    return applyBroadcastIntent(
+      {
+        disposed,
+        exited,
+        launcher,
+        term,
+        lifecycle,
+        withoutBroadcastEmission,
+        onWarning: (message) => {
+          if (!disposed) warning = message;
+        },
+      },
+      intent,
+    );
   }
 
   /** What this terminal's fit measured, for the grid a pane beside it would hold; null out of sight. */
@@ -3178,6 +3220,13 @@
       event.preventDefault();
       event.stopPropagation();
       void copySelection();
+      return true;
+    }
+    if (chord === "paste") {
+      if (!container || !(event.target instanceof Node) || !container.contains(event.target)) return false;
+      event.preventDefault();
+      event.stopPropagation();
+      void pasteFromClipboard();
       return true;
     }
     event.preventDefault();
