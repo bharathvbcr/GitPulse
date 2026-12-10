@@ -24,4 +24,34 @@ describe("UnifiedPatchView", () => {
     expect(body).toContain("Show 400 more");
     expect(body).not.toContain("const line401");
   });
+
+  it("renders syntax-highlighted spans for add, del, and ctx lines while keeping meta lines plain italic", () => {
+    const patch = [
+      "diff --git a/src/example.ts b/src/example.ts",
+      "--- a/src/example.ts",
+      "+++ b/src/example.ts",
+      "@@ -1,3 +1,3 @@",
+      " export function greet() {",
+      "-  const count: number = 1;",
+      "+  const count: number = 2;",
+      "\\ No newline at end of file",
+    ].join("\n");
+
+    const { body } = render(UnifiedPatchView, { props: { patch } });
+    expect(body).toContain('class="text-syntax-keyword font-medium">export</span>');
+    expect(body).toContain('class="text-syntax-keyword font-medium">const</span>');
+    expect(body).toContain('class="text-syntax-type">number</span>');
+    expect(body).toContain('class="text-syntax-number">1</span>');
+    expect(body).toContain('class="text-syntax-number">2</span>');
+    // Meta line stays plain italic without nested syntax spans.
+    expect(body).toContain("No newline at end of file");
+    expect(body).not.toContain('class="text-syntax-keyword font-medium">No</span>');
+  });
+
+  it("gates lazy backend highlighting on expanded non-binary files", () => {
+    expect(source).toContain("detectBackendLanguageFromPath(file.path)");
+    expect(source).toContain("if (!isExpanded(key) || file.binary || file.hunks.length === 0) continue;");
+    expect(source).toContain("highlightDiffSides(backendLang, fileLines)");
+    expect(source).toContain("resolveLineTokens(line.text, detectLanguageFromPath(filePath), { documentTokens })");
+  });
 });

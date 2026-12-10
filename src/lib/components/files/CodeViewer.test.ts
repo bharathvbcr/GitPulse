@@ -155,7 +155,8 @@ describe("CodeViewer", () => {
   it("does not request a whole-document highlight for a file past the render cap", () => {
     // ft-0ff882a6: the byte limit lives in highlightDocument (diff/highlight
     // tests); the render cap is this viewer's, so the skip is here.
-    expect(source).toContain("if (!usesTreeSitter(lang) || isEditing || linesTruncated) return;");
+    expect(source).toContain("detectBackendLanguageFromPath(filePath)");
+    expect(source).toContain("if (!usesBackendHighlight(lang) || isEditing || linesTruncated) return;");
   });
 
   it("renders non-tree-sitter syntect languages cleanly without forcing plaintext", () => {
