@@ -722,6 +722,7 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
         branch,
         prompt,
         task_id,
+        budget_envelope,
         ..
     } = request
     else {
@@ -746,6 +747,7 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
             prompt.as_deref(),
             task_id.as_deref(),
             permission_mode,
+            budget_envelope.as_deref(),
         );
     }
 
@@ -1008,6 +1010,28 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
     }))
 }
 
+/// Verifies a kickoff caller's budget envelope, checks live spend and durable
+/// `dc-store` consumption, records the spawn, and returns the strictly
+/// attenuated child envelope.
+#[cfg(any(target_os = "macos", test))]
+fn authorize_kickoff_budget(
+    store: Option<&dc_store::Store>,
+    repo: &str,
+    request_id: &str,
+    budget_envelope: Option<&str>,
+) -> Result<String, String> {
+    use crate::terminal::budget_envelope as be;
+    let raw = budget_envelope
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "kickoff spawn requires a signed capability budget envelope".to_string())?;
+    let parent_claims = be::verify_envelope(raw)?;
+    let (_child_claims, child_token) =
+        be::attenuate_envelope(raw, 1, &be::AttenuationRequest::default())?;
+    be::enforce_and_record_spawn(store, repo, &parent_claims, request_id)?;
+    Ok(child_token)
+}
+
 #[cfg(target_os = "macos")]
 #[allow(clippy::too_many_arguments)]
 fn serve_kickoff_spawn<R: tauri::Runtime>(
@@ -1020,11 +1044,21 @@ fn serve_kickoff_spawn<R: tauri::Runtime>(
     prompt: Option<&str>,
     task_id: Option<&str>,
     permission_mode: Option<&str>,
+    budget_envelope: Option<&str>,
 ) -> Result<serde_json::Value, String> {
     let chosen_provider = provider.unwrap_or("claude");
     if !matches!(chosen_provider, "claude" | "agy" | "codex") {
         return Err(format!("unsupported kickoff provider '{chosen_provider}'"));
     }
+    let child_envelope = if let Some(wb) = app.try_state::<crate::workbench::WorkbenchState>() {
+        wb.with_store(|store| {
+            authorize_kickoff_budget(Some(store), repo, request_id, budget_envelope)
+                .map_err(|msg| crate::workbench::WorkbenchError::new("budget_refused", msg))
+        })
+        .map_err(|e| e.message)?
+    } else {
+        authorize_kickoff_budget(None, repo, request_id, budget_envelope)?
+    };
     match mode {
         "terminal" => {
             let prompt_text = prompt
@@ -1039,6 +1073,7 @@ fn serve_kickoff_spawn<R: tauri::Runtime>(
                 "prompt": prompt_text,
                 "permission_mode": permission_mode,
                 "auto_wake": true,
+                "budget_envelope": child_envelope,
             });
             let main_was_live = !should_queue_for_main(app);
             let outcome = if main_was_live {
@@ -1121,6 +1156,7 @@ fn serve_kickoff_spawn<R: tauri::Runtime>(
                 "permission_mode": chosen_permission,
                 "repo_path": repo,
                 "worktree": !already_linked_wt,
+                "budget_envelope": child_envelope,
             });
             let prepared = wb
                 .request("runs.prepare_managed", &prepare_body.to_string())
@@ -1131,6 +1167,7 @@ fn serve_kickoff_spawn<R: tauri::Runtime>(
                 .unwrap_or(repo)
                 .to_string();
             let launch_id = run_id.clone();
+            let launch_envelope = child_envelope.clone();
             let kickoff_prompt = prompt
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -1142,6 +1179,7 @@ fn serve_kickoff_spawn<R: tauri::Runtime>(
                     let launch_body = serde_json::json!({
                         "id": launch_id,
                         "max_continuations": 4,
+                        "budget_envelope": launch_envelope,
                     });
                     if let Err(err) = wb.request("runs.launch_managed", &launch_body.to_string()) {
                         log::warn!(
@@ -2475,6 +2513,7 @@ mod tests {
                 branch: None,
                 prompt: None,
                 task_id: None,
+                budget_envelope: None,
             };
             let ans = serve_agent_deliver(app.handle(), &req).expect("serve_agent_deliver");
             assert_eq!(
@@ -2561,6 +2600,8 @@ mod tests {
             .hibernation
             .set_lifecycle(hibernate::MainWindowLifecycle::Hibernated);
 
+        let root_envelope =
+            crate::terminal::budget_envelope::mint_root_envelope("task-hibernated").unwrap();
         let ans = serve_kickoff_spawn(
             app.handle(),
             &repo,
@@ -2571,6 +2612,7 @@ mod tests {
             Some("inspect"),
             None,
             None,
+            Some(&root_envelope),
         )
         .expect("serve_kickoff_spawn");
         assert_eq!(ans["delivery_outcome"], "queued_for_main_wake");
@@ -2700,6 +2742,8 @@ mod tests {
             .set_lifecycle(hibernate::MainWindowLifecycle::Visible);
         desktop.hibernation.set_main_ready(true);
 
+        let root_envelope =
+            crate::terminal::budget_envelope::mint_root_envelope("task-live").unwrap();
         let ans = serve_kickoff_spawn(
             app.handle(),
             &repo,
@@ -2710,6 +2754,7 @@ mod tests {
             Some("inspect"),
             None,
             None,
+            Some(&root_envelope),
         )
         .expect("serve_kickoff_spawn");
         assert_eq!(
@@ -2803,6 +2848,7 @@ mod tests {
             branch: None,
             prompt: None,
             task_id: None,
+            budget_envelope: None,
         };
         let ans = serve_agent_deliver(app.handle(), &req).expect("serve_agent_deliver");
         assert_eq!(ans["delivery_outcome"], "awaiting_banner_confirm", "{ans}");
@@ -2818,5 +2864,47 @@ mod tests {
             &spawned.id,
             crate::terminal::KillOrigin::Unspecified,
         );
+    }
+
+    #[test]
+    fn authorize_kickoff_budget_rejects_missing_or_forged_and_attenuates_valid() {
+        use crate::terminal::budget_envelope as be;
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("budget.key");
+        let _key = be::load_or_create_key_at(&key_path).unwrap();
+        let prev = std::env::var(be::BUDGET_KEY_PATH_ENV).ok();
+        // SAFETY: serialized test env mutation scoped to this test and restored below.
+        unsafe { std::env::set_var(be::BUDGET_KEY_PATH_ENV, &key_path) };
+
+        let repo = dir.path().to_string_lossy().to_string();
+        assert!(authorize_kickoff_budget(None, &repo, "req-missing", None).is_err());
+        assert!(authorize_kickoff_budget(None, &repo, "req-empty", Some("   ")).is_err());
+
+        let wrong_key = [0x99u8; 32];
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let forged = be::mint_root_envelope_with_key(
+            "task-desktop-1",
+            &wrong_key,
+            now,
+            be::DEFAULT_ROOT_USD_CEILING_NANO,
+        )
+        .unwrap();
+        assert!(authorize_kickoff_budget(None, &repo, "req-forged", Some(&forged)).is_err());
+
+        let valid = be::mint_root_envelope("task-desktop-1").unwrap();
+        let child = authorize_kickoff_budget(None, &repo, "req-valid-1", Some(&valid))
+            .expect("valid envelope should be authorized");
+        let child_claims = be::verify_envelope(&child).expect("child envelope must verify");
+        assert_eq!(child_claims.root_task_id, "task-desktop-1");
+        assert_eq!(child_claims.remaining_depth, be::DEFAULT_ROOT_DEPTH - 1);
+        assert_eq!(child_claims.remaining_spawns, be::DEFAULT_ROOT_SPAWNS - 1);
+
+        match prev {
+            Some(v) => unsafe { std::env::set_var(be::BUDGET_KEY_PATH_ENV, v) },
+            None => unsafe { std::env::remove_var(be::BUDGET_KEY_PATH_ENV) },
+        }
     }
 }

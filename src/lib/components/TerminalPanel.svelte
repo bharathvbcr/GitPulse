@@ -262,6 +262,7 @@
     paneOnScreen,
     setTabAutoWake,
     setTabPermissionMode,
+    setTabBudgetEnvelope,
     setTabPurpose,
     setTabResume,
     setTabStartDir,
@@ -2855,6 +2856,7 @@
     customName?: string,
     purpose?: "commit",
     permissionMode?: PermissionMode,
+    budgetEnvelope?: string,
   ): string | null {
     if (!repoPath || !canCreateKind(launcher)) return null;
     focusTabStrip = false;
@@ -2865,6 +2867,7 @@
     if (autoWake) tabState = setTabAutoWake(tabState, created.id, true);
     if (purpose) tabState = setTabPurpose(tabState, created.id, purpose);
     if (permissionMode) tabState = setTabPermissionMode(tabState, created.id, permissionMode);
+    if (budgetEnvelope) tabState = setTabBudgetEnvelope(tabState, created.id, budgetEnvelope);
     if (resume) tabState = setTabResume(tabState, created.id, resume, customName);
     return created.id;
   }
@@ -3050,6 +3053,7 @@
         claimed.name,
         claimed.purpose,
         claimed.permissionMode,
+        claimed.budgetEnvelope,
       );
       // Only a prompt-carrying launch is an AGENT session; a plain shell
       // started from the palette must not appear in the agent list that
@@ -8270,6 +8274,7 @@
               isActive={tab.id === tabState.activeId}
               splitSlot={paneSlot ?? null}
               initialPermissionMode={tab.permissionMode ?? null}
+              budgetEnvelope={tab.budgetEnvelope ?? null}
               parentSessionId={tab.parentSessionId ?? null}
               childAlias={tab.childAlias ?? null}
               onGridChange={scheduleSplitGridReport}

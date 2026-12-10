@@ -130,6 +130,8 @@ export interface TerminalTab {
   childAlias?: string;
   /** Explicit permission mode forwarded from unattended agent kickoff. */
   permissionMode?: import("./agentDefaults").PermissionMode;
+  /** Signed attenuated capability budget envelope (`gpbe_...`) forwarded from unattended agent kickoff. */
+  budgetEnvelope?: string;
   /**
    * A browser tab's address: the one it was opened on, then whatever its page
    * last loaded (`setTabUrl`). What an agent's or a link's request for the
@@ -832,6 +834,16 @@ export function setTabPermissionMode(
 ): TabState {
   if (!state.tabs.some((tab) => tab.id === id)) return state;
   return { ...state, tabs: state.tabs.map((tab) => (tab.id === id ? { ...tab, permissionMode } : tab)) };
+}
+
+/** Records a signed attenuated budget envelope requested before tab spawn (e.g. kickoff). */
+export function setTabBudgetEnvelope(
+  state: TabState,
+  id: string,
+  budgetEnvelope: string,
+): TabState {
+  if (!state.tabs.some((tab) => tab.id === id)) return state;
+  return { ...state, tabs: state.tabs.map((tab) => (tab.id === id ? { ...tab, budgetEnvelope } : tab)) };
 }
 
 /** Sets typed resume metadata (and optional display name) on a newly opened tab. */

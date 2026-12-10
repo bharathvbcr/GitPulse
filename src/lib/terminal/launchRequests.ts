@@ -104,6 +104,8 @@ interface LaunchRequest {
   purpose?: LaunchPurpose;
   /** Explicit permission mode from unattended kickoff requests (`waylode_kickoff_agent`). */
   permissionMode?: PermissionMode;
+  /** Signed attenuated capability budget envelope (`gpbe_...`) forwarded into spawned PTYs. */
+  budgetEnvelope?: string;
   complete(error?: string): void;
 }
 
@@ -195,7 +197,7 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
       launcher: SessionKind,
       prompt?: string,
       signal?: AbortSignal,
-      options?: { autoWake?: boolean; resume?: ResumeLaunch; name?: string; purpose?: LaunchPurpose; permissionMode?: PermissionMode },
+      options?: { autoWake?: boolean; resume?: ResumeLaunch; name?: string; purpose?: LaunchPurpose; permissionMode?: PermissionMode; budgetEnvelope?: string },
     ): Promise<void> {
       // Validates here, at the boundary, so a bad prompt is refused before a
       // panel is asked to open a tab for it. A promptless launch returns null
@@ -243,6 +245,8 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
           ...(options?.resume ? { resume: { ...options.resume } } : {}),
           ...(trimmedName ? { name: trimmedName } : {}),
           ...(options?.purpose ? { purpose: options.purpose } : {}),
+          ...(options?.permissionMode ? { permissionMode: options.permissionMode } : {}),
+          ...(options?.budgetEnvelope ? { budgetEnvelope: options.budgetEnvelope } : {}),
         },
         signal,
       );
@@ -403,6 +407,7 @@ export interface AgentKickoffRequest {
   branch?: string;
   worktreePath?: string;
   permissionMode?: PermissionMode;
+  budgetEnvelope?: string;
 }
 
 export function parseAgentKickoffRequest(payload: unknown): AgentKickoffRequest | null {
@@ -434,6 +439,15 @@ export function parseAgentKickoffRequest(payload: unknown): AgentKickoffRequest 
     typeof raw.permission_mode === "string"
       ? PERMISSION_MODES.find((mode) => mode === raw.permission_mode)
       : undefined;
+  let budgetEnvelope: string | undefined;
+  if (raw.budget_envelope !== undefined) {
+    if (typeof raw.budget_envelope !== "string") return null;
+    const trimmed = raw.budget_envelope.trim();
+    if (!trimmed || !trimmed.startsWith("gpbe_") || trimmed.length > 4096 || /[\0\r\n]/.test(trimmed)) {
+      return null;
+    }
+    budgetEnvelope = trimmed;
+  }
   return {
     repo: raw.repo,
     provider: raw.provider,
@@ -442,6 +456,7 @@ export function parseAgentKickoffRequest(payload: unknown): AgentKickoffRequest 
     ...(branch ? { branch } : {}),
     ...(worktreePath ? { worktreePath } : {}),
     ...(permissionMode ? { permissionMode } : {}),
+    ...(budgetEnvelope ? { budgetEnvelope } : {}),
   };
 }
 
@@ -478,6 +493,7 @@ export async function installAgentKickoffRequests(): Promise<UnlistenFn> {
             autoWake: next.autoWake,
             ...(next.branch ? { name: next.branch } : {}),
             ...(next.permissionMode ? { permissionMode: next.permissionMode } : {}),
+            ...(next.budgetEnvelope ? { budgetEnvelope: next.budgetEnvelope } : {}),
           });
         } catch (cause) {
           toastStore.error(`An agent kickoff session did not open: ${formatError(cause)}`);

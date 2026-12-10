@@ -1929,6 +1929,13 @@ fn sidecar_command(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(key_path) = crate::terminal::budget_envelope::budget_key_path() {
+        let _ = crate::terminal::budget_envelope::load_or_create_key_at(&key_path);
+        command.env(
+            crate::terminal::budget_envelope::BUDGET_KEY_PATH_ENV,
+            key_path,
+        );
+    }
     // Resolving `manvi` itself is not enough: it shells out to `git` and to
     // whatever the repository's own tooling needs, and a GUI launch would
     // hand all of that the minimal `/usr/bin:/bin:/usr/sbin:/sbin`. Same

@@ -43,6 +43,8 @@ struct Preparation {
     queue_id: Option<String>,
     #[serde(default)]
     member_id: Option<String>,
+    #[serde(default)]
+    budget_envelope: Option<String>,
 }
 
 fn parse(input: &str) -> Result<Preparation, WorkbenchError> {
@@ -95,6 +97,15 @@ fn parse(input: &str) -> Result<Preparation, WorkbenchError> {
         || !valid_path(&request.repo_path)
     {
         return Err(WorkbenchError::new("invalid_input", "Terminal preparation requires valid identities, exact revisions, a supported mode and an absolute checkout path. Bypass acknowledgment applies only to bypass mode."));
+    }
+    if let Some(env) = request
+        .budget_envelope
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        crate::terminal::budget_envelope::verify_envelope(env)
+            .map_err(|msg| WorkbenchError::new("budget_refused", msg))?;
     }
     Ok(request)
 }

@@ -1596,6 +1596,11 @@ tool_args! {
         isolate_worktree: Option<bool> = Spec::flag(
             "Provision or reuse an isolated worktree for the target branch before registering the lane and spawning (default true)",
         ),
+        budget_envelope: Option<String> = Spec::bytes(
+            "Optional signed capability budget envelope (defaults to WAYLODE_BUDGET_ENVELOPE or bounded external fallback)",
+            1,
+            4_096,
+        ),
     }
 }
 
@@ -6967,6 +6972,50 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             // a kickoff that is refused at the post must not leave them behind.
             crate::engine::agent_bus::require_agent_sender(&a.from_agent)
                 .map_err(CommandError::into_message)?;
+            // Require and validate a signed capability budget envelope before any
+            // worktree creation, lane claim, or task mutation. Standalone external
+            // MCP callers (`mcp-<pid>`) starting outside a Waylode PTY receive a
+            // conservative bounded fallback envelope so IDE integrations keep working.
+            let kickoff_budget_envelope = {
+                use crate::terminal::budget_envelope;
+                use crate::terminal::orchestrate::{LEGACY_SESSION_TOKEN_ENV, SESSION_TOKEN_ENV};
+                let explicit = a
+                    .budget_envelope
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(budget_envelope::ambient_envelope);
+                let in_waylode_pty =
+                    crate::env_compat::var_compat(SESSION_TOKEN_ENV, LEGACY_SESSION_TOKEN_ENV)
+                        .is_some_and(|v| !v.trim().is_empty());
+                let token = match explicit {
+                    Some(tok) => {
+                        let claims = budget_envelope::verify_envelope(&tok)?;
+                        if a.spawn.is_some() && claims.remaining_depth == 0 {
+                            return Err(
+                                "budget envelope recursion depth exhausted (remaining_depth = 0)"
+                                    .to_string(),
+                            );
+                        }
+                        if a.spawn.is_some() && claims.remaining_spawns == 0 {
+                            return Err(
+                                "budget envelope spawn ceiling exhausted (remaining_spawns = 0)"
+                                    .to_string(),
+                            );
+                        }
+                        tok
+                    }
+                    None if in_waylode_pty => {
+                        return Err(format!(
+                            "missing required {} capability budget envelope in Waylode PTY session",
+                            budget_envelope::BUDGET_ENVELOPE_ENV
+                        ));
+                    }
+                    None => budget_envelope::mint_external_fallback_envelope(&a.task_id)?,
+                };
+                token
+            };
             let provider = a.provider.as_deref().unwrap_or("claude");
             let branch = a
                 .branch
@@ -7141,6 +7190,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     &a.task_id,
                     &msg_id,
                     a.permission_mode.as_deref(),
+                    &kickoff_budget_envelope,
                 )?;
                 if worktree_path.is_none() {
                     worktree_path = outcome.worktree_path;

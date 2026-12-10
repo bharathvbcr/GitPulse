@@ -508,6 +508,8 @@ struct StartInput {
     /// The commit to judge; the worktree's current head when absent, which is
     /// the head the gate compares a later claim against.
     head: Option<String>,
+    #[serde(default)]
+    budget_envelope: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -560,13 +562,22 @@ pub(crate) fn start_params(input: &str) -> Result<Value, WorkbenchError> {
             )
         })?,
     };
-    Ok(json!({
+    let mut params = json!({
         "item_id": parsed.id,
         "request_id": parsed.request_id,
         "worktree": parsed.worktree,
         "base": parsed.base.trim(),
         "head": head,
-    }))
+    });
+    if let Some(env) = parsed
+        .budget_envelope
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        params["budget_envelope"] = json!(env);
+    }
+    Ok(params)
 }
 
 /// Params for Manvi's `work.verify.get`.

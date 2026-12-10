@@ -3440,6 +3440,8 @@ fn an_unreached_spawn_is_queued_with_a_desktop_and_not_queued_without_one() {
 #[test]
 fn a_kickoff_with_no_desktop_owner_reports_this_builds_unreached_outcome() {
     let (_dir, repo) = trusted_git_repo();
+    let envelope = crate::terminal::budget_envelope::mint_root_envelope("gp-a2a-unreached")
+        .expect("mint root budget envelope");
     let outcome = super::a2a::dispatch_kickoff_spawn(
         &repo,
         "terminal",
@@ -3449,6 +3451,7 @@ fn a_kickoff_with_no_desktop_owner_reports_this_builds_unreached_outcome() {
         "gp-a2a-unreached",
         "msg-unreached",
         None,
+        &envelope,
     )
     .expect("an unreachable owner is an outcome, not an error");
     // Literals per build, not `unreached_spawn_outcome(cfg!(..))`: that compares

@@ -565,9 +565,25 @@ fn start(
         )
         .into());
     }
+    let req_id = request_id(id, &target.head);
+    let budget_envelope =
+        crate::terminal::budget_envelope::mint_root_envelope(id).map_err(CommandError::from)?;
+    let claims = crate::terminal::budget_envelope::verify_envelope(&budget_envelope)
+        .map_err(CommandError::from)?;
+    crate::terminal::budget_envelope::enforce_and_record_verification(
+        store,
+        &target.worktree,
+        &claims,
+        &req_id,
+    )
+    .map_err(CommandError::from)?;
     let input = json!({
-        "id": id, "request_id": request_id(id, &target.head),
-        "worktree": target.worktree, "base": base, "head": target.head,
+        "id": id,
+        "request_id": req_id,
+        "worktree": target.worktree,
+        "base": base,
+        "head": target.head,
+        "budget_envelope": budget_envelope,
     });
     let params = gate::start_params(&input.to_string()).map_err(|e| e.message)?;
     backend

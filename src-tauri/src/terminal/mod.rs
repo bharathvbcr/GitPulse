@@ -12,6 +12,7 @@ use crate::engine::process::{
 use crate::harness::{guard_command, PolicyVerdict};
 use crate::ipc_error::CommandError;
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+pub mod budget_envelope;
 pub mod console_context;
 mod cursor_query;
 pub mod events;
@@ -4860,15 +4861,50 @@ pub(crate) fn spawn_at_with_isolation(
     let token = orchestrate::mint_session_token()?;
     let token_hash_hex = orchestrate::token_hash_hex(&token)?;
     let mut env_with_token = env.unwrap_or_default();
+    let incoming_budget_envelope = env_with_token
+        .iter()
+        .find(|(k, _)| {
+            k.eq_ignore_ascii_case(budget_envelope::BUDGET_ENVELOPE_ENV)
+                || k.eq_ignore_ascii_case(budget_envelope::LEGACY_BUDGET_ENVELOPE_ENV)
+        })
+        .map(|(_, v)| v.clone());
     env_with_token.retain(|k, _| {
         !k.eq_ignore_ascii_case(orchestrate::SESSION_TOKEN_ENV)
             && !k.eq_ignore_ascii_case(orchestrate::LEGACY_SESSION_TOKEN_ENV)
+            && !k.eq_ignore_ascii_case(budget_envelope::BUDGET_ENVELOPE_ENV)
+            && !k.eq_ignore_ascii_case(budget_envelope::LEGACY_BUDGET_ENVELOPE_ENV)
     });
     env_with_token.insert(orchestrate::SESSION_TOKEN_ENV.to_owned(), token.clone());
     env_with_token.insert(
         orchestrate::LEGACY_SESSION_TOKEN_ENV.to_owned(),
         token.clone(),
     );
+    if let Some(raw_env) = incoming_budget_envelope
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        budget_envelope::verify_envelope(raw_env).map_err(CommandError::plain)?;
+        env_with_token.insert(
+            budget_envelope::BUDGET_ENVELOPE_ENV.to_owned(),
+            raw_env.to_owned(),
+        );
+        env_with_token.insert(
+            budget_envelope::LEGACY_BUDGET_ENVELOPE_ENV.to_owned(),
+            raw_env.to_owned(),
+        );
+    } else if let Ok(root_env) =
+        budget_envelope::mint_root_envelope(&format!("session-{}", clock_ms()))
+    {
+        env_with_token.insert(
+            budget_envelope::BUDGET_ENVELOPE_ENV.to_owned(),
+            root_env.clone(),
+        );
+        env_with_token.insert(
+            budget_envelope::LEGACY_BUDGET_ENVELOPE_ENV.to_owned(),
+            root_env,
+        );
+    }
     let env = Some(env_with_token);
 
     validate_pty_options(program.as_deref(), args.as_deref(), env.as_ref())?;
