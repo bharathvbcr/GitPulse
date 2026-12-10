@@ -35,6 +35,7 @@ const COMMAND_NAMES: Record<keyof MenuCommands, true> = {
   operationContinue: true,
   operationAbort: true,
   operationSkip: true,
+  openPatchDrawer: true,
   copyRepoPath: true,
   copyBranch: true,
   copyCommit: true,

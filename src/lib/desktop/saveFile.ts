@@ -22,12 +22,14 @@ import { isTauri } from "../platform";
  * scripts/enum-variant-contract.test.ts); the kind fixes the save panel's
  * title, file type and extension on the Rust side.
  */
-export type ExportKind = "terminal_output" | "theme" | "pulse_card";
+export type ExportKind = "terminal_output" | "theme" | "pulse_card" | "patch" | "mailbox";
 
 const MEDIA_TYPES: Record<ExportKind, string> = {
   terminal_output: "text/plain",
   theme: "application/json",
   pulse_card: "image/svg+xml",
+  patch: "text/x-patch",
+  mailbox: "application/mbox",
 };
 
 export interface SaveRequest {

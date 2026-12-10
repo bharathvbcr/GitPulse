@@ -572,3 +572,211 @@ fn the_commit_graph_write_runs_the_previewed_and_judged_line() {
     let again = tauri::async_runtime::block_on(cmd_commit_graph_write(repo, preview.argv));
     assert!(again.is_err(), "a fresh graph offers no second write");
 }
+
+#[cfg(unix)]
+#[test]
+fn patch_apply_and_mailbox_commands_run_exact_judged_argv_and_respect_deny() {
+    use crate::engine::patch_session::{PatchApplyMode, PatchSessionStore};
+
+    let patch_text = "\
+From 1111111111111111111111111111111111111111 Mon Sep 17 00:00:00 2001
+From: Test User <test@example.com>
+Date: Mon, 1 Jan 2026 10:00:00 +0000
+Subject: [PATCH] add patch_test.txt
+
+diff --git a/patch_test.txt b/patch_test.txt
+new file mode 100644
+--- /dev/null
++++ b/patch_test.txt
+@@ -0,0 +1 @@
++from patch
+";
+
+    // 1. Denied apply must not spawn git apply or modify the working tree.
+    let fx = Fixture::new(DENY);
+    let repo = fx.repo.clone();
+    let store = PatchSessionStore::new();
+    let snap = store
+        .open_from_contents(&repo, vec![("add.patch".into(), patch_text.into())])
+        .expect("open session");
+    let (res, seen) = fx.observe(async {
+        let store = store.clone();
+        let repo = repo.clone();
+        let sid = snap.session_id.clone();
+        off_thread(move || {
+            super::patch::execute_patch_apply_session(
+                &store,
+                &repo,
+                &sid,
+                &[0],
+                PatchApplyMode::WorkingTree,
+                true,
+                false,
+                false,
+            )
+        })
+        .await
+    });
+    assert_blocked(res);
+    seen.assert_nothing_mutated("denied patch apply");
+    assert!(!fx.path().join("patch_test.txt").exists());
+    drop(fx);
+
+    // 2. Allowed working-tree apply runs exact judged argv.
+    let fx = Fixture::new(ALLOW);
+    let repo = fx.repo.clone();
+    let store = PatchSessionStore::new();
+    let snap = store
+        .open_from_contents(&repo, vec![("add.patch".into(), patch_text.into())])
+        .expect("open session");
+    let (res, seen) = fx.observe(async {
+        let store = store.clone();
+        let repo = repo.clone();
+        let sid = snap.session_id.clone();
+        off_thread(move || {
+            super::patch::execute_patch_apply_session(
+                &store,
+                &repo,
+                &sid,
+                &[0],
+                PatchApplyMode::WorkingTree,
+                true,
+                false,
+                false,
+            )
+        })
+        .await
+    });
+    let applied = res.expect("working tree apply succeeds").output;
+    assert_eq!(applied.applied_count, 1);
+    assert!(!applied.stopped_on_conflict);
+    seen.assert_run_as_judged("patch apply working tree", 1);
+    assert!(fx.path().join("patch_test.txt").exists());
+    drop(fx);
+
+    // 3. Allowed mailbox apply (git am --3way --signoff) runs exact judged argv and creates commit.
+    let fx = Fixture::new(ALLOW);
+    let repo = fx.repo.clone();
+    let store = PatchSessionStore::new();
+    let snap = store
+        .open_from_contents(&repo, vec![("add.patch".into(), patch_text.into())])
+        .expect("open session");
+    let (res, seen) = fx.observe(async {
+        let store = store.clone();
+        let repo = repo.clone();
+        let sid = snap.session_id.clone();
+        off_thread(move || {
+            super::patch::execute_patch_apply_session(
+                &store,
+                &repo,
+                &sid,
+                &[0],
+                PatchApplyMode::Mailbox,
+                true,
+                false,
+                true,
+            )
+        })
+        .await
+    });
+    let applied = res.expect("mailbox apply succeeds").output;
+    assert_eq!(applied.applied_count, 1);
+    assert!(!applied.stopped_on_conflict);
+    seen.assert_run_as_judged("patch am mailbox", 1);
+    let log = git_out(fx.path(), &["log", "-1", "--pretty=%B"]);
+    assert!(log.contains("add patch_test.txt"), "{log}");
+    assert!(log.contains("Signed-off-by:"), "{log}");
+}
+
+#[cfg(unix)]
+#[test]
+fn patch_format_patch_v2_cover_letter_and_am_conflict_recovery() {
+    use crate::engine::patch_session::{
+        PatchApplyMode, PatchExportOptions, PatchExportSource, PatchSessionStore,
+    };
+    use crate::engine::repo_op::{detect, OperationAction, OperationKind};
+
+    let fx = Fixture::new(ALLOW);
+    let repo = fx.repo.clone();
+    let base_oid = git_out(fx.path(), &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+
+    // Add two commits to export as a v2 series with cover letter.
+    std::fs::write(fx.path().join("app.txt"), "one\ntwo\n").unwrap();
+    git(fx.path(), &["add", "app.txt"]);
+    git(fx.path(), &["commit", "-m", "feat: add second line"]);
+
+    std::fs::write(fx.path().join("extra.txt"), "alpha\n").unwrap();
+    git(fx.path(), &["add", "extra.txt"]);
+    git(fx.path(), &["commit", "-m", "feat: add extra file"]);
+
+    let export_dir = tempfile::tempdir().expect("export dir");
+    let opts = PatchExportOptions {
+        source: PatchExportSource::CommitRange,
+        commit_id: None,
+        base_ref: Some(base_oid.clone()),
+        head_ref: Some("HEAD".to_string()),
+        subject_prefix: Some("PATCH".to_string()),
+        reroll_count: Some(2),
+        cover_letter: true,
+    };
+    let files = GitWriter::format_patch_to_dir(&repo, &opts, export_dir.path())
+        .expect("format-patch to dir");
+    assert_eq!(files.len(), 3, "cover letter + 2 commits: {files:?}");
+    assert_eq!(files[0], "v2-0000-cover-letter.patch");
+    assert!(files[1].starts_with("v2-0001-"), "{files:?}");
+    assert!(files[2].starts_with("v2-0002-"), "{files:?}");
+
+    // Now test git am stopping on a conflict and integrating with ApplyMailbox recovery.
+    let conflicting_mbox = "\
+From 3333333333333333333333333333333333333333 Mon Sep 17 00:00:00 2001
+From: Test User <test@example.com>
+Date: Mon, 1 Jan 2026 12:00:00 +0000
+Subject: [PATCH] conflicting change
+
+diff --git a/app.txt b/app.txt
+--- a/app.txt
++++ b/app.txt
+@@ -1,2 +1,2 @@
+-missing line
++conflict line
+ two
+";
+    let store = PatchSessionStore::new();
+    let snap = store
+        .open_from_contents(
+            &repo,
+            vec![("conflict.mbox".into(), conflicting_mbox.into())],
+        )
+        .expect("open conflict mbox");
+    let result = super::patch::execute_patch_apply_session(
+        &store,
+        &repo,
+        &snap.session_id,
+        &[0],
+        PatchApplyMode::Mailbox,
+        false,
+        false,
+        false,
+    )
+    .expect("conflict returns stopped_on_conflict result")
+    .output;
+    assert!(result.stopped_on_conflict);
+
+    let op = detect(Path::new(&repo))
+        .expect("detect")
+        .expect("ApplyMailbox active");
+    assert_eq!(op.kind, OperationKind::ApplyMailbox);
+    assert!(op.available.contains(&OperationAction::Abort));
+    assert!(op.available.contains(&OperationAction::Skip));
+
+    // Abort restores clean state.
+    crate::engine::repo_op::run_action_with(&repo, OperationAction::Abort, |argv| {
+        guard(&repo, argv).map(|_| ()).map_err(CommandError::from)
+    })
+    .expect("abort am");
+    assert!(detect(Path::new(&repo))
+        .expect("detect after abort")
+        .is_none());
+}

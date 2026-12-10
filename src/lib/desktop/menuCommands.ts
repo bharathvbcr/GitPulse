@@ -5,6 +5,7 @@ import { interfaceStore } from "../stores/interfaceStore";
 import { toastStore } from "../stores/toastStore";
 import { askText, askConfirm } from "../stores/modalStore";
 import { actionConsequence, actionLabel, isDestructive, type OperationAction } from "../repos/operation";
+import { openPatchDrawer, type PatchDrawerTab } from "../patches/types";
 import { checkForAppUpdate, describeUpdateCheck } from "../updates/updateCheck";
 import { copyText } from "./clipboard";
 import { openExternal } from "./openExternal";
@@ -129,6 +130,9 @@ export function createMenuCommands(deps: MenuCommandDeps = defaultMenuCommandDep
       await outcome(() => deps.repo.renameBranch(branch, name), `Renamed branch to ${name}`);
     }),
     operationContinue: operate("continue"), operationAbort: operate("abort"), operationSkip: operate("skip"),
+    openPatchDrawer: (tab?: PatchDrawerTab) => run("patch-drawer", async (state) => {
+      openPatchDrawer({ tab: tab ?? "export", commitId: state.selectedCommitId });
+    }),
     copyRepoPath: copy("copy-repo-path", "Repository path", async (state) => state.currentPath),
     copyBranch: copy("copy-branch", "Branch name", async (state) => state.currentBranch),
     copyCommit: copy("copy-commit", "Commit SHA", async (state) => {

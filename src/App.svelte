@@ -170,6 +170,7 @@
   const loadCommandPalette = () => import("./lib/components/CommandPalette.svelte");
   const loadDiagnosticsModal = () => import("./lib/components/DiagnosticsModal.svelte");
   const loadBranchCleanupModal = () => import("./lib/components/BranchCleanupModal.svelte");
+  const loadPatchDrawer = () => import("./lib/components/PatchDrawer.svelte");
   // Opened from the first-run card, the tools panels and the palette, never
   // at startup; it renders nothing until `onboardingStore.wizard.open`.
   const loadSetupWizard = () => import("./lib/components/onboarding/SetupWizard.svelte");
@@ -260,6 +261,9 @@
     });
   };
   let isBranchCleanupOpen = $state(false);
+  let isPatchDrawerOpen = $state(false);
+  let patchDrawerTab = $state<"export" | "apply">("export");
+  let patchDrawerCommitId = $state<string | null>(null);
 
   // One latch per overlay: false until the first open, true forever after.
   // Unmounting on close would cut the exit transition and re-fetch nothing
@@ -271,6 +275,7 @@
   let shortcutsMounted = $state(false);
   let diagnosticsMounted = $state(false);
   let branchCleanupMounted = $state(false);
+  let patchDrawerMounted = $state(false);
   let setupWizardMounted = $state(false);
   // The palette owns ⌘K itself, so App has to arm it before the first press
   // can reach it; see the global keydown handler.
@@ -280,6 +285,12 @@
   function openCloneDialog() { isCloneModalOpen = true; }
   function openRebaseDialog() { isRebaseModalOpen = true; }
   function openBranchCleanupDialog() { isBranchCleanupOpen = true; }
+  function openPatchDrawerEvent(event: Event) {
+    const detail = (event as CustomEvent<{ tab?: "export" | "apply"; commitId?: string | null }>).detail;
+    patchDrawerTab = detail?.tab === "apply" ? "apply" : "export";
+    patchDrawerCommitId = typeof detail?.commitId === "string" && detail.commitId.length > 0 ? detail.commitId : null;
+    isPatchDrawerOpen = true;
+  }
 
   /** Arms the palette chunk and asks it to open once it is there. */
   function openCommandPalette() {
@@ -302,6 +313,7 @@
     if (isShortcutsOpen) shortcutsMounted = true;
     if (isDiagnosticsOpen) diagnosticsMounted = true;
     if (isBranchCleanupOpen) branchCleanupMounted = true;
+    if (isPatchDrawerOpen) patchDrawerMounted = true;
     if ($setupWizard.open) setupWizardMounted = true;
   });
   let dropActive = $state(false);
@@ -734,6 +746,7 @@
         isShortcutsOpen ||
         isDiagnosticsOpen ||
         isBranchCleanupOpen ||
+        isPatchDrawerOpen ||
         get(setupWizard).open,
       onFlushBeforeHibernate: flushBeforeExit,
     });
@@ -843,6 +856,8 @@
     track(() => window.removeEventListener("waylode:open-settings", openSettingsWithSection));
     window.addEventListener("gitpulse:branch-cleanup", openBranchCleanupDialog);
     track(() => window.removeEventListener("gitpulse:branch-cleanup", openBranchCleanupDialog));
+    window.addEventListener("gitpulse:patch-drawer", openPatchDrawerEvent);
+    track(() => window.removeEventListener("gitpulse:patch-drawer", openPatchDrawerEvent));
     // The view bar's search runs the palette inline, outside this component:
     // its Clone and Rebase commands reach these dialogs by event.
     window.addEventListener("gitpulse:clone", openCloneDialog);
@@ -1750,6 +1765,7 @@
     untrack(() => {
       isRebaseModalOpen = false;
       isBranchCleanupOpen = false;
+      isPatchDrawerOpen = false;
     });
   });
 </script>
@@ -2145,6 +2161,9 @@
     {/if}
     {#if branchCleanupMounted}
       <LazyMount load={loadBranchCleanupModal} name="Branch cleanup" props={{ isOpen: isBranchCleanupOpen, onClose: () => (isBranchCleanupOpen = false) }} />
+    {/if}
+    {#if patchDrawerMounted}
+      <LazyMount load={loadPatchDrawer} name="Patches" props={{ isOpen: isPatchDrawerOpen, initialTab: patchDrawerTab, initialCommitId: patchDrawerCommitId, onClose: () => (isPatchDrawerOpen = false) }} />
     {/if}
     <LeaderHud />
     <Tooltip />
