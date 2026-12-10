@@ -148,7 +148,7 @@ pub(crate) fn suppress_devmap_tools() -> bool {
 /// with: the lifecycle spec says the server "MUST respond with another protocol
 /// version it supports. This SHOULD be the *latest* version supported by the
 /// server", and it is the client's job to disconnect if it cannot use it.
-pub const LEGACY_VERSIONS: &[&str] = &["2025-11-25", "2024-11-05"];
+pub const LEGACY_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
 /// Largest single JSON-RPC message, in either direction, matching the harness
 /// sidecar's frame cap. The one owner of the figure: the transport refuses to
@@ -8854,7 +8854,33 @@ pub fn accept(req: JsonRpcRequest, era: &mut Era) -> Accepted {
         ));
     }
 
-    if req.method == "initialize" {
+    let modern = is_modern_request(&req.params);
+    if modern {
+        let version = requested_version(&req.params).unwrap_or("");
+        if version != PROTOCOL_VERSION {
+            return Accepted::Answered(unsupported_version(id, version));
+        }
+        if !has_client_capabilities(&req.params) {
+            return Accepted::Answered(missing_meta(
+                id,
+                "io.modelcontextprotocol/clientCapabilities",
+            ));
+        }
+        *era = Era::Modern;
+        if req.method == "initialize" {
+            return Accepted::Answered(err(
+                id,
+                -32601,
+                format!(
+                    "'initialize' is not a method of {PROTOCOL_VERSION}: that revision replaced \
+the handshake with per-request metadata. Use 'server/discover' to learn what this server \
+supports. To handshake instead, send 'initialize' without a per-request \
+_meta.io.modelcontextprotocol/protocolVersion."
+                ),
+                None,
+            ));
+        }
+    } else if req.method == "initialize" {
         *era = Era::Legacy;
         // An absent version asks for nothing in particular, so it gets the same
         // answer as an unknown one rather than being assumed to mean the oldest.
@@ -8876,24 +8902,13 @@ pub fn accept(req: JsonRpcRequest, era: &mut Era) -> Accepted {
                 "serverInfo": server_info()
             }),
         ));
-    }
-
-    let modern = is_modern_request(&req.params);
-    if modern {
-        *era = Era::Modern;
-        let version = requested_version(&req.params).unwrap_or("");
-        if version != PROTOCOL_VERSION {
-            return Accepted::Answered(unsupported_version(id, version));
-        }
-        if !has_client_capabilities(&req.params) {
-            return Accepted::Answered(missing_meta(
-                id,
-                "io.modelcontextprotocol/clientCapabilities",
-            ));
-        }
-    } else if *era != Era::Legacy && req.method != "notifications/initialized" {
-        // Modern clients must send _meta on every request. A dual-era process
-        // that already answered initialize may receive legacy calls without it.
+    } else if *era != Era::Legacy
+        && req.method != "notifications/initialized"
+        && req.method != "server/discover"
+    {
+        // Modern clients must send _meta on every request except stateless
+        // `server/discover`. A dual-era process that already answered
+        // `initialize` may receive legacy calls without it.
         return Accepted::Answered(missing_meta(id, "io.modelcontextprotocol/protocolVersion"));
     }
 
@@ -8923,10 +8938,7 @@ pub fn run(ready: Ready) -> JsonRpcResponse {
     match method.as_str() {
         "server/discover" => ok(id, discover_result(modern)),
         "notifications/initialized" => ok(id, envelope(modern, json!({}))),
-        // Not a 2026-07-28 method, but 2025-11-25 and earlier have it and some
-        // legacy clients use it as a liveness check. Answering it in the legacy
-        // era only keeps those working without inventing a modern method.
-        "ping" if !modern => ok(id, json!({})),
+        "ping" => ok(id, envelope(modern, json!({}))),
         "tools/list" => match paged("tools", tools(), "tools", TOOLS_TTL_MS) {
             Ok(result) => ok(id, result),
             Err(error) => invalid_params(id, error.message()),
@@ -9400,12 +9412,7 @@ mod tests {
             LEGACY_VERSIONS.windows(2).all(|pair| pair[0] > pair[1]),
             "LEGACY_VERSIONS must be newest first: {LEGACY_VERSIONS:?}"
         );
-        for requested in [
-            json!("2025-06-18"),
-            json!("2025-03-26"),
-            json!("1999-01-01"),
-            json!(null),
-        ] {
+        for requested in [json!("2024-01-01"), json!("1999-01-01"), json!(null)] {
             let mut era = Era::Unknown;
             let resp = process_request(
                 request(
@@ -9467,17 +9474,42 @@ mod tests {
     }
 
     #[test]
-    fn ping_answers_a_legacy_client_and_is_unknown_to_a_modern_one() {
+    fn ping_answers_both_legacy_and_modern_clients() {
         let mut era = Era::Unknown;
         process_request(request("initialize", Some(json!(0)), json!({})), &mut era);
-        assert!(
-            process_request(request("ping", Some(json!(1)), json!({})), &mut era)
-                .expect("answered")
-                .error
-                .is_none()
+        let legacy = process_request(request("ping", Some(json!(1)), json!({})), &mut era)
+            .expect("answered");
+        assert!(legacy.error.is_none());
+        let legacy_result = legacy.result.expect("legacy ping result");
+        assert!(legacy_result.get("resultType").is_none());
+
+        let modern = call("ping", json!({ "_meta": modern_meta() }));
+        assert!(modern.error.is_none());
+        let modern_result = modern.result.expect("modern ping result");
+        assert_eq!(modern_result["resultType"], "complete");
+        assert_eq!(
+            modern_result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+            SERVER_NAME
         );
-        // `ping` is not a 2026-07-28 method; answering it there would be inventing one.
-        let resp = call("ping", json!({ "_meta": modern_meta() }));
+    }
+
+    #[test]
+    fn server_discover_works_without_meta_on_fresh_connection() {
+        let mut era = Era::Unknown;
+        let resp = process_request(
+            request("server/discover", Some(json!(1)), json!({})),
+            &mut era,
+        )
+        .expect("answered");
+        assert!(resp.error.is_none(), "unexpected error: {:?}", resp.error);
+        let result = resp.result.expect("discover result");
+        assert_eq!(result["supportedVersions"][0], PROTOCOL_VERSION);
+    }
+
+    #[test]
+    fn initialize_under_modern_envelope_is_method_not_found() {
+        let resp = call("initialize", json!({ "_meta": modern_meta() }));
+        assert!(resp.result.is_none());
         assert_eq!(resp.error.expect("error")["code"], -32601);
     }
 
