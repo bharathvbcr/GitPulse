@@ -67,7 +67,7 @@ describe("PolicyActivity grant ledger", () => {
     expect(source).toContain("grant.scope.rules");
     expect(source).toContain("grant.scope.paths");
     expect(source).toContain("grant.scope.once");
-    expect(source).toContain("Current Manvi CLI has no grant-revocation command");
+    expect(source).toContain("Current policy CLI has no grant-revocation command");
     expect(source).toContain("{grants.path}");
     expect(source).not.toContain(["manvi", "grants", "revoke"].join(" "));
     expect(source).not.toContain('"any policy rule"');
@@ -195,7 +195,7 @@ describe("PolicyActivity journal", () => {
       }),
     ).toEqual(
       expect.arrayContaining([
-        expect.objectContaining({ label: "Couldn't check Manvi status", tone: "error" }),
+        expect.objectContaining({ label: "Couldn't check policy engine status", tone: "error" }),
         expect.objectContaining({ label: "Activity history recording", tone: "ready" }),
         expect.objectContaining({ label: "Catch-up complete", tone: "ready" }),
       ]),

@@ -695,7 +695,7 @@ export function canAskManvi(draft: {
   const repos = Array.isArray(draft.repository_ids)
     ? draft.repository_ids.filter((id) => typeof id === "string" && id.length > 0)
     : [];
-  if (!repos.length) return "Link a repository before asking Manvi.";
+  if (!repos.length) return "Link a repository before asking the AI assistant.";
   // Measured on what the save would write — the same composition — so a paste
   // that is mostly a checklist is not refused here and then saved fine.
   const next = composeFromNotes(
@@ -706,8 +706,8 @@ export function canAskManvi(draft: {
     },
     notes,
   );
-  if (!next.title.trim()) return "Add a title, or describe what you need, before asking Manvi.";
-  if (new TextEncoder().encode(next.description).length > NOTES_CAP) return "Description and notes exceed 64 KB. Shorten them before saving or asking Manvi.";
+  if (!next.title.trim()) return "Add a title, or describe what you need, before asking the AI assistant.";
+  if (new TextEncoder().encode(next.description).length > NOTES_CAP) return "Description and notes exceed 64 KB. Shorten them before saving or asking the AI assistant.";
   return null;
 }
 
@@ -757,7 +757,7 @@ export function formatDraftAgentCopy(draft: DraftAgentCopy): string | null {
   const lines = [
     AGENT_COPY_COMPLETION,
     "",
-    "# Unsaved GitPulse task draft",
+    "# Unsaved Waylode task draft",
     "This has not been saved. Treat these fields as the author's current intent, not a stored revision.",
     "",
     AGENT_GUIDANCE_SECTION,

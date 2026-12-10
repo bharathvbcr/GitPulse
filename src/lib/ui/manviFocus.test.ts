@@ -69,7 +69,7 @@ describe("Manvi focus catalog", () => {
       expect(hint).toContain(target.label);
     }
     expect(manviFocusHint("model")).toBe("Opens Settings → Agents → Local model servers.");
-    expect(manviFocusHint("steward")).toBe("Opens Settings → Agents → Manvi system steward.");
+    expect(manviFocusHint("steward")).toBe("Opens Settings → Agents → System steward.");
     expect(manviFocusHint("cleanup")).toBe("Opens Work → Overview → Branch and tag cleanup.");
   });
 

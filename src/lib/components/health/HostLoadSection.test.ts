@@ -132,7 +132,7 @@ describe("HostLoadSection", () => {
     expect(body).toContain('data-testid="host-load-steward"');
     expect(body).toContain('data-testid="host-load-steward-run"');
     expect(body).toContain('data-testid="host-load-steward-configure"');
-    expect(body).toContain("Opens Settings → Agents → Manvi system steward.");
+    expect(body).toContain("Opens Settings → Agents → System steward.");
     expect(body).toContain("Active (cloud · claude-sonnet-4-6) · checks every 3 min");
     expect(body).toContain("Critical slowdown active · 2 agent worker processes throttled");
     expect(body).toContain(`Reclaimed ${bytes(3 * 1024 * 1024 * 1024)}`);

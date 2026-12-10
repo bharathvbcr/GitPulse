@@ -153,7 +153,7 @@ function parseSecondOpinion(value: unknown): SecondOpinion {
     case "unavailable":
       return {
         state: "unavailable",
-        reason: boundedText(raw.reason, 500) ?? "Kingfisher did not finish.",
+        reason: boundedText(raw.reason, 500) ?? "The external secret scanner did not finish.",
       };
     case "ran": {
       if (typeof raw.completeness !== "string" || !COMPLETENESS.has(raw.completeness)) break;
@@ -167,7 +167,7 @@ function parseSecondOpinion(value: unknown): SecondOpinion {
       };
     }
   }
-  return { state: "unavailable", reason: "Kingfisher's result couldn't be read." };
+  return { state: "unavailable", reason: "The external secret scanner's result couldn't be read." };
 }
 
 function count(value: unknown): number {

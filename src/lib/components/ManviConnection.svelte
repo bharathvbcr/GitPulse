@@ -88,7 +88,7 @@
         onclick={() => harnessStore.reconnect()}
         class="gp-btn"
         data-size="sm"
-        title="Restart Manvi and scan for model servers again"
+        title="Restart policy service and scan for model servers again"
       >
         <RefreshCw size={12} class={$harnessStore.isProbing ? "animate-spin" : ""} />
         <span>Reconnect</span>
@@ -98,7 +98,7 @@
       <div class="gp-notice" data-tone="unknown" role="alert">
         <ShieldAlert size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
         <div class="min-w-0 flex-1 space-y-1.5">
-          <div class="font-medium">Couldn't check Manvi status</div>
+          <div class="font-medium">Couldn't check policy engine status</div>
           <p class="text-textMuted leading-relaxed wrap-break-word">
             {redactDiagnosticText(harnessError)} Any previously displayed connection state may be stale;
             press Reconnect to check again.
@@ -113,7 +113,7 @@
           <div class="font-mono text-meta text-textMuted break-all">{harness.binary}</div>
           <p class="text-textMuted leading-relaxed">
             Commits, pushes, merges, rebases, branch deletions, discards and conflict-editor
-            saves are put to Manvi's gates before they run. Hard rules — force pushes,
+            saves are put to policy gates before they run. Hard rules — force pushes,
             verification bypass flags, writes to credential paths — are refused here.
           </p>
           <div class="flex flex-wrap gap-1 pt-1">
@@ -127,9 +127,9 @@
       <div class="gp-notice" data-tone="warn">
         <ShieldAlert size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
         <div class="min-w-0 flex-1 space-y-1.5">
-          <div class="font-medium">Manvi is not installed</div>
+          <div class="font-medium">Policy engine is not installed</div>
           <p class="text-textMuted leading-relaxed">
-            {harnessPermissionSummary(harness)} Install Manvi from External CLIs below, or point
+            {harnessPermissionSummary(harness)} Install the policy engine from External CLIs below, or point
             <span class="font-mono">WAYLODE_MANVI_BIN</span> (or legacy
             <span class="font-mono">GITPULSE_MANVI_BIN</span>) at the binary, then press Reconnect.
           </p>
@@ -139,7 +139,7 @@
             data-size="sm"
             onclick={() => openSetupWizard("manvi", "explain")}
           >
-            Set up Manvi
+            Set up policy checks
           </button>
         </div>
       </div>
@@ -169,8 +169,8 @@
     <div class="space-y-1">
       <h3 class="gp-label">Capability boundary</h3>
       <p class="text-textMuted leading-relaxed">
-        No autonomous PTY or app-control API is exposed by <span class="font-mono">manvi serve</span>.
-        Waylode adds narrow, explicit controls around the planes Manvi actually provides.
+        No autonomous PTY or app-control API is exposed by the local policy service.
+        Waylode adds narrow, explicit controls around the planes the policy engine actually provides.
       </p>
     </div>
 
@@ -182,7 +182,7 @@
           <span class="gp-chip ml-auto" data-tone="warn" data-kind="label">User only</span>
         </div>
         <p class="text-textMuted leading-relaxed">
-          Manvi never receives the PTY handle or keystrokes. Shell commands are typed and owned by you.
+          The policy service never receives the PTY handle or keystrokes. Shell commands are typed and owned by you.
         </p>
       </div>
       <div class="gp-notice" data-tone={NOTICE_TONE[runnerPresentation.tone]}>
@@ -208,7 +208,7 @@
         class="gp-btn justify-start"
         disabled={!$repoStore.currentPath}
         onclick={() => openCapability("health")}
-        title="Scan dependencies, ask Manvi for a remediation plan, and run approved steps"
+        title="Scan dependencies, ask the AI assistant for a remediation plan, and run approved steps"
       >
         <Wrench size={12} /> Health fixes
       </button>

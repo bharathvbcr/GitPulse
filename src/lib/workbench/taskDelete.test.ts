@@ -75,7 +75,7 @@ describe("confirm copy", () => {
     expect(one.title).toContain("Keep E42");
     expect(one.confirmLabel).toBe("Delete task");
     expect(one.message).toContain("cannot be restored");
-    expect(one.message).toContain("Manvi");
+    expect(one.message).toContain("Queued AI suggestions");
 
     const many = Array.from({ length: MAX_CONFIRM_TITLES + 5 }, (_, i) => task({ id: `t${i}`, title: `T${i}` }));
     const copy = deleteConfirmCopy(many);

@@ -296,7 +296,7 @@ describe("history from a real transcript", () => {
 
   it("renders earlier turns as a live run would, between two markers", () => {
     expect(state.items[0]).toMatchObject({ kind: "notice", text: expect.stringContaining("3 turns from Claude Code's transcript") });
-    expect(state.items.at(-1)).toMatchObject({ kind: "notice", text: "Continues in Mavi from here." });
+    expect(state.items.at(-1)).toMatchObject({ kind: "notice", text: "Continues in Threads from here." });
     expect(state.items.filter((i) => i.kind === "user").map((i) => (i.kind === "user" ? i.text : ""))).toEqual([
       "Use the Edit tool to append a line 'world' to a.txt, then reply done.",
       "Now run `sleep 30` with Bash.",

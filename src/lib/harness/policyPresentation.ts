@@ -114,7 +114,7 @@ export function scopedRunnerPresentation(
   if (refreshError) {
     return presentation(
       "Status stale",
-      `Couldn't check Manvi status. ${redactDiagnosticText(refreshError)} No runner capability is claimed until status is checked again.`,
+      `Couldn't check policy engine status. ${redactDiagnosticText(refreshError)} No runner capability is claimed until status is checked again.`,
       "error",
     );
   }
@@ -128,7 +128,7 @@ export function scopedRunnerPresentation(
     case "unguarded":
       return presentation(
         "Not checked",
-        "User-started health and coverage commands still use a purpose allowlist, direct argv execution, hard timeouts, bounded output, and stop-on-failure accounting. Manvi is not installed, so no policy check runs.",
+        "User-started health and coverage commands still use a purpose allowlist, direct argv execution, hard timeouts, bounded output, and stop-on-failure accounting. The policy engine is not installed, so no policy check runs.",
         "warning",
       );
     case "blocked":
@@ -178,7 +178,7 @@ export function activityHistoryPresentations(
   if (refreshError) {
     statuses.push(
       presentation(
-        "Couldn't check Manvi status",
+        "Couldn't check policy engine status",
         `${redactDiagnosticText(refreshError)} Displayed capability status may be stale.`,
         "error",
       ),

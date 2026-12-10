@@ -124,7 +124,7 @@ describe("setup prompt", () => {
   it("always offers Manvi through the button that exists, even when no DevMap command is runnable", () => {
     for (const windows of [false, true]) {
       const text = buildSetupPrompt(plan(), windows);
-      expect(text).toContain("Settings > Agents > Manvi policy > Set up Manvi");
+      expect(text).toContain("Settings > Agents > Policy checks > Set up policy checks");
       expect(text).not.toContain("Run setup");
     }
   });

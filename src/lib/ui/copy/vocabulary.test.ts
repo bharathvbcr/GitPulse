@@ -29,6 +29,42 @@ const EXAMPLES: Record<string, { hit: string[]; miss: string[] }> = {
     miss: ["DevMap", "devmap/status.json", "path/devmap", ".devmap", "devmapper", "devmap-cli", "mydevmap"],
   },
   MANVI: { hit: ["MANVI blocked this", "Ask MANVI."], miss: ["Manvi blocked this", "manvi", "MANVIA"] },
+  Manvi: {
+    hit: ["Ask Manvi to draft", "Manvi blocked this", "Install manvi"],
+    miss: ["Manvi policy blocked this", "manvi_status", "path/manvi"],
+  },
+  Mavi: {
+    hit: ["Open Mavi", "Send to Mavi", "New Mavi thread"],
+    miss: ["Threads", "mavi/branch", "mavi_session"],
+  },
+  GitPulse: {
+    hit: ["GitPulse could not start", "Uninstall GitPulse", "GITPULSE"],
+    miss: ["Waylode", "bharathvbcr/GitPulse", ".gitpulse/config", "gitpulse_complete_task"],
+  },
+  DevCouncil: {
+    hit: ["Install DevCouncil suite", "DevCouncil agent hygiene"],
+    miss: ["Code analysis tools", "devcouncil_suite"],
+  },
+  Gusset: {
+    hit: ["Installed via Gusset", "Gusset harness"],
+    miss: ["Policy checks", "gusset_bin"],
+  },
+  dcstore: {
+    hit: ["Install dcstore", "dcstore is missing"],
+    miss: ["Code analysis tools", "path/dcstore", "dcstore-cli"],
+  },
+  dcverify: {
+    hit: ["Run dcverify", "dcverify failed"],
+    miss: ["Code analysis tools", "path/dcverify", "dcverify-cli"],
+  },
+  dcgrep: {
+    hit: ["Search with dcgrep", "dcgrep index"],
+    miss: ["Code analysis tools", "path/dcgrep", "dcgrep-cli"],
+  },
+  Kingfisher: {
+    hit: ["Scan with Kingfisher", "Install kingfisher"],
+    miss: ["External secret scanner", "path/kingfisher", "kingfisher_scan"],
+  },
   harness: {
     hit: ["The harness failed", "Harness", "harness.", "harnesses are off"],
     miss: ["harness/foo.html", "/harness", "harness.html", "test-harness", "harnessed", "my_harness"],
@@ -87,7 +123,13 @@ describe("BANNED_UI_TERMS contract", () => {
   it("is exactly the UI_RULES §3 banned line plus the glossary's never-say column", () => {
     expect(BANNED_UI_TERMS.map((banned) => banned.term).sort()).toEqual(
       [
+        "DevCouncil",
+        "GitPulse",
+        "Gusset",
+        "Kingfisher",
         "MANVI",
+        "Manvi",
+        "Mavi",
         "Options",
         "Oops",
         "Preferences",
@@ -95,6 +137,9 @@ describe("BANNED_UI_TERMS contract", () => {
         "code graph",
         "codeintel",
         "could not",
+        "dcgrep",
+        "dcstore",
+        "dcverify",
         "devmap",
         "generation N",
         "harness",

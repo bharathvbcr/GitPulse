@@ -46,7 +46,7 @@ describe("buildDevcouncilInstallCommand", () => {
     expect(got.runnable).toBe(false);
     expect(got.command).toBe("");
     expect(got.command).not.toContain("cmd/devcouncil@latest");
-    expect(got.note).toContain("Gusset");
+    expect(got.note).toContain("local tool host");
   });
 
   it("falls back to cargo --git when there is no checkout", () => {

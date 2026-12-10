@@ -496,7 +496,7 @@ describe("design-lint rule 14: banned UI terms", () => {
   it("accepts the search filter operator \"repo:\" and still fails \"repo\" in prose, a capitalized label or a colon elsewhere", () => {
     expect(rule14("<p>Narrow with repo: or label: to reach the rest</p>")).toEqual([]);
     expect(rule14("<p>Narrow with repo:gitpulse</p>")).toEqual([]);
-    expect(rule14("<p>Repo: gitpulse</p>")).toHaveLength(1);
+    expect(rule14("<p>Repo: waylode</p>")).toHaveLength(1);
     expect(rule14("<p>Open this repo: it is large</p>")).toHaveLength(1);
     expect(rule14("<p>Open this repo now</p>")).toHaveLength(1);
     expect(rule14("<p>Pick a repo</p>")).toHaveLength(1);
@@ -582,6 +582,8 @@ describe("design-lint rule 14: banned UI terms", () => {
     const { BANNED_UI_TERMS } = await import("../src/lib/ui/copy/vocabulary");
     const samples: Record<string, string> = {
       "code graph": "code graph", "repo map": "repo map", codeintel: "codeintel", devmap: "devmap", MANVI: "MANVI",
+      Manvi: "Ask Manvi", Mavi: "Open Mavi", GitPulse: "GitPulse", DevCouncil: "DevCouncil", Gusset: "Gusset",
+      dcstore: "dcstore", dcverify: "dcverify", dcgrep: "dcgrep", Kingfisher: "Kingfisher",
       harness: "harness", sidecar: "sidecar", posture: "posture", attempt: "attempt", lane: "lane",
       "linked checkout": "linked checkout", ticket: "ticket", repo: "repo", project: "project", Preferences: "Preferences",
       Options: "Options", "min rung": "min rung", rung: "rung", "ledger record": "ledger record", "generation N": "generation 12",
@@ -934,6 +936,10 @@ describe("the committed gate config", () => {
       "14:src/lib/secrets/agentPrompt.ts:project",
       "14:src/lib/components/BrowserSession.svelte:Reload",
       "12:src/lib/components/HarnessBadge.svelte:<select>",
+      "14:src/lib/components/onboarding/ProductTour.svelte",
+      "14:src/lib/components/onboarding/SetupWizard.svelte",
+      "14:src/lib/terminal/tabs.ts:Manvi",
+      "14:src/lib/tools/agentConnect.ts:GitPulse",
     ]);
   });
 

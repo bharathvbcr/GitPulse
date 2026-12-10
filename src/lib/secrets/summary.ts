@@ -19,7 +19,7 @@ export function engineLabel(report: SecretsReport): string {
   const name = report.engine || "unknown engine";
   const second = report.second_opinion;
   if (second.state !== "ran") return name;
-  return `${name} + ${second.version ? `Kingfisher ${second.version}` : "Kingfisher"}`;
+  return `${name} + ${second.version ? `external secret scanner ${second.version}` : "external secret scanner"}`;
 }
 
 /**
@@ -31,15 +31,15 @@ export function secondOpinionNote(report: SecretsReport): string | null {
   const second = report.second_opinion;
   switch (second.state) {
     case "not_installed":
-      return "Kingfisher isn't installed. It recognises more credential shapes and gives a second opinion on Rescan.";
+      return "External secret scanner isn't installed. It recognises more credential shapes and gives a second opinion on Rescan.";
     case "not_run":
       return report.kingfisher_present
-        ? "Rescan also runs Kingfisher for a second opinion."
-        : "Kingfisher isn't installed. It recognises more credential shapes and gives a second opinion on Rescan.";
+        ? "Rescan also runs the external secret scanner for a second opinion."
+        : "External secret scanner isn't installed. It recognises more credential shapes and gives a second opinion on Rescan.";
     case "unavailable":
-      return `Kingfisher's second opinion was unavailable: ${second.reason.replace(/[.\s]+$/, "")}. Rescan to try again.`;
+      return `The external secret scanner's second opinion was unavailable: ${second.reason.replace(/[.\s]+$/, "")}. Rescan to try again.`;
     case "ran": {
-      const base = `Kingfisher${second.version ? ` ${second.version}` : ""} reported ${plural(second.findings_total, "finding")}: ${second.confirmed.toLocaleString("en-US")} already listed here, ${second.added.toLocaleString("en-US")} added.`;
+      const base = `External secret scanner${second.version ? ` ${second.version}` : ""} reported ${plural(second.findings_total, "finding")}: ${second.confirmed.toLocaleString("en-US")} already listed here, ${second.added.toLocaleString("en-US")} added.`;
       if (second.completeness === "complete") return base;
       return second.completeness === "partial"
         ? `${base} It didn't read every file.`
@@ -207,7 +207,7 @@ export function verdict(report: SecretsReport): Verdict {
         return {
           tone: "ok",
           title: "No secrets reported",
-          detail: `${engineLabel(report)} read every file in scope and matched no credential shape. Kingfisher, run as a second opinion, reported nothing at medium confidence or above.`,
+          detail: `${engineLabel(report)} read every file in scope and matched no credential shape. The external secret scanner, run as a second opinion, reported nothing at medium confidence or above.`,
         };
       }
       return {
@@ -286,7 +286,7 @@ export function scopeNotes(report: SecretsReport): string[] {
     "Reads every tracked file and every untracked file git does not ignore. Ignored files (build output, local .env files) are not read by this scan.",
     "Values are matched locally and never validated against a provider.",
     "Symbolic links are not followed.",
-    "Recognises far fewer credential shapes than Kingfisher (recall is measured in docs/PERFORMANCE.md), so a clean result from this scan alone is weak.",
+    "Recognises far fewer credential shapes than the external secret scanner (recall is measured in docs/PERFORMANCE.md), so a clean result from this scan alone is weak.",
   ];
   if (report.max_file_size_mb > 0) {
     notes.push(
@@ -300,12 +300,12 @@ export function scopeNotes(report: SecretsReport): string[] {
   const second = report.second_opinion;
   if (second.state === "ran") {
     notes.push(
-      "Kingfisher, the second opinion, has no option to honour .gitignore, so it also reads ignored files (build output, local .env files) apart from wholly ignored dependency and scratch trees.",
-      "Kingfisher reads nested repositories and submodules inside this tree, skips some directories itself (node_modules), and skips files over its size limit without reporting them.",
+      "The external secret scanner, the second opinion, has no option to honour .gitignore, so it also reads ignored files (build output, local .env files) apart from wholly ignored dependency and scratch trees.",
+      "The external secret scanner reads nested repositories and submodules inside this tree, skips some directories itself (node_modules), and skips files over its size limit without reporting them.",
       "Inline kingfisher:ignore comments are honored. Symbolic links are not followed.",
     );
   } else if (second.state === "unavailable") {
-    notes.push("Kingfisher was asked for a second opinion and did not finish; nothing here comes from it.");
+    notes.push("The external secret scanner was asked for a second opinion and did not finish; nothing here comes from it.");
   }
   return notes;
 }

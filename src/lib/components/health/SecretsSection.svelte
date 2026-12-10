@@ -398,7 +398,7 @@
         class="gp-btn"
         data-size="sm"
         onclick={() => scan(undefined, true)}
-        title="Rescan the working tree, then ask Kingfisher (when installed) for a second opinion"
+        title="Rescan the working tree, then run the external secret scanner (when installed) for a second opinion"
         disabled={loading || !$repoStore.currentPath}
         aria-label="Rescan secrets"
       >
@@ -523,7 +523,7 @@
               {#if sameValue > 1}
                 <span
                   class="ml-1 font-sans text-micro text-warn whitespace-nowrap"
-                  title="Kingfisher matched the same value in {sameValue} shown locations; rotating it means fixing all of them."
+                  title="The external secret scanner matched the same value in {sameValue} shown locations; rotating it means fixing all of them."
                   >same value ×{sameValue}</span
                 >
               {/if}

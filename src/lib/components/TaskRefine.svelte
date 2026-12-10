@@ -129,7 +129,7 @@
 <section class="refine" aria-label="Refine this task" data-testid="task-refine" oninput={(event) => event.stopPropagation()} onchange={(event) => event.stopPropagation()}>
   <div class="bar">
     <button type="button" class="gp-btn" data-testid="task-refine-ask" disabled={!task || asking || disabled} onclick={ask}>
-      <Sparkles size={14} aria-hidden="true" /> {asking ? "Asking Manvi…" : "Suggest refinements"}
+      <Sparkles size={14} aria-hidden="true" /> {asking ? "Asking AI assistant…" : "Suggest refinements"}
     </button>
     {#if disabled}<span class="hint">Save or discard your edits first.</span>{/if}
   </div>
@@ -207,7 +207,7 @@
       {/if}
 
       {#if diff.criteria.length + diff.duplicates.length + diff.splits.length === 0}
-        <p class="meta" data-testid="task-refine-empty">Manvi has no refinements to suggest.</p>
+        <p class="meta" data-testid="task-refine-empty">The AI assistant has no refinements to suggest.</p>
       {/if}
 
       {#if result.dropped.length > 0}

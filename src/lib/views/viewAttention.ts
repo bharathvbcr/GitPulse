@@ -52,7 +52,7 @@ export function sectionAttention(
     };
   }
   if (context.verdictStatus === "blocked") {
-    return { tone: "rose", count: null, reason: "Manvi blocked the last action" };
+    return { tone: "rose", count: null, reason: "Policy check blocked the last action" };
   }
   return null;
 }
@@ -68,7 +68,7 @@ export function maviAttention(context: AttentionContext): SectionAttention | nul
     return {
       tone: "amber",
       count: waiting,
-      reason: waiting === 1 ? "1 Mavi thread is waiting for your answer" : `${waiting} Mavi threads are waiting for your answer`,
+      reason: waiting === 1 ? "1 agent thread is waiting for your answer" : `${waiting} agent threads are waiting for your answer`,
     };
   }
   const failed = context.maviFailed ?? 0;
@@ -76,7 +76,7 @@ export function maviAttention(context: AttentionContext): SectionAttention | nul
     return {
       tone: "rose",
       count: null,
-      reason: failed === 1 ? "A Mavi thread failed" : `${failed} Mavi threads failed`,
+      reason: failed === 1 ? "An agent thread failed" : `${failed} agent threads failed`,
     };
   }
   return null;

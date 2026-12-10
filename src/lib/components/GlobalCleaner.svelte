@@ -221,7 +221,7 @@
         <div class="max-h-72 overflow-y-auto space-y-3 mt-2">{#each cleaner.history as run (run.id)}<div class="gp-card p-3 space-y-1"><strong>{run.status.replaceAll("_", " ")} · {run.trigger}</strong><p class="text-textMuted">{new Date(run.started_at*1000).toLocaleString()} · {run.repositories} repositories · {runRowsSummary(run)}</p>{#each run.issues as issue}<p class="gp-notice break-all" data-tone="warn">{issue}</p>{/each}{#each run.items as item}<div class="pt-2"><p class="font-mono break-all">{item.repo_path}/{item.path} · {itemStatusLabel(item.status)}</p><p>{item.message}</p><p class="text-textMuted" data-testid="item-sizes">{#if item.status === "partially_removed"}Was {humanBytes(item.bytes_before)} · the rest was left in place; its size was not measured{:else}Before {humanBytes(item.bytes_before)} · After {item.bytes_after === null ? "unavailable" : humanBytes(item.bytes_after)}{/if}</p></div>{/each}</div>{/each}</div>
       </details>
     {/if}
-    <details><summary class="cursor-pointer">DevCouncil agent hygiene rules</summary><p class="mt-2 whitespace-pre-wrap text-textMuted">{cleaner.agent_rules}</p></details>
+    <details><summary class="cursor-pointer">Code analysis agent hygiene rules</summary><p class="mt-2 whitespace-pre-wrap text-textMuted">{cleaner.agent_rules}</p></details>
   {:else if refreshError}
     <div class="flex items-center gap-3"><p class="text-textMuted">Couldn't read the cleanup policy.</p><button class="gp-btn" data-size="sm" onclick={refresh}><RefreshCw size={12} />Try again</button></div>
   {:else}<p class="text-textMuted">Loading saved cleanup policy…</p>{/if}

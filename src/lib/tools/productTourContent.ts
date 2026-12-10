@@ -80,22 +80,22 @@ export const WELCOME_PILLARS: readonly WelcomePillar[] = [
   {
     id: "git-views",
     title: "Git + 5 Views",
-    detail: "Work, Mavi, Code, History, and Insights across 11 focused lenses.",
+    detail: "Work, Threads, Code, History, and Insights across 11 focused lenses.",
   },
   {
     id: "agents-worktrees",
     title: "Parallel Agents + Worktrees",
-    detail: "Live sessions, collision radar, peer inbox, and isolated checkouts.",
+    detail: "Live agent sessions, policy checks, collision radar, and isolated worktrees.",
   },
   {
     id: "task-board",
     title: "Shared Task Board",
-    detail: "5-column Kanban with quick-add syntax and one-click agent handoff.",
+    detail: "5-column Kanban with AI task drafting, quick-add syntax, and one-click agent handoff.",
   },
   {
-    id: "local-privacy",
-    title: "Local-First Privacy",
-    detail: "Explicit repository trust, on-demand OS prompts, zero hardware spying.",
+    id: "optional-tools",
+    title: "Optional Local Tools",
+    detail: "Core Git works out of the box. Add code map analysis and external secret scanning anytime.",
   },
 ];
 
@@ -148,13 +148,13 @@ export const AGENT_TOOL_HIGHLIGHTS: readonly OptionalToolHighlight[] = [
   },
   {
     id: "devmap",
-    name: "DevCouncil (DevMap + Analysis)",
+    name: "Code analysis tools",
     badge: "Optional CLI",
-    summary: "Structural code map (DevMap) for Code → Map plus dcstore, dcverify, and dcgrep for Manvi.",
+    summary: "Structural code map for Code → Map plus local analysis helpers for callers, verification, and search.",
   },
   {
     id: "manvi",
-    name: "Manvi",
+    name: "Policy checks & AI assistant",
     badge: "Optional CLI",
     summary: "Local command policy gate, build leases, and optional local AI model routing.",
   },

@@ -646,7 +646,7 @@ function onMavi(state: ThreadState, line: Json): void {
     }
     case "mavi_history_end":
       if ((num(line.turns) ?? 0) > 0) {
-        push(state, { kind: "notice", id: `history-end:${uid(state)}`, turn: state.turn, tone: "info", text: "Continues in Mavi from here." });
+        push(state, { kind: "notice", id: `history-end:${uid(state)}`, turn: state.turn, tone: "info", text: "Continues in Threads from here." });
       }
       break;
     case "mavi_truncated":

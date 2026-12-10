@@ -585,8 +585,8 @@ describe("AgentsView F11 attention UX and SSR rendering", () => {
         columnVisible: (key) => key !== "checkout",
       },
     }).body;
-    expect(noCheckoutBody).toContain("Mavi thread · GitPulse");
-    expect(noCheckoutBody).toContain("Mavi thread · SSH host · gpu:~/app");
+    expect(noCheckoutBody).toContain("Agent thread · GitPulse");
+    expect(noCheckoutBody).toContain("Agent thread · SSH host · gpu:~/app");
   });
 
   it("persists and resets agentsGroupByRepo on interfaceStore", () => {

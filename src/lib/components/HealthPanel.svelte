@@ -1354,7 +1354,7 @@
             Planning…
           {:else}
             <Sparkles size={13} />
-            Fix with Manvi
+            Fix with AI assistant
           {/if}
         </button>
       {/if}

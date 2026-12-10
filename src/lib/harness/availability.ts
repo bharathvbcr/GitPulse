@@ -25,7 +25,7 @@ export function harnessPermissionSummary(status: HarnessStatus | null): string {
     case "connected":
       return `Manvi policy checks are connected${status?.protocol ? ` (protocol ${status.protocol})` : ""}.`;
     case "unguarded":
-      return "Manvi is not installed. Git actions can proceed without a policy check and are reported as not checked.";
+      return "Policy engine is not installed. Git actions can proceed without a policy check and are reported as not checked.";
     case "blocked":
       return `Manvi policy checks are failing. Guarded mutations are blocked until the gate recovers.${status?.error ? ` ${status.error}` : ""}`;
     default:

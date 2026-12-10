@@ -31,7 +31,7 @@ describe("sectionAttention", () => {
 
   it("marks Overview only for a blocked verdict", () => {
     expect(sectionAttention("work", "overview", { ...calm, verdictStatus: "blocked" }))
-      .toEqual({ tone: "rose", count: null, reason: "Manvi blocked the last action" });
+      .toEqual({ tone: "rose", count: null, reason: "Policy check blocked the last action" });
     for (const status of ["allowed", "warned", "unchecked", "degraded"] as const) {
       expect(sectionAttention("work", "overview", { ...calm, verdictStatus: status }), status).toBeNull();
     }
@@ -72,7 +72,7 @@ describe("viewAttention", () => {
     const ctx = { conflictedCount: 2, verdictStatus: "blocked" as const };
     expect(viewAttention("work", ["overview", "remote"], ctx)?.count).toBe(2);
     expect(viewAttention("work", ["overview", "remote"], { ...ctx, conflictedCount: 0 })?.reason)
-      .toBe("Manvi blocked the last action");
+      .toBe("Policy check blocked the last action");
     expect(viewAttention("code", ["explorer", "map"], ctx)).toBeNull();
   });
 });

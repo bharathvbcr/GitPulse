@@ -167,12 +167,12 @@ export function buildSetupPrompt(plan: ConnectPlan, windows = false): string {
   const devmap = buildDevcouncilInstallCommand({ preset: "devmap", sourceCheckout: null, windows });
   if (devmap.runnable && devmap.command) {
     lines.push(
-      "Optional, only if I say yes: install DevCouncil's code map, which Waylode's Map, Health, Suspects and impact views use. It needs a Rust toolchain (cargo):",
+      "Optional, only if I say yes: install the code map tool, which Waylode's Map, Health, Suspects and impact views use. It needs a Rust toolchain (cargo):",
       `   ${devmap.command}`,
     );
   }
   lines.push(
-    "Optional, only if I say yes: Manvi (policy checks before commits, pushes and other Git actions) is set up from Waylode itself: Settings > Agents > Manvi policy > Set up Manvi. Building it needs a Go toolchain.",
+    "Optional, only if I say yes: policy checks before commits, pushes and other Git actions are set up from Waylode itself: Settings > Agents > Policy checks > Set up policy checks. Building it needs a Go toolchain.",
   );
   return lines.join("\n");
 }

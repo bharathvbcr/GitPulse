@@ -97,7 +97,7 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
     id: "agents",
     label: "Agents",
     summary:
-      "MCP for agents, the Manvi policy connection, local model servers, and installing the DevMap and Manvi CLIs.",
+      "MCP for agents, the Manvi policy connection, local model servers, and installing optional code map and policy tools.",
   },
   {
     id: "permissions",

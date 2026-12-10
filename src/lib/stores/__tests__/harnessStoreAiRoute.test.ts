@@ -130,8 +130,8 @@ describe("aiReadiness", () => {
 
   it("names the destination for tooltips", () => {
     const named = (s: ManviStatus, cred = credential({})) => describeAiTarget(deriveAiReadiness({ ai: ai(s), claudeCredential: cred }));
-    expect(named(manvi())).toBe("claude-sonnet-5-5 (Claude API, via Manvi)");
-    expect(named(localManvi())).toBe("qwen3 (local model, via Manvi)");
+    expect(named(manvi())).toBe("claude-sonnet-5-5 (Claude API, via policy service)");
+    expect(named(localManvi())).toBe("qwen3 (local model, via policy service)");
     expect(named(unreadable("needs_update"))).toBe("the local model");
   });
 });

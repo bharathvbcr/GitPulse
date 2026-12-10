@@ -599,7 +599,7 @@
             <h3 class="font-semibold text-textPrimary text-xs">Run one command, directly</h3>
             <p class="text-meta text-textMuted mt-0.5">
               Execute commands directly in your repository — no shell in between, so arguments stay
-              literal. Git commands are judged by the Manvi gate before they run; other tools run
+              literal. Git commands are judged by the policy gate before they run; other tools run
               with hard timeouts and capped output.
             </p>
           </div>
@@ -830,13 +830,13 @@
                 data-tone={p.status === "allowed" ? "ok" : p.status === "blocked" ? "danger" : "warn"}
                 title={p.reason || p.detail}
               >
-                Manvi: {p.status}
+                Policy: {p.status}
               </span>
             {:else if !entry.result.gated}
               <span
                 class="gp-chip"
                 data-tone="neutral"
-                title="Non-git commands are not judged by the Manvi gate; they run bounded (timeout, capped output) instead."
+                title="Non-git commands are not judged by the policy gate; they run bounded (timeout, capped output) instead."
               >
                 not gate-checked
               </span>
@@ -1020,7 +1020,7 @@
                 onclick={() => onAskMavi(buildMaviDiagnosticPrompt(entry, analysis))}
               >
                 <MessagesSquare size={10} aria-hidden="true" />
-                <span>Ask Mavi</span>
+                <span>Ask Threads</span>
               </button>
             {/if}
 
@@ -1166,7 +1166,7 @@
           data-testid="dock-console-policy-preview"
           title={policyPreview.reason || policyPreview.detail || ""}
         >
-          Manvi: {policyPreview.status}
+          Policy: {policyPreview.status}
         </span>
       {:else if policyPreviewLoading}
         <span

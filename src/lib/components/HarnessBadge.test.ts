@@ -223,7 +223,7 @@ describe("HarnessBadge chip", () => {
     expect(compact).toContain('data-variant="compact"');
     expect(compact).not.toContain("min-[1440px]:inline");
     expect(compact).not.toContain("max-[1099px]:sr-only");
-    expect(compact).toContain('<span class="sr-only">Manvi</span>');
+    expect(compact).toContain('<span class="sr-only">Policy</span>');
     // Same accessible name and tooltip as the full pill.
     expect(chipTag(compact)).toContain('aria-label="Manvi, policy checks connected"');
     expect(chipTag(compact)).toContain(chipTag(full).match(/title="[^"]*"/)?.[0] ?? "no title");
@@ -461,7 +461,7 @@ describe("HarnessBadge cloud mode", () => {
     const menu = body.slice(body.indexOf("data-manvi-menu"));
     expect(menu).toContain("data-manvi-cloud-row");
     expect(menu).toContain("Cloud · claude-sonnet-5-5");
-    expect(menu).toMatch(/Change Manvi(?:'|&#39;|&apos;)s model/);
+    expect(menu).toContain("Change AI model");
     expect(menu).not.toContain('aria-label="Local model"');
     expect(menu).not.toContain("data-manvi-face");
   });

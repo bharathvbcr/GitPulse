@@ -654,7 +654,7 @@
           {/if}
         </div>
       {:else}
-        <div class="flex-1 text-xs font-medium text-textPrimary">Mavi</div>
+        <div class="flex-1 text-xs font-medium text-textPrimary">Threads</div>
       {/if}
       <div class="flex items-center gap-1.5 shrink-0">
         {#if focused && !changesOpen && record && !showNew}
@@ -834,7 +834,7 @@
                   <Checkbox label="Bypass: run everything without asking" checked={resumeAck} onchange={(next) => (resumeAck = next)} />
                 {/if}
                 <button class="gp-btn" data-variant="primary" disabled={moving || (record.mode === "bypass" && !resumeAck)} onclick={bringBack}>
-                  <ArrowRightLeft size={12} aria-hidden="true" /> Bring back to Mavi
+                  <ArrowRightLeft size={12} aria-hidden="true" /> Bring back to Threads
                 </button>
                 {#if resumeError}<span class="w-full text-center text-danger" role="alert">{resumeError}</span>{/if}
               </div>

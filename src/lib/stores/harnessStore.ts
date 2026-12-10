@@ -252,7 +252,7 @@ export function deriveAiReadiness(state: Pick<HarnessState, "ai" | "claudeCreden
       target,
       via: "manvi",
       model: manvi.model,
-      reason: ai.ready ? "" : ai.detail || "The local model server Manvi uses did not answer.",
+      reason: ai.ready ? "" : ai.detail || "The local model server used by policy checks did not answer.",
     };
   }
   return {
@@ -277,8 +277,8 @@ export function manviWritable(manvi: Pick<ManviStatus, "state"> | null | undefin
 export function describeAiTarget(readiness: AiReadiness): string {
   if (readiness.via === "loopback") return "the local model";
   return readiness.target === "cloud"
-    ? `${readiness.model} (Claude API, via Manvi)`
-    : `${readiness.model || "the local model"} (local model, via Manvi)`;
+    ? `${readiness.model} (Claude API, via policy service)`
+    : `${readiness.model || "the local model"} (local model, via policy service)`;
 }
 
 export interface HarnessState {
@@ -1367,7 +1367,7 @@ export function verdictLabel(verdict: PolicyVerdict): string {
 export function verdictDetail(verdict: PolicyVerdict): string {
   switch (verdict.status) {
     case "allowed":
-      return "The Manvi gate ran and no rule fired.";
+      return "The policy gate ran and no rule fired.";
     case "demoted":
       return verdict.demoted || verdict.reason;
     case "granted":

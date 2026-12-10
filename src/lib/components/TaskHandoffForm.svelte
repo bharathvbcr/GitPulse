@@ -549,7 +549,7 @@
       <p class="meta">Blank fields keep the default from Settings. What this run uses is recorded on it.</p>
     </fieldset>
   {/if}
-  <p class="meta">These are requested settings. {settings.kind === "managed" ? `Manvi verifies the effective ${PROVIDER_LABELS[settings.provider]} settings before sending the task.` : "The provider handles requests in its own terminal."}</p>
+  <p class="meta">These are requested settings. {settings.kind === "managed" ? `Policy checks verify the effective ${PROVIDER_LABELS[settings.provider]} settings before sending the task.` : "The provider handles requests in its own terminal."}</p>
   {#if settings.kind === "managed"}
     <label class="ack" data-testid="handoff-keep-warm">
       <Checkbox

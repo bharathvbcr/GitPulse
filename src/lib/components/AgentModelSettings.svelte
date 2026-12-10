@@ -310,6 +310,6 @@
     Antigravity does not stop for an unknown name: it falls back to its default model and prints a warning in the terminal. Its names are the ones <span class="font-mono">agy models</span> lists.
     Claude's advisor needs access to the advisor model, and Claude Code reports a pairing it cannot use (the advisor must be at least as capable as the main model).
     "Ask agent to commit" can start on a smaller model than the one above: a commit entry replaces the whole entry above for that launch (nothing is carried over from it, so name the advisor again if you want one), and leaving it empty means the model above.
-    Managed sessions are not affected: Manvi starts those with the CLI's own model.
+    Managed sessions are not affected: Waylode starts those with the CLI's own model.
   </p>
 </fieldset>

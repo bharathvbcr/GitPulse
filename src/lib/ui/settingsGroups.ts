@@ -107,7 +107,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   { section: "agents", label: "Settings files and models", settings: ["agent-setting-sources", "agent-models"] },
   { section: "agents", label: "Custom launchers", settings: ["custom-launchers"] },
   { section: "agents", label: "Import and support", settings: ["workspace-importer", "diagnostics-bundle", "crash-reports"] },
-  { section: "agents", label: "Manvi", settings: ["manvi-policy", "local-model-servers", "manvi-steward"] },
+  { section: "agents", label: "Policy checks", settings: ["manvi-policy", "local-model-servers", "manvi-steward"] },
   { section: "agents", label: "On-device models", settings: ["apple-intelligence", "lappi"] },
   {
     section: "agents",
@@ -127,7 +127,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
     ],
   },
   { section: "agents", label: "Trust and plugins", settings: ["trusted-folders", "mcp-plugin"] },
-  { section: "agents", label: "DevMap and Manvi", settings: ["external-tools"] },
+  { section: "agents", label: "Code map and policy tools", settings: ["external-tools"] },
 
   { section: "permissions", label: "Install & signing", settings: ["permissions-environment"] },
   { section: "permissions", label: "System permissions", settings: ["permissions-macos"] },

@@ -35,7 +35,7 @@ export const VERDICT_LABELS: Readonly<Record<VerdictState, string>> = Object.fre
 /** What a reader should take from each state, shown beside the chip. */
 export const VERDICT_HINTS: Readonly<Record<VerdictState, string>> = Object.freeze({
   none: "No verification has judged this task.",
-  running: "Manvi is checking the work against the acceptance criteria.",
+  running: "The AI assistant is checking the work against the acceptance criteria.",
   passed: "Every check ran and every criterion was met.",
   failed: "A check found a defect or an unmet criterion.",
   degraded: "A check couldn't run or couldn't be trusted. This is not a pass.",

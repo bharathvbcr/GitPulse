@@ -372,7 +372,7 @@ function inHouse(overrides: Partial<SecretsReport> = {}): SecretsReport {
 describe("the in-process engine", () => {
   it("is named in the header, with Kingfisher added once it has run", () => {
     expect(engineLabel(inHouse())).toBe(IN_HOUSE);
-    expect(engineLabel(report())).toBe(`${IN_HOUSE} + Kingfisher 2.7.0`);
+    expect(engineLabel(report())).toBe(`${IN_HOUSE} + external secret scanner 2.7.0`);
     expect(engineLabel(report({ engine: "" , second_opinion: { state: "not_run" } }))).toBe("unknown engine");
   });
 
@@ -392,15 +392,15 @@ describe("the in-process engine", () => {
 
   it("points at Rescan when Kingfisher is installed and at installing it when it is not", () => {
     expect(verdict(inHouse({ kingfisher_present: true, second_opinion: { state: "not_run" } })).detail).toContain(
-      "Rescan also runs Kingfisher for a second opinion.",
+      "Rescan also runs the external secret scanner for a second opinion.",
     );
     expect(verdict(inHouse({ second_opinion: { state: "not_installed" } })).detail).toContain(
-      "Kingfisher isn't installed.",
+      "External secret scanner isn't installed.",
     );
     expect(
       verdict(inHouse({ second_opinion: { state: "unavailable", reason: "kingfisher did not finish within 300s." } }))
         .detail,
-    ).toContain("Kingfisher's second opinion was unavailable: kingfisher did not finish within 300s. Rescan to try again.");
+    ).toContain("The external secret scanner's second opinion was unavailable: kingfisher did not finish within 300s. Rescan to try again.");
   });
 
   it("is green only when the second opinion ran complete and both found nothing", () => {
@@ -417,14 +417,14 @@ describe("the in-process engine", () => {
       findings_total: 3,
       second_opinion: { state: "ran", completeness: "complete", version: "2.7.0", findings_total: 3, confirmed: 1, added: 2 },
     });
-    expect(verdict(ran).detail).toContain("Kingfisher 2.7.0 reported 3 findings: 1 already listed here, 2 added.");
+    expect(verdict(ran).detail).toContain("External secret scanner 2.7.0 reported 3 findings: 1 already listed here, 2 added.");
     const down = report({
       findings: [row()],
       findings_total: 1,
       second_opinion: { state: "unavailable", reason: "kingfisher crashed (SIGBUS)" },
     });
     expect(verdict(down).title).toBe("1 finding");
-    expect(verdict(down).detail).toContain("Kingfisher's second opinion was unavailable: kingfisher crashed (SIGBUS).");
+    expect(verdict(down).detail).toContain("The external secret scanner's second opinion was unavailable: kingfisher crashed (SIGBUS).");
     expect(secondOpinionNote(report({ second_opinion: { state: "ran", completeness: "partial", version: null, findings_total: 0, confirmed: 0, added: 0 } }))).toContain(
       "It didn't read every file.",
     );

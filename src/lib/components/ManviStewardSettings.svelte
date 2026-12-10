@@ -216,7 +216,7 @@
   <div class="flex items-center justify-between gap-2">
     <div class="flex items-center gap-2 min-w-0">
       <BrandMark mark="manvi" size={16} class="shrink-0" />
-      <h3 class="gp-label">Manvi system steward</h3>
+      <h3 class="gp-label">System steward</h3>
     </div>
     <button
       type="button"
@@ -225,7 +225,7 @@
       data-testid="manvi-steward-run-now"
       disabled={busy || runningCheck || view.running}
       onclick={() => void runCheckNow()}
-      title="Run one Manvi steward check immediately"
+      title="Run one system steward check immediately"
     >
       <RefreshCw size={12} class={runningCheck || view.running ? "animate-spin" : ""} />
       <span>Run check</span>
@@ -233,7 +233,7 @@
   </div>
 
   <p class="text-textMuted text-micro leading-snug">
-    Uses your configured Manvi model (cloud or local) every few minutes to watch memory pressure,
+    Uses your configured AI model (cloud or local) every few minutes to watch memory pressure,
     CPU load, thermal state and free disk space. When agent sessions ignore normal guards, the
     steward messages active sessions. Slowing agents under critical load and reclaiming leftover
     build caches when disk space is critical stay off until you switch them on below, and apply
@@ -245,7 +245,7 @@
       <ShieldCheck size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
       <div class="min-w-0 flex-1 space-y-0.5">
         <div class="font-medium">
-          Manvi active ({view.manvi_mode === "cloud" ? "cloud" : "local"} · {view.manvi_model})
+          Policy service active ({view.manvi_mode === "cloud" ? "cloud" : "local"} · {view.manvi_model})
         </div>
         {#if view.manvi_detail}
           <p class="text-textMuted text-micro break-all">{redactDiagnosticText(view.manvi_detail)}</p>
@@ -266,13 +266,13 @@
       <div class="min-w-0 flex-1 space-y-1">
         <div class="font-medium">
           {view.manvi_state === "unchecked"
-            ? "Manvi model not checked while steward is off"
-            : "Couldn't check Manvi model right now"}
+            ? "AI model not checked while steward is off"
+            : "Couldn't check AI model right now"}
         </div>
         <p class="text-textMuted text-micro leading-relaxed">
           {view.manvi_detail
             ? redactDiagnosticText(view.manvi_detail)
-            : "Couldn't query Manvi right now; press Run check once host load settles."}
+            : "Couldn't query the policy service right now; press Run check once host load settles."}
         </p>
       </div>
     </div>
@@ -280,11 +280,11 @@
     <div class="gp-notice" data-tone="warn" data-testid="manvi-steward-model-unavailable">
       <ShieldAlert size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
       <div class="min-w-0 flex-1 space-y-1">
-        <div class="font-medium">Manvi unavailable</div>
+        <div class="font-medium">Policy service unavailable</div>
         <p class="text-textMuted text-micro leading-relaxed">
           {view.manvi_detail
             ? redactDiagnosticText(view.manvi_detail)
-            : "Install or update Manvi so the system steward can monitor this computer."}
+            : "Install or update the policy engine so the system steward can monitor this computer."}
         </p>
       </div>
     </div>
@@ -292,11 +292,11 @@
     <div class="gp-notice" data-tone="warn" data-testid="manvi-steward-model-missing">
       <ShieldAlert size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
       <div class="min-w-0 flex-1 space-y-1.5">
-        <div class="font-medium">Manvi model not configured yet</div>
+        <div class="font-medium">AI model not configured yet</div>
         <p class="text-textMuted text-micro leading-relaxed">
           {view.manvi_detail
             ? redactDiagnosticText(view.manvi_detail)
-            : "Choose a cloud Claude model or a local model server for Manvi so the steward can monitor this computer."}
+            : "Choose a cloud Claude model or a local model server so the system steward can monitor this computer."}
         </p>
         <button
           type="button"
@@ -306,7 +306,7 @@
           title={manviFocusHint("model")}
           onclick={() => openManviFocus("model")}
         >
-          Choose Manvi model
+          Choose AI model
         </button>
       </div>
     </div>
@@ -334,8 +334,8 @@
 
   <div class="space-y-1">
     <SettingToggle
-      label="Enable Manvi system steward (global default)"
-      description="On by default once Manvi has a configured cloud model (explicit cloud selection, ~/.anthropic-accounts, or a saved Keychain Claude key) or local model. Runs on the interval below and wakes early when host load enters severe pressure."
+      label="Enable system steward (global default)"
+      description="On by default once the policy service has a configured cloud model (explicit cloud selection, ~/.anthropic-accounts, or a saved Keychain Claude key) or local model. Runs on the interval below and wakes early when host load enters severe pressure."
       checked={settings.enabled}
       disabled={busy || !readOk}
       onchange={(next) => void saveGlobal({ enabled: next })}
@@ -344,7 +344,7 @@
     <div class="space-y-1 pt-1" data-testid="manvi-steward-interval">
       <p class="text-textPrimary">Check interval</p>
       <SettingSegment
-        ariaLabel="How often Manvi checks system pressure"
+        ariaLabel="How often the system steward checks system pressure"
         options={intervalChoices}
         value={intervalValue}
         size="sm"
@@ -357,7 +357,7 @@
 
     <SettingToggle
       label="Message active agent sessions under load"
-      description="Sends Manvi's operational directive to active sessions in trusted repositories when host pressure is elevated or severe, delivered on the next tool call without waking idle sessions."
+      description="Sends the steward's operational directive to active sessions in trusted repositories when host pressure is elevated or severe, delivered on the next tool call without waking idle sessions."
       checked={settings.message_agents}
       disabled={busy || !readOk || !settings.enabled}
       onchange={(next) => void saveGlobal({ message_agents: next })}
@@ -373,7 +373,7 @@
 
     <SettingToggle
       label="Clean leftover Cargo and build caches when storage is critical"
-      description="Reclaims producer-verified ignored build directories, idle worktree Cargo targets, leftover agent Cargo scratch builds (in trusted repositories and finished system-temp session scratchpads), and prunable shared Go, npm, uv, and pnpm caches (preserving Cargo registry downloads). When Manvi cloud is configured, it evaluates the candidate inventory and selects idle items to reclaim (including recent idle scratch builds when disk space is critical). Under severe memory pressure, local-model calls are skipped so loading weights never worsens RAM usage."
+      description="Reclaims producer-verified ignored build directories, idle worktree Cargo targets, leftover agent Cargo scratch builds (in trusted repositories and finished system-temp session scratchpads), and prunable shared Go, npm, uv, and pnpm caches (preserving Cargo registry downloads). When a cloud model is configured, it evaluates the candidate inventory and selects idle items to reclaim (including recent idle scratch builds when disk space is critical). Under severe memory pressure, local-model calls are skipped so loading weights never worsens RAM usage."
       checked={settings.clean_critical}
       disabled={busy || !readOk || !settings.enabled}
       onchange={(next) => void saveGlobal({ clean_critical: next })}

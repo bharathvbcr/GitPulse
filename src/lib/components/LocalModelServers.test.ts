@@ -16,7 +16,7 @@ describe("LocalModelServers", () => {
     const { body } = render(LocalModelServers);
     expect(body).toContain('data-brand-mark="manvi"');
     expect(body).toContain("Local model servers");
-    expect(body).toContain("Manvi's model");
+    expect(body).toContain("Policy &amp; AI model");
     expect(body).not.toContain("Harness &amp; AI");
   });
 

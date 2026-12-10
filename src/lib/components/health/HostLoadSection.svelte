@@ -460,7 +460,7 @@
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="flex items-center gap-2 min-w-0">
           <BrandMark mark="manvi" size={15} class="shrink-0" />
-          <h4 class="gp-label">Manvi system steward</h4>
+          <h4 class="gp-label">System steward</h4>
         </div>
         <div class="flex flex-wrap items-center gap-1.5">
           <button
@@ -470,7 +470,7 @@
             data-testid="host-load-steward-run"
             disabled={stewardRunning || steward.running}
             onclick={() => void runStewardCheck()}
-            title="Run one Manvi steward check immediately"
+            title="Run one system steward check immediately"
           >
             <RefreshCw size={12} class={stewardRunning || steward.running ? "animate-spin" : ""} />
             <span>Run check</span>

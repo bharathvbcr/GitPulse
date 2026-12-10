@@ -233,10 +233,10 @@ export function canQuickEnhance(
   error: string | null,
 ): { ok: true; fields: EnhancementField[] } | { ok: false; reason: string } {
   if (error) return { ok: false, reason: error };
-  if (!configuration) return { ok: false, reason: "Manvi configuration has not been loaded." };
+  if (!configuration) return { ok: false, reason: "AI assistant configuration has not been loaded." };
   const provider = configuration.provider.trim();
   const model = configuration.model.trim();
-  if (!provider || !model) return { ok: false, reason: "Manvi has no provider and model selected." };
+  if (!provider || !model) return { ok: false, reason: "The AI assistant has no provider and model selected." };
   const fields = enhanceableFields(task);
   if (fields.length === 0) return { ok: false, reason: "Title and description are locked against enhancement." };
   return { ok: true, fields };

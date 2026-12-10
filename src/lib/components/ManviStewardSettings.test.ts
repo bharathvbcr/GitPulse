@@ -32,10 +32,10 @@ describe("ManviStewardSettings", () => {
       props: { active: false, repoPath: null },
     });
 
-    expect(body).toContain("Manvi system steward");
+    expect(body).toContain("System steward");
     expect(body).toContain('id="manvi-section-steward"');
-    expect(body).toContain("Manvi model not configured yet");
-    expect(body).toContain("Choose Manvi model");
+    expect(body).toContain("AI model not configured yet");
+    expect(body).toContain("Choose AI model");
     expect(body).toContain("preserving Cargo registry downloads");
     expect(body).toContain("finished system-temp session scratchpads");
     expect(body).toContain("evaluates the candidate inventory and selects idle items to reclaim");
@@ -120,7 +120,7 @@ describe("ManviStewardSettings", () => {
       props: { active: false, repoPath: "/Users/dev/work/app" },
     });
 
-    expect(body).toContain("Manvi active (local · qwen2.5-coder:14b)");
+    expect(body).toContain("Policy service active (local · qwen2.5-coder:14b)");
     expect(body).toContain("Critical slowdown active · 3 background agent worker processes throttled");
     expect(body).toContain('data-testid="manvi-steward-repo-scope"');
     expect(body).toContain("Enable steward in this repository");
@@ -171,7 +171,7 @@ describe("ManviStewardSettings", () => {
 
   it("says Anthropic rejected the key instead of calling the model active or unchecked", () => {
     const detail =
-      "Anthropic rejected the API key Manvi used: it is wrong, revoked or disabled. Replace the Claude key in GitPulse settings, or fix the account in ~/.anthropic-accounts when you use one.";
+      "Anthropic rejected the API key used by the policy service: it is wrong, revoked or disabled. Replace the Claude key in Waylode settings, or fix the account in ~/.anthropic-accounts when you use one.";
     setManviStewardForTest({
       ...EMPTY_MANVI_STEWARD_STATUS,
       manvi_state: "rejected",
@@ -196,7 +196,7 @@ describe("ManviStewardSettings", () => {
     setManviStewardForTest({
       ...EMPTY_MANVI_STEWARD_STATUS,
       manvi_state: "deferred",
-      manvi_detail: "Host load deferred checking Manvi.",
+      manvi_detail: "Host load deferred checking the policy service.",
     });
     const { body } = render(ManviStewardSettings, {
       props: { active: false, repoPath: null },
@@ -213,12 +213,12 @@ describe("ManviStewardSettings", () => {
       ...EMPTY_MANVI_STEWARD_STATUS,
       settings: { ...DEFAULT_MANVI_STEWARD_SETTINGS, enabled: false },
       manvi_state: "unchecked",
-      manvi_detail: "Manvi model wasn't checked because the system steward is switched off.",
+      manvi_detail: "AI model wasn't checked because the system steward is switched off.",
     });
     const uncheckedRender = render(ManviStewardSettings, {
       props: { active: false, repoPath: null },
     });
-    expect(uncheckedRender.body).toContain("Manvi model not checked while steward is off");
+    expect(uncheckedRender.body).toContain("AI model not checked while steward is off");
     expect(uncheckedRender.body).not.toContain('data-testid="manvi-steward-choose-model"');
     const uncheckedText = stripHtmlTags(uncheckedRender.body);
     expect(findBannedTerms(uncheckedText, BANNED_UI_TERMS)).toEqual([]);

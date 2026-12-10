@@ -24,18 +24,18 @@ export const DEVCOUNCIL_PRESETS: {
 }[] = [
   {
     id: "devmap",
-    label: "Code map only (DevMap)",
+    label: "Code map only",
     detail: "Standalone code-intelligence CLI. Waylode Map needs only this.",
   },
   {
     id: "analysis",
     label: "Analysis suite",
-    detail: "DevMap, dcstore, dcverify and dcgrep commands (recommended for Manvi).",
+    detail: "Code map plus local store, verification, and search helpers (recommended for policy checks).",
   },
   {
     id: "all",
-    label: "Full DevCouncil",
-    detail: "Go host (devcouncil / dev) plus the analysis suite (local checkout required).",
+    label: "Full analysis host",
+    detail: "Go host plus the analysis suite (local checkout required).",
   },
 ];
 
@@ -137,7 +137,7 @@ export const MANVI_NEXT_STEPS: QuickCheckCommand[] = [
   {
     label: "Inspect configuration & gates",
     command: "manvi doctor",
-    detail: "Verifies dcstore, dcverify, dcgrep, DevMap, and provider readiness.",
+    detail: "Verifies the code map, local analysis helpers, and provider readiness.",
   },
   {
     label: "Switch all apps to local models",
@@ -147,7 +147,7 @@ export const MANVI_NEXT_STEPS: QuickCheckCommand[] = [
   {
     label: "Switch all apps to Claude API",
     command: "manvi use cloud",
-    detail: "Configures Manvi to use Anthropic via your configured key.",
+    detail: "Configures the AI assistant to use Anthropic via your configured key.",
   },
 ];
 
@@ -186,10 +186,10 @@ export function buildDevcouncilInstallCommand(input: InstallCommandInput): Insta
   const timeoutSecs = INSTALL_TIMEOUT_SECS;
   const label =
     input.preset === "devmap"
-      ? "Install the code map (DevMap)"
+      ? "Install the code map"
       : input.preset === "analysis"
         ? "Install analysis suite"
-        : "Install DevCouncil";
+        : "Install full code analysis host";
 
   const checkout = input.sourceCheckout?.trim() || null;
   if (checkout && unsafePath(checkout)) {
@@ -242,7 +242,7 @@ export function buildDevcouncilInstallCommand(input: InstallCommandInput): Insta
       label,
       timeoutSecs,
       runnable: false,
-      note: "The DevCouncil Go host links Gusset via cgo and installs only from a local checkout (with Gusset beside it). Clone DevCouncil in the Source step, or choose Analysis suite / Code map only.",
+      note: "The full code analysis Go host links the local tool host via cgo and installs only from a local checkout (with the local tool host beside it). Clone the source in the Source step, or choose Analysis suite / Code map only.",
     };
   }
 
@@ -274,7 +274,7 @@ export function buildManviInstallCommand(input: ManviInstallCommandInput): Insta
   if (checkout && unsafePath(checkout)) {
     return {
       command: "",
-      label: "Install Manvi",
+      label: "Install policy engine",
       timeoutSecs,
       runnable: false,
     };
@@ -285,7 +285,7 @@ export function buildManviInstallCommand(input: ManviInstallCommandInput): Insta
     const quoted = windows ? quoteWin(moduleDir) : quoteUnix(moduleDir);
     return {
       command: `go -C ${quoted} install ./cmd/manvi`,
-      label: "Install Manvi from local checkout",
+      label: "Install policy engine from local checkout",
       timeoutSecs,
       runnable: true,
     };
@@ -293,7 +293,7 @@ export function buildManviInstallCommand(input: ManviInstallCommandInput): Insta
 
   return {
     command: MANVI_GO_INSTALL_LATEST,
-    label: "Install Manvi via Go",
+    label: "Install policy engine via Go",
     timeoutSecs,
     runnable: true,
   };

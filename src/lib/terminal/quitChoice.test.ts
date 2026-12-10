@@ -226,7 +226,7 @@ describe("decideQuitManagedRuns with a hosted Manvi", () => {
     const hosted = async () => { throw new Error("no backend"); };
     expect(await decideQuitManagedRuns({ ask, askHosted, hosted, listRuns, onError })).toEqual({ cancelled: true });
     expect(askHosted).not.toHaveBeenCalled();
-    expect(onError).toHaveBeenCalledWith("whether a hosted Manvi keeps the managed runs", expect.any(Error));
+    expect(onError).toHaveBeenCalledWith("whether a hosted policy service keeps the managed runs", expect.any(Error));
   });
 });
 

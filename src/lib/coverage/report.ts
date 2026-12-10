@@ -427,7 +427,7 @@ export function buildCoverageIssueDraft(
     indentBlock(snapshot || "No coverage data was available."),
   ];
   if (analysis) {
-    sections.push("", "## Manvi analysis", "", indentBlock(analysis));
+    sections.push("", "## AI analysis", "", indentBlock(analysis));
   }
   sections.push(
     "",

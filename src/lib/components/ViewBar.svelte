@@ -264,7 +264,7 @@
       aria-pressed={$focusModeStore.active}
       title={$focusModeStore.active
         ? `Exit Agent Focus mode and restore hidden views (${shortcutTextLabel("⌘⇧Z", $hostPlatform.os)})`
-        : `Enter Agent Focus mode: keep Work, Mavi, and Terminal dock front and center (${shortcutTextLabel("⌘⇧Z", $hostPlatform.os)})`}
+        : `Enter Agent Focus mode: keep Work, Threads, and Terminal dock front and center (${shortcutTextLabel("⌘⇧Z", $hostPlatform.os)})`}
       onclick={() => focusModeStore.toggle()}
     >
       <Focus size={12} aria-hidden="true" />

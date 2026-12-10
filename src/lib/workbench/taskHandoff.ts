@@ -334,7 +334,7 @@ export function launchModelOverride(
   }
   if (!Object.keys(typed).length) return { ok: true, choice: undefined };
   if (settings.kind === "managed") {
-    return { ok: false, reason: "A managed agent uses Manvi's model. Clear this launch's model, or start it in a terminal." };
+    return { ok: false, reason: "A managed agent uses the configured AI assistant model. Clear this launch's model, or start it in a terminal." };
   }
   const choice: ModelChoice = {};
   if (typed.model !== undefined) {

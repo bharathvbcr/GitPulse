@@ -82,6 +82,6 @@ describe("SetupWizard dialog accessibility", () => {
     expect(source).toContain("runInstallStack");
     expect(source).toContain("bestInstallRung");
     expect(source).toContain('$wizard.preset !== "all"');
-    expect(source).toContain("Install DevCouncil & Manvi");
+    expect(source).toContain("Install optional tools");
   });
 });

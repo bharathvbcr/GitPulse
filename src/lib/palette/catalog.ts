@@ -39,9 +39,9 @@ const icons = { work: GitBranch, mavi: MessagesSquare, code: FileCode, history: 
 /** Palette phrases for the Manvi cards Policy used to hold, by focus target. */
 const MANVI_PALETTE_LABELS: Readonly<Record<ManviFocusId, string>> = {
   harness: "Open Manvi policy settings — connection and capability boundary",
-  model: "Open local model servers — the models Manvi and agents can use",
-  steward: "Open Manvi system steward — periodic host checks, critical slowdown and cleanup",
-  activity: "Open policy activity — Manvi verdicts, grants and the agent journal",
+  model: "Open local model servers — the models policy checks and agents can use",
+  steward: "Open system steward — periodic host checks, critical slowdown and cleanup",
+  activity: "Open policy activity — policy verdicts, grants and the agent journal",
   cleanup: "Open branch and tag cleanup — merged branches and tags safe to delete",
 };
 
@@ -266,7 +266,7 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
         keywords: `Manvi Policy ${target.destination.label.replace("→", "")} ${target.label}`, category: "Views", icon: icons.work,
         disabledReason: target.destination.kind === "settings" ? undefined
           : unavailable ?? (target.id === "activity" && !policyActivityVisible(harness.harness, harness.actions.length, harness.error)
-            ? "Manvi is not installed and nothing has been recorded." : undefined),
+            ? "Policy checks are not installed and nothing has been recorded." : undefined),
         action: () => {
           if (target.destination.kind === "view") interfaceStore.setGlobalSurface("repository");
           openManviFocus(target.id);
@@ -297,12 +297,12 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
     { id: "fleet", label: "Open Fleet — every repository at a glance", category: "Workspace", icon: LayoutGrid, action: () => interfaceStore.setFleetOpen(true) },
     { id: "agents", label: "Open Agents — sessions, worktrees, and what needs you", category: "Workspace", icon: Bot, shortcut: "⌘⇧A", action: () => interfaceStore.setAgentsOpen(true) },
     { id: "terminal-dock", label: "Toggle dock — shell, agents and files under this repository", keywords: "terminal shell console files agents", category: "Workspace", icon: Terminal, shortcut: "⌃`", disabledReason: unavailable, action: () => repoStore.toggleTerminal() },
-    { id: "mavi:new", label: "New Mavi thread — ask an agent in a conversation", category: "Mavi", icon: MessagesSquare, keywords: "agent chat claude conversation", disabledReason: unavailable, action: () => composeMaviThread() },
+    { id: "mavi:new", label: "New agent thread — ask an agent in a conversation", category: "Threads", icon: MessagesSquare, keywords: "agent chat claude conversation", disabledReason: unavailable, action: () => composeMaviThread() },
     {
       id: "mavi:ask-file",
-      label: "Ask about the open file in Mavi",
+      label: "Ask about the open file in Threads",
       description: state.selectedFilePath ?? undefined,
-      category: "Mavi",
+      category: "Threads",
       icon: MessagesSquare,
       keywords: "agent chat explain review",
       disabledReason: unavailable ?? (state.selectedFilePath ? undefined : "Open a file in Explorer first."),
@@ -315,9 +315,9 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
       .slice(0, MAX_PALETTE_THREADS)
       .map((record) => ({
         id: `mavi:thread:${record.key}`,
-        label: `Open Mavi thread: ${record.title}`,
+        label: `Open agent thread: ${record.title}`,
         description: targetLabel(record.target),
-        category: "Mavi",
+        category: "Threads",
         icon: MessagesSquare,
         badge: STATUS_LABEL[maviStore.status(record)],
         action: () => showMaviThread(record.key),
@@ -424,7 +424,7 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
     { id: "updates_settings", label: "Open Updates settings", description: "Configure automatic update checks, beta channel, and install guidance", keywords: "update upgrade version release channel beta settings", category: "Settings", icon: Download, closeBefore: true, action: () => { window.dispatchEvent(new CustomEvent("waylode:open-settings", { detail: { section: "updates" } })); } },
     { id: "permissions", label: "Open Privacy & Permissions", description: "Inspect system privacy access, signing identity, and trusted repositories", keywords: "privacy permissions macos signing translocation trusted repositories settings", category: "Settings", icon: Lock, closeBefore: true, action: () => { window.dispatchEvent(new CustomEvent("waylode:open-settings", { detail: { section: "permissions" } })); } },
     { id: "mcp_setup", label: "Connect an agent (MCP 2.0 / Agent Plugins)", category: "Settings", icon: Plug, closeBefore: true, action: () => dispatch("gitpulse:settings") },
-    { id: "optional_tools_setup", label: "Set up optional tools (code map and Manvi)", category: "Settings", icon: Wrench, closeBefore: true, action: () => openSetupWizard("devmap", "explain") },
+    { id: "optional_tools_setup", label: "Set up optional tools (code map and policy checks)", category: "Settings", icon: Wrench, closeBefore: true, action: () => openSetupWizard("devmap", "explain") },
   ]);
 }
 

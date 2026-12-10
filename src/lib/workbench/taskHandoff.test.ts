@@ -510,7 +510,7 @@ describe("a model for one launch", () => {
   });
 
   it("refuses any model for a managed attempt, whose model is Manvi's", () => {
-    expect(launchModelOverride({ provider: "claude", kind: "managed" }, typed("opus"))).toMatchObject({ ok: false, reason: expect.stringContaining("Manvi") });
+    expect(launchModelOverride({ provider: "claude", kind: "managed" }, typed("opus"))).toMatchObject({ ok: false, reason: expect.stringContaining("AI assistant model") });
     expect(launchModelOverride({ provider: "claude", kind: "managed" }, NO_MODEL_OVERRIDE)).toEqual({ ok: true, choice: undefined });
   });
 

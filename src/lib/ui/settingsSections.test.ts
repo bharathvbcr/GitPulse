@@ -16,7 +16,7 @@ describe("Agents section summary", () => {
   it("names the Manvi policy connection and local model servers it now holds", () => {
     const agents = SETTINGS_SECTIONS.find((entry) => entry.id === "agents");
     expect(agents?.summary).toBe(
-      "MCP for agents, the Manvi policy connection, local model servers, and installing the DevMap and Manvi CLIs.",
+      "MCP for agents, the Manvi policy connection, local model servers, and installing optional code map and policy tools.",
     );
   });
 });

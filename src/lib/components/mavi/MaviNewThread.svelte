@@ -758,7 +758,7 @@
     e.preventDefault();
     void start();
   }}
-  aria-label="New Mavi thread"
+  aria-label="New agent thread"
 >
   <!-- Justified: HTML5 drag-and-drop dropzone on the new-thread composer card; interactive controls sit inside. -->
   <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -1044,7 +1044,7 @@
                     <Checkbox
                       label="Run in a new worktree"
                       description={busyHere
-                        ? "Another Mavi thread is working in this repository; a thread needs a worktree of its own."
+                        ? "Another agent thread is working in this repository; a thread needs a worktree of its own."
                         : "A sibling worktree on a new mavi/ branch, so this thread's changes stay apart."}
                       checked={newWorktree}
                       onchange={(next) => (newWorktree = next)}

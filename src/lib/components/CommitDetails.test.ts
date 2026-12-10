@@ -36,7 +36,7 @@ describe("CommitDetails", () => {
       claudeCredential: { status: { keySaved: true, account: null, accountError: null }, error: null },
     });
     expect(readiness.ready).toBe(true);
-    expect(describeAiTarget(readiness)).toBe("claude-sonnet-5-5 (Claude API, via Manvi)");
+    expect(describeAiTarget(readiness)).toBe("claude-sonnet-5-5 (Claude API, via policy service)");
   });
 
   it("has a resizable top edge: an accessible separator, no fixed h-64", () => {

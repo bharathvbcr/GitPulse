@@ -97,7 +97,7 @@ export function deleteConfirmCopy(tasks: readonly DeletableTask[]): {
     message: [
       listed.join("\n"),
       "",
-      `This removes the ${noun} from every board. History stays in the store, but the same task ID cannot be restored from this screen. Queued Manvi suggestions for ${items.length === 1 ? "this task" : "these tasks"} are dropped.`,
+      `This removes the ${noun} from every board. History stays in the store, but the same task ID cannot be restored from this screen. Queued AI suggestions for ${items.length === 1 ? "this task" : "these tasks"} are dropped.`,
     ].join("\n"),
     confirmLabel: items.length === 1 ? "Delete task" : `Delete ${items.length} tasks`,
   };

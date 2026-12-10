@@ -96,7 +96,7 @@ export function searchMaviRows(rows: readonly MaviAgentRow[], query: string): Ma
       row.presence,
       row.attention,
       row.status,
-      "Mavi thread",
+      "Agent thread",
     ]
       .join("\n")
       .toLowerCase();
