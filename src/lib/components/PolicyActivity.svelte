@@ -24,10 +24,12 @@
   import { ChevronRight, Clipboard, History, Play, Plus, Shield, ShieldAlert, ShieldCheck, Trash2, X } from "@lucide/svelte";
   import {
     createCapabilityGrant,
+    getActiveOrgPolicySummary,
     listCapabilityGrants,
     parseScopeList,
     revokeCapabilityGrant,
     simulatePolicyCommand,
+    type ActiveOrgPolicySummary,
     type CapabilityGrant,
     type PolicyDryRunResult,
   } from "../harness/policySimulator";
@@ -162,6 +164,7 @@
         return;
       }
       void refreshGrants(repo, grantsRepo !== repo);
+      void refreshActiveOrgBundle();
       // Grant consumption and expiry can change while the disclosure stays
       // open. Key the timer by repository rather than this effect's execution:
       // repoStore can publish unrelated same-path status changes more often
@@ -182,6 +185,8 @@
   let simError = $state<string | null>(null);
 
   let capabilityGrants = $state<CapabilityGrant[]>([]);
+  let activeOrgBundle = $state<ActiveOrgPolicySummary | null>(null);
+  let orgBundleRulesOpen = $state(false);
   let grantModalOpen = $state(false);
   let grantTtlSecs = $state(900);
   let grantPathGlobs = $state("**");
@@ -195,6 +200,14 @@
       capabilityGrants = await listCapabilityGrants(repo);
     } catch {
       capabilityGrants = [];
+    }
+  }
+
+  async function refreshActiveOrgBundle() {
+    try {
+      activeOrgBundle = await getActiveOrgPolicySummary();
+    } catch {
+      activeOrgBundle = null;
     }
   }
 
@@ -470,6 +483,81 @@
             {/each}
           </div>
         {/if}
+
+        <!-- Read-only active org policy bundle summary & rule viewer -->
+        <div class="rounded-xl border border-edge/60 bg-background/60 p-3 space-y-2" data-testid="policy-active-org-bundle">
+          <div class="flex items-center justify-between gap-2 flex-wrap">
+            <div class="flex items-center gap-1.5">
+              <ShieldCheck size={12} class="text-accent shrink-0" />
+              <span class="text-micro font-medium text-textPrimary">Active org policy bundle</span>
+            </div>
+            {#if activeOrgBundle}
+              <span class="gp-chip font-mono" data-kind="label" data-tone="ok" data-testid="policy-org-bundle-version">
+                {activeOrgBundle.version}
+              </span>
+            {:else}
+              <span class="gp-chip" data-kind="label" data-tone="neutral">None loaded</span>
+            {/if}
+          </div>
+
+          {#if activeOrgBundle}
+            <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-micro text-textMuted">
+              <span class="font-medium text-textPrimary" data-testid="policy-org-bundle-name">{activeOrgBundle.name}</span>
+              <span class="font-mono" data-testid="policy-org-bundle-fingerprint">
+                signer: {activeOrgBundle.signer_fingerprint.slice(0, 16)}{activeOrgBundle.signer_fingerprint.length > 16 ? "…" : ""}
+              </span>
+              <span data-testid="policy-org-bundle-counts">
+                {activeOrgBundle.allowed_commands_count} allowed cmd(s) · {activeOrgBundle.forbidden_changes_count} forbidden path(s)
+              </span>
+            </div>
+
+            {#if activeOrgBundle.allowed_commands_count > 0 || activeOrgBundle.forbidden_changes_count > 0 || activeOrgBundle.remote_controls}
+              <button
+                type="button"
+                class="gp-btn"
+                data-size="sm"
+                data-testid="policy-org-bundle-toggle-rules"
+                aria-expanded={orgBundleRulesOpen}
+                onclick={() => (orgBundleRulesOpen = !orgBundleRulesOpen)}
+              >
+                {orgBundleRulesOpen ? "Hide org rules" : "View org rules"}
+              </button>
+
+              {#if orgBundleRulesOpen}
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1 text-micro" data-testid="policy-org-bundle-rules-viewer">
+                  <div class="rounded-lg bg-surface p-2 space-y-1">
+                    <div class="font-medium text-textMuted">Allowed commands ({activeOrgBundle.allowed_commands_count})</div>
+                    {#if activeOrgBundle.allowed_commands.length === 0}
+                      <div class="text-textMuted">No command allowlist entries.</div>
+                    {:else}
+                      <ul class="space-y-0.5 font-mono text-textPrimary">
+                        {#each activeOrgBundle.allowed_commands as cmd, i (`org-cmd-${i}-${cmd}`)}
+                          <li class="truncate">{cmd}</li>
+                        {/each}
+                      </ul>
+                    {/if}
+                  </div>
+                  <div class="rounded-lg bg-surface p-2 space-y-1">
+                    <div class="font-medium text-textMuted">Forbidden paths ({activeOrgBundle.forbidden_changes_count})</div>
+                    {#if activeOrgBundle.forbidden_changes.length === 0}
+                      <div class="text-textMuted">No forbidden path globs.</div>
+                    {:else}
+                      <ul class="space-y-0.5 font-mono text-textPrimary">
+                        {#each activeOrgBundle.forbidden_changes as glob, i (`org-glob-${i}-${glob}`)}
+                          <li class="truncate">{glob}</li>
+                        {/each}
+                      </ul>
+                    {/if}
+                  </div>
+                </div>
+              {/if}
+            {/if}
+          {:else}
+            <p class="text-micro text-textMuted">
+              No signed organization policy bundle is active on this workstation. Local Manvi safety rules remain enforced.
+            </p>
+          {/if}
+        </div>
       </section>
 
       <!-- Grant ledger: who waived which rule, and until when -->
