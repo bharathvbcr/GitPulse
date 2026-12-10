@@ -62,8 +62,7 @@ describe("ReflogViewer interaction contract", () => {
     expect(source).toContain("const REFLOG_ENTRY_LIMIT = 200;");
     expect(source).toContain("maxEntries: REFLOG_ENTRY_LIMIT");
     expect(source).toContain("entries.length >= REFLOG_ENTRY_LIMIT");
-    expect(source).toContain("Showing the 200 most recent reflog entries");
-    expect(source).toContain("Older reflog history may exist");
+    expect(source).toContain("reflogCopy.truncatedNotice");
   });
 
   it("offers Agent ops snapshot listing and CAS undo review without auto-overwriting dirty worktrees", () => {

@@ -30,7 +30,8 @@ describe("IdleMemorySetting", () => {
     const { warnings } = compile(source, { generate: "client", filename: "IdleMemorySetting.svelte" });
     expect(warnings.filter((w) => w.code !== "css-unused-selector")).toEqual([]);
     expect(source).toContain("SettingSegment");
-    expect(source).toContain("gitpulse-ptyd");
+    expect(source).toContain("productCopy");
+    expect(source).not.toContain("gitpulse-ptyd");
   });
 
   it("renders Off, Balanced (default selected), and Aggressive options with clear copy", () => {
@@ -43,7 +44,8 @@ describe("IdleMemorySetting", () => {
     expect(body).toMatch(/aria-pressed="true"[^>]*>\s*Balanced\s*</);
     expect(body).toContain("Stage 1");
     expect(body).toContain("Stage 2");
-    expect(body).toContain("gitpulse-ptyd");
+    expect(body).toContain("background terminal host");
+    expect(body).not.toContain("gitpulse-ptyd");
   });
 
   it("reflects loaded and saved idle memory mode values", async () => {

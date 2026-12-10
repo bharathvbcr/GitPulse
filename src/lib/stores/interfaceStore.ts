@@ -67,6 +67,11 @@ import {
 } from "../ui/codeDisplay";
 import { isTimestampStyle, type TimestampStyle } from "../ui/timestampStyle";
 import {
+  DEFAULT_TERMINOLOGY_MODE,
+  isTerminologyMode,
+  type TerminologyMode,
+} from "../ui/copy/productCopy";
+import {
   DEFAULT_BRANCH_ROW_LAYOUT,
   isBranchRowLayout,
   type BranchRowLayout,
@@ -150,6 +155,8 @@ export interface InterfacePrefs extends AppearancePrefs {
   highRefresh: boolean;
   /** Whether commit times read as "3d ago" or as a `YYYY-MM-DD` date. */
   timestampStyle: TimestampStyle;
+  /** Whether product and Git labels use plain language (default) or technical Git/CLI names. */
+  terminologyMode: TerminologyMode;
   /**
    * Whether a sidebar branch gets one, two or three lines. Three is the
    * default: on a default-width sidebar the single line handed the name
@@ -671,6 +678,7 @@ const DEFAULTS: InterfacePrefs = {
   nativeGlass: false,
   highRefresh: false,
   timestampStyle: "relative",
+  terminologyMode: DEFAULT_TERMINOLOGY_MODE,
   branchRowLayout: DEFAULT_BRANCH_ROW_LAYOUT,
   branchRowLayoutRev: BRANCH_ROW_LAYOUT_REV,
   diffLayout: "unified",
@@ -907,6 +915,9 @@ function readPrefs(): InterfacePrefs {
       timestampStyle: isTimestampStyle(parsed.timestampStyle)
         ? parsed.timestampStyle
         : DEFAULTS.timestampStyle,
+      terminologyMode: isTerminologyMode(parsed.terminologyMode)
+        ? parsed.terminologyMode
+        : DEFAULTS.terminologyMode,
       branchRowLayout: migrateBranchRowLayout(parsed.branchRowLayout, parsed.branchRowLayoutRev),
       branchRowLayoutRev: BRANCH_ROW_LAYOUT_REV,
       diffLayout: isDiffLayout(parsed.diffLayout) ? parsed.diffLayout : DEFAULTS.diffLayout,
@@ -1223,6 +1234,8 @@ function createInterfaceStore() {
     setNativeGlass: (on: boolean) => patch({ nativeGlass: on }),
     setHighRefresh: (on: boolean) => patch({ highRefresh: on }),
     setTimestampStyle: (style: TimestampStyle) => patch({ timestampStyle: style }),
+    setTerminologyMode: (mode: TerminologyMode) =>
+      patch({ terminologyMode: isTerminologyMode(mode) ? mode : DEFAULT_TERMINOLOGY_MODE }),
     setBranchRowLayout: (layout: BranchRowLayout) => patch({ branchRowLayout: layout }),
     setDiffLayout: (layout: DiffLayout) => patch({ diffLayout: layout }),
     setDiffWordWrap: (wrap: boolean) => patch({ diffWordWrap: wrap }),

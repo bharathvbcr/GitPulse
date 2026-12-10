@@ -89,7 +89,7 @@ describe("palette search lifecycle", () => {
     expect(result.failed).toBe(true);
     expect(result.note).toContain("other: Missing index");
     expect(result.note).toContain("0 of 10");
-    expect(result.note).toContain("TF-IDF");
+    expect(result.note).toContain("Relevance name ranking");
     expect(deps.workspace).toHaveBeenCalledWith("/repo", "test", 8000, true);
   });
   it("bounds a long workspace unavailable list instead of joining every repo", async () => {

@@ -112,8 +112,10 @@
 
 <script lang="ts">
   import { currentRepoPath, repoStore, type DiffPayload } from "../stores/repoStore";
+  import { interfaceStore } from "../stores/interfaceStore";
   import { hostPlatform } from "../stores/platformStore";
   import { platformChord } from "../ui/platformCopy";
+  import { productCopy } from "../ui/copy/productCopy";
   import { tick, untrack } from "svelte";
   import { invoke } from "../ipc/invoke";
   import { harnessStore, type Guarded } from "../stores/harnessStore";
@@ -149,6 +151,7 @@
   import ConflictComparison from "./ConflictComparison.svelte";
 
   const contentRevisions = repoStore.contentRevisions;
+  const conflictCopy = $derived(productCopy($interfaceStore.terminologyMode).conflictEditor);
   let conflictedFiles = $derived($repoStore.statuses.filter(s => s.is_conflicted));
   let operationState = $derived($repoStore.operation);
   let parked = $derived(operationState.operation !== null);
@@ -598,7 +601,7 @@
   </header>
   {#if storageNotice}<div class="source-notice" role="status">{storageNotice}</div>{/if}
   <details class="recovery-panel" data-testid="odb-proposal-panel">
-    <summary>Pure-ODB conflict proposals{#if proposalRefs.length > 0} · {proposalRefs.length}{/if}</summary>
+    <summary>{conflictCopy.proposalsSummary}{#if proposalRefs.length > 0} · {proposalRefs.length}{/if}</summary>
     <div class="mt-2 flex flex-col gap-2">
       <div class="flex flex-wrap items-center gap-1.5">
         {#if proposalRefs.length > 0}
@@ -617,7 +620,7 @@
           class="gp-field min-w-56 flex-1 font-mono text-meta"
           data-testid="proposal-ref-input"
           bind:value={selectedProposalRef}
-          placeholder="refs/gitpulse/proposals/…"
+          placeholder={conflictCopy.proposalRefPlaceholder}
         />
         <button
           type="button"
@@ -692,13 +695,13 @@
               data-testid="proposal-build-tree-btn"
               disabled={proposalBuilding || proposalSnapshot.files.length === 0}
               onclick={() => void buildProposalTree()}
-            >{proposalBuilding ? "Building ODB tree…" : "Build resolved ODB tree"}</button>
+            >{proposalBuilding ? conflictCopy.buildButtonBusy : conflictCopy.buildButtonIdle}</button>
           </div>
         </div>
       {/if}
       {#if resolvedProposalTree}
         <div class="source-notice" role="status" data-testid="proposal-resolved-tree">
-          Resolved ODB tree <code>{resolvedProposalTree.tree_oid}</code> ({resolvedProposalTree.resolved_files.length} file{resolvedProposalTree.resolved_files.length === 1 ? "" : "s"}).
+          {conflictCopy.resolvedTreePrefix} <code>{resolvedProposalTree.tree_oid}</code> ({resolvedProposalTree.resolved_files.length} file{resolvedProposalTree.resolved_files.length === 1 ? "" : "s"}).
         </div>
       {/if}
     </div>

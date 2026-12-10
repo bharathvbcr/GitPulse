@@ -288,7 +288,7 @@
           aria-current={active ? "page" : undefined}
           aria-controls={active ? VIEW_PANE_ID : undefined}
           aria-describedby={guide ? tipGuideDescId(guideKey) : undefined}
-          aria-label={flag ? `${formatViewTabLabel(item, conflictedCount)} — ${flag.reason}` : undefined}
+          aria-label={flag ? `${formatViewTabLabel(item, conflictedCount, $interfaceStore.terminologyMode)} — ${flag.reason}` : undefined}
           aria-haspopup={!active && hasSections ? "true" : undefined}
           aria-expanded={!active && hasSections ? flyoutView === item.id : undefined}
           tabindex={active || (index === 0 && !navItems.some((n) => n.id === activeTab)) ? 0 : -1}
@@ -307,7 +307,7 @@
             ></span>
           {/if}
           <Icon size={13} aria-hidden="true" class="relative shrink-0" />
-          <span>{formatViewTabLabel(item, conflictedCount)}</span>
+          <span>{formatViewTabLabel(item, conflictedCount, $interfaceStore.terminologyMode)}</span>
           {#if flag}
             <b
               class="gp-attention-badge {flag.tone === 'rose' ? 'bg-danger' : 'bg-warn'} {flag.count === null ? 'gp-attention-dot' : ''}"

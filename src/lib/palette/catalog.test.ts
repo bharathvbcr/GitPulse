@@ -54,8 +54,12 @@ describe("command catalog and context", () => {
     vi.spyOn(repoStore, "setActiveTab").mockImplementation((tab, section) => { calls.push(`tab:${tab}:${section}`); });
     vi.spyOn(repoStore, "setHistoryList").mockImplementation(list => { calls.push(`list:${list}`); });
     const command = buildCommands(ready(), () => {}).find(item => item.id === "history:head-moves");
-    expect(command?.label).toContain("Reflog");
+    expect(command?.label).toContain("Branch movement log");
     expect(command?.disabledReason).toBeUndefined();
+    interfaceStore.setTerminologyMode("technical");
+    const techCommand = buildCommands(ready(), () => {}).find(item => item.id === "history:head-moves");
+    expect(techCommand?.label).toContain("Reflog");
+    interfaceStore.setTerminologyMode("plain");
     await command?.action();
     // Order matters: naming Graph resets the list to commits, so the list
     // must be switched after it.

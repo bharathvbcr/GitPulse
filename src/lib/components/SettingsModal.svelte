@@ -4,7 +4,7 @@
   import { themeStore, type ThemePreference } from "../stores/themeStore";
   import { interfaceStore, type StatusBarWidgetId } from "../stores/interfaceStore";
   import LazyMount from "./LazyMount.svelte";
-  import { REGISTERED_VIEWS } from "../views/viewRegistry";
+  import { REGISTERED_VIEWS, viewLabel } from "../views/viewRegistry";
   import type { GlobalSurfaceName } from "../features/catalog";
   import {
     backdropFade,
@@ -1391,9 +1391,10 @@
                   <div class="grid grid-cols-2 gap-x-6 gap-y-1">
                     {#each VIEW_NAV as item (item.id)}
                       {@const isShown = !hiddenViews.includes(item.id)}
+                      {@const itemLabel = viewLabel(item, $interfaceStore.terminologyMode)}
                       <Checkbox
-                        label={item.label}
-                        ariaLabel="Show {item.label} in the header"
+                        label={itemLabel}
+                        ariaLabel="Show {itemLabel} in the header"
                         checked={isShown}
                         onchange={(picked) => interfaceStore.setViewHidden(item.id, !picked)}
                       />
@@ -1421,7 +1422,8 @@
                     <h3 class="gp-label mb-1">Header view order</h3>
                     <div class="flex flex-col gap-1">
                       {#each $interfaceStore.viewOrder as tab, idx (tab)}
-                        {@const label = VIEW_NAV.find((v) => v.id === tab)?.label ?? tab}
+                        {@const navItem = VIEW_NAV.find((v) => v.id === tab)}
+                        {@const label = navItem ? viewLabel(navItem, $interfaceStore.terminologyMode) : tab}
                         <div class="flex items-center justify-between py-1 px-2 rounded-lg bg-background/40 border border-edge">
                           <span class="text-xs text-textPrimary">{label}</span>
                           <div class="flex items-center gap-1">

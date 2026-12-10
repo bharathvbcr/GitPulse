@@ -1,5 +1,6 @@
 import { isViewTab, VIEW_TABS, type ViewTab } from "../repos/persist";
-import { REGISTERED_VIEWS } from "./viewRegistry";
+import { DEFAULT_TERMINOLOGY_MODE, type TerminologyMode } from "../ui/copy/productCopy";
+import { REGISTERED_VIEWS, viewLabel } from "./viewRegistry";
 
 export interface ViewNavItem {
   id: ViewTab;
@@ -101,7 +102,12 @@ export function viewNavItemFor(
  * a merge parked mid-conflict has to be visible from the header, not only
  * after you open Work and read its section bar.
  */
-export function formatViewTabLabel(item: ViewNavItem, conflictedCount = 0): string {
-  if (item.id !== "work" || conflictedCount <= 0) return item.label;
-  return `${item.label} (${conflictedCount})`;
+export function formatViewTabLabel(
+  item: ViewNavItem,
+  conflictedCount = 0,
+  mode: TerminologyMode = DEFAULT_TERMINOLOGY_MODE,
+): string {
+  const label = viewLabel(item.id, mode);
+  if (item.id !== "work" || conflictedCount <= 0) return label;
+  return `${label} (${conflictedCount})`;
 }

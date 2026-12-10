@@ -33,6 +33,7 @@
  */
 
 import { fileManagerName, osDisplayName, systemSettingsName } from "../platformCopy";
+import { TECHNICAL_PRODUCT_PROPER_NOUNS } from "./productCopy";
 
 /**
  * Proper nouns that keep their case in a label. Spaces are allowed
@@ -41,11 +42,10 @@ import { fileManagerName, osDisplayName, systemSettingsName } from "../platformC
  */
 export const PROPER_NOUNS: readonly string[] = [
   "Waylode",
-  "GitPulse",
   "GitHub",
-  "Manvi",
-  "DevMap",
-  "DevCouncil",
+  // Product codenames come from productCopy, the one module allowed to spell
+  // them (scripts/product-vocabulary-contract.test.ts).
+  ...TECHNICAL_PRODUCT_PROPER_NOUNS,
   "Git",
   // Host vocabulary comes from platformCopy, the one module allowed to spell
   // it (scripts/platform-vocabulary-contract.test.ts).

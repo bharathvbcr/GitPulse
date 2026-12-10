@@ -1,8 +1,11 @@
+import { get } from "svelte/store";
 import { createAsyncGuard } from "../async/guard";
 import { listRepoFiles } from "../files/repoListing";
 import { searchSymbols, searchWorkspaceSymbols, listWorkspaceRepos } from "../codeintel/client";
 import type { CodeintelSymbolHit, WorkspaceFederatedHit, WorkspaceRepoEntry } from "../codeintel/types";
 import { boundText, boundedJoin, tooltipWalkIncomplete } from "../codeintel/walkIncomplete";
+import { interfaceStore } from "../stores/interfaceStore";
+import { productCopy } from "../ui/copy/productCopy";
 import type { PaletteMode } from "./model";
 import { describeError } from "../ui/copy/describeFailure";
 
@@ -64,7 +67,9 @@ export function scheduleSearch(request: SearchRequest, publish: (result: SearchR
         result.workspace = response.items;
         result.repos = registry.repos;
         const notes: string[] = [];
-        if (request.semantic) notes.push("TF-IDF name ranking");
+        if (request.semantic) {
+          notes.push(productCopy(get(interfaceStore).terminologyMode).palette.semanticRankingNote);
+        }
         if (response.unavailable.length) {
           notes.push(
             boundedJoin(

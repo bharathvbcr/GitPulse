@@ -6,6 +6,8 @@
   import { untrack } from "svelte";
   import { Sparkles, Square } from "@lucide/svelte";
   import { maviPrefs, type MaviSummaryEngine } from "../../mavi/prefs.svelte";
+  import { interfaceStore } from "../../stores/interfaceStore";
+  import { productCopy } from "../../ui/copy/productCopy";
   import Dialog from "../Dialog.svelte";
   import Checkbox from "../Checkbox.svelte";
 
@@ -30,6 +32,7 @@
   let summarize = $state(false);
   let engine = $state<MaviSummaryEngine>("claude");
   let model = $state("haiku");
+  const copy = $derived(productCopy($interfaceStore.terminologyMode));
 
   $effect(() => {
     if (!open) return;
@@ -103,7 +106,7 @@
               aria-pressed={engine === "ai"}
               onclick={() => (engine = "ai")}
             >
-              Local / Manvi AI
+              {copy.maviEndDialog.localEngineLabel}
             </button>
           </div>
         </div>
@@ -128,7 +131,7 @@
           </div>
         {:else}
           <p class="text-micro text-textMuted leading-relaxed">
-            Uses your configured Manvi or local loopback model server.
+            {copy.maviEndDialog.localEngineHint}
           </p>
         {/if}
       </div>

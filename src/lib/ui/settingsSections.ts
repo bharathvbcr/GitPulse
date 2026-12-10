@@ -1,4 +1,5 @@
 import { KEEP_AWAKE_SUMMARY, PRIVACY_PERMISSIONS_SUMMARY } from "./platformCopy";
+import { productCopy } from "./copy/productCopy";
 
 /**
  * The Settings modal's category rail.
@@ -96,8 +97,7 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
   {
     id: "agents",
     label: "Agents",
-    summary:
-      "MCP for agents, the Manvi policy connection, local model servers, and installing the DevMap and Manvi CLIs.",
+    summary: productCopy().settingsMeta.agentsSectionSummary,
   },
   {
     id: "permissions",

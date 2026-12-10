@@ -5,7 +5,8 @@ import { themeStore } from "../stores/themeStore";
 import { interfaceStore } from "../stores/interfaceStore";
 import { askText } from "../stores/modalStore";
 import { promptQuickCommit } from "../commit/quickCommit";
-import { VIEW_REGISTRY, describeDestination } from "../views/viewRegistry";
+import { VIEW_REGISTRY, describeDestination, viewLabel, viewPaletteCommand, viewSummary } from "../views/viewRegistry";
+import { productCopy } from "../ui/copy/productCopy";
 import { featureReasonForItem } from "../features/clamp";
 import { disabledFeatures } from "../features/featureStore";
 import { openSuspectsFor } from "../codeintel/openSuspects";
@@ -16,7 +17,7 @@ import { openSetupWizard } from "../tools/onboardingStore";
 import { SESSION_TYPES } from "../terminal/tabs";
 import { hostPlatform } from "../stores/platformStore";
 import { terminalLaunchRequests } from "../terminal/launchRequests";
-import { PALETTE_MODES, type PaletteItem, type PaletteMode } from "./model";
+import { paletteModes, type PaletteItem, type PaletteMode } from "./model";
 import { MANVI_FOCUS_LIST, type ManviFocusId } from "../ui/manviFocus";
 import { openManviFocus } from "../ui/openManviFocus";
 import { openConflicts } from "../ui/workConflicts";
@@ -198,14 +199,21 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
   };
   // Read once per build, like `state`: the palette is rebuilt when it opens.
   const harness = get(harnessStore);
-  const views: PaletteItem[] = Object.values(VIEW_REGISTRY).flatMap(view => [
-    { id: view.id, label: view.paletteCommand ?? `Open ${view.label}`, description: view.summary, category: "Views", icon: icons[view.id], disabledReason: unavailable, action: () => {
+  const terminologyMode = get(interfaceStore).terminologyMode;
+  const copy = productCopy(terminologyMode);
+  const activeModes = paletteModes(terminologyMode);
+  const views: PaletteItem[] = Object.values(VIEW_REGISTRY).flatMap(view => {
+    const label = viewLabel(view.id, terminologyMode);
+    const summary = viewSummary(view.id, terminologyMode);
+    const paletteCommand = viewPaletteCommand(view.id, terminologyMode);
+    return [
+    { id: view.id, label: paletteCommand ?? `Open ${label}`, description: summary, category: "Views", icon: icons[view.id], disabledReason: unavailable, action: () => {
       interfaceStore.setGlobalSurface("repository");
       repoStore.setActiveTab(view.id);
     } },
     ...(view.sections ?? []).map(section => ({
-      id: `${view.id}:${section.id}`, label: section.paletteCommand ?? `Open ${view.label} ${section.label}`,
-      description: `${view.label} → ${section.label} · ${section.summary}`, keywords: `${view.label} ${section.label} ${MERGED_COMMAND_WORDS[`${view.id}:${section.id}`] ?? ""}`.trim(), category: "Views", icon: icons[view.id], disabledReason: unavailable,
+      id: `${view.id}:${section.id}`, label: section.paletteCommand ?? `Open ${label} ${section.label}`,
+      description: `${label} → ${section.label} · ${section.summary}`, keywords: `${label} ${section.label} ${MERGED_COMMAND_WORDS[`${view.id}:${section.id}`] ?? ""}`.trim(), category: "Views", icon: icons[view.id], disabledReason: unavailable,
       action: () => {
         interfaceStore.setGlobalSurface("repository");
         repoStore.setActiveTab(view.id, section.id);
@@ -216,9 +224,9 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
     // lands on Graph and switches the list; the registry derives no command
     // for it because it is no longer a section.
     ...(view.id === "history" ? [{
-      id: "history:head-moves", label: "Open Reflog — HEAD movements and recovery points",
-      description: "History → Graph → HEAD moves · Every movement of HEAD, including commits a reset or amend left behind.",
-      keywords: "History Graph reflog HEAD moves recovery undo reset", category: "Views", icon: icons.history, disabledReason: unavailable,
+      id: "history:head-moves", label: copy.views.historyHeadMovesCommand,
+      description: copy.views.historyHeadMovesDescription,
+      keywords: "History Graph reflog HEAD moves branch movement recovery undo reset", category: "Views", icon: icons.history, disabledReason: unavailable,
       action: () => {
         interfaceStore.setGlobalSurface("repository");
         repoStore.setActiveTab("history", "graph");
@@ -273,7 +281,8 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
         },
       })),
     ] : []),
-  ]);
+  ];
+  });
   // Search and Blame were sections of Code; they are toggles inside Explorer
   // now (`files/explorerLens.ts`), so the registry no longer generates their
   // doors. They keep the ids and labels they had, so a remembered command
@@ -381,7 +390,7 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
     { id: "stash_pop", label: "Pop stash", description: state.stashEntries[0]?.subject ?? "Apply and remove the latest stash", category: "Git actions", icon: Layers, disabledReason: worktree ?? (state.stashFailed ? "Stash status is unavailable. Refresh first." : !state.stashEntries.length ? "No stash entries in this repository." : undefined), action: () => repoStore.stashPop(target) },
     ...views,
     ...explorerToggles,
-    ...PALETTE_MODES.filter(entry => entry.mode !== "commands").map(entry => ({ id: `search:${entry.mode}`, label: `Search ${entry.label.toLowerCase()}`, description: entry.hint, category: "Search", icon: Search, keepOpen: true, action: () => changeMode(entry.mode) })),
+    ...activeModes.filter(entry => entry.mode !== "commands").map(entry => ({ id: `search:${entry.mode}`, label: `Search ${entry.label.toLowerCase()}`, description: entry.hint, category: "Search", icon: Search, keepOpen: true, action: () => changeMode(entry.mode) })),
     { id: "close_tab", label: "Close repository tab", category: "Repositories", icon: X, shortcut: "⌘⇧W", disabledReason: unavailable, action: () => repoStore.closeActiveTab() },
     { id: "next_tab", label: "Next repository tab", category: "Repositories", icon: FolderGit2, shortcut: "Ctrl+Tab", disabledReason: state.openTabs.length < 2 ? "Open another repository tab first." : undefined, action: () => repoStore.nextTab() },
     { id: "prev_tab", label: "Previous repository tab", category: "Repositories", icon: FolderGit2, shortcut: "Ctrl+⇧+Tab", disabledReason: state.openTabs.length < 2 ? "Open another repository tab first." : undefined, action: () => repoStore.prevTab() },
@@ -429,8 +438,9 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
 }
 
 export function helpCommands(changeMode: (mode: PaletteMode) => void): PaletteItem[] {
+  const activeModes = paletteModes(get(interfaceStore).terminologyMode);
   return [
-    ...PALETTE_MODES.filter(entry => entry.mode !== "help").map(entry => ({ id: `help_${entry.mode}`, label: `Type ${entry.prefix} to search ${entry.label.toLowerCase()}`, description: entry.hint, category: "Search modes", icon: Search, keepOpen: true, action: () => changeMode(entry.mode) })),
+    ...activeModes.filter(entry => entry.mode !== "help").map(entry => ({ id: `help_${entry.mode}`, label: `Type ${entry.prefix} to search ${entry.label.toLowerCase()}`, description: entry.hint, category: "Search modes", icon: Search, keepOpen: true, action: () => changeMode(entry.mode) })),
     { id: "help_shortcuts", label: "View all keyboard shortcuts", category: "Help", icon: Keyboard, closeBefore: true, action: () => dispatch("gitpulse:shortcuts") },
     { id: "help_map_docs", label: "Open Map for docs search, doc graph, and cross-repository link candidates", category: "Help", icon: FileCode, disabledReason: featureReasonForItem("code:map", disabledFeatures()) ?? repoUnavailable(get(repoStore)), action: () => repoStore.setActiveTab("code", "map") },
   ];

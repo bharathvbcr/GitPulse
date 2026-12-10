@@ -1,5 +1,10 @@
 import type { HostOS } from "../platform";
 import { platformChord, shortcutTextLabel } from "../ui/platformCopy";
+import {
+  DEFAULT_TERMINOLOGY_MODE,
+  productCopy,
+  type TerminologyMode,
+} from "../ui/copy/productCopy";
 import { TOUR_STEPS, type TourStepId } from "./productTour";
 
 export interface TourChapterMeta {
@@ -76,28 +81,35 @@ export interface WelcomePillar {
   readonly detail: string;
 }
 
-export const WELCOME_PILLARS: readonly WelcomePillar[] = [
-  {
-    id: "git-views",
-    title: "Git + 5 Views",
-    detail: "Work, Mavi, Code, History, and Insights across 11 focused lenses.",
-  },
-  {
-    id: "agents-worktrees",
-    title: "Parallel Agents + Worktrees",
-    detail: "Live sessions, collision radar, peer inbox, and isolated checkouts.",
-  },
-  {
-    id: "task-board",
-    title: "Shared Task Board",
-    detail: "5-column Kanban with quick-add syntax and one-click agent handoff.",
-  },
-  {
-    id: "local-privacy",
-    title: "Local-First Privacy",
-    detail: "Explicit repository trust, on-demand OS prompts, zero hardware spying.",
-  },
-];
+export function welcomePillars(
+  mode: TerminologyMode = DEFAULT_TERMINOLOGY_MODE,
+): readonly WelcomePillar[] {
+  const copy = productCopy(mode);
+  return [
+    {
+      id: "git-views",
+      title: "Git + 5 Views",
+      detail: copy.onboarding.welcomeGitViewsDetail,
+    },
+    {
+      id: "agents-worktrees",
+      title: "Parallel Agents + Worktrees",
+      detail: "Live sessions, collision radar, peer inbox, and isolated checkouts.",
+    },
+    {
+      id: "task-board",
+      title: "Shared Task Board",
+      detail: "5-column Kanban with quick-add syntax and one-click agent handoff.",
+    },
+    {
+      id: "local-privacy",
+      title: "Local-First Privacy",
+      detail: copy.onboarding.welcomeLocalPrivacyDetail,
+    },
+  ];
+}
+
+export const WELCOME_PILLARS: readonly WelcomePillar[] = welcomePillars();
 
 export interface WorkspaceSurfaceCard {
   readonly id: "fleet" | "agents" | "dock";
@@ -106,7 +118,11 @@ export interface WorkspaceSurfaceCard {
   readonly summary: string;
 }
 
-export function workspaceSurfaces(os: HostOS): readonly WorkspaceSurfaceCard[] {
+export function workspaceSurfaces(
+  os: HostOS,
+  mode: TerminologyMode = DEFAULT_TERMINOLOGY_MODE,
+): readonly WorkspaceSurfaceCard[] {
+  const copy = productCopy(mode);
   return [
     {
       id: "fleet",
@@ -124,7 +140,7 @@ export function workspaceSurfaces(os: HostOS): readonly WorkspaceSurfaceCard[] {
       id: "dock",
       name: "Terminal Dock",
       shortcut: shortcutTextLabel("⌃`", os),
-      summary: "Nested splits, Browser pane, and persistent waylode-ptyd shells across view switches.",
+      summary: copy.onboarding.dockSummary,
     },
   ];
 }
@@ -139,32 +155,39 @@ export interface OptionalToolHighlight {
   readonly summary: string;
 }
 
-export const AGENT_TOOL_HIGHLIGHTS: readonly OptionalToolHighlight[] = [
-  {
-    id: "mcp",
-    name: "Connect your agent",
-    badge: "Bundled · No Rust needed",
-    summary: "Links bundled waylode-mcp (86 tools) and waylode-hook for Claude Code, Codex, and Cursor.",
-  },
-  {
-    id: "devmap",
-    name: "DevCouncil (DevMap + Analysis)",
-    badge: "Optional CLI",
-    summary: "Structural code map (DevMap) for Code → Map plus dcstore, dcverify, and dcgrep for Manvi.",
-  },
-  {
-    id: "manvi",
-    name: "Manvi",
-    badge: "Optional CLI",
-    summary: "Local command policy gate, build leases, and optional local AI model routing.",
-  },
-  {
-    id: "gh",
-    name: "GitHub CLI (gh)",
-    badge: "Optional CLI",
-    summary: "Powers pull requests, issues, Actions runs, and releases inside Work → Remote.",
-  },
-];
+export function agentToolHighlights(
+  mode: TerminologyMode = DEFAULT_TERMINOLOGY_MODE,
+): readonly OptionalToolHighlight[] {
+  const copy = productCopy(mode);
+  return [
+    {
+      id: "mcp",
+      name: "Connect your agent",
+      badge: "Bundled · No Rust needed",
+      summary: "Links bundled waylode-mcp (86 tools) and waylode-hook for Claude Code, Codex, and Cursor.",
+    },
+    {
+      id: "devmap",
+      name: copy.onboarding.analysisToolName,
+      badge: "Optional CLI",
+      summary: copy.onboarding.analysisToolSummary,
+    },
+    {
+      id: "manvi",
+      name: copy.onboarding.policyToolName,
+      badge: "Optional CLI",
+      summary: "Local command policy gate, build leases, and optional local AI model routing.",
+    },
+    {
+      id: "gh",
+      name: "GitHub CLI (gh)",
+      badge: "Optional CLI",
+      summary: "Powers pull requests, issues, Actions runs, and releases inside Work → Remote.",
+    },
+  ];
+}
+
+export const AGENT_TOOL_HIGHLIGHTS: readonly OptionalToolHighlight[] = agentToolHighlights();
 
 export interface PrivacyLayerCard {
   readonly id: string;
@@ -208,7 +231,11 @@ export interface PowerTipItem {
   readonly detail: string;
 }
 
-export function powerTips(os: HostOS): readonly PowerTipItem[] {
+export function powerTips(
+  os: HostOS,
+  mode: TerminologyMode = DEFAULT_TERMINOLOGY_MODE,
+): readonly PowerTipItem[] {
+  const copy = productCopy(mode);
   return [
     {
       id: "palette",
@@ -224,9 +251,12 @@ export function powerTips(os: HostOS): readonly PowerTipItem[] {
     },
     {
       id: "undo",
-      title: "Undo Snapshots & Reflog",
+      title: `Undo Snapshots & ${copy.names.reflog}`,
       keys: "History → Graph",
-      detail: "Pre-operation undo snapshots and HEAD-moves reflog recovery protect branch and rebase moves.",
+      detail:
+        mode === "technical"
+          ? "Pre-operation undo snapshots and HEAD-moves reflog recovery protect branch and rebase moves."
+          : "Pre-operation undo snapshots and branch movement recovery protect branch and rebase moves.",
     },
     {
       id: "appearance",
