@@ -222,6 +222,91 @@ pub async fn cmd_github_pr_action(
     .await
 }
 
+/// Loads full pull request review workspace metadata, paginated CI checks,
+/// issue comments, reviews, inline review threads, and file manifest via GraphQL.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_workspace(
+    repo_path: String,
+    number: u64,
+) -> Result<crate::github::pr_review::PullRequestWorkspaceData, IpcError> {
+    off_thread(move || crate::github::pr_review::load_pr_workspace(&repo_path, number)).await
+}
+
+/// Loads one file's unified diff for a pull request via paginated REST
+/// `repos/{owner}/{repo}/pulls/{number}/files`, avoiding the 512 KiB whole-PR cutoff.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_file_diff(
+    repo_path: String,
+    number: u64,
+    file_path: String,
+    page_hint: Option<u32>,
+) -> Result<crate::github::pr_review::PullRequestFileDiff, IpcError> {
+    off_thread(move || {
+        crate::github::pr_review::fetch_pr_file_diff(&repo_path, number, &file_path, page_hint)
+    })
+    .await
+}
+
+/// Submits a pull request review with verdict, summary, and inline comments
+/// pinned to `head_oid`. Builds the exact argv once, gates it, and executes it.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_submit_review(
+    repo_path: String,
+    input: crate::github::pr_review::SubmitPrReviewInput,
+) -> Result<Guarded<crate::github::pr_review::PrReviewSubmitted>, IpcError> {
+    off_thread(move || {
+        let remote = discover_github_remote(&repo_path)?
+            .ok_or_else(|| "No GitHub remote configured".to_string())?;
+        let argv = crate::github::pr_review::submit_review_argv(&remote, &input)?;
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let policy = guard(&repo_path, &refs)?;
+        let output = crate::github::pr_review::run_submit_review(&repo_path, &argv)?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
+/// Posts a reply to an existing GitHub pull request review thread via
+/// `addPullRequestReviewThreadReply`. Builds the exact argv once, gates it, and runs it.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_reply_thread(
+    repo_path: String,
+    thread_id: String,
+    body: String,
+) -> Result<Guarded<crate::github::pr_review::PrThreadComment>, IpcError> {
+    off_thread(move || {
+        let remote = discover_github_remote(&repo_path)?
+            .ok_or_else(|| "No GitHub remote configured".to_string())?;
+        let argv = crate::github::pr_review::reply_thread_argv(&remote, &thread_id, &body)?;
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let policy = guard(&repo_path, &refs)?;
+        let output = crate::github::pr_review::run_reply_thread(&repo_path, &argv)?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
+/// Resolves or unresolves a GitHub pull request review thread via
+/// `resolveReviewThread` / `unresolveReviewThread`. Builds the exact argv once,
+/// gates it, and executes it.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_resolve_thread(
+    repo_path: String,
+    thread_id: String,
+    resolve: bool,
+) -> Result<Guarded<crate::github::pr_review::PrThreadResolution>, IpcError> {
+    off_thread(move || {
+        let remote = discover_github_remote(&repo_path)?
+            .ok_or_else(|| "No GitHub remote configured".to_string())?;
+        let argv = crate::github::pr_review::resolve_thread_argv(&remote, &thread_id, resolve)?;
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let policy = guard(&repo_path, &refs)?;
+        let output = crate::github::pr_review::run_resolve_thread(&repo_path, &argv, resolve)?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
 /// The repository's Actions workflows (`gh workflow list`). A separate,
 /// lazily-loaded command rather than another section of
 /// [`cmd_github_context`]: that call already serializes four gh round trips,

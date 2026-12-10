@@ -1,87 +1,136 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  dispatchReviewCommentsToAgent,
-  formatReviewCommentsForAgent,
+  dispatchPrThreadsToAgent,
+  formatPrThreadsForAgent,
+  formatReviewSessionForAgent,
+  prReviewSessionStore,
   reviewCommentsStore,
+  toInlineReviewComments,
 } from "./reviewComments";
+import type { PrReviewThread } from "../github/types";
 
-describe("reviewCommentsStore and agent dispatch", () => {
-  it("adds, updates, removes, and formats anchored multi-file review comments", () => {
-    const scope = "repo:/tmp/r:work";
-    reviewCommentsStore.clearScope(scope);
+const SCOPE = "pr:/repo:19:deadbeef";
 
-    const c1 = reviewCommentsStore.add({
-      scopeKey: scope,
-      filePath: "src/a.ts",
-      startLine: 12,
-      endLine: 14,
-      side: "new",
-      snippet: "+ const x = foo();",
-      note: "Handle null case here.",
-    });
-    const c2 = reviewCommentsStore.add({
-      scopeKey: scope,
-      filePath: "src/b.ts",
-      startLine: 40,
-      side: "new",
-      snippet: "- oldCall();",
-      note: "Keep backwards compat.",
-    });
+const THREAD: PrReviewThread = {
+  id: "PRRT_1",
+  path: "src/lib/auth.ts",
+  line: 24,
+  original_line: 24,
+  start_line: 20,
+  diff_side: "RIGHT",
+  is_resolved: false,
+  is_outdated: false,
+  is_collapsed: false,
+  comments: [
+    {
+      id: "PRRC_1",
+      author: "linus",
+      body: "Guard against expired tokens before refreshing.",
+      created_at: "2026-10-01T11:00:00Z",
+      updated_at: "2026-10-01T11:00:00Z",
+      url: "https://github.com/acme/waylode/pull/19#discussion_r1",
+      diff_hunk: "@@ -20,3 +20,5 @@\n+const token = getToken();",
+      outdated: false,
+    },
+  ],
+};
 
-    expect(c1).not.toBeNull();
-    expect(c2).not.toBeNull();
-    expect(reviewCommentsStore.forScope(scope)).toHaveLength(2);
-
-    const formatted = formatReviewCommentsForAgent(reviewCommentsStore.forScope(scope), {
-      label: "worktree diff",
-    });
-    expect(formatted).toContain("Please address these 2 review comments (worktree diff):");
-    expect(formatted).toContain("1. src/a.ts:12-14");
-    expect(formatted).toContain("+ const x = foo();");
-    expect(formatted).toContain("Note: Handle null case here.");
-    expect(formatted).toContain("2. src/b.ts:40");
-    expect(formatted).toContain("Note: Keep backwards compat.");
-
-    reviewCommentsStore.update(scope, c1!.id, "Updated note.");
-    expect(reviewCommentsStore.forScope(scope)[0].note).toBe("Updated note.");
-
-    reviewCommentsStore.remove(scope, c1!.id);
-    expect(reviewCommentsStore.forScope(scope)).toHaveLength(1);
-    reviewCommentsStore.clearScope(scope);
-    expect(reviewCommentsStore.forScope(scope)).toHaveLength(0);
+describe("bidirectional PR review session store", () => {
+  beforeEach(() => {
+    reviewCommentsStore.clearScope(SCOPE);
+    prReviewSessionStore.clearScope(SCOPE);
   });
 
-  it("dispatches formatted comments to terminal or Mavi bridge", async () => {
-    const sendToTerminal = vi.fn(async () => true);
+  it("syncs GitHub threads, tracks reply drafts, and applies replies and resolution", () => {
+    prReviewSessionStore.syncThreads(SCOPE, [THREAD]);
+    expect(prReviewSessionStore.threadsForScope(SCOPE)).toHaveLength(1);
+
+    prReviewSessionStore.setReplyDraft(SCOPE, "PRRT_1", "Fixed in next commit");
+    expect(prReviewSessionStore.replyDraft(SCOPE, "PRRT_1")).toBe("Fixed in next commit");
+
+    prReviewSessionStore.applyThreadReply(SCOPE, "PRRT_1", {
+      id: "PRRC_2",
+      author: "ada",
+      body: "Fixed in next commit",
+      created_at: "2026-10-01T12:00:00Z",
+      updated_at: "2026-10-01T12:00:00Z",
+      url: "https://github.com/acme/waylode/pull/19#discussion_r2",
+      diff_hunk: "",
+      outdated: false,
+    });
+    expect(prReviewSessionStore.replyDraft(SCOPE, "PRRT_1")).toBe("");
+    expect(prReviewSessionStore.threadsForScope(SCOPE)[0]?.comments).toHaveLength(2);
+
+    prReviewSessionStore.applyThreadResolution(SCOPE, "PRRT_1", true);
+    expect(prReviewSessionStore.threadsForScope(SCOPE)[0]?.is_resolved).toBe(true);
+  });
+
+  it("maps local draft comments into GraphQL inline review comments", () => {
+    const c1 = reviewCommentsStore.add({
+      scopeKey: SCOPE,
+      filePath: "src/a.ts",
+      startLine: 10,
+      endLine: 12,
+      side: "new",
+      note: "Extract helper",
+    });
+    const c2 = reviewCommentsStore.add({
+      scopeKey: SCOPE,
+      filePath: "src/b.ts",
+      startLine: 5,
+      endLine: 5,
+      side: "old",
+      note: "Keep fallback",
+    });
+    expect(c1 && c2).toBeTruthy();
+
+    const mapped = toInlineReviewComments(reviewCommentsStore.forScope(SCOPE));
+    expect(mapped).toEqual([
+      { path: "src/a.ts", line: 12, start_line: 10, side: "RIGHT", body: "Extract helper" },
+      { path: "src/b.ts", line: 5, start_line: null, side: "LEFT", body: "Keep fallback" },
+    ]);
+  });
+
+  it("formats and dispatches GitHub review threads to terminal agent and Mavi", async () => {
+    const formatted = formatPrThreadsForAgent([THREAD], { prNumber: 19 });
+    expect(formatted).toContain("PR #19");
+    expect(formatted).toContain("src/lib/auth.ts:20-24 (unresolved)");
+    expect(formatted).toContain("@linus: Guard against expired tokens");
+
+    const sendToTerminal = vi.fn().mockResolvedValue(true);
     const sendToMavi = vi.fn();
-    const comments = [
-      {
-        id: "1",
-        scopeKey: "pr:42",
-        filePath: "src/app.ts",
-        startLine: 7,
-        endLine: 7,
-        side: "new" as const,
-        snippet: "+ return null;",
-        note: "Should throw instead.",
-        createdAt: 1,
-      },
-    ];
 
-    const resTerm = await dispatchReviewCommentsToAgent(
-      comments,
-      { target: "terminal", checkout: "/repo", prNumber: 42 },
+    const termRes = await dispatchPrThreadsToAgent(
+      [THREAD],
+      { target: "terminal", checkout: "/repo", prNumber: 19 },
       { sendToTerminal, sendToMavi },
     );
-    expect(resTerm.sent).toBe(true);
-    expect(sendToTerminal).toHaveBeenCalledWith(expect.stringContaining("PR #42"), "/repo");
+    expect(termRes.sent).toBe(true);
+    expect(sendToTerminal).toHaveBeenCalledTimes(1);
 
-    const resMavi = await dispatchReviewCommentsToAgent(
-      comments,
-      { target: "mavi", prNumber: 42 },
+    const maviRes = await dispatchPrThreadsToAgent(
+      [THREAD],
+      { target: "mavi", checkout: "/repo", prNumber: 19 },
       { sendToTerminal, sendToMavi },
     );
-    expect(resMavi.sent).toBe(true);
-    expect(sendToMavi).toHaveBeenCalledWith(expect.stringContaining("src/app.ts:7"));
+    expect(maviRes.sent).toBe(true);
+    expect(sendToMavi).toHaveBeenCalledTimes(1);
+  });
+
+  it("combines synced threads and local drafts in formatReviewSessionForAgent", () => {
+    const draft = reviewCommentsStore.add({
+      scopeKey: SCOPE,
+      filePath: "src/lib/auth.ts",
+      startLine: 30,
+      endLine: 30,
+      side: "new",
+      note: "Add unit test",
+    });
+    const combined = formatReviewSessionForAgent(
+      { drafts: draft ? [draft] : [], threads: [THREAD] },
+      { prNumber: 19 },
+    );
+    expect(combined).toContain("@linus: Guard against expired tokens");
+    expect(combined).toContain("Add unit test");
   });
 });

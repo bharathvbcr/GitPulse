@@ -2,6 +2,9 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   checkoutPullRequestInPlace,
   describePrAction,
+  describePrReviewSubmission,
+  describePrThreadReply,
+  describePrThreadResolution,
   describePrWorktree,
   openPullRequestWorktree,
   type PrWorktreeOpened,
@@ -159,5 +162,44 @@ describe("opening a pull request", () => {
   it("rejects with the backend's refusal and records nothing", async () => {
     invoke.mockRejectedValue(new Error("Worktree path already exists: /x"));
     await expect(openPullRequestWorktree("/repo", 7)).rejects.toThrow("already exists");
+  });
+});
+
+describe("PR review workspace confirmation copy", () => {
+  it("pins head_oid and counts inline comments for review submission", () => {
+    const conf = describePrReviewSubmission(
+      {
+        number: 7,
+        pull_request_id: "PR_7",
+        head_oid: pr.head_oid,
+        verdict: "request_changes",
+        body: "See inline comments",
+        comments: [
+          { path: "src/a.ts", line: 10, start_line: null, side: "RIGHT", body: "Fix null check" },
+          { path: "src/b.ts", line: 22, start_line: 20, side: "RIGHT", body: "Add test" },
+        ],
+      },
+      "acme/gitpulse",
+      pr.title,
+    );
+    expect(conf.message).toContain("pinned to ccccccc");
+    expect(conf.message).toContain("2 inline review comments");
+    expect(conf.message).toContain("published on GitHub (acme/gitpulse)");
+    expect(conf.destructive).toBe(false);
+  });
+
+  it("describes thread reply and thread resolution with repository slug", () => {
+    const reply = describePrThreadReply(7, "src/a.ts", "Done!", "acme/gitpulse");
+    expect(reply.message).toContain("src/a.ts");
+    expect(reply.message).toContain("Done!");
+    expect(reply.message).toContain("published on GitHub (acme/gitpulse)");
+
+    const resolve = describePrThreadResolution(7, "src/a.ts", true, "acme/gitpulse");
+    expect(resolve.title).toBe("Resolve Review Thread");
+    expect(resolve.confirmLabel).toBe("Resolve");
+
+    const reopen = describePrThreadResolution(7, "src/a.ts", false, "acme/gitpulse");
+    expect(reopen.title).toBe("Reopen Review Thread");
+    expect(reopen.confirmLabel).toBe("Reopen");
   });
 });

@@ -1,4 +1,12 @@
-import type { PrAction, PullRequestDetail } from "./types";
+import type {
+  PrAction,
+  PrReviewSubmitted,
+  PrThreadComment,
+  PrThreadResolution,
+  PullRequestDetail,
+  PullRequestWorkspaceData,
+  SubmitPrReviewInput,
+} from "./types";
 import { shortHash } from "../format";
 import { invoke } from "../ipc/invoke";
 import { invalidateGitHubContext } from "../ipc/githubContext";
@@ -196,4 +204,160 @@ export function describePrAction(
       };
     }
   }
+}
+
+/** Loads the full GraphQL pull request workspace payload. Read-only. */
+export async function loadPrWorkspace(
+  repoPath: string,
+  number: number,
+): Promise<PullRequestWorkspaceData> {
+  return invoke<PullRequestWorkspaceData>("cmd_github_pr_workspace", { repoPath, number });
+}
+
+export function describePrReviewSubmission(
+  input: SubmitPrReviewInput,
+  slug: string,
+  title?: string,
+): PrActionConfirmation {
+  const subject = title ? `#${input.number} ${title}` : `#${input.number}`;
+  const inlineCount = input.comments.length;
+  const lines = [
+    `${VERDICT_LABEL[input.verdict]} ${subject} (pinned to ${shortHash(input.head_oid)})?`,
+  ];
+  if (inlineCount > 0) {
+    lines.push(
+      `Includes ${inlineCount} inline review comment${inlineCount === 1 ? "" : "s"} across changed lines.`,
+    );
+  }
+  if (input.body.trim()) {
+    lines.push(`Review summary:\n${input.body.trim()}`);
+  } else if (inlineCount === 0) {
+    lines.push("No review summary text.");
+  }
+  lines.push(`This is published on GitHub (${slug}) under your account.`);
+  return {
+    title: input.verdict === "approve" ? "Approve Pull Request" : "Submit Pull Request Review",
+    message: lines.join("\n\n"),
+    confirmLabel: input.verdict === "approve" ? "Approve" : "Submit Review",
+    destructive: false,
+  };
+}
+
+export function describePrThreadReply(
+  number: number,
+  filePath: string,
+  body: string,
+  slug: string,
+): PrActionConfirmation {
+  return {
+    title: "Post Review Thread Reply",
+    message: [
+      `Reply to review thread on #${number} (${filePath || "pull request"})?`,
+      `Reply:\n${body.trim()}`,
+      `This is published on GitHub (${slug}) under your account.`,
+    ].join("\n\n"),
+    confirmLabel: "Post Reply",
+    destructive: false,
+  };
+}
+
+export function describePrThreadResolution(
+  number: number,
+  filePath: string,
+  resolve: boolean,
+  slug: string,
+): PrActionConfirmation {
+  const verb = resolve ? "Resolve" : "Reopen";
+  return {
+    title: resolve ? "Resolve Review Thread" : "Reopen Review Thread",
+    message: [
+      `${verb} review thread on #${number} (${filePath || "pull request"})?`,
+      `This updates the thread state on GitHub (${slug}) under your account.`,
+    ].join("\n\n"),
+    confirmLabel: verb,
+    destructive: false,
+  };
+}
+
+async function confirmAndRunGuardedPrMutation<T>(
+  repoPath: string,
+  confirmation: PrActionConfirmation,
+  meta: { kind: string; label: string },
+  run: () => Promise<Guarded<T>>,
+): Promise<Guarded<T> | null> {
+  const confirmed = await askConfirm(confirmation);
+  if (!confirmed) return null;
+  try {
+    const result = await run();
+    harnessStore.recordVerdict(result.policy, repoPath);
+    harnessStore.recordAction({ repoPath, kind: meta.kind, label: meta.label, ok: true });
+    return result;
+  } catch (error) {
+    harnessStore.recordAction({ repoPath, kind: meta.kind, label: meta.label, ok: false });
+    throw error;
+  } finally {
+    invalidateGitHubContext(repoPath);
+  }
+}
+
+/**
+ * Confirms, submits, and journals a full pull request review (verdict, summary,
+ * and inline comments pinned to `head_oid`).
+ */
+export async function confirmAndSubmitPrReview(
+  repoPath: string,
+  input: SubmitPrReviewInput,
+  slug: string,
+  title?: string,
+): Promise<Guarded<PrReviewSubmitted> | null> {
+  return confirmAndRunGuardedPrMutation(
+    repoPath,
+    describePrReviewSubmission(input, slug, title),
+    { kind: "pr-submit-review", label: `pr review #${input.number}` },
+    () => invoke<Guarded<PrReviewSubmitted>>("cmd_github_pr_submit_review", { repoPath, input }),
+  );
+}
+
+/** Confirms, posts, and journals a reply to an existing GitHub review thread. */
+export async function confirmAndReplyPrThread(
+  repoPath: string,
+  number: number,
+  threadId: string,
+  filePath: string,
+  body: string,
+  slug: string,
+): Promise<Guarded<PrThreadComment> | null> {
+  return confirmAndRunGuardedPrMutation(
+    repoPath,
+    describePrThreadReply(number, filePath, body, slug),
+    { kind: "pr-reply-thread", label: `pr reply #${number}` },
+    () =>
+      invoke<Guarded<PrThreadComment>>("cmd_github_pr_reply_thread", {
+        repoPath,
+        threadId,
+        body,
+      }),
+  );
+}
+
+/** Confirms, toggles, and journals resolved state on a GitHub review thread. */
+export async function confirmAndResolvePrThread(
+  repoPath: string,
+  number: number,
+  threadId: string,
+  filePath: string,
+  resolve: boolean,
+  slug: string,
+): Promise<Guarded<PrThreadResolution> | null> {
+  return confirmAndRunGuardedPrMutation(
+    repoPath,
+    describePrThreadResolution(number, filePath, resolve, slug),
+    { kind: resolve ? "pr-resolve-thread" : "pr-unresolve-thread", label: `pr thread #${number}` },
+    () =>
+      invoke<Guarded<PrThreadResolution>>("cmd_github_pr_resolve_thread", {
+        repoPath,
+        threadId,
+        resolve,
+      }),
+  );
 }

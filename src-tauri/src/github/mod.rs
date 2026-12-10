@@ -9,6 +9,7 @@ pub mod avatars;
 pub mod ci_watch_playbook;
 pub mod forge;
 pub mod outcome;
+pub mod pr_review;
 pub mod pr_worktree;
 /// Used by the crash report's commands, which only the app registers.
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
@@ -811,7 +812,7 @@ fn check_state_is_pending(state: &str) -> bool {
     )
 }
 
-fn summarize_checks(value: &Option<serde_json::Value>) -> String {
+pub(crate) fn summarize_checks(value: &Option<serde_json::Value>) -> String {
     let Some(v) = value else {
         return "unknown".into();
     };
@@ -868,7 +869,7 @@ fn gh_argv(remote: &GitHubRepoRef, leading: &[&str]) -> Vec<String> {
 pub(crate) const MAX_GH_ERROR_BYTES: usize = 4 * 1024;
 
 /// Keeps the tail of an oversized error message, cut on a char boundary.
-fn bounded_error(message: String) -> String {
+pub(crate) fn bounded_error(message: String) -> String {
     if message.len() <= MAX_GH_ERROR_BYTES {
         return message;
     }
@@ -1713,7 +1714,7 @@ pub(crate) fn api_host_flags(remote: &GitHubRepoRef) -> Vec<String> {
 }
 
 /// Runs one read-only `gh api` call pinned to this remote's host.
-fn capture_gh_api(
+pub(crate) fn capture_gh_api(
     remote: &GitHubRepoRef,
     endpoint: &str,
     timeout: Duration,
@@ -1740,7 +1741,7 @@ pub(crate) fn gh_graphql_args(remote: &GitHubRepoRef, query: &str) -> Vec<String
 }
 
 /// Runs one read-only `gh api graphql` call pinned to this remote's host.
-fn capture_gh_graphql(
+pub(crate) fn capture_gh_graphql(
     remote: &GitHubRepoRef,
     query: &str,
     timeout: Duration,
@@ -1748,7 +1749,10 @@ fn capture_gh_graphql(
     capture_gh_args(&gh_graphql_args(remote, query), timeout)
 }
 
-fn capture_gh_args(args: &[String], timeout: Duration) -> Result<CapturedOutput, CommandError> {
+pub(crate) fn capture_gh_args(
+    args: &[String],
+    timeout: Duration,
+) -> Result<CapturedOutput, CommandError> {
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     capture_command("gh", &refs, None, timeout, &[])
 }
@@ -2217,7 +2221,7 @@ fn is_unsafe_gh_control_or_bidi(c: char, preserve_body_whitespace: bool) -> bool
 
 /// Strips Unicode bidirectional-override/hidden format characters and control
 /// characters from inbound GitHub issue/PR titles.
-fn sanitize_gh_title(title: &str) -> String {
+pub(crate) fn sanitize_gh_title(title: &str) -> String {
     title
         .chars()
         .filter(|&c| !is_unsafe_gh_control_or_bidi(c, false))
@@ -2226,7 +2230,7 @@ fn sanitize_gh_title(title: &str) -> String {
 
 /// Strips Unicode bidirectional-override/hidden format characters and unsafe
 /// control characters (keeping `\n`, `\r`, `\t`) from inbound GitHub issue/PR bodies.
-fn sanitize_gh_body(body: &str) -> String {
+pub(crate) fn sanitize_gh_body(body: &str) -> String {
     body.chars()
         .filter(|&c| !is_unsafe_gh_control_or_bidi(c, true))
         .collect()
@@ -2260,7 +2264,7 @@ fn validate_gh_title(subject: &str, title: &str) -> Result<(), String> {
 /// The body rule every text payload sent to GitHub shares: at most 64 KiB,
 /// no bidi overrides, and no control characters other than the newlines and
 /// tabs markdown uses.
-fn validate_gh_body(subject: &str, body: &str) -> Result<(), String> {
+pub(crate) fn validate_gh_body(subject: &str, body: &str) -> Result<(), String> {
     if body.len() > 64 * 1024 {
         return Err(format!("{subject} body exceeds the 64 KiB limit"));
     }
