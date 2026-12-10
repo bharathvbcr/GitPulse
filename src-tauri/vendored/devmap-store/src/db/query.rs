@@ -1294,10 +1294,14 @@ impl Store {
         };
         if let Some(db_path) = self.db_path.as_deref() {
             let csr_path = Self::csr_sidecar_path(db_path);
+            let mut legacy_reader = None;
             if csr_path.is_file() {
                 if let Ok(reader) = crate::csr::CsrGraphReader::open_mmap(&csr_path) {
                     if reader.generation() == u64::from(current) {
-                        return Ok(Some(reader));
+                        if reader.has_hash_indices() || self.read_only {
+                            return Ok(Some(reader));
+                        }
+                        legacy_reader = Some(reader);
                     }
                 }
             }
@@ -1309,6 +1313,9 @@ impl Store {
                         }
                     }
                 }
+            }
+            if let Some(reader) = legacy_reader {
+                return Ok(Some(reader));
             }
         }
         let Some((_, index)) = self.generation_edges_with_id()? else {
