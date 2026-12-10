@@ -14,7 +14,7 @@
  *     last-hunk patch with a fabricated empty context line.
  */
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -23,6 +23,7 @@ import {
   buildFilePatchForHunk,
   buildFilePatchFromLines,
   serializeSelectivePatch,
+  serializeWorktreeReversePatch,
 } from "./patchBuilder";
 
 const gitAvailable = (() => {
@@ -50,6 +51,14 @@ function git(cwd: string, ...args: string[]): string {
 
 function gitApplyToIndex(cwd: string, patchText: string): void {
   execFileSync("git", ["apply", "--cached", "--unidiff-zero", "--recount", "-"], {
+    cwd,
+    input: patchText,
+    encoding: "utf8",
+  });
+}
+
+function gitApplyToWorktree(cwd: string, patchText: string): void {
+  execFileSync("git", ["apply", "--unidiff-zero", "--recount", "-"], {
     cwd,
     input: patchText,
     encoding: "utf8",
@@ -258,5 +267,63 @@ describe.skipIf(!gitAvailable)("git apply --cached contract (real git)", () => {
     // The anchor file is unaffected.
     expect(git(dir, "ls-files").split("\n")).toEqual(expect.arrayContaining(["base.txt"]));
     expect(readFileSync(join(dir, "fresh.txt"), "utf8")).toBe("hola\nhey\n");
+  });
+
+  it("discards a hunk or selected lines in the working tree without touching the index", () => {
+    const dir = initRepo();
+    commitFile(dir, "plain.txt", "alpha\nbeta\ngamma\n");
+    writeFileSync(join(dir, "plain.txt"), "alpha\nBETA\nextra\ngamma\n");
+
+    const lines = parseUnifiedDiff(git(dir, "diff"));
+    const extraIdx = lines.findIndex((l) => l.type === "add" && l.content === "+extra");
+    expect(extraIdx).toBeGreaterThan(-1);
+
+    const linePatch = buildFilePatchFromLines(lines, "plain.txt", new Set([extraIdx]))!;
+    const lineReverse = serializeWorktreeReversePatch(linePatch);
+    gitApplyToWorktree(dir, lineReverse);
+    expect(readFileSync(join(dir, "plain.txt"), "utf8")).toBe("alpha\nBETA\ngamma\n");
+    expect(git(dir, "show", ":plain.txt")).toBe("alpha\nbeta\ngamma\n");
+
+    // Now discard the remaining hunk completely.
+    const lines2 = parseUnifiedDiff(git(dir, "diff"));
+    const hunkPatch = buildFilePatchForHunk(lines2, "plain.txt", indexOfHunkHeader(lines2))!;
+    const hunkReverse = serializeWorktreeReversePatch(hunkPatch);
+    gitApplyToWorktree(dir, hunkReverse);
+    expect(readFileSync(join(dir, "plain.txt"), "utf8")).toBe("alpha\nbeta\ngamma\n");
+  });
+
+  it("handles /dev/null files when discarding created and deleted files in the working tree", () => {
+    const dir = initRepo();
+    commitFile(dir, "gone.txt", "keep me\ngone soon\n");
+    unlinkSync(join(dir, "gone.txt"));
+
+    // Deleted file: restoring selected line recreates the file via --- /dev/null.
+    const delLines = parseUnifiedDiff(git(dir, "diff"));
+    const keepIdx = delLines.findIndex((l) => l.type === "del" && l.content === "-keep me");
+    const restorePatch = buildFilePatchFromLines(delLines, "gone.txt", new Set([keepIdx]))!;
+    expect(restorePatch.new_path).toBe("/dev/null");
+    const restoreReverse = serializeWorktreeReversePatch(restorePatch);
+    expect(restoreReverse).toBe("--- /dev/null\n+++ b/gone.txt\n@@ -0,0 +1,1 @@\n+keep me\n");
+    gitApplyToWorktree(dir, restoreReverse);
+    expect(readFileSync(join(dir, "gone.txt"), "utf8")).toBe("keep me\n");
+
+    // Created file: partial discard keeps file, full discard deletes it via +++ /dev/null.
+    writeFileSync(join(dir, "fresh.txt"), "hola\nhey\n");
+    git(dir, "add", "--intent-to-add", "fresh.txt");
+    const addLines = parseUnifiedDiff(git(dir, "diff", "--", "fresh.txt"));
+    const heyIdx = addLines.findIndex((l) => l.type === "add" && l.content === "+hey");
+    const partialAdd = buildFilePatchFromLines(addLines, "fresh.txt", new Set([heyIdx]))!;
+    expect(partialAdd.old_path).toBe("/dev/null");
+    const partialReverse = serializeWorktreeReversePatch(partialAdd);
+    expect(partialReverse).toBe("--- a/fresh.txt\n+++ b/fresh.txt\n@@ -1,2 +1,1 @@\n hola\n-hey\n");
+    gitApplyToWorktree(dir, partialReverse);
+    expect(readFileSync(join(dir, "fresh.txt"), "utf8")).toBe("hola\n");
+
+    const addLines2 = parseUnifiedDiff(git(dir, "diff", "--", "fresh.txt"));
+    const fullAdd = buildFilePatchForHunk(addLines2, "fresh.txt", indexOfHunkHeader(addLines2))!;
+    const fullReverse = serializeWorktreeReversePatch(fullAdd);
+    expect(fullReverse).toBe("--- a/fresh.txt\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-hola\n");
+    gitApplyToWorktree(dir, fullReverse);
+    expect(existsSync(join(dir, "fresh.txt"))).toBe(false);
   });
 });

@@ -2204,6 +2204,13 @@ Unset the local override with `git config --local --unset-all user.name` and \
         ]
     }
 
+    /// Git's argv for `apply --unidiff-zero --recount -`: the line selective
+    /// worktree discard judges and [`Self::apply_patch_to_worktree`] runs. It
+    /// takes no input, so there is nothing to validate.
+    pub fn apply_patch_to_worktree_argv() -> Vec<&'static str> {
+        vec!["git", "apply", "--unidiff-zero", "--recount", "-"]
+    }
+
     /// Git's argv for creating a tag (annotated when `message` is given),
     /// validated like [`Self::create_branch_argv`].
     pub fn create_tag_argv(
@@ -2705,6 +2712,22 @@ Unset the local override with `git config --local --unset-all user.name` and \
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let argv = Self::apply_patch_to_index_argv();
+        git_with_stdin(&repo, &argv[1..], patch_content.as_bytes())?;
+        Ok(())
+    }
+
+    /// Applies a selective patch directly to the working tree under the
+    /// repository mutation lock (used by selective hunk/line discard).
+    pub fn apply_patch_to_worktree(
+        repo_path: &str,
+        patch_content: &str,
+    ) -> Result<(), CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let _repo_lock = repo_mutation_lock(&repo);
+        let _guard = _repo_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let argv = Self::apply_patch_to_worktree_argv();
         git_with_stdin(&repo, &argv[1..], patch_content.as_bytes())?;
         Ok(())
     }
@@ -13156,6 +13179,67 @@ mod move_path_leftovers {
             "{err:?}"
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), future);
+    }
+
+    #[test]
+    fn apply_patch_to_worktree_updates_worktree_only_and_is_restorable_via_op_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let root_str = root.to_string_lossy().to_string();
+        let init = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(root)
+            .status()
+            .unwrap();
+        assert!(init.success(), "git init failed");
+        crate::test_support::trust_repo(root);
+        git_text(root, &["config", "user.email", "test@example.com"]).unwrap();
+        git_text(root, &["config", "user.name", "Test User"]).unwrap();
+        git_text(root, &["config", "commit.gpgsign", "false"]).unwrap();
+        std::fs::write(root.join("note.txt"), "line1\nline2\nline3\n").unwrap();
+        git_text(root, &["add", "--", "note.txt"]).unwrap();
+        git_text(root, &["commit", "-q", "-m", "seed"]).unwrap();
+
+        // Create both staged and unstaged changes so we verify index is untouched.
+        std::fs::write(root.join("note.txt"), "line1\nstaged\nline3\n").unwrap();
+        git_text(root, &["add", "--", "note.txt"]).unwrap();
+        std::fs::write(root.join("note.txt"), "line1\nstaged\nunstaged\nline3\n").unwrap();
+
+        let snap = GitWriter::record_op_snapshot(
+            &root_str,
+            "discard selective patch: note.txt",
+            None,
+            None,
+            &OpAsk::default(),
+        )
+        .expect("record pre-discard op snapshot");
+        assert!(snap.op_ref.starts_with("refs/gitpulse/ops/"));
+
+        let reverse_patch =
+            "--- a/note.txt\n+++ b/note.txt\n@@ -1,4 +1,3 @@\n line1\n staged\n-unstaged\n line3\n";
+        GitWriter::apply_patch_to_worktree(&root_str, reverse_patch)
+            .expect("apply reverse patch to worktree");
+
+        assert_eq!(
+            std::fs::read_to_string(root.join("note.txt")).unwrap(),
+            "line1\nstaged\nline3\n"
+        );
+        // Index keeps its staged content.
+        assert_eq!(
+            git_text(root, &["show", ":note.txt"]).unwrap(),
+            "line1\nstaged\nline3\n"
+        );
+        // Snapshot ref exists under refs/gitpulse/ops/.
+        let refs = git_text(
+            root,
+            &["for-each-ref", "--format=%(refname)", "refs/gitpulse/ops/"],
+        )
+        .unwrap();
+        assert!(
+            refs.lines().any(|r| r == snap.op_ref),
+            "missing {}",
+            snap.op_ref
+        );
     }
 }
 

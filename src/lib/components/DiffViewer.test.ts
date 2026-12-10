@@ -75,7 +75,7 @@ describe("DiffViewer source contracts", () => {
     expect(source).toContain("let stagingBlocked = $derived(truncatedSource || whitespaceView);");
     // Every staging control reads the one flag; none re-derives it from truncation alone.
     expect(source).not.toContain("disabled={truncatedSource}");
-    expect(source.split("disabled={stagingBlocked}").length - 1).toBe(4); // two hunk buttons, two selection buttons
+    expect(source.split("disabled={stagingBlocked}").length - 1).toBe(7); // four hunk buttons (stage/unstage + discard), three selection buttons (stage/unstage + discard)
     // The functions refuse too, so no path but the buttons can send a -w patch.
     expect(source).toContain("if (stagingBlocked || !$repoStore.selectedFilePath) return;");
     expect(source).toContain("if (whitespaceView || !lineSelectable(index)) return;");
@@ -187,5 +187,36 @@ describe("DiffViewer source contracts", () => {
     expect(source).toContain('data-testid="diff-symbol-pills"');
     expect(source).toContain('event.key === "F12"');
     expect(source).toContain("pendingDiffGdPrefix");
+  });
+
+  it("confirms hunk and line discard with a captured target and hides discard on staged diffs", () => {
+    const hunkHandler = source.slice(
+      source.indexOf("async function discardHunk"),
+      source.indexOf("async function copySelectedLines"),
+    );
+    const lineHandler = source.slice(
+      source.indexOf("async function discardSelected"),
+      source.indexOf("async function copyPatch"),
+    );
+    for (const [label, handler] of [
+      ["discardHunk", hunkHandler],
+      ["discardSelected", lineHandler],
+    ] as const) {
+      expect(handler, `${label} must refuse when blocked or staged`).toContain("if (stagingBlocked || isStaged ||");
+      const captureAt = handler.indexOf("repoStore.captureTarget()");
+      const confirmAt = handler.indexOf("await askConfirm(");
+      const cancelAt = handler.indexOf("if (!confirmed) return;");
+      const invokeAt = handler.indexOf("await repoStore.discardSelectivePatch(patch, target)");
+      expect(captureAt, `${label} captures target`).toBeGreaterThan(-1);
+      expect(confirmAt, `${label} awaits askConfirm`).toBeGreaterThan(captureAt);
+      expect(cancelAt, `${label} aborts on cancel`).toBeGreaterThan(confirmAt);
+      expect(invokeAt, `${label} invokes discardSelectivePatch with captured target`).toBeGreaterThan(cancelAt);
+      expect(handler, `${label} reports failures`).toContain("reportFailure(outcome,");
+    }
+
+    // Two hunk headers (unified + split) and one selection toolbar button, all gated on !isStaged.
+    expect(source.split('data-testid="diff-discard-hunk-btn"').length - 1).toBe(2);
+    expect(source.split('data-testid="diff-discard-selected-btn"').length - 1).toBe(1);
+    expect(source.split("{#if !isStaged}").length - 1).toBeGreaterThanOrEqual(2);
   });
 });

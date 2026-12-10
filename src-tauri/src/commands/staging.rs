@@ -98,6 +98,39 @@ pub async fn cmd_unstage_selective_patch(
     .await
 }
 
+/// Discards selected unstaged hunks or lines from the working tree.
+///
+/// Validates the patch, checks both the file write gate (with the derived
+/// create/modify/delete operation) and the command gate on
+/// [`GitWriter::apply_patch_to_worktree_argv`], records a restorable pre-discard
+/// CAS snapshot under `refs/gitpulse/ops/`, and only then applies the reverse
+/// patch to the working tree. If snapshot creation fails, the working tree is
+/// left untouched.
+#[tauri::command(async)]
+pub async fn cmd_discard_selective_patch(
+    repo_path: String,
+    file_patch: FilePatch,
+) -> Result<Guarded<()>, IpcError> {
+    off_thread(move || {
+        PatchBuilder::validate_file_patch(&file_patch)?;
+        let reverse = PatchBuilder::build_worktree_reverse_patch(&file_patch)?;
+        let file_policy = guard_file(&repo_path, &reverse.target_path, reverse.file_op)?;
+        let cmd_policy = guard(&repo_path, &GitWriter::apply_patch_to_worktree_argv())?;
+        let policy = strictest_verdict(file_policy, cmd_policy);
+        let op_label = format!("discard selective patch: {}", reverse.target_path);
+        GitWriter::record_op_snapshot(
+            &repo_path,
+            &op_label,
+            None,
+            None,
+            &crate::engine::git_writer::OpAsk::default(),
+        )?;
+        GitWriter::apply_patch_to_worktree(&repo_path, &reverse.patch)?;
+        Ok(Guarded { policy, output: () })
+    })
+    .await
+}
+
 /// The secret gate's policy for a commit or push the webview asked for.
 /// `allow_secrets` is sent only by the commit view's "Commit anyway" button
 /// and the "Push anyway" / "Publish anyway" actions on a push refusal, which
