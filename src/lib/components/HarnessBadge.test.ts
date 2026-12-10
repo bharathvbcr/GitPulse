@@ -471,3 +471,119 @@ describe("HarnessBadge cloud mode", () => {
     expect(menu).toContain('aria-label="Local model"');
   });
 });
+
+describe("HarnessBadge governance states", () => {
+  const NOW = Date.parse("2026-12-09T12:00:00Z");
+
+  function renderVariant(
+    overrides: Partial<HarnessState>,
+    variant: "full" | "compact",
+    open = false,
+  ) {
+    const state = writable({ ...get(harnessStore), grantClock: NOW, ...overrides });
+    vi.spyOn(harnessStore, "subscribe").mockImplementation(state.subscribe);
+    return render(HarnessBadge, { props: { variant, open } }).body;
+  }
+
+  it("pins posture badge in both full and compact variants and shows ok tone for strict", () => {
+    for (const variant of ["full", "compact"] as const) {
+      vi.restoreAllMocks();
+      const body = renderVariant(
+        { harness: harnessStatus({ available: true, posture: "strict" }) },
+        variant,
+        false,
+      );
+      expect(chipTag(body), variant).toContain('data-tone="ok"');
+      expect(body, variant).toContain('data-manvi-posture="strict"');
+      expect(body, variant).toContain(">Strict<");
+    }
+  });
+
+  it("elevates tone to warn for host posture and danger for yolo in both full and compact variants", () => {
+    for (const variant of ["full", "compact"] as const) {
+      vi.restoreAllMocks();
+      const hostBody = renderVariant(
+        { harness: harnessStatus({ available: true, posture: "host" }) },
+        variant,
+        true,
+      );
+      expect(chipTag(hostBody), variant).toContain('data-tone="warn"');
+      expect(hostBody, variant).toContain('data-manvi-posture="host"');
+      expect(hostBody, variant).toContain(">Host<");
+      expect(hostBody, variant).toContain("Non-strict run");
+      expect(hostBody, variant).toContain("host checks (no task required)");
+      expect(hostBody, variant).toContain('data-testid="manvi-open-policy-activity"');
+
+      vi.restoreAllMocks();
+      const yoloBody = renderVariant(
+        { harness: harnessStatus({ available: true, posture: "yolo" }) },
+        variant,
+        false,
+      );
+      expect(chipTag(yoloBody), variant).toContain('data-tone="danger"');
+      expect(yoloBody, variant).toContain('data-manvi-posture="yolo"');
+      expect(yoloBody, variant).toContain(">YOLO<");
+    }
+  });
+
+  it("shows active grant count and warning tone in both full and compact variants", () => {
+    const grantState: Partial<HarnessState> = {
+      harness: harnessStatus({ available: true, posture: "devcouncil" }),
+      grants: {
+        available: true,
+        path: "/repo/.devcouncil/grants.jsonl",
+        grants: [
+          {
+            id: "g-1",
+            grantor: { authority: "human", id: "op" },
+            reason: "release override",
+            scope: { task_id: "", rules: ["plan-scope"], paths: ["src/a.ts"], once: false },
+            issued_at: "2026-12-09T11:00:00Z",
+            expires_at: "2026-12-09T13:00:00Z",
+            consumed: false,
+          },
+        ],
+        error: "",
+      },
+    };
+    for (const variant of ["full", "compact"] as const) {
+      vi.restoreAllMocks();
+      const body = renderVariant(grantState, variant, true);
+      expect(chipTag(body), variant).toContain('data-tone="warn"');
+      expect(body, variant).toContain('data-manvi-grants="1"');
+      expect(body, variant).toContain("1 grant");
+      expect(body, variant).toContain("1 active override");
+    }
+  });
+
+  it("shows warning state for degraded checks and refused grant ledger entries", () => {
+    const degraded = renderVariant(
+      {
+        harness: harnessStatus({ available: true, posture: "strict" }),
+        lastVerdict: { ...verdictOf("degraded"), degraded: ["secrets-scan"] },
+      },
+      "full",
+      true,
+    );
+    expect(chipTag(degraded)).toContain('data-tone="warn"');
+    expect(degraded).toContain("1 check couldn't run (secrets-scan)");
+
+    vi.restoreAllMocks();
+    const refused = renderVariant(
+      {
+        harness: harnessStatus({ available: true, posture: "strict" }),
+        grants: {
+          available: true,
+          path: "/repo/.devcouncil/grants.jsonl",
+          grants: [],
+          error: "line 2: corrupt grant entry",
+        },
+      },
+      "compact",
+      true,
+    );
+    expect(chipTag(refused)).toContain('data-tone="warn"');
+    expect(refused).toContain("data-manvi-refused-ledger");
+    expect(refused).toContain("grant ledger has refused entries");
+  });
+});

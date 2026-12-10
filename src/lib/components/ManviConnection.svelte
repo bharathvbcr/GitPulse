@@ -12,7 +12,11 @@
   import { repoStore } from "../stores/repoStore";
   import { redactDiagnosticText } from "../diagnostics/diagnostics";
   import { manviSectionId } from "../ui/manviFocus";
-  import { harnessPermissionMode, harnessPermissionSummary, harnessPostureLabel } from "../harness/availability";
+  import {
+    harnessPermissionMode,
+    harnessPermissionSummary,
+    harnessPosturePresentation,
+  } from "../harness/availability";
   import { NOTICE_TONE, scopedRunnerPresentation } from "../harness/policyPresentation";
   import {
     RefreshCw,
@@ -39,7 +43,7 @@
   let harness = $derived($harnessStore.harness);
   let harnessError = $derived($harnessStore.error);
   let permissionMode = $derived(harnessPermissionMode(harness));
-  let postureLabel = $derived(harnessPostureLabel(harness?.posture));
+  let posture = $derived(harnessPosturePresentation(harness?.posture));
   let runnerPresentation = $derived(scopedRunnerPresentation(permissionMode, harnessError));
 
   /**
@@ -106,10 +110,19 @@
         </div>
       </div>
     {:else if permissionMode === "connected" && harness}
-      <div class="gp-notice" data-tone="ok">
-        <ShieldCheck size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
+      <div class="gp-notice" data-tone={posture?.relaxed ? posture.tone : "ok"}>
+        {#if posture?.relaxed}
+          <ShieldAlert size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
+        {:else}
+          <ShieldCheck size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
+        {/if}
         <div class="min-w-0 flex-1 space-y-1.5">
-          <div class="font-medium">Connected · protocol {harness.protocol}{#if postureLabel}, {postureLabel}{/if}</div>
+          <div class="flex items-center gap-1.5 flex-wrap font-medium">
+            <span>Connected · protocol {harness.protocol}{#if posture}, {posture.description}{/if}</span>
+            {#if posture}
+              <span class="gp-chip font-mono" data-kind="label" data-tone={posture.tone}>{posture.badge}</span>
+            {/if}
+          </div>
           <div class="font-mono text-meta text-textMuted break-all">{harness.binary}</div>
           <p class="text-textMuted leading-relaxed">
             Commits, pushes, merges, rebases, branch deletions, discards and conflict-editor

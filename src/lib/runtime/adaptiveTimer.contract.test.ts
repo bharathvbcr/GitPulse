@@ -14,8 +14,8 @@ const CONVERTED = [
   "components/TaskArchive.svelte",
   "components/TaskManviAssist.svelte",
   "components/files/LivePulseDashboard.svelte",
-  // Grants refresh while the Policy activity disclosure is open.
-  "components/PolicyActivity.svelte",
+  // Grants refresh on a single visibility-aware timer per active repository.
+  "stores/harnessStore.ts",
   // The delivery poll's timeline ticker fires every second while a run is in
   // flight, and its `live` state outlives the window being hidden.
   "components/GitHubPanel.svelte",
