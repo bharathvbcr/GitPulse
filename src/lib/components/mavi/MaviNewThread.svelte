@@ -69,7 +69,7 @@
   import LauncherIcon from "../LauncherIcon.svelte";
   import MaviAttachmentBar from "./MaviAttachmentBar.svelte";
   import MaviModePicker from "./MaviModePicker.svelte";
-  import MaviTriggerMenu from "./MaviTriggerMenu.svelte";
+  import MaviTriggerMenu, { triggerOptionId } from "./MaviTriggerMenu.svelte";
 
   let {
     onStarted,
@@ -176,6 +176,10 @@
         inside: `[data-mavi-start-pop="${uid}-${kind}"]`,
         escape: "capture",
         resize: true,
+      },
+      focus: {
+        trap: true,
+        restoreTo: () => anchorEl,
       },
       onDismiss: (reason) => {
         if (openPopover === kind) openPopover = null;
@@ -284,7 +288,13 @@
           ? matchedAgentModels.length
           : 0,
   );
+  const triggerListboxId = `mavi-start-trigger-${uid}`;
   let activeMenuIndex = $derived(menuCount > 0 ? Math.min(selectedIndex, menuCount - 1) : 0);
+  let activeOptionId = $derived(
+    activeTrigger && menuCount > 0
+      ? triggerOptionId(triggerListboxId, activeMenuIndex)
+      : undefined,
+  );
 
   let pickerModelsForActiveAgent = $derived(
     allAgentModels.filter((opt) => opt.agent === agent && !opt.isAgentDefault),
@@ -772,6 +782,7 @@
   >
     <MaviTriggerMenu
       trigger={activeTrigger}
+      listboxId={triggerListboxId}
       placement="below"
       commands={slashCommands}
       files={matchedFiles}
@@ -814,7 +825,12 @@
       rows="4"
       class="mavi-hero-input text-sm text-textPrimary leading-relaxed"
       placeholder="Ask for a change…  / commands · @ files · & agents"
+      role="combobox"
       aria-label="First message"
+      aria-expanded={Boolean(activeTrigger)}
+      aria-controls={activeTrigger ? triggerListboxId : undefined}
+      aria-autocomplete="list"
+      aria-activedescendant={activeOptionId}
       oninput={() => {
         fit();
         syncCaret();
@@ -858,6 +874,7 @@
               style:z-index={LAYERS.MENU}
               role="dialog"
               aria-label="Agent and model"
+              tabindex="-1"
             >
               <div class="p-2.5 flex flex-col gap-2.5">
                 <div class="gp-segmented w-full" data-size="sm" role="group" aria-label="Agent">
@@ -909,6 +926,7 @@
                       agentChosen = true;
                       model = "";
                       openPopover = null;
+                      restoreFocusTo(agentTriggerEl);
                     }}
                   >
                     <span class="text-xs text-textPrimary">Default</span>
@@ -935,6 +953,7 @@
                         agentChosen = true;
                         model = opt.model ?? "";
                         openPopover = null;
+                        restoreFocusTo(agentTriggerEl);
                       }}
                     >
                       <span class="min-w-0 flex-1 truncate text-xs font-mono text-textPrimary">{opt.label}</span>
@@ -1008,6 +1027,7 @@
               style:z-index={LAYERS.MENU}
               role="dialog"
               aria-label="Where the agent runs"
+              tabindex="-1"
             >
               <div class="p-2.5 flex flex-col gap-2.5">
                 <div class="gp-segmented w-full" data-size="sm" role="group" aria-label="Target environment">

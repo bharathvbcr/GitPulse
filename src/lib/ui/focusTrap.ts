@@ -112,6 +112,14 @@ export interface TrapFocusOptions {
   autofocus?: boolean;
   /** Preferred initial-focus target; consulted only when autofocus is set. */
   initial?: () => HTMLElement | null;
+  /**
+   * Explicit element (or getter) to restore focus to on destroy instead of the
+   * element that held focus when the trap mounted. Falls back to `previous` if
+   * nullish or disconnected.
+   */
+  restoreTo?: HTMLElement | null | undefined | (() => HTMLElement | null | undefined);
+  /** Whether destroy() restores focus to `restoreTo` or `previous`. Defaults to true. */
+  restoreFocus?: boolean;
 }
 
 /**
@@ -119,8 +127,8 @@ export interface TrapFocusOptions {
  *
  * On mount it records the previously focused element, moves focus inside
  * `node`, and intercepts Tab/Shift+Tab so keyboard focus cycles within the
- * dialog. On destroy the previously focused element regains focus — unless
- * it left the document meanwhile (its anchor dialog closed first).
+ * dialog. On destroy the previously focused element (or `restoreTo`) regains
+ * focus — unless it left the document meanwhile or `restoreFocus` is false.
  */
 export function trapFocus(node: HTMLElement, options: TrapFocusOptions = {}) {
   if (typeof document === "undefined") {
@@ -165,7 +173,14 @@ export function trapFocus(node: HTMLElement, options: TrapFocusOptions = {}) {
     },
     destroy() {
       node.removeEventListener("keydown", onKeyDown);
-      if (previous?.isConnected) previous.focus();
+      if (config.restoreFocus === false) return;
+      const explicit =
+        typeof config.restoreTo === "function" ? config.restoreTo() : config.restoreTo;
+      if (isHtmlElement(explicit) && explicit.isConnected) {
+        explicit.focus();
+      } else if (previous?.isConnected) {
+        previous.focus();
+      }
     },
   };
 }

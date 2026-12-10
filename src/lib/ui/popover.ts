@@ -36,6 +36,7 @@
 import type { TransitionConfig } from "svelte/transition";
 import { clampMenuPosition } from "../branches/menuPosition";
 import { shouldDismissOverlay } from "./dismiss";
+import { trapFocus, type TrapFocusOptions } from "./focusTrap";
 import { headerTransition } from "./headerMotion";
 
 /**
@@ -125,6 +126,22 @@ export interface PopoverDismissOptions {
   escape?: "capture" | "bubble" | "none";
 }
 
+export interface PopoverFocusOptions {
+  /**
+   * Opt in to dialog focus trapping via `trapFocus`: moves focus into the
+   * popover on mount, cycles Tab/Shift+Tab within it, and restores focus on
+   * teardown. Defaults to false so existing popovers keep their current behavior.
+   */
+  trap?: boolean;
+  /** Preferred initial-focus target inside the popover; falls back to the first focusable or the node itself. */
+  initial?: () => HTMLElement | null | undefined;
+  /**
+   * Element (or getter) to restore focus to on teardown instead of the element
+   * that held focus when the popover opened.
+   */
+  restoreTo?: HTMLElement | null | undefined | (() => HTMLElement | null | undefined);
+}
+
 export interface PopoverOptions {
   /**
    * Where to put the panel. Omitted, the action positions nothing and does
@@ -142,6 +159,8 @@ export interface PopoverOptions {
   /** Keep-out margin from every viewport edge. */
   inset?: number;
   dismiss?: PopoverDismissOptions;
+  /** Optional focus lifecycle management; opt-in via `focus.trap = true`. */
+  focus?: PopoverFocusOptions;
   onDismiss?: (reason: DismissReason) => void;
   /**
    * Re-measure and re-place when this value changes. Position already
@@ -199,8 +218,33 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
 
   let config = options;
   const active = new Map<ListenerKind, () => void>();
+  let focusTrapHandle: ReturnType<typeof trapFocus> | null = null;
+  let restoreOnDestroy = true;
 
-  const fire = (reason: DismissReason) => config.onDismiss?.(reason);
+  const trapOptions = (): TrapFocusOptions => ({
+    initial: config.focus?.initial ? () => config.focus?.initial?.() ?? null : undefined,
+    restoreTo: config.focus?.restoreTo,
+    restoreFocus: restoreOnDestroy,
+  });
+
+  const syncFocusTrap = () => {
+    if (config.focus?.trap) {
+      if (!focusTrapHandle) {
+        focusTrapHandle = trapFocus(node, trapOptions());
+      } else {
+        focusTrapHandle.update(trapOptions());
+      }
+    } else if (focusTrapHandle) {
+      focusTrapHandle.destroy();
+      focusTrapHandle = null;
+    }
+  };
+
+  const fire = (reason: DismissReason) => {
+    restoreOnDestroy = reason !== "pointer" && reason !== "contextmenu";
+    if (focusTrapHandle) focusTrapHandle.update(trapOptions());
+    config.onDismiss?.(reason);
+  };
 
   /**
    * A text field inside the panel has focus. Scroll and resize are passive:
@@ -356,6 +400,7 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
 
   syncListeners();
   place();
+  syncFocusTrap();
 
   // Svelte 5 calls action `update()` before inner conditional blocks settle layout,
   // and live-updating popovers can also change box size between ticks. Observe
@@ -387,8 +432,10 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
   return {
     update(next: PopoverOptions) {
       config = next;
+      restoreOnDestroy = true;
       syncListeners();
       place();
+      syncFocusTrap();
       schedulePlace();
     },
     destroy() {
@@ -398,6 +445,8 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
       }
       resizeObserver?.disconnect();
       resizeObserver = null;
+      focusTrapHandle?.destroy();
+      focusTrapHandle = null;
       for (const remove of active.values()) remove();
       active.clear();
     },

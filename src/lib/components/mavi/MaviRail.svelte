@@ -90,10 +90,9 @@
     }
 
     if (event.key === "Enter" && !isInput) {
-      const activeKey =
-        (target?.closest?.("[data-thread-key]") as HTMLElement | null)?.dataset.threadKey ??
-        focusedKey ??
-        maviStore.openKey;
+      const threadRow = target?.closest?.("[data-thread-key]") as HTMLElement | null;
+      if (!threadRow) return;
+      const activeKey = threadRow.dataset.threadKey;
       if (activeKey && flatKeys.includes(activeKey)) {
         event.preventDefault();
         onOpen(activeKey);
