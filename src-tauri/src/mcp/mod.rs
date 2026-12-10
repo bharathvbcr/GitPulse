@@ -7195,21 +7195,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             let a: RepoArgs = parse(name, arguments)?;
             let report = crate::engine::agent_bus::scan_parallel_agent_radar(&a.repo_path)
                 .map_err(CommandError::into_message)?;
-            Ok(json!({
-                "ok": true,
-                "repo_path": a.repo_path,
-                "worktrees_scanned": report.worktrees_scanned,
-                "worktrees_unscanned": report.worktrees_unscanned,
-                "lanes_registered": report.lanes_registered,
-                "csr_graph_available": report.csr_graph_available,
-                "csr_generation": report.csr_generation,
-                "claim_conflicts": report.claim_conflicts,
-                "semantic_conflicts": report.semantic_conflicts,
-                "odb_merge_conflicts": report.odb_merge_conflicts,
-                "truncated": report.truncated,
-                // Depends on zc/fix-engine 9b404787 (RadarReport::scan_errors).
-                "scan_errors": report.scan_errors
-            }))
+            Ok(worktree_radar_payload(&a.repo_path, &report))
         }
         "waylode_campaign_audit" => {
             let a: CampaignAuditArgs = parse(name, arguments)?;
@@ -7397,6 +7383,31 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         }
         _ => Err(format!("Unknown tool: {requested}")),
     }
+}
+
+/// Builds the `waylode_worktree_radar` JSON payload with an honest `ok` flag:
+/// `ok` is true only when every worktree was scanned with no scan errors and no
+/// layer was truncated.
+fn worktree_radar_payload(
+    repo_path: &str,
+    report: &crate::engine::agent_bus::ParallelAgentRadarReport,
+) -> Value {
+    let ok = report.worktrees_unscanned == 0 && report.scan_errors.is_empty() && !report.truncated;
+    json!({
+        "ok": ok,
+        "repo_path": repo_path,
+        "worktrees_scanned": report.worktrees_scanned,
+        "worktrees_unscanned": report.worktrees_unscanned,
+        "lanes_registered": report.lanes_registered,
+        "csr_graph_available": report.csr_graph_available,
+        "csr_generation": report.csr_generation,
+        "claim_conflicts": report.claim_conflicts,
+        "semantic_conflicts": report.semantic_conflicts,
+        "odb_merge_conflicts": report.odb_merge_conflicts,
+        "truncated": report.truncated,
+        // Depends on zc/fix-engine 9b404787 (RadarReport::scan_errors).
+        "scan_errors": report.scan_errors
+    })
 }
 
 /// What a read or a write of a task that must already exist says when this
@@ -16842,6 +16853,47 @@ mod tests {
         assert!(radar_after["scan_errors"].is_array(), "{radar_after}");
         assert_eq!(radar_after["lanes_registered"], 1);
         assert_eq!(radar_after["claim_conflicts"].as_array().unwrap().len(), 0);
+        assert_eq!(radar_after["ok"], true, "{radar_after}");
+    }
+
+    #[test]
+    fn worktree_radar_ok_is_false_when_unscanned_errors_or_truncated() {
+        use crate::engine::agent_bus::{ParallelAgentRadarReport, RadarScanError};
+
+        let clean = ParallelAgentRadarReport {
+            worktrees_scanned: 2,
+            worktrees_unscanned: 0,
+            lanes_registered: 1,
+            csr_graph_available: false,
+            csr_generation: None,
+            claim_conflicts: Vec::new(),
+            semantic_conflicts: Vec::new(),
+            odb_merge_conflicts: Vec::new(),
+            truncated: false,
+            scan_errors: Vec::new(),
+        };
+        assert_eq!(worktree_radar_payload("/repo", &clean)["ok"], true);
+
+        let unscanned = ParallelAgentRadarReport {
+            worktrees_unscanned: 1,
+            ..clean.clone()
+        };
+        assert_eq!(worktree_radar_payload("/repo", &unscanned)["ok"], false);
+
+        let with_error = ParallelAgentRadarReport {
+            scan_errors: vec![RadarScanError {
+                worktree: "/repo/wt".to_string(),
+                error: "status failed".to_string(),
+            }],
+            ..clean.clone()
+        };
+        assert_eq!(worktree_radar_payload("/repo", &with_error)["ok"], false);
+
+        let truncated = ParallelAgentRadarReport {
+            truncated: true,
+            ..clean
+        };
+        assert_eq!(worktree_radar_payload("/repo", &truncated)["ok"], false);
     }
 
     /// A trusted one-commit repository for the worktree-tool honesty tests.

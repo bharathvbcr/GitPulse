@@ -101,6 +101,8 @@ If the MCP connection is missing or dropped, the same `waylode-mcp` binary answe
 ```sh
 waylode-mcp tools                             # catalog, one line each, read or write
 waylode-mcp describe waylode_insights         # description and input schema
+waylode-mcp collisions --repo /abs/repo       # human-readable collision gate (exit 0 clean, 5 conflicts, 3 incomplete)
+waylode-mcp collisions --repo /abs/repo --radar --merge --json
 waylode-mcp call waylode_insights repo_path=/abs/repo
 waylode-mcp call waylode_collision_risk repo_path=/abs/repo path=src/lib.rs --compact
 waylode-mcp call waylode_agent_send --write repo_path=/abs/repo from_peer=claude:coord to_peers='["codex-1","agy-1"]' body='Ready'
@@ -111,15 +113,16 @@ waylode-mcp read waylode://status/abs/repo    # repo facets: status, peers, thre
 #       waylode://radar{+repo_path}, waylode://blast{+repo_path}
 ```
 
-`call` runs the server's own in-process validation, trust, and policy gates. Non-read-only tools require `--write`. Pass `repo_path` explicitly as a literal absolute path (never `$PWD`), pass array arguments as JSON-quoted values (e.g. `to_peers='[...]'`), or pass a full JSON object via `--json -` on stdin.
+`call` runs the server's own in-process validation, trust, and policy gates. Non-read-only tools require `--write`. Pass `repo_path` explicitly as a literal absolute path (never `$PWD`), pass array arguments as JSON-quoted values (e.g. `to_peers='[...]'`), or pass a full JSON object via `--json -` on stdin. `collisions` is strictly read-only, defaults `--repo` to the canonical git root of the current directory, accepts `--path <rel>`, `--radar`, `--merge`, `--json`, `--compact`, and `--timeout-ms <ms>`, and prints a concise human-readable summary unless `--json` or `--compact` is passed.
 
 | Exit | Meaning |
 | --- | --- |
-| `0` | Tool answered with no incompleteness flag (still inspect each facet) |
+| `0` | Tool answered with no incompleteness flag (and for `collisions`, no active conflicts; still inspect each facet) |
 | `1` | Tool error, schema refusal, or panic |
 | `2` | Bad CLI usage or mutating tool called without `--write` |
-| `3` | Incomplete answer (`ok: false`, `<facet>_ok: false`, `available: false`, non-empty `error`, `deferred: true`, `truncated: true`, `deadline_expired: true`, `walk_incomplete`, or size cut). Partial JSON is still printed; read its error fields |
+| `3` | Incomplete answer (`ok: false`, `<facet>_ok: false`, `available: false`, non-empty `error` or `claims_error`, `claims_truncated: true`, nonzero `worktrees_unscanned` or `unscanned_worktrees`, non-empty `scan_errors`, `deferred: true`, `truncated: true`, `deadline_expired: true`, `walk_incomplete`, or size cut). Partial output is still printed; read its error fields |
 | `4` | Timed out (`--timeout-ms`, default 60s read / 600s write). Outcome of a write is unknown — read state back before retrying |
+| `5` | Active conflicts found (`waylode-mcp collisions`: `overlapping_files > 0`, `shared_worktree_files > 0`, non-empty `claim_conflicts`/`semantic_conflicts`/`odb_merge_conflicts`, or a merge pair with `verdict.state == "conflict"`) |
 
 **Large repositories and `waylode_worktree_create`:** a one-shot `--write` create may hit the 600s CLI timeout while an inline DevMap build (`BUILD_DEADLINE = 900s`) finishes. Do not blindly retry — inspect `git worktree list` and `waylode_worktree_radar`, then run `waylode_worktree_overlay_sync` or `devmap build --manifest` inside the created worktree if its index still needs refresh.
 
