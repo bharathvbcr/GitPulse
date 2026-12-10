@@ -46,6 +46,7 @@
     Search,
     X,
     ChevronDown,
+    RefreshCw,
   } from "@lucide/svelte";
   import { openExternal as openExternalUrl } from "../desktop/openExternal";
   import PullRequestDetail from "./github/PullRequestDetail.svelte";
@@ -55,6 +56,8 @@
   import OutgoingCommitReview from "./OutgoingCommitReview.svelte";
   import PageBody from "./PageBody.svelte";
   import IssueTaskActions from "./IssueTaskActions.svelte";
+  import GitHubSyncHub from "./GitHubSyncHub.svelte";
+  import { githubSyncStore } from "../stores/githubSyncStore";
   import ReleasePublish from "./ReleasePublish.svelte";
   import { freshnessStore } from "../provenance/store";
   import { prHeadFreshness, prRevisions } from "../provenance/pullRequests";
@@ -118,7 +121,33 @@
   const loadForgeImportModal = () => import("./forge/ForgeImportModal.svelte");
   let forgeModalOpen = $state(false);
   let forgeModalMounted = $state(false);
+  let syncHubOpen = $state(false);
   let discoveredForge = $state<ForgeRepoRef | null>(null);
+  const panelRepoSlug = $derived(ctx ? `${ctx.owner}/${ctx.repo}` : null);
+  const panelSyncCount = $derived.by(() => {
+    const slugKey = panelRepoSlug?.toLowerCase() ?? null;
+    const inbound = $githubSyncStore.links.filter(
+      (link) => link.pending_proposal !== null && (!slugKey || link.repo_slug.toLowerCase() === slugKey),
+    ).length;
+    const conflicts = $githubSyncStore.outbox.filter(
+      (entry) =>
+        (entry.state === "conflict" || entry.state === "outcome_unknown") &&
+        (!slugKey || entry.repo_slug.toLowerCase() === slugKey),
+    ).length;
+    return inbound + conflicts;
+  });
+  function openPanelSyncHub() {
+    syncHubOpen = true;
+    githubSyncStore.openHub({
+      repoSlug: panelRepoSlug,
+      repoPath: $currentRepoPath ?? null,
+    });
+  }
+  $effect(() => {
+    const repo = $currentRepoPath;
+    if (!repo) return;
+    return githubSyncStore.retainWatch({ repoPath: repo, repoSlug: panelRepoSlug });
+  });
   $effect(() => {
     if (forgeModalOpen) forgeModalMounted = true;
   });
@@ -1368,8 +1397,24 @@
         </section>
 
         <section>
-          <div class="flex items-center justify-between gap-3 mb-2">
-            <h3 class="gp-label">Open issues</h3>
+          <div class="flex items-center justify-between gap-3 mb-2 flex-wrap">
+            <div class="flex items-center gap-2">
+              <h3 class="gp-label">Open issues</h3>
+              <button
+                type="button"
+                class="gp-btn"
+                data-size="sm"
+                onclick={openPanelSyncHub}
+                data-testid="github-panel-sync-btn"
+                title="Open GitHub Sync Hub"
+              >
+                <RefreshCw size={11} class="text-accent" />
+                <span>GitHub Sync</span>
+                {#if panelSyncCount > 0}
+                  <span class="gp-chip font-mono" data-tone="accent" data-testid="github-panel-sync-badge">{panelSyncCount}</span>
+                {/if}
+              </button>
+            </div>
             {#if ctx.issues.length > 3}
               <label class="relative w-48">
                 <Search size={12} class="absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted pointer-events-none" />
@@ -1785,8 +1830,17 @@
       props={{
         isOpen: forgeModalOpen,
         initialTab: "forge",
+        repoSlug: panelRepoSlug,
         onClose: () => (forgeModalOpen = false),
+        onOpenSyncHub: () => { syncHubOpen = true; },
       }}
     />
   {/if}
+  <GitHubSyncHub
+    isOpen={syncHubOpen}
+    repoPath={$currentRepoPath}
+    repoSlug={panelRepoSlug}
+    onClose={() => { syncHubOpen = false; }}
+    onApplied={() => void loadAll()}
+  />
 </div>

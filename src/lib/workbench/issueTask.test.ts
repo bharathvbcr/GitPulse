@@ -549,4 +549,46 @@ describe("listAllRepositoryTasks", () => {
     expect(tasks[0].id).toBe("task-1");
     expect(tasks[1].id).toBe("task-2");
   });
+
+  it("registers a github_sync link when creating a task from a GitHub issue", async () => {
+    const methods: string[] = [];
+    vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === "cmd_workbench_register_repository") {
+        return JSON.stringify({
+          ok: true,
+          repository: {
+            id: "repo-gh",
+            revision: 1,
+            updated_at: 100,
+            name: "waylode",
+            identity_key: "remote:github.com/acme/waylode",
+            remote_url: "https://github.com/acme/waylode.git",
+          },
+        });
+      }
+      if (cmd === "cmd_workbench_request") {
+        const req = args as { method: string; input: string };
+        methods.push(req.method);
+        const parsed = JSON.parse(req.input);
+        return JSON.stringify({
+          ok: true,
+          item: {
+            id: parsed.id,
+            revision: 1,
+            updated_at: 101,
+            due_at: null,
+            severity: null,
+            owner: null,
+            home_workspace_id: null,
+            ...parsed,
+          },
+        });
+      }
+      return JSON.stringify({ ok: true });
+    });
+
+    await createTaskFromIssue(sampleIssue(), "/path/to/waylode");
+    expect(methods).toContain("items.put");
+    expect(methods).toContain("github_sync.link");
+  });
 });

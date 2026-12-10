@@ -17,6 +17,13 @@
   } from "../../forge/client";
   import type { GitHubContext } from "../../github/types";
   import { newID, putTask, type Task } from "../../workbench/client";
+  import {
+    enqueueOutboxWrite,
+    previewOutboxWrite,
+    type OutboxPreview,
+  } from "../../workbench/githubSync";
+  import { parseGitHubRepoSlug } from "../../workbench/githubSyncPoller";
+  import { githubSyncStore } from "../../stores/githubSyncStore";
   import { currentRepoPath } from "../../stores/repoStore";
   import { LAYERS } from "../../ui/layers";
   import { trapFocus } from "../../ui/focusTrap";
@@ -29,14 +36,18 @@
     isOpen = false,
     initialTab = "forge",
     repositoryId = null,
+    repoSlug = null,
     onClose,
     onImported,
+    onOpenSyncHub,
   }: {
     isOpen?: boolean;
     initialTab?: "forge" | "trackers";
     repositoryId?: string | null;
+    repoSlug?: string | null;
     onClose?: () => void;
     onImported?: (tasks: Task[]) => void;
+    onOpenSyncHub?: () => void;
   } = $props();
 
   let tabOverride = $state<"forge" | "trackers" | null>(null);
@@ -64,6 +75,24 @@
   let fetchLimit = $state(20);
   let fetchedTasks = $state<WorkbenchImportedTask[]>([]);
   let selectedIds = $state<Set<string>>(new Set());
+  let queueOutboundOptIn = $state(false);
+  let outboundRepoSlug = $state("");
+  let importedSeeds = $state<
+    Array<{
+      task: Task;
+      source: WorkbenchImportedTask;
+      preview: OutboxPreview | null;
+      confirmed: boolean;
+      enqueued: boolean;
+    }>
+  >([]);
+
+  const resolvedGitHubSlug = $derived(
+    parseGitHubRepoSlug(outboundRepoSlug) ??
+      parseGitHubRepoSlug(repoSlug) ??
+      (discovered?.kind === "git_hub" ? parseGitHubRepoSlug(discovered.full_path) : null) ??
+      null,
+  );
 
   $effect(() => {
     if (isOpen) {
@@ -198,17 +227,116 @@
       const { imported, failed } = await importTasksToWorkbench(chosen, repositoryId, putTask, newID);
       if (imported.length > 0) {
         onImported?.(imported);
+        const byId = new Map(chosen.map((item) => [item.id, item]));
+        const pairs = imported
+          .map((task) => {
+            const source = byId.get(task.id);
+            return source
+              ? { task, source, preview: null as OutboxPreview | null, confirmed: false, enqueued: false }
+              : null;
+          })
+          .filter((entry): entry is NonNullable<typeof entry> => entry !== null);
+
+        if (queueOutboundOptIn && resolvedGitHubSlug) {
+          for (const pair of pairs) {
+            try {
+              pair.preview = await previewOutboxWrite({
+                task_id: pair.task.id,
+                op: "create_issue",
+                repo_slug: resolvedGitHubSlug,
+              });
+            } catch {
+              // User can still preview individually after import.
+            }
+          }
+        }
+        importedSeeds = pairs;
       }
       if (failed.length > 0) {
         error = `Imported ${imported.length} issue(s); ${failed.length} failed (${failed[0]?.error}).`;
       } else {
-        notice = `Imported ${imported.length} issue(s) onto the Task Board.`;
+        notice = queueOutboundOptIn
+          ? `Imported ${imported.length} issue(s). Confirm each payload digest below to enqueue outbound GitHub writes.`
+          : `Imported ${imported.length} issue(s) onto the Task Board.`;
       }
     } catch (err) {
       error = formatError(err);
     } finally {
       busy = false;
     }
+  }
+
+  async function handlePreviewSeed(index: number) {
+    const entry = importedSeeds[index];
+    const slug = resolvedGitHubSlug;
+    if (!entry || !slug || busy) return;
+    busy = true;
+    error = null;
+    try {
+      const preview = await previewOutboxWrite({
+        task_id: entry.task.id,
+        op: "create_issue",
+        repo_slug: slug,
+      });
+      importedSeeds = importedSeeds.map((item, idx) =>
+        idx === index ? { ...item, preview, confirmed: false } : item,
+      );
+    } catch (err) {
+      error = formatError(err);
+    } finally {
+      busy = false;
+    }
+  }
+
+  function toggleSeedConfirmation(index: number) {
+    importedSeeds = importedSeeds.map((item, idx) =>
+      idx === index ? { ...item, confirmed: !item.confirmed } : item,
+    );
+  }
+
+  async function handleEnqueueConfirmedSeeds() {
+    const slug = resolvedGitHubSlug;
+    if (!slug || busy) return;
+    const ready = importedSeeds.filter((item) => !item.enqueued && item.confirmed && item.preview);
+    if (ready.length === 0) return;
+    busy = true;
+    error = null;
+    notice = null;
+    let queued = 0;
+    try {
+      for (const item of ready) {
+        if (!item.preview) continue;
+        await enqueueOutboxWrite({
+          task_id: item.task.id,
+          op: "create_issue",
+          repo_slug: slug,
+          fields: item.preview.payload.fields,
+          outbound_opt_in: true,
+          confirmed: true,
+          confirm_payload_digest: item.preview.payload_digest,
+          idempotency_key: item.source.outbox_seed.idempotency_key || `forge-${item.task.id}`,
+        });
+        item.enqueued = true;
+        queued += 1;
+      }
+      importedSeeds = [...importedSeeds];
+      await githubSyncStore.refresh();
+      notice = `Queued ${queued} confirmed outbound write${queued === 1 ? "" : "s"} in GitHub Sync Hub.`;
+    } catch (err) {
+      error = formatError(err);
+    } finally {
+      busy = false;
+    }
+  }
+
+  function openOutboundSyncHub() {
+    githubSyncStore.openHub({
+      tab: "outbound",
+      repoSlug: resolvedGitHubSlug,
+      repoPath: $currentRepoPath ?? null,
+    });
+    onOpenSyncHub?.();
+    onClose?.();
   }
 </script>
 
@@ -436,6 +564,26 @@
 
           {#if fetchedTasks.length > 0}
             <div class="flex flex-col gap-2" data-testid="tracker-results">
+              <div class="gp-card p-2.5 bg-background/40 flex items-center justify-between gap-2 flex-wrap">
+                <label class="flex items-center gap-2 cursor-pointer text-meta text-textPrimary">
+                  <Checkbox
+                    checked={queueOutboundOptIn}
+                    onchange={() => (queueOutboundOptIn = !queueOutboundOptIn)}
+                    ariaLabel="Opt in to queue imported issues to GitHub Outbound"
+                  />
+                  <span>Opt in to queue imported issues to GitHub Outbound</span>
+                </label>
+                {#if queueOutboundOptIn}
+                  <input
+                    type="text"
+                    class="gp-field w-48"
+                    placeholder={resolvedGitHubSlug ?? "owner/repo"}
+                    bind:value={outboundRepoSlug}
+                    aria-label="Target GitHub repository slug"
+                    data-testid="tracker-outbound-repo-input"
+                  />
+                {/if}
+              </div>
               <div class="flex items-center justify-between gap-2">
                 <span class="text-meta text-textMuted">{selectedIds.size} of {fetchedTasks.length} selected</span>
                 <button
@@ -464,9 +612,91 @@
                       <div class="text-micro text-textMuted flex flex-wrap items-center gap-1.5 mt-0.5">
                         <span class="gp-chip" data-tone="neutral">{item.status}</span>
                         <span class="gp-chip" data-tone="neutral">{item.priority}</span>
-                        <span class="font-mono">outbox: {item.outbox_seed.state} (confirmed={String(item.outbox_seed.confirmed)})</span>
+                        <span class="gp-chip" data-tone={queueOutboundOptIn ? "accent" : "neutral"} data-testid="tracker-outbox-seed-status">
+                          {queueOutboundOptIn ? "Outbound opt-in · confirmation required after import" : "Local import only"}
+                        </span>
                       </div>
                     </div>
+                  </li>
+                {/each}
+              </ul>
+            </div>
+          {/if}
+
+          {#if importedSeeds.length > 0}
+            <div class="gp-card p-3 bg-background/60 flex flex-col gap-2.5" data-testid="tracker-outbox-confirm-panel">
+              <div class="flex items-center justify-between gap-2 flex-wrap">
+                <div class="text-xs font-medium text-textPrimary">
+                  Confirm GitHub Outbound writes ({importedSeeds.filter((s) => s.enqueued).length}/{importedSeeds.length} queued)
+                </div>
+                <div class="flex items-center gap-2">
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    disabled={busy || !resolvedGitHubSlug || !importedSeeds.some((s) => !s.enqueued && s.confirmed && s.preview)}
+                    onclick={() => void handleEnqueueConfirmedSeeds()}
+                    data-testid="tracker-enqueue-confirmed-btn"
+                  >
+                    <Check size={11} />
+                    <span>Queue confirmed</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-variant="primary"
+                    data-size="sm"
+                    onclick={openOutboundSyncHub}
+                    data-testid="tracker-open-sync-hub-btn"
+                  >
+                    <span>Open Sync Hub</span>
+                  </button>
+                </div>
+              </div>
+              {#if !resolvedGitHubSlug}
+                <div class="flex items-center gap-2">
+                  <input
+                    type="text"
+                    class="gp-field flex-1"
+                    placeholder="Target GitHub repository (owner/name)"
+                    bind:value={outboundRepoSlug}
+                    aria-label="Target GitHub repository slug"
+                  />
+                </div>
+              {/if}
+              <ul class="flex flex-col gap-1.5 max-h-56 overflow-y-auto">
+                {#each importedSeeds as seedItem, idx (seedItem.task.id)}
+                  <li class="gp-card p-2.5 bg-surface/80 flex flex-col gap-1.5">
+                    <div class="flex items-center justify-between gap-2">
+                      <span class="text-xs font-medium text-textPrimary truncate">{seedItem.task.title}</span>
+                      {#if seedItem.enqueued}
+                        <span class="gp-chip" data-tone="ok">Queued</span>
+                      {:else if !seedItem.preview}
+                        <button
+                          type="button"
+                          class="gp-btn"
+                          data-size="sm"
+                          disabled={busy || !resolvedGitHubSlug}
+                          onclick={() => void handlePreviewSeed(idx)}
+                          data-testid="tracker-preview-seed-btn"
+                        >
+                          Preview payload
+                        </button>
+                      {/if}
+                    </div>
+                    {#if seedItem.preview && !seedItem.enqueued}
+                      <div class="text-micro text-textMuted font-mono">
+                        {seedItem.preview.repo_slug} · digest {seedItem.preview.payload_digest.slice(0, 12)}…
+                      </div>
+                      <label class="flex items-center gap-2 cursor-pointer text-micro text-textPrimary">
+                        <Checkbox
+                          checked={seedItem.confirmed}
+                          onchange={() => toggleSeedConfirmation(idx)}
+                          ariaLabel={`Confirm outbound write for ${seedItem.task.title}`}
+                        />
+                        <span>Confirm outbound GitHub issue creation for this payload digest</span>
+                      </label>
+                    {/if}
                   </li>
                 {/each}
               </ul>

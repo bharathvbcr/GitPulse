@@ -1,6 +1,9 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import ForgeImportModal from "./ForgeImportModal.svelte";
+
+const modalSource = readFileSync(new URL("./ForgeImportModal.svelte", import.meta.url), "utf8");
 
 describe("ForgeImportModal", () => {
   it("renders nothing when closed", () => {
@@ -28,5 +31,14 @@ describe("ForgeImportModal", () => {
     expect(body).toContain('data-testid="linear-team-input"');
     expect(body).toContain("Linear");
     expect(body).toContain("Jira");
+  });
+
+  it("offers opt-in outbox confirmation and Sync Hub navigation instead of a static read-only outbox_seed label", () => {
+    expect(modalSource).not.toContain("outbox: {item.outbox_seed.state}");
+    expect(modalSource).toContain("previewOutboxWrite");
+    expect(modalSource).toContain("enqueueOutboxWrite");
+    expect(modalSource).toContain("outbound_opt_in: true");
+    expect(modalSource).toContain("confirm_payload_digest: item.preview.payload_digest");
+    expect(modalSource).toContain('data-testid="tracker-open-sync-hub-btn"');
   });
 });

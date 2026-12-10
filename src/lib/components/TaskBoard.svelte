@@ -94,6 +94,9 @@
   import WorkspaceEditor from "./WorkspaceEditor.svelte";
   import AutomaticEnhancements from "./AutomaticEnhancements.svelte";
   import AttentionInbox from "./AttentionInbox.svelte";
+  import GitHubSyncHub from "./GitHubSyncHub.svelte";
+  import { githubSyncStore } from "../stores/githubSyncStore";
+  import { parseGitHubRepoSlug } from "../workbench/githubSyncPoller";
   import TaskArchive from "./TaskArchive.svelte";
   import TaskContextMenu from "./TaskContextMenu.svelte";
   import QuickEnhanceSheet from "./QuickEnhanceSheet.svelte";
@@ -112,6 +115,7 @@
   let showCampaigns = $state(false);
   let forgeImportOpen = $state(false);
   let forgeImportMounted = $state(false);
+  let syncHubOpen = $state(false);
   $effect(() => {
     if (forgeImportOpen) forgeImportMounted = true;
   });
@@ -726,6 +730,56 @@
   }
   function repoName(id: string) { return repositories.find((repo) => repo.id === id)?.name; }
   const repositoryById = $derived(new Map(repositories.map((repo) => [repo.id, repo])));
+  const syncScopeRepo = $derived.by(() => {
+    if (scope.kind === "repository") return repositoryById.get(scope.id) ?? null;
+    if (repositoryPath) {
+      return repositories.find((r) => checkoutCandidates(r.id, repositories, openTabRefs, pathOpts).some((c) => c.path === repositoryPath)) ?? null;
+    }
+    return null;
+  });
+  const syncRepoSlug = $derived(
+    parseGitHubRepoSlug(syncScopeRepo?.remote_url) ??
+      parseGitHubRepoSlug(syncScopeRepo?.identity_key) ??
+      null,
+  );
+  const syncRepoPath = $derived(
+    repositoryPath ??
+      (syncScopeRepo ? (checkoutCandidates(syncScopeRepo.id, repositories, openTabRefs, pathOpts)[0]?.path ?? null) : null) ??
+      $repoStore.currentPath ??
+      null,
+  );
+  const syncPendingCount = $derived.by(() => {
+    const slugKey = syncRepoSlug?.toLowerCase() ?? null;
+    const inbound = $githubSyncStore.links.filter(
+      (link) => link.pending_proposal !== null && (!slugKey || link.repo_slug.toLowerCase() === slugKey),
+    ).length;
+    const conflicts = $githubSyncStore.outbox.filter(
+      (entry) =>
+        (entry.state === "conflict" || entry.state === "outcome_unknown") &&
+        (!slugKey || entry.repo_slug.toLowerCase() === slugKey),
+    ).length;
+    return inbound + conflicts;
+  });
+  function resolveSyncRepoPath(slug: string): string | null {
+    const target = slug.toLowerCase();
+    for (const repo of repositories) {
+      const candidateSlug =
+        parseGitHubRepoSlug(repo.remote_url) ?? parseGitHubRepoSlug(repo.identity_key);
+      if (candidateSlug && candidateSlug.toLowerCase() === target) {
+        const match = checkoutCandidates(repo.id, repositories, openTabRefs, pathOpts)[0];
+        if (match?.path) return match.path;
+      }
+    }
+    return syncRepoPath;
+  }
+  function openGitHubSyncHub(options?: { tab?: "inbound" | "outbound"; focusTaskId?: string; focusOutboxId?: string }) {
+    syncHubOpen = true;
+    githubSyncStore.openHub({
+      ...options,
+      repoSlug: syncRepoSlug,
+      repoPath: syncRepoPath,
+    });
+  }
   /** Names of hidden repositories the catalog has loaded, in the stored order. */
   const hiddenRepositoryLabels = $derived(hiddenRepositories.flatMap((id) => {
     const name = repositoryById.get(id)?.name?.trim();
@@ -1253,6 +1307,7 @@
       if (back) scheduleRefresh();
     };
     listeners.track(stopClock);
+    listeners.track(githubSyncStore.retainWatch());
     listeners.track(bindForegroundChanges(document, typeof window === "undefined" ? null : window, onForeground));
     return () => {
       disposed = true; suggestWatch.reset(); revision++; unreadRevision++; initializationRevision++; openingRevision++; pendingUpdate?.stop(); background.dispose(); clearTimeout(undoTimer); clearTimeout(skipClickTimer); dropFrame.cancel(); listeners.dispose();
@@ -1260,6 +1315,13 @@
       // reader saw these tasks go, so they go.
       if (pendingDelete && !pendingDelete.running) void commitPendingDelete();
     };
+  });
+  $effect(() => {
+    if (active && syncRepoPath) {
+      githubSyncStore.setPollTarget({ repoPath: syncRepoPath, repoSlug: syncRepoSlug });
+    } else {
+      githubSyncStore.setPollTarget(null);
+    }
   });
   $effect(() => {
     if (!initialized || !active) return;
@@ -2569,7 +2631,10 @@
     filingIssue = true;
     try {
       const fresh = await bounded(getTask(pending.taskId));
-      const linked = await linkTaskToIssue(fresh, pending.number);
+      const linkedRepo = repositoryById.get(fresh.primary_repository_id);
+      const linkedSlug =
+        parseGitHubRepoSlug(linkedRepo?.remote_url) ?? parseGitHubRepoSlug(linkedRepo?.identity_key);
+      const linked = await linkTaskToIssue(fresh, pending.number, undefined, { repoSlug: linkedSlug });
       if (disposed) return;
       if (!linked.ok) { error = `Issue #${pending.number} still is not linked to “${pending.title}”: ${linked.reason}.`; return; }
       relinks = relinks.filter((entry) => entry.taskId !== pending.taskId);
@@ -3066,6 +3131,18 @@
             <Inbox size={13} />
             {#if !unreadError && unread > 0}<span class="gp-attention-badge bg-accent text-onAccent!">{unread}</span>{/if}
           </button>
+          <button
+            type="button"
+            class="gp-icon-btn relative"
+            aria-pressed={syncHubOpen || $githubSyncStore.drawerOpen}
+            aria-label="GitHub Sync Hub"
+            title={syncPendingCount > 0 ? `GitHub Sync Hub — ${syncPendingCount} pending` : "GitHub Sync Hub"}
+            data-testid="task-github-sync-btn"
+            onclick={() => openGitHubSyncHub()}
+          >
+            <FolderSync size={13} />
+            {#if syncPendingCount > 0}<span class="gp-attention-badge bg-accent text-onAccent!" data-testid="task-github-sync-badge">{syncPendingCount}</span>{/if}
+          </button>
           <button type="button" class="gp-icon-btn" aria-pressed={showArchive} aria-controls="task-archive-dock" aria-label="Archive" title="Archive — tasks filed away from this board, and deleted tasks to restore" onclick={() => { showArchive = !showArchive; }}>
             <Archive size={13} />
             {#if archivedCount > 0}<span class="tally">{archivedCount}</span>{/if}
@@ -3350,7 +3427,7 @@
       </div>
     {/if}
     {#if pendingUpdate && !moving}<div class="banner error gp-notice gp-notice-error" role="alert">Confirm the interrupted task update before making another change.<button type="button" class="gp-btn" onclick={() => { if(pendingUpdate) void applyUpdate(pendingUpdate); }}>Try again</button></div>{/if}
-    {#if showInbox}<AttentionInbox {scope} {active} onopen={openTask} onchange={() => void loadUnread()} />{/if}
+    {#if showInbox}<AttentionInbox {scope} {active} onopen={openTask} onchange={() => void loadUnread()} onOpenSyncHub={openGitHubSyncHub} />{/if}
     {#if showArchive}
       <TaskArchive
         {scope}
@@ -3641,11 +3718,21 @@
       isOpen: forgeImportOpen,
       initialTab: "trackers",
       repositoryId: scope.kind === "repository" ? scope.id : (repositories[0]?.id ?? null),
+      repoSlug: syncRepoSlug,
       onClose: () => (forgeImportOpen = false),
       onImported: () => void loadBoard(),
+      onOpenSyncHub: () => { syncHubOpen = true; },
     }}
   />
 {/if}
+<GitHubSyncHub
+  isOpen={syncHubOpen || $githubSyncStore.drawerOpen}
+  repoPath={syncRepoPath}
+  repoSlug={syncRepoSlug}
+  resolveRepoPath={resolveSyncRepoPath}
+  onClose={() => { syncHubOpen = false; }}
+  onApplied={() => void loadBoard()}
+/>
 
 <style>
   .workbench{position:relative;display:flex;flex:1;min-height:0;min-width:0;color:rgb(var(--c-text));overflow:hidden}
