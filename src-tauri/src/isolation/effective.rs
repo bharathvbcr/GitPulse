@@ -138,8 +138,15 @@ pub(crate) fn read_and_verify_floor_in_dir(
     require_admin_ownership: bool,
 ) -> Result<Option<VerifiedFloor>, String> {
     let bundle_path = dir.join(ENTERPRISE_FLOOR_FILE);
-    if !bundle_path.exists() {
-        return Ok(None);
+    match std::fs::metadata(&bundle_path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(format!(
+                "failed to stat enterprise isolation bundle '{}': {e}",
+                bundle_path.display()
+            ));
+        }
     }
     if require_admin_ownership {
         verify_managed_paths_ownership(dir, &[&bundle_path], is_admin_owned_non_writable)?;
@@ -252,6 +259,47 @@ pub fn effective_isolation_policy_from_dir(
     }
 }
 
+impl EnforcedIsolationPolicy {
+    /// Whether strict fail-closed hook and launch enforcement is active because
+    /// an admin-owned signed enterprise posture floor was verified.
+    pub fn is_enterprise_enforced(&self) -> bool {
+        self.trust_level == FloorTrustLevel::EnterpriseEnforced
+    }
+
+    /// Whether this enterprise floor requires non-degraded containment because
+    /// it mandates `allowed_domains_cap` or `mandatory_deny_read`.
+    pub fn requires_non_degraded_launch(&self) -> bool {
+        self.is_enterprise_enforced()
+            && self.floor.as_ref().is_some_and(|floor| {
+                !floor.allowed_domains_cap.is_empty() || !floor.mandatory_deny_read.is_empty()
+            })
+    }
+}
+
+/// Returns whether strict fail-closed hook mode is active for `config_dir`.
+///
+/// Activated automatically whenever `effective_isolation_policy_from_dir`
+/// verifies a managed floor with [`FloorTrustLevel::EnterpriseEnforced`]. If a
+/// managed enterprise floor file exists on disk and fails verification, this
+/// fails closed into strict mode rather than silently degrading to open hooks.
+pub fn strict_hook_mode_from_dir(config_dir: Option<&Path>) -> bool {
+    match effective_isolation_policy_from_dir(config_dir) {
+        Ok(enforced) => enforced.is_enterprise_enforced(),
+        Err(_) => managed_enterprise_dirs().iter().any(|dir| {
+            !matches!(
+                std::fs::metadata(dir.join(ENTERPRISE_FLOOR_FILE)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            )
+        }),
+    }
+}
+
+/// Resolves whether strict fail-closed hook mode is active for the default config directory.
+pub fn strict_hook_mode() -> bool {
+    let config_dir = crate::tool_config::default_config_dir();
+    strict_hook_mode_from_dir(config_dir.as_deref())
+}
+
 /// Resolves the active isolation policy along with any verified posture floor.
 pub fn effective_isolation_policy_with_floor() -> Result<EnforcedIsolationPolicy, String> {
     let config_dir = crate::tool_config::default_config_dir();
@@ -261,4 +309,124 @@ pub fn effective_isolation_policy_with_floor() -> Result<EnforcedIsolationPolicy
 /// Resolves the effective isolation policy for spawning new terminals and agent runs.
 pub fn effective_isolation_policy() -> Result<IsolationPolicy, String> {
     Ok(effective_isolation_policy_with_floor()?.policy)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::isolation::policy::IsolationPosture;
+
+    fn sample_enforced(
+        trust_level: FloorTrustLevel,
+        floor: Option<EnterprisePostureFloor>,
+    ) -> EnforcedIsolationPolicy {
+        EnforcedIsolationPolicy {
+            saved_policy: IsolationPolicy::default(),
+            policy: IsolationPolicy::default(),
+            violations: Vec::new(),
+            floor,
+            trust_level,
+            org_id: (trust_level != FloorTrustLevel::None).then(|| "acme".to_owned()),
+        }
+    }
+
+    #[test]
+    fn enterprise_enforced_activates_strict_and_non_degraded_checks() {
+        let none = sample_enforced(FloorTrustLevel::None, None);
+        assert!(!none.is_enterprise_enforced());
+        assert!(!none.requires_non_degraded_launch());
+
+        let advisory = sample_enforced(
+            FloorTrustLevel::LocalAdvisory,
+            Some(EnterprisePostureFloor {
+                min_posture: IsolationPosture::Contained,
+                mandatory_deny_read: vec!["~/.ssh".into()],
+                allowed_domains_cap: vec!["api.anthropic.com".into()],
+                allow_break_glass_devcontainer: false,
+            }),
+        );
+        assert!(!advisory.is_enterprise_enforced());
+        assert!(!advisory.requires_non_degraded_launch());
+
+        let enterprise_empty_caps = sample_enforced(
+            FloorTrustLevel::EnterpriseEnforced,
+            Some(EnterprisePostureFloor {
+                min_posture: IsolationPosture::Contained,
+                mandatory_deny_read: Vec::new(),
+                allowed_domains_cap: Vec::new(),
+                allow_break_glass_devcontainer: false,
+            }),
+        );
+        assert!(enterprise_empty_caps.is_enterprise_enforced());
+        assert!(!enterprise_empty_caps.requires_non_degraded_launch());
+
+        let enterprise_domains = sample_enforced(
+            FloorTrustLevel::EnterpriseEnforced,
+            Some(EnterprisePostureFloor {
+                min_posture: IsolationPosture::Contained,
+                mandatory_deny_read: Vec::new(),
+                allowed_domains_cap: vec!["api.anthropic.com".into()],
+                allow_break_glass_devcontainer: false,
+            }),
+        );
+        assert!(enterprise_domains.requires_non_degraded_launch());
+
+        let enterprise_deny_read = sample_enforced(
+            FloorTrustLevel::EnterpriseEnforced,
+            Some(EnterprisePostureFloor {
+                min_posture: IsolationPosture::Contained,
+                mandatory_deny_read: vec!["~/.aws".into()],
+                allowed_domains_cap: Vec::new(),
+                allow_break_glass_devcontainer: false,
+            }),
+        );
+        assert!(enterprise_deny_read.requires_non_degraded_launch());
+    }
+
+    #[test]
+    fn strict_hook_mode_from_dir_is_false_without_managed_enterprise_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!strict_hook_mode_from_dir(Some(dir.path())));
+    }
+
+    #[test]
+    fn signed_local_advisory_bundle_does_not_activate_strict_hook_mode() {
+        use crate::isolation::policy::SignedEnterpriseFloorBundle;
+        use ed25519_dalek::{Signer as _, SigningKey};
+
+        let dir = tempfile::tempdir().unwrap();
+        let signing_key = SigningKey::from_bytes(&[7u8; 32]);
+        let verifying_key = signing_key.verifying_key();
+        let floor = EnterprisePostureFloor {
+            min_posture: IsolationPosture::Contained,
+            mandatory_deny_read: vec!["~/.ssh".into()],
+            allowed_domains_cap: vec!["api.anthropic.com".into()],
+            allow_break_glass_devcontainer: false,
+        };
+        let mut bundle = SignedEnterpriseFloorBundle {
+            org_id: "acme".into(),
+            floor,
+            issued_at: unix_secs_now().saturating_sub(60),
+            expires_at: unix_secs_now().saturating_add(3600),
+            key_id: "key-1".into(),
+            sig_ed25519_b64: String::new(),
+        };
+        let sig = signing_key.sign(&bundle.signing_bytes());
+        bundle.sig_ed25519_b64 = base64::engine::general_purpose::STANDARD.encode(sig.to_bytes());
+        std::fs::write(
+            dir.path().join(ENTERPRISE_FLOOR_FILE),
+            serde_json::to_string(&bundle).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join(ENTERPRISE_PUBKEY_FILE),
+            base64::engine::general_purpose::STANDARD.encode(verifying_key.to_bytes()),
+        )
+        .unwrap();
+
+        let enforced = effective_isolation_policy_from_dir(Some(dir.path())).unwrap();
+        assert_eq!(enforced.trust_level, FloorTrustLevel::LocalAdvisory);
+        assert!(!enforced.is_enterprise_enforced());
+        assert!(!strict_hook_mode_from_dir(Some(dir.path())));
+    }
 }
