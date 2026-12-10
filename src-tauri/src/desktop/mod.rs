@@ -1883,8 +1883,8 @@ pub fn cmd_exit_app(
     terminals: Option<String>,
     managed: Option<String>,
 ) -> Result<(), String> {
-    let sessions = app.state::<crate::terminal::TerminalSessions>();
-    // Both choices are validated before either is applied, so a refused
+    let _ = &app;
+    // Both choices are validated before either is staged, so a refused
     // request changes nothing.
     let leave_terminals = match terminals.as_deref() {
         None => None,
@@ -1902,14 +1902,13 @@ pub fn cmd_exit_app(
             ))
         }
     };
-    exit::approve(&app, || {
-        if let Some(leave) = leave_terminals {
-            sessions.set_leave_running(leave);
-        }
-        if let Some(choice) = managed_exit {
-            crate::harness::sidecar::set_managed_exit(choice);
-        }
-    });
+    exit::approve(
+        &app,
+        exit::ExitPlan {
+            leave_terminals,
+            managed_exit,
+        },
+    );
     Ok(())
 }
 

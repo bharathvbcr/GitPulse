@@ -1074,6 +1074,11 @@ pub struct TerminalBackendStatus {
     /// running too: the same setting, decided by the installed Manvi. Filled
     /// by `cmd_terminal_backend`, which can ask it off the async runtime.
     pub managed: crate::harness::hosted::ManagedHosting,
+    /// Active cgroup isolation summary on Linux (e.g. delegated cgroup v2 with
+    /// `memory.oom.group=0`, container skip, or unavailable). `None` on
+    /// non-Unix in-process targets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup_isolation: Option<String>,
 }
 
 /// In-process PTY engine owning file descriptors, reader threads, flow control,
@@ -1656,6 +1661,11 @@ impl TerminalSessions {
         self.host.trouble()
     }
 
+    /// Summary of the active cgroup isolation posture for host diagnostics.
+    pub fn host_cgroup_isolation(&self) -> Option<String> {
+        Some(host::cgroup::CgroupSupervisor::detect().summary())
+    }
+
     /// Hosts of an earlier protocol that still run sessions, asked again now
     /// (`HostClient::legacy_rescan`): each with its sessions, or why they
     /// could not be listed. Their ids are their own host's, never this one's.
@@ -1827,6 +1837,10 @@ impl TerminalSessions {
 
     pub fn host_trouble(&self) -> Vec<String> {
         Vec::new()
+    }
+
+    pub fn host_cgroup_isolation(&self) -> Option<String> {
+        None
     }
 
     /// No terminal host here, so no earlier one to list.

@@ -85,6 +85,17 @@ describe("quitQuestion", () => {
 describe("parseBackendStatus", () => {
   it("accepts only the two backends and a list of strings", () => {
     expect(parseBackendStatus({ backend: "host", trouble: ["skew"] })).toEqual({ backend: "host", trouble: ["skew"] });
+    expect(
+      parseBackendStatus({
+        backend: "host",
+        trouble: [],
+        cgroup_isolation: "delegated cgroup v2 (/sys/fs/cgroup/user.slice, memory.oom.group=0)",
+      }),
+    ).toEqual({
+      backend: "host",
+      trouble: [],
+      cgroup_isolation: "delegated cgroup v2 (/sys/fs/cgroup/user.slice, memory.oom.group=0)",
+    });
     for (const bad of [null, [], { backend: "host" }, { backend: "x", trouble: [] }, { backend: "host", trouble: [1] }]) {
       expect(parseBackendStatus(bad)).toBeNull();
     }
