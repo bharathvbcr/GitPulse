@@ -13,6 +13,7 @@
     Minimize2,
     Plus,
     Power,
+    Puzzle,
     RefreshCw,
     SlidersHorizontal,
     Sparkles,
@@ -23,6 +24,7 @@
   } from "@lucide/svelte";
   import { LAYERS } from "../../ui/layers";
   import LauncherIcon from "../LauncherIcon.svelte";
+  import { harnessIconKind } from "../../mavi/harnesses";
   import type { ActiveTrigger, AgentModelOption, SlashCommandItem } from "../../mavi/composerTriggers";
   import { createTriggerComboboxIds } from "../../mavi/triggerCombobox";
 
@@ -89,11 +91,6 @@
     const slash = path.lastIndexOf("/");
     if (slash < 0) return { dir: "", name: path };
     return { dir: path.slice(0, slash + 1), name: path.slice(slash + 1) };
-  }
-
-  function agentIconKind(agent: AgentModelOption["agent"]): "claude" | "codex" | "agy" | "shell" {
-    if (agent === "claude" || agent === "codex" || agent === "agy") return agent;
-    return "shell";
   }
 
   $effect(() => {
@@ -209,6 +206,7 @@
           <div class="px-2.5 py-2 text-meta text-textMuted">No matching agents or models</div>
         {:else}
           {#each agentModels as opt, i (opt.id)}
+            {@const iconKind = harnessIconKind(opt.agent)}
             <button
               type="button"
               id={optionId(i)}
@@ -221,7 +219,11 @@
               onmouseenter={() => onHoverIndex(i)}
               onclick={() => onSelectAgentModel(opt)}
             >
-              <LauncherIcon kind={agentIconKind(opt.agent)} size={13} />
+              {#if iconKind}
+                <LauncherIcon kind={iconKind} size={13} />
+              {:else}
+                <Puzzle size={13} class="text-textMuted shrink-0" aria-hidden="true" />
+              {/if}
               <span class="text-xs font-medium text-textPrimary shrink-0">{opt.label}</span>
               <span
                 class="gp-chip shrink-0"

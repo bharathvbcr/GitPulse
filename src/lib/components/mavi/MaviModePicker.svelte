@@ -55,6 +55,7 @@
   let {
     mode,
     disabled = false,
+    disabledReason = null,
     busy = false,
     place = "below",
     requireBypassAck = false,
@@ -64,6 +65,7 @@
   }: {
     mode: MaviModeId;
     disabled?: boolean;
+    disabledReason?: string | null;
     busy?: boolean;
     place?: "above" | "below";
     requireBypassAck?: boolean;
@@ -87,9 +89,10 @@
   let modes = $derived(maviModesFor(remote));
   let ModeIcon = $derived(MODE_ICONS[modeInfo.id]);
   let isBusy = $derived(busy || submitting);
+  let isDisabled = $derived(disabled || Boolean(disabledReason));
 
   $effect(() => {
-    if (disabled && open) close();
+    if (isDisabled && open) close();
   });
 
   function close() {
@@ -118,7 +121,7 @@
   }
 
   function toggle() {
-    if (disabled || isBusy) return;
+    if (isDisabled || isBusy) return;
     if (open) {
       close();
     } else {
@@ -130,7 +133,7 @@
   }
 
   async function pick(next: MaviModeId) {
-    if (disabled || isBusy) return;
+    if (isDisabled || isBusy) return;
     if (next === mode) {
       close();
       return;
@@ -174,12 +177,12 @@
     type="button"
     bind:this={triggerEl}
     class="gp-chip px-2.5 py-1 text-xs gap-1.5"
-    class:cursor-pointer={!disabled && !isBusy}
+    class:cursor-pointer={!isDisabled && !isBusy}
     data-tone={modeInfo.id === "bypass" ? "danger" : "neutral"}
-    disabled={disabled || isBusy}
+    disabled={isDisabled || isBusy}
     aria-expanded={open}
     aria-haspopup="dialog"
-    title={modeInfo.hint}
+    title={disabledReason || modeInfo.hint}
     data-testid={testId}
     onclick={toggle}
   >

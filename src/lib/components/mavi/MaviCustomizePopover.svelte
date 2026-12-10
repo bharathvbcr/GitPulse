@@ -9,7 +9,6 @@
   import {
     maviPrefs,
     type MaviChatWidth,
-    type MaviDefaultAgent,
     type MaviDensity,
     type MaviMessageStyle,
     type MaviSendKey,
@@ -48,19 +47,26 @@
     { value: "editorial", label: "Editorial" },
   ];
 
-  let defaultAgentOptions: readonly { value: MaviDefaultAgent; label: string }[] = $derived.by(() => {
-    const out: { value: MaviDefaultAgent; label: string }[] = [];
+  let defaultHarnessOptions = $derived.by(() => {
+    const out: { value: string; label: string }[] = maviStore.harnesses.map((h) => ({
+      value: h.id,
+      label: h.available ? h.label : `${h.label} (Unavailable)`,
+    }));
+    // Structured backends the host reports that the harness registry has not
+    // listed yet (for example a newly configured ACP launcher) stay selectable.
     for (const b of maviStore.backends) {
-      if (b.backend === "claude") {
-        out.push({ value: "claude", label: b.label });
-      } else if (b.backend === "codex") {
-        out.push({ value: "codex", label: b.label });
-      } else if (b.backend === "acp" && b.launcher_id) {
-        out.push({ value: `acp:${b.launcher_id}`, label: b.label });
-      }
+      const value =
+        b.backend === "acp" ? (b.launcher_id ? `acp:${b.launcher_id}` : null) : b.backend;
+      if (value && !out.some((o) => o.value === value)) out.push({ value, label: b.label });
     }
-    out.push({ value: "agy", label: "Antigravity" });
     return out;
+  });
+
+  $effect(() => {
+    if (open) {
+      void maviStore.refreshHarnesses();
+      void maviStore.refreshBackends();
+    }
   });
 
   let sendKeyOptions: readonly { value: MaviSendKey; label: string }[] = $derived([
@@ -189,21 +195,22 @@
         <div class="flex flex-col gap-2">
           <span class="text-meta font-medium text-textMuted">Defaults &amp; Behavior</span>
           <div class="flex flex-col gap-2.5">
-            <div class="flex flex-col gap-1.5">
-              <span class="gp-label">Default agent</span>
-              <div class="gp-segmented flex-wrap" data-size="sm" role="group" aria-label="Default agent">
-                {#each defaultAgentOptions as opt (opt.value)}
-                  <button
-                    type="button"
-                    class="gp-seg-btn justify-center"
-                    data-active={maviPrefs.defaultAgent === opt.value}
-                    aria-pressed={maviPrefs.defaultAgent === opt.value}
-                    onclick={() => (maviPrefs.defaultAgent = opt.value)}
-                  >
-                    {opt.label}
-                  </button>
+            <div class="flex items-center justify-between gap-3">
+              <label class="gp-label" for={`mavi-default-agent-${uid}`}>Default agent</label>
+              <select
+                id={`mavi-default-agent-${uid}`}
+                class="gp-select text-xs max-w-44"
+                data-size="sm"
+                aria-label="Default agent"
+                value={maviPrefs.defaultAgent}
+                onchange={(e) => {
+                  maviPrefs.defaultAgent = e.currentTarget.value;
+                }}
+              >
+                {#each defaultHarnessOptions as opt (opt.value)}
+                  <option value={opt.value}>{opt.label}</option>
                 {/each}
-              </div>
+              </select>
             </div>
 
             <div class="flex items-center justify-between gap-3">

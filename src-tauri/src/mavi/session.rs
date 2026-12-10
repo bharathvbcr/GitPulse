@@ -496,7 +496,7 @@ impl Session {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_acp(
         id: String,
-        launcher_id: String,
+        launcher_id: Option<String>,
         target: MaviTarget,
         mode: String,
         model: Option<String>,
@@ -512,7 +512,7 @@ impl Session {
         let (session, msg_tx) = Self::new_backend_session(
             id,
             MaviBackend::Acp,
-            Some(launcher_id),
+            launcher_id,
             target,
             mode.clone(),
             model.clone(),

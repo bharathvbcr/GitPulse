@@ -58,6 +58,7 @@ describe("thread records in storage", () => {
         target: { kind: "ssh", host: "gpu", dir: "~/x" },
         mode: "ask",
         model: null,
+        harnessId: "claude",
         conversationId: null,
         createdAt: 0,
         lastActivityAt: 0,
@@ -126,6 +127,28 @@ describe("thread records in storage", () => {
       { key: "codex-thread", backend: "codex", launcherId: undefined, conversationId: "thr_codex_01abc" },
       { key: "acp-thread", backend: "acp", launcherId: "opencode", conversationId: "acp-session-99" },
     ]);
+  });
+
+  it("preserves harnessId, backend, and launcherId for Codex and custom ACP threads", () => {
+    const storage = new MemoryStorage();
+    writeThreadRecords(storage, [
+      record("codex-1", { harnessId: "codex", backend: "codex", launcherId: null, lastActivityAt: 5 }),
+      record("acp-1", { harnessId: "acp:cursor", backend: "acp", launcherId: "cursor", lastActivityAt: 9 }),
+    ]);
+    const loaded = readThreadRecords(storage);
+    expect(loaded[0]).toMatchObject({
+      key: "acp-1",
+      harnessId: "acp:cursor",
+      backend: "acp",
+      launcherId: "cursor",
+    });
+    expect(loaded[1]).toMatchObject({
+      key: "codex-1",
+      harnessId: "codex",
+      backend: "codex",
+    });
+    // Non-ACP threads carry no launcher id.
+    expect(loaded[1].launcherId ?? null).toBeNull();
   });
 
   it("reads nothing from no storage, an empty key, or text that is not a list", () => {

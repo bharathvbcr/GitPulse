@@ -21,6 +21,7 @@
   import { extractClipboardImageFiles } from "../../mavi/attachments";
   import type { MaviModeId } from "../../mavi/client";
   import type { MaviDefaultAgent } from "../../mavi/prefs.svelte";
+  import { findHarness } from "../../mavi/harnesses";
   import { maviStore } from "../../mavi/store.svelte";
   import type { MaviAttachmentDraft } from "../../mavi/types";
   import {
@@ -57,6 +58,7 @@
     mode = "ask",
     remote = false,
     supportsAttachments = true,
+    modeSwitchDisabledReason = null,
     onChangeMode,
     placeholder = "Ask for a change… / commands · @ files · & agents",
     sendKey = "enter",
@@ -93,6 +95,8 @@
     remote?: boolean;
     /** False when the active backend does not accept file/image attachments. */
     supportsAttachments?: boolean;
+    /** Set when the active harness does not support live mode switching. */
+    modeSwitchDisabledReason?: string | null;
     onChangeMode?: (mode: MaviModeId, acknowledged: boolean) => Promise<void>;
     placeholder?: string;
     sendKey?: "enter" | "mod_enter";
@@ -181,7 +185,13 @@
       agyCatalogState?.status === "ready"
         ? agyCatalogState.catalog.models
         : agyCatalogState?.previous?.models;
-    return buildAgentModelOptions({ claude: claudeModels, codex: codexModels, agy: agyModels, backends: maviStore.backends });
+    return buildAgentModelOptions({
+      claude: claudeModels,
+      codex: codexModels,
+      agy: agyModels,
+      backends: maviStore.backends,
+      harnesses: maviStore.harnesses,
+    });
   });
 
   let slashCommands = $derived(
@@ -261,6 +271,7 @@
   $effect(() => {
     if (activeTrigger?.kind === "&" && !modelsRequested) {
       modelsRequested = true;
+      void maviStore.refreshHarnesses();
       void loadAgentModels("claude");
       void loadAgentModels("codex");
       void loadAgentModels("agy");
@@ -599,15 +610,22 @@
       </div>
     {/if}
     {#if pendingHandoff}
+      {@const handoffHarness = findHarness(pendingHandoff.agent, maviStore.harnesses)}
       <div class="mavi-handoff gp-notice flex items-center gap-2" data-tone="info">
         <span class="text-xs text-textPrimary min-w-0 flex-1 truncate">
-          {pendingHandoff.agent === "agy"
-            ? "Hand off to Antigravity"
-            : pendingHandoff.agent === "codex"
-              ? "New Codex thread"
-              : pendingHandoff.agent.startsWith("acp:")
-                ? `New ${maviStore.backends.find((b) => b.backend === "acp" && b.launcher_id === pendingHandoff.agent.slice(4))?.label ?? pendingHandoff.agent.slice(4)} thread`
-                : "New Claude Code thread"}{pendingHandoff.model ? ` · ${pendingHandoff.model}` : ""}
+          {#if handoffHarness.id === pendingHandoff.agent}
+            {handoffHarness.terminalFallback
+              ? `Hand off to ${handoffHarness.label}`
+              : `New ${handoffHarness.label} thread`}{pendingHandoff.model ? ` · ${pendingHandoff.model}` : ""}
+          {:else}
+            {pendingHandoff.agent === "agy"
+              ? "Hand off to Antigravity"
+              : pendingHandoff.agent === "codex"
+                ? "New Codex thread"
+                : pendingHandoff.agent.startsWith("acp:")
+                  ? `New ${maviStore.backends.find((b) => b.backend === "acp" && b.launcher_id === pendingHandoff.agent.slice(4))?.label ?? pendingHandoff.agent.slice(4)} thread`
+                  : "New Claude Code thread"}{pendingHandoff.model ? ` · ${pendingHandoff.model}` : ""}
+          {/if}
         </span>
         <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => onConfirmHandoff?.()}>Open</button>
         <button
@@ -702,6 +720,7 @@
               requireBypassAck={true}
               {remote}
               {disabled}
+              disabledReason={modeSwitchDisabledReason}
               busy={changingMode}
               testId="mavi-composer-mode-pill"
               onSelect={handleChangeMode}

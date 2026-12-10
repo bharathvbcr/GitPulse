@@ -26,6 +26,7 @@ import { isPermissionMode, type PermissionMode } from "../terminal/agentDefaults
 import { repoStore } from "../stores/repoStore";
 import { maviStore } from "./store.svelte";
 import { maviClient, type MaviModeId } from "./client";
+import { FALLBACK_HARNESSES, harnessForRecord } from "./harnesses";
 import type { ThreadRecord } from "./threads";
 
 /** The host's own bound on live threads (`MAX_LIVE` in src-tauri/src/mavi/mod.rs). */
@@ -51,6 +52,13 @@ export function terminalHolding(
 
 /** Whether "Continue in terminal" can be offered now, and why not when it cannot. */
 export function canContinueInTerminal(record: ThreadRecord): HandoffResult {
+  const harness =
+    typeof maviStore.harnessOf === "function"
+      ? maviStore.harnessOf(record)
+      : harnessForRecord(record, FALLBACK_HARNESSES);
+  if (!harness.capabilities.supportsTerminalHandoff) {
+    return { ok: false, reason: `${harness.label} threads cannot move to a terminal tab.` };
+  }
   if (record.backend && record.backend !== "claude") return { ok: false, reason: "Only Claude Code threads can move to a terminal tab." };
   if (record.target.kind !== "local") return { ok: false, reason: "A thread on an SSH host cannot move to this computer's terminal." };
   if (!record.conversationId) return { ok: false, reason: "The agent has not saved a conversation yet." };

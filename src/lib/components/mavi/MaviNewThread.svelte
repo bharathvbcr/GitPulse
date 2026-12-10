@@ -14,6 +14,7 @@
     Laptop,
     LoaderCircle,
     Paperclip,
+    Puzzle,
     RefreshCw,
     RotateCcw,
     Server,
@@ -21,6 +22,13 @@
     TriangleAlert,
   } from "@lucide/svelte";
   import { MAVI_SSH_MODES, maviClient, type MaviModeId, type Probe } from "../../mavi/client";
+  import {
+    findHarness,
+    harnessCapabilitySummary,
+    harnessCapabilityTags,
+    harnessIconKind,
+    modelCatalogLauncherFor,
+  } from "../../mavi/harnesses";
   import { maviStore } from "../../mavi/store.svelte";
   import { maviPrefs, type MaviDefaultAgent } from "../../mavi/prefs.svelte";
   import {
@@ -104,73 +112,82 @@
       return "ask";
     }
   }
-  function seededModelFor(kind: MaviDefaultAgent): string {
-    if (kind !== "claude" && kind !== "agy") return "";
+  function seededModelFor(id: string): string {
+    const launcher = modelCatalogLauncherFor(findHarness(id, maviStore.harnesses));
+    if (!launcher) return "";
     try {
-      return modelChoiceOf(agentDefaults().defaults, kind).model ?? "";
+      return modelChoiceOf(agentDefaults().defaults, launcher).model ?? "";
     } catch {
       return "";
     }
   }
 
   let defaultClaudeModel = $derived(modelChoiceOf($agentDefaultsStore.defaults, "claude").model ?? "");
+  let defaultCodexModel = $derived(modelChoiceOf($agentDefaultsStore.defaults, "codex").model ?? "");
   let defaultAgyModel = $derived(modelChoiceOf($agentDefaultsStore.defaults, "agy").model ?? "");
 
   let agentChosen = false;
-  let agent = $state<MaviDefaultAgent>(untrack(() => initialAgent ?? maviPrefs.defaultAgent));
+  let harnessId = $state<MaviDefaultAgent>(untrack(() => initialAgent ?? maviPrefs.defaultAgent));
+  let activeHarness = $derived(findHarness(harnessId, maviStore.harnesses));
+  let isTerminalFallback = $derived(activeHarness.terminalFallback);
+  /** The chosen agent id; the registry descriptor may still be loading for a custom ACP profile. */
+  let agent = $derived<MaviDefaultAgent>(harnessId);
+  let harnessKnown = $derived(activeHarness.id === harnessId);
+
   $effect(() => {
     const pref = maviPrefs.defaultAgent;
     if (!initialAgent && !agentChosen) {
-      agent = pref;
-      if (pref === "agy" && untrack(() => where) === "ssh") where = "local";
+      harnessId = pref;
+      const next = findHarness(pref, maviStore.harnesses);
+      if (!next.capabilities.supportsSsh && untrack(() => where) === "ssh") where = "local";
     }
   });
 
-  let isStructuredAgent = $derived(agent !== "agy");
+  $effect(() => {
+    if (!supportsSsh && untrack(() => where) === "ssh") {
+      where = "local";
+    }
+  });
+
+  let isStructuredAgent = $derived(!isTerminalFallback);
   let selectedBackend = $derived<MaviBackend>(
-    agent === "codex" ? "codex" : agent.startsWith("acp:") ? "acp" : "claude",
+    harnessKnown
+      ? activeHarness.backend
+      : agent === "codex"
+        ? "codex"
+        : agent === "agy" || agent.startsWith("acp:")
+          ? "acp"
+          : "claude",
   );
-  let selectedLauncherId = $derived<string | null>(agent.startsWith("acp:") ? agent.slice(4) : null);
+  let selectedLauncherId = $derived<string | null>(
+    harnessKnown ? activeHarness.launcherId : agent.startsWith("acp:") ? agent.slice(4) : null,
+  );
   let selectedCapabilities = $derived(
-    isStructuredAgent ? (maviStore.capabilitiesFor(selectedBackend, selectedLauncherId) ?? null) : null,
+    isStructuredAgent && !(selectedBackend === "acp" && !selectedLauncherId)
+      ? (maviStore.capabilitiesFor(selectedBackend, selectedLauncherId) ?? null)
+      : null,
   );
   let selectedAgentLabel = $derived(
-    agent === "agy"
-      ? "Antigravity"
+    harnessKnown
+      ? activeHarness.label
       : (selectedCapabilities?.label ??
           (agent === "codex" ? "Codex" : agent.startsWith("acp:") ? agent.slice(4) : "Claude Code")),
   );
-  let agentIconKind = $derived<"claude" | "codex" | "agy" | "shell">(
-    agent === "claude" || agent === "codex" || agent === "agy" ? agent : "shell",
+  let supportsSsh = $derived(
+    isStructuredAgent &&
+      (harnessKnown ? activeHarness.capabilities.supportsSsh : true) &&
+      (selectedCapabilities?.supports_ssh ?? true),
   );
-  let supportsSsh = $derived(isStructuredAgent && (selectedCapabilities?.supports_ssh ?? true));
-  let supportsAttachments = $derived(agent === "agy" ? true : (selectedCapabilities?.supports_attachments ?? true));
-  let agentChoices = $derived.by(() => {
-    const out: {
-      value: MaviDefaultAgent;
-      label: string;
-      icon: "claude" | "codex" | "agy" | "shell";
-      installed: boolean;
-      badge?: string;
-    }[] = [];
-    for (const b of maviStore.backends) {
-      if (b.backend === "claude") {
-        out.push({ value: "claude", label: b.label, icon: "claude", installed: b.installed });
-      } else if (b.backend === "codex") {
-        out.push({ value: "codex", label: b.label, icon: "codex", installed: b.installed });
-      } else if (b.backend === "acp" && b.launcher_id) {
-        out.push({
-          value: `acp:${b.launcher_id}`,
-          label: b.label,
-          icon: "shell",
-          installed: b.installed,
-          badge: "ACP",
-        });
-      }
-    }
-    out.push({ value: "agy", label: "Antigravity", icon: "agy", installed: true, badge: "Terminal" });
-    return out;
-  });
+  let supportsAttachments = $derived(
+    isTerminalFallback ? true : (selectedCapabilities?.supports_attachments ?? true),
+  );
+  /**
+   * A harness not installed on this computer can still run over SSH when it
+   * supports SSH (the remote host may have it), so it stays selectable.
+   */
+  function harnessSelectable(item: { available: boolean; capabilities: { supportsSsh: boolean } }): boolean {
+    return item.available || item.capabilities.supportsSsh;
+  }
 
   let where = $state<"local" | "ssh">("local");
   let host = $state("");
@@ -212,7 +229,10 @@
 
   function togglePopover(kind: Exclude<ToolbarPopover, null>) {
     openPopover = openPopover === kind ? null : kind;
-    if (openPopover === "agent") ensureAgentCatalogs();
+    if (openPopover === "agent") {
+      void maviStore.refreshHarnesses();
+      ensureAgentCatalogs();
+    }
   }
 
   // Trigger menu state (`/`, `@`, `&`)
@@ -277,8 +297,15 @@
       codexCatalogState?.status === "loading" ||
       agyCatalogState?.status === "loading",
   );
+  let activeCatalogLauncher = $derived(modelCatalogLauncherFor(activeHarness));
   let activeCatalogState = $derived(
-    agent === "claude" ? claudeCatalogState : agent === "agy" ? agyCatalogState : undefined,
+    activeCatalogLauncher === "claude"
+      ? claudeCatalogState
+      : activeCatalogLauncher === "codex"
+        ? codexCatalogState
+        : activeCatalogLauncher === "agy"
+          ? agyCatalogState
+          : undefined,
   );
   let activeCatalogLoading = $derived(activeCatalogState?.status === "loading");
   let activeCatalogError = $derived(
@@ -314,6 +341,7 @@
       codex: codexCatalogModels,
       agy: agyCatalogModels,
       backends: maviStore.backends,
+      harnesses: maviStore.harnesses,
     }),
   );
   let matchedAgentModels = $derived(
@@ -341,7 +369,7 @@
   );
 
   let pickerModelsForActiveAgent = $derived(
-    allAgentModels.filter((opt) => opt.agent === agent && !opt.isAgentDefault),
+    allAgentModels.filter((opt) => opt.agent === activeHarness.id && !opt.isAgentDefault),
   );
 
   const dispatch = createDispatchController({
@@ -383,6 +411,7 @@
 
   onMount(() => {
     void maviStore.refreshBackends();
+    void maviStore.refreshHarnesses();
     void maviClient.sshHosts().then((list) => (hosts = list)).catch(() => (hosts = []));
     void dispatch.refresh();
     if (message) fit();
@@ -392,20 +421,29 @@
   });
 
   let defaultForAgent = $derived(
-    agent === "claude" ? defaultClaudeModel : agent === "agy" ? defaultAgyModel : "",
+    activeHarness.id === "claude"
+      ? defaultClaudeModel
+      : activeHarness.id === "codex"
+        ? defaultCodexModel
+        : activeHarness.id === "agy"
+          ? defaultAgyModel
+          : "",
   );
   let modelOverridden = $derived(model.trim() !== defaultForAgent);
-  let agyModelDiffersFromDefault = $derived(agent === "agy" && model.trim() !== defaultAgyModel);
+  let agyModelDiffersFromDefault = $derived(
+    isTerminalFallback && activeHarness.id === "agy" && model.trim() !== defaultAgyModel,
+  );
   let agyHasInMemoryImage = $derived(
-    agent === "agy" && attachments.some((a) => a.kind === "image" && !a.path),
+    isTerminalFallback && activeHarness.id === "agy" && attachments.some((a) => a.kind === "image" && !a.path),
   );
   let sendKeyLabel = $derived(
     maviPrefs.sendKey === "enter" ? "↵" : shortcutTextLabel("⌘↵", $hostPlatform.os),
   );
   let probeOk = $derived(probe?.kind === "ok" || probe?.kind === "not_a_repo");
   let ready = $derived(
-    (message.trim().length > 0 || attachments.length > 0) &&
-      (agent === "agy"
+    (activeHarness.available || (where === "ssh" && supportsSsh)) &&
+      (message.trim().length > 0 || attachments.length > 0) &&
+      (isTerminalFallback
         ? Boolean(dispatch.selectedRepoPath) && !dispatch.blockReason
         : (mode !== "bypass" || acknowledged) &&
           (where === "local"
@@ -475,10 +513,13 @@
 
   async function selectAgentModel(opt: AgentModelOption) {
     agentChosen = true;
-    agent = opt.agent;
-    model = opt.model ?? (opt.agent === "claude" ? defaultClaudeModel : opt.agent === "agy" ? defaultAgyModel : "");
-    if (opt.agent === "agy") {
+    harnessId = opt.agent;
+    const next = findHarness(opt.agent, maviStore.harnesses);
+    model = opt.model ?? seededModelFor(next.id);
+    if (!next.capabilities.supportsSsh || next.terminalFallback) {
       where = "local";
+    }
+    if (next.terminalFallback) {
       acknowledged = false;
     }
     await applyReplacement("");
@@ -510,13 +551,16 @@
     promptEl?.focus();
   }
 
-  function switchAgent(nextAgent: MaviDefaultAgent) {
-    if (agent === nextAgent) return;
+  function switchHarness(nextId: MaviDefaultAgent) {
+    if (harnessId === nextId) return;
+    const next = findHarness(nextId, maviStore.harnesses);
     agentChosen = true;
-    agent = nextAgent;
-    model = nextAgent === "claude" ? defaultClaudeModel : nextAgent === "agy" ? defaultAgyModel : "";
-    if (nextAgent === "agy") {
+    harnessId = nextId;
+    model = seededModelFor(next.id);
+    if (!next.capabilities.supportsSsh || next.terminalFallback) {
       where = "local";
+    }
+    if (next.terminalFallback) {
       acknowledged = false;
     }
   }
@@ -708,7 +752,7 @@
     error = null;
     try {
       const finalMessage = message.trim();
-      if (agent === "agy") {
+      if (isTerminalFallback) {
         const repoPath = await resolveLocalRepoPath();
         if (!repoPath) return;
         if (agyModelDiffersFromDefault && applyAgyModelAsDefault) {
@@ -739,9 +783,10 @@
           where === "local"
             ? { kind: "local", repoPath: repoPath! }
             : { kind: "ssh", host: host.trim(), dir: dir.trim() },
+        harnessId: harnessId,
         backend: selectedBackend,
         launcherId: selectedLauncherId,
-        launcherLabel: selectedCapabilities?.label,
+        launcherLabel: selectedCapabilities?.label ?? (selectedBackend === "acp" ? selectedAgentLabel : undefined),
         mode,
         acknowledged: mode === "bypass" ? acknowledged : false,
         model: model.trim() || undefined,
@@ -885,19 +930,23 @@
 
     <div class="mavi-hero-bar flex flex-wrap items-center justify-between gap-2 pt-2">
       <div class="flex flex-wrap items-center gap-1.5 min-w-0">
-        <!-- Agent & Model pill -->
+        <!-- Harness & Model pill -->
         <div class="relative" data-mavi-start-pop={`${uid}-agent`}>
           <button
             type="button"
             bind:this={agentTriggerEl}
             class="gp-chip cursor-pointer px-2.5 py-1 text-xs gap-1.5"
-            data-tone="neutral"
+            data-tone={activeHarness.available ? "neutral" : "warn"}
             aria-expanded={openPopover === "agent"}
             aria-haspopup="dialog"
             data-testid="mavi-start-agent-pill"
             onclick={() => togglePopover("agent")}
           >
-            <LauncherIcon kind={agentIconKind} size={13} />
+            {#if harnessIconKind(agent)}
+              <LauncherIcon kind={harnessIconKind(agent)!} size={13} />
+            {:else}
+              <Puzzle size={13} class="text-textMuted shrink-0" aria-hidden="true" />
+            {/if}
             <span class="font-medium text-textPrimary">{selectedAgentLabel}</span>
             <span class="text-textMuted font-mono truncate">{model.trim() || "Default"}</span>
             <ChevronDown size={11} class="text-textMuted" aria-hidden="true" />
@@ -909,124 +958,169 @@
             align="start"
             inside={`[data-mavi-start-pop="${uid}-agent"]`}
             label="Agent and model"
-            widthClass="w-72"
-            maxHeight="min(72vh, 26rem)"
+            widthClass=""
+            panelClass="mavi-harness-drawer"
+            testId="mavi-harness-drawer"
             onDismiss={() => {
               if (openPopover === "agent") openPopover = null;
             }}
           >
-            <div class="p-2.5 flex flex-col gap-2.5">
-                <div class="flex flex-col gap-0.5" role="group" aria-label="Agent">
-                  {#each agentChoices as choice (choice.value)}
+              <div class="mavi-harness-grid">
+                <!-- Left column: registered harnesses -->
+                <div class="mavi-harness-col flex flex-col gap-1.5" role="listbox" aria-label="Agents">
+                  <span class="gp-label px-1.5 pt-0.5">Agents</span>
+                  <div class="flex flex-col gap-1 overflow-y-auto flex-1 min-h-0">
+                    {#each maviStore.harnesses as item (item.id)}
+                      {@const itemIcon = harnessIconKind(item.id)}
+                      {@const selected = agent === item.id}
+                      {@const tags = harnessCapabilityTags(item)}
+                      <button
+                        type="button"
+                        role="option"
+                        aria-selected={selected}
+                        disabled={!harnessSelectable(item)}
+                        data-testid={`mavi-harness-option-${item.id}`}
+                        class="mavi-harness-row rounded-lg text-left flex flex-col gap-1 px-2.5 py-2"
+                        class:mavi-harness-row-active={selected}
+                        class:opacity-55={!item.available}
+                        title={item.availabilityNote ?? item.label}
+                        onclick={() => switchHarness(item.id)}
+                      >
+                        <div class="flex items-center gap-2 min-w-0">
+                          {#if itemIcon}
+                            <LauncherIcon kind={itemIcon} size={14} />
+                          {:else}
+                            <Puzzle size={14} class="text-textMuted shrink-0" aria-hidden="true" />
+                          {/if}
+                          <span class="text-xs font-medium text-textPrimary truncate flex-1">{item.label}</span>
+                          {#if selected}
+                            <Check size={12} class="text-accent shrink-0" aria-hidden="true" />
+                          {/if}
+                        </div>
+                        <div class="flex flex-wrap items-center gap-1 pl-5">
+                          {#if !item.available}
+                            <span class="mavi-cap-tag mavi-cap-tag-muted">Unavailable</span>
+                            {#if item.capabilities.supportsSsh}
+                              <span
+                                class="mavi-cap-tag"
+                                title="Not detected in local PATH; still available on remote SSH hosts"
+                              >
+                                SSH only
+                              </span>
+                            {/if}
+                          {:else}
+                            {#each tags as tag (tag)}
+                              <span
+                                class="mavi-cap-tag"
+                                class:mavi-cap-tag-accent={tag === "ACP"}
+                                class:mavi-cap-tag-warn={tag === "Terminal fallback"}
+                              >
+                                {tag}
+                              </span>
+                            {/each}
+                          {/if}
+                        </div>
+                      </button>
+                    {/each}
+                  </div>
+                </div>
+
+                <!-- Right column: models for active harness -->
+                <div class="mavi-model-col flex flex-col gap-2 min-w-0">
+                  <div class="flex items-center justify-between gap-2 px-1">
+                    <span class="gp-label truncate">Models · {activeHarness.label}</span>
+                    {#if activeHarness.capabilities.supportsModelCatalog && activeCatalogLauncher}
+                      <button
+                        type="button"
+                        class="gp-btn shrink-0"
+                        data-variant="ghost"
+                        data-size="sm"
+                        disabled={activeCatalogLoading}
+                        aria-label="Refresh models"
+                        title="Refresh model list"
+                        onclick={() => void loadAgentModels(activeCatalogLauncher, true)}
+                      >
+                        <RefreshCw size={11} class={activeCatalogLoading ? "animate-spin" : ""} aria-hidden="true" />
+                        <span>Refresh</span>
+                      </button>
+                    {/if}
+                  </div>
+
+                  <div class="flex flex-col gap-0.5 max-h-48 overflow-y-auto flex-1 min-h-0">
                     <button
                       type="button"
                       class="gp-menu-item justify-between"
-                      class:bg-surfaceHover={agent === choice.value}
-                      aria-pressed={agent === choice.value}
-                      onclick={() => switchAgent(choice.value)}
-                    >
-                      <span class="inline-flex items-center gap-1.5 min-w-0">
-                        <LauncherIcon kind={choice.icon} size={12} />
-                        <span class="text-xs font-medium text-textPrimary truncate">{choice.label}</span>
-                        {#if choice.badge}
-                          <span class="gp-chip text-micro" data-kind="label" data-tone="neutral">{choice.badge}</span>
-                        {/if}
-                        {#if !choice.installed}
-                          <span class="text-micro text-textMuted" title="Not detected in local PATH; still available on remote SSH hosts">· SSH only</span>
-                        {/if}
-                      </span>
-                      {#if agent === choice.value}<Check size={12} class="text-accent shrink-0" aria-hidden="true" />{/if}
-                    </button>
-                  {/each}
-                </div>
-
-                {#if agent === "claude" || agent === "agy"}
-                <div class="flex items-center justify-between gap-2 px-1">
-                  <span class="gp-label">Models</span>
-                  <button
-                    type="button"
-                    class="gp-btn"
-                    data-variant="ghost"
-                    data-size="sm"
-                    disabled={activeCatalogLoading}
-                    aria-label="Refresh models"
-                    title="Refresh model list"
-                    onclick={() => void loadAgentModels(agent, true)}
-                  >
-                    <RefreshCw size={11} class={activeCatalogLoading ? "animate-spin" : ""} aria-hidden="true" />
-                    <span>Refresh</span>
-                  </button>
-                </div>
-                {:else}
-                <div class="flex items-center justify-between gap-2 px-1">
-                  <span class="gp-label">Model</span>
-                </div>
-                {/if}
-
-                <div class="flex flex-col gap-0.5 max-h-48 overflow-y-auto">
-                  <button
-                    type="button"
-                    class="gp-menu-item justify-between"
-                    class:bg-surfaceHover={!model.trim()}
-                    onclick={() => {
-                      agentChosen = true;
-                      model = "";
-                      openPopover = null;
-                    }}
-                  >
-                    <span class="text-xs text-textPrimary">Default</span>
-                    {#if !model.trim()}<Check size={12} class="text-accent shrink-0" aria-hidden="true" />{/if}
-                  </button>
-
-                  {#if activeCatalogLoading && pickerModelsForActiveAgent.length === 0}
-                    <div class="flex items-center gap-1.5 px-2.5 py-1.5 text-micro text-textMuted">
-                      <LoaderCircle size={11} class="animate-spin shrink-0" aria-hidden="true" />
-                      <span>Loading models…</span>
-                    </div>
-                  {:else if activeCatalogError && pickerModelsForActiveAgent.length === 0}
-                    <p class="px-2.5 py-1.5 text-micro text-warn leading-snug">{activeCatalogError}</p>
-                  {:else if pickerModelsForActiveAgent.length === 0}
-                    <p class="px-2.5 py-1.5 text-micro text-textMuted">No models listed.</p>
-                  {/if}
-
-                  {#each pickerModelsForActiveAgent as opt (opt.id)}
-                    <button
-                      type="button"
-                      class="gp-menu-item justify-between"
-                      class:bg-surfaceHover={model.trim() === opt.model}
+                      class:bg-surfaceHover={!model.trim()}
                       onclick={() => {
                         agentChosen = true;
-                        model = opt.model ?? "";
+                        model = "";
                         openPopover = null;
                       }}
                     >
-                      <span class="min-w-0 flex-1 truncate text-xs font-mono text-textPrimary">{opt.label}</span>
-                      {#if model.trim() === opt.model}<Check size={12} class="text-accent shrink-0" aria-hidden="true" />{/if}
+                      <span class="text-xs text-textPrimary">Default</span>
+                      {#if !model.trim()}<Check size={12} class="text-accent shrink-0" aria-hidden="true" />{/if}
                     </button>
-                  {/each}
-                </div>
 
-                <div class="flex items-center gap-1.5">
-                  <input
-                    class="gp-field font-mono flex-1 min-w-0"
-                    data-size="sm"
-                    bind:value={model}
-                    placeholder="Custom model id…"
-                    aria-label="Custom model id"
-                    spellcheck="false"
-                  />
-                  {#if modelOverridden}
-                    <button
-                      type="button"
-                      class="gp-icon-btn shrink-0"
+                    {#if activeHarness.capabilities.supportsModelCatalog}
+                      {#if activeCatalogLoading && pickerModelsForActiveAgent.length === 0}
+                        <div class="flex items-center gap-1.5 px-2.5 py-1.5 text-micro text-textMuted">
+                          <LoaderCircle size={11} class="animate-spin shrink-0" aria-hidden="true" />
+                          <span>Loading models…</span>
+                        </div>
+                      {:else if activeCatalogError && pickerModelsForActiveAgent.length === 0}
+                        <p class="px-2.5 py-1.5 text-micro text-warn leading-snug">{activeCatalogError}</p>
+                      {:else if pickerModelsForActiveAgent.length === 0}
+                        <p class="px-2.5 py-1.5 text-micro text-textMuted">No models listed.</p>
+                      {/if}
+
+                      {#each pickerModelsForActiveAgent as opt (opt.id)}
+                        <button
+                          type="button"
+                          class="gp-menu-item justify-between"
+                          class:bg-surfaceHover={model.trim() === opt.model}
+                          onclick={() => {
+                            agentChosen = true;
+                            model = opt.model ?? "";
+                            openPopover = null;
+                          }}
+                        >
+                          <span class="min-w-0 flex-1 truncate text-xs font-mono text-textPrimary">{opt.label}</span>
+                          {#if model.trim() === opt.model}<Check size={12} class="text-accent shrink-0" aria-hidden="true" />{/if}
+                        </button>
+                      {/each}
+                    {:else}
+                      <p class="px-2.5 py-1.5 text-micro text-textMuted leading-snug">
+                        This agent uses its configured default model unless you enter a custom model id below.
+                      </p>
+                    {/if}
+                  </div>
+
+                  <div class="flex items-center gap-1.5">
+                    <input
+                      class="gp-field font-mono flex-1 min-w-0"
                       data-size="sm"
-                      title="Reset to default model"
-                      aria-label="Reset to default model"
-                      onclick={() => (model = defaultForAgent)}
-                    >
-                      <RotateCcw size={11} aria-hidden="true" />
-                    </button>
-                  {/if}
+                      bind:value={model}
+                      placeholder="Custom model id…"
+                      aria-label="Custom model id"
+                      spellcheck="false"
+                    />
+                    {#if modelOverridden}
+                      <button
+                        type="button"
+                        class="gp-icon-btn shrink-0"
+                        data-size="sm"
+                        title="Reset to default model"
+                        aria-label="Reset to default model"
+                        onclick={() => (model = defaultForAgent)}
+                      >
+                        <RotateCcw size={11} aria-hidden="true" />
+                      </button>
+                    {/if}
+                  </div>
+
+                  <p class="mavi-cap-footer text-micro text-textMuted leading-snug pt-1.5">
+                    {harnessCapabilitySummary(activeHarness)}
+                  </p>
                 </div>
             </div>
           </MaviPopoverDialog>
@@ -1044,7 +1138,7 @@
             data-testid="mavi-start-target-pill"
             onclick={() => togglePopover("target")}
           >
-            {#if where === "ssh" && isStructuredAgent}
+            {#if where === "ssh" && supportsSsh}
               <Server size={12} class="text-textMuted" aria-hidden="true" />
               <span class="text-textPrimary truncate max-w-36">{host.trim() || "SSH host"}</span>
             {:else}
@@ -1091,7 +1185,7 @@
                     data-active={where === "ssh"}
                     aria-pressed={where === "ssh"}
                     disabled={!supportsSsh}
-                    title={agent === "agy" ? "Antigravity sessions run locally in the terminal dock" : `Run ${selectedAgentLabel} on an SSH host`}
+                    title={supportsSsh ? `Run ${selectedAgentLabel} on an SSH host` : isTerminalFallback ? `${selectedAgentLabel} sessions run locally in the terminal dock` : `${selectedAgentLabel} runs locally only`}
                     onclick={chooseSsh}
                   >
                     <Server size={12} aria-hidden="true" />
@@ -1297,7 +1391,13 @@
     <p class="gp-notice gp-notice-error text-meta w-full mx-0" role="alert">{error}</p>
   {/if}
 
-  {#if where === "ssh" && isStructuredAgent}
+  {#if !activeHarness.available && !(where === "ssh" && supportsSsh)}
+    <p class="gp-notice text-meta w-full mx-0" data-tone="warn" role="status">
+      {activeHarness.label} is unavailable: {activeHarness.availabilityNote ?? "CLI not found on PATH."}
+    </p>
+  {/if}
+
+  {#if where === "ssh" && supportsSsh}
     <div class="mavi-ssh gp-card w-full flex flex-col gap-2.5 px-3.5 py-3 rounded-xl">
       <div class="flex items-center justify-between gap-2">
         <span class="text-xs font-medium text-textPrimary flex items-center gap-1.5">
@@ -1349,7 +1449,7 @@
     </div>
   {/if}
 
-  {#if agent === "agy"}
+  {#if isTerminalFallback}
     <div class="w-full flex flex-col items-center gap-2">
       {#if agyHasInMemoryImage}
         <p class="gp-notice text-meta w-full mx-0" data-tone="warn" role="status">
@@ -1358,7 +1458,7 @@
       {/if}
       <p class="text-meta text-textMuted flex items-center gap-1.5">
         <LauncherIcon kind="agy" size={12} />
-        <span>Starts an Antigravity session in the terminal dock</span>
+        <span>{activeHarness.availabilityNote ?? "Starts an Antigravity session in the terminal dock"}</span>
       </p>
       {#if agyModelDiffersFromDefault}
         <div class="w-full rounded-xl bg-background/50 px-3 py-2 flex flex-col gap-1.5">
@@ -1390,7 +1490,7 @@
     </div>
   {/if}
 
-  {#if dispatch.targetOccupancy.busy && !newWorktree && (where === "local" || agent === "agy")}
+  {#if dispatch.targetOccupancy.busy && !newWorktree && (where === "local" || isTerminalFallback)}
     <div class="gp-notice text-meta w-full mx-0" data-tone="warn" role="status">
       {dispatch.targetOccupancy.reason} Switch to an idle worktree or create a new worktree to keep changes isolated.
     </div>
@@ -1438,6 +1538,78 @@
   .mavi-hero-input::placeholder {
     color: rgb(var(--c-text-faint));
     -webkit-text-fill-color: rgb(var(--c-text-faint));
+  }
+  /* The drawer panel is rendered by MaviPopoverDialog, outside this component's scope. */
+  :global(.mavi-harness-drawer) {
+    width: min(33.75rem, calc(100vw - 24px));
+    padding: 0;
+    overflow: hidden;
+  }
+  .mavi-harness-grid {
+    display: grid;
+    grid-template-columns: minmax(12rem, 15rem) minmax(0, 1fr);
+    max-height: min(72vh, 25rem);
+  }
+  .mavi-harness-col {
+    padding: 10px;
+    border-right: 1px solid var(--gp-edge-soft);
+    background: rgb(var(--c-background) / 0.35);
+    min-height: 0;
+  }
+  .mavi-model-col {
+    padding: 10px;
+    min-height: 0;
+  }
+  .mavi-harness-row {
+    border: 1px solid transparent;
+    transition: background-color var(--gp-dur-fast) var(--gp-ease-effect), border-color var(--gp-dur-fast) var(--gp-ease-effect);
+    cursor: pointer;
+  }
+  .mavi-harness-row:hover:not(:disabled) {
+    background: rgb(var(--c-surface-hover) / 0.75);
+  }
+  .mavi-harness-row:disabled {
+    cursor: not-allowed;
+  }
+  .mavi-harness-row-active {
+    background: rgb(var(--c-surface-hover) / 0.9);
+    border-color: rgb(var(--c-accent) / 0.35);
+  }
+  .mavi-cap-tag {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 6px;
+    border-radius: var(--gp-r-sm);
+    font-size: var(--text-micro);
+    line-height: 1.35;
+    color: rgb(var(--c-text-muted));
+    background: rgb(var(--c-surface) / 0.85);
+    border: 1px solid var(--gp-edge-soft);
+  }
+  .mavi-cap-tag-accent {
+    color: rgb(var(--c-accent));
+    border-color: rgb(var(--c-accent) / 0.35);
+    background: rgb(var(--c-accent) / 0.1);
+  }
+  .mavi-cap-tag-warn {
+    color: rgb(var(--c-warn));
+    border-color: rgb(var(--c-warn) / 0.35);
+    background: rgb(var(--c-warn) / 0.1);
+  }
+  .mavi-cap-tag-muted {
+    color: rgb(var(--c-text-faint));
+  }
+  .mavi-cap-footer {
+    border-top: 1px solid var(--gp-edge-soft);
+  }
+  @media (max-width: 560px) {
+    .mavi-harness-grid {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .mavi-harness-col {
+      border-right: 0;
+      border-bottom: 1px solid var(--gp-edge-soft);
+    }
   }
   .mavi-ssh {
     container-type: inline-size;

@@ -22,12 +22,15 @@ export const MAVI_CHANGES_WIDTH_BOUNDS = {
 
 export const MAVI_RESIZE_STEP = 16;
 
+import { isValidHarnessId } from "./harnesses";
+
 export type MaviChatWidth = "compact" | "standard" | "wide" | "full";
 export type MaviDensity = "compact" | "comfortable" | "spacious";
 export type MaviTextSize = "sm" | "md" | "lg";
 export type MaviSendKey = "enter" | "mod_enter";
 export type MaviMessageStyle = "bubbles" | "editorial";
-export type MaviDefaultAgent = "claude" | "codex" | "agy" | `acp:${string}`;
+/** A registry harness id: `claude`, `codex`, `agy`, or `acp:<launcher id>`. */
+export type MaviDefaultAgent = string;
 export type MaviSummaryEngine = "claude" | "ai";
 
 export interface MaviPrefs {
@@ -134,7 +137,8 @@ function isMessageStyle(value: unknown): value is MaviMessageStyle {
 }
 
 function isDefaultAgent(value: unknown): value is MaviDefaultAgent {
-  if (value === "claude" || value === "codex" || value === "agy") return true;
+  if (isValidHarnessId(value)) return true;
+  // Custom launcher ids from tools.json may also carry uppercase letters or dots.
   return typeof value === "string" && /^acp:[a-zA-Z0-9._-]{1,64}$/.test(value);
 }
 

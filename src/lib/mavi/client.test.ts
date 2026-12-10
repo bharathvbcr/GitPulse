@@ -53,6 +53,7 @@ describe("maviClient", () => {
     await maviClient.sshProbe("gpu", "~/x", "acp", "opencode");
     await maviClient.backends();
     await maviClient.conversationCheck("/r", "c");
+    await maviClient.harnesses();
     expect(calls.invoke).toEqual([
       ["cmd_mavi_start", { request }],
       ["cmd_mavi_send", { id: "s", text: "hi" }],
@@ -81,6 +82,7 @@ describe("maviClient", () => {
       ["cmd_mavi_ssh_probe", { host: "gpu", dir: "~/x", backend: "acp", launcherId: "opencode" }],
       ["cmd_mavi_backends", undefined],
       ["cmd_mavi_conversation_check", { repoPath: "/r", conversationId: "c" }],
+      ["cmd_mavi_harnesses", undefined],
     ]);
   });
 

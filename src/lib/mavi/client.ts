@@ -5,6 +5,7 @@
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke } from "../ipc/invoke";
 import type {
+  HarnessDescriptor,
   MaviAttachmentInfo,
   MaviAttachmentInput,
   MaviBackend,
@@ -61,16 +62,19 @@ export interface StartRequest {
   resume?: string;
   /** The page's `ThreadRecord.key`: names the thread that owns terminal tabs its agent starts. */
   threadKey?: string;
+  /** Registry harness id (`claude`, `codex`, `agy`, or `acp:<id>`). */
+  harnessId?: string;
   /** Backend runtime (`claude` default, `codex`, or `acp`). */
   backend?: MaviBackend;
   /** Custom BYO ACP launcher profile id in `tools.json` when `backend === "acp"`. */
-  launcherId?: string;
+  launcherId?: string | null;
 }
 
 export type Probe = MaviProbe;
 
 export const maviClient = {
   start: (request: StartRequest) => invoke<MaviSummary>("cmd_mavi_start", { request }),
+  harnesses: () => invoke<HarnessDescriptor[]>("cmd_mavi_harnesses"),
   send: (id: string, text: string, attachments?: readonly MaviAttachmentInput[]) =>
     invoke<number>("cmd_mavi_send", attachments?.length ? { id, text, attachments } : { id, text }),
   pickFiles: (defaultDir?: string | null) =>

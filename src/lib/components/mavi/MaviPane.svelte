@@ -30,6 +30,7 @@
     PanelRightOpen,
     Paperclip,
     Play,
+    Puzzle,
     RotateCcw,
     Server,
     Sparkles,
@@ -45,6 +46,7 @@
   import { toastStore } from "../../stores/toastStore";
   import { MAX_MAVI_PANES, maviStore } from "../../mavi/store.svelte";
   import { maviClient, type MaviModeId } from "../../mavi/client";
+  import { harnessIconKind } from "../../mavi/harnesses";
   import {
     MAX_MAVI_ATTACHMENTS,
     attachmentDraftFromInfo,
@@ -73,6 +75,7 @@
   import MaviSharedContextBar from "./MaviSharedContextBar.svelte";
   import MaviRateLimitBar from "./MaviRateLimitBar.svelte";
   import Checkbox from "../Checkbox.svelte";
+  import LauncherIcon from "../LauncherIcon.svelte";
 
   let {
     paneId,
@@ -450,6 +453,13 @@
   }
 
   let record = $derived(threadKey ? maviStore.record(threadKey) : undefined);
+  let activeHarness = $derived(record ? maviStore.harnessOf(record) : null);
+  let activeHarnessIcon = $derived(activeHarness ? harnessIconKind(activeHarness.id) : null);
+  let liveModeSwitchDisabledReason = $derived(
+    activeHarness && !activeHarness.capabilities.supportsLiveModeSwitch
+      ? `${activeHarness.label} does not support live permission mode switching`
+      : null,
+  );
   let summary = $derived(record ? maviStore.summaryOf(record) : null);
   let thread = $derived(record ? maviStore.timelines[record.key] : undefined);
   let root = $derived(record?.target.kind === "local" ? record.target.root : null);
@@ -650,8 +660,20 @@
             {/if}
           </div>
           <div class="mavi-meta flex items-center gap-1.5 text-micro text-textMuted min-w-0 whitespace-nowrap overflow-hidden">
-            <span class="shrink-0 font-medium text-textSecondary">{backendLabel(record)}</span>
-            <span>·</span>
+            {#if activeHarness}
+              <span class="inline-flex items-center gap-1 text-textPrimary/85 shrink-0" data-testid="mavi-pane-harness">
+                {#if activeHarnessIcon}
+                  <LauncherIcon kind={activeHarnessIcon} size={11} />
+                {:else}
+                  <Puzzle size={11} class="text-textMuted shrink-0" aria-hidden="true" />
+                {/if}
+                <span>{activeHarness.label}</span>
+              </span>
+              <span aria-hidden="true">·</span>
+            {:else}
+              <span class="shrink-0 font-medium text-textSecondary">{backendLabel(record)}</span>
+              <span>·</span>
+            {/if}
             {#if record.target.kind === "ssh"}<Server size={10} aria-hidden="true" />{:else}<Laptop size={10} aria-hidden="true" />{/if}
             <span class="truncate font-mono min-w-0" title={record.target.kind === "ssh" ? `${record.target.host}:${record.target.dir}` : record.target.root}>{targetLabel(record.target)}</span>
             {#if thread?.model}<span>· {thread.model}</span>{/if}
@@ -752,7 +774,7 @@
               </div>
               <h1 class="text-base font-semibold text-textPrimary">Work with an agent in a conversation</h1>
               <p class="text-xs text-textMuted mt-1.5 leading-relaxed">
-                Start with Claude Code, Codex, ACP agents, or Antigravity as a live timeline — file reads, commands, edits, and inline permission requests alongside every changed file.
+                Start with Claude Code, Codex, Antigravity, or a custom ACP agent as a live timeline — file reads, commands, edits, and inline permission requests alongside every changed file.
               </p>
             </div>
           {:else}
@@ -841,6 +863,7 @@
             mode={record.mode as MaviModeId}
             remote={record.target.kind === "ssh"}
             supportsAttachments={maviStore.capabilitiesFor(record.backend, record.launcherId)?.supports_attachments ?? true}
+            modeSwitchDisabledReason={liveModeSwitchDisabledReason}
             onChangeMode={(next, ack) => maviStore.setMode(record.key, next, ack)}
             sendKey={maviPrefs.sendKey}
             textSize={maviPrefs.textSize}

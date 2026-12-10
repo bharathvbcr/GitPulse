@@ -109,6 +109,7 @@ describe("mavi prefs clamping and parsing", () => {
 
     expect(parseMaviPrefs({ defaultAgent: "codex" }).defaultAgent).toBe("codex");
     expect(parseMaviPrefs({ defaultAgent: "acp:opencode" }).defaultAgent).toBe("acp:opencode");
+    expect(parseMaviPrefs({ defaultAgent: "acp:cursor" }).defaultAgent).toBe("acp:cursor");
     expect(parseMaviPrefs({ defaultAgent: "acp:bad id!" }).defaultAgent).toBe("claude");
 
     expect(isValidSummaryModel("haiku")).toBe(true);

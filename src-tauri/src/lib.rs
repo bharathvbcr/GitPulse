@@ -677,6 +677,7 @@ pub fn run() {
         .on_page_load(desktop::handle_page_load)
         .invoke_handler(tauri::generate_handler![
             mavi::cmd_mavi_start,
+            mavi::cmd_mavi_harnesses,
             mavi::cmd_mavi_send,
             mavi::cmd_mavi_pick_files,
             mavi::cmd_mavi_inspect_attachments,

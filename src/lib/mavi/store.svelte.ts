@@ -22,6 +22,7 @@ import {
 } from "./sharedContext";
 import { childTabs, closeThreadChildren } from "./childTabs.svelte";
 import { maviClient, MAVI_MODES, MAVI_SSH_MODES, onMaviEvents, onMaviStatus, type MaviModeId, type StartRequest } from "./client";
+import { FALLBACK_HARNESSES, harnessForRecord, resolveThreadHarnessMeta } from "./harnesses";
 import {
   readThreadRecords,
   threadStatus,
@@ -31,6 +32,7 @@ import {
   type ThreadStatus,
 } from "./threads";
 import type {
+  HarnessDescriptor,
   MaviAttachmentDraft,
   MaviBackend,
   MaviBackendCapabilities,
@@ -237,6 +239,8 @@ export interface NewThreadOptions {
   mode: MaviModeId;
   acknowledged?: boolean;
   model?: string;
+  /** Registry harness id (`claude`, `codex`, `agy`, or `acp:<id>`). */
+  harnessId?: string;
   firstMessage: string;
   attachments?: readonly MaviAttachmentDraft[];
   /** The pane the thread opens in; the focused one when absent. */
@@ -259,6 +263,8 @@ function normalizeRepoPath(path: string): string {
 
 class MaviStore {
   records = $state<ThreadRecord[]>([]);
+  harnesses = $state<HarnessDescriptor[]>([...FALLBACK_HARNESSES]);
+  harnessesLoaded = $state(false);
   summaries = $state<Record<string, MaviSummary>>({});
   timelines = $state<Record<string, ThreadState>>({});
   backends = $state<MaviBackendCapabilities[]>([...FALLBACK_BACKENDS]);
@@ -331,6 +337,7 @@ class MaviStore {
     }
     // When the host cannot be asked, sessions are left as they were: calling
     // them "not running" would invite a second agent on a live conversation.
+    void this.refreshHarnesses();
     const live = await maviClient.list();
     void this.refreshBackends();
     const known = new Set(live.map((s) => s.id));
@@ -374,6 +381,23 @@ class MaviStore {
       );
     }
     return this.backends.find((b) => b.backend === backend) ?? null;
+  }
+
+  async refreshHarnesses(): Promise<HarnessDescriptor[]> {
+    try {
+      const list = await maviClient.harnesses();
+      if (Array.isArray(list) && list.length > 0) {
+        this.harnesses = list;
+        this.harnessesLoaded = true;
+      }
+    } catch {
+      /* keep existing/fallback harnesses when host query is unavailable */
+    }
+    return this.harnesses;
+  }
+
+  harnessOf(record: Pick<ThreadRecord, "harnessId" | "backend" | "launcherId">): HarnessDescriptor {
+    return harnessForRecord(record, this.harnesses);
   }
 
   recordFor(sessionId: string): ThreadRecord | undefined {
@@ -808,8 +832,13 @@ class MaviStore {
   async create(options: NewThreadOptions): Promise<string> {
     // Bound before the first await: focus may move to another pane while the agent starts.
     const paneId = options.paneId ?? this.focusedPaneId;
-    const backend: MaviBackend = options.backend ?? "claude";
-    const launcherId = backend === "acp" ? (options.launcherId ?? undefined) : undefined;
+    const harnessMeta = resolveThreadHarnessMeta({
+      harnessId: options.harnessId,
+      backend: options.backend,
+      launcherId: options.launcherId,
+    });
+    const backend: MaviBackend = harnessMeta.backend;
+    const launcherId = backend === "acp" ? (harnessMeta.launcherId ?? undefined) : undefined;
     const request: StartRequest =
       options.target.kind === "local"
         ? { repoPath: options.target.repoPath, mode: options.mode }
@@ -818,6 +847,11 @@ class MaviStore {
     if (launcherId) request.launcherId = launcherId;
     if (options.acknowledged) request.acknowledged = true;
     if (options.model) request.model = options.model;
+    if (options.harnessId || harnessMeta.backend !== "claude") {
+      request.harnessId = harnessMeta.harnessId;
+      request.backend = harnessMeta.backend;
+      if (harnessMeta.launcherId) request.launcherId = harnessMeta.launcherId;
+    }
     // The key exists before the agent does: the host names the agent's tabs by it.
     const threadKey = newKey();
     request.threadKey = threadKey;
@@ -840,6 +874,7 @@ class MaviStore {
       ...(resolvedLauncherLabel ? { launcherLabel: resolvedLauncherLabel } : {}),
       mode: options.mode,
       model: options.model ?? null,
+      harnessId: harnessMeta.harnessId,
       conversationId: null,
       createdAt: now,
       lastActivityAt: now,
@@ -873,7 +908,8 @@ class MaviStore {
   async resume(key: string, acknowledged = false): Promise<void> {
     const record = this.record(key);
     if (!record) return;
-    const backend: MaviBackend = record.backend ?? "claude";
+    const harnessMeta = resolveThreadHarnessMeta(record);
+    const backend: MaviBackend = harnessMeta.backend;
     const base: StartRequest =
       record.target.kind === "local"
         ? { repoPath: record.target.root, mode: record.mode as MaviModeId }
@@ -883,6 +919,11 @@ class MaviStore {
     if (record.conversationId) base.resume = record.conversationId;
     if (record.model) base.model = record.model;
     if (acknowledged) base.acknowledged = true;
+    if (harnessMeta.backend !== "claude" || record.harnessId) {
+      base.harnessId = harnessMeta.harnessId;
+      base.backend = harnessMeta.backend;
+      if (harnessMeta.launcherId) base.launcherId = harnessMeta.launcherId;
+    }
     base.threadKey = key;
     delete this.errors[key];
     const previousSessionId = record.sessionId;
@@ -981,6 +1022,7 @@ class MaviStore {
         backend: "claude",
         mode: options.mode,
         model: null,
+        harnessId: "claude",
         conversationId: options.conversationId.toLowerCase(),
         createdAt: now,
         lastActivityAt: now,

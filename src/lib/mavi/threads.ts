@@ -9,6 +9,7 @@
  * transcript. A resumed thread says so instead of pretending to remember.
  */
 import { isPermissionMode } from "../terminal/agentDefaults";
+import { resolveThreadHarnessMeta } from "./harnesses";
 import type { MaviBackend, MaviPhase, MaviSummary, MaviTarget, ThreadState, ThreadWorkSummary, TimelineItem } from "./types";
 
 export const THREADS_STORAGE_KEY = "gitpulse.mavi.threads.v1";
@@ -28,6 +29,8 @@ export interface ThreadRecord {
   launcherLabel?: string | null;
   mode: string;
   model: string | null;
+  /** Registry harness id (`claude`, `codex`, `agy`, or `acp:<id>`). */
+  harnessId?: string;
   conversationId: string | null;
   readonly createdAt: number;
   lastActivityAt: number;
@@ -40,11 +43,6 @@ export interface ThreadRecord {
    */
   movedToTerminalAt: number | null;
   workSummary?: ThreadWorkSummary | null;
-}
-
-function parseBackend(value: unknown): MaviBackend {
-  if (value === "codex" || value === "acp") return value;
-  return "claude";
 }
 
 function isValidConversationId(value: unknown, backend: MaviBackend): value is string {
@@ -98,11 +96,14 @@ export function readThreadRecords(storage: StorageLike | null): ThreadRecord[] {
       const r = item as Record<string, unknown>;
       if (typeof r.key !== "string" || !isTarget(r.target)) continue;
       const workSummary = parseWorkSummary(r.workSummary);
-      const backend = parseBackend(r.backend);
-      const launcherId =
-        backend === "acp" && typeof r.launcherId === "string" && r.launcherId.trim().length > 0
-          ? r.launcherId.trim().slice(0, 120)
-          : null;
+      // Legacy records without `harnessId` or `backend` resolve to Claude Code.
+      const harness = resolveThreadHarnessMeta({
+        harnessId: r.harnessId,
+        backend: r.backend,
+        launcherId: r.launcherId,
+      });
+      const backend = harness.backend;
+      const launcherId = backend === "acp" && harness.launcherId ? harness.launcherId.slice(0, 120) : null;
       const launcherLabel =
         backend === "acp" && typeof r.launcherLabel === "string" && r.launcherLabel.trim().length > 0
           ? r.launcherLabel.trim().slice(0, 120)
@@ -120,6 +121,7 @@ export function readThreadRecords(storage: StorageLike | null): ThreadRecord[] {
         ...(launcherLabel ? { launcherLabel } : {}),
         mode: typeof r.mode === "string" && isPermissionMode(r.mode) ? r.mode : "ask",
         model: typeof r.model === "string" ? r.model : null,
+        harnessId: harness.harnessId,
         conversationId: isValidConversationId(r.conversationId, backend) ? r.conversationId : null,
         createdAt: typeof r.createdAt === "number" ? r.createdAt : 0,
         lastActivityAt: typeof r.lastActivityAt === "number" ? r.lastActivityAt : 0,

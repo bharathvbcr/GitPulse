@@ -8,14 +8,16 @@
    * title) and removed after a confirmation that says what removal ends.
    */
   import { tick } from "svelte";
-  import { Columns2, Plus, Server, Laptop, Trash2, Pencil, Search, X, MessagesSquare } from "@lucide/svelte";
+  import { Columns2, Plus, Puzzle, Server, Laptop, Trash2, Pencil, Search, X, MessagesSquare } from "@lucide/svelte";
   import { askConfirm } from "../../stores/modalStore";
+  import { harnessIconKind, harnessShortLabel, matchesThreadFilter } from "../../mavi/harnesses";
   import { maviStore } from "../../mavi/store.svelte";
   import { classifyRailKeyAction } from "../../mavi/triageJump";
   import { STATUS_LABEL, STATUS_PRIORITY, backendLabel, statusTone, targetLabel, type ThreadRecord } from "../../mavi/threads";
   import { formatRateLimitCountdown } from "../../mavi/rateLimit";
   import { formatAge } from "../../storage/format";
   import { createAdaptiveTimer } from "../../runtime/adaptiveTimer";
+  import LauncherIcon from "../LauncherIcon.svelte";
 
   let {
     onNew,
@@ -45,15 +47,23 @@
   let query = $state("");
 
   let groups = $derived.by(() => {
-    const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
     const byTarget = new Map<string, { label: string; ssh: boolean; records: ThreadRecord[] }>();
     for (const record of maviStore.records) {
       const label = targetLabel(record.target);
-      if (tokens.length > 0) {
-        const statusText = STATUS_LABEL[maviStore.status(record)].toLowerCase();
-        const backendText = `${backendLabel(record).toLowerCase()} ${record.backend}`;
-        const haystack = `${record.title.toLowerCase()} ${label.toLowerCase()} ${statusText} ${backendText}`;
-        if (!tokens.every((token) => haystack.includes(token))) continue;
+      if (query.trim().length > 0) {
+        const harness = maviStore.harnessOf(record);
+        const statusText = STATUS_LABEL[maviStore.status(record)];
+        if (
+          !matchesThreadFilter(query, {
+            title: record.title,
+            targetLabel: label,
+            statusLabel: statusText,
+            // The cached launcher label (for an ACP profile that is off-host) also matches.
+            harness: { ...harness, label: `${harness.label} ${backendLabel(record)}` },
+          })
+        ) {
+          continue;
+        }
       }
       const key = `${record.target.kind}:${label}`;
       const group = byTarget.get(key) ?? { label, ssh: record.target.kind === "ssh", records: [] };
@@ -175,7 +185,7 @@
       <Plus size={12} aria-hidden="true" /> New
     </button>
   </div>
-  {#if maviStore.records.length >= 6}
+  {#if maviStore.records.length > 0}
     <div class="mavi-rail-search">
       <div class="relative flex items-center">
         <Search size={12} class="mavi-search-icon text-faint pointer-events-none" aria-hidden="true" />
@@ -184,8 +194,8 @@
           bind:value={query}
           class="gp-field w-full pl-7 {query.length > 0 ? 'pr-7' : ''}"
           data-size="sm"
-          placeholder="Filter threads…"
-          aria-label="Filter threads"
+          placeholder="Filter threads by title or agent…"
+          aria-label="Filter threads by title or agent"
         />
         {#if query.length > 0}
           <span class="mavi-search-clear">
@@ -231,6 +241,8 @@
           {@const summary = maviStore.summaryOf(record)}
           {@const rlResumeAt =
             status === "rate_limited" && summary?.rate_limit?.auto_resume ? summary.rate_limit.resume_at_ms : null}
+          {@const harness = maviStore.harnessOf(record)}
+          {@const hIcon = harnessIconKind(harness.id)}
           <li
             class="mavi-thread"
             class:mavi-thread-open={maviStore.openKey === record.key}
@@ -279,21 +291,37 @@
                 ></span>
                 <span class="min-w-0 flex-1">
                   <span class="block truncate text-xs text-textPrimary">{record.title}</span>
-                  <span class="block truncate text-micro text-textMuted">
-                    {backendLabel(record)}{record.target.kind === "ssh" ? " · SSH" : ""}{status === "not_running" && record.conversationId ? " · Resumable" : ""}
-                  </span>
-                  <span
-                    class="block text-micro"
-                    class:tabular-nums={rlResumeAt !== null}
-                    class:text-warn={tone === "warn"}
-                    class:text-danger={tone === "danger"}
-                    class:text-textMuted={tone !== "warn" && tone !== "danger"}
-                  >
-                    {#if rlResumeAt !== null}
-                      {STATUS_LABEL[status]} · {formatRateLimitCountdown(rlResumeAt - now)}
-                    {:else}
-                      {STATUS_LABEL[status]}{record.lastActivityAt ? ` · ${age(record.lastActivityAt)}` : ""}
-                    {/if}
+                  {#if record.target.kind === "ssh" || (status === "not_running" && record.conversationId)}
+                    <span class="block truncate text-micro text-textMuted">
+                      {record.target.kind === "ssh" ? "SSH" : ""}{record.target.kind === "ssh" && status === "not_running" && record.conversationId ? " · " : ""}{status === "not_running" && record.conversationId ? "Resumable" : ""}
+                    </span>
+                  {/if}
+                  <span class="mt-0.5 flex items-center justify-between gap-1.5 min-w-0">
+                    <span
+                      class="truncate text-micro"
+                      class:tabular-nums={rlResumeAt !== null}
+                      class:text-warn={tone === "warn"}
+                      class:text-danger={tone === "danger"}
+                      class:text-textMuted={tone !== "warn" && tone !== "danger"}
+                    >
+                      {#if rlResumeAt !== null}
+                        {STATUS_LABEL[status]} · {formatRateLimitCountdown(rlResumeAt - now)}
+                      {:else}
+                        {STATUS_LABEL[status]}{record.lastActivityAt ? ` · ${age(record.lastActivityAt)}` : ""}
+                      {/if}
+                    </span>
+                    <span
+                      class="mavi-rail-harness inline-flex items-center gap-1 shrink-0 text-micro text-textMuted"
+                      title={harness.label}
+                      data-testid={`mavi-rail-harness-${record.key}`}
+                    >
+                      {#if hIcon}
+                        <LauncherIcon kind={hIcon} size={10} />
+                      {:else}
+                        <Puzzle size={10} aria-hidden="true" />
+                      {/if}
+                      <span class="truncate max-w-20">{harnessShortLabel(harness)}</span>
+                    </span>
                   </span>
                 </span>
               </button>

@@ -416,8 +416,9 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // post, comment, bundle, and the two safe-mode ones.
     // 476 with Mavi's three rate-limit recovery commands: resume, cancel, set_auto_resume.
     // 477 with cmd_mavi_backends for Mavi multi-backend capability discovery.
+    // 478 with cmd_mavi_harnesses for the unified Mavi harness registry.
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(477);
+    expect(found.size).toBe(478);
     for (const rlCmd of [
       "cmd_mavi_rate_limit_resume",
       "cmd_mavi_rate_limit_cancel",
@@ -452,6 +453,7 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     expect(found.has("cmd_mavi_start")).toBe(true);
     expect(found.has("cmd_mavi_set_mode")).toBe(true);
     expect(found.has("cmd_mavi_backends")).toBe(true);
+    expect(found.has("cmd_mavi_harnesses")).toBe(true);
     expect(found.has("cmd_mavi_summarize")).toBe(true);
     expect(found.has("cmd_terminal_set_title")).toBe(true);
     for (const steward of ["status", "save", "set_repo", "run_now"]) {

@@ -52,6 +52,17 @@ describe("canContinueInTerminal", () => {
     expect(canContinueInTerminal(record({ conversationId: null })).ok).toBe(false);
     expect(canContinueInTerminal(record({ movedToTerminalAt: 1 })).ok).toBe(false);
   });
+
+  it("refuses terminal handoff for harnesses without supportsTerminalHandoff", () => {
+    expect(canContinueInTerminal(record({ harnessId: "codex", backend: "codex" }))).toEqual({
+      ok: false,
+      reason: "Codex threads cannot move to a terminal tab.",
+    });
+    expect(canContinueInTerminal(record({ harnessId: "acp:cursor", backend: "acp", launcherId: "cursor" }))).toEqual({
+      ok: false,
+      reason: "cursor threads cannot move to a terminal tab.",
+    });
+  });
 });
 
 describe("terminalConversation", () => {
