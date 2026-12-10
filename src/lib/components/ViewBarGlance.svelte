@@ -109,7 +109,7 @@
      gap either. -->
 <div
   bind:this={strip}
-  class="flex h-5 min-w-0 shrink-[1000] flex-wrap items-center gap-x-2 overflow-hidden"
+  class="flex h-6 min-w-0 shrink-[1000] flex-wrap items-center gap-x-2 overflow-hidden"
   class:hidden={!overlap && !pullRequest && !fetched && !stash}
   data-glance-strip
   data-tauri-drag-region
