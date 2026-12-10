@@ -130,6 +130,10 @@ describe("KeepTerminalsSetting", () => {
       native_material: false,
       liquid_glass: false,
       high_refresh: false,
+      keep_awake: false,
+      macos_bundle_trust: false,
+      pty_host_daemon: false,
+      agent_op_hooks: false,
     });
     const { body } = render(KeepTerminalsSetting, {
       props: {
@@ -138,6 +142,10 @@ describe("KeepTerminalsSetting", () => {
       },
     });
     expect(body).toContain("On Windows, terminal sessions run inside Waylode and end when Waylode quits.");
+    expect(body).toContain("waylode-ptyd");
+    expect(body).toContain("not available on Windows");
+    expect(body).toContain("managed");
+    expect(body).toContain("Manvi agent runs");
     expect(body).toContain("held in-process (end when Waylode quits)");
     expect(body).not.toContain("Terminal sessions run in a separate host process");
     expect(body).not.toContain("gitpulse-ptyd");

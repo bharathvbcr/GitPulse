@@ -414,6 +414,18 @@ describe("SettingsModal is wired to the search catalog", () => {
   });
 
   it("puts each control in the panel its catalog entry names", () => {
+    resetHostPlatformForTests({
+      os: "macos",
+      dock_hiding: true,
+      browser_sessions: true,
+      native_material: true,
+      liquid_glass: true,
+      high_refresh: true,
+      keep_awake: true,
+      macos_bundle_trust: true,
+      pty_host_daemon: true,
+      agent_op_hooks: true,
+    });
     const body = open();
     for (const entry of SETTINGS_CATALOG) {
       expect(
@@ -421,6 +433,7 @@ describe("SettingsModal is wired to the search catalog", () => {
         `${entry.id} is not inside the ${entry.section} panel`,
       ).toContain(`data-setting="${entry.id}"`);
     }
+    resetHostPlatformForTests();
   });
 
   it("hides each row the filter drops, unless the whole category goes with it", () => {
@@ -698,6 +711,10 @@ describe("SettingsModal native rendering switches", () => {
     native_material: true,
     liquid_glass: true,
     high_refresh: true,
+    keep_awake: true,
+    macos_bundle_trust: true,
+    pty_host_daemon: true,
+    agent_op_hooks: true,
   } as const;
 
   /** The opening tag of one setting row, so the assertion reads that row and not a neighbour. */
@@ -768,10 +785,21 @@ describe("SettingsModal native rendering switches", () => {
 });
 
 describe("SettingsModal Privacy & Permissions panel", () => {
-  const body = open();
-  const permissions = panel(body, "permissions");
-
-  it("renders all four privacy and permissions catalog sections inside the permissions panel", () => {
+  it("renders all four privacy and permissions catalog sections inside the permissions panel on macOS", () => {
+    resetHostPlatformForTests({
+      os: "macos",
+      dock_hiding: true,
+      browser_sessions: true,
+      native_material: true,
+      liquid_glass: false,
+      high_refresh: false,
+      keep_awake: true,
+      macos_bundle_trust: true,
+      pty_host_daemon: true,
+      agent_op_hooks: true,
+    });
+    const body = open();
+    const permissions = panel(body, "permissions");
     for (const id of [
       "permissions-environment",
       "permissions-macos",
@@ -784,6 +812,32 @@ describe("SettingsModal Privacy & Permissions panel", () => {
     expect(permissions).toContain("Operating system permissions");
     expect(permissions).toContain("Trusted repositories");
     expect(permissions).toContain("What Waylode never requests");
+    resetHostPlatformForTests();
+  });
+
+  it("renders Windows-accurate Privacy & Permissions copy and Keep Awake macOS-only rail badge", () => {
+    resetHostPlatformForTests({
+      os: "windows",
+      dock_hiding: false,
+      browser_sessions: false,
+      native_material: false,
+      liquid_glass: false,
+      high_refresh: false,
+      keep_awake: false,
+      macos_bundle_trust: false,
+      pty_host_daemon: false,
+      agent_op_hooks: false,
+    });
+    const body = open();
+    const permissions = panel(body, "permissions");
+    expect(body).toContain('data-testid="settings-rail-badge-awake"');
+    expect(body).toContain("macOS only");
+    expect(permissions).toContain(
+      "Host executable location, folder permissions, trusted repositories, and notification availability on Windows.",
+    );
+    expect(permissions).toContain("App installation");
+    expect(permissions).not.toContain("App install &amp; signing identity");
+    resetHostPlatformForTests();
   });
 
   it("matches all four permissions controls through the search catalog and wires waylode:open-settings", () => {
@@ -844,6 +898,10 @@ describe("SettingsModal Keep Awake panel", () => {
       native_material: true,
       liquid_glass: false,
       high_refresh: false,
+      keep_awake: true,
+      macos_bundle_trust: true,
+      pty_host_daemon: true,
+      agent_op_hooks: true,
     });
     const awakePanel = panel(open(), "awake");
     expect(awakePanel).toContain("Use on a stable, well-ventilated surface");

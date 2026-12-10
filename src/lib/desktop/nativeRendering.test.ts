@@ -27,6 +27,10 @@ const MAC = {
   native_material: true,
   liquid_glass: true,
   high_refresh: true,
+  keep_awake: true,
+  macos_bundle_trust: true,
+  pty_host_daemon: true,
+  agent_op_hooks: true,
 } as const;
 
 function deps(apply: NativeRenderingDeps["apply"]) {

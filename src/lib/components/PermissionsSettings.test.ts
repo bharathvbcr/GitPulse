@@ -24,6 +24,10 @@ describe("PermissionsSettings", () => {
       native_material: true,
       liquid_glass: false,
       high_refresh: false,
+      keep_awake: true,
+      macos_bundle_trust: true,
+      pty_host_daemon: true,
+      agent_op_hooks: true,
     });
     const { body } = render(PermissionsSettings, { props: { active: true } });
 
@@ -42,6 +46,33 @@ describe("PermissionsSettings", () => {
     expect(body).toContain("What Waylode never requests");
     expect(body).toContain("Local-first guarantee");
   });
+
+  it.each(["windows", "linux"] as const)(
+    "omits /Applications and macOS TCC signing badges and does not claim desktop notifications on %s",
+    (os) => {
+      resetHostPlatformForTests({
+        os,
+        dock_hiding: false,
+        browser_sessions: false,
+        native_material: false,
+        liquid_glass: false,
+        high_refresh: false,
+        keep_awake: false,
+        macos_bundle_trust: false,
+        pty_host_daemon: os === "linux",
+        agent_op_hooks: false,
+      });
+      const { body } = render(PermissionsSettings, { props: { active: true } });
+
+      expect(body).toContain("App installation");
+      expect(body).not.toContain("App install &amp; signing identity");
+      expect(body).not.toContain("permissions-signing-badge");
+      expect(body).not.toContain("permissions-applications-badge");
+      expect(body).not.toContain("/Applications");
+      expect(body).toContain("does not deliver desktop notifications");
+      expect(body).toContain("Activity still appears in the in-app inbox.");
+    },
+  );
 
   // Repositories admitted by a trusted folder, or because nothing in their Git
   // setup runs code, have no stored approval, so the list never shows them. The

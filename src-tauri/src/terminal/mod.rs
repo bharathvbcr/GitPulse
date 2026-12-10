@@ -20,6 +20,13 @@ mod flow;
 pub(crate) mod foreground;
 #[cfg(unix)]
 pub mod host;
+
+/// Whether the out-of-process PTY host daemon (`waylode-ptyd`) is compiled in
+/// for this target. It communicates over a Unix domain socket and exists on
+/// Unix hosts (macOS and Linux), not Windows. `host_platform` exposes this to
+/// the frontend as `HostPlatform::pty_host_daemon`.
+pub const PTY_HOST_DAEMON: bool = cfg!(unix);
+
 pub mod incident;
 #[cfg(unix)]
 mod input;

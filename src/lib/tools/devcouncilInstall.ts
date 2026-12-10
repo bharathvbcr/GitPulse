@@ -5,6 +5,7 @@
  * The in-app ladder installs `devmap` or `manvi`; this module also powers the
  * bulk / selective Terminal and Copy command paths in the setup wizard.
  */
+import type { HostOS } from "../platform";
 import type { InstallRung } from "./externalTools";
 
 export const PUBLIC_DEVCOUNCIL_GIT = "https://github.com/bharathvbcr/DevCouncil.git";
@@ -68,27 +69,101 @@ export interface PrereqRemediation {
   command?: string;
 }
 
-export const PREREQ_REMEDIATION: Record<string, PrereqRemediation> = {
-  cargo: {
-    label: "Rust / Cargo",
-    installHint: "Install Rust & Cargo via rustup, then restart Waylode so PATH refreshes.",
-    command: "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh",
-  },
-  c_compiler: {
-    label: "C compiler",
-    installHint: "Required to compile tree-sitter grammars for DevMap. On macOS, install Xcode Command Line Tools.",
-    command: "xcode-select --install",
-  },
-  go: {
-    label: "Go toolchain",
-    installHint: "Install Go (matching go.mod) via Homebrew or go.dev/dl/, then reopen Waylode.",
-    command: "brew install go",
-  },
-  curl: {
-    label: "curl",
-    installHint: "Required only when fetching prebuilt GitHub release archives.",
-  },
-};
+/**
+ * Resolves prerequisite installation guidance and an OS-native command for the
+ * given host operating system so Windows and Linux users never receive macOS
+ * commands such as `xcode-select --install` or `brew install go`.
+ */
+export function resolvePrereqRemediation(
+  name: string,
+  os: HostOS,
+): PrereqRemediation | undefined {
+  switch (name) {
+    case "cargo":
+      if (os === "windows") {
+        return {
+          label: "Rust / Cargo",
+          installHint:
+            "Install Rust & Cargo via winget or rustup.rs, then restart Waylode so PATH refreshes.",
+          command: "winget install --id Rustlang.Rustup -e",
+        };
+      }
+      return {
+        label: "Rust / Cargo",
+        installHint: "Install Rust & Cargo via rustup, then restart Waylode so PATH refreshes.",
+        command: "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh",
+      };
+    case "c_compiler":
+      if (os === "macos") {
+        return {
+          label: "C compiler",
+          installHint:
+            "Required to compile tree-sitter grammars for DevMap. On macOS, install Xcode Command Line Tools.",
+          command: "xcode-select --install",
+        };
+      }
+      if (os === "windows") {
+        return {
+          label: "C compiler",
+          installHint:
+            "Required to compile tree-sitter grammars for DevMap. Install Visual Studio Build Tools with the Desktop development with C++ workload.",
+          command: "winget install --id Microsoft.VisualStudio.2022.BuildTools -e",
+        };
+      }
+      if (os === "linux") {
+        return {
+          label: "C compiler",
+          installHint:
+            "Required to compile tree-sitter grammars for DevMap. Install a C compiler toolchain (gcc or clang) using your distribution's package manager.",
+          command: "sudo apt install -y build-essential",
+        };
+      }
+      return {
+        label: "C compiler",
+        installHint:
+          "Required to compile tree-sitter grammars for DevMap. Install a C compiler toolchain for your operating system.",
+      };
+    case "go":
+      if (os === "macos") {
+        return {
+          label: "Go toolchain",
+          installHint:
+            "Install Go (matching go.mod) via Homebrew or go.dev/dl/, then reopen Waylode.",
+          command: "brew install go",
+        };
+      }
+      if (os === "windows") {
+        return {
+          label: "Go toolchain",
+          installHint:
+            "Install Go (matching go.mod) via winget or go.dev/dl/, then reopen Waylode.",
+          command: "winget install --id GoLang.Go -e",
+        };
+      }
+      if (os === "linux") {
+        return {
+          label: "Go toolchain",
+          installHint:
+            "Install Go (matching go.mod) via your distribution's package manager or go.dev/dl/, then reopen Waylode.",
+          command: "sudo apt install -y golang-go",
+        };
+      }
+      return {
+        label: "Go toolchain",
+        installHint: "Install Go (matching go.mod) from go.dev/dl/, then reopen Waylode.",
+      };
+    case "curl":
+      return {
+        label: "curl",
+        installHint:
+          os === "windows"
+            ? "Required only when fetching prebuilt GitHub release archives (included in Windows 10/11)."
+            : "Required only when fetching prebuilt GitHub release archives.",
+      };
+    default:
+      return undefined;
+  }
+}
 
 export const RUNG_LABELS: Record<InstallRung, { title: string; detail: string }> = {
   already_on_path: {

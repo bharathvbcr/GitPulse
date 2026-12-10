@@ -11,6 +11,13 @@ use serde::{Deserialize, Serialize};
 
 use super::launch_agent::{self, Registration};
 
+/// Whether macOS app-bundle signing, `/Applications` placement, and App
+/// Translocation / TCC trust diagnostics apply to this target.
+///
+/// `host_platform` exposes this to the frontend as
+/// `HostPlatform::macos_bundle_trust`.
+pub const MACOS_BUNDLE_TRUST: bool = cfg!(target_os = "macos");
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SigningKind {

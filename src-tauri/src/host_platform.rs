@@ -45,6 +45,22 @@ pub struct HostPlatform {
     /// [`crate::native_rendering::HIGH_REFRESH`]. Whether WebKit still has the
     /// switch is likewise answered when it is applied, with the reason.
     pub high_refresh: bool,
+    /// Whether macOS Keep Awake power management is compiled in. See
+    /// [`crate::desktop::awake::SUPPORTED`]: non-macOS hosts compile no-op
+    /// power guards and must not be shown interactive macOS Keep Awake cards.
+    pub keep_awake: bool,
+    /// Whether macOS app-bundle trust checks (`/Applications`, App
+    /// Translocation, and Apple code-signing / TCC persistence) apply to this
+    /// target. See [`crate::desktop::permissions::MACOS_BUNDLE_TRUST`].
+    pub macos_bundle_trust: bool,
+    /// Whether the out-of-process PTY host daemon (`waylode-ptyd`) is compiled
+    /// in for this target. See [`crate::terminal::PTY_HOST_DAEMON`]: Unix
+    /// hosts run terminals in `waylode-ptyd`, while Windows runs them
+    /// in-process.
+    pub pty_host_daemon: bool,
+    /// Whether automatic Claude Code pre-write agent op hook snapshots
+    /// (`refs/gitpulse/ops`) are supported on this target.
+    pub agent_op_hooks: bool,
 }
 
 impl HostPlatform {
@@ -56,6 +72,10 @@ impl HostPlatform {
             native_material: crate::desktop::NATIVE_MATERIAL,
             liquid_glass: crate::native_rendering::LIQUID_GLASS,
             high_refresh: crate::native_rendering::HIGH_REFRESH,
+            keep_awake: crate::desktop::awake::SUPPORTED,
+            macos_bundle_trust: crate::desktop::permissions::MACOS_BUNDLE_TRUST,
+            pty_host_daemon: crate::terminal::PTY_HOST_DAEMON,
+            agent_op_hooks: cfg!(target_os = "macos"),
         }
     }
 }
@@ -121,6 +141,17 @@ mod tests {
         assert_eq!(platform.high_refresh, cfg!(target_os = "macos"));
     }
 
+    /// Keep Awake, macOS bundle trust, and automatic agent op hooks are
+    /// macOS-only; `waylode-ptyd` is compiled on Unix targets.
+    #[test]
+    fn extended_capabilities_track_their_compile_time_gates() {
+        let platform = HostPlatform::detect();
+        assert_eq!(platform.keep_awake, cfg!(target_os = "macos"));
+        assert_eq!(platform.macos_bundle_trust, cfg!(target_os = "macos"));
+        assert_eq!(platform.pty_host_daemon, cfg!(unix));
+        assert_eq!(platform.agent_op_hooks, cfg!(target_os = "macos"));
+    }
+
     /// The wire shape the frontend parses. Renaming a field silently turns the
     /// gate it feeds into `undefined`, which is falsy — a feature would vanish
     /// on every platform rather than fail loudly.
@@ -128,27 +159,20 @@ mod tests {
     fn serializes_the_fields_the_frontend_reads() {
         let json = serde_json::to_value(HostPlatform::detect()).unwrap();
         let object = json.as_object().expect("a JSON object");
-        assert!(object.contains_key("os"), "missing os: {json}");
-        assert!(
-            object.contains_key("dock_hiding"),
-            "missing dock_hiding: {json}"
-        );
-        assert!(
-            object.contains_key("browser_sessions"),
-            "missing browser_sessions: {json}"
-        );
-        assert!(
-            object.contains_key("native_material"),
-            "missing native_material: {json}"
-        );
-        assert!(
-            object.contains_key("liquid_glass"),
-            "missing liquid_glass: {json}"
-        );
-        assert!(
-            object.contains_key("high_refresh"),
-            "missing high_refresh: {json}"
-        );
-        assert_eq!(object.len(), 6, "unexpected extra fields: {json}");
+        for field in [
+            "os",
+            "dock_hiding",
+            "browser_sessions",
+            "native_material",
+            "liquid_glass",
+            "high_refresh",
+            "keep_awake",
+            "macos_bundle_trust",
+            "pty_host_daemon",
+            "agent_op_hooks",
+        ] {
+            assert!(object.contains_key(field), "missing {field}: {json}");
+        }
+        assert_eq!(object.len(), 10, "unexpected extra fields: {json}");
     }
 }

@@ -41,10 +41,10 @@
     DEVCOUNCIL_NEXT_STEPS,
     DEVCOUNCIL_PRESETS,
     MANVI_NEXT_STEPS,
-    PREREQ_REMEDIATION,
     RUNG_LABELS,
     buildDevcouncilInstallCommand,
     buildManviInstallCommand,
+    resolvePrereqRemediation,
   } from "../../tools/devcouncilInstall";
   import AgentConnectPanel from "../AgentConnectPanel.svelte";
   import { enqueueConsoleLaunch } from "../../terminal/consoleLaunches";
@@ -575,7 +575,7 @@
             <p class="text-meta text-textMuted leading-relaxed">{$preflight.estimate}</p>
             <ul class="space-y-2">
               {#each $preflight.requirements as req, i (`${req.name}#${i}`)}
-                {@const remediation = PREREQ_REMEDIATION[req.name]}
+                {@const remediation = resolvePrereqRemediation(req.name, $hostPlatform.os)}
                 <li class="rounded-xl border border-edge bg-background/50 px-3.5 py-2.5 text-meta">
                   <div class="flex items-start gap-2">
                     <span class="mt-0.5 font-mono font-semibold {req.satisfies ? 'text-ok' : 'text-warn'}">

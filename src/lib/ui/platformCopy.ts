@@ -1,4 +1,4 @@
-import type { HostOS } from "../platform";
+import type { HostOS, HostProfile } from "../platform";
 
 /**
  * The one place platform-specific vocabulary is decided.
@@ -294,11 +294,23 @@ export function repositoryAccessGuidance(os: HostOS): string {
 }
 
 /**
- * Summary for the Privacy & Permissions section in Settings.
+ * Summary for the Privacy & Permissions section in Settings on macOS.
  * Centralized here so platform vocabulary stays inside `platformCopy.ts`.
  */
 export const PRIVACY_PERMISSIONS_SUMMARY =
   "macOS privacy access, signing identity, trusted repositories, and what Waylode never requests.";
+
+/**
+ * OS-aware summary for the Privacy & Permissions section in Settings.
+ */
+export function privacyPermissionsSummary(
+  host: Pick<HostProfile, "os" | "macos_bundle_trust">,
+): string {
+  if (host.macos_bundle_trust) {
+    return PRIVACY_PERMISSIONS_SUMMARY;
+  }
+  return `Host executable location, folder permissions, trusted repositories, and notification availability on ${osDisplayName(host.os)}.`;
+}
 
 /** Advises the reader when macOS App Translocation is active. */
 export function translocationWarningCopy(): string {
@@ -381,6 +393,18 @@ export function repoTrustBoundaryCopy(os: HostOS): string {
 export const KEEP_AWAKE_SUMMARY =
   "Keep your Mac awake while agents run, including safely managing lid-closed power, thermal and audio state on macOS.";
 
+/**
+ * OS-aware summary for the Keep Awake section in Settings.
+ */
+export function keepAwakeSummary(host: Pick<HostProfile, "os" | "keep_awake">): string {
+  if (host.keep_awake) {
+    return KEEP_AWAKE_SUMMARY;
+  }
+  return host.os === "unknown"
+    ? keepAwakeUnavailableNotice()
+    : `Keep Awake is only available on macOS and is unavailable on ${osDisplayName(host.os)}.`;
+}
+
 /** Shown in place of the Keep Awake controls on every host but macOS. */
 export function keepAwakeUnavailableNotice(): string {
   return "Keep Awake is only available on macOS.";
@@ -421,5 +445,29 @@ export function keepAwakeBrightnessRestoreRefused(display: boolean, keyboard: bo
 
 /** Copy when the OS permissions section is viewed on non-macOS hosts. */
 export function nonMacPermissionsSummary(os: HostOS): string {
-  return `Live per-pane privacy probes apply to macOS. On ${osDisplayName(os)}, Waylode uses standard account file permissions and desktop notifications without separate macOS privacy toggles.`;
+  return `On ${osDisplayName(os)}, Waylode uses standard account folder permissions. Waylode does not deliver desktop notifications on ${osDisplayName(os)} yet. Activity still appears in the in-app inbox.`;
+}
+
+/** Muted rail badge for Keep Awake on hosts where it is unavailable. */
+export function keepAwakeRailBadge(host: Pick<HostProfile, "keep_awake">): string | null {
+  return host.keep_awake ? null : "macOS only";
+}
+
+/** Concise explanation for the non-macOS App installation card. */
+export function nonMacAppInstallationCopy(os: HostOS): string {
+  return `Waylode runs as a standard ${osDisplayName(os)} desktop executable without macOS App Translocation or signing prompts.`;
+}
+
+/** Tooltip for the Reflog Viewer's Agent ops tab. */
+export function agentOpsTabTitle(agentOpHooks: boolean): string {
+  return agentOpHooks
+    ? "Pre-write snapshots recorded before gated agent Git operations"
+    : "Existing pre-write snapshots from gated agent Git operations (automatic Claude Code hook capture is macOS-only)";
+}
+
+/** Empty-state guidance for the Reflog Viewer's Agent ops tab. */
+export function agentOpsEmptyHint(agentOpHooks: boolean): string {
+  return agentOpHooks
+    ? "Gated agent Git writes record restorable snapshots automatically."
+    : "Automatic Claude Code pre-write snapshot capture is only available on macOS. Any existing snapshots in this repository will still appear here.";
 }

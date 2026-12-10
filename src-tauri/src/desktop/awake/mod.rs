@@ -1,6 +1,13 @@
 //! macOS lid-closed Keep Awake orchestration (`AwakeManager`), monitor loop,
 //! startup reconciliation, and cross-platform clean shutdown hooks.
 
+/// Whether Keep Awake power management is compiled in for this target.
+///
+/// The power-assertion, pmset, Keychain, and LaunchAgent paths exist only on
+/// macOS; every other host compiles in no-op guards. `host_platform` exposes
+/// this to the frontend as `HostPlatform::keep_awake`.
+pub const SUPPORTED: bool = cfg!(target_os = "macos");
+
 pub mod app_nap;
 pub mod audio;
 pub mod backstop;

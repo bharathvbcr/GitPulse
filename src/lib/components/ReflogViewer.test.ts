@@ -77,4 +77,10 @@ describe("ReflogViewer interaction contract", () => {
     expect(source).toContain("checked={confirmDirty}");
     expect(source).toContain('onclick={confirmUndo}');
   });
+
+  it("gates Agent ops tooltip and empty-state guidance on hostPlatform.agent_op_hooks", () => {
+    expect(source).toContain("$hostPlatform.agent_op_hooks");
+    expect(source).toContain("agentOpsTabTitle(agentOpHooksSupported)");
+    expect(source).toContain("agentOpsEmptyHint(agentOpHooksSupported)");
+  });
 });
