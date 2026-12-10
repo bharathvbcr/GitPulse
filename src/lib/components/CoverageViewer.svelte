@@ -8,6 +8,11 @@
   // last scan instantly instead of a full-pane "Scanning coverage…" flash.
   const reportCache = createRepoPanelCache<CoverageReport>();
 
+  /** Case-insensitive path comparison matching the backend's folded detail lookup. */
+  function samePath(a: string | null | undefined, b: string | null | undefined): boolean {
+    return typeof a === "string" && typeof b === "string" && a.toLowerCase() === b.toLowerCase();
+  }
+
   /** True when a file's coverage summary is unchanged between two reports. */
   function sameCoverageSummary(a: FileCoverageSummary, b: FileCoverageSummary): boolean {
     return (
@@ -51,7 +56,7 @@
     coverageHitClass,
     formatCoveragePercent,
   } from "../coverage/format";
-  import { buildHitMap, fetchFileCoverage, hitBadgeClass } from "../coverage/fileCoverage";
+  import { buildHitMap, fetchFileCoverage, formatHitCount, hitBadgeClass } from "../coverage/fileCoverage";
   import {
     buildCoverageIssueDraft,
     coverageFailureHint,
@@ -138,7 +143,7 @@
   });
   const visibleFiles = $derived.by(() => filterCoverageFiles(report?.files ?? [], fileQuery, languageFilter, coverageFilter, fileSort));
   const filterLanguages = $derived.by(() => [...new Set(report?.files.map(file => file.language) ?? [])].sort());
-  const selectedFile = $derived.by(() => report?.files.find(file => file.path.toLowerCase() === selectedPath?.toLowerCase()));
+  const selectedFile = $derived.by(() => report?.files.find(file => samePath(file.path, selectedPath)));
   const missedBlocks = $derived(isLoadingFile || !fileLoaded || fileError ? [] : missedLineBlocks(hitMap, sourceLines.length));
   const activeBlockIndex = $derived(missedBlocks.findIndex(block => block.start === activeMissed));
   const activeBlock = $derived(missedBlocks[activeBlockIndex]);
@@ -206,7 +211,7 @@
     // recorded form must not be reset to files[0].
     const wanted = selectedPath;
     const retained =
-      wanted !== null && next.files.some((f) => f.path.toLowerCase() === wanted.toLowerCase());
+      wanted !== null && next.files.some((f) => samePath(f.path, wanted));
     if (!retained) {
       const first = next.files[0]?.path ?? null;
       selectedPath = first;
@@ -217,9 +222,9 @@
     // Identical totals can hide a different set of missed lines. Refresh
     // details for each new measurement; duplicate publications of the same
     // measurement still keep the existing gutter.
-    const nextEntry = selectedPath ? next.files.find((f) => f.path === selectedPath) : undefined;
+    const nextEntry = selectedPath ? next.files.find((f) => samePath(f.path, selectedPath)) : undefined;
     const prevEntry =
-      prev && selectedPath ? prev.files.find((f) => f.path === selectedPath) : undefined;
+      prev && selectedPath ? prev.files.find((f) => samePath(f.path, selectedPath)) : undefined;
     if (newMeasurement || !prevEntry || !nextEntry || !sameCoverageSummary(prevEntry, nextEntry)) {
       reportVersion += 1;
     }
@@ -1876,13 +1881,16 @@
           {#snippet row(file)}
             {#if file}
               {@const label = pathLabel(file.path)}
+              {@const isSelected = samePath(selectedPath, file.path)}
+              {@const measured = file.lines_found > 0}
+              {@const missed = Math.max(0, file.lines_found - file.lines_hit)}
               <button
                 type="button"
                 onclick={() => selectFile(file.path)}
-                aria-label={`${file.path}, ${file.lines_found > 0 ? formatCoveragePercent(file.percentage) : 'unmeasured'}, ${Math.max(0, file.lines_found - file.lines_hit)} missed lines`}
-                aria-current={selectedPath === file.path ? "true" : undefined}
+                aria-label={measured ? `${file.path}, ${formatCoveragePercent(file.percentage)}, ${missed} missed lines` : `${file.path}, unmeasured`}
+                aria-current={isSelected ? "true" : undefined}
                 style:height={`${rowHeight("coverageFile", $densityStore)}px`}
-                class="w-full px-2.5 rounded-full text-left flex items-center gap-2 transition-colors {selectedPath === file.path ? 'bg-accent/15 ring-1 ring-inset ring-accent/30' : 'hover:bg-surfaceHover'}"
+                class="w-full px-2.5 rounded-full text-left flex items-center gap-2 transition-colors {isSelected ? 'bg-accent/15 ring-1 ring-inset ring-accent/30' : 'hover:bg-surfaceHover'}"
               >
                 <span class="w-2 h-2 rounded-full shrink-0" style="background-color: {file.color_hex}"></span>
                 <span class="min-w-0 flex-1 truncate font-mono text-meta text-textPrimary" title={file.path}
@@ -1890,7 +1898,11 @@
                       >{label.dir}</span
                     >{/if}</span
                 >
-                <span class="tabular-nums shrink-0" title={`${Math.max(0, file.lines_found - file.lines_hit)} missed lines`} style="color: {coverageBarColor(file.percentage)}">{file.lines_found > 0 ? formatCoveragePercent(file.percentage) : "—"}</span>
+                {#if measured}
+                  <span class="tabular-nums shrink-0" title={`${missed} missed lines`} style="color: {coverageBarColor(file.percentage)}">{formatCoveragePercent(file.percentage)}</span>
+                {:else}
+                  <span class="tabular-nums shrink-0 text-textMuted" title="No coverage data">—</span>
+                {/if}
               </button>
             {/if}
           {/snippet}
@@ -1969,7 +1981,7 @@
             <button type="button" class="gp-btn" data-size="sm" aria-label="Previous missed block" title={prevBlockTip} aria-keyshortcuts="Alt+ArrowUp" disabled={!missedBlocks.length} onclick={() => jumpMissed(-1)}>↑ Prev</button>
             <button type="button" class="gp-btn" data-size="sm" aria-label="Next missed block" title={nextBlockTip} aria-keyshortcuts="Alt+ArrowDown" disabled={!missedBlocks.length} onclick={() => jumpMissed(1)}>↓ Next</button>
           </div>
-          <span class="text-meta text-textMuted shrink-0 tabular-nums" role="status">{isLoadingFile ? "Loading line details…" : !fileLoaded || fileError ? "Line details unavailable" : missedBlocks.length ? `${activeBlockIndex < 0 ? missedBlocks.length : `${activeBlockIndex + 1} of ${missedBlocks.length}`} missed blocks${activeBlock ? ` · lines ${activeBlock.start}–${activeBlock.end}` : ""}` : "No missed lines in available details"}</span>
+          <span class="text-meta text-textMuted shrink-0 tabular-nums" role="status">{isLoadingFile ? "Loading line details…" : !fileLoaded || fileError ? "Line details unavailable" : `${missedBlocks.length ? `${activeBlockIndex < 0 ? missedBlocks.length : `${activeBlockIndex + 1} of ${missedBlocks.length}`} missed blocks${activeBlock ? ` · lines ${activeBlock.start}–${activeBlock.end}` : ""}` : "No missed lines in available details"}${linesTruncated ? " · capped view" : ""}`}</span>
           {#if selectedFile && !selectedVisible}<span class="text-meta text-textMuted shrink-0">Selected file is outside the current filters.</span>{/if}
           <span class="w-px self-stretch bg-border/60 shrink-0" aria-hidden="true"></span>
           <div class="flex items-center gap-2 text-micro text-textMuted shrink-0" aria-label="Gutter legend">
@@ -2104,9 +2116,10 @@
           {#snippet row(line, index)}
             {#if line !== undefined}
               {@const hits = hitMap.get(index + 1)}
-              <div data-coverage-line={index + 1} data-missed-active={activeBlock && index + 1 >= activeBlock.start && index + 1 <= activeBlock.end ? "true" : undefined} class="flex items-center hover:bg-surfaceHover/40 {coverageHitClass(hits)}" class:ring-1={activeBlock && index + 1 >= activeBlock.start && index + 1 <= activeBlock.end} class:ring-inset={!!activeBlock} class:ring-accent={!!activeBlock} style:height={`${rowHeight("coverageSource", $densityStore)}px`}>
+              {@const isActiveMissed = !!activeBlock && index + 1 >= activeBlock.start && index + 1 <= activeBlock.end}
+              <div data-coverage-line={index + 1} data-missed-active={isActiveMissed ? "true" : undefined} class="flex items-center hover:bg-surfaceHover/40 {coverageHitClass(hits)}" class:ring-1={isActiveMissed} class:ring-inset={isActiveMissed} class:ring-accent={isActiveMissed} style:height={`${rowHeight("coverageSource", $densityStore)}px`}>
                 <span class="w-10 px-2 text-right text-faint text-micro select-none shrink-0">{index + 1}</span>
-                <span class={hitBadgeClass(hits)}>{hits === undefined ? "·" : hits}</span>
+                <span class={hitBadgeClass(hits)} title={hits === undefined ? undefined : String(hits)}>{hits === undefined ? "·" : formatHitCount(hits)}</span>
                 <span class="px-3 whitespace-pre overflow-hidden text-textPrimary">{line}</span>
               </div>
             {/if}
