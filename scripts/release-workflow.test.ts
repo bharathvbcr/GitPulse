@@ -175,13 +175,14 @@ describe("release workflow contracts", () => {
   it("runs the tests beside the builds and lets no job write to the release before they pass", () => {
     // Release run 47635513607: 86 minutes of pre-flight, then a 189-minute macOS
     // build that had waited for it. Nothing the tests check is an input to a build.
-    expect(jobNames).toEqual(["preflight", "tests", "prepare", "release", "macos-frontend", "macos-arch", "macos-bundle", "publish", "attest", "verify"]);
+    expect(jobNames).toEqual(["preflight", "tests", "prepare", "release", "macos-frontend", "macos-arch", "macos-bundle", "sbom", "publish", "attest", "verify"]);
     expect(needs("preflight")).toEqual([]);
     expect(needs("tests")).toEqual(["preflight"]);
     expect(needs("release")).toEqual(["preflight"]);
     expect(needs("macos-frontend")).toEqual(["preflight"]);
     expect(needs("macos-arch")).toEqual(["preflight", "macos-frontend"]);
     expect(needs("macos-bundle")).toEqual(["preflight", "macos-arch"]);
+    expect(needs("sbom")).toEqual(["preflight"]);
     expect(needs("prepare")).toEqual(["preflight", "tests"]);
     // The workflow default is read-only, so a job with no permissions block cannot write.
     expect(workflowWriteGrants(workflow)).toEqual([]);
@@ -214,9 +215,10 @@ describe("release workflow contracts", () => {
     // first attempt built. They have to outlive more than a day for that.
     expect(job("release")).toContain("retention-days: 7");
     expect(job("macos-bundle")).toContain("retention-days: 7");
+    expect(job("sbom")).toContain("retention-days: 7");
     // publish and verify wait for the macOS installer as they wait for the matrix.
     expect(needs("publish")).toEqual(["preflight", "tests", "prepare", "release", "macos-bundle"]);
-    for (const name of ["release", "macos-frontend", "macos-arch", "macos-bundle", "publish", "attest"]) {
+    for (const name of ["release", "macos-frontend", "macos-arch", "macos-bundle", "sbom", "publish", "attest"]) {
       expect(needs("verify"), name).toContain(name);
       expect(verify, name).toContain(`needs.${name}.result }}" != "success"`);
     }
@@ -283,6 +285,8 @@ it("keeps compile jobs contents:read without tauri-action upload tokens and uplo
   expect(publish).toContain("contents: write");
   expect(publish).toContain("RELEASE_ID: ${{ needs.prepare.outputs.release_id }}");
   expect(publish).toContain("node scripts/release-state.mjs check");
+  expect(publish).toContain("run: node scripts/release-state.mjs publish");
+  expect(publish).not.toContain("node --input-type=module");
   expect(publish).not.toMatch(/^\s+tagName:/m);
   expect(publish).not.toMatch(/^\s+releaseCommitish:/m);
 });
@@ -332,7 +336,7 @@ it("pins third-party actions to the commit their tag resolved to", () => {
 it("does not persist credentials from any checkout", () => {
   const steps = workflow.split(/\n(?= {6}- )/);
   const checkouts = steps.filter((step) => step.includes("uses: actions/checkout@"));
-  expect(checkouts).toHaveLength(10);
+  expect(checkouts).toHaveLength(11);
   for (const step of checkouts) {
     expect(step).toContain("persist-credentials: false");
   }
@@ -482,18 +486,36 @@ it("tells whoever rolls a release back how to delete its tag, and what the pre-p
   expect(hook).not.toMatch(/ls-remote|fetch|refs\/tags\/[^\n]*\$remote_sha/);
 });
 
-it("attaches checksums and SBOMs after every installer is published and before finalize", () => {
-  const attest = workflow.slice(workflow.indexOf("\n  attest:"), workflow.indexOf("\n  verify:"));
-  expect(attest).toContain("needs: [preflight, tests, prepare, release, publish]");
-  expect(attest).toContain("ref: ${{ needs.preflight.outputs.commit }}");
-  expect(attest).toContain(
+it("generates SBOMs in a read-only no-token job and attaches checksums and SBOMs in attest before finalize", () => {
+  const sbom = job("sbom");
+  expect(needs("sbom")).toEqual(["preflight"]);
+  expect(writeGrants(sbom)).toEqual([]);
+  expect(holdsToken(sbom)).toBe(false);
+  expect(sbom).toContain("contents: read");
+  expect(sbom).toContain("ref: ${{ needs.preflight.outputs.commit }}");
+  expect(sbom).toContain("run: bun install --frozen-lockfile --ignore-scripts");
+  expect(sbom).toContain("uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2");
+  expect(sbom).toContain(
     "uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4",
   );
-  expect(attest).toContain("upload-release-assets: false");
-  expect(attest).toContain("cargo cyclonedx --manifest-path src-tauri/Cargo.toml");
+  expect(sbom).toContain("upload-release-assets: false");
+  expect(sbom).toContain("cargo cyclonedx --manifest-path src-tauri/Cargo.toml");
+  expect(sbom).toContain("name: release-sboms");
+  expect(sbom).toContain("retention-days: 7");
+
+  const attest = workflow.slice(workflow.indexOf("\n  attest:"), workflow.indexOf("\n  verify:"));
+  expect(attest).toContain("needs: [preflight, tests, prepare, release, macos-bundle, publish, sbom]");
+  expect(attest).toContain("ref: ${{ needs.preflight.outputs.commit }}");
+  expect(attest).toContain("name: release-sboms");
   expect(attest).toContain("run: node scripts/release-state.mjs attest");
+  expect(attest).not.toContain("bun install");
+  expect(attest).not.toContain("anchore/sbom-action");
+  expect(attest).not.toContain("taiki-e/install-action");
+  expect(attest).not.toContain("cargo cyclonedx");
+
   const verify = workflow.slice(workflow.indexOf("\n  verify:"));
-  expect(verify).toContain("needs: [preflight, tests, prepare, release, macos-frontend, macos-arch, macos-bundle, publish, attest]");
+  expect(verify).toContain("needs: [preflight, tests, prepare, release, macos-frontend, macos-arch, macos-bundle, sbom, publish, attest]");
+  expect(verify).toContain('if [ "${{ needs.sbom.result }}" != "success" ]; then');
   expect(verify).toContain('if [ "${{ needs.attest.result }}" != "success" ]; then');
 });
 
@@ -601,10 +623,11 @@ it("builds macOS as one frontend, two compiles that embed it, and a bundle that 
   expect(uploaded("macos-frontend")).toEqual(["macos-frontend-dist"]);
   expect(uploaded("macos-arch")).toEqual(["macos-bins-${{ matrix.triple }}"]);
   expect(uploaded("macos-bundle")).toEqual(["release-assets-macos-latest"]);
+  expect(uploaded("sbom")).toEqual(["release-sboms"]);
   expect(arch).toContain(`          name: ${uploaded("macos-frontend")[0]}\n          path: \${{ runner.temp }}/frontend\n`);
   expect(uploaded("macos-arch")[0].startsWith("macos-bins-")).toBe(true);
   expect(job("publish")).toContain("pattern: release-assets-*");
-  for (const name of [...uploaded("macos-frontend"), ...uploaded("macos-arch")]) expect(name.startsWith("release-assets-")).toBe(false);
+  for (const name of [...uploaded("macos-frontend"), ...uploaded("macos-arch"), ...uploaded("sbom")]) expect(name.startsWith("release-assets-")).toBe(false);
 });
 
 it("gives the tests job at least 150 minutes, more than 25% over the longest run measured", () => {

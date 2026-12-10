@@ -2,7 +2,7 @@
 /** One owner for remote release identity, CI provenance, and draft finalization. */
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { appendFileSync, closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,14 +13,14 @@ import { formatUsage, wantsHelp } from "./usage.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
-/** @typedef {(program: string, args: string[], input?: string) => {status: number | null, stdout: string, failed: boolean}} Runner */
+/** @typedef {(program: string, args: string[], input?: string, timeoutMs?: number) => {status: number | null, stdout: string, failed: boolean}} Runner */
 /** Every `gh` and `git` call a stage makes through `runCommand` is killed after this long. */
 export const COMMAND_TIMEOUT_MS = 60_000;
 
 /** @type {Runner} */
-export function runCommand(program, args, input) {
+export function runCommand(program, args, input, timeoutMs = COMMAND_TIMEOUT_MS) {
   const result = spawnSync(program, args, {
-    input, encoding: "utf8", timeout: COMMAND_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024,
+    input, encoding: "utf8", timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024,
     env: { ...process.env, GH_PROMPT_DISABLED: "1", GIT_TERMINAL_PROMPT: "0" },
   });
   return { status: result.status, stdout: result.stdout ?? "", failed: !!result.error || !!result.signal };
@@ -28,6 +28,8 @@ export function runCommand(program, args, input) {
 
 /** One installer download may take this long and be this large; both bound the verify job. */
 export const DOWNLOAD_TIMEOUT_MS = 120_000;
+/** Per-upload timeout for binary installers in publish, matching the download bound. */
+export const UPLOAD_TIMEOUT_MS = DOWNLOAD_TIMEOUT_MS;
 export const MAX_ASSET_BYTES = 512 * 1024 * 1024;
 /** Bounded transient retry count for idempotent GET asset downloads inside verify. */
 export const MAX_DOWNLOAD_ATTEMPTS = 3;
@@ -197,8 +199,8 @@ export function validateSbomDocuments(sboms) {
   if (typeof spdxDoc.spdxVersion !== "string" || spdxDoc.spdxVersion.trim() === "") {
     throw new Error("Invalid SPDX SBOM: missing non-empty spdxVersion");
   }
-  if (spdxDoc.packages !== undefined && !Array.isArray(spdxDoc.packages)) {
-    throw new Error("Invalid SPDX SBOM: packages must be an array");
+  if (!Array.isArray(spdxDoc.packages) || spdxDoc.packages.length === 0) {
+    throw new Error("Invalid SPDX SBOM: packages must be an array with at least one entry");
   }
   let cargoDoc;
   try {
@@ -209,8 +211,8 @@ export function validateSbomDocuments(sboms) {
   if (cargoDoc.bomFormat !== "CycloneDX") {
     throw new Error(`Invalid CycloneDX SBOM: expected bomFormat "CycloneDX", got ${JSON.stringify(cargoDoc.bomFormat)}`);
   }
-  if (cargoDoc.components !== undefined && !Array.isArray(cargoDoc.components)) {
-    throw new Error("Invalid CycloneDX SBOM: components must be an array");
+  if (!Array.isArray(cargoDoc.components) || cargoDoc.components.length === 0) {
+    throw new Error("Invalid CycloneDX SBOM: components must be an array with at least one entry");
   }
 }
 
@@ -354,13 +356,13 @@ function record(value) {
  * neither the network nor 7-Zip.
  *
  * @param {{stage: string, repo: string, tag: string, commit: string, releaseId?: string, notes?: string, sboms?: {spdx: string, cargo: string},
- *   downloadDir?: string, binaries?: string[], fetchAsset?: AssetFetcher, inspect?: typeof inspectBundleContents,
+ *   assetsDir?: string, downloadDir?: string, binaries?: string[], fetchAsset?: AssetFetcher, inspect?: typeof inspectBundleContents,
  *   now?: () => number, bundleBudgetMs?: number}} options
  * @param {Runner} [run]
  */
 export function runReleaseStage(options, run = runCommand) {
-  const { stage, repo, tag, commit, releaseId, notes, sboms, downloadDir, binaries, fetchAsset = fetchReleaseAsset, inspect = inspectBundleContents, now = Date.now, bundleBudgetMs = BUNDLE_CHECK_BUDGET_MS } = options;
-  if (!["prepare", "check", "attest", "finalize", "ready"].includes(stage)) throw new Error("Expected prepare, check, attest, finalize, or ready");
+  const { stage, repo, tag, commit, releaseId, notes, sboms, assetsDir, downloadDir, binaries, fetchAsset = fetchReleaseAsset, inspect = inspectBundleContents, now = Date.now, bundleBudgetMs = BUNDLE_CHECK_BUDGET_MS } = options;
+  if (!["prepare", "check", "publish", "attest", "finalize", "ready"].includes(stage)) throw new Error("Expected prepare, check, publish, attest, finalize, or ready");
   if (!/^[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(repo)) throw new Error("Invalid repository");
   const parsed = parseTag(tag);
   if (!parsed.ok) throw new Error(parsed.reason);
@@ -370,6 +372,7 @@ export function runReleaseStage(options, run = runCommand) {
   const prerelease = parsed.prerelease;
   if (!/^[a-f0-9]{40}$/.test(commit)) throw new Error("Expected the full preflight commit SHA");
   if (stage !== "prepare" && stage !== "ready" && !/^[1-9]\d*$/.test(releaseId ?? "")) throw new Error("Expected the prepared release ID");
+  if (stage === "publish" && (typeof assetsDir !== "string" || assetsDir === "")) throw new Error("publish needs ASSETS_DIR to upload installers");
   if (stage === "finalize" && (!notes || Buffer.byteLength(notes) > 125_000)) throw new Error("Missing or oversized release notes");
   if (stage === "finalize" && (typeof downloadDir !== "string" || downloadDir === "")) throw new Error("finalize needs RELEASE_DOWNLOAD_DIR to open the bundles");
   if (stage === "finalize" && (!Array.isArray(binaries) || binaries.length === 0)) throw new Error("finalize needs the declared [[bin]] names to look for");
@@ -382,12 +385,47 @@ export function runReleaseStage(options, run = runCommand) {
     return response(result, method, endpoint, allowMissing);
   }
   /**
-   * Uploads one supplement asset through the draft's own `upload_url`, which
-   * must name this repository's prepared release on GitHub's upload host.
-   * Retries transient 5xx/429/incomplete upload failures up to
-   * `MAX_UPLOAD_ATTEMPTS` after wiping any partial (`state: "starter"`) copy of
-   * `name` from the draft. Never retries permanent 4xx errors and never touches
-   * any asset other than `name`.
+   * Uploads one asset from an existing file on disk through the draft's own
+   * `upload_url`, which must name this repository's prepared release on
+   * GitHub's upload host. Retries transient 5xx/429/408/incomplete upload
+   * failures up to `MAX_UPLOAD_ATTEMPTS` after wiping any partial
+   * (`state: "starter"`) copy of `name` from the draft. Never retries
+   * permanent 4xx errors and never touches any asset other than `name`.
+   *
+   * @param {Record<string, unknown>} release @param {string} name @param {string} filePath @param {string} contentType @param {number} [timeoutMs]
+   */
+  function uploadFile(release, name, filePath, contentType, timeoutMs = COMMAND_TIMEOUT_MS) {
+    const prefix = `https://uploads.github.com/${base}/releases/${releaseId}/assets`;
+    let current = release;
+    for (let attempt = 1; attempt <= MAX_UPLOAD_ATTEMPTS; attempt += 1) {
+      const template = typeof current.upload_url === "string" ? current.upload_url : "";
+      if (template !== `${prefix}{?name,label}`) throw new Error("Draft upload URL is missing or names another release");
+      try {
+        const result = run("gh", ["api", "--include", "--method", "POST", `${prefix}?name=${encodeURIComponent(name)}`,
+          "-H", `Content-Type: ${contentType}`, "--input", filePath], undefined, timeoutMs);
+        return record(response(result, "POST", `upload ${name}`, false));
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (attempt >= MAX_UPLOAD_ATTEMPTS || !isTransientUploadError(message)) throw error;
+        current = checkDraft(record(api(`releases/${releaseId}`)));
+        const rawAssets = Array.isArray(current.assets) ? current.assets : [];
+        let deleted = false;
+        for (const raw of rawAssets) {
+          const metadata = record(raw);
+          if (String(metadata.name ?? "") !== name) continue;
+          if (typeof metadata.id !== "number" || !Number.isSafeInteger(metadata.id) || metadata.id <= 0) {
+            throw new Error("Release asset ID is missing or invalid");
+          }
+          api(`releases/assets/${metadata.id}`, "DELETE", undefined, true);
+          deleted = true;
+        }
+        if (deleted) current = checkDraft(record(api(`releases/${releaseId}`)));
+      }
+    }
+    throw new Error(`GitHub POST upload ${name}: exceeded retry attempts`);
+  }
+  /**
+   * Uploads one text supplement asset through `uploadFile`.
    *
    * The body goes to `gh` as a file, never over stdin. `gh api --input -` sends
    * a piped body without a Content-Length, and the upload host answers that
@@ -400,38 +438,11 @@ export function runReleaseStage(options, run = runCommand) {
    * @param {Record<string, unknown>} release @param {string} name @param {string} content @param {string} contentType
    */
   function upload(release, name, content, contentType) {
-    const prefix = `https://uploads.github.com/${base}/releases/${releaseId}/assets`;
     const bodyDir = mkdtempSync(path.join(tmpdir(), "waylode-release-upload-"));
     try {
       const bodyFile = path.join(bodyDir, "body");
       writeFileSync(bodyFile, content, { encoding: "utf8", mode: 0o600 });
-      let current = release;
-      for (let attempt = 1; attempt <= MAX_UPLOAD_ATTEMPTS; attempt += 1) {
-        const template = typeof current.upload_url === "string" ? current.upload_url : "";
-        if (template !== `${prefix}{?name,label}`) throw new Error("Draft upload URL is missing or names another release");
-        try {
-          const result = run("gh", ["api", "--include", "--method", "POST", `${prefix}?name=${encodeURIComponent(name)}`,
-            "-H", `Content-Type: ${contentType}`, "--input", bodyFile]);
-          return record(response(result, "POST", `upload ${name}`, false));
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          if (attempt >= MAX_UPLOAD_ATTEMPTS || !isTransientUploadError(message)) throw error;
-          current = checkDraft(record(api(`releases/${releaseId}`)));
-          const rawAssets = Array.isArray(current.assets) ? current.assets : [];
-          let deleted = false;
-          for (const raw of rawAssets) {
-            const metadata = record(raw);
-            if (String(metadata.name ?? "") !== name) continue;
-            if (typeof metadata.id !== "number" || !Number.isSafeInteger(metadata.id) || metadata.id <= 0) {
-              throw new Error("Release asset ID is missing or invalid");
-            }
-            api(`releases/assets/${metadata.id}`, "DELETE", undefined, true);
-            deleted = true;
-          }
-          if (deleted) current = checkDraft(record(api(`releases/${releaseId}`)));
-        }
-      }
-      throw new Error(`GitHub POST upload ${name}: exceeded retry attempts`);
+      return uploadFile(release, name, bodyFile, contentType);
     } finally {
       rmSync(bodyDir, { recursive: true, force: true });
     }
@@ -861,6 +872,65 @@ export function runReleaseStage(options, run = runCommand) {
     release = record(api(`releases/${releaseId}`));
   }
   release = checkDraft(release);
+  if (stage === "publish") {
+    const expected = expectedInstallerNames(releaseVersion).sort(compareCodePoints);
+    const actual = readdirSync(String(assetsDir)).sort(compareCodePoints);
+    if (JSON.stringify(actual) !== JSON.stringify(expected)) {
+      throw new Error(`Staged installer set mismatch.\nExpected: ${expected.join(", ")}\nActual:   ${actual.join(", ")}`);
+    }
+    /** @type {Map<string, {filePath: string, digest: string}>} */
+    const staged = new Map();
+    for (const name of expected) {
+      const filePath = path.join(String(assetsDir), name);
+      const stat = statSync(filePath);
+      if (!stat.isFile() || stat.size <= 0) {
+        throw new Error(`Staged installer ${name} must be a non-empty regular file`);
+      }
+      staged.set(name, { filePath, digest: `sha256:${sha256File(filePath)}` });
+    }
+    // A rerun of publish after a transient failure finds leftover installers
+    // (including partial state="starter" uploads with null digests). Wipe any
+    // pre-existing draft asset matching a staged installer across bounded
+    // passes before uploading so reruns never fail with HTTP 422.
+    const stagedNames = new Set(expected);
+    for (let pass = 0; pass < MAX_WIPE_PASSES; pass += 1) {
+      if (!Array.isArray(release.assets)) throw new Error("Missing asset metadata");
+      /** @type {number[]} */
+      const leftoverIds = [];
+      for (const raw of release.assets) {
+        const metadata = record(raw);
+        if (!stagedNames.has(String(metadata.name ?? ""))) continue;
+        if (typeof metadata.id !== "number" || !Number.isSafeInteger(metadata.id) || metadata.id <= 0) {
+          throw new Error("Release asset ID is missing or invalid");
+        }
+        leftoverIds.push(metadata.id);
+      }
+      if (leftoverIds.length === 0) break;
+      for (const id of leftoverIds) api(`releases/assets/${id}`, "DELETE", undefined, true);
+      release = checkDraft(record(api(`releases/${releaseId}`)));
+    }
+    if (Array.isArray(release.assets) && release.assets.some(raw => stagedNames.has(String(record(raw).name ?? "")))) {
+      throw new Error("Draft still has leftover installer assets after wipe");
+    }
+    for (const [name, { filePath, digest }] of staged) {
+      const uploadedAsset = uploadFile(release, name, filePath, "application/octet-stream", UPLOAD_TIMEOUT_MS);
+      const returnedDigest = typeof uploadedAsset.digest === "string" ? uploadedAsset.digest.toLowerCase() : "";
+      if (!/^sha256:[a-f0-9]{64}$/.test(returnedDigest)) {
+        throw new Error(`Uploaded ${name} is missing a valid SHA-256 digest from GitHub`);
+      }
+      if (returnedDigest !== digest) {
+        throw new Error(`Uploaded ${name} does not match its local SHA-256 (expected ${digest}, got ${returnedDigest})`);
+      }
+    }
+    const confirmed = checkDraft(record(api(`releases/${releaseId}`)));
+    const uploaded = new Map(assetDigests(confirmed).map(asset => [asset.name, asset.digest]));
+    for (const [name, { digest }] of staged) {
+      if (uploaded.get(name) !== digest) {
+        throw new Error(`Uploaded ${name} does not match its local SHA-256 on the draft`);
+      }
+    }
+    checkTag();
+  }
   if (stage === "attest") {
     const version = parsed.version;
     const names = supplementNames(version);
@@ -1008,12 +1078,12 @@ export function resolveReleaseContext(env = process.env, run = runCommand) {
 export function main(argv = process.argv.slice(2)) {
   if (wantsHelp(argv)) {
     console.log(formatUsage({name: "release-state", summary: "Verify remote release provenance and manage its draft lifecycle.",
-      flags: [{flag: "prepare|check|attest|finalize|ready", description: "stage to run; uses GH_REPO, RELEASE_TAG, RELEASE_COMMIT and RELEASE_ID. attest also reads the SBOM files named by RELEASE_SBOM_SPDX and RELEASE_SBOM_CARGO. finalize also downloads the bundled installers into RELEASE_DOWNLOAD_DIR and opens them (needs gh and 7z). ready checks CI without mutating the draft or requiring the tag to already point here"}],
+      flags: [{flag: "prepare|check|publish|attest|finalize|ready", description: "stage to run; uses GH_REPO, RELEASE_TAG, RELEASE_COMMIT and RELEASE_ID. publish uploads staged installers from ASSETS_DIR. attest also reads the SBOM files named by RELEASE_SBOM_SPDX and RELEASE_SBOM_CARGO. finalize also downloads the bundled installers into RELEASE_DOWNLOAD_DIR and opens them (needs gh and 7z). ready checks CI without mutating the draft or requiring the tag to already point here"}],
       exits: "0 stage verified; 1 release refused or verification unavailable"}));
     return 0;
   }
   try {
-    if (argv.length !== 1) throw new Error("Usage: release-state.mjs prepare|check|attest|finalize|ready (RELEASE_TAG, RELEASE_COMMIT, GH_REPO, RELEASE_ID)");
+    if (argv.length !== 1) throw new Error("Usage: release-state.mjs prepare|check|publish|attest|finalize|ready (RELEASE_TAG, RELEASE_COMMIT, GH_REPO, RELEASE_ID)");
     const {repo, commit, tag} = resolveReleaseContext();
     let notes;
     if (argv[0] === "finalize") {
@@ -1033,7 +1103,7 @@ export function main(argv = process.argv.slice(2)) {
       sboms = {spdx: readFileSync(spdx, "utf8"), cargo: readFileSync(cargo, "utf8")};
     }
     const result = runReleaseStage({stage: argv[0], repo, tag,
-      commit, releaseId: process.env.RELEASE_ID, notes, sboms, binaries, downloadDir: process.env.RELEASE_DOWNLOAD_DIR});
+      commit, releaseId: process.env.RELEASE_ID, notes, sboms, binaries, assetsDir: process.env.ASSETS_DIR, downloadDir: process.env.RELEASE_DOWNLOAD_DIR});
     if (process.env.GITHUB_OUTPUT && result.release_id) appendFileSync(process.env.GITHUB_OUTPUT, `release_id=${result.release_id}\n`);
     console.log(JSON.stringify(result));
     return 0;
