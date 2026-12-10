@@ -772,3 +772,43 @@ fn binary_denies_on_bad_config_garbage_and_silence() {
     assert_eq!((code, out["outcome"].as_str()), (Some(2), Some("deny")));
     assert!(started.elapsed() < Duration::from_secs(10));
 }
+
+#[test]
+fn default_deadline_is_strictly_shorter_than_pretooluse_hook_timeouts() {
+    let hooks_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("plugins")
+        .join("waylode")
+        .join("hooks")
+        .join("hooks.json");
+    let raw = std::fs::read_to_string(&hooks_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", hooks_path.display()));
+    let json: serde_json::Value = serde_json::from_str(&raw).expect("valid hooks.json");
+    let pre_tool_use = json["hooks"]["PreToolUse"]
+        .as_array()
+        .expect("hooks.PreToolUse must be an array");
+    let mut checked = 0usize;
+    for entry in pre_tool_use {
+        let hooks = entry["hooks"]
+            .as_array()
+            .expect("PreToolUse entry must have hooks array");
+        for hook in hooks {
+            let timeout_secs = hook["timeout"]
+                .as_u64()
+                .expect("every PreToolUse hook must declare an integer timeout");
+            assert!(
+                waylode_gate_proxy::DEFAULT_DEADLINE < Duration::from_secs(timeout_secs),
+                "DEFAULT_DEADLINE ({:?}) must be strictly less than PreToolUse hook timeout ({timeout_secs}s) for command {:?}",
+                waylode_gate_proxy::DEFAULT_DEADLINE,
+                hook["command"]
+            );
+            checked += 1;
+        }
+    }
+    assert!(
+        checked >= 2,
+        "expected at least 2 PreToolUse hooks in {}, found {checked}",
+        hooks_path.display()
+    );
+}

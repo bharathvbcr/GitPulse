@@ -242,6 +242,34 @@ fn check_mode_for_posture(
     }
 }
 
+/// The verified enterprise floor's minimum posture when it is stricter than
+/// `Native`. Remote SSH Mavi threads cannot enforce any isolated posture on
+/// the remote host, so an active non-`Native` floor refuses them outright.
+fn active_non_native_floor(
+    enforced: &crate::isolation::effective::EnforcedIsolationPolicy,
+) -> Option<crate::isolation::policy::IsolationPosture> {
+    enforced
+        .floor
+        .as_ref()
+        .map(|floor| floor.min_posture)
+        .filter(|posture| *posture != crate::isolation::policy::IsolationPosture::Native)
+}
+
+/// Refuses a remote SSH Mavi thread under an active non-`Native` enterprise
+/// floor; `action` names the step being refused (start, mode switch, reconnect).
+fn refuse_ssh_under_floor(
+    enforced: &crate::isolation::effective::EnforcedIsolationPolicy,
+    action: &str,
+) -> Result<(), String> {
+    if let Some(floor_posture) = active_non_native_floor(enforced) {
+        return Err(format!(
+            "Remote SSH Mavi threads cannot {action} under the active '{}' enterprise isolation floor and require Native posture or a future supervised backend.",
+            floor_posture.as_str()
+        ));
+    }
+    Ok(())
+}
+
 /// [`check_mode_for_posture`] under `Native` posture (used by existing tests).
 #[cfg(test)]
 fn check_mode_for(target: &MaviTarget, mode: &str) -> Result<(), String> {
@@ -550,6 +578,7 @@ fn start_with_policy(
     use crate::isolation::policy::IsolationPosture;
 
     if request.host.is_some() {
+        refuse_ssh_under_floor(enforced, "start").map_err(CommandError::plain)?;
         refuse_unattended_remote(&request.mode)?;
     } else {
         if enforced.policy.posture == IsolationPosture::Container {
@@ -752,6 +781,12 @@ fn start_with_policy(
                     let _ = args;
                     let factory: session::ReconnectFactory =
                         Arc::new(move |observed_conv_id, current_mode| {
+                            // An already-open ssh thread may not reconnect once a
+                            // non-Native enterprise floor has become active.
+                            let current_enforced =
+                                crate::isolation::effective::effective_isolation_policy_with_floor(
+                                )?;
+                            refuse_ssh_under_floor(&current_enforced, "reconnect")?;
                             let args =
                                 reconnect_args(&base_request, observed_conv_id, current_mode)?;
                             let (program, path) = resolve("ssh")?;
@@ -1214,6 +1249,9 @@ fn set_mode_with_policy(
 ) -> Result<MaviSummary, CommandError> {
     let trimmed = mode.trim().to_owned();
     let session = state.get(id)?;
+    if matches!(session.target, MaviTarget::Ssh { .. }) {
+        refuse_ssh_under_floor(enforced, "switch modes").map_err(CommandError::plain)?;
+    }
     check_mode_for_posture(&session.target, &trimmed, enforced.policy.posture)?;
     match session.backend {
         MaviBackend::Claude => {
@@ -2363,5 +2401,77 @@ mod tests {
         }
         assert!(state.sessions.lock().unwrap().is_empty());
         assert!(state.starting.lock().unwrap().is_empty());
+    }
+
+    fn enforced_with_floor(
+        posture: crate::isolation::policy::IsolationPosture,
+        floor_min_posture: Option<crate::isolation::policy::IsolationPosture>,
+    ) -> crate::isolation::effective::EnforcedIsolationPolicy {
+        let mut enforced = enforced_with_posture(posture);
+        enforced.floor =
+            floor_min_posture.map(
+                |min_posture| crate::isolation::policy::EnterprisePostureFloor {
+                    min_posture,
+                    mandatory_deny_read: Vec::new(),
+                    allowed_domains_cap: Vec::new(),
+                    allow_break_glass_devcontainer: false,
+                },
+            );
+        enforced
+    }
+
+    #[test]
+    fn start_refuses_ssh_under_verified_non_native_enterprise_floor() {
+        use crate::isolation::policy::IsolationPosture;
+
+        let state = MaviState::default();
+        for floor_posture in [IsolationPosture::Contained, IsolationPosture::Container] {
+            let enforced = enforced_with_floor(floor_posture, Some(floor_posture));
+            let mut req = request("ask", false);
+            req.host = Some("devbox".into());
+            req.dir = Some("~/repo".into());
+            let err = start_with_policy(&state, req, Arc::new(|_, _| {}), &enforced)
+                .expect_err("SSH must be refused under a non-Native enterprise floor");
+            assert!(
+                err.message().contains("SSH") && err.message().contains(floor_posture.as_str()),
+                "unexpected error for {floor_posture:?}: {}",
+                err.message()
+            );
+        }
+        assert!(state.sessions.lock().unwrap().is_empty());
+        assert!(state.starting.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn ssh_floor_gate_refuses_only_under_a_non_native_floor() {
+        use crate::isolation::policy::IsolationPosture;
+
+        // No floor, or a Native floor: SSH threads may start, switch and reconnect.
+        assert!(refuse_ssh_under_floor(
+            &enforced_with_floor(IsolationPosture::Native, None),
+            "start"
+        )
+        .is_ok());
+        assert!(refuse_ssh_under_floor(
+            &enforced_with_floor(IsolationPosture::Contained, None),
+            "switch modes"
+        )
+        .is_ok());
+        assert!(refuse_ssh_under_floor(
+            &enforced_with_floor(IsolationPosture::Native, Some(IsolationPosture::Native)),
+            "reconnect"
+        )
+        .is_ok());
+        // A verified non-Native floor refuses every step.
+        for floor_posture in [IsolationPosture::Contained, IsolationPosture::Container] {
+            let enforced = enforced_with_floor(floor_posture, Some(floor_posture));
+            for action in ["start", "switch modes", "reconnect"] {
+                let err = refuse_ssh_under_floor(&enforced, action).unwrap_err();
+                assert!(
+                    err.contains(action) && err.contains(floor_posture.as_str()),
+                    "{floor_posture:?}/{action}: {err}"
+                );
+            }
+        }
     }
 }

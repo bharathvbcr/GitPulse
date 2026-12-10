@@ -71,7 +71,7 @@
   import { hostPlatform } from "../../stores/platformStore";
   import { createTriggerComboboxIds, triggerComboboxAttrs } from "../../mavi/triggerCombobox";
   import { isolationStore, loadIsolationState } from "../../stores/isolationStore";
-  import { isBypassProhibitedByPosture } from "../../isolation/coverage";
+  import { isBypassProhibitedByPosture, isSshBlockedByFloor } from "../../isolation/coverage";
   import Checkbox from "../Checkbox.svelte";
   import LauncherIcon from "../LauncherIcon.svelte";
   import MaviAttachmentBar from "./MaviAttachmentBar.svelte";
@@ -231,6 +231,15 @@
   let localContainerBlocked = $derived(
     isStructuredAgent && where === "local" && isolationPosture === "container",
   );
+  // A verified non-Native enterprise floor refuses remote SSH threads
+  // fail-closed on the host (start, mode switch and reconnect); mirror it here.
+  let activeFloorPosture = $derived($isolationStore.floor?.min_posture ?? null);
+  let sshBlockedByFloor = $derived(isSshBlockedByFloor($isolationStore.floor));
+  $effect(() => {
+    if (sshBlockedByFloor && where === "ssh") {
+      where = "local";
+    }
+  });
   $effect(() => {
     if (bypassDisabled && mode === "bypass") {
       mode = "ask";
@@ -587,7 +596,7 @@
           (mode !== "bypass" || (!bypassDisabled && acknowledged)) &&
           (where === "local"
             ? Boolean(dispatch.selectedRepoPath) && !dispatch.blockReason
-            : host.trim().length > 0 && dir.trim().length > 0 && probeOk)),
+            : !sshBlockedByFloor && host.trim().length > 0 && dir.trim().length > 0 && probeOk)),
   );
 
   $effect(() => {
@@ -1408,14 +1417,27 @@
                     class="gp-seg-btn flex-1 inline-flex items-center justify-center gap-1.5"
                     data-active={where === "ssh"}
                     aria-pressed={where === "ssh"}
-                    disabled={!supportsSsh}
-                    title={supportsSsh ? `Run ${selectedAgentLabel} on an SSH host` : isTerminalFallback ? `${selectedAgentLabel} sessions run locally in the terminal dock` : `${selectedAgentLabel} runs locally only`}
+                    disabled={!supportsSsh || sshBlockedByFloor}
+                    data-testid="mavi-target-ssh-btn"
+                    title={!supportsSsh
+                      ? isTerminalFallback
+                        ? `${selectedAgentLabel} sessions run locally in the terminal dock`
+                        : `${selectedAgentLabel} runs locally only`
+                      : sshBlockedByFloor
+                        ? `Remote SSH threads are blocked fail-closed by the active ${activeFloorPosture} isolation floor and require Native isolation or a future supervised backend.`
+                        : `Run ${selectedAgentLabel} on an SSH host`}
                     onclick={chooseSsh}
                   >
                     <Server size={12} aria-hidden="true" />
                     <span>SSH host</span>
                   </button>
                 </div>
+
+                {#if sshBlockedByFloor}
+                  <p class="text-micro text-warn leading-snug" data-testid="mavi-ssh-floor-blocked-note">
+                    Remote SSH threads are disabled by the active <span class="font-mono">{activeFloorPosture}</span> enterprise isolation floor (requires Native isolation or a supervised backend).
+                  </p>
+                {/if}
 
                 {#if where === "local"}
                   {#if dispatch.openRepos.length > 0 || dispatch.selectedRepoPath}

@@ -1,7 +1,17 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
-import { isBypassProhibitedByPosture, isolationSurfaceCoverage } from "./coverage";
+import { isBypassProhibitedByPosture, isolationSurfaceCoverage, isSshBlockedByFloor } from "./coverage";
+import type { EnterprisePostureFloor } from "./types";
+
+function floor(min_posture: EnterprisePostureFloor["min_posture"]): EnterprisePostureFloor {
+  return {
+    min_posture,
+    mandatory_deny_read: [],
+    allowed_domains_cap: [],
+    allow_break_glass_devcontainer: false,
+  };
+}
 
 describe("isolationSurfaceCoverage", () => {
   it("reports native posture accurately across terminals, local Mavi, and remote SSH", () => {
@@ -33,6 +43,26 @@ describe("isolationSurfaceCoverage", () => {
     expect(rows.find((r) => r.id === "terminals")?.detail).toContain("Local advisory floor active");
     expect(rows.find((r) => r.id === "mavi_local")?.status).toBe("Blocked (fail-closed)");
     expect(rows.find((r) => r.id === "mavi_local")?.tone).toBe("blocked");
+  });
+});
+
+describe("remote SSH under an enterprise floor", () => {
+  it("blocks SSH only under a verified non-Native floor", () => {
+    expect(isSshBlockedByFloor(null)).toBe(false);
+    expect(isSshBlockedByFloor(undefined)).toBe(false);
+    expect(isSshBlockedByFloor(floor("native"))).toBe(false);
+    expect(isSshBlockedByFloor(floor("contained"))).toBe(true);
+    expect(isSshBlockedByFloor(floor("container"))).toBe(true);
+  });
+
+  it("reports remote SSH as blocked in the coverage rows under a non-Native floor", () => {
+    const rows = isolationSurfaceCoverage("contained", "enterprise_enforced", floor("contained"));
+    const ssh = rows.find((r) => r.id === "remote_ssh");
+    expect(ssh?.status).toBe("Blocked (fail-closed)");
+    expect(ssh?.tone).toBe("blocked");
+    expect(ssh?.detail).toContain("contained");
+    const nativeFloor = isolationSurfaceCoverage("native", "enterprise_enforced", floor("native"));
+    expect(nativeFloor.find((r) => r.id === "remote_ssh")?.tone).toBe("enforced");
   });
 });
 
@@ -73,5 +103,7 @@ describe("isolation UI wiring contracts", () => {
     expect(src).toContain("isBypassProhibitedByPosture");
     expect(src).toContain("localContainerBlocked");
     expect(src).toContain('data-testid="mavi-container-posture-notice"');
+    expect(src).toContain("isSshBlockedByFloor");
+    expect(src).toContain('data-testid="mavi-ssh-floor-blocked-note"');
   });
 });

@@ -33,7 +33,7 @@
 
   const view = $derived($isolationStore);
   const surfaceCoverage = $derived(
-    isolationSurfaceCoverage(view.policy.posture, view.trustLevel),
+    isolationSurfaceCoverage(view.policy.posture, view.trustLevel, view.floor),
   );
 
   const POSTURE_OPTIONS: readonly {

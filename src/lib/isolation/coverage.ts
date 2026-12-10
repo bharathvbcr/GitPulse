@@ -2,7 +2,7 @@
  * Per-surface isolation coverage descriptions and bypass-floor helpers shared
  * by Settings (`IsolationSettingsSection.svelte`) and Mavi mode pickers.
  */
-import type { FloorTrustLevel, IsolationPosture } from "./types";
+import type { EnterprisePostureFloor, FloorTrustLevel, IsolationPosture } from "./types";
 
 export interface SurfaceCoverage {
   id: "terminals" | "mavi_local" | "remote_ssh";
@@ -21,12 +21,23 @@ export function isBypassProhibitedByPosture(posture: IsolationPosture): boolean 
 }
 
 /**
+ * True when a verified non-Native enterprise posture floor is active. Remote
+ * SSH Mavi threads cannot enforce an isolated posture on the remote host, so
+ * the host refuses them fail-closed at start, mode switch and reconnect.
+ */
+export function isSshBlockedByFloor(floor: EnterprisePostureFloor | null | undefined): boolean {
+  return Boolean(floor && floor.min_posture !== "native");
+}
+
+/**
  * Computes accurate per-surface enforcement status for the active isolation
- * posture and floor trust level.
+ * posture and floor trust level. `floor` is the verified enterprise floor, if
+ * any; a non-Native floor blocks remote SSH Mavi threads.
  */
 export function isolationSurfaceCoverage(
   posture: IsolationPosture,
   trustLevel: FloorTrustLevel,
+  floor: EnterprisePostureFloor | null = null,
 ): readonly SurfaceCoverage[] {
   const floorLabel =
     trustLevel === "enterprise_enforced"
@@ -87,14 +98,22 @@ export function isolationSurfaceCoverage(
             tone: "advisory",
           };
 
-  const remoteSsh: SurfaceCoverage = {
-    id: "remote_ssh",
-    label: "Remote SSH sessions",
-    status: "Fail-closed gate relay",
-    detail:
-      "Unattended modes refused; Mac-signed Ed25519 verdicts via waylode-gate-proxy fail closed before the PreToolUse hook timeout on disconnect or replay.",
-    tone: "enforced",
-  };
+  const remoteSsh: SurfaceCoverage = isSshBlockedByFloor(floor)
+    ? {
+        id: "remote_ssh",
+        label: "Remote SSH sessions",
+        status: "Blocked (fail-closed)",
+        detail: `Remote SSH Mavi threads are refused by the active ${floor?.min_posture} enterprise floor (requires Native isolation or a future supervised backend).`,
+        tone: "blocked",
+      }
+    : {
+        id: "remote_ssh",
+        label: "Remote SSH sessions",
+        status: "Fail-closed gate relay",
+        detail:
+          "Unattended modes refused; Mac-signed Ed25519 verdicts via waylode-gate-proxy fail closed before the PreToolUse hook timeout on disconnect or replay.",
+        tone: "enforced",
+      };
 
   return [terminals, maviLocal, remoteSsh];
 }
