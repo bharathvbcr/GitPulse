@@ -27,6 +27,39 @@ export interface ContentSearchReport {
 export interface ContentSearchOptions {
   fixed_strings?: boolean;
   ignore_case?: boolean;
+  word_regexp?: boolean;
+  include_globs?: string[];
+  exclude_globs?: string[];
   revision?: string | null;
   max_matches?: number | null;
+}
+
+/** Options for `cmd_replace_content` (Rust `ContentReplaceOptions`). */
+export interface ContentReplaceOptions {
+  fixed_strings?: boolean;
+  ignore_case?: boolean;
+  word_regexp?: boolean;
+  dry_run?: boolean;
+}
+
+/** One file targeted by `cmd_replace_content` (Rust `ContentReplaceFileSpec`). */
+export interface ContentReplaceFileSpec {
+  path: string;
+  /** Optional 1-based line numbers selected for replacement; null/omitted replaces all lines. */
+  lines?: number[] | null;
+}
+
+/** One file skipped by `cmd_replace_content` (Rust `ContentReplaceSkipped`). */
+export interface ContentReplaceSkipped {
+  path: string;
+  reason: string;
+}
+
+/** Reply from `cmd_replace_content` (Rust `ContentReplaceReport`). */
+export interface ContentReplaceReport {
+  dry_run: boolean;
+  files_matched: number;
+  files_modified: number;
+  replacements: number;
+  skipped: ContentReplaceSkipped[];
 }

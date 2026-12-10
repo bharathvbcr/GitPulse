@@ -17,6 +17,7 @@
   import { filterStore } from "./lib/stores/filterStore";
   import { interfaceStore } from "./lib/stores/interfaceStore";
   import { eventMatchesBinding, resolveKeymap } from "./lib/keyboard/keymap";
+  import { shellOwnsKey } from "./lib/keyboard/terminalFocus";
   import { hostPlatform } from "./lib/stores/platformStore";
   import { toastStore } from "./lib/stores/toastStore";
   import { watchIncidents } from "./lib/terminal/incidentWatch";
@@ -276,15 +277,22 @@
   // can reach it; see the global keydown handler.
   let paletteMounted = $state(false);
   let paletteOpenSignal = $state(0);
+  let paletteOpenQuery = $state("");
 
   function openCloneDialog() { isCloneModalOpen = true; }
   function openRebaseDialog() { isRebaseModalOpen = true; }
   function openBranchCleanupDialog() { isBranchCleanupOpen = true; }
 
   /** Arms the palette chunk and asks it to open once it is there. */
-  function openCommandPalette() {
+  function openCommandPaletteWithQuery(initialQuery: string) {
+    paletteOpenQuery = initialQuery;
     paletteMounted = true;
     paletteOpenSignal += 1;
+  }
+
+  /** Arms the palette chunk and asks it to open once it is there. */
+  function openCommandPalette() {
+    openCommandPaletteWithQuery("");
   }
 
   /** Opens Settings directly to a section, waiting for the lazy chunk on first open. */
@@ -818,7 +826,13 @@
 
     // The status bar can request the palette before its lazy chunk exists.
     // After the first mount, the palette handles this event itself.
-    const openDeferredPalette = () => {
+    const openDeferredPalette = (event: Event) => {
+      const detail = (event as CustomEvent<{ query?: unknown }>).detail;
+      const initialQuery = typeof detail?.query === "string" ? detail.query : "";
+      if (!paletteMounted && initialQuery) {
+        openCommandPaletteWithQuery(initialQuery);
+        return;
+      }
       if (!paletteMounted) openCommandPalette();
     };
     window.addEventListener("gitpulse:palette", openDeferredPalette);
@@ -969,6 +983,12 @@
         case "palette.open":
           openCommandPalette();
           return true;
+        case "palette.quick_open":
+          openCommandPaletteWithQuery("/");
+          return true;
+        case "palette.symbols":
+          openCommandPaletteWithQuery(":");
+          return true;
         case "shortcuts.open":
           isShortcutsOpen = true;
           return true;
@@ -1000,6 +1020,8 @@
      */
     const APP_KEYMAP_ACTIONS: ReadonlySet<string> = new Set([
       "palette.open",
+      "palette.quick_open",
+      "palette.symbols",
       "shortcuts.open",
       "settings.open",
       "terminal.dock",
@@ -1093,6 +1115,22 @@
             if (!paletteMounted) {
               e.preventDefault();
               openCommandPalette();
+              return;
+            }
+            break;
+          case "palette.quick_open":
+            if (!paletteMounted) {
+              if (shellOwnsKey(e)) return;
+              e.preventDefault();
+              openCommandPaletteWithQuery("/");
+              return;
+            }
+            break;
+          case "palette.symbols":
+            if (!paletteMounted) {
+              if (shellOwnsKey(e)) return;
+              e.preventDefault();
+              openCommandPaletteWithQuery(":");
               return;
             }
             break;
@@ -2141,7 +2179,7 @@
       <LazyMount load={loadShortcutsModal} name="The shortcuts sheet" props={{ isOpen: isShortcutsOpen, onClose: () => (isShortcutsOpen = false) }} />
     {/if}
     {#if paletteMounted}
-      <LazyMount load={loadCommandPalette} name="The command palette" props={{ openSignal: paletteOpenSignal, onClone: openCloneDialog, onRebase: openRebaseDialog }} />
+      <LazyMount load={loadCommandPalette} name="The command palette" props={{ openSignal: paletteOpenSignal, openQuery: paletteOpenQuery, onClone: openCloneDialog, onRebase: openRebaseDialog }} />
     {/if}
     {#if branchCleanupMounted}
       <LazyMount load={loadBranchCleanupModal} name="Branch cleanup" props={{ isOpen: isBranchCleanupOpen, onClose: () => (isBranchCleanupOpen = false) }} />

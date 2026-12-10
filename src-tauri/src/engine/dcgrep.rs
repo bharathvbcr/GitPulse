@@ -667,6 +667,9 @@ fn search_working_tree_inner(
     if cancelled() {
         return Ok(Some(cancelled_report()));
     }
+    if options.requires_git_grep() {
+        return Ok(None);
+    }
     let bin = match resolve_bin()? {
         UsableBinary::Ready(bin) => bin,
         UsableBinary::Unavailable => return Ok(None),

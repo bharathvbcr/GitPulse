@@ -64,6 +64,8 @@
     findMatches,
     firstMatchFrom,
     matchLabel,
+    replaceAllInText,
+    replaceMatchInText,
     sliceTokensWithMatches,
     stepMatch,
     type LineMatchRange,
@@ -216,12 +218,15 @@
     return offset;
   }
 
-  // Unified inline find & go-to-line state
+  // Unified inline find, replace & go-to-line state
   let isSearchOpen = $state(false);
   let searchMode = $state<"find" | "line">("find");
   let searchQuery = $state("");
   let isCaseSensitive = $state(false);
   let isRegex = $state(false);
+  let isWholeWord = $state(false);
+  let isReplaceOpen = $state(false);
+  let replaceQuery = $state("");
   let currentMatchIdx = $state(0);
   let searchInputEl: HTMLInputElement | undefined = $state();
   let findFieldRef: ReturnType<typeof FindField> | undefined = $state();
@@ -336,11 +341,61 @@
   // whose nesting can backtrack catastrophically, bounds the scan with a
   // deadline, and caps the match list while reporting the cap honestly.
   let searchResult = $derived(
-    findMatches(rawLines, debouncedQuery, { caseSensitive: isCaseSensitive, regex: isRegex }),
+    findMatches(rawLines, debouncedQuery, {
+      caseSensitive: isCaseSensitive,
+      regex: isRegex,
+      wholeWord: isWholeWord,
+    }),
   );
   let searchMatches = $derived(searchResult.matches);
 
   let matchCount = $derived(searchMatches.length);
+  let replaceDisabledReason = $derived(
+    readOnly ? "This preview is read-only." : editBlockedReason,
+  );
+
+  function applyDraftReplacement(nextDraft: string) {
+    editDraft = nextDraft;
+    onDraftChange?.(nextDraft, editBaseline);
+  }
+
+  function handleReplaceOne() {
+    if (readOnly || editBlockedReason) return;
+    const activeQuery = searchQuery;
+    if (!activeQuery.trim()) return;
+    if (!isEditing) startEdit();
+    const baseText = editDraft;
+    const live = findMatches(baseText.split("\n"), activeQuery, {
+      caseSensitive: isCaseSensitive,
+      regex: isRegex,
+      wholeWord: isWholeWord,
+    });
+    if (live.invalid || live.matches.length === 0) return;
+    const targetIdx = Math.max(0, Math.min(currentMatchIdx, live.matches.length - 1));
+    const nextDraft = replaceMatchInText(baseText, live.matches[targetIdx], replaceQuery, {
+      query: activeQuery,
+      regex: isRegex,
+      caseSensitive: isCaseSensitive,
+      wholeWord: isWholeWord,
+    });
+    if (nextDraft === baseText) return;
+    applyDraftReplacement(nextDraft);
+  }
+
+  function handleReplaceAll() {
+    if (readOnly || editBlockedReason) return;
+    const activeQuery = searchQuery;
+    if (!activeQuery.trim()) return;
+    if (!isEditing) startEdit();
+    const baseText = editDraft;
+    const replaced = replaceAllInText(baseText, activeQuery, replaceQuery, {
+      caseSensitive: isCaseSensitive,
+      regex: isRegex,
+      wholeWord: isWholeWord,
+    });
+    if (replaced.invalid || replaced.count === 0) return;
+    applyDraftReplacement(replaced.text);
+  }
 
   function nextMatch() {
     const next = stepMatch(currentMatchIdx, matchCount, 1);
@@ -358,7 +413,7 @@
 
   let lastSearchSignature = "";
   $effect(() => {
-    const signature = `${filePath}\u0000${debouncedQuery}\u0000${isCaseSensitive}\u0000${isRegex}\u0000${searchMatches.length}`;
+    const signature = `${filePath}\u0000${debouncedQuery}\u0000${isCaseSensitive}\u0000${isRegex}\u0000${isWholeWord}\u0000${searchMatches.length}`;
     if (signature === lastSearchSignature) return;
     lastSearchSignature = signature;
     if (searchMatches.length === 0) {
@@ -708,6 +763,15 @@
       void findFieldRef?.openFind(extractSelectionSeed(editorTextareaEl, codeViewerRoot));
       return;
     }
+    const isReplaceChord =
+      (macos && e.metaKey && e.altKey && !e.ctrlKey && !e.shiftKey && e.code === "KeyF") ||
+      (!macos && e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "h");
+    if (isReplaceChord) {
+      e.preventDefault();
+      e.stopPropagation();
+      void findFieldRef?.openReplace(extractSelectionSeed(editorTextareaEl, codeViewerRoot));
+      return;
+    }
     if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "g") {
       e.preventDefault();
       e.stopPropagation();
@@ -997,18 +1061,26 @@
           bind:query={searchQuery}
           bind:caseSensitive={isCaseSensitive}
           bind:regex={isRegex}
+          bind:wholeWord={isWholeWord}
+          bind:replaceOpen={isReplaceOpen}
+          bind:replaceQuery={replaceQuery}
           bind:input={searchInputEl}
+          showWholeWord
           registerControl
           label="Find in file"
           placeholder="Find in file…"
           shortcut={shortcutTextLabel("⌘F", $hostPlatform.os)}
           goToShortcut={shortcutTextLabel("⌘G", $hostPlatform.os)}
+          replaceShortcut={$hostPlatform.os === "macos" ? "⌥⌘F" : "Ctrl+H"}
+          replaceDisabledReason={replaceDisabledReason}
           lineCount={rawLines.length}
           status={matchLabel(linesTruncated ? { ...searchResult, truncated: true } : searchResult, currentMatchIdx)}
           invalid={searchResult.invalid}
           hasMatches={matchCount > 0}
           onstep={(delta) => (delta === 1 ? nextMatch() : prevMatch())}
           ongotoline={handleGoToLine}
+          onreplace={handleReplaceOne}
+          onreplaceall={handleReplaceAll}
           onclose={handleFindClose}
         />
       </div>

@@ -856,6 +856,16 @@
         if (triggerFileSearch(fileViewRoot, "line")) {
           e.preventDefault();
         }
+        return;
+      }
+      const isMac = $hostPlatform.os === "macos";
+      const isReplaceChord =
+        (isMac && e.metaKey && e.altKey && !e.ctrlKey && !e.shiftKey && e.code === "KeyF") ||
+        (!isMac && e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "h");
+      if (isReplaceChord) {
+        if (triggerFileSearch(fileViewRoot, "replace", extractSelectionSeed(null, fileViewRoot))) {
+          e.preventDefault();
+        }
       }
     };
     document.addEventListener("keydown", handleDocumentSearchChords);
