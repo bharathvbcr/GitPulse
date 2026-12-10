@@ -29,7 +29,7 @@ import {
   sessionActivity,
   type AttentionKind,
 } from "../../src/lib/terminal/sessionActivity";
-import { projectAgentPlane } from "../../src/lib/agents/plane";
+import { projectAgentPlane } from "@waylode/core/agents";
 import { planeTerminals, repoAgentPill } from "../../src/lib/agents/repoAttention";
 import {
   conflictsFocusRequest,

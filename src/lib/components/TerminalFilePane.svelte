@@ -21,7 +21,7 @@
   import { askConfirm } from "../stores/modalStore";
   import type { FileBlob } from "../files/types";
   import type { DiffPayload } from "../repos/storeTypes";
-  import { parseUnifiedDiff, type AnnotatedDiffLine } from "../diff/wordDiff";
+  import { parseUnifiedDiff, type AnnotatedDiffLine } from "@waylode/core/diff";
   import { editorFileSaveQueue } from "../files/serialSave";
   import {
     discardDraft,

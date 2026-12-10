@@ -2,7 +2,7 @@
  * Pure view-model helpers for the Global Agents plane: multi-word search,
  * smart repository grouping, running/done state predicates, and filter counts.
  */
-import { countAgentRows, applyAgentTree, type AgentFilter, type AgentRow, type AttentionReason } from "./plane";
+import { countAgentRows, applyAgentTree, type AgentFilter, type AgentRow, type AttentionReason } from "@waylode/core/agents";
 import { displayName, identityKey, type PathIdentityOptions } from "../repos/paths";
 import { agentKindLabel } from "../work/agentWorktree";
 import type { MaviAgentRow } from "../mavi/agentsRows";

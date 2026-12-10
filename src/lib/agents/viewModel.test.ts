@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import type { AgentRow } from "./plane";
+import { defaultCapabilitiesForHarness } from "@waylode/core/capabilities";
+import type { AgentRow } from "@waylode/core/agents";
 import type { MaviAgentRow } from "../mavi/agentsRows";
 import {
   attentionTrayHeading,
@@ -49,6 +50,7 @@ function makeRow(over: Partial<AgentRow> = {}): AgentRow {
     taskRunId: null,
     outsideSessions: 0,
     activeSubagents: [],
+    capabilities: defaultCapabilitiesForHarness("claude"),
     ...over,
   };
 }

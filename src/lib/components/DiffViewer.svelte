@@ -2,7 +2,7 @@
   // One cache per app: re-parses only when selectedDiff's string identity
   // changes, so unrelated store publications cost O(1) and the exact parsed
   // row objects survive (keeping memoized word-diff segments attached).
-  import { createParseCache, type AnnotatedDiffLine } from "../diff/wordDiff";
+  import { createParseCache, type AnnotatedDiffLine } from "@waylode/core/diff";
   import { gitHeaderSides, parseHeaderPath, stripSidePrefix } from "../diff/gitPaths";
   import { parseHunkHeaderNumbers } from "../diff/patchBuilder";
   import { hostPlatform } from "../stores/platformStore";
@@ -307,7 +307,7 @@
     isImagePath,
     replacementBlock,
     type ReplacementBlock,
-  } from "../diff/wordDiff";
+  } from "@waylode/core/diff";
   import {
     isSvgFile,
     svgBlobToPreviewResult,

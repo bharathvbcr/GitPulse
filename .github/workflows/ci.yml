@@ -180,6 +180,10 @@ jobs:
       # step then ran the whole E2E config, local-only stress suites included)
       # nor stops at a failing line: only the last command's exit code decides,
       # so a failed typecheck before a passing test read as green.
+      - name: Core Package Boundary Check
+        if: ${{ !cancelled() }}
+        run: bun run check:core-boundary
+
       - name: Core Package Typecheck & Tests (waylode-core)
         if: ${{ !cancelled() }}
         shell: bash

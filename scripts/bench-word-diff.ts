@@ -6,7 +6,7 @@
 // `annotateAround` is the shipped path. `--whole` also times the pre-fix path
 // (`annotateRange` over the entire block) for the before/after comparison; it
 // is slow by construction, so it takes only 2 samples.
-import { annotateAround, annotateRange, parseUnifiedDiff } from "../src/lib/diff/wordDiff";
+import { annotateAround, annotateRange, parseUnifiedDiff } from "@waylode/core/diff";
 
 function arg(name: string, fallback: number): number {
   const at = process.argv.indexOf(`--${name}`);

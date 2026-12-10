@@ -8,7 +8,7 @@ import {
   isImagePath,
   parseUnifiedDiff,
   replacementBlockBounds,
-} from "./wordDiff";
+} from "@waylode/core/diff";
 
 describe("computeWordDiff", () => {
   it("highlights a single replaced number", () => {

@@ -3,7 +3,7 @@ import { render } from "svelte/server";
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { clearMocks } from "@tauri-apps/api/mocks";
 import { mockIPCWithEvents } from "../../harness/tauriMocks";
-import { projectAgentPlane } from "../../src/lib/agents/plane";
+import { projectAgentPlane } from "@waylode/core/agents";
 import { planeTerminals, repoAgentPill } from "../../src/lib/agents/repoAttention";
 import AgentsView from "../../src/lib/components/AgentsView.svelte";
 import {

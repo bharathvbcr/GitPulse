@@ -24,7 +24,7 @@
  * search hit — instead of being a read-only rendering.
  */
 
-import type { AnnotatedDiffLine } from "./wordDiff";
+import type { AnnotatedDiffLine } from "@waylode/core/diff";
 
 /** Chrome that belongs to neither side: file headers, hunk headers, metadata. */
 export interface SplitSpanRow {

@@ -1,4 +1,4 @@
-import type { PlaneProbe, PlaneTask, PlaneTerminal, TaskProbe } from "../../../src/lib/agents/plane";
+import type { PlaneProbe, PlaneTask, PlaneTerminal, TaskProbe } from "@waylode/core/agents";
 import type { MenuAgentRequest, MenuState } from "../../../src/lib/desktop/menuState";
 import type { InsightsSnapshot } from "../../../src/lib/insights/types";
 import { ledgerStatus } from "../../../src/lib/ledger/types";

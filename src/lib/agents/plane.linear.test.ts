@@ -8,8 +8,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
  */
 const calls = vi.hoisted(() => ({ count: 0 }));
 
-vi.mock("../repos/paths", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../repos/paths")>();
+vi.mock("@waylode/core/agents/paths", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@waylode/core/agents/paths")>();
   return {
     ...actual,
     identityKey: (...args: Parameters<typeof actual.identityKey>) => {
@@ -19,7 +19,7 @@ vi.mock("../repos/paths", async (importOriginal) => {
   };
 });
 
-const { projectAgentPlane } = await import("./plane");
+const { projectAgentPlane } = await import("@waylode/core/agents");
 const { listing, PATHS, probe, snapshot, task, tasks, terminal, worktree } = await import("./__tests__/fixtures");
 
 function workspace(size: number) {

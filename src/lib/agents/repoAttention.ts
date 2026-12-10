@@ -24,7 +24,7 @@ import {
   type AttentionReason,
   type PlaneProbe,
   type PlaneTerminal,
-} from "./plane";
+} from "@waylode/core/agents";
 
 /** Reasons that mean "this repository's agents are waiting on the reader". */
 const ASKS: ReadonlySet<AttentionReason> = new Set([
@@ -162,11 +162,11 @@ function countLive(rows: readonly AgentRow[]): number {
  * repository it is a worktree of (a sweep reads each repository once, at its
  * family root, and lists the other checkouts in the snapshot).
  */
-export function probeFor(
-  probes: readonly PlaneProbe[],
+export function probeFor<TProbe extends PlaneProbe>(
+  probes: readonly TProbe[],
   repoPath: string,
   paths: PathIdentityOptions,
-): PlaneProbe | undefined {
+): TProbe | undefined {
   const key = identityKey(repoPath, paths);
   return probes.find((candidate) =>
     identityKey(candidate.path, paths) === key ||

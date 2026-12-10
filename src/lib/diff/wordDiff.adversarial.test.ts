@@ -5,7 +5,7 @@ import {
   parseUnifiedDiff,
   replacementBlock,
   type AnnotatedDiffLine,
-} from "./wordDiff";
+} from "@waylode/core/diff";
 
 /** Small seeded PRNG (mulberry32) so failures reproduce. */
 function rng(seed: number): () => number {

@@ -1,4 +1,4 @@
-import type { AnnotatedDiffLine } from "./wordDiff";
+import type { AnnotatedDiffLine } from "@waylode/core/diff";
 import { parseHeaderPath, stripSidePrefix } from "./gitPaths";
 
 export type DiffLineType = "Context" | "Addition" | "Deletion";

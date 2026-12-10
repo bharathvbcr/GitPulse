@@ -11,6 +11,8 @@
     ".": "./src/index.ts",
     "./protocol": "./src/protocol/types.ts",
     "./agents": "./src/agents/plane.ts",
+    "./agents/paths": "./src/agents/paths.ts",
+    "./agents/vocabulary": "./src/agents/vocabulary.ts",
     "./capabilities": "./src/agents/capabilities.ts",
     "./diff": "./src/diff/wordDiff.ts",
     "./client": "./src/client/ControlPlaneClient.ts"

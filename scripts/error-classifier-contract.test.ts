@@ -46,7 +46,6 @@ const NOT_A_CLASSIFIER: readonly Entry[] = [
   { file: "lib/diagnostics/diagnostics.ts", line: "&& entry.message.trim() === \"xterm.js: null\"", why: "drops a restored console entry that @xterm/addon-webgl logged on a lost WebGL context in older builds; webview console noise from a third-party renderer, not a backend error" },
   { file: "lib/diff/unifiedPatch.ts", line: "if (rawLine.startsWith(\"new file mode \")) {", why: "reads an extended header line of git's unified diff format, which is the content being parsed, not an error" },
   { file: "lib/diff/unifiedPatch.ts", line: "if (rawLine.startsWith(\"deleted file mode \")) {", why: "reads an extended header line of git's unified diff format, which is the content being parsed, not an error" },
-  { file: "lib/diff/wordDiff.ts", line: "if (line.startsWith(\"Binary files \") || line.startsWith(\"GIT binary patch\")) return \"binary\";", why: "reads the header lines of a diff, which is the content being shown" },
   { file: "lib/firebase/rolloutState.ts", line: "sublabel: displayText((rollout.commit?.message ?? \"\").split(\"\\n\")[0]),", why: "takes the first line of a commit message to show" },
   { file: "lib/platform.ts", line: "return /Mac/.test(platform) || /Macintosh|Mac OS X/.test(ua);", why: "reads the browser's user agent, not an error" },
   { file: "lib/pulse/metrics.ts", line: "const newline = message.indexOf(\"\\n\");", why: "finds the end of a commit subject line" },

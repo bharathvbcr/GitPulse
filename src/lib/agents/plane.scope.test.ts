@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { scopeToRepository } from "./plane";
+import { scopeToRepository } from "@waylode/core/agents";
 import { listing, probe, project, snapshot, task, tasks, worktree } from "./__tests__/fixtures";
 
 /**

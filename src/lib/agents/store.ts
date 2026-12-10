@@ -19,7 +19,7 @@ import { getInsightsSnapshot } from "../insights/client";
 import type { InsightsSnapshot } from "../insights/types";
 import { identityKey, isCaseInsensitiveFs, type PathIdentityOptions } from "../repos/paths";
 import { formatError } from "../ui/formatError";
-import { MAX_AGENT_REPOS, type PlaneProbe } from "./plane";
+import { MAX_AGENT_REPOS, type PlaneProbe } from "@waylode/core/agents";
 
 /** How long a sweep may keep starting snapshots. */
 export const AGENT_SWEEP_DEADLINE_MS = 10_000;
@@ -74,7 +74,7 @@ export function sweepTargets(tabs: readonly SweepTab[]): AgentRepoTarget[] {
 }
 
 export interface AgentPlaneState {
-  readonly probes: readonly PlaneProbe[];
+  readonly probes: readonly PlaneProbe<InsightsSnapshot>[];
   readonly scanning: boolean;
   /**
    * When the sweep that produced `probes` finished (epoch ms); null before the
@@ -99,7 +99,7 @@ export interface AgentPlaneStoreDeps {
 
 const INITIAL: AgentPlaneState = { probes: [], scanning: false, readAt: null };
 
-function skip(target: AgentRepoTarget, reason: "deadline" | "cap"): PlaneProbe {
+function skip(target: AgentRepoTarget, reason: "deadline" | "cap"): PlaneProbe<InsightsSnapshot> {
   return {
     path: target.path,
     label: target.label,
@@ -137,7 +137,7 @@ export function createAgentPlaneStore(deps: AgentPlaneStoreDeps = {}): AgentPlan
     const overflow = unique.slice(MAX_AGENT_REPOS);
     store.update((state) => ({ ...state, scanning: true }));
     const started = now();
-    const probes: Array<PlaneProbe | undefined> = new Array(reading.length);
+    const probes: Array<PlaneProbe<InsightsSnapshot> | undefined> = new Array(reading.length);
     await mapWithConcurrency(reading.length, AGENT_SWEEP_CONCURRENCY, async (index) => {
       if (mine !== epoch) return;
       const target = reading[index];

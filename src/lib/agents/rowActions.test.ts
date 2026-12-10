@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { InsightsSnapshot, LiveSession } from "../insights/types";
-import type { AgentRow } from "./plane";
+import type { AgentRow } from "@waylode/core/agents";
 import { agentRowActions, startLauncher } from "./rowActions";
 import { listing, probe, project, snapshot, task, tasks, terminal, worktree } from "./__tests__/fixtures";
 

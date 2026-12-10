@@ -16,7 +16,7 @@ import { explainError, listRepositories, type Page, type Repository, type TaskRu
 import { identityCommonDir, tabMatchesRegistered } from "../workbench/openMembership";
 import { currentLocation } from "../workbench/repositoryRelink";
 import { monitorAttempt, type MonitorContext, type PendingRequests } from "../workbench/taskSessions";
-import type { PlaneTask, TaskProbe } from "./plane";
+import type { PlaneTask, TaskProbe } from "@waylode/core/agents";
 
 export interface TaskBoardRead {
   runs: readonly TaskRun[];

@@ -12,7 +12,7 @@ import {
   type PlaneProbe,
   type PlaneTask,
   type PlaneTerminal,
-} from "./plane";
+} from "@waylode/core/agents";
 import { mulberry32 } from "../__tests__/prng";
 
 /**

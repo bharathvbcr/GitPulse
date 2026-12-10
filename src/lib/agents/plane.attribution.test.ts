@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { applyAgentFilter, uniqueRowId } from "./plane";
+import { applyAgentFilter, uniqueRowId } from "@waylode/core/agents";
 import { agentKindLabel as kindLabel } from "../work/agentWorktree";
 import { family, listing, probe, project, snapshot, task, tasks, terminal, worktree } from "./__tests__/fixtures";
 

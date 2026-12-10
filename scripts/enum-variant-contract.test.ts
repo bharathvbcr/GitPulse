@@ -27,6 +27,8 @@ import { describe, expect, it } from "vitest";
  */
 const RUST_ROOT = fileURLToPath(new URL("../src-tauri/src/", import.meta.url));
 const TS_ROOT = fileURLToPath(new URL("../src/", import.meta.url));
+const CORE_TS_ROOT = fileURLToPath(new URL("../packages/waylode-core/src/", import.meta.url));
+const TS_ROOTS = [TS_ROOT, CORE_TS_ROOT] as const;
 
 /**
  * Rust enums with no same-named TypeScript union, and why.
@@ -592,32 +594,39 @@ describe("TypeScript enum contract extraction", () => {
 });
 
 /** String literals in the TS union named `name`, if one exists. */
-function tsUnion(name: string, tag?: string, root = TS_ROOT): { literals: Set<string>; file: string } | null {
-  for (const entry of readTree(root, [".ts", ".svelte"])) {
-    const { file, source } = entry;
-    if (!new RegExp(`\\btype\\s+${name}\\s*=`).test(source)) continue;
-    let script = entry.script ?? source;
-    if (entry.script === undefined && file.endsWith(".svelte")) {
-      // Only Svelte's top-level module/instance scripts declare component
-      // types. Comments, nested markup and similarly named tags do not.
-      const component = parse(source, { modern: true, filename: file });
-      script = [component.module, component.instance].flatMap((block) => {
-        if (!block) return [];
-        const content = block.content;
-        if (!("start" in content) || typeof content.start !== "number"
-          || !("end" in content) || typeof content.end !== "number") {
-          throw new Error(`Missing Svelte script source span in ${file}`);
-        }
-        return [source.slice(content.start, content.end)];
-      }).join("\n");
-      entry.script = script;
+function tsUnion(
+  name: string,
+  tag?: string,
+  roots: string | readonly string[] = TS_ROOTS,
+): { literals: Set<string>; file: string } | null {
+  const list = typeof roots === "string" ? [roots] : roots;
+  for (const root of list) {
+    for (const entry of readTree(root, [".ts", ".svelte"])) {
+      const { file, source } = entry;
+      if (!new RegExp(`\\btype\\s+${name}\\s*=`).test(source)) continue;
+      let script = entry.script ?? source;
+      if (entry.script === undefined && file.endsWith(".svelte")) {
+        // Only Svelte's top-level module/instance scripts declare component
+        // types. Comments, nested markup and similarly named tags do not.
+        const component = parse(source, { modern: true, filename: file });
+        script = [component.module, component.instance].flatMap((block) => {
+          if (!block) return [];
+          const content = block.content;
+          if (!("start" in content) || typeof content.start !== "number"
+            || !("end" in content) || typeof content.end !== "number") {
+            throw new Error(`Missing Svelte script source span in ${file}`);
+          }
+          return [source.slice(content.start, content.end)];
+        }).join("\n");
+        entry.script = script;
+      }
+      const literals = typeAliasLiterals(script, name, tag);
+      if (literals === null) continue;
+      return {
+        literals,
+        file: path.relative(root, file).split(path.sep).join("/"),
+      };
     }
-    const literals = typeAliasLiterals(script, name, tag);
-    if (literals === null) continue;
-    return {
-      literals,
-      file: path.relative(root, file).split(path.sep).join("/"),
-    };
   }
   return null;
 }
@@ -702,7 +711,7 @@ describe("Svelte enum contract extraction", () => {
 });
 
 /** Every way a Rust enum's unit variants and its TypeScript union disagree, as readable lines. */
-function unitDrift(enums: Map<string, RustEnum>, tsRoot: string): string[] {
+function unitDrift(enums: Map<string, RustEnum>, tsRoot: string | readonly string[]): string[] {
   const drift: string[] = [];
   for (const [name, { unit, tag }] of enums) {
     if (NO_TS_MIRROR.has(name)) continue;
@@ -800,7 +809,7 @@ describe("serde enum variants match their TypeScript unions", { timeout: 30_000 
   // asserts nothing about speed. The budget is explicit rather than
   // global: a slow test elsewhere should still be loud.
   it("spells every unit variant the same on both sides", () => {
-    expect(unitDrift(enums, TS_ROOT)).toEqual([]);
+    expect(unitDrift(enums, TS_ROOTS)).toEqual([]);
   });
 
   it("pins the command error kinds: Rust's IpcErrorKind and invoke.ts's IPC_ERROR_KINDS", () => {
