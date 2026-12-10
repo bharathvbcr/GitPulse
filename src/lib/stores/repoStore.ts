@@ -10,6 +10,7 @@ import { diagnostics } from "../diagnostics/diagnostics";
 import { harnessStore } from "./harnessStore";
 import { toastStore } from "./toastStore";
 import {
+  parseTagList,
   type BranchInfo,
   type DeadbranchCleanResult,
   type DeadbranchRestoreResult,
@@ -187,6 +188,8 @@ export {
 const MENU_RECENT_CAP = 12;
 /** Trailing debounce for localStorage writes and the native-menu rebuild. */
 const PERSIST_DEBOUNCE_MS = 300;
+/** Default page size for incremental `cmd_list_tags` pagination. */
+const TAG_PAGE_SIZE = 400;
 
 export function createRepoStore(deps: RepoStoreDeps = {}) {
   const invokeFn = deps.invoke ?? (invoke as InvokeFn);
@@ -1394,6 +1397,49 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
           ...(allowSecrets ? { allowSecrets } : {}),
         }),
       ),
+    /**
+     * Loads the next page (or all remaining pages when `all` is true) of tags
+     * for the active repository, deduplicating by tag name if refs shifted
+     * between fetches and discarding the result if the active session changed.
+     */
+    loadMoreTags: async (all: boolean = false): Promise<void> => {
+      const session = activeSession();
+      if (!session || session.tagsLoadingMore || !session.tagsTruncated) return;
+      const { id, path, generation } = session;
+      const offset = session.tags.length;
+      if (!applyToSession(id, generation, { tagsLoadingMore: true })) return;
+      try {
+        const raw = await invokeFn<unknown>("cmd_list_tags", {
+          repoPath: path,
+          offset,
+          limit: all ? 0 : TAG_PAGE_SIZE,
+        });
+        const parsed = parseTagList(raw);
+        if (parsed.failed) {
+          applyToSession(id, generation, { tagsLoadingMore: false });
+          return;
+        }
+        applyToSession(id, generation, (current) => {
+          const seen = new Set(current.tags.map((tag) => tag.name));
+          const merged = [...current.tags];
+          for (const tag of parsed.tags) {
+            if (!seen.has(tag.name)) {
+              seen.add(tag.name);
+              merged.push(tag);
+            }
+          }
+          return {
+            tags: merged,
+            tagsTruncated: parsed.truncated,
+            tagsTotalCount: Math.max(parsed.total_count, merged.length),
+            tagsLoadingMore: false,
+            tagsFailed: false,
+          };
+        });
+      } catch {
+        applyToSession(id, generation, { tagsLoadingMore: false });
+      }
+    },
     stashSave: async (
       message?: string,
       stashOptions?: StashSaveOptions,
