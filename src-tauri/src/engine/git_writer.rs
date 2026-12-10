@@ -1,12 +1,13 @@
 use crate::engine::git_cli::{
     git_captured, git_captured_with_stdin, git_global_observed_with_env, git_text,
     git_text_network, git_with_stdin, git_with_timeout, is_transient_git_lock_error,
-    resolve_git_common_dir, resolve_git_dir, sandbox_join, validate_repo,
+    read_objects_batch, resolve_git_common_dir, resolve_git_dir, sandbox_join, validate_repo,
+    BatchObject,
 };
 use crate::engine::git_reader::{config_snapshot, config_snapshot_fresh};
 use crate::engine::process::{
     is_deferred_under_load, is_slot_wait_timeout, with_background_processes, BoundedRun,
-    OutputStream, ProcessObserver, NETWORK_TIMEOUT,
+    OutputStream, ProcessObserver, MAX_OUTPUT_BYTES, NETWORK_TIMEOUT,
 };
 use crate::ipc_error::CommandError;
 use crate::leak_scan::range::{guard_push as guard_pushed_secrets, PushRefs};
@@ -5508,13 +5509,17 @@ fn list_op_ref_tips(repo: &Path) -> Result<Vec<(u64, String, String)>, CommandEr
     Ok(tips)
 }
 
-fn read_op_payload(
-    repo: &Path,
+const OP_SNAPSHOT_COMMIT: BatchObject = BatchObject {
+    kind: "commit",
+    noun: "op snapshot commit",
+};
+
+fn parse_op_payload_from_commit(
+    raw: &str,
     seq: u64,
     op_ref: &str,
     snapshot_oid: &str,
 ) -> Result<OpSnapshotPayload, CommandError> {
-    let raw = git_text(repo, &["cat-file", "commit", snapshot_oid])?;
     let (_, body) = raw
         .split_once("\n\n")
         .ok_or_else(|| format!("Snapshot {op_ref} ({snapshot_oid}) has no commit message body"))?;
@@ -5529,6 +5534,28 @@ fn read_op_payload(
         .into());
     }
     Ok(payload)
+}
+
+fn read_op_payload(
+    repo: &Path,
+    seq: u64,
+    op_ref: &str,
+    snapshot_oid: &str,
+) -> Result<OpSnapshotPayload, CommandError> {
+    let raw = git_text(repo, &["cat-file", "commit", snapshot_oid])?;
+    parse_op_payload_from_commit(&raw, seq, op_ref, snapshot_oid)
+}
+
+fn read_op_payloads_batch(
+    repo: &Path,
+    oids: &[String],
+) -> HashMap<String, Result<String, CommandError>> {
+    if oids.is_empty() {
+        return HashMap::new();
+    }
+    read_objects_batch(repo, oids, OP_SNAPSHOT_COMMIT, MAX_OUTPUT_BYTES, &|bytes| {
+        String::from_utf8_lossy(bytes).into_owned()
+    })
 }
 
 fn resolve_snapshot_tree_oid(repo: &Path, head_oid: Option<&str>) -> Result<String, CommandError> {
@@ -5552,33 +5579,36 @@ fn prune_op_snapshots_locked(
     keep_seq: Option<u64>,
 ) -> Result<usize, CommandError> {
     let tips = list_op_ref_tips(repo)?;
+    let inspect_oids: Vec<String> = tips
+        .iter()
+        .filter(|(seq, _, _)| !(keep_seq == Some(*seq) && max_ops > 0))
+        .map(|(_, _, oid)| oid.clone())
+        .collect();
+    let commits = read_op_payloads_batch(repo, &inspect_oids);
+
     let mut survivors: Vec<(u64, String, String)> = Vec::new();
-    let mut removed = 0usize;
+    let mut to_delete: Vec<(String, String)> = Vec::new();
 
     for (seq, op_ref, snapshot_oid) in tips {
         let is_kept = keep_seq == Some(seq) && max_ops > 0;
         let expired = if is_kept {
             false
         } else {
-            match read_op_payload(repo, seq, &op_ref, &snapshot_oid) {
-                Ok(payload) => {
+            match commits
+                .get(&snapshot_oid)
+                .and_then(|res| res.as_ref().ok())
+                .and_then(|raw| parse_op_payload_from_commit(raw, seq, &op_ref, &snapshot_oid).ok())
+            {
+                Some(payload) => {
                     now_secs > payload.created_at
                         && (now_secs - payload.created_at) as u64 > expiry_secs
                 }
-                // Corrupt/unparseable op ref is cleaned up on prune only when expired isn't known? Keep readable-only expiry, avoid silent data loss unless unreadable? Wait: don't delete valid newer refs on transient read errors; only delete verified expired ones.
-                Err(_) => false,
+                // Don't delete valid newer refs on transient read errors; only delete verified expired ones.
+                None => false,
             }
         };
         if expired {
-            let run = git_captured(repo, &["update-ref", "-d", &op_ref, &snapshot_oid])?;
-            if !run.success {
-                return Err(format!(
-                    "Failed to prune expired snapshot {op_ref}: {}",
-                    String::from_utf8_lossy(&run.stderr).trim()
-                )
-                .into());
-            }
-            removed += 1;
+            to_delete.push((op_ref, snapshot_oid));
         } else {
             survivors.push((seq, op_ref, snapshot_oid));
         }
@@ -5593,20 +5623,37 @@ fn prune_op_snapshots_locked(
             if keep_seq == Some(seq) && max_ops > 0 {
                 continue;
             }
-            let run = git_captured(repo, &["update-ref", "-d", &op_ref, &snapshot_oid])?;
-            if !run.success {
-                return Err(format!(
-                    "Failed to evict oldest snapshot {op_ref}: {}",
-                    String::from_utf8_lossy(&run.stderr).trim()
-                )
-                .into());
-            }
-            removed += 1;
+            to_delete.push((op_ref, snapshot_oid));
             excess -= 1;
         }
     }
 
-    Ok(removed)
+    if to_delete.is_empty() {
+        return Ok(0);
+    }
+
+    let mut batch = Vec::new();
+    batch.extend_from_slice(b"start\0");
+    for (op_ref, snapshot_oid) in &to_delete {
+        batch.extend_from_slice(b"delete ");
+        batch.extend_from_slice(op_ref.as_bytes());
+        batch.push(0);
+        batch.extend_from_slice(snapshot_oid.as_bytes());
+        batch.push(0);
+    }
+    batch.extend_from_slice(b"prepare\0commit\0");
+
+    let run = git_captured_with_stdin(repo, &["update-ref", "--stdin", "-z"], &batch)?;
+    if !run.success {
+        return Err(format!(
+            "Failed to prune {} op snapshot(s): {}",
+            to_delete.len(),
+            String::from_utf8_lossy(&run.stderr).trim()
+        )
+        .into());
+    }
+
+    Ok(to_delete.len())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -6491,10 +6538,16 @@ impl GitWriter {
         let mut tips = list_op_ref_tips(&repo)?;
         tips.reverse();
 
+        let oids: Vec<String> = tips.iter().map(|(_, _, oid)| oid.clone()).collect();
+        let commits = read_op_payloads_batch(&repo, &oids);
+
         let cap = limit.clamp(1, OP_MAX_LIST_LIMIT);
         let mut parsed = Vec::new();
         for (seq, op_ref, snapshot_oid) in tips {
-            let Ok(payload) = read_op_payload(&repo, seq, &op_ref, &snapshot_oid) else {
+            let Some(Ok(raw)) = commits.get(&snapshot_oid) else {
+                continue;
+            };
+            let Ok(payload) = parse_op_payload_from_commit(raw, seq, &op_ref, &snapshot_oid) else {
                 continue;
             };
             let refs = payload
@@ -12457,6 +12510,126 @@ mod bound_to_checked_state {
                 .iter()
                 .all(|row| row.object.as_deref() != Some("unsnapshotted")),
             "an existing snapshot must not be logged as unsnapshotted"
+        );
+    }
+
+    #[test]
+    fn op_snapshots_batch_list_and_prune_50_handles_truncation_corrupt_refs_and_keep_seq() {
+        let dir = repo_on("main");
+        let p = dir.path();
+        git_in(p, &["config", "user.name", "Ada"]);
+        git_in(p, &["config", "user.email", "ada@gitpulse.dev"]);
+        git_in(p, &["config", "commit.gpgsign", "false"]);
+        crate::test_support::trust_repo(p);
+
+        std::fs::write(p.join("file.txt"), "one\n").unwrap();
+        git_in(p, &["add", "--", "file.txt"]);
+        git_in(p, &["commit", "-q", "-m", "one"]);
+
+        let repo_canon = p.canonicalize().unwrap();
+        let repo_str = repo_canon.to_str().unwrap();
+        let head = git_text(p, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let mut seq1_oid = String::new();
+        for idx in 1..=50_u64 {
+            let summary = GitWriter::record_op_snapshot_with_limits(
+                repo_str,
+                &format!("git commit --allow-empty -m op-{idx}"),
+                None,
+                None,
+                (1_700_000_000 + idx * 10) * 1000,
+                100,
+                86_400,
+            )
+            .expect("record snapshot");
+            if idx == 1 {
+                seq1_oid = summary.snapshot_oid;
+            }
+        }
+
+        // Plant a corrupt ref pointing to HEAD (non-JSON body) and a sequence-mismatched
+        // ref sharing snapshot 1's OID (exercises batch OID deduplication + per-ref seq check).
+        git_in(p, &["update-ref", "refs/gitpulse/ops/99", &head]);
+        git_in(p, &["update-ref", "refs/gitpulse/ops/98", &seq1_oid]);
+
+        let list_spawns_before = crate::engine::process::spawn_log::spawns_in(&repo_canon).len();
+        let listed = GitWriter::list_op_snapshots(repo_str, 25).expect("list 50 snapshots");
+        let list_spawns =
+            crate::engine::process::spawn_log::spawns_in(&repo_canon).len() - list_spawns_before;
+
+        assert_eq!(listed.total, 50, "corrupt and mismatched refs are skipped");
+        assert!(listed.truncated, "limit 25 truncates 50 valid snapshots");
+        assert_eq!(listed.entries.len(), 25);
+        let expected_page: Vec<u64> = (26..=50).rev().collect();
+        let actual_page: Vec<u64> = listed.entries.iter().map(|e| e.seq).collect();
+        assert_eq!(actual_page, expected_page, "newest-first ordering");
+
+        // Expire seq 1..=10 (created_at <= 1_700_000_100) while protecting seq 1 via keep_seq,
+        // and cap total survivors at 20 (evicting seq 11..=33, keeping seq 1, 34..=50, 98, 99).
+        let now_secs = 1_700_000_100 + 3600 + 1;
+        let prune_locked_spawns_before =
+            crate::engine::process::spawn_log::spawns_in(&repo_canon).len();
+        let removed_locked = prune_op_snapshots_locked(&repo_canon, now_secs, 20, 3600, Some(1))
+            .expect("batch prune locked");
+        let prune_locked_spawns = crate::engine::process::spawn_log::spawns_in(&repo_canon).len()
+            - prune_locked_spawns_before;
+
+        assert_eq!(
+            removed_locked, 32,
+            "9 expired (2..=10) + 23 excess oldest (11..=33) deleted"
+        );
+
+        let after_locked =
+            GitWriter::list_op_snapshots(repo_str, 50).expect("list after locked prune");
+        let mut expected_remaining: Vec<u64> = (34..=50).rev().collect();
+        expected_remaining.push(1);
+        let actual_remaining: Vec<u64> = after_locked.entries.iter().map(|e| e.seq).collect();
+        assert_eq!(
+            actual_remaining, expected_remaining,
+            "keep_seq=1 must survive expiry and eviction alongside newest 34..=50"
+        );
+        assert_eq!(after_locked.total, 18);
+        assert!(!after_locked.truncated);
+
+        // Now prune via the public entry point (keep_seq = None) down to max_ops = 5.
+        let prune_pub_spawns_before =
+            crate::engine::process::spawn_log::spawns_in(&repo_canon).len();
+        let removed_pub = GitWriter::prune_op_snapshots(repo_str, now_secs, 5, 3600)
+            .expect("public prune_op_snapshots");
+        let prune_pub_spawns = crate::engine::process::spawn_log::spawns_in(&repo_canon).len()
+            - prune_pub_spawns_before;
+
+        assert_eq!(
+            removed_pub, 15,
+            "seq 1 expires + 14 excess evicted (leaving 5 refs: 48, 49, 50, 98, 99)"
+        );
+
+        assert!(
+            list_spawns <= 3,
+            "list_op_snapshots must use at most 3 Git subprocesses, got {list_spawns}"
+        );
+        assert!(
+            prune_locked_spawns <= 3,
+            "prune_op_snapshots_locked must use at most 3 Git subprocesses, got {prune_locked_spawns}"
+        );
+        assert!(
+            prune_pub_spawns <= 3,
+            "prune_op_snapshots must use at most 3 Git subprocesses, got {prune_pub_spawns}"
+        );
+
+        // No-op prune (nothing expired, under cap) must skip spawning `git update-ref`.
+        let noop_spawns_before = crate::engine::process::spawn_log::spawns_in(&repo_canon).len();
+        let removed_noop = GitWriter::prune_op_snapshots(repo_str, now_secs, 50, 86_400)
+            .expect("no-op prune_op_snapshots");
+        let noop_spawns =
+            crate::engine::process::spawn_log::spawns_in(&repo_canon).len() - noop_spawns_before;
+        assert_eq!(removed_noop, 0);
+        assert!(
+            noop_spawns <= 2,
+            "no-op prune must skip update-ref and use at most 2 Git subprocesses, got {noop_spawns}"
         );
     }
 
