@@ -15,8 +15,13 @@ where
 }
 
 #[tauri::command]
-pub async fn cmd_awake_status() -> Result<AwakeSnapshot, String> {
-    run_blocking(|| super::global().status()).await
+pub async fn cmd_awake_status(
+    flights: tauri::State<'_, crate::singleflight::IpcSingleFlight>,
+) -> Result<AwakeSnapshot, String> {
+    flights
+        .awake_status
+        .run((), || run_blocking(|| super::global().status()))
+        .await
 }
 
 #[tauri::command]
@@ -77,6 +82,11 @@ pub async fn cmd_awake_hotspot_secret_delete(ssid: String) -> Result<(), String>
 }
 
 #[tauri::command]
-pub async fn cmd_awake_running_apps() -> Result<Vec<RunningAppInfo>, String> {
-    run_blocking(|| super::global().running_apps()).await
+pub async fn cmd_awake_running_apps(
+    flights: tauri::State<'_, crate::singleflight::IpcSingleFlight>,
+) -> Result<Vec<RunningAppInfo>, String> {
+    flights
+        .awake_running_apps
+        .run((), || run_blocking(|| super::global().running_apps()))
+        .await
 }

@@ -1047,7 +1047,7 @@ pub struct InboxMessageReceipt {
     pub message: crate::engine::agent_bus::AgentBusMessage,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct AgentPeersSnapshot {
     pub ok: bool,
     pub repo_path: String,
@@ -1289,21 +1289,29 @@ fn listed_peers(
 /// or every peer with `include_hidden`, and durable structured work handoffs (`handoffs.json`).
 #[tauri::command(async)]
 pub async fn cmd_agent_peers(
+    flights: State<'_, crate::singleflight::IpcSingleFlight>,
     repo_path: String,
     include_hidden: Option<bool>,
 ) -> Result<AgentPeersSnapshot, IpcError> {
-    off_thread(move || {
-        let (peers, peers_hidden) = listed_peers(&repo_path, include_hidden.unwrap_or(false))?;
-        let handoffs = crate::engine::agent_bus::list_work_handoffs(&repo_path, None, None)?;
-        Ok(AgentPeersSnapshot {
-            ok: true,
-            repo_path,
-            peers,
-            peers_hidden,
-            handoffs,
+    let include_hidden = include_hidden.unwrap_or(false);
+    flights
+        .agent_peers
+        .run((repo_path.clone(), include_hidden), move || async move {
+            off_thread(move || {
+                let (peers, peers_hidden) = listed_peers(&repo_path, include_hidden)?;
+                let handoffs =
+                    crate::engine::agent_bus::list_work_handoffs(&repo_path, None, None)?;
+                Ok(AgentPeersSnapshot {
+                    ok: true,
+                    repo_path,
+                    peers,
+                    peers_hidden,
+                    handoffs,
+                })
+            })
+            .await
         })
-    })
-    .await
+        .await
 }
 
 /// Creates, transitions, or lists durable structured work handoffs (`lanes/handoffs.json`).
