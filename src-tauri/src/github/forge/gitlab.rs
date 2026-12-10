@@ -701,6 +701,7 @@ pub fn parse_gitlab_mr_detail(bytes: &[u8]) -> Result<PullRequestDetail, Command
         },
         review_decision: String::new(),
         ci_status: mr.detailed_merge_status,
+        commits: Vec::new(),
     })
 }
 

@@ -232,6 +232,7 @@
     "allow-cmd-github-pr-review-state",
     "allow-cmd-github-pr-review-threads",
     "allow-cmd-github-pr-thread-action",
+    "allow-cmd-github-pr-commit-diff",
     "allow-cmd-github-pr-view",
     "allow-cmd-github-prs-page",
     "allow-cmd-github-releases-page",

@@ -267,6 +267,14 @@ export interface PullRequestInfo {
   head_owner?: string;
 }
 
+/** Mirrors `PullRequestCommit` in src-tauri/src/github/mod.rs (`gh pr view --json commits`). */
+export interface PullRequestCommit {
+  oid: string;
+  message_headline: string;
+  author: string;
+  committed_at: string;
+}
+
 /** Mirrors `PullRequestDetail` in src-tauri/src/github/mod.rs (`gh pr view`). */
 export interface PullRequestDetail {
   number: number;
@@ -288,6 +296,7 @@ export interface PullRequestDetail {
   merge_state: string;
   review_decision: string;
   ci_status: string;
+  commits: PullRequestCommit[];
 }
 
 /** Mirrors `PullRequestDiff` in src-tauri/src/github/mod.rs (`gh pr diff`). */

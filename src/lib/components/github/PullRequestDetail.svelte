@@ -71,6 +71,7 @@
     type AddReviewCommentInput,
     type ReviewComment,
   } from "../../diff/reviewComments";
+  import { viewedFilesStore } from "../../diff/viewedFiles";
   import { sendToAgentFromPage } from "../../terminal/sendFromPage";
   import { composeMaviThread } from "../../mavi/navigate";
   import { toastStore } from "../../stores/toastStore";
@@ -259,6 +260,8 @@
   let diffError = $state<string | null>(null);
   let diffGuard: AsyncGuard | null = null;
   let loadedDiffKey = "";
+  /** Commit the Files tab is filtered to (`""` = the whole pull request). GitHub only. */
+  let selectedCommitSha = $state("");
   let reviewThreads = $state<PullRequestReviewThread[]>([]);
   let threadsLoading = $state(false);
   let threadsError = $state<string | null>(null);
@@ -436,6 +439,16 @@
 
   const reviewScopeKey = $derived(`pr:${repoPath}:${number}:${detail?.head_oid ?? ""}`);
   const prComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
+  // Viewed state is scoped per commit so ticking a file in one commit's diff
+  // does not hide it in the whole-PR view.
+  const viewedScopeKey = $derived(
+    `pr:${repoPath}:${number}:${detail?.head_oid ?? ""}:${selectedCommitSha || "all"}`,
+  );
+  const viewedPaths = $derived(new Set($viewedFilesStore[viewedScopeKey] ?? []));
+
+  function togglePrFileViewed(filePath: string, viewed: boolean) {
+    viewedFilesStore.setViewed(viewedScopeKey, filePath, viewed);
+  }
   const prCommentBatches = $derived(
     partitionReviewCommentsForAgent(prComments, { prNumber: number }),
   );
@@ -740,7 +753,7 @@
   let contextNotice = $state<string | null>(null);
 
   async function loadPrFileLines(filePath: string): Promise<readonly string[] | null> {
-    const headOid = detail?.head_oid;
+    const headOid = selectedCommitSha || detail?.head_oid;
     if (!repoPath || !headOid) return null;
     contextNotice = null;
     try {
@@ -759,7 +772,8 @@
   }
 
   async function loadDiff(force = false) {
-    const key = `${repoPath}:${remoteName ?? ""}:${number}:${detail?.head_oid ?? ""}`;
+    const commitSha = resolvedKind === "git_hub" ? selectedCommitSha : "";
+    const key = `${repoPath}:${remoteName ?? ""}:${number}:${detail?.head_oid ?? ""}:${commitSha}`;
     if (!force && loadedDiffKey === key && filesLoaded) return;
     diffGuard?.cancel();
     const guard = createAsyncGuard();
@@ -770,8 +784,9 @@
     try {
       // GitHub pages files through its REST API; other forges have no paginated
       // files endpoint, so they read the whole diff through the forge registry.
+      // A single commit has no paginated files endpoint: read its bounded diff.
       const page =
-        resolvedKind === "git_hub"
+        resolvedKind === "git_hub" && !commitSha
           ? await invoke<PullRequestFilesPage>("cmd_github_pr_files", {
               repoPath,
               number,
@@ -780,12 +795,18 @@
             })
           : null;
       const fullDiff =
-        page === null
-          ? await invoke<PullRequestDiff>(
-              "cmd_github_pr_diff",
-              remoteName ? { repoPath, number, remoteName } : { repoPath, number },
-            )
-          : null;
+        page !== null
+          ? null
+          : commitSha
+            ? await invoke<PullRequestDiff>("cmd_github_pr_commit_diff", {
+                repoPath,
+                number,
+                commitSha,
+              })
+            : await invoke<PullRequestDiff>(
+                "cmd_github_pr_diff",
+                remoteName ? { repoPath, number, remoteName } : { repoPath, number },
+              );
       if (guard.isLive()) {
         if (page) {
           prFiles = page.files.map(unifiedPatchFileFromPrEntry);
@@ -815,7 +836,11 @@
         }
       }
     } catch (error) {
-      if (guard.isLive()) diffError = describeFailureText({ verb: "load", object: `${prPrefix}${number} files` }, error);
+      if (guard.isLive()) {
+        diffError = commitSha
+          ? describeFailureText({ verb: "load", object: `commit ${shortHash(commitSha)}` }, error)
+          : describeFailureText({ verb: "load", object: `${prPrefix}${number} files` }, error);
+      }
     } finally {
       if (guard.isLive()) diffLoading = false;
     }
@@ -875,6 +900,17 @@
     }
   }
 
+  function selectCommit(nextSha: string) {
+    if (nextSha === selectedCommitSha) return;
+    selectedCommitSha = nextSha;
+    prFiles = [];
+    filesLoaded = false;
+    hasMoreFiles = false;
+    diffError = null;
+    loadedDiffKey = "";
+    if (activeTab === "files") void loadDiff(true);
+  }
+
   function selectTab(tab: "overview" | "files") {
     activeTab = tab;
     if (tab === "files") {
@@ -889,6 +925,7 @@
     diffGuard?.cancel();
     threadsGuard?.cancel();
     activeTab = "overview";
+    selectedCommitSha = "";
     prFiles = [];
     filesPage = 0;
     hasMoreFiles = false;
@@ -924,7 +961,17 @@
 
   $effect(() => {
     const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
-    const diffKey = `${repoPath}:${remoteName ?? ""}:${number}:${detail?.head_oid ?? ""}`;
+    if (
+      selectedCommitSha &&
+      detail &&
+      !(detail.commits ?? []).some((commit) => commit.oid === selectedCommitSha)
+    ) {
+      // The selected commit left the PR (force-push): fall back to all changes;
+      // the key mismatch below reloads the whole-PR diff.
+      selectedCommitSha = "";
+    }
+    const commitSha = resolvedKind === "git_hub" ? selectedCommitSha : "";
+    const diffKey = `${repoPath}:${remoteName ?? ""}:${number}:${detail?.head_oid ?? ""}:${commitSha}`;
     if (activeTab === "files" && detail && loadedDiffKey !== "" && loadedDiffKey !== diffKey && !diffLoading && !diffError) {
       void loadDiff();
       loadPendingReview();
@@ -994,6 +1041,28 @@
       {/if}
     </div>
     {#if activeTab === "files"}
+      {#if resolvedKind === "git_hub" && (detail.commits?.length ?? 0) > 0}
+        <div class="flex flex-wrap items-center gap-2 text-micro text-textMuted">
+          <label class="flex items-center gap-1.5 min-w-0 flex-1">
+            <span class="shrink-0">Commit</span>
+            <select
+              class="gp-select min-w-0 max-w-full flex-1 font-mono text-micro"
+              aria-label="Filter pull request diff by commit"
+              data-testid="pr-commit-selector"
+              value={selectedCommitSha}
+              disabled={diffLoading}
+              onchange={(e) => selectCommit((e.currentTarget as HTMLSelectElement).value)}
+            >
+              <option value="">All changes ({detail.commits.length} commit{detail.commits.length === 1 ? "" : "s"})</option>
+              {#each detail.commits as commit (commit.oid)}
+                <option value={commit.oid}>
+                  {shortHash(commit.oid)} · {commit.message_headline || "(no commit message)"}{commit.author ? ` (${commit.author})` : ""}
+                </option>
+              {/each}
+            </select>
+          </label>
+        </div>
+      {/if}
       {#if diffLoading && !filesLoaded}
         <Skeleton variant="text" count={4} />
       {:else if diffError && !filesLoaded}
@@ -1176,8 +1245,12 @@
               maxFilesNotice={maxFilesNotice}
               truncated={diffTruncated}
               totalBytes={diffTotalBytes}
-              emptyMessage="No textual file changes in this pull request."
+              emptyMessage={selectedCommitSha
+                ? "No textual file changes in this commit."
+                : "No textual file changes in this pull request."}
               comments={prComments}
+              {viewedPaths}
+              onToggleViewed={togglePrFileViewed}
               reviewThreads={reviewThreads}
               threadBusyId={threadBusyId}
               onAddComment={addPrComment}

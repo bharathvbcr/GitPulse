@@ -1,6 +1,7 @@
 <script lang="ts">
   import { tick, untrack } from "svelte";
-  import { ChevronDown, ChevronRight, FileDiff, Funnel, MessageSquarePlus, Pencil, Trash } from "@lucide/svelte";
+  import { Check, ChevronDown, ChevronRight, FileDiff, Funnel, MessageSquarePlus, Pencil, Trash } from "@lucide/svelte";
+  import Checkbox from "./Checkbox.svelte";
   import MarkdownBody from "./MarkdownBody.svelte";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { highlightDiffSides, resolveLineTokens, usesBackendHighlight } from "../diff/highlight";
@@ -93,6 +94,10 @@
     }) => Promise<boolean> | void;
     onEditPendingComment?: (commentId: string, body: string) => Promise<boolean> | void;
     onDeletePendingComment?: (commentId: string) => Promise<boolean> | void;
+    /** Paths the reviewer marked as viewed; viewed files start collapsed. */
+    viewedPaths?: ReadonlySet<string>;
+    /** Enables the per-file "Viewed" checkbox; the host owns the viewed set. */
+    onToggleViewed?: (filePath: string, viewed: boolean) => void;
   }
 
   let {
@@ -133,6 +138,8 @@
     onAddGithubComment,
     onEditPendingComment,
     onDeletePendingComment,
+    viewedPaths,
+    onToggleViewed,
   }: Props = $props();
 
   const githubComposerEnabled = $derived(Boolean(onAddGithubComment && canGithubReview));
@@ -590,18 +597,37 @@
     return partitionedThreads.byFile.get(filePath) ?? 0;
   }
 
+  const allIndexedFiles = $derived(files.map((file, idx) => ({ file, key: `${idx}:${file.path}` })));
   const indexedFiles = $derived.by(() => {
     const query = fileFilter.trim().toLowerCase();
-    return files
-      .map((file, idx) => ({ file, key: `${idx}:${file.path}` }))
-      .filter(({ file }) => {
-        if (!query) return true;
-        return (
-          file.path.toLowerCase().includes(query) ||
-          (file.oldPath?.toLowerCase().includes(query) ?? false)
-        );
-      });
+    return allIndexedFiles.filter(({ file }) => {
+      if (!query) return true;
+      return (
+        file.path.toLowerCase().includes(query) ||
+        (file.oldPath?.toLowerCase().includes(query) ?? false)
+      );
+    });
   });
+
+  const hasViewedTracking = $derived(viewedPaths !== undefined || onToggleViewed !== undefined);
+  const viewedStats = $derived.by(() => {
+    let viewed = 0;
+    for (const file of files) {
+      if (viewedPaths?.has(file.path)) viewed += 1;
+    }
+    return { viewed, unviewed: files.length - viewed };
+  });
+
+  function isFileViewed(filePath: string): boolean {
+    return viewedPaths?.has(filePath) ?? false;
+  }
+
+  function fileBasename(filePath: string): string {
+    const idx = filePath.lastIndexOf("/");
+    return idx >= 0 ? filePath.slice(idx + 1) : filePath;
+  }
+
+  let lastFocusedFileKey = $state<string | null>(null);
 
   const totals = $derived.by(() => {
     let additions = 0;
@@ -643,14 +669,17 @@
   $effect(() => {
     if (structuredFiles === undefined) {
       void patch;
+      const initialViewed = untrack(() => viewedPaths);
       const initial: Record<string, boolean> = {};
       const expandAll = files.length <= defaultExpandLimit;
       for (let i = 0; i < files.length; i += 1) {
-        initial[`${i}:${files[i].path}`] = expandAll || i < 2;
+        const viewed = initialViewed?.has(files[i].path) ?? false;
+        initial[`${i}:${files[i].path}`] = !viewed && (expandAll || i < 2);
       }
       expandedMap = initial;
       lineLimits = {};
       fileFilter = "";
+      lastFocusedFileKey = null;
       resetContextExpansion();
       untrack(resetPatchHighlight);
       draftAnchor = null;
@@ -769,10 +798,12 @@
     if (key in expandedMap) return expandedMap[key];
     const sep = key.indexOf(":");
     const index = sep > 0 ? Number(key.slice(0, sep)) : -1;
+    if (sep >= 0 && viewedPaths?.has(key.slice(sep + 1))) return false;
     return files.length <= defaultExpandLimit || (index >= 0 && index < 2);
   }
 
   function toggleFile(key: string, file: UnifiedPatchFile) {
+    lastFocusedFileKey = key;
     const nextOpen = !isExpanded(key);
     expandedMap = { ...expandedMap, [key]: nextOpen };
     if (
@@ -782,6 +813,59 @@
       !loadingFilePaths?.has(file.path)
     ) {
       void onLoadFilePatch(file.path);
+    }
+  }
+
+  /** Marks a file viewed (collapsing it) or unviewed (re-expanding it). */
+  function handleToggleViewed(key: string, file: UnifiedPatchFile, next: boolean) {
+    lastFocusedFileKey = key;
+    onToggleViewed?.(file.path, next);
+    expandedMap = { ...expandedMap, [key]: !next };
+    if (
+      !next &&
+      file.patchLoaded === false &&
+      onLoadFilePatch &&
+      !loadingFilePaths?.has(file.path)
+    ) {
+      void onLoadFilePatch(file.path);
+    }
+  }
+
+  /** Expands a file and scrolls its header into view in the virtual list. */
+  async function jumpToFile(key: string): Promise<void> {
+    if (fileFilter.trim() && !indexedFiles.some((entry) => entry.key === key)) {
+      fileFilter = "";
+    }
+    lastFocusedFileKey = key;
+    const target = allIndexedFiles.find((entry) => entry.key === key);
+    if (!isExpanded(key)) {
+      expandedMap = { ...expandedMap, [key]: true };
+      if (
+        target &&
+        target.file.patchLoaded === false &&
+        onLoadFilePatch &&
+        !loadingFilePaths?.has(target.file.path)
+      ) {
+        void onLoadFilePatch(target.file.path);
+      }
+    }
+    await tick();
+    const rowIndex = displayRows.findIndex((row) => row.kind === "file-header" && row.fileKey === key);
+    if (rowIndex >= 0) virtualList?.scrollToIndex(rowIndex, { align: "start", behavior: "smooth" });
+  }
+
+  function jumpToNextUnviewed() {
+    if (allIndexedFiles.length === 0 || viewedStats.unviewed === 0) return;
+    const currentIdx = lastFocusedFileKey
+      ? allIndexedFiles.findIndex((entry) => entry.key === lastFocusedFileKey)
+      : -1;
+    for (let step = 1; step <= allIndexedFiles.length; step += 1) {
+      const idx = (currentIdx + step + allIndexedFiles.length) % allIndexedFiles.length;
+      const candidate = allIndexedFiles[idx];
+      if (candidate && !isFileViewed(candidate.file.path)) {
+        void jumpToFile(candidate.key);
+        return;
+      }
     }
   }
 
@@ -987,18 +1071,62 @@
         <span class="text-ok">+{totals.additions}</span>
         <span class="mx-0.5">/</span>
         <span class="text-danger">−{totals.deletions}</span>
+        {#if hasViewedTracking}
+          <span class="gp-chip ml-1" data-tone={viewedStats.unviewed === 0 ? "ok" : "neutral"} data-testid="unified-viewed-summary">
+            {viewedStats.viewed}/{files.length} viewed · {viewedStats.unviewed} unviewed
+          </span>
+        {/if}
       </span>
-      {#if files.length > 1}
-        <span class="flex items-center gap-1">
-          <button type="button" class="gp-btn" data-size="sm" onclick={() => setAllExpanded(true)}>
-            Expand all
-          </button>
-          <button type="button" class="gp-btn" data-size="sm" onclick={() => setAllExpanded(false)}>
-            Collapse all
-          </button>
+      {#if files.length > 1 || hasViewedTracking}
+        <span class="flex flex-wrap items-center gap-1">
+          {#if hasViewedTracking}
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              disabled={viewedStats.unviewed === 0}
+              data-testid="unified-next-unviewed-btn"
+              onclick={jumpToNextUnviewed}
+            >
+              Next unviewed
+            </button>
+          {/if}
+          {#if files.length > 1}
+            <button type="button" class="gp-btn" data-size="sm" onclick={() => setAllExpanded(true)}>
+              Expand all
+            </button>
+            <button type="button" class="gp-btn" data-size="sm" onclick={() => setAllExpanded(false)}>
+              Collapse all
+            </button>
+          {/if}
         </span>
       {/if}
     </div>
+
+    {#if files.length > 1}
+      <nav
+        class="flex items-center gap-1 overflow-x-auto pb-1"
+        aria-label="Jump to changed file"
+        data-testid="unified-file-jump-strip"
+      >
+        {#each allIndexedFiles as { file, key } (key)}
+          {@const viewed = isFileViewed(file.path)}
+          <button
+            type="button"
+            class="gp-btn shrink-0 max-w-48 font-mono text-micro {viewed ? 'opacity-65' : ''}"
+            data-size="sm"
+            title={file.path}
+            data-testid="unified-file-jump-chip"
+            onclick={() => void jumpToFile(key)}
+          >
+            {#if viewed}
+              <Check size={11} class="shrink-0 text-ok" />
+            {/if}
+            <span class="truncate">{fileBasename(file.path)}</span>
+          </button>
+        {/each}
+      </nav>
+    {/if}
 
     {#if files.length > 4}
       <div class="gp-field-shell flex items-center gap-1.5 rounded border border-border/65 bg-background px-2 py-1">
@@ -1026,15 +1154,17 @@
       {#snippet row(item)}
         {#if item}
           {#if item.kind === "file-header"}
+            {@const headerViewed = isFileViewed(item.file.path)}
+            <div class="flex items-center bg-surface/40 hover:bg-background/80 transition-colors" data-file-path={item.file.path}>
             <button
               type="button"
-              class="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 text-left bg-surface/40 hover:bg-background/80 transition-colors"
+              class="flex-1 min-w-0 flex items-center justify-between gap-2 px-2.5 py-1.5 text-left"
               aria-expanded={item.expanded}
               data-patch-file-key={item.fileKey}
               data-testid="unified-file-header"
               onclick={() => toggleFile(item.fileKey, item.file)}
             >
-              <span class="flex items-center gap-1.5 min-w-0 font-mono text-micro text-text">
+              <span class="flex items-center gap-1.5 min-w-0 font-mono text-micro {headerViewed ? 'text-textMuted' : 'text-text'}">
                 {#if item.expanded}
                   <ChevronDown size={13} class="shrink-0 text-textMuted" />
                 {:else}
@@ -1068,6 +1198,22 @@
                 {/if}
               </span>
             </button>
+            {#if hasViewedTracking}
+              <label
+                class="flex items-center gap-1 shrink-0 font-sans text-micro text-textMuted cursor-pointer select-none pl-2 pr-2.5"
+                data-testid="unified-file-viewed-label"
+              >
+                <Checkbox
+                  ariaLabel={`Mark ${item.file.path} as viewed`}
+                  checked={headerViewed}
+                  disabled={!onToggleViewed}
+                  testId="unified-file-viewed-checkbox"
+                  onchange={(next) => handleToggleViewed(item.fileKey, item.file, next)}
+                />
+                <span>Viewed</span>
+              </label>
+            {/if}
+            </div>
             {#if item.expanded}
               {#each fileLevelFindings(item.file.path) as finding (finding.id)}
                 <div class="mx-3 my-1.5 font-sans">

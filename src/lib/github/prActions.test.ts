@@ -32,6 +32,7 @@ const pr: PullRequestDetail = {
   merge_state: "CLEAN",
   review_decision: "",
   ci_status: "success",
+  commits: [],
 };
 
 describe("describePrAction", () => {

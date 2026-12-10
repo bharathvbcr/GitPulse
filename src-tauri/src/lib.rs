@@ -1163,6 +1163,7 @@ pub fn run() {
             cmd_github_pr_file_patch,
             cmd_github_pr_review_state,
             cmd_github_pr_review_mutation,
+            cmd_github_pr_commit_diff,
             cmd_github_pr_action,
             cmd_forge_pr_action,
             cmd_forge_pr_body,

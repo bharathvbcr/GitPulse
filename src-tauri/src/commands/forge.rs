@@ -441,6 +441,20 @@ pub async fn cmd_github_pr_review_mutation(
     .await
 }
 
+/// Unified diff for one commit on a pull request via the GitHub REST API.
+/// Read-only and ungated, like [`cmd_github_pr_diff`].
+#[tauri::command(async)]
+pub async fn cmd_github_pr_commit_diff(
+    repo_path: String,
+    number: u64,
+    commit_sha: String,
+) -> Result<crate::github::PullRequestDiff, IpcError> {
+    off_thread(move || {
+        crate::github::fetch_pull_request_commit_diff(&repo_path, number, &commit_sha)
+    })
+    .await
+}
+
 /// Creates, reviews or merges a pull/merge request across any registered forge.
 /// Every mutation is judged by the command gate (`guard(&repo_path, &refs)`) before
 /// execution, and confirmed in the frontend first.

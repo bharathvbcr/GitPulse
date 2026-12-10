@@ -689,6 +689,7 @@ pub fn parse_bitbucket_pr_detail(bytes: &[u8]) -> Result<PullRequestDetail, Comm
         merge_state: "UNKNOWN".to_string(),
         review_decision: String::new(),
         ci_status: String::new(),
+        commits: Vec::new(),
     })
 }
 
