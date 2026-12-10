@@ -2,6 +2,12 @@ export interface CoverageTotals {
   lines_found: number;
   lines_hit: number;
   percentage: number;
+  branches_found?: number;
+  branches_hit?: number;
+  branch_percentage?: number;
+  functions_found?: number;
+  functions_hit?: number;
+  function_percentage?: number;
 }
 
 export interface CoverageFamilyStatus {
@@ -40,11 +46,24 @@ export interface FileCoverageSummary {
   lines_found: number;
   lines_hit: number;
   percentage: number;
+  branches_found?: number;
+  branches_hit?: number;
+  branch_percentage?: number;
+  functions_found?: number;
+  functions_hit?: number;
+  function_percentage?: number;
 }
 
 export interface CoveredLine {
   line_no: number;
   hits: number;
+  branches_found?: number;
+  branches_hit?: number;
+}
+
+export interface UncoveredFunction {
+  name: string;
+  line_no: number;
 }
 
 export interface FileCoverage {
@@ -55,6 +74,22 @@ export interface FileCoverage {
   totals: CoverageTotals;
   truncated: boolean;
   lines_truncated: boolean;
+  uncovered_functions?: UncoveredFunction[];
+  uncovered_functions_truncated?: boolean;
+}
+
+export interface DirectoryCoverageSummary {
+  path: string;
+  files: number;
+  lines_found: number;
+  lines_hit: number;
+  percentage: number;
+  branches_found?: number;
+  branches_hit?: number;
+  branch_percentage?: number;
+  functions_found?: number;
+  functions_hit?: number;
+  function_percentage?: number;
 }
 
 export interface CoverageLanguageSplit {
@@ -64,6 +99,12 @@ export interface CoverageLanguageSplit {
   lines_found: number;
   lines_hit: number;
   percentage: number;
+  branches_found?: number;
+  branches_hit?: number;
+  branch_percentage?: number;
+  functions_found?: number;
+  functions_hit?: number;
+  function_percentage?: number;
 }
 
 /**
@@ -98,4 +139,6 @@ export interface CoverageReport {
   go_modules?: string[];
   /** Whether a bound cut the module search short; a partial list means partial coverage. */
   go_modules_partial?: boolean;
+  /** Backend-computed per-directory coverage rollups, sorted worst-first. */
+  directories?: DirectoryCoverageSummary[];
 }

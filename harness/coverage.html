@@ -15,8 +15,28 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
       let mode = new URL(location.href).searchParams.get("mode") ?? "empty";
       let sequence = 0;
       const spawned = [], writes = [], errors = [];
-      const totals = { lines_found: 10, lines_hit: 7, percentage: 70 };
-      const overall = { lines_found: 16, lines_hit: 10, percentage: 62.5 };
+      const totals = {
+        lines_found: 10,
+        lines_hit: 7,
+        percentage: 70,
+        branches_found: 4,
+        branches_hit: 3,
+        branch_percentage: 75,
+        functions_found: 3,
+        functions_hit: 2,
+        function_percentage: 66.7,
+      };
+      const overall = {
+        lines_found: 16,
+        lines_hit: 10,
+        percentage: 62.5,
+        branches_found: 4,
+        branches_hit: 3,
+        branch_percentage: 75,
+        functions_found: 3,
+        functions_hit: 2,
+        function_percentage: 66.7,
+      };
       const report = (measured) => ({
         families: [{ family: "javascript", languages: ["TypeScript"], color_hex: "#3178c6", expected_formats: ["lcov", "istanbul"], expected_paths: ["coverage/lcov.info", "coverage/coverage-final.json"], found: measured, suggested_commands: ["npm run coverage"], setup_commands: [], tool_ready: true, tool_detail: "", duration_hint: "" }],
         files: measured ? [
@@ -29,8 +49,12 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
         // track used to grow with its label, so these two rendered on scales
         // that could not be compared to each other.
         languages: measured ? [
-          { language: "TypeScript", color_hex: "#3178c6", files: 1024, lines_found: 12, lines_hit: 9, percentage: 75 },
+          { language: "TypeScript", color_hex: "#3178c6", files: 1024, lines_found: 12, lines_hit: 9, percentage: 75, branches_found: 4, branches_hit: 3, branch_percentage: 75, functions_found: 3, functions_hit: 2, function_percentage: 66.7 },
           { language: "Go", color_hex: "#00ADD8", files: 3, lines_found: 4, lines_hit: 1, percentage: 25 },
+        ] : [],
+        directories: measured ? [
+          { path: "lib", files: 1, lines_found: 4, lines_hit: 1, percentage: 25 },
+          { path: "src", files: 3, lines_found: 12, lines_hit: 9, percentage: 75, branches_found: 4, branches_hit: 3, branch_percentage: 75, functions_found: 3, functions_hit: 2, function_percentage: 66.7 },
         ] : [],
         artifacts: measured ? [{ path: "coverage/lcov.info", format: "lcov", family: "javascript", skipped: false, totals }] : [],
         overall: measured ? overall : { lines_found: 0, lines_hit: 0, percentage: 0 }, truncated: false,
@@ -93,7 +117,25 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
             try { resolve((knobs.runHandler ?? runResult)(args.args, args)); } catch (error) { reject(error); }
           }, runDelay));
           case "cmd_ai_coverage_report": aiCalls.push(args); if (knobs.aiHandler) return knobs.aiHandler(args); return { text: "1. Regenerate the JavaScript report: `npm run coverage`", reasoning: "", model: "fixture-model", base_url: "", context_window: 0, context_source: "fixture", prompt_tokens: 1, completion_tokens: 1, truncated: false, diff_truncated: false, diff_used_bytes: 0, diff_total_bytes: 0, budget: { planned_by_harness: false, before_tokens: 0, threshold_tokens: 0, insufficient: false, calibration_samples: 0 }, warnings: [] };
-          case "cmd_get_file_coverage": if (knobs.detailHandler) return knobs.detailHandler(args); return { path: args.filePath, language: "TypeScript", color_hex: "#3178c6", lines: [...[1, 4, 5, 6, 7, 8, 9].map(line_no => ({ line_no, hits: 1 })), ...(mode === "redistributed" ? [45, 46, 60] : [2, 3, 60]).map(line_no => ({ line_no, hits: 0 }))], totals, truncated: false, lines_truncated: false };
+          case "cmd_get_file_coverage": if (knobs.detailHandler) return knobs.detailHandler(args); return {
+            path: args.filePath,
+            language: "TypeScript",
+            color_hex: "#3178c6",
+            lines: [
+              ...[1, 4, 5, 6, 7, 8, 9].map(line_no => ({
+                line_no,
+                hits: 1,
+                ...(line_no === 4 ? { branches_found: 2, branches_hit: 1 } : {}),
+                ...(line_no === 5 ? { branches_found: 2, branches_hit: 2 } : {}),
+              })),
+              ...(mode === "redistributed" ? [45, 46, 60] : [2, 3, 60]).map(line_no => ({ line_no, hits: 0 })),
+            ],
+            totals,
+            truncated: false,
+            lines_truncated: false,
+            uncovered_functions: [{ name: "handleTimeout", line_no: 60 }],
+            uncovered_functions_truncated: false,
+          };
           case "cmd_get_file_content": {
             if (knobs.contentHandler) return knobs.contentHandler(args);
             const content = Array.from({ length: 100 }, (_, i) => `export const line${i + 1} = ${i + 1};`).join("\n");
@@ -202,7 +244,30 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
           check("missed filter excludes fully covered and unmeasured files", document.body.textContent.includes("Showing 2 of 4 scanned files"));
           await choose("Sort coverage files", "coverage");
           check("lowest coverage sorts first", visible('button[aria-label$="missed lines"]')[0].getAttribute("aria-label").startsWith("lib/rust.rs"));
-          button("Clear filters").click();
+          button("Clear filters").click(); await tick();
+          // Directory rollup strip and directory filter share the canonical backend rollups.
+          check("directory rollup strip renders backend percentages matching report",
+            document.querySelector('[data-coverage-dir="lib"]')?.textContent.includes("25.0%") &&
+            document.querySelector('[data-coverage-dir="src"]')?.textContent.includes("75.0%") &&
+            prompt().includes("- lib: 25.0%") &&
+            prompt().includes("- src: 75.0%"));
+          document.querySelector('[data-coverage-dir="lib"]').click(); await tick();
+          check("clicking a directory rollup filters the file list and scopes the agent prompt",
+            document.body.textContent.includes("Showing 1 of 4 scanned files") &&
+            prompt().includes("Selected directory: lib"));
+          document.querySelector('[data-coverage-dir="lib"]').click(); await tick();
+          check("toggling the active directory rollup restores all files", document.body.textContent.includes("Showing 4 of 4 scanned files"));
+          // Partial-branch gutter indicator, branch-gap navigation, and uncovered functions popover.
+          check("partial-branch gutter badge renders on line 4",
+            document.querySelector('[data-coverage-line="4"][data-branch-partial="true"] [data-branch-badge]')?.textContent.trim() === "1/2");
+          button("Next branch gap").click(); await tick();
+          check("next branch gap highlights partial-branch line",
+            !!document.querySelector('[data-coverage-line="4"][data-branch-active="true"]'));
+          const fnPopover = document.querySelector("[data-uncovered-functions-popover]");
+          fnPopover.querySelector("summary").click(); await tick();
+          check("uncovered functions popover lists uncovered function",
+            fnPopover.open && fnPopover.textContent.includes("handleTimeout") && fnPopover.textContent.includes("L60"));
+          fnPopover.querySelector("summary").click(); await tick();
           button("Next missed block").click(); await tick();
           check("first missed block is highlighted", document.querySelector('[data-coverage-line="2"][data-missed-active="true"]'));
           button("Next missed block").click(); await tick();
@@ -212,7 +277,11 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
           search.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", altKey: true, bubbles: true })); await tick();
           check("typing controls do not trigger source shortcuts", document.querySelector('[data-coverage-line="2"][data-missed-active="true"]'));
           button("Improve this file’s coverage").click(); await tick();
-          check("file action targets selected source and missed blocks", prompt().includes("Selected file: src/example.ts") && prompt().includes("Missed line blocks: 2–3, 60"));
+          check("file action targets selected source, missed blocks, branch gaps, and uncovered functions",
+            prompt().includes("Selected file: src/example.ts") &&
+            prompt().includes("Missed line blocks: 2–3, 60") &&
+            prompt().includes("Partial branch lines: L4 (1/2)") &&
+            prompt().includes("Uncovered functions: handleTimeout (L60)"));
           check("targeted task keeps accepted output paths", prompt().includes("coverage/lcov.info"));
           // Same aggregate counts can cover different lines after a new test run.
           mode = "redistributed"; button("Rescan coverage artifacts").click();

@@ -26,8 +26,95 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-type HitMap = BTreeMap<usize, u64>;
-type FileHitMaps = HashMap<String, HitMap>;
+/// Per-line branch coverage recorded from one or more coverage artifacts.
+///
+/// Formats that expose individual branch indices (LCOV `BRDA`, Istanbul
+/// `branchMap`/`b`) populate `indexed`, allowing exact per-arm merges across
+/// multiple artifacts. Formats that report only per-line totals (Cobertura
+/// `condition-coverage`, JaCoCo `mb`/`cb`) populate `aggregate_found` and
+/// `aggregate_hit`, merging conservatively by maximum covered/total counts.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LineBranchData {
+    pub(crate) indexed: BTreeMap<String, u64>,
+    pub(crate) aggregate_found: usize,
+    pub(crate) aggregate_hit: usize,
+}
+
+impl LineBranchData {
+    pub(crate) fn totals(&self) -> (usize, usize) {
+        if self.indexed.is_empty() {
+            let found = self.aggregate_found;
+            let hit = self.aggregate_hit.min(found);
+            (found, hit)
+        } else {
+            let idx_found = self.indexed.len();
+            let idx_hit = self.indexed.values().filter(|&&h| h > 0).count();
+            let found = idx_found.max(self.aggregate_found);
+            let hit = idx_hit.max(self.aggregate_hit).min(found);
+            (found, hit)
+        }
+    }
+
+    pub(crate) fn entry_count(&self) -> usize {
+        if self.indexed.is_empty() {
+            usize::from(self.aggregate_found > 0)
+        } else {
+            self.indexed.len()
+        }
+    }
+}
+
+/// Complete coverage data for one source file: line hits, per-line branch
+/// counts, and function hit records.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FileCoverageData {
+    pub(crate) lines: BTreeMap<usize, u64>,
+    pub(crate) branches: BTreeMap<usize, LineBranchData>,
+    /// Keyed by `(line_no, function_name)` so overloaded or anonymous functions
+    /// on distinct lines stay distinct while duplicates merge by max hits.
+    pub(crate) functions: BTreeMap<(usize, String), u64>,
+}
+
+impl FileCoverageData {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.lines.is_empty() && self.branches.is_empty() && self.functions.is_empty()
+    }
+
+    pub(crate) fn entry_count(&self) -> usize {
+        let branch_entries: usize = self
+            .branches
+            .values()
+            .map(LineBranchData::entry_count)
+            .sum();
+        self.lines.len() + branch_entries + self.functions.len()
+    }
+
+    pub(crate) fn branch_totals(&self) -> (usize, usize) {
+        self.branches
+            .values()
+            .fold((0usize, 0usize), |(found, hit), b| {
+                let (bf, bh) = b.totals();
+                (found.saturating_add(bf), hit.saturating_add(bh))
+            })
+    }
+
+    pub(crate) fn function_totals(&self) -> (usize, usize) {
+        let found = self.functions.len();
+        let hit = self.functions.values().filter(|&&h| h > 0).count();
+        (found, hit)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_lines(lines: BTreeMap<usize, u64>) -> Self {
+        Self {
+            lines,
+            branches: BTreeMap::new(),
+            functions: BTreeMap::new(),
+        }
+    }
+}
+
+pub type FileCoverageMaps = HashMap<String, FileCoverageData>;
 
 const MAX_LINE_NO: usize = 2_000_000;
 const MAX_DIR_ENTRIES: usize = 64;
@@ -169,26 +256,67 @@ pub struct CoverageTotals {
     pub lines_found: usize,
     pub lines_hit: usize,
     pub percentage: f64,
+    #[serde(default)]
+    pub branches_found: usize,
+    #[serde(default)]
+    pub branches_hit: usize,
+    #[serde(default)]
+    pub branch_percentage: f64,
+    #[serde(default)]
+    pub functions_found: usize,
+    #[serde(default)]
+    pub functions_hit: usize,
+    #[serde(default)]
+    pub function_percentage: f64,
+}
+
+fn rounded_percentage(found: usize, hit: usize) -> f64 {
+    if found == 0 {
+        0.0
+    } else {
+        ((hit.min(found) as f64 / found as f64) * 1000.0).round() / 10.0
+    }
 }
 
 impl CoverageTotals {
     fn from_counts(found: usize, hit: usize) -> Self {
-        let percentage = if found == 0 {
-            0.0
-        } else {
-            ((hit as f64 / found as f64) * 1000.0).round() / 10.0
-        };
+        Self::from_all_counts(found, hit, 0, 0, 0, 0)
+    }
+
+    fn from_all_counts(
+        lines_found: usize,
+        lines_hit: usize,
+        branches_found: usize,
+        branches_hit: usize,
+        functions_found: usize,
+        functions_hit: usize,
+    ) -> Self {
         Self {
-            lines_found: found,
-            lines_hit: hit,
-            percentage,
+            lines_found,
+            lines_hit,
+            percentage: rounded_percentage(lines_found, lines_hit),
+            branches_found,
+            branches_hit,
+            branch_percentage: rounded_percentage(branches_found, branches_hit),
+            functions_found,
+            functions_hit,
+            function_percentage: rounded_percentage(functions_found, functions_hit),
         }
     }
 
-    fn from_map(lines: &BTreeMap<usize, u64>) -> Self {
-        let found = lines.len();
-        let hit = lines.values().filter(|h| **h > 0).count();
-        Self::from_counts(found, hit)
+    fn from_data(data: &FileCoverageData) -> Self {
+        let lines_found = data.lines.len();
+        let lines_hit = data.lines.values().filter(|h| **h > 0).count();
+        let (branches_found, branches_hit) = data.branch_totals();
+        let (functions_found, functions_hit) = data.function_totals();
+        Self::from_all_counts(
+            lines_found,
+            lines_hit,
+            branches_found,
+            branches_hit,
+            functions_found,
+            functions_hit,
+        )
     }
 }
 
@@ -261,12 +389,35 @@ pub struct FileCoverageSummary {
     pub lines_found: usize,
     pub lines_hit: usize,
     pub percentage: f64,
+    #[serde(default)]
+    pub branches_found: usize,
+    #[serde(default)]
+    pub branches_hit: usize,
+    #[serde(default)]
+    pub branch_percentage: f64,
+    #[serde(default)]
+    pub functions_found: usize,
+    #[serde(default)]
+    pub functions_hit: usize,
+    #[serde(default)]
+    pub function_percentage: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CoveredLine {
     pub line_no: usize,
     pub hits: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branches_found: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branches_hit: Option<usize>,
+}
+
+/// An instrumented function with zero recorded hits in a file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UncoveredFunction {
+    pub name: String,
+    pub line_no: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -283,6 +434,13 @@ pub struct FileCoverage {
     /// True when `lines` alone was capped at [`MAX_DETAIL_LINES`]; `totals`
     /// still reflect every recorded line.
     pub lines_truncated: bool,
+    /// Uncovered functions (`hits == 0`) in this file, sorted by line number
+    /// then name, capped at [`MAX_DETAIL_LINES`] to keep IPC responses bounded.
+    #[serde(default)]
+    pub uncovered_functions: Vec<UncoveredFunction>,
+    /// True when `uncovered_functions` was capped at [`MAX_DETAIL_LINES`].
+    #[serde(default)]
+    pub uncovered_functions_truncated: bool,
 }
 
 /// Exact retained/observed counts for one safety budget that fired during a
@@ -328,6 +486,34 @@ pub struct CoverageReport {
     /// means partial coverage, so it is never left implicit.
     #[serde(default)]
     pub go_modules_partial: bool,
+    /// Per-directory rollup of the merged file data, sorted worst-first so the
+    /// UI, plain-text report, and agent prompts share identical module totals.
+    #[serde(default)]
+    pub directories: Vec<DirectoryCoverageSummary>,
+}
+
+/// Aggregated coverage for one repository directory across every covered file
+/// directly inside it. Shared across the UI directory strip, plain-text report,
+/// and coding-agent prompts so all surfaces display identical module metrics.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DirectoryCoverageSummary {
+    pub path: String,
+    pub files: usize,
+    pub lines_found: usize,
+    pub lines_hit: usize,
+    pub percentage: f64,
+    #[serde(default)]
+    pub branches_found: usize,
+    #[serde(default)]
+    pub branches_hit: usize,
+    #[serde(default)]
+    pub branch_percentage: f64,
+    #[serde(default)]
+    pub functions_found: usize,
+    #[serde(default)]
+    pub functions_hit: usize,
+    #[serde(default)]
+    pub function_percentage: f64,
 }
 
 /// Aggregated coverage for one detected language across every artifact that
@@ -341,6 +527,18 @@ pub struct CoverageLanguageSplit {
     pub lines_found: usize,
     pub lines_hit: usize,
     pub percentage: f64,
+    #[serde(default)]
+    pub branches_found: usize,
+    #[serde(default)]
+    pub branches_hit: usize,
+    #[serde(default)]
+    pub branch_percentage: f64,
+    #[serde(default)]
+    pub functions_found: usize,
+    #[serde(default)]
+    pub functions_hit: usize,
+    #[serde(default)]
+    pub function_percentage: f64,
 }
 
 // Test instrumentation: how many artifact parses this thread's scan pipeline
@@ -389,7 +587,7 @@ struct CacheKey {
 struct CoverageCacheEntry {
     fingerprint: Vec<(String, u64, u64, u64)>,
     report: std::sync::Arc<CoverageReport>,
-    hit_maps: std::sync::Arc<FileHitMaps>,
+    hit_maps: std::sync::Arc<FileCoverageMaps>,
 }
 
 static COVERAGE_CACHE: std::sync::OnceLock<
@@ -459,7 +657,7 @@ fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>, BoundedRead> {
 }
 
 /// ASCII-case-insensitive map lookup fallback for `file_coverage`.
-fn lookup_folded(maps: &FileHitMaps, rel: &str) -> Option<HitMap> {
+fn lookup_folded(maps: &FileCoverageMaps, rel: &str) -> Option<FileCoverageData> {
     maps.iter()
         .find(|(key, _)| key.eq_ignore_ascii_case(rel))
         .map(|(_, value)| value.clone())
@@ -502,20 +700,44 @@ impl CoverageScanner {
         // NTFS) a user-facing path can differ in case from the artifact's
         // recorded path; fall back to an ASCII-case-insensitive match so the
         // detail view doesn't report "no coverage" for covered files.
-        let lines_map = maps
+        let file_data = maps
             .get(&rel)
             .cloned()
             .or_else(|| lookup_folded(&maps, &rel))
             .unwrap_or_default();
         let lang = LanguageDetector::detect_from_path(&rel);
-        let totals = CoverageTotals::from_map(&lines_map);
-        let mut lines: Vec<CoveredLine> = lines_map
+        let totals = CoverageTotals::from_data(&file_data);
+        let mut lines: Vec<CoveredLine> = file_data
+            .lines
             .into_iter()
-            .map(|(line_no, hits)| CoveredLine { line_no, hits })
+            .map(|(line_no, hits)| {
+                let (branches_found, branches_hit) = file_data
+                    .branches
+                    .get(&line_no)
+                    .map(LineBranchData::totals)
+                    .filter(|(found, _)| *found > 0)
+                    .map_or((None, None), |(f, h)| (Some(f), Some(h)));
+                CoveredLine {
+                    line_no,
+                    hits,
+                    branches_found,
+                    branches_hit,
+                }
+            })
             .collect();
         let lines_truncated = lines.len() > MAX_DETAIL_LINES;
         if lines_truncated {
             lines.truncate(MAX_DETAIL_LINES);
+        }
+        let mut uncovered_functions: Vec<UncoveredFunction> = file_data
+            .functions
+            .into_iter()
+            .filter(|(_, hits)| *hits == 0)
+            .map(|((line_no, name), _)| UncoveredFunction { name, line_no })
+            .collect();
+        let uncovered_functions_truncated = uncovered_functions.len() > MAX_DETAIL_LINES;
+        if uncovered_functions_truncated {
+            uncovered_functions.truncate(MAX_DETAIL_LINES);
         }
         Ok(FileCoverage {
             path: rel,
@@ -528,13 +750,15 @@ impl CoverageScanner {
             // detail served from such a scan.
             truncated: report.truncated,
             lines_truncated,
+            uncovered_functions,
+            uncovered_functions_truncated,
         })
     }
 
     pub fn scan_with_limits(
         repo_path: &str,
         limits: ScanLimits,
-    ) -> Result<(CoverageReport, Arc<FileHitMaps>), CommandError> {
+    ) -> Result<(CoverageReport, Arc<FileCoverageMaps>), CommandError> {
         let repo = validate_repo(repo_path)?;
         let mut detected = detect_families(&repo)?;
         let mut families = std::mem::take(&mut detected.families);
@@ -552,6 +776,7 @@ impl CoverageScanner {
                     limit_notices: Vec::new(),
                     go_modules: Vec::new(),
                     go_modules_partial: false,
+                    directories: Vec::new(),
                 },
                 Arc::new(HashMap::new()),
             ));
@@ -662,7 +887,7 @@ impl CoverageScanner {
         }
 
         let mut artifacts = Vec::new();
-        let mut merged: FileHitMaps = HashMap::new();
+        let mut merged: FileCoverageMaps = HashMap::new();
         let mut budget = EntryBudget::new(limits.max_total_entries);
         // Set by parse_go_cover when a file's expansion allowance dropped
         // ranges or range tails; OR-ed into `truncated` below so totals over
@@ -838,9 +1063,9 @@ impl CoverageScanner {
             // is randomized per process).
             let mut ranked: Vec<(usize, String)> = merged
                 .iter()
-                .map(|(path, lines)| {
+                .map(|(path, data)| {
                     (
-                        lines.values().filter(|hits| **hits > 0).count(),
+                        data.lines.values().filter(|hits| **hits > 0).count(),
                         path.clone(),
                     )
                 })
@@ -854,9 +1079,9 @@ impl CoverageScanner {
 
         let mut files: Vec<FileCoverageSummary> = merged
             .iter()
-            .map(|(path, lines)| {
+            .map(|(path, data)| {
                 let lang = LanguageDetector::detect_from_path(path);
-                let totals = CoverageTotals::from_map(lines);
+                let totals = CoverageTotals::from_data(data);
                 FileCoverageSummary {
                     path: path.clone(),
                     language: lang.name.to_string(),
@@ -864,6 +1089,12 @@ impl CoverageScanner {
                     lines_found: totals.lines_found,
                     lines_hit: totals.lines_hit,
                     percentage: totals.percentage,
+                    branches_found: totals.branches_found,
+                    branches_hit: totals.branches_hit,
+                    branch_percentage: totals.branch_percentage,
+                    functions_found: totals.functions_found,
+                    functions_hit: totals.functions_hit,
+                    function_percentage: totals.function_percentage,
                 }
             })
             .collect();
@@ -885,10 +1116,22 @@ impl CoverageScanner {
         }
 
         let languages = language_split(&files);
+        let directories = directory_rollups(&files);
         let overall = {
-            let found = files.iter().map(|f| f.lines_found).sum();
-            let hit = files.iter().map(|f| f.lines_hit).sum();
-            CoverageTotals::from_counts(found, hit)
+            let lines_found = files.iter().map(|f| f.lines_found).sum();
+            let lines_hit = files.iter().map(|f| f.lines_hit).sum();
+            let branches_found = files.iter().map(|f| f.branches_found).sum();
+            let branches_hit = files.iter().map(|f| f.branches_hit).sum();
+            let functions_found = files.iter().map(|f| f.functions_found).sum();
+            let functions_hit = files.iter().map(|f| f.functions_hit).sum();
+            CoverageTotals::from_all_counts(
+                lines_found,
+                lines_hit,
+                branches_found,
+                branches_hit,
+                functions_found,
+                functions_hit,
+            )
         };
 
         let mut family_list: Vec<CoverageFamilyStatus> = families.into_values().collect();
@@ -928,13 +1171,14 @@ impl CoverageScanner {
             limit_notices,
             go_modules,
             go_modules_partial,
+            directories,
         };
 
         // A scan the deadline cut is a sample of what the artifacts hold;
         // serving it again for the same fingerprint would make the next scan
         // as partial as this one without the time that explains it.
         let merged = Arc::new(merged);
-        let merged_entries: usize = merged.values().map(BTreeMap::len).sum();
+        let merged_entries: usize = merged.values().map(FileCoverageData::entry_count).sum();
         if deadline_cut || merged_entries > CACHE_MAX_ENTRIES_PER_REPO {
             return Ok((report, merged));
         }
@@ -3259,7 +3503,7 @@ fn parse_artifact(
     module_dir: &str,
     budget: &mut EntryBudget,
     go_expansion_capped: &mut bool,
-) -> Result<HashMap<String, BTreeMap<usize, u64>>, String> {
+) -> Result<FileCoverageMaps, String> {
     begin_resolution(module_dir);
     let text = text.trim_start_matches('\u{feff}');
     match format {
@@ -3275,36 +3519,59 @@ fn parse_artifact(
     }
 }
 
-fn parse_lcov(
-    text: &str,
-    repo: &Path,
-    budget: &mut EntryBudget,
-) -> HashMap<String, BTreeMap<usize, u64>> {
+fn parse_lcov(text: &str, repo: &Path, budget: &mut EntryBudget) -> FileCoverageMaps {
     fn flush_record(
-        out: &mut HashMap<String, BTreeMap<usize, u64>>,
+        out: &mut FileCoverageMaps,
         current: &mut Option<String>,
-        lines: &mut BTreeMap<usize, u64>,
+        data: &mut FileCoverageData,
+        fn_lines: &mut HashMap<String, usize>,
+        fn_hits: &mut HashMap<String, u64>,
         budget: &mut EntryBudget,
     ) {
         if let Some(path) = current.take() {
-            if !lines.is_empty() {
-                merge_file(out, path, std::mem::take(lines), budget);
+            for (name, hits) in fn_hits.drain() {
+                let line_no = fn_lines.remove(&name).unwrap_or(0);
+                record_function_unbudgeted(&mut data.functions, line_no, name, hits);
+            }
+            for (name, line_no) in fn_lines.drain() {
+                record_function_unbudgeted(&mut data.functions, line_no, name, 0);
+            }
+            if !data.is_empty() {
+                merge_file(out, path, std::mem::take(data), budget);
             } else {
-                lines.clear();
+                *data = FileCoverageData::default();
             }
         } else {
-            lines.clear();
+            *data = FileCoverageData::default();
+            fn_lines.clear();
+            fn_hits.clear();
         }
     }
     let mut out = HashMap::new();
     let mut current: Option<String> = None;
-    let mut lines = BTreeMap::new();
+    let mut data = FileCoverageData::default();
+    let mut fn_lines: HashMap<String, usize> = HashMap::new();
+    let mut fn_hits: HashMap<String, u64> = HashMap::new();
     for raw in text.lines() {
         if let Some(sf) = raw.strip_prefix("SF:") {
-            flush_record(&mut out, &mut current, &mut lines, budget);
+            flush_record(
+                &mut out,
+                &mut current,
+                &mut data,
+                &mut fn_lines,
+                &mut fn_hits,
+                budget,
+            );
             current = relativize_or_suffix(repo, sf.trim());
         } else if raw.trim() == "end_of_record" {
-            flush_record(&mut out, &mut current, &mut lines, budget);
+            flush_record(
+                &mut out,
+                &mut current,
+                &mut data,
+                &mut fn_lines,
+                &mut fn_hits,
+                budget,
+            );
         } else if let Some(da) = raw.strip_prefix("DA:") {
             // DA:<line>,<hits>[,<checksum>] — the optional checksum must be
             // ignored rather than glued onto the hits field.
@@ -3312,13 +3579,76 @@ fn parse_lcov(
             if let (Some(ln), Some(hits)) = (parts.next(), parts.next()) {
                 if let (Ok(ln), Ok(hits)) = (ln.trim().parse::<usize>(), hits.trim().parse::<u64>())
                 {
-                    record_hit_unbudgeted(&mut lines, ln, hits);
+                    record_hit_unbudgeted(&mut data.lines, ln, hits);
+                }
+            }
+        } else if let Some(brda) = raw.strip_prefix("BRDA:") {
+            // BRDA:<line>,<block>,<branch>,<taken> where <taken> is `-` when
+            // the branch was never evaluated or an integer hit count.
+            let mut parts = brda.split(',');
+            if let (Some(ln), Some(block), Some(branch), Some(taken)) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            {
+                if let Ok(ln) = ln.trim().parse::<usize>() {
+                    let taken = taken.trim();
+                    let hits = if taken == "-" {
+                        Some(0u64)
+                    } else {
+                        taken.parse::<u64>().ok()
+                    };
+                    if let Some(hits) = hits {
+                        let key = format!("{}:{}", block.trim(), branch.trim());
+                        record_branch_indexed_unbudgeted(&mut data.branches, ln, key, hits);
+                    }
+                }
+            }
+        } else if let Some(fn_decl) = raw.strip_prefix("FN:") {
+            // FN:<line>,<name> — function names can contain commas (e.g. C++
+            // templates or parameter lists), so split only on the first comma.
+            if let Some((ln, name)) = fn_decl.split_once(',') {
+                if let Ok(ln) = ln.trim().parse::<usize>() {
+                    let name = name.trim();
+                    if !name.is_empty() {
+                        fn_lines.entry(name.to_string()).or_insert(ln);
+                    }
+                }
+            }
+        } else if let Some(fnda) = raw.strip_prefix("FNDA:") {
+            // FNDA:<hits>,<name>
+            if let Some((hits, name)) = fnda.split_once(',') {
+                if let Ok(hits) = hits.trim().parse::<u64>() {
+                    let name = name.trim();
+                    if !name.is_empty() {
+                        let clamped = hits.min(u32::MAX as u64);
+                        fn_hits
+                            .entry(name.to_string())
+                            .and_modify(|v| *v = (*v).max(clamped))
+                            .or_insert(clamped);
+                    }
                 }
             }
         }
     }
-    flush_record(&mut out, &mut current, &mut lines, budget);
+    flush_record(
+        &mut out,
+        &mut current,
+        &mut data,
+        &mut fn_lines,
+        &mut fn_hits,
+        budget,
+    );
     out
+}
+
+/// Parses Cobertura's `condition-coverage="50% (1/2)"` attribute into `(hit, found)`.
+fn parse_condition_coverage(value: &str) -> Option<(usize, usize)> {
+    let open = value.find('(')?;
+    let rest = &value[open + 1..];
+    let close = rest.find(')')?;
+    let (hit, found) = rest[..close].split_once('/')?;
+    let hit = hit.trim().parse::<usize>().ok()?;
+    let found = found.trim().parse::<usize>().ok()?;
+    (found > 0).then_some((hit.min(found), found))
 }
 
 fn strip_tag<'a>(fragment: &'a str, name: &str) -> Option<&'a str> {
@@ -3331,41 +3661,101 @@ fn strip_tag<'a>(fragment: &'a str, name: &str) -> Option<&'a str> {
     }
 }
 
-fn parse_cobertura(
-    text: &str,
-    repo: &Path,
-    budget: &mut EntryBudget,
-) -> HashMap<String, BTreeMap<usize, u64>> {
+fn parse_cobertura(text: &str, repo: &Path, budget: &mut EntryBudget) -> FileCoverageMaps {
+    struct MethodAcc {
+        name: String,
+        line_no: Option<usize>,
+        max_hits: u64,
+        saw_line: bool,
+        fallback_hit: u64,
+    }
+    fn flush_method(data: &mut FileCoverageData, method: &mut Option<MethodAcc>) {
+        if let Some(m) = method.take() {
+            let hits = if m.saw_line {
+                m.max_hits
+            } else {
+                m.fallback_hit
+            };
+            record_function_unbudgeted(&mut data.functions, m.line_no.unwrap_or(0), m.name, hits);
+        }
+    }
     let mut out = HashMap::new();
     let mut current: Option<String> = None;
-    let mut lines = BTreeMap::new();
+    let mut data = FileCoverageData::default();
+    let mut active_method: Option<MethodAcc> = None;
     for piece in strip_xml_comments(text).split('<') {
         let trimmed = piece.trim();
         if let Some(root) = trimmed.strip_prefix("source>") {
             add_source_root(repo, root);
         } else if strip_tag(trimmed, "class").is_some() || strip_tag(trimmed, "file").is_some() {
+            flush_method(&mut data, &mut active_method);
             if let Some(path) = current.take() {
-                merge_file(&mut out, path, std::mem::take(&mut lines), budget);
+                merge_file(&mut out, path, std::mem::take(&mut data), budget);
+            } else {
+                data = FileCoverageData::default();
             }
             let reported = xml_attr(trimmed, "filename")
                 .or_else(|| xml_attr(trimmed, "name"))
                 .map(decode_xml_entities)
                 .unwrap_or_default();
             current = relativize_or_suffix(repo, &reported);
+        } else if strip_tag(trimmed, "/method").is_some()
+            || strip_tag(trimmed, "/methods").is_some()
+            || strip_tag(trimmed, "/class").is_some()
+        {
+            flush_method(&mut data, &mut active_method);
         } else if current.is_some() {
-            if let Some(rest) = strip_tag(trimmed, "line") {
+            if let Some(rest) = strip_tag(trimmed, "method") {
+                flush_method(&mut data, &mut active_method);
+                if let Some(name) = xml_attr(rest, "name").map(decode_xml_entities) {
+                    let name = name.trim().to_string();
+                    if !name.is_empty() {
+                        let fallback_hit = xml_attr(rest, "line-rate")
+                            .and_then(|v| v.parse::<f64>().ok())
+                            .map_or(0, |r| u64::from(r > 0.0));
+                        let self_closing = rest
+                            .split('>')
+                            .next()
+                            .is_some_and(|head| head.trim_end().ends_with('/'));
+                        let acc = MethodAcc {
+                            name,
+                            line_no: None,
+                            max_hits: 0,
+                            saw_line: false,
+                            fallback_hit,
+                        };
+                        active_method = Some(acc);
+                        if self_closing {
+                            flush_method(&mut data, &mut active_method);
+                        }
+                    }
+                }
+            } else if let Some(rest) = strip_tag(trimmed, "line") {
                 let ln = xml_attr(rest, "number").or_else(|| xml_attr(rest, "nr"));
                 let hits = xml_attr(rest, "hits").or_else(|| xml_attr(rest, "count"));
                 if let (Some(ln), Some(hits)) = (ln, hits) {
                     if let (Ok(ln), Ok(hits)) = (ln.parse::<usize>(), hits.parse::<u64>()) {
-                        record_hit_unbudgeted(&mut lines, ln, hits);
+                        record_hit_unbudgeted(&mut data.lines, ln, hits);
+                        if let Some(m) = active_method.as_mut() {
+                            if m.line_no.is_none() || m.line_no.is_some_and(|cur| ln < cur) {
+                                m.line_no = Some(ln);
+                            }
+                            m.max_hits = m.max_hits.max(hits);
+                            m.saw_line = true;
+                        }
+                        if let Some(cc) = xml_attr(rest, "condition-coverage") {
+                            if let Some((bh, bf)) = parse_condition_coverage(cc) {
+                                record_branch_aggregate_unbudgeted(&mut data.branches, ln, bf, bh);
+                            }
+                        }
                     }
                 }
             }
         }
     }
+    flush_method(&mut data, &mut active_method);
     if let Some(path) = current.take() {
-        merge_file(&mut out, path, lines, budget);
+        merge_file(&mut out, path, data, budget);
     }
     out
 }
@@ -3375,7 +3765,7 @@ fn parse_go_cover(
     repo: &Path,
     budget: &mut EntryBudget,
     expansion_capped: &mut bool,
-) -> HashMap<String, BTreeMap<usize, u64>> {
+) -> FileCoverageMaps {
     // A few KB of go-cover text can describe tens of millions of covered
     // lines via block ranges. Expanding them all would explode memory and
     // CPU, so each file gets a hard expansion budget; once spent, further
@@ -3383,7 +3773,7 @@ fn parse_go_cover(
     // scan stays bounded). Those drops set `expansion_capped` (audit M3):
     // without the signal, totals over reduced data read as authoritative.
     const MAX_EXPANDED_LINES_PER_FILE: usize = 200_000;
-    let mut out = HashMap::new();
+    let mut out: FileCoverageMaps = HashMap::new();
     let mut expansion: HashMap<String, usize> = HashMap::new();
     // One artifact can repeat a path across thousands of block lines; each
     // resolution stats the filesystem, so resolve every distinct path once.
@@ -3462,7 +3852,7 @@ fn parse_go_cover(
         let expanded = span_end - start_line + 1;
         *allowance -= expanded;
         for ln in start_line..=span_end {
-            record_hit(file, ln, hits, budget);
+            record_hit(&mut file.lines, ln, hits, budget);
         }
     }
     out
@@ -3476,7 +3866,7 @@ fn parse_json_coverage(
     text: &str,
     repo: &Path,
     budget: &mut EntryBudget,
-) -> Result<HashMap<String, BTreeMap<usize, u64>>, String> {
+) -> Result<FileCoverageMaps, String> {
     let value: serde_json::Value =
         serde_json::from_str(text).map_err(|e| format!("invalid JSON: {e}"))?;
     match simplecov_suites(&value) {
@@ -3514,7 +3904,7 @@ fn parse_simplecov(
     suites: &[&serde_json::Map<String, serde_json::Value>],
     repo: &Path,
     budget: &mut EntryBudget,
-) -> HashMap<String, BTreeMap<usize, u64>> {
+) -> FileCoverageMaps {
     let mut out = HashMap::new();
     for files in suites {
         for (reported, file) in *files {
@@ -3526,10 +3916,10 @@ fn parse_simplecov(
                 .and_then(|l| l.as_array())
                 .or_else(|| file.as_array());
             let Some(lines) = lines else { continue };
-            let mut record = BTreeMap::new();
+            let mut record = FileCoverageData::default();
             for (index, hits) in lines.iter().enumerate() {
                 if let Some(hits) = hits.as_u64() {
-                    record_hit_unbudgeted(&mut record, index + 1, hits);
+                    record_hit_unbudgeted(&mut record.lines, index + 1, hits);
                 }
             }
             merge_file(&mut out, path, record, budget);
@@ -3538,15 +3928,29 @@ fn parse_simplecov(
     out
 }
 
+fn json_hits(v: &serde_json::Value) -> u64 {
+    v.as_f64()
+        .map(|f| f.round().max(0.0) as u64)
+        .or_else(|| v.as_u64())
+        .unwrap_or(0)
+}
+
+fn json_start_line(obj: &serde_json::Value) -> Option<usize> {
+    obj.get("start")
+        .and_then(|s| s.get("line"))
+        .and_then(|v| v.as_u64())
+        .map(|v| v as usize)
+}
+
 fn parse_istanbul_value(
     value: &serde_json::Value,
     repo: &Path,
     budget: &mut EntryBudget,
-) -> Result<HashMap<String, BTreeMap<usize, u64>>, String> {
+) -> Result<FileCoverageMaps, String> {
     let obj = value
         .as_object()
         .ok_or_else(|| "istanbul root must be an object".to_string())?;
-    let mut out = HashMap::new();
+    let mut out: FileCoverageMaps = HashMap::new();
     for (key, file) in obj {
         let reported = file
             .get("path")
@@ -3559,64 +3963,190 @@ fn parse_istanbul_value(
         if let Some(lines) = file.get("l").and_then(|v| v.as_object()) {
             for (ln, hits) in lines {
                 if let Ok(ln) = ln.parse::<usize>() {
-                    let hits = hits
-                        .as_f64()
-                        .map(|f| f.round() as u64)
-                        .or_else(|| hits.as_u64())
-                        .unwrap_or(0);
-                    record_hit(dest, ln, hits, budget);
+                    record_hit(&mut dest.lines, ln, json_hits(hits), budget);
                 }
             }
-            continue;
+        } else if let (Some(s), Some(map)) = (
+            file.get("s").and_then(|v| v.as_object()),
+            file.get("statementMap").and_then(|v| v.as_object()),
+        ) {
+            for (id, hits) in s {
+                let Some(ln) = map.get(id).and_then(json_start_line) else {
+                    continue;
+                };
+                // Istanbul records fractional hits for partial statement
+                // coverage; round to nearest so 0.5 counts as hit (genhtml-style)
+                // instead of truncating to "uncovered".
+                record_hit(&mut dest.lines, ln, json_hits(hits), budget);
+            }
         }
-        let Some(s) = file.get("s").and_then(|v| v.as_object()) else {
-            continue;
-        };
-        let Some(map) = file.get("statementMap").and_then(|v| v.as_object()) else {
-            continue;
-        };
-        for (id, hits) in s {
-            let Some(ln) = map
-                .get(id)
-                .and_then(|stmt| stmt.get("start"))
-                .and_then(|s| s.get("line"))
-                .and_then(|v| v.as_u64())
-            else {
-                continue;
-            };
-            // Istanbul records fractional hits for partial statement
-            // coverage; round to nearest so 0.5 counts as hit (genhtml-style)
-            // instead of truncating to "uncovered".
-            let hits = hits
-                .as_f64()
-                .map(|f| f.round() as u64)
-                .or_else(|| hits.as_u64())
-                .unwrap_or(0);
-            record_hit(dest, ln as usize, hits, budget);
+        if let (Some(b), Some(branch_map)) = (
+            file.get("b").and_then(|v| v.as_object()),
+            file.get("branchMap").and_then(|v| v.as_object()),
+        ) {
+            for (id, counts) in b {
+                let Some(counts) = counts.as_array() else {
+                    continue;
+                };
+                let Some(meta) = branch_map.get(id) else {
+                    continue;
+                };
+                let branch_line = meta.get("loc").and_then(json_start_line).or_else(|| {
+                    meta.get("line")
+                        .and_then(|v| v.as_u64())
+                        .map(|v| v as usize)
+                });
+                let locations = meta.get("locations").and_then(|v| v.as_array());
+                for (arm_idx, count) in counts.iter().enumerate() {
+                    let ln = branch_line.or_else(|| {
+                        locations
+                            .and_then(|locs| locs.get(arm_idx))
+                            .and_then(json_start_line)
+                    });
+                    if let Some(ln) = ln {
+                        let arm_key = format!("{id}:{arm_idx}");
+                        record_branch_indexed(
+                            &mut dest.branches,
+                            ln,
+                            arm_key,
+                            json_hits(count),
+                            budget,
+                        );
+                    }
+                }
+            }
+        }
+        if let (Some(f), Some(fn_map)) = (
+            file.get("f").and_then(|v| v.as_object()),
+            file.get("fnMap").and_then(|v| v.as_object()),
+        ) {
+            for (id, hits) in f {
+                let Some(meta) = fn_map.get(id) else {
+                    continue;
+                };
+                let ln = meta
+                    .get("decl")
+                    .and_then(json_start_line)
+                    .or_else(|| meta.get("loc").and_then(json_start_line))
+                    .or_else(|| {
+                        meta.get("line")
+                            .and_then(|v| v.as_u64())
+                            .map(|v| v as usize)
+                    })
+                    .unwrap_or(0);
+                let name = meta
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| format!("(anonymous_{id})"));
+                record_function(&mut dest.functions, ln, name, json_hits(hits), budget);
+            }
         }
     }
     Ok(out)
 }
 
-fn parse_jacoco(
-    text: &str,
-    repo: &Path,
-    budget: &mut EntryBudget,
-) -> HashMap<String, BTreeMap<usize, u64>> {
+fn parse_jacoco(text: &str, repo: &Path, budget: &mut EntryBudget) -> FileCoverageMaps {
+    struct JacocoMethod {
+        name: String,
+        line_no: usize,
+        method_covered: Option<u64>,
+        fallback_covered: Option<u64>,
+    }
+    fn flush_jacoco_method(
+        out: &mut FileCoverageMaps,
+        class_file: &Option<String>,
+        method: &mut Option<JacocoMethod>,
+        budget: &mut EntryBudget,
+    ) {
+        if let (Some(path), Some(m)) = (class_file.as_ref(), method.take()) {
+            if skip_source(path) {
+                return;
+            }
+            let hits = m.method_covered.or(m.fallback_covered).unwrap_or(0);
+            if !out.contains_key(path) && budget.remaining == 0 {
+                budget.mark_dropped();
+                return;
+            }
+            let dest = out.entry(path.clone()).or_default();
+            record_function(&mut dest.functions, m.line_no, m.name, hits, budget);
+        } else {
+            *method = None;
+        }
+    }
     let mut out = HashMap::new();
     let mut package = String::new();
-    let mut current: Option<String> = None;
-    let mut lines = BTreeMap::new();
+    let mut current_sourcefile: Option<String> = None;
+    let mut current_class_file: Option<String> = None;
+    let mut active_method: Option<JacocoMethod> = None;
+    let mut data = FileCoverageData::default();
     for piece in strip_xml_comments(text).split('<') {
         let trimmed = piece.trim();
         if strip_tag(trimmed, "package").is_some() {
+            flush_jacoco_method(&mut out, &current_class_file, &mut active_method, budget);
+            current_class_file = None;
             package = xml_attr(trimmed, "name")
                 .map(decode_xml_entities)
                 .unwrap_or_default()
                 .replace('.', "/");
+        } else if strip_tag(trimmed, "class").is_some() {
+            flush_jacoco_method(&mut out, &current_class_file, &mut active_method, budget);
+            let source_name = xml_attr(trimmed, "sourcefilename")
+                .map(decode_xml_entities)
+                .unwrap_or_default();
+            if source_name.is_empty() {
+                current_class_file = None;
+            } else {
+                let reported = if package.is_empty() {
+                    source_name
+                } else {
+                    format!("{package}/{source_name}")
+                };
+                current_class_file = relativize_or_suffix(repo, &reported);
+            }
+        } else if strip_tag(trimmed, "/class").is_some() {
+            flush_jacoco_method(&mut out, &current_class_file, &mut active_method, budget);
+            current_class_file = None;
+        } else if strip_tag(trimmed, "method").is_some() && current_class_file.is_some() {
+            flush_jacoco_method(&mut out, &current_class_file, &mut active_method, budget);
+            if let Some(name) = xml_attr(trimmed, "name").map(decode_xml_entities) {
+                let name = name.trim().to_string();
+                if !name.is_empty() {
+                    let line_no = xml_attr(trimmed, "line")
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or(0);
+                    active_method = Some(JacocoMethod {
+                        name,
+                        line_no,
+                        method_covered: None,
+                        fallback_covered: None,
+                    });
+                }
+            }
+        } else if strip_tag(trimmed, "/method").is_some() {
+            flush_jacoco_method(&mut out, &current_class_file, &mut active_method, budget);
+        } else if let Some(m) = active_method.as_mut() {
+            if strip_tag(trimmed, "counter").is_some() {
+                let kind = xml_attr(trimmed, "type").unwrap_or("");
+                let covered = xml_attr(trimmed, "covered")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(0);
+                if kind == "METHOD" {
+                    m.method_covered = Some(covered);
+                } else if (kind == "LINE" || kind == "INSTRUCTION") && m.fallback_covered.is_none()
+                {
+                    m.fallback_covered = Some(covered);
+                }
+            }
         } else if strip_tag(trimmed, "sourcefile").is_some() {
-            if let Some(path) = current.take() {
-                merge_file(&mut out, path, std::mem::take(&mut lines), budget);
+            flush_jacoco_method(&mut out, &current_class_file, &mut active_method, budget);
+            current_class_file = None;
+            if let Some(path) = current_sourcefile.take() {
+                merge_file(&mut out, path, std::mem::take(&mut data), budget);
+            } else {
+                data = FileCoverageData::default();
             }
             let name = xml_attr(trimmed, "name")
                 .map(decode_xml_entities)
@@ -3626,8 +4156,8 @@ fn parse_jacoco(
             } else {
                 format!("{package}/{name}")
             };
-            current = relativize_or_suffix(repo, &reported);
-        } else if current.is_some() && strip_tag(trimmed, "line").is_some() {
+            current_sourcefile = relativize_or_suffix(repo, &reported);
+        } else if current_sourcefile.is_some() && strip_tag(trimmed, "line").is_some() {
             let ln = xml_attr(trimmed, "nr");
             let ci = xml_attr(trimmed, "ci")
                 .and_then(|v| v.parse::<u64>().ok())
@@ -3635,33 +4165,45 @@ fn parse_jacoco(
             let mi = xml_attr(trimmed, "mi")
                 .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or(0);
-            if ci.saturating_add(mi) == 0 {
+            let cb = xml_attr(trimmed, "cb")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(0);
+            let mb = xml_attr(trimmed, "mb")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(0);
+            let has_line = ci.saturating_add(mi) > 0;
+            let branches_found = cb.saturating_add(mb);
+            if !has_line && branches_found == 0 {
                 continue;
             }
             if let Some(ln) = ln.and_then(|v| v.parse::<usize>().ok()) {
-                record_hit_unbudgeted(&mut lines, ln, ci);
+                if has_line {
+                    record_hit_unbudgeted(&mut data.lines, ln, ci);
+                }
+                if branches_found > 0 {
+                    record_branch_aggregate_unbudgeted(&mut data.branches, ln, branches_found, cb);
+                }
             }
         }
     }
-    if let Some(path) = current.take() {
-        merge_file(&mut out, path, lines, budget);
+    flush_jacoco_method(&mut out, &current_class_file, &mut active_method, budget);
+    if let Some(path) = current_sourcefile.take() {
+        merge_file(&mut out, path, data, budget);
     }
     out
 }
 
-fn parse_clover(
-    text: &str,
-    repo: &Path,
-    budget: &mut EntryBudget,
-) -> HashMap<String, BTreeMap<usize, u64>> {
+fn parse_clover(text: &str, repo: &Path, budget: &mut EntryBudget) -> FileCoverageMaps {
     let mut out = HashMap::new();
     let mut current: Option<String> = None;
-    let mut lines = BTreeMap::new();
+    let mut data = FileCoverageData::default();
     for piece in strip_xml_comments(text).split('<') {
         let trimmed = piece.trim();
         if strip_tag(trimmed, "file").is_some() {
             if let Some(path) = current.take() {
-                merge_file(&mut out, path, std::mem::take(&mut lines), budget);
+                merge_file(&mut out, path, std::mem::take(&mut data), budget);
+            } else {
+                data = FileCoverageData::default();
             }
             let reported = xml_attr(trimmed, "path")
                 .or_else(|| xml_attr(trimmed, "name"))
@@ -3674,13 +4216,13 @@ fn parse_clover(
             let hits = xml_attr(trimmed, "count");
             if let (Some(ln), Some(hits)) = (ln, hits) {
                 if let (Ok(ln), Ok(hits)) = (ln.parse::<usize>(), hits.parse::<u64>()) {
-                    record_hit_unbudgeted(&mut lines, ln, hits);
+                    record_hit_unbudgeted(&mut data.lines, ln, hits);
                 }
             }
         }
     }
     if let Some(path) = current.take() {
-        merge_file(&mut out, path, lines, budget);
+        merge_file(&mut out, path, data, budget);
     }
     out
 }
@@ -3847,15 +4389,153 @@ fn record_hit_unbudgeted(lines: &mut BTreeMap<usize, u64>, ln: usize, hits: u64)
         .or_insert(hits);
 }
 
+fn record_branch_indexed(
+    branches: &mut BTreeMap<usize, LineBranchData>,
+    ln: usize,
+    arm_key: String,
+    hits: u64,
+    budget: &mut EntryBudget,
+) {
+    if ln == 0 || ln > MAX_LINE_NO {
+        return;
+    }
+    let hits = hits.min(u32::MAX as u64);
+    if let Some(line_branches) = branches.get_mut(&ln) {
+        if let Some(existing) = line_branches.indexed.get_mut(&arm_key) {
+            *existing = (*existing).max(hits);
+            return;
+        }
+        if budget.spend() {
+            line_branches.indexed.insert(arm_key, hits);
+        }
+        return;
+    }
+    if budget.spend() {
+        let mut data = LineBranchData::default();
+        data.indexed.insert(arm_key, hits);
+        branches.insert(ln, data);
+    }
+}
+
+fn record_branch_indexed_unbudgeted(
+    branches: &mut BTreeMap<usize, LineBranchData>,
+    ln: usize,
+    arm_key: String,
+    hits: u64,
+) {
+    if ln == 0 || ln > MAX_LINE_NO {
+        return;
+    }
+    let hits = hits.min(u32::MAX as u64);
+    branches
+        .entry(ln)
+        .or_default()
+        .indexed
+        .entry(arm_key)
+        .and_modify(|v| *v = (*v).max(hits))
+        .or_insert(hits);
+}
+
+fn record_branch_aggregate(
+    branches: &mut BTreeMap<usize, LineBranchData>,
+    ln: usize,
+    found: usize,
+    hit: usize,
+    budget: &mut EntryBudget,
+) {
+    if ln == 0 || ln > MAX_LINE_NO || found == 0 {
+        return;
+    }
+    let hit = hit.min(found);
+    if let Some(line_branches) = branches.get_mut(&ln) {
+        if line_branches.aggregate_found == 0 && line_branches.indexed.is_empty() && !budget.spend()
+        {
+            return;
+        }
+        line_branches.aggregate_found = line_branches.aggregate_found.max(found);
+        line_branches.aggregate_hit = line_branches
+            .aggregate_hit
+            .max(hit)
+            .min(line_branches.aggregate_found);
+        return;
+    }
+    if budget.spend() {
+        branches.insert(
+            ln,
+            LineBranchData {
+                indexed: BTreeMap::new(),
+                aggregate_found: found,
+                aggregate_hit: hit,
+            },
+        );
+    }
+}
+
+fn record_branch_aggregate_unbudgeted(
+    branches: &mut BTreeMap<usize, LineBranchData>,
+    ln: usize,
+    found: usize,
+    hit: usize,
+) {
+    if ln == 0 || ln > MAX_LINE_NO || found == 0 {
+        return;
+    }
+    let hit = hit.min(found);
+    let entry = branches.entry(ln).or_default();
+    entry.aggregate_found = entry.aggregate_found.max(found);
+    entry.aggregate_hit = entry.aggregate_hit.max(hit).min(entry.aggregate_found);
+}
+
+fn record_function(
+    functions: &mut BTreeMap<(usize, String), u64>,
+    line_no: usize,
+    name: String,
+    hits: u64,
+    budget: &mut EntryBudget,
+) {
+    if line_no > MAX_LINE_NO || name.is_empty() {
+        return;
+    }
+    let hits = hits.min(u32::MAX as u64);
+    let key = (line_no, name);
+    match functions.entry(key) {
+        std::collections::btree_map::Entry::Vacant(slot) => {
+            if budget.spend() {
+                slot.insert(hits);
+            }
+        }
+        std::collections::btree_map::Entry::Occupied(mut slot) => {
+            let entry = slot.get_mut();
+            *entry = (*entry).max(hits);
+        }
+    }
+}
+
+fn record_function_unbudgeted(
+    functions: &mut BTreeMap<(usize, String), u64>,
+    line_no: usize,
+    name: String,
+    hits: u64,
+) {
+    if line_no > MAX_LINE_NO || name.is_empty() {
+        return;
+    }
+    let hits = hits.min(u32::MAX as u64);
+    functions
+        .entry((line_no, name))
+        .and_modify(|v| *v = (*v).max(hits))
+        .or_insert(hits);
+}
+
 /// Merges one record into a budgeted map. This owns the unique-key debit for
 /// both artifact-local maps and the final scan map.
 fn merge_file(
-    out: &mut HashMap<String, BTreeMap<usize, u64>>,
+    out: &mut FileCoverageMaps,
     path: String,
-    lines: BTreeMap<usize, u64>,
+    data: FileCoverageData,
     budget: &mut EntryBudget,
 ) {
-    if skip_source(&path) || lines.is_empty() {
+    if skip_source(&path) || data.is_empty() {
         return;
     }
     if !out.contains_key(&path) && budget.remaining == 0 {
@@ -3863,36 +4543,68 @@ fn merge_file(
         return;
     }
     let dest = out.entry(path).or_default();
-    for (ln, hits) in lines {
-        record_hit(dest, ln, hits, budget);
+    for (ln, hits) in data.lines {
+        record_hit(&mut dest.lines, ln, hits, budget);
+    }
+    for (ln, branch_data) in data.branches {
+        for (arm_key, hits) in branch_data.indexed {
+            record_branch_indexed(&mut dest.branches, ln, arm_key, hits, budget);
+        }
+        if branch_data.aggregate_found > 0 {
+            record_branch_aggregate(
+                &mut dest.branches,
+                ln,
+                branch_data.aggregate_found,
+                branch_data.aggregate_hit,
+                budget,
+            );
+        }
+    }
+    for ((line_no, name), hits) in data.functions {
+        record_function(&mut dest.functions, line_no, name, hits, budget);
     }
 }
 
 fn merge_into(
-    dest: &mut HashMap<String, BTreeMap<usize, u64>>,
-    src: HashMap<String, BTreeMap<usize, u64>>,
+    dest: &mut FileCoverageMaps,
+    src: FileCoverageMaps,
     budget: &mut EntryBudget,
 ) -> bool {
     // Deterministic order: HashMap iteration is randomized per process, and
     // which files survive a mid-artifact budget exhaustion must not depend on
     // the launch.
-    let mut ordered: Vec<(String, HitMap)> = src.into_iter().collect();
+    let mut ordered: Vec<(String, FileCoverageData)> = src.into_iter().collect();
     ordered.sort_by(|a, b| a.0.cmp(&b.0));
     let mut exhausted = false;
-    for (path, lines) in ordered {
-        merge_file(dest, path, lines, budget);
+    for (path, data) in ordered {
+        merge_file(dest, path, data, budget);
         exhausted |= budget.dropped();
     }
     exhausted
 }
 
-fn totals_of(map: &HashMap<String, BTreeMap<usize, u64>>) -> CoverageTotals {
-    let found = map.values().map(|l| l.len()).sum();
-    let hit = map
+fn totals_of(map: &FileCoverageMaps) -> CoverageTotals {
+    let lines_found = map.values().map(|d| d.lines.len()).sum();
+    let lines_hit = map
         .values()
-        .map(|l| l.values().filter(|h| **h > 0).count())
+        .map(|d| d.lines.values().filter(|h| **h > 0).count())
         .sum();
-    CoverageTotals::from_counts(found, hit)
+    let (branches_found, branches_hit) = map.values().fold((0usize, 0usize), |(bf, bh), d| {
+        let (f, h) = d.branch_totals();
+        (bf.saturating_add(f), bh.saturating_add(h))
+    });
+    let (functions_found, functions_hit) = map.values().fold((0usize, 0usize), |(ff, fh), d| {
+        let (f, h) = d.function_totals();
+        (ff.saturating_add(f), fh.saturating_add(h))
+    });
+    CoverageTotals::from_all_counts(
+        lines_found,
+        lines_hit,
+        branches_found,
+        branches_hit,
+        functions_found,
+        functions_hit,
+    )
 }
 
 fn skip_source(path: &str) -> bool {
@@ -3928,29 +4640,57 @@ fn rel_parent_dir(rel: &str) -> String {
 /// Sorted by volume (lines found, descending) so the UI lists the dominant
 /// language first; ties break alphabetically for stable output.
 fn language_split(files: &[FileCoverageSummary]) -> Vec<CoverageLanguageSplit> {
+    struct LangAcc {
+        files: usize,
+        lines_found: usize,
+        lines_hit: usize,
+        branches_found: usize,
+        branches_hit: usize,
+        functions_found: usize,
+        functions_hit: usize,
+        color_hex: String,
+    }
     let mut order: Vec<String> = Vec::new();
-    // (files, lines_found, lines_hit, first-seen color)
-    let mut acc: HashMap<String, (usize, usize, usize, String)> = HashMap::new();
+    let mut acc: HashMap<String, LangAcc> = HashMap::new();
     for file in files {
         let entry = acc.entry(file.language.clone()).or_insert_with(|| {
             order.push(file.language.clone());
-            (0, 0, 0, file.color_hex.clone())
+            LangAcc {
+                files: 0,
+                lines_found: 0,
+                lines_hit: 0,
+                branches_found: 0,
+                branches_hit: 0,
+                functions_found: 0,
+                functions_hit: 0,
+                color_hex: file.color_hex.clone(),
+            }
         });
-        entry.0 += 1;
-        entry.1 += file.lines_found;
-        entry.2 += file.lines_hit;
+        entry.files += 1;
+        entry.lines_found += file.lines_found;
+        entry.lines_hit += file.lines_hit;
+        entry.branches_found += file.branches_found;
+        entry.branches_hit += file.branches_hit;
+        entry.functions_found += file.functions_found;
+        entry.functions_hit += file.functions_hit;
     }
     let mut split: Vec<CoverageLanguageSplit> = order
         .into_iter()
         .map(|language| {
-            let (files, found, hit, color_hex) = acc[&language].clone();
+            let a = &acc[&language];
             CoverageLanguageSplit {
                 language,
-                color_hex,
-                files,
-                lines_found: found,
-                lines_hit: hit,
-                percentage: CoverageTotals::from_counts(found, hit).percentage,
+                color_hex: a.color_hex.clone(),
+                files: a.files,
+                lines_found: a.lines_found,
+                lines_hit: a.lines_hit,
+                percentage: rounded_percentage(a.lines_found, a.lines_hit),
+                branches_found: a.branches_found,
+                branches_hit: a.branches_hit,
+                branch_percentage: rounded_percentage(a.branches_found, a.branches_hit),
+                functions_found: a.functions_found,
+                functions_hit: a.functions_hit,
+                function_percentage: rounded_percentage(a.functions_found, a.functions_hit),
             }
         })
         .collect();
@@ -3960,6 +4700,72 @@ fn language_split(files: &[FileCoverageSummary]) -> Vec<CoverageLanguageSplit> {
             .then_with(|| a.language.cmp(&b.language))
     });
     split
+}
+
+/// Rolls per-file coverage up into per-directory totals. Every file belongs to
+/// its direct parent directory (`.` for repository-root files), so summing
+/// child files matches every directory row exactly. Sorted worst-first
+/// (measured directories ascending by line percentage, then missed lines
+/// descending, then path ascending) so the UI and agent prompts surface the
+/// weakest modules first.
+fn directory_rollups(files: &[FileCoverageSummary]) -> Vec<DirectoryCoverageSummary> {
+    #[derive(Default)]
+    struct DirAcc {
+        files: usize,
+        lines_found: usize,
+        lines_hit: usize,
+        branches_found: usize,
+        branches_hit: usize,
+        functions_found: usize,
+        functions_hit: usize,
+    }
+    let mut acc: BTreeMap<String, DirAcc> = BTreeMap::new();
+    for file in files {
+        let dir = rel_parent_dir(&file.path);
+        let key = if dir.is_empty() { ".".to_string() } else { dir };
+        let entry = acc.entry(key).or_default();
+        entry.files += 1;
+        entry.lines_found += file.lines_found;
+        entry.lines_hit += file.lines_hit;
+        entry.branches_found += file.branches_found;
+        entry.branches_hit += file.branches_hit;
+        entry.functions_found += file.functions_found;
+        entry.functions_hit += file.functions_hit;
+    }
+    let mut dirs: Vec<DirectoryCoverageSummary> = acc
+        .into_iter()
+        .map(|(path, a)| DirectoryCoverageSummary {
+            path,
+            files: a.files,
+            lines_found: a.lines_found,
+            lines_hit: a.lines_hit,
+            percentage: rounded_percentage(a.lines_found, a.lines_hit),
+            branches_found: a.branches_found,
+            branches_hit: a.branches_hit,
+            branch_percentage: rounded_percentage(a.branches_found, a.branches_hit),
+            functions_found: a.functions_found,
+            functions_hit: a.functions_hit,
+            function_percentage: rounded_percentage(a.functions_found, a.functions_hit),
+        })
+        .collect();
+    dirs.sort_by(|a, b| {
+        let a_unmeasured = a.lines_found == 0;
+        let b_unmeasured = b.lines_found == 0;
+        a_unmeasured
+            .cmp(&b_unmeasured)
+            .then_with(|| {
+                a.percentage
+                    .partial_cmp(&b.percentage)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| {
+                b.lines_found
+                    .saturating_sub(b.lines_hit)
+                    .cmp(&a.lines_found.saturating_sub(a.lines_hit))
+            })
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    dirs
 }
 
 fn is_safe_rel(path: &str) -> bool {
@@ -4371,21 +5177,21 @@ impl SourceChecks {
 fn drop_stale_and_out_of_range(
     repo: &Path,
     artifact_rel: &str,
-    map: HashMap<String, BTreeMap<usize, u64>>,
+    map: FileCoverageMaps,
     checks: &mut SourceChecks,
-) -> (HashMap<String, BTreeMap<usize, u64>>, usize, usize) {
+) -> (FileCoverageMaps, usize, usize) {
     let report_mtime = std::fs::metadata(repo.join(artifact_rel))
         .and_then(|m| m.modified())
         .ok();
     let mut kept = HashMap::with_capacity(map.len());
     let (mut stale, mut past_eof) = (0usize, 0usize);
-    for (path, mut lines) in map {
+    for (path, mut data) in map {
         let Ok(source) = sandbox_join_canonical(repo, &path) else {
-            kept.insert(path, lines);
+            kept.insert(path, data);
             continue;
         };
         let Ok(meta) = std::fs::metadata(&source) else {
-            kept.insert(path, lines);
+            kept.insert(path, data);
             continue;
         };
         if let (Some(report), Ok(edited)) = (report_mtime, meta.modified()) {
@@ -4394,17 +5200,28 @@ fn drop_stale_and_out_of_range(
                 continue;
             }
         }
-        if let Some(highest) = lines.keys().next_back().copied() {
+        let highest = data
+            .lines
+            .keys()
+            .next_back()
+            .copied()
+            .into_iter()
+            .chain(data.branches.keys().next_back().copied())
+            .max();
+        if let Some(highest) = highest {
             if checks.allow_read() {
                 if let Some(last_line) = eof_check(&source, highest, MAX_EOF_CHECK_BYTES).ends_at {
-                    let before = lines.len();
-                    lines.retain(|ln, _| *ln <= last_line);
-                    past_eof += before - lines.len();
+                    let before = data.lines.len();
+                    data.lines.retain(|ln, _| *ln <= last_line);
+                    past_eof += before - data.lines.len();
+                    data.branches.retain(|ln, _| *ln <= last_line);
+                    data.functions
+                        .retain(|(ln, _), _| *ln == 0 || *ln <= last_line);
                 }
             }
         }
-        if !lines.is_empty() {
-            kept.insert(path, lines);
+        if !data.is_empty() {
+            kept.insert(path, data);
         }
     }
     (kept, stale, past_eof)
@@ -4976,11 +5793,11 @@ end_of_record
 ";
         let map = parse_lcov(text, repo.path(), &mut EntryBudget::new(usize::MAX));
         assert!(map.contains_key("src/lib.rs"));
-        assert_eq!(map["src/lib.rs"].get(&1), Some(&1));
-        assert_eq!(map["src/lib.rs"].get(&2), Some(&0));
-        assert_eq!(map["src/lib.rs"].get(&3), Some(&4));
+        assert_eq!(map["src/lib.rs"].lines.get(&1), Some(&1));
+        assert_eq!(map["src/lib.rs"].lines.get(&2), Some(&0));
+        assert_eq!(map["src/lib.rs"].lines.get(&3), Some(&4));
         assert!(!map.keys().any(|k| k.contains("passwd")));
-        let totals = CoverageTotals::from_map(&map["src/lib.rs"]);
+        let totals = CoverageTotals::from_data(&map["src/lib.rs"]);
         assert_eq!(totals.lines_found, 3);
         assert_eq!(totals.lines_hit, 2);
         assert_eq!(totals.percentage, 66.7);
@@ -5001,9 +5818,9 @@ src/main.go:4.1,4.8 1 0
             &mut EntryBudget::new(usize::MAX),
             &mut false,
         );
-        assert_eq!(map["src/main.go"].get(&1), Some(&1));
-        assert_eq!(map["src/main.go"].get(&2), Some(&1));
-        assert_eq!(map["src/main.go"].get(&4), Some(&0));
+        assert_eq!(map["src/main.go"].lines.get(&1), Some(&1));
+        assert_eq!(map["src/main.go"].lines.get(&2), Some(&1));
+        assert_eq!(map["src/main.go"].lines.get(&4), Some(&0));
     }
 
     #[test]
@@ -5019,8 +5836,8 @@ src/main.go:4.1,4.8 1 0
 </coverage>
 "#;
         let cob_map = parse_cobertura(cob, repo.path(), &mut EntryBudget::new(usize::MAX));
-        assert_eq!(cob_map["pkg/mod.py"].get(&1), Some(&3));
-        assert_eq!(cob_map["pkg/mod.py"].get(&2), Some(&0));
+        assert_eq!(cob_map["pkg/mod.py"].lines.get(&1), Some(&3));
+        assert_eq!(cob_map["pkg/mod.py"].lines.get(&2), Some(&0));
 
         let escaped = r#"<coverage><class filename="../secret.py"><line number="1" hits="9"/></class></coverage>"#;
         let escaped_map = parse_cobertura(escaped, repo.path(), &mut EntryBudget::new(usize::MAX));
@@ -5043,8 +5860,8 @@ src/main.go:4.1,4.8 1 0
         );
         let ist = parse_json_coverage(&istanbul, repo.path(), &mut EntryBudget::new(usize::MAX))
             .expect("istanbul");
-        assert_eq!(ist["src/app.ts"].get(&1), Some(&2));
-        assert_eq!(ist["src/app.ts"].get(&2), Some(&0));
+        assert_eq!(ist["src/app.ts"].lines.get(&1), Some(&2));
+        assert_eq!(ist["src/app.ts"].lines.get(&2), Some(&0));
     }
 
     #[test]
@@ -5219,12 +6036,21 @@ src/main.go:4.1,4.8 1 0
 </report>
 "#;
         let map = parse_jacoco(jacoco, repo.path(), &mut EntryBudget::new(usize::MAX));
-        assert_eq!(map["src/main/java/com/foo/Bar.java"].get(&1), Some(&4));
-        assert_eq!(map["src/main/java/com/foo/Bar.java"].get(&2), Some(&0));
+        assert_eq!(
+            map["src/main/java/com/foo/Bar.java"].lines.get(&1),
+            Some(&4)
+        );
+        assert_eq!(
+            map["src/main/java/com/foo/Bar.java"].lines.get(&2),
+            Some(&0)
+        );
 
         let minified = r#"<report><package name="com/foo"><sourcefile name="Bar.java"><line nr="1" ci="4" mi="0"/></sourcefile></package></report>"#;
         let compact = parse_jacoco(minified, repo.path(), &mut EntryBudget::new(usize::MAX));
-        assert_eq!(compact["src/main/java/com/foo/Bar.java"].get(&1), Some(&4));
+        assert_eq!(
+            compact["src/main/java/com/foo/Bar.java"].lines.get(&1),
+            Some(&4)
+        );
 
         let clover = r#"
 <coverage>
@@ -5235,8 +6061,8 @@ src/main.go:4.1,4.8 1 0
 </coverage>
 "#;
         let cmap = parse_clover(clover, repo.path(), &mut EntryBudget::new(usize::MAX));
-        assert_eq!(cmap["src/Foo.php"].get(&3), Some(&2));
-        assert_eq!(cmap["src/Foo.php"].get(&4), Some(&0));
+        assert_eq!(cmap["src/Foo.php"].lines.get(&3), Some(&2));
+        assert_eq!(cmap["src/Foo.php"].lines.get(&4), Some(&0));
     }
 
     #[test]
@@ -5258,8 +6084,14 @@ src/main.go:4.1,4.8 1 0
         // them as covered instead of panicking in debug builds. Saturation
         // now clamps at u32::MAX (record_hit) because anything above 2^53
         // corrupts over IPC into JS; u64::MAX must never reach the map.
-        assert_eq!(map["com/foo/Big.java"].get(&1), Some(&(u32::MAX as u64)));
-        assert_eq!(map["com/foo/Big.java"].get(&2), Some(&(u32::MAX as u64)));
+        assert_eq!(
+            map["com/foo/Big.java"].lines.get(&1),
+            Some(&(u32::MAX as u64))
+        );
+        assert_eq!(
+            map["com/foo/Big.java"].lines.get(&2),
+            Some(&(u32::MAX as u64))
+        );
     }
 
     #[test]
@@ -5340,8 +6172,8 @@ src/main.go:4.1,4.8 1 0
         write(repo.path(), "pkg/mod.py", "def f():\n    return 1\n");
         let cob = r#"<coverage><class filename='pkg/mod.py'><line number='1' hits='2'/><line number='2' hits='0'/></class></coverage>"#;
         let map = parse_cobertura(cob, repo.path(), &mut EntryBudget::new(usize::MAX));
-        assert_eq!(map["pkg/mod.py"].get(&1), Some(&2));
-        assert_eq!(map["pkg/mod.py"].get(&2), Some(&0));
+        assert_eq!(map["pkg/mod.py"].lines.get(&1), Some(&2));
+        assert_eq!(map["pkg/mod.py"].lines.get(&2), Some(&0));
     }
 
     #[test]
@@ -5418,7 +6250,7 @@ src/main.go:4.1,4.8 1 0
         let (report, merged) =
             CoverageScanner::scan_with_limits(repo.path().to_str().unwrap(), limits).unwrap();
         assert!(report.truncated);
-        let total: usize = merged.values().map(|m| m.len()).sum();
+        let total: usize = merged.values().map(|m| m.lines.len()).sum();
         assert!(total <= 50, "merged entries {total} exceeded budget");
     }
 
@@ -6806,7 +7638,10 @@ src/main.go:4.1,4.8 1 0
                    </coverage>";
         let map = parse_cobertura(cob, repo.path(), &mut EntryBudget::new(usize::MAX));
         assert!(!map.contains_key("fake/forged.py"), "{:?}", map.keys());
-        assert_eq!(map.get("src/real.rs").and_then(|l| l.get(&1)), Some(&1));
+        assert_eq!(
+            map.get("src/real.rs").and_then(|l| l.lines.get(&1)),
+            Some(&1)
+        );
     }
 
     /// `xml_attr` must match attribute names at whitespace boundaries so a
@@ -8168,6 +9003,9 @@ mod mapping_tests {
             &mut false,
         )
         .expect("parse")
+        .into_iter()
+        .map(|(k, v)| (k, v.lines))
+        .collect()
     }
 
     fn lines(n: usize) -> String {
@@ -8266,12 +9104,15 @@ mod mapping_tests {
         write(repo.path(), "src/a.rs", &lines(3));
         write(repo.path(), "src/b.rs", &lines(3));
         write(repo.path(), "lcov.info", "");
-        let mut map: HashMap<String, BTreeMap<usize, u64>> = HashMap::new();
+        let mut map: FileCoverageMaps = HashMap::new();
         map.insert(
             "src/a.rs".into(),
-            BTreeMap::from([(1, 1), (3, 1), (4, 9), (500, 9)]),
+            FileCoverageData::from_lines(BTreeMap::from([(1, 1), (3, 1), (4, 9), (500, 9)])),
         );
-        map.insert("src/b.rs".into(), BTreeMap::from([(1, 1)]));
+        map.insert(
+            "src/b.rs".into(),
+            FileCoverageData::from_lines(BTreeMap::from([(1, 1)])),
+        );
         // b.rs is edited well after the report was written.
         let old = std::time::SystemTime::now() - Duration::from_secs(3600);
         std::fs::File::options()
@@ -8291,10 +9132,10 @@ mod mapping_tests {
         assert_eq!(past_eof, 0);
 
         // A report newer than its sources keeps them and trims past-EOF lines.
-        let mut map: HashMap<String, BTreeMap<usize, u64>> = HashMap::new();
+        let mut map: FileCoverageMaps = HashMap::new();
         map.insert(
             "src/a.rs".into(),
-            BTreeMap::from([(1, 1), (3, 1), (4, 9), (500, 9)]),
+            FileCoverageData::from_lines(BTreeMap::from([(1, 1), (3, 1), (4, 9), (500, 9)])),
         );
         let fresh = std::time::SystemTime::now() + Duration::from_secs(60);
         std::fs::File::options()
@@ -8311,7 +9152,7 @@ mod mapping_tests {
         );
         assert_eq!((stale, past_eof), (0, 2));
         assert_eq!(
-            kept["src/a.rs"].keys().copied().collect::<Vec<_>>(),
+            kept["src/a.rs"].lines.keys().copied().collect::<Vec<_>>(),
             vec![1, 3]
         );
     }
@@ -8554,9 +9395,15 @@ mod mapping_tests {
             .unwrap()
             .set_modified(old)
             .unwrap();
-        let mut map: HashMap<String, BTreeMap<usize, u64>> = HashMap::new();
-        map.insert("src/a.rs".into(), BTreeMap::from([(1, 1), (500, 1)]));
-        map.insert("src/b.rs".into(), BTreeMap::from([(1, 1)]));
+        let mut map: FileCoverageMaps = HashMap::new();
+        map.insert(
+            "src/a.rs".into(),
+            FileCoverageData::from_lines(BTreeMap::from([(1, 1), (500, 1)])),
+        );
+        map.insert(
+            "src/b.rs".into(),
+            FileCoverageData::from_lines(BTreeMap::from([(1, 1)])),
+        );
         let mut checks = budget(None, 0);
         let (kept, stale, past_eof) =
             drop_stale_and_out_of_range(repo.path(), "lcov.info", map, &mut checks);
@@ -8572,9 +9419,15 @@ mod mapping_tests {
             .unwrap()
             .set_modified(fresh)
             .unwrap();
-        let mut map: HashMap<String, BTreeMap<usize, u64>> = HashMap::new();
-        map.insert("src/a.rs".into(), BTreeMap::from([(1, 1), (500, 1)]));
-        map.insert("src/b.rs".into(), BTreeMap::from([(1, 1)]));
+        let mut map: FileCoverageMaps = HashMap::new();
+        map.insert(
+            "src/a.rs".into(),
+            FileCoverageData::from_lines(BTreeMap::from([(1, 1), (500, 1)])),
+        );
+        map.insert(
+            "src/b.rs".into(),
+            FileCoverageData::from_lines(BTreeMap::from([(1, 1)])),
+        );
         let mut checks = budget(None, 0);
         let (kept, stale, past_eof) =
             drop_stale_and_out_of_range(repo.path(), "lcov.info", map, &mut checks);
@@ -8829,10 +9682,10 @@ mod mapping_tests {
             .unwrap()
             .set_modified(fresh)
             .unwrap();
-        let mut map: HashMap<String, BTreeMap<usize, u64>> = HashMap::new();
+        let mut map: FileCoverageMaps = HashMap::new();
         map.insert(
             "src/link.rs".into(),
-            BTreeMap::from([(1, 1), (2, 1), (500, 1)]),
+            FileCoverageData::from_lines(BTreeMap::from([(1, 1), (2, 1), (500, 1)])),
         );
         let (kept, stale, past_eof) = drop_stale_and_out_of_range(
             repo.path(),
@@ -8843,7 +9696,11 @@ mod mapping_tests {
         assert_eq!(stale, 0);
         assert_eq!(past_eof, 1, "line 500 of a 3-line file");
         assert_eq!(
-            kept["src/link.rs"].keys().copied().collect::<Vec<_>>(),
+            kept["src/link.rs"]
+                .lines
+                .keys()
+                .copied()
+                .collect::<Vec<_>>(),
             vec![1, 2]
         );
     }
@@ -8921,5 +9778,240 @@ mod mapping_tests {
             "{:?}",
             report.limit_notices
         );
+    }
+
+    #[test]
+    fn lcov_parses_branches_and_uncovered_functions_into_report_and_detail() {
+        let _sequence = CACHE_SEQUENCE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let repo = git_repo();
+        write(repo.path(), "src/auth/login.rs", &lines(12));
+        write(
+            repo.path(),
+            "lcov.info",
+            "\
+SF:src/auth/login.rs
+FN:1,validate_token
+FN:7,revoke_token
+FNDA:3,validate_token
+FNDA:0,revoke_token
+DA:1,3
+DA:2,3
+DA:7,0
+BRDA:2,0,0,3
+BRDA:2,0,1,0
+BRDA:3,0,0,-
+end_of_record
+",
+        );
+        let path = repo.path().to_str().unwrap();
+        let report = CoverageScanner::scan(path).expect("scan");
+        assert_eq!(report.overall.lines_found, 3);
+        assert_eq!(report.overall.lines_hit, 2);
+        assert_eq!(report.overall.branches_found, 3);
+        assert_eq!(report.overall.branches_hit, 1);
+        assert_eq!(report.overall.branch_percentage, 33.3);
+        assert_eq!(report.overall.functions_found, 2);
+        assert_eq!(report.overall.functions_hit, 1);
+        assert_eq!(report.overall.function_percentage, 50.0);
+
+        let detail = CoverageScanner::file_coverage(path, "src/auth/login.rs").expect("detail");
+        let line2 = detail
+            .lines
+            .iter()
+            .find(|l| l.line_no == 2)
+            .expect("line 2");
+        assert_eq!(line2.branches_found, Some(2));
+        assert_eq!(line2.branches_hit, Some(1));
+        assert_eq!(
+            detail.uncovered_functions,
+            vec![UncoveredFunction {
+                name: "revoke_token".into(),
+                line_no: 7
+            }]
+        );
+        assert!(!detail.uncovered_functions_truncated);
+    }
+
+    #[test]
+    fn cobertura_istanbul_and_jacoco_parse_branches_and_functions() {
+        let repo = git_repo();
+        write(repo.path(), "pkg/mod.py", &lines(10));
+        let cob = r#"
+<coverage>
+  <class filename="pkg/mod.py">
+    <methods>
+      <method name="covered_fn" line-rate="1.0"><lines><line number="1" hits="2"/></lines></method>
+      <method name="missed_fn" line-rate="0.0"><lines><line number="5" hits="0"/></lines></method>
+    </methods>
+    <lines>
+      <line number="1" hits="2" branch="true" condition-coverage="50% (1/2)"/>
+      <line number="5" hits="0"/>
+    </lines>
+  </class>
+</coverage>
+"#;
+        let cob_map = parse_cobertura(cob, repo.path(), &mut EntryBudget::new(usize::MAX));
+        let py = &cob_map["pkg/mod.py"];
+        assert_eq!(py.branches.get(&1).map(|b| b.totals()), Some((2, 1)));
+        assert_eq!(py.functions.get(&(1, "covered_fn".into())), Some(&2));
+        assert_eq!(py.functions.get(&(5, "missed_fn".into())), Some(&0));
+
+        write(repo.path(), "src/app.ts", &lines(10));
+        let istanbul = r#"{
+  "src/app.ts": {
+    "path": "src/app.ts",
+    "l": { "1": 4, "4": 0 },
+    "branchMap": { "0": { "line": 1, "loc": { "start": { "line": 1 } } } },
+    "b": { "0": [4, 0] },
+    "fnMap": {
+      "0": { "name": "render", "line": 1 },
+      "1": { "name": "fallback", "decl": { "start": { "line": 4 } } }
+    },
+    "f": { "0": 4, "1": 0 }
+  }
+}"#;
+        let ist_map = parse_json_coverage(istanbul, repo.path(), &mut EntryBudget::new(usize::MAX))
+            .expect("istanbul");
+        let ts = &ist_map["src/app.ts"];
+        assert_eq!(ts.branches.get(&1).map(|b| b.totals()), Some((2, 1)));
+        assert_eq!(ts.functions.get(&(1, "render".into())), Some(&4));
+        assert_eq!(ts.functions.get(&(4, "fallback".into())), Some(&0));
+
+        write(repo.path(), "src/main/java/com/foo/Bar.java", &lines(12));
+        let jacoco = r#"
+<report>
+  <package name="com/foo">
+    <class name="com/foo/Bar" sourcefilename="Bar.java">
+      <method name="run" desc="()V" line="2"><counter type="METHOD" missed="0" covered="1"/></method>
+      <method name="cleanup" desc="()V" line="8"><counter type="METHOD" missed="1" covered="0"/></method>
+    </class>
+    <sourcefile name="Bar.java">
+      <line nr="2" mi="0" ci="3" mb="1" cb="1"/>
+      <line nr="8" mi="2" ci="0" mb="0" cb="0"/>
+    </sourcefile>
+  </package>
+</report>
+"#;
+        let jac_map = parse_jacoco(jacoco, repo.path(), &mut EntryBudget::new(usize::MAX));
+        let java = &jac_map["src/main/java/com/foo/Bar.java"];
+        assert_eq!(java.branches.get(&2).map(|b| b.totals()), Some((2, 1)));
+        assert_eq!(java.functions.get(&(2, "run".into())), Some(&1));
+        assert_eq!(java.functions.get(&(8, "cleanup".into())), Some(&0));
+    }
+
+    #[test]
+    fn multi_artifact_branch_merge_combines_indexed_and_aggregate_conservatively() {
+        let mut budget = EntryBudget::new(usize::MAX);
+        let mut dest: FileCoverageMaps = HashMap::new();
+
+        // Indexed branches: artifact 1 covers branch 0, artifact 2 covers branch 1 -> 2/2.
+        let mut a = FileCoverageData::default();
+        record_hit(&mut a.lines, 10, 1, &mut budget);
+        record_branch_indexed(&mut a.branches, 10, "0:0".into(), 1, &mut budget);
+        record_branch_indexed(&mut a.branches, 10, "0:1".into(), 0, &mut budget);
+        record_branch_aggregate(&mut a.branches, 20, 4, 1, &mut budget);
+
+        let mut b = FileCoverageData::default();
+        record_hit(&mut b.lines, 10, 2, &mut budget);
+        record_branch_indexed(&mut b.branches, 10, "0:0".into(), 0, &mut budget);
+        record_branch_indexed(&mut b.branches, 10, "0:1".into(), 3, &mut budget);
+        record_branch_aggregate(&mut b.branches, 20, 4, 3, &mut budget);
+
+        merge_file(&mut dest, "src/lib.rs".into(), a, &mut budget);
+        merge_file(&mut dest, "src/lib.rs".into(), b, &mut budget);
+
+        let merged = &dest["src/lib.rs"];
+        assert_eq!(merged.branches.get(&10).map(|br| br.totals()), Some((2, 2)));
+        assert_eq!(merged.branches.get(&20).map(|br| br.totals()), Some((4, 3)));
+    }
+
+    #[test]
+    fn directory_rollups_match_child_file_sums_and_group_root_under_dot() {
+        let _sequence = CACHE_SEQUENCE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let repo = git_repo();
+        write(repo.path(), "main.rs", &lines(4));
+        write(repo.path(), "src/a.rs", &lines(4));
+        write(repo.path(), "src/b.rs", &lines(4));
+        write(
+            repo.path(),
+            "lcov.info",
+            "\
+SF:main.rs
+DA:1,1
+DA:2,1
+end_of_record
+SF:src/a.rs
+DA:1,1
+DA:2,0
+BRDA:1,0,0,1
+BRDA:1,0,1,0
+end_of_record
+SF:src/b.rs
+DA:1,0
+DA:2,0
+end_of_record
+",
+        );
+        let report = CoverageScanner::scan(repo.path().to_str().unwrap()).expect("scan");
+        assert_eq!(report.directories.len(), 2);
+        // Worst first: src (25%) before "." (100%).
+        assert_eq!(report.directories[0].path, "src");
+        assert_eq!(report.directories[0].files, 2);
+        assert_eq!(report.directories[0].lines_found, 4);
+        assert_eq!(report.directories[0].lines_hit, 1);
+        assert_eq!(report.directories[0].percentage, 25.0);
+        assert_eq!(report.directories[0].branches_found, 2);
+        assert_eq!(report.directories[0].branches_hit, 1);
+        assert_eq!(report.directories[1].path, ".");
+        assert_eq!(report.directories[1].files, 1);
+        assert_eq!(report.directories[1].percentage, 100.0);
+
+        // Sum of directory rollups must equal overall totals.
+        assert_eq!(
+            report
+                .directories
+                .iter()
+                .map(|d| d.lines_found)
+                .sum::<usize>(),
+            report.overall.lines_found
+        );
+        assert_eq!(
+            report
+                .directories
+                .iter()
+                .map(|d| d.lines_hit)
+                .sum::<usize>(),
+            report.overall.lines_hit
+        );
+    }
+
+    #[test]
+    fn entry_budget_debits_branches_and_functions_and_detail_caps_uncovered_functions() {
+        let mut budget = EntryBudget::new(3);
+        let mut data = FileCoverageData::default();
+        record_hit(&mut data.lines, 1, 1, &mut budget);
+        record_branch_indexed(&mut data.branches, 1, "0:0".into(), 1, &mut budget);
+        record_function(&mut data.functions, 1, "f1".into(), 0, &mut budget);
+        assert!(!budget.dropped());
+        // 4th distinct entry exceeds budget of 3.
+        record_function(&mut data.functions, 2, "f2".into(), 0, &mut budget);
+        assert!(budget.dropped());
+        assert_eq!(data.entry_count(), 3);
+
+        // Verify serde backward compatibility when legacy JSON omits new fields.
+        let legacy_totals: CoverageTotals =
+            serde_json::from_str(r#"{"lines_found":10,"lines_hit":8,"percentage":80.0}"#)
+                .expect("legacy totals");
+        assert_eq!(legacy_totals.branches_found, 0);
+        assert_eq!(legacy_totals.functions_found, 0);
+
+        let legacy_line: CoveredLine =
+            serde_json::from_str(r#"{"line_no":1,"hits":2}"#).expect("legacy line");
+        assert_eq!(legacy_line.branches_found, None);
+        assert_eq!(legacy_line.branches_hit, None);
     }
 }
