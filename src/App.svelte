@@ -95,14 +95,12 @@
   const reportMods = (message: string) => toastStore.error(message);
   import DropOverlay from "./lib/components/DropOverlay.svelte";
   import {
-    dismissFirstRun,
     onboardingStore,
     openSetupWizard,
     refreshToolConfig,
     refreshToolsStatus,
   } from "./lib/tools/onboardingStore";
 
-  const showFirstRunCard = onboardingStore.showFirstRunCard;
   const setupWizard = onboardingStore.wizard;
   import WorkspaceView from "./lib/components/WorkspaceView.svelte";
   import LazyView from "./lib/components/LazyView.svelte";
@@ -1884,27 +1882,46 @@
         class="pointer-events-none absolute -top-32 left-1/2 h-96 w-xl -translate-x-1/2 rounded-full opacity-25 blur-3xl"
         style="background: var(--brand-gradient);"
       ></div>
-      <div class="gp-welcome-card gp-glass gp-view max-w-md w-full flex flex-col items-center text-center space-y-6 relative">
-        <Logo size={68} variant="badge" animated />
-
-        <div>
-          <h1 class="text-lg font-semibold text-textPrimary">Welcome to Waylode</h1>
-          <p class="text-xs text-textMuted mt-1">High-performance, native Git client built with Rust & Svelte</p>
+      <div class="gp-welcome-card gp-glass gp-view max-w-2xl w-full rounded-2xl border border-edge bg-surface p-8 shadow-float flex flex-col items-center text-center gap-6 relative">
+        <div class="flex flex-col items-center text-center gap-2">
+          <Logo size={48} variant="badge" animated />
+          <h1 class="text-lg font-semibold tracking-tight text-textPrimary mt-2">Welcome to Waylode</h1>
+          <p class="text-sm text-textMuted max-w-md leading-relaxed">
+            Native Git client built for speed. Pick your workspace mode and open a repository.
+          </p>
         </div>
 
-        <div class="w-full flex gap-3">
+        <LazyMount load={loadWorkspacePresetPicker} name="the workspace preset picker" />
+
+        <div class="w-full grid grid-cols-1 sm:grid-cols-2 gap-3">
           <button
+            type="button"
             onclick={() => repoStore.pickAndOpenRepo()}
-            class="gp-btn-primary flex-1 py-2.5! px-4! text-xs!"
+            class="gp-btn-primary w-full justify-center py-2.5! px-5! text-sm! font-semibold!"
           >
             <FolderOpen size={15} />
             <span>Open repository</span>
           </button>
-          <button onclick={openCloneDialog} class="gp-btn flex-1 py-2.5! px-4!">
+          <button
+            type="button"
+            onclick={openCloneDialog}
+            class="gp-btn w-full justify-center py-2.5! px-5! text-sm!"
+          >
             <Download size={15} />
             <span>Clone repository</span>
           </button>
         </div>
+
+        <p class="text-xs text-textMuted">
+          Want a quick overview first?
+          <button
+            type="button"
+            onclick={() => window.dispatchEvent(new CustomEvent("waylode:open-walkthrough"))}
+            class="ml-1 text-textSecondary hover:text-accent underline underline-offset-4 transition-colors cursor-pointer"
+          >
+            Take the guided walkthrough
+          </button>
+        </p>
 
         {#if $repoStore.recentRepos.length > 0}
           <div class="w-full text-left pt-4">
@@ -2020,42 +2037,6 @@
       shortcut="⌘K"
       class="bottom-10 right-6"
     />
-
-    {#if $showFirstRunCard}
-      <div
-        style:z-index={LAYERS.TOUR} class="gp-pop gp-card fixed bottom-10 left-6 max-w-sm rounded-2xl border border-accent/35 bg-surface p-3 shadow-float"
-        role="status"
-      >
-        <div class="text-xs font-semibold text-textPrimary mb-1">DevCouncil &amp; Manvi setup</div>
-        <p class="text-meta text-textMuted leading-relaxed mb-2">
-          Install DevCouncil (DevMap + Analysis suite) and Manvi in one step, or connect Claude Code, Codex, and Cursor to Waylode's MCP server — core Git works without either.
-        </p>
-        <LazyMount load={loadWorkspacePresetPicker} name="the workspace preset picker" />
-        <div class="flex items-center gap-2 mt-2">
-          <button
-            type="button"
-            class="gp-btn text-meta px-2 py-0.5"
-            onclick={() => openSetupWizard("devmap", "explain")}
-          >
-            Install DevCouncil &amp; Manvi
-          </button>
-          <button
-            type="button"
-            class="gp-btn text-meta px-2 py-0.5"
-            onclick={() => openSetupWizard("devmap", "connect")}
-          >
-            Connect agent
-          </button>
-          <button
-            type="button"
-            class="text-meta text-textMuted hover:text-textPrimary"
-            onclick={() => void dismissFirstRun()}
-          >
-            Dismiss
-          </button>
-        </div>
-      </div>
-    {/if}
   {/if}
   </div>
 
