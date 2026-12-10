@@ -70,6 +70,41 @@ export function rowHeightFor(surface: DensitySurface, density: Density): number 
   return row[density] ?? row.comfortable;
 }
 
+/**
+ * Minimum center-to-center vertical pitch (in CSS pixels) for interactive
+ * stacked list rows so compact 22px buttons keep a 2px vertical gap and satisfy
+ * the 24px spacing exception of WCAG 2.2 SC 2.5.8 Target Size (Minimum).
+ */
+export const INTERACTIVE_ROW_MIN_STRIDE = 24;
+
+const INTERACTIVE_LIST_SURFACES: ReadonlySet<DensitySurface> = new Set([
+  "fileTree",
+  "coverageFile",
+]);
+
+/**
+ * VirtualList slot stride in CSS pixels for `surface` at `density`.
+ *
+ * Interactive file lists (`fileTree`, `coverageFile`) preserve their 22px
+ * compact visual button height while advancing each list slot by at least 24px,
+ * leaving a 2px gap between adjacent rows. Non-interactive code/diff surfaces
+ * keep their slot stride equal to their visual row height.
+ */
+export function rowSlotStride(surface: DensitySurface, density: DensityMode): number {
+  const visual = rowHeight(surface, density);
+  return INTERACTIVE_LIST_SURFACES.has(surface)
+    ? Math.max(visual, INTERACTIVE_ROW_MIN_STRIDE)
+    : visual;
+}
+
+/** 3-step VirtualList slot stride (`compact` / `comfortable` / `spacious`). */
+export function rowSlotStrideFor(surface: DensitySurface, density: Density): number {
+  const visual = rowHeightFor(surface, density);
+  return INTERACTIVE_LIST_SURFACES.has(surface)
+    ? Math.max(visual, INTERACTIVE_ROW_MIN_STRIDE)
+    : visual;
+}
+
 /** Zoom stops the code viewer’s own controls already enforce. */
 export const CODE_ZOOM_MIN = 70;
 export const CODE_ZOOM_MAX = 160;

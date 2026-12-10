@@ -942,6 +942,26 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
   }
 }
 
+@utility gp-hit-target {
+  /* Expands pointer hit areas to at least 24x24px (WCAG 2.2 SC 2.5.8) while
+     preserving compact visual silhouettes (e.g. 20px chips, 11px status icons).
+     overflow: visible prevents truncate/hidden on the host element from
+     clipping the centered ::after hit box. */
+  position: relative;
+  overflow: visible;
+  &::after {
+    content: "";
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    min-width: 24px;
+    min-height: 24px;
+    width: 100%;
+    height: 100%;
+  }
+}
+
 @utility gp-chip {
   /* The one chip: a count, a label, a status tag (design language §9). Bare
      `gp-chip` is the outlined pill every call site already wears.
@@ -956,6 +976,11 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
   transition-property: color, background-color, border-color;
   transition-duration: var(--gp-dur-instant);
   transition-timing-function: var(--gp-ease-effect);
+  /* Interactive chips keep their 20px visual pill while expanding their
+     clickable hit area to 24px (WCAG 2.2 SC 2.5.8). */
+  &:is(button, a, [role="button"]) {
+    @apply gp-hit-target;
+  }
 
   &[data-kind="count"] {
     @apply justify-center text-micro;

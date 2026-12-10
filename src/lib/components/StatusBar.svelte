@@ -181,7 +181,7 @@
   title={forcedTip}
   data-waylode-moddable="true"
   data-waylode-region="statusbar"
-  class="gp-glass gp-status-bar h-6 shrink-0 bg-background gp-section-edge px-3 flex items-center justify-between text-meta font-sans text-textMuted select-none"
+  class="gp-glass gp-status-bar h-6 shrink-0 bg-background gp-section-edge px-3 flex items-center justify-between gap-3 text-meta font-sans text-textMuted select-none"
   style:z-index={LAYERS.SCROLL_CUE}
   role="contentinfo"
   aria-label="Repository status bar"
@@ -232,7 +232,7 @@
       <button
         type="button"
         onclick={openConflicts}
-        class="inline-flex items-center gap-1 px-1.5 py-0.2 rounded border font-medium transition-colors {operationState.probeFailed
+        class="gp-hit-target inline-flex items-center gap-1 px-1.5 py-0.2 rounded border font-medium transition-colors {operationState.probeFailed
           ? 'border-warn/65 bg-warn/10 text-warn hover:bg-warn/20'
           : 'border-accent/35 bg-accent/10 text-accent hover:bg-accent/20'}"
         title={operationTip}
@@ -276,7 +276,7 @@
       <button
         type="button"
         onclick={() => void repoStore.previewUncommitted()}
-        class="inline-flex items-center gap-1 text-textMuted hover:text-textPrimary transition-colors"
+        class="gp-hit-target inline-flex items-center gap-1 text-textMuted hover:text-textPrimary transition-colors"
         title="View {dirtyCount} changed file{dirtyCount === 1 ? '' : 's'} ({stagedCount} staged)"
       >
         <FileDiff size={12} class="text-warn shrink-0" />
@@ -299,7 +299,7 @@
       <button
         type="button"
         onclick={openConflicts}
-        class="inline-flex items-center gap-1 font-semibold text-danger hover:brightness-110 transition-colors animate-pulse"
+        class="gp-hit-target inline-flex items-center gap-1 font-semibold text-danger hover:brightness-110 transition-colors animate-pulse"
         title="{conflictedCount} unresolved conflict{conflictedCount === 1 ? '' : 's'}"
       >
         <AlertTriangle size={12} class="shrink-0" />
@@ -339,7 +339,7 @@
       onclick={() => notificationRoutingStore.toggleFocusDnd()}
       aria-pressed={$notificationRoutingStore.focusDnd}
       data-testid="statusbar-dnd-toggle"
-      class="inline-flex items-center gap-1 transition-colors text-micro {$notificationRoutingStore.focusDnd ? 'text-warn font-semibold' : 'text-textMuted hover:text-textPrimary'}"
+      class="gp-hit-target mx-1 inline-flex items-center gap-1 transition-colors text-micro {$notificationRoutingStore.focusDnd ? 'text-warn font-semibold' : 'text-textMuted hover:text-textPrimary'}"
       title={$notificationRoutingStore.focusDnd ? "Focus / DND active — click to resume notifications" : "Enable Focus / Do Not Disturb mode"}
     >
       {#if $notificationRoutingStore.focusDnd}
@@ -362,7 +362,7 @@
       data-tour="palette"
       data-waylode-protected="true"
       onclick={openCommandPalette}
-      class="gp-chip group cursor-pointer gap-1.5 text-micro"
+      class="gp-chip gp-hit-target group cursor-pointer gap-1.5 text-micro"
       title="Open command palette"
     >
       <span class="font-mono text-textMuted">{shortcutTextLabel("⌘K", $hostPlatform.os)}</span>
@@ -375,7 +375,7 @@
       type="button"
       data-waylode-protected="true"
       onclick={openShortcuts}
-      class="gp-chip group cursor-pointer gap-1.5 text-micro"
+      class="gp-chip gp-hit-target group cursor-pointer gap-1.5 text-micro"
       title="Open keyboard shortcuts"
     >
       <span class="font-mono text-textMuted">?</span>

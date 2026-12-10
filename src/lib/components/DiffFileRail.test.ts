@@ -107,6 +107,12 @@ describe("DiffFileRail", () => {
     const { body } = render(DiffFileRail, { props: props({ rail: nasty }) });
     expect(body).not.toContain("<script>alert(1)</script>");
   });
+
+  it("renders 22px row buttons centered inside 24px list slots for 2px vertical separation", () => {
+    const { body } = render(DiffFileRail, { props: props() });
+    expect(body).toContain('<li class="flex items-center" style="height: 24px">');
+    expect(body).toContain("height: 22px;");
+  });
 });
 
 describe("DiffFileRail tells its files apart", () => {

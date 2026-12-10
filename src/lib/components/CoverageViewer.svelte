@@ -1,7 +1,7 @@
 <script module lang="ts">
   import { createRepoPanelCache } from "../panels/repoPanelCache";
   import { densityStore } from "../stores/densityStore";
-  import { rowHeight } from "../ui/density";
+  import { rowHeight, rowSlotStride } from "../ui/density";
   import type { CoverageReport, FileCoverageSummary } from "../coverage/types";
 
   // Survives the per-tab remount so revisiting the coverage view renders the
@@ -1872,10 +1872,11 @@
         {/if}
         <!-- Virtualized: the scan cap allows 4,000 files, and a keyed each of
              that size mounts ~20k nodes and re-diffs them on every selection. -->
-        <VirtualList items={visibleFiles} bind:scrollTop={fileScrollTop} rowHeight={rowHeight("coverageFile", $densityStore)} overscan={20} class="flex-1">
+        <VirtualList items={visibleFiles} bind:scrollTop={fileScrollTop} rowHeight={rowSlotStride("coverageFile", $densityStore)} overscan={20} class="flex-1">
           {#snippet row(file)}
             {#if file}
               {@const label = pathLabel(file.path)}
+              <div class="flex items-center" style:height={`${rowSlotStride("coverageFile", $densityStore)}px`}>
               <button
                 type="button"
                 onclick={() => selectFile(file.path)}
@@ -1892,6 +1893,7 @@
                 >
                 <span class="tabular-nums shrink-0" title={`${Math.max(0, file.lines_found - file.lines_hit)} missed lines`} style="color: {coverageBarColor(file.percentage)}">{file.lines_found > 0 ? formatCoveragePercent(file.percentage) : "—"}</span>
               </button>
+              </div>
             {/if}
           {/snippet}
         </VirtualList>

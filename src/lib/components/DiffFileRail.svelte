@@ -108,8 +108,10 @@
     commentCounts?: ReadonlyMap<string, number> | null;
   } = $props();
 
-  /** Row height for the windowed file list; must match the row's own height. */
+  /** Visual height of each row button; sits centered inside ROW_SLOT_STRIDE. */
   const ROW_HEIGHT = 22;
+  /** Slot stride for the file list; keeps 2px vertical separation between 22px buttons (WCAG 2.2 SC 2.5.8). */
+  const ROW_SLOT_STRIDE = 24;
   /**
    * Below this the list fits on screen and windowing only costs a wrapper.
    * Above it, every row is a DOM node and a tab stop.
@@ -175,7 +177,7 @@
     if (index < 0 || index === lastFollowed) return;
     lastFollowed = index;
     if (!virtualize) return;
-    listScroll = Math.max(0, index * ROW_HEIGHT - ROW_HEIGHT * 4);
+    listScroll = Math.max(0, index * ROW_SLOT_STRIDE - ROW_SLOT_STRIDE * 4);
   });
 
   function toggleDir(path: string): void {
@@ -570,21 +572,23 @@
   {:else if virtualize}
     <VirtualList
       items={rows}
-      rowHeight={ROW_HEIGHT}
+      rowHeight={ROW_SLOT_STRIDE}
       overscan={12}
       bind:scrollTop={listScroll}
       scrollCue
       class="min-h-0 flex-1 py-1"
     >
       {#snippet row(item, index)}
-        {@render railRow(item, index)}
+        <div class="flex items-center" style="height: {ROW_SLOT_STRIDE}px">
+          {@render railRow(item, index)}
+        </div>
       {/snippet}
     </VirtualList>
   {:else}
     <div class="relative min-h-0 flex-1">
     <ul bind:this={fileListEl} class="min-h-0 h-full overflow-y-auto gp-scroll py-1">
       {#each rows as row, index (row.key)}
-        <li>{@render railRow(row, index)}</li>
+        <li class="flex items-center" style="height: {ROW_SLOT_STRIDE}px">{@render railRow(row, index)}</li>
       {/each}
     </ul>
     <ScrollCue target={fileListEl} axis="y" />
