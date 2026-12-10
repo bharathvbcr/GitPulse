@@ -91,7 +91,6 @@
   import {
     applyWorkspaceImport,
     previewWorkspaceImport,
-    type ImportedRepoEntry,
     type WorkspaceImportPreview,
   } from "../../settings/platformOps";
   import { repoStore } from "../../stores/repoStore";
