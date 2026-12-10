@@ -22,7 +22,9 @@
     Undo2,
     Hash,
     RotateCcw,
+    FileCode2,
   } from "@lucide/svelte";
+  import { openPatchDrawer } from "../patches/types";
   import { copyText } from "../desktop/clipboard";
   import { toastStore } from "../stores/toastStore";
   import { reportFailure } from "../stores/mutationOutcome";
@@ -504,6 +506,14 @@
     >
       <Undo2 size={12} class="text-textMuted" />
       <span>Revert this commit</span>
+    </button>
+    <button
+      role="menuitem"
+      class="gp-menu-item"
+      onclick={() => { closeMenu(); openPatchDrawer({ tab: "export", commitId: row.id }); }}
+    >
+      <FileCode2 size={12} class="text-textMuted" />
+      <span>Export as patch…</span>
     </button>
     <button
       role="menuitem"

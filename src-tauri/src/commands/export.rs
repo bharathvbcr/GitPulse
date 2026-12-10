@@ -38,6 +38,8 @@ pub enum ExportKind {
     TerminalOutput,
     Theme,
     PulseCard,
+    Patch,
+    Mailbox,
 }
 
 /// The panel's fixed wording and the file type for one kind.
@@ -69,6 +71,18 @@ impl ExportKind {
                 filter: "SVG image",
                 extension: "svg",
                 default_stem: "gitpulse-pulse-card",
+            },
+            ExportKind::Patch => ExportFormat {
+                title: "Export patch",
+                filter: "Git patch",
+                extension: "patch",
+                default_stem: "changes",
+            },
+            ExportKind::Mailbox => ExportFormat {
+                title: "Export patch mailbox",
+                filter: "Git mailbox",
+                extension: "mbox",
+                default_stem: "series",
             },
         }
     }
@@ -260,6 +274,12 @@ mod export_tests {
             plan_export(ExportKind::TerminalOutput, "terminal-output.txt", 10).expect("plan");
         assert_eq!(terminal.format.extension, "txt");
         assert_eq!(terminal.file_name, "terminal-output.txt");
+        let patch = plan_export(ExportKind::Patch, "fix.patch", 10).expect("plan");
+        assert_eq!(patch.format.extension, "patch");
+        assert_eq!(patch.file_name, "fix.patch");
+        let mbox = plan_export(ExportKind::Mailbox, "v2-series.mbox", 10).expect("plan");
+        assert_eq!(mbox.format.extension, "mbox");
+        assert_eq!(mbox.file_name, "v2-series.mbox");
     }
 
     #[test]
@@ -312,13 +332,16 @@ mod export_tests {
     #[test]
     fn the_kind_arrives_in_snake_case() {
         let kinds: Vec<ExportKind> =
-            serde_json::from_str(r#"["terminal_output","theme","pulse_card"]"#).expect("parse");
+            serde_json::from_str(r#"["terminal_output","theme","pulse_card","patch","mailbox"]"#)
+                .expect("parse");
         assert_eq!(
             kinds,
             vec![
                 ExportKind::TerminalOutput,
                 ExportKind::Theme,
-                ExportKind::PulseCard
+                ExportKind::PulseCard,
+                ExportKind::Patch,
+                ExportKind::Mailbox,
             ]
         );
         assert!(serde_json::from_str::<ExportKind>(r#""anything_else""#).is_err());

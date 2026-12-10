@@ -2204,6 +2204,104 @@ Unset the local override with `git config --local --unset-all user.name` and \
         ]
     }
 
+    /// Git's argv for applying a patch to the working tree or index.
+    /// Shared by `cmd_patch_apply_session` (for `guard`) and [`Self::apply_patch_content`].
+    pub fn apply_patch_argv(index_only: bool, three_way: bool, reject: bool) -> Vec<&'static str> {
+        let mut argv = vec!["git", "apply"];
+        if index_only {
+            argv.push("--cached");
+        }
+        if three_way {
+            argv.push("--3way");
+        }
+        if reject {
+            argv.push("--reject");
+        }
+        argv.push("-");
+        argv
+    }
+
+    /// Git's argv for applying a mailbox series via `git am`.
+    /// Shared by `cmd_patch_apply_session` (for `guard`) and [`Self::apply_mailbox_content`].
+    pub fn apply_mailbox_argv(three_way: bool, signoff: bool) -> Vec<&'static str> {
+        let mut argv = vec!["git", "am"];
+        if three_way {
+            argv.push("--3way");
+        }
+        if signoff {
+            argv.push("--signoff");
+        }
+        argv
+    }
+
+    /// Validated `git format-patch` argv for a single commit or commit range.
+    pub fn format_patch_argv(
+        options: &crate::engine::patch_session::PatchExportOptions,
+        output_dir: Option<&Path>,
+    ) -> Result<Vec<String>, CommandError> {
+        use crate::engine::patch_session::{
+            validate_export_options, validate_reroll_count, validate_subject_prefix,
+            PatchExportSource,
+        };
+        validate_export_options(options)?;
+
+        let mut argv = vec!["git".to_string(), "format-patch".to_string()];
+        if let Some(dir) = output_dir {
+            argv.push("-o".to_string());
+            argv.push(dir.to_string_lossy().into_owned());
+        } else {
+            argv.push("--stdout".to_string());
+        }
+        if let Some(reroll) = options.reroll_count {
+            let v = validate_reroll_count(reroll)?;
+            argv.push("-v".to_string());
+            argv.push(v.to_string());
+        }
+        if let Some(ref prefix) = options.subject_prefix {
+            if !prefix.trim().is_empty() {
+                let clean = validate_subject_prefix(prefix)?;
+                argv.push(format!("--subject-prefix={clean}"));
+            }
+        }
+        if options.cover_letter {
+            argv.push("--cover-letter".to_string());
+        }
+
+        match options.source {
+            PatchExportSource::SingleCommit => {
+                let commit = options
+                    .commit_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| CommandError::from("Select a commit to export."))?;
+                argv.push("-1".to_string());
+                argv.push(commit.to_string());
+            }
+            PatchExportSource::CommitRange => {
+                let base = options
+                    .base_ref
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CommandError::from("Specify a base commit or ref for the range.")
+                    })?;
+                let head = options
+                    .head_ref
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("HEAD");
+                argv.push(format!("{base}..{head}"));
+            }
+            PatchExportSource::WorkingTree | PatchExportSource::Staged => {
+                return Err("format-patch only applies to commits or commit ranges.".into());
+            }
+        }
+        Ok(argv)
+    }
+
     /// Git's argv for creating a tag (annotated when `message` is given),
     /// validated like [`Self::create_branch_argv`].
     pub fn create_tag_argv(
@@ -2707,6 +2805,192 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let argv = Self::apply_patch_to_index_argv();
         git_with_stdin(&repo, &argv[1..], patch_content.as_bytes())?;
         Ok(())
+    }
+
+    /// Applies patch text to the working tree or index under `repo_mutation_lock`.
+    pub fn apply_patch_content(
+        repo_path: &str,
+        patch_content: &str,
+        index_only: bool,
+        three_way: bool,
+        reject: bool,
+    ) -> Result<(), CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let _repo_lock = repo_mutation_lock(&repo);
+        let _guard = _repo_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let argv = Self::apply_patch_argv(index_only, three_way, reject);
+        git_with_stdin(&repo, &argv[1..], patch_content.as_bytes())?;
+        Ok(())
+    }
+
+    /// Applies an mbox patch series via `git am` under `repo_mutation_lock`.
+    /// When `git am` stops on a conflict and leaves an `ApplyMailbox` session active,
+    /// returns `Ok(PatchApplyResult { stopped_on_conflict: true, .. })` so the UI
+    /// can synchronize with `OperationKind::ApplyMailbox` recovery controls.
+    pub fn apply_mailbox_content(
+        repo_path: &str,
+        mbox_content: &str,
+        expected_count: usize,
+        three_way: bool,
+        signoff: bool,
+    ) -> Result<crate::engine::patch_session::PatchApplyResult, CommandError> {
+        use crate::engine::patch_session::{PatchApplyMode, PatchApplyResult};
+        let repo = validate_repo(repo_path)?;
+        let outcome = {
+            let _repo_lock = repo_mutation_lock(&repo);
+            let _guard = _repo_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let argv = Self::apply_mailbox_argv(three_way, signoff);
+            git_with_stdin(&repo, &argv[1..], mbox_content.as_bytes())
+        };
+        match outcome {
+            Ok(_) => Ok(PatchApplyResult {
+                applied_count: expected_count,
+                mode: PatchApplyMode::Mailbox,
+                stopped_on_conflict: false,
+                message: format!(
+                    "Applied {expected_count} mailbox {}.",
+                    if expected_count == 1 {
+                        "commit"
+                    } else {
+                        "commits"
+                    }
+                ),
+            }),
+            Err(err) => {
+                if let Ok(Some(op)) = crate::engine::repo_op::detect(&repo) {
+                    if op.kind == crate::engine::repo_op::OperationKind::ApplyMailbox {
+                        return Ok(PatchApplyResult {
+                            applied_count: op
+                                .current_step
+                                .map(|s| s.saturating_sub(1))
+                                .unwrap_or(0),
+                            mode: PatchApplyMode::Mailbox,
+                            stopped_on_conflict: true,
+                            message: err.message().to_string(),
+                        });
+                    }
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Generates a formatted patch series into `output_dir` and returns the created file names.
+    pub fn format_patch_to_dir(
+        repo_path: &str,
+        options: &crate::engine::patch_session::PatchExportOptions,
+        output_dir: &Path,
+    ) -> Result<Vec<String>, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let argv = Self::format_patch_argv(options, Some(output_dir))?;
+        let arg_refs: Vec<&str> = argv.iter().skip(1).map(String::as_str).collect();
+        let stdout = git_text(&repo, &arg_refs)?;
+        let mut files: Vec<String> = stdout
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(|line| {
+                Path::new(line)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| line.to_string())
+            })
+            .collect();
+        if files.is_empty() {
+            return Err("No commits matched the selected range for patch export.".into());
+        }
+        files.sort();
+        Ok(files)
+    }
+
+    /// Generates a preview (combined patch text + generated numbered file names) without
+    /// mutating the repository or user-visible directories.
+    pub fn preview_export_patch(
+        repo_path: &str,
+        options: &crate::engine::patch_session::PatchExportOptions,
+    ) -> Result<crate::engine::patch_session::PatchExportPreview, CommandError> {
+        use crate::engine::patch_session::{
+            build_export_preview, validate_export_options, PatchExportSource, MAX_PATCH_BYTES,
+        };
+        let repo = validate_repo(repo_path)?;
+        validate_export_options(options)?;
+
+        match options.source {
+            PatchExportSource::WorkingTree => {
+                let text = git_text(&repo, &["diff"])?;
+                if text.len() > MAX_PATCH_BYTES {
+                    return Err(format!(
+                        "Generated patch exceeds the {} MiB export cap.",
+                        MAX_PATCH_BYTES / (1024 * 1024)
+                    )
+                    .into());
+                }
+                Ok(build_export_preview(
+                    &repo,
+                    options,
+                    text,
+                    vec!["working-tree.patch".to_string()],
+                ))
+            }
+            PatchExportSource::Staged => {
+                let text = git_text(&repo, &["diff", "--cached"])?;
+                if text.len() > MAX_PATCH_BYTES {
+                    return Err(format!(
+                        "Generated patch exceeds the {} MiB export cap.",
+                        MAX_PATCH_BYTES / (1024 * 1024)
+                    )
+                    .into());
+                }
+                Ok(build_export_preview(
+                    &repo,
+                    options,
+                    text,
+                    vec!["staged.patch".to_string()],
+                ))
+            }
+            PatchExportSource::SingleCommit | PatchExportSource::CommitRange => {
+                struct ScopedTempDir(std::path::PathBuf);
+                impl Drop for ScopedTempDir {
+                    fn drop(&mut self) {
+                        let _ = std::fs::remove_dir_all(&self.0);
+                    }
+                }
+                static PREVIEW_SEQ: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                let seq = PREVIEW_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let temp_path = std::env::temp_dir().join(format!(
+                    "waylode-patch-preview-{}-{seq}",
+                    std::process::id()
+                ));
+                std::fs::create_dir_all(&temp_path).map_err(|e| {
+                    CommandError::from(format!("Could not create temp preview dir: {e}"))
+                })?;
+                let temp = ScopedTempDir(temp_path);
+                let file_names = Self::format_patch_to_dir(repo_path, options, &temp.0)?;
+                let mut combined = String::new();
+                for name in &file_names {
+                    let bytes = std::fs::read(temp.0.join(name)).map_err(|e| {
+                        CommandError::from(format!("Could not read generated patch '{name}': {e}"))
+                    })?;
+                    if combined.len().saturating_add(bytes.len()) > MAX_PATCH_BYTES {
+                        return Err(format!(
+                            "Generated patch series exceeds the {} MiB export cap.",
+                            MAX_PATCH_BYTES / (1024 * 1024)
+                        )
+                        .into());
+                    }
+                    if !combined.is_empty() && !combined.ends_with('\n') {
+                        combined.push('\n');
+                    }
+                    combined.push_str(&String::from_utf8_lossy(&bytes));
+                }
+                Ok(build_export_preview(&repo, options, combined, file_names))
+            }
+        }
     }
 
     pub fn execute_rebase_sequence(

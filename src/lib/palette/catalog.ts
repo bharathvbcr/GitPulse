@@ -30,6 +30,7 @@ import { trayFor, trayProblem, trayText } from "../terminal/contextTray";
 import { sendToAgentFromPage } from "../terminal/sendFromPage";
 import { openInPreferredEditor } from "../desktop/openInEditor";
 import { checkUpdatesFromMenu } from "../desktop/menuCommands";
+import { openPatchDrawer } from "../patches/types";
 import { toastStore } from "../stores/toastStore";
 
 /** The most Mavi threads the palette lists by name. */
@@ -377,6 +378,8 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
     { id: "push", label: "Push current branch", category: "Git actions", icon: Upload, disabledReason: unavailable ?? (!state.currentBranch ? "Check out a branch first." : undefined), action: () => repoStore.push(undefined, undefined, false, target) },
     { id: "rebase", label: "Interactive rebase…", description: "Open the rebase planner to review commits before applying changes", category: "Git actions", icon: GitBranch, closeBefore: true, disabledReason: worktree ?? (!state.currentBranch ? "Check out a branch first." : !host.onRebase ? "The rebase planner is unavailable in this window." : undefined), action: () => host.onRebase?.() },
     { id: "clean_branches", label: "Clean stale / dead branches…", description: "Identify and safely prune merged and stale branches with deadbranch", category: "Git actions", icon: Trash2, closeBefore: true, disabledReason: unavailable, action: () => dispatch("gitpulse:branch-cleanup") },
+    { id: "export_patches", label: "Export patches…", description: "Export commits, ranges, or local diffs as .patch or .mbox series", category: "Git actions", icon: FileCode, closeBefore: true, disabledReason: unavailable, action: () => openPatchDrawer({ tab: "export", commitId: state.selectedCommitId }) },
+    { id: "apply_patches", label: "Apply patches…", description: "Preview dry-run conflicts and apply .patch or .mbox files", category: "Git actions", icon: FileCode, closeBefore: true, disabledReason: worktree, action: () => openPatchDrawer({ tab: "apply" }) },
     { id: "stash", label: "Stash working tree", category: "Git actions", icon: Layers, disabledReason: worktree ?? (state.statuses.length ? undefined : "The working tree is clean."), action: () => repoStore.stashSave(undefined, undefined, target) },
     { id: "stash_pop", label: "Pop stash", description: state.stashEntries[0]?.subject ?? "Apply and remove the latest stash", category: "Git actions", icon: Layers, disabledReason: worktree ?? (state.stashFailed ? "Stash status is unavailable. Refresh first." : !state.stashEntries.length ? "No stash entries in this repository." : undefined), action: () => repoStore.stashPop(target) },
     ...views,
