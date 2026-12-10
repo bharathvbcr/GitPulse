@@ -7,7 +7,12 @@ import {
 } from "@waylode/crypto";
 import {
   ControlPlaneClient,
+  TunnelDisconnectedError,
+  type ApprovalOutboxItem,
   type ControlPlaneState,
+  type MutationOutboxItem,
+  type OutboxItemKind,
+  type SteeringOutboxItem,
 } from "../client/ControlPlaneClient";
 import {
   assertSecureRelayUrl,
@@ -16,13 +21,16 @@ import {
 } from "../client/noiseRelayTransport";
 import {
   type ApprovalTicket,
+  type PairingQrPayload,
   type SessionSnapshot,
   type SteeringConfirmReq,
-  type SteeringConfirmResp,
   type SteeringPreviewReq,
   type SteeringPreviewResp,
 } from "../protocol/types";
-import { registerApprovalNotificationPresentation, type ApprovalNotificationsModule } from "../notifications/approvalPresentation";
+import {
+  registerApprovalNotificationPresentation,
+  type ApprovalNotificationsModule,
+} from "../notifications/approvalPresentation";
 import {
   ACTION_DENY_AND_INTERRUPT_ID,
   ACTION_DENY_ID,
@@ -30,23 +38,54 @@ import {
   NOTIFICATION_CATEGORIES,
 } from "../../plugins/with-nse";
 
+/**
+ * Resolves the authoritative target `host_id` for steering confirmation signing.
+ * Fails closed when neither `session.host_id` nor `pairedHost.hostId` is present;
+ * never falls back to a hardcoded `"local-host"` placeholder.
+ */
+export function resolveSteeringHostId(
+  session: Pick<SessionSnapshot, "host_id">,
+  pairedHost: Pick<PairedRelayHost, "hostId"> | null,
+): string {
+  const fromSession = session.host_id?.trim();
+  if (fromSession) {
+    return fromSession;
+  }
+  const fromPairedHost = pairedHost?.hostId?.trim();
+  if (fromPairedHost) {
+    return fromPairedHost;
+  }
+  throw new Error(
+    "Fail-closed: Cannot sign steering confirmation without an authoritative host_id on the session or paired host.",
+  );
+}
+
 export interface ControlPlaneContextValue {
   readonly state: ControlPlaneState;
   readonly deviceKeys: DevicePublicKeys | null;
   readonly client: ControlPlaneClient;
-  readonly launchNativeApprovalSheet: (
-    ticket: ApprovalTicket,
-  ) => Promise<NativeApprovalSheetOutcome>;
+  readonly launchNativeApprovalSheet: (ticket: ApprovalTicket) => Promise<{
+    sheet: NativeApprovalSheetOutcome;
+    outboxItem?: ApprovalOutboxItem;
+  }>;
   readonly launchNativeSteeringConfirmSheet: (
     session: SessionSnapshot,
     preview: SteeringPreviewResp,
     text: string,
   ) => Promise<{
     sheet: NativeSteeringSheetOutcome;
-    receipt?: SteeringConfirmResp;
+    outboxItem?: SteeringOutboxItem;
   }>;
   readonly previewSteering: (req: SteeringPreviewReq) => Promise<SteeringPreviewResp>;
-  readonly confirmSteering: (req: SteeringConfirmReq) => Promise<SteeringConfirmResp>;
+  readonly confirmSteering: (req: SteeringConfirmReq) => Promise<SteeringOutboxItem>;
+  readonly cancelOutboxItem: (kind: OutboxItemKind, id: string) => boolean;
+  readonly retryOutboxItem: (
+    kind: OutboxItemKind,
+    id: string,
+  ) => Promise<MutationOutboxItem | null>;
+  readonly completePairingEnrollment: (
+    payload: PairingQrPayload,
+  ) => Promise<{ readonly device_id: string; readonly host_id: string }>;
   readonly sendPtyInput: (
     sessionKey: string,
     dataB64: string,
@@ -129,10 +168,6 @@ export function ControlPlaneProvider({
   }, []);
 
   // Register lock-screen notification categories (Opus M1: Deny & Deny+Stop ONLY — NEVER Approve)
-  // expo-notifications 58 presents a foreground notification (banner, list, sound) with no
-  // handler at all, so an approval is not dropped on iOS. The handler installed below
-  // exists for ordering only: it holds that presentation until the categories are
-  // registered, so the alert never shows before its Deny actions exist.
   useEffect(() => {
     assertNoLockScreenApproveActions(NOTIFICATION_CATEGORIES);
     let subRemove: (() => void) | undefined;
@@ -172,9 +207,13 @@ export function ControlPlaneProvider({
           input_sha256: inputSha256,
           decision,
           expires_at: expiresAt,
-        }).then((signed) => {
-          client.submitApprovalDecision(signed);
-        });
+        })
+          .then((signed) => {
+            client.submitApprovalDecision(signed);
+          })
+          .catch(() => {
+            // Expired or malformed lock-screen deny is already surfaced via client state/banners.
+          });
       });
       subRemove = () => subscription?.remove();
     } catch {
@@ -191,8 +230,8 @@ export function ControlPlaneProvider({
       state,
       deviceKeys,
       client,
-      async launchNativeApprovalSheet(ticket: ApprovalTicket): Promise<NativeApprovalSheetOutcome> {
-        const outcome = await WaylodeCrypto.presentApprovalSheet({
+      async launchNativeApprovalSheet(ticket: ApprovalTicket) {
+        const sheet = await WaylodeCrypto.presentApprovalSheet({
           host_id: ticket.host_id,
           ticket_id: ticket.ticket_id,
           tool_name: ticket.tool_name,
@@ -206,18 +245,20 @@ export function ControlPlaneProvider({
           harness_label: ticket.harness,
           expires_at: ticket.expires_at,
         });
-        if (outcome.status === "signed" && outcome.signed_decision) {
-          client.submitApprovalDecision(outcome.signed_decision);
+        if (sheet.status === "signed" && sheet.signed_decision) {
+          const outboxItem = client.submitApprovalDecision(sheet.signed_decision);
+          return { sheet, outboxItem };
         }
-        return outcome;
+        return { sheet };
       },
       async launchNativeSteeringConfirmSheet(
         session: SessionSnapshot,
         preview: SteeringPreviewResp,
         text: string,
       ) {
+        const hostId = resolveSteeringHostId(session, pairedHostRef.current);
         const sheet = await WaylodeCrypto.presentSteeringConfirmSheet({
-          host_id: session.host_id ?? "local-host",
+          host_id: hostId,
           session_key: preview.session_key,
           request_id: preview.request_id,
           expect_route: preview.expect_route,
@@ -228,7 +269,7 @@ export function ControlPlaneProvider({
           warning: preview.warning,
         });
         if (sheet.status === "signed" && sheet.signed_confirm) {
-          const receipt = await client.confirmSteering({
+          const outboxItem = await client.confirmSteering({
             request_id: preview.request_id,
             session_key: preview.session_key,
             expect_route: preview.expect_route,
@@ -236,17 +277,30 @@ export function ControlPlaneProvider({
             confirm_token: preview.confirm_token,
             signed: sheet.signed_confirm,
           });
-          return { sheet, receipt };
+          return { sheet, outboxItem };
         }
         return { sheet };
       },
       previewSteering: (req) => client.previewSteering(req),
       confirmSteering: (req) => client.confirmSteering(req),
+      cancelOutboxItem: (kind, id) => client.cancelOutboxItem(kind, id),
+      retryOutboxItem: (kind, id) => client.retryOutboxItem(kind, id),
+      completePairingEnrollment: (payload) => client.enrollPairedDevice(payload, deviceKeys),
       sendPtyInput: (sessionKey, dataB64, biometricAttestedAtMs) =>
         client.sendPtyInput(sessionKey, dataB64, biometricAttestedAtMs),
       revokeDevice: (deviceId) => client.revokeDevice(deviceId),
       dismissBanner: (bannerId) => client.dismissBanner(bannerId),
-      resyncNow: () => client.requestInboxSnapshot(),
+      resyncNow: () => {
+        try {
+          client.requestInboxSnapshot();
+        } catch (err) {
+          if (err instanceof TunnelDisconnectedError) {
+            client.connect();
+          } else {
+            throw err;
+          }
+        }
+      },
     }),
     [state, deviceKeys, client],
   );

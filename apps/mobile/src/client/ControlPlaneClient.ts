@@ -10,7 +10,9 @@ import {
   type ApprovalTicket,
   type BannerAlert,
   type ControlPlaneEvent,
+  type DevicePublicKeys,
   type PairedDeviceInfo,
+  type PairingQrPayload,
   type ProbeGap,
   type PtyConsentGrant,
   type SessionSnapshot,
@@ -20,9 +22,35 @@ import {
   type SteeringPreviewReq,
   type SteeringPreviewResp,
 } from "../protocol/types";
-import { assertSecureRelayUrl } from "./noiseRelayTransport";
+import {
+  ApprovalResolutionLedger,
+  classifyApprovalResolutionSource,
+  type ApprovalResolutionRecord,
+} from "./ApprovalResolutionLedger";
+import {
+  isActiveOutboxStatus,
+  MutationOutbox,
+  type ApprovalOutboxItem,
+  type KeyValueStorage,
+  type MutationOutboxItem,
+  type OutboxItemKind,
+  type OutboxItemStatus,
+  type SteeringOutboxItem,
+} from "./MutationOutbox";
+import { assertSecureRelayUrl, TunnelDisconnectedError } from "./noiseRelayTransport";
 
-export { RECONNECT_MIN_MS, RECONNECT_MAX_MS };
+export {
+  RECONNECT_MIN_MS,
+  RECONNECT_MAX_MS,
+  TunnelDisconnectedError,
+  type ApprovalOutboxItem,
+  type ApprovalResolutionRecord,
+  type KeyValueStorage,
+  type MutationOutboxItem,
+  type OutboxItemKind,
+  type OutboxItemStatus,
+  type SteeringOutboxItem,
+};
 export const RELAY_CLOSE_REVOKED_OR_DOWNGRADED = WS_CLOSE_REVOKED;
 
 export type ConnectionState =
@@ -43,6 +71,8 @@ export interface ControlPlaneState {
   readonly ptyGrants: Readonly<Record<string, PtyConsentGrant>>;
   readonly pairedDevices: readonly PairedDeviceInfo[];
   readonly banners: readonly BannerAlert[];
+  readonly outbox: readonly MutationOutboxItem[];
+  readonly approvalResolutions: Readonly<Record<string, ApprovalResolutionRecord>>;
 }
 
 export interface EncryptedTunnelSocket {
@@ -76,6 +106,10 @@ export interface ControlPlaneClientOptions {
   readonly random?: () => number;
   readonly scheduleTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
   readonly clearTimer?: (id: ReturnType<typeof setTimeout>) => void;
+  readonly storage?: KeyValueStorage;
+  readonly outboxStorageKey?: string;
+  readonly approvalLedgerStorageKey?: string;
+  readonly requestTimeoutMs?: number;
 }
 
 /**
@@ -120,11 +154,10 @@ export function isPtyInputUnlocked(params: {
  * Implements:
  * - Cursor tracking (`after_epoch`, `after_seq`) + bounded jittered reconnect (`250ms..15s`)
  * - Authoritative `cursor_gap` -> `snapshot_resync_req` -> `inbox_snapshot` full resync (Opus R6)
- * - Late-decision `not_applied` banners from `approval_resolved` (Opus P0-1)
- * - Honest Antigravity `steering_expired` alerts (2h TTL)
+ * - Durable idempotent `MutationOutbox` for signed steering & approvals with host reconciliation
+ * - Bounded persisted `ApprovalResolutionLedger` distinguishing mobile-confirmed vs desktop outcomes
+ * - Fail-closed `sendControlFrame`, `previewSteering`, `sendPtyInput`, `revokeDevice`, and pairing
  * - Immediate eviction & zero-reconnect on relay close `4003` or `revocation_list_update`
- * - Two-step `preview` -> `confirm` steering with `expect_route` & idempotent `request_id`
- * - Strict Opus P0-4 validation on outgoing `approval_decide` messages
  */
 export class ControlPlaneClient {
   private state: ControlPlaneState = {
@@ -138,6 +171,8 @@ export class ControlPlaneClient {
     ptyGrants: {},
     pairedDevices: [],
     banners: [],
+    outbox: [],
+    approvalResolutions: {},
   };
 
   private tunnel: EncryptedTunnelSocket | null = null;
@@ -152,6 +187,18 @@ export class ControlPlaneClient {
   private readonly random: () => number;
   private readonly scheduleTimer: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
   private readonly clearTimer: (id: ReturnType<typeof setTimeout>) => void;
+  private readonly requestTimeoutMs: number;
+  private readonly outbox: MutationOutbox;
+  private readonly approvalLedger: ApprovalResolutionLedger;
+
+  private pendingPreviewRequests = new Map<
+    string,
+    {
+      resolve: (resp: SteeringPreviewResp) => void;
+      reject: (err: Error) => void;
+      timer: ReturnType<typeof setTimeout>;
+    }
+  >();
 
   constructor(private readonly options: ControlPlaneClientOptions) {
     assertSecureRelayUrl(options.relayWsBaseUrl);
@@ -168,6 +215,19 @@ export class ControlPlaneClient {
     this.random = options.random ?? (() => Math.random());
     this.scheduleTimer = options.scheduleTimer ?? ((fn, ms) => setTimeout(fn, ms));
     this.clearTimer = options.clearTimer ?? ((id) => clearTimeout(id));
+    this.requestTimeoutMs = options.requestTimeoutMs ?? 15_000;
+
+    this.outbox = new MutationOutbox({
+      storage: options.storage,
+      storageKey: options.outboxStorageKey,
+    });
+    this.approvalLedger = new ApprovalResolutionLedger({
+      storage: options.storage,
+      storageKey: options.approvalLedgerStorageKey,
+    });
+
+    this.outbox.hydrate(() => this.syncDurableState());
+    this.approvalLedger.hydrate(() => this.syncDurableState());
   }
 
   getState(): ControlPlaneState {
@@ -210,6 +270,7 @@ export class ControlPlaneClient {
       this.reconnectAttempt = 0;
       this.setState({ connectionState: "connected" });
       // Opus R6: Host is source of truth; request full inbox_snapshot on connect/reconnect.
+      // Pending outbox reconciliation happens strictly AFTER inbox_snapshot arrives.
       this.requestInboxSnapshot();
     };
 
@@ -219,13 +280,20 @@ export class ControlPlaneClient {
 
     socket.onclose = (event) => {
       this.tunnel = null;
+      this.rejectPendingPreviews("Tunnel disconnected while awaiting steering_preview_resp.");
       if (event.code === RELAY_CLOSE_REVOKED_OR_DOWNGRADED) {
         this.handleRevocationOrDowngrade(
           event.reason || "Device revoked or remote_control entitlement downgraded (close 4003).",
         );
         return;
       }
-      this.setState({ connectionState: "disconnected", resyncing: false });
+      const expired = this.outbox.transitionPendingOnDisconnect(this.now());
+      this.setState({
+        connectionState: "disconnected",
+        resyncing: false,
+        outbox: this.outbox.list(),
+      });
+      this.notifyExpiredOutboxItems(expired);
       if (!this.closedByUser) {
         this.scheduleReconnect();
       }
@@ -239,86 +307,128 @@ export class ControlPlaneClient {
   disconnect(): void {
     this.closedByUser = true;
     this.clearReconnectTimer();
+    this.rejectPendingPreviews("Tunnel disconnected by operator.");
     this.tunnel?.close(1000, "client_disconnect");
     this.tunnel = null;
     if (this.state.connectionState !== "revoked") {
-      this.setState({ connectionState: "disconnected", resyncing: false });
+      const expired = this.outbox.transitionPendingOnDisconnect(this.now());
+      this.setState({
+        connectionState: "disconnected",
+        resyncing: false,
+        outbox: this.outbox.list(),
+      });
+      this.notifyExpiredOutboxItems(expired);
     }
   }
 
   requestInboxSnapshot(): void {
-    this.setState({ resyncing: true });
     this.sendControlFrame({
       type: "snapshot_resync_req",
       after_epoch: this.state.hostEpoch,
       after_seq: this.state.lastSeq,
     });
+    this.setState({ resyncing: true });
   }
 
   /**
-   * Sends a hardware-signed P-256 `approval_decide` event over the tunnel.
+   * Persists a hardware-signed P-256 `approval_decide` envelope in the durable outbox
+   * and dispatches it when connected, or keeps it in `awaiting_reconnect` if offline.
    * Enforces Opus P0-4 before serialization (rejects `updatedInput`/`updatedPermissions`).
    */
-  submitApprovalDecision(signedDecision: SignedApprovalDecision): void {
+  submitApprovalDecision(signedDecision: SignedApprovalDecision): ApprovalOutboxItem {
     assertValidSignedApprovalDecision(signedDecision);
-    this.sendControlFrame({
-      type: "approval_decide",
-      decision: signedDecision,
-    });
+    const nowMs = this.now();
+    const nowSec = Math.floor(nowMs / 1000);
+    if (nowSec >= signedDecision.expires_at) {
+      const expiredItem = this.outbox.enqueueApproval(
+        signedDecision,
+        "expired",
+        nowMs,
+        "Signed approval decision expired before dispatch.",
+      );
+      this.syncDurableState();
+      this.notifyExpiredOutboxItems([expiredItem]);
+      throw new Error(
+        `Signed approval decision for ticket ${signedDecision.ticket_id} has expired.`,
+      );
+    }
+
+    if (!this.isConnected()) {
+      const queued = this.outbox.enqueueApproval(
+        signedDecision,
+        "awaiting_reconnect",
+        nowMs,
+      );
+      this.syncDurableState();
+      return queued;
+    }
+
+    const pending = this.outbox.enqueueApproval(signedDecision, "pending_host", nowMs);
+    this.syncDurableState();
+    try {
+      this.sendControlFrame({
+        type: "approval_decide",
+        decision: signedDecision,
+      });
+    } catch (err) {
+      if (err instanceof TunnelDisconnectedError) {
+        const downgraded =
+          (this.outbox.markAwaitingReconnect(
+            "approval",
+            signedDecision.ticket_id,
+            this.now(),
+          ) as ApprovalOutboxItem | undefined) ?? pending;
+        this.syncDurableState();
+        return downgraded;
+      }
+      throw err;
+    }
+    return pending;
   }
 
+  /**
+   * Requests a live steering delivery-route preview from the host.
+   * Fails closed immediately when disconnected; never uses local heuristics.
+   */
   async previewSteering(req: SteeringPreviewReq): Promise<SteeringPreviewResp> {
+    if (!this.isConnected()) {
+      throw new TunnelDisconnectedError(
+        "Cannot preview steering route while tunnel is disconnected.",
+        this.state.connectionState,
+      );
+    }
     if (this.options.transport.previewSteering) {
       return this.options.transport.previewSteering(req);
     }
-    const session = this.state.sessions.find((s) => s.session_key === req.session_key);
-    if (!session) {
-      throw new Error(`Session not found: ${req.session_key}`);
-    }
-    if (session.harness === "antigravity" && session.fully_idle) {
-      return {
-        request_id: req.request_id,
-        session_key: req.session_key,
-        expect_route: "queued_next_turn",
-        delivery_mode: "queued_next_turn",
-        queued_ttl_sec: session.capabilities.queued_steering_ttl_sec ?? 7200,
-        warning:
-          "Antigravity has no native idle wake. This message will wait in the mailbox up to 2 hours and alert if it expires.",
-      };
-    }
-    if (session.capabilities.approval_channel === "codex_app_server") {
-      return {
-        request_id: req.request_id,
-        session_key: req.session_key,
-        expect_route: "codex_turn_start",
-        delivery_mode: session.fully_idle ? "wake_resume" : "immediate",
-      };
-    }
-    if (session.harness === "manvi") {
-      return {
-        request_id: req.request_id,
-        session_key: req.session_key,
-        expect_route: "manvi_continue",
-        delivery_mode: session.fully_idle ? "wake_resume" : "immediate",
-      };
-    }
-    if (session.fully_idle && session.harness === "claude") {
-      return {
-        request_id: req.request_id,
-        session_key: req.session_key,
-        expect_route: "async_rewake",
-        delivery_mode: "wake_resume",
-      };
-    }
-    return {
-      request_id: req.request_id,
-      session_key: req.session_key,
-      expect_route: "peer_inbox",
-      delivery_mode: "immediate",
-    };
+    return new Promise<SteeringPreviewResp>((resolve, reject) => {
+      const timer = this.scheduleTimer(() => {
+        this.pendingPreviewRequests.delete(req.request_id);
+        reject(
+          new Error(
+            `Timed out waiting for host steering_preview_resp (${req.request_id}).`,
+          ),
+        );
+      }, this.requestTimeoutMs);
+      this.pendingPreviewRequests.set(req.request_id, { resolve, reject, timer });
+      try {
+        this.sendControlFrame({
+          type: "steering_preview_req",
+          ...req,
+        });
+      } catch (err) {
+        this.clearTimer(timer);
+        this.pendingPreviewRequests.delete(req.request_id);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
   }
 
-  async confirmSteering(req: SteeringConfirmReq): Promise<SteeringConfirmResp> {
+  /**
+   * Persists a hardware P-256 signed steering confirmation in the durable outbox and
+   * dispatches it when connected, or retains it in `awaiting_reconnect` if offline.
+   * Never fabricates local success receipts; resolves only on host `steering_confirm_resp`.
+   */
+  async confirmSteering(req: SteeringConfirmReq): Promise<SteeringOutboxItem> {
     if (!req.request_id || req.request_id.trim().length === 0) {
       throw new Error("Steering confirmation requires an idempotent request_id.");
     }
@@ -334,29 +444,106 @@ export class ControlPlaneClient {
         "SECURITY VIOLATION (Opus #23 P1): SteeringConfirmReq fields do not match SignedSteeringConfirm envelope.",
       );
     }
-    if (this.options.transport.confirmSteering) {
-      return this.options.transport.confirmSteering(req);
+
+    const nowMs = this.now();
+    const nowSec = Math.floor(nowMs / 1000);
+    if (nowSec >= req.signed.expires_at) {
+      const expiredItem = this.outbox.enqueueSteering(
+        req,
+        "expired",
+        nowMs,
+        "Signed steering confirmation expired before dispatch.",
+      );
+      this.syncDurableState();
+      this.notifyExpiredOutboxItems([expiredItem]);
+      throw new Error(
+        `Signed steering confirmation (${req.request_id}) has expired.`,
+      );
     }
-    this.sendControlFrame({
-      type: "steering_confirm_req",
-      ...req,
-    });
-    const isQueued = req.expect_route === "queued_next_turn";
-    return {
-      request_id: req.request_id,
-      session_key: req.session_key,
-      status: isQueued ? "queued" : "delivered",
-      route_used: req.expect_route,
-      expires_at: isQueued ? Math.floor(this.now() / 1000) + 7200 : undefined,
-      reason: isQueued
-        ? "Queued (next turn) — 2h TTL. You will be notified if it expires."
-        : `Delivered via ${req.expect_route} (hardware P-256 signed).`,
-    };
+
+    if (!this.isConnected()) {
+      const queued = this.outbox.enqueueSteering(req, "awaiting_reconnect", nowMs);
+      this.syncDurableState();
+      return queued;
+    }
+
+    const pending = this.outbox.enqueueSteering(req, "pending_host", nowMs);
+    this.syncDurableState();
+    return this.dispatchSteeringConfirm(req, pending);
+  }
+
+  cancelOutboxItem(kind: OutboxItemKind, id: string): boolean {
+    const cancelled = this.outbox.cancel(kind, id, this.now());
+    if (cancelled) {
+      this.syncDurableState();
+    }
+    return cancelled;
+  }
+
+  async retryOutboxItem(
+    kind: OutboxItemKind,
+    id: string,
+  ): Promise<MutationOutboxItem | null> {
+    const expired = this.outbox.purgeExpired(this.now());
+    if (expired.length > 0) {
+      this.syncDurableState();
+      this.notifyExpiredOutboxItems(expired);
+    }
+
+    const item =
+      kind === "steering" ? this.outbox.getSteering(id) : this.outbox.getApproval(id);
+    if (!item || item.status !== "awaiting_reconnect") {
+      return item ?? null;
+    }
+
+    if (!this.isConnected()) {
+      if (this.state.connectionState === "disconnected") {
+        this.connect();
+      }
+      return item;
+    }
+
+    const pending = this.outbox.markPendingHost(kind, id, this.now());
+    this.syncDurableState();
+    if (!pending) return null;
+
+    if (pending.kind === "steering") {
+      return this.dispatchSteeringConfirm(
+        {
+          request_id: pending.request_id,
+          session_key: pending.session_key,
+          expect_route: pending.expect_route,
+          text: pending.text,
+          confirm_token: pending.confirm_token,
+          signed: pending.signed,
+        },
+        pending,
+      );
+    }
+
+    try {
+      this.sendControlFrame({
+        type: "approval_decide",
+        decision: pending.signed,
+      });
+    } catch (err) {
+      if (err instanceof TunnelDisconnectedError) {
+        const downgraded = this.outbox.markAwaitingReconnect(
+          "approval",
+          pending.ticket_id,
+          this.now(),
+        );
+        this.syncDurableState();
+        return downgraded ?? pending;
+      }
+      throw err;
+    }
+    return pending;
   }
 
   /**
    * Sends PTY input ONLY when Opus P0-7 Desktop time-boxed consent + local biometric step-up
-   * are both valid. Fails closed otherwise.
+   * are both valid AND the tunnel is connected. Fails closed otherwise; never queued offline.
    */
   sendPtyInput(
     sessionKey: string,
@@ -392,20 +579,74 @@ export class ControlPlaneClient {
     });
   }
 
+  /**
+   * Revokes a paired device via signed relay REST endpoint.
+   * Fails closed when offline/unreachable and never mutates local `pairedDevices` optimistically.
+   */
   async revokeDevice(deviceId: string): Promise<void> {
-    if (this.options.transport.revokeDevice) {
-      await this.options.transport.revokeDevice(deviceId);
-    } else {
-      this.sendControlFrame({
-        type: "device_revoke_req",
-        device_id: deviceId,
-      });
+    const trimmed = deviceId.trim();
+    if (!trimmed) {
+      throw new Error("Device revocation requires a non-empty device_id.");
     }
-    this.setState({
-      pairedDevices: this.state.pairedDevices.map((d) =>
-        d.device_id === deviceId ? { ...d, revoked: true } : d,
-      ),
-    });
+    if (this.options.transport.revokeDevice) {
+      await this.options.transport.revokeDevice(trimmed);
+    } else if (this.options.transport.fetchJson) {
+      await this.options.transport.fetchJson<void>(
+        "DELETE",
+        `/v1/devices/${encodeURIComponent(trimmed)}`,
+      );
+    } else {
+      throw new Error(
+        "Fail-closed: Signed relay REST revocation endpoint is unavailable on this transport.",
+      );
+    }
+    // Wait for authoritative `revocation_list_update` or `inbox_snapshot` to update `pairedDevices`.
+    if (this.isConnected()) {
+      this.requestInboxSnapshot();
+    }
+  }
+
+  /**
+   * Completes mobile device enrollment against the signed relay REST API.
+   * Fails closed on missing keys, expired QR payload, insecure URL, or offline relay.
+   */
+  async enrollPairedDevice(
+    payload: PairingQrPayload,
+    deviceKeys: DevicePublicKeys | null,
+  ): Promise<{ readonly device_id: string; readonly host_id: string }> {
+    if (!deviceKeys || !deviceKeys.device_id || deviceKeys.device_id === "mobile-pending") {
+      throw new Error(
+        "Fail-closed: Hardware device keys must be initialized before pairing enrollment.",
+      );
+    }
+    assertSecureRelayUrl(payload.relay_url);
+    if (this.now() >= payload.expires_at_ms) {
+      throw new Error(
+        "Pairing QR code has expired. Generate a fresh pairing QR on Waylode Desktop.",
+      );
+    }
+    if (!this.options.transport.fetchJson) {
+      throw new Error(
+        "Fail-closed: Signed relay REST transport is unavailable for pairing enrollment.",
+      );
+    }
+    const resp = await this.options.transport.fetchJson<{ device_id?: string }>(
+      "POST",
+      "/v1/devices",
+      {
+        name: "Waylode Mobile",
+        kind: "mobile",
+        ed25519_public_key: deviceKeys.ed25519_pub_b64,
+        x25519_public_key: deviceKeys.x25519_pub_b64,
+        approval_pub_p256_b64: deviceKeys.approval_pub_p256_b64,
+        host_id: payload.host_id,
+        pairing_token: payload.pairing_token,
+      },
+    );
+    return {
+      device_id: resp?.device_id ?? deviceKeys.device_id,
+      host_id: payload.host_id,
+    };
   }
 
   dismissBanner(bannerId: string): void {
@@ -432,6 +673,7 @@ export class ControlPlaneClient {
             ? [...event.paired_devices]
             : this.state.pairedDevices,
         });
+        this.reconcileOutboxAfterSnapshot(event.open_tickets);
         break;
       }
 
@@ -466,11 +708,40 @@ export class ControlPlaneClient {
       }
 
       case "approval_resolved": {
+        const existingOutbox = this.outbox.getApproval(event.ticket_id);
+        const hadPendingMobileDecision = Boolean(
+          existingOutbox && isActiveOutboxStatus(existingOutbox.status),
+        );
+        this.outbox.resolveApproval(event, this.now());
+
+        const source = classifyApprovalResolutionSource({
+          event,
+          localDeviceId: this.options.deviceId,
+          hadPendingMobileDecision,
+        });
+        this.approvalLedger.record({
+          ticket_id: event.ticket_id,
+          host_id: event.host_id,
+          outcome: event.outcome,
+          applied_decision: event.applied_decision,
+          resolved_by: event.resolved_by,
+          reason: event.reason,
+          resolved_at: event.resolved_at,
+          source,
+          mobile_decision_attempted: existingOutbox?.decision,
+          recorded_at_ms: this.now(),
+        });
+
         const remaining = this.state.openTickets.filter((t) => t.ticket_id !== event.ticket_id);
         this.setState({
           hostEpoch: event.host_epoch ?? this.state.hostEpoch,
-          lastSeq: event.seq !== undefined ? Math.max(this.state.lastSeq, event.seq) : this.state.lastSeq,
+          lastSeq:
+            event.seq !== undefined
+              ? Math.max(this.state.lastSeq, event.seq)
+              : this.state.lastSeq,
           openTickets: remaining,
+          outbox: this.outbox.list(),
+          approvalResolutions: this.approvalLedger.toRecordMap(),
         });
         if (event.outcome === "not_applied") {
           this.pushBanner({
@@ -486,10 +757,47 @@ export class ControlPlaneClient {
         break;
       }
 
+      case "steering_preview_resp": {
+        const resp = event.payload ?? event.resp;
+        if (resp?.request_id) {
+          const pending = this.pendingPreviewRequests.get(resp.request_id);
+          if (pending) {
+            this.clearTimer(pending.timer);
+            this.pendingPreviewRequests.delete(resp.request_id);
+            pending.resolve(resp);
+          }
+        }
+        break;
+      }
+
+      case "steering_confirm_resp": {
+        const resp = event.payload ?? event.resp;
+        if (resp?.request_id) {
+          const resolved = this.outbox.resolveSteering(resp, this.now());
+          if (resolved) {
+            this.syncDurableState();
+          }
+        }
+        break;
+      }
+
       case "steering_expired": {
+        const existingSteer = this.outbox.getSteering(event.request_id);
+        if (existingSteer && isActiveOutboxStatus(existingSteer.status)) {
+          this.outbox.resolveSteering(
+            {
+              request_id: event.request_id,
+              session_key: event.session_key,
+              status: "expired",
+              reason: event.message,
+            },
+            this.now(),
+          );
+        }
         this.setState({
           hostEpoch: event.host_epoch,
           lastSeq: Math.max(this.state.lastSeq, event.seq),
+          outbox: this.outbox.list(),
         });
         this.pushBanner({
           severity: "warning",
@@ -550,7 +858,9 @@ export class ControlPlaneClient {
           title: "Resyncing Control Plane",
           message: `Cursor gap detected (oldest available seq ${event.oldest_available_seq}, latest ${event.latest_seq}); requesting full inbox_snapshot from host.`,
         });
-        this.requestInboxSnapshot();
+        if (this.isConnected()) {
+          this.requestInboxSnapshot();
+        }
         break;
       }
 
@@ -571,13 +881,189 @@ export class ControlPlaneClient {
       }
 
       case "approval_decide":
-      case "steering_preview_resp":
-      case "steering_confirm_resp":
       case "snapshot_resync_req":
       case "ping":
       case "pong":
         break;
     }
+  }
+
+  private async dispatchSteeringConfirm(
+    req: SteeringConfirmReq,
+    pendingItem: SteeringOutboxItem,
+  ): Promise<SteeringOutboxItem> {
+    if (this.options.transport.confirmSteering) {
+      try {
+        const resp = await this.options.transport.confirmSteering(req);
+        const resolved = this.outbox.resolveSteering(resp, this.now());
+        this.syncDurableState();
+        return resolved ?? this.outbox.getSteering(req.request_id) ?? pendingItem;
+      } catch (err) {
+        const nowMs = this.now();
+        if (Math.floor(nowMs / 1000) >= req.signed.expires_at) {
+          const expired = this.outbox.purgeExpired(nowMs);
+          this.syncDurableState();
+          this.notifyExpiredOutboxItems(expired);
+          return this.outbox.getSteering(req.request_id) ?? pendingItem;
+        }
+        if (err instanceof TunnelDisconnectedError || !this.isConnected()) {
+          const downgraded = this.outbox.markAwaitingReconnect(
+            "steering",
+            req.request_id,
+            nowMs,
+          ) as SteeringOutboxItem | undefined;
+          this.syncDurableState();
+          return downgraded ?? pendingItem;
+        }
+        const downgraded = this.outbox.markAwaitingReconnect(
+          "steering",
+          req.request_id,
+          nowMs,
+          err instanceof Error ? err.message : String(err),
+        ) as SteeringOutboxItem | undefined;
+        this.syncDurableState();
+        return downgraded ?? pendingItem;
+      }
+    }
+
+    try {
+      this.sendControlFrame({
+        type: "steering_confirm_req",
+        ...req,
+      });
+    } catch (err) {
+      if (err instanceof TunnelDisconnectedError) {
+        const downgraded = this.outbox.markAwaitingReconnect(
+          "steering",
+          req.request_id,
+          this.now(),
+        ) as SteeringOutboxItem | undefined;
+        this.syncDurableState();
+        return downgraded ?? pendingItem;
+      }
+      throw err;
+    }
+    return this.outbox.getSteering(req.request_id) ?? pendingItem;
+  }
+
+  private reconcileOutboxAfterSnapshot(openTickets: readonly ApprovalTicket[]): void {
+    const nowMs = this.now();
+    const newlyExpired = this.outbox.purgeExpired(nowMs);
+    const openTicketIds = new Set(openTickets.map((t) => t.ticket_id));
+    const replayable = this.outbox.getReplayable(nowMs);
+    const supersededBanners: Array<{ ticketId: string; message: string }> = [];
+
+    for (const item of replayable) {
+      if (item.kind === "approval") {
+        if (!openTicketIds.has(item.ticket_id)) {
+          const reason =
+            "Ticket was already resolved or closed on desktop while this device was disconnected.";
+          this.outbox.markApprovalSuperseded(item.ticket_id, reason, nowMs);
+          if (!this.approvalLedger.get(item.ticket_id)) {
+            this.approvalLedger.record({
+              ticket_id: item.ticket_id,
+              host_id: item.host_id,
+              outcome: "not_applied",
+              reason,
+              resolved_at: Math.floor(nowMs / 1000),
+              source: "desktop_superseded",
+              mobile_decision_attempted: item.decision,
+              recorded_at_ms: nowMs,
+            });
+          }
+          supersededBanners.push({ ticketId: item.ticket_id, message: reason });
+          continue;
+        }
+        if (this.isConnected()) {
+          this.outbox.markPendingHost("approval", item.ticket_id, nowMs);
+          try {
+            this.sendControlFrame({
+              type: "approval_decide",
+              decision: item.signed,
+            });
+          } catch (err) {
+            if (err instanceof TunnelDisconnectedError) {
+              this.outbox.markAwaitingReconnect("approval", item.ticket_id, this.now());
+            }
+          }
+        }
+      } else if (item.kind === "steering") {
+        if (this.isConnected()) {
+          const pending = this.outbox.markPendingHost(
+            "steering",
+            item.request_id,
+            nowMs,
+          ) as SteeringOutboxItem | undefined;
+          if (pending) {
+            void this.dispatchSteeringConfirm(
+              {
+                request_id: pending.request_id,
+                session_key: pending.session_key,
+                expect_route: pending.expect_route,
+                text: pending.text,
+                confirm_token: pending.confirm_token,
+                signed: pending.signed,
+              },
+              pending,
+            );
+          }
+        }
+      }
+    }
+
+    this.syncDurableState();
+    this.notifyExpiredOutboxItems(newlyExpired);
+    for (const sup of supersededBanners) {
+      this.pushBanner({
+        severity: "warning",
+        kind: "not_applied",
+        title: "Decision Superseded on Desktop",
+        message: sup.message,
+        ticket_id: sup.ticketId,
+      });
+    }
+  }
+
+  private notifyExpiredOutboxItems(items: readonly MutationOutboxItem[]): void {
+    for (const item of items) {
+      if (item.kind === "steering") {
+        this.pushBanner({
+          severity: "warning",
+          kind: "outbox_expired",
+          title: "Signed Steering Expired Before Reconnect",
+          message: `Steering request ${item.request_id} expired before the tunnel reconnected and was not sent.`,
+          session_key: item.session_key,
+        });
+      } else {
+        this.pushBanner({
+          severity: "warning",
+          kind: "outbox_expired",
+          title: "Signed Approval Expired Before Reconnect",
+          message: `Signed approval for ticket ${item.ticket_id} expired before the tunnel reconnected and was not sent.`,
+          ticket_id: item.ticket_id,
+        });
+      }
+    }
+  }
+
+  private rejectPendingPreviews(reason: string): void {
+    const err = new TunnelDisconnectedError(reason, "disconnected");
+    for (const [reqId, pending] of this.pendingPreviewRequests.entries()) {
+      this.clearTimer(pending.timer);
+      this.pendingPreviewRequests.delete(reqId);
+      pending.reject(err);
+    }
+  }
+
+  private isConnected(): boolean {
+    return Boolean(this.tunnel) && this.state.connectionState === "connected";
+  }
+
+  private syncDurableState(): void {
+    this.setState({
+      outbox: this.outbox.list(),
+      approvalResolutions: this.approvalLedger.toRecordMap(),
+    });
   }
 
   private handleRawMessage(raw: string): void {
@@ -595,13 +1081,16 @@ export class ControlPlaneClient {
   private handleRevocationOrDowngrade(reason: string): void {
     this.closedByUser = true;
     this.clearReconnectTimer();
+    this.rejectPendingPreviews(reason);
     this.tunnel?.close(1000, "revoked");
     this.tunnel = null;
+    this.outbox.rejectAllActive(reason, this.now());
     this.setState({
       connectionState: "revoked",
       resyncing: false,
       openTickets: [],
       ptyGrants: {},
+      outbox: this.outbox.list(),
     });
     this.pushBanner({
       severity: "error",
@@ -612,8 +1101,11 @@ export class ControlPlaneClient {
   }
 
   private sendControlFrame(payload: Record<string, unknown>): void {
-    if (!this.tunnel) {
-      return;
+    if (!this.tunnel || this.state.connectionState !== "connected") {
+      throw new TunnelDisconnectedError(
+        `Cannot send control frame "${String(payload.type ?? "unknown")}" while tunnel is ${this.state.connectionState}.`,
+        this.state.connectionState,
+      );
     }
     this.tunnel.sendEncryptedEvent(payload);
   }

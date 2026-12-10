@@ -9,22 +9,59 @@ import { useControlPlane } from "@/state/ControlPlaneContext";
 import { colors, radii, spacing } from "@/theme/tokens";
 
 export default function PairAndDevicesScreen() {
-  const { state, deviceKeys, revokeDevice } = useControlPlane();
+  const { state, deviceKeys, revokeDevice, completePairingEnrollment } = useControlPlane();
   const [permission, requestPermission] = useCameraPermissions();
   const [scannerOpen, setScannerOpen] = useState(false);
   const [manualInput, setManualInput] = useState("");
   const [pendingPair, setPendingPair] = useState<PairingQrPayload | null>(null);
+  const [enrolling, setEnrolling] = useState(false);
+  const [revokingId, setRevokingId] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const handleParsedQr = (raw: string) => {
     setError(null);
+    setStatusMessage(null);
     try {
       const parsed = parsePairingQrPayload(raw);
       setPendingPair(parsed);
       setScannerOpen(false);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const handleCompletePairing = async () => {
+    if (!pendingPair || enrolling) return;
+    setEnrolling(true);
+    setError(null);
+    setStatusMessage(null);
+    try {
+      const enrolled = await completePairingEnrollment(pendingPair);
+      setStatusMessage(
+        `Enrolled device ${enrolled.device_id} with host ${enrolled.host_id} via signed relay REST.`,
+      );
+      setPendingPair(null);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setEnrolling(false);
+    }
+  };
+
+  const handleRevokeDevice = async (deviceId: string) => {
+    setRevokingId(deviceId);
+    setError(null);
+    setStatusMessage(null);
+    try {
+      await revokeDevice(deviceId);
+      setStatusMessage(
+        `Revocation confirmed by relay for ${deviceId}. Waiting for host revocation list update.`,
+      );
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setRevokingId(null);
     }
   };
 
@@ -108,15 +145,15 @@ export default function PairAndDevicesScreen() {
             <Text style={styles.mono}>Host: {pendingPair.host_id}</Text>
             <Text style={styles.mono}>Relay: {pendingPair.relay_url}</Text>
             <Pressable
-              style={styles.confirmBtn}
-              onPress={() => {
-                setStatusMessage(
-                  `Safety code ${pendingPair.safety_code} confirmed for host ${pendingPair.host_id}. DeviceCertificate v2 enrollment queued.`,
-                );
-                setPendingPair(null);
-              }}
+              style={[styles.confirmBtn, enrolling && styles.disabledBtn]}
+              disabled={enrolling}
+              onPress={() => void handleCompletePairing()}
             >
-              <Text style={styles.btnText}>Safety Code Matches — Complete Pairing</Text>
+              <Text style={styles.btnText}>
+                {enrolling
+                  ? "Enrolling with Relay..."
+                  : "Safety Code Matches — Complete Pairing"}
+              </Text>
             </Pressable>
           </View>
         )}
@@ -146,10 +183,13 @@ export default function PairAndDevicesScreen() {
               </View>
               {!device.revoked && (
                 <Pressable
-                  style={styles.revokeBtn}
-                  onPress={() => void revokeDevice(device.device_id)}
+                  style={[styles.revokeBtn, revokingId === device.device_id && styles.disabledBtn]}
+                  disabled={revokingId === device.device_id}
+                  onPress={() => void handleRevokeDevice(device.device_id)}
                 >
-                  <Text style={styles.revokeText}>Revoke</Text>
+                  <Text style={styles.revokeText}>
+                    {revokingId === device.device_id ? "Revoking..." : "Revoke"}
+                  </Text>
                 </Pressable>
               )}
             </View>
@@ -210,6 +250,7 @@ const styles = StyleSheet.create({
     alignItems: "center",
     marginTop: spacing.sm,
   },
+  disabledBtn: { opacity: 0.5 },
   btnText: { color: colors.text, fontWeight: "700", fontSize: 14 },
   cameraWrap: { marginBottom: spacing.sm },
   camera: { height: 220, borderRadius: radii.md, overflow: "hidden" },

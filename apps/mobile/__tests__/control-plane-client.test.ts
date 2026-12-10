@@ -5,6 +5,7 @@ import {
   RECONNECT_MAX_MS,
   RECONNECT_MIN_MS,
   RELAY_CLOSE_REVOKED_OR_DOWNGRADED,
+  TunnelDisconnectedError,
   type EncryptedTunnelSocket,
 } from "../src/client/ControlPlaneClient";
 import {
@@ -202,16 +203,39 @@ describe("ControlPlaneClient state machine", () => {
       probe_gaps: [],
     });
 
-    const preview = await client.previewSteering({
+    const previewPromise = client.previewSteering({
       request_id: "req-agy-1",
       session_key: "agy:repo:1",
       text: "Check failing test",
     });
+    expect(sent).toContainEqual(
+      expect.objectContaining({
+        type: "steering_preview_req",
+        request_id: "req-agy-1",
+        session_key: "agy:repo:1",
+      }),
+    );
+
+    // Host responds with authoritative steering_preview_resp (no local heuristics)
+    client.applyEvent({
+      type: "steering_preview_resp",
+      payload: {
+        request_id: "req-agy-1",
+        session_key: "agy:repo:1",
+        expect_route: "queued_next_turn",
+        delivery_mode: "queued_next_turn",
+        queued_ttl_sec: 7200,
+        warning:
+          "Antigravity has no native idle wake. This message will wait in the mailbox up to 2 hours and alert if it expires.",
+      },
+    });
+
+    const preview = await previewPromise;
     expect(preview.expect_route).toBe("queued_next_turn");
     expect(preview.delivery_mode).toBe("queued_next_turn");
     expect(preview.queued_ttl_sec).toBe(7200);
 
-    const confirm = await client.confirmSteering({
+    const outboxItem = await client.confirmSteering({
       request_id: preview.request_id,
       session_key: preview.session_key,
       expect_route: preview.expect_route,
@@ -229,7 +253,8 @@ describe("ControlPlaneClient state machine", () => {
         sig_p256_der_b64: "MEUCIQDagy==",
       },
     });
-    expect(confirm.status).toBe("queued");
+    // Must stay pending_host until authoritative host steering_confirm_resp arrives
+    expect(outboxItem.status).toBe("pending_host");
     expect(sent).toContainEqual(
       expect.objectContaining({
         type: "steering_confirm_req",
@@ -241,6 +266,22 @@ describe("ControlPlaneClient state machine", () => {
         }),
       }),
     );
+
+    client.applyEvent({
+      type: "steering_confirm_resp",
+      payload: {
+        request_id: "req-agy-1",
+        session_key: "agy:repo:1",
+        status: "queued",
+        route_used: "queued_next_turn",
+        expires_at: 1_700_007_200,
+        reason: "Queued (next turn) — 2h TTL.",
+      },
+    });
+    expect(
+      client.getState().outbox.find((i) => i.kind === "steering" && i.request_id === "req-agy-1")
+        ?.status,
+    ).toBe("host_confirmed");
 
     // Rejects unsigned or mismatched steering confirm (Opus #23 P1)
     await expect(
@@ -437,8 +478,8 @@ describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcemen
     expect(initFrame.stream_id).toBe("mac-studio-1:7");
     expect(initFrame.handshake_init_b64).toBe("noiseInitPayload==");
 
-    // Queued send before handshake completion must NOT emit plaintext JSON
-    client.requestInboxSnapshot();
+    // Send before handshake completion fails closed with TunnelDisconnectedError and never emits plaintext JSON
+    expect(() => client.requestInboxSnapshot()).toThrow(TunnelDisconnectedError);
     await new Promise((r) => setTimeout(r, 10));
     expect(rawSent).toHaveLength(1);
 

@@ -75,14 +75,17 @@ export default function PtyDrawerScreen() {
 
   const grant = state.ptyGrants[decodedKey];
   const deviceId = deviceKeys?.device_id ?? "mobile-pending";
+  const isConnected = state.connectionState === "connected";
 
-  const inputUnlocked = isPtyInputUnlocked({
-    grant,
-    sessionKey: decodedKey,
-    deviceId,
-    biometricAttestedAtMs,
-    nowMs,
-  });
+  const inputUnlocked =
+    isConnected &&
+    isPtyInputUnlocked({
+      grant,
+      sessionKey: decodedKey,
+      deviceId,
+      biometricAttestedAtMs,
+      nowMs,
+    });
 
   // Periodic tick to auto-relock immediately when time-boxed Desktop consent expires
   useEffect(() => {
@@ -131,14 +134,16 @@ export default function PtyDrawerScreen() {
             : "READ-ONLY PTY STREAM (Opus P0-7)"}
         </Text>
         <Text style={styles.bannerBody}>
-          {!grant || remainingSec <= 0
-            ? "Desktop has not granted active time-boxed `pty.input` consent for this session. Grant consent from Waylode Desktop first."
-            : inputUnlocked
-              ? `Audit ID: ${grant.audit_id}. Input auto-relocks on expiry or drawer close.`
-              : `Desktop consent granted (${remainingSec}s remaining). Complete biometric step-up to unlock input.`}
+          {!isConnected
+            ? "Tunnel disconnected. Live PTY input is disabled while offline."
+            : !grant || remainingSec <= 0
+              ? "Desktop has not granted active time-boxed `pty.input` consent for this session. Grant consent from Waylode Desktop first."
+              : inputUnlocked
+                ? `Audit ID: ${grant.audit_id}. Input auto-relocks on expiry or drawer close.`
+                : `Desktop consent granted (${remainingSec}s remaining). Complete biometric step-up to unlock input.`}
         </Text>
 
-        {grant && remainingSec > 0 && !inputUnlocked && (
+        {isConnected && grant && remainingSec > 0 && !inputUnlocked && (
           <Pressable style={styles.unlockBtn} onPress={handleBiometricUnlock}>
             <Text style={styles.unlockBtnText}>Biometric Step-Up to Unlock Input</Text>
           </Pressable>
@@ -165,11 +170,16 @@ export default function PtyDrawerScreen() {
         allowUniversalAccessFromFileURLs={false}
       />
 
-      {/* Native Accessory Bar — strictly disabled when read-only */}
+      {/* Native Accessory Bar — strictly disabled when read-only or disconnected */}
       <PtyAccessoryBar
         enabled={inputUnlocked}
         onSendSequence={(seq) => {
-          sendPtyInput(decodedKey, encodeUtf8ToBase64(seq), biometricAttestedAtMs);
+          setStepUpError(null);
+          try {
+            sendPtyInput(decodedKey, encodeUtf8ToBase64(seq), biometricAttestedAtMs);
+          } catch (err) {
+            setStepUpError(err instanceof Error ? err.message : String(err));
+          }
         }}
       />
     </View>

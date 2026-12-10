@@ -317,11 +317,13 @@ export type ControlPlaneEvent =
     } & ApprovalResolvedEvent)
   | {
       readonly type: "steering_preview_resp";
-      readonly payload: SteeringPreviewResp;
+      readonly payload?: SteeringPreviewResp;
+      readonly resp?: SteeringPreviewResp;
     }
   | {
       readonly type: "steering_confirm_resp";
-      readonly payload: SteeringConfirmResp;
+      readonly payload?: SteeringConfirmResp;
+      readonly resp?: SteeringConfirmResp;
     }
   | {
       readonly type: "steering_expired";
@@ -376,6 +378,7 @@ export interface BannerAlert {
   readonly kind:
     | "not_applied"
     | "steering_expired"
+    | "outbox_expired"
     | "cursor_gap"
     | "revoked"
     | "pty_locked";
