@@ -25,7 +25,15 @@ use std::io::{self, Read, Write};
 /// so its sessions cannot say "waiting on you": it is another protocol's host.
 /// 6 added `SpawnRequest.isolation` (`Option<IsolationSpawnSpec>`) for runtime
 /// isolation postures (`Native` / `Contained` / `Container`).
-pub const PROTOCOL: u32 = 6;
+/// 7 added `Request::Reattach` (single-RPC optional-size delta reattach with
+/// `since_offset`), `HostFrame::Output.end_offset` (monotonic ring byte offset),
+/// and `HostFrame::Reset` (ordered reset fence before full-ring replay).
+pub const PROTOCOL: u32 = 7;
+
+/// Previous host protocol supported for rolling-upgrade fallback so live
+/// sessions held by an older `waylode-ptyd`/`gitpulse-ptyd` daemon are never
+/// stranded during an app upgrade.
+pub const PROTOCOL_V6: u32 = 6;
 
 /// Longest JSON header accepted. A spawn request (argv and environment are
 /// bounded at 128 KiB each by `validate_pty_options`) is the largest a caller
@@ -80,6 +88,19 @@ pub enum Request {
         session: String,
         rows: u16,
         cols: u16,
+    },
+    /// Reattaches a live view after a transient host disconnect in one RPC,
+    /// reusing the PTY's current dimensions when `rows`/`cols` are omitted and
+    /// streaming only unseen delta bytes when `since_offset` is still within
+    /// the ring.
+    Reattach {
+        session: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rows: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cols: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since_offset: Option<u64>,
     },
     AttachTracked {
         run_id: String,
@@ -180,7 +201,17 @@ pub enum HostFrame {
         error: Option<String>,
     },
     /// The payload is output for `session`'s current view.
+    /// `end_offset` is the session ring's monotonic `written` byte offset
+    /// after this chunk (protocol 7+); absent on protocol-6 hosts or
+    /// intermediate replay chunks where query stripping shifted byte counts.
     Output {
+        session: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end_offset: Option<u64>,
+    },
+    /// Ordered reset fence before a full-ring replay (protocol 7+): the view
+    /// must reset its terminal emulator before painting the output that follows.
+    Reset {
         session: String,
     },
     /// `session` will send nothing more; its exit follows.
@@ -520,7 +551,7 @@ mod tests {
     /// named for the protocol.
     #[test]
     fn the_transcript_request_has_a_pinned_shape_and_lives_on_protocol_three() {
-        assert_eq!(PROTOCOL, 6);
+        assert_eq!(PROTOCOL, 7);
         assert_ne!(
             crate::terminal::host::socket_name(PROTOCOL),
             crate::terminal::host::socket_name(3)

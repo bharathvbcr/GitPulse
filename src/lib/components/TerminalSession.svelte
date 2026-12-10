@@ -1793,10 +1793,22 @@
     },
   });
 
+  /**
+   * Post-reset output tokens queued while an ordered `reset()` fence is
+   * draining pre-reset writes and running `term.reset()`, so replay bytes
+   * never interleave with or get wiped by the reset.
+   */
+  let resetInFlight = 0;
+  let deferredPostResetTokens: PaintToken[] = [];
+
   function paintOutput(token: PaintToken) {
     const termNow = term;
     if (!termNow || disposed) {
       acknowledgeOutput(token.sessionId, token.release());
+      return;
+    }
+    if (resetInFlight > 0) {
+      deferredPostResetTokens.push(token);
       return;
     }
     try {
@@ -2282,13 +2294,30 @@
         },
         // The close was acknowledged; its exit event may not come at all.
         closed() { settleHosted("closed", null); },
-        reset() {
+        reset(options) {
           return new Promise<void>((resolve) => {
             if (!term || disposed) { resolve(); return; }
             syncFrames.flush();
             rafWrites.flushSync();
+            syncFrames.reset();
+            resetInFlight += 1;
             term.write("", () => {
-              if (!disposed) { commandDecorations.clear(); commandBlocks.clear(); hasCompletedBlock = false; activeOsc7Path = null; activeCwdSubdir = startDir ?? null; term?.reset(); syncFrames.reset(); warning = null; searchKey = null; }
+              resetInFlight = Math.max(0, resetInFlight - 1);
+              if (!disposed) {
+                commandDecorations.clear();
+                commandBlocks.clear();
+                hasCompletedBlock = false;
+                activeOsc7Path = null;
+                activeCwdSubdir = startDir ?? null;
+                term?.reset();
+                if (!options?.preserveWarning) warning = null;
+                searchKey = null;
+                if (resetInFlight === 0 && deferredPostResetTokens.length > 0) {
+                  const queued = deferredPostResetTokens;
+                  deferredPostResetTokens = [];
+                  for (const token of queued) paintOutput(token);
+                }
+              }
               resolve();
             });
           });
@@ -3330,6 +3359,8 @@
       if (hostedId && !hostedLive) hostedClaude.forget(hostedId);
       syncFrames.discard();
       rafWrites.discard();
+      resetInFlight = 0;
+      deferredPostResetTokens = [];
       for (const owed of credit.releaseAll()) acknowledgeOutput(owed.sessionId, owed.bytes);
       // Before `lifecycle` goes: nothing owed waits for a frame this view
       // will not see, and a failure is still reported against the session.

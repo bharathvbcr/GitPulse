@@ -909,3 +909,44 @@ describe("ptyBus exit ordering", () => {
     expect(handlers.onExit).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("ptyBus ordered reset fence", () => {
+  it("delivers reset strictly before subsequent replay bytes on a live subscription", () => {
+    const transport = fakeTransport();
+    const bus = testBus(transport.listen);
+    const order: string[] = [];
+    bus.subscribe("term-r", {
+      onReset: () => order.push("reset"),
+      onOutput: (b) => order.push(new TextDecoder().decode(b)),
+      onExit: vi.fn(),
+    });
+
+    send(bus, "term-r", "before");
+    playSession(bus, "term-r")("reset");
+    send(bus, "term-r", "after");
+
+    expect(order).toEqual(["before", "reset", "after"]);
+  });
+
+  it("preserves reset order across early pre-bind and pending pre-subscribe buffers", () => {
+    const transport = fakeTransport();
+    const bus = testBus(transport.listen);
+    const out = bus.openOutput();
+    const push = channelPush(bus);
+
+    // Arrive before bind() and subscribe()
+    push("reset");
+    push(encoder.encode("full-ring").buffer as ArrayBuffer);
+    out.bind("term-early");
+
+    const order: string[] = [];
+    bus.subscribe("term-early", {
+      onReset: () => order.push("reset"),
+      onOutput: (b) => order.push(new TextDecoder().decode(b)),
+      onExit: vi.fn(),
+    });
+
+    expect(order).toEqual(["reset", "full-ring"]);
+  });
+});
+

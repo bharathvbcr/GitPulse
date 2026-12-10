@@ -15,6 +15,7 @@
 
 use super::proto::{
     self, Envelope, Hello, HostFrame, Request, Retired, SpawnReply, WireEnded, PROTOCOL,
+    PROTOCOL_V6,
 };
 use crate::terminal::executor::Executor;
 use crate::terminal::sink::OutputSlot;
@@ -144,6 +145,8 @@ struct Connection {
     closed: AtomicBool,
     /// The host's pid, from its hello; 0 until it has answered.
     host_pid: std::sync::atomic::AtomicU32,
+    /// The negotiated protocol version, from its hello; 0 until answered.
+    protocol: std::sync::atomic::AtomicU32,
     /// Frames the reader has queued for delivery, and how many the delivery
     /// thread has finished. A reply is resolved on the reader, so a call
     /// whose answer must not overtake what the host sent before it (an
@@ -178,6 +181,7 @@ impl Connection {
             pending: Mutex::default(),
             closed: AtomicBool::new(false),
             host_pid: std::sync::atomic::AtomicU32::new(0),
+            protocol: std::sync::atomic::AtomicU32::new(0),
             queued: AtomicU64::new(0),
             delivered: Mutex::new(0),
             caught_up: std::sync::Condvar::new(),
@@ -349,6 +353,10 @@ impl Connection {
     fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
     }
+
+    fn protocol(&self) -> u32 {
+        self.protocol.load(Ordering::Acquire)
+    }
 }
 
 /// A session the host holds, as this app knows it.
@@ -366,6 +374,10 @@ struct Proxy {
     failing: Arc<AtomicBool>,
     /// The host's end marker has been passed to the view.
     end_sent: bool,
+    /// Last monotonic `Ring::written` byte offset successfully delivered to
+    /// this proxy's view (protocol 7+). Cleared on delivery failure or fresh
+    /// attach so continuity is never assumed after a gap.
+    last_offset: Option<u64>,
     /// This session's keystrokes and resizes, in order, one at a time — the
     /// app's own lanes, as in-process: a full queue is refused at once, and a
     /// call dropped before its turn is skipped rather than sent.
@@ -391,6 +403,7 @@ impl Proxy {
             deferred_exit: None,
             failing: Arc::default(),
             end_sent: false,
+            last_offset: None,
             input,
             geometry,
         }
@@ -864,10 +877,11 @@ impl HostClient {
         }
         // Before the request: output, and even the exit of a program that
         // ends at once, can arrive before the reply.
-        lock(&self.inner.proxies).insert(
-            session.clone(),
-            Proxy::new(output, observer.clone(), request.run_id.clone(), true, true),
-        );
+        let mut proxy = Proxy::new(output, observer.clone(), request.run_id.clone(), true, true);
+        if conn.protocol() >= PROTOCOL {
+            proxy.last_offset = Some(0);
+        }
+        lock(&self.inner.proxies).insert(session.clone(), proxy);
         lock(&self.inner.vouched)
             .starting
             .insert(session.clone(), Instant::now());
@@ -1204,6 +1218,7 @@ impl HostClient {
                 return Err("This terminal is already shown in a tab.".into());
             }
             proxy.viewed = true;
+            proxy.last_offset = None;
             proxy.output.clone()
         };
         let previous = slot.current();
@@ -1501,7 +1516,12 @@ impl Inner {
         self.unavailable.is_none()
             && !self.leaving.load(Ordering::Acquire)
             && (self.current().is_some()
-                || self.config.dir.join(super::socket_name(PROTOCOL)).exists())
+                || self.config.dir.join(super::socket_name(PROTOCOL)).exists()
+                || self
+                    .config
+                    .dir
+                    .join(super::socket_name(PROTOCOL_V6))
+                    .exists())
     }
 
     fn connect(self: &Arc<Self>, retry: bool) -> Result<Arc<Connection>, String> {
@@ -1519,6 +1539,7 @@ impl Inner {
             return Ok(conn);
         }
         let socket = self.config.dir.join(super::socket_name(PROTOCOL));
+        let mut target_protocol = PROTOCOL;
         let stream = match UnixStream::connect(&socket) {
             Ok(stream) => stream,
             Err(error)
@@ -1527,9 +1548,47 @@ impl Inner {
                     std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
                 ) =>
             {
-                self.start_host()
-                    .inspect_err(|trouble| self.note_trouble(trouble.clone()))?;
-                self.wait_for_socket(&socket)?
+                // Rolling-upgrade check: if a protocol-6 daemon is still running
+                // with active sessions, attach to it in v6 compatibility mode so
+                // live terminals are never stranded across an app upgrade. If it
+                // is idle (0 sessions), retire it and start the protocol-7 host.
+                let v6_socket = self.config.dir.join(super::socket_name(PROTOCOL_V6));
+                let fallback_v6 = match probe(
+                    &v6_socket,
+                    Request::Hello {
+                        protocol: PROTOCOL_V6,
+                        build: crate::updates::CURRENT_VERSION.to_owned(),
+                    },
+                )
+                .and_then(|value| serde_json::from_value::<Hello>(value).map_err(|e| e.to_string()))
+                {
+                    Ok(hello) if hello.sessions > 0 => {
+                        UnixStream::connect(&v6_socket).ok().map(|s| (s, hello))
+                    }
+                    Ok(_) => {
+                        if try_retire_idle_socket(&v6_socket) {
+                            wait_for_socket_gone(&v6_socket);
+                        }
+                        None
+                    }
+                    Err(_) => None,
+                };
+                if let Some((v6_stream, v6_hello)) = fallback_v6 {
+                    target_protocol = PROTOCOL_V6;
+                    self.note_trouble(format!(
+                        "The terminal host from Waylode {} (pid {}, protocol {}) is still running {} active session(s); this app is {} (protocol {PROTOCOL}). Live sessions stay attached in compatibility mode and will upgrade once those sessions end.",
+                        v6_hello.build,
+                        v6_hello.pid,
+                        v6_hello.protocol,
+                        v6_hello.sessions,
+                        crate::updates::CURRENT_VERSION
+                    ));
+                    v6_stream
+                } else {
+                    self.start_host()
+                        .inspect_err(|trouble| self.note_trouble(trouble.clone()))?;
+                    self.wait_for_socket(&socket)?
+                }
             }
             Err(error) => {
                 let trouble = format!(
@@ -1540,12 +1599,12 @@ impl Inner {
                 return Err(trouble);
             }
         };
-        let (mut conn, hello) = self.open_with_hello(stream)?;
+        let (mut conn, hello) = self.open_with_hello_protocol(stream, target_protocol)?;
         // On a same-protocol app upgrade, an idle host from an older build is
         // retired and replaced immediately so patched daemon binaries take
         // effect without waiting for a reboot; one holding live sessions stays
         // up so no terminal is killed, and surfaces a non-fatal notice.
-        if hello.build != crate::updates::CURRENT_VERSION {
+        if target_protocol == PROTOCOL && hello.build != crate::updates::CURRENT_VERSION {
             if hello.sessions == 0 {
                 let stale_build = hello.build.clone();
                 let stale_pid = hello.pid;
@@ -1560,13 +1619,13 @@ impl Inner {
                     self.start_host()
                         .inspect_err(|trouble| self.note_trouble(trouble.clone()))?;
                     let fresh_stream = self.wait_for_socket(&socket)?;
-                    conn = self.open_with_hello(fresh_stream)?.0;
+                    conn = self.open_with_hello_protocol(fresh_stream, PROTOCOL)?.0;
                 } else {
                     // Could not retire (e.g. a session started meanwhile, or the
                     // idle host exited on its own between close and retire).
                     match UnixStream::connect(&socket) {
                         Ok(retry_stream) => {
-                            conn = self.open_with_hello(retry_stream)?.0;
+                            conn = self.open_with_hello_protocol(retry_stream, PROTOCOL)?.0;
                         }
                         Err(error)
                             if matches!(
@@ -1578,7 +1637,7 @@ impl Inner {
                             self.start_host()
                                 .inspect_err(|trouble| self.note_trouble(trouble.clone()))?;
                             let fresh_stream = self.wait_for_socket(&socket)?;
-                            conn = self.open_with_hello(fresh_stream)?.0;
+                            conn = self.open_with_hello_protocol(fresh_stream, PROTOCOL)?.0;
                         }
                         Err(error) => {
                             let trouble = format!(
@@ -1635,7 +1694,7 @@ impl Inner {
             }
             return Err(trouble);
         }
-        self.probe_other_protocols();
+        self.probe_other_protocols_for(conn.protocol());
         if let Some(events) = self.events() {
             events.host_adopted();
         }
@@ -1648,18 +1707,19 @@ impl Inner {
     /// is on its way out: this waits, bounded, for its socket to go, starts
     /// another host and introduces itself there once, without recording
     /// trouble for a refusal that was never about this app.
-    fn open_with_hello(
+    fn open_with_hello_protocol(
         self: &Arc<Self>,
         stream: UnixStream,
+        expected_protocol: u32,
     ) -> Result<(Arc<Connection>, Hello), String> {
-        let result = match self.hello_on(stream) {
+        let result = match self.hello_on(stream, expected_protocol) {
             Err(HelloFailure::Retiring) => {
                 let socket = self.config.dir.join(super::socket_name(PROTOCOL));
                 wait_for_socket_gone(&socket);
                 self.start_host()
                     .inspect_err(|trouble| self.note_trouble(trouble.clone()))?;
                 let fresh = self.wait_for_socket(&socket)?;
-                self.hello_on(fresh)
+                self.hello_on(fresh, PROTOCOL)
             }
             other => other,
         };
@@ -1670,10 +1730,11 @@ impl Inner {
         })
     }
 
-    /// One attempt at [`Self::open_with_hello`]: no trouble is recorded here.
+    /// One attempt at [`Self::open_with_hello_protocol`]: no trouble is recorded here.
     fn hello_on(
         self: &Arc<Self>,
         stream: UnixStream,
+        expected_protocol: u32,
     ) -> Result<(Arc<Connection>, Hello), HelloFailure> {
         stream
             .set_write_timeout(Some(super::server::WRITE_DEADLINE))
@@ -1710,7 +1771,7 @@ impl Inner {
         let hello = conn
             .call(
                 Request::Hello {
-                    protocol: PROTOCOL,
+                    protocol: expected_protocol,
                     build: crate::updates::CURRENT_VERSION.to_owned(),
                 },
                 &[],
@@ -1728,17 +1789,18 @@ impl Inner {
                 });
             }
         };
-        if hello.protocol != PROTOCOL {
+        if hello.protocol != expected_protocol {
             conn.close();
             let trouble = format!(
-                "The terminal host (pid {}, build {}) speaks protocol {}, and this app speaks {PROTOCOL}; it was not used.",
+                "The terminal host (pid {}, build {}) speaks protocol {}, and this app requested {expected_protocol}; it was not used.",
                 hello.pid, hello.build, hello.protocol
             );
             return Err(HelloFailure::Trouble(trouble));
         }
         conn.host_pid.store(hello.pid, Ordering::Release);
+        conn.protocol.store(hello.protocol, Ordering::Release);
         if hello.build != crate::updates::CURRENT_VERSION {
-            log::info!(target: "terminal", "terminal host build {} (pid {}) serves app build {}", hello.build, hello.pid, crate::updates::CURRENT_VERSION);
+            log::info!(target: "terminal", "terminal host build {} (pid {}, protocol {}) serves app build {}", hello.build, hello.pid, hello.protocol, crate::updates::CURRENT_VERSION);
         }
         Ok((conn, hello))
     }
@@ -1758,9 +1820,9 @@ impl Inner {
             for listing in &listed {
                 match proxies.get_mut(&listing.id) {
                     // A view here still shows it: the connection was lost and
-                    // the host detached it. It is taken over again below.
+                    // the host detached it. Keep `proxy.viewed = true` so a
+                    // transient reattach failure remains eligible for retry.
                     Some(proxy) if proxy.viewed && listing.detached && !listing.ending => {
-                        proxy.viewed = false;
                         reattach.push(listing.id.clone());
                     }
                     Some(_) => {}
@@ -1932,8 +1994,40 @@ impl Inner {
     }
 
     /// Shows a session again in the view that showed it before the connection
-    /// was lost: the host replays its ring into that view.
+    /// was lost. On protocol 7+, sends a single atomic `Request::Reattach`
+    /// carrying the last delivered byte offset so brief disconnects stream only
+    /// unseen delta bytes without resetting xterm or `vt100::Parser`; when the
+    /// ring wrapped, the host sends an ordered `HostFrame::Reset` fence ahead
+    /// of the full-ring replay. On protocol-6 fallback hosts, falls back to
+    /// `Request::Size` + local reset + `Request::Attach`.
     fn reattach(&self, conn: &Arc<Connection>, session: &str) {
+        if conn.protocol() >= PROTOCOL {
+            let since_offset = lock(&self.proxies).get(session).and_then(|p| p.last_offset);
+            if let Err(error) = conn.call_in_order(
+                Request::Reattach {
+                    session: session.to_owned(),
+                    rows: None,
+                    cols: None,
+                    since_offset,
+                },
+                &[],
+                CALL_DEADLINE,
+            ) {
+                log::warn!(target: "terminal", "a terminal could not be shown again after the host reconnected: {error}");
+                if let Some(events) = self.events() {
+                    events.loss(TerminalLossPayload {
+                        id: session.to_owned(),
+                        message: format!(
+                            "The terminal host could not reattach this tab after reconnecting: {error}"
+                        ),
+                    });
+                }
+            }
+            return;
+        }
+
+        // Protocol-6 fallback: daemon does not support `Request::Reattach` or
+        // `HostFrame::Reset`.
         let size = conn
             .call(
                 Request::Size {
@@ -1947,11 +2041,19 @@ impl Inner {
             Ok(size) => size,
             Err(error) => {
                 log::warn!(target: "terminal", "a terminal could not be shown again after the host reconnected: {error}");
+                if let Some(events) = self.events() {
+                    events.loss(TerminalLossPayload {
+                        id: session.to_owned(),
+                        message: format!(
+                            "The terminal host could not reattach this tab after reconnecting: {error}"
+                        ),
+                    });
+                }
                 return;
             }
         };
-        if let Some(proxy) = lock(&self.proxies).get_mut(session) {
-            proxy.viewed = true;
+        if let Some(slot) = lock(&self.proxies).get(session).map(|p| p.output.clone()) {
+            let _ = slot.current().reset(session);
         }
         if let Some(events) = self.events() {
             events.loss(TerminalLossPayload {
@@ -1961,7 +2063,7 @@ impl Inner {
         }
         self.orchestration
             .reset_parser_for_attach_replay(session, rows, cols);
-        if let Err(error) = conn.call(
+        if let Err(error) = conn.call_in_order(
             Request::Attach {
                 session: session.to_owned(),
                 rows,
@@ -1971,8 +2073,13 @@ impl Inner {
             CALL_DEADLINE,
         ) {
             log::warn!(target: "terminal", "a terminal could not be shown again after the host reconnected: {error}");
-            if let Some(proxy) = lock(&self.proxies).get_mut(session) {
-                proxy.viewed = false;
+            if let Some(events) = self.events() {
+                events.loss(TerminalLossPayload {
+                    id: session.to_owned(),
+                    message: format!(
+                        "The terminal host could not reattach this tab after reconnecting: {error}"
+                    ),
+                });
             }
         }
     }
@@ -2103,7 +2210,7 @@ impl Inner {
         }
     }
 
-    fn output(&self, conn: &Connection, session: &str, bytes: &[u8]) {
+    fn output(&self, conn: &Connection, session: &str, bytes: &[u8], end_offset: Option<u64>) {
         self.orchestration.observe_output_from_host(session, bytes);
         let target = lock(&self.proxies)
             .get(session)
@@ -2114,7 +2221,7 @@ impl Inner {
             Some((slot, failing)) => {
                 let sink = slot.current();
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    sink.bytes(session, bytes)
+                    sink.bytes_at(session, bytes, end_offset)
                 })) {
                     Ok(Ok(())) => {
                         failing.store(false, Ordering::Release);
@@ -2156,6 +2263,18 @@ impl Inner {
             }
             None => false,
         };
+        if target.is_some() {
+            let mut proxies = lock(&self.proxies);
+            if let Some(proxy) = proxies.get_mut(session) {
+                if delivered {
+                    if let Some(offset) = end_offset {
+                        proxy.last_offset = Some(offset);
+                    }
+                } else {
+                    proxy.last_offset = None;
+                }
+            }
+        }
         // The host's reader leaves a hosted session's cursor-position requests
         // to this app (its link is `relayed_to_views`), and each arrives whole
         // in one frame (`cursor_query::RequestCut`). A request no view here
@@ -2190,7 +2309,11 @@ impl Inner {
     /// One frame a session sent, on the delivery thread, in the order sent.
     fn deliver(self: &Arc<Self>, conn: &Connection, frame: HostFrame, payload: &[u8]) {
         match frame {
-            HostFrame::Output { session } => self.output(conn, &session, payload),
+            HostFrame::Output {
+                session,
+                end_offset,
+            } => self.output(conn, &session, payload, end_offset),
+            HostFrame::Reset { session } => self.reset(&session),
             HostFrame::End { session } => self.end(&session),
             HostFrame::Loss { loss } => {
                 if let Some(events) = self.events() {
@@ -2220,6 +2343,16 @@ impl Inner {
             }
             HostFrame::Reply { id, .. } => {
                 log::warn!(target: "terminal", "reply {id} reached delivery; it is answered on the reader");
+            }
+        }
+    }
+
+    fn reset(&self, session: &str) {
+        self.orchestration.reset_parser_for_reset_fence(session);
+        let slot = lock(&self.proxies).get(session).map(|p| p.output.clone());
+        if let Some(slot) = slot {
+            if let Err(error) = slot.current().reset(session) {
+                log::warn!(target: "terminal", "could not send reset fence to terminal view: {error}");
             }
         }
     }
@@ -2446,14 +2579,8 @@ impl Inner {
     /// sessions is asked to go; one with sessions is left running, reported in
     /// `trouble()` (this version cannot attach to them), and recorded for
     /// `legacy_hosts()` with whatever the frozen dialect for its protocol could
-    /// list of what it holds.
-    fn probe_other_protocols(&self) {
-        self.probe_other_protocols_for(PROTOCOL);
-    }
-
-    /// `probe_other_protocols` for an app that speaks `current`: the protocol
-    /// is a parameter so a test can be the app of a later protocol without
-    /// this build bumping its own.
+    /// list of what it holds. `current` is the protocol the active connection
+    /// speaks (or a test's simulated protocol).
     fn probe_other_protocols_for(&self, current: u32) {
         let legacy_dir = if super::default_dir().as_ref() == Some(&self.config.dir) {
             super::legacy_dir().filter(|dir| *dir != self.config.dir)

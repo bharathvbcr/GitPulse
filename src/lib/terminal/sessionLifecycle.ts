@@ -44,7 +44,7 @@ export interface SessionHooks {
    */
   output(bytes: Uint8Array, id: string, replay?: boolean): void;
   exit(event: TerminalExitEvent): void;
-  reset(): void | Promise<void>;
+  reset(options?: { preserveWarning?: boolean }): void | Promise<void>;
   warning(message: string): void;
   /**
    * Typed input is queued behind a send the backend has not answered yet. Called
@@ -401,6 +401,12 @@ export function createSessionLifecycle(options: {
           if (id !== spawned.id) return;
           if (replaying) hooks.output(bytes, spawned.id, true);
           else hooks.output(bytes, spawned.id);
+        },
+        // Ordered reset fence sent ahead of a full-ring replay when offset
+        // continuity broke (e.g. ring wrapped while detached).
+        onReset() {
+          if (id !== spawned.id || disposed) return;
+          void hooks.reset({ preserveWarning: true });
         },
         // A lost chunk is not a dead shell. The notice stays up, and the
         // keyboard stays up, until the process itself exits.

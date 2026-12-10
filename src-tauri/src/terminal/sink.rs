@@ -37,10 +37,31 @@ pub type OutputChannel = Channel<InvokeResponseBody>;
 /// byte has arrived, so it can hold the exit until then.
 pub const END_OF_OUTPUT: &str = "\"end\"";
 
+/// The ordered control marker a channel carries before a full-ring replay
+/// whenever offset continuity broke (e.g. the ring wrapped while detached).
+/// Because it rides the same per-session channel as raw output bytes, the
+/// page resets xterm strictly before painting the replayed bytes that follow.
+pub const RESET_OUTPUT: &str = "\"reset\"";
+
+/// Frames emitted by an [`OutputSink`] for host transport (`host::server`).
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) enum HostSinkFrame<'a> {
+    Bytes {
+        data: &'a [u8],
+        end_offset: Option<u64>,
+    },
+    Reset,
+    End,
+}
+
 type SendFn = dyn Fn(&str, Frame<'_>) -> Result<(), String> + Send + Sync;
 
 enum Frame<'a> {
-    Bytes(&'a [u8]),
+    Bytes {
+        data: &'a [u8],
+        end_offset: Option<u64>,
+    },
+    Reset,
     End,
 }
 
@@ -63,7 +84,8 @@ impl OutputSink {
         Self {
             send: Arc::new(move |_, frame| {
                 let body = match frame {
-                    Frame::Bytes(data) => InvokeResponseBody::Raw(data.to_vec()),
+                    Frame::Bytes { data, .. } => InvokeResponseBody::Raw(data.to_vec()),
+                    Frame::Reset => InvokeResponseBody::Json(RESET_OUTPUT.into()),
                     Frame::End => InvokeResponseBody::Json(END_OF_OUTPUT.into()),
                 };
                 channel.send(body).map_err(|error| error.to_string())
@@ -82,7 +104,7 @@ impl OutputSink {
         let app = app.clone();
         Self {
             send: Arc::new(move |id, frame| match frame {
-                Frame::Bytes(data) => app
+                Frame::Bytes { data, .. } => app
                     .emit(
                         "terminal-output",
                         TerminalOutputPayload {
@@ -92,25 +114,43 @@ impl OutputSink {
                         },
                     )
                     .map_err(|error| error.to_string()),
-                Frame::End => Ok(()),
+                Frame::Reset | Frame::End => Ok(()),
             }),
             answers_queries: false,
         }
     }
 
     /// A sink over any transport: `send(session, Some(bytes))` for output and
-    /// `send(session, None)` for the end marker. The terminal host's sink,
-    /// which frames output to whichever app is connected, and the orchestrator's
-    /// discard sink, which Windows builds too. Nothing behind it answers the
-    /// program's queries unless [`relayed_to_views`](Self::relayed_to_views)
-    /// says so.
+    /// `send(session, None)` for the end marker. The orchestrator's discard
+    /// sink, which Windows builds too, and unit tests. Nothing behind it
+    /// answers the program's queries unless
+    /// [`relayed_to_views`](Self::relayed_to_views) says so.
     pub(crate) fn from_fn(
         send: impl Fn(&str, Option<&[u8]>) -> Result<(), String> + Send + Sync + 'static,
     ) -> Self {
         Self {
             send: Arc::new(move |id, frame| match frame {
-                Frame::Bytes(data) => send(id, Some(data)),
+                Frame::Bytes { data, .. } => send(id, Some(data)),
+                Frame::Reset => Ok(()),
                 Frame::End => send(id, None),
+            }),
+            answers_queries: false,
+        }
+    }
+
+    /// A sink over the terminal host socket transport, preserving `end_offset`
+    /// metadata and ordered `Reset` fences alongside output bytes and `End`.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn from_host_fn(
+        send: impl Fn(&str, HostSinkFrame<'_>) -> Result<(), String> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            send: Arc::new(move |id, frame| match frame {
+                Frame::Bytes { data, end_offset } => {
+                    send(id, HostSinkFrame::Bytes { data, end_offset })
+                }
+                Frame::Reset => send(id, HostSinkFrame::Reset),
+                Frame::End => send(id, HostSinkFrame::End),
             }),
             answers_queries: false,
         }
@@ -131,8 +171,24 @@ impl OutputSink {
 
     /// Delivers `data`, one message. `Err` is the transport's: the page is gone
     /// or its event loop refused, which the reader answers by shedding.
+    #[cfg(test)]
     pub(super) fn bytes(&self, session_id: &str, data: &[u8]) -> Result<(), String> {
-        (self.send)(session_id, Frame::Bytes(data))
+        self.bytes_at(session_id, data, None)
+    }
+
+    /// Delivers `data` tagged with the ring's monotonic `end_offset`.
+    pub(super) fn bytes_at(
+        &self,
+        session_id: &str,
+        data: &[u8],
+        end_offset: Option<u64>,
+    ) -> Result<(), String> {
+        (self.send)(session_id, Frame::Bytes { data, end_offset })
+    }
+
+    /// Emits an ordered reset fence ahead of a full-ring replay.
+    pub(super) fn reset(&self, session_id: &str) -> Result<(), String> {
+        (self.send)(session_id, Frame::Reset)
     }
 
     /// Says the session will send nothing more.
@@ -215,5 +271,26 @@ mod tests {
     fn a_failing_channel_reports_instead_of_pretending_to_have_delivered() {
         let sink = OutputSink::channel(Channel::new(|_| Err(tauri::Error::WebviewNotFound)));
         assert!(sink.bytes("s", b"x").is_err());
+    }
+
+    #[test]
+    fn a_channel_carries_ordered_reset_marker_before_replay_bytes() {
+        let (sink, log) = recording();
+        sink.reset("term-1").unwrap();
+        sink.bytes_at("term-1", b"fresh-ring", Some(42)).unwrap();
+        let log = log.lock().unwrap();
+        assert_eq!(log.len(), 2);
+        match &log[0] {
+            InvokeResponseBody::Json(json) => assert_eq!(json, RESET_OUTPUT),
+            other => panic!("first message was not reset marker: {other:?}"),
+        }
+        assert_eq!(
+            serde_json::from_str::<String>(RESET_OUTPUT).unwrap(),
+            "reset"
+        );
+        match &log[1] {
+            InvokeResponseBody::Raw(bytes) => assert_eq!(bytes, b"fresh-ring"),
+            other => panic!("second message was not raw replay bytes: {other:?}"),
+        }
     }
 }
