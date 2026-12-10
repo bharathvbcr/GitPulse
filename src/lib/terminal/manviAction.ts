@@ -1,6 +1,15 @@
 import { invoke } from "../ipc/invoke";
 import { harnessStore } from "../stores/harnessStore";
 import { runPassed, type TerminalRunResult } from "./runResult";
+export {
+  COVERAGE_PTY_TIMEOUT_SECS,
+  DEFAULT_COVERAGE_PTY_COLS,
+  DEFAULT_COVERAGE_PTY_ROWS,
+  startCoveragePtyAction,
+  type CoveragePtyActionRequest,
+  type CoveragePtyDeps,
+  type CoveragePtySessionHandle,
+} from "./coveragePty";
 
 /**
  * The backend's own limit for one Manvi action, in seconds (it clamps the

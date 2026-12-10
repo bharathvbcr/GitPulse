@@ -60,6 +60,7 @@ export const TERMINAL_TS_SOURCE = path.join(REPO_ROOT, "src", "lib", "terminal",
 export const TERMINAL_STRUCTS = Object.freeze([
   "TerminalRunResult",
   "TerminalSpawned",
+  "CoveragePtyStarted",
   "TerminalExitPayload",
   "TerminalContext",
   "TerminalListing",

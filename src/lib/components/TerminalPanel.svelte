@@ -15,7 +15,7 @@
   import { loadAgentDefaults } from "../stores/agentDefaultsStore";
   import type { PermissionMode } from "../terminal/agentDefaults";
   import type { FocusOutcome } from "../terminal/sessionFocus";
-  import { claimedFileOpen, claimedReference, isPromptLauncher, terminalLaunchRequests } from "../terminal/launchRequests";
+  import { claimedAttach, claimedFileOpen, claimedReference, isPromptLauncher, terminalLaunchRequests } from "../terminal/launchRequests";
   import {
     forgetRecipients,
     pickRecipient,
@@ -3017,6 +3017,28 @@
       if (claimed.launcher === "reference") {
         const reference = claimedReference(claimed);
         claimed.complete(reference ? sendReferenceToAgent(reference.text, reference.checkout || undefined) : "There is nothing to send.");
+        return;
+      }
+      if (claimed.launcher === "attach") {
+        const attach = claimedAttach(claimed);
+        if (!attach) {
+          claimed.complete("An attach request needs a session id");
+          return;
+        }
+        const result = openAttachedChildTab(tabState, {
+          sessionId: attach.sessionId,
+          launcher: "shell",
+          title: attach.name ?? "Coverage",
+          focus: true,
+        });
+        if (!result.id) {
+          claimed.complete(capacityTitleFor("shell"));
+          return;
+        }
+        tabState = result.state;
+        selectTab(result.id);
+        void tick().then(() => revealTab(result.id!));
+        claimed.complete(undefined);
         return;
       }
       if (claimed.launcher === "browser") {

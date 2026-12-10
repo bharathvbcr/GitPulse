@@ -2,6 +2,7 @@ import { formatCoveragePercent } from "./format";
 import { coverageCommandsAreCumulative } from "./scripts";
 import { observedTotal } from "../scan/limits";
 import { boundAgentPrompt, clipUtf8, safeText } from "../terminal/agentPromptText";
+import { stripAnsi } from "../terminal/runResult";
 import type {
   CoverageArtifact,
   CoverageFamilyStatus,
@@ -576,7 +577,7 @@ export function classifyCoverageFailure(
   command: unknown,
   detail: unknown,
 ): CoverageFailureCause | null {
-  const output = typeof detail === "string" ? detail : "";
+  const output = typeof detail === "string" ? stripAnsi(detail) : "";
   if (!output.trim()) return null;
   if (GO_MISSING_MODULE.test(output)) {
     return { kind: "go_missing_module" };

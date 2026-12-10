@@ -698,6 +698,89 @@ pub async fn cmd_manvi_run_action(
     .await
 }
 
+/// Starts an allowlist-gated, fixed-argv coverage command inside a managed PTY
+/// session tagged with `launcher: "coverage"` and a `run_id`, streaming live
+/// ANSI output over `on_output` (`OutputSink::channel`) and enforcing the
+/// requested timeout (default 900s) inside the managed PTY host.
+#[tauri::command(async)]
+#[allow(clippy::too_many_arguments)]
+pub async fn cmd_coverage_pty_start(
+    app: AppHandle,
+    state: State<'_, crate::terminal::TerminalSessions>,
+    repo_path: String,
+    args: Vec<String>,
+    action_kind: crate::terminal::ManviActionKind,
+    rows: u16,
+    cols: u16,
+    timeout_secs: Option<u64>,
+    on_output: crate::terminal::OutputChannel,
+) -> Result<crate::terminal::CoveragePtyStarted, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || {
+        crate::terminal::spawn_coverage_session(
+            &app,
+            &state,
+            &repo_path,
+            &args,
+            action_kind,
+            rows,
+            cols,
+            timeout_secs,
+            crate::terminal::OutputSink::channel(on_output),
+        )
+    })
+    .await
+}
+
+/// Attaches a view to a live managed coverage PTY session via
+/// `OutputSink::channel`, replaying its bounded output ring buffer.
+#[tauri::command(async)]
+pub async fn cmd_coverage_pty_attach(
+    state: State<'_, crate::terminal::TerminalSessions>,
+    session_id: String,
+    rows: u16,
+    cols: u16,
+    on_output: crate::terminal::OutputChannel,
+) -> Result<crate::terminal::TerminalSpawned, String> {
+    crate::terminal::control_async(&state, "coverage_pty_attach", move |state| {
+        crate::terminal::attach_coverage_session(
+            state,
+            &session_id,
+            rows,
+            cols,
+            crate::terminal::OutputSink::channel(on_output),
+        )
+    })
+    .await
+}
+
+/// Stops an active coverage PTY session, terminating and reaping its child
+/// process group, and returns a `TerminalRunResult` preserving the captured
+/// bounded output tail.
+#[tauri::command(async)]
+pub async fn cmd_coverage_pty_stop(
+    state: State<'_, crate::terminal::TerminalSessions>,
+    session_id: String,
+) -> Result<crate::terminal::TerminalRunResult, String> {
+    crate::terminal::control_async(&state, "coverage_pty_stop", move |state| {
+        crate::terminal::stop_coverage_session(state, &session_id)
+    })
+    .await
+}
+
+/// Finalizes a coverage PTY session after completion, cancellation, or timeout
+/// and returns its `TerminalRunResult` built from the bounded output buffer.
+#[tauri::command(async)]
+pub async fn cmd_coverage_pty_finish(
+    state: State<'_, crate::terminal::TerminalSessions>,
+    session_id: String,
+) -> Result<crate::terminal::TerminalRunResult, String> {
+    crate::terminal::control_async(&state, "coverage_pty_finish", move |state| {
+        crate::terminal::finish_coverage_session(state, &session_id)
+    })
+    .await
+}
+
 /// Decodes a base64 PNG pasted from the user's clipboard into an owner-only
 /// (`0600`) scratch file so multimodal terminal agents (`claude`, `agy`, `codex`)
 /// can inspect it via `@path`.

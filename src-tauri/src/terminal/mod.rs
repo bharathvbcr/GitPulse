@@ -13,6 +13,7 @@ use crate::harness::{guard_command, PolicyVerdict};
 use crate::ipc_error::CommandError;
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 pub mod console_context;
+mod coverage_pty;
 mod cursor_query;
 pub mod events;
 mod executor;
@@ -41,6 +42,11 @@ mod sink;
 #[cfg(unix)]
 mod sync_scan;
 mod transcript;
+#[cfg(feature = "gui")]
+pub use coverage_pty::spawn_coverage_session;
+pub use coverage_pty::{
+    attach_coverage_session, finish_coverage_session, stop_coverage_session, COVERAGE_LAUNCHER,
+};
 #[cfg(feature = "gui")]
 pub use events::AppEvents;
 pub use events::{SessionEnded, SessionEvents};
@@ -224,6 +230,18 @@ pub struct TerminalSpawned {
     /// Kept on the session entry, so a later attach hands back the same one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isolation: Option<crate::isolation::policy::EffectiveIsolation>,
+}
+
+/// Spawn acknowledgement for an allowlist-gated coverage PTY session.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoveragePtyStarted {
+    pub id: String,
+    pub run_id: String,
+    pub shell: String,
+    pub cwd: String,
+    pub command: String,
+    pub gated: bool,
+    pub policy: Option<PolicyVerdict>,
 }
 
 /// Bytes one output message may carry, and reserve. The renderer refuses a
@@ -1221,6 +1239,8 @@ pub struct TerminalSessions {
     pub(crate) orchestration: Arc<orchestrate::OrchestrationRegistry>,
     /// Durable per-tab recovery ledger (`session_ledger`).
     pub(crate) session_ledger: Arc<session_ledger::SessionLedger>,
+    /// Active and recently completed managed coverage PTY runs.
+    pub(crate) coverage_runs: Arc<coverage_pty::CoverageRunRegistry>,
     /// Direct handle to the backing unit-test engine when constructed with `Default`
     /// in unit tests, so white-box tests can inspect/poison internal engine state.
     #[cfg(test)]
@@ -1240,6 +1260,8 @@ pub struct TerminalSessions {
     pub(crate) orchestration: Arc<orchestrate::OrchestrationRegistry>,
     /// Durable per-tab recovery ledger (`session_ledger`).
     pub(crate) session_ledger: Arc<session_ledger::SessionLedger>,
+    /// Active and recently completed managed coverage PTY runs.
+    pub(crate) coverage_runs: Arc<coverage_pty::CoverageRunRegistry>,
 }
 
 #[cfg(not(unix))]
@@ -1252,6 +1274,7 @@ impl Default for TerminalSessions {
             engine,
             incidents: Arc::default(),
             session_ledger: Arc::new(session_ledger::SessionLedger::in_memory()),
+            coverage_runs: Arc::default(),
         }
     }
 }
@@ -1322,6 +1345,7 @@ impl Default for TerminalSessions {
             agent_meta,
             orchestration,
             session_ledger: Arc::new(session_ledger::SessionLedger::in_memory()),
+            coverage_runs: Arc::default(),
             test_engine,
             _unit_host_dir: Some(unit_dir),
         }
@@ -1347,6 +1371,7 @@ struct SessionParts {
     leave_running: Arc<AtomicBool>,
     agent_meta: Arc<Mutex<HashMap<String, AgentSessionMeta>>>,
     session_ledger: Arc<session_ledger::SessionLedger>,
+    coverage_runs: Arc<coverage_pty::CoverageRunRegistry>,
     #[cfg(test)]
     test_engine: Engine,
     #[cfg(test)]
@@ -1367,6 +1392,7 @@ impl TerminalSessions {
                 leave_running: self.leave_running.clone(),
                 agent_meta: self.agent_meta.clone(),
                 session_ledger: self.session_ledger.clone(),
+                coverage_runs: self.coverage_runs.clone(),
                 #[cfg(test)]
                 test_engine: self.test_engine.clone(),
                 #[cfg(test)]
@@ -1391,6 +1417,7 @@ impl WeakTerminalSessions {
             agent_meta: rest.agent_meta.clone(),
             orchestration: self.orchestration.upgrade()?,
             session_ledger: rest.session_ledger.clone(),
+            coverage_runs: rest.coverage_runs.clone(),
             #[cfg(test)]
             test_engine: rest.test_engine.clone(),
             #[cfg(test)]
@@ -1556,6 +1583,7 @@ impl TerminalSessions {
             agent_meta,
             orchestration,
             session_ledger: Arc::new(session_ledger::SessionLedger::in_memory()),
+            coverage_runs: Arc::default(),
             #[cfg(test)]
             test_engine: Engine::default(),
             #[cfg(test)]
@@ -1585,6 +1613,7 @@ impl TerminalSessions {
             agent_meta,
             orchestration,
             session_ledger: Arc::new(session_ledger::SessionLedger::in_memory()),
+            coverage_runs: Arc::default(),
             #[cfg(test)]
             test_engine: Engine::default(),
             #[cfg(test)]
@@ -3986,7 +4015,12 @@ pub(in crate::terminal) fn engine_list_sessions(
                 shell: s.spawned.shell.clone(),
                 cwd: s.spawned.cwd.clone(),
                 repo: s.repo.to_string_lossy().into_owned(),
-                launcher: launcher_kind(&s.spawned.shell).map(str::to_owned),
+                launcher: s
+                    .child_launcher
+                    .as_deref()
+                    .filter(|l| *l == COVERAGE_LAUNCHER)
+                    .map(str::to_owned)
+                    .or_else(|| launcher_kind(&s.spawned.shell).map(str::to_owned)),
                 run_id: s.tracked_run.clone(),
                 ending: s.dead.load(Ordering::Acquire),
                 // An ending session has no view to show it in: it is only ever
@@ -4857,6 +4891,41 @@ pub(crate) fn spawn_at_with_isolation(
     hints: session_ledger::SpawnHints,
     isolation: Option<crate::isolation::policy::IsolationSpawnSpec>,
 ) -> Result<TerminalSpawned, CommandError> {
+    spawn_at_with_isolation_tagged(
+        state,
+        place,
+        rows,
+        cols,
+        program,
+        args,
+        env,
+        output,
+        events,
+        observer,
+        orchestrated,
+        hints,
+        isolation,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_at_with_isolation_tagged(
+    state: &TerminalSessions,
+    place: Place,
+    rows: u16,
+    cols: u16,
+    program: Option<String>,
+    args: Option<Vec<String>>,
+    env: Option<HashMap<String, String>>,
+    output: OutputSink,
+    events: Arc<dyn SessionEvents>,
+    observer: Option<Arc<dyn SessionObserver>>,
+    orchestrated: Option<orchestrate::ChildSpawnMeta>,
+    hints: session_ledger::SpawnHints,
+    isolation: Option<crate::isolation::policy::IsolationSpawnSpec>,
+    custom_tag: Option<(String, Option<String>)>,
+) -> Result<TerminalSpawned, CommandError> {
     let token = orchestrate::mint_session_token()?;
     let token_hash_hex = orchestrate::token_hash_hex(&token)?;
     let mut env_with_token = env.unwrap_or_default();
@@ -4909,13 +4978,14 @@ pub(crate) fn spawn_at_with_isolation(
         } => (repo_path.clone(), start_dir.clone()),
         Place::Task { .. } => (repo.to_string_lossy().into_owned(), None),
     };
-    let (parent_session_id, child_launcher, child_title) = match &orchestrated {
-        Some(meta) => (
+    let (parent_session_id, child_launcher, child_title) = match (&orchestrated, custom_tag) {
+        (Some(meta), _) => (
             Some(meta.parent_session_id.clone()),
             Some(meta.launcher.clone()),
             meta.title.clone(),
         ),
-        None => (None, None, None),
+        (None, Some((tag_launcher, tag_title))) => (None, Some(tag_launcher), tag_title),
+        (None, None) => (None, None, None),
     };
     let posture = isolation
         .as_ref()
