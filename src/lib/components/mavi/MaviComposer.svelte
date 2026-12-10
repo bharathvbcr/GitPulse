@@ -15,7 +15,7 @@
   import { hostPlatform } from "../../stores/platformStore";
   import { isTauri } from "../../platform";
   import { shortcutTextLabel } from "../../ui/platformCopy";
-  import { listRepoFiles, peekRepoListing } from "../../files/repoListing";
+  import { queryWorkspaceFiles } from "../../files/workspaceTreeClient";
   import { agentModelCatalogs, loadAgentModels } from "../../terminal/agentModelCatalog";
   import { terminalDropZones } from "../../terminal/dropZoneRegistry";
   import { extractClipboardImageFiles } from "../../mavi/attachments";
@@ -229,24 +229,31 @@
     if (!rawTrigger) dismissedKey = null;
   });
 
+  let fileQuerySeq = 0;
+  let lastFileQueryKey = "";
   $effect(() => {
     const path = repoPath;
     if (path !== loadedRepoPath) {
-      loadedRepoPath = "";
-      repoFiles = path ? (peekRepoListing(path) ?? []) : [];
+      loadedRepoPath = path ?? "";
+      lastFileQueryKey = "";
+      repoFiles = [];
     }
-    if (activeTrigger?.kind === "@" && path && loadedRepoPath !== path) {
-      loadedRepoPath = path;
+    if (activeTrigger?.kind === "@" && path) {
+      const triggerQuery = activeTrigger.query;
+      const queryKey = `${path}\0${triggerQuery}`;
+      if (queryKey === lastFileQueryKey) return;
+      lastFileQueryKey = queryKey;
+      const seq = ++fileQuerySeq;
       filesLoading = true;
-      void listRepoFiles(path)
-        .then((files) => {
-          if (repoPath === path) repoFiles = files;
+      void queryWorkspaceFiles(path, triggerQuery, 80)
+        .then((res) => {
+          if (repoPath === path && seq === fileQuerySeq) repoFiles = res.files;
         })
         .catch(() => {
           /* keep whatever listing is already held */
         })
         .finally(() => {
-          if (repoPath === path) filesLoading = false;
+          if (repoPath === path && seq === fileQuerySeq) filesLoading = false;
         });
     }
   });

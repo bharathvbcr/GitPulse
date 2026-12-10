@@ -8,6 +8,7 @@ pub mod content_search;
 pub mod cow_clone;
 pub mod dcgrep;
 pub mod deadbranch;
+pub mod document_buffer;
 pub mod folder_browse;
 pub mod git_cli;
 pub mod git_reader;
@@ -26,6 +27,7 @@ pub mod portless;
 pub mod process;
 pub mod provenance;
 pub mod ref_cache;
+pub mod regex_safety;
 pub mod remotes;
 pub mod repo_op;
 pub mod sqlite_wal;
@@ -39,6 +41,7 @@ pub mod worktree;
 mod worktree_family_adversarial_tests;
 mod worktree_family_disk;
 pub mod worktree_hooks;
+pub mod workspace_tree;
 
 pub use agent_bus::{
     list_lanes, post_message, read_messages, register_or_update_lane,

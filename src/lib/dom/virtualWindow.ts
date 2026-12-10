@@ -119,3 +119,91 @@ export function ensureNonEmptyWindow(
   // no band is expressible and the input window is returned as-is.
   return end > start ? { start, end } : win;
 }
+
+/**
+ * Maximum CSS spacer height in pixels. Browsers clamp element heights around
+ * 16M–33M px; capping at 10M px keeps million-row trees and 500k-line files
+ * smoothly scrollable without overflowing layout coordinates.
+ */
+export const MAX_VIRTUAL_SCROLL_HEIGHT = 10_000_000;
+
+export interface ScaledScrollGeometry {
+  /** Actual DOM spacer height in px (<= MAX_VIRTUAL_SCROLL_HEIGHT). */
+  spacerHeight: number;
+  /** Logical scroll offset in px corresponding to `domScrollTop`. */
+  logicalScrollTop: number;
+  /** True when logical height exceeded MAX_VIRTUAL_SCROLL_HEIGHT and scaling is active. */
+  scaled: boolean;
+}
+
+/**
+ * Maps a DOM `scrollTop` into logical scroll coordinates when
+ * `totalRows * rowHeight` exceeds `MAX_VIRTUAL_SCROLL_HEIGHT`.
+ */
+export function computeScaledScroll(
+  domScrollTop: number,
+  viewportHeight: number,
+  totalRows: number,
+  rowHeight: number,
+  maxScrollHeight: number = MAX_VIRTUAL_SCROLL_HEIGHT,
+): ScaledScrollGeometry {
+  if (!Number.isFinite(totalRows) || totalRows <= 0 || !Number.isFinite(rowHeight) || rowHeight <= 0) {
+    return { spacerHeight: 0, logicalScrollTop: 0, scaled: false };
+  }
+  const logicalHeight = totalRows * rowHeight;
+  if (!Number.isFinite(logicalHeight) || logicalHeight <= maxScrollHeight) {
+    const safeViewport = Number.isFinite(viewportHeight) && viewportHeight >= 0 ? viewportHeight : 0;
+    const clamped = clampScrollTop(domScrollTop, totalRows, rowHeight, safeViewport);
+    return { spacerHeight: logicalHeight, logicalScrollTop: clamped, scaled: false };
+  }
+  const safeViewport = Number.isFinite(viewportHeight) && viewportHeight > 0 ? viewportHeight : 0;
+  const maxDomScroll = Math.max(1, maxScrollHeight - safeViewport);
+  const safeDomScroll = Number.isFinite(domScrollTop) ? Math.max(0, Math.min(domScrollTop, maxDomScroll)) : 0;
+  const maxLogicalScroll = Math.max(0, logicalHeight - safeViewport);
+  const ratio = safeDomScroll / maxDomScroll;
+  return {
+    spacerHeight: maxScrollHeight,
+    logicalScrollTop: ratio * maxLogicalScroll,
+    scaled: true,
+  };
+}
+
+/**
+ * Computes the CSS `translate3d` Y offset for `win.start` inside a (possibly
+ * scaled) spacer so rendered rows sit at the exact visible pixel position.
+ */
+export function windowTranslateY(
+  winStart: number,
+  rowHeight: number,
+  domScrollTop: number,
+  geometry: ScaledScrollGeometry,
+): number {
+  if (!geometry.scaled) return winStart * rowHeight;
+  const safeDom = Number.isFinite(domScrollTop) ? Math.max(0, domScrollTop) : 0;
+  return Math.max(0, safeDom - (geometry.logicalScrollTop - winStart * rowHeight));
+}
+
+/**
+ * Converts a target row index into the DOM `scrollTop` that places it at
+ * `leadPx` below the top of the viewport, accounting for scroll scaling.
+ */
+export function rowIndexToScrollTop(
+  rowIndex: number,
+  totalRows: number,
+  rowHeight: number,
+  viewportHeight: number,
+  leadPx = 0,
+  maxScrollHeight: number = MAX_VIRTUAL_SCROLL_HEIGHT,
+): number {
+  if (!Number.isFinite(rowIndex) || totalRows <= 0 || rowHeight <= 0) return 0;
+  const logicalHeight = totalRows * rowHeight;
+  const targetLogical = Math.max(0, rowIndex * rowHeight - leadPx);
+  if (logicalHeight <= maxScrollHeight) {
+    return clampScrollTop(targetLogical, totalRows, rowHeight, Math.max(0, viewportHeight));
+  }
+  const safeViewport = Math.max(0, viewportHeight);
+  const maxLogicalScroll = Math.max(1, logicalHeight - safeViewport);
+  const maxDomScroll = Math.max(0, maxScrollHeight - safeViewport);
+  const ratio = Math.max(0, Math.min(1, targetLogical / maxLogicalScroll));
+  return ratio * maxDomScroll;
+}
