@@ -31,7 +31,15 @@ use crate::{
   utils::{PackageInfo, config::Config},
 };
 
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(any(
+  target_os = "macos",
+  target_os = "ios",
+  target_os = "linux",
+  target_os = "dragonfly",
+  target_os = "freebsd",
+  target_os = "netbsd",
+  target_os = "openbsd",
+))]
 use crate::app::OnWebContentProcessTerminate;
 
 #[cfg(desktop)]
@@ -258,9 +266,16 @@ impl<R: Runtime> AppManager<R> {
     invoke_handler: Box<InvokeHandler<R>>,
     on_page_load: Option<Arc<OnPageLoad<R>>>,
     on_permission_request: Option<Arc<crate::webview::PermissionRequestHandler<R>>>,
-    #[cfg(any(target_os = "macos", target_os = "ios"))] on_web_content_process_terminate: Option<
-      Arc<OnWebContentProcessTerminate<R>>,
-    >,
+    #[cfg(any(
+      target_os = "macos",
+      target_os = "ios",
+      target_os = "linux",
+      target_os = "dragonfly",
+      target_os = "freebsd",
+      target_os = "netbsd",
+      target_os = "openbsd",
+    ))]
+    on_web_content_process_terminate: Option<Arc<OnWebContentProcessTerminate<R>>>,
     uri_scheme_protocols: HashMap<String, Arc<webview::UriSchemeProtocol<R>>>,
     state: StateManager,
     #[cfg(desktop)] menu_event_listener: Vec<crate::app::GlobalMenuEventListener<AppHandle<R>>>,
@@ -306,7 +321,15 @@ impl<R: Runtime> AppManager<R> {
         invoke_handler,
         on_page_load,
         on_permission_request,
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(any(
+          target_os = "macos",
+          target_os = "ios",
+          target_os = "linux",
+          target_os = "dragonfly",
+          target_os = "freebsd",
+          target_os = "netbsd",
+          target_os = "openbsd",
+        ))]
         on_web_content_process_terminate,
         uri_scheme_protocols: Mutex::new(uri_scheme_protocols),
         event_listeners: Arc::new(webview_event_listeners),

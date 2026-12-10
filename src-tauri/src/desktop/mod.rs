@@ -12,6 +12,7 @@ pub mod instance;
 #[cfg(target_os = "macos")]
 pub mod launch;
 pub mod launch_agent;
+pub mod linux_graphics;
 mod menu;
 pub mod peer_wake;
 pub mod permissions;
@@ -22,7 +23,7 @@ pub mod state;
 #[cfg(target_os = "macos")]
 pub mod terminate;
 mod tray;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod webcrash;
 pub mod webview_perf;
 

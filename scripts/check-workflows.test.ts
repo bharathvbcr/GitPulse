@@ -434,6 +434,12 @@ describe("check:workflows", () => {
     expect(linuxUi.match(/^\s*export WEBKIT_DMABUF_RENDERER_FORCE_SHM=1\b/gm)).toHaveLength(2);
     expect(linuxUi.match(/^\s*export WEBKIT_SKIA_ENABLE_CPU_RENDERING=1\b/gm)).toHaveLength(2);
     expect(linuxUi).not.toMatch(/^\s*(?:export\s+)?WEBKIT_DISABLE_DMABUF_RENDERER=1\b/m);
+    // Both Real-Binary tauri-driver E2E Smoke steps clear external WEBKIT_* and LIBGL_ALWAYS_SOFTWARE overrides
+    // so Waylode's built-in Linux startup guard is exercised unmasked.
+    const linuxSmoke = linux.slice(linux.indexOf("- name: Real-Binary tauri-driver E2E Smoke (X11)"), linux.indexOf("- name: Publish Linux E2E Summary"));
+    expect(linuxSmoke.match(/^\s*unset WEBKIT_DISABLE_DMABUF_RENDERER WEBKIT_DMABUF_RENDERER_FORCE_SHM WEBKIT_SKIA_ENABLE_CPU_RENDERING LIBGL_ALWAYS_SOFTWARE\b/gm)).toHaveLength(2);
+    expect(linuxSmoke).not.toMatch(/^\s*export WEBKIT_/m);
+    expect(linuxSmoke).not.toMatch(/^\s*export LIBGL_ALWAYS_SOFTWARE=/m);
     // Windows multiline cargo build with backslash continuations must run under bash, never pwsh.
     const winBuild = windows.slice(windows.indexOf("- name: Build Desktop App"), windows.indexOf("- name: Native Windows WebView2 Runtime Smoke"));
     expect(winBuild).toContain("shell: bash");

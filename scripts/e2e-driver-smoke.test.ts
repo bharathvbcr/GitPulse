@@ -43,13 +43,26 @@ describe("e2e-driver-smoke", () => {
   });
 
   it("isolates config, data, cache, gitconfig, and WebView2 profile per OS", () => {
-    const linux = buildIsolatedEnv("/tmp/e2e-p", { PATH: "/usr/bin" }, "linux");
+    const linux = buildIsolatedEnv(
+      "/tmp/e2e-p",
+      {
+        PATH: "/usr/bin",
+        WEBKIT_DISABLE_DMABUF_RENDERER: "1",
+        WEBKIT_DMABUF_RENDERER_FORCE_SHM: "1",
+        WEBKIT_SKIA_ENABLE_CPU_RENDERING: "1",
+        LIBGL_ALWAYS_SOFTWARE: "1",
+      },
+      "linux",
+    );
     expect(linux.HOME).toBe(path.join("/tmp/e2e-p", "home"));
     expect(linux.XDG_CONFIG_HOME).toBe(path.join("/tmp/e2e-p", "config"));
     expect(linux.XDG_DATA_HOME).toBe(path.join("/tmp/e2e-p", "data"));
     expect(linux.XDG_CACHE_HOME).toBe(path.join("/tmp/e2e-p", "cache"));
     expect(linux.GIT_CONFIG_NOSYSTEM).toBe("1");
-    expect(linux.WEBKIT_DISABLE_DMABUF_RENDERER).toBe("1");
+    expect("WEBKIT_DISABLE_DMABUF_RENDERER" in linux).toBe(false);
+    expect("WEBKIT_DMABUF_RENDERER_FORCE_SHM" in linux).toBe(false);
+    expect("WEBKIT_SKIA_ENABLE_CPU_RENDERING" in linux).toBe(false);
+    expect("LIBGL_ALWAYS_SOFTWARE" in linux).toBe(false);
 
     const win = buildIsolatedEnv("C:\\temp\\e2e-p", { PATH: "C:\\Windows", WEBVIEW2_USER_DATA_FOLDER: "C:\\runner\\wv2" }, "win32");
     expect(win.USERPROFILE).toBe(path.join("C:\\temp\\e2e-p", "home"));

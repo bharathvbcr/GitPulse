@@ -115,6 +115,8 @@ fn main() {
     if let Some(reason) = waylode_lib::mods::safe_mode_requested_in_env_or_args(&args) {
         waylode_lib::mods::set_safe_mode(true, Some(reason));
     }
+    #[cfg(target_os = "linux")]
+    waylode_lib::desktop::linux_graphics::apply_pre_runtime_guard(&args);
     waylode_lib::run();
     // The window closing is a normal return, but a `kill` or a logout is not:
     // exiting through `procguard` is what stops that return from overtaking a

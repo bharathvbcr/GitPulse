@@ -862,6 +862,20 @@ fn platform_log_dir(brand: &str) -> Option<PathBuf> {
     }
 }
 
+/// Resolves the log directory before `logging::init()` runs, matching
+/// [`durable_sink`] and `crash::crash_dir` without creating any directories or
+/// touching files.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub(crate) fn pre_runtime_log_dir() -> Option<PathBuf> {
+    if let Some(explicit) = crate::env_compat::var_os_compat(LOG_DIR_ENV, LEGACY_LOG_DIR_ENV) {
+        let path = PathBuf::from(explicit);
+        if !path.as_os_str().is_empty() {
+            return Some(path);
+        }
+    }
+    default_log_dir()
+}
+
 /// Which directory and file stem this process's durable log uses, if any.
 ///
 /// Split out from [`durable_sink`] so the decision is testable without
