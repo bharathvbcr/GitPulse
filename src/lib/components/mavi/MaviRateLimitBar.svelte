@@ -8,6 +8,7 @@
   import { Clock, Play } from "@lucide/svelte";
   import type { MaviRateLimit } from "../../mavi/types";
   import { formatRateLimitCountdown, formatResetClock } from "../../mavi/rateLimit";
+  import Toggle from "../Toggle.svelte";
 
   let {
     rateLimit,
@@ -91,21 +92,15 @@
     </div>
 
     <div class="flex items-center gap-2 shrink-0">
-      <button
-        type="button"
-        role="switch"
-        aria-checked={rateLimit.auto_resume}
-        aria-label="Auto-resume when limit resets"
-        class="mavi-rl-toggle flex items-center gap-1.5 text-micro text-textMuted"
-        disabled={busy !== null}
-        data-testid="mavi-rate-limit-auto-resume"
-        onclick={() => void run("toggle", () => onToggleAutoResume(!rateLimit.auto_resume))}
-      >
-        <span>Auto-resume</span>
-        <span class="mavi-rl-track" data-on={rateLimit.auto_resume ? "true" : "false"} aria-hidden="true">
-          <span class="mavi-rl-thumb"></span>
-        </span>
-      </button>
+      <div class="flex items-center gap-1.5 text-micro text-textMuted" data-testid="mavi-rate-limit-auto-resume">
+        <span aria-hidden="true">Auto-resume</span>
+        <Toggle
+          ariaLabel="Auto-resume when limit resets"
+          checked={rateLimit.auto_resume}
+          disabled={busy !== null}
+          onchange={(next) => void run("toggle", () => onToggleAutoResume(next))}
+        />
+      </div>
 
       <button
         type="button"
@@ -147,49 +142,12 @@
   }
   .mavi-rl-card {
     padding: 9px 12px;
-    border: 1px solid rgb(var(--c-warn) / 0.32);
+    border: 1px solid rgb(var(--c-warn) / 0.35);
     background: rgb(var(--c-warn) / 0.08);
   }
   .mavi-rl-icon {
     width: 28px;
     height: 28px;
     background: rgb(var(--c-warn) / 0.16);
-  }
-  .mavi-rl-toggle {
-    cursor: pointer;
-    padding: 2px 4px;
-    border-radius: 6px;
-    transition: color var(--gp-dur-fast) var(--gp-ease-effect);
-  }
-  .mavi-rl-toggle:hover:not(:disabled) {
-    color: rgb(var(--c-text-primary));
-  }
-  .mavi-rl-toggle:disabled {
-    opacity: 0.55;
-    cursor: default;
-  }
-  .mavi-rl-track {
-    position: relative;
-    display: inline-flex;
-    align-items: center;
-    width: 28px;
-    height: 16px;
-    border-radius: 999px;
-    background: rgb(var(--c-text-muted) / 0.28);
-    transition: background var(--gp-dur-fast) var(--gp-ease-effect);
-  }
-  .mavi-rl-track[data-on="true"] {
-    background: rgb(var(--c-warn));
-  }
-  .mavi-rl-thumb {
-    width: 12px;
-    height: 12px;
-    border-radius: 999px;
-    background: rgb(var(--c-bg));
-    transform: translateX(2px);
-    transition: transform var(--gp-dur-fast) var(--gp-ease-effect);
-  }
-  .mavi-rl-track[data-on="true"] .mavi-rl-thumb {
-    transform: translateX(14px);
   }
 </style>

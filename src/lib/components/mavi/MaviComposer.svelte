@@ -645,7 +645,7 @@
         <div class="flex items-center justify-between gap-2 text-micro text-textMuted mb-1.5">
           <button
             type="button"
-            class="mavi-queue-toggle flex items-center gap-1.5 font-medium text-textPrimary"
+            class="flex cursor-pointer items-center gap-1.5 border-0 bg-transparent p-0 font-medium text-textPrimary"
             data-testid="mavi-queue-toggle"
             aria-expanded={queueExpanded}
             onclick={() => (queueExpanded = !queueExpanded)}
@@ -682,7 +682,7 @@
                   <textarea
                     bind:value={editingText}
                     rows="3"
-                    class="gp-field w-full text-xs mavi-queue-editor"
+                    class="gp-field-multi w-full text-xs mavi-queue-editor"
                     aria-label="Edit queued message #{i + 1}"
                     onkeydown={(e) => {
                       if (e.key === "Escape") {
@@ -1037,12 +1037,6 @@
     padding: 8px 10px;
     margin-bottom: 8px;
     background: rgb(var(--c-surface) / 0.65);
-  }
-  .mavi-queue-toggle {
-    background: transparent;
-    border: 0;
-    padding: 0;
-    cursor: pointer;
   }
   .mavi-queue-list {
     display: grid;

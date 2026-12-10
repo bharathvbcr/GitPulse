@@ -287,7 +287,7 @@
         {@const count = filterCounts[chip.id]}
         <button
           type="button"
-          class="gp-chip mavi-filter-chip"
+          class="gp-chip cursor-pointer"
           data-tone={active ? "accent" : "neutral"}
           data-active={active ? "true" : "false"}
           aria-pressed={active}
@@ -407,7 +407,8 @@
                       </span>
                       {#if telemetryBadge}
                         <span
-                          class="gp-chip shrink-0 mavi-telemetry-chip"
+                          class="gp-chip shrink-0"
+                          data-size="inline"
                           data-tone={telemetryBadge.tone}
                           data-testid="mavi-rail-telemetry-badge"
                           title={telemetryBadge.title}
@@ -488,21 +489,6 @@
   .mavi-rail-search {
     padding: 8px 10px 6px;
     border-bottom: 1px solid var(--gp-edge-soft);
-  }
-  .mavi-filter-chip {
-    cursor: pointer;
-    border: 1px solid transparent;
-    font-size: 10px;
-    line-height: 1.2;
-    padding: 2px 6px;
-  }
-  .mavi-filter-chip[data-active="true"] {
-    border-color: rgb(var(--c-accent) / 0.45);
-  }
-  .mavi-telemetry-chip {
-    font-size: 10px;
-    line-height: 1.1;
-    padding: 1px 5px;
   }
   .mavi-rail-search :global(.mavi-search-icon) {
     position: absolute;
