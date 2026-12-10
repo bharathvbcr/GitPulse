@@ -361,3 +361,55 @@ describe("Dialog trap behavior through trapFocus", () => {
     expect(active()).toBe(field);
   });
 });
+
+describe("Dialog extensions (xl/2xl, subtitle, headerActions, layer, portal, beforeClose, onkeydown, testid, busy)", () => {
+  it("supports xl (896px) and 2xl (1024px) widths", () => {
+    const xl = dialog({ size: "xl" });
+    expect(xl).toContain('data-dialog-size="xl"');
+    expect(xl).toContain("max-w-224");
+    expect(224 * 4).toBe(896);
+
+    const xxl = dialog({ size: "2xl" });
+    expect(xxl).toContain('data-dialog-size="2xl"');
+    expect(xxl).toContain("max-w-256");
+    expect(256 * 4).toBe(1024);
+  });
+
+  it("links subtitle via aria-describedby and omits it when absent", () => {
+    expect(dialog()).not.toContain("aria-describedby=");
+
+    const withString = dialog({ subtitle: "Cannot be undone" });
+    const describedBy = /aria-describedby="([^"]+)"/.exec(withString)?.[1];
+    expect(describedBy).toBeTruthy();
+    expect(withString).toContain(`id="${describedBy}"`);
+    expect(withString).toContain("Cannot be undone");
+
+    const withSnippet = dialog({
+      subtitle: createRawSnippet(() => ({ render: () => "<span>Custom <em>subtitle</em></span>" })),
+    });
+    expect(withSnippet).toContain("<span>Custom <em>subtitle</em></span>");
+  });
+
+  it("renders headerActions snippet before the close button", () => {
+    const html = dialog({
+      headerActions: createRawSnippet(() => ({ render: () => '<button type="button" data-action="tab">Tabs</button>' })),
+    });
+    expect(html).toContain('data-action="tab"');
+    expect(html.indexOf('data-action="tab"')).toBeLessThan(html.indexOf('aria-label="Close"'));
+  });
+
+  it("respects custom stacking layer, testid, and busy state", () => {
+    const html = dialog({ layer: LAYERS.PROMPT, testid: "custom-modal", busy: true });
+    expect(html).toContain(`z-index: ${LAYERS.PROMPT};`);
+    expect(html).toContain('data-testid="custom-modal"');
+    expect(html).toContain('aria-busy="true"');
+  });
+
+  it("supports optional portal, async beforeClose guard, and custom onkeydown before Escape", () => {
+    expect(source).toContain("use:maybePortal={portalTarget}");
+    expect(source).toContain("const allowed = await beforeClose();");
+    expect(source).toContain("if (closing) return;");
+    expect(source).toContain("onKeydownProp?.(event);");
+    expect(source).toContain("if (event.defaultPrevented) return;");
+  });
+});

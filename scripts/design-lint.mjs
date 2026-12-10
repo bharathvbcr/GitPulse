@@ -2,7 +2,7 @@
 /**
  * design-lint: the mechanical half of docs/design/UI_RULES.md section 1.
  *
- * It implements rules 1-19. Rule 14 (banned copy terms) reads the list owned
+ * It implements rules 1-20. Rule 14 (banned copy terms) reads the list owned
  * by the vocabulary (`BANNED_UI_TERMS` in src/lib/ui/copy/vocabulary.ts); it is
  * one entry in the flat `RULES` registry below. That list is a .ts file, which
  * node loads by type stripping (node 22.18+ / 24+; the repo runs node 26).
@@ -1958,6 +1958,38 @@ export const RULES = [
         if (cs.tag >= 0 && (m.attrs ?? []).some((a) => a.tag === cs.tag && a.name === "data-width-cap" && a.segs.some((s) => s.end > s.start))) return;
         report(t.start, `${t.util}: page content fills its pane; use gp-page-grid for a list of cards, gp-prose for running text, or data-width-cap="<reason>" on a single control (DESIGN_LANGUAGE 7a)`);
       });
+    },
+  },
+  {
+    id: 20,
+    name: "hand-rolled-dialog",
+    summary: 'hand-rolled role="dialog" aria-modal="true" outside Dialog.svelte',
+    svelte: true,
+    ts: false,
+    css: false,
+    run(m, report) {
+      // Every modal dialog uses the shared Dialog.svelte shell (focus trap,
+      // IME-safe Escape, scrim dismiss, stacking layer, enter/exit transitions).
+      // Non-modal popovers (`role="dialog"` without `aria-modal="true"`) are
+      // not dialogs in this sense and stay silent.
+      if (/(?:^|\/)Dialog\.svelte$/.test(m.file)) return;
+      const names = m.tagNames ?? [];
+      /** @type {Map<number, { role?: string; modal?: string; at: number }>} */
+      const byTag = new Map();
+      for (const a of m.attrs ?? []) {
+        if (a.name !== "role" && a.name !== "aria-modal") continue;
+        const value = a.segs.map((sg) => m.clean.slice(sg.start, sg.end)).join("").trim().replace(/^["']|["']$/g, "");
+        const entry = byTag.get(a.tag) ?? { at: m.tagStarts?.[a.tag] ?? a.nameStart };
+        if (a.name === "role") entry.role = value;
+        else entry.modal = value;
+        byTag.set(a.tag, entry);
+      }
+      for (const [el, entry] of byTag) {
+        if (entry.role === "dialog" && entry.modal === "true") {
+          const tag = names[el] ?? "element";
+          report(entry.at, `<${tag} role="dialog" aria-modal="true">: use Dialog.svelte (src/lib/components/Dialog.svelte) instead of a hand-rolled modal`);
+        }
+      }
     },
   },
 ];

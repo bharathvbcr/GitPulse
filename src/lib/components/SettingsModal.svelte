@@ -1,21 +1,13 @@
 <script lang="ts">
   import { tick, untrack } from "svelte";
-  import { fade, scale } from "svelte/transition";
   import { themeStore, type ThemePreference } from "../stores/themeStore";
   import { interfaceStore, type StatusBarWidgetId } from "../stores/interfaceStore";
   import LazyMount from "./LazyMount.svelte";
   import { REGISTERED_VIEWS } from "../views/viewRegistry";
   import type { GlobalSurfaceName } from "../features/catalog";
-  import {
-    backdropFade,
-    backdropFadeOut,
-    cardScale,
-    cardScaleOut,
-  } from "../ui/transitions";
-  import { trapFocus } from "../ui/focusTrap";
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
   import Checkbox from "./Checkbox.svelte";
-  import { LAYERS } from "../ui/layers";
+  import Dialog from "./Dialog.svelte";
   import {
     Settings,
     ShieldCheck,
@@ -87,7 +79,7 @@
     type VisibleGroup,
   } from "../ui/settingsGroups";
   import { hostPlatform } from "../stores/platformStore";
-  import { escapeClearsSearch, isDialogEscape } from "../keyboard/dialogEscape";
+  import { escapeClearsSearch } from "../keyboard/dialogEscape";
   import {
     describeLaunchAtLogin,
     readLaunchAtLogin,
@@ -931,109 +923,86 @@
 
 </script>
 
-{#if isOpen}
-  <div
-    role="dialog"
-    aria-modal="true"
-    aria-labelledby="settings-modal-title"
-    tabindex="-1"
-    onclick={(e) => e.target === e.currentTarget && onClose?.()}
-    onkeydown={(e) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f") {
-        e.preventDefault();
-        searchInputEl?.focus();
-        searchInputEl?.select();
-        return;
-      }
-      return isDialogEscape(e) && onClose?.();
-    }}
-    in:fade={backdropFade()}
-    out:fade={backdropFadeOut()}
-    class="gp-scrim {peekPreview ? 'bg-black/5' : 'bg-black/40'} flex items-center justify-center p-4 select-none gp-gpu transition-colors"
-    style="z-index: {LAYERS.MODAL}"
-  >
-    <div
-      use:trapFocus
-      in:scale={cardScale()}
-      out:scale={cardScaleOut()}
-      class="w-full max-w-5xl h-184 max-h-[calc(100vh-2rem)] min-h-0 gp-card shadow-float rounded-2xl overflow-hidden flex flex-col font-sans text-xs gp-gpu transition-opacity {peekPreview ? 'opacity-25 hover:opacity-95' : ''}"
-    >
-      <div class="px-6 pt-5 pb-4 flex items-center justify-between gap-4 shrink-0">
-        <div
-          id="settings-modal-title"
-          class="flex items-center gap-2.5 text-base font-semibold text-textPrimary shrink-0"
-        >
-          <Settings size={18} class="text-accent" />
-          <span>Settings</span>
-        </div>
+<Dialog
+  open={isOpen}
+  onclose={onClose}
+  size="2xl"
+  scrimClass="{peekPreview ? 'bg-black/5' : 'bg-black/40'} transition-colors"
+  cardClass="h-184 max-h-[calc(100vh-2rem)] font-sans text-xs select-none transition-opacity {peekPreview ? 'opacity-25 hover:opacity-95' : ''}"
+  bodyClass="flex flex-col overflow-hidden p-0!"
+  footerClass="justify-between! px-6! py-3.5! bg-surfaceHover/30"
+  onkeydown={(e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f") {
+      e.preventDefault();
+      searchInputEl?.focus();
+      searchInputEl?.select();
+    }
+  }}
+>
+  {#snippet title()}
+    <span class="inline-flex items-center gap-2.5 text-base">
+      <Settings size={18} class="text-accent" />
+      <span>Settings</span>
+    </span>
+  {/snippet}
 
-        <div class="flex items-center gap-2 flex-1 justify-end min-w-0">
-          <!-- Search narrows the rail AND the rows inside each panel, so a hit
-               is visible without hunting down the category it landed in. -->
-          <div class="relative min-w-0 flex-1 max-w-64">
-            <Search
-              size={13}
-              class="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted"
-            />
-            <input
-              bind:this={searchInputEl}
-              type="search"
-              bind:value={query}
-              onkeydown={(e) => {
-                // Escape with text in the field clears it; the dialog stays open.
-                // On an empty field it bubbles up and closes Settings.
-                if (escapeClearsSearch(e, query)) {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  query = "";
-                }
-              }}
-              placeholder={`Search settings ${shortcutTextLabel("(⌘F)", $hostPlatform.os)}`}
-              aria-label="Search settings"
-              class="w-full rounded-lg border border-edge bg-surfaceHover/40 py-1.5 pl-8 pr-7 text-xs text-textPrimary placeholder:text-textMuted focus:border-(--field-focus-edge) focus:outline-hidden"
-            />
-            {#if query}
-              <button
-                type="button"
-                onclick={() => (query = "")}
-                aria-label="Clear settings search"
-                class="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-textMuted hover:text-textPrimary"
-              >
-                <X size={12} />
-              </button>
-            {/if}
-          </div>
-          <button
-            type="button"
-            class="gp-btn {modifiedOnly ? 'border-accent text-accent' : ''}"
-            data-size="sm"
-            aria-pressed={modifiedOnly}
-            title="Show only sections modified from defaults"
-            onclick={() => (modifiedOnly = !modifiedOnly)}
-          >
-            Modified
-          </button>
-          <button
-            type="button"
-            class="gp-icon-btn {peekPreview ? 'text-accent' : ''}"
-            data-size="sm"
-            aria-pressed={peekPreview}
-            title="Peek workspace & wallpaper behind Settings"
-            onclick={() => (peekPreview = !peekPreview)}
-          >
-            {#if peekPreview}<EyeOff size={14} />{:else}<Eye size={14} />{/if}
-          </button>
-          <button
-            type="button"
-            class="gp-icon-btn"
-            data-size="sm"
-            aria-label="Close settings"
-            onclick={onClose}
-          >
-            <X size={15} />
-          </button>
-        </div>
-      </div>
+  {#snippet headerActions()}
+    <!-- Search narrows the rail AND the rows inside each panel, so a hit
+         is visible without hunting down the category it landed in. -->
+    <div class="relative w-56 sm:w-64">
+      <Search
+        size={13}
+        class="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted"
+      />
+      <input
+        bind:this={searchInputEl}
+        type="search"
+        bind:value={query}
+        onkeydown={(e) => {
+          // Escape with text in the field clears it; the dialog stays open.
+          // On an empty field it bubbles up and closes Settings.
+          if (escapeClearsSearch(e, query)) {
+            e.preventDefault();
+            e.stopPropagation();
+            query = "";
+          }
+        }}
+        placeholder={`Search settings ${shortcutTextLabel("(⌘F)", $hostPlatform.os)}`}
+        aria-label="Search settings"
+        class="w-full rounded-lg border border-edge bg-surfaceHover/40 py-1.5 pl-8 pr-7 text-xs text-textPrimary placeholder:text-textMuted focus:border-(--field-focus-edge) focus:outline-hidden"
+      />
+      {#if query}
+        <button
+          type="button"
+          onclick={() => (query = "")}
+          aria-label="Clear settings search"
+          class="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-textMuted hover:text-textPrimary"
+        >
+          <X size={12} />
+        </button>
+      {/if}
+    </div>
+    <button
+      type="button"
+      class="gp-btn {modifiedOnly ? 'border-accent text-accent' : ''}"
+      data-size="sm"
+      aria-pressed={modifiedOnly}
+      title="Show only sections modified from defaults"
+      onclick={() => (modifiedOnly = !modifiedOnly)}
+    >
+      Modified
+    </button>
+    <button
+      type="button"
+      class="gp-icon-btn {peekPreview ? 'text-accent' : ''}"
+      data-size="sm"
+      aria-pressed={peekPreview}
+      title="Peek workspace & wallpaper behind Settings"
+      onclick={() => (peekPreview = !peekPreview)}
+    >
+      {#if peekPreview}<EyeOff size={14} />{:else}<Eye size={14} />{/if}
+    </button>
+  {/snippet}
 
       <!-- Category rail + panel. Both scroll independently so a long panel
            can never push the rail (or the footer) out of a 900x600 window. -->
@@ -2291,27 +2260,24 @@
         </div>
       </div>
 
-      <div
-        class="px-6 py-3.5 bg-surfaceHover/30 flex items-center justify-between gap-2 shrink-0"
-      >
-        <button
-          type="button"
-          onclick={restoreDefaults}
-          class="gp-btn flex items-center gap-1.5" data-size="sm"
-          title="Restore every setting on this page to its default"
-        >
-          <RotateCcw size={11} />
-          <span>Restore defaults</span>
-        </button>
-        <button onclick={onClose} class="gp-btn" data-size="sm">Done</button>
-      </div>
-    </div>
-  </div>
-  {#if workspaceImporterMounted}
-    <LazyMount
-      load={loadWorkspaceImporter}
-      name="Workspace Importer"
-      props={{ isOpen: workspaceImporterOpen, onClose: () => (workspaceImporterOpen = false) }}
-    />
-  {/if}
+  {#snippet footer()}
+    <button
+      type="button"
+      onclick={restoreDefaults}
+      class="gp-btn flex items-center gap-1.5" data-size="sm"
+      title="Restore every setting on this page to its default"
+    >
+      <RotateCcw size={11} />
+      <span>Restore defaults</span>
+    </button>
+    <button type="button" onclick={onClose} class="gp-btn" data-size="sm">Done</button>
+  {/snippet}
+</Dialog>
+
+{#if isOpen && workspaceImporterMounted}
+  <LazyMount
+    load={loadWorkspaceImporter}
+    name="Workspace Importer"
+    props={{ isOpen: workspaceImporterOpen, onClose: () => (workspaceImporterOpen = false) }}
+  />
 {/if}

@@ -11,13 +11,14 @@ describe("QuickEnhanceSheet", () => {
   });
 
   it("is a single-blur sheet that surfaces hidden details then Manvi", () => {
-    expect(source).toContain("gp-scrim");
-    expect(source).toContain("shadow-float");
+    expect(source).toContain('import Dialog from "./Dialog.svelte"');
+    expect(source).toContain('size="sheet"');
+    expect(source).toContain("portal");
+    expect(source).toContain("beforeClose={canLeave}");
     expect(source).toContain("hiddenTaskDetails");
     expect(source).toContain("TaskManviAssist");
     expect(source).toContain("quick");
-    expect(source).toContain("quick-enhance-title");
-    expect(source).toContain("aria-labelledby=\"quick-enhance-title\"");
+    expect(source).toContain("Quick Enhance");
     expect(source).not.toMatch(/\bbackdrop-blur-/);
     expect(source).toContain("onBusy=");
     expect(source).toContain("Open full editor");

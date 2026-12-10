@@ -11,6 +11,7 @@
   import { describeFailureText } from "../ui/copy/describeFailure";
   import { redactDiagnosticText } from "../diagnostics/diagnostics";
   import EmptyState from "./EmptyState.svelte";
+  import Dialog from "./Dialog.svelte";
   import Skeleton from "./Skeleton.svelte";
   import { manviSectionId } from "../ui/manviFocus";
   import { beginGeneration } from "../async/guard";
@@ -21,7 +22,7 @@
     adoptionOffered,
     createRepositoryRefreshTimer,
   } from "../harness/policyPresentation";
-  import { ChevronRight, Clipboard, History, Play, Plus, Shield, ShieldAlert, ShieldCheck, Trash2, X } from "@lucide/svelte";
+  import { ChevronRight, Clipboard, History, Play, Plus, Shield, ShieldAlert, ShieldCheck, Trash2 } from "@lucide/svelte";
   import {
     createCapabilityGrant,
     listCapabilityGrants,
@@ -31,8 +32,6 @@
     type CapabilityGrant,
     type PolicyDryRunResult,
   } from "../harness/policySimulator";
-  import { LAYERS } from "../ui/layers";
-  import { trapFocus } from "../ui/focusTrap";
 
   /**
    * Policy activity, as a disclosure on Work → Overview: the grant ledger and
@@ -656,98 +655,81 @@
   {/if}
 </section>
 
-{#if grantModalOpen}
-  <div
-    class="fixed inset-0 gp-scrim flex items-center justify-center p-4"
-    style:z-index={LAYERS.MODAL}
-    role="dialog"
-    aria-modal="true"
-    aria-label="Grant scoped capability"
-    data-testid="policy-grant-modal"
-    use:trapFocus
+<Dialog bind:open={grantModalOpen} size="md" testid="policy-grant-modal">
+  {#snippet title()}
+    <span class="inline-flex items-center gap-1.5 text-sm">
+      <Shield size={14} class="text-accent" />
+      <span>Grant scoped capability</span>
+    </span>
+  {/snippet}
+
+  <form
+    id="policy-grant-form"
+    class="space-y-3"
+    onsubmit={submitCapabilityGrant}
   >
-    <form
-      class="gp-card w-full max-w-md p-4 space-y-3 bg-surface shadow-float"
-      onsubmit={submitCapabilityGrant}
+    <label class="flex flex-col gap-1 text-micro text-textMuted">
+      <span>TTL (seconds)</span>
+      <select class="gp-select text-xs" bind:value={grantTtlSecs} data-testid="policy-grant-ttl">
+        <option value={300}>5 minutes (300s)</option>
+        <option value={900}>15 minutes (900s)</option>
+        <option value={3600}>1 hour (3600s)</option>
+        <option value={86400}>24 hours (86400s)</option>
+      </select>
+    </label>
+
+    <label class="flex flex-col gap-1 text-micro text-textMuted">
+      <span>Path globs (comma-separated)</span>
+      <input
+        type="text"
+        class="gp-field font-mono text-xs"
+        bind:value={grantPathGlobs}
+        placeholder={GRANT_GLOBS_EXAMPLE}
+        data-testid="policy-grant-paths"
+      />
+    </label>
+
+    <label class="flex flex-col gap-1 text-micro text-textMuted">
+      <span>Argv prefixes (comma-separated)</span>
+      <input
+        type="text"
+        class="gp-field font-mono text-xs"
+        bind:value={grantArgvPrefixes}
+        placeholder="git push, cargo test"
+        data-testid="policy-grant-argv"
+      />
+    </label>
+
+    <label class="flex flex-col gap-1 text-micro text-textMuted">
+      <span>Reason</span>
+      <input
+        type="text"
+        class="gp-field text-xs"
+        bind:value={grantReason}
+        placeholder="Why this scoped capability is granted"
+        data-testid="policy-grant-reason"
+      />
+    </label>
+
+    {#if grantError}
+      <div class="gp-notice" data-tone="danger" role="alert">{grantError}</div>
+    {/if}
+  </form>
+
+  {#snippet footer()}
+    <button type="button" class="gp-btn" data-size="sm" onclick={() => (grantModalOpen = false)}>
+      Cancel
+    </button>
+    <button
+      type="submit"
+      form="policy-grant-form"
+      class="gp-btn"
+      data-variant="primary"
+      data-size="sm"
+      disabled={grantSubmitting}
+      data-testid="policy-grant-submit"
     >
-      <div class="flex items-center justify-between gap-2">
-        <h3 class="text-sm font-semibold text-textPrimary flex items-center gap-1.5">
-          <Shield size={14} class="text-accent" />
-          <span>Grant scoped capability</span>
-        </h3>
-        <button
-          type="button"
-          class="gp-icon-btn"
-          data-size="sm"
-          aria-label="Close capability grant modal"
-          onclick={() => (grantModalOpen = false)}
-        >
-          <X size={13} />
-        </button>
-      </div>
-
-      <label class="flex flex-col gap-1 text-micro text-textMuted">
-        <span>TTL (seconds)</span>
-        <select class="gp-select text-xs" bind:value={grantTtlSecs} data-testid="policy-grant-ttl">
-          <option value={300}>5 minutes (300s)</option>
-          <option value={900}>15 minutes (900s)</option>
-          <option value={3600}>1 hour (3600s)</option>
-          <option value={86400}>24 hours (86400s)</option>
-        </select>
-      </label>
-
-      <label class="flex flex-col gap-1 text-micro text-textMuted">
-        <span>Path globs (comma-separated)</span>
-        <input
-          type="text"
-          class="gp-field font-mono text-xs"
-          bind:value={grantPathGlobs}
-          placeholder={GRANT_GLOBS_EXAMPLE}
-          data-testid="policy-grant-paths"
-        />
-      </label>
-
-      <label class="flex flex-col gap-1 text-micro text-textMuted">
-        <span>Argv prefixes (comma-separated)</span>
-        <input
-          type="text"
-          class="gp-field font-mono text-xs"
-          bind:value={grantArgvPrefixes}
-          placeholder="git push, cargo test"
-          data-testid="policy-grant-argv"
-        />
-      </label>
-
-      <label class="flex flex-col gap-1 text-micro text-textMuted">
-        <span>Reason</span>
-        <input
-          type="text"
-          class="gp-field text-xs"
-          bind:value={grantReason}
-          placeholder="Why this scoped capability is granted"
-          data-testid="policy-grant-reason"
-        />
-      </label>
-
-      {#if grantError}
-        <div class="gp-notice" data-tone="danger" role="alert">{grantError}</div>
-      {/if}
-
-      <div class="flex items-center justify-end gap-2 pt-1">
-        <button type="button" class="gp-btn" data-size="sm" onclick={() => (grantModalOpen = false)}>
-          Cancel
-        </button>
-        <button
-          type="submit"
-          class="gp-btn"
-          data-variant="primary"
-          data-size="sm"
-          disabled={grantSubmitting}
-          data-testid="policy-grant-submit"
-        >
-          {grantSubmitting ? "Granting…" : "Grant capability"}
-        </button>
-      </div>
-    </form>
-  </div>
-{/if}
+      {grantSubmitting ? "Granting…" : "Grant capability"}
+    </button>
+  {/snippet}
+</Dialog>

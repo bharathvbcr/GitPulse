@@ -91,4 +91,9 @@ describe("NativeNotificationBridgeView", () => {
     expect(body).toMatch(/id="wl-[a-z0-9]+-badge"/);
     expect(body).toMatch(/<span class="receipt-logo[^"]*" aria-hidden="true">[\s\S]*?<svg[^>]*aria-label="Waylode"/);
   });
+
+  it("guards Escape dismissal with isDialogEscape on the notification dialog", () => {
+    expect(source).toContain('import { isDialogEscape } from "../keyboard/dialogEscape"');
+    expect(source).toContain("if (isDialogEscape(e))");
+  });
 });

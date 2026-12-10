@@ -220,9 +220,10 @@ describe("DiagnosticsModal backend log context", () => {
 
   it("bounds the whole dialog and lets only its content region scroll", () => {
     const { body } = render(DiagnosticsModal, { props: { isOpen: true } });
-    expect(body).toContain("max-w-4xl");
+    expect(body).toContain('data-dialog-size="xl"');
+    expect(body).toContain("max-w-224");
     expect(body).not.toContain("max-w-xl");
-    expect(source).toContain("max-h-[calc(100vh-2rem)] min-h-0");
+    expect(source).toContain("max-h-[calc(100vh-2rem)]");
     expect(source).toContain("min-h-0 flex-1 overflow-y-auto");
   });
 

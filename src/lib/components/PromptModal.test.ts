@@ -22,8 +22,9 @@ describe("PromptModal", () => {
     });
     const { body } = render(PromptModal);
     expect(body).toContain('role="dialog"');
-    expect(body).toContain('aria-label="Quick Commit"');
-    expect(body).toContain("Quick Commit");
+    const titleId = body.match(/aria-labelledby="([^"]+)"/)?.[1];
+    expect(titleId).toBeTruthy();
+    expect(body).toMatch(new RegExp(`id="${titleId}"[^>]*>(?:<!--.*?-->|\\s)*Quick Commit`));
     expect(body).toContain("Stage all changes");
     expect(body).toContain("feat: …");
   });
@@ -34,7 +35,9 @@ describe("PromptModal", () => {
       message: "This cannot be undone.",
     });
     const { body } = render(PromptModal);
-    expect(body).toContain('aria-label="Delete branch?"');
+    const titleId = body.match(/aria-labelledby="([^"]+)"/)?.[1];
+    expect(titleId).toBeTruthy();
+    expect(body).toMatch(new RegExp(`id="${titleId}"[^>]*>(?:<!--.*?-->|\\s)*Delete branch\\?`));
     expect(body).toContain("This cannot be undone.");
     expect(body).not.toContain("<input");
   });

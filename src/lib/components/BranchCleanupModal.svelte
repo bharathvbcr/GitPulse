@@ -5,21 +5,14 @@
   import { reportFailure } from "../stores/mutationOutcome";
   import type { MutationTarget } from "../repos/storeTypes";
   import { displayName } from "../repos/paths";
-  import { trapFocus } from "../ui/focusTrap";
   import { reportPanelError } from "../diagnostics/report";
   import { LAYERS } from "../ui/layers";
   import { describeFailureText } from "../ui/copy/describeFailure";
   import { plural } from "../format";
   import Checkbox from "./Checkbox.svelte";
+  import Dialog from "./Dialog.svelte";
   import EmptyState from "./EmptyState.svelte";
   import Skeleton from "./Skeleton.svelte";
-  import { fade, scale } from "svelte/transition";
-  import {
-    backdropFade,
-    backdropFadeOut,
-    cardScale,
-    cardScaleOut,
-  } from "../ui/transitions";
   import {
     deadbranchListBackups,
     deadbranchScan,
@@ -46,7 +39,6 @@
     Search,
     Shield,
     Trash2,
-    X,
   } from "@lucide/svelte";
 
   let {
@@ -297,83 +289,48 @@
   }
 </script>
 
-{#if isOpen}
-  <!-- Backdrop -->
-  <!-- Justified: the scrim is a pointer dismiss for the dialog. Escape and the close button are the keyboard path; the scrim itself is presentation, not a focus stop. -->
-  <!-- svelte-ignore a11y_click_events_have_key_events -->
-  <div
-    class="gp-scrim bg-black/40 flex items-center justify-center p-4 select-none gp-gpu"
-    style="z-index: {LAYERS.MODAL};"
-    in:fade={backdropFade()}
-    out:fade={backdropFadeOut()}
-    onclick={onClose}
-    role="presentation"
-  >
-    <!-- Card Container -->
-    <!-- Justified: the click stops the scrim dismiss from firing when the pointer lands on the dialog. The dialog is focused by trapFocus; this handler activates nothing. -->
-    <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_noninteractive_element_interactions -->
-    <div
-      class="w-full max-w-4xl gp-card shadow-float rounded-2xl flex flex-col max-h-[85vh] overflow-hidden focus:outline-hidden gp-gpu"
-      in:scale={cardScale()}
-      out:scale={cardScaleOut()}
-      onclick={(e) => e.stopPropagation()}
-      use:trapFocus
-      role="dialog"
-      tabindex="-1"
-      aria-modal="true"
-      aria-labelledby="deadbranch-title"
-    >
-      <!-- Modal Header -->
-      <div class="px-6 py-4 flex items-center justify-between bg-surfaceSecondary/40 shrink-0">
-        <div class="flex items-center gap-3">
-          <div class="w-8 h-8 rounded-lg bg-ok/10 text-ok flex items-center justify-center">
-            <Trash2 size={16} />
-          </div>
-          <div>
-            <h2 id="deadbranch-title" class="text-sm font-semibold text-textPrimary flex items-center gap-2">
-              Clean stale branches
-              <span class="gp-chip font-mono" data-tone="accent">deadbranch</span>
-            </h2>
-            <p class="text-xs text-textMuted mt-0.5">
-              Safely identify and remove stale or merged Git branches with automatic backups and squash-merge detection.
-            </p>
-          </div>
-        </div>
+<Dialog
+  open={isOpen}
+  onclose={onClose}
+  size="xl"
+  cardClass="select-none"
+  bodyClass="flex flex-col overflow-hidden p-0!"
+  subtitle="Safely identify and remove stale or merged Git branches with automatic backups and squash-merge detection."
+>
+  {#snippet title()}
+    <span class="inline-flex items-center gap-2.5 text-sm">
+      <span class="w-7 h-7 rounded-lg bg-ok/10 text-ok inline-flex items-center justify-center shrink-0">
+        <Trash2 size={15} />
+      </span>
+      <span>Clean stale branches</span>
+      <span class="gp-chip font-mono" data-tone="accent">deadbranch</span>
+    </span>
+  {/snippet}
 
-        <div class="flex items-center gap-2">
-          <!-- Tab Navigation -->
-          <div class="gp-segmented text-xs">
-            <button
-              type="button"
-              class="gp-seg-btn"
-              aria-pressed={activeTab === "clean"}
-              data-active={activeTab === "clean" ? "true" : "false"}
-              onclick={() => (activeTab = "clean")}
-            >
-              Scan & clean
-            </button>
-            <button
-              type="button"
-              class="gp-seg-btn flex items-center gap-1.5"
-              aria-pressed={activeTab === "backups"}
-              data-active={activeTab === "backups" ? "true" : "false"}
-              onclick={() => (activeTab = "backups")}
-            >
-              <Archive size={12} />
-              Backups ({backupsError ? "?" : backups.length})
-            </button>
-          </div>
-
-          <button
-            type="button"
-            class="gp-icon-btn ml-2"
-            onclick={onClose}
-            aria-label="Close dialog"
-          >
-            <X size={16} />
-          </button>
-        </div>
-      </div>
+  {#snippet headerActions()}
+    <!-- Tab Navigation -->
+    <div class="gp-segmented text-xs">
+      <button
+        type="button"
+        class="gp-seg-btn"
+        aria-pressed={activeTab === "clean"}
+        data-active={activeTab === "clean" ? "true" : "false"}
+        onclick={() => (activeTab = "clean")}
+      >
+        Scan & clean
+      </button>
+      <button
+        type="button"
+        class="gp-seg-btn flex items-center gap-1.5"
+        aria-pressed={activeTab === "backups"}
+        data-active={activeTab === "backups" ? "true" : "false"}
+        onclick={() => (activeTab = "backups")}
+      >
+        <Archive size={12} />
+        Backups ({backupsError ? "?" : backups.length})
+      </button>
+    </div>
+  {/snippet}
 
       <!-- Action Banner -->
       {#if actionBanner}
@@ -712,6 +669,4 @@
           {/if}
         </div>
       {/if}
-    </div>
-  </div>
-{/if}
+</Dialog>

@@ -50,7 +50,7 @@ function hits(rule: number, name: string, as?: string): Violation[] {
 const pad = (n: number) => String(n).padStart(2, "0");
 
 /** rule -> [positive count, svelte negative file exists] */
-const SVELTE_RULES: Record<number, number> = { 1: 6, 2: 5, 3: 7, 4: 6, 5: 3, 6: 4, 7: 5, 8: 4, 9: 6, 10: 6, 11: 4, 12: 5, 13: 5, 14: 12, 16: 3, 19: 5 };
+const SVELTE_RULES: Record<number, number> = { 1: 6, 2: 5, 3: 7, 4: 6, 5: 3, 6: 4, 7: 5, 8: 4, 9: 6, 10: 6, 11: 4, 12: 5, 13: 5, 14: 12, 16: 3, 19: 5, 20: 2 };
 
 describe("design-lint rules: one positive and one negative fixture each", () => {
   for (const [rule, expected] of Object.entries(SVELTE_RULES)) {
@@ -421,12 +421,31 @@ describe("design-lint precision: the tricky negatives, one by one", () => {
 });
 
 describe("design-lint registry", () => {
-  it("has one entry per rule 1-19, rule 14 being the single banned-terms entry", () => {
-    expect(RULES.map((r) => r.id)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]);
+  it("has one entry per rule 1-20, rule 14 being the single banned-terms entry", () => {
+    expect(RULES.map((r) => r.id)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]);
     for (const r of RULES) expect(Boolean(r.run) !== Boolean(r.runRepo), `rule ${r.id} has exactly one of run and runRepo`).toBe(true);
     expect(new Set(RULES.map((r) => r.name)).size).toBe(RULES.length);
     for (const r of RULES) expect(r.summary).not.toBe("");
     expect(RULES.filter((r) => r.id === 14).map((r) => r.name)).toEqual(["banned-ui-terms"]);
+  });
+});
+
+describe("design-lint rule 20: hand-rolled dialog", () => {
+  const rule20 = (src: string, file = "src/lib/components/NewModal.svelte") => lintSource(file, src).filter((v) => v.rule === 20);
+
+  it("exempts Dialog.svelte itself", () => {
+    expect(rule20('<div role="dialog" aria-modal="true">ok</div>', "src/lib/components/Dialog.svelte")).toEqual([]);
+  });
+
+  it("ignores non-modal popovers without aria-modal=\"true\"", () => {
+    expect(rule20('<div role="dialog" aria-label="Popover">ok</div>')).toEqual([]);
+    expect(rule20('<div role="dialog" aria-modal="false">ok</div>')).toEqual([]);
+  });
+
+  it("flags hand-rolled role=\"dialog\" aria-modal=\"true\" outside Dialog.svelte", () => {
+    const found = rule20('<div role="dialog" aria-modal="true">nope</div>');
+    expect(found).toHaveLength(1);
+    expect(found[0].message).toContain("Dialog.svelte");
   });
 });
 
@@ -924,7 +943,7 @@ describe("the committed gate config", () => {
     for (const e of cfg.deferred) expect(e.owner).not.toBe("");
   });
 
-  it("allow-lists nothing but the brand marks (rule 4), the model picker's invisible native select (rule 12), Firebase's own word \"project\" two agent prompts and the embedded browser's reload (rule 14)", () => {
+  it("allow-lists nothing but the brand marks (rule 4), the model picker's invisible native select (rule 12), Firebase's own word \"project\" two agent prompts and the embedded browser's reload (rule 14), and the two non-Dialog modal shells (rule 20)", () => {
     const cfg = readGateConfig(configFile);
     expect(cfg.allow.map((e) => `${e.rule}:${e.file}${e.term ? `:${e.term}` : ""}`)).toEqual([
       "4:src/lib/components/Logo.svelte",
@@ -934,6 +953,8 @@ describe("the committed gate config", () => {
       "14:src/lib/secrets/agentPrompt.ts:project",
       "14:src/lib/components/BrowserSession.svelte:Reload",
       "12:src/lib/components/HarnessBadge.svelte:<select>",
+      "20:src/lib/components/CommandPalette.svelte",
+      "20:src/lib/components/NativeNotificationBridgeView.svelte",
     ]);
   });
 
