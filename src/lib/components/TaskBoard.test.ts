@@ -87,4 +87,12 @@ describe("TaskBoard source contracts", () => {
     expect(source).toContain('data-testid="task-repo-sort-trigger"');
     expect(source).toContain('data-testid="task-repo-sort-menu"');
   });
+
+  it("presents .editor-dock as an overlay drawer below 1440px and wraps .tool-group as a fallback", () => {
+    expect(source).toMatch(/const\s+EDITOR_DOCK_MIN_PX\s*=\s*1440\b/);
+    expect(source).toContain("class:is-overlay={editorOverlay}");
+    expect(source).toContain("LAYERS.SCROLL_CUE");
+    expect(source).toMatch(/\.editor-dock\.is-overlay\{[^}]*position:absolute[^}]*width:var\(--gp-task-sheet-w\)/);
+    expect(source).toMatch(/\.tool-group\{[^}]*flex-wrap:wrap/);
+  });
 });

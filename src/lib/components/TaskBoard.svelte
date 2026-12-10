@@ -430,9 +430,72 @@
    * toolbar as an overlay over the board instead.
    */
   const RAIL_MIN_BOARD_PX = 860;
+  /**
+   * Below this workbench width, docking the task editor inline (~597px) beside
+   * the 188px scope rail squeezes `.board-main` and clips the PageHeader toolbar.
+   * Present `.editor-dock` as a right-anchored overlay drawer instead; at or
+   * above this threshold it stays inline in flex flow.
+   */
+  const EDITOR_DOCK_MIN_PX = 1440;
   /** 0 until the board has been measured; a hidden pane measures 0 and keeps the last real width. */
   let boardWidth = $state(0);
   const railNarrow = $derived(boardWidth > 0 && boardWidth < RAIL_MIN_BOARD_PX);
+  const editorOverlay = $derived(boardWidth > 0 && boardWidth < EDITOR_DOCK_MIN_PX);
+  let dismissingEditor = false;
+  const EDITOR_OVERLAY_KEEP_SELECTOR = [
+    ".editor-dock",
+    "[data-task-card]",
+    'button[aria-label="New task"]',
+    "[data-task-repo-popup]",
+    "[data-task-due-popup]",
+    "[data-task-menu]",
+    "[data-add-repo-popup]",
+    "[data-repo-sort-popup]",
+    '[role="dialog"]',
+    '[role="alertdialog"]',
+    '[role="menu"]',
+    '[role="listbox"]',
+    ".gp-menu",
+    ".gp-scrim",
+    "[data-toast]",
+  ].join(", ");
+  const EDITOR_OVERLAY_CHILD_POPUP_SELECTOR = [
+    "[data-task-repo-popup]",
+    "[data-task-due-popup]",
+    "[data-task-menu]",
+    '[role="dialog"]',
+    '[role="alertdialog"]',
+    '[role="menu"]',
+    '[role="listbox"]',
+    ".gp-menu",
+  ].join(", ");
+  async function dismissOverlayEditor() {
+    if (dismissingEditor || !editorOverlay || !taskTabs.tabs.length) return;
+    dismissingEditor = true;
+    try {
+      if (!(await canLeaveSession())) return;
+      dropDraftSessionTab();
+      session = null;
+      taskTabs = emptyTaskTabs();
+    } finally {
+      dismissingEditor = false;
+    }
+  }
+  $effect(() => {
+    if (!active || !editorOverlay || !taskTabs.tabs.length) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (e.button !== 0 || actionDialog || mergeDialog || handoff) return;
+      const target = e.target;
+      if (!(target instanceof Element) || !boardEl?.contains(target)) return;
+      if (target.closest(EDITOR_OVERLAY_KEEP_SELECTOR)) return;
+      // Let an open nested popover or dialog consume the outside click first
+      // rather than dismissing both the popup and the drawer beneath it.
+      if (document.querySelector(EDITOR_OVERLAY_CHILD_POPUP_SELECTOR)) return;
+      void dismissOverlayEditor();
+    };
+    window.addEventListener("pointerdown", onPointerDown, true);
+    return () => window.removeEventListener("pointerdown", onPointerDown, true);
+  });
   const railPinnedAway = $derived($interfaceStore.taskNavigatorCollapsed);
   const railDocked = $derived(!railNarrow && !railPinnedAway);
   let railOpen = $state(false);
@@ -3560,7 +3623,12 @@
     {/key}
   {/if}
   {#if taskTabs.tabs.length}
-    <div class="editor-dock">
+    <div
+      class="editor-dock"
+      class:is-overlay={editorOverlay}
+      data-editor-mode={editorOverlay ? "overlay" : "inline"}
+      style={editorOverlay ? `z-index: ${LAYERS.SCROLL_CUE}` : undefined}
+    >
       <div class="task-tabs">
         <div
           bind:this={tabStrip}
@@ -3708,9 +3776,10 @@
   button,input,select{font-size:var(--text-xs)}
   button:disabled{opacity:.5}
   .hint{font-size:var(--text-meta);color:rgb(var(--c-text-muted));max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  /* The header's tool groups. A group never splits across lines; the
-     toolbar wraps whole groups, and Manvi's group keeps to the right edge. */
-  .tool-group{display:flex;align-items:center;gap:var(--gp-space-1);flex-wrap:nowrap;min-width:0}
+  /* The header's tool groups. Groups wrap as units first, and allow wrapping
+     within a group as a fallback guardrail at extreme widths near 900px so no
+     toolbar control clips past `.board-main`. */
+  .tool-group{display:flex;align-items:center;gap:var(--gp-space-1);flex-wrap:wrap;min-width:0}
   .tool-group-end{margin-left:auto}
   .tool-sep{width:1px;height:16px;margin-inline:2px;flex-shrink:0;background:rgb(var(--c-border) / .7)}
   /* The archived total: muted text beside the icon, on the same 24px pill. */
@@ -3782,9 +3851,12 @@
   .checkout-mark{color:rgb(var(--c-warn));font-size:var(--text-micro)}
   .navigator .gp-icon-btn.urgent{color:rgb(var(--c-warn))}
   .editor-dock{display:flex;flex-direction:column;flex-shrink:0;min-width:0;min-height:0;align-self:stretch}
+  .editor-dock.is-overlay{position:absolute;top:0;right:0;bottom:0;width:var(--gp-task-sheet-w);max-width:calc(100% - 24px);background:var(--mac-fill-surface,rgb(var(--c-surface)));border-left:1px solid rgb(var(--c-border) / 0.65);box-shadow:var(--shadow-float)}
   /* Same token the sheet below uses (app.css): the strip and the sheet are
      one column and must not be able to disagree about its width. */
   .task-tabs{position:relative;width:var(--gp-task-sheet-w);flex-shrink:0}
+  .editor-dock.is-overlay .task-tabs{width:100%;border-bottom:1px solid rgb(var(--c-border) / 0.65)}
+  .editor-dock.is-overlay .task-panel :global(.task-editor){width:100%;margin:0;border:0;border-radius:0}
   .task-tab-strip{display:flex;align-items:stretch;gap:4px;min-width:0;overflow-x:auto;padding:6px 8px}
   .task-tab-shell{display:flex;align-items:center;gap:2px;flex-shrink:0;max-width:190px;border-radius:var(--gp-r-full);border:1px solid transparent;padding:0 2px 0 8px}
   .task-tab-shell.is-active{border-color:rgb(var(--c-accent) / 0.35);background:color-mix(in srgb,rgb(var(--c-accent)) 12%,transparent)}
