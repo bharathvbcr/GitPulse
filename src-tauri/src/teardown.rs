@@ -78,6 +78,7 @@ pub fn close_terminals(terminals: &TerminalSessions) {
 
 fn close_terminals_within(terminals: &TerminalSessions, deadline: Duration) {
     if terminals.leaves_sessions_running() {
+        terminals.session_ledger().flush();
         terminals.disconnect_host();
         log::info!(target: "terminal", "quitting with every terminal left running in the terminal host");
         return;
@@ -90,6 +91,9 @@ fn close_terminals_within(terminals: &TerminalSessions, deadline: Duration) {
         log::info!(target: "terminal", "recorded app_quit for {marked} running session(s) before terminal shutdown");
     }
     stop_terminals(terminals, deadline);
+    // Drain any queued ledger writes emitted while terminals were stopping
+    // before disconnecting the host and exiting.
+    terminals.session_ledger().flush();
     // Nothing is left to hold the connection for; the next launch must not
     // find a host still talking to an app that is leaving.
     terminals.disconnect_host();

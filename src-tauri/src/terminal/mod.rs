@@ -1628,6 +1628,7 @@ impl TerminalSessions {
     /// app. Called once at startup.
     #[cfg(feature = "gui")]
     pub fn bind_app<R: tauri::Runtime>(&self, app: &AppHandle<R>) {
+        self.session_ledger.bind_view_emitter(app);
         self.host.set_events(Arc::new(AppEvents::new(
             app,
             self.incidents.clone(),
@@ -1818,6 +1819,7 @@ impl TerminalSessions {
 
     #[cfg(feature = "gui")]
     pub fn bind_app<R: tauri::Runtime>(&self, app: &AppHandle<R>) {
+        self.session_ledger.bind_view_emitter(app);
         self.bind_orchestration_events(app);
     }
 
