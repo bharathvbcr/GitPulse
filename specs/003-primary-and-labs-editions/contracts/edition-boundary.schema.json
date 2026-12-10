@@ -9,6 +9,7 @@
     "schema_version",
     "primary_edition",
     "wire_tiers",
+    "metered_compute_capabilities",
     "invariants"
   ],
   "properties": {
@@ -111,7 +112,10 @@
         "zero_local_paywalls",
         "zero_telemetry_in_primary",
         "relay_auth_required_for_labs",
-        "e2ee_audit_required_before_customer_payloads"
+        "e2ee_audit_required_before_customer_payloads",
+        "metered_compute_requires_explicit_digest_consent",
+        "metered_compute_requires_hard_spend_caps",
+        "metered_compute_locked_to_manvi_harness"
       ],
       "properties": {
         "zero_local_paywalls": {
@@ -129,7 +133,33 @@
         "e2ee_audit_required_before_customer_payloads": {
           "type": "boolean",
           "const": true
+        },
+        "metered_compute_requires_explicit_digest_consent": {
+          "type": "boolean",
+          "const": true
+        },
+        "metered_compute_requires_hard_spend_caps": {
+          "type": "boolean",
+          "const": true
+        },
+        "metered_compute_locked_to_manvi_harness": {
+          "type": "boolean",
+          "const": true
         }
+      }
+    },
+    "metered_compute_capabilities": {
+      "type": "array",
+      "description": "Manifest capability IDs from privacy-data-flows.json governed by digest-pinned consent and hard Manvi spend caps (e2ee: false).",
+      "minItems": 3,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": [
+          "metered_bedrock_inference",
+          "hosted_sandboxed_vms",
+          "labs_credit_bounty_ledger"
+        ]
       }
     }
   },
@@ -165,7 +195,10 @@
             "task_sharing_5",
             "r2_devmap_cache",
             "mobile_steering",
-            "private_pr_gates"
+            "private_pr_gates",
+            "metered_bedrock_inference",
+            "hosted_sandboxed_vms",
+            "labs_credit_bounty_ledger"
           ]
         },
         {
@@ -196,11 +229,19 @@
           ]
         }
       ],
+      "metered_compute_capabilities": [
+        "metered_bedrock_inference",
+        "hosted_sandboxed_vms",
+        "labs_credit_bounty_ledger"
+      ],
       "invariants": {
         "zero_local_paywalls": true,
         "zero_telemetry_in_primary": true,
         "relay_auth_required_for_labs": true,
-        "e2ee_audit_required_before_customer_payloads": true
+        "e2ee_audit_required_before_customer_payloads": true,
+        "metered_compute_requires_explicit_digest_consent": true,
+        "metered_compute_requires_hard_spend_caps": true,
+        "metered_compute_locked_to_manvi_harness": true
       }
     }
   ]

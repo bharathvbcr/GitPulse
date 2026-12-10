@@ -1,0 +1,237 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://gitpulse.vbcr.dev/schemas/privacy-data-flows.schema.json",
+  "title": "Waylode Primary and Labs Privacy Data-Flow Manifest",
+  "description": "Canonical machine-readable inventory of every Primary local/BYOK, E2EE Labs relay, and metered Labs compute data flow, subprocessor, retention window, and runtime consent requirement.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "manifest_version",
+    "metered_compute_policy",
+    "flows"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "manifest_version": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}\\.[0-9]+$"
+    },
+    "metered_compute_policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "e2ee",
+        "harness_lock",
+        "hard_spend_caps_required",
+        "explicit_digest_consent_required",
+        "cohort_size_limit",
+        "default_grants_usd"
+      ],
+      "properties": {
+        "e2ee": {
+          "type": "boolean",
+          "const": false
+        },
+        "harness_lock": {
+          "type": "string",
+          "const": "manvi"
+        },
+        "hard_spend_caps_required": {
+          "type": "boolean",
+          "const": true
+        },
+        "explicit_digest_consent_required": {
+          "type": "boolean",
+          "const": true
+        },
+        "cohort_size_limit": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "default_grants_usd": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "metered_bedrock_inference",
+            "hosted_sandboxed_vms"
+          ],
+          "properties": {
+            "metered_bedrock_inference": {
+              "type": "number",
+              "minimum": 0
+            },
+            "hosted_sandboxed_vms": {
+              "type": "number",
+              "minimum": 0
+            }
+          }
+        }
+      }
+    },
+    "flows": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "name",
+          "edition_tier",
+          "capability_id",
+          "default_state",
+          "destination",
+          "transport_security_class",
+          "e2ee",
+          "subprocessor",
+          "data_leaving_device",
+          "retention_window",
+          "opt_in_requirement",
+          "safeguards",
+          "surfaces"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_]*$"
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "edition_tier": {
+            "type": "string",
+            "enum": [
+              "primary_local",
+              "primary_byok",
+              "labs_e2ee_relay",
+              "labs_metered"
+            ]
+          },
+          "capability_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "default_state": {
+            "type": "string",
+            "minLength": 1
+          },
+          "destination": {
+            "type": "string",
+            "minLength": 1
+          },
+          "transport_security_class": {
+            "type": "string",
+            "enum": [
+              "local_ipc_only",
+              "tls_direct",
+              "noise_ik_e2ee",
+              "tls_metered_no_e2ee"
+            ]
+          },
+          "e2ee": {
+            "type": "boolean"
+          },
+          "subprocessor": {
+            "type": "string",
+            "minLength": 1
+          },
+          "data_leaving_device": {
+            "type": "string",
+            "minLength": 1
+          },
+          "retention_window": {
+            "type": "string",
+            "minLength": 1
+          },
+          "opt_in_requirement": {
+            "type": "string",
+            "enum": [
+              "none_local",
+              "user_action",
+              "explicit_setting",
+              "labs_sign_in",
+              "labs_metered_digest_consent"
+            ]
+          },
+          "safeguards": {
+            "type": "string",
+            "minLength": 1
+          },
+          "hard_spend_cap_required": {
+            "type": "boolean"
+          },
+          "harness_lock": {
+            "type": "string",
+            "enum": [
+              "manvi"
+            ]
+          },
+          "portfolio_summary": {
+            "type": "string",
+            "minLength": 1
+          },
+          "portfolio_tier_badge": {
+            "type": "string",
+            "minLength": 1
+          },
+          "surfaces": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "enum": [
+                "privacy",
+                "telemetry",
+                "labs",
+                "portfolio"
+              ]
+            }
+          }
+        },
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "edition_tier": {
+                  "const": "labs_metered"
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "capability_id",
+                "hard_spend_cap_required",
+                "harness_lock"
+              ],
+              "properties": {
+                "e2ee": {
+                  "const": false
+                },
+                "transport_security_class": {
+                  "const": "tls_metered_no_e2ee"
+                },
+                "opt_in_requirement": {
+                  "const": "labs_metered_digest_consent"
+                },
+                "hard_spend_cap_required": {
+                  "const": true
+                },
+                "harness_lock": {
+                  "const": "manvi"
+                }
+              }
+            }
+          }
+        ]
+      }
+    }
+  }
+}

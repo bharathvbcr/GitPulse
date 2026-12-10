@@ -102,4 +102,35 @@ describe("update check privacy contract", () => {
       expect(curlHeadBody, `curl HEAD args must not carry ${leak}`).not.toContain(leak);
     }
   });
+
+  it("matches the canonical privacy-data-flows.json manifest and keeps Primary free of metered flows", async () => {
+    const { validateManifest } = await import("./sync-privacy-manifest.mjs");
+    const manifest = JSON.parse(
+      readFileSync(
+        new URL("../specs/003-primary-and-labs-editions/contracts/privacy-data-flows.json", import.meta.url),
+        "utf8",
+      ),
+    );
+    const schema = JSON.parse(
+      readFileSync(
+        new URL("../specs/003-primary-and-labs-editions/contracts/privacy-data-flows.schema.json", import.meta.url),
+        "utf8",
+      ),
+    );
+    expect(validateManifest(manifest, schema)).toEqual([]);
+
+    const releaseFlow = manifest.flows.find((f: { id: string }) => f.id === "release_update_check");
+    expect(releaseFlow).toBeDefined();
+    expect(releaseFlow.edition_tier).toBe("primary_local");
+    expect(releaseFlow.opt_in_requirement).toBe("explicit_setting");
+
+    const primaryFlows = manifest.flows.filter(
+      (f: { edition_tier: string }) =>
+        f.edition_tier === "primary_local" || f.edition_tier === "primary_byok",
+    );
+    for (const flow of primaryFlows) {
+      expect(flow.opt_in_requirement).not.toBe("labs_metered_digest_consent");
+      expect(flow.transport_security_class).not.toBe("tls_metered_no_e2ee");
+    }
+  });
 });
