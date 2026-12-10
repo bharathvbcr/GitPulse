@@ -55,11 +55,23 @@ describe("shared context", () => {
     expect(parsed.body).toBe("real message");
   });
 
-  it("bounds a share and marks the cut", () => {
+  it("bounds a share with tail-first budgeting, preserving opening prompt and latest turns", () => {
     expect(clipSharedText("  short  ")).toBe("short");
     const clipped = clipSharedText("x".repeat(SHARED_CONTEXT_MAX_CHARS + 50));
-    expect(clipped).toHaveLength(SHARED_CONTEXT_MAX_CHARS);
-    expect(clipped.endsWith("…")).toBe(true);
+    expect(clipped.length).toBeLessThanOrEqual(SHARED_CONTEXT_MAX_CHARS);
+    expect(clipped).toContain("[earlier turns omitted]");
+
+    const opening = "User: Refactor the parser to support streaming";
+    const middle = Array.from({ length: 400 }, (_, i) => `Assistant: intermediate step ${i} ${"m".repeat(70)}`).join("\n");
+    const conclusion = "Assistant: Final conclusion: streaming parser passes all tests.";
+    const longTranscript = `${opening}\n${middle}\n${conclusion}`;
+    expect(longTranscript.length).toBeGreaterThan(SHARED_CONTEXT_MAX_CHARS);
+
+    const budgeted = clipSharedText(longTranscript);
+    expect(budgeted.length).toBeLessThanOrEqual(SHARED_CONTEXT_MAX_CHARS);
+    expect(budgeted.startsWith(opening)).toBe(true);
+    expect(budgeted).toContain("\n[earlier turns omitted]\n");
+    expect(budgeted.endsWith(conclusion)).toBe(true);
     expect(formatSharedContext(share({ text: "y".repeat(SHARED_CONTEXT_MAX_CHARS * 2) })).length).toBeLessThan(SHARED_CONTEXT_MAX_CHARS + 200);
   });
 });

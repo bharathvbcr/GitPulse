@@ -103,6 +103,7 @@
         {:else}
           <ul class="flex flex-col gap-1 max-h-80 overflow-y-auto">
             {#each sources as { record, inPane } (record.key)}
+              {@const canShareConversation = Boolean(record.sessionId || record.conversationId)}
               <li class="mavi-share-row rounded-lg flex flex-col gap-1.5">
                 <div class="flex items-center gap-1.5 min-w-0">
                   <span class="text-xs text-textPrimary truncate min-w-0 flex-1" title={record.title}>{record.title}</span>
@@ -128,7 +129,11 @@
                     class="gp-btn"
                     data-variant="secondary"
                     data-size="sm"
-                    disabled={busy !== null}
+                    disabled={busy !== null || !canShareConversation}
+                    title={canShareConversation
+                      ? "Share this thread's conversation"
+                      : "This thread has no live session or saved conversation to share."}
+                    data-testid="mavi-share-conversation-btn"
                     onclick={() => void share(record, "transcript")}
                   >
                     {busy === record.key ? "Reading…" : "Conversation"}

@@ -31,6 +31,7 @@
     Paperclip,
     Play,
     RotateCcw,
+    Search,
     Server,
     Sparkles,
     Square,
@@ -120,6 +121,7 @@
 
   let paneEl: HTMLElement | undefined = $state();
   let newThreadRef: ReturnType<typeof MaviNewThread> | undefined = $state();
+  let timelineRef: ReturnType<typeof MaviTimeline> | undefined = $state();
   let composerRef: ReturnType<typeof MaviComposer> | undefined = $state();
   let osDropActive = $state(false);
   let inAppDropActive = $state(false);
@@ -557,6 +559,18 @@
       resuming = false;
     }
   }
+
+  function handleWindowKeydown(event: KeyboardEvent) {
+    if (focused && (event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "f" && !showNew && record && thread) {
+      event.preventDefault();
+      timelineRef?.openFind();
+    }
+  }
+
+  onMount(() => {
+    window.addEventListener("keydown", handleWindowKeydown);
+    return () => window.removeEventListener("keydown", handleWindowKeydown);
+  });
 </script>
 
 <svelte:window ondragend={resetMainDrag} ondrop={resetMainDrag} onblur={resetMainDrag} />
@@ -678,6 +692,17 @@
           {/if}
         {/if}
         {#if record && !showNew}
+          <button
+            type="button"
+            class="gp-icon-btn"
+            aria-label="Find in conversation"
+            title="Find in conversation (⌘F)"
+            disabled={!thread}
+            data-testid="mavi-find-btn"
+            onclick={() => timelineRef?.openFind()}
+          >
+            <Search size={14} aria-hidden="true" />
+          </button>
           <MaviShareContext targetKey={record.key} disabledReason={running ? null : "Resume this thread to share context into it."} />
         {/if}
         <button
@@ -742,9 +767,12 @@
     {:else if record && thread}
       {#key record.key}
         <MaviTimeline
+          bind:this={timelineRef}
           {thread}
           {root}
           {working}
+          readOnly={!running}
+          historyStatus={maviStore.historyStatus[record.key] ?? null}
           autoScroll={maviPrefs.autoScroll}
           showThinking={maviPrefs.showThinking}
           expandTools={maviPrefs.expandTools}
@@ -846,7 +874,13 @@
           <div class="mavi-resume-wrap">
             <div class="mavi-lane">
               <div class="mavi-resume gp-card flex flex-wrap items-center gap-3 justify-center text-xs text-textMuted">
-                <span>{record.conversationId ? "This thread's agent is not running." : "This thread's agent ended before it saved a conversation."}</span>
+                <span>
+                  {#if record.conversationId}
+                    {thread.items.length > 0 ? "Viewing saved transcript (read-only). Resume to continue." : "This thread's agent is not running."}
+                  {:else}
+                    This thread's agent ended before it saved a conversation.
+                  {/if}
+                </span>
                 <MaviModePicker
                   mode={record.mode as MaviModeId}
                   place="above"

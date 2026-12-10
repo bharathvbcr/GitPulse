@@ -58,11 +58,30 @@ function body(value: string): string {
   return value.replace(new RegExp(`<(/?)${TAG}`, "gi"), "<$1shared_context");
 }
 
-/** Bounds `text` to the share limit, marking the cut. */
+const SHARED_CONTEXT_HEAD_CHARS = 2_000;
+const SHARED_CONTEXT_OMITTED_MARKER = "\n[earlier turns omitted]\n";
+
+/**
+ * Bounds `text` to the share limit using tail-first budgeting: preserves up to
+ * 2,000 characters of the opening prompt, inserts an omission marker, and fills
+ * the remaining budget from the newest tail so conclusions survive truncation.
+ */
 export function clipSharedText(text: string): string {
   const trimmed = text.trim();
   if (trimmed.length <= SHARED_CONTEXT_MAX_CHARS) return trimmed;
-  return `${trimmed.slice(0, SHARED_CONTEXT_MAX_CHARS - 1)}…`;
+  let headEnd = Math.min(SHARED_CONTEXT_HEAD_CHARS, Math.floor(SHARED_CONTEXT_MAX_CHARS / 4));
+  const firstBreak = trimmed.indexOf("\n");
+  if (firstBreak > 0 && firstBreak <= headEnd) headEnd = firstBreak;
+  const head = trimmed.slice(0, headEnd).trimEnd();
+  const tailBudget = SHARED_CONTEXT_MAX_CHARS - head.length - SHARED_CONTEXT_OMITTED_MARKER.length;
+  if (tailBudget <= 0) return trimmed.slice(0, SHARED_CONTEXT_MAX_CHARS);
+  let tailStart = trimmed.length - tailBudget;
+  const nextBreak = trimmed.indexOf("\n", tailStart);
+  if (nextBreak !== -1 && nextBreak < trimmed.length - 1 && nextBreak - tailStart < 200) {
+    tailStart = nextBreak + 1;
+  }
+  const tail = trimmed.slice(tailStart).trimStart();
+  return `${head}${SHARED_CONTEXT_OMITTED_MARKER}${tail}`.slice(0, SHARED_CONTEXT_MAX_CHARS);
 }
 
 export function formatSharedContext(context: Pick<SharedContext, "fromTitle" | "kind" | "text">): string {

@@ -43,6 +43,8 @@ pub(crate) struct History {
     pub lines: Vec<String>,
     /// Prompts seen, so the next turn continues the numbering.
     pub turns: u32,
+    /// Whether the transcript exceeded `MAX_READ_BYTES` or `MAX_LINES`.
+    pub truncated: bool,
     /// The conversation being resumed, when this is a resume.
     pub resumed: Option<String>,
 }
@@ -223,6 +225,8 @@ pub(crate) enum RemoteLoad {
     /// Claude Code saved the conversation for another directory on the host,
     /// where alone it resumes.
     Elsewhere,
+    /// Claude Code saved no transcript with this id on the host.
+    Absent,
 }
 
 /// How long each ssh read of a remote resume may take.
@@ -249,9 +253,7 @@ pub(crate) fn load_remote(host: &str, dir: &str, conversation: &str) -> Result<R
     let path = match pick_remote_transcript(&String::from_utf8_lossy(&bytes), conversation)? {
         RemoteTranscript::Found(path) => path,
         RemoteTranscript::Elsewhere => return Ok(RemoteLoad::Elsewhere),
-        RemoteTranscript::Absent => {
-            return Err("Claude Code saved no conversation with this id on the host.".into())
-        }
+        RemoteTranscript::Absent => return Ok(RemoteLoad::Absent),
     };
     let (ok, bytes, over) = ssh::run_remote(
         host,
@@ -472,6 +474,7 @@ pub(crate) fn convert(text: &str, cut: bool) -> History {
     History {
         lines,
         turns,
+        truncated,
         resumed: None,
     }
 }
@@ -484,6 +487,7 @@ pub(crate) fn unavailable(reason: &str) -> History {
             json!({"available": false, "reason": reason}),
         )],
         turns: 0,
+        truncated: false,
         resumed: None,
     }
 }
