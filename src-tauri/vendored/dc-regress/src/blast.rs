@@ -40,8 +40,8 @@ use serde::{Deserialize, Serialize};
 use crate::blob::BlobReader;
 use crate::budget::Budget;
 use crate::change::{
-    changes_between_with_program, ChangeSet, ChangeStatus, ChangedRange, FileChange,
-    WHOLE_FILE_END_LINE,
+    changes_between_with_program, changes_for_commit_with_options, ChangeSet, ChangeStatus,
+    ChangedRange, FileChange, MergeMode, WHOLE_FILE_END_LINE,
 };
 use crate::history;
 use crate::{BlobIdentity, CodeGraph, ConeEntry, GraphSymbol, Unavailable};
@@ -427,6 +427,56 @@ pub fn blast_bounded<G: CodeGraph>(
     )
 }
 
+/// Run the analysis over a single commit with explicit [`MergeMode`] handling.
+///
+/// With [`MergeMode::FirstParentSummary`], a merge commit is summarized
+/// against its first parent and always marked incomplete via
+/// [`Unavailable::PartialCoverage`].
+pub fn blast_commit_with_options<G: CodeGraph>(
+    repo: &Path,
+    graph: &G,
+    commit: &str,
+    depth: u32,
+    merge_mode: MergeMode,
+) -> BlastReport {
+    blast_commit_bounded(
+        std::ffi::OsStr::new("git"),
+        repo,
+        graph,
+        commit,
+        depth,
+        merge_mode,
+        &Budget::default(),
+    )
+}
+
+#[doc(hidden)]
+pub fn blast_commit_bounded<G: CodeGraph>(
+    program: &std::ffi::OsStr,
+    repo: &Path,
+    graph: &G,
+    commit: &str,
+    depth: u32,
+    merge_mode: MergeMode,
+    budget: &Budget,
+) -> BlastReport {
+    let _config = dc_proc::config_scope();
+    let change = match changes_for_commit_with_options(program, repo, commit, merge_mode) {
+        Ok(change) => change,
+        Err(refusal) => {
+            return BlastReport::refused(
+                commit.to_string(),
+                vec![Unavailable::ChangeUnreadable {
+                    reason: refusal.describe(),
+                }],
+            )
+        }
+    };
+    blast_change_inner(
+        program, repo, graph, &change, commit, commit, depth, budget, false,
+    )
+}
+
 /// The analysis proper, over a change set already in hand.
 ///
 /// Split from [`blast`] so the whole of it can be driven from a change set
@@ -506,6 +556,14 @@ fn blast_change_inner<G: CodeGraph>(
     };
     let mut unavailable: Vec<Unavailable> = Vec::new();
     let mut placement = Placement::default();
+
+    if let Some(partial) = &change.partial_coverage {
+        unavailable.push(Unavailable::PartialCoverage {
+            total_files: partial.total_files,
+            included_files: partial.included_files,
+            excluded_paths: partial.excluded_paths.clone(),
+        });
+    }
 
     if change.capped {
         unavailable.push(Unavailable::ChangedFilesCapped {

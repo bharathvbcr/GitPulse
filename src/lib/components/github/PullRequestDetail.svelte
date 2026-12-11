@@ -367,6 +367,7 @@
           patch={diff.patch}
           truncated={diff.truncated}
           totalBytes={diff.total_bytes}
+          skippedFiles={diff.skipped_files}
           emptyMessage="No textual file changes in this pull request."
           comments={prComments}
           onAddComment={addPrComment}

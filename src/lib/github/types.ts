@@ -227,12 +227,19 @@ export interface PullRequestDetail {
   ci_status: string;
 }
 
+/** Mirrors `SkippedDiffFile` in src-tauri/src/github/mod.rs. */
+export interface SkippedDiffFile {
+  path: string;
+  bytes: number;
+}
+
 /** Mirrors `PullRequestDiff` in src-tauri/src/github/mod.rs (`gh pr diff`). */
 export interface PullRequestDiff {
   number: number;
   patch: string;
   truncated: boolean;
   total_bytes: number;
+  skipped_files: SkippedDiffFile[];
 }
 
 export type PrReviewVerdict = "approve" | "request_changes" | "comment";
