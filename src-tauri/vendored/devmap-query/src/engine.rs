@@ -534,13 +534,23 @@ impl<'a> StoreQueryEngine<'a> {
             // An indexed file path is read first and wins a spelling collision with
             // a symbol. Anything else is a symbol query and goes through the same
             // resolution `impact` uses.
+            let repo_root = self.latest_repo_root()?;
+            let normalized_query =
+                crate::path_norm::normalize_query_target(&req.query, repo_root.as_deref());
             let snapshot = if let Some(stacked) = self.stacked {
-                stacked.file_edges(&req.query, req.min_confidence, &self.cancel)?
+                stacked.file_edges(&normalized_query, req.min_confidence, &self.cancel)?
             } else {
-                self.store.file_edges(&req.query, req.min_confidence)?
+                self.store
+                    .file_edges(&normalized_query, req.min_confidence)?
             };
             let Some(snapshot) = snapshot else {
-                return self.symbol_dependencies(req, min_rung);
+                return self.symbol_dependencies(
+                    Request {
+                        query: normalized_query,
+                        ..req
+                    },
+                    min_rung,
+                );
             };
             if matches!(snapshot.file.parse_outcome, ParseOutcome::Failed { .. }) {
                 return Ok(unavailable_response(ResolutionAvailability::Unavailable {
@@ -580,7 +590,7 @@ impl<'a> StoreQueryEngine<'a> {
             // Which symbols the file's spelling also names. Only a spelling with no
             // path separator can, and the index is the same one a symbol query
             // reads, so a warm daemon pays nothing for the check.
-            let shadowed_symbols = if req.query.contains(['/', '\\']) {
+            let shadowed_symbols = if normalized_query.contains(['/', '\\']) {
                 0
             } else if let Some(index) = self.generation_edges()? {
                 let names: BTreeSet<&str> = index
@@ -588,12 +598,12 @@ impl<'a> StoreQueryEngine<'a> {
                     .chain(index.symbols(true))
                     .map(|(name, _)| name)
                     .collect();
-                shadowed_symbol_count(&req.query, names.into_iter())
+                shadowed_symbol_count(&normalized_query, names.into_iter())
             } else {
                 0
             };
             let note = dependency_note(&DependencyFacts {
-                query: &req.query,
+                query: &normalized_query,
                 outbound_before_rung,
                 outbound_after_rung: edges.len(),
                 inbound: snapshot.inbound_edges,
@@ -824,12 +834,14 @@ impl<'a> StoreQueryEngine<'a> {
                 });
             };
             let direction = index.directed(true, req.min_confidence);
-            let target = req.query.clone();
+            let repo_root = self.latest_repo_root()?;
+            let target = crate::path_norm::normalize_query_target(&req.query, repo_root.as_deref());
             let min_confidence = req.min_confidence;
             let (mut edges, bands) = self.traverse_walked(
                 &index,
                 &direction,
                 Request {
+                    query: target.clone(),
                     token_budget: edge_budget,
                     ..req
                 },
@@ -1052,6 +1064,7 @@ impl<'a> StoreQueryEngine<'a> {
         };
         let inbound = index.directed(true, min_confidence);
         let outbound = index.directed(false, min_confidence);
+        let repo_root = self.latest_repo_root()?;
         let mut answers = Vec::with_capacity(targets.len());
         for target in targets {
             // Plain `check`, not `check_every`: the latter consults the flag
@@ -1065,6 +1078,8 @@ impl<'a> StoreQueryEngine<'a> {
             // composition stops partway through either way. It closes the gap
             // *between* sub-queries, and costs one relaxed load per target.
             self.cancel.check()?;
+            let normalized_target =
+                crate::path_norm::normalize_query_target(target, repo_root.as_deref());
             // `min_confidence` applies to *both* directions. It was hardcoded to
             // 0.0 here, which silently discarded the caller's filter on the
             // inbound side: one composed answer would report every caller while
@@ -1077,7 +1092,7 @@ impl<'a> StoreQueryEngine<'a> {
                 &index,
                 &inbound,
                 Request {
-                    query: target.clone(),
+                    query: normalized_target.clone(),
                     token_budget,
                     min_confidence,
                     max_depth,
@@ -1136,7 +1151,7 @@ impl<'a> StoreQueryEngine<'a> {
                 &index,
                 &outbound,
                 Request {
-                    query: target.clone(),
+                    query: normalized_target,
                     token_budget,
                     min_confidence,
                     max_depth,
@@ -1184,8 +1199,11 @@ impl<'a> StoreQueryEngine<'a> {
                 }));
             };
             let (from, to) = req.query;
-            let from = from.trim();
-            let to = to.trim();
+            let repo_root = self.latest_repo_root()?;
+            let from_norm = crate::path_norm::normalize_query_target(&from, repo_root.as_deref());
+            let to_norm = crate::path_norm::normalize_query_target(&to, repo_root.as_deref());
+            let from = from_norm.as_str();
+            let to = to_norm.as_str();
             if from.is_empty() || to.is_empty() {
                 return Ok(unavailable_response(ResolutionAvailability::Unavailable {
                     reason: "scoped trace endpoints must not be empty".to_string(),
@@ -1373,16 +1391,23 @@ impl<'a> StoreQueryEngine<'a> {
             }));
         };
         let direction = index.directed(reverse, req.min_confidence);
-        let component = component_note(&index, req.query.trim(), reverse, &self.cancel)?;
+        let repo_root = self.latest_repo_root()?;
+        let normalized_query =
+            crate::path_norm::normalize_query_target(&req.query, repo_root.as_deref());
+        let component = component_note(&index, &normalized_query, reverse, &self.cancel)?;
+        let normalized_req = Request {
+            query: normalized_query.clone(),
+            ..req
+        };
         if !reverse {
-            let mut response = self.traverse_over(&index, &direction, req, min_rung)?;
+            let mut response = self.traverse_over(&index, &direction, normalized_req, min_rung)?;
             attach_component_note(&mut response, component);
             return Ok(response);
         }
-        let target = req.query.clone();
-        let min_confidence = req.min_confidence;
-        let token_budget = req.token_budget;
-        let mut response = self.traverse_over(&index, &direction, req, min_rung)?;
+        let target = normalized_query;
+        let min_confidence = normalized_req.min_confidence;
+        let token_budget = normalized_req.token_budget;
+        let mut response = self.traverse_over(&index, &direction, normalized_req, min_rung)?;
         attach_component_note(&mut response, component);
         self.attach_unresolved_namesakes(
             generation,
@@ -2371,9 +2396,11 @@ impl<'a> StoreQueryEngine<'a> {
         let depth_cap = max_depth.min(MAX_TRAVERSAL_DEPTH);
         let mut seed_set: BTreeSet<(String, String)> = BTreeSet::new();
         let mut unmatched: Vec<String> = Vec::new();
+        let repo_root = self.latest_repo_root()?;
         for target in targets {
+            let normalized = crate::path_norm::normalize_query_target(target, repo_root.as_deref());
             let matched =
-                indexed_traversal_starts(index, target.trim(), true, min_confidence, &self.cancel)?;
+                indexed_traversal_starts(index, &normalized, true, min_confidence, &self.cancel)?;
             if matched.is_empty() {
                 unmatched.push(target.clone());
                 continue;
@@ -3875,7 +3902,14 @@ impl<'a> StoreQueryEngine<'a> {
             if new_source.len() as u64 > devmap_extract::MAX_SOURCE_BYTES {
                 anyhow::bail!("preview source exceeds the 1 MiB source ceiling");
             }
-            let candidate = devmap_extract::extract_file(path, new_source);
+            // Containment and canonical repository-relative normalization run
+            // before extraction and any store/disk reads so `./`, `//`, `\`,
+            // and in-root absolute paths resolve to the exact store key.
+            let source_root = self.latest_repo_root()?;
+            let contained = contained_repo_path(source_root.as_deref(), path)?;
+            let canonical_path = contained.repo_relative.as_str();
+
+            let candidate = devmap_extract::extract_file(canonical_path, new_source);
             let parse_status = parse_status_name(&candidate.parse_outcome).to_string();
 
             let empty_callers = || Response {
@@ -3909,10 +3943,10 @@ impl<'a> StoreQueryEngine<'a> {
                 &candidate.parse_outcome
             {
                 return Ok(PreviewReport {
-                    file_path: path.to_string(),
+                    file_path: canonical_path.to_string(),
                     parse_status,
                     delta_available: false,
-                    file_is_indexed: self.latest_extraction_for_path(path)?.is_some(),
+                    file_is_indexed: self.latest_extraction_for_path(canonical_path)?.is_some(),
                     compared_against: "nothing".to_string(),
                     degraded_reason: Some(format!(
                         "the buffer was not parsed ({reason}); no delta is reported, \
@@ -3934,19 +3968,7 @@ impl<'a> StoreQueryEngine<'a> {
             // candidate change. The store is still consulted, but only for the
             // caller graph, where being a generation behind is a known and stated
             // property rather than a wrong diff.
-            let file_is_indexed = self.latest_extraction_for_path(path)?.is_some();
-            // Resolved against the generation's own root, not the process's working
-            // directory. Indexed paths are repository-relative, and the two callers
-            // of this have different working directories: the CLI runs wherever the
-            // user is, the daemon wherever it was spawned. Reading `path` directly
-            // works for one of them and silently finds nothing for the other —
-            // which reads as "no such file", i.e. every symbol added.
-            //
-            // Containment is enforced *before* the read: `path` arrives from an IPC
-            // caller, and this is the only query that reads a file the caller
-            // names. See `contained_repo_path`.
-            let source_root = self.latest_repo_root()?;
-            contained_repo_path(source_root.as_deref(), path)?;
+            let file_is_indexed = self.latest_extraction_for_path(canonical_path)?.is_some();
             // `.ok()` here used to collapse two different facts into one. "There is
             // no such file" and "the file is there and I could not read it"
             // (non-UTF-8, EACCES, EISDIR) both became `None`, and `None` means
@@ -3961,7 +3983,7 @@ impl<'a> StoreQueryEngine<'a> {
             // by a comparison that never ran.
             let (on_disk, read_failure) = match devmap_extract::safe_fs::read_repo_source(
                 source_root.as_deref().map(Path::new),
-                path,
+                canonical_path,
                 devmap_extract::MAX_SOURCE_BYTES,
             ) {
                 Ok(source) => (Some(source), None),
@@ -3977,7 +3999,7 @@ impl<'a> StoreQueryEngine<'a> {
             };
             let previous = on_disk
                 .as_deref()
-                .map(|source| devmap_extract::extract_file(path, source).symbols)
+                .map(|source| devmap_extract::extract_file(canonical_path, source).symbols)
                 .unwrap_or_default();
 
             let mut old_by_name: BTreeMap<&str, &ExtractedSymbol> = BTreeMap::new();
@@ -4095,9 +4117,10 @@ impl<'a> StoreQueryEngine<'a> {
             // generation the floored set is a subset of the unfiltered one, so the
             // subtraction cannot underflow at all.
             let page = if let Some(stacked) = self.stacked {
-                stacked.callers_page(&at_risk, path, min_confidence, &self.cancel)?
+                stacked.callers_page(&at_risk, canonical_path, min_confidence, &self.cancel)?
             } else {
-                self.store.callers_page(&at_risk, path, min_confidence)?
+                self.store
+                    .callers_page(&at_risk, canonical_path, min_confidence)?
             };
             let (caller_edges, total_unfiltered) = match page {
                 Some(page) => (page.callers, page.total_unfiltered),
@@ -4154,7 +4177,7 @@ against nothing and no symbol can be reported as removed; this is not a clean de
             };
 
             Ok(PreviewReport {
-                file_path: path.to_string(),
+                file_path: canonical_path.to_string(),
                 parse_status,
                 delta_available,
                 file_is_indexed,
@@ -4240,58 +4263,32 @@ pub fn clone_path_scope(raw: &str, repo_root: Option<&str>) -> Result<String, St
              repository-relative file or directory"
         )
     };
-    // `is_absolute` alone misses a rooted path without a drive on Windows
-    // (`/etc/passwd`, `\\x`) and a drive-relative one (`C:x`): neither is
-    // repository-relative, so each is placed under the root like any
-    // absolute path, and refused when it is not under it.
-    let path = Path::new(raw);
-    let rooted = path.is_absolute()
-        || path.has_root()
-        || matches!(
-            path.components().next(),
-            Some(std::path::Component::Prefix(_))
-        );
-    let relative = if rooted {
+    let normalized = crate::path_norm::normalize_lexical_path(raw);
+    if normalized.is_empty() {
+        return Err(whole());
+    }
+    if crate::path_norm::has_parent_dir(&normalized) {
+        return Err(format!(
+            "clone path {raw:?} has a `..` component; name a repository-relative file or \
+             directory without one"
+        ));
+    }
+    if crate::path_norm::is_rooted_or_absolute(&normalized) {
         let Some(root) = repo_root else {
             return Err(format!(
                 "clone path {raw:?} is absolute, and this index records no repository root to \
                  place it under; name a repository-relative file or directory"
             ));
         };
-        match Path::new(raw).strip_prefix(root) {
-            Ok(rest) if rest.as_os_str().is_empty() => return Err(whole()),
-            Ok(rest) => rest.to_string_lossy().into_owned(),
-            Err(_) => {
-                return Err(format!(
-                    "clone path {raw:?} is absolute and outside the indexed repository ({root})"
-                ))
-            }
-        }
-    } else {
-        raw.to_string()
-    };
-    if Path::new(&relative)
-        .components()
-        .any(|part| matches!(part, std::path::Component::ParentDir))
-    {
-        return Err(format!(
-            "clone path {raw:?} has a `..` component; name a repository-relative file or \
-             directory without one"
-        ));
+        return match crate::path_norm::strip_repo_root(&normalized, root) {
+            Some(rest) if rest.is_empty() => Err(whole()),
+            Some(rest) => Ok(rest),
+            None => Err(format!(
+                "clone path {raw:?} is absolute and outside the indexed repository ({root})"
+            )),
+        };
     }
-    // `./a`, `a/./b`, `a//b` and `a/` are spellings of the path the index
-    // stores as `a` and `a/b`.
-    let parts: Vec<String> = Path::new(&relative)
-        .components()
-        .filter_map(|part| match part {
-            std::path::Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
-            _ => None,
-        })
-        .collect();
-    if parts.is_empty() {
-        return Err(whole());
-    }
-    Ok(parts.join("/"))
+    Ok(normalized)
 }
 
 /// Token cost of one clone group: a header line plus one line per member.
@@ -4406,45 +4403,64 @@ impl std::error::Error for InvalidParameter {}
 /// the process's working directory exactly as before, which rule 1 keeps from
 /// climbing out of it.
 #[cfg(feature = "parse")]
+pub(crate) struct ContainedRepoPath {
+    #[allow(dead_code)]
+    pub(crate) disk_path: PathBuf,
+    pub(crate) repo_relative: String,
+}
+
+#[cfg(feature = "parse")]
 pub(crate) fn contained_repo_path(
     repo_root: Option<&str>,
     path: &str,
-) -> Result<PathBuf, PathOutsideRepoRoot> {
+) -> Result<ContainedRepoPath, PathOutsideRepoRoot> {
     let refuse = |reason: &str| PathOutsideRepoRoot {
         requested: path.to_string(),
         reason: reason.to_string(),
     };
-    if path.is_empty() {
+    if path.trim().is_empty() {
         return Err(refuse("is empty"));
     }
-    let raw = Path::new(path);
-    if raw
-        .components()
-        .any(|component| matches!(component, std::path::Component::ParentDir))
+    let normalized = crate::path_norm::normalize_lexical_path(path);
+    if normalized.is_empty() {
+        return Err(refuse("is empty"));
+    }
+    if crate::path_norm::has_parent_dir(&normalized)
+        || Path::new(path)
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
     {
         return Err(refuse("contains a parent traversal component"));
     }
 
+    let is_abs =
+        crate::path_norm::is_rooted_or_absolute(&normalized) || Path::new(path).is_absolute();
     let Some(root) = repo_root else {
-        if raw.is_absolute() {
+        if is_abs {
             return Err(refuse(
                 "is absolute, and this generation records no repository root to \
                  contain it within",
             ));
         }
-        return Ok(PathBuf::from(path));
+        return Ok(ContainedRepoPath {
+            disk_path: PathBuf::from(&normalized),
+            repo_relative: normalized,
+        });
     };
-    let root = Path::new(root);
+    let root_path = Path::new(root);
 
-    let candidate = if raw.is_absolute() {
-        match raw.strip_prefix(root) {
-            Ok(relative) => root.join(relative),
-            Err(_) => return Err(refuse("is outside the indexed repository root")),
+    let repo_relative = if is_abs {
+        match crate::path_norm::strip_repo_root(&normalized, root) {
+            Some(rel) if !rel.is_empty() => rel,
+            Some(_) => return Err(refuse("names the repository root rather than a file")),
+            None => return Err(refuse("is outside the indexed repository root")),
         }
     } else {
-        root.join(raw)
+        normalized
     };
-    if !candidate.starts_with(root) {
+
+    let candidate = root_path.join(&repo_relative);
+    if !candidate.starts_with(root_path) {
         return Err(refuse("is outside the indexed repository root"));
     }
 
@@ -4453,7 +4469,9 @@ pub(crate) fn contained_repo_path(
     // previewed. Rules 1 and 3 already bound where a non-existent path could
     // point.
     if candidate.exists() {
-        let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let canonical_root = root_path
+            .canonicalize()
+            .unwrap_or_else(|_| root_path.to_path_buf());
         match candidate.canonicalize() {
             Ok(canonical) if !canonical.starts_with(&canonical_root) => {
                 return Err(refuse("resolves outside the indexed repository root"));
@@ -4462,7 +4480,10 @@ pub(crate) fn contained_repo_path(
             Err(_) => return Err(refuse("could not be resolved for containment checking")),
         }
     }
-    Ok(candidate)
+    Ok(ContainedRepoPath {
+        disk_path: candidate,
+        repo_relative,
+    })
 }
 
 pub fn resolved_edge_from_stored(edge: StoredEdge) -> anyhow::Result<ResolvedEdge> {

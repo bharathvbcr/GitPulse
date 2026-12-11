@@ -33,6 +33,7 @@ pub mod map_preview;
 pub mod model;
 pub mod overlay;
 mod page;
+pub mod path_norm;
 pub mod query_match;
 pub mod rung;
 pub mod scope;
