@@ -4747,7 +4747,7 @@ pub async fn cmd_custom_launchers_save(
 mod tests {
     use super::*;
 
-    fn with_temp_config(f: impl FnOnce(&Path)) {
+    pub(super) fn with_temp_config(f: impl FnOnce(&Path)) {
         let serial = crate::test_support::env::env_serial();
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("tools.json");

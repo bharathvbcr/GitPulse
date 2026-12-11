@@ -58,7 +58,7 @@ fn the_default_is_not_written_and_an_enabled_value_round_trips() {
 
 #[test]
 fn set_turn_checkpoint_settings_persists_to_tools_json_without_changing_schema() {
-    with_temp_config(|path| {
+    super::tests::with_temp_config(|path| {
         assert!(!turn_checkpoint_settings().enabled, "off by default");
 
         set_turn_checkpoint_settings(TurnCheckpointSettings { enabled: true }).unwrap();
