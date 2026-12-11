@@ -2698,7 +2698,9 @@
         if (disposed || exited) return "That session has ended.";
         if (term !== target.term || lifecycle !== target.lifecycle) return "The session restarted before the prompt was submitted.";
         if (term) {
-          broadcastGate.withUserInput(() => term!.input("\r", true));
+          broadcastGate.withUserInput(() => {
+            if (term) term.input("\r", true);
+          });
           return null;
         }
         if (lifecycle) {
