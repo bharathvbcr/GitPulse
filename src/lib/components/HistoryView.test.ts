@@ -104,6 +104,16 @@ describe("HistoryView", () => {
     expect(app).not.toMatch(/loadSuspects(=\{|:\s*)\(\)\s*=>/);
   });
 
+  it("hosts the audit timeline on the same lazy contract", () => {
+    expect(history).toContain("loadAudit: ViewLoader");
+    expect(history).not.toContain("import AuditTimelineView");
+    expect(history).toContain('{:else if section === "audit"}');
+    expect(history).toContain("<LazyView load={loadAudit}");
+    expect(app).toContain("const loadAuditTimeline = () =>");
+    expect(app).toContain("loadAudit: loadAuditTimeline");
+    expect(app).not.toMatch(/loadAudit(=\{|:\s*)\(\)\s*=>/);
+  });
+
   it("swaps sections with {#if}, never {#key}", () => {
     // Keying would rebuild the pane on every switch, replay the entrance fade
     // and make CommitTable re-hydrate its virtual window from scratch.

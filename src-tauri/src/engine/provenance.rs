@@ -485,6 +485,99 @@ pub fn advance_green_ref(
     Ok(true)
 }
 
+/// Verified branch watermark read from `refs/gitpulse/green/<branch>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GreenRefRecord {
+    pub ref_name: String,
+    pub branch: String,
+    pub verified_oid: String,
+    pub tip_oid: Option<String>,
+    pub ahead_count: Option<u64>,
+    pub committer_unix_secs: i64,
+}
+
+/// Lists all `refs/gitpulse/green/*` watermarks in `repo`, along with each
+/// commit's committer timestamp and distance to the corresponding local branch tip.
+pub fn list_green_refs(repo: &Path) -> Result<Vec<GreenRefRecord>, CommandError> {
+    let run = git_captured(
+        repo,
+        &[
+            "for-each-ref",
+            "--format=%(refname)\t%(objectname)\t%(symref)\t%(committerdate:unix)",
+            "--",
+            GREEN_REF_PREFIX,
+        ],
+    )?
+    .require_complete("git for-each-ref")?;
+    if !run.success {
+        return Err(format!(
+            "git for-each-ref failed for {GREEN_REF_PREFIX}: {}",
+            String::from_utf8_lossy(&run.stderr).trim()
+        )
+        .into());
+    }
+
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let mut records = Vec::new();
+    for line in stdout.lines() {
+        let mut parts = line.splitn(4, '\t');
+        let Some(refname) = parts.next() else {
+            continue;
+        };
+        let Some(branch) = refname.strip_prefix(GREEN_REF_PREFIX) else {
+            continue;
+        };
+        if branch.is_empty() {
+            continue;
+        }
+        let oid = parts.next().unwrap_or_default().trim();
+        let symref = parts.next().unwrap_or_default().trim();
+        let committer_secs = parts
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .parse::<i64>()
+            .unwrap_or(0);
+        if !symref.is_empty() || !is_full_lowercase_oid(oid) {
+            continue;
+        }
+
+        let head_ref = format!("refs/heads/{branch}");
+        let tip_oid = read_exact_ref(repo, &head_ref).ok().flatten();
+        let ahead_count = match tip_oid.as_deref() {
+            Some(tip) if tip == oid => Some(0),
+            Some(tip) => count_commits_between(repo, oid, tip),
+            None => None,
+        };
+
+        records.push(GreenRefRecord {
+            ref_name: refname.to_string(),
+            branch: branch.to_string(),
+            verified_oid: oid.to_string(),
+            tip_oid,
+            ahead_count,
+            committer_unix_secs: committer_secs,
+        });
+    }
+
+    Ok(records)
+}
+
+fn count_commits_between(repo: &Path, base_oid: &str, tip_oid: &str) -> Option<u64> {
+    let range = format!("{base_oid}..{tip_oid}");
+    let run = git_captured(repo, &["rev-list", "--count", &range])
+        .ok()?
+        .require_complete("git rev-list")
+        .ok()?;
+    if !run.success {
+        return None;
+    }
+    String::from_utf8_lossy(&run.stdout)
+        .trim()
+        .parse::<u64>()
+        .ok()
+}
+
 impl ProvenanceFreshness {
     /// The answer for a commit nothing could be established about: no
     /// distance, no confidence, not fresh, and *not* "the notes were read".

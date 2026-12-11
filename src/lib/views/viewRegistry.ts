@@ -182,6 +182,13 @@ export const VIEW_REGISTRY: Readonly<Record<ViewTab, ViewRegistration>> = {
           "The changes in the selected commit — or the working tree, if none is selected.",
         paletteCommand: "Open Diff — changes in the selected commit",
       },
+      {
+        id: "audit",
+        label: "Audit",
+        summary:
+          "Unified chronological audit stream across task edits, board events, landings, revert detections, and verified branch watermarks.",
+        paletteCommand: "Open Audit — task history, landings, reverts and verified watermarks",
+      },
     ],
   },
   insights: {

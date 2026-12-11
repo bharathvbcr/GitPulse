@@ -15,6 +15,7 @@ import {
   ListChecks,
   Network,
   Search,
+  ShieldCheck,
   TestTube,
 } from "@lucide/svelte";
 import type { ViewTab } from "../repos/persist";
@@ -53,6 +54,7 @@ export const SECTION_ICONS: Readonly<Record<ViewTab, Readonly<Record<string, Vie
   history: {
     graph: GitGraph,
     diff: FileDiff,
+    audit: ShieldCheck,
   },
   insights: {
     pulse: Activity,

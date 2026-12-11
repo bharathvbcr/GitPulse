@@ -43,6 +43,7 @@
     "allow-cmd-approve-worktree-hooks",
     "allow-cmd-attempt-review",
     "allow-cmd-attempt-review-record",
+    "allow-cmd-audit-timeline",
     "allow-cmd-auto-fetch",
     "allow-cmd-awake-dismiss-audio-device",
     "allow-cmd-awake-end",
