@@ -1278,9 +1278,16 @@ mod tests {
 
         let echo_task = tokio::spawn(async move {
             let (mut sock, _) = upstream_listener.accept().await.unwrap();
-            let mut buf = vec![0u8; 4096];
-            let n = sock.read(&mut buf).await.unwrap();
-            let req_str = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let mut req_bytes = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while !req_bytes.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = sock.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                req_bytes.extend_from_slice(&chunk[..n]);
+            }
+            let req_str = String::from_utf8_lossy(&req_bytes).into_owned();
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 req_str.len(),
