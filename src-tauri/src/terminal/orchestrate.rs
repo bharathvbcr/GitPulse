@@ -10044,16 +10044,23 @@ pub(crate) mod tests {
             codex_args.ends_with(&[
                 "resume".to_string(),
                 "0f8e2b9a-1c3d-4e5f-8a6b-7c8d9e0f1a2b".to_string(),
+                "--".to_string(),
+                "do the audit".to_string(),
             ]),
-            "codex resume subcommand must follow global launch flags: {codex_args:?}"
+            "codex resume subcommand must follow global launch flags and precede prompt: {codex_args:?}"
         );
         let mut codex_last_opts = opts(None, None, None);
         codex_last_opts.resume_conversation_id =
             Some(crate::workbench::terminal_command::CODEX_LAST_SENTINEL.into());
         let codex_last_args = child_args("codex", codex_last_opts, repo_path).unwrap();
         assert!(
-            codex_last_args.ends_with(&["resume".to_string(), "--last".to_string()]),
-            "codex --last resume subcommand must follow global launch flags: {codex_last_args:?}"
+            codex_last_args.ends_with(&[
+                "resume".to_string(),
+                "--last".to_string(),
+                "--".to_string(),
+                "do the audit".to_string(),
+            ]),
+            "codex --last resume subcommand must follow global launch flags and precede prompt: {codex_last_args:?}"
         );
     }
 

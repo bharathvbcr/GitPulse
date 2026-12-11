@@ -3749,8 +3749,12 @@ mod tests {
         fs::write(
             &rollout,
             format!(
-                "{{\"timestamp\":\"2026-12-10T09:00:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{UUID_1}\",\"cwd\":\"{}\"}}}}\n",
-                repo.display()
+                "{}\n",
+                serde_json::json!({
+                    "timestamp": "2026-12-10T09:00:00Z",
+                    "type": "session_meta",
+                    "payload": { "id": UUID_1, "cwd": repo }
+                })
             ),
         )
         .unwrap();
@@ -3817,8 +3821,12 @@ mod tests {
         fs::write(
             rollout_dir.join(format!("rollout-2026-12-10T09-10-00-{UUID_2}.jsonl")),
             format!(
-                "{{\"timestamp\":\"2026-12-10T09:10:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{UUID_2}\",\"cwd\":\"{}\"}}}}\n",
-                repo.display()
+                "{}\n",
+                serde_json::json!({
+                    "timestamp": "2026-12-10T09:10:00Z",
+                    "type": "session_meta",
+                    "payload": { "id": UUID_2, "cwd": repo }
+                })
             ),
         )
         .unwrap();

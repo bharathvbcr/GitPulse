@@ -2026,7 +2026,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let codex_home = tmp.path().join("custom-codex");
         let fake_home = tmp.path().join("home");
-        let work_a = tmp.path().join("repo-a");
+        let work_a = tmp.path().join(r"repo\a");
         let work_b = tmp.path().join("repo-b");
         std::fs::create_dir_all(&work_a).unwrap();
         std::fs::create_dir_all(&work_b).unwrap();
@@ -2054,8 +2054,12 @@ mod tests {
         std::fs::write(
             &rollout_a,
             format!(
-                "{{\"timestamp\":\"2026-12-10T09:00:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{ID}\",\"cwd\":\"{}\"}}}}\n",
-                work_a.display()
+                "{}\n",
+                serde_json::json!({
+                    "timestamp": "2026-12-10T09:00:00Z",
+                    "type": "session_meta",
+                    "payload": { "id": ID, "cwd": work_a }
+                })
             ),
         )
         .unwrap();
@@ -2078,8 +2082,12 @@ mod tests {
         std::fs::write(
             &rollout_b,
             format!(
-                "{{\"timestamp\":\"2026-12-10T09:05:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{ID_B}\",\"cwd\":\"{}\"}}}}\n",
-                work_b.display()
+                "{}\n",
+                serde_json::json!({
+                    "timestamp": "2026-12-10T09:05:00Z",
+                    "type": "session_meta",
+                    "payload": { "id": ID_B, "cwd": work_b }
+                })
             ),
         )
         .unwrap();
