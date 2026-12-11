@@ -177,6 +177,14 @@ const NO_TS_MIRROR = new Map<string, string>([
     "part of a terminal host spawn request (app to gitpulse-ptyd); the frontend spawns with repoPath/startDir or a task run id and never sees it",
   ],
   [
+    "ClientRole",
+    "terminal::host::proto wire type: peer role (controller or observer) negotiated between Rust clients and waylode-ptyd over the terminal host unix socket; never crosses the Tauri IPC boundary",
+  ],
+  [
+    "TranscriptRangeRead",
+    "terminal::host::proto wire type: internally tagged reply to Request::TranscriptRange spoken between waylode-ptyd and Rust peers (remote::ptyd_handoff / remote::pty_stream) over the terminal host unix socket; never crosses the Tauri IPC boundary",
+  ],
+  [
     "LaneRole",
     "campaign model (engine/campaign_formal.rs): read by agents over MCP (`waylode_campaign_audit`, waylode://campaign) and by the waylode-worktree CLI; no Tauri command returns it and the frontend has no consumer",
   ],
