@@ -135,4 +135,32 @@ describe("product walkthrough lifecycle", () => {
     expect(get(tour).step).toBe(0);
     expect(tour.finish()).toBe(false);
   });
+
+  it("does not auto-open on a brand-new profile when autoOpenOnFirstLaunch is false, but still resumes mid-tour", () => {
+    const { tour, storage } = fixture();
+    tour.initialize({ autoOpenOnFirstLaunch: false });
+    expect(get(tour).open).toBe(false);
+    expect(get(tour).step).toBe(0);
+
+    tour.open();
+    tour.next();
+    expect(get(tour).open).toBe(true);
+    expect(get(tour).step).toBe(1);
+
+    const resumed = createProductTour(() => storage);
+    resumed.initialize({ autoOpenOnFirstLaunch: false });
+    expect(get(resumed).open).toBe(true);
+    expect(get(resumed).step).toBe(1);
+  });
+
+  it("resets progress back to step 0 without opening the modal", () => {
+    const { tour, readSaved } = fixture();
+    tour.initialize();
+    tour.goTo(5);
+    expect(tour.reset()).toBe(true);
+    expect(get(tour).open).toBe(false);
+    expect(get(tour).step).toBe(0);
+    expect(get(tour).status).toBe("deferred");
+    expect(JSON.parse(readSaved() ?? "{}")).toEqual({ version: 1, step: 0, status: "deferred" });
+  });
 });

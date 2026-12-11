@@ -20,14 +20,13 @@ interface Progress { version: 1; step: number; status: TourStatus }
 interface TourState extends Progress { open: boolean; error: string | null }
 type TourStorage = Pick<Storage, "getItem" | "setItem">;
 
-function parseProgress(raw: string | null): Progress {
-  const initial: Progress = { version: 1, step: 0, status: "active" };
-  if (!raw) return initial;
+function parseProgress(raw: string | null): Progress | null {
+  if (!raw) return null;
   const value: unknown = JSON.parse(raw);
   if (typeof value !== "object" || !value || !("version" in value) || value.version !== 1 ||
       !("step" in value) || typeof value.step !== "number" || !Number.isInteger(value.step) ||
       value.step < 0 || value.step >= TOUR_STEPS.length || !("status" in value) ||
-      (value.status !== "active" && value.status !== "deferred" && value.status !== "completed")) return initial;
+      (value.status !== "active" && value.status !== "deferred" && value.status !== "completed")) return null;
   return { version: 1, step: value.step, status: value.status };
 }
 
@@ -54,14 +53,27 @@ export function createProductTour(storage: () => TourStorage) {
   }
   return {
     subscribe,
-    initialize() {
+    initialize(options?: { autoOpenOnFirstLaunch?: boolean }) {
       if (initialized) return;
       initialized = true;
+      const autoOpenOnFirstLaunch = options?.autoOpenOnFirstLaunch ?? true;
       try {
-        const progress = parseProgress(storage().getItem(STORAGE_KEY));
-        publish({ ...progress, open: progress.status === "active" });
+        const parsed = parseProgress(storage().getItem(STORAGE_KEY));
+        if (!parsed) {
+          publish({
+            version: 1,
+            step: 0,
+            status: autoOpenOnFirstLaunch ? "active" : "deferred",
+            open: autoOpenOnFirstLaunch,
+          });
+          return;
+        }
+        publish({ ...parsed, open: parsed.status === "active" });
       } catch {
-        publish({ open: true, error: "Walkthrough progress couldn't be loaded. You can continue from the beginning." });
+        publish({
+          open: autoOpenOnFirstLaunch,
+          error: "Walkthrough progress couldn't be loaded. You can continue from the beginning.",
+        });
       }
     },
     open() {
@@ -79,6 +91,11 @@ export function createProductTour(storage: () => TourStorage) {
     dismiss() {
       if (!save({ version: 1, step: state.step, status: "deferred" })) return false;
       publish({ open: false });
+      return true;
+    },
+    reset() {
+      if (!save({ version: 1, step: 0, status: "deferred" })) return false;
+      publish({ open: false, step: 0, status: "deferred" });
       return true;
     },
     finish() {

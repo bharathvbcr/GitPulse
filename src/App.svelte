@@ -101,8 +101,8 @@
     refreshToolConfig,
     refreshToolsStatus,
   } from "./lib/tools/onboardingStore";
+  import { onboardingCoordinator } from "./lib/tools/onboardingCoordinator";
 
-  const showFirstRunCard = onboardingStore.showFirstRunCard;
   const setupWizard = onboardingStore.wizard;
   import WorkspaceView from "./lib/components/WorkspaceView.svelte";
   import LazyView from "./lib/components/LazyView.svelte";
@@ -181,6 +181,7 @@
     Download,
     Clock,
     Bug,
+    Compass,
   } from "@lucide/svelte";
   import {
     GRAPH_FETCH_DEBOUNCE_MS,
@@ -295,6 +296,9 @@
     await tick();
     window.dispatchEvent(new CustomEvent("waylode:open-settings", { detail: { section } }));
   }
+  $effect(() => {
+    onboardingCoordinator.setWelcomeActive(!$repoStore.currentPath);
+  });
   $effect(() => {
     if (isRebaseModalOpen) rebaseMounted = true;
     if (isCloneModalOpen) cloneMounted = true;
@@ -1906,6 +1910,17 @@
           </button>
         </div>
 
+        <button
+          type="button"
+          data-testid="welcome-start-walkthrough"
+          onclick={() => window.dispatchEvent(new CustomEvent("waylode:open-walkthrough"))}
+          class="gp-btn w-full py-2! px-4! text-xs!"
+          data-variant="secondary"
+        >
+          <Compass size={14} />
+          <span>Start guided walkthrough</span>
+        </button>
+
         {#if $repoStore.recentRepos.length > 0}
           <div class="w-full text-left pt-4">
             <div class="flex items-center gap-1.5 gp-label mb-2">
@@ -2021,7 +2036,7 @@
       class="bottom-10 right-6"
     />
 
-    {#if $showFirstRunCard}
+    {#if $onboardingCoordinator.canShowFirstRunCard}
       <div
         style:z-index={LAYERS.TOUR} class="gp-pop gp-card fixed bottom-10 left-6 max-w-sm rounded-2xl border border-accent/35 bg-surface p-3 shadow-float"
         role="status"

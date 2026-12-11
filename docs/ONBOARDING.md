@@ -11,15 +11,20 @@ repository trust revocation, and capabilities Waylode does not request in one pl
 
 ## 9-step interactive walkthrough
 
-The guided walkthrough opens automatically the first time Waylode runs in a webview profile
-(and introduces itself to existing profiles without saved tour progress). You can replay or
-resume it at any time from:
+On a fresh profile with no repository open, Waylode opens directly to the unobstructed Welcome screen
+so you can open or clone a repository immediately. Start, resume, or replay the 9-step guided
+walkthrough at any time from:
 
+- **Welcome screen → Start guided walkthrough**
 - **Help → Guided Walkthrough…** (native menu bar)
-- **Settings → Appearance → Guided walkthrough → Replay Tour**
+- **Settings → Appearance → Guided walkthrough → Replay tour**
 
-When opened from Settings, the Settings dialog closes automatically so the walkthrough's live
-spotlights can point at header and workspace controls underneath.
+All onboarding surfaces (`gp-welcome`, `ProductTour`, `SetupWizard`, the optional-tools first-run
+card, and the Command Palette coach mark) are coordinated through a single frontend state machine
+with deterministic priority (`setup-wizard` > `product-tour` > `welcome` > `first-run-card` >
+`coach-mark`), so at most one surface renders on `LAYERS.TOUR` at any moment. When opened from
+Settings, the Settings dialog closes automatically so the walkthrough's live spotlights can point at
+header and workspace controls underneath.
 
 ### Walkthrough chapters & clickable pills
 
@@ -34,15 +39,20 @@ anytime with **Later**, the close button, or `Escape`.
 | 3 | **Five Views & 11 Lenses** | Interactive switcher for **Work** (`F10`), **Mavi** (`⌥⌘4` / `Ctrl+Shift+4`), **Code** (`⌥⌘1` / `Ctrl+Shift+1`), **History** (`⌥⌘2` / `Ctrl+Shift+2`), and **Insights** (`⌥⌘3` / `Ctrl+Shift+3`), explaining their 11 lenses. |
 | 4 | **Workspace — Fleet, Agents & Terminal Dock** | Covers the three global/docked surfaces: **Fleet** (`⌘⇧F` / `Ctrl+Shift+F`), **Agents** plane (`⌘⇧A` / `Ctrl+Shift+A`), and persistent **Terminal Dock** (`⌃\`` / `Ctrl+\``). |
 | 5 | **Shared Task Board** | Opens the real 5-column **Tasks** board (Backlog, Ready, In progress, Review, Done) without creating placeholder cards, and explains `waylode_add_task` and card-to-agent handoffs. |
-| 6 | **Connect Agents & Optional Tools** | Walks through **Settings → Agents → Connect your agent** (links bundled `waylode-mcp` and `waylode-hook` into `~/.local/bin`) and **Help → Set Up Optional Tools** (DevMap, Manvi). |
+| 6 | **Connect Agents & Optional Tools** | Explains bundled MCP tools and optional CLIs (DevCouncil, Manvi, `gh`) and hands off installation directly to **Setup Wizard** (**Open Setup Wizard**) alongside **Open Agent Settings**. |
 | 7 | **Privacy & Permissions** | Opens **Settings → Privacy & Permissions** (without modifying grants or credentials), explaining OS folder access, Repository Trust, and capabilities Waylode does not request. |
-| 8 | **Command Palette & Power Tips** | Highlights `⌘K` / `Ctrl+K` with all 8 modes (`>` commands, `/` files, `%` repos, `#` commits, `@` branches, `:` symbols, `::` workspace symbols, `?` help) and `⌥1`–`⌥4` section chords. |
+| 8 | **Command Palette & Power Tips** | Highlights `⌘K` / `Ctrl+K` with all 8 modes (`>` commands, `/` files, `%` repos, `#` commits, `@` branches, `:` symbols, `::` workspace symbols, `?` help) and `⌥1`–`⌥4` section chords. Reaching this chapter (or finishing the walkthrough) marks the `coach-palette` tip as seen so the duplicate Command Palette hint does not reappear. |
 | 9 | **Ready Checklist** | Summarizes completed vs. skipped chapters and offers **Finish** (or **Finish and open a repository**) to record completion. |
 
-### Persistence & error recovery
+### Persistence, unified reset & error recovery
 
-- **Storage key:** Progress is saved locally in `gitpulse.product-tour.v1` inside the webview's
-  `localStorage`, completely independent of CLI installation, repository state, or OS trust grants.
+- **Storage keys:** Walkthrough progress is saved locally in `gitpulse.product-tour.v1` inside the
+  webview's `localStorage`, coach marks are stored in `gitpulse_interface_prefs`, and optional-tool
+  setup dismissal/completion is stored in `tools.json` — all local-first and independent of OS trust
+  grants.
+- **Unified reset:** **Settings → Appearance → Onboarding & first-run tips → Reset onboarding**
+  resets walkthrough progress, first-run coach marks, and `tools.json` optional-tool dismissal
+  together in one action.
 - **Resume & replay:** Deferring (`Later` / `Escape`) preserves your current chapter so reopening
   resumes where you left off. Clicking **Finish** records completion; replaying afterward starts
   from Chapter 1 (Welcome). Reloading or crashing mid-tour resumes the active chapter.

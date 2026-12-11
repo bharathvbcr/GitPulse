@@ -189,6 +189,11 @@ export function closeSetupWizard() {
   wizard.update((w) => ({ ...w, open: false }));
 }
 
+export function dismissSetupWizard() {
+  closeSetupWizard();
+  void dismissFirstRun().catch(() => {});
+}
+
 export function setWizardStep(step: WizardStep) {
   actionError.set(null);
   wizard.update((w) => ({ ...w, step }));
@@ -414,6 +419,26 @@ export async function dismissFirstRun() {
       ...current.onboarding,
       dismissed: true,
       skipped_tools: current.onboarding.skipped_tools ?? [],
+    },
+  });
+  config.set(next);
+}
+
+export async function resetToolOnboarding() {
+  const current =
+    get(config)?.config ??
+    (await refreshToolConfig().catch(() => null))?.config ?? {
+      version: 1,
+      devmap: {},
+      manvi: {},
+      onboarding: { skipped_tools: [], dismissed: false },
+    };
+  const next = await saveToolConfig({
+    ...current,
+    onboarding: {
+      completed_at: null,
+      skipped_tools: [],
+      dismissed: false,
     },
   });
   config.set(next);

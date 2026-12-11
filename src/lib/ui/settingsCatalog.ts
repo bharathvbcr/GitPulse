@@ -407,8 +407,8 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
   {
     id: "coach-marks",
     section: "appearance",
-    label: "First-run coach marks",
-    keywords: "tips hints onboarding tour tutorial reset",
+    label: "Onboarding & first-run tips",
+    keywords: "tips hints onboarding tour tutorial reset walkthrough first run setup",
   },
   {
     id: "walkthrough-replay",

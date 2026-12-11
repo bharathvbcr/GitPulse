@@ -20,7 +20,7 @@
   import {
     cancelInstall,
     cloneSource,
-    closeSetupWizard,
+    dismissSetupWizard,
     finishSetup,
     onboardingStore,
     retryWizardLoad,
@@ -191,7 +191,7 @@
     if (event.key !== "Escape" || isImeComposition(event)) return;
     event.preventDefault();
     event.stopPropagation();
-    closeSetupWizard();
+    dismissSetupWizard();
   }
 
   const outcome = $derived(setupOutcome($verify, $wizard.tool));
@@ -248,7 +248,7 @@
         <button
           type="button"
           class="rounded-md p-1.5 text-textMuted hover:bg-surfaceHover hover:text-textPrimary"
-          onclick={closeSetupWizard}
+          onclick={dismissSetupWizard}
           aria-label={t("setup.close")}
         >
           <X size={14} />
