@@ -3416,6 +3416,14 @@ const UNGATED_TOOLS: &[(&str, &str)] = &[
         "waylode_inbox_withdraw",
         "the attention inbox, not a repository capability",
     ),
+    (
+        "waylode_tool_catalog",
+        "read-only progressive tool discovery index, not a repository capability",
+    ),
+    (
+        "waylode_tool_schema",
+        "read-only on-demand tool schema lookup, not a repository capability",
+    ),
 ];
 
 /// The gate for `tool_name`, or None for a name nobody has classified (a new

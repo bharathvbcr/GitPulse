@@ -1239,3 +1239,143 @@ fn a_refusal_over_the_byte_bound_still_gets_a_bounded_answer() {
         reply.to_string().len()
     );
 }
+
+#[test]
+fn progressive_discovery_mode_exposes_lean_bootstrap_and_on_demand_schemas_over_stdio() {
+    let mut session = Session::open_with(|_, cmd| {
+        cmd.env("WAYLODE_MCP_DISCOVERY_MODE", "progressive");
+    });
+
+    let replies = session.ask(
+        vec![
+            (101, line(101, "tools/list", json!({}))),
+            (
+                102,
+                line(
+                    102,
+                    "tools/call",
+                    json!({
+                        "name": "waylode_tool_catalog",
+                        "arguments": { "category": "a2a" }
+                    }),
+                ),
+            ),
+            (
+                103,
+                line(
+                    103,
+                    "tools/call",
+                    json!({
+                        "name": "waylode_tool_schema",
+                        "arguments": { "names": ["waylode_agent_send", "gitpulse_status", "waylode_missing_xyz"] }
+                    }),
+                ),
+            ),
+            (
+                104,
+                line(
+                    104,
+                    "resources/read",
+                    json!({ "uri": "waylode://server/categories" }),
+                ),
+            ),
+            (
+                105,
+                line(
+                    105,
+                    "tools/list",
+                    json!({ "mode": "full", "detail": "summary", "category": "a2a" }),
+                ),
+            ),
+            (
+                106,
+                line(
+                    106,
+                    "tools/call",
+                    json!({
+                        "name": "waylode_agent_peers",
+                        "arguments": { "repo_path": "/no/such/waylode-progressive-repo" }
+                    }),
+                ),
+            ),
+        ],
+        Duration::from_secs(20),
+    );
+
+    // 1. Default tools/list in progressive mode returns only the 3 lean bootstrap tools.
+    assert_modern_complete(&replies[&101], 101);
+    let bootstrap_tools = replies[&101]["result"]["tools"]
+        .as_array()
+        .expect("tools array");
+    let bootstrap_names: Vec<&str> = bootstrap_tools
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(
+        bootstrap_names,
+        vec![
+            "waylode_insights",
+            "waylode_tool_catalog",
+            "waylode_tool_schema"
+        ],
+        "progressive tools/list must only return bootstrap tools: {bootstrap_names:?}"
+    );
+
+    // 2. waylode_tool_catalog returns lightweight summaries for the requested category.
+    assert_modern_complete(&replies[&102], 102);
+    assert_eq!(
+        replies[&102]["result"]["isError"], false,
+        "{}",
+        replies[&102]
+    );
+    let catalog = &replies[&102]["result"]["structuredContent"];
+    let a2a_tools = catalog["tools"].as_array().expect("a2a tools");
+    assert!(
+        a2a_tools.iter().any(|t| t["name"] == "waylode_agent_send"),
+        "{catalog}"
+    );
+    assert!(
+        a2a_tools.iter().all(|t| t.get("inputSchema").is_none()),
+        "catalog entries must stay lightweight without full inputSchema: {catalog}"
+    );
+
+    // 3. waylode_tool_schema loads full schemas on demand and supports legacy aliases.
+    assert_modern_complete(&replies[&103], 103);
+    assert_eq!(
+        replies[&103]["result"]["isError"], false,
+        "{}",
+        replies[&103]
+    );
+    let schemas = &replies[&103]["result"]["structuredContent"];
+    let found = schemas["tools"].as_array().expect("found schemas");
+    assert_eq!(found.len(), 2, "{schemas}");
+    assert_eq!(found[0]["name"], "waylode_agent_send");
+    assert!(found[0]["inputSchema"]["properties"]["to_peer"].is_object());
+    assert_eq!(found[1]["name"], "waylode_status");
+    assert_eq!(found[1]["requested_name"], "gitpulse_status");
+    assert_eq!(schemas["missing"], json!(["waylode_missing_xyz"]));
+
+    // 4. waylode://server/categories resource is readable over stdio.
+    assert_modern_complete(&replies[&104], 104);
+    let text = replies[&104]["result"]["contents"][0]["text"]
+        .as_str()
+        .expect("resource text");
+    let cat_doc: Value = serde_json::from_str(text).expect("valid JSON");
+    assert!(cat_doc["categories"]
+        .as_array()
+        .is_some_and(|c| c.len() == 10));
+
+    // 5. Explicit per-request tools/list override works in summary detail mode.
+    assert_modern_complete(&replies[&105], 105);
+    let filtered = replies[&105]["result"]["tools"].as_array().expect("tools");
+    assert!(!filtered.is_empty());
+    assert!(filtered.iter().any(|t| t["name"] == "waylode_agent_send"));
+
+    // 6. Non-bootstrapped tools remain directly callable via tools/call.
+    assert_modern_complete(&replies[&106], 106);
+    assert!(
+        replies[&106]["error"].is_null(),
+        "non-bootstrapped tool must still dispatch cleanly: {}",
+        replies[&106]
+    );
+}

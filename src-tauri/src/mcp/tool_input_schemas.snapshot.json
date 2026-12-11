@@ -1914,7 +1914,7 @@
         "type": "string"
       },
       "symptom": {
-        "description": "Symbol that is misbehaving — a qualified node id, or a bare name (at most 4096 characters)",
+        "description": "Symbol that is misbehaving \u2014 a qualified node id, or a bare name (at most 4096 characters)",
         "maxLength": 4096,
         "minLength": 1,
         "type": "string"
@@ -3545,6 +3545,72 @@
     },
     "required": [
       "repo_path"
+    ],
+    "type": "object"
+  },
+  "waylode_tool_catalog": {
+    "additionalProperties": false,
+    "properties": {
+      "access": {
+        "description": "Optional access filter: 'all', 'read', or 'write' (default 'all')",
+        "enum": [
+          "all",
+          "read",
+          "write"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      },
+      "category": {
+        "description": "Optional tool category id to filter summaries (e.g. 'a2a', 'insights', 'worktrees', 'tasks', 'codeintel', 'terminal', 'inbox', 'browser', 'system', 'discovery')",
+        "enum": [
+          "discovery",
+          "insights",
+          "a2a",
+          "inbox",
+          "worktrees",
+          "tasks",
+          "codeintel",
+          "terminal",
+          "browser",
+          "system"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      },
+      "include_tools": {
+        "description": "Return compact one-line tool summaries instead of the category index (defaults to true when category, query, or access is specified)",
+        "type": "boolean"
+      },
+      "query": {
+        "description": "Optional case-insensitive substring search across tool names, titles, descriptions, and categories (at most 128 bytes, UTF-8)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [],
+    "type": "object"
+  },
+  "waylode_tool_schema": {
+    "additionalProperties": false,
+    "properties": {
+      "include_output_schema": {
+        "description": "Also include full outputSchema for each requested tool (default false to save context tokens)",
+        "type": "boolean"
+      },
+      "names": {
+        "description": "One to 16 tool names (canonical waylode_*/devmap_* or legacy gitpulse_* aliases) whose full inputSchema should be loaded on demand (each item at most 128 bytes, UTF-8)",
+        "items": {
+          "maxLength": 128,
+          "type": "string"
+        },
+        "maxItems": 16,
+        "type": "array"
+      }
+    },
+    "required": [
+      "names"
     ],
     "type": "object"
   },

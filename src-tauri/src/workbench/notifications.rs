@@ -1845,6 +1845,7 @@ mod tests {
             read_by: Vec::new(),
             hop: None,
             max_hops: None,
+            provenance: None,
         };
         sync_graft_inbox_message(&ask);
 
@@ -1872,6 +1873,7 @@ mod tests {
             read_by: Vec::new(),
             hop: None,
             max_hops: None,
+            provenance: None,
         };
         sync_graft_inbox_message(&reply);
 

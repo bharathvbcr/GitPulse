@@ -87,6 +87,11 @@ pub(crate) const MAX_WAITERS_TOTAL: usize = 128;
 /// Maximum consecutive Antigravity `PostInvocation` / `Stop` auto-continuations
 /// allowed within a single user turn.
 pub(crate) const MAX_CONTINUATIONS: u32 = 3;
+/// Hard upper bound on A2A hop budgets across local and cloud envelopes,
+/// matching `AgentSendArgs::max_hops` (`1..=32`).
+pub(crate) const MAX_A2A_HOPS: u32 = 32;
+/// Maximum byte length of identity/routing fields inside an A2A provenance sidecar.
+const MAX_PROVENANCE_FIELD_BYTES: usize = 128;
 /// Longest request id, as a file-name part.
 const MAX_REQUEST_ID: usize = 64;
 /// Directory entries one pass will look at.
@@ -416,6 +421,146 @@ impl EnvelopeProvenance {
             Self::SystemSteward { .. } => false,
         }
     }
+
+    /// Routing scope of this envelope: `"human"`, `"local"`, `"cloud"`, or `"steward"`.
+    pub(crate) fn scope(&self) -> &'static str {
+        match self {
+            Self::HumanConfirmed => "human",
+            Self::PeerAgent { .. } => "local",
+            Self::TeammatePeerAgent { .. } => "cloud",
+            Self::SystemSteward { .. } => "steward",
+        }
+    }
+
+    /// Canonical trust boundary label for this envelope.
+    pub(crate) fn trust_label(&self) -> &'static str {
+        match self {
+            Self::HumanConfirmed => "human_confirmed",
+            Self::PeerAgent { .. } => "unverified_peer_agent",
+            Self::TeammatePeerAgent { .. } => "untrusted_teammate_agent",
+            Self::SystemSteward { .. } => "system_steward",
+        }
+    }
+
+    /// Validates A2A envelope provenance invariants against `request_id`.
+    /// Enforced fail-closed on both write and read so forged, sidecar-swapped,
+    /// unbounded-hop, or malformed local/cloud envelopes are refused.
+    pub(crate) fn validate_for_request(&self, request_id: &str) -> Result<(), MailboxError> {
+        let check_field = |label: &str, value: &str, required: bool| -> Result<(), MailboxError> {
+            let trimmed = value.trim();
+            if required && trimmed.is_empty() {
+                return Err(MailboxError::Invalid(format!(
+                    "envelope provenance field '{label}' must not be empty"
+                )));
+            }
+            if value.len() > MAX_PROVENANCE_FIELD_BYTES {
+                return Err(MailboxError::Invalid(format!(
+                    "envelope provenance field '{label}' exceeds {MAX_PROVENANCE_FIELD_BYTES} bytes"
+                )));
+            }
+            if value.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                return Err(MailboxError::Invalid(format!(
+                    "envelope provenance field '{label}' contains control characters"
+                )));
+            }
+            Ok(())
+        };
+        let check_not_reserved_sender = |from_peer: &str| -> Result<(), MailboxError> {
+            let lower = from_peer.trim().to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "developer"
+                    | "user"
+                    | "human"
+                    | "humanconfirmed"
+                    | "human_confirmed"
+                    | "human-confirmed"
+                    | "steward"
+                    | "system-steward"
+                    | "system_steward"
+                    | "gitpulse:steward"
+            ) {
+                return Err(MailboxError::Invalid(format!(
+                    "peer envelope from_peer '{from_peer}' cannot impersonate a human or steward identity"
+                )));
+            }
+            Ok(())
+        };
+        match self {
+            Self::HumanConfirmed => Ok(()),
+            Self::PeerAgent {
+                msg_id,
+                from_peer,
+                provider,
+                max_hops,
+                ..
+            } => {
+                if msg_id != request_id {
+                    return Err(MailboxError::Invalid(format!(
+                        "envelope provenance msg_id '{msg_id}' does not match request_id '{request_id}'"
+                    )));
+                }
+                check_field("from_peer", from_peer, true)?;
+                check_not_reserved_sender(from_peer)?;
+                check_field("provider", provider, false)?;
+                if *max_hops == 0 || *max_hops > MAX_A2A_HOPS {
+                    return Err(MailboxError::Invalid(format!(
+                        "envelope provenance max_hops ({max_hops}) must be between 1 and {MAX_A2A_HOPS}"
+                    )));
+                }
+                Ok(())
+            }
+            Self::TeammatePeerAgent {
+                msg_id,
+                space_id,
+                from_member,
+                from_device,
+                from_peer,
+                provider,
+                max_hops,
+                ..
+            } => {
+                if msg_id != request_id {
+                    return Err(MailboxError::Invalid(format!(
+                        "cloud envelope provenance msg_id '{msg_id}' does not match request_id '{request_id}'"
+                    )));
+                }
+                check_field("space_id", space_id, true)?;
+                check_field("from_member", from_member, true)?;
+                check_field("from_device", from_device, true)?;
+                check_field("from_peer", from_peer, true)?;
+                check_not_reserved_sender(from_peer)?;
+                check_field("provider", provider, false)?;
+                if *max_hops == 0 || *max_hops > MAX_A2A_HOPS {
+                    return Err(MailboxError::Invalid(format!(
+                        "cloud envelope provenance max_hops ({max_hops}) must be between 1 and {MAX_A2A_HOPS}"
+                    )));
+                }
+                Ok(())
+            }
+            Self::SystemSteward { msg_id, .. } => {
+                if msg_id != request_id {
+                    return Err(MailboxError::Invalid(format!(
+                        "steward provenance msg_id '{msg_id}' does not match request_id '{request_id}'"
+                    )));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// On-disk wrapper for `.meta/<session>/<request_id>.json`.
+///
+/// Flattens [`EnvelopeProvenance`] for 100% backward compatibility with
+/// existing sidecars while binding an optional SHA-256 digest of the normalized
+/// message body so post-deposit tampering fails closed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredProvenance {
+    #[serde(flatten)]
+    provenance: EnvelopeProvenance,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    body_sha256: Option<String>,
 }
 
 fn same_steward_repo(existing_root: &str, new_root: &str) -> bool {
@@ -1025,13 +1170,19 @@ impl Mailbox {
         session_uuid: &str,
         request_id: &str,
         provenance: &EnvelopeProvenance,
+        normalized_body: &str,
         now: SystemTime,
     ) -> Result<(), MailboxError> {
+        provenance.validate_for_request(request_id)?;
         let meta_root = self.root.join(".meta");
         private_dir(&meta_root)?;
         let session_meta = meta_root.join(session_uuid);
         private_dir(&session_meta)?;
-        let bytes = serde_json::to_vec(provenance)
+        let stored = StoredProvenance {
+            provenance: provenance.clone(),
+            body_sha256: Some(text_sha256_hex(normalized_body)),
+        };
+        let bytes = serde_json::to_vec(&stored)
             .map_err(|e| MailboxError::Invalid(format!("invalid envelope provenance: {e}")))?;
         let temp = session_meta.join(format!(".tmp-{}-{:08x}", std::process::id(), nonce(now)));
         write_private(&temp, &bytes)?;
@@ -1044,11 +1195,11 @@ impl Mailbox {
         Ok(())
     }
 
-    fn read_provenance(
+    fn read_provenance_stored(
         &self,
         session_uuid: &str,
         request_id: &str,
-    ) -> Result<EnvelopeProvenance, MailboxError> {
+    ) -> Result<StoredProvenance, MailboxError> {
         let path = self.meta_path(session_uuid, request_id);
         let mut options = OpenOptions::new();
         options.read(true);
@@ -1089,8 +1240,42 @@ impl Mailbox {
         file.take(MAX_META_BYTES + 1)
             .read_to_string(&mut text)
             .map_err(|e| io("could not read envelope provenance", &e))?;
-        serde_json::from_str(&text)
-            .map_err(|e| MailboxError::Invalid(format!("corrupt envelope provenance: {e}")))
+        let stored: StoredProvenance = serde_json::from_str(&text)
+            .map_err(|e| MailboxError::Invalid(format!("corrupt envelope provenance: {e}")))?;
+        stored.provenance.validate_for_request(request_id)?;
+        Ok(stored)
+    }
+
+    fn read_provenance(
+        &self,
+        session_uuid: &str,
+        request_id: &str,
+    ) -> Result<EnvelopeProvenance, MailboxError> {
+        self.read_provenance_stored(session_uuid, request_id)
+            .map(|stored| stored.provenance)
+    }
+
+    fn read_provenance_for_body(
+        &self,
+        session_uuid: &str,
+        request_id: &str,
+        body_text: &str,
+    ) -> Result<EnvelopeProvenance, MailboxError> {
+        let stored = self.read_provenance_stored(session_uuid, request_id)?;
+        // `HumanConfirmed` envelopes are verified by `HumanIssuanceLedger`, which
+        // downgrades tampered bodies to untrusted peer XML rather than dropping them.
+        // All A2A/Steward envelopes fail closed on body digest mismatch.
+        if !matches!(stored.provenance, EnvelopeProvenance::HumanConfirmed) {
+            if let Some(ref expected) = stored.body_sha256 {
+                let actual = text_sha256_hex(body_text);
+                if !const_time_eq(expected.as_bytes(), actual.as_bytes()) {
+                    return Err(MailboxError::Invalid(format!(
+                        "envelope body digest mismatch for request_id '{request_id}'"
+                    )));
+                }
+            }
+        }
+        Ok(stored.provenance)
     }
 
     fn remove_provenance(&self, session_uuid: &str, request_id: &str) {
@@ -1508,7 +1693,7 @@ impl Mailbox {
         // Assigned here, under the session lock, so the stamp order is the publish order a
         // cursor-reading peeker sees (see `next_stamp`).
         let created = self.next_stamp(&key, &files, now)?;
-        self.write_provenance(&key, request_id, &provenance, now)?;
+        self.write_provenance(&key, request_id, &provenance, normalized.as_ref(), now)?;
         let temp = dir.join(format!(".tmp-{}-{:08x}", std::process::id(), nonce(now)));
         if let Err(err) = write_private(&temp, normalized.as_bytes()) {
             self.remove_provenance(&key, request_id);
@@ -1712,11 +1897,11 @@ impl Mailbox {
             let (created_at_ms, id) = parse_message_name(&claimed)
                 .map(|(_, stamp, id)| (stamp, id.to_owned()))
                 .unwrap_or_default();
-            match (
-                read_message(&dir.join(&claimed)),
-                self.read_provenance(&key, &id),
-            ) {
-                (Ok(text), Ok(provenance)) => {
+            match read_message(&dir.join(&claimed)).and_then(|text| {
+                self.read_provenance_for_body(&key, &id, &text)
+                    .map(|provenance| (text, provenance))
+            }) {
+                Ok((text, provenance)) => {
                     let (provenance, human_verified) =
                         self.authenticate_provenance(&key, &id, &text, provenance);
                     claimed_batch.push(ClaimedEnvelope {
@@ -1729,7 +1914,7 @@ impl Mailbox {
                         human_verified,
                     });
                 }
-                (Err(error), _) | (_, Err(error)) => {
+                Err(error) => {
                     log::warn!(target: "mailbox", "dropped an unreadable envelope: {error}");
                     let _ = std::fs::remove_file(dir.join(&claimed));
                     self.remove_provenance(&key, &id);
@@ -1798,11 +1983,11 @@ impl Mailbox {
             let Some((_, created_at_ms, id)) = parse_message_name(&name) else {
                 continue;
             };
-            match (
-                read_message(&dir.join(&name)),
-                self.read_provenance(&key, id),
-            ) {
-                (Ok(text), Ok(provenance)) => {
+            match read_message(&dir.join(&name)).and_then(|text| {
+                self.read_provenance_for_body(&key, id, &text)
+                    .map(|provenance| (text, provenance))
+            }) {
+                Ok((text, provenance)) => {
                     let (provenance, human_verified) =
                         self.authenticate_provenance(&key, id, &text, provenance);
                     if accept(&provenance) {
@@ -1820,7 +2005,7 @@ impl Mailbox {
                         ));
                     }
                 }
-                (Err(error), _) | (_, Err(error)) => {
+                Err(error) => {
                     log::warn!(target: "mailbox", "left an unreadable pending message in place: {error}");
                 }
             }
@@ -1942,17 +2127,17 @@ impl Mailbox {
             let Some((_, _, id)) = parse_message_name(&name) else {
                 continue;
             };
-            match (
-                read_message(&dir.join(&name)),
-                self.read_provenance(&key, id),
-            ) {
-                (Ok(text), Ok(provenance)) => {
+            match read_message(&dir.join(&name)).and_then(|text| {
+                self.read_provenance_for_body(&key, id, &text)
+                    .map(|provenance| (text, provenance))
+            }) {
+                Ok((text, provenance)) => {
                     let (provenance, _) = self.authenticate_provenance(&key, id, &text, provenance);
                     if accept(&provenance) {
                         return Ok(true);
                     }
                 }
-                (Err(error), _) | (_, Err(error)) => {
+                Err(error) => {
                     log::warn!(
                         target: "mailbox",
                         "skipped an unreadable pending envelope during match check: {error}"
@@ -2384,11 +2569,12 @@ where
         let now = SystemTime::now();
         let mut won = Vec::new();
         for item in items {
-            let unchanged = match (
-                read_message(&dir.join(&item.file)),
-                mailbox.read_provenance(&key, &item.envelope.claim.request_id),
-            ) {
-                (Ok(held_text), Ok(raw_prov)) => {
+            let unchanged = match read_message(&dir.join(&item.file)).and_then(|held_text| {
+                mailbox
+                    .read_provenance_for_body(&key, &item.envelope.claim.request_id, &held_text)
+                    .map(|raw_prov| (held_text, raw_prov))
+            }) {
+                Ok((held_text, raw_prov)) => {
                     let (held_prov, held_verified) = mailbox.authenticate_provenance(
                         &key,
                         &item.envelope.claim.request_id,
@@ -2400,7 +2586,7 @@ where
                         && held_verified == item.envelope.human_verified
                         && accept(&held_prov)
                 }
-                _ => false,
+                Err(_) => false,
             };
             if !unchanged {
                 continue;

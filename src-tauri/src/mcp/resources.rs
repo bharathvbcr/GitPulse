@@ -146,6 +146,11 @@ const SERVER_DOCS: &[Facet] = &[
         title: "Server health",
         description: "Runtime posture: agent-harness availability and gate posture, descriptor headroom, and build version.",
     },
+    Facet {
+        name: "categories",
+        title: "Tool categories",
+        description: "Compact progressive-discovery index of Waylode MCP tool categories, counts, and names without full JSON schemas.",
+    },
 ];
 
 pub fn capability() -> Value {
@@ -356,6 +361,7 @@ fn server_document(name: &str) -> Result<Value, ReadError> {
                 "openFileLimit": crate::limits::describe_open_file_limit(),
             }))
         }
+        "categories" => Ok(super::discovery::categories_document()),
         other => Err(ReadError::NotFound(format!(
             "no server document named {other:?}; known: [{}]",
             SERVER_DOCS
