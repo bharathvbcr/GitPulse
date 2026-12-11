@@ -1491,6 +1491,15 @@ pub const KNOWN_SURFACE_FEATURES: &[&str] = &["surface:fleet", "surface:tasks", 
 /// them. Mirrored by the frontend's catalog (a parity test pins both).
 pub const KNOWN_HIDE_FEATURES: &[&str] = &["hide:terminal", "hide:manvi", "hide:host-load"];
 
+/// Status-bar widget capability ids that are UI-only (`enabled` | `hidden`).
+/// Mirrored by `KNOWN_WIDGET_CAPABILITIES` in `src/lib/capabilities/registry.ts`.
+pub const KNOWN_WIDGET_CAPABILITIES: &[&str] = &[
+    "widget:language",
+    "widget:cadence",
+    "widget:palette",
+    "widget:shortcuts",
+];
+
 /// Ids that can never be turned off: Work and each view's landing section, so
 /// an enabled view always has a pane. A hand-edited file may still list them:
 /// they are left out of what is reported as off, because no door honours them,
@@ -1620,6 +1629,135 @@ where
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct FeaturesView {
+    pub disabled: Vec<String>,
+    pub unreadable: bool,
+    pub error: Option<String>,
+    pub known_background: Vec<String>,
+}
+
+/// Lifecycle state for a declarative workspace capability in `tools.json` v2.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "lowercase")]
+pub enum CapabilityState {
+    Enabled,
+    Hidden,
+    Disabled,
+}
+
+const MAX_CAPABILITY_IDS: usize = 128;
+
+/// Unified workspace capability overrides (`tools.json` `capabilities` block).
+///
+/// Absent keys mean `enabled`. Read leniently with fail-open semantics: an
+/// unreadable block keeps every capability enabled, preserves the raw JSON on
+/// unrelated saves, and refuses capability writes until fixed.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CapabilitySettings {
+    #[serde(default)]
+    pub states: std::collections::BTreeMap<String, CapabilityState>,
+    /// Other keys of the block, kept so a newer build's settings survive.
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
+    #[serde(skip)]
+    pub unreadable: bool,
+    #[serde(skip)]
+    pub raw: Option<serde_json::Value>,
+}
+
+impl CapabilitySettings {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Validates a capability id (`view:*`, `section:*:*`, `bg:*`, `surface:*`,
+/// `hide:*`, or `widget:*`) within the 64-byte bound.
+fn validate_capability_id(id: &str) -> Result<(), String> {
+    if let Some(rest) = id.strip_prefix("widget:") {
+        let name = !rest.is_empty()
+            && rest.bytes().any(|b| b.is_ascii_lowercase())
+            && rest.bytes().all(|b| b.is_ascii_lowercase() || b == b'-');
+        if id.len() > MAX_FEATURE_ID_BYTES {
+            return Err(format!(
+                "capability id is longer than {MAX_FEATURE_ID_BYTES} bytes"
+            ));
+        }
+        if !name {
+            return Err(format!("{id:?} is not a capability id"));
+        }
+        return Ok(());
+    }
+    validate_feature_id(id)
+}
+
+fn validate_capability_map(
+    states: &std::collections::BTreeMap<String, CapabilityState>,
+) -> Result<(), String> {
+    if states.len() > MAX_CAPABILITY_IDS {
+        return Err(format!("more than {MAX_CAPABILITY_IDS} capability entries"));
+    }
+    for id in states.keys() {
+        validate_capability_id(id)?;
+    }
+    Ok(())
+}
+
+/// Enforces pinning and UI-only state restrictions on a capability state.
+///
+/// - Pinned capabilities (`PINNED_FEATURES`) are always `Enabled`.
+/// - UI-only capabilities (`hide:*`, `widget:*`) clamp `Disabled` to `Hidden`
+///   so safety protections, policy gates, and host-load sampling never stop.
+/// - Background workers (`bg:*`) clamp `Hidden` to `Enabled`.
+fn clamp_capability_state(id: &str, state: CapabilityState) -> CapabilityState {
+    if PINNED_FEATURES.contains(&id) {
+        return CapabilityState::Enabled;
+    }
+    if (id.starts_with("hide:") || id.starts_with("widget:")) && state == CapabilityState::Disabled
+    {
+        return CapabilityState::Hidden;
+    }
+    if id.starts_with("bg:") && state == CapabilityState::Hidden {
+        return CapabilityState::Enabled;
+    }
+    state
+}
+
+fn write_capabilities<S>(settings: &CapabilitySettings, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match (&settings.raw, settings.unreadable) {
+        (Some(raw), true) => raw.serialize(serializer),
+        _ => settings.serialize(serializer),
+    }
+}
+
+fn lenient_capabilities<'de, D>(deserializer: D) -> Result<CapabilitySettings, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    let parsed = serde_json::from_value::<CapabilitySettings>(raw.clone())
+        .map_err(|error| error.to_string())
+        .and_then(|settings| validate_capability_map(&settings.states).map(|()| settings));
+    Ok(parsed.unwrap_or_else(|error| {
+        log::warn!(
+            target: "tool_config",
+            "unreadable capabilities block; every capability stays enabled until it is fixed: {error}"
+        );
+        CapabilitySettings {
+            unreadable: true,
+            raw: Some(raw),
+            ..CapabilitySettings::default()
+        }
+    }))
+}
+
+/// What the unified `capabilityStore` reads from `cmd_capabilities` / `cmd_capabilities_save`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CapabilitiesView {
+    pub states: std::collections::BTreeMap<String, CapabilityState>,
     pub disabled: Vec<String>,
     pub unreadable: bool,
     pub error: Option<String>,
@@ -2002,6 +2140,16 @@ pub struct ToolConfig {
         skip_serializing_if = "FeatureSettings::is_default"
     )]
     pub features: FeatureSettings,
+    /// Unified declarative workspace capabilities (`tools.json` v2).
+    /// Merged with legacy `features.disabled` on read with deterministic
+    /// precedence (`disabled` > `hidden` > `enabled`).
+    #[serde(
+        default,
+        deserialize_with = "lenient_capabilities",
+        serialize_with = "write_capabilities",
+        skip_serializing_if = "CapabilitySettings::is_default"
+    )]
+    pub capabilities: CapabilitySettings,
     /// Repositories that post verification results to GitHub. Off by default.
     #[serde(
         default,
@@ -2227,6 +2375,7 @@ impl Default for ToolConfig {
             lappi: LappiSettings::default(),
             review_gate: ReviewGateSettings::default(),
             features: FeatureSettings::default(),
+            capabilities: CapabilitySettings::default(),
             verify_status: VerifyStatusSettings::default(),
             host_load: HostLoadSettings::default(),
             host_load_thresholds: crate::sysload::Thresholds::default(),
@@ -4022,6 +4171,121 @@ pub fn set_review_gate(common_dir: Option<&str>, enabled: Option<bool>) -> Resul
     })
 }
 
+/// Merges `cfg.capabilities.states` and legacy `cfg.features.disabled` into one
+/// normalized capability map with deterministic precedence (`Disabled` > `Hidden` > `Enabled`),
+/// enforcing pinning and UI-only clamping while preserving unknown well-formed ids.
+fn effective_capabilities(cfg: &ToolConfig) -> std::collections::BTreeMap<String, CapabilityState> {
+    let mut merged = std::collections::BTreeMap::<String, CapabilityState>::new();
+    let mut apply = |id: &str, state: CapabilityState| {
+        let clamped = clamp_capability_state(id, state);
+        if clamped == CapabilityState::Enabled {
+            return;
+        }
+        merged
+            .entry(id.to_string())
+            .and_modify(|existing| {
+                if clamped > *existing {
+                    *existing = clamped;
+                }
+            })
+            .or_insert(clamped);
+    };
+    if !cfg.capabilities.unreadable {
+        for (id, &state) in &cfg.capabilities.states {
+            apply(id, state);
+        }
+    }
+    if !cfg.features.unreadable {
+        for id in &cfg.features.disabled {
+            apply(id, CapabilityState::Disabled);
+        }
+    }
+    merged
+}
+
+/// Projects a normalized capability map into the legacy `disabled` list
+/// (`Disabled` states plus `hide:*` entries in `Hidden` state).
+fn legacy_disabled_from_capabilities(
+    states: &std::collections::BTreeMap<String, CapabilityState>,
+) -> Vec<String> {
+    states
+        .iter()
+        .filter(|(id, state)| {
+            **state == CapabilityState::Disabled
+                || (id.starts_with("hide:") && **state == CapabilityState::Hidden)
+        })
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
+/// The unified capabilities block as the frontend `capabilityStore` reads it.
+/// Merges `capabilities` with legacy `features.disabled` on load. Fails open if
+/// either block or `tools.json` itself is unreadable.
+pub fn capabilities_view() -> CapabilitiesView {
+    let known_background = KNOWN_BACKGROUND_FEATURES
+        .iter()
+        .map(|id| (*id).to_string())
+        .collect();
+    match load() {
+        Ok(cfg) if cfg.capabilities.unreadable || cfg.features.unreadable => CapabilitiesView {
+            states: std::collections::BTreeMap::new(),
+            disabled: Vec::new(),
+            unreadable: true,
+            error: Some(
+                "the capabilities or features block in tools.json could not be read; every capability stays enabled until it is fixed"
+                    .into(),
+            ),
+            known_background,
+        },
+        Ok(cfg) => {
+            let states = effective_capabilities(&cfg);
+            let disabled = legacy_disabled_from_capabilities(&states);
+            CapabilitiesView {
+                states,
+                disabled,
+                unreadable: false,
+                error: None,
+                known_background,
+            }
+        }
+        Err(error) => CapabilitiesView {
+            states: std::collections::BTreeMap::new(),
+            disabled: Vec::new(),
+            unreadable: true,
+            error: Some(error),
+            known_background,
+        },
+    }
+}
+
+/// Replaces the normalized capability state map. Refused while either
+/// `capabilities` or `features` is unreadable, or when any id fails shape/bounds.
+/// Enforces pinning and UI-only clamping, omits `enabled` defaults, preserves
+/// unknown well-formed ids, and clears migrated legacy `features.disabled`.
+pub fn set_capabilities(
+    states: std::collections::BTreeMap<String, CapabilityState>,
+) -> Result<(), String> {
+    validate_capability_map(&states)?;
+    let mut normalized = std::collections::BTreeMap::new();
+    for (id, state) in states {
+        let clamped = clamp_capability_state(&id, state);
+        if clamped != CapabilityState::Enabled {
+            normalized.insert(id, clamped);
+        }
+    }
+    update(|cfg| {
+        if cfg.capabilities.unreadable || cfg.features.unreadable {
+            return Err(
+                "the capabilities or features block in tools.json could not be read; fix or remove it first"
+                    .into(),
+            );
+        }
+        cfg.capabilities.states = normalized;
+        cfg.features.disabled.clear();
+        Ok(())
+    })
+}
+
 /// The features block as the pane shows it. A config that cannot be loaded at
 /// all, like an unreadable block, is reported as `unreadable` with the reason,
 /// and nothing is claimed disabled.
@@ -4031,7 +4295,7 @@ pub fn features_view() -> FeaturesView {
         .map(|id| (*id).to_string())
         .collect();
     match load() {
-        Ok(cfg) if cfg.features.unreadable => FeaturesView {
+        Ok(cfg) if cfg.features.unreadable || cfg.capabilities.unreadable => FeaturesView {
             disabled: Vec::new(),
             unreadable: true,
             error: Some(
@@ -4040,17 +4304,23 @@ pub fn features_view() -> FeaturesView {
             ),
             known_background,
         },
-        Ok(cfg) => FeaturesView {
-            disabled: cfg
-                .features
-                .disabled
-                .into_iter()
-                .filter(|id| !PINNED_FEATURES.contains(&id.as_str()))
-                .collect(),
-            unreadable: false,
-            error: None,
-            known_background,
-        },
+        Ok(cfg) => {
+            let disabled = if cfg.capabilities.states.is_empty() {
+                cfg.features
+                    .disabled
+                    .into_iter()
+                    .filter(|id| !PINNED_FEATURES.contains(&id.as_str()))
+                    .collect()
+            } else {
+                legacy_disabled_from_capabilities(&effective_capabilities(&cfg))
+            };
+            FeaturesView {
+                disabled,
+                unreadable: false,
+                error: None,
+                known_background,
+            }
+        }
         Err(error) => FeaturesView {
             disabled: Vec::new(),
             unreadable: true,
@@ -4060,12 +4330,23 @@ pub fn features_view() -> FeaturesView {
     }
 }
 
-/// Whether the feature `id` is enabled. Fails open: an unreadable block or
-/// file enables everything, because turning a feature off is an opt-in that an
-/// unreadable setting must not impose.
+/// Whether the feature/capability `id` is enabled. Fails open: an unreadable
+/// block or file enables everything, and pinned ids are always enabled.
 pub fn feature_enabled(id: &str) -> bool {
+    if PINNED_FEATURES.contains(&id) {
+        return true;
+    }
     load().map_or(true, |cfg| {
-        cfg.features.unreadable || !cfg.features.disabled.iter().any(|off| off == id)
+        if cfg.features.unreadable || cfg.capabilities.unreadable {
+            return true;
+        }
+        let disabled_in_caps = cfg
+            .capabilities
+            .states
+            .get(id)
+            .is_some_and(|s| clamp_capability_state(id, *s) == CapabilityState::Disabled);
+        let disabled_in_legacy = cfg.features.disabled.iter().any(|off| off == id);
+        !disabled_in_caps && !disabled_in_legacy
     })
 }
 
@@ -5043,6 +5324,91 @@ mod tests {
             ] {
                 assert!(set_features(vec![bad.to_string()]).is_err(), "{bad}");
             }
+        });
+    }
+
+    #[test]
+    fn capabilities_merge_legacy_features_with_deterministic_precedence_and_clamp() {
+        with_temp_config(|path| {
+            write_raw(
+                path,
+                r#"{
+                    "version": 1,
+                    "features": { "disabled": ["view:mavi", "surface:fleet", "hide:manvi", "bg:ci-watch", "view:work"] },
+                    "capabilities": { "states": { "surface:fleet": "hidden", "widget:language": "hidden", "widget:cadence": "disabled", "bg:from-future": "disabled" } }
+                }"#,
+            );
+            let view = capabilities_view();
+            assert!(!view.unreadable && view.error.is_none());
+            // disabled beats hidden for surface:fleet
+            assert_eq!(
+                view.states.get("surface:fleet"),
+                Some(&CapabilityState::Disabled)
+            );
+            // view:mavi and bg:ci-watch migrated as disabled
+            assert_eq!(
+                view.states.get("view:mavi"),
+                Some(&CapabilityState::Disabled)
+            );
+            assert_eq!(
+                view.states.get("bg:ci-watch"),
+                Some(&CapabilityState::Disabled)
+            );
+            // UI-only hide:manvi and widget:cadence clamp disabled -> hidden
+            assert_eq!(
+                view.states.get("hide:manvi"),
+                Some(&CapabilityState::Hidden)
+            );
+            assert_eq!(
+                view.states.get("widget:cadence"),
+                Some(&CapabilityState::Hidden)
+            );
+            assert_eq!(
+                view.states.get("widget:language"),
+                Some(&CapabilityState::Hidden)
+            );
+            // Pinned view:work is never hidden or disabled
+            assert_eq!(view.states.get("view:work"), None);
+            assert!(feature_enabled("view:work"));
+            // Unknown future capability id preserved
+            assert_eq!(
+                view.states.get("bg:from-future"),
+                Some(&CapabilityState::Disabled)
+            );
+            assert!(!feature_enabled("bg:ci-watch"));
+            assert!(feature_enabled("bg:devmap-live-refresh"));
+        });
+    }
+
+    #[test]
+    fn capabilities_round_trip_and_fail_open_on_malformed_block() {
+        with_temp_config(|path| {
+            let mut next = std::collections::BTreeMap::new();
+            next.insert("bg:ci-watch".into(), CapabilityState::Disabled);
+            next.insert("widget:language".into(), CapabilityState::Hidden);
+            next.insert("view:work".into(), CapabilityState::Disabled);
+            set_capabilities(next).unwrap();
+            assert!(!feature_enabled("bg:ci-watch"));
+            assert!(feature_enabled("view:work"));
+            let view = capabilities_view();
+            assert_eq!(
+                view.states.get("bg:ci-watch"),
+                Some(&CapabilityState::Disabled)
+            );
+            assert_eq!(
+                view.states.get("widget:language"),
+                Some(&CapabilityState::Hidden)
+            );
+            assert_eq!(view.states.get("view:work"), None);
+
+            // Malformed capabilities block fails open and refuses writes
+            write_raw(
+                path,
+                r#"{"version":1,"capabilities":{"states":{"bg:ci-watch":"bogus"}}}"#,
+            );
+            assert!(capabilities_view().unreadable);
+            assert!(feature_enabled("bg:ci-watch"));
+            assert!(set_capabilities(std::collections::BTreeMap::new()).is_err());
         });
     }
 

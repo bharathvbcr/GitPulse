@@ -1,7 +1,8 @@
-import { writable, get, type Readable } from "svelte/store";
+import { derived, writable, get, type Readable } from "svelte/store";
 import { invoke as defaultInvoke } from "../ipc/invoke";
 import { browserStorage, type StorageLike } from "../repos/persist";
 import { reconcileDisabled, unknownDisabled, withFeatureState } from "./clamp";
+import { capabilityStore } from "../capabilities/capabilityStore";
 
 /** Last-known copy for the first synchronous render; Rust stays the owner. */
 export const FEATURES_CACHE_KEY = "waylode_features_cache_v1";
@@ -144,9 +145,23 @@ export function createFeatureStore(deps: FeatureStoreDeps = {}): FeatureStore {
   }
 }
 
-export const featureStore: FeatureStore = createFeatureStore();
+const bridgedFeatureState: Readable<FeatureState> = derived(capabilityStore, ($cap) => ({
+  disabled: $cap.disabled,
+  unknown: Object.keys($cap.unknown),
+  unreadable: $cap.unreadable,
+  error: $cap.error,
+  loaded: $cap.loaded,
+}));
+
+export const featureStore: FeatureStore = {
+  subscribe: bridgedFeatureState.subscribe,
+  load: () => capabilityStore.load(),
+  save: (disabled) => capabilityStore.saveLegacyDisabled(disabled),
+  setFeature: (id, on) =>
+    capabilityStore.setState(id, on ? "enabled" : id.startsWith("hide:") ? "hidden" : "disabled"),
+};
 
 /** The disabled ids right now, for code that is not reactive. */
 export function disabledFeatures(): readonly string[] {
-  return get(featureStore).disabled;
+  return get(capabilityStore).disabled;
 }

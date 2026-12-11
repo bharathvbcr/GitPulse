@@ -1066,6 +1066,8 @@ pub fn run() {
             cmd_review_gate_save,
             cmd_features,
             cmd_features_save,
+            cmd_capabilities,
+            cmd_capabilities_save,
             cmd_verify_status_enabled,
             cmd_verify_status_save,
             cmd_verify_status_post,

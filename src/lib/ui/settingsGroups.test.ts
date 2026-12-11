@@ -51,47 +51,52 @@ describe("SETTINGS_GROUPS", () => {
 
 describe("visibleGroups", () => {
   it("keeps every group and member when everything is shown", () => {
-    const groups = visibleGroups("graph", () => true);
-    expect(groups.map((group) => group.label)).toEqual(["Graph", "Authors"]);
+    const groups = visibleGroups("git", () => true);
+    expect(groups.map((group) => group.label)).toEqual([
+      "Graph",
+      "Authors",
+      "Opening a diff",
+      "Code display",
+      "When a repository opens",
+      "Hygiene defaults",
+      "Global build cleaner",
+    ]);
     expect(groups[0].settings.map((entry) => entry.label)).toEqual(["Graph width", "Refs drawn"]);
   });
 
   it("drops hidden members, and a group left with none", () => {
-    const groups = visibleGroups("graph", (id) => id === "github-avatars");
+    const groups = visibleGroups("git", (id) => id === "github-avatars");
     expect(groups).toHaveLength(1);
     expect(groups[0].label).toBe("Authors");
     expect(groups[0].settings.map((entry) => entry.id)).toEqual(["github-avatars"]);
   });
 
   it("returns nothing for a page whose every setting is hidden", () => {
-    expect(visibleGroups("awake", () => false)).toEqual([]);
+    expect(visibleGroups("system", () => false)).toEqual([]);
   });
 });
 
 describe("tooltips", () => {
   it("names each setting of a group on its own line", () => {
-    const [graph] = visibleGroups("graph", () => true);
+    const [graph] = visibleGroups("git", () => true);
     expect(groupTooltip(graph)).toBe("Graph\n• Graph width\n• Refs drawn");
   });
 
   it("summarises a page by group", () => {
-    const text = sectionTooltip("Commit graph", visibleGroups("graph", () => true));
+    const text = sectionTooltip("Terminal", visibleGroups("terminal", () => true));
     expect(text.split("\n")).toEqual([
-      "Commit graph",
-      "Graph: Graph width, Refs drawn",
-      "Authors: Author avatars, GitHub profile pictures",
+      "Terminal",
+      "Terminal dock & default new tab",
+      "Terminal font size & scrollback",
+      "Terminal input & rendering",
     ]);
   });
 
   it("names a group of one by its setting alone, never as a heading over itself", () => {
     const [density] = visibleGroups("appearance", (id) => id === "density");
     expect(groupTooltip(density)).toBe("Density");
-    expect(sectionTooltip("Repository hygiene", visibleGroups("hygiene", () => true))).toBe(
-      "Repository hygiene\nHygiene defaults\nGlobal build cleaner",
-    );
-    // A label the pill shortens still shows the setting's full name on hover.
-    const [hide] = visibleGroups("features", (id) => id === "features-hide");
-    expect(groupTooltip(hide)).toBe("Hide interface elements");
+    const [cleaner] = visibleGroups("git", (id) => id === "global-cleaner");
+    expect(groupTooltip(cleaner)).toBe("Global build cleaner");
     for (const group of visibleGroups("agents", () => true)) {
       const text = groupTooltip(group);
       expect(text.split("\n").length, group.label).toBe(group.settings.length === 1 ? 1 : group.settings.length + 1);
@@ -99,6 +104,6 @@ describe("tooltips", () => {
   });
 
   it("is just the page name when a search leaves the page nothing", () => {
-    expect(sectionTooltip("Commit graph", [])).toBe("Commit graph");
+    expect(sectionTooltip("Git & Diff", [])).toBe("Git & Diff");
   });
 });

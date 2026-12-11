@@ -2,7 +2,13 @@ import type { OpenRepoTab, RepoState } from "../stores/repoStore";
 import type { InterfacePrefs } from "../stores/interfaceStore";
 import type { ThemePreference } from "../stores/themeStore";
 import { REGISTERED_VIEWS, resolveSection } from "../views/viewRegistry";
-import { sectionDisabled, surfaceDisabled, viewDisabled, elementHidden } from "../features/clamp";
+import {
+  isCapabilityEnabled,
+  isCapabilityVisible,
+  type CapabilityStoreState,
+} from "../capabilities/capabilityStore";
+import { capabilitiesFromLegacyDisabled } from "../capabilities/migration";
+import { sectionFeatureId, viewFeatureId } from "../features/catalog";
 import { chordToTauriAccelerator, resolveKeymap } from "../keyboard/keymap";
 import type { HostOS } from "../platform";
 import { actionLabel, blocksOtherMutations, headline } from "../repos/operation";
@@ -525,19 +531,23 @@ export function buildMenuState(
   // an item that may do nothing.
   jumpStops = 0,
   agentState?: MenuAgentProjection,
-  // Feature ids turned off in Settings → Features. Their menu items are
-  // subtracted from `enabled`, so the native item greys and its accelerator
-  // does nothing.
-  disabledFeatures: readonly string[] = [],
+  // Unified capability state (or legacy disabled feature id list for callers/tests).
+  // Menu items are gated exclusively through capabilityStore selectors.
+  capabilities:
+    | Pick<CapabilityStoreState, "states" | "unreadable">
+    | readonly string[] = [],
   // The host the keymap is judged on. Passed in, not read from a store here:
   // this module is also in the status popover's import graph, which may call
   // only the commands it is granted.
   os: HostOS = "macos",
 ): MenuState {
+  const capState: Pick<CapabilityStoreState, "states" | "unreadable"> = Array.isArray(capabilities)
+    ? { states: capabilitiesFromLegacyDisabled(capabilities), unreadable: false }
+    : (capabilities as Pick<CapabilityStoreState, "states" | "unreadable">);
   const enabled = new Set(
     GLOBAL_ACTIONS.filter((id) => {
-      if (id === "fleet") return !surfaceDisabled("fleet", disabledFeatures);
-      if (id === "agents") return !surfaceDisabled("agents", disabledFeatures);
+      if (id === "fleet") return isCapabilityEnabled(capState, "surface:fleet");
+      if (id === "agents") return isCapabilityEnabled(capState, "surface:agents");
       return true;
     }),
   );
@@ -575,7 +585,7 @@ export function buildMenuState(
   // strip draws them (a folded worktree stack is one), never open tabs.
   REPO_TAB_JUMP_IDS.forEach((id, index) => allow(id, jumpTargetIndex(index + 1, jumpStops) !== null));
   for (const id of ["copy-repo-path", "reveal-repo", "focus-filter"]) allow(id, hasRepo);
-  allow("terminal-dock", hasRepo && !elementHidden("terminal", disabledFeatures));
+  allow("terminal-dock", hasRepo && isCapabilityVisible(capState, "hide:terminal"));
   allow("copy-branch", loaded && !!repo.currentBranch);
   allow("copy-commit", loaded);
   allow("open-remote", idle);
@@ -611,11 +621,11 @@ export function buildMenuState(
   if (prefs.globalSurface === "fleet") checked.add("fleet");
   if (prefs.globalSurface === "agents") checked.add("agents");
   for (const view of REGISTERED_VIEWS) {
-    allow(`tab-${view.id}`, hasRepo && !viewDisabled(view.id, disabledFeatures));
+    allow(`tab-${view.id}`, hasRepo && isCapabilityEnabled(capState, viewFeatureId(view.id)));
     if (hasRepo && prefs.globalSurface === "repository" && repo.activeTab === view.id) checked.add(`tab-${view.id}`);
     for (const section of view.sections ?? []) {
       const id = `section:${view.id}:${section.id}`;
-      allow(id, hasRepo && !sectionDisabled(view.id, section.id, disabledFeatures));
+      allow(id, hasRepo && isCapabilityEnabled(capState, sectionFeatureId(view.id, section.id)));
       if (hasRepo && prefs.globalSurface === "repository" && repo.activeTab === view.id && resolveSection(view.id, repo.viewSections[view.id]) === section.id) checked.add(id);
     }
   }

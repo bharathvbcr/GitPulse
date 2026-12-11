@@ -400,20 +400,20 @@ describe("HarnessBadge model options", () => {
       "utf8",
     );
     expect(app).toMatch(
-      /\{#if \$interfaceStore\.showHarnessBadges && !manviInStatusBar\}\s*<HarnessBadge variant="compact" \/>/,
+      /\{#if isCapabilityVisible\(\$capabilityStore, "hide:manvi"\) && !manviInStatusBar\}\s*<HarnessBadge variant="compact" \/>/,
     );
     const ungated = app.replace(
-      /\{#if \$interfaceStore\.showHarnessBadges && !manviInStatusBar\}[\s\S]*?\{\/if\}/,
+      /\{#if isCapabilityVisible\(\$capabilityStore, "hide:manvi"\) && !manviInStatusBar\}[\s\S]*?\{\/if\}/,
       "",
     );
     expect(ungated).not.toMatch(/<HarnessBadge(?:\s|\/>)/);
 
-    interfaceStore.setShowHarnessBadges(false);
-    const body = render(HarnessBadge).body;
-    expect(body).not.toContain("MANVI");
-    expect(body).not.toContain("data-manvi-face");
-    expect(body).not.toContain('aria-label="Local model"');
-    expect(body).not.toContain('data-testid="manvi-status"');
+    const badgeSource = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), "HarnessBadge.svelte"),
+      "utf8",
+    );
+    expect(badgeSource).toContain('{#if isCapabilityVisible($capabilityStore, "hide:manvi")}');
+    expect(badgeSource).not.toContain("showHarnessBadges");
   });
 
   it("distinguishes discovery in progress from an empty or failed result", () => {

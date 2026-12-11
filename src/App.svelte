@@ -63,8 +63,13 @@
   import { activeSectionFor } from "./lib/views/viewRegistry";
   import { isImeComposition } from "./lib/keyboard/imeGuard";
   import { sectionForChord } from "./lib/views/viewShortcuts";
-  import { featureStore } from "./lib/features/featureStore";
-  import { elementHidden, featureReason, sectionDisabled, surfaceDisabled, viewDisabled } from "./lib/features/clamp";
+  import {
+    capabilityStore,
+    capabilityVisibilityReason,
+    isCapabilityEnabled,
+    isCapabilityVisible,
+  } from "./lib/capabilities/capabilityStore";
+  import { resolveSettingsSection } from "./lib/ui/settingsSections";
   import { VIEW_PANE_ID } from "./lib/views/viewRegistry";
   import Tooltip from "./lib/components/Tooltip.svelte";
   import ToastContainer from "./lib/components/ToastContainer.svelte";
@@ -85,7 +90,7 @@
   /** Runs a registered action through its spec 005 gate, loading the action table on first use. */
   function runGatedAction(id: RegisteredActionId) {
     void loadActionRegistry()
-      .then(({ runRegisteredAction }) => runRegisteredAction(id, get(featureStore).disabled))
+      .then(({ runRegisteredAction }) => runRegisteredAction(id, get(capabilityStore).disabled))
       .catch((error) => {
         diagnostics.error("keymap:action-registry", error);
         toastStore.error("That shortcut could not run: part of the app failed to load.");
@@ -240,7 +245,7 @@
   // unsaved-drafts registry, and registers its own quit flush.
   import "./lib/diff/conflictSession";
   import { flushPendingWrites } from "./lib/async/deferredWrite";
-  import { isSettingsSectionId, type SettingsSectionId } from "./lib/ui/settingsSections";
+  import type { SettingsSectionId } from "./lib/ui/settingsSections";
 
   const isPopoutMode =
     typeof window !== "undefined" && /[?&]popout=(diff|terminal)\b/.test(window.location.search);
@@ -348,10 +353,10 @@
   );
   let fleetMounted = $state(false);
   let tasksMounted = $state(false);
-  // A surface turned off in Settings → Features cannot stay the one on screen.
+  // A surface disabled in Settings → Workspace cannot stay the one on screen.
   $effect(() => {
     const surface = $interfaceStore.globalSurface;
-    if (surface !== "repository" && surfaceDisabled(surface, $featureStore.disabled)) {
+    if (surface !== "repository" && !isCapabilityEnabled($capabilityStore, `surface:${surface}`)) {
       interfaceStore.setGlobalSurface("repository");
     }
   });
@@ -832,11 +837,11 @@
 
     const openSettingsWithSection = (event: Event) => {
       const section = (event as CustomEvent<{ section?: unknown }>).detail?.section;
-      if (typeof section !== "string" || section.length === 0) return;
-      const typed = section as SettingsSectionId;
-      requestedSettingsSection = typed;
+      const resolved = resolveSettingsSection(section);
+      if (!resolved) return;
+      requestedSettingsSection = resolved;
       if (!isSettingsModalOpen) {
-        void openSettingsSection(typed);
+        void openSettingsSection(resolved);
       }
     };
     window.addEventListener("waylode:open-settings", openSettingsWithSection);
@@ -1017,10 +1022,10 @@
         e.target instanceof HTMLTextAreaElement ||
         (e.target as HTMLElement | null)?.isContentEditable;
       const os = get(hostPlatform).os;
-      const disabledFeatures = get(featureStore).disabled;
+      const capState = get(capabilityStore);
       const matched = resolveKeymap(get(interfaceStore).keymapOverrides, os).find((b) => {
         if (!b.allowInInput && isInput) return false;
-        if (b.feature && featureReason(b.feature, disabledFeatures) !== undefined) return false;
+        if (b.feature && capabilityVisibilityReason(capState, b.feature) !== undefined) return false;
         return eventMatchesBinding(e, b, os);
       });
 
@@ -1182,7 +1187,7 @@
           meta: e.metaKey,
           shift: e.shiftKey,
           code: e.code,
-        }, $featureStore.disabled);
+        }, $capabilityStore.disabled);
         if (section) {
           e.preventDefault();
           interfaceStore.setGlobalSurface("repository");
@@ -1455,7 +1460,7 @@
     // section natively; route them through the one section-opening path so an
     // already-open modal switches too.
     const awakeOpenSettingsListenReady = listen<string>("awake-open-settings", (event) => {
-      void openSettingsSection(isSettingsSectionId(event.payload) ? event.payload : "awake");
+      void openSettingsSection(resolveSettingsSection(event.payload) ?? "system");
     }).then(
       (unlisten) => track(unlisten),
       (err) => diagnostics.warn("boot:awake-open-settings", err),
@@ -1497,13 +1502,13 @@
     // The scan belongs to Insights → Health, so it also needs that section on
     // (Settings → Features). It waits for Rust's answer so a stale last-known
     // copy cannot start a request the user turned off.
-    void featureStore.load();
+    void capabilityStore.load();
     const githubScanWanted = () => {
-      const features = get(featureStore);
+      const caps = get(capabilityStore);
       return (
         get(interfaceStore).autoScanGithubAlerts &&
-        (features.loaded || features.error !== null) &&
-        !sectionDisabled("insights", "health", features.disabled)
+        (caps.loaded || caps.error !== null) &&
+        isCapabilityEnabled(caps, "section:insights:health")
       );
     };
     let githubScanPath = "";
@@ -1547,7 +1552,7 @@
       if (path) scanGithubAlerts(path);
     };
     track(interfaceStore.subscribe(reconsiderGithubScan));
-    track(featureStore.subscribe(reconsiderGithubScan));
+    track(capabilityStore.subscribe(reconsiderGithubScan));
 
     // Opt-in release check. `maybeNotifyUpdate` makes no request at all while
     // the preference is off, so the default build never contacts the network
@@ -1812,10 +1817,8 @@
     <!-- Host-wide chips, last so the Diagnostics badge sits at the window corner. -->
     <div class="gp-titlebar-actions flex items-center gap-2 shrink-0 pl-2 h-full" data-waylode-slot="titlebar:right">
       <LazyMount load={loadSlotHost} name="Title-bar slots" props={{ slot: "titlebar:right" }} />
-      {#if !elementHidden("manvi", $featureStore.disabled)}
-        {#if $interfaceStore.showHarnessBadges && !manviInStatusBar}
-          <HarnessBadge variant="compact" />
-        {/if}
+      {#if isCapabilityVisible($capabilityStore, "hide:manvi") && !manviInStatusBar}
+        <HarnessBadge variant="compact" />
       {/if}
       <!-- "When recorded" hides this only while the log is genuinely empty,
            errors and warnings alike; the palette opens Diagnostics either way. -->
@@ -2082,7 +2085,7 @@
     <LazyMount load={loadSetupWizard} name="The setup wizard" />
   {/if}
 
-  {#if tasksMounted && !surfaceDisabled("tasks", $featureStore.disabled)}
+  {#if tasksMounted && isCapabilityEnabled($capabilityStore, "surface:tasks")}
     <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("tasks", error)}>
       <div class="gp-workspace flex-1 flex flex-col min-h-0 bg-background gp-pane" class:hidden={$interfaceStore.globalSurface !== "tasks"} data-waylode-moddable="true" data-waylode-region="surface-tasks">
         {#if tasksShed}
@@ -2094,7 +2097,7 @@
     </svelte:boundary>
   {/if}
 
-  {#if fleetMounted && !surfaceDisabled("fleet", $featureStore.disabled)}
+  {#if fleetMounted && isCapabilityEnabled($capabilityStore, "surface:fleet")}
     <!-- Workspace-scoped, so it survives repository switches; hidden rather
          than unmounted for the same reason the terminal is. -->
     <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("fleet", error)}>
@@ -2108,7 +2111,7 @@
     </svelte:boundary>
   {/if}
 
-  {#if agentsMounted && !surfaceDisabled("agents", $featureStore.disabled)}
+  {#if agentsMounted && isCapabilityEnabled($capabilityStore, "surface:agents")}
     <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("agents", error)}>
       <div class="gp-workspace flex-1 flex flex-col min-h-0 min-w-0 bg-background gp-pane" class:hidden={$interfaceStore.globalSurface !== "agents"} data-waylode-moddable="true" data-waylode-region="surface-agents">
         {#if agentsShed}

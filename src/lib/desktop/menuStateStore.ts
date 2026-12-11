@@ -6,7 +6,7 @@ import { updateCheckInFlight } from "../updates/updateCheck";
 import { diagnostics } from "../diagnostics/diagnostics";
 import { sessionActivity, type SessionActivity } from "../terminal/sessionActivity";
 import { terminalSessions, type TerminalSessionRecord } from "../terminal/sessionRegistry";
-import { featureStore } from "../features/featureStore";
+import { capabilityStore, type CapabilityStoreState } from "../capabilities/capabilityStore";
 import { hostPlatform } from "../stores/platformStore";
 import { buildMenuState, projectMenuAgentState, type MenuState } from "./menuState";
 import { fallbackMenuState, sendableMenuState } from "./menuContract";
@@ -46,7 +46,7 @@ function computeMenuState(
   records: readonly TerminalSessionRecord[],
   board: BoardAgents,
   inboxThreads: readonly AgentInboxThread[],
-  disabledFeatures: readonly string[],
+  capabilities: CapabilityStoreState,
   os: HostOS,
 ): MenuState {
   const agentProjection = projectMenuAgentState(
@@ -70,7 +70,7 @@ function computeMenuState(
     agentProjection.agentsWaiting,
     repoStore.jumpStopCount(),
     agentProjection,
-    disabledFeatures,
+    capabilities,
     os,
   );
   const { state, problem } = sendableMenuState(built);
@@ -136,12 +136,12 @@ export const nativeMenuState = readable<MenuState>(INITIAL_MENU_STATE, (set) => 
   let queuedInboxForce = false;
   let disposed = false;
   let started = false;
-  let disabledFeatures: readonly string[] = get(featureStore).disabled;
+  let capabilities: CapabilityStoreState = get(capabilityStore);
   let os: HostOS = get(hostPlatform).os;
 
   const publish = () => {
     if (!started || disposed) return;
-    set(computeMenuState(repo, prefs, theme, activity, pending, checking, sessions, records, board, inboxThreads, disabledFeatures, os));
+    set(computeMenuState(repo, prefs, theme, activity, pending, checking, sessions, records, board, inboxThreads, capabilities, os));
   };
 
   const refreshInbox = async (force: boolean) => {
@@ -228,7 +228,7 @@ export const nativeMenuState = readable<MenuState>(INITIAL_MENU_STATE, (set) => 
     updateCheckInFlight.subscribe((value) => { checking = value; publish(); }),
     sessionActivity.subscribeStructural((value) => { sessions = value; publish(); }),
     terminalSessions.subscribe((value) => { records = value; publish(); }),
-    featureStore.subscribe(({ disabled }) => { disabledFeatures = disabled; publish(); }),
+    capabilityStore.subscribe((value) => { capabilities = value; publish(); }),
     hostPlatform.subscribe((value) => { os = value.os; publish(); }),
     expandedStacks.subscribe(() => publish()),
     collapsedInactiveGroups.subscribe(() => publish()),
