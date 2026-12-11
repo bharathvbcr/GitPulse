@@ -97,12 +97,17 @@ pub struct CleanerConfig {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ReclaimScopes {
-    /// Inventory linked worktrees under the roots, and offer the regenerable
-    /// build caches worktree creation clones into them (`target`, `.turbo`)
-    /// when no process works in the worktree, its tree is clean, no task lease
-    /// names its branch, nothing in the cache is open, and nothing in it was
-    /// modified for `worktree_idle_days`. Budgeted by clone-private bytes. On
-    /// by default; always written, so an explicit off reads back off.
+    /// Inventory linked worktrees under the roots, and offer verified
+    /// regenerable build caches (every git-ignored, producer-verified cache
+    /// `local_provider` recognizes, such as `target`, `.next`, `.vite`,
+    /// `.turbo`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `.gocache`,
+    /// Gradle `build`, Maven `target`, CMake build folders, and `.NET` `obj`)
+    /// when no process works in the worktree, no task lease names its branch,
+    /// nothing in the cache is open, the cache itself contains only
+    /// git-ignored untracked files, and nothing in it was modified for
+    /// `worktree_cache_idle_days`. Uncommitted source edits elsewhere in the
+    /// worktree are preserved. Budgeted by clone-private bytes. On by default;
+    /// always written, so an explicit off reads back off.
     #[serde(default = "default_true")]
     pub worktree_caches: bool,
     /// Judge the uncommitted-work veto per tree: a repository's output is
@@ -115,10 +120,19 @@ pub struct ReclaimScopes {
     /// `worktree_idle_days`) with `git worktree remove`, never forced.
     #[serde(default)]
     pub prune_worktrees: bool,
-    /// Idle days for the two worktree scopes. 7 to 3650: the scheduled
-    /// minimum DevCouncil's retention policy sets.
+    /// Idle days for `prune_worktrees`. 7 to 3650: the scheduled minimum
+    /// DevCouncil's retention policy sets for destructive worktree pruning.
     #[serde(default = "default_worktree_idle_days")]
     pub worktree_idle_days: u32,
+    /// Idle days for `worktree_caches`. 1 to 3650: regenerable build caches
+    /// in idle linked worktrees can expire sooner than destructive worktree
+    /// pruning. Omitted from the saved state while at its default (7 days),
+    /// so saved policy files stay wire-compatible.
+    #[serde(
+        default = "default_worktree_cache_idle_days",
+        skip_serializing_if = "is_default_worktree_cache_idle_days"
+    )]
+    pub worktree_cache_idle_days: u32,
     /// Remove Cargo build folders agents leave outside any repository scan:
     /// in the scratchpad of a session that is provably finished (no running
     /// Claude session has its id, no live process uses the folder), in
@@ -159,6 +173,18 @@ pub(crate) fn listed_worktrees(
 fn default_worktree_idle_days() -> u32 {
     7
 }
+fn default_worktree_cache_idle_days() -> u32 {
+    7
+}
+fn is_default_worktree_cache_idle_days(days: &u32) -> bool {
+    *days == default_worktree_cache_idle_days()
+}
+/// Cache-specific retention validator for linked-worktree build caches:
+/// regenerable caches allow down to 1 day (unlike destructive worktree pruning
+/// and scheduled repository sweeps, which keep the 7-day scheduled floor).
+pub(crate) fn validate_worktree_cache_idle_days(days: u32) -> Result<(), String> {
+    devmap_query::hygiene::validate_retention(days, false)
+}
 fn default_agent_scratch_days() -> u32 {
     7
 }
@@ -181,6 +207,7 @@ impl Default for ReclaimScopes {
             per_tree_vetoes: false,
             prune_worktrees: false,
             worktree_idle_days: default_worktree_idle_days(),
+            worktree_cache_idle_days: default_worktree_cache_idle_days(),
             agent_scratch_builds: true,
             agent_scratch_days: default_agent_scratch_days(),
         }
@@ -234,6 +261,7 @@ impl ReclaimScopes {
         } else {
             ReclaimScopes {
                 worktree_idle_days: self.worktree_idle_days,
+                worktree_cache_idle_days: self.worktree_cache_idle_days,
                 agent_scratch_days: self.agent_scratch_days,
                 ..ReclaimScopes::none()
             }
@@ -337,6 +365,8 @@ impl CleanerConfig {
         }
         devmap_query::hygiene::validate_retention(self.scopes.worktree_idle_days, true)
             .map_err(|e| format!("Worktree idle days: {e}"))?;
+        validate_worktree_cache_idle_days(self.scopes.worktree_cache_idle_days)
+            .map_err(|e| format!("Worktree cache idle days: {e}"))?;
         devmap_query::hygiene::validate_retention(self.scopes.agent_scratch_days, true)
             .map_err(|e| format!("Agent scratch retention days: {e}"))?;
         if self.clone_budget.max_target_clones > 1000
@@ -724,9 +754,11 @@ impl Cleaner {
             return check(&candidate.repo_path);
         }
         match candidate.scope.as_str() {
-            SCOPE_WORKTREE_CACHE => {
-                quiet_worktree(&candidate.repo_path, candidate.branch.as_deref())
-            }
+            SCOPE_WORKTREE_CACHE => quiet_worktree_cache(
+                &candidate.repo_path,
+                &candidate.path,
+                candidate.branch.as_deref(),
+            ),
             SCOPE_PRUNE_WORKTREE => {
                 if Path::new(&candidate.path).is_dir() {
                     quiet_worktree(&candidate.path, candidate.branch.as_deref())
@@ -1630,12 +1662,7 @@ impl Cleaner {
                 match crate::storage::scan_storage(&worktree) {
                     Ok(report) => {
                         for artifact in report.artifacts {
-                            let name = Path::new(&artifact.path)
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or_default();
-                            if !crate::engine::cow_clone::STANDARD_CACHE_DIRS.contains(&name)
-                                || !artifact.scan_complete
+                            if !artifact.scan_complete
                                 || artifact.tracked_files > 0
                                 || artifact.unignored
                                 || artifact.checks_unexamined
@@ -2175,7 +2202,7 @@ impl Cleaner {
                     return Ok(());
                 }
                 let retention = if candidate.scope == SCOPE_WORKTREE_CACHE {
-                    scopes.worktree_idle_days
+                    scopes.worktree_cache_idle_days
                 } else {
                     config.retention_days
                 };
@@ -2620,6 +2647,44 @@ pub(crate) fn quiet_project(repo: &str, artifact: &str) -> Result<(), CommandErr
     leases_clear(repo, None)
 }
 
+/// The worktree-cache veto: no process works anywhere in the worktree, no task
+/// lease applies to the worktree or its branch, and the cache directory itself
+/// has no tracked or unignored uncommitted entries. Uncommitted edits elsewhere
+/// in the worktree are permitted because the cache is git-ignored and
+/// regenerable; destructive pruning (`quiet_worktree`) still enforces a clean
+/// working tree.
+pub(crate) fn quiet_worktree_cache(
+    worktree: &str,
+    artifact: &str,
+    branch: Option<&str>,
+) -> Result<(), CommandError> {
+    let root = crate::engine::git_cli::validate_repo(worktree)?;
+    match crate::sysload::procscan::processes_using(&root) {
+        Ok(pids) if pids.is_empty() => {}
+        Ok(pids) => return Err(format!("{} process(es) use this worktree", pids.len()).into()),
+        Err(e) => {
+            return Err(format!(
+            "Whether a process works in this worktree could not be read, so it was left alone: {e}"
+        )
+            .into())
+        }
+    }
+    if !status_in(&root, Some(artifact))?.is_empty() {
+        return Err(format!(
+            "{artifact} has tracked or unignored changes; global cleanup preserves it"
+        )
+        .into());
+    }
+    // The task store is per checkout: the worktree's own store refuses on any
+    // lease, the main checkout's on one that names this branch or none.
+    leases_clear(worktree, None)?;
+    let main = listed_worktrees(worktree)?
+        .into_iter()
+        .find(|info| info.is_main)
+        .ok_or("The main checkout of this worktree could not be found")?;
+    leases_clear(&main.path, Some(branch))
+}
+
 /// The worktree-scope veto: no process works anywhere in the worktree, its
 /// tree is clean, and no task lease names its branch. A process table that
 /// could not be read refuses.
@@ -2652,7 +2717,11 @@ pub(crate) fn quiet_worktree(worktree: &str, branch: Option<&str>) -> Result<(),
 /// tree it judges: the repository, the producing project, or the worktree.
 fn veto_key(candidate: &CleanerCandidate, scopes: ReclaimScopes) -> String {
     match candidate.scope.as_str() {
-        SCOPE_PRUNE_WORKTREE => candidate.path.clone(),
+        SCOPE_WORKTREE_CACHE => format!(
+            "worktree-cache\0{}\0{}",
+            candidate.repo_path, candidate.path
+        ),
+        SCOPE_PRUNE_WORKTREE => format!("prune-worktree\0{}", candidate.path),
         super::agent::SCOPE_SESSION => candidate.path.clone(),
         super::agent::SCOPE_REPOSITORY | super::agent::SCOPE_CLAUDE => candidate.repo_path.clone(),
         SCOPE_REPOSITORY if scopes.per_tree_vetoes => format!(

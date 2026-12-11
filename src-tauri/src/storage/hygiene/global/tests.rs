@@ -2474,9 +2474,10 @@ fn a_lease_on_the_worktrees_branch_in_either_task_store_holds_its_cache() {
     );
 }
 
-/// The worktree scopes judge the worktree, not the repository: uncommitted
-/// work in the main checkout does not hold a clean worktree's cache, and
-/// uncommitted work in the worktree does.
+/// The worktree-cache scope reclaims an idle, git-ignored, producer-verified
+/// cache inside a dirty linked worktree while preserving modified and untracked
+/// source files, whereas a cache containing unignored entries is refused and
+/// `prune_worktrees` still enforces the full clean-tree veto (`quiet_worktree`).
 #[cfg(unix)]
 #[test]
 fn the_worktree_scope_vetoes_on_the_worktree_not_the_main_checkout() {
@@ -2492,6 +2493,7 @@ fn the_worktree_scope_vetoes_on_the_worktree_not_the_main_checkout() {
     let (repo, wt) = worktree_with_cargo_target(&root);
     fs::write(repo.join("Cargo.toml"), "edited in the main checkout").unwrap();
     fs::write(wt.join("Cargo.toml"), "edited in the worktree").unwrap();
+    fs::write(wt.join("notes.txt"), "untracked source note").unwrap();
     scoped(
         &cleaner,
         &root,
@@ -2502,18 +2504,30 @@ fn the_worktree_scope_vetoes_on_the_worktree_not_the_main_checkout() {
     );
     cleaner.inventory().unwrap();
     let saved = cleaner.state().unwrap().config;
-    let run = run_now(&cleaner, &saved, "dirty-worktree-run");
-    assert!(wt.join("target/debug/blob.bin").is_file(), "{run:?}");
-    assert!(run
-        .items
-        .iter()
-        .any(|r| r.message.contains("Worktree has uncommitted work")));
-
-    crate::engine::git_cli::git_text(&wt, &["checkout", "--", "Cargo.toml"]).unwrap();
-    let run = run_now(&cleaner, &saved, "clean-worktree-run");
+    let run = run_now(&cleaner, &saved, "dirty-worktree-cache-run");
     assert!(
         !wt.join("target").exists(),
-        "the main checkout's edit does not hold it: {run:?}"
+        "idle git-ignored Cargo target in a dirty linked worktree should be reclaimed: {run:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("Cargo.toml")).unwrap(),
+        "edited in the worktree",
+        "modified tracked source file must stay intact"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("notes.txt")).unwrap(),
+        "untracked source note",
+        "untracked source file must stay intact"
+    );
+    // `quiet_worktree` (used by `prune_worktrees`) still vetoes dirty worktrees.
+    let prune_veto =
+        super::quiet_worktree(wt.to_str().unwrap(), Some("agent-x")).expect_err("dirty worktree");
+    assert!(
+        prune_veto
+            .message()
+            .contains("Worktree has uncommitted work"),
+        "{}",
+        prune_veto.message()
     );
 }
 
@@ -4608,4 +4622,194 @@ fn oversized_unstacked_devcouncil_in_worktree_is_reported() {
     assert_eq!(issues.len(), 1, "{issues:?}");
     assert!(issues[0].contains("lane-a"), "{issues:?}");
     assert!(issues[0].contains("devmap build --stacked"), "{issues:?}");
+}
+
+/// `worktree_cache_idle_days` allows sub-7-day idle periods (down to 1 day)
+/// while `worktree_idle_days` (for `prune_worktrees`) and `retention_days`
+/// keep the 7-day scheduled floor. Changing `worktree_cache_idle_days` clears
+/// scope preview approval so the user must inspect again.
+#[test]
+fn worktree_cache_idle_days_validates_down_to_1_day_and_gates_preview() {
+    for valid in [1, 2, 3, 6, 7, 30, 3650] {
+        let mut cfg = CleanerConfig::default();
+        cfg.scopes.worktree_cache_idle_days = valid;
+        assert!(cfg.validate().is_ok(), "days={valid} should be valid");
+    }
+    for invalid in [0, 3651, u32::MAX] {
+        let mut cfg = CleanerConfig::default();
+        cfg.scopes.worktree_cache_idle_days = invalid;
+        assert!(cfg.validate().is_err(), "days={invalid} should fail");
+    }
+    for too_short in [1, 3, 6] {
+        let mut cfg = CleanerConfig::default();
+        cfg.scopes.worktree_idle_days = too_short;
+        assert!(
+            cfg.validate().is_err(),
+            "worktree_idle_days={too_short} must still enforce 7-day floor"
+        );
+        let mut ret = CleanerConfig::default();
+        ret.retention_days = too_short;
+        assert!(
+            ret.validate().is_err(),
+            "retention_days={too_short} must still enforce 7-day floor"
+        );
+    }
+
+    // Omitted at default (7), serialized when non-default, and invalidates preview.
+    let (_temp, cleaner, root) = fixture();
+    let mut scopes = super::ReclaimScopes {
+        worktree_caches: true,
+        worktree_cache_idle_days: 2,
+        ..super::ReclaimScopes::none()
+    };
+    let wire = serde_json::to_string(&scopes).unwrap();
+    assert!(wire.contains("\"worktree_cache_idle_days\":2"), "{wire}");
+    let back: super::ReclaimScopes = serde_json::from_str(&wire).unwrap();
+    assert_eq!(back.worktree_cache_idle_days, 2);
+
+    scoped(&cleaner, &root, scopes);
+    cleaner.inventory().unwrap();
+    assert!(cleaner.state().unwrap().scopes_previewed);
+    scopes.worktree_cache_idle_days = 1;
+    scoped(&cleaner, &root, scopes);
+    assert!(
+        !cleaner.state().unwrap().scopes_previewed,
+        "changing worktree_cache_idle_days must require a fresh preview"
+    );
+}
+
+/// `Cleaner::worktree_candidates` discovers every git-ignored, producer-verified
+/// polyglot cache recognized by `local_provider` inside linked worktrees while
+/// continuing to protect `node_modules`.
+#[cfg(unix)]
+#[test]
+fn worktree_candidates_discovers_polyglot_caches_and_protects_node_modules() {
+    let _serial = crate::storage::hygiene::tests::serial();
+    let (temp, _old, root) = fixture();
+    let mut service = Cleaner::new(
+        crate::engine::process::canonicalize_plain(temp.path())
+            .unwrap()
+            .join("polyglot-state"),
+    );
+    service.activity_override = Some(|_| Ok(()));
+    let cleaner = Arc::new(service);
+    let repo_dir = repo(&root, "polyglot-mono");
+    fs::write(
+        repo_dir.join(".gitignore"),
+        concat!(
+            "node_modules/\n",
+            ".next/\n",
+            ".vite/\n",
+            ".pytest_cache/\n",
+            ".mypy_cache/\n",
+            ".ruff_cache/\n",
+            ".gocache/\n",
+            "gradle-app/build/\n",
+            "maven-app/target/\n",
+            "cmake-app/cmake-build-debug/\n",
+            "dotnet-app/obj/\n",
+        ),
+    )
+    .unwrap();
+    fs::write(repo_dir.join("package.json"), r#"{"name":"poly"}"#).unwrap();
+    fs::create_dir_all(repo_dir.join("gradle-app")).unwrap();
+    fs::write(repo_dir.join("gradle-app/build.gradle"), "").unwrap();
+    fs::create_dir_all(repo_dir.join("maven-app")).unwrap();
+    fs::write(repo_dir.join("maven-app/pom.xml"), "<project/>").unwrap();
+    fs::create_dir_all(repo_dir.join("cmake-app")).unwrap();
+    fs::write(repo_dir.join("cmake-app/CMakeLists.txt"), "").unwrap();
+    fs::create_dir_all(repo_dir.join("dotnet-app")).unwrap();
+    fs::write(repo_dir.join("dotnet-app/App.csproj"), "<Project/>").unwrap();
+    crate::engine::git_cli::git_text(&repo_dir, &["add", "."]).unwrap();
+    crate::engine::git_cli::git_text(&repo_dir, &["commit", "-m", "polyglot layout"]).unwrap();
+
+    let wt = repo_dir.join(".claude/worktrees/poly-lane");
+    crate::engine::git_cli::git_text(
+        &repo_dir,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "poly-lane",
+            wt.to_str().unwrap(),
+        ],
+    )
+    .unwrap();
+    crate::test_support::trust_repo(&wt);
+
+    // Populate protected node_modules + all verified polyglot caches in the linked worktree.
+    fs::create_dir_all(wt.join("node_modules/pkg")).unwrap();
+    fs::write(wt.join("node_modules/pkg/index.js"), "module.exports = 1;").unwrap();
+
+    for js_cache in [".next", ".vite"] {
+        fs::create_dir_all(wt.join(js_cache)).unwrap();
+        fs::write(wt.join(js_cache).join("chunk.js"), "compiled").unwrap();
+    }
+    for py_cache in [".pytest_cache", ".mypy_cache", ".ruff_cache"] {
+        fs::create_dir_all(wt.join(py_cache)).unwrap();
+        fs::write(
+            wt.join(py_cache).join("CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        fs::write(wt.join(py_cache).join("state.json"), "{}").unwrap();
+    }
+    fs::create_dir_all(wt.join(".gocache")).unwrap();
+    fs::write(
+        wt.join(".gocache/README"),
+        "This directory holds cached build artifacts from the Go build system.\n",
+    )
+    .unwrap();
+    fs::write(wt.join(".gocache/00"), "obj").unwrap();
+
+    fs::create_dir_all(wt.join("gradle-app/build")).unwrap();
+    fs::write(wt.join("gradle-app/build/out.jar"), "jar").unwrap();
+    fs::create_dir_all(wt.join("maven-app/target")).unwrap();
+    fs::write(wt.join("maven-app/target/app.jar"), "jar").unwrap();
+    fs::create_dir_all(wt.join("cmake-app/cmake-build-debug")).unwrap();
+    fs::write(
+        wt.join("cmake-app/cmake-build-debug/CMakeCache.txt"),
+        "CMAKE_BUILD_TYPE:STRING=Debug\n",
+    )
+    .unwrap();
+    fs::create_dir_all(wt.join("dotnet-app/obj")).unwrap();
+    fs::write(wt.join("dotnet-app/obj/app.dll"), "dll").unwrap();
+
+    scoped(
+        &cleaner,
+        &root,
+        super::ReclaimScopes {
+            worktree_caches: true,
+            ..super::ReclaimScopes::none()
+        },
+    );
+    let preview = cleaner.inventory().unwrap();
+    let wt_paths: std::collections::BTreeSet<&str> = preview
+        .candidates
+        .iter()
+        .filter(|c| c.scope == "worktree-cache")
+        .map(|c| c.path.as_str())
+        .collect();
+    for expected in [
+        ".next",
+        ".vite",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".gocache",
+        "gradle-app/build",
+        "maven-app/target",
+        "cmake-app/cmake-build-debug",
+        "dotnet-app/obj",
+    ] {
+        assert!(
+            wt_paths.contains(expected),
+            "expected linked-worktree polyglot cache '{expected}' in {wt_paths:?}"
+        );
+    }
+    assert!(
+        !wt_paths.contains("node_modules"),
+        "node_modules must remain protected: {wt_paths:?}"
+    );
 }

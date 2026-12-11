@@ -3199,15 +3199,6 @@ fn collect_checkout_artifact_candidates(
         {
             continue;
         }
-        if is_linked_worktree {
-            let leaf = Path::new(&artifact.path)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or_default();
-            if !crate::engine::cow_clone::STANDARD_CACHE_DIRS.contains(&leaf) {
-                continue;
-            }
-        }
         let full_artifact = Path::new(checkout_root).join(&artifact.path);
         if is_excluded(&full_artifact) {
             continue;
@@ -3286,9 +3277,9 @@ fn collect_checkout_artifact_candidates(
         let age_secs = u64::try_from(snap.newest / 1_000_000_000)
             .ok()
             .map(|newest| now_secs.saturating_sub(newest));
-        let category = if is_linked_worktree {
+        let category = if is_linked_worktree && provider == "Rust / Cargo" {
             "worktree_cargo_target"
-        } else if provider == "Rust / Cargo" {
+        } else if !is_linked_worktree && provider == "Rust / Cargo" {
             "cargo_target"
         } else {
             "repo_build_cache"

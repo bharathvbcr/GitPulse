@@ -63,9 +63,13 @@ describe("GlobalCleaner reclaim scopes and clone budget", () => {
       "Remove stale linked worktrees",
       "Remove agent scratch builds",
     ]) expect(source).toContain(`ariaLabel="${label}"`);
-    for (const key of ["worktree_caches", "per_tree_vetoes", "prune_worktrees", "worktree_idle_days", "agent_scratch_builds", "agent_scratch_days"]) expect(source).toContain(`"${key}"`);
+    for (const key of ["worktree_caches", "per_tree_vetoes", "prune_worktrees", "worktree_idle_days", "worktree_cache_idle_days", "agent_scratch_builds", "agent_scratch_days"]) expect(source).toContain(`"${key}"`);
     expect(source).toContain("scopesOf(draft)");
     expect(source).toContain("[7, 14, 30, 90]");
+    expect(source).toContain("[1, 2, 3, 7, 14, 30]");
+    expect(source).toContain('aria-label="Worktree cache idle days"');
+    expect(source).toContain("polyglot build caches");
+    expect(source).toContain("even with uncommitted source edits");
   });
   it("shows the evidence for each agent scratch candidate, what was left alone, and temp directories it only lists", () => {
     for (const marker of ["candidate-evidence", "kept-items", "leaked-temp", "never removed"]) expect(source).toContain(marker);

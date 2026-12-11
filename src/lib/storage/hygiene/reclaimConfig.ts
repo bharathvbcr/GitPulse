@@ -7,6 +7,7 @@ export const DEFAULT_SCOPES: ResolvedScopes = Object.freeze({
   per_tree_vetoes: false,
   prune_worktrees: false,
   worktree_idle_days: 7,
+  worktree_cache_idle_days: 7,
   agent_scratch_builds: true,
   agent_scratch_days: 7,
 });

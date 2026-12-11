@@ -74,16 +74,54 @@ impl CowCaps {
     };
 }
 
+/// Relocatable JavaScript/TypeScript framework and bundler caches cloned by
+/// default when git-ignored and adjacent to a `package.json`.
+pub const JS_POLYGLOT_CACHE_DIRS: &[&str] =
+    &[".next", ".nuxt", ".svelte-kit", ".vite", ".parcel-cache"];
+
+/// Relocatable Python tooling caches cloned by default when git-ignored and
+/// marked with `CACHEDIR.TAG`.
+pub const PYTHON_POLYGLOT_CACHE_DIRS: &[&str] = &[".pytest_cache", ".mypy_cache", ".ruff_cache"];
+
 /// Cache directories cloned by default, each only where the worktree's git
-/// ignore rules cover it. `node_modules` and `.turbo` hold no absolute path
-/// of the checkout they were made in. Cargo's `target/` reuses compiled
-/// registry and git dependencies (their fingerprints name no workspace
-/// path); the paths it does record — build-script output — are rewritten
-/// for the clone, and it is cloned only by a real clone (see
-/// [`CARGO_TARGET_DIR`]). `build/` and `dist/` are not caches: a stale
-/// `dist/` would be embedded by the next bundling build. `vendor/` is often
-/// tracked.
-pub const STANDARD_CACHE_DIRS: &[&str] = &["node_modules", ".turbo", CARGO_TARGET_DIR];
+/// ignore rules cover it (and, for polyglot caches, where the expected
+/// producer marker is present). `node_modules`, `.turbo`, and the curated
+/// JS/TS and Python caches hold no checkout-specific absolute paths. Cargo's
+/// `target/` reuses compiled registry and git dependencies (their fingerprints
+/// name no workspace path); the paths it does record — build-script output —
+/// are rewritten for the clone, and it is cloned only by a real clone (see
+/// [`CARGO_TARGET_DIR`]). Path-sensitive caches (`cmake-build-debug`,
+/// `cmake-build-release`, `.venv`, `venv`) are never cloned by default.
+/// `build/` and `dist/` are not caches: a stale `dist/` would be embedded by
+/// the next bundling build. `vendor/` is often tracked.
+pub const STANDARD_CACHE_DIRS: &[&str] = &[
+    "node_modules",
+    ".turbo",
+    CARGO_TARGET_DIR,
+    ".next",
+    ".nuxt",
+    ".svelte-kit",
+    ".vite",
+    ".parcel-cache",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+];
+
+/// Whether a candidate cache directory satisfies producer-marker requirements
+/// for curated polyglot caches. Existing standard directories (`node_modules`,
+/// `.turbo`, `target`) and opt-in virtualenvs keep their existing rules.
+fn has_polyglot_producer_marker(anchor_dir: &Path, name: &str) -> bool {
+    if JS_POLYGLOT_CACHE_DIRS.contains(&name) {
+        anchor_dir
+            .parent()
+            .is_some_and(|parent| parent.join("package.json").is_file())
+    } else if PYTHON_POLYGLOT_CACHE_DIRS.contains(&name) {
+        anchor_dir.join("CACHEDIR.TAG").is_file()
+    } else {
+        true
+    }
+}
 
 /// Cargo's build directory. Cloned only when every file can be cloned (APFS
 /// `clonefile`, or FICLONE on each file), never byte-copied; skipped, with
@@ -1923,9 +1961,11 @@ fn mark_macos_backup_excluded(path: &Path) {
 #[cfg(not(target_os = "macos"))]
 fn mark_macos_backup_excluded(_path: &Path) {}
 
-/// Discovers nested Cargo `target/` (adjacent to a `Cargo.toml`) and nested
-/// `node_modules/` (adjacent to a `package.json`) up to depth 3 under `anchor`
-/// whose parent directory already exists in `worktree`.
+/// Discovers nested Cargo `target/` (adjacent to a `Cargo.toml`), nested
+/// `node_modules/` / `.turbo` / relocatable JS/TS caches (adjacent to a
+/// `package.json`), and nested Python tooling caches (marked with
+/// `CACHEDIR.TAG`) up to depth 3 under `anchor` whose parent directory already
+/// exists in `worktree`.
 fn discover_nested_cache_dirs(anchor: &Path, worktree: &Path) -> Vec<(String, bool)> {
     const MAX_NESTED_SCAN_DEPTH: usize = 3;
     const SKIP_DIRS: &[&str] = &[
@@ -1942,6 +1982,13 @@ fn discover_nested_cache_dirs(anchor: &Path, worktree: &Path) -> Vec<(String, bo
         "dist",
         "build",
         ".next",
+        ".nuxt",
+        ".svelte-kit",
+        ".vite",
+        ".parcel-cache",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
         ".venv",
         "venv",
     ];
@@ -1950,23 +1997,36 @@ fn discover_nested_cache_dirs(anchor: &Path, worktree: &Path) -> Vec<(String, bo
     let mut stack: Vec<(PathBuf, String, usize)> = vec![(anchor.to_path_buf(), String::new(), 0)];
 
     while let Some((dir, rel_prefix, depth)) = stack.pop() {
-        if depth >= 1 {
+        if depth >= 1 && worktree.join(&rel_prefix).is_dir() {
             if dir.join("Cargo.toml").is_file() {
                 let rel_target = format!("{rel_prefix}/{CARGO_TARGET_DIR}");
                 if anchor.join(&rel_target).is_dir()
-                    && worktree.join(&rel_prefix).is_dir()
                     && worktree.join(&rel_target).symlink_metadata().is_err()
                 {
                     found.push((rel_target, true));
                 }
             }
             if dir.join("package.json").is_file() {
-                let rel_nm = format!("{rel_prefix}/node_modules");
-                if anchor.join(&rel_nm).is_dir()
-                    && worktree.join(&rel_prefix).is_dir()
-                    && worktree.join(&rel_nm).symlink_metadata().is_err()
+                for name in ["node_modules", ".turbo"]
+                    .iter()
+                    .chain(JS_POLYGLOT_CACHE_DIRS)
                 {
-                    found.push((rel_nm, false));
+                    let rel_cache = format!("{rel_prefix}/{name}");
+                    if anchor.join(&rel_cache).is_dir()
+                        && worktree.join(&rel_cache).symlink_metadata().is_err()
+                    {
+                        found.push((rel_cache, false));
+                    }
+                }
+            }
+            for name in PYTHON_POLYGLOT_CACHE_DIRS {
+                let rel_cache = format!("{rel_prefix}/{name}");
+                let anchor_cache = anchor.join(&rel_cache);
+                if anchor_cache.is_dir()
+                    && anchor_cache.join("CACHEDIR.TAG").is_file()
+                    && worktree.join(&rel_cache).symlink_metadata().is_err()
+                {
+                    found.push((rel_cache, false));
                 }
             }
         }
@@ -2125,6 +2185,13 @@ pub fn clone_ignored_caches(
         let anchor_dir = anchor.join(dir_name);
         let worktree_dir = worktree.join(dir_name);
         if !anchor_dir.is_dir() || worktree_dir.symlink_metadata().is_ok() {
+            continue;
+        }
+        let leaf = Path::new(dir_name)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        if !has_polyglot_producer_marker(&anchor_dir, leaf) {
             continue;
         }
         if *is_cargo_target && selection.max_target_clones > 0 {
@@ -4056,6 +4123,107 @@ mod tests {
             fs::read(wt_build_pkg.join("out/native.o")).unwrap(),
             macho_bytes
         );
+    }
+
+    #[test]
+    fn clones_root_and_nested_relocatable_polyglot_caches_and_skips_path_sensitive_ones() {
+        let (main, _parent, worktree) = anchor_and_worktree(&[
+            ".next",
+            ".vite",
+            ".pytest_cache",
+            ".mypy_cache",
+            ".ruff_cache",
+            "cmake-build-debug",
+            "cmake-build-release",
+            ".venv",
+            "venv",
+            "apps/web/.next",
+            "apps/web/.vite",
+            "apps/web/.svelte-kit",
+            "services/py/.pytest_cache",
+            "services/py/.ruff_cache",
+        ]);
+        let anchor = main.path().canonicalize().unwrap();
+        let wt = worktree.canonicalize().unwrap();
+
+        for dir_base in [&anchor, &wt] {
+            fs::write(dir_base.join("package.json"), r#"{"name":"root"}"#).unwrap();
+            fs::create_dir_all(dir_base.join("apps/web")).unwrap();
+            fs::write(dir_base.join("apps/web/package.json"), r#"{"name":"web"}"#).unwrap();
+            fs::create_dir_all(dir_base.join("services/py")).unwrap();
+            fs::write(dir_base.join("services/py/pyproject.toml"), "[project]\n").unwrap();
+        }
+
+        // Root JS/TS + Python caches (with producer markers)
+        fs::create_dir_all(anchor.join(".next/cache")).unwrap();
+        fs::write(anchor.join(".next/cache/build.json"), "{}").unwrap();
+        fs::create_dir_all(anchor.join(".vite/deps")).unwrap();
+        fs::write(anchor.join(".vite/deps/chunk.js"), "export {}").unwrap();
+        fs::create_dir_all(anchor.join(".pytest_cache")).unwrap();
+        fs::write(
+            anchor.join(".pytest_cache/CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        fs::write(anchor.join(".pytest_cache/lastfailed"), "{}").unwrap();
+        // Python cache WITHOUT CACHEDIR.TAG must be skipped
+        fs::create_dir_all(anchor.join(".mypy_cache")).unwrap();
+        fs::write(anchor.join(".mypy_cache/unmarked.json"), "{}").unwrap();
+
+        // Nested JS/TS + Python caches
+        fs::create_dir_all(anchor.join("apps/web/.next")).unwrap();
+        fs::write(anchor.join("apps/web/.next/trace"), "ok").unwrap();
+        fs::create_dir_all(anchor.join("apps/web/.vite")).unwrap();
+        fs::write(anchor.join("apps/web/.vite/dep.js"), "ok").unwrap();
+        fs::create_dir_all(anchor.join("apps/web/.svelte-kit")).unwrap();
+        fs::write(anchor.join("apps/web/.svelte-kit/tsconfig.json"), "{}").unwrap();
+        fs::create_dir_all(anchor.join("services/py/.pytest_cache")).unwrap();
+        fs::write(
+            anchor.join("services/py/.pytest_cache/CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        fs::create_dir_all(anchor.join("services/py/.ruff_cache")).unwrap();
+        fs::write(
+            anchor.join("services/py/.ruff_cache/CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+
+        // Path-sensitive caches must NEVER be cloned by default
+        for path_sensitive in ["cmake-build-debug", "cmake-build-release", ".venv", "venv"] {
+            fs::create_dir_all(anchor.join(path_sensitive)).unwrap();
+            fs::write(anchor.join(path_sensitive).join("marker"), "abs-path").unwrap();
+        }
+
+        let report = clone_ignored_caches(&anchor, &wt, &selection(roomy)).unwrap();
+        assert!(report.failures.is_empty(), "{report:?}");
+
+        for expected in [
+            ".next/cache/build.json",
+            ".vite/deps/chunk.js",
+            ".pytest_cache/lastfailed",
+            "apps/web/.next/trace",
+            "apps/web/.vite/dep.js",
+            "apps/web/.svelte-kit/tsconfig.json",
+            "services/py/.pytest_cache/CACHEDIR.TAG",
+            "services/py/.ruff_cache/CACHEDIR.TAG",
+        ] {
+            assert!(
+                wt.join(expected).is_file(),
+                "expected cloned polyglot cache file '{expected}': {report:?}"
+            );
+        }
+        assert!(
+            !wt.join(".mypy_cache").exists(),
+            "Python cache without CACHEDIR.TAG must not be cloned"
+        );
+        for skipped in ["cmake-build-debug", "cmake-build-release", ".venv", "venv"] {
+            assert!(
+                !wt.join(skipped).exists(),
+                "path-sensitive cache '{skipped}' must not be cloned by default"
+            );
+        }
     }
 }
 
