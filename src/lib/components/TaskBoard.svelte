@@ -3349,7 +3349,7 @@
         <button type="button" class="gp-btn" onclick={() => { selected = new Set(); selectionAnchor = null; }}>Clear</button>
       </div>
     {/if}
-    {#if pendingUpdate && !moving}<div class="banner error gp-notice gp-notice-error" role="alert">Confirm the interrupted task update before making another change.<button type="button" class="gp-btn" onclick={() => { if(pendingUpdate) void applyUpdate(pendingUpdate); }}>Try again</button></div>{/if}
+    {#if pendingUpdate && !moving}<div class="banner error gp-notice" data-tone="danger" role="alert">Confirm the interrupted task update before making another change.<button type="button" class="gp-btn" onclick={() => { if(pendingUpdate) void applyUpdate(pendingUpdate); }}>Try again</button></div>{/if}
     {#if showInbox}<AttentionInbox {scope} {active} onopen={openTask} onchange={() => void loadUnread()} />{/if}
     {#if showArchive}
       <TaskArchive
@@ -3364,16 +3364,16 @@
         repository={(id) => repositoryById.get(id)}
       />
     {/if}
-    {#if relinkPending}<div class="banner error gp-notice gp-notice-error" role="alert" data-testid="repository-relink-uncertain"><span>{relinkPending.message}</span><button type="button" class="gp-btn" disabled={relinking} onclick={() => void retryRelink()}>Try again</button></div>{/if}
-    {#if catalogError}<div class="banner error gp-notice gp-notice-error" role="alert">{catalogError}<button type="button" class="gp-btn" onclick={() => initialized ? refresh() : initialize()}>Try again</button></div>{/if}
+    {#if relinkPending}<div class="banner error gp-notice" data-tone="danger" role="alert" data-testid="repository-relink-uncertain"><span>{relinkPending.message}</span><button type="button" class="gp-btn" disabled={relinking} onclick={() => void retryRelink()}>Try again</button></div>{/if}
+    {#if catalogError}<div class="banner error gp-notice" data-tone="danger" role="alert">{catalogError}<button type="button" class="gp-btn" onclick={() => initialized ? refresh() : initialize()}>Try again</button></div>{/if}
     {#if issueProgress}<div class="banner gp-notice" data-testid="task-issue-progress"><span>Filing issue {issueProgress.index} of {issueProgress.total}: {issueProgress.title}</span>{#if issueProgress.total > 1}<button type="button" class="gp-btn" disabled={issueStop} onclick={() => { issueStop = true; }}>{issueStop ? "Stopping…" : "Stop"}</button>{/if}</div>{/if}
     {#if liveNotice}<div class="banner gp-notice" role="status" data-testid="task-live-unavailable">{liveNotice}</div>{/if}
-    {#if error}<div class="banner error gp-notice gp-notice-error" role="alert">{error}</div>{/if}
+    {#if error}<div class="banner error gp-notice" data-tone="danger" role="alert">{error}</div>{/if}
     <!-- One card for every board detail that could not be read, so the
          reasons line up instead of trailing off the pane edge. A cause the red
          notice above already states is pointed at, not repeated. -->
     {#if hasReadNotes}
-      <ul class="read-notes gp-notice gp-notice-warn" aria-label="Board details not read" data-testid="board-read-notes">
+      <ul class="read-notes gp-notice" data-tone="warn" aria-label="Board details not read" data-testid="board-read-notes">
         <!-- Cards carry no agent marks while this stands: an old reading would
              claim agents nobody checked. -->
         {#if verdictError}<li class="agents-unread" role="status" data-testid="board-verdicts-error"><CircleAlert size={12} aria-hidden="true" /><span>{readNote("verification verdicts", verdictError, "Cards show none.")}</span></li>{/if}
@@ -3393,7 +3393,7 @@
     {/if}
     <!-- Its own banner, not part of `error`: a board reload clears `error`,
          and the issue would still exist with nothing on screen to link it. -->
-    {#each relinks as entry (entry.taskId)}<div class="banner error gp-notice gp-notice-error" role="alert" data-testid="task-issue-relink"><span>Issue #{entry.number} exists but is not linked to “{entry.title}”.</span><button type="button" class="gp-btn" disabled={busy} onclick={() => void retryIssueLink(entry)}>Link to #{entry.number}</button></div>{/each}
+    {#each relinks as entry (entry.taskId)}<div class="banner error gp-notice" data-tone="danger" role="alert" data-testid="task-issue-relink"><span>Issue #{entry.number} exists but is not linked to “{entry.title}”.</span><button type="button" class="gp-btn" disabled={busy} onclick={() => void retryIssueLink(entry)}>Link to #{entry.number}</button></div>{/each}
     <div class="sr-only" role="status" aria-live="polite">{announce}</div>
     {#if !initialized && loading}
       <div class="pad"><Skeleton variant="card" count={4} /></div>

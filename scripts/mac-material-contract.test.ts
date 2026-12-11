@@ -70,8 +70,9 @@ describe("macOS material", () => {
 
   it("finds the dialog scrims it is meant to be checking", () => {
     // A discovery test that discovers nothing passes every other assertion
-    // below vacuously. Eight dialogs carry a scrim today.
-    expect(scrims.length).toBeGreaterThanOrEqual(8);
+    // below vacuously. All modals route through Dialog.svelte, leaving only
+    // Dialog.svelte and CommandPalette.svelte with a full-screen scrim.
+    expect(scrims.map((s) => s.file).sort()).toEqual(["CommandPalette.svelte", "Dialog.svelte"]);
   });
 
   it("routes every full-screen scrim through .gp-scrim", () => {
@@ -270,7 +271,7 @@ describe("macOS material", () => {
     const press = [...css.matchAll(/:is\(([^)]*\.gp-btn[^)]*)\)(?::active)/g)].map((match) => match[1]);
     expect(press.length).toBeGreaterThanOrEqual(3);
     for (const group of press) {
-      for (const name of [".gp-btn", ".gp-btn-primary", ".gp-btn-danger", ".gp-icon-btn"]) {
+      for (const name of [".gp-btn", ".gp-icon-btn"]) {
         expect(group, `${name} missing from a press rule`).toContain(name);
       }
     }

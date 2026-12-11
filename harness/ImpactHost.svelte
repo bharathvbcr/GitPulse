@@ -84,7 +84,7 @@
         <RungFilterControl bind:minRung {histogram} layeredImpactActive={false} />
       </div>
       <div class="ml-auto flex shrink-0 items-center gap-2">
-        <button class="gp-btn-primary py-1!">Stage File</button>
+        <button class="gp-btn py-1!" data-variant="primary">Stage File</button>
       </div>
     </div>
 

@@ -54,10 +54,7 @@
   import { hostPlatform } from "../../stores/platformStore";
   import { bundleInstallTip } from "../../ui/platformCopy";
   import { t } from "../../i18n/translate";
-  import { fade, scale } from "svelte/transition";
-  import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../../ui/transitions";
-  import { trapFocus } from "../../ui/focusTrap";
-  import { isImeComposition } from "../../keyboard/imeGuard";
+  import Dialog from "../Dialog.svelte";
   import BrandMark from "../BrandMark.svelte";
 
   const wizard = onboardingStore.wizard;
@@ -187,13 +184,6 @@
     if (stepIndex > 0) setWizardStep(steps[stepIndex - 1].id);
   }
 
-  function onDialogKeydown(event: KeyboardEvent) {
-    if (event.key !== "Escape" || isImeComposition(event)) return;
-    event.preventDefault();
-    event.stopPropagation();
-    closeSetupWizard();
-  }
-
   const outcome = $derived(setupOutcome($verify, $wizard.tool));
 </script>
 
@@ -209,25 +199,15 @@
   </div>
 {/snippet}
 
-{#if $wizard.open}
-  <div
-    class="gp-scrim fixed inset-0 flex items-center justify-center bg-black/45 p-4"
-    style="z-index: {LAYERS.PROMPT}"
-    role="presentation"
-    in:fade={backdropFade()}
-    out:fade={backdropFadeOut()}
-  >
-    <div
-      class="gp-card w-full max-w-2xl max-h-[88vh] flex flex-col rounded-2xl border border-border bg-surface shadow-float overflow-hidden"
-      role="dialog"
-      aria-modal="true"
-      aria-label={t("setup.dialogLabel")}
-      tabindex="-1"
-      onkeydown={onDialogKeydown}
-      use:trapFocus
-      in:scale={cardScale()}
-      out:scale={cardScaleOut()}
-    >
+<Dialog
+  open={$wizard.open}
+  bare
+  size="lg"
+  layer={LAYERS.PROMPT}
+  ariaLabel={t("setup.dialogLabel")}
+  onclose={closeSetupWizard}
+  cardClass="max-w-2xl max-h-[88vh] border border-border bg-surface"
+>
       <div class="flex items-center justify-between gap-3 bg-surfaceHover/40 px-5 py-3.5">
         <div class="min-w-0">
           <div class="flex flex-wrap items-center gap-2">
@@ -378,7 +358,8 @@
               <div class="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  class="gp-btn gp-btn-primary text-meta inline-flex items-center gap-1.5"
+                  class="gp-btn text-meta inline-flex items-center gap-1.5"
+                  data-variant="primary"
                   disabled={!anyMissingInstallReady}
                   onclick={() => void runInstallStack({ devcouncilPreset: "analysis" })}
                 >
@@ -612,7 +593,8 @@
               {:else}
                 <button
                   type="button"
-                  class="gp-btn gp-btn-primary text-meta inline-flex items-center gap-1"
+                  class="gp-btn text-meta inline-flex items-center gap-1"
+                  data-variant="primary"
                   disabled={$installing !== null ||
                     !$ladder ||
                     !bestRung}
@@ -751,7 +733,8 @@
             <div class="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                class="gp-btn gp-btn-primary text-meta"
+                class="gp-btn text-meta"
+                data-variant="primary"
                 disabled={$verifying}
                 onclick={() => void runVerify($wizard.tool)}
               >
@@ -876,7 +859,7 @@
             <button type="button" class="gp-btn text-meta" onclick={() => setWizardStep("connect")}>
               Connect your agent
             </button>
-            <button type="button" class="gp-btn gp-btn-primary text-meta" onclick={() => void finishSetup()}>Done</button>
+            <button type="button" class="gp-btn text-meta" data-variant="primary" onclick={() => void finishSetup()}>Done</button>
           </div>
         {/if}
 
@@ -901,15 +884,15 @@
             Step {stepIndex + 1} of {steps.length}
           </span>
           {#if $wizard.step === "explain"}
-            <button type="button" class="gp-btn gp-btn-primary text-meta inline-flex items-center gap-1" onclick={() => setWizardStep("source")}>
+            <button type="button" class="gp-btn text-meta inline-flex items-center gap-1" data-variant="primary" onclick={() => setWizardStep("source")}>
               Continue <ChevronRight size={12} />
             </button>
           {:else if $wizard.step === "source"}
-            <button type="button" class="gp-btn gp-btn-primary text-meta inline-flex items-center gap-1" onclick={() => setWizardStep("preflight")}>
+            <button type="button" class="gp-btn text-meta inline-flex items-center gap-1" data-variant="primary" onclick={() => setWizardStep("preflight")}>
               Continue <ChevronRight size={12} />
             </button>
           {:else if $wizard.step === "preflight"}
-            <button type="button" class="gp-btn gp-btn-primary text-meta inline-flex items-center gap-1" onclick={() => setWizardStep("install")}>
+            <button type="button" class="gp-btn text-meta inline-flex items-center gap-1" data-variant="primary" onclick={() => setWizardStep("install")}>
               Continue <ChevronRight size={12} />
             </button>
           {:else if $wizard.step === "install"}
@@ -917,16 +900,14 @@
               Continue <ChevronRight size={12} />
             </button>
           {:else if $wizard.step === "verify"}
-            <button type="button" class="gp-btn gp-btn-primary text-meta inline-flex items-center gap-1" onclick={() => setWizardStep("connect")}>
+            <button type="button" class="gp-btn text-meta inline-flex items-center gap-1" data-variant="primary" onclick={() => setWizardStep("connect")}>
               Continue <ChevronRight size={12} />
             </button>
           {:else if $wizard.step === "connect"}
-            <button type="button" class="gp-btn gp-btn-primary text-meta inline-flex items-center gap-1" onclick={() => setWizardStep("done")}>
+            <button type="button" class="gp-btn text-meta inline-flex items-center gap-1" data-variant="primary" onclick={() => setWizardStep("done")}>
               Continue <ChevronRight size={12} />
             </button>
           {/if}
         </div>
       {/if}
-    </div>
-  </div>
-{/if}
+</Dialog>

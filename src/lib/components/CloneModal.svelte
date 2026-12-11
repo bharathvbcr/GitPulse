@@ -3,16 +3,8 @@
   import { invoke } from "../ipc/invoke";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import { guardedDismiss } from "./modalGuard";
-  import { fade, scale } from "svelte/transition";
+  import Dialog from "./Dialog.svelte";
   import { repoStore } from "../stores/repoStore";
-  import {
-    backdropFade,
-    backdropFadeOut,
-    cardScale,
-    cardScaleOut,
-  } from "../ui/transitions";
-  import { trapFocus } from "../ui/focusTrap";
-  import { LAYERS } from "../ui/layers";
   import { reportPanelError } from "../diagnostics/report";
   import { Download, FolderOpen, Check } from "@lucide/svelte";
 
@@ -103,25 +95,15 @@
   }
 </script>
 
-{#if isOpen}
-  <div
-    role="dialog"
-    aria-modal="true"
-    aria-labelledby="clone-modal-title"
-    tabindex="-1"
-    onclick={(e) => e.target === e.currentTarget && requestClose()}
-    onkeydown={(e) => e.key === "Escape" && requestClose()}
-    in:fade={backdropFade()}
-    out:fade={backdropFadeOut()}
-    class="gp-scrim bg-black/40 flex items-center justify-center p-4 select-none gp-gpu"
-    style="z-index: {LAYERS.MODAL}"
-  >
-    <div
-      use:trapFocus
-      in:scale={cardScale()}
-      out:scale={cardScaleOut()}
-      class="w-full max-w-md gp-card shadow-float rounded-2xl overflow-hidden flex flex-col font-sans text-xs gp-gpu"
-    >
+<Dialog
+  open={isOpen}
+  bare
+  size="md"
+  titleId="clone-modal-title"
+  dismissable={!isCloning}
+  onclose={requestClose}
+  cardClass="max-w-md font-sans text-xs"
+>
       <div class="p-4 gp-section-edge flex items-center justify-between">
         <h2 id="clone-modal-title" class="flex items-center gap-2 text-sm font-semibold text-textPrimary">
           <Download size={16} class="text-accent" />
@@ -206,12 +188,11 @@
         <button
           onclick={handleClone}
           disabled={!url.trim() || !targetDir.trim() || isCloning || depth === "invalid"}
-          class="gp-btn-primary"
+          class="gp-btn"
+          data-variant="primary"
         >
           <Check size={14} />
           <span>{isCloning ? "Cloning…" : "Clone repository"}</span>
         </button>
       </div>
-    </div>
-  </div>
-{/if}
+</Dialog>

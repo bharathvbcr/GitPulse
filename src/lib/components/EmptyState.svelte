@@ -60,7 +60,8 @@
           disabled={action.disabled || action.busy}
           title={action.title}
           aria-busy={action.busy ? "true" : undefined}
-          class="{action.variant === 'secondary' ? 'gp-btn' : 'gp-btn-primary'} py-1.5! px-3.5! text-xs! inline-flex items-center gap-1.5"
+          class="gp-btn py-1.5! px-3.5! text-xs! inline-flex items-center gap-1.5"
+          data-variant={action.variant === "secondary" ? "secondary" : "primary"}
         >
           {#if action.busy}
             <Loader2 size={13} class="animate-spin" aria-hidden="true" />

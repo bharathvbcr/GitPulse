@@ -65,7 +65,6 @@
 </script>
 
 <script lang="ts">
-  import { fade, scale } from "svelte/transition";
   import {
     APP_VERSION,
     diagnostics,
@@ -77,15 +76,8 @@
     redactDiagnosticText,
     staleBuildNote,
   } from "../diagnostics/diagnostics";
-  import {
-    backdropFade,
-    backdropFadeOut,
-    cardScale,
-    cardScaleOut,
-  } from "../ui/transitions";
-  import { trapFocus } from "../ui/focusTrap";
+  import Dialog from "./Dialog.svelte";
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
-  import { LAYERS } from "../ui/layers";
   import { copyText } from "../desktop/clipboard";
   import { invoke } from "../ipc/invoke";
   import {
@@ -556,25 +548,30 @@
   }
 </script>
 
-{#if isOpen}
-  <div
-    role="dialog"
-    aria-modal="true"
-    aria-label="Diagnostics"
-    tabindex="-1"
-    onclick={(e) => e.target === e.currentTarget && onClose?.()}
-    onkeydown={(e) => e.key === "Escape" && onClose?.()}
-    in:fade={backdropFade()}
-    out:fade={backdropFadeOut()}
-    class="gp-scrim bg-black/40 flex items-center justify-center p-4 select-none gp-gpu"
-    style="z-index: {LAYERS.MODAL}"
-  >
-    <div
-      use:trapFocus
-      in:scale={cardScale()}
-      out:scale={cardScaleOut()}
-      class="w-full max-w-4xl max-h-[calc(100vh-2rem)] min-h-0 gp-card shadow-float rounded-2xl overflow-hidden flex flex-col font-sans text-xs gp-gpu"
-    >
+{#snippet copyButtonContent(target: CopyTarget, idleLabel: string)}
+  {#if copied === target}
+    <Check size={13} class="text-ok" />
+    <span>Copied</span>
+  {:else if copyFailed === target}
+    <TriangleAlert size={13} class="text-danger" />
+    <span class="text-danger">Copy failed</span>
+  {:else if copying === target}
+    <Activity size={13} class="animate-spin" />
+    <span>Preparing…</span>
+  {:else}
+    <ClipboardCopy size={13} />
+    <span>{idleLabel}</span>
+  {/if}
+{/snippet}
+
+<Dialog
+  open={isOpen}
+  bare
+  size="xl"
+  ariaLabel="Diagnostics"
+  onclose={onClose}
+  cardClass="max-h-[calc(100vh-2rem)] min-h-0 font-sans text-xs"
+>
       <div class="p-4 gp-section-edge flex items-center justify-between gap-3">
         <div class="flex items-center gap-2 text-sm font-semibold text-textPrimary shrink-0">
           <Activity size={16} class="text-accent" />
@@ -896,22 +893,6 @@
         </details>
       </div>
 
-      {#snippet copyButtonContent(target: CopyTarget, idleLabel: string)}
-        {#if copied === target}
-          <Check size={13} class="text-ok" />
-          <span>Copied</span>
-        {:else if copyFailed === target}
-          <TriangleAlert size={13} class="text-danger" />
-          <span class="text-danger">Copy failed</span>
-        {:else if copying === target}
-          <Activity size={13} class="animate-spin" />
-          <span>Preparing…</span>
-        {:else}
-          <ClipboardCopy size={13} />
-          <span>{idleLabel}</span>
-        {/if}
-      {/snippet}
-
       <div class="p-3 gp-section-edge bg-surfaceHover/30 shrink-0 space-y-2">
         <p class="text-micro leading-relaxed text-textMuted">
           Review local paths and command output before sharing. Copy only places the report on your
@@ -948,6 +929,4 @@
           </div>
         </div>
       </div>
-    </div>
-  </div>
-{/if}
+</Dialog>

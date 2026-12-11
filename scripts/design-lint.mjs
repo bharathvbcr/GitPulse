@@ -1960,7 +1960,62 @@ export const RULES = [
       });
     },
   },
+  {
+    id: 20,
+    name: "bespoke-scrim",
+    summary: "gp-scrim used outside Dialog.svelte or CommandPalette.svelte (route modals through Dialog)",
+    svelte: true,
+    ts: false,
+    css: false,
+    run(m, report) {
+      if (SCRIM_OWNERS.has(m.file)) return;
+      eachToken(m, (t) => {
+        if (t.util !== "gp-scrim") return;
+        report(t.start, "gp-scrim: route modal overlays through Dialog.svelte instead of building a bespoke scrim", "gp-scrim");
+      });
+    },
+  },
+  {
+    id: 21,
+    name: "retired-gp-aliases",
+    summary: "retired gp-* CSS alias (use gp-btn data-variant=... or gp-notice data-tone=...)",
+    svelte: true,
+    ts: true,
+    css: true,
+    run(m, report) {
+      eachToken(m, (t) => {
+        const replacement = RETIRED_GP_ALIASES.get(t.util);
+        if (!replacement) return;
+        report(t.start, `${t.util}: retired CSS alias; use ${replacement} instead`, t.util);
+      });
+      if (m.kind === "ts") return;
+      for (const r of m.cssRules) {
+        const util = utilityName(r);
+        const utilReplacement = RETIRED_GP_ALIASES.get(util);
+        if (utilReplacement) {
+          report(r.selStart, `${util}: retired CSS alias; do not redefine it (use ${utilReplacement})`, util);
+          continue;
+        }
+        if (r.at) continue;
+        for (const hit of r.selector.matchAll(/\.(gp-[\w-]+)/g)) {
+          const name = hit[1];
+          const selReplacement = RETIRED_GP_ALIASES.get(name);
+          if (!selReplacement) continue;
+          report(r.selStart + (hit.index ?? 0), `.${name}: retired CSS alias; do not target it in CSS (use ${selReplacement})`, name);
+        }
+      }
+    },
+  },
 ];
+
+const SCRIM_OWNERS = new Set(["src/lib/components/Dialog.svelte", "src/lib/components/CommandPalette.svelte"]);
+
+const RETIRED_GP_ALIASES = new Map([
+  ["gp-btn-primary", 'gp-btn with data-variant="primary"'],
+  ["gp-btn-danger", 'gp-btn with data-variant="danger"'],
+  ["gp-notice-error", 'gp-notice with data-tone="danger"'],
+  ["gp-notice-warn", 'gp-notice with data-tone="warn"'],
+]);
 
 // ---------------------------------------------------------------------------
 // Rules 17 and 18: the gp-* class vocabulary, which only the whole tree can see.
@@ -2060,7 +2115,7 @@ function isWidgetClass(name) {
 }
 
 /** The one-line and multi-line primitives a scoped rule must not repaint (rule 12). */
-const PRIMITIVES = ["gp-btn", "gp-btn-primary", "gp-btn-danger", "gp-btn-success", "gp-icon-btn", "gp-chip", "gp-seg-btn", "gp-field", "gp-field-multi", "gp-select", "gp-check"];
+const PRIMITIVES = ["gp-btn", "gp-btn-success", "gp-icon-btn", "gp-chip", "gp-seg-btn", "gp-field", "gp-field-multi", "gp-select", "gp-check"];
 /**
  * The properties that give a primitive its shape and size: corners, padding,
  * height and edge width. Colour (background, border-color) is left to the

@@ -1,14 +1,11 @@
 <script lang="ts">
-  import { fade, scale } from "svelte/transition";
   import { FolderGit2, Plug, RefreshCw, X } from "@lucide/svelte";
   import {
     previewWorkspaceImport,
     type WorkspaceImportPreview,
   } from "../../settings/platformOps";
   import { repoStore } from "../../stores/repoStore";
-  import { LAYERS } from "../../ui/layers";
-  import { trapFocus } from "../../ui/focusTrap";
-  import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../../ui/transitions";
+  import Dialog from "../Dialog.svelte";
   import { formatError } from "../../ui/formatError";
 
   let {
@@ -47,23 +44,15 @@
   }
 </script>
 
-{#if isOpen}
-  <div
-    class="gp-scrim bg-black/50 flex items-center justify-center p-4 gp-gpu"
-    style:z-index={LAYERS.MODAL}
-    in:fade={backdropFade()}
-    out:fade={backdropFadeOut()}
-  >
-    <div
-      use:trapFocus
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="workspace-importer-title"
-      class="gp-card w-full max-w-2xl max-h-[82vh] flex flex-col bg-surface shadow-float overflow-hidden"
-      in:scale={cardScale()}
-      out:scale={cardScaleOut()}
-      data-testid="workspace-import-modal"
-    >
+<Dialog
+  open={isOpen}
+  bare
+  size="lg"
+  titleId="workspace-importer-title"
+  testId="workspace-import-modal"
+  onclose={onClose}
+  cardClass="max-w-2xl max-h-[82vh] bg-surface"
+>
       <header class="flex items-center justify-between gap-2 px-4 py-3 bg-background/40">
         <h2 id="workspace-importer-title" class="text-sm font-semibold text-textPrimary">
           Import from Cursor / VS Code / GitKraken
@@ -171,6 +160,4 @@
           </div>
         {/if}
       </div>
-    </div>
-  </div>
-{/if}
+</Dialog>

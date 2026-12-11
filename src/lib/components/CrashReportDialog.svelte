@@ -16,10 +16,9 @@
   import { modStore } from "../mods/modStore";
   import { crashDeps as deps } from "../diagnostics/crashIpc";
   import { describeError } from "../ui/copy/describeFailure";
-  import { trapFocus } from "../ui/focusTrap";
-  import { portal } from "../dom/portal";
   import { LAYERS } from "../ui/layers";
   import Checkbox from "./Checkbox.svelte";
+  import Dialog from "./Dialog.svelte";
   import {
     buildReport,
     commentOnIssue,
@@ -260,21 +259,19 @@
   </div>
 {/if}
 
-{#if view && open}
-  <div
-    use:portal={"body"}
-    role="dialog"
-    aria-modal="true"
-    aria-labelledby="crash-report-title"
-    aria-describedby="crash-report-description"
-    class="gp-scrim bg-black/40 flex items-center justify-center p-4"
-    style="z-index: {LAYERS.MODAL}"
-    data-testid="crash-report-dialog"
-  >
-    <div
-      use:trapFocus={{ autofocus: false }}
-      class="gp-card w-full max-w-2xl max-h-[90vh] rounded-2xl shadow-float flex flex-col overflow-hidden text-textPrimary text-xs"
-    >
+<Dialog
+  open={Boolean(view && open)}
+  bare
+  portal="body"
+  size="lg"
+  titleId="crash-report-title"
+  ariaDescribedBy="crash-report-description"
+  testId="crash-report-dialog"
+  dismissable={!busy}
+  onclose={() => void resolve(false)}
+  cardClass="max-w-2xl max-h-[90vh] text-textPrimary text-xs"
+>
+  {#if view}
       <div class="p-5 pb-3 flex items-start justify-between gap-3">
         <div>
           <h2 id="crash-report-title" class="flex items-center gap-2 text-base font-semibold">
@@ -399,6 +396,5 @@
           {/if}
         </div>
       </div>
-    </div>
-  </div>
-{/if}
+  {/if}
+</Dialog>

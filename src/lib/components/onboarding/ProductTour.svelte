@@ -666,7 +666,8 @@
               <div class="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  class="gp-btn gp-btn-primary"
+                  class="gp-btn"
+                  data-variant="primary"
                   disabled={!anyInstallable}
                   onclick={() => void runInstallStack({ devcouncilPreset: "analysis" })}
                 >
@@ -887,9 +888,9 @@
         <div class="flex gap-2">
           <button type="button" class="gp-btn" disabled={$tour.step === 0} onclick={() => move(false)}>Back</button>
           {#if step === "ready"}
-            <button type="button" class="gp-btn-primary" onclick={() => tour.finish()}>Finish</button>
+            <button type="button" class="gp-btn" data-variant="primary" onclick={() => tour.finish()}>Finish</button>
           {:else}
-            <button type="button" class="gp-btn-primary" onclick={() => move(true)}>
+            <button type="button" class="gp-btn" data-variant="primary" onclick={() => move(true)}>
               {step === "welcome" ? "Start tour" : achieved ? "Continue" : "Skip step"} <ArrowRight size={14} />
             </button>
           {/if}

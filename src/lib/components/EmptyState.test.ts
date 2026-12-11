@@ -29,7 +29,8 @@ describe("EmptyState", () => {
       },
     });
     expect(body).toContain("Stash working tree");
-    expect(body).toContain("gp-btn-primary");
+    expect(body).toContain("gp-btn");
+    expect(body).toContain('data-variant="primary"');
   });
 
   const rendered = (action: Record<string, unknown>) =>

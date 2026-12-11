@@ -185,9 +185,8 @@
   /* The one button (design language §9). With no `data-variant` it is the
      secondary pill, exactly what it has always been; `data-variant` picks
      primary | secondary | ghost | danger | success and `data-size` picks
-     sm (24px, also the unmarked height) | md (28px). The `gp-btn-primary/-danger` classes below
-     stay as working aliases until Wave 2 migrates their call sites and empties
-     them. Only colors and the press transform animate. */
+     sm (24px, also the unmarked height) | md (28px). Only colors and the press
+     transform animate. */
   @apply inline-flex select-none items-center gap-1.5 whitespace-nowrap rounded-full border bg-surface px-3 py-0 text-xs font-medium text-textPrimary shadow-xs;
   /* Unmarked, it is 24px (DESIGN_LANGUAGE §8), the height of data-size="sm" with the wider pill padding; data-size="md" is the 28px opt-in. No vertical padding, so the line box cannot push it past 24. */
   min-height: 24px;
@@ -277,48 +276,6 @@
       border-color: transparent;
       text-decoration: underline;
     }
-  }
-}
-
-@utility gp-btn-primary {
-  /* Pill button (primary): brand gradient with a soft halo. */
-  @apply inline-flex select-none items-center gap-1.5 whitespace-nowrap rounded-full px-3 py-1 text-xs font-semibold text-onAccent;
-  transition-property: color, background-color, border-color, transform;
-  transition-duration: var(--gp-dur-fast);
-  transition-timing-function: var(--gp-ease-effect);
-  background-image: var(--brand-gradient);
-  box-shadow: var(--shadow-glow);
-  &:hover {
-    filter: brightness(1.08);
-  }
-  &:active {
-    transform: scale(0.97);
-  }
-  &:disabled {
-    @apply cursor-not-allowed opacity-40;
-    filter: none;
-    box-shadow: none;
-  }
-}
-
-@utility gp-btn-danger {
-  /* Pill button (destructive): same geometry as primary, rose ramp. */
-  @apply inline-flex select-none items-center gap-1.5 whitespace-nowrap rounded-full px-3 py-1 text-xs font-semibold text-onDanger;
-  transition-property: color, background-color, border-color, transform;
-  transition-duration: var(--gp-dur-fast);
-  transition-timing-function: var(--gp-ease-effect);
-  background-image: linear-gradient(135deg, rgb(var(--c-danger) / 0.85), rgb(var(--c-danger)));
-  box-shadow: 0 6px 22px -8px rgb(var(--c-danger) / 0.55);
-  &:hover {
-    filter: brightness(1.08);
-  }
-  &:active {
-    transform: scale(0.97);
-  }
-  &:disabled {
-    @apply cursor-not-allowed opacity-40;
-    filter: none;
-    box-shadow: none;
   }
 }
 
@@ -760,8 +717,7 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
      text is `--c-text`; the tone shows in the fill and the edge, and
      `--gp-notice-ink` is the tone as ink for an icon or a title. Unknown has a
      dashed edge, so it is told apart from the rest without relying on color.
-     The legacy `gp-notice-error` / `gp-notice-warn` modifiers keep working on
-     a bare `gp-notice`; new code writes `data-tone`. */
+     Use `data-tone` on `gp-notice` for toned notices. */
   &[data-tone] {
     margin: 0;
     display: flex;
@@ -790,14 +746,6 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
     --gp-notice-tone: var(--c-unknown);
     border-style: dashed;
   }
-}
-
-@utility gp-notice-error {
-  @apply border-danger/35 bg-danger/[0.06] text-danger;
-}
-
-@utility gp-notice-warn {
-  @apply border-warn/35 bg-warn/5;
 }
 
 @utility gp-check {
@@ -1471,8 +1419,6 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
     .gp-keycap,
     .gp-segmented,
     .gp-btn,
-    .gp-btn-primary,
-    .gp-btn-danger,
     .gp-field,
     .gp-separator,
     .gp-menu-sep {
@@ -2320,13 +2266,13 @@ html.macos .gp-liquid-tabs .gp-seg-btn:focus-visible {
    makes the setting authoritative without a specificity fight against the
    reduce rules below. See lib/motion/motionPreference.ts. */
 @media (prefers-reduced-motion: no-preference) {
-  html.macos:not([data-motion="reduced"]) :is(.gp-btn, .gp-btn-primary, .gp-btn-danger, .gp-icon-btn) {
+  html.macos:not([data-motion="reduced"]) :is(.gp-btn, .gp-icon-btn) {
     transition-property: color, background-color, border-color, transform;
     transition-duration: var(--gp-dur-fast);
     transition-timing-function: var(--gp-ease-effect);
   }
 
-  html.macos:not([data-motion="reduced"]) :is(.gp-btn, .gp-btn-primary, .gp-btn-danger, .gp-icon-btn):active:not(:disabled) {
+  html.macos:not([data-motion="reduced"]) :is(.gp-btn, .gp-icon-btn):active:not(:disabled) {
     transform: translate3d(0, 1px, 0) scale(0.97);
   }
 }
@@ -2658,11 +2604,11 @@ html[data-fullscreen] .gp-traffic-inset {
     animation: none !important;
   }
 
-  html :is(.transition-colors, .transition-all, .transition, [class*="transition-["], .gp-btn, .gp-btn-primary, .gp-btn-danger, .gp-icon-btn, .gp-chip, .gp-row, .gp-menu-item, .gp-seg-btn, .gp-field, .gp-field-multi, .gp-check, .gp-view-flyout-item, .gp-focus-flash, .gp-block-chip__actions, .anchor, .gp-md-copy, .gp-scroll-cue-btn) {
+  html :is(.transition-colors, .transition-all, .transition, [class*="transition-["], .gp-btn, .gp-icon-btn, .gp-chip, .gp-row, .gp-menu-item, .gp-seg-btn, .gp-field, .gp-field-multi, .gp-check, .gp-view-flyout-item, .gp-focus-flash, .gp-block-chip__actions, .anchor, .gp-md-copy, .gp-scroll-cue-btn) {
     transition: none !important;
   }
 
-  html.macos :is(.gp-btn, .gp-btn-primary, .gp-btn-danger, .gp-icon-btn):active {
+  html.macos :is(.gp-btn, .gp-icon-btn):active {
     transform: none;
   }
 }
@@ -2671,11 +2617,11 @@ html[data-motion="reduced"] :is(.gp-view, .gp-overlay, .gp-pop, .gp-dock-motion,
   animation: none !important;
 }
 
-html[data-motion="reduced"] :is(.transition-colors, .transition-all, .transition, [class*="transition-["], .gp-btn, .gp-btn-primary, .gp-btn-danger, .gp-icon-btn, .gp-chip, .gp-row, .gp-menu-item, .gp-seg-btn, .gp-field, .gp-field-multi, .gp-check, .gp-view-flyout-item, .gp-focus-flash, .gp-block-chip__actions, .anchor, .gp-md-copy, .gp-scroll-cue-btn) {
+html[data-motion="reduced"] :is(.transition-colors, .transition-all, .transition, [class*="transition-["], .gp-btn, .gp-icon-btn, .gp-chip, .gp-row, .gp-menu-item, .gp-seg-btn, .gp-field, .gp-field-multi, .gp-check, .gp-view-flyout-item, .gp-focus-flash, .gp-block-chip__actions, .anchor, .gp-md-copy, .gp-scroll-cue-btn) {
   transition: none !important;
 }
 
-html.macos[data-motion="reduced"] :is(.gp-btn, .gp-btn-primary, .gp-btn-danger, .gp-icon-btn):active {
+html.macos[data-motion="reduced"] :is(.gp-btn, .gp-icon-btn):active {
   transform: none;
 }
 

@@ -31,8 +31,7 @@
     type CapabilityGrant,
     type PolicyDryRunResult,
   } from "../harness/policySimulator";
-  import { LAYERS } from "../ui/layers";
-  import { trapFocus } from "../ui/focusTrap";
+  import Dialog from "./Dialog.svelte";
 
   /**
    * Policy activity, as a disclosure on Work → Overview: the grant ledger and
@@ -662,18 +661,16 @@
   {/if}
 </section>
 
-{#if grantModalOpen}
-  <div
-    class="fixed inset-0 gp-scrim flex items-center justify-center p-4"
-    style:z-index={LAYERS.MODAL}
-    role="dialog"
-    aria-modal="true"
-    aria-label="Grant scoped capability"
-    data-testid="policy-grant-modal"
-    use:trapFocus
-  >
+<Dialog
+  bind:open={grantModalOpen}
+  bare
+  size="md"
+  ariaLabel="Grant scoped capability"
+  testId="policy-grant-modal"
+  cardClass="max-w-md bg-surface"
+>
     <form
-      class="gp-card w-full max-w-md p-4 space-y-3 bg-surface shadow-float"
+      class="p-4 space-y-3"
       onsubmit={submitCapabilityGrant}
     >
       <div class="flex items-center justify-between gap-2">
@@ -755,5 +752,4 @@
         </button>
       </div>
     </form>
-  </div>
-{/if}
+</Dialog>

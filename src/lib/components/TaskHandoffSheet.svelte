@@ -14,12 +14,9 @@
    */
   import { onMount, untrack } from "svelte";
   import { Bot, X } from "@lucide/svelte";
-  import { portal } from "../dom/portal";
-  import { trapFocus } from "../ui/focusTrap";
+  import Dialog from "./Dialog.svelte";
   import { LAYERS } from "../ui/layers";
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
-  import { fade, scale } from "svelte/transition";
-  import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../ui/transitions";
   import { shortcutTextLabel } from "../ui/platformCopy";
   import { hostPlatform } from "../stores/platformStore";
   import TaskHandoffForm from "./TaskHandoffForm.svelte";
@@ -92,24 +89,24 @@
 
   function onKey(event: KeyboardEvent) {
     event.stopPropagation();
-    if (event.key === "Escape" && closable) { event.preventDefault(); onClose(); }
     if ((event.metaKey || event.ctrlKey) && event.key === "Enter") { event.preventDefault(); launch(); }
   }
 </script>
 
-<div use:portal class="backdrop gp-scrim bg-black/50" role="presentation" style="z-index:{LAYERS.PROMPT}" in:fade={backdropFade()} out:fade={backdropFadeOut()}>
-  <div
-    class="sheet gp-card gp-glass shadow-float"
-    in:scale={cardScale()}
-    out:scale={cardScaleOut()}
-    role="dialog"
-    aria-modal="true"
-    aria-label="Send task to an agent"
-    tabindex="-1"
-    onkeydown={onKey}
-    use:trapFocus={{ initial: () => closeButton }}
-    data-testid="task-handoff"
-  >
+<Dialog
+  open={true}
+  bare
+  portal
+  size="md"
+  layer={LAYERS.PROMPT}
+  ariaLabel="Send task to an agent"
+  testId="task-handoff"
+  dismissable={closable}
+  onclose={onClose}
+  initialFocus={() => closeButton}
+  onkeydown={onKey}
+  cardClass="max-w-130"
+>
     <header>
       <div class="min-w-0">
         <h2><Bot size={14} class="text-accent shrink-0" /> Send to agent</h2>
@@ -149,12 +146,9 @@
         </button>
       {/if}
     </footer>
-  </div>
-</div>
+</Dialog>
 
 <style>
-  .backdrop{position:fixed;inset:0;display:grid;place-items:center;padding:20px;color:rgb(var(--c-text))}
-  .sheet{width:min(520px,100%);max-height:calc(100dvh - 40px);display:flex;flex-direction:column;border-radius:var(--gp-r-xl);overflow:hidden}
   header{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;padding:16px 20px 12px;flex-shrink:0}
   h2{display:flex;align-items:center;gap:6px;font-size:var(--text-sm);font-weight:600;margin:0}
   .title{margin:6px 0 2px;font-size:var(--text-xs);font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}

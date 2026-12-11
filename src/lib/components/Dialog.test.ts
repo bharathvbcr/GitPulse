@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { createRawSnippet } from "svelte";
 import { compile } from "svelte/compiler";
 import { render } from "svelte/server";
-import Dialog, { closesOnKey, preferredFocus, sheetOffset, sheetSlide } from "./Dialog.svelte";
+import Dialog, { closesOnKey, createScrimDismiss, preferredFocus, sheetOffset, sheetSlide } from "./Dialog.svelte";
 import { BACKDROP_IN_MS, BACKDROP_OUT_MS, CARD_IN_MS, CARD_OUT_MS } from "../ui/transitions";
 import { setReduceMotionOverride, type MediaMatch } from "../motion/easing";
 import { LAYERS } from "../ui/layers";
@@ -96,6 +96,55 @@ describe("Dialog markup", () => {
     it("rounds md and lg with the xl radius token, never a literal", () => {
       expect(dialog()).toContain("border-radius: var(--gp-r-xl)");
       expect(source).not.toMatch(/rounded-\[|rounded-3xl|\d+px\s*\)?;?"/);
+    });
+
+    it("supports xl and wide presets for wide dialogs", () => {
+      const xl = dialog({ size: "xl" });
+      expect(xl).toContain('data-dialog-size="xl"');
+      expect(xl).toContain("max-w-4xl");
+      const wide = dialog({ size: "wide" });
+      expect(wide).toContain('data-dialog-size="wide"');
+      expect(wide).toContain("max-w-5xl");
+    });
+  });
+
+  describe("layer, portal, scrimClass, and onBeforeEscape", () => {
+    it("supports custom layer stacking such as LAYERS.PROMPT", () => {
+      const html = dialog({ layer: LAYERS.PROMPT });
+      expect(html).toContain(`z-index: ${LAYERS.PROMPT};`);
+    });
+
+    it("supports opt-in portal mounting without compiler warnings", () => {
+      const html = dialog({ portal: true });
+      expect(html).toContain("data-dialog-scrim");
+      expect(source).toContain("use:maybePortal={portal}");
+      expect(source).toContain("portalAction(node, dest)");
+    });
+
+    it("uses bg-black/50 by default and allows scrimClass override", () => {
+      expect(dialog()).toContain("bg-black/50");
+      const peek = dialog({ scrimClass: "bg-black/5 transition-colors" });
+      expect(peek).toContain("bg-black/5 transition-colors");
+      expect(peek).not.toContain("bg-black/50");
+    });
+
+    it("wires onBeforeEscape before closing on a valid Escape", () => {
+      expect(source).toContain("if (onBeforeEscape?.(event) === false || event.defaultPrevented)");
+    });
+
+    it("createScrimDismiss ignores a pointer drag that began inside the card", () => {
+      let closed = 0;
+      const scrim = createScrimDismiss(() => { closed += 1; });
+      const backdrop = {};
+      const card = {};
+      // Drag starting inside card and releasing on scrim must not close.
+      scrim.onpointerdown({ target: card, currentTarget: backdrop } as unknown as PointerEvent);
+      scrim.onclick({ target: backdrop, currentTarget: backdrop } as unknown as MouseEvent);
+      expect(closed).toBe(0);
+      // Click starting and ending on scrim closes.
+      scrim.onpointerdown({ target: backdrop, currentTarget: backdrop } as unknown as PointerEvent);
+      scrim.onclick({ target: backdrop, currentTarget: backdrop } as unknown as MouseEvent);
+      expect(closed).toBe(1);
     });
   });
 

@@ -16,7 +16,10 @@ describe("modal accessible-name contract", () => {
     ["BranchCleanupModal.svelte", "deadbranch-title"],
   ])("gives %s a title referenced by its dialog", (file, titleId) => {
     const text = source(file);
-    expect(text).toContain(`aria-labelledby="${titleId}"`);
+    const referencesTitle =
+      text.includes(`aria-labelledby="${titleId}"`) ||
+      text.includes(`titleId="${titleId}"`);
+    expect(referencesTitle).toBe(true);
     expect(text).toContain(`id="${titleId}"`);
   });
 });
