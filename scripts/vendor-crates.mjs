@@ -261,6 +261,10 @@ export function sources(env = process.env, from = REPO) {
         "dc-regress",
         "dc-regress-store",
         "dc-store",
+        // Transport-agnostic dual-era MCP protocol negotiation shared with
+        // devmap-serve so both Rust servers agree on version lists, `_meta`
+        // validation, `initialize` counter-offers, and `server/discover`.
+        "mcp-negotiation",
         "devmap-analyze",
         "devmap-extract",
         "devmap-query",
