@@ -94,17 +94,86 @@ fn take_as(
     )
 }
 
+fn checkpoint_record(dir: &Path, commit: &str) -> TurnCheckpointRecord {
+    let store = crate::engine::snapshot_store::SnapshotStore::open(dir)
+        .expect("open encrypted snapshot store");
+    let keys = store.list_subnamespaces("turns").unwrap_or_default();
+    for key in keys {
+        let ns = format!("turns/{key}");
+        for stamp in store.list(&ns).unwrap_or_default() {
+            if let Ok(Some((_, bytes))) = store.read(&ns, &stamp) {
+                if let Ok(rec) = serde_json::from_slice::<TurnCheckpointRecord>(&bytes) {
+                    if rec.commit == commit {
+                        return rec;
+                    }
+                }
+            }
+        }
+    }
+    panic!("turn checkpoint {commit} not found in encrypted snapshot store");
+}
+
 fn tree_names(dir: &Path, commit: &str) -> Vec<String> {
-    let out = git(dir, &["ls-tree", "-r", "-z", "--name-only", commit]);
-    assert!(out.status.success());
-    String::from_utf8_lossy(&out.stdout)
-        .split('\0')
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect()
+    let store = crate::engine::snapshot_store::SnapshotStore::open(dir)
+        .expect("open encrypted snapshot store");
+    let keys = store.list_subnamespaces("turns").unwrap_or_default();
+    for key in keys {
+        let ns = format!("turns/{key}");
+        for stamp in store.list(&ns).unwrap_or_default() {
+            if let Ok(Some((_, bytes))) = store.read(&ns, &stamp) {
+                if let Ok(rec) = serde_json::from_slice::<TurnCheckpointRecord>(&bytes) {
+                    if rec.commit == commit {
+                        // Start with HEAD's tracked file list, then apply checkpoint entries.
+                        let head_files: std::collections::BTreeSet<String> = {
+                            let out = git(dir, &["ls-tree", "-r", "-z", "--name-only", &rec.head]);
+                            assert!(out.status.success());
+                            String::from_utf8_lossy(&out.stdout)
+                                .split('\0')
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .collect()
+                        };
+                        let mut merged = head_files;
+                        for entry in &rec.files {
+                            if !entry.deleted {
+                                merged.insert(entry.path.clone());
+                            } else {
+                                merged.remove(&entry.path);
+                            }
+                        }
+                        return merged.into_iter().collect();
+                    }
+                }
+            }
+        }
+    }
+    panic!("encrypted turn checkpoint with commit {commit} not found");
 }
 
 fn refs_under(dir: &Path, prefix: &str) -> Vec<String> {
+    let store = crate::engine::snapshot_store::SnapshotStore::open(dir)
+        .expect("open encrypted snapshot store");
+    if prefix == TURN_REF_PREFIX {
+        let mut refs = Vec::new();
+        for key in store.list_subnamespaces("turns").unwrap_or_default() {
+            let ns = format!("turns/{key}");
+            for stamp in store.list(&ns).unwrap_or_default() {
+                refs.push(format!("{TURN_REF_PREFIX}{key}/{stamp}"));
+            }
+        }
+        refs.sort();
+        return refs;
+    }
+    if prefix == crate::engine::git_writer::OP_REF_PREFIX {
+        let mut refs: Vec<String> = store
+            .list("ops")
+            .unwrap_or_default()
+            .into_iter()
+            .map(|seq| format!("{}{seq}", crate::engine::git_writer::OP_REF_PREFIX))
+            .collect();
+        refs.sort();
+        return refs;
+    }
     git_ok(dir, &["for-each-ref", "--format=%(refname)", prefix])
         .lines()
         .map(str::to_string)
@@ -151,12 +220,13 @@ fn capture_leaves_index_head_status_and_stash_exactly_as_found() {
     assert_eq!(status(root), before_status);
     assert_eq!(git_ok(root, &["stash", "list"]), stash_before);
     let refs_after = git_ok(root, &["for-each-ref", "--format=%(refname)"]);
-    let added: Vec<&str> = refs_after
-        .lines()
-        .filter(|r| !refs_before.lines().any(|b| b == *r))
-        .collect();
-    assert_eq!(added.len(), 1, "{added:?}");
-    assert!(added[0].starts_with(TURN_REF_PREFIX));
+    assert_eq!(
+        refs_after, refs_before,
+        "encrypted turn checkpoints must not add any refs to .git/refs"
+    );
+    let stored_refs = refs_under(root, TURN_REF_PREFIX);
+    assert_eq!(stored_refs.len(), 1, "{stored_refs:?}");
+    assert!(stored_refs[0].starts_with(TURN_REF_PREFIX));
     assert_eq!(
         std::fs::read_to_string(root.join("tracked.txt")).unwrap(),
         "edited\n"
@@ -167,14 +237,10 @@ fn capture_leaves_index_head_status_and_stash_exactly_as_found() {
     let names = tree_names(root, &commit);
     assert!(names.contains(&"fresh.txt".to_string()), "{names:?}");
     assert!(names.contains(&"staged.txt".to_string()));
-    assert_eq!(
-        git_ok(root, &["show", &format!("{commit}:tracked.txt")]),
-        "edited"
-    );
-    assert_eq!(
-        git_ok(root, &["rev-parse", &format!("{commit}^")]),
-        head_before
-    );
+    let id = result.id.unwrap();
+    let diff = diff_turn_checkpoint(root.to_str().unwrap(), &id, None).unwrap();
+    assert!(diff.patch.contains("+edited"), "{}", diff.patch);
+    assert_eq!(result.head.as_deref(), Some(head_before.as_str()));
 }
 
 // ── secrets ──────────────────────────────────────────────────────────────────
@@ -223,12 +289,12 @@ fn untracked_files_enter_unless_ignored_env_or_flagged_and_the_omissions_are_cou
     assert!(om.is_partial());
     assert_eq!(om.untracked_omitted(), 3);
 
-    // The same facts are in the commit message and survive a list.
-    let message = git_ok(root, &["log", "-1", "--format=%B", &commit]);
-    assert!(
-        message.contains("GitPulse-Untracked: found=6 admitted=3 env=2 flagged=1"),
-        "{message}"
-    );
+    // The same facts are stored in the encrypted checkpoint record and survive a list.
+    let rec = checkpoint_record(root, &commit);
+    assert_eq!(rec.omissions.untracked_found, 6);
+    assert_eq!(rec.omissions.untracked_admitted, 3);
+    assert_eq!(rec.omissions.env_files, 2);
+    assert_eq!(rec.omissions.secret_flagged, 1);
     let listed = list_turn_checkpoints(&path_of(&dir), 5).unwrap();
     assert_eq!(listed.entries[0].omissions.secret_flagged, 1);
     assert_eq!(listed.entries[0].omissions.env_files, 2);
@@ -250,12 +316,15 @@ fn a_scanner_that_fails_admits_no_untracked_file_but_still_captures_tracked_chan
     assert_eq!(result.omissions.wholesale.as_deref(), Some("scan_failed"));
     assert_eq!(result.omissions.untracked_admitted, 0);
     assert_eq!(result.omissions.untracked_omitted(), 2);
+    let rec = checkpoint_record(root, &result.commit.unwrap());
+    let tracked_entry = rec
+        .files
+        .iter()
+        .find(|f| f.path == "tracked.txt")
+        .expect("tracked.txt recorded in encrypted checkpoint");
     assert_eq!(
-        git_ok(
-            root,
-            &["show", &format!("{}:tracked.txt", result.commit.unwrap())]
-        ),
-        "edited"
+        std::str::from_utf8(tracked_entry.bytes.as_deref().unwrap()).unwrap(),
+        "edited\n"
     );
 }
 
@@ -525,20 +594,13 @@ fn a_second_request_while_one_runs_is_coalesced_and_the_first_still_finishes() {
 fn the_ref_is_create_only() {
     let dir = init();
     let root = dir.path();
-    let head = git_ok(root, &["rev-parse", "HEAD"]);
-    let other = git_ok(
-        root,
-        &["commit-tree", "-p", &head, "-m", "x", "HEAD^{tree}"],
-    );
-    let ref_name = format!("{TURN_REF_PREFIX}0123456789abcdef/0000000000000001");
-    let absent = absent_oid_for_len(head.len());
-    create_ref_exclusive(root, &ref_name, &head, absent).unwrap();
-    assert!(create_ref_exclusive(root, &ref_name, &other, absent).is_err());
-    assert_eq!(
-        git_ok(root, &["rev-parse", &ref_name]),
-        head,
-        "the first writer survives"
-    );
+    let store = crate::engine::snapshot_store::SnapshotStore::open(root).unwrap();
+    let ns = "turns/0123456789abcdef";
+    let stamp = "0000000000000001";
+    store.create_exclusive(ns, stamp, b"first").unwrap();
+    assert!(store.create_exclusive(ns, stamp, b"second").is_err());
+    let (_, bytes) = store.read(ns, stamp).unwrap().unwrap();
+    assert_eq!(&*bytes, b"first", "the first writer survives");
 }
 
 #[test]
@@ -750,17 +812,12 @@ fn a_hostile_label_and_session_cannot_forge_a_trailer() {
         !session.contains('\n'),
         "sanitized session id must not contain a newline"
     );
-    let message = git_ok(
-        dir.path(),
-        &["log", "-1", "--format=%B", &result.commit.unwrap()],
-    );
-    assert_eq!(
-        message
-            .lines()
-            .filter(|l| l.starts_with("GitPulse-Event:"))
-            .count(),
-        1,
-        "{message}"
+    let rec = checkpoint_record(dir.path(), &result.commit.unwrap());
+    assert_eq!(rec.event, "turn_start");
+    assert_eq!(rec.omissions.untracked_found, 0);
+    assert!(
+        !rec.label.contains('\n'),
+        "sanitized label must not contain a newline"
     );
 }
 
@@ -960,10 +1017,16 @@ fn a_fifo_a_symlink_an_unreadable_and_a_huge_file_among_the_untracked_do_not_sta
         !names.contains(&"big.bin".to_string()),
         "too large to scan: omitted"
     );
-    let mode = git_ok(root, &["ls-tree", &result.commit.unwrap(), "link"]);
-    assert!(
-        mode.starts_with("120000"),
-        "a symlink is stored as a link: {mode}"
+    let rec = checkpoint_record(root, &result.commit.unwrap());
+    let link_entry = rec
+        .files
+        .iter()
+        .find(|f| f.path == "link")
+        .expect("link recorded in encrypted checkpoint");
+    assert_eq!(
+        link_entry.mode.as_deref(),
+        Some("120000"),
+        "a symlink is stored as a link: {link_entry:?}"
     );
     // big.bin is too large to scan; the FIFO always, and locked.txt unless the
     // tests run as root, are not readable regular files.

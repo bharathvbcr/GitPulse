@@ -125,6 +125,7 @@ url = "2"
 # (spec 004 T-26: no native-tls / OpenSSL in the graph).
 reqwest = { version = "0.13.4", default-features = false, features = ["rustls-no-provider"] }
 ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize"] }
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
 zeroize = "1"
 notify = "8.2"
 regex = "1.13"

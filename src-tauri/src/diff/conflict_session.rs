@@ -1315,10 +1315,22 @@ pub fn load_proposal_for_session(
 
 /// Resolves an ODB proposal ref atomically in a private temporary index (never
 /// mutating the user's working tree or `.git/index`) and returns the resulting
-/// Git tree OID ready for verification and landing.
+/// Git tree OID ready for verification and landing. Blocks secret-bearing
+/// accepted proposal files unless `confirm_secrets` is explicitly `true`.
 pub fn build_resolved_proposal_tree(
     repo_path: &str,
     request: &BuildProposalTreeRequest,
+) -> Result<ResolvedProposalTree, CommandError> {
+    build_resolved_proposal_tree_with_options(repo_path, request, false)
+}
+
+/// Variant of [`build_resolved_proposal_tree`] with explicit `confirm_secrets`
+/// control for the `leak_scan` gate before writing accepted proposal blobs to
+/// `.git/objects`.
+pub fn build_resolved_proposal_tree_with_options(
+    repo_path: &str,
+    request: &BuildProposalTreeRequest,
+    confirm_secrets: bool,
 ) -> Result<ResolvedProposalTree, CommandError> {
     let repo = validate_repo(repo_path)?;
     let pkg = land_proposals::read_proposal_by_ref(&repo, &request.proposal_ref)?
@@ -1439,6 +1451,17 @@ pub fn build_resolved_proposal_tree(
                         request.proposal_ref
                     )
                 })?;
+                let scan = crate::engine::snapshot_store::scan_named_blobs([(
+                    path.as_str(),
+                    entry.bytes.as_slice(),
+                )]);
+                if !scan.is_clean() && !confirm_secrets {
+                    return Err(crate::engine::snapshot_store::format_secret_block_error(
+                        &format!("proposal {} materialization", request.proposal_ref),
+                        &scan,
+                    )
+                    .into());
+                }
                 if entry.mode != "120000" && !entry.bytes.contains(&0) {
                     if let Ok(text) = std::str::from_utf8(&entry.bytes) {
                         ConflictResolver::validate_marker_free(text, marker_size)?;

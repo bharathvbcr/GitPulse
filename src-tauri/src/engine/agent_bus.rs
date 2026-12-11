@@ -12333,24 +12333,16 @@ mod tests {
     }
 
     fn ref_exists(repo: &str, id: &str) -> bool {
-        !crate::engine::git_cli::git_text(
-            std::path::Path::new(repo),
-            &["for-each-ref", &format!("refs/waylode/handoffs/{id}")],
-        )
-        .unwrap()
-        .trim()
-        .is_empty()
+        crate::engine::handoff::read_work_snapshot(std::path::Path::new(repo), id)
+            .unwrap()
+            .is_some()
     }
 
     fn snapshot_ref(repo: &str, id: &str) {
-        crate::test_support::git_in(
-            std::path::Path::new(repo),
-            &["commit", "--allow-empty", "-q", "-m", "snapshot"],
-        );
-        crate::test_support::git_in(
-            std::path::Path::new(repo),
-            &["update-ref", &format!("refs/waylode/handoffs/{id}"), "HEAD"],
-        );
+        let p = std::path::Path::new(repo);
+        std::fs::write(p.join("handoff-work.txt"), format!("work for {id}\n")).unwrap();
+        crate::engine::handoff::snapshot_work(p, id, &["handoff-work.txt".to_string()], false)
+            .unwrap();
     }
 
     fn person(repo: &str, id: &str, next: HandoffStatus) -> AgentWorkHandoff {

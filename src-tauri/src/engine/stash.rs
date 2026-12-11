@@ -240,6 +240,197 @@ pub fn apply_oid(worktree_path: &str, oid: &str) -> Result<(), CommandError> {
     apply_oid_with_gate(worktree_path, oid, &mut |_| Ok(())).map_err(Into::into)
 }
 
+/// Encrypted working-tree + index diff archive stored in [`crate::engine::snapshot_store::SnapshotStore`]
+/// instead of writing plaintext blobs/trees/commits via `git stash create`.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct EncryptedStashArchive {
+    pub(crate) staged_patch: Vec<u8>,
+    pub(crate) unstaged_patch: Vec<u8>,
+    #[serde(default)]
+    pub(crate) scan: crate::engine::snapshot_store::SnapshotScanSummary,
+}
+
+impl Drop for EncryptedStashArchive {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.staged_patch);
+        zeroize::Zeroize::zeroize(&mut self.unstaged_patch);
+    }
+}
+
+impl EncryptedStashArchive {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.staged_patch.is_empty() && self.unstaged_patch.is_empty()
+    }
+
+    pub(crate) fn scan_contents(&self) -> crate::engine::snapshot_store::SnapshotScanSummary {
+        let mut entries: Vec<(&str, &[u8])> = Vec::new();
+        if !self.staged_patch.is_empty() {
+            entries.push(("staged.diff", &self.staged_patch));
+        }
+        if !self.unstaged_patch.is_empty() {
+            entries.push(("unstaged.diff", &self.unstaged_patch));
+        }
+        crate::engine::snapshot_store::scan_named_blobs(entries)
+    }
+
+    pub(crate) fn digest_40(&self) -> String {
+        let mut combined =
+            Vec::with_capacity(self.staged_patch.len() + self.unstaged_patch.len() + 1);
+        combined.extend_from_slice(&self.staged_patch);
+        combined.push(0);
+        combined.extend_from_slice(&self.unstaged_patch);
+        crate::engine::snapshot_store::content_digest_40(&combined)
+    }
+}
+
+/// Captures tracked staged (index vs HEAD) and unstaged (worktree vs index) diffs in memory
+/// without writing any object to `.git/objects`. Returns `Ok(None)` when clean or unborn.
+pub(crate) fn capture_worktree_diff_in(
+    repo: &Path,
+) -> Result<Option<EncryptedStashArchive>, CommandError> {
+    let head_check =
+        crate::engine::git_cli::git_captured(repo, &["rev-parse", "--verify", "-q", "HEAD"])?;
+    if !head_check.success {
+        return Ok(None);
+    }
+    let staged_run = crate::engine::git_cli::git_captured(
+        repo,
+        &[
+            "diff",
+            "--cached",
+            "--binary",
+            "--full-index",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "HEAD",
+            "--",
+        ],
+    )?;
+    if !staged_run.success {
+        return Err(format!(
+            "git diff --cached failed: {}",
+            String::from_utf8_lossy(&staged_run.stderr).trim()
+        )
+        .into());
+    }
+    let unstaged_run = crate::engine::git_cli::git_captured(
+        repo,
+        &[
+            "diff",
+            "--binary",
+            "--full-index",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--",
+        ],
+    )?;
+    if !unstaged_run.success {
+        return Err(format!(
+            "git diff failed: {}",
+            String::from_utf8_lossy(&unstaged_run.stderr).trim()
+        )
+        .into());
+    }
+
+    let mut archive = EncryptedStashArchive {
+        staged_patch: staged_run.stdout,
+        unstaged_patch: unstaged_run.stdout,
+        scan: crate::engine::snapshot_store::SnapshotScanSummary::default(),
+    };
+    if archive.is_empty() {
+        return Ok(None);
+    }
+    let mut scan = archive.scan_contents();
+    // Binary patches encode file contents in base85 (`GIT binary patch`), which
+    // can hide plaintext secrets from patch-level scanning. When either patch
+    // contains a binary diff, also scan the actual changed file bytes directly.
+    let has_binary = archive
+        .staged_patch
+        .windows(b"GIT binary patch".len())
+        .any(|w| w == b"GIT binary patch")
+        || archive
+            .unstaged_patch
+            .windows(b"GIT binary patch".len())
+            .any(|w| w == b"GIT binary patch");
+    if has_binary {
+        if let Ok(names) =
+            crate::engine::git_cli::git_captured(repo, &["diff", "--name-only", "-z", "HEAD", "--"])
+        {
+            if names.success {
+                let mut tally = crate::leak_scan::Tally::default();
+                for raw_path in names.stdout.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+                    let Ok(rel) = std::str::from_utf8(raw_path) else {
+                        continue;
+                    };
+                    let full = repo.join(rel);
+                    if let Ok(meta) = std::fs::symlink_metadata(&full) {
+                        if meta.file_type().is_file() && meta.len() <= 8 * 1024 * 1024 {
+                            if let Ok(bytes) = std::fs::read(&full) {
+                                tally.inputs_scanned += 1;
+                                tally.scan_blob(rel, &bytes);
+                            }
+                        }
+                    }
+                }
+                let bin_scan =
+                    crate::engine::snapshot_store::SnapshotScanSummary::from_tally(&tally);
+                if !bin_scan.is_clean() {
+                    scan.hits_total = scan.hits_total.saturating_add(bin_scan.hits_total);
+                    for r in bin_scan.rules {
+                        if !scan.rules.contains(&r) {
+                            scan.rules.push(r);
+                        }
+                    }
+                    for p in bin_scan.paths {
+                        if !scan.paths.contains(&p) {
+                            scan.paths.push(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    archive.scan = scan;
+    Ok(Some(archive))
+}
+
+/// Applies an in-memory [`EncryptedStashArchive`] into `worktree` via `git apply` over stdin
+/// (never writing unencrypted temporary files to disk).
+pub(crate) fn apply_worktree_diff_in(
+    worktree: &Path,
+    archive: &EncryptedStashArchive,
+) -> Result<(), CommandError> {
+    if !archive.staged_patch.is_empty() {
+        let staged = crate::engine::git_cli::git_captured_with_stdin(
+            worktree,
+            &["apply", "--index", "--binary", "-"],
+            &archive.staged_patch,
+        )?;
+        if !staged.success {
+            let stderr = String::from_utf8_lossy(&staged.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&staged.stdout).trim().to_string();
+            let detail = if stderr.is_empty() { stdout } else { stderr };
+            return Err(format!("applying staged diff failed: {detail}").into());
+        }
+    }
+    if !archive.unstaged_patch.is_empty() {
+        let unstaged = crate::engine::git_cli::git_captured_with_stdin(
+            worktree,
+            &["apply", "--binary", "-"],
+            &archive.unstaged_patch,
+        )?;
+        if !unstaged.success {
+            let stderr = String::from_utf8_lossy(&unstaged.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&unstaged.stdout).trim().to_string();
+            let detail = if stderr.is_empty() { stdout } else { stderr };
+            return Err(format!("applying unstaged diff failed: {detail}").into());
+        }
+    }
+    Ok(())
+}
+
 /// Gated variant of [`apply_oid`]. Every git write (`stash apply`, and any
 /// conflict rollback `reset --hard HEAD` + `clean -fd`) passes through `gate`.
 pub(crate) fn apply_oid_with_gate(
@@ -264,6 +455,34 @@ pub(crate) fn apply_oid_with_gate(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
     gate(&["stash", "apply", "--index", oid])?;
+
+    // Check encrypted local snapshot store first (captures made via `stash_create_in`).
+    if let Ok(store) = crate::engine::snapshot_store::SnapshotStore::open(&worktree) {
+        if let Ok(Some((_, plaintext))) = store.read("stashes", oid) {
+            let archive: EncryptedStashArchive =
+                serde_json::from_slice(&plaintext).map_err(|e| {
+                    StashApplyError::Git(format!("corrupt encrypted stash {oid}: {e}").into())
+                })?;
+            return match apply_worktree_diff_in(&worktree, &archive) {
+                Ok(()) => Ok(()),
+                Err(apply_err) => {
+                    let rollback_err = rollback_clean_worktree(&worktree, &mut gate);
+                    if let Err(rb) = rollback_err {
+                        return Err(StashApplyError::RollbackFailed(format!(
+                            "Applying stash {oid} failed ({}); resetting the target worktree also failed ({}).",
+                            apply_err.message(),
+                            rb.message()
+                        )));
+                    }
+                    Err(StashApplyError::Conflict(format!(
+                        "Applying uncommitted changes from {oid} conflicted: {}. Target worktree was reset cleanly.",
+                        apply_err.message()
+                    )))
+                }
+            };
+        }
+    }
+
     match git_text(&worktree, &["stash", "apply", "--index", oid]) {
         Ok(_) => Ok(()),
         Err(apply_err) => {
@@ -307,31 +526,22 @@ fn rollback_clean_worktree(
 
 #[doc(hidden)]
 pub fn stash_create_in(repo: &Path) -> Result<Option<String>, CommandError> {
-    let head_check =
-        crate::engine::git_cli::git_captured(repo, &["rev-parse", "--verify", "-q", "HEAD"])?;
-    if !head_check.success {
+    let Some(archive) = capture_worktree_diff_in(repo)? else {
         return Ok(None);
+    };
+    let serialized = zeroize::Zeroizing::new(
+        serde_json::to_vec(&archive)
+            .map_err(|e| format!("Failed to serialize encrypted stash archive: {e}"))?,
+    );
+    let digest = crate::engine::snapshot_store::content_digest_40(&serialized);
+    let store = crate::engine::snapshot_store::SnapshotStore::open(repo)?;
+    match store.create_exclusive("stashes", &digest, &serialized) {
+        Ok(_) => {}
+        Err(crate::engine::snapshot_store::StoreError::AlreadyExists(_)) => {}
+        Err(err) => return Err(err.into()),
     }
-    let out = git_text(
-        repo,
-        &[
-            "-c",
-            "user.name=GitPulse",
-            "-c",
-            "user.email=gitpulse@local",
-            "-c",
-            "commit.gpgsign=false",
-            "stash",
-            "create",
-            "gitpulse-op-snapshot",
-        ],
-    )?;
-    let oid = out.trim();
-    if oid.is_empty() {
-        return Ok(None);
-    }
-    validate_oid(oid)?;
-    Ok(Some(oid.to_string()))
+    validate_oid(&digest)?;
+    Ok(Some(digest))
 }
 
 fn list_in(repo: &Path) -> Result<StashList, CommandError> {
@@ -1027,7 +1237,21 @@ mod tests {
                 .unwrap()
                 .expect("dirty working tree yields a stash-create commit");
             validate_oid(&oid).unwrap();
-            assert_eq!(git(path, &["cat-file", "-t", &oid]), "commit");
+            let store = crate::engine::snapshot_store::SnapshotStore::open(path)
+                .expect("open encrypted snapshot store");
+            assert!(
+                store
+                    .read("stashes", &oid)
+                    .expect("read encrypted stash")
+                    .is_some(),
+                "stash_create must store encrypted payload in SnapshotStore"
+            );
+            assert!(
+                !crate::engine::git_cli::git_captured(path, &["cat-file", "-e", &oid])
+                    .unwrap()
+                    .success,
+                "stash_create must not write plaintext objects to .git/objects"
+            );
             assert_eq!(
                 std::fs::read_to_string(path.join("a.txt")).unwrap(),
                 "dirty tracked edit\n",

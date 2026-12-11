@@ -6926,6 +6926,7 @@ dependencies = [
  "async-channel",
  "base64 0.23.1",
  "block2",
+ "chacha20poly1305",
  "dc-glob",
  "dc-redact",
  "dc-regress",
