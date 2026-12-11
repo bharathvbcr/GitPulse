@@ -6894,6 +6894,27 @@ fn loggable_caller(caller: &str) -> &str {
     }
 }
 
+/// Records a refused terminal teardown attempt in the session lifecycle ledger
+/// using sanitized session and caller identifiers.
+pub(crate) fn record_teardown_refused(
+    state: &TerminalSessions,
+    session_id: Option<&str>,
+    caller: Option<&str>,
+    reason: &str,
+) {
+    let who = session_id.map_or("none", loggable_id);
+    let caller_text = caller.map_or("none", loggable_caller);
+    state.session_ledger().record_lifecycle(
+        "teardown_refused",
+        serde_json::json!({
+            "session_id": who,
+            "origin": KillOrigin::AgentClose,
+            "caller": caller_text,
+            "reason": reason,
+        }),
+    );
+}
+
 /// [`kill_session`] naming who asked: `caller` is the agent session (or
 /// external caller) behind an agent close, recorded beside the origin.
 pub fn kill_session_as(
@@ -6936,6 +6957,37 @@ pub fn kill_session_as(
             }),
         );
         return Ok(KillOutcome::SkippedProtected);
+    }
+    if origin == KillOrigin::AgentClose {
+        let has_parent = state
+            .orchestration
+            .listing_meta(session_id)
+            .and_then(|(parent, _, _)| parent)
+            .or_else(|| {
+                list_sessions(state)
+                    .ok()
+                    .and_then(|listed| listed.into_iter().find(|s| s.id == session_id))
+                    .and_then(|s| s.parent_session_id)
+            })
+            .is_some();
+        if !has_parent {
+            log::warn!(
+                target: "terminal",
+                "terminal close refused, session has no parent lineage: session={who} origin={origin} caller={caller_text} launcher={launcher} repo={repo}"
+            );
+            ledger.record_lifecycle(
+                "teardown_refused",
+                serde_json::json!({
+                    "session_id": who,
+                    "origin": origin,
+                    "caller": caller_text,
+                    "launcher": launcher,
+                    "repo": repo,
+                    "reason": "no_parent_lineage",
+                }),
+            );
+            return Err(crate::terminal::orchestrate::LINEAGE_REFUSAL.to_string());
+        }
     }
     log::info!(
         target: "terminal",

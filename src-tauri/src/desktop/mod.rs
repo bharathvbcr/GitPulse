@@ -771,44 +771,13 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
         }));
     }
 
-    if matches!(
-        peer_id.as_str(),
-        "teardown:terminal" | "teardown:terminal:force"
-    ) {
-        let target_sid = task_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or("terminal teardown requires terminal_session_id")?;
-        let force_busy = peer_id.ends_with(":force");
-        let terminals = app
-            .try_state::<crate::terminal::TerminalSessions>()
-            .ok_or("terminal sessions state is unavailable")?;
-        let ui = crate::terminal::orchestrate::AppOrchestrateUiSink::new(app.clone());
-        return crate::terminal::orchestrate::close_repo_session(
-            terminals.inner(),
-            &ui,
-            repo,
-            target_sid,
-            branch.as_deref(),
-            force_busy,
-        );
-    }
-
-    if peer_id.starts_with("teardown:idle") {
-        let force_busy = peer_id.contains(":force");
-        let dry_run = peer_id.contains(":dry");
-        let terminals = app
-            .try_state::<crate::terminal::TerminalSessions>()
-            .ok_or("terminal sessions state is unavailable")?;
-        let ui = crate::terminal::orchestrate::AppOrchestrateUiSink::new(app.clone());
-        return crate::terminal::orchestrate::teardown_idle_repo_sessions(
-            terminals.inner(),
-            &ui,
-            repo,
-            branch.as_deref(),
-            force_busy,
-            dry_run,
+    if peer_id == "teardown:terminal"
+        || peer_id.starts_with("teardown:terminal:")
+        || peer_id.starts_with("teardown:idle")
+    {
+        return Err(
+            "unauthenticated AgentDeliver terminal teardown is no longer supported; use authenticated TerminalOrchestrate"
+                .to_string(),
         );
     }
 

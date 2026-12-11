@@ -494,6 +494,12 @@ pub(crate) fn reach_desktop_teardown(
     target_id: Option<&str>,
     caller_session_id: Option<&str>,
 ) -> Option<Result<Value, String>> {
+    if op != "teardown:managed" {
+        return Some(Err(
+            "unauthenticated desktop terminal teardown is disabled; route terminal closes through authenticated TerminalOrchestrate"
+                .to_string(),
+        ));
+    }
     reach_desktop_agent_deliver(
         repo_root,
         op,

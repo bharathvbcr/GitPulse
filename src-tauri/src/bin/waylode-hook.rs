@@ -1190,6 +1190,7 @@ fn call_repo_path(call: &waylode_lib::terminal::orchestrate::OrchestrateCall) ->
         | OrchestrateCall::Read { repo_path, .. }
         | OrchestrateCall::Send { repo_path, .. }
         | OrchestrateCall::Close { repo_path, .. }
+        | OrchestrateCall::TeardownIdle { repo_path, .. }
         | OrchestrateCall::AdoptPool { repo_path, .. } => repo_path,
     }
 }

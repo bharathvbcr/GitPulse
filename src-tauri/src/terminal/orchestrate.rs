@@ -85,8 +85,8 @@ const SCREEN_SYNC_BUDGET: Duration = Duration::from_secs(2);
 const HEX_TOKEN_LEN: usize = 64;
 const FULL_TOKEN_LEN: usize = SESSION_TOKEN_PREFIX.len() + HEX_TOKEN_LEN;
 
-const CREDENTIAL_REFUSAL: &str = "invalid or expired terminal session credentials";
-const LINEAGE_REFUSAL: &str = "child terminal session is not owned by this caller";
+pub(crate) const CREDENTIAL_REFUSAL: &str = "invalid or expired terminal session credentials";
+pub(crate) const LINEAGE_REFUSAL: &str = "child terminal session is not owned by this caller";
 const MAX_RECORDED_BLOCKS: usize = 16;
 const MAX_BLOCK_CMD_BYTES: usize = 4 * 1024;
 const MAX_BLOCK_RAW_BYTES: usize = MAX_READ_BYTES * 2;
@@ -423,16 +423,16 @@ impl<R: tauri::Runtime> OrchestrateUiSink for AppOrchestrateUiSink<R> {
 
 /// Headless [`OrchestrateUiSink`] used when MCP calls `orchestrate` without a
 /// running desktop GUI (backed directly by `waylode-ptyd`).
-#[cfg(all(target_os = "macos", not(test)))]
+#[cfg(any(target_os = "macos", test))]
 pub(crate) struct HeadlessOrchestrateUiSink;
 
-#[cfg(all(target_os = "macos", not(test)))]
+#[cfg(any(target_os = "macos", test))]
 struct HeadlessSessionEvents {
     orchestration: Arc<OrchestrationRegistry>,
     session_ledger: Arc<crate::terminal::session_ledger::SessionLedger>,
 }
 
-#[cfg(all(target_os = "macos", not(test)))]
+#[cfg(any(target_os = "macos", test))]
 impl SessionEvents for HeadlessSessionEvents {
     fn loss(&self, _payload: crate::terminal::TerminalLossPayload) {}
 
@@ -458,7 +458,7 @@ impl SessionEvents for HeadlessSessionEvents {
     }
 }
 
-#[cfg(all(target_os = "macos", not(test)))]
+#[cfg(any(target_os = "macos", test))]
 impl OrchestrateUiSink for HeadlessOrchestrateUiSink {
     fn child_spawned(&self, _payload: TerminalChildSpawnedPayload) {}
 
@@ -2356,6 +2356,19 @@ pub enum OrchestrateCall {
         external_caller_id: Option<String>,
         child_session_id: String,
     },
+    TeardownIdle {
+        repo_path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller_session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller_token: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        external_caller_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        force_busy: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dry_run: Option<bool>,
+    },
     AdoptPool {
         repo_path: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2549,10 +2562,7 @@ impl OrchestrateCall {
                 return Err("orchestrate repo_path must be an absolute path".into());
             }
             if sid.is_some() != tok.is_some() {
-                return Err(
-                    "orchestrate caller_session_id and caller_token must be provided together"
-                        .into(),
-                );
+                return Err(CREDENTIAL_REFUSAL.into());
             }
             if let (Some(sid), Some(tok)) = (sid, tok) {
                 if sid.is_empty() || sid.len() > 64 || sid.chars().any(char::is_control) {
@@ -2908,6 +2918,18 @@ impl OrchestrateCall {
                 )?;
                 check_child(child_session_id)
             }
+            Self::TeardownIdle {
+                repo_path,
+                caller_session_id,
+                caller_token,
+                external_caller_id,
+                ..
+            } => check_common(
+                repo_path,
+                caller_session_id.as_deref(),
+                caller_token.as_deref(),
+                external_caller_id.as_deref(),
+            ),
             Self::AdoptPool {
                 repo_path,
                 caller_session_id,
@@ -3223,13 +3245,23 @@ fn authorize_readable_session<'a>(
     let Some(record) = inner.sessions.get(target_session_id) else {
         return Err(LINEAGE_REFUSAL.to_string());
     };
-    if !same_repo_family(&record.repo_path, canonical_repo) {
-        return Err(LINEAGE_REFUSAL.to_string());
-    }
     if record.parent_session_id.as_deref() == Some(caller_key) {
+        if !same_repo_family(&record.repo_path, canonical_repo) {
+            return Err(LINEAGE_REFUSAL.to_string());
+        }
         return Ok((record, true));
     }
-    if allow_repo_shells && record.parent_session_id.is_none() && record.launcher == "shell" {
+    let caller_worktree = inner
+        .sessions
+        .get(caller_key)
+        .map(|r| r.repo_path.as_str())
+        .unwrap_or(canonical_repo);
+    if allow_repo_shells
+        && record.parent_session_id.is_none()
+        && record.launcher == "shell"
+        && record.repo_path == canonical_repo
+        && record.repo_path == caller_worktree
+    {
         return Ok((record, false));
     }
     Err(LINEAGE_REFUSAL.to_string())
@@ -4831,175 +4863,6 @@ fn close_child_internal(
     Ok(already_ended)
 }
 
-/// Closes a terminal session in the same trusted Git repository family during
-/// wrap-up (`waylode_terminal_close(allow_repo_session: true)` or
-/// `waylode_session_teardown`). Never closes the caller itself, respects
-/// protected sessions (`KillOutcome::SkippedProtected`), and refuses busy
-/// non-child sessions unless `force_busy` is `true`.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(crate) fn close_repo_session(
-    state: &TerminalSessions,
-    ui: &dyn OrchestrateUiSink,
-    repo_path: &str,
-    target_session_id: &str,
-    caller_session_id: Option<&str>,
-    force_busy: bool,
-) -> Result<Value, String> {
-    let repo_buf = canonical_trusted_repo(repo_path)?;
-    let canonical_repo = repo_buf.to_string_lossy().into_owned();
-    if !is_session_id(target_session_id) {
-        return Err("target terminal session id is invalid".into());
-    }
-    if caller_session_id == Some(target_session_id) {
-        return Err("refusing to close the caller's own terminal session".into());
-    }
-    let (already_ended, is_busy, parent_key, session_repo) = {
-        let inner = state.orchestration.lock();
-        let Some(rec) = inner.sessions.get(target_session_id) else {
-            return Err("terminal session not found in this repository".into());
-        };
-        if !same_repo_family(&rec.repo_path, &canonical_repo) {
-            return Err("terminal session does not belong to this repository".into());
-        }
-        let tel = rec
-            .telemetry
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let ended = rec.ended || tel.ended;
-        let owned =
-            caller_session_id.is_some() && rec.parent_session_id.as_deref() == caller_session_id;
-        let busy = !ended && !owned && tel.command_running;
-        (
-            ended,
-            busy,
-            rec.parent_session_id
-                .clone()
-                .unwrap_or_else(|| caller_session_id.unwrap_or("teardown").to_owned()),
-            rec.repo_path.clone(),
-        )
-    };
-    if is_busy && !force_busy {
-        return Err(format!(
-            "terminal session {target_session_id} has a command currently running; pass force_busy: true to terminate it anyway"
-        ));
-    }
-    if !already_ended {
-        let actor = caller_session_id.unwrap_or("teardown");
-        match crate::terminal::kill_session_as(
-            state,
-            target_session_id,
-            KillOrigin::AgentClose,
-            Some(actor),
-        )? {
-            KillOutcome::Killed => {}
-            KillOutcome::SkippedProtected => {
-                return Err(crate::terminal::lifecycle::skipped_protected_message(
-                    target_session_id,
-                    KillOrigin::AgentClose,
-                ));
-            }
-        }
-        state.orchestration.mark_ended(target_session_id, None);
-    }
-    ui.child_closed(TerminalChildClosedPayload {
-        id: target_session_id.to_owned(),
-        parent_session_id: parent_key,
-        repo_path: session_repo,
-    });
-    Ok(json!({
-        "ok": true,
-        "child_session_id": target_session_id,
-        "already_ended": already_ended,
-        "allow_repo_session": true,
-    }))
-}
-
-/// Closes idle or ended non-protected terminal sessions in the same trusted Git
-/// repository family (never closing `caller_session_id` itself). Used by
-/// `waylode_session_teardown(mode: "idle_repo_sessions")`.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(crate) fn teardown_idle_repo_sessions(
-    state: &TerminalSessions,
-    ui: &dyn OrchestrateUiSink,
-    repo_path: &str,
-    caller_session_id: Option<&str>,
-    force_busy: bool,
-    dry_run: bool,
-) -> Result<Value, String> {
-    let repo_buf = canonical_trusted_repo(repo_path)?;
-    let canonical_repo = repo_buf.to_string_lossy().into_owned();
-    let candidates: Vec<(String, bool, bool, String, String)> = {
-        let inner = state.orchestration.lock();
-        inner
-            .sessions
-            .iter()
-            .filter_map(|(id, rec)| {
-                if !same_repo_family(&rec.repo_path, &canonical_repo) {
-                    return None;
-                }
-                let tel = rec
-                    .telemetry
-                    .0
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let ended = rec.ended || tel.ended;
-                let busy = !ended && tel.command_running;
-                let parent = rec
-                    .parent_session_id
-                    .clone()
-                    .unwrap_or_else(|| caller_session_id.unwrap_or("teardown").to_owned());
-                Some((id.clone(), ended, busy, parent, rec.repo_path.clone()))
-            })
-            .collect()
-    };
-    let mut closed = Vec::new();
-    let mut skipped = Vec::new();
-    let actor = caller_session_id.unwrap_or("teardown");
-    for (id, ended, busy, parent, session_repo) in candidates {
-        if caller_session_id == Some(id.as_str()) {
-            skipped.push(json!({ "session_id": id, "reason": "caller_self" }));
-            continue;
-        }
-        if busy && !force_busy {
-            skipped.push(json!({ "session_id": id, "reason": "command_running" }));
-            continue;
-        }
-        if dry_run {
-            closed.push(id);
-            continue;
-        }
-        if !ended {
-            match crate::terminal::kill_session_as(state, &id, KillOrigin::AgentClose, Some(actor))
-            {
-                Ok(KillOutcome::Killed) => {
-                    state.orchestration.mark_ended(&id, None);
-                }
-                Ok(KillOutcome::SkippedProtected) => {
-                    skipped.push(json!({ "session_id": id, "reason": "protected" }));
-                    continue;
-                }
-                Err(err) => {
-                    skipped.push(json!({ "session_id": id, "reason": err }));
-                    continue;
-                }
-            }
-        }
-        ui.child_closed(TerminalChildClosedPayload {
-            id: id.clone(),
-            parent_session_id: parent,
-            repo_path: session_repo,
-        });
-        closed.push(id);
-    }
-    Ok(json!({
-        "ok": true,
-        "dry_run": dry_run,
-        "closed_terminals": closed,
-        "skipped_terminals": skipped,
-    }))
-}
-
 /// Executes one [`OrchestrateCall`] against `state` under Option A lineage
 /// rules (with optional external MCP/hook callers and opt-in user shell reads).
 pub fn execute(
@@ -5394,18 +5257,23 @@ pub(crate) fn execute_with_shell_reads(
 
             let mut children: Vec<(bool, String, Value)> = {
                 let inner = state.orchestration.lock();
+                let caller_worktree = inner
+                    .sessions
+                    .get(caller.parent_key())
+                    .map(|r| r.repo_path.as_str())
+                    .unwrap_or(canonical_repo.as_str());
                 inner
                     .sessions
                     .iter()
                     .filter_map(|(cid, rec)| {
-                        if !same_repo_family(&rec.repo_path, &canonical_repo) {
-                            return None;
-                        }
-                        let owned = rec.parent_session_id.as_deref() == Some(caller.parent_key());
+                        let owned = rec.parent_session_id.as_deref() == Some(caller.parent_key())
+                            && same_repo_family(&rec.repo_path, &canonical_repo);
                         let readable_user_shell = want_shells
                             && rec.parent_session_id.is_none()
                             && rec.launcher == "shell"
-                            && cid != caller.parent_key();
+                            && cid != caller.parent_key()
+                            && rec.repo_path == canonical_repo
+                            && rec.repo_path == caller_worktree;
                         if !owned && !readable_user_shell {
                             return None;
                         }
@@ -5910,36 +5778,232 @@ pub(crate) fn execute_with_shell_reads(
         } => {
             let repo_buf = canonical_trusted_repo(&repo_path)?;
             let canonical_repo = repo_buf.to_string_lossy().into_owned();
-            let caller = authorize_caller(
+            let raw_caller = caller_session_id
+                .as_deref()
+                .or(external_caller_id.as_deref());
+            let caller = match authorize_caller(
                 &state.orchestration,
                 caller_session_id.as_deref(),
                 caller_token.as_deref(),
                 external_caller_id.as_deref(),
                 &canonical_repo,
-            )?;
+            ) {
+                Ok(c) => c,
+                Err(err) => {
+                    crate::terminal::record_teardown_refused(
+                        state,
+                        Some(&child_session_id),
+                        raw_caller,
+                        "credential_refusal",
+                    );
+                    return Err(err);
+                }
+            };
             let resolved_id = {
                 let inner = state.orchestration.lock();
-                resolve_child_target(
+                match resolve_child_target(
                     &inner,
                     caller.parent_key(),
                     &child_session_id,
                     &canonical_repo,
-                )?
+                ) {
+                    Ok(id) => id,
+                    Err(err) => {
+                        crate::terminal::record_teardown_refused(
+                            state,
+                            Some(&child_session_id),
+                            Some(caller.parent_key()),
+                            "lineage_refusal",
+                        );
+                        return Err(err);
+                    }
+                }
             };
 
-            let already_ended = close_child_internal(
+            let already_ended = match close_child_internal(
                 state,
                 ui,
                 caller.parent_key(),
                 &resolved_id,
                 &canonical_repo,
                 KillOrigin::AgentClose,
-            )?;
+            ) {
+                Ok(ended) => ended,
+                Err(err) => {
+                    if err == LINEAGE_REFUSAL {
+                        crate::terminal::record_teardown_refused(
+                            state,
+                            Some(&resolved_id),
+                            Some(caller.parent_key()),
+                            "lineage_refusal",
+                        );
+                    }
+                    return Err(err);
+                }
+            };
 
             Ok(json!({
                 "ok": true,
                 "child_session_id": resolved_id,
                 "already_ended": already_ended,
+            }))
+        }
+
+        OrchestrateCall::TeardownIdle {
+            repo_path,
+            caller_session_id,
+            caller_token,
+            external_caller_id,
+            force_busy,
+            dry_run,
+        } => {
+            let repo_buf = canonical_trusted_repo(&repo_path)?;
+            let canonical_repo = repo_buf.to_string_lossy().into_owned();
+            let raw_caller = caller_session_id
+                .as_deref()
+                .or(external_caller_id.as_deref());
+            let caller = match authorize_caller(
+                &state.orchestration,
+                caller_session_id.as_deref(),
+                caller_token.as_deref(),
+                external_caller_id.as_deref(),
+                &canonical_repo,
+            ) {
+                Ok(c) => c,
+                Err(err) => {
+                    crate::terminal::record_teardown_refused(
+                        state,
+                        None,
+                        raw_caller,
+                        "credential_refusal",
+                    );
+                    return Err(err);
+                }
+            };
+            let force_busy = force_busy.unwrap_or(false);
+            let dry_run = dry_run.unwrap_or(false);
+            let caller_key = caller.parent_key().to_owned();
+
+            struct TeardownCandidate {
+                id: String,
+                ended: bool,
+                busy: bool,
+                parent_session_id: Option<String>,
+                repo_path: String,
+            }
+
+            let (caller_worktree_root, mut candidates): (String, Vec<TeardownCandidate>) = {
+                let inner = state.orchestration.lock();
+                let caller_root = inner
+                    .sessions
+                    .get(&caller_key)
+                    .map(|r| r.repo_path.clone())
+                    .unwrap_or_else(|| canonical_repo.clone());
+                let list = inner
+                    .sessions
+                    .iter()
+                    .filter_map(|(id, rec)| {
+                        if !same_repo_family(&rec.repo_path, &canonical_repo) {
+                            return None;
+                        }
+                        let tel = rec
+                            .telemetry
+                            .0
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let ended = rec.ended || tel.ended;
+                        let busy = !ended && tel.command_running;
+                        Some(TeardownCandidate {
+                            id: id.clone(),
+                            ended,
+                            busy,
+                            parent_session_id: rec.parent_session_id.clone(),
+                            repo_path: rec.repo_path.clone(),
+                        })
+                    })
+                    .collect();
+                (caller_root, list)
+            };
+            candidates.sort_by(|a, b| a.id.cmp(&b.id));
+
+            let mut closed = Vec::new();
+            let mut skipped = Vec::new();
+            for cand in candidates {
+                if cand.id == caller_key {
+                    skipped.push(json!({ "session_id": cand.id, "reason": "caller_self" }));
+                    continue;
+                }
+                if cand.parent_session_id.is_none() {
+                    crate::terminal::record_teardown_refused(
+                        state,
+                        Some(&cand.id),
+                        Some(&caller_key),
+                        "human_session",
+                    );
+                    skipped.push(json!({ "session_id": cand.id, "reason": "human_session" }));
+                    continue;
+                }
+                if cand.parent_session_id.as_deref() != Some(caller_key.as_str()) {
+                    crate::terminal::record_teardown_refused(
+                        state,
+                        Some(&cand.id),
+                        Some(&caller_key),
+                        "not_owned",
+                    );
+                    skipped.push(json!({ "session_id": cand.id, "reason": "not_owned" }));
+                    continue;
+                }
+                if cand.repo_path != caller_worktree_root || cand.repo_path != canonical_repo {
+                    crate::terminal::record_teardown_refused(
+                        state,
+                        Some(&cand.id),
+                        Some(&caller_key),
+                        "other_worktree",
+                    );
+                    skipped.push(json!({ "session_id": cand.id, "reason": "other_worktree" }));
+                    continue;
+                }
+                if cand.busy && !force_busy {
+                    skipped.push(json!({ "session_id": cand.id, "reason": "command_running" }));
+                    continue;
+                }
+                if dry_run {
+                    closed.push(cand.id);
+                    continue;
+                }
+                if !cand.ended {
+                    match crate::terminal::kill_session_as(
+                        state,
+                        &cand.id,
+                        KillOrigin::AgentClose,
+                        Some(&caller_key),
+                    ) {
+                        Ok(KillOutcome::Killed) => {
+                            state.orchestration.mark_ended(&cand.id, None);
+                        }
+                        Ok(KillOutcome::SkippedProtected) => {
+                            skipped.push(json!({ "session_id": cand.id, "reason": "protected" }));
+                            continue;
+                        }
+                        Err(err) => {
+                            skipped.push(json!({ "session_id": cand.id, "reason": err }));
+                            continue;
+                        }
+                    }
+                }
+                ui.child_closed(TerminalChildClosedPayload {
+                    id: cand.id.clone(),
+                    parent_session_id: caller_key.clone(),
+                    repo_path: cand.repo_path,
+                });
+                closed.push(cand.id);
+            }
+
+            Ok(json!({
+                "ok": true,
+                "dry_run": dry_run,
+                "closed_terminals": closed,
+                "skipped_terminals": skipped,
             }))
         }
 
@@ -10349,5 +10413,487 @@ pub(crate) mod tests {
             sandbox_flags, 1,
             "codex must not receive duplicate --sandbox flags: {final_args:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn teardown_idle_enforces_auth_lineage_worktree_and_busy_guards() {
+        let (_trusted, repo) = init_trusted_repo();
+        let repo_path = Path::new(&repo);
+        crate::engine::git_cli::git_text(repo_path, &["add", "."]).expect("git add");
+        crate::engine::git_cli::git_text(
+            repo_path,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "init",
+            ],
+        )
+        .expect("git commit");
+        let sibling_parent = tempfile::tempdir().unwrap();
+        let sibling_wt = sibling_parent.path().join("sibling-wt");
+        crate::engine::git_cli::git_text(
+            repo_path,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat/teardown-sibling",
+                sibling_wt.to_str().unwrap(),
+            ],
+        )
+        .expect("create sibling worktree");
+        let sibling_canon = std::fs::canonicalize(&sibling_wt).unwrap();
+        let ledger_dir = tempfile::tempdir().unwrap();
+        let ledger = Arc::new(crate::terminal::session_ledger::SessionLedger::open(
+            ledger_dir
+                .path()
+                .join(crate::terminal::session_ledger::SESSION_LEDGER_FILE),
+        ));
+        let state = TerminalSessions::with_ledger(ledger);
+        let ui = TestUiSink::default();
+
+        let caller_id = "term-92001-1";
+        let caller_token = state
+            .orchestration
+            .register_test_parent(caller_id, repo_path);
+        let other_parent = "term-92001-2";
+        let _other_token = state
+            .orchestration
+            .register_test_parent(other_parent, repo_path);
+
+        let reg_child = |id: &str, parent: &str, wt: &Path, busy: bool| {
+            let tok = mint_session_token().unwrap();
+            let tel = crate::terminal::new_shared_telemetry();
+            tel.0.lock().unwrap().command_running = busy;
+            state
+                .orchestration
+                .register_session(
+                    id,
+                    &tok,
+                    wt,
+                    wt,
+                    "shell",
+                    24,
+                    80,
+                    tel,
+                    Some(ChildSpawnMeta {
+                        parent_session_id: parent.into(),
+                        launcher: "shell".into(),
+                        title: None,
+                        name: None,
+                        labels: BTreeMap::new(),
+                        outlive_parent: false,
+                        pool_id: None,
+                        pool_token_hash: None,
+                    }),
+                )
+                .unwrap();
+        };
+
+        let owned_idle = "term-92001-10";
+        let owned_busy = "term-92001-11";
+        let owned_sibling = "term-92001-12";
+        let other_child = "term-92001-13";
+        let human_shell = "term-92001-14";
+
+        reg_child(owned_idle, caller_id, repo_path, false);
+        reg_child(owned_busy, caller_id, repo_path, true);
+        reg_child(owned_sibling, caller_id, &sibling_canon, false);
+        reg_child(other_child, other_parent, repo_path, false);
+
+        let human_tok = mint_session_token().unwrap();
+        state
+            .orchestration
+            .register_session(
+                human_shell,
+                &human_tok,
+                repo_path,
+                repo_path,
+                "shell",
+                24,
+                80,
+                crate::terminal::new_shared_telemetry(),
+                None,
+            )
+            .unwrap();
+
+        // Invalid token must fail with CREDENTIAL_REFUSAL and log teardown_refused.
+        let bad_auth = execute(
+            &state,
+            &ui,
+            OrchestrateCall::TeardownIdle {
+                repo_path: repo.clone(),
+                caller_session_id: Some(caller_id.into()),
+                caller_token: Some(
+                    "gpst_0000000000000000000000000000000000000000000000000000000000000000".into(),
+                ),
+                external_caller_id: None,
+                force_busy: Some(true),
+                dry_run: Some(false),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(bad_auth, CREDENTIAL_REFUSAL);
+
+        // Missing token must fail with CREDENTIAL_REFUSAL.
+        let missing_tok = execute(
+            &state,
+            &ui,
+            OrchestrateCall::TeardownIdle {
+                repo_path: repo.clone(),
+                caller_session_id: Some(caller_id.into()),
+                caller_token: None,
+                external_caller_id: None,
+                force_busy: Some(false),
+                dry_run: Some(false),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(missing_tok, CREDENTIAL_REFUSAL);
+
+        // Authenticated TeardownIdle with force_busy=false closes ONLY owned_idle in caller worktree.
+        let res = execute(
+            &state,
+            &ui,
+            OrchestrateCall::TeardownIdle {
+                repo_path: repo.clone(),
+                caller_session_id: Some(caller_id.into()),
+                caller_token: Some(caller_token.clone()),
+                external_caller_id: None,
+                force_busy: Some(false),
+                dry_run: Some(false),
+            },
+        )
+        .expect("teardown idle");
+        assert_eq!(res["closed_terminals"], json!([owned_idle]));
+        let skipped = res["skipped_terminals"].as_array().unwrap();
+        let reason_for = |sid: &str| {
+            skipped
+                .iter()
+                .find(|e| e["session_id"] == sid)
+                .and_then(|e| e["reason"].as_str())
+                .map(str::to_string)
+        };
+        assert_eq!(reason_for(caller_id).as_deref(), Some("caller_self"));
+        assert_eq!(reason_for(human_shell).as_deref(), Some("human_session"));
+        assert_eq!(reason_for(other_child).as_deref(), Some("not_owned"));
+        assert_eq!(reason_for(owned_sibling).as_deref(), Some("other_worktree"));
+        assert_eq!(reason_for(owned_busy).as_deref(), Some("command_running"));
+
+        // Verify lifecycle ledger recorded sanitized teardown_refused events.
+        let ledger_lines = state.session_ledger().lifecycle_lines();
+        assert!(
+            ledger_lines
+                .iter()
+                .any(|l| l.contains("\"event\":\"teardown_refused\"")
+                    && l.contains("\"reason\":\"credential_refusal\"")),
+            "expected credential_refusal in ledger: {ledger_lines:?}"
+        );
+        assert!(
+            ledger_lines
+                .iter()
+                .any(|l| l.contains("\"event\":\"teardown_refused\"")
+                    && l.contains("\"reason\":\"human_session\"")),
+            "expected human_session refusal in ledger: {ledger_lines:?}"
+        );
+
+        // With force_busy=true, owned_busy is closed while human/other/sibling remain untouched.
+        let forced = execute(
+            &state,
+            &ui,
+            OrchestrateCall::TeardownIdle {
+                repo_path: repo,
+                caller_session_id: Some(caller_id.into()),
+                caller_token: Some(caller_token),
+                external_caller_id: None,
+                force_busy: Some(true),
+                dry_run: Some(false),
+            },
+        )
+        .expect("teardown idle force_busy");
+        let closed_forced: Vec<&str> = forced["closed_terminals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(closed_forced.contains(&owned_busy), "{forced}");
+        assert!(!closed_forced.contains(&human_shell), "{forced}");
+        assert!(!closed_forced.contains(&other_child), "{forced}");
+        assert!(!closed_forced.contains(&owned_sibling), "{forced}");
+
+        // Non-owned sessions are still not marked ended.
+        let inner = state.orchestration.lock();
+        assert!(!inner.sessions.get(human_shell).unwrap().ended);
+        assert!(!inner.sessions.get(other_child).unwrap().ended);
+        assert!(!inner.sessions.get(owned_sibling).unwrap().ended);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_close_never_kills_unprotected_human_session() {
+        let (_trusted, repo) = init_trusted_repo();
+        let ledger_dir = tempfile::tempdir().unwrap();
+        let ledger = Arc::new(crate::terminal::session_ledger::SessionLedger::open(
+            ledger_dir
+                .path()
+                .join(crate::terminal::session_ledger::SESSION_LEDGER_FILE),
+        ));
+        let state = TerminalSessions::with_ledger(ledger);
+        let human = spawn_at_with_isolation(
+            &state,
+            Place::Repo {
+                repo_path: repo.clone(),
+                start_dir: None,
+            },
+            24,
+            80,
+            None,
+            None,
+            None,
+            discard_sink(),
+            Arc::new(RecordingEvents),
+            None,
+            None,
+            crate::terminal::session_ledger::SpawnHints::default(),
+            None,
+        )
+        .expect("spawn human shell");
+
+        // Even with protected=false (the default), KillOrigin::AgentClose must refuse.
+        let err = crate::terminal::kill_session_as(
+            &state,
+            &human.id,
+            KillOrigin::AgentClose,
+            Some("term-92002-1"),
+        )
+        .unwrap_err();
+        assert_eq!(err, LINEAGE_REFUSAL);
+        let listed = crate::terminal::list_sessions(&state).unwrap();
+        assert!(
+            listed.iter().any(|s| s.id == human.id && !s.ending),
+            "human session must remain alive after refused AgentClose"
+        );
+        let ledger_lines = state.session_ledger().lifecycle_lines();
+        assert!(
+            ledger_lines
+                .iter()
+                .any(|l| l.contains("\"event\":\"teardown_refused\"")
+                    && l.contains("\"reason\":\"no_parent_lineage\"")
+                    && l.contains(&human.id)),
+            "expected no_parent_lineage in ledger: {ledger_lines:?}"
+        );
+
+        let _ = crate::terminal::kill_session(&state, &human.id, KillOrigin::TabClose);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn allow_agent_shell_reads_scopes_human_shells_to_caller_worktree() {
+        let (_trusted, repo) = init_trusted_repo();
+        let repo_path = Path::new(&repo);
+        crate::engine::git_cli::git_text(repo_path, &["add", "."]).expect("git add");
+        crate::engine::git_cli::git_text(
+            repo_path,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "init",
+            ],
+        )
+        .expect("git commit");
+        let sibling_parent = tempfile::tempdir().unwrap();
+        let sibling_wt = sibling_parent.path().join("sibling-read-wt");
+        crate::engine::git_cli::git_text(
+            repo_path,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat/shell-read-sibling",
+                sibling_wt.to_str().unwrap(),
+            ],
+        )
+        .expect("create sibling worktree");
+        let sibling_canon = std::fs::canonicalize(&sibling_wt).unwrap();
+        let sibling_str = sibling_canon.to_string_lossy().into_owned();
+        crate::test_support::trust_repo(&sibling_canon);
+
+        let state = TerminalSessions::default();
+        let ui = TestUiSink::default();
+
+        let caller_id = "term-92003-1";
+        let caller_token = state
+            .orchestration
+            .register_test_parent(caller_id, repo_path);
+
+        let local_human = "term-92003-2";
+        let sibling_human = "term-92003-3";
+        for (sid, wt, marker) in [
+            (local_human, repo_path, b"LOCAL_WORKTREE_SHELL\r\n" as &[u8]),
+            (
+                sibling_human,
+                sibling_canon.as_path(),
+                b"SIBLING_WORKTREE_SHELL\r\n",
+            ),
+        ] {
+            let tok = mint_session_token().unwrap();
+            state
+                .orchestration
+                .register_session(
+                    sid,
+                    &tok,
+                    wt,
+                    wt,
+                    "shell",
+                    24,
+                    80,
+                    crate::terminal::new_shared_telemetry(),
+                    None,
+                )
+                .unwrap();
+            state.orchestration.observe_output(sid, marker);
+        }
+
+        // List with allow_repo_shells=true returns only the caller's worktree human shell.
+        let list = execute_with_shell_reads(
+            &state,
+            &ui,
+            OrchestrateCall::List {
+                repo_path: repo.clone(),
+                caller_session_id: Some(caller_id.into()),
+                caller_token: Some(caller_token.clone()),
+                external_caller_id: None,
+                include_repo_shells: Some(true),
+                label: None,
+            },
+            true,
+        )
+        .expect("list local worktree");
+        let ids: Vec<&str> = list["children"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["child_session_id"].as_str())
+            .collect();
+        assert_eq!(ids, vec![local_human]);
+
+        // Read & Wait succeed on local human shell.
+        let local_read = execute_with_shell_reads(
+            &state,
+            &ui,
+            OrchestrateCall::Read {
+                repo_path: repo.clone(),
+                caller_session_id: Some(caller_id.into()),
+                caller_token: Some(caller_token.clone()),
+                external_caller_id: None,
+                child_session_id: local_human.into(),
+                max_lines: Some(20),
+                offset_lines: None,
+                grep: None,
+                last_command_only: None,
+            },
+            true,
+        )
+        .expect("read local human shell");
+        assert!(local_read["text"]
+            .as_str()
+            .unwrap()
+            .contains("LOCAL_WORKTREE_SHELL"));
+
+        let local_wait = execute_with_shell_reads(
+            &state,
+            &ui,
+            OrchestrateCall::Wait {
+                repo_path: repo.clone(),
+                caller_session_id: Some(caller_id.into()),
+                caller_token: Some(caller_token.clone()),
+                external_caller_id: None,
+                child_session_id: Some(local_human.into()),
+                child_session_ids: None,
+                mode: None,
+                wait_for_ready: None,
+                quiesce_ms: None,
+                timeout_ms: Some(1_000),
+                pattern: Some("LOCAL_WORKTREE_SHELL".into()),
+                wait_for_idle: None,
+                since_seq: None,
+            },
+            true,
+        )
+        .expect("wait local human shell");
+        assert_eq!(local_wait["matched"], true);
+
+        // Read & Wait on sibling-worktree human shell must fail with LINEAGE_REFUSAL
+        // both when passing the caller's repo_path and when passing the sibling repo_path.
+        for target_repo in [&repo, &sibling_str] {
+            let read_err = execute_with_shell_reads(
+                &state,
+                &ui,
+                OrchestrateCall::Read {
+                    repo_path: target_repo.clone(),
+                    caller_session_id: Some(caller_id.into()),
+                    caller_token: Some(caller_token.clone()),
+                    external_caller_id: None,
+                    child_session_id: sibling_human.into(),
+                    max_lines: Some(20),
+                    offset_lines: None,
+                    grep: None,
+                    last_command_only: None,
+                },
+                true,
+            )
+            .unwrap_err();
+            assert_eq!(read_err, LINEAGE_REFUSAL);
+
+            let wait_err = execute_with_shell_reads(
+                &state,
+                &ui,
+                OrchestrateCall::Wait {
+                    repo_path: target_repo.clone(),
+                    caller_session_id: Some(caller_id.into()),
+                    caller_token: Some(caller_token.clone()),
+                    external_caller_id: None,
+                    child_session_id: Some(sibling_human.into()),
+                    child_session_ids: None,
+                    mode: None,
+                    wait_for_ready: None,
+                    quiesce_ms: None,
+                    timeout_ms: Some(500),
+                    pattern: Some("SIBLING_WORKTREE_SHELL".into()),
+                    wait_for_idle: None,
+                    since_seq: None,
+                },
+                true,
+            )
+            .unwrap_err();
+            assert_eq!(wait_err, LINEAGE_REFUSAL);
+        }
+
+        // List with sibling repo_path from primary-worktree caller also hides sibling human shell.
+        let list_sibling = execute_with_shell_reads(
+            &state,
+            &ui,
+            OrchestrateCall::List {
+                repo_path: sibling_str,
+                caller_session_id: Some(caller_id.into()),
+                caller_token: Some(caller_token),
+                external_caller_id: None,
+                include_repo_shells: Some(true),
+                label: None,
+            },
+            true,
+        )
+        .expect("list sibling repo_path");
+        assert_eq!(list_sibling["total"], 0, "{list_sibling}");
     }
 }
