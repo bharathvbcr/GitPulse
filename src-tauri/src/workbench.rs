@@ -45,6 +45,7 @@ mod receipts;
 mod reconcile;
 pub(crate) mod retention;
 pub mod review;
+pub(crate) mod runner_attempt;
 mod send_to_agent;
 pub(crate) mod store_probe;
 mod suggest;

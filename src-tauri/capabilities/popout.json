@@ -401,6 +401,7 @@
     "allow-cmd-runner-add",
     "allow-cmd-runner-probe",
     "allow-cmd-runner-remove",
+    "allow-cmd-runner-check-target",
     "allow-cmd-runner-start",
     "allow-cmd-runner-reconnect",
     "allow-cmd-runner-sessions",

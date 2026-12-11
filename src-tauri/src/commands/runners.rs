@@ -29,7 +29,7 @@ impl<R: tauri::Runtime> crate::runner::service::TabSpawner for TauriSpawner<R> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
             .ok_or_else(|| CommandError::plain("A runner tab opens once per call."))?;
-        crate::terminal::spawn_session_recorded(
+        let spawned = crate::terminal::spawn_session_recorded(
             &self.app,
             &self.state,
             &tab.repo_path,
@@ -48,7 +48,12 @@ impl<R: tauri::Runtime> crate::runner::service::TabSpawner for TauriSpawner<R> {
                 placement: Some(tab.placement.clone()),
                 ..Default::default()
             },
-        )
+        )?;
+        // Hand the session off detached so the terminal dock tab can take it
+        // over via `cmd_terminal_attach`, replay buffered output, and resize
+        // the PTY to the real tab dimensions without hitting "already shown".
+        let _ = crate::terminal::detach_session(&self.state, &spawned.id);
+        Ok(spawned)
     }
 }
 
@@ -185,12 +190,29 @@ pub async fn cmd_runner_remove(runner_id: String) -> Result<(), IpcError> {
     .await
 }
 
+/// Checks whether a task attempt may be prepared to run on `runner_id` and
+/// returns the runner's label if ready.
+#[tauri::command(async)]
+pub async fn cmd_runner_check_target(
+    runner_id: String,
+    launcher: String,
+    permission_mode: String,
+) -> Result<String, IpcError> {
+    off_thread(move || {
+        RunnerService::global()
+            .check_target(&runner_id, &launcher, &permission_mode)
+            .map_err(CommandError::from)
+    })
+    .await
+}
+
 /// Moves the repository's work to the runner and starts `launcher` in a terminal tab.
 #[allow(clippy::too_many_arguments)]
 #[tauri::command(async)]
 pub async fn cmd_runner_start<R: tauri::Runtime>(
     app: AppHandle<R>,
     state: State<'_, TerminalSessions>,
+    workbench: State<'_, crate::workbench::WorkbenchState>,
     repo_path: String,
     runner_id: String,
     launcher: String,
@@ -198,10 +220,22 @@ pub async fn cmd_runner_start<R: tauri::Runtime>(
     acknowledged: Option<bool>,
     prompt: Option<String>,
     signin_account: Option<String>,
+    attempt_id: Option<String>,
     rows: u16,
     cols: u16,
     on_output: OutputChannel,
 ) -> Result<RunnerStarted, IpcError> {
+    let attempt_link = attempt_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(|id| {
+            crate::workbench::runner_attempt::WorkbenchAttemptLink::new_with_app(
+                &app,
+                workbench.inner().clone(),
+                id,
+            )
+        });
     let spawner = TauriSpawner {
         app,
         state: state.inner().clone(),
@@ -210,6 +244,9 @@ pub async fn cmd_runner_start<R: tauri::Runtime>(
         output: std::sync::Mutex::new(Some(crate::terminal::OutputSink::channel(on_output))),
     };
     off_thread(move || {
+        let attempt = attempt_link
+            .as_ref()
+            .map(|link| link as &dyn crate::runner::service::AttemptLink);
         RunnerService::global()
             .start(
                 crate::runner::service::StartRequest {
@@ -219,7 +256,7 @@ pub async fn cmd_runner_start<R: tauri::Runtime>(
                     permission_mode: permission_mode.as_deref(),
                     acknowledged: acknowledged.unwrap_or(false),
                     prompt: prompt.as_deref(),
-                    attempt: None,
+                    attempt,
                     signin_account: signin_account.as_deref(),
                 },
                 &spawner,
@@ -484,6 +521,37 @@ mod runner_command_tests {
             refused.message.contains("[platform_unsupported]"),
             "{}",
             refused.message
+        );
+    }
+
+    #[test]
+    fn cmd_runner_check_target_refuses_unknown_runner_and_disallowed_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = stub_service(dir.path());
+        let _guard = RunnerService::override_global(&svc);
+
+        let mode_err = run(cmd_runner_check_target(
+            "r-000000000000".into(),
+            "claude".into(),
+            "bypass".into(),
+        ))
+        .expect_err("bypass mode must be refused on remote runners");
+        assert!(
+            mode_err.message.contains("[mode_not_allowed_remotely]"),
+            "{}",
+            mode_err.message
+        );
+
+        let unknown_err = run(cmd_runner_check_target(
+            "r-000000000000".into(),
+            "claude".into(),
+            "ask".into(),
+        ))
+        .expect_err("unknown runner must be refused");
+        assert!(
+            unknown_err.message.contains("[unknown_runner]"),
+            "{}",
+            unknown_err.message
         );
     }
 }
