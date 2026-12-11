@@ -192,7 +192,7 @@
   let sendingComments = $state(false);
   let checksOpen = $state(false);
   let discussionOpen = $state(false);
-  let disclosureInitKey = $state("");
+  let disclosureInitKey = "";
   let logModalOpen = $state(false);
   let logModalTarget = $state<{ runId: number; title: string; url: string } | null>(null);
 
