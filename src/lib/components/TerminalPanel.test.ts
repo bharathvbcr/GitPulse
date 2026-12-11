@@ -919,3 +919,59 @@ describe("gate posture on the tab strip (spec 004 T-05)", () => {
     expect(source).toContain("const { [id]: _isolation, ...isolations } = tabIsolation;");
   });
 });
+
+describe("TerminalPanel popout handoff, fast-attach, and storage isolation", () => {
+  it("isolates splitStorageKey and bypasses reload restore and the 1500ms fallback timer in popoutMode", () => {
+    const keyFn = source.slice(
+      source.indexOf("function splitStorageKey("),
+      source.indexOf("function applyPersistedLeafMeta("),
+    );
+    expect(keyFn).toContain("if (popoutMode) return null;");
+    expect(source).toContain("!popoutMode && isTauri()");
+    expect(source).toContain("if (popoutMode || !isTauri()) return null;");
+    const initFn = source.slice(
+      source.indexOf("function initialTabs(): TabState"),
+      source.indexOf("function savedStripToRestore()"),
+    );
+    expect(initFn).toContain("if (popoutMode)");
+    expect(initFn).toContain("tab.attachSessionId = attachId;");
+  });
+
+  it("detaches the live PTY before opening a popout window and restores the tab with attachSessionId on failure", () => {
+    const handler = source.slice(
+      source.indexOf("async function handlePopoutTerminal()"),
+      source.indexOf("/** Ids with a close question already on screen"),
+    );
+    expect(handler).toContain("sessions[tab.id]!.detach()");
+    expect(handler).toContain('invoke<boolean>("cmd_terminal_detach", { sessionId: liveBackendId })');
+    expect(handler).toContain("dropTab(tab.id)");
+    expect(handler).toContain('openPopoutWindow("terminal", repoPath, {');
+    expect(handler).toContain("if (!result.opened)");
+    expect(handler).toContain("restored.attachSessionId = liveBackendId;");
+  });
+
+  it("detaches live PTYs on pagehide and unmount in popoutMode and forwards popoutMode to TerminalSession", () => {
+    expect(source).toContain("if (popoutMode) detachLiveSessionsOnPopoutClose();");
+    expect(source).toContain('void invoke<boolean>("cmd_terminal_detach", { sessionId: backendId }).catch(() => {});');
+    expect(source).toContain("popoutMode={popoutMode}");
+  });
+
+  it("wires PopoutShell and DiffViewer for diff selection restoration and terminal popout handoff", () => {
+    const popoutShell = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "PopoutShell.svelte"), "utf8");
+    expect(popoutShell).toContain("await repoStore.openRepo(repoPath)");
+    expect(popoutShell).toContain("repoStore.selectRangeDiff(");
+    expect(popoutShell).toContain("repoStore.selectCompareFileDiff(");
+    expect(popoutShell).toContain("repoStore.selectCompareDiff(");
+    expect(popoutShell).toContain("repoStore.selectCommitFileDiff(");
+    expect(popoutShell).toContain("repoStore.selectCommitDiff(");
+    expect(popoutShell).toContain("repoStore.selectFileDiff(");
+    expect(popoutShell).toContain("initialViewMode: target.viewMode");
+    expect(popoutShell).toContain("popoutMode: true");
+    expect(popoutShell).toContain("initialAttachSessionId: target.sessionId ?? null");
+
+    const diffViewer = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "DiffViewer.svelte"), "utf8");
+    expect(diffViewer).toContain('initialViewMode?: "unified" | "split"');
+    expect(diffViewer).toContain("initialViewMode ?? diffDefaults.diffLayout");
+    expect(diffViewer).toContain('openPopoutWindow("diff", $currentRepoPath, {');
+  });
+});

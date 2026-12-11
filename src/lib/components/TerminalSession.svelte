@@ -526,6 +526,7 @@
     initialPermissionMode = null,
     parentSessionId = null,
     childAlias = null,
+    popoutMode = false,
     onGridChange = () => {},
   }: {
     /** The repository tab hosting this session: its slot, its Sessions row, its close. */
@@ -552,6 +553,8 @@
     initialPermissionMode?: PermissionMode | null;
     parentSessionId?: string | null;
     childAlias?: string | null;
+    /** True when hosted inside a detached popout window: unmount always detaches instead of killing. */
+    popoutMode?: boolean;
     /** The grid or the cell size changed: what a pane next to this one would hold is worth asking again. */
     onGridChange?: () => void;
     active: boolean;
@@ -2122,7 +2125,9 @@
       },
       // Only a plain shell positively at its prompt may end with its view.
       // An agent, a running job, or a context that cannot be read is kept.
-      idle: async (sessionId) => {
+      // In popout mode, never kill on unmount: always detach so the main window
+      // Sessions list can reclaim the live PTY.
+      idle: popoutMode ? undefined : async (sessionId) => {
         if (launcher !== "shell") return false;
         const context = parseTerminalContext(await invoke<unknown>("cmd_terminal_context", { sessionId }));
         // `busy` is only the foreground; a `cmd &` or a `^Z`'d editor is a job too.
@@ -2130,7 +2135,7 @@
       },
       // Listed in Sessions, where it can be shown again or stopped. Looked up
       // while this tab still holds the slot, which it then hands over.
-      keep: async (sessionId) => {
+      keep: popoutMode ? undefined : async (sessionId) => {
         const raw = await invoke<unknown>("cmd_terminal_sessions");
         const listing = Array.isArray(raw) ? raw.map(parseListing).find((row) => row?.id === sessionId) ?? null : null;
         if (!listing) return null;
@@ -2394,6 +2399,9 @@
    * process could not be stopped; the tab then stays, with its retry.
    */
   export async function close(origin?: import("../terminal/killOrigin").KillOrigin): Promise<void> { await lifecycle?.close(origin); }
+
+  /** Explicit PTY handoff: detaches the backend session and releases this view's lifecycle slot without killing the process. */
+  export async function detach(): Promise<boolean> { return (await lifecycle?.detach()) ?? false; }
 
   /**
    * The attempt this tab belongs to: its own, or the one a resumed

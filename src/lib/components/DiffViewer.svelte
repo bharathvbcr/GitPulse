@@ -439,8 +439,14 @@
    * remounted per view switch, so a changed preference is picked up the next
    * time a diff is opened.
    */
+  let {
+    initialViewMode,
+  }: {
+    initialViewMode?: "unified" | "split";
+  } = $props();
+
   const diffDefaults = get(interfaceStore);
-  let viewMode = $state<"unified" | "split">(diffDefaults.diffLayout);
+  let viewMode = $state<"unified" | "split">(untrack(() => initialViewMode ?? diffDefaults.diffLayout));
   /**
    * The file list travels with the diff.
    *
@@ -2781,7 +2787,23 @@
           data-testid="diff-popout-btn"
           title="Pop out DiffViewer into a separate window"
           aria-label="Pop out DiffViewer"
-          onclick={() => void openPopoutWindow("diff", $currentRepoPath)}
+          onclick={() => {
+            const {
+              selectionKind,
+              selectedFilePath,
+              selectedIsStaged,
+              selectedCommitId,
+              selectedCompareBase,
+            } = $repoStore;
+            void openPopoutWindow("diff", $currentRepoPath, {
+              selectionKind,
+              ...(selectedFilePath ? { file: selectedFilePath } : {}),
+              staged: selectedIsStaged,
+              ...(selectedCommitId ? { commit: selectedCommitId } : {}),
+              ...(selectedCompareBase ? { compareBase: selectedCompareBase } : {}),
+              viewMode,
+            });
+          }}
         >
           <PictureInPicture2 size={13} />
         </button>

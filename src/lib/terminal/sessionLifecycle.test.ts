@@ -901,3 +901,42 @@ describe("a start the backend refuses because the repository is not trusted", ()
     }
   });
 });
+
+describe("explicit PTY detach for popout handoff", () => {
+  it("detaches the live PTY, releases the slot, and prevents dispose() from killing an idle shell or double-detaching", async () => {
+    const registry = createSessionRegistry();
+    const idle = vi.fn(async () => true);
+    const keep = vi.fn(async () => null);
+    const f = fixture({}, registry, "tab-popout", false, { idle, keep });
+    await f.owner.start();
+    expect(get(registry)).toHaveLength(1);
+
+    const detached = await f.owner.detach();
+    expect(detached).toBe(true);
+    expect(f.transport.detach).toHaveBeenCalledTimes(1);
+    expect(f.transport.detach).toHaveBeenCalledWith("native-a");
+    expect(f.transport.kill).not.toHaveBeenCalled();
+    expect(get(registry)).toHaveLength(0);
+
+    // Subsequent unmount must not kill the detached shell or send a duplicate detach.
+    f.owner.dispose();
+    await flush();
+    expect(idle).not.toHaveBeenCalled();
+    expect(keep).not.toHaveBeenCalled();
+    expect(f.transport.kill).not.toHaveBeenCalled();
+    expect(f.transport.detach).toHaveBeenCalledTimes(1);
+  });
+
+  it("restores input and keeps ownership when detach fails", async () => {
+    const registry = createSessionRegistry();
+    const f = fixture({ detach: async () => { throw new Error("detach failed"); } }, registry, "tab-popout-err");
+    await f.owner.start();
+    await expect(f.owner.detach()).rejects.toThrow("detach failed");
+    expect(get(registry)).toHaveLength(1);
+    expect(f.owner.write("ls\n")).toBe(true);
+    expect(f.transport.write).toHaveBeenCalledWith("native-a", "ls\n", false);
+    await f.owner.close();
+    f.owner.dispose();
+    await flush();
+  });
+});
