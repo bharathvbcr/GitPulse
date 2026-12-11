@@ -51,10 +51,15 @@ export interface MaviReplay {
   readonly summary: MaviSummary;
 }
 
+/** Which baseline `cmd_mavi_file_diff` diffed against. */
+export type MaviDiffBaseline = "turn_start" | "head";
+
 /** `MaviFileDiff` in mod.rs (`cmd_mavi_file_diff`). */
 export interface MaviFileDiff {
   readonly patch: string;
   readonly truncated: boolean;
+  readonly baseline: MaviDiffBaseline;
+  readonly baseline_note: string | null;
 }
 
 /** `MaviProbeKind` in src-tauri/src/mavi/ssh.rs. */

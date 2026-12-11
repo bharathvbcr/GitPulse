@@ -15,7 +15,8 @@
   import { FileCode2, FilePlus2, FileMinus2, ShieldQuestion, Ban, TriangleAlert, LoaderCircle, ExternalLink, GitCompareArrows, Pencil, PanelRightClose } from "@lucide/svelte";
   import { changedTurns, collectChanges, describeCode, parsePatch, type ChangeScope, type FileChange } from "../../mavi/changes";
   import { maviClient } from "../../mavi/client";
-  import type { MaviHunk, ThreadState } from "../../mavi/types";
+  import { invoke } from "../../ipc/invoke";
+  import type { MaviDiffBaseline, MaviHunk, ThreadState } from "../../mavi/types";
   import MaviHunks from "./MaviHunks.svelte";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { requestReveal } from "../../files/revealRequests";
@@ -52,10 +53,24 @@
   let liveTurn = $derived(!wholeThread && shownTurn === thread.turn && !thread.items.some((i) => i.kind === "turn_end" && i.turn === thread.turn));
 
   /**
-   * Patches of unattributed files, read on demand. Keyed by session, path and
-   * the last turn that moved the file, so a later turn reads it again.
+   * Patches of unattributed files, read on demand. Keyed by session, scope/turn,
+   * path and the last turn that moved the file, so switching turns or a later
+   * turn reads it against the matching baseline.
    */
-  let fetched = $state<Record<string, { hunks: MaviHunk[]; binary: boolean; truncated: boolean } | { error: string } | "loading">>({});
+  let fetched = $state<
+    Record<
+      string,
+      | {
+          hunks: MaviHunk[];
+          binary: boolean;
+          truncated: boolean;
+          baseline: MaviDiffBaseline;
+          baselineNote: string | null;
+        }
+      | { error: string }
+      | "loading"
+    >
+  >({});
 
   $effect(() => {
     // A new focus from the timeline opens that file and the turn it is in.
@@ -68,7 +83,8 @@
   });
 
   function patchKey(change: FileChange): string {
-    return `${sessionId ?? ""}:${change.path}:${change.turns[change.turns.length - 1] ?? 0}`;
+    const scopeKey = wholeThread ? "thread" : `t${shownTurn}`;
+    return `${sessionId ?? ""}:${scopeKey}:${change.path}:${change.turns[change.turns.length - 1] ?? 0}`;
   }
 
   async function loadPatch(change: FileChange) {
@@ -76,12 +92,30 @@
     if (!sessionId || fetched[key] !== undefined) return;
     fetched[key] = "loading";
     try {
-      const diff = await maviClient.fileDiff(sessionId, change.path);
+      const activeTurn = wholeThread ? null : shownTurn;
+      const diff = await maviClient.fileDiff(sessionId, change.path, activeTurn);
       const parsed = parsePatch(diff.patch);
-      fetched[key] = { ...parsed, truncated: diff.truncated };
+      fetched[key] = {
+        ...parsed,
+        truncated: diff.truncated,
+        baseline: diff.baseline,
+        baselineNote: diff.baseline_note,
+      };
     } catch (e) {
       fetched[key] = { error: e instanceof Error ? e.message : String(e) };
     }
+  }
+
+  async function loadWorktreeFileLines(path: string): Promise<readonly string[] | null> {
+    if (!root) return null;
+    const raw = await invoke<string>("cmd_get_file_content", {
+      repoPath: root,
+      filePath: path,
+      commitId: null,
+    });
+    const splitLines = raw.split(/\r?\n/);
+    if (splitLines.length > 0 && splitLines[splitLines.length - 1] === "") splitLines.pop();
+    return splitLines;
   }
 
   function toggle(change: FileChange) {
@@ -249,14 +283,27 @@
                     <span>· {edit.state === "proposed" ? "proposed, waiting for you" : edit.state === "applying" ? "being applied" : edit.state === "not_applied" ? "not applied" : edit.state}</span>
                   </div>
                   {#if edit.hunks.length}
-                    <MaviHunks hunks={edit.hunks} numbered={!edit.fromInput} maxLines={400} />
+                    <MaviHunks
+                      hunks={edit.hunks}
+                      filePath={change.path}
+                      numbered={!edit.fromInput}
+                      maxLines={400}
+                      loadFileLines={root && !edit.fromInput ? loadWorktreeFileLines : undefined}
+                    />
                   {:else}
                     <p class="text-meta text-textMuted">No line changes were reported for this call.</p>
                   {/if}
                 {/each}
               {:else}
                 {@const patch = fetched[patchKey(change)]}
-                <p class="text-micro text-textMuted mt-2 mb-1.5">Changed during this turn outside the agent's edit tools: a command it ran, a formatter, or another program. Shown against HEAD.</p>
+                {@const baselineLabel =
+                  patch && typeof patch === "object" && "baseline" in patch && patch.baseline === "turn_start"
+                    ? `Shown against the start of turn ${shownTurn}.`
+                    : "Shown against HEAD."}
+                <p class="text-micro text-textMuted mt-2 mb-1.5">Changed during this turn outside the agent's edit tools: a command it ran, a formatter, or another program. {baselineLabel}</p>
+                {#if patch && typeof patch === "object" && "baselineNote" in patch && patch.baselineNote}
+                  <p class="gp-notice text-micro mb-1.5" data-tone="warn">{patch.baselineNote}</p>
+                {/if}
                 {#if patch === "loading" || patch === undefined}
                   <p class="text-meta text-textMuted">Reading the change…</p>
                 {:else if "error" in patch}
@@ -264,9 +311,20 @@
                 {:else if patch.binary}
                   <p class="text-meta text-textMuted">A binary file changed.</p>
                 {:else if patch.hunks.length === 0}
-                  <p class="text-meta text-textMuted">{change.code?.trim() ? "No textual difference against HEAD." : "The file matches HEAD again."}</p>
+                  <p class="text-meta text-textMuted">
+                    {patch.baseline === "turn_start"
+                      ? `No textual difference against the start of turn ${shownTurn}.`
+                      : change.code?.trim()
+                        ? "No textual difference against HEAD."
+                        : "The file matches HEAD again."}
+                  </p>
                 {:else}
-                  <MaviHunks hunks={patch.hunks} maxLines={400} />
+                  <MaviHunks
+                    hunks={patch.hunks}
+                    filePath={change.path}
+                    maxLines={400}
+                    loadFileLines={root && !patch.truncated ? loadWorktreeFileLines : undefined}
+                  />
                   {#if patch.truncated}<p class="text-micro text-textMuted mt-1.5">The patch was cut at 256 KiB.</p>{/if}
                 {/if}
               {/if}
