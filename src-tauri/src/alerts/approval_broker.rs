@@ -1903,9 +1903,9 @@ pub fn shutdown_desktop_broker() {
     let mut guard = desktop_broker_slot()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(mut slot) = guard.take() {
+    if let Some(slot) = guard.take() {
         #[cfg(unix)]
-        if let Some(mut srv) = slot.server.take() {
+        if let Some(mut srv) = slot.server {
             srv.shutdown();
         }
         slot.broker.release_all_holds("desktop_shutdown");
