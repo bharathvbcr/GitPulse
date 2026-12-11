@@ -504,7 +504,20 @@ fn main() {
                     waylode_lib::procguard::exit(1);
                 }
             };
-            let code = waylode_lib::remote::run_relay_mode(&config_dir, relay_cfg.once, None);
+            let pinned_org_key =
+                waylode_lib::remote::config::RemoteControlConfig::load_from_dir(&config_dir)
+                    .ok()
+                    .and_then(|cfg| {
+                        let trust = waylode_lib::remote::revocations::PlatformTrustAnchor::new(
+                            &cfg.keychain_access_group,
+                        );
+                        waylode_lib::remote::load_pinned_org_key_for_config(&cfg, &trust)
+                    });
+            let code = waylode_lib::remote::run_relay_mode(
+                &config_dir,
+                relay_cfg.once,
+                pinned_org_key.as_ref(),
+            );
             waylode_lib::procguard::exit(code);
         }
         Parsed::Run(config) => {
@@ -1079,6 +1092,62 @@ mod tests {
             state_json.contains("trust_anchor_unavailable")
                 || state_json.contains("keychain_locked"),
             "expected trust_anchor_unavailable or keychain_locked, got {state_json}"
+        );
+    }
+
+    #[test]
+    fn relay_mode_enterprise_bundle_requires_keychain_pinned_org_key() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let org_sk = ed25519_dalek::SigningKey::from_bytes(&[0x61; 32]);
+        let org_vk = org_sk.verifying_key();
+        let bundle = waylode_lib::remote::config::OrgPolicyBundle::sign(
+            &org_sk,
+            "acme-ent",
+            Some("wss://relay.acme.internal".into()),
+            waylode_lib::remote::config::RemoteApprovalPolicy::StepUp,
+            false,
+            now - 60,
+            now + 86_400,
+            "org-key-1",
+        );
+
+        let ent_dir = tempfile::tempdir().expect("enterprise config dir");
+        let cfg = waylode_lib::remote::config::RemoteControlConfig {
+            tier: waylode_lib::remote::config::Tier::Enterprise,
+            remote_control_enabled: true,
+            keychain_access_group: "com.gitpulse.test.unprovisioned-org-key".into(),
+            org_policy_bundle: Some(bundle),
+            ..Default::default()
+        };
+        std::fs::write(
+            ent_dir
+                .path()
+                .join(waylode_lib::remote::config::REMOTE_CONFIG_FILE),
+            serde_json::to_vec(&cfg).unwrap(),
+        )
+        .unwrap();
+
+        // Without a provisioned Keychain org key, PlatformTrustAnchor returns None ->
+        // evaluate_relay_gate fails closed with exit 1 (InvalidEnterpriseBundle).
+        let trust =
+            waylode_lib::remote::revocations::PlatformTrustAnchor::new(&cfg.keychain_access_group);
+        let loaded = waylode_lib::remote::load_pinned_org_key_for_config(&cfg, &trust);
+        assert!(loaded.is_none());
+        assert_eq!(
+            waylode_lib::remote::run_relay_mode(ent_dir.path(), true, loaded.as_ref()),
+            1,
+            "enterprise bundle without Keychain-pinned org key must fail closed with exit 1"
+        );
+
+        // When the Keychain-pinned org key IS supplied, the gate succeeds and proceeds
+        // to the PlatformTrustAnchor check (exit 4 on unprovisioned host keychain).
+        assert_eq!(
+            waylode_lib::remote::run_relay_mode(ent_dir.path(), true, Some(&org_vk)),
+            4,
+            "enterprise bundle verified with matching pinned org key must pass gate and reach trust anchor check"
         );
     }
 }

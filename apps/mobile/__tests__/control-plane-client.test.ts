@@ -575,4 +575,160 @@ describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcemen
     expect(rawSocketOpened).toBe(false);
     expect(closeReasons[0]).toBe("relay_auth_sign_failed");
   });
+
+  it("persists min_revocation_version high-water mark, rejects rollback lists, and serializes tunnelDecrypt", async () => {
+    let persistedMinVersion = 10;
+    const persistedWrites: number[] = [];
+    const seenMinVersions: number[] = [];
+    let currentRevocations = {
+      version: 12,
+      issued_at: 1_700_000_000,
+      expires_at: 1_700_086_400,
+      revoked_device_ids: [],
+      identity_sig_b64: "sigV12==",
+    };
+    let rawSocket: RawCarrierSocketLike | null = null;
+
+    let activeDecrypts = 0;
+    let maxConcurrentDecrypts = 0;
+    const decryptOrder: string[] = [];
+    const deliveredMessages: string[] = [];
+
+    const transport = createNoiseRelayTransport({
+      relayBaseUrl: "wss://relay.gitpulse.dev/v1/tunnel/ws",
+      getDeviceId: () => "ios-dev-42",
+      getHostEpoch: () => 7,
+      getPairedHost: () => ({
+        hostId: "mac-studio-1",
+        remoteCertJson: '{"version":2,"device_id":"mac-studio-1"}',
+      }),
+      getMinRevocationVersion: async () => persistedMinVersion,
+      setMinRevocationVersion: async (v) => {
+        persistedMinVersion = v;
+        persistedWrites.push(v);
+      },
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        async json() {
+          return currentRevocations;
+        },
+      }),
+      createRawSocket: () => {
+        const sock: RawCarrierSocketLike = {
+          send() {},
+          close() {},
+          onopen: null,
+          onmessage: null,
+          onclose: null,
+          onerror: null,
+        };
+        rawSocket = sock;
+        return sock;
+      },
+      crypto: {
+        async signRelayRequest() {
+          return {
+            "X-GitPulse-Device": "ios-dev-42",
+            "X-GitPulse-Timestamp": "1700000000000",
+            "X-GitPulse-Signature": "ed25519SigB64==",
+          };
+        },
+        async tunnelInitiatorNew(params) {
+          seenMinVersions.push(params.min_revocation_version);
+          const parsed = JSON.parse(params.revocations_json) as { version: number };
+          if (parsed.version < params.min_revocation_version) {
+            throw new Error(
+              `RevocationRollback: got ${parsed.version} < min ${params.min_revocation_version}`,
+            );
+          }
+          return { session_id: "noise-sess-serial", handshake_init_b64: "init==" };
+        },
+        async tunnelHandshakeComplete(sessionId) {
+          return { session_id: sessionId, handshake_hash_b64: "hash==" };
+        },
+        async tunnelEncrypt(_sessionId, plaintextB64) {
+          return `enc(${plaintextB64})`;
+        },
+        async tunnelDecrypt(_sessionId, ciphertextB64) {
+          activeDecrypts += 1;
+          if (activeDecrypts > maxConcurrentDecrypts) {
+            maxConcurrentDecrypts = activeDecrypts;
+          }
+          const inner = ciphertextB64.replace(/^enc\(/, "").replace(/\)$/, "");
+          const decoded = base64ToUtf8(inner);
+          const seq = (JSON.parse(decoded) as { seq: number }).seq;
+          // Intentionally delay seq 1 longer than seq 2 so unserialized calls would overlap & invert order.
+          await new Promise((r) => setTimeout(r, seq === 1 ? 30 : 5));
+          decryptOrder.push(`seq:${seq}`);
+          activeDecrypts -= 1;
+          return inner;
+        },
+        async tunnelClose() {},
+      },
+    });
+
+    // 1. Connect with v12 when persisted high-water is v10 -> passes min=10 and persists 12.
+    const sock1 = transport.connectEncrypted("/v1/tunnel/ws?role=client");
+    sock1.onmessage = (ev) => deliveredMessages.push(ev.data);
+    await new Promise((r) => setTimeout(r, 15));
+    rawSocket!.onopen?.();
+    await new Promise((r) => setTimeout(r, 15));
+    expect(seenMinVersions).toEqual([10]);
+    expect(persistedWrites).toEqual([12]);
+    expect(persistedMinVersion).toBe(12);
+
+    // Complete handshake and blast 3 frames synchronously to verify serialized tunnelDecrypt.
+    rawSocket!.onmessage?.({
+      data: JSON.stringify({
+        type: "noise_ik_resp",
+        stream_id: "mac-studio-1:7",
+        handshake_resp_b64: "resp==",
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 15));
+
+    for (const seq of [1, 2, 3]) {
+      const plain = JSON.stringify({ type: "ping", seq });
+      rawSocket!.onmessage?.({
+        data: JSON.stringify({
+          v: 1,
+          frame_id: `mac-studio-1:7:${seq}`,
+          stream_id: "mac-studio-1:7",
+          seq,
+          from_device: "mac-studio-1",
+          to_devices: ["ios-dev-42"],
+          ttl_sec: 60,
+          class: "control",
+          ciphertext_b64: `enc(${utf8ToBase64(plain)})`,
+        }),
+      });
+    }
+    await new Promise((r) => setTimeout(r, 80));
+    expect(maxConcurrentDecrypts).toBe(1);
+    expect(decryptOrder).toEqual(["seq:1", "seq:2", "seq:3"]);
+    expect(deliveredMessages.map((m) => (JSON.parse(m) as { seq: number }).seq)).toEqual([
+      1, 2, 3,
+    ]);
+    sock1.close();
+
+    // 2. Reconnect with a rolled-back v11 list -> must fail closed against persisted min=12!
+    currentRevocations = {
+      ...currentRevocations,
+      version: 11,
+      identity_sig_b64: "sigV11==",
+    };
+    const closeReasons: string[] = [];
+    const errors: unknown[] = [];
+    const sock2 = transport.connectEncrypted("/v1/tunnel/ws?role=client");
+    sock2.onclose = (ev) => closeReasons.push(ev.reason ?? "");
+    sock2.onerror = (err) => errors.push(err);
+    await new Promise((r) => setTimeout(r, 15));
+    rawSocket!.onopen?.();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(seenMinVersions).toEqual([10, 12]);
+    expect(closeReasons).toContain("noise_ik_handshake_failed");
+    expect(errors.some((e) => String(e).includes("RevocationRollback"))).toBe(true);
+    expect(persistedMinVersion).toBe(12);
+  });
 });

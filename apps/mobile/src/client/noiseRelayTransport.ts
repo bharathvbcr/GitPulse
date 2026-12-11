@@ -47,6 +47,16 @@ export interface NoiseRelayTransportOptions {
   readonly getDeviceId: () => string;
   readonly getPairedHost: () => PairedRelayHost | null;
   readonly getHostEpoch: () => number;
+  /**
+   * Returns the locally persisted minimum accepted `SignedRevocationList.version`
+   * high-water mark so an untrusted relay cannot replay an older revocation list.
+   */
+  readonly getMinRevocationVersion?: () => number | Promise<number>;
+  /**
+   * Persists a newly verified `SignedRevocationList.version` high-water mark
+   * after `tunnelInitiatorNew` accepts the signed revocation list.
+   */
+  readonly setMinRevocationVersion?: (version: number) => void | Promise<void>;
   readonly createRawSocket?: (
     url: string,
     headers: Record<string, string>,
@@ -270,6 +280,7 @@ export function createNoiseRelayTransport(
   const now = options.now ?? (() => Date.now());
   const httpBase = toHttpBaseUrl(options.relayBaseUrl);
   const wsOrigin = toWsOrigin(options.relayBaseUrl);
+  let highWaterRevocationVersion = 0;
 
   async function fetchJson<TResponse>(
     method: "GET" | "POST" | "PUT" | "DELETE",
@@ -342,6 +353,7 @@ export function createNoiseRelayTransport(
       let flushing = false;
       let outSeq = 0;
       const pendingOutbound: string[] = [];
+      let decryptQueue: Promise<void> = Promise.resolve();
 
       const failClosedClose = (code: number, reason: string, err?: unknown) => {
         if (err !== undefined) {
@@ -472,17 +484,42 @@ export function createNoiseRelayTransport(
               );
             }
 
+            const persistedMinRaw = options.getMinRevocationVersion
+              ? await options.getMinRevocationVersion()
+              : 0;
+            const persistedMin =
+              typeof persistedMinRaw === "number" &&
+              Number.isFinite(persistedMinRaw) &&
+              persistedMinRaw >= 0
+                ? Math.floor(persistedMinRaw)
+                : 0;
+            const minRevocationVersion = Math.max(highWaterRevocationVersion, persistedMin);
+
             const hostEpoch = options.getHostEpoch();
             const streamId = `${activeHost.hostId}:${hostEpoch}`;
             const init = await crypto.tunnelInitiatorNew({
               remote_cert_json: activeHost.remoteCertJson,
               revocations_json: JSON.stringify(revocations),
-              min_revocation_version: revocations.version,
+              min_revocation_version: minRevocationVersion,
               now_sec: Math.floor(now() / 1000),
               stream_id: streamId,
               host_epoch: hostEpoch,
             });
             assertNoRawKeyMaterial(init, "tunnelInitiatorNew");
+
+            if (revocations.version < minRevocationVersion) {
+              void crypto.tunnelClose(init.session_id).catch(() => {});
+              throw new Error(
+                `Fail-closed: Revocation list rollback detected (got v${revocations.version}, min v${minRevocationVersion}).`,
+              );
+            }
+
+            if (revocations.version > highWaterRevocationVersion) {
+              highWaterRevocationVersion = revocations.version;
+            }
+            if (revocations.version > persistedMin && options.setMinRevocationVersion) {
+              await options.setMinRevocationVersion(revocations.version);
+            }
 
             tunnelSessionId = init.session_id;
             activeStreamId = streamId;
@@ -581,16 +618,21 @@ export function createNoiseRelayTransport(
               );
               return;
             }
-            void crypto
-              .tunnelDecrypt(tunnelSessionId, frame.ciphertext_b64)
-              .then((ptB64) => {
-                if (!closed) {
+            const sessionId = tunnelSessionId;
+            const ciphertextB64 = frame.ciphertext_b64;
+            decryptQueue = decryptQueue.then(async () => {
+              if (closed || tunnelSessionId !== sessionId || !tunnelReady) return;
+              try {
+                const ptB64 = await crypto.tunnelDecrypt(sessionId, ciphertextB64);
+                if (!closed && tunnelSessionId === sessionId) {
                   messageHandler?.({ data: base64ToUtf8(ptB64) });
                 }
-              })
-              .catch((err) => {
-                errorHandler?.(err);
-              });
+              } catch (err) {
+                if (!closed) {
+                  errorHandler?.(err);
+                }
+              }
+            });
             return;
           }
 

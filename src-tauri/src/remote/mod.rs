@@ -79,6 +79,57 @@ pub fn run_relay_mode(
     run_relay_with_trust_anchor(config_dir, once, &effective, &platform_trust)
 }
 
+/// Loads the pinned Enterprise org Ed25519 verifying key from `trust` when
+/// `cfg` is Enterprise tier with an `org_policy_bundle`. Returns `None` for
+/// non-Enterprise configs or when the Keychain item is absent/locked (causing
+/// `evaluate_relay_gate` to fail closed on Enterprise bundles).
+pub fn load_pinned_org_key_for_config(
+    cfg: &RemoteControlConfig,
+    trust: &dyn TrustAnchorProvider,
+) -> Option<ed25519_dalek::VerifyingKey> {
+    if cfg.tier != config::Tier::Enterprise || cfg.org_policy_bundle.is_none() {
+        return None;
+    }
+    match trust.pinned_org_verifying_key() {
+        Ok(key) => Some(key),
+        Err(err) => {
+            log::warn!(
+                target: "wayloded",
+                "enterprise org verifying key unavailable from trust anchor: {err}"
+            );
+            None
+        }
+    }
+}
+
+/// Evaluates the relay gate using the pinned org key loaded from `trust` and
+/// executes [`run_relay_with_trust_anchor`].
+pub fn run_relay_mode_with_anchor(
+    config_dir: &Path,
+    once: bool,
+    trust: &dyn TrustAnchorProvider,
+) -> i32 {
+    let cfg = match RemoteControlConfig::load_from_dir(config_dir) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            log::error!(target: "wayloded", "failed to load remote-control config: {err}");
+            return 1;
+        }
+    };
+
+    let pinned_org_key = load_pinned_org_key_for_config(&cfg, trust);
+    let effective: EffectiveRelayConfig =
+        match evaluate_relay_gate(&cfg, pinned_org_key.as_ref(), now_unix_secs()) {
+            Ok(effective) => effective,
+            Err(refusal) => {
+                log::error!(target: "wayloded", "{refusal}");
+                return refusal.exit_code();
+            }
+        };
+
+    run_relay_with_trust_anchor(config_dir, once, &effective, trust)
+}
+
 /// Core relay lifecycle parameterized over [`TrustAnchorProvider`].
 ///
 /// Production [`run_relay_mode`] always supplies [`PlatformTrustAnchor`]; tests
