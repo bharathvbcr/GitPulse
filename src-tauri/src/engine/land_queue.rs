@@ -56,6 +56,15 @@ pub const DEFAULT_KEY_STATE_TTL: Duration = Duration::from_secs(300);
 pub const DEFAULT_MAX_REBUILDS: usize = 10;
 pub const DEFAULT_TICKET_TTL: Duration = Duration::from_secs(60);
 pub const DEFAULT_TICKET_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Canonical backend/MCP default for `verify_in_scratch` when neither a lane
+/// nor a batch explicitly opts in or out.
+pub const DEFAULT_VERIFY_IN_SCRATCH: bool = false;
+
+/// Resolves the effective `verify_in_scratch` setting for a lane:
+/// explicit per-lane value > explicit batch-level value > [`DEFAULT_VERIFY_IN_SCRATCH`].
+pub fn resolve_verify_in_scratch(lane: Option<bool>, batch: Option<bool>) -> bool {
+    lane.or(batch).unwrap_or(DEFAULT_VERIFY_IN_SCRATCH)
+}
 
 const CAS_BACKOFF_MIN_MS: u64 = 2;
 const CAS_BACKOFF_MAX_MS: u64 = 100;
@@ -143,7 +152,7 @@ impl LandRequest {
 }
 
 /// Per-submission telemetry describing how a landing was processed.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LandTelemetry {
     pub quarantine_runs: usize,
     pub cas_attempts: usize,
@@ -154,7 +163,7 @@ pub struct LandTelemetry {
 }
 
 /// Successful outcome of a [`LandRequest`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LandOutcome {
     pub branch: String,
     pub target_branch: String,
@@ -174,7 +183,7 @@ pub struct LandOutcome {
 }
 
 /// Failure outcome of a [`LandRequest`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum LandError {
     Conflict {
         message: String,
@@ -790,6 +799,47 @@ impl LandQueueRegistry {
                         scratch_note = scratch_report_note(report);
                     }
                     Err(failure) => {
+                        if attempt.members.len() > 1 {
+                            // Binary-search bisect across the already-packed prefix
+                            // commits P(0)..P(N-1) in O(log N) scratch runs to
+                            // isolate the first failing lane instead of aborting the
+                            // entire batch.
+                            let prefix_oids: Vec<String> = attempt
+                                .members
+                                .iter()
+                                .filter_map(|&m_idx| {
+                                    attempt.steps.iter().find_map(|(id, step)| {
+                                        if *id == m_idx {
+                                            match step {
+                                                StepResult::Merged { landed_oid } => {
+                                                    Some(landed_oid.clone())
+                                                }
+                                                _ => None,
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                })
+                                .collect();
+                            if prefix_oids.len() == attempt.members.len() {
+                                let (culprit_pos, culprit_failure) = bisect_failing_prefix(
+                                    &repo,
+                                    &prefix_oids,
+                                    failure,
+                                    &mut verifier,
+                                    &mut gate,
+                                );
+                                drop(ticket_guard);
+                                let culprit_idx = attempt.members[culprit_pos];
+                                final_outcomes[culprit_idx] =
+                                    Some(Err(map_integrate_failure(culprit_failure)));
+                                remaining.retain(|&idx| {
+                                    idx != culprit_idx && !finalized_set.contains(&idx)
+                                });
+                                continue;
+                            }
+                        }
                         drop(ticket_guard);
                         let err = map_integrate_failure(failure);
                         let next = split_dependents_on_failure(
@@ -1628,6 +1678,35 @@ fn verify_candidate_in_scratch(
         gate,
         crate::sysload::free_bytes,
     )
+}
+
+/// Binary-searches the prefix commits `prefix_oids[0..N]` (where `prefix_oids[N-1]`
+/// already failed with `full_failure`) to locate the earliest failing index in
+/// `ceil(log2(N))` scratch verification runs.
+fn bisect_failing_prefix(
+    repo: &Path,
+    prefix_oids: &[String],
+    full_failure: IntegrateFailure,
+    verifier: &mut CandidateVerifier<'_>,
+    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+) -> (usize, IntegrateFailure) {
+    debug_assert!(!prefix_oids.is_empty());
+    let mut lo = 0usize;
+    let mut hi = prefix_oids.len() - 1;
+    let mut last_failure = full_failure;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        match verify_candidate_in_scratch(repo, &prefix_oids[mid], verifier, gate) {
+            Ok(_) => {
+                lo = mid + 1;
+            }
+            Err(failure) => {
+                hi = mid;
+                last_failure = failure;
+            }
+        }
+    }
+    (lo, last_failure)
 }
 
 /// What a scratch check adds to a landing's `green_ref_note`: any cold-scratch
@@ -2829,8 +2908,11 @@ fn acquire_batch_ticket(
         }
         paths.extend(req.hot_files.iter().cloned());
     }
-    if !branch_wide && paths.is_empty() {
-        return Ok(None);
+    // Always acquire a cross-process ticket in `land_tickets.sqlite` as a
+    // defense-in-depth barrier against external processes; empty `hot_files`
+    // upgrades to a branch-wide ticket rather than bypassing serialization.
+    if paths.is_empty() {
+        branch_wide = true;
     }
     let store = LandTicketStore::for_repo(repo)?;
     let repo_key = resolve_git_common_dir(repo)
@@ -2857,15 +2939,13 @@ fn acquire_single_ticket(
     key: &LaneKey,
     req: &LandRequest,
 ) -> Result<Option<LandTicketGuard>, LandError> {
-    if !req.branch_wide_ticket && req.hot_files.is_empty() {
-        return Ok(None);
-    }
+    let branch_wide = req.branch_wide_ticket || req.hot_files.is_empty();
     let store = LandTicketStore::for_repo(repo)?;
     let guard = store.acquire(
         repo,
         &key.target_branch,
         &req.hot_files,
-        req.branch_wide_ticket,
+        branch_wide,
         DEFAULT_TICKET_TTL,
         DEFAULT_TICKET_WAIT_TIMEOUT,
         req.cancel.as_deref(),
@@ -4459,6 +4539,145 @@ mod tests {
         let green =
             git_captured(repo, &["rev-parse", "--verify", "refs/gitpulse/green/main"]).unwrap();
         assert!(!green.success);
+    }
+
+    #[test]
+    fn verify_in_scratch_bisects_4_lane_batch_isolates_culprit_and_lands_3_healthy_lanes() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let oid0 = make_branch_commit(repo, "lane-0", "good0.txt", "ok0\n", &base);
+        let oid1 = make_branch_commit(repo, "lane-1", "good1.txt", "ok1\n", &base);
+        let oid2 = make_branch_commit(repo, "lane-2-broken", "broken.txt", "boom\n", &base);
+        let oid3 = make_branch_commit(repo, "lane-3", "good3.txt", "ok3\n", &base);
+
+        let verify_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&verify_calls);
+        let verifier: ScratchVerifier = Arc::new(move |scratch, candidate| {
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+            if scratch.join("broken.txt").exists() {
+                Err(format!(
+                    "ci_local failed on {candidate}: broken.txt detected"
+                ))
+            } else {
+                Ok(())
+            }
+        });
+
+        let registry = Arc::new(LandQueueRegistry::with_verifier(
+            LandQueueConfig {
+                window: Duration::from_millis(80),
+                ..LandQueueConfig::default()
+            },
+            verifier,
+        ));
+
+        let mut reqs = vec![
+            LandRequest::new(repo, "lane-0", "main", &oid0),
+            LandRequest::new(repo, "lane-1", "main", &oid1),
+            LandRequest::new(repo, "lane-2-broken", "main", &oid2),
+            LandRequest::new(repo, "lane-3", "main", &oid3),
+        ];
+        for r in &mut reqs {
+            r.verify_in_scratch = true;
+        }
+
+        let outcomes = registry.submit_batch(reqs);
+        assert_eq!(outcomes.len(), 4);
+        assert!(outcomes[0].is_ok(), "lane-0 must land: {:?}", outcomes[0]);
+        assert!(outcomes[1].is_ok(), "lane-1 must land: {:?}", outcomes[1]);
+        match &outcomes[2] {
+            Err(LandError::Failed { message }) => {
+                assert!(
+                    message.contains("broken.txt detected"),
+                    "culprit must carry verifier output: {message}"
+                );
+            }
+            other => panic!("lane-2-broken must fail verification, got {other:?}"),
+        }
+        assert!(outcomes[3].is_ok(), "lane-3 must land: {:?}", outcomes[3]);
+
+        // All 3 healthy lanes landed cleanly and broken.txt is absent from main.
+        assert_eq!(git(repo, &["show", "main:good0.txt"]), "ok0");
+        assert_eq!(git(repo, &["show", "main:good1.txt"]), "ok1");
+        assert_eq!(git(repo, &["show", "main:good3.txt"]), "ok3");
+        assert!(
+            git_captured(repo, &["cat-file", "-e", "main:broken.txt"])
+                .map(|o| !o.success)
+                .unwrap_or(true),
+            "broken.txt must not be present on main"
+        );
+        assert_eq!(
+            git(repo, &["rev-parse", "refs/gitpulse/green/main"]),
+            git(repo, &["rev-parse", "refs/heads/main"]),
+            "green ref must advance to verified healthy tip"
+        );
+
+        // O(log N) scratch runs: 1 full + 2 binary-search probes + 1 final verify = 4.
+        let total_runs = verify_calls.load(Ordering::SeqCst);
+        assert!(
+            total_runs <= 4,
+            "expected O(log N) <= 4 scratch runs for 4-lane bisect, got {total_runs}"
+        );
+    }
+
+    #[test]
+    fn mandatory_branch_wide_ticket_serializes_even_when_hot_files_is_empty() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let oid = make_branch_commit(repo, "empty-hot", "eh.txt", "eh\n", &base);
+
+        // External process holds a branch-wide ticket in land_tickets.sqlite.
+        let store = LandTicketStore::for_repo(repo).unwrap();
+        let external_guard = store
+            .acquire(
+                repo,
+                "main",
+                &[],
+                true,
+                Duration::from_secs(10),
+                Duration::from_secs(5),
+                None,
+            )
+            .expect("external branch-wide ticket");
+
+        let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
+        let finished = Arc::new(AtomicBool::new(false));
+        let finished_ref = Arc::clone(&finished);
+        let reg_ref = Arc::clone(&registry);
+        let repo_buf = repo.to_path_buf();
+        let handle = std::thread::spawn(move || {
+            let req = LandRequest::new(&repo_buf, "empty-hot", "main", &oid);
+            assert!(req.hot_files.is_empty());
+            assert!(!req.branch_wide_ticket);
+            let res = reg_ref.submit(req);
+            finished_ref.store(true, Ordering::Release);
+            res
+        });
+
+        // Must remain blocked while external ticket is held.
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(
+            !finished.load(Ordering::Acquire),
+            "land with empty hot_files must wait for mandatory branch-wide land_tickets lock"
+        );
+
+        drop(external_guard);
+        let outcome = handle.join().unwrap().expect("lands after ticket release");
+        assert_eq!(
+            git(repo, &["rev-parse", "refs/heads/main"]),
+            outcome.landed_oid
+        );
+    }
+
+    #[test]
+    fn resolve_verify_in_scratch_precedence() {
+        assert!(!resolve_verify_in_scratch(None, None));
+        assert!(resolve_verify_in_scratch(None, Some(true)));
+        assert!(!resolve_verify_in_scratch(None, Some(false)));
+        assert!(!resolve_verify_in_scratch(Some(false), Some(true)));
+        assert!(resolve_verify_in_scratch(Some(true), Some(false)));
     }
 
     #[test]

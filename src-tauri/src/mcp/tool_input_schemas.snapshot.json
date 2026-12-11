@@ -3942,6 +3942,10 @@
         "maxLength": 256,
         "minLength": 1,
         "type": "string"
+      },
+      "verify_in_scratch": {
+        "description": "Batch-level default for verify_in_scratch across all lanes unless overridden per lane (default false)",
+        "type": "boolean"
       }
     },
     "required": [
