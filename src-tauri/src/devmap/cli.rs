@@ -1338,10 +1338,7 @@ fn bound_warning(warning: &str) -> String {
     if warning.len() <= MAX_WARNING_BYTES {
         return warning.to_string();
     }
-    let mut cut = MAX_WARNING_BYTES;
-    while cut > 0 && !warning.is_char_boundary(cut) {
-        cut -= 1;
-    }
+    let cut = warning.floor_char_boundary(MAX_WARNING_BYTES);
     format!(
         "{}… [Waylode shortened this warning: {cut} of {} bytes shown]",
         &warning[..cut],

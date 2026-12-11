@@ -4118,10 +4118,7 @@ fn full_subjects(dialect: Dialect, row: &TableRow, foreign: bool) -> Vec<String>
             .iter()
             .filter(|s| s.len() > PROCPS_CMDLINE_CUT)
             .map(|s| {
-                let mut end = PROCPS_CMDLINE_CUT;
-                while !s.is_char_boundary(end) {
-                    end -= 1;
-                }
+                let end = s.floor_char_boundary(PROCPS_CMDLINE_CUT);
                 s[..end].to_string()
             })
             .collect();

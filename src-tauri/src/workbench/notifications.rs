@@ -1025,10 +1025,7 @@ fn extract_ask_summary(body: &str) -> String {
     if raw.len() <= 512 {
         return raw;
     }
-    let mut end = 512;
-    while !raw.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = raw.floor_char_boundary(512);
     format!("{}…", &raw[..end])
 }
 

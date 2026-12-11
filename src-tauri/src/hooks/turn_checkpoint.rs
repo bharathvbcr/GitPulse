@@ -165,10 +165,7 @@ fn label_of(text: &str) -> String {
         .chars()
         .filter(|c| !c.is_control())
         .collect();
-    let mut end = clean.len().min(MAX_LABEL_BYTES);
-    while !clean.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = clean.floor_char_boundary(MAX_LABEL_BYTES);
     clean[..end].to_string()
 }
 

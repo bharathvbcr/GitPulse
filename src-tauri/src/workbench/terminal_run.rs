@@ -229,11 +229,11 @@ pub(crate) fn augment_brief_with_previous_attempts(
         let entry = format_attempt_entry(record, outcome);
         if section.len() + entry.len() > section_budget {
             if shown == 0 {
-                let mut end = section_budget.saturating_sub(2);
-                while end > section.len() && !entry.is_char_boundary(end - section.len()) {
-                    end -= 1;
-                }
-                let take = end.saturating_sub(section.len());
+                let take = entry.floor_char_boundary(
+                    section_budget
+                        .saturating_sub(2)
+                        .saturating_sub(section.len()),
+                );
                 if take == 0 {
                     return markdown.to_owned();
                 }
@@ -1436,5 +1436,72 @@ mod tests {
             "section length {} exceeded bound",
             section.len()
         );
+    }
+
+    #[test]
+    fn brief_previous_attempts_handles_tight_budget_with_multibyte_utf8() {
+        let root = tempfile::tempdir().unwrap();
+        let state = fixture(root.path());
+        let first_source = source(&state);
+        let multibyte_summary = "日本語テスト🚀".repeat(40);
+        let failed_evidence = json!({
+            "request_id": "req-utf8",
+            "item_id": "task",
+            "state": "settled",
+            "outcome": "failed",
+            "worktree": root.path().to_str().unwrap(),
+            "head": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "criteria": [
+                {
+                    "index": 1,
+                    "text": multibyte_summary,
+                    "status": "unmet",
+                    "findings": ["émoji🔥cut"]
+                }
+            ],
+            "degraded": [],
+            "critic_summary": multibyte_summary
+        });
+        state
+            .with_store(|store| {
+                store
+                    .evidence_append(
+                        crate::workbench::verification_gate::EVIDENCE_TYPE,
+                        Some("task"),
+                        None,
+                        None,
+                        &failed_evidence.to_string(),
+                    )
+                    .map(|_| ())
+                    .map_err(|e| {
+                        crate::workbench::WorkbenchError::new("store_error", e.to_string())
+                    })
+            })
+            .unwrap();
+
+        let header_len = format!("{}\n", super::PREVIOUS_ATTEMPTS_HEADING).len();
+        // Sweep tight budgets from just above `header_len + 16` across multi-byte boundaries
+        // so `entry.floor_char_boundary(...)` lands on every offset modulo 4.
+        for extra in 17..=45 {
+            let section_budget = header_len + extra;
+            let md_len = super::MAX_BRIEF_TOTAL_BYTES - section_budget - 2;
+            let markdown = "a".repeat(md_len);
+            let out = super::prepare_brief_markdown(&state, &first_source.task_id, &markdown);
+            assert!(out.starts_with(&markdown));
+            assert!(out.contains("## Previous attempts\n"));
+            assert!(
+                out.ends_with("…\n"),
+                "tight budget extra={extra} should elide first entry"
+            );
+            // `section_budget - 2` bytes of entry + "…\n" (4 bytes) stays well-formed UTF-8
+            // and bounded within `section_budget + 2`.
+            let appended = &out[markdown.len() + 2..];
+            assert!(appended.len() <= section_budget + 2);
+        }
+
+        // When remaining budget is too small (`<= header_len + 16`), markdown is returned unchanged.
+        let tiny_md = "a".repeat(super::MAX_BRIEF_TOTAL_BYTES - header_len - 18);
+        let unchanged = super::prepare_brief_markdown(&state, &first_source.task_id, &tiny_md);
+        assert_eq!(unchanged, tiny_md);
     }
 }

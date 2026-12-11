@@ -87,10 +87,7 @@ fn scrub_and_bound(
     let extra_hit = usize::from(contextual != report.text);
     let final_text = if contextual.len() > max_bytes {
         truncated_fields.push(field_name.to_string());
-        let mut end = max_bytes;
-        while end > 0 && !contextual.is_char_boundary(end) {
-            end -= 1;
-        }
+        let end = contextual.floor_char_boundary(max_bytes);
         format!(
             "{}\n... [truncated at {} bytes]",
             &contextual[..end],

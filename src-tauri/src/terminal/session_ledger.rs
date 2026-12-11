@@ -1740,10 +1740,7 @@ const MAX_LIFECYCLE_FIELD_BYTES: usize = 512;
 fn clamp_field(value: serde_json::Value) -> serde_json::Value {
     match value {
         serde_json::Value::String(mut text) if text.len() > MAX_LIFECYCLE_FIELD_BYTES => {
-            let mut end = MAX_LIFECYCLE_FIELD_BYTES;
-            while !text.is_char_boundary(end) {
-                end -= 1;
-            }
+            let end = text.floor_char_boundary(MAX_LIFECYCLE_FIELD_BYTES);
             text.truncate(end);
             serde_json::Value::String(text)
         }
@@ -1901,10 +1898,7 @@ fn sanitize_preserved_line(line: &str) -> String {
 fn sanitize_raw_line(line: &str) -> String {
     let mut clean = sanitize_preserved_line(line);
     if clean.len() > MAX_CORRUPT_RAW_BYTES {
-        let mut end = MAX_CORRUPT_RAW_BYTES;
-        while !clean.is_char_boundary(end) {
-            end -= 1;
-        }
+        let end = clean.floor_char_boundary(MAX_CORRUPT_RAW_BYTES);
         clean.truncate(end);
     }
     clean

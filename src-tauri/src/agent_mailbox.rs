@@ -608,10 +608,7 @@ pub(crate) fn preview_for_mailbox(body: &str, msg_id: &str) -> (String, bool) {
         normalized.len()
     );
     let budget = INLINE_PREVIEW_BYTES.saturating_sub(suffix.len());
-    let mut cut = budget.min(normalized.len());
-    while cut > 0 && !normalized.is_char_boundary(cut) {
-        cut -= 1;
-    }
+    let cut = normalized.floor_char_boundary(budget);
     let mut preview = String::with_capacity(cut + suffix.len());
     preview.push_str(&normalized[..cut]);
     preview.push_str(&suffix);

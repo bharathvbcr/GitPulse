@@ -758,10 +758,7 @@ impl Inner {
         if !meta.is_file() || meta.uid() != unsafe { libc::getuid() } {
             return Err(format!("{} is not a file this host owns", path.display()));
         }
-        let mut end = text.len().min(max);
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
+        let end = text.floor_char_boundary(max);
         file.write_all(&text.as_bytes()[..end])
             .and_then(|()| file.sync_data())
             .map_err(|e| format!("{}: {e}", path.display()))
@@ -1486,10 +1483,7 @@ impl Held {
 
 /// `run_id` cut to [`RUN_ID_MAX`] bytes on a character boundary.
 fn clip_run_id(run_id: &str) -> &str {
-    let mut end = run_id.len().min(RUN_ID_MAX);
-    while !run_id.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = run_id.floor_char_boundary(RUN_ID_MAX);
     &run_id[..end]
 }
 
@@ -1605,10 +1599,7 @@ fn redacted(bytes: &[u8], max: usize) -> (Vec<u8>, bool) {
     if text.len() <= max {
         return (text.into_bytes(), false);
     }
-    let mut cut = text.len() - max;
-    while !text.is_char_boundary(cut) {
-        cut += 1;
-    }
+    let cut = text.ceil_char_boundary(text.len() - max);
     (text.as_bytes()[cut..].to_vec(), true)
 }
 
