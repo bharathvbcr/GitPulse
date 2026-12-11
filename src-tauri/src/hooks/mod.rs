@@ -1126,7 +1126,7 @@ fn decision(event: &str, decision: PermissionDecision, reason: String) -> HookSp
 pub const PRE_TOOL_USE: &str = "PreToolUse";
 pub const SESSION_START: &str = "SessionStart";
 
-/// One other worktree holding the same path dirty.
+/// One other worktree holding the same path dirty or changed on an unmerged branch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CollisionOther {
     pub worktree: String,
@@ -1134,6 +1134,8 @@ pub struct CollisionOther {
     /// The agent session slug when the worktree is an agent checkout.
     pub session: String,
     pub agent_kind: String,
+    /// Whether this sibling holds uncommitted edits, committed branch edits, or both.
+    pub change_kind: crate::insights::CollisionChangeKind,
 }
 
 /// What the collision scan established about one file.
@@ -1227,9 +1229,23 @@ pub fn collision_decision_with_claims(facts: &CollisionFacts, claims: &ClaimNoti
     // A positive finding stands on its own evidence, so it is reported even
     // when the sweep was partial — a partial scan can miss a collision, but it
     // cannot invent one.
+    let any_committed = facts
+        .others
+        .iter()
+        .any(|other| other.change_kind.has_committed());
+    let any_uncommitted = facts
+        .others
+        .iter()
+        .any(|other| other.change_kind.has_uncommitted());
+    let change_phrase = match (any_committed, any_uncommitted) {
+        (true, true) => "committed and uncommitted changes",
+        (true, false) => "committed changes on an unmerged branch",
+        _ => "uncommitted changes",
+    };
     let mut reason = format!(
-        "GitPulse: {} already has uncommitted changes in {} other worktree{} of this repository.\n",
+        "GitPulse: {} already has {} in {} other worktree{} of this repository.\n",
         or_unknown(&facts.target),
+        change_phrase,
         facts.others.len(),
         if facts.others.len() == 1 { "" } else { "s" }
     );
@@ -1237,11 +1253,21 @@ pub fn collision_decision_with_claims(facts: &CollisionFacts, claims: &ClaimNoti
         reason.push_str(&format!("  - {}", other.worktree));
         if !other.branch.is_empty() {
             reason.push_str(&format!(" [branch {}]", other.branch));
+        } else if other.change_kind.has_committed() {
+            reason.push_str(" [detached HEAD]");
         }
         if !other.session.is_empty() {
             reason.push_str(&format!(" [session {}]", other.session));
         } else if !other.agent_kind.is_empty() {
             reason.push_str(&format!(" [agent {}]", other.agent_kind));
+        }
+        if any_committed {
+            let status = match other.change_kind {
+                crate::insights::CollisionChangeKind::Committed => "committed",
+                crate::insights::CollisionChangeKind::Both => "committed + uncommitted",
+                crate::insights::CollisionChangeKind::Uncommitted => "uncommitted",
+            };
+            reason.push_str(&format!(" ({status})"));
         }
         reason.push('\n');
     }
@@ -1531,6 +1557,7 @@ pub fn collision_facts(
                     branch: party.branch.clone().unwrap_or_default(),
                     session: sessions(&party.path),
                     agent_kind: party.agent_kind.clone(),
+                    change_kind: party.change_kind,
                 })
                 .collect()
         })
@@ -2234,12 +2261,21 @@ fn collision_guard_evaluated(
         agent_session_slug(path).unwrap_or_default()
     });
     if let (Some(incoming), false) = (input.incoming.clone(), facts.others.is_empty()) {
-        facts.entity = Some(classify_incoming_edit(
-            &root_arg,
-            &facts,
-            incoming,
-            budget.saturating_sub(started.elapsed()),
-        ));
+        // Symbol-level classification assumes a shared HEAD; skip it when any
+        // sibling overlap comes from a diverged committed branch so we keep
+        // file-level Ask escalation.
+        if facts
+            .others
+            .iter()
+            .all(|other| !other.change_kind.has_committed())
+        {
+            facts.entity = Some(classify_incoming_edit(
+                &root_arg,
+                &facts,
+                incoming,
+                budget.saturating_sub(started.elapsed()),
+            ));
+        }
     }
     log::debug!(
         target: "hooks",
@@ -2292,12 +2328,14 @@ fn classify_incoming_edit(
             path: other.worktree.clone(),
             branch: (!other.branch.is_empty()).then(|| other.branch.clone()),
             agent_kind: other.agent_kind.clone(),
+            change_kind: other.change_kind,
         })
         .collect();
     let here = insights::CollisionParty {
         path: root.to_string(),
         branch: None,
         agent_kind: String::new(),
+        change_kind: insights::CollisionChangeKind::Uncommitted,
     };
     let target = facts.target.clone();
     within_budget(budget, move || {
@@ -7560,6 +7598,7 @@ mod tests {
             path: path.to_string(),
             branch: Some(branch.to_string()),
             agent_kind: "claude".to_string(),
+            change_kind: crate::insights::CollisionChangeKind::Uncommitted,
         }
     }
 
@@ -7962,6 +8001,7 @@ mod tests {
                     branch: "b".into(),
                     session: String::new(),
                     agent_kind: String::new(),
+                    change_kind: crate::insights::CollisionChangeKind::Uncommitted,
                 }],
                 ..Default::default()
             },
@@ -7988,6 +8028,7 @@ mod tests {
                 branch: "claude/feature".to_string(),
                 session: "feature-a1b2".to_string(),
                 agent_kind: "claude".to_string(),
+                change_kind: crate::insights::CollisionChangeKind::Uncommitted,
             }],
             partial: String::new(),
             entity: None,
@@ -8022,6 +8063,7 @@ mod tests {
                 branch: "feature".to_string(),
                 session: String::new(),
                 agent_kind: String::new(),
+                change_kind: crate::insights::CollisionChangeKind::Uncommitted,
             }],
             partial: String::new(),
             entity: Some(crate::insights::EntityCollisionVerdict {
@@ -8058,6 +8100,7 @@ mod tests {
                 branch: "feature".to_string(),
                 session: String::new(),
                 agent_kind: String::new(),
+                change_kind: crate::insights::CollisionChangeKind::Uncommitted,
             }],
             partial: String::new(),
             entity: Some(crate::insights::EntityCollisionVerdict {
@@ -8124,6 +8167,176 @@ mod tests {
         assert!(facts.ok, "the scan did run");
         assert!(facts.partial.contains("3 worktree(s) were not scanned"));
         assert!(!collision_decision(&facts).is_silent());
+    }
+
+    #[test]
+    fn committed_sibling_overlap_escalates_to_ask_naming_worktree_branch_and_committed_status() {
+        let output = collision_decision(&CollisionFacts {
+            ok: true,
+            error: String::new(),
+            target: "src/foo.rs".to_string(),
+            others: vec![CollisionOther {
+                worktree: "/repo/.claude/worktrees/lane-a".to_string(),
+                branch: "agent/lane-a".to_string(),
+                session: String::new(),
+                agent_kind: "claude".to_string(),
+                change_kind: crate::insights::CollisionChangeKind::Committed,
+            }],
+            partial: String::new(),
+            entity: None,
+        });
+        let specific = output
+            .hook_specific_output
+            .as_ref()
+            .expect("committed overlap must render a decision");
+        assert_eq!(specific.hook_event_name, PRE_TOOL_USE);
+        assert_eq!(specific.permission_decision, Some(PermissionDecision::Ask));
+        let reason = specific
+            .permission_decision_reason
+            .as_deref()
+            .unwrap_or_default();
+        assert!(reason.contains("src/foo.rs"), "{reason}");
+        assert!(
+            reason.contains("/repo/.claude/worktrees/lane-a"),
+            "{reason}"
+        );
+        assert!(reason.contains("[branch agent/lane-a]"), "{reason}");
+        assert!(reason.contains("committed"), "{reason}");
+        assert!(!reason.contains("uncommitted"), "{reason}");
+    }
+
+    #[test]
+    fn sibling_with_both_committed_and_uncommitted_edits_is_listed_once_with_both_status() {
+        let output = collision_decision(&CollisionFacts {
+            ok: true,
+            error: String::new(),
+            target: "src/foo.rs".to_string(),
+            others: vec![CollisionOther {
+                worktree: "/repo/.claude/worktrees/lane-a".to_string(),
+                branch: "agent/lane-a".to_string(),
+                session: String::new(),
+                agent_kind: "claude".to_string(),
+                change_kind: crate::insights::CollisionChangeKind::Both,
+            }],
+            partial: String::new(),
+            entity: None,
+        });
+        let specific = output.hook_specific_output.as_ref().expect("decision");
+        assert_eq!(specific.permission_decision, Some(PermissionDecision::Ask));
+        let reason = specific
+            .permission_decision_reason
+            .as_deref()
+            .unwrap_or_default();
+        assert_eq!(
+            reason.matches("/repo/.claude/worktrees/lane-a").count(),
+            1,
+            "sibling must be listed once: {reason}"
+        );
+        assert!(reason.contains("committed + uncommitted"), "{reason}");
+    }
+
+    #[test]
+    fn detached_head_committed_sibling_names_detached_head_and_asks() {
+        let output = collision_decision(&CollisionFacts {
+            ok: true,
+            error: String::new(),
+            target: "src/foo.rs".to_string(),
+            others: vec![CollisionOther {
+                worktree: "/repo/.claude/worktrees/detached".to_string(),
+                branch: String::new(),
+                session: String::new(),
+                agent_kind: String::new(),
+                change_kind: crate::insights::CollisionChangeKind::Committed,
+            }],
+            partial: String::new(),
+            entity: None,
+        });
+        let specific = output.hook_specific_output.as_ref().expect("decision");
+        assert_eq!(specific.permission_decision, Some(PermissionDecision::Ask));
+        let reason = specific
+            .permission_decision_reason
+            .as_deref()
+            .unwrap_or_default();
+        assert!(reason.contains("[detached HEAD]"), "{reason}");
+        assert!(reason.contains("(committed)"), "{reason}");
+    }
+
+    #[test]
+    fn committed_sibling_overlap_asks_then_goes_silent_after_merge() {
+        let main = tempfile::tempdir().expect("tempdir");
+        crate::test_support::git_in(main.path(), &["init", "-b", "main"]);
+        crate::test_support::write(main.path(), "foo.rs", "fn main() {}\n");
+        crate::test_support::git_in(main.path(), &["add", "foo.rs"]);
+        crate::test_support::git_in(main.path(), &["commit", "-m", "init"]);
+        crate::test_support::trust_repo(main.path());
+
+        let wt_a = main.path().join(".claude/worktrees/lane-a");
+        std::fs::create_dir_all(wt_a.parent().unwrap()).unwrap();
+        crate::engine::worktree::add_worktree(
+            main.path().to_str().unwrap(),
+            wt_a.to_str().unwrap(),
+            Some("agent/lane-a"),
+            Some("main"),
+            false,
+        )
+        .expect("add worktree A");
+        crate::test_support::trust_repo(&wt_a);
+
+        // Worktree A modifies and commits foo.rs.
+        crate::test_support::write(&wt_a, "foo.rs", "fn main() { println!(\"from A\"); }\n");
+        crate::test_support::git_in(&wt_a, &["add", "foo.rs"]);
+        crate::test_support::git_in(&wt_a, &["commit", "-m", "A edits foo.rs"]);
+
+        // Worktree B (main) scans foo.rs -> Ask naming worktree A and its branch.
+        let risk = insights::scan_holders_of_path(main.path().to_str().unwrap(), "foo.rs", None);
+        let facts = collision_facts(&risk, main.path(), "foo.rs", &no_sessions);
+        assert!(facts.ok, "{facts:?}");
+        assert_eq!(facts.others.len(), 1, "{facts:?}");
+        assert_eq!(
+            facts.others[0].change_kind,
+            crate::insights::CollisionChangeKind::Committed
+        );
+        let ask = collision_decision(&facts);
+        let specific = ask.hook_specific_output.as_ref().expect("must ask");
+        assert_eq!(specific.permission_decision, Some(PermissionDecision::Ask));
+        let reason = specific
+            .permission_decision_reason
+            .as_deref()
+            .unwrap_or_default();
+        assert!(reason.contains("lane-a"), "{reason}");
+        assert!(reason.contains("agent/lane-a"), "{reason}");
+        assert!(reason.contains("committed"), "{reason}");
+
+        // After main merges worktree A's commit, collision-guard returns silent.
+        crate::test_support::git_in(main.path(), &["merge", "--no-edit", "agent/lane-a"]);
+        let after_merge =
+            insights::scan_holders_of_path(main.path().to_str().unwrap(), "foo.rs", None);
+        let facts_after = collision_facts(&after_merge, main.path(), "foo.rs", &no_sessions);
+        assert!(facts_after.ok, "{facts_after:?}");
+        assert!(facts_after.others.is_empty(), "{facts_after:?}");
+        assert!(facts_after.partial.is_empty(), "{facts_after:?}");
+        assert!(collision_decision(&facts_after).is_silent());
+    }
+
+    #[test]
+    fn committed_diff_timeout_marks_facts_partial_and_never_returns_silent() {
+        let mut risk = clean_risk(Vec::new());
+        risk.ok = false;
+        risk.truncated = true;
+        risk.unscanned_worktrees = 1;
+        risk.error =
+            "1 worktree(s) had committed branch diffs skipped because the scan deadline passed"
+                .to_string();
+        let facts = collision_facts(&risk, Path::new("/repo"), "src/foo.rs", &no_sessions);
+        assert!(facts.ok, "uncommitted scan read worktrees: {facts:?}");
+        assert!(
+            !facts.partial.is_empty(),
+            "committed diff timeout must populate facts.partial: {facts:?}"
+        );
+        assert!(
+            !collision_decision(&facts).is_silent(),
+            "committed diff timeout must never return HookOutput::silent()"
+        );
     }
 
     #[test]
@@ -8299,6 +8512,7 @@ mod tests {
                 branch: String::new(),
                 session: String::new(),
                 agent_kind: String::new(),
+                change_kind: crate::insights::CollisionChangeKind::Uncommitted,
             }],
             partial: "1 worktree(s) were not scanned".to_string(),
             entity: None,
@@ -8412,6 +8626,7 @@ mod tests {
                 branch: String::new(),
                 session: String::new(),
                 agent_kind: String::new(),
+                change_kind: crate::insights::CollisionChangeKind::Uncommitted,
             }],
             ..clean
         };

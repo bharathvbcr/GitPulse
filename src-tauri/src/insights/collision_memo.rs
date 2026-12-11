@@ -52,8 +52,8 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    collision_from_list_reading, empty_collisions, entity_collision, live_in, live_sessions,
-    CollisionRisk, CollisionScope, PathsRead,
+    collision_from_list_reading, empty_collisions, enrich_committed_sibling_diffs,
+    entity_collision, live_in, live_sessions, CollisionRisk, CollisionScope, PathsRead,
 };
 use crate::engine::process::read_cancel;
 use crate::engine::worktree::{self, changed_paths_since, WorktreeInfo};
@@ -272,11 +272,14 @@ impl CollisionMemo {
         // file-level positive above was just re-read, so what is kept here is
         // only the refinement of it (shared symbol, or disjoint symbols), and
         // only while the same worktrees are the parties.
-        if let Some(item) = risk
-            .items
-            .iter_mut()
-            .find(|item| item.path == focus && item.worktrees.len() > 1)
-        {
+        if let Some(item) = risk.items.iter_mut().find(|item| {
+            item.path == focus
+                && item.worktrees.len() > 1
+                && item
+                    .worktrees
+                    .iter()
+                    .all(|party| !party.change_kind.has_committed())
+        }) {
             let mut parties: Vec<&str> = item.worktrees.iter().map(|p| p.path.as_str()).collect();
             parties.sort_unstable();
             let verdict_key = format!("{key}\0{focus}\0{}", parties.join("\0"));
@@ -362,19 +365,18 @@ impl CollisionMemo {
             Ok((paths, read.truncated))
         };
         let live = live_in(observation, &list);
-        (
-            collision_from_list_reading(
-                &list,
-                &live,
-                None,
-                &read,
-                CollisionScope {
-                    focus: Some(focus),
-                    involving: None,
-                },
-            ),
-            list_age,
-        )
+        let mut risk = collision_from_list_reading(
+            &list,
+            &live,
+            None,
+            &read,
+            CollisionScope {
+                focus: Some(focus),
+                involving: None,
+            },
+        );
+        enrich_committed_sibling_diffs(repo_path, focus, &list, &mut risk, None);
+        (risk, list_age)
     }
 }
 
