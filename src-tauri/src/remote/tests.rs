@@ -1891,3 +1891,303 @@ fn approval_state_write_does_not_follow_a_planted_temp_symlink_and_is_private() 
     assert_eq!(mode(dir.path()), 0o700);
     assert!(!tmp.exists(), "the temp name is gone after the rename");
 }
+
+#[test]
+fn open_from_mobile_rejects_stale_revocation_cache_and_expired_peer_cert() {
+    let now = now_secs();
+    let (identity_seed, identity_pub, _p256_sk, mobile_x_secret, _long_cert, _rev_cache) =
+        build_verified_mobile_fixture(now, vec![]);
+    let mobile_ed_pub = ed25519_public_from_secret(&[0xB2u8; 32]);
+    let mobile_x_pub = x25519_public_from_secret(&mobile_x_secret);
+    let (_, p256_sec1) = kat_p256_keypair();
+
+    // Issue a short-lived 15-minute (900s) enterprise OIDC DeviceCertificate.
+    let short_cert = issue_device_certificate(
+        &identity_seed,
+        "mob-short-1",
+        DeviceKind::Mobile,
+        "iPhone OIDC",
+        &mobile_ed_pub,
+        &mobile_x_pub,
+        Some(&p256_sec1),
+        now - 60,
+        now + 840,
+    )
+    .unwrap();
+
+    // Verify short-lived cert helper accepts <= 60 min and rejects > 60 min.
+    let rev_list = issue_revocation_list(&identity_seed, 1, now - 30, now + 3600, vec![]).unwrap();
+    let mut rev_cache = RevocationCache::new(identity_pub, Duration::from_secs(900));
+    rev_cache.update(rev_list, now).unwrap();
+    waylode_protocol::crypto::verify_short_lived_device_certificate(
+        &short_cert,
+        &identity_pub,
+        rev_cache.enforced_policy(now).unwrap(),
+        now,
+    )
+    .expect("15-min OIDC cert must pass short-lived verifier");
+
+    let host_x_secret = [0x44u8; 32];
+    let host_x_pub = x25519_public_from_secret(&host_x_secret);
+    let host_ed_pub = ed25519_public_from_secret(&[0x55u8; 32]);
+    let host_cert = issue_device_certificate(
+        &identity_seed,
+        "host-mac-1",
+        DeviceKind::Desktop,
+        "MacBook Pro",
+        &host_ed_pub,
+        &host_x_pub,
+        None,
+        now - 60,
+        now + 1800,
+    )
+    .unwrap();
+
+    let mut host_mgr = HostNoiseManager::new("host-mac-1", 1);
+    let stream_id = host_mgr.stream_id();
+    let mut mobile_hs = NoiseHandshake::new_initiator(
+        &mobile_x_secret,
+        &host_cert,
+        &identity_pub,
+        rev_cache.enforced_policy(now).unwrap(),
+        now,
+        &stream_id,
+        1,
+    )
+    .unwrap();
+    let msg1 = mobile_hs.write_message(&[]).unwrap();
+    let msg2 = host_mgr
+        .accept_mobile(&host_x_secret, &short_cert, &rev_cache, &msg1, now)
+        .unwrap();
+    let _ = mobile_hs.read_message(&msg2).unwrap();
+    let mut mobile_sess = mobile_hs.into_transport().unwrap();
+
+    let make_frame = |sess: &mut waylode_protocol::crypto::TunnelSession| -> OuterFrame {
+        let pt = serde_json::to_vec(&ControlPlaneEvent::Ping { ts_ms: 42 }).unwrap();
+        let ct = sess.encrypt(&pt).unwrap();
+        let seq = sess.send_seq();
+        OuterFrame {
+            v: 1,
+            frame_id: format!("{stream_id}:{seq}"),
+            stream_id: stream_id.clone(),
+            seq,
+            from_device: "mob-short-1".into(),
+            to_devices: vec!["host-mac-1".into()],
+            ttl_sec: 60,
+            class: FrameClass::Control,
+            ciphertext_b64: base64::engine::general_purpose::STANDARD.encode(&ct),
+        }
+    };
+
+    // Valid frame while SRL is fresh and cert is unexpired succeeds.
+    let f1 = make_frame(&mut mobile_sess);
+    assert_eq!(
+        host_mgr.open_from_mobile_at(&f1, &rev_cache, now).unwrap(),
+        ControlPlaneEvent::Ping { ts_ms: 42 }
+    );
+
+    // Frame fails closed when RevocationCache becomes stale past DEFAULT_REVOCATION_STALE_TTL.
+    let f2 = make_frame(&mut mobile_sess);
+    let stale_err = host_mgr
+        .open_from_mobile_at(&f2, &rev_cache, now + 901)
+        .unwrap_err();
+    assert!(
+        matches!(stale_err, ProtocolError::Expired(_)),
+        "expected stale revocation cache rejection, got {stale_err:?}"
+    );
+
+    // Refresh SRL so it is NOT stale, then advance past short_cert.expires_at -> fails closed & evicts!
+    let fresh_srl =
+        issue_revocation_list(&identity_seed, 2, now + 800, now + 4000, vec![]).unwrap();
+    rev_cache.update(fresh_srl, now + 850).unwrap();
+    let exp_err = host_mgr
+        .open_from_mobile_at(&f2, &rev_cache, now + 850)
+        .unwrap_err();
+    assert!(
+        matches!(exp_err, ProtocolError::Expired(_)),
+        "expected expired peer cert rejection, got {exp_err:?}"
+    );
+}
+
+#[tokio::test]
+async fn run_relay_tunnel_loop_wires_approval_keys_renews_oidc_cert_and_releases_on_4003_or_expiry()
+{
+    use super::{run_relay_tunnel_loop, RelayLifecycleClient, RelayLoopConfig};
+    use crate::alerts::approval_broker::TrustedApprovalKeyStore;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct MockRelayClient {
+        srl: SignedRevocationList,
+        renew_cert: Option<DeviceCertificate>,
+        renew_calls: AtomicUsize,
+    }
+
+    impl RelayLifecycleClient for MockRelayClient {
+        fn fetch_revocation_list<'a>(
+            &'a self,
+            _host_device_id: &'a str,
+            _ed25519_seed: &'a [u8; 32],
+        ) -> Pin<Box<dyn Future<Output = Result<SignedRevocationList, String>> + Send + 'a>>
+        {
+            let srl = self.srl.clone();
+            Box::pin(async move { Ok(srl) })
+        }
+
+        fn renew_short_lived_cert<'a>(
+            &'a self,
+            _host_device_id: &'a str,
+            _org_id: Option<&'a str>,
+            _ed25519_seed: &'a [u8; 32],
+        ) -> Pin<Box<dyn Future<Output = Result<DeviceCertificate, String>> + Send + 'a>> {
+            self.renew_calls.fetch_add(1, Ordering::SeqCst);
+            let cert = self.renew_cert.clone();
+            Box::pin(async move { cert.ok_or_else(|| "idp_denied_renewal".to_string()) })
+        }
+    }
+
+    let now = now_secs();
+    let (identity_seed, identity_pub, _, _, peer_cert, _) =
+        build_verified_mobile_fixture(now, vec![]);
+    let host_seed = [0x22u8; 32];
+    let host_ed_pub = ed25519_public_from_secret(&host_seed);
+    let host_x_secret = [0x33u8; 32];
+    let host_x_pub = x25519_public_from_secret(&host_x_secret);
+    let trust = InMemoryTrustAnchor::unlocked(identity_pub, host_seed, host_x_secret);
+
+    let srl = issue_revocation_list(&identity_seed, 3, now - 30, now + 3600, vec![]).unwrap();
+    let fresh_host_cert = issue_device_certificate(
+        &identity_seed,
+        "host-oidc-1",
+        DeviceKind::Desktop,
+        "Workstation",
+        &host_ed_pub,
+        &host_x_pub,
+        None,
+        now - 10,
+        now + 1800,
+    )
+    .unwrap();
+    let expiring_host_cert = issue_device_certificate(
+        &identity_seed,
+        "host-oidc-1",
+        DeviceKind::Desktop,
+        "Workstation",
+        &host_ed_pub,
+        &host_x_pub,
+        None,
+        now - 1700,
+        now + 30, // inside 120s renew_before_secs window
+    )
+    .unwrap();
+
+    // 1. Spawn a local loopback WS server that immediately sends close code 4003.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let _ = ws
+            .send(Message::Close(Some(CloseFrame {
+                code: CloseCode::Library(WS_CLOSE_REVOKED_OR_DOWNGRADED),
+                reason: "scim_deprovisioned".into(),
+            })))
+            .await;
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let eff = super::config::EffectiveRelayConfig {
+        tier: Tier::Enterprise,
+        relay_url: format!("{}://{addr}", "ws"),
+        org_id: Some("acme-corp".into()),
+        remote_approval_policy: RemoteApprovalPolicy::StepUp,
+        pty_input_entitled: false,
+        keychain_access_group: super::config::DEFAULT_KEYCHAIN_ACCESS_GROUP.into(),
+        workspace_roots: vec![],
+    };
+
+    let client = MockRelayClient {
+        srl: srl.clone(),
+        renew_cert: Some(fresh_host_cert),
+        renew_calls: AtomicUsize::new(0),
+    };
+    let approval_keys = Arc::new(TrustedApprovalKeyStore::new());
+    let (_tx, rx) = watch::channel(false);
+    let end = run_relay_tunnel_loop(
+        dir.path(),
+        &eff,
+        &trust,
+        &client,
+        Arc::clone(&approval_keys),
+        RelayLoopConfig {
+            host_device_id: "host-oidc-1".into(),
+            require_short_lived_cert: true,
+            initial_host_cert: Some(expiring_host_cert),
+            initial_peer_certs: vec![peer_cert],
+            renew_before_secs: 120,
+            lifecycle_check_interval: Duration::from_millis(100),
+        },
+        rx,
+    )
+    .await;
+    server.await.unwrap();
+
+    assert_eq!(
+        client.renew_calls.load(Ordering::SeqCst),
+        1,
+        "must proactively renew short-lived cert before expiry"
+    );
+    assert!(
+        approval_keys.check_remote_readiness(now).is_ok(),
+        "TrustedApprovalKeyStore must be wired with identity key + verified SRL"
+    );
+    assert!(matches!(end, TunnelSessionEnd::RevokedOrDowngraded(_)));
+    let state = read_remote_approval_state(dir.path()).unwrap();
+    assert!(
+        state.is_released(),
+        "4003 close must release holds to native"
+    );
+
+    // 2. When IdP denies renewal and cert is already expired, loop fails closed immediately.
+    let expired_host_cert = issue_device_certificate(
+        &identity_seed,
+        "host-oidc-1",
+        DeviceKind::Desktop,
+        "Workstation",
+        &host_ed_pub,
+        &host_x_pub,
+        None,
+        now - 1800,
+        now - 5,
+    )
+    .unwrap();
+    let denied_client = MockRelayClient {
+        srl,
+        renew_cert: None,
+        renew_calls: AtomicUsize::new(0),
+    };
+    let dir2 = tempfile::tempdir().unwrap();
+    let (_tx2, rx2) = watch::channel(false);
+    let end2 = run_relay_tunnel_loop(
+        dir2.path(),
+        &eff,
+        &trust,
+        &denied_client,
+        Arc::new(TrustedApprovalKeyStore::new()),
+        RelayLoopConfig {
+            host_device_id: "host-oidc-1".into(),
+            require_short_lived_cert: true,
+            initial_host_cert: Some(expired_host_cert),
+            initial_peer_certs: vec![],
+            renew_before_secs: 120,
+            lifecycle_check_interval: Duration::from_millis(100),
+        },
+        rx2,
+    )
+    .await;
+    assert!(matches!(end2, TunnelSessionEnd::CertExpired(_)));
+    assert!(read_remote_approval_state(dir2.path())
+        .unwrap()
+        .is_released());
+}

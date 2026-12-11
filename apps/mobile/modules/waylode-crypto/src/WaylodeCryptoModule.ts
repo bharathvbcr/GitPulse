@@ -249,6 +249,20 @@ export const WaylodeCrypto = {
     return resolveNativeBinding().verifyApprovalDecision(params);
   },
 
+  async verifyRevocationList(
+    revocationsJson: string,
+    minVersion: number,
+    nowSec: number,
+  ): Promise<void> {
+    const binding = resolveNativeBinding();
+    if (typeof binding.verifyRevocationList !== "function") {
+      throw new Error(
+        "Fail-closed: Native verifyRevocationList unavailable in this build.",
+      );
+    }
+    await binding.verifyRevocationList(revocationsJson, minVersion, nowSec);
+  },
+
   /**
    * Hardware biometric step-up required before unlocking opt-in `pty.input` (Opus P0-7).
    */

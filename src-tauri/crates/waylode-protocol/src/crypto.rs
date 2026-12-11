@@ -27,7 +27,7 @@ use crate::error::{ProtocolError, Result};
 use crate::wire::{
     ApprovalDecisionKind, DeviceCertificate, DeviceKind, SignedApprovalDecision,
     SignedRevocationList, SignedSteeringConfirm, CLOCK_SKEW_SECS, MAX_CERT_TTL_SECS,
-    MAX_PREVIEW_CT_BYTES,
+    MAX_ENTERPRISE_CERT_TTL_SECS, MAX_PREVIEW_CT_BYTES,
 };
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -322,6 +322,42 @@ pub fn verify_device_certificate(
     revocation_policy: RevocationPolicy<'_>,
     now_sec: i64,
 ) -> Result<()> {
+    verify_device_certificate_with_max_ttl(
+        cert,
+        identity_pub_ed25519,
+        revocation_policy,
+        now_sec,
+        MAX_CERT_TTL_SECS,
+    )
+}
+
+/// Verifies a short-lived enterprise OIDC [`DeviceCertificate`] enforcing a strict
+/// `<= 60 minute` (`MAX_ENTERPRISE_CERT_TTL_SECS`) lifetime ceiling alongside signature,
+/// mandatory revocation policy, expiry, and clock skew checks.
+pub fn verify_short_lived_device_certificate(
+    cert: &DeviceCertificate,
+    identity_pub_ed25519: &[u8; 32],
+    revocation_policy: RevocationPolicy<'_>,
+    now_sec: i64,
+) -> Result<()> {
+    verify_device_certificate_with_max_ttl(
+        cert,
+        identity_pub_ed25519,
+        revocation_policy,
+        now_sec,
+        MAX_ENTERPRISE_CERT_TTL_SECS,
+    )
+}
+
+/// Verifies a [`DeviceCertificate`] with a caller-specified maximum TTL ceiling
+/// (clamped to `<= MAX_CERT_TTL_SECS`).
+pub fn verify_device_certificate_with_max_ttl(
+    cert: &DeviceCertificate,
+    identity_pub_ed25519: &[u8; 32],
+    revocation_policy: RevocationPolicy<'_>,
+    now_sec: i64,
+    max_ttl_secs: i64,
+) -> Result<()> {
     if cert.version != DEVICE_CERT_VERSION {
         return Err(ProtocolError::Malformed(format!(
             "unsupported DeviceCertificate version {}",
@@ -337,8 +373,9 @@ pub fn verify_device_certificate(
         .verify_strict(&msg, &EdSignature::from_bytes(&sig_bytes))
         .map_err(|_| ProtocolError::BadSignature("device certificate".to_string()))?;
 
+    let effective_max_ttl = max_ttl_secs.clamp(1, MAX_CERT_TTL_SECS);
     if cert.expires_at <= cert.created_at
-        || cert.expires_at.saturating_sub(cert.created_at) > MAX_CERT_TTL_SECS
+        || cert.expires_at.saturating_sub(cert.created_at) > effective_max_ttl
     {
         return Err(ProtocolError::CertTtlExceeded);
     }
