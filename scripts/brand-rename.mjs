@@ -79,6 +79,10 @@ const KEPT_SHAPES = [
   /legacy GitPulse process/,
   /Finish Closing GitPulse/,
   /live GitPulse process/,
+  // Glossary and banned-term documentation notes in src/lib/ui/copy/vocabulary.ts
+  // intentionally name the retired GitPulse brand to forbid it in user-facing copy.
+  /Legacy product name GitPulse/,
+  /Case-sensitive legacy brand name\./,
 ];
 
 /**
@@ -93,6 +97,7 @@ const KEPT_STANDALONE_PATHS = new Set([
   "src-tauri/src/tool_config.rs",
   "src-tauri/src/workbench/verification_driver_measure.rs",
   "src/lib/ui/copy/sentenceCase.ts",
+  "src/lib/ui/copy/vocabulary.ts",
   "src-tauri/src/desktop/identity_migration.rs",
   "src-tauri/src/desktop/launch.rs",
   "src-tauri/src/desktop/launch_agent.rs",
