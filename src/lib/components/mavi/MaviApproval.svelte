@@ -47,15 +47,27 @@
 
   onDestroy(commandCopy.dispose);
 
+  const MAX_FALLBACK_PREVIEW_CHARS = 2000;
+
   let hunks = $derived(isEditTool(tool.name) ? hunksFromInput(tool) : []);
   let subject = $derived(describeTool(tool, root));
   let command = $derived(tool.name === "Bash" && typeof tool.input.command === "string" ? tool.input.command : null);
   let why = $derived(
     tool.name === "Bash" && typeof tool.input.description === "string" ? tool.input.description : null,
   );
+  let isHidden = $derived(tool.approval?.hiddenBytes !== undefined);
+  let fallbackJson = $derived(
+    !isHidden && !command && !hunks.length && !isEditTool(tool.name)
+      ? (JSON.stringify(tool.input, null, 2) ?? "")
+      : null,
+  );
+  let isTruncated = $derived(fallbackJson !== null && fallbackJson.length > MAX_FALLBACK_PREVIEW_CHARS);
+  let fallbackPreview = $derived(fallbackJson !== null ? fallbackJson.slice(0, MAX_FALLBACK_PREVIEW_CHARS) : "");
+  let allowBlocked = $derived(isHidden || isTruncated);
 
   async function answer(decision: "allow" | "deny") {
     if (busy) return;
+    if (decision === "allow" && allowBlocked) return;
     busy = true;
     pendingDecision = decision;
     error = null;
@@ -85,6 +97,7 @@
     const mod = event.metaKey || event.ctrlKey;
     if (!mod || event.altKey || event.shiftKey) return;
     if (event.key === "Enter") {
+      if (!denying && allowBlocked) return;
       event.preventDefault();
       event.stopPropagation();
       void answer(denying ? "deny" : "allow");
@@ -107,6 +120,7 @@
     if (busy || rawEvent.defaultPrevented) return;
     const action = (rawEvent as CustomEvent<{ action?: string }>).detail?.action;
     if (action === "mavi.approve") {
+      if (!denying && allowBlocked) return;
       rawEvent.preventDefault();
       void answer(denying ? "deny" : "allow");
     } else if (action === "mavi.deny") {
@@ -160,8 +174,8 @@
       </p>
     {/if}
     {#if tool.approval?.hiddenBytes !== undefined}
-      <p class="text-meta text-warn">
-        This request's input ({tool.approval.hiddenBytes.toLocaleString()} bytes) was too large to show safely. Allowing runs it exactly as the agent sent it; deny it if you can't tell what it does.
+      <p class="text-meta text-warn" data-hidden-payload-note>
+        This request's input ({tool.approval.hiddenBytes.toLocaleString()} bytes) was hidden because it was too large or couldn't be redacted safely. Approval is disabled; deny it if you can't tell what it does.
       </p>
     {:else if command}
       {#if why}<p class="text-meta text-textMuted mb-2">{why}</p>{/if}
@@ -189,7 +203,12 @@
         <MaviHunks {hunks} numbered={false} maxLines={compact ? 40 : 200} />
       </div>
     {:else if !isEditTool(tool.name)}
-      <pre class="mavi-command font-mono text-meta select-text">{JSON.stringify(tool.input, null, 2).slice(0, 2000)}</pre>
+      <pre class="mavi-command font-mono text-meta select-text">{fallbackPreview}</pre>
+      {#if isTruncated && fallbackJson !== null}
+        <p class="text-meta text-warn mt-2" data-truncated-payload-note>
+          Preview truncated at {MAX_FALLBACK_PREVIEW_CHARS.toLocaleString()} of {fallbackJson.length.toLocaleString()} characters. Approval is disabled because the full payload cannot be inspected; deny this request.
+        </p>
+      {/if}
     {/if}
 
     {#if denying}
@@ -218,7 +237,13 @@
         </button>
         <button class="gp-btn" data-variant="ghost" disabled={busy} onclick={() => (denying = false)}>Back</button>
       {:else}
-        <button class="gp-btn" data-variant="primary" disabled={busy} onclick={() => answer("allow")} title="Allow ({shortcutTextLabel('⌘↵', $hostPlatform.os)})">
+        <button
+          class="gp-btn"
+          data-variant="primary"
+          disabled={busy || allowBlocked}
+          onclick={() => answer("allow")}
+          title={allowBlocked ? "Cannot allow a hidden or truncated payload" : `Allow (${shortcutTextLabel('⌘↵', $hostPlatform.os)})`}
+        >
           {#if busy && pendingDecision === "allow"}
             <LoaderCircle size={12} class="animate-spin" aria-hidden="true" />
           {:else}

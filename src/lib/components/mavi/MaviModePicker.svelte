@@ -18,7 +18,7 @@
     ShieldQuestion,
     Sparkles,
   } from "@lucide/svelte";
-  import { MAVI_MODES, MAVI_SSH_MODE_NOTE, maviModesFor, type MaviModeId } from "../../mavi/client";
+  import { MAVI_MODES, MAVI_SSH_MODE_NOTE, MAVI_UNGATED_MODE_NOTE, maviModesFor, type MaviModeId } from "../../mavi/client";
   import { portal } from "../../dom/portal";
   import { LAYERS } from "../../ui/layers";
   import { popupEnter } from "../../ui/headerMotion";
@@ -41,6 +41,7 @@
     place = "below",
     requireBypassAck = false,
     remote = false,
+    ungated = false,
     testId,
     onSelect,
   }: {
@@ -51,6 +52,8 @@
     requireBypassAck?: boolean;
     /** The thread runs over ssh: only the modes a remote thread may use are offered. */
     remote?: boolean;
+    /** The thread lacks an active Waylode command gate (Codex, ACP, or Claude without waylode-hook). */
+    ungated?: boolean;
     testId?: string;
     onSelect: (mode: MaviModeId, acknowledged: boolean) => void | Promise<void>;
   } = $props();
@@ -65,7 +68,7 @@
   let localError = $state<string | null>(null);
 
   let modeInfo = $derived(MAVI_MODES.find((m) => m.id === mode) ?? MAVI_MODES[1]);
-  let modes = $derived(maviModesFor(remote));
+  let modes = $derived(maviModesFor(remote, ungated));
   let ModeIcon = $derived(MODE_ICONS[modeInfo.id]);
   let isBusy = $derived(busy || submitting);
 
@@ -257,6 +260,8 @@
           {/each}
           {#if remote}
             <p class="px-2 pt-1 pb-0.5 text-micro text-textMuted leading-snug" data-testid="mavi-mode-remote-note">{MAVI_SSH_MODE_NOTE}</p>
+          {:else if ungated}
+            <p class="px-2 pt-1 pb-0.5 text-micro text-textMuted leading-snug" data-testid="mavi-mode-ungated-note">{MAVI_UNGATED_MODE_NOTE}</p>
           {/if}
         </div>
       {/if}

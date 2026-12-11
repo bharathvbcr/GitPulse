@@ -52,6 +52,7 @@
     onDropFiles,
     mode = "ask",
     remote = false,
+    ungated = false,
     onChangeMode,
     placeholder = "Ask for a change… / commands · @ files · & agents",
     sendKey = "enter",
@@ -85,6 +86,8 @@
     mode?: MaviModeId;
     /** The thread runs over ssh, so the mode pill offers only the remote modes. */
     remote?: boolean;
+    /** The thread lacks an active Waylode command gate (Codex, ACP, or Claude without waylode-hook). */
+    ungated?: boolean;
     onChangeMode?: (mode: MaviModeId, acknowledged: boolean) => Promise<void>;
     placeholder?: string;
     sendKey?: "enter" | "mod_enter";
@@ -647,6 +650,7 @@
               place="above"
               requireBypassAck={true}
               {remote}
+              {ungated}
               {disabled}
               busy={changingMode}
               testId="mavi-composer-mode-pill"

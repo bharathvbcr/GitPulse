@@ -100,6 +100,8 @@ pub struct MaviSummary {
     pub id: String,
     #[serde(default)]
     pub backend: MaviBackend,
+    #[serde(default)]
+    pub command_gated: bool,
     pub target: MaviTarget,
     pub mode: String,
     pub model: Option<String>,
@@ -209,6 +211,7 @@ pub(crate) struct ReconnectPolicy {
 pub(crate) struct Session {
     pub id: String,
     pub backend: MaviBackend,
+    pub command_gated: bool,
     pub target: MaviTarget,
     pub model: Option<String>,
     pub started_at_ms: u64,
@@ -284,8 +287,36 @@ impl Session {
 
     /// Starts `command` with an optional bounded auto-reconnect policy for
     /// transient SSH transport disconnects.
+    #[cfg(all(test, unix))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_with_reconnect(
+        id: String,
+        target: MaviTarget,
+        mode: String,
+        model: Option<String>,
+        command: Command,
+        emit: Emit,
+        history: super::history::History,
+        reconnect: Option<ReconnectPolicy>,
+    ) -> Result<Arc<Session>, String> {
+        let command_gated = matches!(target, MaviTarget::Local { .. });
+        Self::spawn_with_gate(
+            id,
+            target,
+            mode,
+            model,
+            command,
+            emit,
+            history,
+            reconnect,
+            command_gated,
+        )
+    }
+
+    /// Starts `command` with an optional bounded auto-reconnect policy and
+    /// explicit command-gate status.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_with_gate(
         id: String,
         target: MaviTarget,
         mode: String,
@@ -294,6 +325,7 @@ impl Session {
         emit: Emit,
         history: super::history::History,
         reconnect: Option<ReconnectPolicy>,
+        command_gated: bool,
     ) -> Result<Arc<Session>, String> {
         let resumed = history.resumed.clone();
         command
@@ -318,6 +350,7 @@ impl Session {
         let session = Arc::new(Session {
             id,
             backend: MaviBackend::Claude,
+            command_gated,
             target,
             model,
             started_at_ms: now,
@@ -459,6 +492,7 @@ impl Session {
         let session = Arc::new(Session {
             id,
             backend,
+            command_gated: false,
             target,
             model,
             started_at_ms: now,
@@ -714,6 +748,7 @@ impl Session {
         MaviSummary {
             id: self.id.clone(),
             backend: self.backend,
+            command_gated: self.command_gated,
             target: self.target.clone(),
             mode: core.mode.clone(),
             model: self.model.clone(),

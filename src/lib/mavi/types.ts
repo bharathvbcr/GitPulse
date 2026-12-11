@@ -18,6 +18,7 @@ export type MaviPhase = "ready" | "idle" | "working" | "approval" | "ended";
 export interface MaviSummary {
   readonly id: string;
   readonly backend: MaviBackend;
+  readonly command_gated?: boolean;
   readonly target: MaviTarget;
   readonly mode: string;
   readonly model: string | null;
