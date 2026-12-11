@@ -4886,6 +4886,8 @@ mod tests {
                 largest_foreign: None,
                 override_remaining_s: None,
                 advisory: None,
+                launch_policy: crate::tool_config::LaunchPolicy::default(),
+                launch_queue: Vec::new(),
             },
             profile: derive_profile(Reading::Value(64 << 30), Some(16), ProfileChoice::Auto),
             snapshot_path: None,

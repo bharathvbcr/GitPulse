@@ -1130,8 +1130,8 @@ impl Governor {
     }
 
     /// Cancels a queued ticket by ID, removing it immediately so it never spawns.
-    pub fn cancel_queued_launch(&mut self, ticket_id: &str) -> bool {
-        self.launch_queue.cancel(ticket_id)
+    pub fn cancel_queued_launch(&mut self, ticket_id: &str) -> Option<QueuedLaunchTicket> {
+        self.launch_queue.cancel_ticket(Instant::now(), ticket_id)
     }
 
     /// Expires abandoned queued tickets older than [`LAUNCH_QUEUE_EXPIRY`].
@@ -1682,7 +1682,11 @@ impl LaunchQueue {
     }
 
     pub fn cancel(&mut self, ticket_id: &str) -> bool {
-        let mut found = false;
+        self.cancel_ticket(Instant::now(), ticket_id).is_some()
+    }
+
+    pub fn cancel_ticket(&mut self, now: Instant, ticket_id: &str) -> Option<QueuedLaunchTicket> {
+        let mut cancelled_entry = None;
         let mut kept = VecDeque::with_capacity(self.entries.len());
         while let Some(mut entry) = self.entries.pop_front() {
             if entry.ticket_id == ticket_id && !entry.cancelled {
@@ -1690,13 +1694,14 @@ impl LaunchQueue {
                 if let Some(waiter) = entry.waiter.take() {
                     let _ = waiter.send(LaunchRelease::Cancelled);
                 }
-                found = true;
+                cancelled_entry = Some(entry);
             } else if !entry.cancelled {
                 kept.push_back(entry);
             }
         }
         self.entries = kept;
-        found
+        let remaining = self.len();
+        cancelled_entry.map(|entry| entry.to_ticket(now, 0, remaining, TicketStatus::Cancelled))
     }
 
     pub fn drain_next(&mut self, now: Instant, admit_open: bool) -> Option<QueuedLaunchTicket> {
@@ -2238,14 +2243,15 @@ pub fn enqueue_launch_with_waiter(
 
 /// Cancels a queued launch ticket by ID so it is removed immediately and never
 /// spawns its worktree or PTY.
-pub fn cancel_queued_launch(ticket_id: &str) -> Result<bool, String> {
+pub fn cancel_queued_launch(ticket_id: &str) -> Result<QueuedLaunchTicket, String> {
     let Some(governor) = APP_GOVERNOR.get() else {
         return Err("the load governor is not running in this process".to_string());
     };
-    Ok(governor
+    governor
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .cancel_queued_launch(ticket_id))
+        .cancel_queued_launch(ticket_id)
+        .ok_or_else(|| "That queued launch is no longer waiting.".to_string())
 }
 
 /// A person's "Admit anyway" for one queued launch ticket: asks in a native
@@ -2254,7 +2260,7 @@ pub fn cancel_queued_launch(ticket_id: &str) -> Result<bool, String> {
 pub fn admit_queued_launch(
     ticket_id: &str,
     confirm: &dyn Fn(&str, &str) -> bool,
-) -> Result<String, String> {
+) -> Result<QueuedLaunchTicket, String> {
     let Some(governor) = APP_GOVERNOR.get() else {
         return Err("the load governor is not running in this process".to_string());
     };
@@ -2282,14 +2288,16 @@ pub fn admit_queued_launch(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = Instant::now();
-        guard.grant_override(now);
-        guard.admit_queued_ticket(ticket_id, now)
+        let ticket = guard.admit_queued_ticket(ticket_id, now);
+        if ticket.is_some() {
+            guard.grant_override(now);
+        }
+        ticket
     };
     match released {
         Some(ticket) => {
-            let label = ticket.label.clone();
-            notify_launch_admitted(ticket);
-            Ok(format!("Admitted queued launch \"{label}\"."))
+            notify_launch_admitted(ticket.clone());
+            Ok(ticket)
         }
         None => Err("That queued launch was already admitted or cancelled.".to_string()),
     }
