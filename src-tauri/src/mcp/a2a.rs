@@ -22,9 +22,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::path::Path;
-#[cfg(target_os = "macos")]
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -44,8 +42,6 @@ pub const MAX_WAIT_CALLS: usize = 8;
 pub const MAX_WAIT_TIMEOUT_MS: u64 = 45_000;
 
 static ACTIVE_WAIT_CALLS: AtomicUsize = AtomicUsize::new(0);
-// Only the macOS branch of `reach_desktop_agent_deliver` mints a request id.
-#[cfg(target_os = "macos")]
 static RPC_REQ_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn in_process_bus_waker() -> &'static (Mutex<u64>, Condvar) {
@@ -162,8 +158,17 @@ fn resolve_caller_identity() -> CallerIdentity {
         let env_session_id =
             crate::env_compat::var_compat("WAYLODE_SESSION_ID", "GITPULSE_SESSION_ID")
                 .map(|s| s.trim().to_string())
-                .filter(|s| crate::workbench::terminal_command::is_canonical_uuid(s))
-                .map(|s| s.to_ascii_lowercase());
+                .filter(|s| {
+                    crate::workbench::terminal_command::is_canonical_uuid(s)
+                        || crate::agent_mailbox::is_valid_session_key(s)
+                })
+                .map(|s| {
+                    if crate::workbench::terminal_command::is_canonical_uuid(&s) {
+                        s.to_ascii_lowercase()
+                    } else {
+                        s
+                    }
+                });
         let env_terminal_id =
             crate::env_compat::var_compat("WAYLODE_TERMINAL_SESSION", "GITPULSE_TERMINAL_SESSION")
                 .map(|s| s.trim().to_string())
@@ -367,7 +372,6 @@ impl Drop for WaitCallSlot<'_> {
     }
 }
 
-#[cfg(target_os = "macos")]
 fn next_rpc_id(prefix: &str) -> String {
     let seq = RPC_REQ_SEQ.fetch_add(1, Ordering::Relaxed);
     let ms = SystemTime::now()
@@ -387,30 +391,20 @@ pub(crate) fn reach_desktop_agent_deliver(
     prompt: Option<String>,
     task_id: Option<String>,
 ) -> Option<Result<Value, String>> {
-    #[cfg(target_os = "macos")]
-    {
-        let profile = crate::browser::profile_dir()?;
-        let owner = crate::desktop::instance::reach_owner(&profile, Duration::from_millis(800))?;
-        let req = crate::desktop::instance::Request::AgentDeliver {
-            id: next_rpc_id("agtdlv"),
-            repo: repo_root.to_string(),
-            peer_id: peer_id.to_string(),
-            msg_id: msg_id.to_string(),
-            spawn,
-            provider,
-            branch,
-            prompt,
-            task_id,
-        };
-        Some(owner.agent_deliver(&req, Duration::from_millis(3_200)))
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (
-            repo_root, peer_id, msg_id, spawn, provider, branch, prompt, task_id,
-        );
-        None
-    }
+    let profile = crate::browser::profile_dir()?;
+    let owner = crate::desktop::instance::reach_owner(&profile, Duration::from_millis(800))?;
+    let req = crate::desktop::instance::Request::AgentDeliver {
+        id: next_rpc_id("agtdlv"),
+        repo: repo_root.to_string(),
+        peer_id: peer_id.to_string(),
+        msg_id: msg_id.to_string(),
+        spawn,
+        provider,
+        branch,
+        prompt,
+        task_id,
+    };
+    Some(owner.agent_deliver(&req, Duration::from_millis(3_200)))
 }
 
 pub(crate) struct KickoffSpawnOutcome {
@@ -1156,13 +1150,15 @@ fn deposit_into_mailbox(
             "overflow_notice": overflow_notice,
         })
     };
-    let Some(sid) = session.filter(|s| crate::workbench::terminal_command::is_canonical_uuid(s))
-    else {
+    let Some(sid) = session.filter(|s| {
+        crate::workbench::terminal_command::is_canonical_uuid(s)
+            || crate::agent_mailbox::is_valid_session_key(s)
+    }) else {
         return report(
             false,
             Some("no_session"),
             Some(
-                "The target peer has no canonical provider session id (Claude session_id / Antigravity conversationId), so there is no mailbox to deposit into."
+                "The target peer has no valid provider session key (canonical UUID or 1..=128-byte [A-Za-z0-9._-] key without leading '.' or '..'), so there is no mailbox to deposit into."
                     .into(),
             ),
             false,
@@ -2168,8 +2164,17 @@ fn resolve_inbox_reader(
     let mut canonical_reader = clean_peer.to_string();
     let mut resolved_session_id = explicit_session_id
         .map(str::trim)
-        .filter(|s| crate::workbench::terminal_command::is_canonical_uuid(s))
-        .map(|s| s.to_ascii_lowercase());
+        .filter(|s| {
+            crate::workbench::terminal_command::is_canonical_uuid(s)
+                || crate::agent_mailbox::is_valid_session_key(s)
+        })
+        .map(|s| {
+            if crate::workbench::terminal_command::is_canonical_uuid(s) {
+                s.to_ascii_lowercase()
+            } else {
+                s.to_string()
+            }
+        });
 
     let reconciled = agent_bus::list_reconciled_peers(repo_path)
         .map_err(|e| format!("peer_list_failed: {}", e.into_message()))?;
@@ -2945,8 +2950,17 @@ fn status_recipient_session(to: &str, stored: &[PeerRecord]) -> Option<String> {
         .find(|p| p.peer_id == to)
         .and_then(|p| p.provider_session_id.clone())
         .or_else(|| to.split_once(':').map(|(_, rest)| rest.to_string()))
-        .filter(|s| crate::workbench::terminal_command::is_canonical_uuid(s))
-        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| {
+            crate::workbench::terminal_command::is_canonical_uuid(s)
+                || crate::agent_mailbox::is_valid_session_key(s)
+        })
+        .map(|s| {
+            if crate::workbench::terminal_command::is_canonical_uuid(&s) {
+                s.to_ascii_lowercase()
+            } else {
+                s
+            }
+        })
 }
 
 /// Read-only receipts for what was sent: per bus message and recipient, the bus row, who has read
@@ -3688,5 +3702,71 @@ mod unit_tests {
         let receipts = agent_bus::get_delivery_receipts(&repo_str, Some("bcast-1"), None).unwrap();
         assert_eq!(receipts.len(), 1);
         assert_eq!(receipts[0].recipient_peer, "agy:beta");
+    }
+
+    #[test]
+    fn deposit_into_mailbox_accepts_non_uuid_session_keys_and_rejects_invalid_keys() {
+        let serial = crate::test_support::env::env_serial();
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("HOME", &home)
+            .set("XDG_CONFIG_HOME", home.join(".config"));
+
+        let repo_str = tmp.path().to_string_lossy().into_owned();
+        let valid_keys = [
+            "codex-session-abc_123",
+            "cursor_conv.42",
+            "mavi-thread-001",
+            "acp-sess_99",
+        ];
+        for (idx, key) in valid_keys.iter().enumerate() {
+            let msg_id = format!("msg-nonuuid-{idx}");
+            let prov = EnvelopeProvenance::PeerAgent {
+                msg_id: msg_id.clone(),
+                from_peer: "claude:sender".into(),
+                provider: "claude".into(),
+                branch: "main".into(),
+                thread_key: "thr-1".into(),
+                hop: 1,
+                max_hops: 6,
+                truncated_in_bus: false,
+                repo_root: repo_str.clone(),
+            };
+            let res = deposit_into_mailbox(Some(key), &msg_id, &format!("hello {key}"), prov);
+            assert_eq!(
+                res["deposited"], true,
+                "expected valid deterministic session key '{key}' to deposit, got {res:?}"
+            );
+        }
+
+        let too_long = "a".repeat(129);
+        let invalid_keys = [
+            "../escape",
+            ".leading-dot",
+            "bad/slash",
+            "",
+            too_long.as_str(),
+        ];
+        for (idx, key) in invalid_keys.iter().enumerate() {
+            let msg_id = format!("msg-badkey-{idx}");
+            let prov = EnvelopeProvenance::PeerAgent {
+                msg_id: msg_id.clone(),
+                from_peer: "claude:sender".into(),
+                provider: "claude".into(),
+                branch: String::new(),
+                thread_key: String::new(),
+                hop: 1,
+                max_hops: 6,
+                truncated_in_bus: false,
+                repo_root: repo_str.clone(),
+            };
+            let res = deposit_into_mailbox(Some(key), &msg_id, "nope", prov);
+            assert_eq!(
+                res["deposited"], false,
+                "expected invalid session key '{key}' to be rejected, got {res:?}"
+            );
+        }
     }
 }

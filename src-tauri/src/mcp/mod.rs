@@ -5605,60 +5605,44 @@ fn resolve_orchestrate_context_by(
 fn ask_app_to_orchestrate(
     call: crate::terminal::orchestrate::OrchestrateCall,
 ) -> Result<Value, String> {
-    #[cfg(target_os = "macos")]
+    static NEXT_REQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let profile =
+        crate::browser::profile_dir().ok_or("Waylode's profile directory is unknown (no HOME)")?;
+    if let Some(owner) =
+        crate::desktop::instance::reach_owner(&profile, std::time::Duration::from_secs(2))
     {
-        static NEXT_REQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let profile = crate::browser::profile_dir()
-            .ok_or("Waylode's profile directory is unknown (no HOME)")?;
-        if let Some(owner) =
-            crate::desktop::instance::reach_owner(&profile, std::time::Duration::from_secs(2))
-        {
-            let seq = NEXT_REQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let req_id = format!("mcp-{}-{seq}", std::process::id());
-            return owner.orchestrate(&req_id, call);
-        }
-        #[cfg(not(test))]
-        {
-            if matches!(
-                call,
-                crate::terminal::orchestrate::OrchestrateCall::OpenFile { .. }
-            ) {
-                return Err(
-                    "Waylode desktop window is not running, so the split-pane file viewer cannot open"
-                        .to_string(),
-                );
-            }
-            static HEADLESS_SESSIONS: std::sync::OnceLock<
-                Result<crate::terminal::TerminalSessions, String>,
-            > = std::sync::OnceLock::new();
-            let sessions = HEADLESS_SESSIONS.get_or_init(|| {
-                let s = crate::terminal::TerminalSessions::from_settings();
-                s.connect_host()?;
-                Ok(s)
-            });
-            let state = sessions.as_ref().map_err(Clone::clone)?;
-            let ui = crate::terminal::orchestrate::HeadlessOrchestrateUiSink;
-            let allow_shell_reads = crate::tool_config::agent_defaults().allows_agent_shell_reads();
-            crate::terminal::orchestrate::execute_with_shell_reads(
-                state,
-                &ui,
-                call,
-                allow_shell_reads,
-            )
-        }
-        #[cfg(test)]
-        {
-            let _ = call;
-            Err("Waylode is not running, so there is no terminal orchestrator to reach".to_string())
-        }
+        let seq = NEXT_REQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let req_id = format!("mcp-{}-{seq}", std::process::id());
+        return owner.orchestrate(&req_id, call);
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(test))]
+    {
+        if matches!(
+            call,
+            crate::terminal::orchestrate::OrchestrateCall::OpenFile { .. }
+        ) {
+            return Err(
+                "Waylode desktop window is not running, so the split-pane file viewer cannot open"
+                    .to_string(),
+            );
+        }
+        static HEADLESS_SESSIONS: std::sync::OnceLock<
+            Result<crate::terminal::TerminalSessions, String>,
+        > = std::sync::OnceLock::new();
+        let sessions = HEADLESS_SESSIONS.get_or_init(|| {
+            let s = crate::terminal::TerminalSessions::from_settings();
+            s.connect_host()?;
+            Ok(s)
+        });
+        let state = sessions.as_ref().map_err(Clone::clone)?;
+        let ui = crate::terminal::orchestrate::HeadlessOrchestrateUiSink;
+        let allow_shell_reads = crate::tool_config::agent_defaults().allows_agent_shell_reads();
+        crate::terminal::orchestrate::execute_with_shell_reads(state, &ui, call, allow_shell_reads)
+    }
+    #[cfg(test)]
     {
         let _ = call;
-        Err(
-            "Terminal orchestration over the desktop mailbox is available on macOS only for now"
-                .to_string(),
-        )
+        Err("Waylode is not running, so there is no terminal orchestrator to reach".to_string())
     }
 }
 

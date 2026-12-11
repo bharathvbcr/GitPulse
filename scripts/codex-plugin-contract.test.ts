@@ -71,22 +71,21 @@ describe("native Codex plugin package", () => {
 
 describe("Codex peer-inbox push delivery", () => {
   // Source: https://developers.openai.com/codex/hooks. An enabled plugin's
-  // bundled hooks come from `hooks/hooks.json` (or the manifest's `hooks`
-  // path), use Claude's event schema, and `SessionStart`, `UserPromptSubmit`
-  // and `Stop` can add context. This package's shared hooks file already speaks
-  // that format, so the manifest names it rather than relying on the default.
-  const hooksFile = path.join(PLUGIN, "hooks", "hooks.json");
-  type Entry = { hooks: Array<{ command: string }> };
+  // bundled hooks come from the manifest's `hooks` path (`./hooks/codex-hooks.json`),
+  // use Claude's event schema, and wire `SessionStart`, `UserPromptSubmit`,
+  // `PostToolUse` (`waylode-hook peer-inbox`) plus `Stop` (`waylode-hook deliver`).
+  const hooksFile = path.join(PLUGIN, "hooks", "codex-hooks.json");
+  type Entry = { hooks: Array<{ command: string; timeout?: number; asyncRewake?: boolean }> };
   const events = () => (readJson(hooksFile).hooks as Record<string, Entry[]>);
   const commands = (event: string) => events()[event].flatMap((entry) => entry.hooks.map((hook) => hook.command));
 
-  it("names the shared hooks file in the manifest", () => {
+  it("names the dedicated Codex hooks file in the manifest", () => {
     const manifest = readJson(path.join(PLUGIN, ".codex-plugin", "plugin.json"));
-    expect(manifest.hooks).toBe("./hooks/hooks.json");
+    expect(manifest.hooks).toBe("./hooks/codex-hooks.json");
     expect(existsSync(path.resolve(PLUGIN, String(manifest.hooks)))).toBe(true);
   });
 
-  it("delivers peer messages when a session starts, on each prompt, and after tool calls", () => {
+  it("delivers peer messages when a session starts, on each prompt, after tool calls, and on idle stop", () => {
     for (const event of ["SessionStart", "UserPromptSubmit", "PostToolUse"]) {
       expect(commands(event), event).toContain("waylode-hook peer-inbox");
     }

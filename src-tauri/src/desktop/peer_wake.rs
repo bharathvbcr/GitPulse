@@ -124,7 +124,6 @@ pub(crate) fn mailbox_still_pending(wake: &PeerWake) -> bool {
 /// The outcome the banner channel reports. The wake itself happens later and
 /// only if the tab is mounted, idle, has no dirty prompt and `agy` is in the
 /// foreground, so even an opted-in idle peer is only *scheduled*.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn banner_delivery_outcome(auto_wake: bool, turn_state: &str) -> &'static str {
     if auto_wake && turn_state == "idle" {
         "wake_scheduled"
@@ -133,11 +132,10 @@ pub(crate) fn banner_delivery_outcome(auto_wake: bool, turn_state: &str) -> &'st
     }
 }
 
-/// The macOS banner for a wake: the heading is fixed by the alert hub, so the
+/// The desktop banner for a wake: the heading is fixed by the alert hub, so the
 /// sender goes in the detail. Keyed by the terminal session so a click opens it.
 /// It names no event, so it is informational: an `agent_needs_input` would
 /// stand as a blocking question on the tab, which a pending message is not.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn wake_notice(wake: &PeerWake) -> Option<crate::alerts::Notice> {
     let key = wake.session_id.as_deref()?;
     if !crate::alerts::bridge::valid_key(key) {
@@ -219,6 +217,344 @@ pub fn set_auto_wake(repo: &str, session_id: &str, enabled: bool) -> Result<bool
     )
     .map_err(|e| e.into_command_error().message().to_string())?;
     Ok(updated.auto_wake)
+}
+
+/// Outcome returned by a [`PeerWakeAdapter`] when it handles delivery to a live peer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerWakeOutcome {
+    pub delivery_outcome: &'static str,
+    pub channel: &'static str,
+}
+
+/// Context passed to each [`PeerWakeAdapter`] during `serve_agent_deliver`.
+pub struct PeerWakeContext<'a, R: tauri::Runtime> {
+    pub app: &'a tauri::AppHandle<R>,
+    pub repo: &'a str,
+    pub msg_id: &'a str,
+    pub peer: &'a crate::engine::agent_bus::ReconciledPeer,
+    pub message: Option<&'a crate::engine::agent_bus::AgentBusMessage>,
+}
+
+/// Runtime-specific peer wake strategy registered in [`PeerWakeAdapterRegistry`].
+pub trait PeerWakeAdapter<R: tauri::Runtime>: Send + Sync {
+    /// Short identifier of this adapter (`managed`, `mavi`, `acp`, `agy`, `claude`, `codex`, `cursor`).
+    fn name(&self) -> &'static str;
+
+    /// Whether this adapter handles `peer`.
+    fn matches(&self, peer: &crate::engine::agent_bus::PeerRecord) -> bool;
+
+    /// Attempts to wake or notify `peer`. Returning `None` falls back to
+    /// mailbox-queued hook-boundary delivery.
+    fn wake(&self, ctx: &PeerWakeContext<'_, R>) -> Option<PeerWakeOutcome>;
+}
+
+/// Ordered registry of [`PeerWakeAdapter`] implementations used by
+/// `desktop::serve_agent_deliver`.
+pub struct PeerWakeAdapterRegistry<R: tauri::Runtime> {
+    adapters: Vec<Box<dyn PeerWakeAdapter<R>>>,
+}
+
+impl<R: tauri::Runtime> PeerWakeAdapterRegistry<R> {
+    /// Builds the default registry with full parity across all supported
+    /// coding-agent runtimes: `managed`, `mavi`, `acp`, `agy`, `claude`,
+    /// `codex`, and `cursor`.
+    pub fn default_for_app() -> Self {
+        Self {
+            adapters: vec![
+                Box::new(ManagedWakeAdapter),
+                Box::new(MaviWakeAdapter),
+                Box::new(AcpWakeAdapter),
+                Box::new(AgyWakeAdapter),
+                Box::new(HookWaiterWakeAdapter::new("claude")),
+                Box::new(HookWaiterWakeAdapter::new("codex")),
+                Box::new(HookWaiterWakeAdapter::new("cursor")),
+            ],
+        }
+    }
+
+    /// Names of all registered adapters in dispatch order.
+    pub fn adapter_names(&self) -> Vec<&'static str> {
+        self.adapters.iter().map(|a| a.name()).collect()
+    }
+
+    /// Dispatches `ctx` to the first matching adapter.
+    pub fn dispatch(&self, ctx: &PeerWakeContext<'_, R>) -> Option<PeerWakeOutcome> {
+        for adapter in &self.adapters {
+            if adapter.matches(&ctx.peer.record) {
+                return adapter.wake(ctx);
+            }
+        }
+        None
+    }
+}
+
+struct ManagedWakeAdapter;
+
+impl<R: tauri::Runtime> PeerWakeAdapter<R> for ManagedWakeAdapter {
+    fn name(&self) -> &'static str {
+        "managed"
+    }
+
+    fn matches(&self, peer: &crate::engine::agent_bus::PeerRecord) -> bool {
+        peer.surface == "managed"
+    }
+
+    fn wake(&self, ctx: &PeerWakeContext<'_, R>) -> Option<PeerWakeOutcome> {
+        use tauri::Manager as _;
+        let (Some(run_id), Some(wb), Some(m)) = (
+            ctx.peer.record.run_id.clone(),
+            ctx.app
+                .try_state::<crate::workbench::WorkbenchState>()
+                .map(|s| s.inner().clone()),
+            ctx.message,
+        ) else {
+            return None;
+        };
+        let formatted = super::managed_peer_xml(ctx.msg_id, m, &ctx.peer.record.peer_id);
+        let req_id: String = ctx
+            .msg_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .take(64)
+            .collect();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let run_id_clone = run_id.clone();
+        let _ = crate::supervisor::spawn_one_of_many(
+            "agent-deliver-managed",
+            "agent-deliver",
+            move || {
+                let res = crate::workbench::managed_run::deliver_peer_follow_up(
+                    &wb,
+                    &run_id_clone,
+                    &req_id,
+                    &formatted,
+                );
+                let _ = tx.send(res);
+            },
+        );
+        if let Ok(Ok(ans)) = rx.recv_timeout(std::time::Duration::from_millis(2800)) {
+            let state = ans["state"].as_str().unwrap_or_default();
+            if matches!(state, "delivered" | "queued") {
+                let _ = crate::engine::agent_bus::ack_messages(
+                    ctx.repo,
+                    &ctx.peer.record.peer_id,
+                    &[ctx.msg_id.to_owned()],
+                );
+                if let (Some(sid), Ok(mb)) = (
+                    ctx.peer.record.provider_session_id.as_deref(),
+                    crate::agent_mailbox::Mailbox::at_default(),
+                ) {
+                    let _ = mb.mark_claimed_by_id(sid, ctx.msg_id, std::time::SystemTime::now());
+                }
+                let outcome = if state == "queued" {
+                    "queued_for_next_turn"
+                } else {
+                    "woken_immediately"
+                };
+                return Some(PeerWakeOutcome {
+                    delivery_outcome: outcome,
+                    channel: "managed",
+                });
+            }
+        }
+        Some(PeerWakeOutcome {
+            delivery_outcome: "queued_for_hook_boundary",
+            channel: "mailbox",
+        })
+    }
+}
+
+struct MaviWakeAdapter;
+
+impl<R: tauri::Runtime> PeerWakeAdapter<R> for MaviWakeAdapter {
+    fn name(&self) -> &'static str {
+        "mavi"
+    }
+
+    fn matches(&self, peer: &crate::engine::agent_bus::PeerRecord) -> bool {
+        peer.surface == "mavi" || peer.provider == "mavi"
+    }
+
+    fn wake(&self, ctx: &PeerWakeContext<'_, R>) -> Option<PeerWakeOutcome> {
+        use tauri::Manager as _;
+        if ctx.peer.record.turn_state == "working" {
+            return None;
+        }
+        let mavi = ctx.app.try_state::<crate::mavi::MaviState>()?;
+        match mavi.wake_peer(&ctx.peer.record.peer_id) {
+            Ok(Some(_turn)) => Some(PeerWakeOutcome {
+                delivery_outcome: "woken_immediately",
+                channel: "mavi",
+            }),
+            Ok(None) | Err(_) => None,
+        }
+    }
+}
+
+struct AcpWakeAdapter;
+
+impl<R: tauri::Runtime> PeerWakeAdapter<R> for AcpWakeAdapter {
+    fn name(&self) -> &'static str {
+        "acp"
+    }
+
+    fn matches(&self, peer: &crate::engine::agent_bus::PeerRecord) -> bool {
+        peer.surface == "acp" || peer.provider == "acp"
+    }
+
+    fn wake(&self, ctx: &PeerWakeContext<'_, R>) -> Option<PeerWakeOutcome> {
+        if ctx.peer.record.turn_state == "working" {
+            return None;
+        }
+        match crate::acp::wake_registered_peer(&ctx.peer.record.peer_id) {
+            Ok(true) => Some(PeerWakeOutcome {
+                delivery_outcome: "woken_immediately",
+                channel: "acp",
+            }),
+            Ok(false) | Err(_) => None,
+        }
+    }
+}
+
+struct AgyWakeAdapter;
+
+impl<R: tauri::Runtime> PeerWakeAdapter<R> for AgyWakeAdapter {
+    fn name(&self) -> &'static str {
+        "agy"
+    }
+
+    fn matches(&self, peer: &crate::engine::agent_bus::PeerRecord) -> bool {
+        peer.provider == "agy"
+    }
+
+    fn wake(&self, ctx: &PeerWakeContext<'_, R>) -> Option<PeerWakeOutcome> {
+        use tauri::Manager as _;
+        if ctx.peer.record.turn_state == "working" {
+            return None;
+        }
+        let tid = ctx.peer.record.terminal_session_id.as_deref()?;
+        let main_live =
+            !super::should_queue_for_main(ctx.app) && ctx.app.get_webview_window("main").is_some();
+        // The PTY lives in this process, so its foreground is known even
+        // while the window is hibernated.
+        let agy_foreground = ctx
+            .app
+            .try_state::<crate::terminal::TerminalSessions>()
+            .and_then(|ts| crate::terminal::session_context(ts.inner(), tid).ok())
+            .is_some_and(|session_ctx| {
+                crate::terminal::is_agy_foreground_process(session_ctx.process.as_deref())
+            });
+        if !agy_foreground {
+            return None;
+        }
+        let outcome = super::schedule_agy_banner_wake(
+            ctx.app,
+            &ctx.peer.record,
+            ctx.message.map(|m| m.from_agent.as_str()),
+            ctx.msg_id,
+            ctx.repo,
+            main_live,
+        );
+        Some(PeerWakeOutcome {
+            delivery_outcome: outcome,
+            channel: "banner",
+        })
+    }
+}
+
+/// Shared wake adapter for hook-driven CLI/IDE peers (`claude`, `codex`, `cursor`).
+///
+/// 1. If a `waylode-hook deliver` waiter is actively listening on the peer's
+///    mailbox session key, reports `woken_immediately` on `channel: "mailbox"`.
+/// 2. Otherwise, if the peer is idle in a live hosted Waylode terminal tab and
+///    the main window is mounted, emits `PEER_INBOX_EVENT` (`waiter_expired: true`)
+///    and reports `awaiting_banner_confirm` on `channel: "banner"`.
+struct HookWaiterWakeAdapter {
+    provider: &'static str,
+}
+
+impl HookWaiterWakeAdapter {
+    const fn new(provider: &'static str) -> Self {
+        Self { provider }
+    }
+}
+
+impl<R: tauri::Runtime> PeerWakeAdapter<R> for HookWaiterWakeAdapter {
+    fn name(&self) -> &'static str {
+        self.provider
+    }
+
+    fn matches(&self, peer: &crate::engine::agent_bus::PeerRecord) -> bool {
+        peer.provider == self.provider
+    }
+
+    fn wake(&self, ctx: &PeerWakeContext<'_, R>) -> Option<PeerWakeOutcome> {
+        use tauri::{Emitter as _, Manager as _};
+        let sid = ctx.peer.record.provider_session_id.as_deref()?;
+        let listening = crate::agent_mailbox::Mailbox::at_default()
+            .ok()
+            .is_some_and(|mb| mb.listening(sid, std::time::SystemTime::now()));
+        if listening {
+            return Some(PeerWakeOutcome {
+                delivery_outcome: "woken_immediately",
+                channel: "mailbox",
+            });
+        }
+        if ctx.peer.record.turn_state == "working" {
+            return None;
+        }
+        let tid = ctx.peer.record.terminal_session_id.as_deref()?;
+        let main_live =
+            !super::should_queue_for_main(ctx.app) && ctx.app.get_webview_window("main").is_some();
+        let peer_live = main_live
+            && ctx
+                .app
+                .try_state::<crate::terminal::TerminalSessions>()
+                .and_then(|ts| crate::terminal::session_context(ts.inner(), tid).ok())
+                .is_some_and(|session_ctx| {
+                    !matches!(
+                        session_ctx.process.as_deref(),
+                        None | Some(
+                            "zsh"
+                                | "bash"
+                                | "sh"
+                                | "fish"
+                                | "dash"
+                                | "csh"
+                                | "tcsh"
+                                | "ksh"
+                                | "pwsh"
+                                | "powershell"
+                                | "cmd"
+                        )
+                    )
+                });
+        if !peer_live {
+            return None;
+        }
+        let _ = ctx.app.emit(
+            super::PEER_INBOX_EVENT,
+            serde_json::json!({
+                "session_id": ctx.peer.record.terminal_session_id,
+                "provider_session_id": ctx.peer.record.provider_session_id,
+                "peer_id": ctx.peer.record.peer_id,
+                "from_peer": ctx.message.map(|m| m.from_agent.as_str()),
+                "msg_id": ctx.msg_id,
+                "repo": ctx.repo,
+                "waiter_expired": true,
+            }),
+        );
+        Some(PeerWakeOutcome {
+            delivery_outcome: "awaiting_banner_confirm",
+            channel: "banner",
+        })
+    }
 }
 
 #[cfg(test)]
@@ -419,5 +755,100 @@ mod tests {
             peers.is_empty(),
             "a refused write must not register a peer: {peers:?}"
         );
+    }
+
+    #[test]
+    fn peer_wake_adapter_registry_covers_all_seven_supported_runtimes() {
+        let registry = PeerWakeAdapterRegistry::<tauri::test::MockRuntime>::default_for_app();
+        assert_eq!(
+            registry.adapter_names(),
+            vec!["managed", "mavi", "acp", "agy", "claude", "codex", "cursor"]
+        );
+    }
+
+    #[test]
+    fn hook_waiter_adapters_report_immediate_wake_for_codex_and_cursor_when_listening() {
+        use crate::agent_mailbox::Mailbox;
+        let serial = crate::test_support::env::env_serial();
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("HOME", &home)
+            .set("XDG_CONFIG_HOME", home.join(".config"));
+
+        let app = tauri::test::mock_builder()
+            .manage(super::super::DesktopState::default())
+            .build(crate::context())
+            .unwrap();
+        let registry = PeerWakeAdapterRegistry::default_for_app();
+        let mailbox = Mailbox::at_default().unwrap();
+
+        for (provider, sid) in [("codex", "codex-thread-42"), ("cursor", "cursor_conv.99")] {
+            let sid_owned = sid.to_owned();
+            let mb_for_thread = Mailbox::at_default().unwrap();
+            let waiter_thread = std::thread::spawn(move || {
+                let _ = mb_for_thread.wait(&sid_owned, Duration::from_secs(3));
+            });
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !mailbox.listening(sid, std::time::SystemTime::now()) && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            assert!(
+                mailbox.listening(sid, std::time::SystemTime::now()),
+                "waiter should be active for {sid}"
+            );
+            let peer = crate::engine::agent_bus::ReconciledPeer {
+                record: crate::engine::agent_bus::PeerRecord {
+                    peer_id: format!("{provider}:peer-1"),
+                    provider: provider.into(),
+                    surface: "terminal".into(),
+                    provider_session_id: Some(sid.into()),
+                    terminal_session_id: None,
+                    run_id: None,
+                    worktree_path: "/tmp/repo".into(),
+                    branch: Some("main".into()),
+                    role: None,
+                    turn_state: "idle".into(),
+                    auto_wake: true,
+                    pid: None,
+                    proc_identity: None,
+                    proc_start_ns: None,
+                    transcript_path: None,
+                    updated_at_ms: 0,
+                    model: None,
+                    skills: Vec::new(),
+                    status_note: None,
+                    capabilities: None,
+                    availability: None,
+                    current_task_id: None,
+                    current_task_summary: None,
+                    workspace_paths: Vec::new(),
+                    artifact_dir: None,
+                },
+                liveness: "live".into(),
+                liveness_reason: None,
+            };
+            let ctx = PeerWakeContext {
+                app: app.handle(),
+                repo: "/tmp/repo",
+                msg_id: "msg-1",
+                peer: &peer,
+                message: None,
+            };
+            let outcome = registry.dispatch(&ctx).expect("adapter should match");
+            assert_eq!(
+                outcome,
+                PeerWakeOutcome {
+                    delivery_outcome: "woken_immediately",
+                    channel: "mailbox",
+                },
+                "provider {provider} with active waiter must wake immediately"
+            );
+            // Release waiter thread promptly by depositing a dummy envelope.
+            let _ = mailbox.deposit(sid, "wake-done", "done", std::time::SystemTime::now());
+            let _ = waiter_thread.join();
+        }
     }
 }
