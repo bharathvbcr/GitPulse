@@ -100,6 +100,22 @@ Use these unified Waylode plugin skills (`plugins/waylode/skills/`, installed as
 Cursor loads the unified plugin from `plugins/waylode/.cursor-plugin/plugin.json` and DevMap rules from `.cursor/rules/devmap.mdc` (generated locally by `devmap integrate cursor`).
 Do not add DevMap's whole-file ownership marker to this mixed, maintained guide.
 
+## Dependency audits
+
+Run dependency audits locally across the root package, `src-tauri`, and all companion directories (mirroring `.github/workflows/bun-audit.yml`):
+
+- Bun lockfiles:
+  - Root: `bun audit --ignore=GHSA-gcqx-w48m-w2h4 --ignore=GHSA-fc5q-39xc-vjpf` (keep any `--ignore` flags synced with `.github/workflows/bun-audit.yml`)
+  - Mobile app: `(cd apps/mobile && bun audit)`
+  - Core package: `(cd packages/waylode-core && bun audit)`
+- Cargo manifests (all checked against `src-tauri/deny.toml`):
+  - `cargo deny --manifest-path src-tauri/Cargo.toml --all-features check`
+  - `cargo deny --manifest-path crates/waylode-worktree/Cargo.toml --config src-tauri/deny.toml --all-features check`
+  - `cargo deny --manifest-path crates/waylode-gate-proxy/Cargo.toml --config src-tauri/deny.toml --all-features check`
+  - `cargo deny --manifest-path src-tauri/crates/waylode-vt/Cargo.toml --config src-tauri/deny.toml --all-features check`
+  - `cargo deny --manifest-path src-tauri/crates/waylode-protocol/Cargo.toml --config src-tauri/deny.toml --all-features check`
+  - `cargo deny --manifest-path src-tauri/crates/waylode-protocol/fuzz/Cargo.toml --config src-tauri/deny.toml --all-features check`
+
 ## Pull request review (Sourcery)
 
 Sourcery reviews pull requests in this repository. After opening or pushing to a pull request, wait for the `Sourcery review` check to finish, read its summary, and follow the `<agent_instructions>` in it. If no `Sourcery review` check appears within 5 minutes, or it appears but has not finished within 15 minutes, carry on without it and say so.
