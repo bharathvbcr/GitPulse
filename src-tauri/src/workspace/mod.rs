@@ -1,3 +1,4 @@
-//! Read-only workspace and MCP importers for migrating from external tools.
+//! Read-only workspace discovery and external tool importers.
 
+pub mod discovery;
 pub mod importers;

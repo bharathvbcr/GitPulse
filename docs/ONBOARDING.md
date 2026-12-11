@@ -30,7 +30,7 @@ anytime with **Later**, the close button, or `Escape`.
 | # | Chapter | Focus & interactive actions |
 | --- | --- | --- |
 | 1 | **Welcome** | Introduces the local-first workspace model ("Your work, in one place") and how optional steps work. |
-| 2 | **Repository & Trust** | Guides opening or cloning a repository with **Choose a repository** and reviewing **Trust and Open**. Canceling the picker keeps you on the step without claiming success. |
+| 2 | **Repository & Trust** | Guides opening, cloning, or discovering repositories directly from the welcome screen (**Open repository**, **Clone repository**, **Scan a folder**, **Import from IDE**, and **Trusted folders**) and reviewing **Trust and Open**. Canceling the picker keeps you on the step without claiming success. |
 | 3 | **Five Views & 11 Lenses** | Interactive switcher for **Work** (`F10`), **Mavi** (`⌥⌘4` / `Ctrl+Shift+4`), **Code** (`⌥⌘1` / `Ctrl+Shift+1`), **History** (`⌥⌘2` / `Ctrl+Shift+2`), and **Insights** (`⌥⌘3` / `Ctrl+Shift+3`), explaining their 11 lenses. |
 | 4 | **Workspace — Fleet, Agents & Terminal Dock** | Covers the three global/docked surfaces: **Fleet** (`⌘⇧F` / `Ctrl+Shift+F`), **Agents** plane (`⌘⇧A` / `Ctrl+Shift+A`), and persistent **Terminal Dock** (`⌃\`` / `Ctrl+\``). |
 | 5 | **Shared Task Board** | Opens the real 5-column **Tasks** board (Backlog, Ready, In progress, Review, Done) without creating placeholder cards, and explains `waylode_add_task` and card-to-agent handoffs. |
@@ -63,7 +63,10 @@ Open the Privacy & Permissions panel anytime from:
 - **Settings → Privacy & Permissions**
 
 The panel enforces an **asks for no macOS permissions at launch** rule: Waylode never triggers macOS TCC
-dialogs on startup or in the background. Permissions are only requested by macOS when you
+dialogs on startup or in the background. Welcome-screen discovery (**Scan a folder**, optional **Scan common
+code folders**, and **Import from IDE**) runs strictly on explicit user action, never automatically on launch,
+never touches `~/Desktop`, `~/Documents`, or `~/Downloads` during standard-folder scans, and inspects only
+`.git` filesystem markers without spawning `git`. Permissions are only requested by macOS when you
 explicitly trigger an action that requires them, or when you follow a System Settings deep link.
 
 ### 1. App Bundle & Signing Status
@@ -112,11 +115,13 @@ Repository trust is Waylode's own execution boundary, independent of macOS folde
   (no hooks but samples, no `include`, no submodule) opens with no prompt, and Git and the repository read
   tools work in it. Staging, committing, stashing, scripts, installs, agents, terminals and the task board
   still ask; the sidebar says so and offers **Trust**. This is Unix only.
-- **Trusted folders:** **Settings → Agents → Trusted folders** (or the `Trust <parent folder>` choice in the
-  trust prompt) trusts every repository inside a folder, including ones added later. The home folder and what
-  contains it, temporary and shared folders, Downloads, the Trash and drive-holding folders cannot be trusted,
-  a folder another account owns or can write is refused, and at most 32 folders can be trusted
-  ([Security](SECURITY.md) has the full rules).
+- **Trusted folders:** Set up upfront directly from the **Welcome screen** (**Trusted folders**, or the
+  **Trust folder** action beside eligible parent folders in **Scan a folder** and **Import from IDE**), or
+  anytime in **Settings → Agents → Trusted folders** (and the `Trust <parent folder>` choice in the trust
+  prompt). Every folder trust grant is gated by the native OS confirmation dialog and trusts every repository
+  inside that folder, including ones added later. The home folder and what contains it, temporary and shared
+  folders, Downloads, the Trash and drive-holding folders cannot be trusted, a folder another account owns or
+  can write is refused, and at most 32 folders can be trusted ([Security](SECURITY.md) has the full rules).
 - **Revoking means "always ask":** revoking a repository also records that it is to be asked about, which
   overrides both an inert Git setup and a trusted folder, so Git and the read tools stop working in it too,
   until you trust it again.
