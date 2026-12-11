@@ -107,6 +107,7 @@ export function planeTerminals(
     }
   >,
   directories: ReadonlyMap<string, string>,
+  touchedFiles?: ReadonlyMap<string, readonly string[]>,
 ): PlaneTerminal[] {
   return records.map((record) => {
     const seen = record.sessionId ? activity.get(record.sessionId) : undefined;
@@ -133,6 +134,7 @@ export function planeTerminals(
       fullyIdle: seen?.fullyIdle ?? false,
       providerSessionId: seen?.providerSessionId ?? null,
       parentSessionId: record.parentSessionId ?? null,
+      touchedFiles: record.sessionId ? touchedFiles?.get(record.sessionId) ?? [] : [],
     };
   });
 }

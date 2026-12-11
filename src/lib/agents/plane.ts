@@ -210,6 +210,8 @@ export interface PlaneTerminal {
   parentSessionId?: string | null;
   /** Live hook-reported subagents tracked under this session (`HubSessionState.active_subagents`). */
   activeSubagents?: readonly PlaneSubagent[];
+  /** Repository-relative files modified by this agent session via hooks or tool calls. */
+  touchedFiles?: readonly string[];
 }
 
 export interface PlaneTask {
@@ -242,6 +244,8 @@ export interface PlaneInput {
   /** Null when the caller is not watching task attempts at all. */
   tasks: TaskProbe | null;
   paths: PathIdentityOptions;
+  /** Optional per-session touched files keyed by PTY session id for child process rows. */
+  touchedFilesBySession?: ReadonlyMap<string, readonly string[]>;
 }
 
 /**
@@ -311,6 +315,8 @@ export interface AgentRow {
   parallelFloor: boolean;
   dirtyFiles: number | null;
   dirtyKnown: boolean;
+  /** Per-agent touched repository-relative file paths reported via hooks/tools. */
+  touchedFiles: readonly string[];
   liveKey: string | null;
   taskRunId: string | null;
   /** Hook-reported active subagents owned by this session (`HubSessionState.active_subagents`). */
@@ -397,6 +403,7 @@ interface Draft {
   taskRunId: string | null;
   dirtyFiles: number | null;
   dirtyKnown: boolean;
+  touchedFiles: string[];
   parallelFloor: boolean;
   /** Agent-summary session count for this repository, when the summary ran. */
   diskSessions: number | null;
@@ -669,7 +676,11 @@ function deriveTerminalUrgency(terminal: PlaneTerminal): SessionAttentionUrgency
   return null;
 }
 
-function attach(draft: Draft, terminal: PlaneTerminal): void {
+function attach(
+  draft: Draft,
+  terminal: PlaneTerminal,
+  touchedFilesBySession?: ReadonlyMap<string, readonly string[]>,
+): void {
   const live = LIVE_STATUS.has(terminal.status);
   draft.presence = live ? "live" : "exited";
   draft.presenceDetail = live ? LIVE_DETAIL : EXITED_DETAIL;
@@ -713,6 +724,11 @@ function attach(draft: Draft, terminal: PlaneTerminal): void {
       detail: sub.detail ? clean(sub.detail, 240) : null,
       changedMs: typeof sub.changedMs === "number" && Number.isFinite(sub.changedMs) ? sub.changedMs : null,
     }));
+  const fromMap = terminal.sessionId ? touchedFilesBySession?.get(terminal.sessionId) : undefined;
+  draft.touchedFiles = dedupeTouchedFiles([
+    ...(terminal.touchedFiles ?? []),
+    ...(fromMap ?? []),
+  ]);
   const title = clean(terminal.title || terminal.label, 80);
   if (title && draft.session === draft.kind) draft.session = title;
   else if (title && !draft.session) draft.session = title;
@@ -748,6 +764,7 @@ function fromCheckout(family: Family, item: WorktreeSummary, collisions: Set<str
     taskRunId: null,
     dirtyFiles: item.dirty_files,
     dirtyKnown: item.dirty_files !== null,
+    touchedFiles: [],
     parallelFloor: family.floor,
     diskSessions: family.diskSessions,
     sessionId: null,
@@ -799,6 +816,7 @@ function fromTerminal(terminal: PlaneTerminal, cwd: string | null, places: Reado
     taskRunId: null,
     dirtyFiles: null,
     dirtyKnown: false,
+    touchedFiles: [],
     parallelFloor: false,
     diskSessions: null,
     sessionId: null,
@@ -807,6 +825,20 @@ function fromTerminal(terminal: PlaneTerminal, cwd: string | null, places: Reado
     parent: null,
     activeSubagents: [],
   };
+}
+
+function dedupeTouchedFiles(files?: readonly string[]): string[] {
+  if (!files || files.length === 0) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of files) {
+    const trimmed = typeof raw === "string" ? raw.trim() : "";
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+    if (out.length >= 128) break;
+  }
+  return out;
 }
 
 /**
@@ -865,6 +897,7 @@ function fromTask(task: PlaneTask, places: ReadonlyMap<string, Place>, paths: Pa
     taskRunId: task.runId,
     dirtyFiles: null,
     dirtyKnown: false,
+    touchedFiles: [],
     parallelFloor: false,
     diskSessions: null,
     sessionId: null,
@@ -947,6 +980,7 @@ function placeSessions(
   rowOf: ReadonlyMap<Draft, AgentRow>,
   paths: PathIdentityOptions,
   used: Set<string>,
+  touchedFilesBySession?: ReadonlyMap<string, readonly string[]>,
 ): { placed: number; unplaced: number } {
   const kept = new Set(rows);
   const byTree = new Map<string, AgentRow>();
@@ -992,7 +1026,13 @@ function placeSessions(
     }
     const id = uniqueRowId(`${above.id}|session|${process.pid}`, used);
     used.add(id);
-    const row = childSessionRow(id, process, above);
+    const childSessionId =
+      process.tree && process.tree.startsWith("session:") ? process.tree.slice("session:".length) : null;
+    const childTouched =
+      childSessionId && childSessionId !== above.sessionId
+        ? dedupeTouchedFiles(touchedFilesBySession?.get(childSessionId))
+        : [];
+    const row = childSessionRow(id, process, above, childTouched);
     above.children.push(row);
     made.set(process.pid, row);
     return row;
@@ -1037,7 +1077,12 @@ function countOutsideSessions(
   }
 }
 
-function childSessionRow(id: string, process: LiveProcess, above: AgentRow): AgentRow {
+function childSessionRow(
+  id: string,
+  process: LiveProcess,
+  above: AgentRow,
+  touchedFiles: readonly string[] = [],
+): AgentRow {
   const status = clean(process.status, 40);
   const kind = clean(process.kind, 40) || "agent";
   return {
@@ -1071,6 +1116,7 @@ function childSessionRow(id: string, process: LiveProcess, above: AgentRow): Age
     parallelFloor: above.parallelFloor,
     dirtyFiles: null,
     dirtyKnown: false,
+    touchedFiles,
     liveKey: null,
     taskRunId: null,
     activeSubagents: [],
@@ -1275,7 +1321,7 @@ export function projectAgentPlane(input: PlaneInput): AgentPlane {
     const host = nearestContaining(checkouts, cwd ?? terminal.repoPath, paths);
     if (host && host.liveKey === null) {
       checkoutAttention.set(host, new Set(host.attention));
-      attach(host, terminal);
+      attach(host, terminal, input.touchedFilesBySession);
       continue;
     }
     const draft: Draft = host
@@ -1299,9 +1345,10 @@ export function projectAgentPlane(input: PlaneInput): AgentPlane {
           runRole: null,
           parent: null,
           activeSubagents: [],
+          touchedFiles: [],
         }
       : fromTerminal(terminal, cwd, places, paths);
-    attach(draft, terminal);
+    attach(draft, terminal, input.touchedFilesBySession);
     // A second process in a checkout is its own row, not a rewrite of the first.
     if (host) draft.session = clean(terminal.title || terminal.label || host.session, 80);
     drafts.push(draft);
@@ -1455,6 +1502,7 @@ export function projectAgentPlane(input: PlaneInput): AgentPlane {
       parallelFloor,
       dirtyFiles: draft.dirtyKnown ? draft.dirtyFiles : null,
       dirtyKnown: draft.dirtyKnown,
+      touchedFiles: draft.touchedFiles,
       liveKey: draft.liveKey,
       taskRunId: draft.taskRunId,
       activeSubagents: draft.activeSubagents,
@@ -1517,7 +1565,16 @@ export function projectAgentPlane(input: PlaneInput): AgentPlane {
   }
   const lineage = collectProcesses(readProbes.map((entry) => entry.snapshot));
   countOutsideSessions(lineage, checkouts, rowOf, kept, paths);
-  const placed = placeSessions(lineage, rows, draftOf, checkouts, rowOf, paths, used);
+  const placed = placeSessions(
+    lineage,
+    rows,
+    draftOf,
+    checkouts,
+    rowOf,
+    paths,
+    used,
+    input.touchedFilesBySession,
+  );
   if (placed.unplaced > 0) {
     gaps.push({
       repoPath: "",

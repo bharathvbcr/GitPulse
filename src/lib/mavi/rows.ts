@@ -8,7 +8,7 @@
  * - edits are never invisible: the group carries the files it edited.
  */
 import { isQuestionTool } from "./questions";
-import type { TimelineItem, ToolItem } from "./types";
+import type { PlanStep, PlanStepStatus, TimelineItem, ToolItem } from "./types";
 
 export type Row =
   | { readonly kind: "item"; readonly key: string; readonly item: Exclude<TimelineItem, ToolItem> }
@@ -35,7 +35,15 @@ export function verbOf(name: string): ToolVerb {
   if (name === "Grep" || name === "Glob" || name === "LS") return "search";
   if (name === "WebFetch" || name === "WebSearch") return "web";
   if (name === "Task" || name === "Agent") return "agent";
-  if (name === "TodoWrite" || name === "ExitPlanMode" || name === "EnterPlanMode") return "plan";
+  if (
+    name === "TodoWrite" ||
+    name === "TaskCreate" ||
+    name === "TaskUpdate" ||
+    name === "ExitPlanMode" ||
+    name === "EnterPlanMode"
+  ) {
+    return "plan";
+  }
   if (name === "AskUserQuestion") return "ask";
   return "other";
 }
@@ -76,6 +84,83 @@ function plural(n: number, one: string, many: string): string {
   return `${n} ${n === 1 ? one : many}`;
 }
 
+function parsePlanStatus(raw: unknown): PlanStepStatus {
+  const s = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  if (s === "in_progress" || s === "inprogress" || s === "in-progress" || s === "running" || s === "active") {
+    return "in_progress";
+  }
+  if (s === "completed" || s === "complete" || s === "done" || s === "finished") {
+    return "completed";
+  }
+  return "pending";
+}
+
+/** Extracts individual plan items from a plan tool call (`TodoWrite`, `TaskCreate`, `TaskUpdate`). */
+export function planItemsOf(tool: ToolItem): PlanStep[] {
+  const input = tool.input;
+  if (tool.name === "TodoWrite" && Array.isArray(input.todos)) {
+    const steps: PlanStep[] = [];
+    let idx = 0;
+    for (const raw of input.todos) {
+      idx += 1;
+      if (!raw || typeof raw !== "object") continue;
+      const rec = raw as Record<string, unknown>;
+      const content = typeof rec.content === "string" ? rec.content.trim() : "";
+      if (!content) continue;
+      const id = typeof rec.id === "string" && rec.id.trim() ? rec.id.trim() : `todo-${idx}`;
+      const activeForm = typeof rec.activeForm === "string" && rec.activeForm.trim() ? rec.activeForm.trim() : null;
+      steps.push({
+        id,
+        content,
+        status: parsePlanStatus(rec.status),
+        ...(activeForm ? { activeForm } : {}),
+      });
+    }
+    return steps;
+  }
+  if (tool.name === "TaskCreate") {
+    const content =
+      (typeof input.subject === "string" && input.subject.trim()) ||
+      (typeof input.description === "string" && input.description.trim()) ||
+      "";
+    if (!content) return [];
+    const id = typeof input.id === "string" && input.id.trim() ? input.id.trim() : tool.id;
+    return [{ id, content, status: parsePlanStatus(input.status ?? "pending") }];
+  }
+  if (tool.name === "TaskUpdate") {
+    const rawId = input.taskId ?? input.id;
+    const id = typeof rawId === "number" ? String(rawId) : typeof rawId === "string" ? rawId.trim() : tool.id;
+    const content =
+      (typeof input.subject === "string" && input.subject.trim()) ||
+      (typeof input.description === "string" && input.description.trim()) ||
+      `Task #${id}`;
+    return [{ id: id || tool.id, content, status: parsePlanStatus(input.status ?? "pending") }];
+  }
+  return [];
+}
+
+function summarizePlan(tools: readonly ToolItem[]): string {
+  const planTools = tools.filter((t) => verbOf(t.name) === "plan");
+  // Prefer the latest TodoWrite snapshot if present in the group.
+  for (let i = planTools.length - 1; i >= 0; i--) {
+    const tool = planTools[i]!;
+    if (tool.name === "TodoWrite") {
+      const items = planItemsOf(tool);
+      if (items.length > 0) {
+        const done = items.filter((s) => s.status === "completed").length;
+        return done > 0
+          ? `Updated plan (${done}/${items.length} done)`
+          : `Updated plan (${plural(items.length, "step", "steps")})`;
+      }
+    }
+  }
+  const taskTools = planTools.filter((t) => t.name === "TaskCreate" || t.name === "TaskUpdate");
+  if (taskTools.length > 0) {
+    return `Updated plan (${plural(taskTools.length, "step", "steps")})`;
+  }
+  return "Updated the plan";
+}
+
 /** One phrase per verb, in the order the agent first did each. */
 export function summarize(tools: readonly ToolItem[]): string {
   const order: ToolVerb[] = [];
@@ -112,7 +197,7 @@ export function summarize(tools: readonly ToolItem[]): string {
         case "agent":
           return `Ran ${plural(n, "subagent", "subagents")}`;
         case "plan":
-          return "Updated the plan";
+          return summarizePlan(tools);
         case "ask":
           return "Asked a question";
         default:
@@ -141,6 +226,28 @@ export function describeTool(tool: ToolItem, root: string | null): string {
     case "Task":
     case "Agent":
       return typeof input.description === "string" ? input.description : "Subagent";
+    case "TodoWrite": {
+      const items = planItemsOf(tool);
+      if (items.length === 0) return "Update plan";
+      const done = items.filter((s) => s.status === "completed").length;
+      const active = items.find((s) => s.status === "in_progress");
+      const countLabel = done > 0 ? `${done}/${items.length} done` : plural(items.length, "step", "steps");
+      return active ? `${countLabel} · ${active.activeForm ?? active.content}` : countLabel;
+    }
+    case "TaskCreate":
+      return (
+        (typeof input.subject === "string" && input.subject.trim()) ||
+        (typeof input.description === "string" && input.description.trim()) ||
+        "Create task"
+      );
+    case "TaskUpdate": {
+      const rawId = input.taskId ?? input.id;
+      const id = typeof rawId === "number" ? String(rawId) : typeof rawId === "string" ? rawId.trim() : "";
+      const status = typeof input.status === "string" && input.status.trim() ? input.status.trim() : "";
+      const subject = typeof input.subject === "string" && input.subject.trim() ? input.subject.trim() : "";
+      const parts = [id ? `#${id}` : "", status, subject].filter(Boolean);
+      return parts.length > 0 ? parts.join(" · ") : "Update task";
+    }
     default:
       if (shown) return shown;
       if (tool.partialInput) {

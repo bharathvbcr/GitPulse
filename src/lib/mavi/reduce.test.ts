@@ -463,3 +463,163 @@ describe("mavi_mode", () => {
     expect(state.items).toHaveLength(countBefore);
   });
 });
+
+describe("unified execution plan normalization", () => {
+  it("normalizes Claude TodoWrite calls into state.plan", () => {
+    const state = emptyThread();
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "assistant",
+        message: {
+          id: "m-todo",
+          content: [
+            {
+              type: "tool_use",
+              id: "tu-todo",
+              name: "TodoWrite",
+              input: {
+                todos: [
+                  { id: "1", content: "Inspect live_sessions.rs", status: "completed" },
+                  { id: "2", content: "Normalize Codex plans", status: "in_progress" },
+                  { content: "Add unit tests", status: "pending" },
+                ],
+              },
+            },
+          ],
+        },
+      }),
+      1,
+    );
+    expect(state.plan).toEqual([
+      { id: "1", content: "Inspect live_sessions.rs", status: "completed" },
+      { id: "2", content: "Normalize Codex plans", status: "in_progress" },
+      { id: "step-3", content: "Add unit tests", status: "pending" },
+    ]);
+  });
+
+  it("tracks Claude TaskCreate and TaskUpdate calls including assigned IDs", () => {
+    const state = emptyThread();
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "assistant",
+        message: {
+          id: "m-tc",
+          content: [
+            {
+              type: "tool_use",
+              id: "tu-create-1",
+              name: "TaskCreate",
+              input: { subject: "Implement diff parser", description: "Parse unified diffs" },
+            },
+          ],
+        },
+      }),
+      1,
+    );
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "user",
+        message: {
+          content: [{ type: "tool_result", tool_use_id: "tu-create-1", content: "Task #42 created successfully" }],
+        },
+      }),
+      2,
+    );
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "assistant",
+        message: {
+          id: "m-tu",
+          content: [
+            {
+              type: "tool_use",
+              id: "tu-update-1",
+              name: "TaskUpdate",
+              input: { taskId: "42", status: "completed" },
+            },
+          ],
+        },
+      }),
+      3,
+    );
+    expect(state.plan).toEqual([
+      { id: "42", content: "Implement diff parser", status: "completed" },
+    ]);
+  });
+
+  it("accepts normalized mavi_plan and legacy mavi_acp_plan events and survives replay", () => {
+    const lines = [
+      JSON.stringify({
+        type: "mavi_plan",
+        source: "codex",
+        entries: [
+          { content: "Parse rollout session_meta", status: "completed" },
+          { content: "Wire AgentsView file list", status: "in_progress" },
+        ],
+      }),
+      JSON.stringify({
+        type: "mavi_acp_plan",
+        entries: [
+          { content: "Step A", status: "completed" },
+          { content: "Step B", status: "completed" },
+          { content: "Step C", status: "pending" },
+        ],
+      }),
+    ];
+    const live = emptyThread();
+    const replayed = emptyThread();
+    lines.forEach((line, i) => {
+      applyLine(live, line, i + 1);
+      applyLine(replayed, line, i + 1);
+    });
+    expect(live.plan).toEqual([
+      { id: "step-1", content: "Step A", status: "completed" },
+      { id: "step-2", content: "Step B", status: "completed" },
+      { id: "step-3", content: "Step C", status: "pending" },
+    ]);
+    expect(replayed.plan).toEqual(live.plan);
+  });
+});
+
+describe("mavi_codex_diff hunk parsing", () => {
+  it("parses unified diffs into MaviHunk entries attached to Edit tools", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "Fix reducer", turn: 1 }), 1);
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "mavi_codex_diff",
+        diff: [
+          "diff --git a/src/lib/mavi/reduce.ts b/src/lib/mavi/reduce.ts",
+          "--- a/src/lib/mavi/reduce.ts",
+          "+++ b/src/lib/mavi/reduce.ts",
+          "@@ -10,2 +10,3 @@ export function emptyThread() {",
+          "   return {",
+          "-    plan: undefined,",
+          "+    plan: [],",
+          "+    ready: true,",
+        ].join("\n"),
+      }),
+      2,
+    );
+    const edits = state.items.filter((i) => i.kind === "tool" && i.name === "Edit");
+    expect(edits).toHaveLength(1);
+    if (edits[0]?.kind === "tool") {
+      expect(edits[0].input).toMatchObject({ file_path: "src/lib/mavi/reduce.ts" });
+      expect(edits[0].patch).toEqual([
+        {
+          oldStart: 10,
+          oldLines: 2,
+          newStart: 10,
+          newLines: 3,
+          lines: ["   return {", "-    plan: undefined,", "+    plan: [],", "+    ready: true,"],
+        },
+      ]);
+    }
+  });
+});
+

@@ -61,6 +61,46 @@ export interface PanelEventHandlers {
 }
 
 export const MAX_CACHED_AGENT_META = 64;
+export const MAX_TOUCHED_FILES_PER_SESSION = 128;
+const MAX_TOUCHED_SESSIONS = 128;
+
+/**
+ * Per-session list of repository-relative files touched by an agent (`PostToolUse`
+ * hooks or Mavi tool calls). Kept deduplicated in insertion order and bounded.
+ */
+export const touchedFilesBySession = writable<ReadonlyMap<string, readonly string[]>>(new Map());
+
+export function recordTouchedFile(payload: TerminalAgentTouchedFilePayload): void {
+  const parsed = validTouchedFile(payload);
+  if (!parsed) return;
+  touchedFilesBySession.update((current) => {
+    const existing = current.get(parsed.id) ?? [];
+    if (existing.includes(parsed.path)) return current;
+    const next = new Map(current);
+    const updated = [...existing, parsed.path].slice(-MAX_TOUCHED_FILES_PER_SESSION);
+    next.set(parsed.id, updated);
+    while (next.size > MAX_TOUCHED_SESSIONS) {
+      const oldest = next.keys().next();
+      if (oldest.done) break;
+      next.delete(oldest.value);
+    }
+    return next;
+  });
+}
+
+export function clearTouchedFiles(sessionId: string): void {
+  if (!sessionId) return;
+  touchedFilesBySession.update((current) => {
+    if (!current.has(sessionId)) return current;
+    const next = new Map(current);
+    next.delete(sessionId);
+    return next;
+  });
+}
+
+export function resetTouchedFilesForTests(): void {
+  touchedFilesBySession.set(new Map());
+}
 
 function validAgentMeta(raw: unknown): TerminalAgentMetaPayload | null {
   if (!raw || typeof raw !== "object") return null;
@@ -270,6 +310,7 @@ export function createAgentEventBus(listenFn: EventListen) {
         listenFn<unknown>("terminal-agent-touched-file", (event) => {
           const parsed = validTouchedFile(event.payload);
           if (!parsed) return;
+          recordTouchedFile(parsed);
           for (const sub of panelSubscribers) sub.onTouchedFile?.(parsed);
         }),
       ),
@@ -330,6 +371,7 @@ export function createAgentEventBus(listenFn: EventListen) {
     dispatchTouchedFile(raw: TerminalAgentTouchedFilePayload): boolean {
       const parsed = validTouchedFile(raw);
       if (!parsed) return false;
+      recordTouchedFile(parsed);
       for (const sub of panelSubscribers) sub.onTouchedFile?.(parsed);
       return true;
     },
@@ -393,8 +435,14 @@ export async function installChildSpawnListener(
     if (!parsed) return;
     pendingChildSpawns.update((list) => list.filter((item) => item.id !== parsed.id));
   });
+  const unTouched = await listenFn<unknown>("terminal-agent-touched-file", (event) => {
+    const parsed = validTouchedFile(event.payload);
+    if (!parsed) return;
+    recordTouchedFile(parsed);
+  });
   return () => {
     unSpawn();
     unClose();
+    unTouched();
   };
 }

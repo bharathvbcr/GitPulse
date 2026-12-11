@@ -11,7 +11,7 @@
  * reload. A row with no known start (an older host) shows no time rather
  * than a wrong one.
  */
-import type { ThreadState } from "./types";
+import type { PlanStep, ThreadState } from "./types";
 
 export type RunningKind = "subagent" | "background";
 
@@ -28,12 +28,23 @@ export interface ThreadProgress {
   readonly items: readonly RunningWork[];
   readonly subagents: number;
   readonly background: number;
+  /** Active execution-plan steps normalized across Claude, Codex, and ACP. */
+  readonly plan: readonly PlanStep[];
+  readonly planCompleted: number;
+  readonly planTotal: number;
 }
 
 /** How many rows the strip lists before "and N more". */
 export const PROGRESS_ROWS = 5;
 
-const EMPTY: ThreadProgress = { items: [], subagents: 0, background: 0 };
+const EMPTY: ThreadProgress = {
+  items: [],
+  subagents: 0,
+  background: 0,
+  plan: [],
+  planCompleted: 0,
+  planTotal: 0,
+};
 
 function text(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value.trim() : null;
@@ -45,12 +56,14 @@ function backgroundLabel(description: string, type: string): string {
 }
 
 /**
- * The running work in `state`. A subagent is a `Task`/`Agent` call still
- * running in the foreground; one sent to the background is listed once, as
- * the background task Claude Code reports for it. Nothing runs once the
- * agent has ended.
+ * The running work and active execution plan in `state`. A subagent is a
+ * `Task`/`Agent` call still running in the foreground; one sent to the
+ * background is listed once, as the background task Claude Code reports for
+ * it. Nothing runs once the agent has ended.
  */
-export function threadProgress(state: Pick<ThreadState, "items" | "backgroundTasks" | "ended"> | null): ThreadProgress {
+export function threadProgress(
+  state: (Pick<ThreadState, "items" | "backgroundTasks" | "ended"> & { plan?: readonly PlanStep[] }) | null,
+): ThreadProgress {
   if (!state || state.ended) return EMPTY;
   const items: RunningWork[] = [];
   let subagents = 0;
@@ -68,21 +81,34 @@ export function threadProgress(state: Pick<ThreadState, "items" | "backgroundTas
   for (const task of state.backgroundTasks) {
     items.push({ id: `bg:${task.id}`, kind: "background", label: backgroundLabel(task.description, task.type), since: task.since });
   }
-  if (items.length === 0) return EMPTY;
+  const plan = state.plan ? [...state.plan] : [];
+  const planTotal = plan.length;
+  const planCompleted = plan.filter((step) => step.status === "completed").length;
+  if (items.length === 0 && planTotal === 0) return EMPTY;
   items.sort((a, b) => (a.since ?? Number.POSITIVE_INFINITY) - (b.since ?? Number.POSITIVE_INFINITY));
-  return { items, subagents, background: state.backgroundTasks.length };
+  return {
+    items,
+    subagents,
+    background: state.backgroundTasks.length,
+    plan,
+    planCompleted,
+    planTotal,
+  };
 }
 
 function plural(n: number, one: string, many: string): string {
   return `${n} ${n === 1 ? one : many}`;
 }
 
-/** "3 subagents and 1 background task running", or "" when nothing runs. */
+/** "3 subagents and 1 background task running", or plan progress, or "" when nothing active. */
 export function progressHeadline(progress: ThreadProgress): string {
   const parts: string[] = [];
   if (progress.subagents) parts.push(plural(progress.subagents, "subagent", "subagents"));
   if (progress.background) parts.push(plural(progress.background, "background task", "background tasks"));
-  return parts.length ? `${parts.join(" and ")} running` : "";
+  const runningText = parts.length ? `${parts.join(" and ")} running` : "";
+  const planText = progress.planTotal > 0 ? `Plan ${progress.planCompleted} of ${progress.planTotal}` : "";
+  if (runningText && planText) return `${runningText} · ${planText}`;
+  return runningText || planText;
 }
 
 /** Elapsed time for a row: "45s", "3m 05s", "1h 02m"; "" when the start is unknown. */

@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { applyLine, emptyThread } from "./reduce";
 import { elapsed, progressHeadline, PROGRESS_ROWS, threadProgress } from "./progress";
+import { describeTool, planItemsOf, summarize, verbOf } from "./rows";
+import type { ToolItem } from "./types";
 
 const T0 = 1_795_890_000_000;
 
@@ -84,5 +86,61 @@ describe("elapsed", () => {
     expect(elapsed(T0, T0 + 185_000)).toBe("3m 05s");
     expect(elapsed(T0, T0 + 3_720_000)).toBe("1h 02m");
     expect(elapsed(T0 + 5_000, T0)).toBe("0s");
+  });
+});
+
+describe("execution plan progress and tool group summaries", () => {
+  it("computes planCompleted, planTotal, and headline for active execution plans", () => {
+    const state = emptyThread();
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "mavi_plan",
+        entries: [
+          { content: "Step 1", status: "completed" },
+          { content: "Step 2", status: "completed" },
+          { content: "Step 3", status: "in_progress" },
+          { content: "Step 4", status: "pending" },
+          { content: "Step 5", status: "pending" },
+          { content: "Step 6", status: "pending" },
+        ],
+      }),
+      1,
+    );
+    const progress = threadProgress(state);
+    expect(progress.planTotal).toBe(6);
+    expect(progress.planCompleted).toBe(2);
+    expect(progress.plan).toHaveLength(6);
+    expect(progressHeadline(progress)).toBe("Plan 2 of 6");
+    expect(PROGRESS_ROWS).toBe(5);
+  });
+
+  it("summarizes plan tool groups by step counts and extracts individual items", () => {
+    const tool: ToolItem = {
+      kind: "tool",
+      id: "tu-plan",
+      turn: 1,
+      name: "TodoWrite",
+      input: {
+        todos: [
+          { content: "Parse diffs", status: "completed" },
+          { content: "Render checklist", status: "in_progress" },
+          { content: "Run tests", status: "pending" },
+        ],
+      },
+      output: "ok",
+      isError: false,
+      done: true,
+    };
+    expect(verbOf("TodoWrite")).toBe("plan");
+    expect(verbOf("TaskCreate")).toBe("plan");
+    expect(verbOf("TaskUpdate")).toBe("plan");
+    expect(summarize([tool])).toBe("Updated plan (1/3 done)");
+    expect(describeTool(tool)).toBe("1/3 done · Render checklist");
+    expect(planItemsOf(tool)).toEqual([
+      { id: "todo-1", content: "Parse diffs", status: "completed" },
+      { id: "todo-2", content: "Render checklist", status: "in_progress" },
+      { id: "todo-3", content: "Run tests", status: "pending" },
+    ]);
   });
 });

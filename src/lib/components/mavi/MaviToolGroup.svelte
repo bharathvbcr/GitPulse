@@ -6,9 +6,9 @@
    * line; a call with output expands again to show it.
    */
   import { onDestroy, untrack } from "svelte";
-  import { ChevronRight, LoaderCircle, TriangleAlert, FileCode2, Ban, Copy, Check } from "@lucide/svelte";
+  import { ChevronRight, LoaderCircle, TriangleAlert, FileCode2, Ban, Copy, Check, CheckCircle2, Circle } from "@lucide/svelte";
   import type { ToolItem } from "../../mavi/types";
-  import { describeTool, isEditTool, toolPath, shortPath } from "../../mavi/rows";
+  import { describeTool, isEditTool, planItemsOf, toolPath, shortPath } from "../../mavi/rows";
   import { copyText } from "../../desktop/clipboard";
   import MaviHunks from "./MaviHunks.svelte";
 
@@ -140,12 +140,34 @@
             {/if}
           </button>
           {#if openCall === tool.id}
+            {@const planItems = planItemsOf(tool)}
             <div class="mavi-call-body">
               {#if isEditTool(tool.name) && tool.patch}
                 <MaviHunks hunks={tool.patch} maxLines={200} />
                 {#if path}
                   <button class="gp-btn mt-1.5" data-variant="ghost" onclick={() => onOpenFile(shortPath(path, root))}>Show in changes</button>
                 {/if}
+              {:else if planItems.length > 0}
+                <ul class="grid gap-1 text-meta" data-testid="mavi-tool-plan-items">
+                  {#each planItems as step (step.id)}
+                    <li class="flex items-center gap-2 min-w-0" data-status={step.status}>
+                      {#if step.status === "completed"}
+                        <CheckCircle2 size={11} class="text-ok shrink-0" aria-hidden="true" />
+                      {:else if step.status === "in_progress"}
+                        <LoaderCircle size={11} class="animate-spin text-accent shrink-0" aria-hidden="true" />
+                      {:else}
+                        <Circle size={11} class="text-textMuted shrink-0" aria-hidden="true" />
+                      {/if}
+                      <span
+                        class="truncate"
+                        class:text-textMuted={step.status === "completed"}
+                        class:line-through={step.status === "completed"}
+                        class:text-textPrimary={step.status === "in_progress"}
+                        class:text-textSecondary={step.status === "pending"}
+                      >{step.content}</span>
+                    </li>
+                  {/each}
+                </ul>
               {:else}
                 {@const outputText = tool.result || JSON.stringify(tool.input, null, 2).slice(0, 3000)}
                 <div class="relative">

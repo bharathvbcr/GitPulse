@@ -376,6 +376,45 @@ pub fn run() {
             // opens the migrated `terminal-sessions.v1.jsonl` rather than
             // caching an empty ledger from before migration.
             app.manage(crate::terminal::TerminalSessions::from_settings());
+            // Cross-platform touched-file IPC listener for Linux & Windows
+            // (macOS receives `Request::AgentTouchedFile` on `desktop::instance`).
+            #[cfg(not(target_os = "macos"))]
+            if let Some(profile_dir) = tool_config::default_config_dir() {
+                use tauri::Emitter as _;
+                let emit_handle = app.handle().clone();
+                match alerts::touched_ipc::TouchedIpcServer::start(&profile_dir, move |frame| {
+                    let sessions = emit_handle.state::<crate::terminal::TerminalSessions>();
+                    if crate::terminal::host::client::registry_holds(&sessions, &frame.terminal_id)
+                        != Some(true)
+                    {
+                        return;
+                    }
+                    let payload = crate::terminal::TerminalAgentTouchedFilePayload {
+                        id: frame.terminal_id,
+                        repo_path: frame.repo,
+                        path: frame.path,
+                        artifact: frame.artifact,
+                    };
+                    if let Err(error) =
+                        emit_handle.emit(crate::terminal::AGENT_TOUCHED_FILE_EVENT, payload)
+                    {
+                        log::warn!(
+                            target: "terminal",
+                            "could not emit terminal-agent-touched-file event: {error}"
+                        );
+                    }
+                }) {
+                    Ok(server) => {
+                        app.manage(server);
+                    }
+                    Err(error) => {
+                        log::warn!(
+                            target: "terminal",
+                            "could not start cross-platform touched-file IPC listener: {error}"
+                        );
+                    }
+                }
+            }
             // This launch owns the app now: read how the last one ended, then
             // mark this one as running (cleared by `teardown::run`).
             logging::crash::begin_session();

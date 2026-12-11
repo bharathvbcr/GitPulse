@@ -276,7 +276,17 @@ pub fn translate_codex_notification(notif: &CodexNotification) -> TranslatedCode
                         );
                     }
                 }
+                "plan" | "todoList" | "todo_list" => {
+                    if let Some(plan_line) = translate_codex_plan_payload(item) {
+                        out.lines.push(plan_line);
+                    }
+                }
                 _ => {}
+            }
+        }
+        "turn/plan/updated" | "codex/event/plan_update" | "plan/updated" => {
+            if let Some(plan_line) = translate_codex_plan_payload(params) {
+                out.lines.push(plan_line);
             }
         }
         "turn/diff/updated" => {
@@ -327,6 +337,93 @@ pub fn translate_codex_notification(notif: &CodexNotification) -> TranslatedCode
     }
 
     out
+}
+
+/// Normalizes Codex or ACP plan entries into the unified `mavi_plan` schema.
+fn normalize_plan_entries(raw: &[Value]) -> Vec<Value> {
+    let mut out = Vec::with_capacity(raw.len());
+    for (idx, item) in raw.iter().enumerate() {
+        let content = item
+            .get("content")
+            .or_else(|| item.get("step"))
+            .or_else(|| item.get("title"))
+            .or_else(|| item.get("text"))
+            .or_else(|| item.get("subject"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Some(content) = content else {
+            continue;
+        };
+        let raw_status = item
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("pending")
+            .trim()
+            .to_ascii_lowercase();
+        let status = match raw_status.as_str() {
+            "in_progress" | "inprogress" | "in-progress" | "running" | "active" | "working" => {
+                "in_progress"
+            }
+            "completed" | "complete" | "done" | "finished" => "completed",
+            _ => "pending",
+        };
+        let id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("step-{}", idx + 1));
+        let mut entry = json!({
+            "id": id,
+            "content": content,
+            "status": status,
+        });
+        if let Some(priority) = item
+            .get("priority")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            entry["priority"] = json!(priority);
+        }
+        if let Some(active_form) = item
+            .get("activeForm")
+            .or_else(|| item.get("active_form"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            entry["activeForm"] = json!(active_form);
+        }
+        out.push(entry);
+    }
+    out
+}
+
+fn translate_codex_plan_payload(payload: &Value) -> Option<String> {
+    let raw_entries = payload
+        .get("plan")
+        .or_else(|| payload.get("steps"))
+        .or_else(|| payload.get("entries"))
+        .or_else(|| payload.get("items"))
+        .or_else(|| payload.get("todos"))
+        .and_then(Value::as_array)?;
+    let entries = normalize_plan_entries(raw_entries);
+    let mut body = json!({
+        "source": "codex",
+        "entries": entries,
+    });
+    if let Some(explanation) = payload
+        .get("explanation")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        body["explanation"] = json!(explanation);
+    }
+    Some(super::wire::synthetic("mavi_plan", body))
 }
 
 /// Translates a `CodexApprovalRequest` into Mavi's `control_request` (`can_use_tool`)
@@ -478,8 +575,11 @@ pub fn translate_acp_event(event: &AcpEvent) -> TranslatedAcpEvent {
             }
             SessionUpdate::Plan { entries } => {
                 out.lines.push(super::wire::synthetic(
-                    "mavi_acp_plan",
-                    json!({ "entries": entries }),
+                    "mavi_plan",
+                    json!({
+                        "source": "acp",
+                        "entries": normalize_plan_entries(entries),
+                    }),
                 ));
             }
             _ => {}
@@ -1100,5 +1200,50 @@ mod tests {
                 request_id: "tc-9".into()
             }
         );
+    }
+
+    #[test]
+    fn translates_codex_and_acp_plans_into_normalized_mavi_plan() {
+        let codex_notif = CodexNotification {
+            method: "turn/plan/updated".into(),
+            params: json!({
+                "explanation": "Implementing unified telemetry",
+                "plan": [
+                    { "step": "Parse diffs", "status": "completed" },
+                    { "step": "Render checklist", "status": "inProgress" },
+                    { "step": "Verify tests", "status": "pending" }
+                ]
+            }),
+        };
+        let translated = translate_codex_notification(&codex_notif);
+        assert_eq!(translated.lines.len(), 1);
+        let v: Value = serde_json::from_str(&translated.lines[0]).unwrap();
+        assert_eq!(v["type"], "mavi_plan");
+        assert_eq!(v["source"], "codex");
+        assert_eq!(v["explanation"], "Implementing unified telemetry");
+        let entries = v["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0]["content"], "Parse diffs");
+        assert_eq!(entries[0]["status"], "completed");
+        assert_eq!(entries[1]["content"], "Render checklist");
+        assert_eq!(entries[1]["status"], "in_progress");
+        assert_eq!(entries[2]["status"], "pending");
+
+        let acp_ev = AcpEvent::SessionUpdate(SessionUpdateNotification {
+            session_id: "s-2".into(),
+            update: SessionUpdate::Plan {
+                entries: vec![
+                    json!({ "content": "Inspect codebase", "status": "completed", "priority": "high" }),
+                    json!({ "content": "Edit reducer", "status": "in_progress" }),
+                ],
+            },
+        });
+        let acp_out = translate_acp_event(&acp_ev);
+        assert_eq!(acp_out.lines.len(), 1);
+        let av: Value = serde_json::from_str(&acp_out.lines[0]).unwrap();
+        assert_eq!(av["type"], "mavi_plan");
+        assert_eq!(av["source"], "acp");
+        assert_eq!(av["entries"][0]["priority"], "high");
+        assert_eq!(av["entries"][1]["status"], "in_progress");
     }
 }
