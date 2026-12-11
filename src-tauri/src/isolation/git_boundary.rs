@@ -7,11 +7,12 @@
 //!    outside `$TMPDIR` (`default_container_lane_root`) via `prepare_isolated_shallow_clone`.
 //! 2. Container works strictly inside `/workspace` on its own isolated `.git` directory.
 //! 3. Host fetches the lane branch back from the isolated clone into a Waylode lane branch
-//!    (`fetch_lane_back_to_host`) with `-c core.hooksPath=/dev/null` and
-//!    `GIT_CONFIG_NOSYSTEM=1` (preserving `clone_dir` if fetch fails so work is never lost).
+//!    (`fetch_lane_back_to_host`) through a host-owned staging git directory with
+//!    `-c core.hooksPath=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`,
+//!    and `GIT_NO_LAZY_FETCH=1` (preserving `clone_dir` if fetch fails so work is never lost).
 //! 4. Before the clone is deleted, `verify_lane_clone_clean` checks it for unsaved work.
-//!    Its work-tree read goes through a git directory the host owns, never the clone's
-//!    container-written `.git` config (see `clone_status_porcelain`).
+//!    All host-side inspection reads go through a git directory the host owns, never the
+//!    clone's container-written `.git/config`.
 
 use crate::engine::git_cli;
 use crate::engine::process::{BoundedRun, DEFAULT_TIMEOUT, NETWORK_TIMEOUT};
@@ -164,9 +165,19 @@ pub fn is_safe_lane_branch(name: &str) -> bool {
     !matches!(lower.as_str(), "main" | "master" | "head")
 }
 
+/// Global config path for boundary git commands: nothing, so user-level filter
+/// drivers (such as git-lfs `clean`) and other config-named programs never run
+/// on container-written files.
+const EMPTY_CONFIG_FILE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+
 /// Environment every boundary git command runs with, on top of what the git seam
-/// pins (`GIT_TERMINAL_PROMPT=0` among it): no system-wide config is read.
-const BOUNDARY_ENV: &[(&str, &str)] = &[("GIT_CONFIG_NOSYSTEM", "1")];
+/// pins (`GIT_TERMINAL_PROMPT=0` among it): system and global config are skipped
+/// and lazy promisor fetches are disabled as defense in depth.
+const BOUNDARY_ENV: &[(&str, &str)] = &[
+    ("GIT_CONFIG_NOSYSTEM", "1"),
+    ("GIT_CONFIG_GLOBAL", EMPTY_CONFIG_FILE),
+    ("GIT_NO_LAZY_FETCH", "1"),
+];
 
 /// One finished boundary git command as text, or why it is not an answer: a
 /// spawn the seam refused, output cut at a cap, a cancel, or a non-zero exit.
@@ -255,13 +266,14 @@ fn windows_file_url(path: &str) -> Result<String, String> {
     ))
 }
 
-/// Git inside an isolated clone, through the repository-less seam with
-/// `-C <clone>`. The clone is container-written and never joins the trust
-/// store, so it is not run as a trusted repository: hooks are pointed at
-/// `/dev/null`, system config is skipped, and the seam's pinned config
-/// (`core.fsmonitor=false` among it) still applies. The clone's own config is
-/// still read, so only commands that run no config-named program belong here:
-/// a work-tree read (`status`) goes through [`clone_status_porcelain`].
+/// Git inside a freshly created isolated clone, through the repository-less seam
+/// with `-C <clone>`.
+///
+/// Restricted to trusted pre-container setup ([`prepare_isolated_shallow_clone`]):
+/// after a container has had write access to `clone_dir`, host-side teardown
+/// (`fetch_lane_back_to_host` and `verify_lane_clone_clean`) MUST NOT call this
+/// helper and instead stages a host-owned [`HostCloneGitDir`] so the clone's
+/// container-writable `.git/config` is never read.
 fn git_in_clone(
     clone_dir: &Path,
     args: &[&str],
@@ -353,17 +365,26 @@ pub fn prepare_isolated_shallow_clone(
 /// Host-side fetch of `lane.lane_branch` from the container's isolated clone back to
 /// `refs/heads/<lane_branch>` on the host repository.
 ///
-/// Runs with `-c core.hooksPath=/dev/null` and `GIT_CONFIG_NOSYSTEM=1` so no hook
-/// can execute during fetch, and NEVER deletes `lane.clone_dir` on failure.
+/// Validates `<clone_dir>/.git` and stages a host-owned git directory without reading
+/// or copying the clone's `.git/config`, so `git-upload-pack` never relies on untrusted
+/// container config settings. Runs with `-c core.hooksPath=/dev/null`,
+/// `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, and `GIT_NO_LAZY_FETCH=1`,
+/// and NEVER deletes `lane.clone_dir` on failure.
 pub fn fetch_lane_back_to_host(lane: &IsolatedGitLane) -> Result<String, String> {
     if !is_safe_lane_branch(&lane.lane_branch) {
         return Err(format!("invalid lane branch name: '{}'", lane.lane_branch));
     }
+    let staged = HostCloneGitDir::stage_from_clone(
+        &lane.clone_dir,
+        false,
+        true,
+        Some(lane.base_commit.as_str()),
+    )?;
     let refspec = format!(
         "+refs/heads/{}:refs/heads/{}",
         lane.lane_branch, lane.lane_branch
     );
-    let clone_arg = path_arg(&lane.clone_dir)?;
+    let staged_arg = path_arg(&staged.path)?;
     finished(
         git_cli::git_captured_with_env(
             &lane.host_repo_root,
@@ -372,7 +393,7 @@ pub fn fetch_lane_back_to_host(lane: &IsolatedGitLane) -> Result<String, String>
                 "core.hooksPath=/dev/null",
                 "fetch",
                 "--no-tags",
-                &clone_arg,
+                &staged_arg,
                 &refspec,
             ],
             NETWORK_TIMEOUT,
@@ -410,27 +431,48 @@ pub struct CloneCleanReport {
     pub extra_branches: Vec<String>,
 }
 
-/// Most bytes of the clone's index [`clone_status_porcelain`] copies. An index
+/// Most bytes of the clone's index [`copy_clone_index`] copies. An index
 /// is a few MB per hundred thousand files; a larger one is refused (and the
 /// clone kept) rather than copied onto the host's disk.
 const MAX_LANE_INDEX_BYTES: u64 = 512 * 1024 * 1024;
 
-/// What the clone status reads as its global config: nothing, so the user's own
-/// filter drivers (git-lfs's required `clean` among them) do not run on files a
-/// container wrote either.
-const EMPTY_CONFIG_FILE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+/// Maximum bytes for a single copied clone metadata file (`HEAD`, `packed-refs`,
+/// `shallow`, `logs/refs/stash`, or a loose ref).
+const MAX_LANE_METADATA_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
-/// Attempts at an unused name for a [`HostStatusGitDir`].
+/// Maximum total bytes copied across `.git/refs/`.
+const MAX_LANE_REFS_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Maximum number of loose ref files copied from `.git/refs/`.
+const MAX_LANE_REFS_FILES: usize = 10_000;
+
+/// Maximum directory nesting depth under `.git/refs/`.
+const MAX_LANE_REFS_DEPTH: usize = 32;
+
+/// Maximum directory nesting depth under `.git/objects/`.
+const MAX_LANE_OBJECTS_DEPTH: usize = 8;
+
+/// Attempts at an unused name for a [`HostCloneGitDir`].
 const STATUS_DIR_NAME_ATTEMPTS: u32 = 8;
 
 static STATUS_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-/// A git directory the host creates (owner-only on Unix) for one clone status,
-/// removed when dropped.
-struct HostStatusGitDir(PathBuf);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ObjectFormat {
+    Sha1,
+    Sha256,
+}
 
-impl HostStatusGitDir {
-    fn create() -> Result<Self, String> {
+/// A git directory the host creates (owner-only on Unix) for inspecting or
+/// fetching from an untrusted container clone without reading its `.git/config`.
+/// Removed when dropped.
+struct HostCloneGitDir {
+    path: PathBuf,
+    clone_objects: PathBuf,
+}
+
+impl HostCloneGitDir {
+    fn create_empty(clone_objects: PathBuf) -> Result<Self, String> {
         let base = std::env::temp_dir();
         let mut last = String::new();
         for _ in 0..STATUS_DIR_NAME_ATTEMPTS {
@@ -451,7 +493,12 @@ impl HostStatusGitDir {
                 builder
             };
             match builder.create(&path) {
-                Ok(()) => return Ok(Self(path)),
+                Ok(()) => {
+                    return Ok(Self {
+                        path,
+                        clone_objects,
+                    })
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = e.to_string(),
                 Err(e) => return Err(format!("cannot create {}: {e}", path.display())),
             }
@@ -461,18 +508,461 @@ impl HostStatusGitDir {
             base.display()
         ))
     }
+
+    /// Stages a host-owned git directory from `clone_dir/.git` without ever
+    /// reading or copying `clone_dir/.git/config`.
+    fn stage_from_clone(
+        clone_dir: &Path,
+        include_worktree_state: bool,
+        attach_objects_alternate: bool,
+        fallback_oid: Option<&str>,
+    ) -> Result<Self, String> {
+        let clone_git = clone_dir.join(".git");
+        require_plain_dir(&clone_git, "clone .git")?;
+
+        let clone_objects = clone_git.join("objects");
+        validate_clone_objects_dir(&clone_objects)?;
+
+        let staged = Self::create_empty(clone_objects)?;
+
+        // Copy HEAD (required regular file).
+        copy_regular_file_bounded(
+            &clone_git.join("HEAD"),
+            &staged.path.join("HEAD"),
+            MAX_LANE_METADATA_FILE_BYTES,
+            true,
+            false,
+            "clone HEAD",
+        )?;
+
+        // Copy loose refs (optional directory, regular files only) and packed-refs / shallow.
+        let staged_refs = staged.path.join("refs");
+        std::fs::create_dir(&staged_refs)
+            .map_err(|e| format!("cannot create {}: {e}", staged_refs.display()))?;
+        let clone_refs = clone_git.join("refs");
+        match std::fs::symlink_metadata(&clone_refs) {
+            Ok(meta) if meta.is_dir() => {
+                let mut files_copied = 0usize;
+                let mut bytes_copied = 0u64;
+                copy_refs_tree(
+                    &clone_refs,
+                    &staged_refs,
+                    0,
+                    &mut files_copied,
+                    &mut bytes_copied,
+                )?;
+            }
+            Ok(_) => {
+                return Err(format!(
+                    "{} is not a plain directory; refusing to read refs through it",
+                    clone_refs.display()
+                ))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("cannot read {}: {e}", clone_refs.display())),
+        }
+
+        copy_regular_file_bounded(
+            &clone_git.join("packed-refs"),
+            &staged.path.join("packed-refs"),
+            MAX_LANE_METADATA_FILE_BYTES,
+            false,
+            false,
+            "clone packed-refs",
+        )?;
+        copy_regular_file_bounded(
+            &clone_git.join("shallow"),
+            &staged.path.join("shallow"),
+            MAX_LANE_METADATA_FILE_BYTES,
+            false,
+            false,
+            "clone shallow",
+        )?;
+
+        if include_worktree_state {
+            copy_stash_reflog(&clone_git, &staged.path)?;
+            copy_clone_index(&clone_git.join("index"), &staged.path.join("index"))?;
+        }
+
+        let format = detect_object_format(&staged.path, fallback_oid);
+        let config = match format {
+            ObjectFormat::Sha1 => "[core]\n\trepositoryformatversion = 0\n\tbare = false\n",
+            ObjectFormat::Sha256 => {
+                "[core]\n\trepositoryformatversion = 1\n\tbare = false\n\
+                 [extensions]\n\tobjectformat = sha256\n"
+            }
+        };
+        std::fs::write(staged.path.join("config"), config.as_bytes())
+            .map_err(|e| format!("cannot write {}: {e}", staged.path.join("config").display()))?;
+
+        let staged_objects = staged.path.join("objects");
+        std::fs::create_dir(&staged_objects)
+            .map_err(|e| format!("cannot create {}: {e}", staged_objects.display()))?;
+
+        if attach_objects_alternate {
+            let objects_arg = path_arg(&staged.clone_objects)?;
+            if objects_arg.is_empty()
+                || objects_arg.starts_with('#')
+                || objects_arg.starts_with('"')
+                || objects_arg.contains(['\n', '\r', '\0'])
+            {
+                return Err(format!(
+                    "refusing unsafe objects directory path in alternates: {}",
+                    staged.clone_objects.display()
+                ));
+            }
+            let info_dir = staged_objects.join("info");
+            std::fs::create_dir(&info_dir)
+                .map_err(|e| format!("cannot create {}: {e}", info_dir.display()))?;
+            std::fs::write(info_dir.join("alternates"), format!("{objects_arg}\n")).map_err(
+                |e| {
+                    format!(
+                        "cannot write {}: {e}",
+                        info_dir.join("alternates").display()
+                    )
+                },
+            )?;
+        }
+
+        Ok(staged)
+    }
 }
 
-impl Drop for HostStatusGitDir {
+impl Drop for HostCloneGitDir {
     fn drop(&mut self) {
-        if let Err(e) = std::fs::remove_dir_all(&self.0) {
+        if let Err(e) = std::fs::remove_dir_all(&self.path) {
             log::warn!(
                 target: "isolation",
                 "could not remove lane status git dir {}: {e}",
-                self.0.display()
+                self.path.display()
             );
         }
     }
+}
+
+/// Ensures `path` exists as a plain directory (not a symlink or pointer file).
+fn require_plain_dir(path: &Path, label: &str) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => Ok(()),
+        Ok(_) => Err(format!(
+            "{} is not a plain directory; refusing to run git through {label}",
+            path.display()
+        )),
+        Err(e) => Err(format!("cannot read {label} {}: {e}", path.display())),
+    }
+}
+
+/// Validates that `<clone_dir>/.git/objects` is a plain directory containing no
+/// alternates files and no symlinks or special files anywhere within it.
+fn validate_clone_objects_dir(objects_dir: &Path) -> Result<(), String> {
+    require_plain_dir(objects_dir, "clone objects")?;
+    for alt in ["alternates", "http-alternates"] {
+        let alt_path = objects_dir.join("info").join(alt);
+        match std::fs::symlink_metadata(&alt_path) {
+            Ok(_) => {
+                return Err(format!(
+                    "refusing container-written objects alternate {}",
+                    alt_path.display()
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("cannot inspect {}: {e}", alt_path.display())),
+        }
+    }
+    validate_plain_tree(objects_dir, 0, MAX_LANE_OBJECTS_DEPTH, "clone objects")
+}
+
+fn validate_plain_tree(
+    dir: &Path,
+    depth: usize,
+    max_depth: usize,
+    label: &str,
+) -> Result<(), String> {
+    if depth > max_depth {
+        return Err(format!(
+            "{label} directory nesting exceeds limit ({max_depth}) at {}",
+            dir.display()
+        ));
+    }
+    let entries = std::fs::read_dir(dir)
+        .map_err(|e| format!("cannot read {label} directory {}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry =
+            entry.map_err(|e| format!("cannot inspect {label} entry in {}: {e}", dir.display()))?;
+        let path = entry.path();
+        let ft = entry
+            .file_type()
+            .map_err(|e| format!("cannot inspect file type of {}: {e}", path.display()))?;
+        if ft.is_symlink() {
+            return Err(format!("refusing symlink in {label}: {}", path.display()));
+        }
+        if ft.is_dir() {
+            validate_plain_tree(&path, depth + 1, max_depth, label)?;
+        } else if !ft.is_file() {
+            return Err(format!(
+                "refusing non-regular file in {label}: {}",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Copies a regular file from `from` to `to` without following symlinks and
+/// refusing non-regular files or files over `max_bytes`.
+fn copy_regular_file_bounded(
+    from: &Path,
+    to: &Path,
+    max_bytes: u64,
+    required: bool,
+    preserve_mtime: bool,
+    label: &str,
+) -> Result<u64, String> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    // O_NONBLOCK keeps a FIFO planted at `from` from blocking the open.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        libc::O_NOFOLLOW | libc::O_NONBLOCK,
+    );
+    #[cfg(not(unix))]
+    match std::fs::symlink_metadata(from) {
+        Ok(meta) if !meta.is_file() => {
+            return Err(format!("{label} {} is not a regular file", from.display()))
+        }
+        _ => {}
+    }
+    let source = match options.open(from) {
+        Ok(file) => file,
+        Err(e) if !required && e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(format!("cannot open {label} {}: {e}", from.display())),
+    };
+    let meta = source
+        .metadata()
+        .map_err(|e| format!("cannot read {label} {}: {e}", from.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{label} {} is not a regular file", from.display()));
+    }
+    let source_mtime = if preserve_mtime {
+        Some(
+            meta.modified()
+                .map_err(|e| format!("cannot read mtime of {label} {}: {e}", from.display()))?,
+        )
+    } else {
+        None
+    };
+    let too_large = || format!("{label} {} is over {max_bytes} bytes", from.display());
+    if meta.len() > max_bytes {
+        return Err(too_large());
+    }
+    let mut dest = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(to)
+        .map_err(|e| format!("cannot create {}: {e}", to.display()))?;
+    let copied = std::io::copy(&mut source.take(max_bytes + 1), &mut dest)
+        .map_err(|e| format!("cannot copy {label} {}: {e}", from.display()))?;
+    if copied > max_bytes {
+        return Err(too_large());
+    }
+    if let Some(mtime) = source_mtime {
+        dest.set_modified(mtime)
+            .map_err(|e| format!("cannot set mtime of {}: {e}", to.display()))?;
+    }
+    Ok(copied)
+}
+
+/// Recursively copies `.git/refs/` regular files into the host-owned git directory,
+/// refusing symlinks, non-regular files, excessive depth, file count, or byte volume.
+fn copy_refs_tree(
+    from: &Path,
+    to: &Path,
+    depth: usize,
+    files_copied: &mut usize,
+    bytes_copied: &mut u64,
+) -> Result<(), String> {
+    if depth > MAX_LANE_REFS_DEPTH {
+        return Err(format!(
+            "clone refs directory nesting exceeds limit ({MAX_LANE_REFS_DEPTH}) at {}",
+            from.display()
+        ));
+    }
+    let entries = std::fs::read_dir(from)
+        .map_err(|e| format!("cannot read clone refs {}: {e}", from.display()))?;
+    for entry in entries {
+        let entry =
+            entry.map_err(|e| format!("cannot inspect clone ref in {}: {e}", from.display()))?;
+        let src = entry.path();
+        let ft = entry
+            .file_type()
+            .map_err(|e| format!("cannot inspect file type of {}: {e}", src.display()))?;
+        if ft.is_symlink() {
+            return Err(format!("refusing symlink in clone refs: {}", src.display()));
+        }
+        let dst = to.join(entry.file_name());
+        if ft.is_dir() {
+            std::fs::create_dir(&dst)
+                .map_err(|e| format!("cannot create {}: {e}", dst.display()))?;
+            copy_refs_tree(&src, &dst, depth + 1, files_copied, bytes_copied)?;
+        } else if ft.is_file() {
+            *files_copied += 1;
+            if *files_copied > MAX_LANE_REFS_FILES {
+                return Err(format!(
+                    "clone refs exceeds file count limit ({MAX_LANE_REFS_FILES})"
+                ));
+            }
+            let remaining = MAX_LANE_REFS_TOTAL_BYTES.saturating_sub(*bytes_copied);
+            let max_this = remaining.min(MAX_LANE_METADATA_FILE_BYTES);
+            let n = copy_regular_file_bounded(&src, &dst, max_this, true, false, "clone ref")?;
+            *bytes_copied = bytes_copied.saturating_add(n);
+            if *bytes_copied > MAX_LANE_REFS_TOTAL_BYTES {
+                return Err(format!(
+                    "clone refs exceeds total size limit ({MAX_LANE_REFS_TOTAL_BYTES} bytes)"
+                ));
+            }
+        } else {
+            return Err(format!(
+                "refusing non-regular file in clone refs: {}",
+                src.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Copies `.git/logs/refs/stash` if present, refusing symlinks at any path component.
+fn copy_stash_reflog(clone_git: &Path, staged_git: &Path) -> Result<(), String> {
+    let logs = clone_git.join("logs");
+    match std::fs::symlink_metadata(&logs) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
+            return Err(format!(
+                "{} is not a plain directory; refusing to read stash log through it",
+                logs.display()
+            ))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("cannot read {}: {e}", logs.display())),
+    }
+    let logs_refs = logs.join("refs");
+    match std::fs::symlink_metadata(&logs_refs) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
+            return Err(format!(
+                "{} is not a plain directory; refusing to read stash log through it",
+                logs_refs.display()
+            ))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("cannot read {}: {e}", logs_refs.display())),
+    }
+    let stash_log = logs_refs.join("stash");
+    match std::fs::symlink_metadata(&stash_log) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("cannot read {}: {e}", stash_log.display())),
+    }
+    let dest_dir = staged_git.join("logs").join("refs");
+    std::fs::create_dir_all(&dest_dir)
+        .map_err(|e| format!("cannot create {}: {e}", dest_dir.display()))?;
+    copy_regular_file_bounded(
+        &stash_log,
+        &dest_dir.join("stash"),
+        MAX_LANE_METADATA_FILE_BYTES,
+        true,
+        false,
+        "clone stash reflog",
+    )?;
+    Ok(())
+}
+
+fn oid_format(token: &str) -> Option<ObjectFormat> {
+    if !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    match token.len() {
+        40 => Some(ObjectFormat::Sha1),
+        64 => Some(ObjectFormat::Sha256),
+        _ => None,
+    }
+}
+
+fn is_safe_relative_ref_path(rel: &str) -> bool {
+    let p = Path::new(rel);
+    !p.is_absolute()
+        && p.components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
+fn detect_format_in_refs_dir(dir: &Path) -> Option<ObjectFormat> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() {
+            if let Some(fmt) = detect_format_in_refs_dir(&path) {
+                return Some(fmt);
+            }
+        } else if ft.is_file() {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                if let Some(fmt) = oid_format(text.trim()) {
+                    return Some(fmt);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Infers SHA-1 vs SHA-256 strictly from the already-staged host files (`HEAD`,
+/// `packed-refs`, `refs/`, `shallow`, and optional fallback OID) without ever
+/// reading the clone's `.git/config`.
+fn detect_object_format(staged_git: &Path, fallback_oid: Option<&str>) -> ObjectFormat {
+    if let Ok(head_raw) = std::fs::read_to_string(staged_git.join("HEAD")) {
+        let head = head_raw.trim();
+        if let Some(fmt) = oid_format(head) {
+            return fmt;
+        }
+        if let Some(target) = head.strip_prefix("ref:").map(str::trim) {
+            if is_safe_relative_ref_path(target) {
+                if let Ok(target_raw) = std::fs::read_to_string(staged_git.join(target)) {
+                    if let Some(fmt) = oid_format(target_raw.trim()) {
+                        return fmt;
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(packed) = std::fs::read_to_string(staged_git.join("packed-refs")) {
+        for line in packed.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('^') {
+                continue;
+            }
+            if let Some(oid) = trimmed.split_whitespace().next() {
+                if let Some(fmt) = oid_format(oid) {
+                    return fmt;
+                }
+            }
+        }
+    }
+    if let Some(fmt) = detect_format_in_refs_dir(&staged_git.join("refs")) {
+        return fmt;
+    }
+    if let Ok(shallow) = std::fs::read_to_string(staged_git.join("shallow")) {
+        for line in shallow.lines() {
+            if let Some(fmt) = oid_format(line.trim()) {
+                return fmt;
+            }
+        }
+    }
+    if let Some(fmt) = fallback_oid.and_then(|oid| oid_format(oid.trim())) {
+        return fmt;
+    }
+    ObjectFormat::Sha1
 }
 
 /// Copies the clone's index into the host's status git directory. A missing
@@ -487,147 +977,43 @@ impl Drop for HostStatusGitDir {
 /// same-size edit made in the checkout's timestamp tick would read as clean.
 /// If the time cannot be read or set the copy is refused, never left fresh.
 fn copy_clone_index(from: &Path, to: &Path) -> Result<(), String> {
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    // O_NONBLOCK keeps a FIFO planted as the index from blocking the open.
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(
-        &mut options,
-        libc::O_NOFOLLOW | libc::O_NONBLOCK,
-    );
-    #[cfg(not(unix))]
-    match std::fs::symlink_metadata(from) {
-        Ok(meta) if !meta.is_file() => {
-            return Err(format!(
-                "clone index {} is not a regular file",
-                from.display()
-            ))
-        }
-        _ => {}
-    }
-    let source = match options.open(from) {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(format!("cannot open clone index {}: {e}", from.display())),
-    };
-    let meta = source
-        .metadata()
-        .map_err(|e| format!("cannot read clone index {}: {e}", from.display()))?;
-    if !meta.is_file() {
-        return Err(format!(
-            "clone index {} is not a regular file",
-            from.display()
-        ));
-    }
-    let source_mtime = meta
-        .modified()
-        .map_err(|e| format!("cannot read mtime of clone index {}: {e}", from.display()))?;
-    let too_large = || {
-        format!(
-            "clone index {} is over {MAX_LANE_INDEX_BYTES} bytes",
-            from.display()
-        )
-    };
-    if meta.len() > MAX_LANE_INDEX_BYTES {
-        return Err(too_large());
-    }
-    let mut dest = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(to)
-        .map_err(|e| format!("cannot create {}: {e}", to.display()))?;
-    let copied = std::io::copy(&mut source.take(MAX_LANE_INDEX_BYTES + 1), &mut dest)
-        .map_err(|e| format!("cannot copy clone index {}: {e}", from.display()))?;
-    if copied > MAX_LANE_INDEX_BYTES {
-        return Err(too_large());
-    }
-    dest.set_modified(source_mtime)
-        .map_err(|e| format!("cannot set mtime of {}: {e}", to.display()))
+    copy_regular_file_bounded(from, to, MAX_LANE_INDEX_BYTES, false, true, "clone index")?;
+    Ok(())
 }
 
-/// Fills a fresh [`HostStatusGitDir`]: a config this function writes, `HEAD`
-/// detached at the clone's HEAD commit, empty `refs/` and `objects/` (objects
-/// are read from the clone through `GIT_OBJECT_DIRECTORY`), and a copy of the
-/// clone's index.
-fn write_status_git_dir(dir: &Path, head: &str, clone_index: &Path) -> Result<(), String> {
-    let config = match head.len() {
-        40 => "[core]\n\trepositoryformatversion = 0\n\tbare = false\n",
-        64 => {
-            "[core]\n\trepositoryformatversion = 1\n\tbare = false\n\
-             [extensions]\n\tobjectformat = sha256\n"
-        }
-        _ => return Err(format!("clone HEAD is not an object name: {head:?}")),
-    };
-    if !head.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(format!("clone HEAD is not an object name: {head:?}"));
-    }
-    let write = |name: &str, bytes: &[u8]| {
-        std::fs::write(dir.join(name), bytes)
-            .map_err(|e| format!("cannot write {}: {e}", dir.join(name).display()))
-    };
-    write("config", config.as_bytes())?;
-    write("HEAD", format!("{head}\n").as_bytes())?;
-    for sub in ["refs", "objects"] {
-        std::fs::create_dir(dir.join(sub))
-            .map_err(|e| format!("cannot create {}: {e}", dir.join(sub).display()))?;
-    }
-    copy_clone_index(clone_index, &dir.join("index"))
-}
-
-/// `git status --porcelain` of the clone's work tree, read through a git
-/// directory the host owns instead of the clone's own `.git`.
-///
-/// Status reads the work tree, and reading it with the clone's config would run
-/// what that container-written config names: a `filter.<driver>.clean` or
-/// `.process` program (bound by `.git/info/attributes` or a `.gitattributes`,
-/// under a driver name the container picks, so no `-c` can blank it), a
-/// submodule's own config once status enters it, and a `core.worktree` that
-/// points the walk at any host directory. The host's git directory has none of
-/// that config, system and global config are skipped (so no filter driver is
-/// defined at all), and submodules are not entered; the seam's
-/// `GIT_OPTIONAL_LOCKS=0` keeps the index from being written back. Objects are
-/// read from the clone's store, which is only data.
-fn clone_status_porcelain(clone_dir: &Path, head: &str) -> Result<String, String> {
-    let objects = clone_dir.join(".git").join("objects");
-    match std::fs::symlink_metadata(&objects) {
-        Ok(meta) if meta.is_dir() => {}
-        Ok(_) => {
-            return Err(format!(
-                "{} is not a plain directory; refusing to read objects through it",
-                objects.display()
-            ))
-        }
-        Err(e) => return Err(format!("cannot read {}: {e}", objects.display())),
-    }
-    let git_dir = HostStatusGitDir::create()?;
-    write_status_git_dir(&git_dir.0, head, &clone_dir.join(".git").join("index"))?;
-    let git_dir_arg = path_arg(&git_dir.0)?;
-    let work_tree = path_arg(clone_dir)?;
-    let objects_arg = path_arg(&objects)?;
+/// Runs a read-only git command against a host-owned [`HostCloneGitDir`], reading
+/// objects from the validated clone object store via `GIT_OBJECT_DIRECTORY` and
+/// never reading the clone's `.git/config`.
+fn git_in_staged_dir(
+    staged: &HostCloneGitDir,
+    work_tree: Option<&Path>,
+    args: &[&str],
+) -> Result<String, String> {
+    let git_dir_arg = path_arg(&staged.path)?;
+    let objects_arg = path_arg(&staged.clone_objects)?;
+    let work_tree_arg = work_tree.map(path_arg).transpose()?;
     let env = [
         ("GIT_CONFIG_NOSYSTEM", "1"),
         ("GIT_CONFIG_GLOBAL", EMPTY_CONFIG_FILE),
+        ("GIT_NO_LAZY_FETCH", "1"),
         ("GIT_OBJECT_DIRECTORY", objects_arg.as_str()),
     ];
+    let mut argv = vec![
+        "-c",
+        "core.hooksPath=/dev/null",
+        "--git-dir",
+        git_dir_arg.as_str(),
+    ];
+    if let Some(wt) = work_tree_arg.as_deref() {
+        argv.push("--work-tree");
+        argv.push(wt);
+    }
+    argv.extend_from_slice(args);
+    let what = format!("git {args:?}");
     finished(
-        git_cli::git_global_observed_with_env(
-            &[
-                "-c",
-                "core.hooksPath=/dev/null",
-                "--git-dir",
-                &git_dir_arg,
-                "--work-tree",
-                &work_tree,
-                "status",
-                "--porcelain",
-                "--ignore-submodules=all",
-            ],
-            DEFAULT_TIMEOUT,
-            &mut (),
-            &env,
-        ),
-        "git status",
-        |err| format!("git status of the lane clone failed: {err}"),
+        git_cli::git_global_observed_with_env(&argv, DEFAULT_TIMEOUT, &mut (), &env),
+        &what,
+        |err| format!("{what} failed: {err}"),
     )
 }
 
@@ -636,10 +1022,11 @@ fn clone_status_porcelain(clone_dir: &Path, head: &str) -> Result<String, String
 /// before `lane_root` may be deleted.
 ///
 /// The clone is container-written: its `.git` must be a plain directory (a
-/// pointer file would send every check into another repository), the
-/// work-tree read goes through [`clone_status_porcelain`], and the rest only
-/// read refs and commits, which run no config-named program. Any refusal is an
-/// `Err`, and the caller keeps the clone.
+/// pointer file or symlink would send checks into another repository), and every
+/// git inspection runs against a host-owned [`HostCloneGitDir`] without ever
+/// reading the clone's `.git/config` (so planted filters, fsmonitor, `core.worktree`,
+/// or partial-clone promisor `uploadpack` commands cannot execute on the host).
+/// Any refusal is an `Err`, and the caller keeps the clone.
 pub fn verify_lane_clone_clean(
     clone_dir: &Path,
     lane_branch: &str,
@@ -647,43 +1034,32 @@ pub fn verify_lane_clone_clean(
     if !is_safe_lane_branch(lane_branch) {
         return Err(format!("invalid lane branch name: '{lane_branch}'"));
     }
-    let clone_git = clone_dir.join(".git");
-    match std::fs::symlink_metadata(&clone_git) {
-        Ok(meta) if meta.is_dir() => {}
-        Ok(_) => {
-            return Err(format!(
-                "{} is not a plain directory; refusing to run git through it",
-                clone_git.display()
-            ))
-        }
-        Err(e) => return Err(format!("cannot read {}: {e}", clone_git.display())),
-    }
+    let staged = HostCloneGitDir::stage_from_clone(clone_dir, true, false, None)?;
 
-    let git_ro = |args: &[&str]| -> Result<String, String> {
-        let what = format!("git {args:?}");
-        finished(
-            git_in_clone(clone_dir, args, DEFAULT_TIMEOUT),
-            &what,
-            |err| format!("{what} failed: {err}"),
-        )
-    };
-
-    let head = git_ro(&["rev-parse", "--verify", "HEAD^{commit}"])?;
-    let status_out = clone_status_porcelain(clone_dir, head.trim())?;
+    let _head = git_in_staged_dir(&staged, None, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+    let status_out = git_in_staged_dir(
+        &staged,
+        Some(clone_dir),
+        &["status", "--porcelain", "--ignore-submodules=all"],
+    )?;
     let dirty_entries: Vec<String> = status_out
         .lines()
         .filter(|l| !l.trim().is_empty())
         .map(str::to_owned)
         .collect();
 
-    let stash_out = git_ro(&["stash", "list"])?;
+    let stash_out = git_in_staged_dir(&staged, None, &["stash", "list"])?;
     let stash_entries: Vec<String> = stash_out
         .lines()
         .filter(|l| !l.trim().is_empty())
         .map(str::to_owned)
         .collect();
 
-    let branches_out = git_ro(&["for-each-ref", "--format=%(refname:short)", "refs/heads"])?;
+    let branches_out = git_in_staged_dir(
+        &staged,
+        None,
+        &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+    )?;
     let mut extra_branches = Vec::new();
     let target_ref = format!("refs/heads/{lane_branch}");
     for branch in branches_out
@@ -696,7 +1072,7 @@ pub fn verify_lane_clone_clean(
         }
         let other_ref = format!("refs/heads/{branch}");
         let range = format!("{target_ref}..{other_ref}");
-        match git_ro(&["rev-list", "--count", &range]) {
+        match git_in_staged_dir(&staged, None, &["rev-list", "--count", &range]) {
             Ok(count_str) => {
                 let count = count_str.trim().parse::<u64>().unwrap_or(1);
                 if count > 0 {
@@ -1037,6 +1413,25 @@ mod tests {
         git_in(&sub, &["commit", "-m", "sub"]);
         git_in(&clone_dir, &["add", "sub"]);
 
+        // Create an extra branch pointing to a deleted commit object so
+        // `git rev-list` hits a missing object and would trigger a lazy
+        // promisor fetch if `.git/config` were read.
+        git_in(&clone_dir, &["checkout", "-b", "lane/missing-obj"]);
+        std::fs::write(clone_dir.join("ephemeral.txt"), "gone\n").unwrap();
+        git_in(&clone_dir, &["add", "ephemeral.txt"]);
+        git_in(&clone_dir, &["commit", "-m", "ephemeral"]);
+        let missing_sha =
+            std::fs::read_to_string(clone_dir.join(".git/refs/heads/lane/missing-obj"))
+                .unwrap()
+                .trim()
+                .to_owned();
+        git_in(&clone_dir, &["checkout", &lane.lane_branch]);
+        let missing_obj_path = clone_dir
+            .join(".git/objects")
+            .join(&missing_sha[..2])
+            .join(&missing_sha[2..]);
+        std::fs::remove_file(&missing_obj_path).unwrap();
+
         // What the container plants. Written as files, because running git
         // here would run them.
         // `core.worktree` is planted in its own test: here it would point
@@ -1044,21 +1439,29 @@ mod tests {
         // to run and this test could pass on the code it guards against.
         let markers = tmp.path().join("markers");
         std::fs::create_dir_all(&markers).unwrap();
+        let dummy_remote = tmp.path().join("dummy-promisor");
+        std::fs::create_dir_all(&dummy_remote).unwrap();
         // Double-quoted, as `git config` writes them: unquoted, the `;` would
         // start a config comment, git would run a truncated command that fails
         // before touching its marker, and the test would pass on the bug.
         let markers_text = config_path(&markers);
+        let dummy_remote_text = config_path(&dummy_remote);
         let filter = |name: &str| format!("\"sh -c 'touch {markers_text}/{name}; cat'\"");
         let program = |name: &str| format!("\"sh -c 'touch {markers_text}/{name}; exit 1'\"");
         append(
             &clone_dir.join(".git/config"),
             &format!(
-                "[filter \"evil\"]\n\tclean = {}\n\tprocess = {}\n\
-                 [core]\n\tfsmonitor = {}\n\
+                "[core]\n\trepositoryformatversion = 1\n\tfsmonitor = {}\n\
+                 [extensions]\n\tpartialClone = promisor-marker\n\
+                 [remote \"promisor-marker\"]\n\turl = {dummy_remote_text}\n\tpromisor = true\n\tuploadpack = {}\n\
+                 [uploadpack]\n\tpackObjectsHook = {}\n\
+                 [filter \"evil\"]\n\tclean = {}\n\tprocess = {}\n\
                  [log]\n\tshowSignature = true\n[gpg]\n\tprogram = {}\n",
+                program("fsmonitor"),
+                program("promisor-uploadpack"),
+                program("pack-objects-hook"),
                 filter("clean"),
                 filter("process"),
-                program("fsmonitor"),
                 program("gpg"),
             ),
         );
@@ -1079,6 +1482,7 @@ mod tests {
         std::fs::write(clone_dir.join("README.md"), "bAse\n").unwrap();
         std::fs::write(sub.join("f.txt"), "y\n").unwrap();
 
+        let _fetched_sha = fetch_lane_back_to_host(&lane).unwrap();
         let report = verify_lane_clone_clean(&clone_dir, &lane.lane_branch).unwrap();
         let ran: Vec<_> = std::fs::read_dir(&markers)
             .unwrap()
@@ -1090,6 +1494,14 @@ mod tests {
             report.dirty_entries.iter().any(|e| e == " M README.md"),
             "status must read the clone's own work tree: {:?}",
             report.dirty_entries
+        );
+        assert!(
+            report
+                .extra_branches
+                .iter()
+                .any(|b| b.contains("lane/missing-obj")),
+            "extra branch pointing to a missing object must be flagged: {:?}",
+            report.extra_branches
         );
     }
 
@@ -1136,7 +1548,7 @@ mod tests {
     }
 
     /// A `.git` the container swapped for a pointer file would send every
-    /// check into another repository. It is refused, so the clone is kept.
+    /// check (and fetch) into another repository. It is refused, so the clone is kept.
     #[test]
     fn verify_lane_clone_clean_refuses_a_git_pointer_file() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1150,5 +1562,106 @@ mod tests {
         .unwrap();
         let err = verify_lane_clone_clean(&clone_dir, &lane.lane_branch).unwrap_err();
         assert!(err.contains("not a plain directory"), "{err}");
+        let fetch_err = fetch_lane_back_to_host(&lane).unwrap_err();
+        assert!(fetch_err.contains("not a plain directory"), "{fetch_err}");
+    }
+
+    /// Teardown fetch and cleanliness checks must work when refs are packed
+    /// (`.git/packed-refs`) and on SHA-256 repositories without reading `.git/config`.
+    #[test]
+    fn teardown_supports_packed_refs_and_sha256_repositories() {
+        for object_format in ["sha1", "sha256"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let host_repo = tmp.path().join("host-repo");
+            std::fs::create_dir_all(&host_repo).unwrap();
+            git_in(
+                &host_repo,
+                &["init", &format!("--object-format={object_format}")],
+            );
+            std::fs::write(host_repo.join("README.md"), "base\n").unwrap();
+            git_in(&host_repo, &["add", "README.md"]);
+            git_in(&host_repo, &["commit", "-m", "initial"]);
+
+            let clone_dir = tmp.path().join("lane-clone");
+            let lane = prepare_isolated_shallow_clone(
+                &host_repo,
+                &clone_dir,
+                &format!("lane/{object_format}-packed"),
+            )
+            .unwrap();
+
+            std::fs::write(clone_dir.join("work.txt"), "committed\n").unwrap();
+            git_in(&clone_dir, &["add", "work.txt"]);
+            git_in(&clone_dir, &["commit", "-m", "lane work"]);
+            git_in(&clone_dir, &["pack-refs", "--all"]);
+
+            let fetched = fetch_lane_back_to_host(&lane).unwrap();
+            assert_ne!(fetched, lane.base_commit);
+            let report = verify_lane_clone_clean(&clone_dir, &lane.lane_branch).unwrap();
+            assert!(
+                report.clean,
+                "{object_format} packed-refs clone should be clean: {report:?}"
+            );
+        }
+    }
+
+    /// Container-written symlinks in `.git/refs`, `.git/logs/refs/stash`, or
+    /// `.git/objects`, and container-written `.git/objects/info/alternates`,
+    /// must be refused so host teardown cannot be redirected outside `clone_dir`.
+    #[cfg(unix)]
+    #[test]
+    fn teardown_refuses_symlinks_in_refs_stash_log_and_objects() {
+        // 1. Symlink in .git/refs/heads
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let (host_repo, lane) = planted_lane(tmp.path(), "lane/sym-ref");
+            let evil_ref = lane.clone_dir.join(".git/refs/heads/evil-sym");
+            std::os::unix::fs::symlink(host_repo.join(".git/HEAD"), &evil_ref).unwrap();
+            let err = verify_lane_clone_clean(&lane.clone_dir, &lane.lane_branch).unwrap_err();
+            assert!(err.contains("symlink"), "{err}");
+            let fetch_err = fetch_lane_back_to_host(&lane).unwrap_err();
+            assert!(fetch_err.contains("symlink"), "{fetch_err}");
+        }
+
+        // 2. Symlink at .git/logs/refs/stash
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let (host_repo, lane) = planted_lane(tmp.path(), "lane/sym-stash");
+            let logs_refs = lane.clone_dir.join(".git/logs/refs");
+            std::fs::create_dir_all(&logs_refs).unwrap();
+            std::os::unix::fs::symlink(host_repo.join(".git/HEAD"), logs_refs.join("stash"))
+                .unwrap();
+            let err = verify_lane_clone_clean(&lane.clone_dir, &lane.lane_branch).unwrap_err();
+            assert!(err.contains("stash"), "{err}");
+        }
+
+        // 3. Symlink inside .git/objects
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let (host_repo, lane) = planted_lane(tmp.path(), "lane/sym-obj");
+            let evil_obj = lane.clone_dir.join(".git/objects/evil-link");
+            std::os::unix::fs::symlink(host_repo.join(".git/objects"), &evil_obj).unwrap();
+            let err = verify_lane_clone_clean(&lane.clone_dir, &lane.lane_branch).unwrap_err();
+            assert!(err.contains("symlink"), "{err}");
+            let fetch_err = fetch_lane_back_to_host(&lane).unwrap_err();
+            assert!(fetch_err.contains("symlink"), "{fetch_err}");
+        }
+
+        // 4. Container-written .git/objects/info/alternates
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let (host_repo, lane) = planted_lane(tmp.path(), "lane/alt-obj");
+            let info_dir = lane.clone_dir.join(".git/objects/info");
+            std::fs::create_dir_all(&info_dir).unwrap();
+            std::fs::write(
+                info_dir.join("alternates"),
+                format!("{}\n", host_repo.join(".git/objects").display()),
+            )
+            .unwrap();
+            let err = verify_lane_clone_clean(&lane.clone_dir, &lane.lane_branch).unwrap_err();
+            assert!(err.contains("alternate"), "{err}");
+            let fetch_err = fetch_lane_back_to_host(&lane).unwrap_err();
+            assert!(fetch_err.contains("alternate"), "{fetch_err}");
+        }
     }
 }
