@@ -257,8 +257,7 @@ fn has_dpkg_waylode_package_in(dpkg_info_dir: &Path) -> bool {
         .filter_map(Result::ok)
         .any(|entry| {
             entry.file_name().to_str().is_some_and(|name| {
-                name == "waylode.list"
-                    || (name.starts_with("waylode:") && name.ends_with(".list"))
+                name == "waylode.list" || (name.starts_with("waylode:") && name.ends_with(".list"))
             })
         })
 }
@@ -1313,7 +1312,12 @@ pub async fn check_via_updater(
                 arch: std::env::consts::ARCH.to_string(),
                 install_method: install_method.to_string(),
                 recommended_asset: parsed.and_then(|v| {
-                    recommended_asset_for(v, std::env::consts::OS, std::env::consts::ARCH, install_method)
+                    recommended_asset_for(
+                        v,
+                        std::env::consts::OS,
+                        std::env::consts::ARCH,
+                        install_method,
+                    )
                 }),
                 checksums_url: parsed.map(|v| release_checksums_url(&tag, v)),
                 can_install_in_app: true,
@@ -1333,7 +1337,9 @@ pub async fn check_via_updater(
             checksums_url: None,
             can_install_in_app: true,
         },
-        Err(error) => UpdateCheck::failed_on(channel, format!("signed update check failed: {error}")),
+        Err(error) => {
+            UpdateCheck::failed_on(channel, format!("signed update check failed: {error}"))
+        }
     }
 }
 

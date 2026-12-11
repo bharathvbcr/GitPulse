@@ -60,7 +60,7 @@ pub async fn cmd_install_app_update(
     let install_method = crate::updates::detect_install_method();
     crate::updates::install_via_updater(&app, channel, install_method)
         .await
-        .map_err(IpcError::from)
+        .map_err(|e| IpcError::from(e.into_message()))
 }
 
 /// MCP 2.0 / Agent Plugins 1.0 installer facts: binary path, plugin manifests, tool catalog.
