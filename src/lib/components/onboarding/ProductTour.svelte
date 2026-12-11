@@ -494,7 +494,7 @@
             <p class="text-xs text-textMuted mt-1.5 leading-snug">
               Optional CLI tools include <strong>DevCouncil</strong> (<code>devmap</code> code map and analysis tools),
               <strong>Manvi</strong> (<code>manvi</code> policy gate and local model routing), and
-              <strong>Lappi</strong> (local commit-type helper). On macOS and Linux, persistent terminals run in the
+              <strong>Lappi</strong> (local commit-type helper). When supported, persistent terminals run in the
               local <code>waylode-ptyd</code> host process.
             </p>
           </details>

@@ -116,7 +116,7 @@
   <details class="mt-1.5 text-micro text-textMuted" data-testid="keep-terminals-technical-details">
     <summary class="cursor-pointer select-none hover:text-textPrimary">Technical details</summary>
     <p class="mt-1 leading-snug">
-      Background terminal hosting is managed by the local <code>waylode-ptyd</code> daemon process on macOS and Linux.
+      Background terminal hosting is managed by the local <code>waylode-ptyd</code> daemon process when supported.
     </p>
   </details>
   {#if backend?.managed}
