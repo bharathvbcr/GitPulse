@@ -77,7 +77,8 @@ pub use blast::{
 pub use blob::BlobReader;
 pub use budget::{Budget, Exhausted};
 pub use change::{
-    ChangeRefusal, ChangeSet, ChangeStatus, ChangedRange, FileChange, WHOLE_FILE_END_LINE,
+    ChangeRefusal, ChangeSet, ChangeStatus, ChangedRange, FileChange, MergeMode, PartialCoverage,
+    WHOLE_FILE_END_LINE,
 };
 pub use join::{attribute, Attribution, SymbolBlame};
 pub use rank::{rank, EvidenceClass, RankInputs, Suspect, TouchedSymbol};
@@ -219,6 +220,14 @@ pub enum Unavailable {
     },
     /// The change spanned more files than one analysis reads.
     ChangedFilesCapped { considered: usize, cap: usize },
+    /// The change exceeded the diff byte or file budget, or was summarized via
+    /// opt-in first-parent merge mode, so only a prioritized subset of paths
+    /// was examined.
+    PartialCoverage {
+        total_files: usize,
+        included_files: usize,
+        excluded_paths: Vec<String>,
+    },
     /// The change touched more symbols than one walk is seeded with, so the
     /// radius is that of the most-changed symbols rather than of all of them.
     SeedsCapped {
@@ -306,6 +315,15 @@ impl Unavailable {
             Unavailable::ChangedFilesCapped { considered, cap } => format!(
                 "the change spans more than {cap} files ({considered} seen); only the first \
                  {cap} were read"
+            ),
+            Unavailable::PartialCoverage {
+                total_files,
+                included_files,
+                excluded_paths,
+            } => format!(
+                "partial diff coverage: examined {included_files} of {total_files} changed \
+                 file(s) ({} excluded); the report is a lower bound",
+                excluded_paths.len()
             ),
             Unavailable::SeedsCapped {
                 seeded,

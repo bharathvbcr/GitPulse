@@ -2934,6 +2934,13 @@ pub fn view_pull_request(repo_path: &str, number: u64) -> Result<PullRequestDeta
 /// Cap on inline pull request unified-diff payloads returned to the WebView.
 pub const MAX_PR_DIFF_BYTES: usize = 512 * 1024;
 
+/// One changed file omitted from an oversized inline pull request diff.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SkippedDiffFile {
+    pub path: String,
+    pub bytes: usize,
+}
+
 /// Unified diff payload for one pull request (`gh pr diff`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PullRequestDiff {
@@ -2941,6 +2948,8 @@ pub struct PullRequestDiff {
     pub patch: String,
     pub truncated: bool,
     pub total_bytes: usize,
+    #[serde(default)]
+    pub skipped_files: Vec<SkippedDiffFile>,
 }
 
 /// Pure argv builder for `gh pr diff <number> --color=never`.
@@ -2948,7 +2957,158 @@ pub fn pr_diff_leading_args(number: &str) -> [&str; 4] {
     ["pr", "diff", number, "--color=never"]
 }
 
-/// Parses and safely bounds raw `gh pr diff` output on a UTF-8 line boundary.
+/// Deterministic priority tier for inline pull request diff selection.
+///
+/// - Tier 0: sensitive config/workflow files (`.github/workflows/*`, `.gitattributes`,
+///   `.devcouncil/*`, `.devmap/*`, etc.)
+/// - Tier 1: application source files
+/// - Tier 2: lockfiles, snapshots, generated/minified files, vendored/fixture assets
+fn classify_pr_diff_path_priority(path: &str) -> u8 {
+    let norm = path.replace('\\', "/");
+    let lower = norm.trim_start_matches("./").to_ascii_lowercase();
+    let base = lower.rsplit('/').next().unwrap_or(lower.as_str());
+
+    if lower.starts_with(".github/workflows/")
+        || lower.starts_with(".github/actions/")
+        || lower.starts_with(".devcouncil/")
+        || lower.starts_with(".devmap/")
+        || matches!(
+            base,
+            ".gitattributes"
+                | ".gitmodules"
+                | ".devmapignore"
+                | ".devcouncilignore"
+                | "action.yml"
+                | "action.yaml"
+        )
+    {
+        return 0;
+    }
+
+    let is_lockfile = matches!(
+        base,
+        "cargo.lock"
+            | "package-lock.json"
+            | "pnpm-lock.yaml"
+            | "yarn.lock"
+            | "bun.lock"
+            | "bun.lockb"
+            | "poetry.lock"
+            | "pipfile.lock"
+            | "gemfile.lock"
+            | "composer.lock"
+            | "go.sum"
+            | "flake.lock"
+            | "podfile.lock"
+            | "package.resolved"
+            | "uv.lock"
+            | "mix.lock"
+            | "pubspec.lock"
+    );
+    let is_snapshot = base.ends_with(".snap")
+        || base.ends_with(".snapshot")
+        || lower.contains("/__snapshots__/")
+        || lower.starts_with("__snapshots__/");
+    let is_generated = base.ends_with(".min.js")
+        || base.ends_with(".min.css")
+        || base.ends_with(".map")
+        || base.ends_with(".pb.go")
+        || base.ends_with("_pb2.py")
+        || base.ends_with(".g.dart")
+        || base.contains(".generated.")
+        || base.contains(".gen.");
+    let is_vendored_or_fixture = lower.starts_with("vendor/")
+        || lower.contains("/vendor/")
+        || lower.starts_with("vendored/")
+        || lower.contains("/vendored/")
+        || lower.starts_with("node_modules/")
+        || lower.contains("/node_modules/")
+        || lower.starts_with("dist/")
+        || lower.contains("/dist/")
+        || lower.starts_with("fixtures/")
+        || lower.contains("/fixtures/")
+        || lower.starts_with("__fixtures__/")
+        || lower.contains("/__fixtures__/")
+        || lower.starts_with("testdata/")
+        || lower.contains("/testdata/");
+
+    if is_lockfile || is_snapshot || is_generated || is_vendored_or_fixture {
+        2
+    } else {
+        1
+    }
+}
+
+/// Extracts the post-image path from one `diff --git ...` unified diff section.
+fn extract_pr_diff_section_path(section: &str) -> String {
+    let mut fallback_pre: Option<String> = None;
+    for line in section.lines() {
+        if line.starts_with("@@ ") {
+            break;
+        }
+        if let Some(rest) = line.strip_prefix("+++ ") {
+            let trimmed = rest.trim_end_matches('\t');
+            if trimmed != "/dev/null" {
+                let p = trimmed.strip_prefix("b/").unwrap_or(trimmed);
+                if !p.is_empty() {
+                    return p.to_string();
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("--- ") {
+            let trimmed = rest.trim_end_matches('\t');
+            if trimmed != "/dev/null" {
+                let p = trimmed.strip_prefix("a/").unwrap_or(trimmed);
+                if !p.is_empty() {
+                    fallback_pre = Some(p.to_string());
+                }
+            }
+        }
+    }
+    if let Some(pre) = fallback_pre {
+        return pre;
+    }
+    if let Some(first_line) = section.lines().next() {
+        if let Some(rest) = first_line.strip_prefix("diff --git ") {
+            if let Some((_, b_side)) = rest.rsplit_once(" b/") {
+                return b_side.to_string();
+            }
+            if let Some(last) = rest.split_whitespace().last() {
+                return last.strip_prefix("b/").unwrap_or(last).to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+/// Splits raw unified diff text into per-file sections starting at `diff --git `.
+fn split_pr_diff_sections(raw: &str) -> Vec<&str> {
+    let mut starts = Vec::new();
+    let mut offset = 0;
+    for line in raw.split_inclusive('\n') {
+        if line.starts_with("diff --git ") {
+            starts.push(offset);
+        }
+        offset += line.len();
+    }
+    if starts.is_empty() {
+        return Vec::new();
+    }
+    let mut sections = Vec::with_capacity(starts.len());
+    for i in 0..starts.len() {
+        let start = starts[i];
+        let end = starts.get(i + 1).copied().unwrap_or(raw.len());
+        sections.push(&raw[start..end]);
+    }
+    sections
+}
+
+/// Parses and safely bounds raw `gh pr diff` output within `MAX_PR_DIFF_BYTES`.
+///
+/// When the diff exceeds `MAX_PR_DIFF_BYTES` and contains `diff --git` file
+/// sections, files are classified by priority (sensitive/workflow paths first,
+/// then application source files, then lockfiles/snapshots/generated assets),
+/// sorted lexicographically within each tier, and packed into the byte budget.
+/// Omitted files are returned in `skipped_files` with their byte counts.
 pub fn parse_pr_diff(number: u64, raw: &str) -> PullRequestDiff {
     let total_bytes = raw.len();
     if total_bytes <= MAX_PR_DIFF_BYTES {
@@ -2957,18 +3117,56 @@ pub fn parse_pr_diff(number: u64, raw: &str) -> PullRequestDiff {
             patch: raw.to_string(),
             truncated: false,
             total_bytes,
+            skipped_files: Vec::new(),
         };
     }
-    let mut end = MAX_PR_DIFF_BYTES;
-    while end > 0 && !raw.is_char_boundary(end) {
-        end -= 1;
+
+    let sections = split_pr_diff_sections(raw);
+    if sections.is_empty() {
+        let mut end = MAX_PR_DIFF_BYTES;
+        while end > 0 && !raw.is_char_boundary(end) {
+            end -= 1;
+        }
+        let line_cut = raw[..end].rfind('\n').filter(|pos| *pos > 0).unwrap_or(end);
+        return PullRequestDiff {
+            number,
+            patch: raw[..line_cut].to_string(),
+            truncated: true,
+            total_bytes,
+            skipped_files: Vec::new(),
+        };
     }
-    let line_cut = raw[..end].rfind('\n').filter(|pos| *pos > 0).unwrap_or(end);
+
+    let mut ranked: Vec<(u8, String, &str)> = sections
+        .into_iter()
+        .map(|sec| {
+            let path = extract_pr_diff_section_path(sec);
+            let tier = classify_pr_diff_path_priority(&path);
+            (tier, path, sec)
+        })
+        .collect();
+    ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut patch = String::new();
+    let mut skipped_files: Vec<SkippedDiffFile> = Vec::new();
+    for (_tier, path, sec) in ranked {
+        if patch.len() + sec.len() <= MAX_PR_DIFF_BYTES {
+            patch.push_str(sec);
+        } else {
+            skipped_files.push(SkippedDiffFile {
+                path,
+                bytes: sec.len(),
+            });
+        }
+    }
+    skipped_files.sort_by(|a, b| a.path.cmp(&b.path));
+
     PullRequestDiff {
         number,
-        patch: raw[..line_cut].to_string(),
-        truncated: true,
+        patch,
+        truncated: !skipped_files.is_empty(),
         total_bytes,
+        skipped_files,
     }
 }
 
@@ -6430,5 +6628,39 @@ mod non_ascii_tail_tests {
         assert_eq!(capped.total_bytes, huge.len());
         assert!(capped.patch.len() <= MAX_PR_DIFF_BYTES);
         assert!(capped.patch.ends_with('é'));
+        assert!(capped.skipped_files.is_empty());
+    }
+
+    #[test]
+    fn parse_pr_diff_prioritizes_source_over_lockfile_and_reports_skipped_files() {
+        // 1.8 MiB lockfile appears FIRST in the raw diff, followed by 200 KiB of source code.
+        let lockfile_body = "+package = \"dep\"\n".repeat(120_000); // ~1.95 MiB
+        let lockfile_section = format!(
+            "diff --git a/Cargo.lock b/Cargo.lock\n--- a/Cargo.lock\n+++ b/Cargo.lock\n@@ -1,1 +1,120000 @@\n{lockfile_body}"
+        );
+        let source_body = "+pub fn work() -> i32 { 42 }\n".repeat(7_000); // ~203 KiB
+        let source_section = format!(
+            "diff --git a/src/app.rs b/src/app.rs\n--- a/src/app.rs\n+++ b/src/app.rs\n@@ -1,1 +1,7000 @@\n{source_body}"
+        );
+        let raw = format!("{lockfile_section}{source_section}");
+        assert!(raw.len() > 2 * 1024 * 1024);
+
+        let parsed = parse_pr_diff(7, &raw);
+        assert!(parsed.truncated);
+        assert_eq!(parsed.total_bytes, raw.len());
+        assert!(parsed.patch.len() <= MAX_PR_DIFF_BYTES);
+        assert!(parsed
+            .patch
+            .contains("diff --git a/src/app.rs b/src/app.rs"));
+        assert!(!parsed
+            .patch
+            .contains("diff --git a/Cargo.lock b/Cargo.lock"));
+        assert_eq!(
+            parsed.skipped_files,
+            vec![SkippedDiffFile {
+                path: "Cargo.lock".to_string(),
+                bytes: lockfile_section.len(),
+            }]
+        );
     }
 }

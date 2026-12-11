@@ -3,11 +3,17 @@
   import { splitUnifiedPatch, type UnifiedFileStatus } from "../diff/unifiedPatch";
   import type { AddReviewCommentInput, ReviewComment, ReviewCommentSide } from "../diff/reviewComments";
 
+  interface SkippedFileEntry {
+    path: string;
+    bytes: number;
+  }
+
   interface Props {
     patch: string;
     truncated?: boolean;
     redacted?: boolean;
     totalBytes?: number;
+    skippedFiles?: readonly SkippedFileEntry[];
     emptyMessage?: string;
     defaultExpandLimit?: number;
     comments?: readonly ReviewComment[];
@@ -20,6 +26,7 @@
     truncated = false,
     redacted = false,
     totalBytes,
+    skippedFiles = [],
     emptyMessage = "No textual changes in this diff.",
     defaultExpandLimit = 6,
     comments = [],
@@ -156,6 +163,21 @@
             Diff output exceeded the inline preview cap and was truncated.
           {/if}
         </span>
+      {/if}
+      {#if skippedFiles.length > 0}
+        <div class="w-full pt-1 space-y-0.5 text-micro text-textMuted">
+          <div class="font-medium text-text">
+            Omitted {skippedFiles.length} file{skippedFiles.length === 1 ? "" : "s"} to keep source changes within the inline budget:
+          </div>
+          <ul class="space-y-0.5 font-mono">
+            {#each skippedFiles as skipped (skipped.path)}
+              <li class="flex items-center justify-between gap-2">
+                <span class="truncate">{skipped.path}</span>
+                <span class="shrink-0">{formatByteCount(skipped.bytes)}</span>
+              </li>
+            {/each}
+          </ul>
+        </div>
       {/if}
     </div>
   {/if}
