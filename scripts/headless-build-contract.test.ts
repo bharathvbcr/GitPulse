@@ -15,6 +15,7 @@ import { CARGO_ARGS } from "./check-headless-tests.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const cargo = readFileSync(path.join(REPO_ROOT, "src-tauri", "Cargo.toml"), "utf8");
+const worktreeCargo = readFileSync(path.join(REPO_ROOT, "crates", "waylode-worktree", "Cargo.toml"), "utf8");
 const buildRs = readFileSync(path.join(REPO_ROOT, "src-tauri", "build.rs"), "utf8");
 
 /** Crates that exist only for the desktop shell. */
@@ -29,12 +30,12 @@ const GUI_CRATES = [
 ];
 
 /** The text of one `[table]`, comments dropped, up to the next table header. */
-function table(name: string): string {
+function table(name: string, manifest = cargo): string {
   const header = `[${name}]`;
-  const start = cargo.split("\n").findIndex((line) => line.trim() === header);
+  const start = manifest.split("\n").findIndex((line) => line.trim() === header);
   if (start < 0) return "";
   const body: string[] = [];
-  for (const line of cargo.split("\n").slice(start + 1)) {
+  for (const line of manifest.split("\n").slice(start + 1)) {
     if (/^\s*\[/.test(line)) break;
     if (!line.trim().startsWith("#")) body.push(line);
   }
@@ -42,9 +43,9 @@ function table(name: string): string {
 }
 
 /** Every dependency entry for `crate`, across all `dependencies` tables except dev. */
-function dependencyEntries(crate: string): string[] {
+function dependencyEntries(crate: string, manifest = cargo): string[] {
   const out: string[] = [];
-  const lines = cargo.split("\n");
+  const lines = manifest.split("\n");
   let section = "";
   for (let i = 0; i < lines.length; i += 1) {
     const header = /^\s*\[(.+)\]\s*$/.exec(lines[i]);
@@ -66,6 +67,25 @@ function dependencyEntries(crate: string): string[] {
     out.push(text);
   }
   return out;
+}
+
+/** All non-comment lines inside any `[patch.*]` table of a Cargo manifest. */
+function patchSectionLines(manifest: string): { headers: string[]; entries: string[] } {
+  const headers: string[] = [];
+  const entries: string[] = [];
+  let inPatch = false;
+  for (const line of manifest.split("\n")) {
+    const trimmed = line.trim();
+    if (trimmed === "" || trimmed.startsWith("#")) continue;
+    const header = /^\[(.+)\]$/.exec(trimmed);
+    if (header) {
+      inPatch = header[1].startsWith("patch.");
+      if (inPatch) headers.push(header[1]);
+      continue;
+    }
+    if (inPatch) entries.push(trimmed);
+  }
+  return { headers, entries };
 }
 
 describe("the gui feature owns every GUI-only crate", () => {
@@ -212,6 +232,11 @@ describe("the headless gates cover what the manifest and workflow claim", () => 
     expect(built).toEqual(headlessBins());
   });
 
+  it("check:headless also checks crates/waylode-worktree locked", () => {
+    const script = pkg.scripts["check:headless"];
+    expect(script).toMatch(/cargo check --manifest-path crates\/waylode-worktree\/Cargo\.toml\b[^\n&]*--locked/);
+  });
+
   it("a workflow step runs the headless tests, not only the headless build", () => {
     const stepScripts = [...ci.matchAll(/run:\s*bun run (\S+)/g)].map((match) => match[1]);
     const commands: string[] = [];
@@ -233,5 +258,44 @@ describe("the headless gates cover what the manifest and workflow claim", () => 
     expect(script).toContain("--no-default-features");
     expect(script).toContain("headless_build::");
     expect(ci).toMatch(/name: Headless Tests\s+if: \$\{\{ !cancelled\(\) && runner\.os == 'Linux' \}\}\s+run: bun run check:headless-tests/);
+  });
+});
+
+describe("crates/waylode-worktree stays headless (no gui feature or desktop patches)", () => {
+  const DESKTOP_PATCH_CRATES = [
+    "tauri",
+    "tauri-build",
+    "tauri-codegen",
+    "tauri-macros",
+    "tauri-plugin",
+    "tauri-utils",
+    "tauri-runtime",
+    "tauri-runtime-wry",
+    "wry",
+    "tao",
+    "muda",
+    "libappindicator-sys",
+    "gtk",
+    "webkit2gtk",
+    "webkit2gtk-sys",
+  ];
+
+  it("declares waylode with default-features = false and never enables gui", () => {
+    const entries = dependencyEntries("waylode", worktreeCargo);
+    expect(entries.length, "waylode must be declared in crates/waylode-worktree/Cargo.toml").toBe(1);
+    expect(entries[0], "waylode must disable default features").toMatch(/default-features\s*=\s*false/);
+    expect(entries[0], "waylode must not re-enable gui").not.toMatch(/features\s*=\s*\[[^\]]*"gui"/);
+  });
+
+  it("contains no Tauri or GTK3 patch sections or entries", () => {
+    const { headers, entries } = patchSectionLines(worktreeCargo);
+    expect(
+      headers.filter((header) => /tauri/i.test(header)),
+      "crates/waylode-worktree/Cargo.toml must not declare Tauri patch tables",
+    ).toEqual([]);
+    const forbidden = entries.filter((entry) =>
+      DESKTOP_PATCH_CRATES.some((crate) => new RegExp(`^${crate.replace(/-/g, "[-]")}\\s*=`).test(entry)),
+    );
+    expect(forbidden, "crates/waylode-worktree/Cargo.toml must not patch desktop/GTK3/Tauri crates").toEqual([]);
   });
 });
