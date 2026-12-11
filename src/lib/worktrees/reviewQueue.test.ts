@@ -73,5 +73,18 @@ describe("worktree reviewQueue and batch land helpers", () => {
         verify_in_scratch: true,
       },
     ]);
+
+    const defaultVerified = buildBatchMergeLanes(
+      list,
+      new Set(["/repo/.gitpulse/worktrees/b"]),
+    );
+    expect(defaultVerified[0]?.verify_in_scratch).toBe(true);
+
+    const explicitOptOut = buildBatchMergeLanes(
+      list,
+      new Set(["/repo/.gitpulse/worktrees/b"]),
+      { verifyInScratch: false },
+    );
+    expect(explicitOptOut[0]?.verify_in_scratch).toBe(false);
   });
 });

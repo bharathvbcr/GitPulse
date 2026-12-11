@@ -2278,6 +2278,9 @@ tool_args! {
         remove_worktrees: Option<bool> = Spec::flag(
             "Remove clean lane worktrees and delete their branches after landing (default false; respects lockedBranch/archive/ and creates backup refs)",
         ),
+        verify_in_scratch: Option<bool> = Spec::flag(
+            "Batch-level default for verify_in_scratch across all lanes unless overridden per lane (default false)",
+        ),
     }
 }
 
@@ -8002,14 +8005,16 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
         req.squash = squash;
         req.commit_message = lane.commit_message.clone();
         req.hot_files = lane.hot_files.clone().unwrap_or_default();
-        req.verify_in_scratch = lane.verify_in_scratch.unwrap_or(false);
+        req.verify_in_scratch = crate::engine::land_queue::resolve_verify_in_scratch(
+            lane.verify_in_scratch,
+            a.verify_in_scratch,
+        );
         queued_indices.push(idx);
         requests.push(req);
     }
 
     if !requests.is_empty() {
-        let queue_outcomes =
-            crate::engine::land_queue::global_land_queue().submit_batch_static(requests);
+        let queue_outcomes = crate::engine::land_daemon::client::submit_batch_via_daemon(requests);
         for (idx, res) in queued_indices.into_iter().zip(queue_outcomes) {
             let lane = &a.lanes[idx];
             let branch = lane.branch.trim();

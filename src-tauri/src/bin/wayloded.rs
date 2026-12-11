@@ -82,6 +82,7 @@ wayloded — Waylode attribution and remote relay daemon
 USAGE:
     wayloded [OPTIONS] <REPO>...
     wayloded --relay [--once] [--config-dir <DIR>]
+    wayloded --land-daemon [--dir <DIR>] [--idle-exit-ms <MS>]
 
 Runs transcript and reflog catch-up for each repository on an interval, so the
 ledger keeps recording who changed what while the desktop app is closed.
@@ -90,17 +91,23 @@ single-owner lock (wayloded-relay.lock), reading workspace_registry and
 repository_trust dynamically. On the free tier or when remote_control opt-in is
 disabled, --relay refuses and exits with code 4 before opening any socket or
 network connection.
+With --land-daemon, hosts the authoritative local-socket land coordinator
+(landd-v1.sock / land_wal.sqlite) using its own single-owner lock, completely
+separate from catch-up mode, with automatic idle shutdown.
 
 ARGS:
     <REPO>...   Absolute paths to git repositories (at most 32; catch-up mode)
 
 OPTIONS:
-    --interval <SECS>   Seconds between cycles (default 300, min 15, max 86400)
-    --once              Run one cycle (or relay preflight check) and exit
-    --relay             Run in outbound-only remote control relay mode (paid opt-in)
-    --config-dir <DIR>  Absolute config directory override for --relay mode
-    --version           Print version and exit
-    --help              Print this message
+    --interval <SECS>     Seconds between cycles (default 300, min 15, max 86400)
+    --once                Run one cycle (or relay preflight check) and exit
+    --relay               Run in outbound-only remote control relay mode (paid opt-in)
+    --config-dir <DIR>    Absolute config directory override for --relay mode
+    --land-daemon         Run as the local-socket land coordinator daemon
+    --dir <DIR>           Absolute directory override for --land-daemon mode
+    --idle-exit-ms <MS>   Idle shutdown timeout for --land-daemon (default 30000)
+    --version             Print version and exit
+    --help                Print this message
 
 OUTPUT:
     One NDJSON object per repository per cycle on stdout:
@@ -164,11 +171,18 @@ struct RelayCliConfig {
     config_dir: Option<std::path::PathBuf>,
 }
 
+#[derive(Debug, PartialEq)]
+struct LandDaemonCliConfig {
+    dir: Option<std::path::PathBuf>,
+    idle_exit: Option<Duration>,
+}
+
 /// What parsing the command line produced.
 #[derive(Debug, PartialEq)]
 enum Parsed {
     Run(Config),
     Relay(RelayCliConfig),
+    LandDaemon(LandDaemonCliConfig),
     Help,
     Version,
     /// Refused, with the reason. Never a silently-corrected value: an interval
@@ -183,7 +197,10 @@ fn parse(argv: &[String]) -> Parsed {
     let mut interval_set = false;
     let mut once = false;
     let mut relay = false;
+    let mut land_daemon = false;
     let mut config_dir: Option<std::path::PathBuf> = None;
+    let mut land_dir: Option<std::path::PathBuf> = None;
+    let mut idle_exit: Option<Duration> = None;
     let mut i = 0;
 
     while i < argv.len() {
@@ -192,6 +209,40 @@ fn parse(argv: &[String]) -> Parsed {
             "--version" | "-V" => return Parsed::Version,
             "--once" => once = true,
             "--relay" => relay = true,
+            "--land-daemon" => land_daemon = true,
+            "--dir" => {
+                let Some(raw) = argv.get(i + 1) else {
+                    return Parsed::Error("--dir needs an absolute directory path".into());
+                };
+                let path = std::path::PathBuf::from(raw);
+                if !path.is_absolute() {
+                    return Parsed::Error(format!("--dir {raw:?} must be an absolute path"));
+                }
+                land_dir = Some(path);
+                i += 1;
+            }
+            "--idle-exit-ms" => {
+                let Some(raw) = argv.get(i + 1) else {
+                    return Parsed::Error("--idle-exit-ms needs a number of milliseconds".into());
+                };
+                let Ok(ms) = raw.parse::<u64>() else {
+                    return Parsed::Error(format!(
+                        "--idle-exit-ms: {raw:?} is not a number of milliseconds"
+                    ));
+                };
+                let wanted = Duration::from_millis(ms);
+                let min = waylode_lib::engine::land_daemon::MIN_IDLE_EXIT;
+                let max = waylode_lib::engine::land_daemon::MAX_IDLE_EXIT;
+                if !(min..=max).contains(&wanted) {
+                    return Parsed::Error(format!(
+                        "--idle-exit-ms must be between {} and {}",
+                        min.as_millis(),
+                        max.as_millis()
+                    ));
+                }
+                idle_exit = Some(wanted);
+                i += 1;
+            }
             "--config-dir" => {
                 let Some(raw) = argv.get(i + 1) else {
                     return Parsed::Error("--config-dir needs an absolute directory path".into());
@@ -236,6 +287,30 @@ fn parse(argv: &[String]) -> Parsed {
             path => repos.push(path.to_string()),
         }
         i += 1;
+    }
+
+    if land_daemon {
+        if relay {
+            return Parsed::Error("--land-daemon cannot be combined with --relay".into());
+        }
+        if !repos.is_empty() {
+            return Parsed::Error(
+                "--land-daemon serves local RPC clients; do not pass <REPO> arguments".into(),
+            );
+        }
+        if interval_set || once || config_dir.is_some() {
+            return Parsed::Error(
+                "--interval, --once, and --config-dir cannot be combined with --land-daemon".into(),
+            );
+        }
+        return Parsed::LandDaemon(LandDaemonCliConfig {
+            dir: land_dir,
+            idle_exit,
+        });
+    }
+
+    if land_dir.is_some() || idle_exit.is_some() {
+        return Parsed::Error("--dir and --idle-exit-ms are only valid with --land-daemon".into());
     }
 
     if relay {
@@ -489,6 +564,27 @@ fn main() {
         Parsed::Error(reason) => {
             log::error!(target: "wayloded", "{reason}; run wayloded --help for usage");
             waylode_lib::procguard::exit(2);
+        }
+        Parsed::LandDaemon(land_cfg) => {
+            let dir = match land_cfg
+                .dir
+                .or_else(waylode_lib::engine::land_daemon::default_dir)
+            {
+                Some(dir) => dir,
+                None => {
+                    log::error!(
+                        target: "wayloded",
+                        "application config directory unavailable; pass --dir for --land-daemon"
+                    );
+                    waylode_lib::procguard::exit(1);
+                }
+            };
+            let mut serve_cfg = waylode_lib::engine::land_daemon::server::ServeConfig::new(dir);
+            if let Some(idle) = land_cfg.idle_exit {
+                serve_cfg.idle_exit = idle;
+            }
+            let code = waylode_lib::engine::land_daemon::server::serve(serve_cfg);
+            waylode_lib::procguard::exit(code);
         }
         Parsed::Relay(relay_cfg) => {
             let config_dir = match relay_cfg
@@ -1080,5 +1176,43 @@ mod tests {
                 || state_json.contains("keychain_locked"),
             "expected trust_anchor_unavailable or keychain_locked, got {state_json}"
         );
+    }
+
+    #[test]
+    fn parses_land_daemon_mode_and_refuses_mixed_args() {
+        let dir = abs("tmp/gp-landd");
+        let Parsed::LandDaemon(cfg) = parse(&args(&[
+            "--land-daemon",
+            "--dir",
+            &dir,
+            "--idle-exit-ms",
+            "2500",
+        ])) else {
+            panic!("expected land-daemon config");
+        };
+        assert_eq!(cfg.dir, Some(std::path::PathBuf::from(&dir)));
+        assert_eq!(cfg.idle_exit, Some(Duration::from_millis(2500)));
+
+        assert!(matches!(
+            parse(&args(&["--land-daemon", "--relay"])),
+            Parsed::Error(_)
+        ));
+        assert!(matches!(
+            parse(&args(&["--land-daemon", &abs("repo")])),
+            Parsed::Error(_)
+        ));
+        assert!(matches!(
+            parse(&args(&["--land-daemon", "--once"])),
+            Parsed::Error(_)
+        ));
+        assert!(matches!(
+            parse(&args(&["--land-daemon", "--dir", "./relative"])),
+            Parsed::Error(_)
+        ));
+        assert!(matches!(
+            parse(&args(&["--dir", &dir, &abs("repo")])),
+            Parsed::Error(_)
+        ));
+        assert!(USAGE.contains("--land-daemon"));
     }
 }

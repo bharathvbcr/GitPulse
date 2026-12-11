@@ -588,25 +588,28 @@ fn failed_batch_outcome(
     }
 }
 
-/// Submits a batch of lane merges for a single target branch through
-/// [`crate::engine::land_queue::global_land_queue`], isolating per-lane failures
-/// and optionally tearing down cleanly landed worktrees.
+/// Submits a batch of lane merges for a single target branch through the
+/// local-socket land coordinator daemon ([`crate::engine::land_daemon`]),
+/// isolating per-lane failures and optionally tearing down cleanly landed
+/// worktrees.
 #[tauri::command(async)]
 pub async fn cmd_worktree_merge_batch(
     repo_path: String,
     target_branch: Option<String>,
     lanes: Vec<WorktreeMergeBatchLane>,
     remove_worktrees: Option<bool>,
+    verify_in_scratch: Option<bool>,
     workbench: State<'_, crate::workbench::WorkbenchState>,
 ) -> Result<WorktreeMergeBatchResult, IpcError> {
     let workbench = workbench.inner().clone();
     off_thread(move || {
-        worktree_merge_batch_guarded(
+        worktree_merge_batch_guarded_with_verify(
             &workbench,
             &repo_path,
             target_branch.as_deref(),
             &lanes,
             remove_worktrees.unwrap_or(false),
+            verify_in_scratch,
             &|repo, argv| guard(repo, argv),
         )
     })
@@ -619,6 +622,26 @@ pub(crate) fn worktree_merge_batch_guarded(
     target_branch: Option<&str>,
     lanes: &[WorktreeMergeBatchLane],
     remove_worktrees: bool,
+    judge: WorktreeGate<'_>,
+) -> Result<WorktreeMergeBatchResult, CommandError> {
+    worktree_merge_batch_guarded_with_verify(
+        workbench,
+        repo_path,
+        target_branch,
+        lanes,
+        remove_worktrees,
+        None,
+        judge,
+    )
+}
+
+pub(crate) fn worktree_merge_batch_guarded_with_verify(
+    workbench: &crate::workbench::WorkbenchState,
+    repo_path: &str,
+    target_branch: Option<&str>,
+    lanes: &[WorktreeMergeBatchLane],
+    remove_worktrees: bool,
+    batch_verify_in_scratch: Option<bool>,
     judge: WorktreeGate<'_>,
 ) -> Result<WorktreeMergeBatchResult, CommandError> {
     if lanes.is_empty() {
@@ -747,14 +770,16 @@ pub(crate) fn worktree_merge_batch_guarded(
         req.squash = squash;
         req.commit_message = lane.commit_message.clone();
         req.hot_files = lane.hot_files.clone().unwrap_or_default();
-        req.verify_in_scratch = lane.verify_in_scratch.unwrap_or(false);
+        req.verify_in_scratch = crate::engine::land_queue::resolve_verify_in_scratch(
+            lane.verify_in_scratch,
+            batch_verify_in_scratch,
+        );
         queued_indices.push(idx);
         requests.push(req);
     }
 
     if !requests.is_empty() {
-        let queue_outcomes =
-            crate::engine::land_queue::global_land_queue().submit_batch_static(requests);
+        let queue_outcomes = crate::engine::land_daemon::client::submit_batch_via_daemon(requests);
         for (idx, res) in queued_indices.into_iter().zip(queue_outcomes) {
             let lane = &lanes[idx];
             outcomes[idx] = Some(match res {
