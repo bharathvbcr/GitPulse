@@ -1,6 +1,11 @@
 import { invoke } from "../ipc/invoke";
 import type { MaviSummary } from "../mavi/types";
 import type { TokenTotals } from "../ledger/runTimeline";
+import {
+  browserAdaptiveHost,
+  createAdaptiveTimer,
+  type AdaptiveHost,
+} from "../runtime/adaptiveTimer";
 
 export interface SpendBreakerConfig {
   enabled: boolean;
@@ -102,44 +107,40 @@ export interface SpendPollingOptions {
 }
 
 /**
- * Starts bounded periodic spend refreshes and returns a cleanup function that
- * clears the interval and visibility listener. No-ops when `enabled` is false.
+ * Starts bounded periodic spend refreshes via `createAdaptiveTimer` so the
+ * timer stretches under load and stops while the window is hidden. Returns a
+ * cleanup function that cancels the timer and foreground listeners. No-ops
+ * when `enabled` is false.
  */
 export function startSpendPolling(options: SpendPollingOptions): () => void {
   if (!options.enabled) return () => {};
   const intervalMs = Math.max(1_000, options.intervalMs ?? 10_000);
-  const isHidden =
-    options.isHidden ??
-    (() => typeof document !== "undefined" && document.visibilityState === "hidden");
 
   options.onRefresh();
 
-  const timer = setInterval(() => {
-    if (isHidden()) return;
-    options.onRefresh();
-  }, intervalMs);
-
-  let removeVisibilityListener: (() => void) | null = null;
-  if (options.addVisibilityListener) {
-    removeVisibilityListener = options.addVisibilityListener(() => {
-      if (!isHidden()) options.onRefresh();
-    });
-  } else if (typeof document !== "undefined") {
-    const onVisibilityChange = () => {
-      if (document.visibilityState === "visible") {
-        options.onRefresh();
-      }
+  let host: AdaptiveHost | null;
+  if (options.isHidden || options.addVisibilityListener) {
+    const isHidden = options.isHidden ?? (() => false);
+    const removers = new Map<() => void, () => void>();
+    host = {
+      setTimeout: (handler, ms) => globalThis.setTimeout(handler, ms),
+      clearTimeout: (handle) => globalThis.clearTimeout(handle as ReturnType<typeof setTimeout>),
+      addEventListener: (type, listener) => {
+        if (type !== "visibilitychange" || !options.addVisibilityListener) return;
+        removers.set(listener, options.addVisibilityListener(listener));
+      },
+      removeEventListener: (type, listener) => {
+        if (type !== "visibilitychange") return;
+        removers.get(listener)?.();
+        removers.delete(listener);
+      },
+      isHidden,
     };
-    document.addEventListener("visibilitychange", onVisibilityChange);
-    removeVisibilityListener = () => {
-      document.removeEventListener("visibilitychange", onVisibilityChange);
-    };
+  } else {
+    host = browserAdaptiveHost();
   }
 
-  return () => {
-    clearInterval(timer);
-    removeVisibilityListener?.();
-  };
+  return createAdaptiveTimer(options.onRefresh, intervalMs, host);
 }
 
 export const spendApi = {
