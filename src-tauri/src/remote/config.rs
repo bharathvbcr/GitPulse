@@ -65,10 +65,27 @@ impl Tier {
         }
     }
 
+    pub fn edition(self) -> &'static str {
+        match self {
+            Tier::Free => "primary",
+            Tier::Pro | Tier::Team | Tier::Enterprise => "labs",
+        }
+    }
+
     pub fn allows_remote_control(self) -> bool {
         matches!(self, Tier::Pro | Tier::Team | Tier::Enterprise)
     }
+
+    pub fn allows_space_labs(self) -> bool {
+        matches!(self, Tier::Team | Tier::Enterprise)
+    }
+
+    pub fn allows_capability(self, cap: RelayCapability) -> bool {
+        cap.allowed_by_tier(self)
+    }
 }
+
+pub use super::capabilities_gen::RelayCapability;
 
 /// Enterprise policy governing remote approvals (Opus R9).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -218,11 +235,20 @@ pub struct RemoteControlConfig {
     pub tier: Tier,
     #[serde(default)]
     pub remote_control_enabled: bool,
+    /// True when the user explicitly signed in to a Waylode Labs account.
+    /// Primary offline mode (`tier == Free && !signed_in` or `!remote_control_enabled`)
+    /// guarantees zero network calls, zero sockets, and zero Keychain prompts.
+    #[serde(default)]
+    pub signed_in: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_url: Option<String>,
     /// Separate entitlement for `pty.input` RCE surface (Opus P0-7); off by default.
     #[serde(default)]
     pub pty_input_entitled: bool,
+    /// Explicit E2EE crypto-audit gate opt-in (`X-Waylode-Crypto-Preview: ack`).
+    /// Fail-closed `false` by default for sealed customer Space payloads.
+    #[serde(default)]
+    pub allow_unreviewed_crypto: bool,
     #[serde(default = "default_keychain_access_group")]
     pub keychain_access_group: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -247,8 +273,10 @@ impl Default for RemoteControlConfig {
             version: REMOTE_CONFIG_SCHEMA_VERSION,
             tier: Tier::Free,
             remote_control_enabled: false,
+            signed_in: false,
             relay_url: None,
             pty_input_entitled: false,
+            allow_unreviewed_crypto: false,
             keychain_access_group: default_keychain_access_group(),
             org_policy_bundle: None,
             workspace_roots: Vec::new(),
@@ -329,19 +357,38 @@ impl RemoteControlConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EffectiveRelayConfig {
     pub tier: Tier,
+    pub signed_in: bool,
     pub relay_url: String,
     pub remote_approval_policy: RemoteApprovalPolicy,
     pub pty_input_entitled: bool,
+    pub allow_unreviewed_crypto: bool,
     pub keychain_access_group: String,
     pub org_id: Option<String>,
     pub workspace_roots: Vec<PathBuf>,
 }
 
-/// Why `wayloded --relay` refused to start.
+impl EffectiveRelayConfig {
+    pub fn allows_capability(&self, cap: RelayCapability) -> bool {
+        if !self.tier.allows_capability(cap) {
+            return false;
+        }
+        if self.tier == Tier::Free && !self.signed_in {
+            return false;
+        }
+        if cap.requires_crypto_audit_gate() && !self.allow_unreviewed_crypto {
+            return false;
+        }
+        true
+    }
+}
+
+/// Why `wayloded --relay` or a Labs capability gate refused to start.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RelayGateError {
     /// Hard Free/Local invariant: exit code `4`, zero sockets/network opened.
     FreeOrDisabled(String),
+    /// E2EE audit gate active (`allow_unreviewed_crypto == false`); fail-closed.
+    CryptoAuditGateActive(String),
     /// Enterprise policy bundle missing signature / expired / invalid.
     InvalidEnterpriseBundle(String),
     /// Invalid or insecure relay URL.
@@ -351,7 +398,9 @@ pub enum RelayGateError {
 impl RelayGateError {
     pub fn exit_code(&self) -> i32 {
         match self {
-            RelayGateError::FreeOrDisabled(_) => EXIT_CODE_FREE_OR_DISABLED,
+            RelayGateError::FreeOrDisabled(_) | RelayGateError::CryptoAuditGateActive(_) => {
+                EXIT_CODE_FREE_OR_DISABLED
+            }
             RelayGateError::InvalidEnterpriseBundle(_) | RelayGateError::InvalidRelayUrl(_) => 1,
         }
     }
@@ -361,6 +410,7 @@ impl std::fmt::Display for RelayGateError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             RelayGateError::FreeOrDisabled(msg)
+            | RelayGateError::CryptoAuditGateActive(msg)
             | RelayGateError::InvalidEnterpriseBundle(msg)
             | RelayGateError::InvalidRelayUrl(msg) => f.write_str(msg),
         }
@@ -368,6 +418,26 @@ impl std::fmt::Display for RelayGateError {
 }
 
 impl std::error::Error for RelayGateError {}
+
+/// Returns `true` when the profile is in Waylode Primary offline mode:
+/// `tier == Free && !signed_in` or `!remote_control_enabled`.
+///
+/// Callers MUST check this before opening any socket, making any HTTP request,
+/// spawning background relay tasks, or prompting the OS Keychain.
+pub fn is_primary_offline(cfg: &RemoteControlConfig) -> bool {
+    (cfg.tier == Tier::Free && !cfg.signed_in) || !cfg.remote_control_enabled
+}
+
+/// Enforces the E2EE crypto-audit gate fail-closed for sealed customer payloads.
+pub fn evaluate_crypto_audit_gate(cfg: &RemoteControlConfig) -> Result<(), RelayGateError> {
+    if !cfg.allow_unreviewed_crypto {
+        return Err(RelayGateError::CryptoAuditGateActive(
+            "E2EE crypto audit gate is active: set allow_unreviewed_crypto=true to send X-Waylode-Crypto-Preview: ack for sealed Space payloads"
+                .into(),
+        ));
+    }
+    Ok(())
+}
 
 /// Validates whether `wayloded --relay` is permitted to start.
 ///
@@ -379,6 +449,12 @@ pub fn evaluate_relay_gate(
     pinned_org_key: Option<&VerifyingKey>,
     now_secs: i64,
 ) -> Result<EffectiveRelayConfig, RelayGateError> {
+    if is_primary_offline(cfg) {
+        return Err(RelayGateError::FreeOrDisabled(
+            "Waylode Primary offline mode active; refusing to open any socket, network connection, or Keychain item"
+                .into(),
+        ));
+    }
     if !cfg.tier.allows_remote_control() {
         return Err(RelayGateError::FreeOrDisabled(
             "remote control relay is disabled on the free tier; refusing to open any socket or network connection"
@@ -392,6 +468,42 @@ pub fn evaluate_relay_gate(
         ));
     }
 
+    build_effective_relay_config(cfg, pinned_org_key, now_secs)
+}
+
+/// Validates an edition-boundary capability gate before opening any socket or Keychain anchor.
+pub fn evaluate_capability_gate(
+    cfg: &RemoteControlConfig,
+    capability: RelayCapability,
+    pinned_org_key: Option<&VerifyingKey>,
+    now_secs: i64,
+) -> Result<EffectiveRelayConfig, RelayGateError> {
+    if is_primary_offline(cfg) {
+        return Err(RelayGateError::FreeOrDisabled(
+            "Waylode Primary offline mode active: zero network calls, zero sockets, zero Keychain prompts"
+                .into(),
+        ));
+    }
+    if !cfg.tier.allows_capability(capability) {
+        return Err(RelayGateError::FreeOrDisabled(format!(
+            "capability '{}' requires tier '{}' or higher (current tier: '{}')",
+            capability.as_str(),
+            capability.minimum_tier().as_str(),
+            cfg.tier.as_str()
+        )));
+    }
+    if capability.requires_crypto_audit_gate() {
+        evaluate_crypto_audit_gate(cfg)?;
+    }
+
+    build_effective_relay_config(cfg, pinned_org_key, now_secs)
+}
+
+fn build_effective_relay_config(
+    cfg: &RemoteControlConfig,
+    pinned_org_key: Option<&VerifyingKey>,
+    now_secs: i64,
+) -> Result<EffectiveRelayConfig, RelayGateError> {
     let mut remote_approval_policy = RemoteApprovalPolicy::Allow;
     let mut pty_input_entitled = cfg.pty_input_entitled;
     let mut org_id = None;
@@ -448,9 +560,11 @@ pub fn evaluate_relay_gate(
 
     Ok(EffectiveRelayConfig {
         tier: cfg.tier,
+        signed_in: cfg.signed_in,
         relay_url,
         remote_approval_policy,
         pty_input_entitled,
+        allow_unreviewed_crypto: cfg.allow_unreviewed_crypto,
         keychain_access_group: cfg.keychain_access_group.clone(),
         org_id,
         workspace_roots: cfg.workspace_roots.clone(),
