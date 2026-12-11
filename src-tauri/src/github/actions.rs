@@ -304,6 +304,255 @@ pub fn load_workflows_report(repo_path: &str) -> WorkflowsReport {
     }
 }
 
+/// One step inside a GitHub Actions job (`gh run view <id> --json jobs`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowJobStep {
+    pub name: String,
+    pub status: String,
+    pub conclusion: String,
+    pub number: u32,
+    pub started_at: String,
+    pub completed_at: String,
+}
+
+/// One job inside a GitHub Actions workflow run (`gh run view <id> --json jobs`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowJobInfo {
+    pub id: u64,
+    pub run_id: u64,
+    pub name: String,
+    pub status: String,
+    pub conclusion: String,
+    pub started_at: String,
+    pub completed_at: String,
+    pub url: String,
+    pub steps: Vec<WorkflowJobStep>,
+}
+
+/// Wire shape of `cmd_github_run_jobs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowRunJobsReport {
+    pub available: bool,
+    pub run_id: u64,
+    pub jobs: Vec<WorkflowJobInfo>,
+    pub error: Option<String>,
+}
+
+impl WorkflowRunJobsReport {
+    pub fn unavailable(run_id: u64, error: impl Into<String>) -> Self {
+        Self {
+            available: false,
+            run_id,
+            jobs: Vec::new(),
+            error: Some(error.into()),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct GhRunJobsEnvelope {
+    #[serde(default)]
+    jobs: Vec<GhRunJob>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhRunJob {
+    #[serde(rename = "databaseId", default)]
+    database_id: u64,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    conclusion: Option<String>,
+    #[serde(rename = "startedAt", default)]
+    started_at: Option<String>,
+    #[serde(rename = "completedAt", default)]
+    completed_at: Option<String>,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    steps: Vec<GhRunJobStep>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhRunJobStep {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    conclusion: Option<String>,
+    #[serde(default)]
+    number: u32,
+    #[serde(rename = "startedAt", default)]
+    started_at: Option<String>,
+    #[serde(rename = "completedAt", default)]
+    completed_at: Option<String>,
+}
+
+/// Leading argv for `gh run view <run_id> --json jobs`, before repo-pinning flags.
+pub fn run_jobs_leading_args(run_id: &str) -> Vec<String> {
+    vec![
+        "run".to_string(),
+        "view".to_string(),
+        run_id.to_string(),
+        "--json".to_string(),
+        "jobs".to_string(),
+    ]
+}
+
+/// Leading argv for `gh run view <run_id> [--job <job_id>] --log`, before repo-pinning flags.
+pub fn run_log_leading_args(run_id: &str, job_id: Option<u64>) -> Vec<String> {
+    let mut args = vec!["run".to_string(), "view".to_string(), run_id.to_string()];
+    if let Some(jid) = job_id.filter(|&id| id > 0) {
+        args.push("--job".to_string());
+        args.push(jid.to_string());
+    }
+    args.push("--log".to_string());
+    args
+}
+
+pub fn parse_run_jobs(stdout: &[u8], run_id: u64) -> Result<Vec<WorkflowJobInfo>, String> {
+    let env: GhRunJobsEnvelope = serde_json::from_slice(stdout)
+        .map_err(|error| format!("could not parse gh run jobs output: {error}"))?;
+    Ok(env
+        .jobs
+        .into_iter()
+        .map(|job| WorkflowJobInfo {
+            id: job.database_id,
+            run_id,
+            name: job.name,
+            status: job.status,
+            conclusion: job.conclusion.unwrap_or_default(),
+            started_at: job.started_at.unwrap_or_default(),
+            completed_at: job.completed_at.unwrap_or_default(),
+            url: job.url,
+            steps: job
+                .steps
+                .into_iter()
+                .map(|step| WorkflowJobStep {
+                    name: step.name,
+                    status: step.status,
+                    conclusion: step.conclusion.unwrap_or_default(),
+                    number: step.number,
+                    started_at: step.started_at.unwrap_or_default(),
+                    completed_at: step.completed_at.unwrap_or_default(),
+                })
+                .collect(),
+        })
+        .collect())
+}
+
+/// Fetches the jobs and steps for one workflow run (`gh run view <id> --json jobs`).
+pub fn load_run_jobs_report(repo_path: &str, run_id: u64) -> WorkflowRunJobsReport {
+    if let Err(err) = validate_run_id(run_id) {
+        return WorkflowRunJobsReport::unavailable(run_id, err);
+    }
+    let gh = probe_gh_cli();
+    let remote = match discover_github_remote(repo_path) {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            return WorkflowRunJobsReport::unavailable(run_id, "No GitHub remote configured")
+        }
+        Err(e) => return WorkflowRunJobsReport::unavailable(run_id, e.into_message()),
+    };
+    if let Some(reason) = gh_unavailable_reason(&gh) {
+        return WorkflowRunJobsReport::unavailable(run_id, reason);
+    }
+
+    let id_str = run_id.to_string();
+    let mut args = run_jobs_leading_args(&id_str);
+    args.extend(super::gh_repo_flags(&remote));
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = match capture_command("gh", &refs, None, GH_CALL_TIMEOUT, &[]) {
+        Ok(out) => out,
+        Err(e) => return WorkflowRunJobsReport::unavailable(run_id, e.into_message()),
+    };
+    if !output.success {
+        let err = crate::engine::process::byte_tail(&output.stderr, MAX_GH_ERROR_BYTES);
+        let msg = if err.is_empty() {
+            format!("gh exited {}", output.status_code)
+        } else {
+            err.trim().to_string()
+        };
+        return WorkflowRunJobsReport::unavailable(run_id, msg);
+    }
+    match parse_run_jobs(&output.stdout, run_id) {
+        Ok(jobs) => WorkflowRunJobsReport {
+            available: true,
+            run_id,
+            jobs,
+            error: None,
+        },
+        Err(e) => WorkflowRunJobsReport::unavailable(run_id, e),
+    }
+}
+
+/// Fetches (or serves from bounded LRU disk cache) the step-grouped log for a
+/// GitHub Actions job. Reopening a completed job reads from local cache without
+/// another `gh` network round-trip.
+pub fn load_run_log_report(
+    repo_path: &str,
+    run_id: u64,
+    job_id: u64,
+    job_completed: bool,
+    force_refresh: bool,
+) -> super::ci_log::CiJobLogReport {
+    if let Err(err) = validate_run_id(run_id) {
+        return super::ci_log::CiJobLogReport::failed(run_id, job_id, err);
+    }
+    let remote = match discover_github_remote(repo_path) {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            return super::ci_log::CiJobLogReport::failed(
+                run_id,
+                job_id,
+                "No GitHub remote configured",
+            )
+        }
+        Err(e) => return super::ci_log::CiJobLogReport::failed(run_id, job_id, e.into_message()),
+    };
+
+    let repo_slug = super::gh_repo_flag_value(&remote);
+    let cache = super::ci_log::CiLogDiskCache::default_cache();
+
+    if !force_refresh {
+        if let Some(cached_raw) = cache.get(&repo_slug, run_id, job_id) {
+            return super::ci_log::parse_job_log(&cached_raw, run_id, job_id, true);
+        }
+    }
+
+    let gh = probe_gh_cli();
+    if let Some(reason) = gh_unavailable_reason(&gh) {
+        return super::ci_log::CiJobLogReport::failed(run_id, job_id, reason);
+    }
+
+    let id_str = run_id.to_string();
+    let mut args = run_log_leading_args(&id_str, if job_id > 0 { Some(job_id) } else { None });
+    args.extend(super::gh_repo_flags(&remote));
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = match capture_command("gh", &refs, None, GH_CALL_TIMEOUT, &[]) {
+        Ok(out) => out,
+        Err(e) => return super::ci_log::CiJobLogReport::failed(run_id, job_id, e.into_message()),
+    };
+    if !output.success {
+        let err = crate::engine::process::byte_tail(&output.stderr, MAX_GH_ERROR_BYTES);
+        let msg = if err.is_empty() {
+            format!("gh exited {}", output.status_code)
+        } else {
+            err.trim().to_string()
+        };
+        return super::ci_log::CiJobLogReport::failed(run_id, job_id, msg);
+    }
+
+    let raw = String::from_utf8_lossy(&output.stdout).into_owned();
+    if job_completed {
+        let _ = cache.put(&repo_slug, run_id, job_id, &raw);
+    }
+    super::ci_log::parse_job_log(&raw, run_id, job_id, false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -443,5 +692,64 @@ mod tests {
         ] {
             assert_eq!(argv.first().map(String::as_str), Some("gh"));
         }
+    }
+
+    #[test]
+    fn parses_run_jobs_and_steps() {
+        let payload = serde_json::json!({
+            "jobs": [
+                {
+                    "databaseId": 501,
+                    "name": "CI / rust-tests (ubuntu-latest)",
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "startedAt": "2026-12-11T08:00:00Z",
+                    "completedAt": "2026-12-11T08:01:09Z",
+                    "url": "https://github.com/acme/gitpulse/actions/runs/99/job/501",
+                    "steps": [
+                        {
+                            "name": "Checkout",
+                            "status": "completed",
+                            "conclusion": "success",
+                            "number": 1,
+                            "startedAt": "2026-12-11T08:00:00Z",
+                            "completedAt": "2026-12-11T08:00:02Z"
+                        },
+                        {
+                            "name": "Run cargo test --workspace",
+                            "status": "completed",
+                            "conclusion": "failure",
+                            "number": 2,
+                            "startedAt": "2026-12-11T08:00:21Z",
+                            "completedAt": "2026-12-11T08:01:09Z"
+                        }
+                    ]
+                }
+            ]
+        });
+        let jobs = parse_run_jobs(payload.to_string().as_bytes(), 99).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].id, 501);
+        assert_eq!(jobs[0].run_id, 99);
+        assert_eq!(jobs[0].conclusion, "failure");
+        assert_eq!(jobs[0].steps.len(), 2);
+        assert_eq!(jobs[0].steps[1].name, "Run cargo test --workspace");
+        assert_eq!(jobs[0].steps[1].conclusion, "failure");
+    }
+
+    #[test]
+    fn run_jobs_and_log_args_match_gh_cli_shape() {
+        assert_eq!(
+            run_jobs_leading_args("42"),
+            vec!["run", "view", "42", "--json", "jobs"]
+        );
+        assert_eq!(
+            run_log_leading_args("42", Some(77)),
+            vec!["run", "view", "42", "--job", "77", "--log"]
+        );
+        assert_eq!(
+            run_log_leading_args("42", None),
+            vec!["run", "view", "42", "--log"]
+        );
     }
 }

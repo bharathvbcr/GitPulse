@@ -25,6 +25,8 @@
   import type { PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff } from "../../github/types";
   import { shortHash } from "../../format";
   import UnifiedPatchView from "../UnifiedPatchView.svelte";
+  import CiDiagnosisDrawer from "./CiDiagnosisDrawer.svelte";
+  import { isCheckFailed } from "../../github/ciDiagnosis";
   import {
     dispatchReviewCommentsToAgent,
     reviewCommentsStore,
@@ -172,6 +174,7 @@
     );
   }
   let activeTab = $state<"overview" | "files">("overview");
+  let ciDrawerOpen = $state(false);
   let diff = $state<PullRequestDiff | null>(null);
   let diffLoading = $state(false);
   let diffError = $state<string | null>(null);
@@ -244,6 +247,7 @@
     void `${repoPath}:${number}`;
     diffGuard?.cancel();
     activeTab = "overview";
+    ciDrawerOpen = false;
     diff = null;
     diffLoading = false;
     diffError = null;
@@ -274,7 +278,22 @@
       <span>by {detail.author || "unknown"}</span>
       <span>{detail.head_ref} → {detail.base_ref} @ {shortHash(detail.head_oid)}</span>
       <span><span class="text-ok">+{detail.additions}</span> <span class="text-danger">−{detail.deletions}</span> in {detail.changed_files} files</span>
-      <span>CI {detail.ci_status}</span>
+      <button
+        type="button"
+        class="gp-chip cursor-pointer"
+        data-tone={detail.ci_status === "failure"
+          ? "danger"
+          : detail.ci_status === "success"
+            ? "ok"
+            : detail.ci_status === "pending"
+              ? "accent"
+              : "neutral"}
+        onclick={() => (ciDrawerOpen = true)}
+        data-testid="pr-ci-status-btn"
+        title="Inspect pull request CI checks and job logs"
+      >
+        CI {detail.ci_status}{#if (detail.checks ?? []).length > 0} ({(detail.checks ?? []).filter((c) => isCheckFailed(c)).length > 0 ? `${(detail.checks ?? []).filter((c) => isCheckFailed(c)).length}/${(detail.checks ?? []).length} failed` : `${(detail.checks ?? []).length}`}){/if}
+      </button>
       <span>{detail.mergeable.toLowerCase()} · {detail.merge_state.toLowerCase()}</span>
       {#if detail.review_decision}<span>{detail.review_decision.toLowerCase().replace("_", " ")}</span>{/if}
       {#if !open}<span class="gp-chip" data-tone="neutral">{detail.state.toLowerCase()}</span>{/if}
@@ -440,6 +459,17 @@
       </div>
     {/if}
     {/if}
+    <CiDiagnosisDrawer
+      open={ciDrawerOpen}
+      {repoPath}
+      mode="pr"
+      title={`PR #${detail.number} Checks · ${detail.head_ref}`}
+      branch={detail.head_ref}
+      headSha={detail.head_oid}
+      externalUrl={detail.url}
+      checks={detail.checks ?? []}
+      onClose={() => (ciDrawerOpen = false)}
+    />
   {/if}
   {#if actionError}<div class="gp-notice" data-tone="danger" role="alert">{actionError}</div>{/if}
 </div>

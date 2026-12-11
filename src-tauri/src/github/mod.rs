@@ -6,6 +6,7 @@ use crate::engine::process::{
 use crate::ipc_error::CommandError;
 pub mod actions;
 pub mod avatars;
+pub mod ci_log;
 pub mod ci_watch_playbook;
 pub mod forge;
 pub mod outcome;
@@ -2795,6 +2796,135 @@ pub fn execute_outbox_update_issue(
     }
 }
 
+/// One structured check entry extracted from `gh pr view --json statusCheckRollup`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestCheckEntry {
+    pub name: String,
+    pub workflow_name: String,
+    pub status: String,
+    pub conclusion: String,
+    pub state: String,
+    pub details_url: String,
+    pub started_at: String,
+    pub completed_at: String,
+    pub run_id: Option<u64>,
+    pub job_id: Option<u64>,
+}
+
+/// Extracts `(run_id, job_id)` from a GitHub Actions details URL such as
+/// `https://github.com/owner/repo/actions/runs/12345/job/67890`.
+pub fn parse_actions_run_and_job_ids(url: &str) -> (Option<u64>, Option<u64>) {
+    let Some(idx) = url.find("/actions/runs/") else {
+        return (None, None);
+    };
+    let rest = &url[idx + "/actions/runs/".len()..];
+    let mut segments = rest.split(|c| c == '/' || c == '?' || c == '#');
+    let run_id = segments
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&id| id > 0);
+    let mut job_id = None;
+    while let Some(seg) = segments.next() {
+        if seg == "job" || seg == "jobs" {
+            job_id = segments
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|&id| id > 0);
+            break;
+        }
+    }
+    (run_id, job_id)
+}
+
+/// Extracts structured per-check entries from `statusCheckRollup` (handling both
+/// GraphQL `CheckRun` and `StatusContext` nodes).
+pub fn parse_status_checks(value: &Option<serde_json::Value>) -> Vec<PullRequestCheckEntry> {
+    let Some(v) = value else {
+        return Vec::new();
+    };
+    let items: Vec<&serde_json::Value> = match v {
+        serde_json::Value::Array(arr) => arr.iter().collect(),
+        other if other.is_object() => vec![other],
+        _ => return Vec::new(),
+    };
+
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let raw_name = obj
+            .get("name")
+            .or_else(|| obj.get("context"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let workflow_name = obj
+            .get("workflowName")
+            .and_then(|v| v.as_str())
+            .map(sanitize_gh_title)
+            .unwrap_or_default();
+        let status = obj
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        let conclusion = obj
+            .get("conclusion")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        let state = obj
+            .get("state")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        let details_url = obj
+            .get("detailsUrl")
+            .or_else(|| obj.get("targetUrl"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let started_at = obj
+            .get("startedAt")
+            .or_else(|| obj.get("createdAt"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let completed_at = obj
+            .get("completedAt")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+
+        let (run_id, job_id) = parse_actions_run_and_job_ids(&details_url);
+        let name = if raw_name.is_empty() {
+            if !workflow_name.is_empty() {
+                workflow_name.clone()
+            } else {
+                "Unnamed check".to_string()
+            }
+        } else {
+            sanitize_gh_title(raw_name)
+        };
+
+        out.push(PullRequestCheckEntry {
+            name,
+            workflow_name,
+            status,
+            conclusion,
+            state,
+            details_url,
+            started_at,
+            completed_at,
+            run_id,
+            job_id,
+        });
+    }
+    out
+}
+
 /// One pull request in detail, from `gh pr view`: what a reader needs before
 /// reviewing or merging it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2823,6 +2953,7 @@ pub struct PullRequestDetail {
     pub merge_state: String,
     pub review_decision: String,
     pub ci_status: String,
+    pub checks: Vec<PullRequestCheckEntry>,
 }
 
 /// How much of a pull request's description the detail view carries.
@@ -2907,6 +3038,7 @@ fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
         merge_state: pr.merge_state_status,
         review_decision: pr.review_decision.unwrap_or_default(),
         ci_status: summarize_checks(&pr.status_check_rollup),
+        checks: parse_status_checks(&pr.status_check_rollup),
     })
 }
 
@@ -4344,6 +4476,40 @@ mod tests {
             "cut before the 2-byte é"
         );
         assert!(parse_pr_view(b"not json").is_err());
+    }
+
+    #[test]
+    fn parse_status_checks_extracts_check_runs_status_contexts_and_actions_ids() {
+        let rollup = Some(serde_json::json!([
+            {
+                "__typename": "CheckRun",
+                "name": "rust-tests (ubuntu-latest)",
+                "workflowName": "CI",
+                "status": "COMPLETED",
+                "conclusion": "FAILURE",
+                "detailsUrl": "https://github.com/acme/gitpulse/actions/runs/987654321/job/123456789?check_suite_focus=true",
+                "startedAt": "2026-12-11T08:00:00Z",
+                "completedAt": "2026-12-11T08:00:48Z"
+            },
+            {
+                "__typename": "StatusContext",
+                "context": "deploy/preview",
+                "state": "SUCCESS",
+                "targetUrl": "https://preview.example.com/123",
+                "startedAt": "2026-12-11T08:01:00Z"
+            }
+        ]));
+        let checks = parse_status_checks(&rollup);
+        assert_eq!(checks.len(), 2);
+        assert_eq!(checks[0].name, "rust-tests (ubuntu-latest)");
+        assert_eq!(checks[0].workflow_name, "CI");
+        assert_eq!(checks[0].conclusion, "FAILURE");
+        assert_eq!(checks[0].run_id, Some(987654321));
+        assert_eq!(checks[0].job_id, Some(123456789));
+        assert_eq!(checks[1].name, "deploy/preview");
+        assert_eq!(checks[1].state, "SUCCESS");
+        assert_eq!(checks[1].run_id, None);
+        assert_eq!(checks[1].job_id, None);
     }
 
     /// The matcher must trust exactly github.com, *.github.com and *.ghe.com.

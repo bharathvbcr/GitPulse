@@ -296,6 +296,49 @@ pub async fn cmd_github_cancel_run(
     .await
 }
 
+/// Lists jobs and steps for a workflow run (`gh run view <id> --json jobs`).
+/// Read-only and ungated, carrying its own error state in the report.
+#[tauri::command(async)]
+pub async fn cmd_github_run_jobs(
+    repo_path: String,
+    run_id: u64,
+) -> crate::github::actions::WorkflowRunJobsReport {
+    off_thread(move || {
+        Ok::<_, String>(crate::github::actions::load_run_jobs_report(
+            &repo_path, run_id,
+        ))
+        .map_err(CommandError::from)
+    })
+    .await
+    .map_err(|e| e.message)
+    .unwrap_or_else(|e| crate::github::actions::WorkflowRunJobsReport::unavailable(run_id, e))
+}
+
+/// Fetches or loads from disk cache the step-grouped, ANSI-stripped log for a
+/// GitHub Actions job (`gh run view <run_id> --job <job_id> --log`).
+#[tauri::command(async)]
+pub async fn cmd_github_run_log(
+    repo_path: String,
+    run_id: u64,
+    job_id: u64,
+    job_completed: bool,
+    force_refresh: bool,
+) -> crate::github::ci_log::CiJobLogReport {
+    off_thread(move || {
+        Ok::<_, String>(crate::github::actions::load_run_log_report(
+            &repo_path,
+            run_id,
+            job_id,
+            job_completed,
+            force_refresh,
+        ))
+        .map_err(CommandError::from)
+    })
+    .await
+    .map_err(|e| e.message)
+    .unwrap_or_else(|e| crate::github::ci_log::CiJobLogReport::failed(run_id, job_id, e))
+}
+
 /// What the working tree says about this repository's Firebase setup.
 ///
 /// Reads `.firebaserc` and `firebase.json` plus a bounded `firebase --version`
