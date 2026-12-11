@@ -198,6 +198,10 @@ devmap-extract = { path = "vendored/devmap-extract", default-features = false }
 # Neither needs a grammar: both read a map and shell out to git.
 dc-regress = { path = "vendored/dc-regress" }
 dc-regress-store = { path = "vendored/dc-regress-store" }
+# Shared generation-cached breaking-change engine unifying preview, transitive
+# caller impact, and API route contract checks in-process without spawning
+# `devmap` subprocesses or pulling tree-sitter grammars.
+dc-breaking-check = { path = "vendored/dc-breaking-check", default-features = false }
 
 # MarkDev's module crates — only the modules GitPulse uses, never MarkDev.app's
 # C ABI. The renderer the Markdown viewer and commit bodies embed

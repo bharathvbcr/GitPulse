@@ -197,6 +197,7 @@ pub(crate) const RULE_UNREVIEWED: &str = "review.unreviewed";
 pub(crate) const RULE_STALE: &str = "review.stale";
 pub(crate) const RULE_REFUSED: &str = "review.refused";
 pub(crate) const RULE_UNAVAILABLE: &str = "review.unavailable";
+pub(crate) const RULE_BREAKING_CHANGE: &str = "review.breaking_change";
 
 /// The review gate: `Ok` when the command lands no agent attempt, the gate is
 /// off for this repository, or every attempt landed has a decision that
@@ -288,7 +289,26 @@ pub(crate) fn gate(repo_path: &str, argv: &[&str]) -> Result<(), Box<super::Poli
         let with_note =
             |note: Option<String>| note.map(|n| format!(" Note: {n}")).unwrap_or_default();
         match review {
-            ReviewStatus::Approved { .. } | ReviewStatus::Overridden { .. } => {}
+            ReviewStatus::Approved { .. } | ReviewStatus::Overridden { .. } => {
+                let human_override = matches!(review, ReviewStatus::Overridden { .. });
+                let base_sha = git_cli::git_text(repo, &["merge-base", "HEAD", &attempt.tip])
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_else(|_| "HEAD".to_string());
+                if let Err(reason) = crate::codeintel::breaking::enforce_breaking_gate(
+                    repo_path,
+                    &base_sha,
+                    &attempt.tip,
+                    human_override,
+                ) {
+                    return Err(refuse(
+                        RULE_BREAKING_CHANGE,
+                        format!(
+                            "{}@{short} failed breaking-change check: {reason}",
+                            attempt.branch
+                        ),
+                    ));
+                }
+            }
             ReviewStatus::Unreviewed => {
                 return Err(refuse(
                     RULE_UNREVIEWED,

@@ -22,6 +22,11 @@ pub use blast::{
     CodeintelBlastModule, CodeintelBlastOwner, CodeintelBlastPayload, CodeintelBlastScope,
     CodeintelBlastSeed, CodeintelBlastTest, CodeintelBlastUnattributed, MAX_BLAST_DEPTH,
 };
+pub mod breaking;
+pub use breaking::{
+    check_breaking_buffers, check_breaking_range, enforce_breaking_gate, preview_many_in_process,
+    BreakingCheckSummary,
+};
 pub mod suspects;
 pub use suspects::{
     suspects, CodeintelSuspect, CodeintelSuspectScope, CodeintelSuspectsPayload,

@@ -1777,7 +1777,36 @@ pub const MIGRATION_V29_TO_V30: &str = r#"
 ALTER TABLE generations ADD COLUMN policy_rule_set TEXT;
 "#;
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 30;
+/// v31: generation-keyed SQLite cache tables for shared breaking-change checks
+/// (`dc-breaking-check`).
+///
+/// Both tables are purely additive caches:
+/// - `breaking_file_decl_cache` caches per-file declaration hash snapshots
+///   keyed by `(file_path, content_sha256, extractor_mode)` so unchanged files
+///   across stacked or rebased PRs skip re-parsing.
+/// - `breaking_range_verdict_cache` caches evaluated commit-range verdicts
+///   keyed by `(base_sha, head_sha, generation_id, extractor_mode)` so
+///   overlapping PR checks reuse deterministic verdicts in O(1).
+pub const MIGRATION_V30_TO_V31: &str = r#"
+CREATE TABLE IF NOT EXISTS breaking_file_decl_cache (
+    file_path       TEXT NOT NULL,
+    content_sha256  TEXT NOT NULL,
+    extractor_mode  TEXT NOT NULL,
+    symbols_json    TEXT NOT NULL,
+    PRIMARY KEY (file_path, content_sha256, extractor_mode)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS breaking_range_verdict_cache (
+    base_sha        TEXT NOT NULL,
+    head_sha        TEXT NOT NULL,
+    generation_id   INTEGER NOT NULL,
+    extractor_mode  TEXT NOT NULL,
+    verdict_json    TEXT NOT NULL,
+    PRIMARY KEY (base_sha, head_sha, generation_id, extractor_mode)
+) WITHOUT ROWID;
+"#;
+
+pub const CURRENT_SCHEMA_VERSION: i32 = 31;
 
 /// The oldest reader schema that can read a store this binary writes.
 ///
@@ -1815,7 +1844,8 @@ pub const MIN_READER_SCHEMA_VERSION: i32 = 30;
 /// first. The last row must be `(CURRENT_SCHEMA_VERSION,
 /// MIN_READER_SCHEMA_VERSION)`; a unit test holds that, so bumping the schema
 /// without deciding the new floor fails rather than silently inheriting one.
-pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[(26, 25), (27, 25), (28, 28), (29, 29), (30, 30)];
+pub const SCHEMA_READER_FLOORS: &[(i32, i32)] =
+    &[(26, 25), (27, 25), (28, 28), (29, 29), (30, 30), (31, 30)];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
 ///
@@ -1894,6 +1924,8 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     MIGRATION_V28_TO_V29,
     // v30 adds `policy_rule_set` on `generations`.
     MIGRATION_V29_TO_V30,
+    // v31 adds breaking-change declaration and range verdict cache tables.
+    MIGRATION_V30_TO_V31,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,

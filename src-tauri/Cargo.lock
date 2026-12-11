@@ -980,6 +980,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "dc-breaking-check"
+version = "0.2.5"
+dependencies = [
+ "anyhow",
+ "dc-glob",
+ "dc-proc",
+ "devmap-extract",
+ "devmap-query",
+ "devmap-store",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "dc-evidence"
 version = "0.2.5"
 dependencies = [
@@ -6926,6 +6941,7 @@ dependencies = [
  "async-channel",
  "base64 0.23.1",
  "block2",
+ "dc-breaking-check",
  "dc-glob",
  "dc-redact",
  "dc-regress",

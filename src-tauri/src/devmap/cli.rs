@@ -33,7 +33,7 @@ pub const PREVIEW_DEADLINE: Duration = Duration::from_secs(60);
 /// restages the same paths must not spawn one CLI child per FS event.
 pub const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(200);
 
-const PREVIEW_SKIP_NON_SOURCE: &str =
+pub(crate) const PREVIEW_SKIP_NON_SOURCE: &str =
     "path is not indexable source (testdata/fixtures/prose/data); preview skipped";
 const PREVIEW_SKIP_DEBOUNCED: &str =
     "preview debounced for this file; at most one CLI call per debounce window";
@@ -1713,6 +1713,11 @@ pub fn preview_many(
     files: &[(String, String)],
     mut cancel: impl FnMut() -> bool,
 ) -> PreviewOutcome {
+    if let Some(in_process) =
+        crate::codeintel::breaking::preview_many_in_process(repo_path, files, &mut cancel)
+    {
+        return in_process;
+    }
     let files_total = files.len();
     let binary = match resolve_binary() {
         Ok(b) => b,

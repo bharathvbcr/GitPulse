@@ -793,38 +793,77 @@ fn proxy_devmap_preview(repo_path: &str, file: &str, content: &str, budget: Opti
             ),
         );
     }
-    let binary = match crate::devmap::cli::resolve_binary() {
-        Ok(b) => b,
-        Err(_) => {
-            return json!(crate::codeintel::preview(repo_path, file, content, budget));
-        }
-    };
-    proxy_devmap_preview_with(
-        &binary.path,
-        repo_path,
-        file,
-        content,
-        budget,
-        |bin, repo, args, stdin| {
-            let cmd = crate::engine::process::build_capture_command(
-                bin,
-                args,
-                Some(repo),
-                &[],
-                None,
-                None,
-            );
-            crate::engine::process::run_bounded_capped(
-                cmd,
-                "devmap",
-                crate::devmap::cli::PREVIEW_DEADLINE,
-                Some(stdin),
-                crate::devmap::cli::STDOUT_CAP,
-            )?
-            .require_complete("devmap")
-            .map(|run| (run.success, run.status_code, run.stdout, run.stderr))
-        },
-    )
+    let buffers = vec![(file.to_string(), content.to_string())];
+    let (report, _cancelled) =
+        crate::codeintel::breaking::check_breaking_buffers(repo_path, &buffers, None, || false);
+    if report.verdict == dc_breaking_check::BreakingVerdict::Degraded {
+        return preview_unavailable(
+            file,
+            report
+                .degraded
+                .first()
+                .map(|d| d.message.clone())
+                .unwrap_or_else(|| "in-process breaking-change preview unavailable".into()),
+        );
+    }
+    let file_delta = report.files.into_iter().next();
+    let breaking: Vec<Value> = file_delta
+        .as_ref()
+        .map(|fd| {
+            fd.symbols
+                .iter()
+                .map(|sym| {
+                    let sym_callers: Vec<_> = fd
+                        .callers
+                        .iter()
+                        .filter(|c| c.target_symbol == sym.qualified_name)
+                        .collect();
+                    let direct_broken = sym_callers
+                        .iter()
+                        .filter(|c| !c.updated_in_diff && c.depth == 1)
+                        .count();
+                    let transitive_broken = sym_callers
+                        .iter()
+                        .filter(|c| !c.updated_in_diff && c.depth > 1)
+                        .count();
+                    let updated: Vec<_> = sym_callers
+                        .iter()
+                        .filter(|c| c.updated_in_diff)
+                        .copied()
+                        .collect();
+                    let broken: Vec<_> = sym_callers
+                        .iter()
+                        .filter(|c| !c.updated_in_diff)
+                        .copied()
+                        .collect();
+                    json!({
+                        "symbol": sym.qualified_name,
+                        "change": sym.change,
+                        "kind": sym.kind,
+                        "line": sym.line,
+                        "callers": broken,
+                        "updated_callers": updated,
+                        "direct_broken_count": direct_broken,
+                        "transitive_broken_count": transitive_broken,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let _ = budget;
+    json!({
+        "available": true,
+        "schema": report.schema,
+        "verdict": report.verdict,
+        "file": file,
+        "breaking": breaking,
+        "blocking_count": report.blocking_count,
+        "broken_callers_count": report.broken_callers_count,
+        "transitive_broken_callers_count": report.transitive_broken_callers_count,
+        "updated_callers_count": report.updated_callers_count,
+        "cache_stats": report.cache_stats,
+        "delta_available": true,
+    })
 }
 
 fn proxy_devmap_preview_with<F>(

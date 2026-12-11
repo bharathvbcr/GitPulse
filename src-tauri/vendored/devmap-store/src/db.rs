@@ -12,6 +12,7 @@ use rusqlite::types::ToSql;
 use rusqlite::{params_from_iter, Connection, Result};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod breaking_cache;
 mod generation;
 pub use generation::{ResolverStamp, RESOLVER_NEWER_REASON};
 mod integrity;
@@ -3012,6 +3013,25 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
     (
         "pending_state",
         &["singleton", "epoch", "revision", "repo_root"],
+    ),
+    (
+        "breaking_file_decl_cache",
+        &[
+            "file_path",
+            "content_sha256",
+            "extractor_mode",
+            "symbols_json",
+        ],
+    ),
+    (
+        "breaking_range_verdict_cache",
+        &[
+            "base_sha",
+            "head_sha",
+            "generation_id",
+            "extractor_mode",
+            "verdict_json",
+        ],
     ),
     ("nodes_fts", &["name", "qualified_name", "path"]),
     ("nodes_fts_map", &["rowid_ref", "generation_id"]),
