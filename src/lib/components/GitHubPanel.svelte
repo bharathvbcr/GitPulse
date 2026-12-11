@@ -259,9 +259,9 @@
   const visiblePrs = $derived(filterPullRequests(ctx?.pull_requests ?? [], prFacet, prQuery));
   const displayedPrs = $derived(visiblePrs.slice(0, prDisplayLimit));
   const morePrsStep = $derived(remainingPageStep(displayedPrs.length, visiblePrs.length));
-  const visibleIssues = $derived(filterIssues(ctx?.issues ?? [], issueQuery));
-  const displayedIssues = $derived(visibleIssues.slice(0, issueDisplayLimit));
-  const moreIssuesStep = $derived(remainingPageStep(displayedIssues.length, visibleIssues.length));
+  const filteredIssues = $derived(filterIssues(ctx?.issues ?? [], issueQuery));
+  const visibleIssues = $derived(filteredIssues.slice(0, issueDisplayLimit));
+  const moreIssuesStep = $derived(remainingPageStep(visibleIssues.length, filteredIssues.length));
   const displayedReleases = $derived(visibleReleases.slice(0, releaseDisplayLimit));
   const moreReleasesStep = $derived(remainingPageStep(displayedReleases.length, visibleReleases.length));
   /**
@@ -359,7 +359,7 @@
     (ctx?.pull_requests.length ?? 0) > 0 && visiblePrs.length === 0,
   );
   const issuesNarrowedToNothing = $derived(
-    (ctx?.issues.length ?? 0) > 0 && visibleIssues.length === 0,
+    (ctx?.issues.length ?? 0) > 0 && filteredIssues.length === 0,
   );
   const releasesNarrowedToNothing = $derived(
     (ctx?.releases.length ?? 0) > 0 && visibleReleases.length === 0,
@@ -1519,7 +1519,7 @@
             />
           {:else}
             <div class="grid gap-2 @2xl:grid-cols-2">
-              {#each displayedIssues as issue (issue.number)}
+              {#each visibleIssues as issue (issue.number)}
                 <div class="gp-card p-3.5 flex items-start justify-between gap-3 transition-colors hover:border-accent/35">
                   <div class="min-w-0">
                     <div class="flex items-center gap-2 text-textPrimary font-medium flex-wrap">
@@ -1557,9 +1557,9 @@
                 class="gp-btn mt-2"
                 data-size="sm"
                 data-testid="issues-show-more"
-                onclick={() => (issueDisplayLimit = nextPageLimit(issueDisplayLimit, visibleIssues.length))}
+                onclick={() => (issueDisplayLimit = nextPageLimit(issueDisplayLimit, filteredIssues.length))}
               >
-                Show {moreIssuesStep} more ({displayedIssues.length} of {visibleIssues.length} loaded)
+                Show {moreIssuesStep} more ({visibleIssues.length} of {filteredIssues.length} loaded)
               </button>
             {/if}
           {/if}
