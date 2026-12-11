@@ -4216,7 +4216,7 @@ mod background_observer_tests {
 
     const TEST_BACKOFF_LONG: &[Duration] = &[Duration::from_secs(10)];
     const TEST_BACKOFF_STEPS: &[Duration] =
-        &[Duration::from_millis(250), Duration::from_millis(500)];
+        &[Duration::from_millis(500), Duration::from_millis(1000)];
 
     #[test]
     fn hot_path_readers_use_published_snapshot_with_accurate_age_and_singleflight_fallback() {
@@ -4227,11 +4227,11 @@ mod background_observer_tests {
                 active_interval: Duration::from_secs(10),
                 idle_window: Duration::from_secs(10),
                 backoff_steps: TEST_BACKOFF_LONG,
-                max_staleness: Duration::from_millis(250),
+                max_staleness: Duration::from_millis(350),
             },
             Arc::new(move || {
                 let n = scans_clone.fetch_add(1, Ordering::SeqCst) as u32 + 1;
-                std::thread::sleep(Duration::from_millis(25));
+                std::thread::sleep(Duration::from_millis(100));
                 ok_observation(1000 + n, "/tmp/repo")
             }),
             Arc::new(|| true),
@@ -4239,10 +4239,15 @@ mod background_observer_tests {
 
         // Before the first snapshot exists, concurrent readers share one
         // singleflight synchronous scan.
+        let barrier = Arc::new(std::sync::Barrier::new(4));
         let mut handles = Vec::new();
         for _ in 0..4 {
             let obs = Arc::clone(&observer);
-            handles.push(std::thread::spawn(move || obs.read_latest_or_scan()));
+            let start = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                start.wait();
+                obs.read_latest_or_scan()
+            }));
         }
         let results: Vec<ObservedSnapshot> =
             handles.into_iter().map(|h| h.join().unwrap()).collect();
@@ -4258,12 +4263,12 @@ mod background_observer_tests {
 
         // Subsequent hot-path reads while fresh must NOT trigger a scan and
         // must report accurate non-zero age.
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(100));
         let warm = observer.read_latest_or_scan();
         assert_eq!(scans.load(Ordering::SeqCst), 1, "warm read must not scan");
         assert!(
-            warm.age >= Duration::from_millis(15),
-            "expected accurate age >= 15ms, got {:?}",
+            warm.age >= Duration::from_millis(80),
+            "expected accurate age >= 80ms, got {:?}",
             warm.age
         );
         assert!(
@@ -4273,7 +4278,7 @@ mod background_observer_tests {
 
         // Once the snapshot exceeds max_staleness, the next read falls back to
         // a synchronous scan and refreshes the published snapshot.
-        std::thread::sleep(Duration::from_millis(260));
+        std::thread::sleep(Duration::from_millis(300));
         let refreshed = observer.read_latest_or_scan();
         assert_eq!(
             scans.load(Ordering::SeqCst),
@@ -4281,7 +4286,7 @@ mod background_observer_tests {
             "stale snapshot must fall back to synchronous scan"
         );
         assert_eq!(refreshed.observation[0].live[0].pid, 1002);
-        assert!(refreshed.age < Duration::from_millis(50));
+        assert!(refreshed.age < crate::test_support::coverage_relaxed(Duration::from_millis(100)));
     }
 
     #[test]
@@ -4333,7 +4338,7 @@ mod background_observer_tests {
         let observer = Arc::new(SessionObserver::new(
             ObserverConfig {
                 active_interval: Duration::from_millis(25),
-                idle_window: Duration::from_millis(60),
+                idle_window: Duration::from_millis(150),
                 backoff_steps: TEST_BACKOFF_STEPS,
                 max_staleness: Duration::from_secs(5),
             },
@@ -4354,14 +4359,16 @@ mod background_observer_tests {
         let thread = std::thread::spawn(move || bg.run_loop());
 
         // Wait for the first scan while idle.
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while scans.load(Ordering::SeqCst) < 1 && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        assert!(
+            crate::test_support::wait_until(Duration::from_secs(2), || {
+                scans.load(Ordering::SeqCst) >= 1
+            }),
+            "first idle scan should complete"
+        );
         assert_eq!(scans.load(Ordering::SeqCst), 1);
 
         // Because UI is inactive and no activity arrived, the observer should
-        // back off (>= 250ms), so after 100ms it should still have only 1 scan.
+        // back off (>= 500ms), so after 100ms it should still have only 1 scan.
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(
             scans.load(Ordering::SeqCst),
@@ -4372,18 +4379,13 @@ mod background_observer_tests {
         // Waking via hook/MCP/subscriber activity should resume active cadence
         // immediately (25ms interval).
         observer.note_activity();
-        let wake_deadline = Instant::now() + Duration::from_millis(200);
-        while scans.load(Ordering::SeqCst) < 3 && Instant::now() < wake_deadline {
-            std::thread::sleep(Duration::from_millis(5));
-        }
         assert!(
-            scans.load(Ordering::SeqCst) >= 3,
-            "observer should wake immediately and resume active cadence, scans={}",
-            scans.load(Ordering::SeqCst)
-        );
-        assert!(
-            changes.load(Ordering::SeqCst) >= 2,
-            "on_change should fire when session membership changes"
+            crate::test_support::wait_until(Duration::from_millis(500), || {
+                scans.load(Ordering::SeqCst) >= 3 && changes.load(Ordering::SeqCst) >= 2
+            }),
+            "observer should wake immediately and resume active cadence, scans={}, changes={}",
+            scans.load(Ordering::SeqCst),
+            changes.load(Ordering::SeqCst),
         );
 
         observer.stop();

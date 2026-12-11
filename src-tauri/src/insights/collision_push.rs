@@ -327,8 +327,8 @@ mod tests {
         let emitted_clone = Arc::clone(&emitted);
 
         let coord = Arc::new(CollisionPushCoordinator::new(
-            Duration::from_millis(40),
-            Duration::from_millis(200),
+            Duration::from_millis(80),
+            Duration::from_millis(300),
             Duration::from_millis(500),
             Arc::new(|| vec!["/tmp/repo-a".to_string()]),
             Arc::new(move |_repo, _deadline| {
@@ -343,16 +343,17 @@ mod tests {
         let runner = Arc::clone(&coord);
         let handle = std::thread::spawn(move || runner.run_loop());
 
-        // Rapid burst of 5 triggers within 15ms should coalesce into 1 compute & emit.
+        // Rapid burst of 5 triggers should coalesce into 1 compute & emit.
         for _ in 0..5 {
             coord.schedule_repo("/tmp/repo-a");
-            std::thread::sleep(Duration::from_millis(3));
         }
 
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while emitted.lock().unwrap().is_empty() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        assert!(
+            crate::test_support::wait_until(Duration::from_secs(2), || {
+                !emitted.lock().unwrap().is_empty()
+            }),
+            "initial debounced collision risk event should be emitted"
+        );
         assert_eq!(computes.load(Ordering::SeqCst), 1);
         assert_eq!(emitted.lock().unwrap().len(), 1);
         assert_eq!(emitted.lock().unwrap()[0].repo_path, "/tmp/repo-a");
@@ -360,11 +361,13 @@ mod tests {
 
         // Re-triggering with unchanged risk computes again but does NOT emit a duplicate event.
         coord.schedule_all_watched();
-        let deadline2 = Instant::now() + Duration::from_secs(2);
-        while computes.load(Ordering::SeqCst) < 2 && Instant::now() < deadline2 {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        std::thread::sleep(Duration::from_millis(30));
+        assert!(
+            crate::test_support::wait_until(Duration::from_secs(2), || {
+                computes.load(Ordering::SeqCst) >= 2
+            }),
+            "re-triggered risk should recompute"
+        );
+        std::thread::sleep(Duration::from_millis(100));
         assert_eq!(
             emitted.lock().unwrap().len(),
             1,
@@ -374,10 +377,12 @@ mod tests {
         // Changing risk emits a second event.
         overlap_count.store(2, Ordering::SeqCst);
         coord.schedule_all_watched();
-        let deadline3 = Instant::now() + Duration::from_secs(2);
-        while emitted.lock().unwrap().len() < 2 && Instant::now() < deadline3 {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        assert!(
+            crate::test_support::wait_until(Duration::from_secs(2), || {
+                emitted.lock().unwrap().len() >= 2
+            }),
+            "changed risk should emit a second event"
+        );
         assert_eq!(emitted.lock().unwrap().len(), 2);
         assert_eq!(emitted.lock().unwrap()[1].risk.overlapping_files, 2);
 
