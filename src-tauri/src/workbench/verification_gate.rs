@@ -184,6 +184,101 @@ pub(crate) fn check(
     }
 }
 
+/// Preflight verification gate for bulk-merge callers (`worktree_merge_batch_guarded`
+/// and `handle_worktree_merge_batch`). Runs strictly in-process via `dc_store::Store`
+/// and [`Memo`] so bulk merge never requires the Manvi sidecar.
+///
+/// Resolves task linkage either from `explicit_task_id` or by matching
+/// `worktree_path` against `runs.list` `cwd` entries for this repository.
+/// For any linked task, runs [`check`] and requires the latest settled
+/// `work.verify.task` passed record's `head` to match `source_oid`.
+pub(crate) fn check_lane_for_merge(
+    memo: &Memo,
+    store: &Store,
+    repo_path: &str,
+    worktree_path: Option<&str>,
+    explicit_task_id: Option<&str>,
+    source_oid: &str,
+) -> Result<(), String> {
+    let explicit_task = explicit_task_id.map(str::trim).filter(|s| !s.is_empty());
+    let worktree = worktree_path.map(str::trim).filter(|s| !s.is_empty());
+    if explicit_task.is_none() && worktree.is_none() {
+        return Ok(());
+    }
+
+    let repository = match super::intake::board_repository(store, repo_path) {
+        Ok(repo) => repo,
+        Err(err) if explicit_task.is_none() && err.code == "not_found" => return Ok(()),
+        Err(err) => return Err(err.message),
+    };
+    let repository_id = repository["id"].as_str().unwrap_or_default();
+    let repository_identity = repository["identity_key"].as_str().unwrap_or_default();
+
+    let item_id = if let Some(task) = explicit_task {
+        let (id, _) =
+            super::intake::find_live_task(store, repository_id, task).map_err(|err| err.message)?;
+        id
+    } else if let Some(wt) = worktree {
+        let wt_canon = Path::new(wt)
+            .canonicalize()
+            .unwrap_or_else(|_| Path::new(wt).to_path_buf());
+        let page = super::query(
+            store,
+            "runs.list",
+            &json!({ "limit": 200, "newest": true }).to_string(),
+        )
+        .map_err(|err| {
+            format!(
+                "could not read workbench runs to verify task linkage: {}",
+                err.message
+            )
+        })?;
+        let matched = page["items"].as_array().and_then(|items| {
+            items.iter().find_map(|run| {
+                if let Some(run_repo) = run["repository_id"].as_str() {
+                    if !run_repo.is_empty() && run_repo != repository_id {
+                        return None;
+                    }
+                }
+                let cwd = run["cwd"].as_str()?;
+                let cwd_canon = Path::new(cwd)
+                    .canonicalize()
+                    .unwrap_or_else(|_| Path::new(cwd).to_path_buf());
+                if cwd_canon != wt_canon {
+                    return None;
+                }
+                run["task_id"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+        });
+        let Some(id) = matched else {
+            return Ok(());
+        };
+        id
+    } else {
+        return Ok(());
+    };
+
+    match check(memo, store, &item_id, repository_identity, Some(source_oid)) {
+        Gate::Held(reason) => Err(format!("task {item_id} held: {reason}")),
+        Gate::Passed(_) => match memo.latest(store, &item_id) {
+            Ok(Some(record)) if record.head == source_oid => Ok(()),
+            Ok(Some(record)) => Err(format!(
+                "task {item_id} verification head {} does not match lane source_oid {}",
+                short(&record.head),
+                short(source_oid)
+            )),
+            Ok(None) => Err(format!(
+                "task {item_id} has no settled work.verify.task record"
+            )),
+            Err(reason) => Err(format!("task {item_id} held: {reason}")),
+        },
+    }
+}
+
 /// What the spawn-gate report calls the launches [`current_head`] makes.
 pub(crate) const CURRENT_HEAD_SOURCE: &str = "verification_gate.current_head";
 

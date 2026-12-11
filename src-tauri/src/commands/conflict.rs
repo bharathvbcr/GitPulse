@@ -81,6 +81,8 @@ pub struct ProposalFileResolutionInput {
     pub file_path: String,
     pub revision: Option<String>,
     pub choice: ProposalResolutionChoiceInput,
+    #[serde(default)]
+    pub hold_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -89,6 +91,10 @@ pub struct BuildProposalTreeInput {
     pub expected_proposal_commit_oid: Option<String>,
     pub target_tip_oid: Option<String>,
     pub resolutions: Vec<ProposalFileResolutionInput>,
+    #[serde(default)]
+    pub verified_tree_oid: Option<String>,
+    #[serde(default)]
+    pub verify_required: Option<bool>,
 }
 
 #[tauri::command(async)]
@@ -106,6 +112,15 @@ pub async fn cmd_build_resolved_proposal_tree(
 ) -> Result<conflict_session::ResolvedProposalTree, IpcError> {
     off_thread(move || {
         crate::engine::process::mark_user_action(&repo_path);
+        let hold_by_path: std::collections::HashMap<String, Option<String>> = request
+            .resolutions
+            .iter()
+            .map(|r| (r.file_path.clone(), r.hold_reason.clone()))
+            .collect();
+        let verified_tree_oid = request.verified_tree_oid.clone();
+        let verify_required =
+            request.verify_required.unwrap_or(false) || verified_tree_oid.is_some();
+
         let engine_req = conflict_session::BuildProposalTreeRequest {
             proposal_ref: request.proposal_ref,
             expected_proposal_commit_oid: request.expected_proposal_commit_oid,
@@ -120,7 +135,51 @@ pub async fn cmd_build_resolved_proposal_tree(
                 })
                 .collect(),
         };
-        conflict_session::build_resolved_proposal_tree(&repo_path, &engine_req)
+        let built = conflict_session::build_resolved_proposal_tree(&repo_path, &engine_req)?;
+
+        let verdicts: Vec<crate::engine::land_proposals::FileResolutionVerdict> = built
+            .keys
+            .iter()
+            .map(|key| {
+                let hold = hold_by_path
+                    .get(&key.path)
+                    .and_then(|h| h.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(reason) = hold {
+                    crate::engine::land_proposals::FileResolutionVerdict::held(
+                        key.clone(),
+                        crate::engine::land_proposals::ResolutionOrigin::Model,
+                        reason.to_string(),
+                    )
+                } else {
+                    crate::engine::land_proposals::FileResolutionVerdict::resolved_by_rule(
+                        key.clone(),
+                        None,
+                        None,
+                    )
+                }
+            })
+            .collect();
+        let answer = crate::engine::land_proposals::LandAnswer { files: verdicts };
+        let decision = crate::engine::land_proposals::decide_land(
+            &crate::engine::land_proposals::LandDecisionInput {
+                answer: Some(&answer),
+                candidate_tree_oid: &built.tree_oid,
+                verified_tree_oid: verified_tree_oid.as_deref(),
+                verify_required,
+            },
+        );
+        if !decision.allowed {
+            return Err(CommandError::plain(format!(
+                "proposal_gate_blocked: {}",
+                decision
+                    .reason_message()
+                    .unwrap_or_else(|| "proposal safety gate blocked tree".to_string())
+            )));
+        }
+
+        Ok(built)
     })
     .await
 }

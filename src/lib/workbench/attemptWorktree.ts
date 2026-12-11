@@ -385,6 +385,10 @@ export interface WorktreeMergeBatchLane {
   commit_message: string | null;
   hot_files: string[] | null;
   verify_in_scratch: boolean | null;
+  break_glass_reason?: string | null;
+  task_id?: string | null;
+  proposal_ref?: string | null;
+  verified_tree_oid?: string | null;
 }
 
 export interface WorktreeMergeBatchOutcome {

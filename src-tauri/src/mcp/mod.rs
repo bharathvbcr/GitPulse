@@ -2256,7 +2256,27 @@ tool_args! {
             512,
         ),
         verify_in_scratch: Option<bool> = Spec::flag(
-            "Check the candidate out in a pooled scratch worktree and run the repository's CI steps against it before advancing target_branch. A failing check, or one with no steps to run, refuses the landing; a passing one records it as verified and advances refs/gitpulse/green. The check can take as long as the repository's gate (default false)",
+            "Check the candidate out in a pooled scratch worktree and run the repository's CI steps against it before advancing target_branch. A failing check, or one with no steps to run, refuses the landing; a passing one records it as verified and advances refs/gitpulse/green. The check can take as long as the repository's gate (default true)",
+        ),
+        break_glass_reason: Option<String> = Spec::chars(
+            "Explicit non-empty audit reason required when verify_in_scratch is false; validated by the repository harness policy gate and recorded in the ledger",
+            1,
+            1024,
+        ),
+        task_id: Option<String> = Spec::bytes(
+            "Optional board task id linked to this lane; when set (or linked via worktree run), requires a settled work.verify.task passed verdict for source_oid",
+            1,
+            128,
+        ),
+        proposal_ref: Option<String> = Spec::bytes(
+            "Optional ODB conflict proposal ref (refs/gitpulse/proposals/...) backing this lane; evaluated by decide_land before publication",
+            1,
+            256,
+        ),
+        verified_tree_oid: Option<String> = Spec::bytes(
+            "Optional 40-char lowercase verified tree OID checked by decide_land for proposal-backed lanes",
+            1,
+            64,
         ),
     }
 }
@@ -4841,7 +4861,7 @@ fn build_tools() -> Vec<Value> {
         destructive_tool(
             "waylode_worktree_merge_batch",
             "FIFO batched ODB merge landing across parallel worktree lanes",
-            "Coalesce and land 1..=32 parallel worktree branches into target_branch in FIFO order through the ODB batched land_queue (with AlreadyLanded/revert detection, optional verify_in_scratch, hot_files FIFO tickets, lockedBranch/archive/ protection, and backup refs before optional worktree/branch removal; remove_worktrees defaults to false)",
+            "Coalesce and land 1..=32 parallel worktree branches into target_branch in FIFO order through the ODB batched land_queue (with AlreadyLanded/revert detection, fail-closed verify_in_scratch defaulting to true with audited break_glass_reason override, in-process work.verify.task and decide_land safety gates, hot_files FIFO tickets, lockedBranch/archive/ protection, and backup refs before optional worktree/branch removal; remove_worktrees defaults to false)",
             WorktreeMergeBatchArgs::properties(),
             &WorktreeMergeBatchArgs::required(),
             json!({
@@ -7993,6 +8013,51 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                 continue;
             }
         }
+        let has_explicit_task = lane
+            .task_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        let has_wt = lane
+            .worktree_path
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        if has_explicit_task || has_wt {
+            let gate_result: Result<(), String> = match open_task_profile_readonly() {
+                Ok(Some(store)) => crate::workbench::verification_gate::check_lane_for_merge(
+                    crate::workbench::verification_gate::Memo::shared(),
+                    &store,
+                    &a.repo_path,
+                    lane.worktree_path.as_deref(),
+                    lane.task_id.as_deref(),
+                    &resolved_oid,
+                ),
+                Ok(None) if has_explicit_task => Err(
+                    "No workbench profile exists, so no work.verify.task verdict can be verified for this task."
+                        .to_string(),
+                ),
+                Ok(None) => Ok(()),
+                Err(err) => Err(format!("Could not open workbench profile: {err}")),
+            };
+            if let Err(reason) = gate_result {
+                outcomes[idx] = Some(json!({
+                    "branch": branch,
+                    "status": "verification_gate_held",
+                    "source_oid": resolved_oid,
+                    "landed_oid": Value::Null,
+                    "already_landed": false,
+                    "reverted_by": Value::Null,
+                    "worktree_removed": false,
+                    "branch_deleted": false,
+                    "backup_ref": Value::Null,
+                    "conflict_paths": [],
+                    "error": reason,
+                }));
+                continue;
+            }
+        }
+
         let squash = lane.squash.unwrap_or(false);
         let merge_flag = if squash { "--squash" } else { "--no-edit" };
         crate::harness::guard_command(&a.repo_path, &["git", "merge", merge_flag, branch])?;
@@ -8002,7 +8067,10 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
         req.squash = squash;
         req.commit_message = lane.commit_message.clone();
         req.hot_files = lane.hot_files.clone().unwrap_or_default();
-        req.verify_in_scratch = lane.verify_in_scratch.unwrap_or(false);
+        req.verify_in_scratch = lane.verify_in_scratch.unwrap_or(true);
+        req.break_glass_reason = lane.break_glass_reason.clone();
+        req.proposal_ref = lane.proposal_ref.clone();
+        req.verified_tree_oid = lane.verified_tree_oid.clone();
         queued_indices.push(idx);
         requests.push(req);
     }
@@ -8170,6 +8238,13 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                         crate::engine::land_queue::LandError::Held { .. } => "held",
                         crate::engine::land_queue::LandError::CommitHooks { .. } => {
                             "hooks_rejected"
+                        }
+                        crate::engine::land_queue::LandError::NotVerified { .. } => "not_verified",
+                        crate::engine::land_queue::LandError::BreakGlassDenied { .. } => {
+                            "break_glass_denied"
+                        }
+                        crate::engine::land_queue::LandError::ProposalGateBlocked { .. } => {
+                            "proposal_gate_blocked"
                         }
                         crate::engine::land_queue::LandError::CasExhausted { .. } => {
                             "cas_exhausted"

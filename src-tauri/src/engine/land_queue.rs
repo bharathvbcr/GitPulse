@@ -108,13 +108,23 @@ pub struct LandRequest {
     pub hot_files: Vec<String>,
     /// When `true`, acquire a branch-wide FIFO ticket (`\x00branch_wide`).
     pub branch_wide_ticket: bool,
-    /// When `true`, check the landed candidate out in pooled scratch before CAS
-    /// and run the scratch verifier against it (`run_ci_local_verifier` by
-    /// default), failing closed: a candidate the verifier rejects, or a repo
-    /// with no CI steps to run, does not land. A passing candidate advances
-    /// `refs/gitpulse/green/<target_branch>`; the result's `green_ref_note`
-    /// names any cold-scratch fallback.
+    /// When `true` (default), check the landed candidate out in pooled scratch
+    /// before CAS and run the scratch verifier against it
+    /// (`run_ci_local_verifier` by default), failing closed: a candidate the
+    /// verifier rejects, or a repo with no CI steps to run, does not land. A
+    /// passing candidate advances `refs/gitpulse/green/<target_branch>`; the
+    /// result's `green_ref_note` names any cold-scratch fallback.
     pub verify_in_scratch: bool,
+    /// Explicit break-glass reason required when `verify_in_scratch` is `false`.
+    /// Must be non-empty and authorized by `harness_policy_gate`; when allowed,
+    /// recorded permanently in the ledger as `land.break_glass`.
+    pub break_glass_reason: Option<String>,
+    /// Optional ODB conflict proposal ref backing this lane.
+    pub proposal_ref: Option<String>,
+    /// Optional verified tree OID evaluated by `land_proposals::decide_land`.
+    pub verified_tree_oid: Option<String>,
+    /// Optional conflict resolution answer evaluated by `land_proposals::decide_land`.
+    pub proposal_answer: Option<crate::engine::land_proposals::LandAnswer>,
     /// Optional cooperative cancellation token checked while queued/waiting.
     pub cancel: Option<Arc<AtomicBool>>,
 }
@@ -136,7 +146,11 @@ impl LandRequest {
             allow_solo_hook_fallback: true,
             hot_files: Vec::new(),
             branch_wide_ticket: false,
-            verify_in_scratch: false,
+            verify_in_scratch: true,
+            break_glass_reason: None,
+            proposal_ref: None,
+            verified_tree_oid: None,
+            proposal_answer: None,
             cancel: None,
         }
     }
@@ -195,6 +209,15 @@ pub enum LandError {
     CommitHooks {
         hooks: Vec<String>,
     },
+    NotVerified {
+        message: String,
+    },
+    BreakGlassDenied {
+        message: String,
+    },
+    ProposalGateBlocked {
+        message: String,
+    },
     Rejected {
         message: String,
     },
@@ -214,6 +237,9 @@ impl std::fmt::Display for LandError {
             | Self::PermissionDenied { message }
             | Self::InvalidArgument { message }
             | Self::Held { message, .. }
+            | Self::NotVerified { message }
+            | Self::BreakGlassDenied { message }
+            | Self::ProposalGateBlocked { message }
             | Self::Rejected { message }
             | Self::CasExhausted { message }
             | Self::Failed { message } => f.write_str(message),
@@ -418,7 +444,7 @@ impl LandQueueRegistry {
         Self {
             config,
             batch_gate: Some(gate),
-            scratch_verifier: None,
+            scratch_verifier: Some(Arc::new(|_, _| Ok(()))),
             closed: AtomicBool::new(false),
             inner: Mutex::new(RegistryInner {
                 lanes: HashMap::new(),
@@ -811,6 +837,85 @@ impl LandQueueRegistry {
                 }
             }
 
+            // Fail-closed pre-publish verification gate: refuse any batch that
+            // advances the target branch without a passing scratch verification
+            // result unless every member carries an authorized break-glass override.
+            let mut break_glass_reasons: HashMap<usize, String> = HashMap::new();
+            if attempt.cur_tip != tip && verified_tip.is_none() {
+                let mut refusal: Option<LandError> = None;
+                for &idx in &attempt.members {
+                    let req = &batch[idx].req;
+                    if req.verify_in_scratch {
+                        refusal = Some(LandError::NotVerified {
+                            message: "not_verified: candidate lacks a passing scratch verification result"
+                                .to_string(),
+                        });
+                        break;
+                    }
+                    match authorize_break_glass(&repo, req) {
+                        Ok(reason) => {
+                            break_glass_reasons.insert(idx, reason);
+                        }
+                        Err(err) => {
+                            refusal = Some(err);
+                            break;
+                        }
+                    }
+                }
+                if let Some(err) = refusal {
+                    drop(ticket_guard);
+                    let next = split_dependents_on_failure(
+                        &remaining,
+                        &attempt.members,
+                        &attempt.steps,
+                        &finalized_set,
+                        &batch,
+                        &tip,
+                        err,
+                        quarantine_runs,
+                        cas_attempts,
+                        batch_size,
+                        &mut final_outcomes,
+                    );
+                    remaining = next;
+                    continue;
+                }
+            }
+
+            // Proposal safety gate: evaluate land_proposals::decide_land before
+            // publishing any proposal-backed lane in this batch.
+            let mut proposal_refusal: Option<LandError> = None;
+            for &idx in &attempt.members {
+                if let Err(err) = check_proposal_gate(
+                    &repo,
+                    &key.target_branch,
+                    &batch[idx].req,
+                    &attempt.cur_tip,
+                    verified_tip.as_deref(),
+                ) {
+                    proposal_refusal = Some(err);
+                    break;
+                }
+            }
+            if let Some(err) = proposal_refusal {
+                drop(ticket_guard);
+                let next = split_dependents_on_failure(
+                    &remaining,
+                    &attempt.members,
+                    &attempt.steps,
+                    &finalized_set,
+                    &batch,
+                    &tip,
+                    err,
+                    quarantine_runs,
+                    cas_attempts,
+                    batch_size,
+                    &mut final_outcomes,
+                );
+                remaining = next;
+                continue;
+            }
+
             cas_attempts += 1;
             let publish = self.publish_attempt(
                 &repo,
@@ -854,12 +959,9 @@ impl LandQueueRegistry {
                             } else {
                                 green_ref_note.clone()
                             };
-                            flag_unverified(
-                                &repo,
-                                ok,
-                                verified_tip.is_some(),
-                                attempt.cur_tip != tip,
-                            );
+                            if let Some(reason) = break_glass_reasons.get(&orig_idx) {
+                                record_break_glass_audit(&repo, ok, reason, attempt.cur_tip != tip);
+                            }
                         }
                         final_outcomes[orig_idx] = Some(res);
                     }
@@ -1038,6 +1140,7 @@ impl LandQueueRegistry {
 
             let mut verified_tip = None;
             let mut scratch_note = None;
+            let mut break_glass_reason: Option<String> = None;
             if req.verify_in_scratch {
                 let mut gate = |args: &[&str]| harness_policy_gate(&req.repo, args);
                 let mut verifier =
@@ -1053,6 +1156,29 @@ impl LandQueueRegistry {
                     verified_tip = Some(attempt.cur_tip.clone());
                 }
                 scratch_note = scratch_report_note(report);
+            }
+
+            if attempt.cur_tip != tip && verified_tip.is_none() {
+                if req.verify_in_scratch {
+                    drop(ticket_guard);
+                    return Err(LandError::NotVerified {
+                        message:
+                            "not_verified: candidate lacks a passing scratch verification result"
+                                .to_string(),
+                    });
+                }
+                break_glass_reason = Some(authorize_break_glass(&req.repo, req)?);
+            }
+
+            if let Err(err) = check_proposal_gate(
+                &req.repo,
+                &key.target_branch,
+                req,
+                &attempt.cur_tip,
+                verified_tip.as_deref(),
+            ) {
+                drop(ticket_guard);
+                return Err(err);
             }
 
             *cas_attempts += 1;
@@ -1090,12 +1216,9 @@ impl LandQueueRegistry {
                         ok.checkout_advanced = checkout_advanced;
                         ok.checkout_note = checkout_note;
                         ok.green_ref_note = join_notes(green_ref_note, scratch_note);
-                        flag_unverified(
-                            &req.repo,
-                            ok,
-                            verified_tip.is_some(),
-                            attempt.cur_tip != tip,
-                        );
+                        if let Some(ref reason) = break_glass_reason {
+                            record_break_glass_audit(&req.repo, ok, reason, attempt.cur_tip != tip);
+                        }
                     }
                     return res;
                 }
@@ -1170,6 +1293,19 @@ impl LandQueueRegistry {
                     },
                 ));
                 continue;
+            }
+
+            if !req.verify_in_scratch {
+                if let Err(err) = authorize_break_glass(repo, req) {
+                    steps.push((
+                        orig_idx,
+                        StepResult::Fail {
+                            err,
+                            tip_independent: true,
+                        },
+                    ));
+                    continue;
+                }
             }
 
             if let Some(prev_tip) = landed_as.get(&req.source_oid) {
@@ -1642,59 +1778,188 @@ fn scratch_report_note(report: ScratchReport) -> Option<String> {
         .map(crate::engine::merge_tree::ScratchFallback::note)
 }
 
-/// Why a landing would be refused once landing fails closed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct WouldRefuse {
-    code: &'static str,
-    reason: &'static str,
+/// Authorizes an explicit break-glass skip of `verify_in_scratch`.
+/// Rejects empty/missing reasons and any override denied by the repository's
+/// harness policy gate.
+fn authorize_break_glass(repo: &Path, req: &LandRequest) -> Result<String, LandError> {
+    let reason = req
+        .break_glass_reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| LandError::BreakGlassDenied {
+            message: "break_glass_denied: verify_in_scratch=false requires a non-empty break_glass_reason"
+                .to_string(),
+        })?;
+    harness_policy_gate(repo, &["merge", "--no-verify", &req.branch]).map_err(|err| {
+        LandError::BreakGlassDenied {
+            message: format!(
+                "break_glass_denied: repository policy denied break-glass override: {}",
+                err.message()
+            ),
+        }
+    })?;
+    Ok(reason.to_string())
 }
 
-/// `None` only for a landing a verification command passed (the scratch
-/// verifier, when `verify_in_scratch` was requested). A landing that asked for
-/// verification and was not verified never gets here: verify_in_scratch fails
-/// closed, so the only unverified landing is one that did not ask.
-fn would_refuse_reason(verified: bool) -> Option<WouldRefuse> {
-    if verified {
-        return None;
-    }
-    Some(WouldRefuse {
-        code: "not_verified",
-        reason: "no verification ran: verify_in_scratch was not requested",
-    })
-}
-
-/// A landing that asked for no verification, really moved the target and so
-/// ran none says so in its result, in the log and in the ledger; it is still
-/// allowed. A landing that asked for `verify_in_scratch` is refused unless the
-/// scratch verifier passed it, and one it passed (`verified`) is not flagged.
-fn flag_unverified(repo: &Path, landed: &mut LandOutcome, verified: bool, moved: bool) {
-    // Nothing to verify when nothing landed: an already-landed lane, or a
-    // candidate that is the target's own tip.
+/// Writes a permanent ledger audit record when an authorized break-glass
+/// override lands a commit onto `target_branch`.
+fn record_break_glass_audit(repo: &Path, landed: &LandOutcome, reason: &str, moved: bool) {
     if landed.already_landed || !moved {
         return;
     }
-    let Some(why) = would_refuse_reason(verified) else {
-        return;
-    };
-    landed.would_refuse = Some(format!("{}: {}", why.code, why.reason));
     log::warn!(
         target: "land_queue",
-        "landed {} on {} without verification; it would be refused under fail-closed landing ({}: {})",
+        "landed {} on {} via audited break-glass override: {}",
         landed.branch,
         landed.target_branch,
-        why.code,
-        why.reason
+        reason
     );
-    crate::ledger::record_land_would_refuse(
+    crate::ledger::record_land_break_glass(
         &repo.to_string_lossy(),
         &landed.target_branch,
         &landed.branch,
         &landed.source_oid,
         &landed.landed_oid,
-        why.code,
-        why.reason,
+        reason,
         crate::ledger::ids::now_millis(),
     );
+}
+
+fn resolve_commit_tree_oid(repo: &Path, commit_oid: &str) -> Result<String, LandError> {
+    let spec = format!("{commit_oid}^{{tree}}");
+    let run = git_captured(repo, &["rev-parse", "--verify", "--end-of-options", &spec])
+        .map_err(|e| LandError::ProposalGateBlocked {
+            message: format!(
+                "proposal gate could not resolve candidate tree: {}",
+                e.into_message()
+            ),
+        })?
+        .require_complete("git rev-parse")
+        .map_err(|e| LandError::ProposalGateBlocked {
+            message: format!(
+                "proposal gate could not resolve candidate tree: {}",
+                e.into_message()
+            ),
+        })?;
+    if !run.success {
+        return Err(LandError::ProposalGateBlocked {
+            message: format!(
+                "proposal gate could not resolve candidate tree for {commit_oid}: {}",
+                String::from_utf8_lossy(&run.stderr).trim()
+            ),
+        });
+    }
+    let tree = String::from_utf8_lossy(&run.stdout).trim().to_string();
+    if !crate::engine::land_proposals::is_full_lowercase_oid(&tree) {
+        return Err(LandError::ProposalGateBlocked {
+            message: format!("proposal gate resolved invalid tree OID {tree:?}"),
+        });
+    }
+    Ok(tree)
+}
+
+/// Evaluates `land_proposals::decide_land` before publishing any proposal-backed
+/// lane. Fails closed when `decide_land` blocks (`HeldDisagreement`,
+/// `UnverifiedTree`, `TreeMismatch`, `MissingAnswer`, `UnresolvedFile`, etc.).
+fn check_proposal_gate(
+    repo: &Path,
+    target_branch: &str,
+    req: &LandRequest,
+    candidate_commit: &str,
+    verified_tip: Option<&str>,
+) -> Result<(), LandError> {
+    use crate::engine::land_proposals::{
+        decide_land, is_full_lowercase_oid, read_proposal, read_proposal_by_ref, ConflictFileKey,
+        FileResolutionVerdict, LandAnswer, LandDecisionInput,
+    };
+
+    let proposal_pkg = if let Some(ref ref_name) = req.proposal_ref {
+        read_proposal_by_ref(repo, ref_name).map_err(|e| LandError::ProposalGateBlocked {
+            message: format!(
+                "proposal gate could not read proposal {ref_name}: {}",
+                e.into_message()
+            ),
+        })?
+    } else if req.proposal_answer.is_some() {
+        None
+    } else if is_full_lowercase_oid(&req.source_oid) {
+        read_proposal(repo, target_branch, &req.source_oid).map_err(|e| {
+            LandError::ProposalGateBlocked {
+                message: format!(
+                    "proposal gate could not inspect proposal for {}: {}",
+                    req.branch,
+                    e.into_message()
+                ),
+            }
+        })?
+    } else {
+        None
+    };
+
+    if req.proposal_ref.is_none() && req.proposal_answer.is_none() && proposal_pkg.is_none() {
+        return Ok(());
+    }
+
+    let candidate_tree_oid = resolve_commit_tree_oid(repo, candidate_commit)?;
+    let effective_verified_tree_oid = if let Some(ref verified) = req.verified_tree_oid {
+        Some(verified.clone())
+    } else if let Some(vtip) = verified_tip {
+        if vtip == candidate_commit {
+            Some(candidate_tree_oid.clone())
+        } else {
+            Some(resolve_commit_tree_oid(repo, vtip)?)
+        }
+    } else {
+        None
+    };
+
+    let synthesized_answer: Option<LandAnswer> = if let Some(ref ans) = req.proposal_answer {
+        Some(ans.clone())
+    } else if let Some(ref pkg) = proposal_pkg {
+        if pkg.files.is_empty() {
+            None
+        } else {
+            let zero = "0".repeat(candidate_tree_oid.len());
+            let files = pkg
+                .files
+                .iter()
+                .map(|f| {
+                    let key = ConflictFileKey::new(
+                        f.path.clone(),
+                        zero.clone(),
+                        zero.clone(),
+                        f.blob_oid.clone(),
+                        f.mode.clone(),
+                        f.mode.clone(),
+                        f.mode.clone(),
+                    );
+                    FileResolutionVerdict::proposed_by_model(key, None, None)
+                })
+                .collect();
+            Some(LandAnswer { files })
+        }
+    } else {
+        None
+    };
+
+    let decision = decide_land(&LandDecisionInput {
+        answer: synthesized_answer.as_ref(),
+        candidate_tree_oid: &candidate_tree_oid,
+        verified_tree_oid: effective_verified_tree_oid.as_deref(),
+        verify_required: true,
+    });
+    if !decision.allowed {
+        return Err(LandError::ProposalGateBlocked {
+            message: format!(
+                "proposal_gate_blocked: {}",
+                decision
+                    .reason_message()
+                    .unwrap_or_else(|| "proposal safety gate blocked landing".to_string())
+            ),
+        });
+    }
+    Ok(())
 }
 
 fn join_notes(first: Option<String>, second: Option<String>) -> Option<String> {
@@ -3425,20 +3690,79 @@ mod tests {
         assert!(would_refuse_events(repo).is_empty());
     }
 
+    fn break_glass_events(repo: &Path) -> Vec<String> {
+        let events = crate::ledger::query_readonly_page(
+            &repo.to_string_lossy(),
+            &crate::ledger::EventQuery {
+                descending: true,
+                limit: 50,
+                ..Default::default()
+            },
+            64 * 1024,
+        )
+        .expect("query ledger")
+        .map_or_else(Vec::new, |page| page.events);
+        events
+            .iter()
+            .filter(|row| row.action == "land.break_glass")
+            .map(|row| row.detail_json.clone().unwrap_or_default())
+            .collect()
+    }
+
+    fn passing_registry(config: LandQueueConfig) -> Arc<LandQueueRegistry> {
+        Arc::new(LandQueueRegistry::with_verifier(
+            config,
+            Arc::new(|_, _| Ok(())),
+        ))
+    }
+
     #[test]
-    fn a_landing_that_asked_for_no_verification_would_also_be_refused() {
+    fn default_land_request_fails_closed_without_ci_and_refuses_empty_break_glass() {
         let dir = init_repo();
         let repo = dir.path();
         let base = git(repo, &["rev-parse", "refs/heads/main"]);
         let oid = make_branch_commit(repo, "lane-n", "n.txt", "n\n", &base);
 
+        // Omitting verify_in_scratch defaults to true and fails closed without CI steps.
+        let default_req = LandRequest::new(repo.to_path_buf(), "lane-n", "main", oid.clone());
+        assert!(default_req.verify_in_scratch);
         let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
+        let err = registry
+            .submit(default_req)
+            .expect_err("default request must fail closed without CI steps");
+        assert!(matches!(err, LandError::Failed { .. }), "got {err:?}");
+        assert_eq!(git(repo, &["rev-parse", "refs/heads/main"]), base);
+
+        // Passing verify_in_scratch: false without a non-empty break_glass_reason is refused.
+        let mut no_reason = LandRequest::new(repo.to_path_buf(), "lane-n", "main", oid.clone());
+        no_reason.verify_in_scratch = false;
+        no_reason.break_glass_reason = Some("   ".to_string());
+        let err = registry
+            .submit(no_reason)
+            .expect_err("empty break_glass_reason must be refused");
+        assert!(
+            matches!(err, LandError::BreakGlassDenied { .. }),
+            "expected BreakGlassDenied, got {err:?}"
+        );
+        assert_eq!(git(repo, &["rev-parse", "refs/heads/main"]), base);
+        assert!(break_glass_events(repo).is_empty());
+
+        // Passing verify_in_scratch: false with a policy-approved reason lands and writes audit row.
+        let mut approved = LandRequest::new(repo.to_path_buf(), "lane-n", "main", oid);
+        approved.verify_in_scratch = false;
+        approved.break_glass_reason = Some("INC-4242 emergency hotfix".to_string());
         let outcome = registry
-            .submit(LandRequest::new(repo.to_path_buf(), "lane-n", "main", oid))
-            .expect("lands");
-        let reason = outcome.would_refuse.expect("no verification ran");
-        assert!(reason.starts_with("not_verified:"), "{reason}");
-        assert_eq!(would_refuse_events(repo).len(), 1);
+            .submit(approved)
+            .expect("approved break-glass must land");
+        assert_ne!(git(repo, &["rev-parse", "refs/heads/main"]), base);
+        assert_eq!(outcome.would_refuse, None);
+        let bg_events = break_glass_events(repo);
+        assert_eq!(bg_events.len(), 1, "expected 1 land.break_glass ledger row");
+        assert!(
+            bg_events[0].contains("INC-4242 emergency hotfix"),
+            "audit row must record caller reason: {}",
+            bg_events[0]
+        );
     }
 
     /// A landing that moved nothing (the branch is the target's tip) has
@@ -3469,9 +3793,85 @@ mod tests {
     }
 
     #[test]
-    fn a_verified_landing_would_not_be_refused() {
-        assert_eq!(would_refuse_reason(true), None);
-        assert!(would_refuse_reason(false).is_some_and(|r| r.code == "not_verified"));
+    fn proposal_backed_lane_blocks_held_and_mismatched_verified_tree_via_decide_land() {
+        use crate::engine::land_proposals::{
+            ConflictFileKey, FileResolutionVerdict, LandAnswer, ResolutionOrigin,
+        };
+
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let oid = make_branch_commit(repo, "lane-prop", "p.txt", "p\n", &base);
+        let registry = passing_registry(LandQueueConfig::default());
+
+        let key = ConflictFileKey::new(
+            "p.txt",
+            "0".repeat(40),
+            "0".repeat(40),
+            "1".repeat(40),
+            "100644",
+            "100644",
+            "100644",
+        );
+
+        // HeldDisagreement must block before publish_attempt.
+        let mut held_req = LandRequest::new(repo.to_path_buf(), "lane-prop", "main", oid.clone());
+        held_req.proposal_answer = Some(LandAnswer {
+            files: vec![FileResolutionVerdict::held(
+                key.clone(),
+                ResolutionOrigin::Model,
+                "dual-model disagreement",
+            )],
+        });
+        let err = registry
+            .submit(held_req)
+            .expect_err("held proposal must fail closed");
+        let LandError::ProposalGateBlocked { message } = err else {
+            panic!("expected ProposalGateBlocked, got {err:?}");
+        };
+        assert!(message.contains("dual-model disagreement"), "{message}");
+        assert_eq!(git(repo, &["rev-parse", "refs/heads/main"]), base);
+
+        // TreeMismatch must block before publish_attempt.
+        let mut mismatch_req =
+            LandRequest::new(repo.to_path_buf(), "lane-prop", "main", oid.clone());
+        mismatch_req.proposal_answer = Some(LandAnswer {
+            files: vec![FileResolutionVerdict::proposed_by_model(
+                key.clone(),
+                None,
+                None,
+            )],
+        });
+        mismatch_req.verified_tree_oid = Some("2".repeat(40));
+        let err = registry
+            .submit(mismatch_req)
+            .expect_err("mismatched verified_tree_oid must fail closed");
+        let LandError::ProposalGateBlocked { message } = err else {
+            panic!("expected ProposalGateBlocked, got {err:?}");
+        };
+        assert!(
+            message.contains("does not match candidate tree"),
+            "{message}"
+        );
+        assert_eq!(git(repo, &["rev-parse", "refs/heads/main"]), base);
+
+        // UnresolvedFile must block before publish_attempt.
+        let mut unresolved_req =
+            LandRequest::new(repo.to_path_buf(), "lane-prop", "main", oid.clone());
+        unresolved_req.proposal_answer = Some(LandAnswer {
+            files: vec![FileResolutionVerdict::unresolved(
+                key,
+                ResolutionOrigin::Model,
+            )],
+        });
+        let err = registry
+            .submit(unresolved_req)
+            .expect_err("unresolved file must fail closed");
+        let LandError::ProposalGateBlocked { message } = err else {
+            panic!("expected ProposalGateBlocked, got {err:?}");
+        };
+        assert!(message.contains("unresolved"), "{message}");
+        assert_eq!(git(repo, &["rev-parse", "refs/heads/main"]), base);
     }
 
     /// Required Test 1:
@@ -3498,10 +3898,10 @@ mod tests {
 
         // Use a generous window so all 5 concurrent threads coalesce reliably
         // even under loaded CI scheduling.
-        let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig {
+        let registry = passing_registry(LandQueueConfig {
             window: Duration::from_millis(250),
             ..LandQueueConfig::default()
-        }));
+        });
 
         // Submit sequentially within <250ms in deterministic order 1..=5 from 5 threads
         // coordinated so lane-1 enters the queue first, followed by 2, 3, 4, 5.
@@ -3600,7 +4000,7 @@ mod tests {
         let base = git(repo, &["rev-parse", "refs/heads/main"]);
         let source_oid = make_branch_commit(repo, "lane-r", "feature.txt", "feature\n", &base);
 
-        let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
+        let registry = passing_registry(LandQueueConfig::default());
         let mut req = LandRequest::new(repo, "lane-r", "main", &source_oid);
         req.squash = true;
         let first = registry.submit(req.clone()).unwrap();
@@ -4042,10 +4442,10 @@ mod tests {
             })
             .collect();
 
-        let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig {
+        let registry = passing_registry(LandQueueConfig {
             window: Duration::from_millis(80),
             ..LandQueueConfig::default()
-        }));
+        });
 
         let cancel_flags: Vec<Arc<AtomicBool>> =
             (0..6).map(|_| Arc::new(AtomicBool::new(false))).collect();
@@ -4108,10 +4508,16 @@ mod tests {
         git(repo, &["commit", "-q", "-m", "main conflict"]);
 
         let registry = global_land_queue();
+        let make_req = |branch: &str, oid: String| {
+            let mut req = LandRequest::new(repo, branch, "main", oid);
+            req.verify_in_scratch = false;
+            req.break_glass_reason = Some("test fixture without CI manifest".to_string());
+            req
+        };
         let outcomes = registry.submit_batch_static(vec![
-            LandRequest::new(repo, "batch-a", "main", oid_a),
-            LandRequest::new(repo, "batch-conflict", "main", oid_conflict),
-            LandRequest::new(repo, "batch-b", "main", oid_b),
+            make_req("batch-a", oid_a),
+            make_req("batch-conflict", oid_conflict),
+            make_req("batch-b", oid_b),
         ]);
         assert_eq!(outcomes.len(), 3);
         assert!(
@@ -4140,7 +4546,7 @@ mod tests {
         let base = git(repo, &["rev-parse", "refs/heads/main"]);
         let oid = make_branch_commit(repo, "spawn-fail", "sf.txt", "ok\n", &base);
 
-        let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
+        let registry = passing_registry(LandQueueConfig::default());
         let err = submit_inner_with_spawner(
             RegistryRef::Arc(Arc::clone(&registry)),
             LandRequest::new(repo, "spawn-fail", "main", &oid),
@@ -4215,10 +4621,10 @@ mod tests {
             )
             .unwrap();
 
-        let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig {
+        let registry = passing_registry(LandQueueConfig {
             window: Duration::from_millis(80),
             ..LandQueueConfig::default()
-        }));
+        });
 
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let mut req_canceled = LandRequest::new(repo, "c-hot", "main", oid_canceled);
@@ -4260,7 +4666,7 @@ mod tests {
         let oid_ours = make_branch_commit(repo, "ours-lane", "shared.txt", "ours\n", &base);
         let oid_theirs = make_branch_commit(repo, "theirs-lane", "shared.txt", "theirs\n", &base);
 
-        let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
+        let registry = passing_registry(LandQueueConfig::default());
         registry
             .submit(LandRequest::new(repo, "ours-lane", "main", oid_ours))
             .expect("first lane lands cleanly");

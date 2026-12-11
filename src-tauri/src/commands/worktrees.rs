@@ -483,6 +483,14 @@ pub struct WorktreeMergeBatchLane {
     pub commit_message: Option<String>,
     pub hot_files: Option<Vec<String>>,
     pub verify_in_scratch: Option<bool>,
+    #[serde(default)]
+    pub break_glass_reason: Option<String>,
+    #[serde(default)]
+    pub task_id: Option<String>,
+    #[serde(default)]
+    pub proposal_ref: Option<String>,
+    #[serde(default)]
+    pub verified_tree_oid: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -543,6 +551,13 @@ fn land_error_parts(
             Vec::new(),
             Some(crate::engine::merge_tree::HeldReason::CommitHooks),
         ),
+        LandError::NotVerified { message } => ("not_verified", message, Vec::new(), None),
+        LandError::BreakGlassDenied { message } => {
+            ("break_glass_denied", message, Vec::new(), None)
+        }
+        LandError::ProposalGateBlocked { message } => {
+            ("proposal_gate_blocked", message, Vec::new(), None)
+        }
         LandError::Rejected { message } => ("rejected", message, Vec::new(), None),
         LandError::CasExhausted { message } => ("cas_exhausted", message, Vec::new(), None),
         LandError::Canceled => (
@@ -738,6 +753,63 @@ pub(crate) fn worktree_merge_batch_guarded(
             }
         }
 
+        if let Err(reason) = workbench.check_lane_verification(
+            repo_path,
+            lane.worktree_path.as_deref(),
+            lane.task_id.as_deref(),
+            &resolved_oid,
+        ) {
+            outcomes[idx] = Some(failed_batch_outcome(
+                lane,
+                before_oid.as_deref(),
+                Some(resolved_oid.clone()),
+                "verification_gate_held",
+                reason,
+                Vec::new(),
+                None,
+            ));
+            continue;
+        }
+
+        let verify_in_scratch = lane.verify_in_scratch.unwrap_or(true);
+        if !verify_in_scratch {
+            let has_reason = lane
+                .break_glass_reason
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            if !has_reason {
+                outcomes[idx] = Some(failed_batch_outcome(
+                    lane,
+                    before_oid.as_deref(),
+                    Some(resolved_oid.clone()),
+                    "break_glass_denied",
+                    "break_glass_denied: verify_in_scratch=false requires a non-empty break_glass_reason"
+                        .to_string(),
+                    Vec::new(),
+                    None,
+                ));
+                continue;
+            }
+            match judge(repo_path, &["git", "merge", "--no-verify", branch]) {
+                Ok(verdict) => fold.record(verdict),
+                Err(err) => {
+                    outcomes[idx] = Some(failed_batch_outcome(
+                        lane,
+                        before_oid.as_deref(),
+                        Some(resolved_oid.clone()),
+                        "break_glass_denied",
+                        format!(
+                            "break_glass_denied: repository policy denied break-glass override: {err}"
+                        ),
+                        Vec::new(),
+                        None,
+                    ));
+                    continue;
+                }
+            }
+        }
+
         let squash = lane.squash.unwrap_or(false);
         let merge_flag = if squash { "--squash" } else { "--no-edit" };
         fold.record(judge(repo_path, &["git", "merge", merge_flag, branch])?);
@@ -747,7 +819,10 @@ pub(crate) fn worktree_merge_batch_guarded(
         req.squash = squash;
         req.commit_message = lane.commit_message.clone();
         req.hot_files = lane.hot_files.clone().unwrap_or_default();
-        req.verify_in_scratch = lane.verify_in_scratch.unwrap_or(false);
+        req.verify_in_scratch = verify_in_scratch;
+        req.break_glass_reason = lane.break_glass_reason.clone();
+        req.proposal_ref = lane.proposal_ref.clone();
+        req.verified_tree_oid = lane.verified_tree_oid.clone();
         queued_indices.push(idx);
         requests.push(req);
     }
@@ -1983,7 +2058,11 @@ mod tests {
                     squash: Some(true),
                     commit_message: None,
                     hot_files: None,
-                    verify_in_scratch: None,
+                    verify_in_scratch: Some(false),
+                    break_glass_reason: Some("test fixture without CI manifest".to_string()),
+                    task_id: None,
+                    proposal_ref: None,
+                    verified_tree_oid: None,
                 },
                 WorktreeMergeBatchLane {
                     worktree_path: None,
@@ -1992,7 +2071,11 @@ mod tests {
                     squash: Some(true),
                     commit_message: None,
                     hot_files: None,
-                    verify_in_scratch: None,
+                    verify_in_scratch: Some(false),
+                    break_glass_reason: Some("test fixture without CI manifest".to_string()),
+                    task_id: None,
+                    proposal_ref: None,
+                    verified_tree_oid: None,
                 },
                 WorktreeMergeBatchLane {
                     worktree_path: None,
@@ -2001,7 +2084,11 @@ mod tests {
                     squash: Some(true),
                     commit_message: None,
                     hot_files: None,
-                    verify_in_scratch: None,
+                    verify_in_scratch: Some(false),
+                    break_glass_reason: Some("test fixture without CI manifest".to_string()),
+                    task_id: None,
+                    proposal_ref: None,
+                    verified_tree_oid: None,
                 },
             ],
             false,
@@ -2075,7 +2162,11 @@ mod tests {
             squash: Some(true),
             commit_message: None,
             hot_files: None,
-            verify_in_scratch: None,
+            verify_in_scratch: Some(false),
+            break_glass_reason: Some("test fixture without CI manifest".to_string()),
+            task_id: None,
+            proposal_ref: None,
+            verified_tree_oid: None,
         };
 
         // First land succeeds without removing the branch.
@@ -2129,5 +2220,153 @@ mod tests {
             .is_ok(),
             "branch lane/reverted must still exist"
         );
+    }
+
+    #[test]
+    fn worktree_merge_batch_guarded_fails_closed_by_default_and_enforces_break_glass_and_task_gate()
+    {
+        let dir = tempfile::tempdir().expect("temp repo");
+        let repo = dir.path();
+        crate::test_support::git_in(repo, &["init", "-b", "main", "."]);
+        crate::test_support::git_in(repo, &["config", "user.name", "Tester"]);
+        crate::test_support::git_in(repo, &["config", "user.email", "test@example.com"]);
+        std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "base.txt"]);
+        crate::test_support::git_in(repo, &["commit", "-m", "init"]);
+        let base_oid = crate::engine::git_cli::git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        crate::test_support::git_in(repo, &["checkout", "-q", "-b", "lane/gated", &base_oid]);
+        std::fs::write(repo.join("gated.txt"), "gated\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "gated.txt"]);
+        crate::test_support::git_in(repo, &["commit", "-q", "-m", "gated change"]);
+        let source_oid = crate::engine::git_cli::git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        crate::test_support::git_in(repo, &["checkout", "-q", "main"]);
+        crate::test_support::trust_repo(repo);
+
+        let workbench = crate::workbench::WorkbenchState::default();
+
+        // 1. Omitting verify_in_scratch defaults to true and fails closed without CI steps.
+        let default_res = worktree_merge_batch_guarded(
+            &workbench,
+            repo.to_str().unwrap(),
+            Some("main"),
+            &[WorktreeMergeBatchLane {
+                worktree_path: None,
+                branch: "lane/gated".to_string(),
+                source_oid: Some(source_oid.clone()),
+                squash: Some(true),
+                commit_message: None,
+                hot_files: None,
+                verify_in_scratch: None,
+                break_glass_reason: None,
+                task_id: None,
+                proposal_ref: None,
+                verified_tree_oid: None,
+            }],
+            false,
+            &|r, argv| crate::harness::guard_command(r, argv),
+        )
+        .expect("default batch returns outcome");
+        assert!(!default_res.outcomes[0].ok);
+        assert_eq!(default_res.before_oid, default_res.after_oid);
+
+        // 2. verify_in_scratch: false without break_glass_reason -> break_glass_denied.
+        let missing_bg = worktree_merge_batch_guarded(
+            &workbench,
+            repo.to_str().unwrap(),
+            Some("main"),
+            &[WorktreeMergeBatchLane {
+                worktree_path: None,
+                branch: "lane/gated".to_string(),
+                source_oid: Some(source_oid.clone()),
+                squash: Some(true),
+                commit_message: None,
+                hot_files: None,
+                verify_in_scratch: Some(false),
+                break_glass_reason: None,
+                task_id: None,
+                proposal_ref: None,
+                verified_tree_oid: None,
+            }],
+            false,
+            &|r, argv| crate::harness::guard_command(r, argv),
+        )
+        .expect("missing break-glass returns outcome");
+        assert!(!missing_bg.outcomes[0].ok);
+        assert_eq!(
+            missing_bg.outcomes[0].error_code.as_deref(),
+            Some("break_glass_denied")
+        );
+        assert_eq!(missing_bg.before_oid, missing_bg.after_oid);
+
+        // 3. verify_in_scratch: false when policy denies --no-verify -> break_glass_denied.
+        let denied_bg = worktree_merge_batch_guarded(
+            &workbench,
+            repo.to_str().unwrap(),
+            Some("main"),
+            &[WorktreeMergeBatchLane {
+                worktree_path: None,
+                branch: "lane/gated".to_string(),
+                source_oid: Some(source_oid.clone()),
+                squash: Some(true),
+                commit_message: None,
+                hot_files: None,
+                verify_in_scratch: Some(false),
+                break_glass_reason: Some("emergency hotfix".to_string()),
+                task_id: None,
+                proposal_ref: None,
+                verified_tree_oid: None,
+            }],
+            false,
+            &|r, argv| {
+                if argv.contains(&"--no-verify") {
+                    Err("policy forbids --no-verify".to_string())
+                } else {
+                    crate::harness::guard_command(r, argv)
+                }
+            },
+        )
+        .expect("policy-denied break-glass returns outcome");
+        assert!(!denied_bg.outcomes[0].ok);
+        assert_eq!(
+            denied_bg.outcomes[0].error_code.as_deref(),
+            Some("break_glass_denied")
+        );
+        assert_eq!(denied_bg.before_oid, denied_bg.after_oid);
+
+        // 4. Task-linked lane without settled work.verify.task pass -> verification_gate_held.
+        let held_task = worktree_merge_batch_guarded(
+            &workbench,
+            repo.to_str().unwrap(),
+            Some("main"),
+            &[WorktreeMergeBatchLane {
+                worktree_path: None,
+                branch: "lane/gated".to_string(),
+                source_oid: Some(source_oid),
+                squash: Some(true),
+                commit_message: None,
+                hot_files: None,
+                verify_in_scratch: Some(false),
+                break_glass_reason: Some("emergency hotfix".to_string()),
+                task_id: Some("task-unverified-1".to_string()),
+                proposal_ref: None,
+                verified_tree_oid: None,
+            }],
+            false,
+            &|r, argv| crate::harness::guard_command(r, argv),
+        )
+        .expect("task-linked unverified lane returns outcome");
+        assert!(!held_task.outcomes[0].ok);
+        assert_eq!(
+            held_task.outcomes[0].error_code.as_deref(),
+            Some("verification_gate_held")
+        );
+        assert_eq!(held_task.before_oid, held_task.after_oid);
     }
 }

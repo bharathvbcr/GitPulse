@@ -41,6 +41,7 @@ export interface ProposalFileResolutionInput {
   file_path: string;
   revision: string | null;
   choice: ProposalResolutionChoiceInput;
+  hold_reason?: string | null;
 }
 
 export interface BuildProposalTreeInput {
@@ -48,6 +49,8 @@ export interface BuildProposalTreeInput {
   expected_proposal_commit_oid: string | null;
   target_tip_oid: string | null;
   resolutions: ProposalFileResolutionInput[];
+  verified_tree_oid?: string | null;
+  verify_required?: boolean | null;
 }
 
 export interface ResolvedProposalTree {
