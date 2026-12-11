@@ -976,7 +976,13 @@ pub fn notify_pulse(pulse: &HostLoadPulse) {
 }
 
 pub(crate) fn notify_pulse_on(rt: &StewardRuntime, pulse: &HostLoadPulse) {
-    if rt.closed.load(Ordering::Relaxed) || !pulse.enabled || !pulse.state.governs() {
+    if rt.closed.load(Ordering::Relaxed) {
+        return;
+    }
+    if !pulse.enabled || !pulse.state.governs() {
+        if let Ok(mut guard) = rt.inner.try_lock() {
+            guard.last_critical_wake = None;
+        }
         return;
     }
     let Ok(mut guard) = rt.inner.try_lock() else {
@@ -1762,6 +1768,7 @@ pub(crate) fn active_throttle_for_cwd(cwd: &str) -> Option<ActiveThrottleRecord>
 pub(crate) struct CriticalCleanRequest<'a> {
     pub trusted_cleanable_repos: &'a [String],
     pub trusted_anchor_repo: Option<&'a str>,
+    pub usage_repos: &'a [String],
     pub clean_shared_caches: bool,
     pub allow_cloud_llm: bool,
     pub retention_days: u32,
@@ -1832,6 +1839,7 @@ pub(crate) fn merge_cleanup_candidate_repos(
 pub(crate) struct ModelCallError {
     pub message: String,
     pub credential_rejected: bool,
+    pub usage: Option<AssistUsage>,
 }
 
 impl From<String> for ModelCallError {
@@ -1839,6 +1847,7 @@ impl From<String> for ModelCallError {
         Self {
             message,
             credential_rejected: false,
+            usage: None,
         }
     }
 }
@@ -1863,6 +1872,26 @@ fn model_call_error(provider: &str, failure: ManviError) -> ModelCallError {
         credential_rejected: provider == "anthropic"
             && failure.code == crate::ai::MANVI_PROVIDER_AUTH,
         message: format!("{}: {}", failure.code, failure.message),
+        usage: None,
+    }
+}
+
+/// Token usage returned by Manvi's `work.assist.complete`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct AssistUsage {
+    pub model: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_creation_tokens: u64,
+}
+
+impl AssistUsage {
+    pub(crate) fn has_tokens(&self) -> bool {
+        self.input_tokens > 0
+            || self.output_tokens > 0
+            || self.cache_read_tokens > 0
+            || self.cache_creation_tokens > 0
     }
 }
 
@@ -1871,9 +1900,7 @@ fn model_call_error(provider: &str, failure: ManviError) -> ModelCallError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AssistCompletion {
     pub text: String,
-    pub model: String,
-    pub input_tokens: u64,
-    pub output_tokens: u64,
+    pub usage: AssistUsage,
 }
 
 fn json_nonneg_u64(val: &serde_json::Value) -> u64 {
@@ -1882,18 +1909,31 @@ fn json_nonneg_u64(val: &serde_json::Value) -> u64 {
         .unwrap_or(0)
 }
 
+fn cleanup_cloud_selection<'a>(
+    allow_cloud_llm: bool,
+    manvi: &'a ManviStatus,
+) -> Option<&'a ModelSelection> {
+    (allow_cloud_llm && manvi.mode == "cloud")
+        .then_some(manvi.typed.as_ref())
+        .flatten()
+}
+
 /// Records token usage from a cloud Manvi steward completion as a
 /// `session.usage` ledger event so spend summaries and circuit breakers
 /// account for background steward API usage.
 pub(crate) fn record_steward_cloud_usage(
     repo_path: &str,
-    model: &str,
-    input_tokens: u64,
-    output_tokens: u64,
+    fallback_model: &str,
+    usage: &AssistUsage,
 ) -> Option<i64> {
-    if input_tokens == 0 && output_tokens == 0 {
+    if !usage.has_tokens() {
         return None;
     }
+    let model = if usage.model.trim().is_empty() {
+        fallback_model
+    } else {
+        usage.model.as_str()
+    };
     crate::ledger::record(crate::ledger::Draft {
         repo_path: repo_path.to_string(),
         action: "session.usage".into(),
@@ -1905,10 +1945,10 @@ pub(crate) fn record_steward_cloud_usage(
             json!({
                 "model": model,
                 "usage": {
-                    "input": input_tokens,
-                    "output": output_tokens,
-                    "cache_read": 0,
-                    "cache_creation": 0
+                    "input": usage.input_tokens,
+                    "output": usage.output_tokens,
+                    "cache_read": usage.cache_read_tokens,
+                    "cache_creation": usage.cache_creation_tokens
                 }
             })
             .to_string(),
@@ -1935,7 +1975,7 @@ pub(crate) trait StewardDeps {
     }
     fn repo_trusted(&self, repo_root: &str) -> bool;
     fn repo_common_dir(&self, path: &str) -> Option<String>;
-    fn has_active_peers(&self, repo_root: &str) -> bool;
+    fn has_active_peers(&self, repo_root: &str) -> Result<bool, String>;
     fn manvi_complete(
         &self,
         selection: &ModelSelection,
@@ -2013,22 +2053,35 @@ impl LiveDeps<'_> {
             )
             .into());
         }
-        if reject_truncated && reply["truncated"] == true {
-            return Err(
-                "Manvi completion hit max_output_tokens before finishing structured output".into(),
-            );
-        }
         let model = reply["model"]
             .as_str()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(route.model.as_str())
             .to_string();
-        Ok(AssistCompletion {
-            text: reply["text"].as_str().unwrap_or_default().to_string(),
+        let cache_read_tokens = json_nonneg_u64(&reply["cache_read_input_tokens"])
+            .max(json_nonneg_u64(&reply["cache_read_tokens"]));
+        let cache_creation_tokens = json_nonneg_u64(&reply["cache_creation_input_tokens"])
+            .max(json_nonneg_u64(&reply["cache_creation_tokens"]));
+        let usage = AssistUsage {
             model,
             input_tokens: json_nonneg_u64(&reply["input_tokens"]),
             output_tokens: json_nonneg_u64(&reply["output_tokens"]),
+            cache_read_tokens,
+            cache_creation_tokens,
+        };
+        if reject_truncated && reply["truncated"] == true {
+            return Err(ModelCallError {
+                message:
+                    "Manvi completion hit max_output_tokens before finishing structured output"
+                        .into(),
+                credential_rejected: false,
+                usage: usage.has_tokens().then_some(usage),
+            });
+        }
+        Ok(AssistCompletion {
+            text: reply["text"].as_str().unwrap_or_default().to_string(),
+            usage,
         })
     }
 }
@@ -2124,7 +2177,7 @@ impl StewardDeps for LiveDeps<'_> {
         canonical_common_dir(path)
     }
 
-    fn has_active_peers(&self, repo_root: &str) -> bool {
+    fn has_active_peers(&self, repo_root: &str) -> Result<bool, String> {
         agent_bus::list_reconciled_peers(repo_root)
             .map(|peers| {
                 peers.iter().any(|peer| {
@@ -2132,7 +2185,7 @@ impl StewardDeps for LiveDeps<'_> {
                         && !matches!(peer.record.turn_state.as_str(), "idle" | "exited")
                 })
             })
-            .unwrap_or(false)
+            .map_err(|e| e.message().to_string())
     }
 
     fn manvi_complete(
@@ -2146,7 +2199,11 @@ impl StewardDeps for LiveDeps<'_> {
             self.call_manvi_assist_checked(selection, system, user, max_tokens, false)?;
         let text = sanitize_directive(&completion.text);
         if text.is_empty() {
-            return Err("Manvi returned an empty steward directive".into());
+            return Err(ModelCallError {
+                message: "Manvi returned an empty steward directive".into(),
+                credential_rejected: false,
+                usage: completion.usage.has_tokens().then_some(completion.usage),
+            });
         }
         completion.text = text;
         Ok(completion)
@@ -2210,25 +2267,38 @@ impl StewardDeps for LiveDeps<'_> {
             }
             Ok(())
         };
-        let cloud_selection = (req.allow_cloud_llm && req.manvi.mode == "cloud")
-            .then_some(req.manvi.typed.as_ref())
-            .flatten();
+        let allow_cloud_now = req.allow_cloud_llm && self.settings().allow_cloud_llm;
+        let cloud_selection = cleanup_cloud_selection(allow_cloud_now, req.manvi);
         if let Some(sel) = cloud_selection {
-            let usage_repo = req
-                .trusted_anchor_repo
-                .or_else(|| req.trusted_cleanable_repos.first().map(String::as_str));
+            let mut usage_targets: Vec<&str> = req
+                .trusted_cleanable_repos
+                .iter()
+                .map(String::as_str)
+                .collect();
+            if usage_targets.is_empty() {
+                if let Some(anchor) = req.trusted_anchor_repo {
+                    usage_targets.push(anchor);
+                } else {
+                    usage_targets.extend(req.usage_repos.iter().map(String::as_str));
+                }
+            }
             let eval = cleanup_evaluator(&req.manvi.model, |system, user, max_tokens| {
-                let completion =
-                    self.call_manvi_assist_checked(sel, system, user, max_tokens, true)?;
-                if let Some(repo) = usage_repo {
-                    record_steward_cloud_usage(
-                        repo,
-                        &completion.model,
-                        completion.input_tokens,
-                        completion.output_tokens,
+                if !self.settings().allow_cloud_llm {
+                    return Err(
+                        "Cloud LLM reasoning was disabled before cleanup evaluation.".into(),
                     );
                 }
-                Ok(completion.text)
+                let result = self.call_manvi_assist_checked(sel, system, user, max_tokens, true);
+                let usage_opt = match &result {
+                    Ok(completion) => Some(&completion.usage),
+                    Err(err) => err.usage.as_ref(),
+                };
+                if let Some(usage) = usage_opt {
+                    for repo in &usage_targets {
+                        record_steward_cloud_usage(repo, &req.manvi.model, usage);
+                    }
+                }
+                result.map(|completion| completion.text)
             });
             run_critical_hygiene_pass_impl(
                 req.trusted_cleanable_repos,
@@ -4684,11 +4754,14 @@ pub(crate) fn evaluate_tick_with(
             // command policy. It must be one with cleanup switched on: a
             // repository that opted out is never the one a prune runs under.
             let trusted_anchor = clean_repos.first().map(String::as_str);
+            let cleanup_usage_repos: Vec<String> = message_targets.values().cloned().collect();
+            let allow_cloud_clean = deps.settings().allow_cloud_llm;
             let clean_out = deps.clean_critical_storage(&CriticalCleanRequest {
                 trusted_cleanable_repos: &clean_repos,
                 trusted_anchor_repo: trusted_anchor,
+                usage_repos: &cleanup_usage_repos,
                 clean_shared_caches,
-                allow_cloud_llm: settings.allow_cloud_llm,
+                allow_cloud_llm: allow_cloud_clean,
                 retention_days: settings.clean_retention_days,
                 disk_critical: storage_critical,
                 load: &load,
@@ -4726,15 +4799,24 @@ pub(crate) fn evaluate_tick_with(
         .snapshot
         .as_ref()
         .and_then(|s| s.host.free_disk.value());
-    let eligible_active_repos: Vec<&str> = if manvi.mode == "cloud" && settings.allow_cloud_llm {
-        message_targets
-            .values()
-            .map(String::as_str)
-            .filter(|repo_root| deps.has_active_peers(repo_root))
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let allow_cloud_directive = deps.settings().allow_cloud_llm;
+    let mut eligible_active_repos: Vec<&str> = Vec::new();
+    if manvi.mode == "cloud" && allow_cloud_directive {
+        for repo_root in message_targets.values().map(String::as_str) {
+            match deps.has_active_peers(repo_root) {
+                Ok(true) => eligible_active_repos.push(repo_root),
+                Ok(false) => {}
+                Err(err) => {
+                    log::warn!(
+                        "steward peer lookup failed for {repo_root}; skipping cloud call for this repo: {err}"
+                    );
+                    warnings.push(format!(
+                        "Could not inspect active agent peers for {repo_root} ({err}); skipped opt-in cloud directive for that repository."
+                    ));
+                }
+            }
+        }
+    }
     let (directive, model_generated) = if manvi.mode == "local" && severe_memory {
         warnings.push(
             "Skipped calling Manvi's local model server during severe memory pressure so model weights do not consume RAM; sent deterministic directive."
@@ -4752,7 +4834,9 @@ pub(crate) fn evaluate_tick_with(
             false,
         )
     } else if manvi.mode == "cloud"
-        && (!settings.allow_cloud_llm || eligible_active_repos.is_empty())
+        && (!allow_cloud_directive
+            || eligible_active_repos.is_empty()
+            || !deps.settings().allow_cloud_llm)
     {
         (
             deterministic_directive(
@@ -4783,26 +4867,18 @@ pub(crate) fn evaluate_tick_with(
                 &manvi.model,
                 key_answer,
             );
+            let usage_opt = match &answer {
+                Ok(completion) => Some(&completion.usage),
+                Err(err) => err.usage.as_ref(),
+            };
+            if let Some(usage) = usage_opt {
+                for usage_repo in &eligible_active_repos {
+                    record_steward_cloud_usage(usage_repo, &manvi.model, usage);
+                }
+            }
         }
         match answer {
-            Ok(completion) => {
-                if manvi.mode == "cloud" {
-                    if let Some(usage_repo) = eligible_active_repos.first().copied() {
-                        let model = if completion.model.is_empty() {
-                            manvi.model.as_str()
-                        } else {
-                            completion.model.as_str()
-                        };
-                        record_steward_cloud_usage(
-                            usage_repo,
-                            model,
-                            completion.input_tokens,
-                            completion.output_tokens,
-                        );
-                    }
-                }
-                (completion.text, true)
-            }
+            Ok(completion) => (completion.text, true),
             Err(err) => {
                 warnings.push(format!(
                     "Manvi completion did not produce a directive ({err}); sent deterministic directive."
@@ -5112,12 +5188,13 @@ mod tests {
         fn repo_common_dir(&self, path: &str) -> Option<String> {
             self.common_dirs.get(path).cloned()
         }
-        fn has_active_peers(&self, repo_root: &str) -> bool {
-            self.active_sessions_by_repo
+        fn has_active_peers(&self, repo_root: &str) -> Result<bool, String> {
+            Ok(self
+                .active_sessions_by_repo
                 .get(repo_root)
                 .copied()
                 .unwrap_or(2)
-                > 0
+                > 0)
         }
         fn manvi_complete(
             &self,
@@ -5134,9 +5211,13 @@ mod tests {
             };
             self.llm_reply.clone().map(|text| AssistCompletion {
                 text,
-                model,
-                input_tokens: self.llm_tokens.0,
-                output_tokens: self.llm_tokens.1,
+                usage: AssistUsage {
+                    model,
+                    input_tokens: self.llm_tokens.0,
+                    output_tokens: self.llm_tokens.1,
+                    cache_read_tokens: 0,
+                    cache_creation_tokens: 0,
+                },
             })
         }
         fn deliver_repo_directive(
@@ -8079,6 +8160,30 @@ Trailing note {done}."#;
         assert_eq!(*deps.llm_calls.borrow(), 0);
         assert_eq!(rec.messaged_repositories, 1);
         assert_eq!(*deps.clean_allow_cloud.borrow(), vec![false]);
+        {
+            let delivered = deps.delivered.borrow();
+            assert_eq!(delivered.len(), 1);
+            let free_disk = deps
+                .load
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.host.free_disk.value());
+            let expected = deterministic_directive(
+                Tier::Severe,
+                Some(Binding::LowDisk),
+                true,
+                free_disk,
+                0,
+                0,
+            );
+            assert!(!delivered[0].1.trim().is_empty());
+            assert_eq!(delivered[0].1, expected);
+        }
+        // Verify the live cleanup selection helper disables the cloud evaluator when
+        // `allow_cloud_llm == false` and enables it only for opt-in cloud mode.
+        assert!(cleanup_cloud_selection(false, &cloud_manvi()).is_none());
+        assert!(cleanup_cloud_selection(true, &cloud_manvi()).is_some());
+        assert!(cleanup_cloud_selection(true, &local_manvi()).is_none());
 
         // Cooldown is still respected on immediate repeat at the same tier/binding.
         deps.now_ms += 10_000;
@@ -8138,6 +8243,27 @@ Trailing note {done}."#;
         assert_eq!(
             crate::supervisor::lock_or_recover(&rt.inner).wake_requested,
             Some("critical_wake")
+        );
+
+        // A non-governing sensor outage also clears the episode marker so the next
+        // governable critical pulse wakes immediately.
+        {
+            let mut g = crate::supervisor::lock_or_recover(&rt.inner);
+            g.wake_requested = None;
+        }
+        let stale = make_load(
+            SensorState::StaleOld,
+            Tier::Severe,
+            Some(Binding::Swap),
+            false,
+        );
+        let stale_pulse = crate::sysload::pulse_of(&stale);
+        notify_pulse_on(&rt, &stale_pulse);
+        notify_pulse_on(&rt, &severe_pulse);
+        assert_eq!(
+            crate::supervisor::lock_or_recover(&rt.inner).wake_requested,
+            Some("critical_wake"),
+            "non-governing sensor interval must reset episode marker"
         );
     }
 
@@ -8201,6 +8327,34 @@ Trailing note {done}."#;
             .sessions
             .iter()
             .any(|row| row.session_id == "manvi-steward" && row.agent_kind == "manvi"));
+
+        // Billable cloud responses that later fail sanitization/truncation still record
+        // usage (including cached token counts) in the spend summary.
+        deps.llm_reply = Err(ModelCallError {
+            message: "Manvi returned an empty steward directive".into(),
+            credential_rejected: false,
+            usage: Some(AssistUsage {
+                model: "claude-haiku-4-5".into(),
+                input_tokens: 400,
+                output_tokens: 50,
+                cache_read_tokens: 300,
+                cache_creation_tokens: 100,
+            }),
+        });
+        deps.now_ms += 10_000;
+        let failed_rec = evaluate_tick_with(&rt, "scheduled", None, &deps);
+        assert!(!failed_rec.model_generated);
+        let summary_after = crate::insights::spend::spend_summary_in_dir(
+            &repo_str,
+            Some(cfg_dir.path()),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(summary_after.total_input_tokens, 1_600);
+        assert_eq!(summary_after.total_output_tokens, 230);
+        assert_eq!(summary_after.total_cache_read_tokens, 300);
+        assert_eq!(summary_after.total_cache_creation_tokens, 100);
     }
 
     #[test]
@@ -8271,6 +8425,7 @@ Trailing note {done}."#;
             Err(ModelCallError {
                 message: "E_PROVIDER_AUTH: anthropic: 401".into(),
                 credential_rejected: true,
+                usage: None,
             })
         });
         assert_eq!(
@@ -8361,6 +8516,7 @@ Trailing note {done}."#;
         deps.llm_reply = Err(ModelCallError {
             message: "E_PROVIDER_AUTH: assist completion unavailable: anthropic: 401".into(),
             credential_rejected: true,
+            usage: None,
         });
         deps.now_ms += 1_000;
         let refused = evaluate_tick_with(&rt, "scheduled", None, &deps);
