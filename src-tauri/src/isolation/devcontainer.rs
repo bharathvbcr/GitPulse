@@ -271,8 +271,20 @@ fn extract_mount_source(mount: &MountSpec) -> Option<(String, Option<String>)> {
                     }
                 }
             }
-            if source.is_none() && s.contains(':') {
-                if let Some((src, _)) = s.split_once(':') {
+            if source.is_none() {
+                let trimmed = s.trim();
+                let bytes = trimmed.as_bytes();
+                let search_from = if bytes.len() >= 3
+                    && bytes[0].is_ascii_alphabetic()
+                    && bytes[1] == b':'
+                    && (bytes[2] == b'\\' || bytes[2] == b'/')
+                {
+                    2
+                } else {
+                    0
+                };
+                if let Some(rel_colon) = trimmed[search_from..].find(':') {
+                    let src = &trimmed[..search_from + rel_colon];
                     source = Some(src.trim().to_owned());
                 }
             }
@@ -293,6 +305,49 @@ fn extract_mount_source(mount: &MountSpec) -> Option<(String, Option<String>)> {
     }
 }
 
+fn is_valid_sourceless_mount(vol_val: &str) -> bool {
+    let trimmed = vol_val.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.contains('=') {
+        if trimmed.contains(':') {
+            return false;
+        }
+        let mut is_sourceless_type = false;
+        let mut has_target = false;
+        let mut has_source = false;
+        for part in trimmed.split(',') {
+            let Some((k, v)) = part.split_once('=') else {
+                if part.trim().is_empty() {
+                    return false;
+                }
+                continue;
+            };
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            if val.is_empty() {
+                return false;
+            }
+            match key.as_str() {
+                "type" => {
+                    is_sourceless_type =
+                        val.eq_ignore_ascii_case("tmpfs") || val.eq_ignore_ascii_case("volume");
+                }
+                "target" | "dst" | "destination" => has_target = true,
+                "source" | "src" => has_source = true,
+                _ => {}
+            }
+        }
+        return is_sourceless_type && has_target && !has_source;
+    }
+    trimmed.starts_with('/')
+        && trimmed.len() > 1
+        && !trimmed.contains([':', ',', '\\'])
+        && !trimmed.chars().any(char::is_whitespace)
+        && !has_path_traversal(trimmed)
+}
+
 /// Checks a mount source for hard-blocked escapes (runtime sockets, protected credential
 /// paths, `..` traversal including `${localWorkspaceFolder}/../...`, host system dirs,
 /// `.git` admin dirs) and strict-mode out-of-workspace host bind mounts.
@@ -301,7 +356,7 @@ fn classify_mount_source(
     mount_type: Option<&str>,
     strict: bool,
 ) -> Option<(FindingSeverity, &'static str)> {
-    let lower = source.trim().to_ascii_lowercase();
+    let lower = source.trim().to_ascii_lowercase().replace('\\', "/");
     if lower.contains("docker.sock")
         || lower.contains("podman.sock")
         || lower.contains("containerd.sock")
@@ -383,14 +438,44 @@ fn audit_container_flags(
         let mut consumed_next = false;
         let flag_val = |prefixes: &[&str], idx: usize, consumed: &mut bool| -> Option<String> {
             for &p in prefixes {
-                if let Some(rest) = lower.strip_prefix(&format!("{p}=")) {
-                    let _ = rest;
+                if lower.starts_with(p) && lower.as_bytes().get(p.len()) == Some(&b'=') {
                     return Some(arg[p.len() + 1..].to_owned());
                 }
                 if lower == p {
                     if let Some(next) = args.get(idx + 1) {
                         *consumed = true;
                         return Some(next.clone());
+                    }
+                }
+                if p.len() == 2 && p.starts_with('-') && !p.starts_with("--") {
+                    if lower.starts_with(p) && arg.len() > p.len() {
+                        return Some(arg[p.len()..].to_owned());
+                    }
+                    // Recognize grouped short options such as `-itv/host:/ctr` or `-itv /host:/ctr`,
+                    // where every preceding short flag in the cluster is a Docker boolean flag.
+                    if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 2 {
+                        let target = p.as_bytes()[1];
+                        let bytes = arg.as_bytes();
+                        let mut pos = 1;
+                        while pos < bytes.len()
+                            && matches!(bytes[pos], b'd' | b'i' | b't' | b'P' | b'q')
+                        {
+                            pos += 1;
+                        }
+                        if pos > 1 && pos < bytes.len() && bytes[pos].to_ascii_lowercase() == target
+                        {
+                            let after = pos + 1;
+                            if after == bytes.len() {
+                                if let Some(next) = args.get(idx + 1) {
+                                    *consumed = true;
+                                    return Some(next.clone());
+                                }
+                            } else if bytes[after] == b'=' {
+                                return Some(arg[after + 1..].to_owned());
+                            } else {
+                                return Some(arg[after..].to_owned());
+                            }
+                        }
                     }
                 }
             }
@@ -511,15 +596,48 @@ fn audit_container_flags(
                         reason: reason.into(),
                     });
                 }
-            } else if strict {
+            } else if is_valid_sourceless_mount(&vol_val) {
+                findings.push(DevcontainerFinding {
+                    severity: if strict {
+                        FindingSeverity::Block
+                    } else {
+                        FindingSeverity::Warn
+                    },
+                    field: field.into(),
+                    value: vol_val,
+                    reason: "source-less container mount is outside the auto-admitted safe subset"
+                        .into(),
+                });
+            } else {
                 findings.push(DevcontainerFinding {
                     severity: FindingSeverity::Block,
                     field: field.into(),
                     value: vol_val,
-                    reason: "unparseable container mount flag blocked in strict mode".into(),
+                    reason: "unparseable container mount flag is blocked".into(),
                 });
             }
             i += if consumed_next { 2 } else { 1 };
+            continue;
+        }
+
+        let is_dangling_mount_flag = lower == "-v"
+            || lower == "--volume"
+            || lower == "--mount"
+            || (arg.starts_with('-')
+                && !arg.starts_with("--")
+                && arg.len() > 2
+                && arg.as_bytes()[1..arg.len() - 1]
+                    .iter()
+                    .all(|&b| matches!(b, b'd' | b'i' | b't' | b'P' | b'q'))
+                && arg.as_bytes()[arg.len() - 1].eq_ignore_ascii_case(&b'v'));
+        if is_dangling_mount_flag {
+            findings.push(DevcontainerFinding {
+                severity: FindingSeverity::Block,
+                field: field.into(),
+                value: arg.into(),
+                reason: "container mount flag missing value is blocked".into(),
+            });
+            i += 1;
             continue;
         }
 
@@ -859,6 +977,181 @@ mod tests {
                 .findings
                 .iter()
                 .any(|f| f.severity == FindingSeverity::Block));
+        }
+    }
+
+    #[test]
+    fn blocks_attached_short_volume_flags_in_non_strict_mode() {
+        let attached_mounts = [
+            "-v/var/run/docker.sock:/var/run/docker.sock",
+            "-v/:/host",
+            "-v~/.ssh:/root/.ssh",
+            "-v${localWorkspaceFolder}/../secrets:/secrets",
+        ];
+
+        for flag in attached_mounts {
+            for fixture in [
+                format!(r#"{{ "image": "ubuntu:24.04", "runArgs": ["{flag}"] }}"#),
+                format!(r#"{{ "image": "ubuntu:24.04", "build": {{ "options": ["{flag}"] }} }}"#),
+            ] {
+                let spec = parse_devcontainer_jsonc(&fixture).unwrap();
+                let audit = evaluate_devcontainer(&spec, false);
+                assert!(
+                    !audit.admitted,
+                    "attached short volume mount must be blocked in non-strict mode: {fixture}"
+                );
+                assert!(
+                    audit
+                        .findings
+                        .iter()
+                        .any(|f| f.severity == FindingSeverity::Block),
+                    "expected Block finding for {fixture}, got: {:?}",
+                    audit.findings
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fails_closed_on_unparseable_volume_flags_in_non_strict_mode() {
+        let fixtures = [
+            r#"{ "image": "ubuntu:24.04", "runArgs": ["-v", "unparseable-mount"] }"#,
+            r#"{ "image": "ubuntu:24.04", "runArgs": ["-vunparseable-mount"] }"#,
+            r#"{ "image": "ubuntu:24.04", "runArgs": ["--volume=unparseable-mount"] }"#,
+            r#"{ "image": "ubuntu:24.04", "runArgs": ["--mount=type=bind,target=/host"] }"#,
+            r#"{ "image": "ubuntu:24.04", "build": { "options": ["-v="] } }"#,
+        ];
+
+        for fixture in fixtures {
+            let spec = parse_devcontainer_jsonc(fixture).unwrap();
+            let audit = evaluate_devcontainer(&spec, false);
+            assert!(
+                !audit.admitted,
+                "unparseable mount flag must fail closed in non-strict mode: {fixture}"
+            );
+            assert!(
+                audit
+                    .findings
+                    .iter()
+                    .any(|f| f.severity == FindingSeverity::Block),
+                "expected Block finding for {fixture}, got: {:?}",
+                audit.findings
+            );
+        }
+    }
+
+    #[test]
+    fn attached_short_flag_preserves_casing_and_does_not_match_long_flags() {
+        let spec = parse_devcontainer_jsonc(
+            r#"{ "image": "ubuntu:24.04", "runArgs": ["-v/Users/Alice/.ssh:/root/.ssh"] }"#,
+        )
+        .unwrap();
+        let audit = evaluate_devcontainer(&spec, false);
+        assert!(!audit.admitted);
+        assert!(audit.findings.iter().any(|f| {
+            f.severity == FindingSeverity::Block && f.value == "/Users/Alice/.ssh:/root/.ssh"
+        }));
+
+        // Long flags starting with "--" must not be misparsed as attached "-v" short flags.
+        let verbose_spec =
+            parse_devcontainer_jsonc(r#"{ "image": "ubuntu:24.04", "runArgs": ["--verbose"] }"#)
+                .unwrap();
+        let verbose_audit = evaluate_devcontainer(&verbose_spec, false);
+        assert!(verbose_audit.admitted);
+        assert!(verbose_audit
+            .findings
+            .iter()
+            .all(|f| f.severity == FindingSeverity::Warn));
+
+        // Safe attached workspace mount remains admitted.
+        let safe_spec = parse_devcontainer_jsonc(
+            r#"{ "image": "ubuntu:24.04", "runArgs": ["-v${localWorkspaceFolder}:/workspace"] }"#,
+        )
+        .unwrap();
+        let safe_audit = evaluate_devcontainer(&safe_spec, true);
+        assert!(safe_audit.admitted, "findings: {:?}", safe_audit.findings);
+    }
+
+    #[test]
+    fn audit_devcontainer_in_repo_blocks_attached_short_volume_in_non_strict_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let devcontainer_dir = dir.path().join(".devcontainer");
+        std::fs::create_dir_all(&devcontainer_dir).unwrap();
+        std::fs::write(
+            devcontainer_dir.join("devcontainer.json"),
+            r#"{"image":"ubuntu:24.04","runArgs":["-v/var/run/docker.sock:/var/run/docker.sock"]}"#,
+        )
+        .unwrap();
+
+        let audit = audit_devcontainer_in_repo(dir.path(), false).unwrap();
+        assert!(audit.found);
+        assert!(!audit.admitted);
+        assert!(audit
+            .findings
+            .iter()
+            .any(|f| f.severity == FindingSeverity::Block));
+    }
+
+    #[test]
+    fn blocks_grouped_short_volume_flags_and_windows_drive_letter_credential_mounts() {
+        let fixtures = [
+            r#"{ "image": "ubuntu:24.04", "runArgs": ["-itv/var/run/docker.sock:/var/run/docker.sock"] }"#,
+            r#"{ "image": "ubuntu:24.04", "runArgs": ["-itv", "/var/run/docker.sock:/var/run/docker.sock"] }"#,
+            r#"{ "image": "ubuntu:24.04", "runArgs": ["-iv=/:/host"] }"#,
+            r#"{ "image": "ubuntu:24.04", "build": { "options": ["-qv~/.ssh:/root/.ssh"] } }"#,
+            r#"{ "image": "ubuntu:24.04", "runArgs": ["-vC:\\Users\\alice\\.ssh:/root/.ssh"] }"#,
+            r#"{ "image": "ubuntu:24.04", "runArgs": ["-vC:/Users/alice/.ssh:/root/.ssh"] }"#,
+            r#"{ "image": "ubuntu:24.04", "runArgs": ["-v"] }"#,
+            r#"{ "image": "ubuntu:24.04", "runArgs": ["--volume"] }"#,
+            r#"{ "image": "ubuntu:24.04", "runArgs": ["--mount"] }"#,
+            r#"{ "image": "ubuntu:24.04", "runArgs": ["-itv"] }"#,
+        ];
+
+        for fixture in fixtures {
+            let spec = parse_devcontainer_jsonc(fixture).unwrap();
+            let audit = evaluate_devcontainer(&spec, false);
+            assert!(
+                !audit.admitted,
+                "fixture must be hard-blocked in non-strict mode: {fixture}"
+            );
+            assert!(
+                audit
+                    .findings
+                    .iter()
+                    .any(|f| f.severity == FindingSeverity::Block),
+                "expected Block finding for {fixture}, got: {:?}",
+                audit.findings
+            );
+        }
+    }
+
+    #[test]
+    fn warns_without_blocking_valid_sourceless_mounts_in_non_strict_mode() {
+        let fixtures = [
+            r#"{ "image": "ubuntu:24.04", "runArgs": ["--mount=type=tmpfs,target=/tmp"] }"#,
+            r#"{ "image": "ubuntu:24.04", "runArgs": ["--mount", "type=volume,target=/cache"] }"#,
+            r#"{ "image": "ubuntu:24.04", "runArgs": ["-v", "/data"] }"#,
+            r#"{ "image": "ubuntu:24.04", "runArgs": ["-v/data"] }"#,
+        ];
+
+        for fixture in fixtures {
+            let spec = parse_devcontainer_jsonc(fixture).unwrap();
+            let non_strict = evaluate_devcontainer(&spec, false);
+            assert!(
+                non_strict.admitted,
+                "valid source-less mount should warn rather than block in non-strict mode: {fixture}, findings: {:?}",
+                non_strict.findings
+            );
+            assert!(non_strict
+                .findings
+                .iter()
+                .all(|f| f.severity == FindingSeverity::Warn));
+
+            let strict = evaluate_devcontainer(&spec, true);
+            assert!(
+                !strict.admitted,
+                "source-less mount should still be blocked in strict mode: {fixture}"
+            );
         }
     }
 }
