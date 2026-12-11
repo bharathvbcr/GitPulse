@@ -982,17 +982,15 @@ pub fn run_relay_with_trust_anchor(
                                 Ok(bytes) => {
                                     log::debug!(
                                         target: "wayloded",
-                                        "authorized pty.input ({} bytes) for session '{}' from '{}'",
+                                        "authorized pty.input ({} bytes) from '{}'",
                                         bytes.len(),
-                                        session_key,
                                         from_device
                                     );
                                 }
                                 Err(denial) => {
                                     log::warn!(
                                         target: "wayloded",
-                                        "refused pty.input for session '{}' from '{}': {denial}",
-                                        session_key,
+                                        "refused pty.input from '{}': {denial}",
                                         from_device
                                     );
                                 }

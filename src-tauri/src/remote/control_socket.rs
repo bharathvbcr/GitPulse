@@ -177,7 +177,7 @@ impl RelayControlServer {
                             if peer != Some(expected_uid) {
                                 log::warn!(
                                     target: "wayloded",
-                                    "refused relay control socket connection from uid {peer:?}"
+                                    "refused relay control socket connection from unauthorized peer"
                                 );
                                 continue;
                             }
