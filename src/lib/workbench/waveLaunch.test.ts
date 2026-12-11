@@ -1108,16 +1108,16 @@ describe("DAG readiness ordering", () => {
       register: async (group, maxBudgetUsd) => {
         registered.push({ group, maxBudgetUsd });
       },
-      status: async () => ({ spentUsd: exhausted ? 5.2 : 1.0, limitUsd: 5.0, exhausted }),
+      status: async () => ({ spentUsd: exhausted ? 5.2 : 1.0, maxBudgetUsd: 5.0, exhausted }),
       release: async () => {},
     };
     const origLaunch = w.deps.launch;
-    w.deps.launch = async (taskId, opts) => {
+    w.deps.launch = async (taskId, opts, signal) => {
       if (taskId === "b") {
         exhausted = true;
-        throw new Error("E_BUDGET_EXCEEDED: wave pool exhausted");
+        throw Object.assign(new Error("wave pool exhausted"), { code: "E_BUDGET_EXCEEDED" });
       }
-      return origLaunch(taskId, opts);
+      return origLaunch(taskId, opts, signal);
     };
 
     const done = await (

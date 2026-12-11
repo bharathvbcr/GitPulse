@@ -398,10 +398,10 @@ async function drive(start: WaveRecord, deps: WaveDeps, fresh: boolean): Promise
   const budgetGroupId = (): string | undefined =>
     record.maxBudgetUsd && record.maxBudgetUsd > 0 ? (record.budgetGroup || `wave-${record.id}`) : record.budgetGroup;
 
+  /** Matched on the host's typed `code`, never on wording. */
   const isBudgetExceeded = (cause: unknown): boolean => {
     const code = cause !== null && typeof cause === "object" ? (cause as { code?: unknown }).code : null;
-    if (code === "E_BUDGET_EXCEEDED") return true;
-    return message(cause).includes("E_BUDGET_EXCEEDED");
+    return code === "E_BUDGET_EXCEEDED";
   };
 
   let budgetRegistered = false;
