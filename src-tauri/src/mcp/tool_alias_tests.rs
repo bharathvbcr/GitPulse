@@ -2,7 +2,7 @@
 //! while the product transitions from GitPulse to Waylode. These tests hold the
 //! alias to the same path as the listed name: same schema, same refusals, same
 //! answer, nothing legacy listed by default, opt-in `WAYLODE_MCP_EXPOSE_LEGACY=1`
-//! listing all 74 legacy aliases alongside the 86 canonical tools, and
+//! listing all 69 legacy aliases alongside the 81 canonical tools, and
 //! `WAYLODE_MCP_NO_DEVMAP=1` suppressing the 12 embedded `devmap_*` tools.
 
 use super::*;
@@ -65,18 +65,18 @@ fn every_listed_tool_has_its_alias_and_none_is_listed_by_default() {
         .remove(LEGACY_NO_DEVMAP_ENV);
 
     let names = listed();
-    let expected_canonical = 74 + devmap_parity::TOOL_NAMES.len();
+    let expected_canonical = 69 + devmap_parity::TOOL_NAMES.len();
     assert_eq!(
         names.len(),
         expected_canonical,
-        "expected 74 waylode_* + {} devmap_*",
+        "expected 69 waylode_* + {} devmap_*",
         devmap_parity::TOOL_NAMES.len()
     );
     let own: Vec<&String> = names
         .iter()
         .filter(|n| n.starts_with(TOOL_PREFIX))
         .collect();
-    assert_eq!(own.len(), 74, "expected 74 waylode_* tools");
+    assert_eq!(own.len(), 69, "expected 69 waylode_* tools");
     for name in &names {
         assert!(
             !name.starts_with(TOOL_ALIAS_PREFIX),
@@ -90,7 +90,7 @@ fn every_listed_tool_has_its_alias_and_none_is_listed_by_default() {
 }
 
 #[test]
-fn expose_legacy_lists_all_74_deprecated_aliases_beside_canonical_86() {
+fn expose_legacy_lists_all_69_deprecated_aliases_beside_canonical_81() {
     let serial = crate::test_support::env::env_serial();
     let guard = crate::test_support::env::bind_env(&serial)
         .remove(NO_DEVMAP_ENV)
@@ -98,11 +98,11 @@ fn expose_legacy_lists_all_74_deprecated_aliases_beside_canonical_86() {
     let _on = guard.set(EXPOSE_LEGACY_ENV, "1");
 
     let names = listed();
-    let expected_canonical = 74 + devmap_parity::TOOL_NAMES.len();
+    let expected_canonical = 69 + devmap_parity::TOOL_NAMES.len();
     assert_eq!(
         names.len(),
-        expected_canonical + 74,
-        "expected {expected_canonical} canonical + 74 legacy tools"
+        expected_canonical + 69,
+        "expected {expected_canonical} canonical + 69 legacy tools"
     );
     assert!(names.contains(&"waylode_insights".to_string()));
     assert!(names.contains(&"gitpulse_insights".to_string()));
@@ -131,16 +131,30 @@ fn no_devmap_env_suppresses_embedded_devmap_tools() {
     let names = listed();
     assert_eq!(
         names.len(),
-        74,
-        "expected 74 waylode_* tools with NO_DEVMAP=1"
+        69,
+        "expected 69 waylode_* tools with NO_DEVMAP=1"
     );
     assert!(names.iter().all(|n| !n.starts_with("devmap_")));
+    for removed in [
+        "waylode_codeintel_search",
+        "waylode_codeintel_impact",
+        "waylode_codeintel_dependencies",
+        "waylode_codeintel_trace",
+        "waylode_codeintel_dead_symbols",
+    ] {
+        assert!(
+            !names.iter().any(|n| n == removed),
+            "{removed} must not be listed with NO_DEVMAP=1"
+        );
+    }
+    assert!(names.contains(&"waylode_codeintel_suspects".to_string()));
+    assert!(names.contains(&"waylode_codeintel_blast".to_string()));
     assert!(names.contains(&"waylode_insights".to_string()));
     assert!(names.contains(&"waylode_host_load".to_string()));
 }
 
 #[test]
-fn no_devmap_and_expose_legacy_combined_lists_148_tools() {
+fn no_devmap_and_expose_legacy_combined_lists_138_tools() {
     let serial = crate::test_support::env::env_serial();
     let _guard = crate::test_support::env::bind_env(&serial)
         .set(NO_DEVMAP_ENV, "1")
@@ -149,8 +163,8 @@ fn no_devmap_and_expose_legacy_combined_lists_148_tools() {
     let names = listed();
     assert_eq!(
         names.len(),
-        148,
-        "expected 74 canonical waylode_* + 74 legacy gitpulse_* tools"
+        138,
+        "expected 69 canonical waylode_* + 69 legacy gitpulse_* tools"
     );
     assert!(names.iter().all(|n| !n.starts_with("devmap_")));
 }
@@ -220,4 +234,76 @@ fn an_unknown_alias_is_a_protocol_error_that_names_what_was_sent() {
     assert_eq!(got["error"]["code"], -32602, "{got}");
     let message = got["error"]["message"].as_str().unwrap_or_default();
     assert!(message.contains("gitpulse_no_such_tool"), "{message}");
+}
+
+#[test]
+fn removed_codeintel_tools_and_legacy_aliases_return_migration_errors() {
+    let cases = [
+        ("waylode_codeintel_search", "devmap_search", None),
+        ("gitpulse_codeintel_search", "devmap_search", None),
+        ("waylode_codeintel_impact", "devmap_impact", None),
+        ("gitpulse_codeintel_impact", "devmap_impact", None),
+        (
+            "waylode_codeintel_dependencies",
+            "devmap_dependencies",
+            Some(("file_path", "target")),
+        ),
+        (
+            "gitpulse_codeintel_dependencies",
+            "devmap_dependencies",
+            Some(("file_path", "target")),
+        ),
+        ("waylode_codeintel_trace", "devmap_trace", None),
+        ("gitpulse_codeintel_trace", "devmap_trace", None),
+        (
+            "waylode_codeintel_dead_symbols",
+            "devmap_dead_symbols",
+            None,
+        ),
+        (
+            "gitpulse_codeintel_dead_symbols",
+            "devmap_dead_symbols",
+            None,
+        ),
+    ];
+
+    for (removed, replacement, param_rename) in cases {
+        let got = answer(removed, json!({}));
+        assert_eq!(
+            got["result"]["isError"], true,
+            "{removed} should return an in-band migration error: {got}"
+        );
+        let text = got["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            text.contains(removed),
+            "{removed}: error should name the called tool: {text}"
+        );
+        assert!(
+            text.contains(replacement),
+            "{removed}: error should name {replacement}: {text}"
+        );
+        if let Some((old_param, new_param)) = param_rename {
+            assert!(
+                text.contains(old_param) && text.contains(new_param),
+                "{removed}: error should explain parameter rename {old_param} -> {new_param}: {text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn discover_instructions_advertise_81_canonical_tools_and_remaining_codeintel_surface() {
+    let discovered = discover_result(true);
+    let instructions = discovered["instructions"].as_str().unwrap_or_default();
+    assert!(
+        instructions.contains("81 canonical tools by default: 69 waylode_* + 12 devmap_*"),
+        "{instructions}"
+    );
+    assert!(
+        instructions.contains("waylode_codeintel_suspects")
+            && instructions.contains("waylode_codeintel_blast"),
+        "{instructions}"
+    );
 }

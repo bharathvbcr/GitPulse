@@ -184,7 +184,7 @@ fn main() {
     // capability work added, and it has to stay invisible next to a git spawn.
     let trace = mcp::tools()
         .into_iter()
-        .find(|t| t["name"] == "gitpulse_codeintel_trace")
+        .find(|t| t["name"] == "devmap_trace")
         .expect("tool");
     let schema = trace["inputSchema"].clone();
     let good = json!({ "repo_path": "/tmp/x", "from": "a", "to": "b", "budget": 2000 });
