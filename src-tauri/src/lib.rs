@@ -113,6 +113,7 @@ pub mod trust_cli;
 pub mod updates;
 pub mod watcher;
 pub(crate) mod win_private;
+pub mod window_state;
 pub mod workbench;
 pub mod workspace;
 pub mod workspace_registry;
@@ -376,6 +377,7 @@ pub fn run() {
             // opens the migrated `terminal-sessions.v1.jsonl` rather than
             // caching an empty ledger from before migration.
             app.manage(crate::terminal::TerminalSessions::from_settings());
+            app.manage(crate::window_state::WindowStateHub::load_default());
             // This launch owns the app now: read how the last one ended, then
             // mark this one as running (cleared by `teardown::run`).
             logging::crash::begin_session();
@@ -1146,6 +1148,14 @@ pub fn run() {
             desktop::awake::commands::cmd_awake_hotspot_secret_save,
             desktop::awake::commands::cmd_awake_hotspot_secret_delete,
             desktop::awake::commands::cmd_awake_running_apps,
+            window_state::cmd_sync_snapshot,
+            window_state::cmd_sync_migrate_legacy,
+            window_state::cmd_sync_set_theme,
+            window_state::cmd_sync_set_keymap,
+            window_state::cmd_sync_update_workspace,
+            window_state::cmd_sync_terminal_slot,
+            window_state::cmd_sync_set_editor_drafts,
+            window_state::cmd_sync_set_mavi_state,
         ])
         .build(context())
         .expect("error while building Waylode")

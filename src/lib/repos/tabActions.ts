@@ -15,9 +15,15 @@ import { identityKey, sameRepo, type PathIdentityOptions } from "./paths";
 import {
   emptyWorkspace,
   loadPersistedWorkspace,
+  sanitizePersistedWorkspace,
   type StorageLike,
   type ViewTab,
 } from "./persist";
+import {
+  hydrateWindowStateHub,
+  isWindowStateHubActive,
+  latestHubSnapshot,
+} from "../sync/windowStateHub";
 import {
   createSession,
   project,
@@ -968,7 +974,19 @@ export function createTabActions(deps: TabActionsDeps) {
       statusPoller.stop();
       const resumePersist = deps.suspendPersist();
       try {
-        const persisted = loadPersistedWorkspace(storage, options);
+        let persisted = loadPersistedWorkspace(storage, options);
+        if (isWindowStateHubActive()) {
+          const snapshot = latestHubSnapshot() ?? (await hydrateWindowStateHub());
+          const hubWorkspace = snapshot?.workspace
+            ? sanitizePersistedWorkspace(snapshot.workspace, options)
+            : null;
+          if (hubWorkspace) {
+            persisted = {
+              ...hubWorkspace,
+              epoch: Math.max(hubWorkspace.epoch ?? 0, snapshot?.workspaceEpoch ?? 0),
+            };
+          }
+        }
         deps.resetLoadedWorkspace(persisted.epoch ?? 0);
         deps.replaceWorkspace({
           ...emptyWorkspace(),

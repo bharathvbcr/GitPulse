@@ -32,10 +32,19 @@ import {
 } from "../repos/paths";
 import {
   browserStorage,
+  sanitizePersistedWorkspace,
   savePersistedWorkspace,
   workspaceToPersisted,
+  type PersistedWorkspace,
   type ViewTab,
 } from "../repos/persist";
+import {
+  currentWindowLabel,
+  isWindowStateHubActive,
+  onWindowStateDelta,
+  onWindowStateHydrate,
+  syncUpdateWorkspace,
+} from "../sync/windowStateHub";
 import { emptyWorkspace, MAX_OPEN_TABS, type WorkspaceTabs } from "../repos/tabModel";
 import * as workspaceSync from "../codeintel/workspaceSync";
 import { autoInit } from "../codeintel/autoInit";
@@ -190,6 +199,7 @@ const PERSIST_DEBOUNCE_MS = 300;
 
 export function createRepoStore(deps: RepoStoreDeps = {}) {
   const invokeFn = deps.invoke ?? (invoke as InvokeFn);
+  const useHub = deps.storage === undefined;
   const storage = deps.storage === undefined ? browserStorage() : deps.storage;
   const options: PathIdentityOptions = {
     caseInsensitive: deps.caseInsensitive ?? isCaseInsensitiveFs(),
@@ -256,6 +266,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
   let lastLiveScopeKey: string | null = null;
   let persistTimer: ReturnType<typeof setTimeout> | null = null;
   let workspaceEpoch = 0;
+  let dirtyEpoch = false;
   let droppedPaths: string[] = [];
   let persistSuspended = 0;
 
@@ -329,6 +340,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
 
   function commitEdit(closed: readonly string[] = []) {
     workspaceEpoch += 1;
+    dirtyEpoch = true;
     for (const path of closed) {
       if (path && !droppedPaths.includes(path)) droppedPaths.push(path);
     }
@@ -354,7 +366,17 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     const payload = JSON.stringify({ data, recents, dropped: droppedPaths });
     if (!force && payload === lastPersistedPayload) return;
     const closed = droppedPaths.slice();
-    if (!savePersistedWorkspace(storage, data, closed, options)) {
+    const bumpEpoch = dirtyEpoch;
+    dirtyEpoch = false;
+    if (useHub && isWindowStateHubActive()) {
+      lastPersistedPayload = payload;
+      droppedPaths = [];
+      void syncUpdateWorkspace(data, bumpEpoch).then((delta) => {
+        if (delta && typeof delta.workspaceEpoch === "number" && delta.workspaceEpoch > workspaceEpoch) {
+          workspaceEpoch = delta.workspaceEpoch;
+        }
+      });
+    } else if (!savePersistedWorkspace(storage, data, closed, options)) {
       lastPersistedPayload = null;
       if (typeof setTimeout !== "undefined" && persistTimer === null) {
         persistTimer = setTimeout(() => flushPersist(), PERSIST_DEBOUNCE_MS);
@@ -656,12 +678,93 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     },
     resetLoadedWorkspace: (epoch) => {
       workspaceEpoch = epoch;
+      dirtyEpoch = false;
       droppedPaths = [];
     },
     getOpenEpoch: () => openEpoch,
     bumpOpenEpoch: () => ++openEpoch,
     setError,
   });
+
+  function applyRemoteWorkspace(raw: unknown, remoteEpoch: number) {
+    const persisted: PersistedWorkspace | null = sanitizePersistedWorkspace(raw, options);
+    if (!persisted) return;
+    const nextEpoch = Math.max(remoteEpoch, persisted.epoch ?? 0);
+    if (nextEpoch < workspaceEpoch) return;
+
+    persistSuspended += 1;
+    try {
+      workspaceEpoch = nextEpoch;
+      dirtyEpoch = false;
+      const incomingByPath = new Map(
+        persisted.tabs.map((tab) => [tab.path, tab] as const),
+      );
+      const nextTabs = internal.workspace.tabs
+        .filter((tab) => persisted.tabs.some((incoming) => sameRepo(incoming.path, tab.path, options)))
+        .map((tab) => {
+          const incoming = persisted.tabs.find((item) => sameRepo(item.path, tab.path, options));
+          if (!incoming) return tab;
+          return {
+            ...tab,
+            pinned: Boolean(incoming.pinned),
+            group: incoming.group ?? null,
+            ...(incoming.color ? { color: incoming.color } : {}),
+          };
+        });
+      const existingTabsByPath = nextTabs.map((t) => t.path);
+      const addedTabs = persisted.tabs.filter(
+        (incoming) => !existingTabsByPath.some((path) => sameRepo(path, incoming.path, options)),
+      );
+      const activeMatch = persisted.activePath
+        ? nextTabs.find((tab) => sameRepo(tab.path, persisted.activePath!, options))
+        : undefined;
+
+      replaceWorkspace({
+        ...internal.workspace,
+        tabs: nextTabs,
+        activeId: activeMatch?.id ?? (nextTabs.some((t) => t.id === internal.workspace.activeId) ? internal.workspace.activeId : (nextTabs[0]?.id ?? null)),
+        recents: persisted.recents,
+        lastClosed: persisted.lastClosed,
+        collapsedGroups: persisted.collapsedGroups ?? [],
+        groupColors: persisted.groupColors ?? {},
+      });
+      publish();
+
+      // Open any tabs added by another window without advancing epoch or echoing back.
+      for (const tab of addedTabs) {
+        if (!incomingByPath.has(tab.path)) continue;
+        void tabActions.openRepo(tab.path, {
+          allowBroken: true,
+          deferTrust: true,
+          keepEpoch: true,
+          activate: Boolean(persisted.activePath && sameRepo(tab.path, persisted.activePath, options)),
+          skipHydrate: true,
+          pinned: tab.pinned,
+          group: tab.group ?? null,
+          ...(tab.color ? { color: tab.color } : {}),
+        });
+      }
+    } finally {
+      persistSuspended -= 1;
+    }
+  }
+
+  if (useHub) {
+    onWindowStateHydrate((snapshot) => {
+      if (snapshot.workspace !== undefined && snapshot.workspace !== null) {
+        applyRemoteWorkspace(snapshot.workspace, snapshot.workspaceEpoch ?? 0);
+      }
+    });
+    onWindowStateDelta((delta) => {
+      if (
+        delta.workspace !== undefined &&
+        delta.workspace !== null &&
+        delta.originWindow !== currentWindowLabel()
+      ) {
+        applyRemoteWorkspace(delta.workspace, delta.workspaceEpoch ?? 0);
+      }
+    });
+  }
 
   const viewNav = createViewNavigation({
     invoke: invokeFn,

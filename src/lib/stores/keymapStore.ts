@@ -1,5 +1,11 @@
 import { get, writable } from "svelte/store";
 import { isMacOS, type HostOS } from "../platform";
+import {
+  isWindowStateHubActive,
+  onWindowStateDelta,
+  onWindowStateHydrate,
+  syncSetKeymap,
+} from "../sync/windowStateHub";
 
 export type OptionAsAlt = "auto" | "left" | "right";
 export type KeyScope = "global" | "terminal" | "tasks" | "diff" | `view:${string}`;
@@ -548,9 +554,48 @@ function createKeymapStore() {
 
   function publish(next: KeymapState, save = false) {
     state = next;
-    if (save) persistState(next);
+    if (save) {
+      if (isWindowStateHubActive()) {
+        void syncSetKeymap({
+          keys: next.keys,
+          preset: next.preset,
+          leaderKey: next.leaderKey,
+        });
+      } else {
+        persistState(next);
+      }
+    }
     set(next);
   }
+
+  function applyRemoteKeymap(raw: unknown) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
+    const parsed = raw as Record<string, unknown>;
+    const preset: KeymapPresetId = parsed.preset === "vim-triage" ? "vim-triage" : "default";
+    const leaderKey = typeof parsed.leaderKey === "string" ? parsed.leaderKey.trim() : "Ctrl+Space";
+    const keys = parsed.keys ? sanitizeUserKeysConfig(parsed.keys) : cloneDefaultKeys(preset);
+    publish(
+      {
+        ...state,
+        keys,
+        preset,
+        leaderKey,
+        revision: state.revision + 1,
+      },
+      false,
+    );
+  }
+
+  onWindowStateHydrate((snapshot) => {
+    if (snapshot.keymap !== undefined && snapshot.keymap !== null) {
+      applyRemoteKeymap(snapshot.keymap);
+    }
+  });
+  onWindowStateDelta((delta) => {
+    if (delta.keymap !== undefined && delta.keymap !== null) {
+      applyRemoteKeymap(delta.keymap);
+    }
+  });
 
   function clearLeaderTimer() {
     if (leaderTimer !== null) {

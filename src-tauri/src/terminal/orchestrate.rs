@@ -390,17 +390,15 @@ impl<R: tauri::Runtime> AppOrchestrateUiSink<R> {
 #[cfg(feature = "gui")]
 impl<R: tauri::Runtime> OrchestrateUiSink for AppOrchestrateUiSink<R> {
     fn child_spawned(&self, payload: TerminalChildSpawnedPayload) {
-        if let Err(error) =
-            crate::desktop::deliver_to_main(&self.app, CHILD_SPAWNED_EVENT, payload, false)
-        {
+        use tauri::Emitter as _;
+        if let Err(error) = self.app.emit(CHILD_SPAWNED_EVENT, payload) {
             log::warn!(target: "terminal", "could not announce spawned child terminal: {error}");
         }
     }
 
     fn child_closed(&self, payload: TerminalChildClosedPayload) {
-        if let Err(error) =
-            crate::desktop::deliver_to_main(&self.app, CHILD_CLOSED_EVENT, payload, false)
-        {
+        use tauri::Emitter as _;
+        if let Err(error) = self.app.emit(CHILD_CLOSED_EVENT, payload) {
             log::warn!(target: "terminal", "could not announce closed child terminal: {error}");
         }
     }

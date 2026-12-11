@@ -4,6 +4,15 @@ import { identityKey, isCaseInsensitiveFs, type PathIdentityOptions } from "../r
 import { cleanTabName, type LauncherKind } from "./tabs";
 import type { KillOrigin } from "./killOrigin";
 import type { EffectiveIsolation } from "../isolation/types";
+import { invoke } from "../ipc/invoke";
+import {
+  currentWindowLabel,
+  isWindowStateHubActive,
+  onWindowStateDelta,
+  onWindowStateHydrate,
+  syncTerminalSlot,
+  type TerminalSessionWire,
+} from "../sync/windowStateHub";
 
 export interface TerminalSessionRecord {
   key: string;
@@ -220,17 +229,135 @@ export class SessionCapacityError extends Error {
   }
 }
 
+function toWireRecord(record: TerminalSessionRecord): TerminalSessionWire {
+  return {
+    key: record.key,
+    windowLabel: currentWindowLabel(),
+    repoPath: record.repoPath,
+    ...(record.checkout ? { checkout: record.checkout } : {}),
+    ...(record.family ? { family: record.family } : {}),
+    label: record.label,
+    ...(record.launcher ? { launcher: record.launcher } : {}),
+    status: record.status,
+    ...(record.sessionId ? { sessionId: record.sessionId } : {}),
+    ...(record.title ? { title: record.title } : {}),
+    ...(record.parentSessionId ? { parentSessionId: record.parentSessionId } : {}),
+    ...(record.childAlias ? { childAlias: record.childAlias } : {}),
+    ...(record.isActive !== undefined ? { isActive: record.isActive } : {}),
+    ...(record.splitSlot !== undefined ? { splitSlot: record.splitSlot } : {}),
+    ...(record.attention !== undefined ? { attention: record.attention } : {}),
+    ...(record.isolation ? { isolation: record.isolation } : {}),
+    ...(record.taskRunId ? { taskRunId: record.taskRunId } : {}),
+    ...(record.continuesRunId ? { continuesRunId: record.continuesRunId } : {}),
+  };
+}
+
+function fromWireRecord(wire: TerminalSessionWire): TerminalSessionRecord {
+  return {
+    key: wire.key,
+    repoPath: wire.repoPath,
+    ...(wire.checkout ? { checkout: wire.checkout } : {}),
+    ...(wire.family ? { family: wire.family } : {}),
+    label: wire.label,
+    ...(wire.launcher ? { launcher: wire.launcher as LauncherKind } : {}),
+    status: wire.status,
+    ...(wire.sessionId ? { sessionId: wire.sessionId } : {}),
+    ...(wire.title ? { title: wire.title } : {}),
+    ...(wire.parentSessionId ? { parentSessionId: wire.parentSessionId } : {}),
+    ...(wire.childAlias ? { childAlias: wire.childAlias } : {}),
+    ...(wire.isActive !== undefined ? { isActive: wire.isActive } : {}),
+    ...(wire.splitSlot !== undefined ? { splitSlot: wire.splitSlot } : {}),
+    ...(wire.attention !== undefined ? { attention: wire.attention } : {}),
+    ...(wire.isolation ? { isolation: wire.isolation } : {}),
+    ...(wire.taskRunId ? { taskRunId: wire.taskRunId } : {}),
+    ...(wire.continuesRunId ? { continuesRunId: wire.continuesRunId } : {}),
+    close: async (origin?: KillOrigin) => {
+      if (wire.sessionId) {
+        await invoke("cmd_terminal_kill", {
+          sessionId: wire.sessionId,
+          ...(origin ? { origin } : {}),
+        }).catch(() => {});
+      }
+      if (isWindowStateHubActive()) {
+        await syncTerminalSlot({ kind: "release", key: wire.key }).catch(() => {});
+      }
+    },
+  };
+}
+
 /** Capacity belongs to the app, including starts and closes still in flight. */
-export function createSessionRegistry() {
+export function createSessionRegistry(options: { syncWithHub?: boolean } = {}) {
+  const syncWithHub = options.syncWithHub === true;
   const records = new Map<string, TerminalSessionRecord>();
+  const remoteRecords = new Map<string, TerminalSessionRecord>();
   const store = writable<TerminalSessionRecord[]>([]);
-  const publish = () => store.set([...records.values()]);
+  const publish = () => {
+    const merged = new Map<string, TerminalSessionRecord>();
+    for (const [key, rec] of remoteRecords) {
+      merged.set(key, rec);
+    }
+    for (const [key, rec] of records) {
+      merged.set(key, rec);
+    }
+    store.set([...merged.values()]);
+  };
+
+  const applyHubSessions = (entries: readonly TerminalSessionWire[]) => {
+    remoteRecords.clear();
+    for (const entry of entries) {
+      if (!records.has(entry.key)) {
+        remoteRecords.set(entry.key, fromWireRecord(entry));
+      }
+    }
+    publish();
+  };
+
+  if (syncWithHub) {
+    onWindowStateHydrate((snapshot) => {
+      applyHubSessions(snapshot.terminalSessions ?? []);
+    });
+    onWindowStateDelta((delta) => {
+      if (delta.terminalSessions !== undefined) {
+        applyHubSessions(delta.terminalSessions);
+      }
+    });
+  }
+
   return {
     subscribe: store.subscribe,
     reserve(record: TerminalSessionRecord) {
       if (records.has(record.key)) throw new Error("This terminal already owns a session slot");
       const limit = currentSessionLimit();
-      if (records.size >= limit) throw new SessionCapacityError(limit);
+      const total = records.size + remoteRecords.size;
+      if (total >= limit) throw new SessionCapacityError(limit);
+      const slot = admit(record);
+      if (syncWithHub && isWindowStateHubActive()) {
+        void syncTerminalSlot({ kind: "reserve", record: toWireRecord(record) }).catch(() => {});
+      }
+      return slot;
+    },
+    /**
+     * Atomically reserves a terminal slot through Rust's `WindowStateHub` when
+     * running in Tauri, ensuring concurrent multi-window reservations never
+     * exceed the global limit. Falls back to synchronous `reserve()` outside Tauri.
+     */
+    async reserveAsync(record: TerminalSessionRecord) {
+      if (!syncWithHub || !isWindowStateHubActive()) {
+        return this.reserve(record);
+      }
+      if (records.has(record.key)) throw new Error("This terminal already owns a session slot");
+      const response = await syncTerminalSlot({
+        kind: "reserve",
+        record: toWireRecord(record),
+      });
+      if (response) {
+        if (response.status === "capacityExceeded") {
+          throw new SessionCapacityError(response.limit);
+        }
+        if (response.status === "alreadyReserved") {
+          throw new Error("This terminal already owns a session slot");
+        }
+      }
       return admit(record);
     },
     /**
@@ -243,10 +370,15 @@ export function createSessionRegistry() {
      */
     adopt(record: TerminalSessionRecord) {
       if (records.has(record.key)) throw new Error("This terminal already owns a session slot");
-      return admit(record);
+      const slot = admit(record);
+      if (syncWithHub && isWindowStateHubActive()) {
+        void syncTerminalSlot({ kind: "adopt", record: toWireRecord(record) }).catch(() => {});
+      }
+      return slot;
     },
   };
   function admit(record: TerminalSessionRecord) {
+    remoteRecords.delete(record.key);
     records.set(record.key, record);
     publish();
     let released = false;
@@ -260,6 +392,9 @@ export function createSessionRegistry() {
         if (current.status === status) return;
         records.set(record.key, { ...current, status });
         publish();
+        if (syncWithHub && isWindowStateHubActive()) {
+          void syncTerminalSlot({ kind: "update", key: record.key, patch: { status } }).catch(() => {});
+        }
       },
       retitle(title: string | undefined) {
         if (released) return;
@@ -269,6 +404,13 @@ export function createSessionRegistry() {
         if (current.title === normalized) return;
         records.set(record.key, { ...current, title: normalized });
         publish();
+        if (syncWithHub && isWindowStateHubActive()) {
+          void syncTerminalSlot({
+            kind: "update",
+            key: record.key,
+            patch: { title: normalized ?? null },
+          }).catch(() => {});
+        }
       },
       setPlacement(placement: {
         isActive?: boolean;
@@ -294,6 +436,17 @@ export function createSessionRegistry() {
           attention: nextAttention,
         });
         publish();
+        if (syncWithHub && isWindowStateHubActive()) {
+          void syncTerminalSlot({
+            kind: "update",
+            key: record.key,
+            patch: {
+              isActive: nextActive,
+              splitSlot: nextSplitSlot,
+              attention: nextAttention,
+            },
+          }).catch(() => {});
+        }
       },
       /**
        * Records the isolation the spawn reported. A restart is a new process,
@@ -306,6 +459,13 @@ export function createSessionRegistry() {
         const { isolation: _previous, ...rest } = current;
         records.set(record.key, isolation ? { ...rest, isolation } : rest);
         publish();
+        if (syncWithHub && isWindowStateHubActive()) {
+          void syncTerminalSlot({
+            kind: "update",
+            key: record.key,
+            patch: { isolation },
+          }).catch(() => {});
+        }
       },
       /**
        * Records the backend id once the PTY has one.
@@ -327,12 +487,22 @@ export function createSessionRegistry() {
         }
         records.set(record.key, { ...current, sessionId });
         publish();
+        if (syncWithHub && isWindowStateHubActive()) {
+          void syncTerminalSlot({
+            kind: "update",
+            key: record.key,
+            patch: { sessionId },
+          }).catch(() => {});
+        }
       },
       release() {
         if (released) return;
         released = true;
         records.delete(record.key);
         publish();
+        if (syncWithHub && isWindowStateHubActive()) {
+          void syncTerminalSlot({ kind: "release", key: record.key }).catch(() => {});
+        }
       },
       /**
        * Gives this slot to another record, in one step: no capacity check,
@@ -345,9 +515,17 @@ export function createSessionRegistry() {
         if (next.key !== record.key && records.has(next.key)) throw new Error("This terminal already owns a session slot");
         released = true;
         records.delete(record.key);
-        return admit(next);
+        const slot = admit(next);
+        if (syncWithHub && isWindowStateHubActive()) {
+          void syncTerminalSlot({
+            kind: "handOver",
+            oldKey: record.key,
+            next: toWireRecord(next),
+          }).catch(() => {});
+        }
+        return slot;
       },
     };
   }
 }
-export const terminalSessions = createSessionRegistry();
+export const terminalSessions = createSessionRegistry({ syncWithHub: true });

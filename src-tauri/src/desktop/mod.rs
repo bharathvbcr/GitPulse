@@ -165,6 +165,9 @@ pub fn handle_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) 
             }
         }
     }
+    if matches!(event, WindowEvent::Destroyed) {
+        crate::window_state::handle_window_destroyed(window.app_handle(), window.label());
+    }
     if matches!(event, WindowEvent::Destroyed) && window.label() == "main" {
         let app = window.app_handle();
         if let Some(desktop) = app.try_state::<DesktopState>() {
