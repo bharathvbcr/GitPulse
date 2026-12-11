@@ -698,6 +698,7 @@ pub fn status_document(repo: &str) -> Result<Value, String> {
         "codeintel": codeintel_status,
         "worktrees": worktrees,
         "features": features_facet(),
+        "automation": automation_facet(),
     }))
 }
 
@@ -706,6 +707,18 @@ pub fn status_document(repo: &str) -> Result<Value, String> {
 fn features_facet() -> Value {
     let view = crate::tool_config::features_view();
     json!({ "disabled": view.disabled, "unreadable": view.unreadable })
+}
+
+/// The webview automation toggles (read-only). A config that cannot be read
+/// reports `unreadable` with safe defaults.
+fn automation_facet() -> Value {
+    let view = crate::tool_config::automation_view();
+    json!({
+        "auto_scan_github_alerts": view.auto_scan_github_alerts,
+        "auto_run_coverage": view.auto_run_coverage,
+        "check_for_updates": view.check_for_updates,
+        "unreadable": view.unreadable,
+    })
 }
 
 pub(super) fn repo_facet(facet: &str, repo: &str) -> Result<Value, ReadError> {
@@ -1234,6 +1247,67 @@ mod tests {
         assert_eq!(
             status["features"],
             json!({"disabled": [], "unreadable": true}),
+            "{status}"
+        );
+    }
+
+    #[test]
+    fn the_status_reports_automation_booleans_and_unreadable_state() {
+        let serial = crate::test_support::env::env_serial();
+        let config_dir = tempfile::TempDir::new().unwrap();
+        let config = config_dir.path().join("tools.json");
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &config)
+            .invalidating(crate::tool_config::invalidate_cache);
+        let (_dir, repo) = trusted_repo();
+
+        std::fs::write(&config, r#"{"version":1}"#).unwrap();
+        crate::tool_config::invalidate_cache();
+        let status = status_document(&repo).expect("status");
+        assert_eq!(
+            status["automation"],
+            json!({
+                "auto_scan_github_alerts": true,
+                "auto_run_coverage": false,
+                "check_for_updates": false,
+                "unreadable": false,
+            }),
+            "{status}"
+        );
+
+        std::fs::write(
+            &config,
+            r#"{"version":1,"automation":{"auto_scan_github_alerts":false,"auto_run_coverage":true,"check_for_updates":true}}"#,
+        )
+        .unwrap();
+        crate::tool_config::invalidate_cache();
+        let status = status_document(&repo).expect("status");
+        assert_eq!(
+            status["automation"],
+            json!({
+                "auto_scan_github_alerts": false,
+                "auto_run_coverage": true,
+                "check_for_updates": true,
+                "unreadable": false,
+            }),
+            "{status}"
+        );
+
+        std::fs::write(
+            &config,
+            r#"{"version":1,"automation":{"auto_run_coverage":"yes"}}"#,
+        )
+        .unwrap();
+        crate::tool_config::invalidate_cache();
+        let status = status_document(&repo).expect("status");
+        assert_eq!(
+            status["automation"],
+            json!({
+                "auto_scan_github_alerts": true,
+                "auto_run_coverage": false,
+                "check_for_updates": false,
+                "unreadable": true,
+            }),
             "{status}"
         );
     }

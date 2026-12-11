@@ -616,6 +616,32 @@ pub async fn cmd_features_save(
     .await
 }
 
+/// Optional webview automation toggles (`tools.json` `automation`).
+#[tauri::command(async)]
+pub async fn cmd_automation_get() -> Result<crate::tool_config::AutomationView, IpcError> {
+    off_thread(move || Ok(crate::tool_config::automation_view())).await
+}
+
+/// Replaces the optional webview automation toggles. Refused while the stored
+/// block is unreadable.
+#[tauri::command(async)]
+pub async fn cmd_automation_save(
+    auto_scan_github_alerts: bool,
+    auto_run_coverage: bool,
+    check_for_updates: bool,
+) -> Result<crate::tool_config::AutomationView, IpcError> {
+    off_thread(move || {
+        crate::tool_config::set_automation(
+            auto_scan_github_alerts,
+            auto_run_coverage,
+            check_for_updates,
+        )
+        .map_err(CommandError::from)?;
+        Ok(crate::tool_config::automation_view())
+    })
+    .await
+}
+
 /// Reports which terminal sessions the user can actually see.
 ///
 /// Plural because a split terminal shows two at once. Only the renderer knows

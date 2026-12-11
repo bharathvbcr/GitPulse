@@ -1262,7 +1262,7 @@
    * coverage artifacts into the working tree.
    */
   function maybeAutoRunCoverage(repo: string, guard: AsyncGuard) {
-    if (!$interfaceStore.autoRunCoverage) return;
+    if (!$interfaceStore.automationLoaded || !$interfaceStore.autoRunCoverage) return;
     if (autoRunAttempted.has(repo)) return;
     // A scan that landed after the user moved on must not start suites in a
     // repository they are no longer looking at.

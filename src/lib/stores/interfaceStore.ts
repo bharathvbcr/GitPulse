@@ -1,4 +1,5 @@
 import { writable } from "svelte/store";
+import { invoke as defaultInvoke } from "../ipc/invoke";
 import { createDeferredWrite, flushOnPageHide } from "../async/deferredWrite";
 import {
   clampTerminalFontSize,
@@ -455,6 +456,12 @@ export interface InterfacePrefs extends AppearancePrefs {
    * not. Stored `false` stays off.
    */
   autoScanGithubAlerts: boolean;
+  /** True once Rust `cmd_automation_get` has answered this session. Runtime-only. */
+  automationLoaded: boolean;
+  /** True when the `automation` block in `tools.json` could not be read. Runtime-only. */
+  automationUnreadable: boolean;
+  /** Last load/save fault for the `automation` block, if any. Runtime-only. */
+  automationError: string | null;
   /**
    * Whether a terminal bell or OSC notice counts as an agent waiting on the
    * reader, on the board, the task pane, the Agents view and the menu-bar
@@ -738,6 +745,9 @@ const DEFAULTS: InterfacePrefs = {
   includeBetaUpdates: false,
   autoRunCoverage: false,
   autoScanGithubAlerts: true,
+  automationLoaded: false,
+  automationUnreadable: false,
+  automationError: null,
   bellAsksForReader: false,
   bellAsksForReaderRev: BELL_ASKS_FOR_READER_REV,
   watchScope: "narrow",
@@ -761,9 +771,39 @@ const RETIRED_PREF_KEYS = new Set<string>([
   "showWalkthroughButton",
   "showHeaderActionLabels",
   "fleetOpen",
+  "autoScanGithubAlerts",
+  "autoRunCoverage",
+  "checkForUpdates",
+]);
+const RUNTIME_ONLY_PREF_KEYS = new Set<string>([
+  "automationLoaded",
+  "automationUnreadable",
+  "automationError",
 ]);
 const UNSAFE_OBJECT_KEYS = new Set<string>(["__proto__", "constructor", "prototype"]);
 const MAX_PRESERVED_UNKNOWN_KEYS = 64;
+
+/** What `cmd_automation_get` and `cmd_automation_save` answer (camelCase on the wire). */
+export interface AutomationView {
+  autoScanGithubAlerts: boolean;
+  autoRunCoverage: boolean;
+  checkForUpdates: boolean;
+  present: boolean;
+  unreadable: boolean;
+  error: string | null;
+}
+
+type AutomationValues = {
+  autoScanGithubAlerts: boolean;
+  autoRunCoverage: boolean;
+  checkForUpdates: boolean;
+};
+
+type Invoke = <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+
+export interface InterfaceStoreDeps {
+  invoke?: Invoke;
+}
 
 /**
  * Unknown top-level keys from storage (e.g. written by a newer Waylode build)
@@ -854,23 +894,34 @@ function readLegacyDensity(): Density {
   }
 }
 
-function readPrefs(): InterfacePrefs {
+function readPrefs(): { prefs: InterfacePrefs; legacyAutomation: AutomationValues | null } {
   preservedUnknownKeys = {};
   preservedSchemaVersion = INTERFACE_PREFS_SCHEMA_VERSION;
-  if (typeof window === "undefined" || !window.localStorage) return freshDefaults();
+  if (typeof window === "undefined" || !window.localStorage) {
+    return { prefs: freshDefaults(), legacyAutomation: null };
+  }
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     // No stored preferences yet: a reader who only ever changed the old
     // density setting still has it under its own key.
-    if (!raw) return { ...freshDefaults(), density: readLegacyDensity() };
+    if (!raw) {
+      return {
+        prefs: { ...freshDefaults(), density: readLegacyDensity() },
+        legacyAutomation: null,
+      };
+    }
     const rawParsed: unknown = JSON.parse(raw);
     if (!rawParsed || typeof rawParsed !== "object" || Array.isArray(rawParsed)) {
-      return freshDefaults();
+      return { prefs: freshDefaults(), legacyAutomation: null };
     }
     const parsed = rawParsed as Partial<InterfacePrefs> & {
       fleetOpen?: unknown;
       [key: string]: unknown;
     };
+    const hasLegacyAutomation =
+      Object.prototype.hasOwnProperty.call(parsed, "autoScanGithubAlerts") ||
+      Object.prototype.hasOwnProperty.call(parsed, "autoRunCoverage") ||
+      Object.prototype.hasOwnProperty.call(parsed, "checkForUpdates");
     if (
       typeof parsed.schemaVersion === "number" &&
       Number.isInteger(parsed.schemaVersion) &&
@@ -883,6 +934,7 @@ function readPrefs(): InterfacePrefs {
       if (
         KNOWN_PREF_KEYS.has(key) ||
         RETIRED_PREF_KEYS.has(key) ||
+        RUNTIME_ONLY_PREF_KEYS.has(key) ||
         UNSAFE_OBJECT_KEYS.has(key) ||
         value === undefined
       ) {
@@ -892,7 +944,7 @@ function readPrefs(): InterfacePrefs {
       preservedUnknownKeys[key] = value;
       keptUnknown += 1;
     }
-    return {
+    const prefs: InterfacePrefs = {
       ...sanitizeAppearance({
         ...parsed,
         // Before the density merge the preference lived under its own key.
@@ -1028,6 +1080,9 @@ function readPrefs(): InterfacePrefs {
         parsed.autoScanGithubAlerts,
         DEFAULTS.autoScanGithubAlerts,
       ),
+      automationLoaded: false,
+      automationUnreadable: false,
+      automationError: null,
       bellAsksForReader: migrateBellAsksForReader(
         parsed.bellAsksForReader,
         parsed.bellAsksForReaderRev,
@@ -1060,20 +1115,34 @@ function readPrefs(): InterfacePrefs {
           : null,
       savedProfiles: sanitizeSavedProfiles(parsed.savedProfiles),
     };
+    const legacyAutomation: AutomationValues | null = hasLegacyAutomation
+      ? {
+          autoScanGithubAlerts: prefs.autoScanGithubAlerts,
+          autoRunCoverage: prefs.autoRunCoverage,
+          checkForUpdates: prefs.checkForUpdates,
+        }
+      : null;
+    return { prefs, legacyAutomation };
   } catch {
     /* corrupt or unavailable storage falls back to defaults */
-    return freshDefaults();
+    return { prefs: freshDefaults(), legacyAutomation: null };
   }
 }
 
 function persist(prefs: InterfacePrefs) {
   if (typeof window === "undefined" || !window.localStorage) return;
   try {
-    const payload = {
+    const payload: Record<string, unknown> = {
       ...preservedUnknownKeys,
       ...prefs,
       schemaVersion: Math.max(INTERFACE_PREFS_SCHEMA_VERSION, preservedSchemaVersion),
     };
+    for (const key of RETIRED_PREF_KEYS) {
+      delete payload[key];
+    }
+    for (const key of RUNTIME_ONLY_PREF_KEYS) {
+      delete payload[key];
+    }
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
   } catch {
     /* ignore quota / private-mode failures */
@@ -1089,22 +1158,90 @@ function persist(prefs: InterfacePrefs) {
  */
 export const INTERFACE_PERSIST_DELAY_MS = 250;
 
-function createInterfaceStore() {
-  let current = readPrefs();
+export function createInterfaceStore(deps: InterfaceStoreDeps = {}) {
+  const invoke: Invoke = deps.invoke ?? defaultInvoke;
+  const initial = readPrefs();
+  let current = initial.prefs;
+  let legacyAutomation = initial.legacyAutomation;
   setSignalledAsksForReader(current.bellAsksForReader);
   syncBrandLogoStore(current.logoStyle, current.logoPalette);
   const { subscribe, set } = writable<InterfacePrefs>(current);
   const pendingSave = createDeferredWrite(() => persist(current), INTERFACE_PERSIST_DELAY_MS);
   flushOnPageHide(() => pendingSave.flush());
 
+  let automationQueue: Promise<unknown> = Promise.resolve();
+  function serialAutomation<T>(run: () => Promise<T>): Promise<T> {
+    const next = automationQueue.then(run, run);
+    automationQueue = next.catch(() => undefined);
+    return next;
+  }
+
+  function adoptAutomation(view: AutomationView) {
+    current = {
+      ...current,
+      autoScanGithubAlerts: view.autoScanGithubAlerts,
+      autoRunCoverage: view.autoRunCoverage,
+      checkForUpdates: view.checkForUpdates,
+      automationLoaded: true,
+      automationUnreadable: view.unreadable === true,
+      automationError: typeof view.error === "string" ? view.error : null,
+    };
+    set(current);
+  }
+
+  function currentAutomation(): AutomationValues {
+    return {
+      autoScanGithubAlerts: current.autoScanGithubAlerts,
+      autoRunCoverage: current.autoRunCoverage,
+      checkForUpdates: current.checkForUpdates,
+    };
+  }
+
+  function saveAutomation(snapshot: AutomationValues, rollback: AutomationValues): Promise<boolean> {
+    return serialAutomation(async () => {
+      if (current.automationUnreadable) return false;
+      const wasLoaded = current.automationLoaded;
+      try {
+        const saved = await invoke<AutomationView>("cmd_automation_save", snapshot);
+        adoptAutomation(saved);
+        return true;
+      } catch (error) {
+        const errMsg = error instanceof Error ? error.message : String(error);
+        if (wasLoaded) {
+          current = {
+            ...current,
+            autoScanGithubAlerts: rollback.autoScanGithubAlerts,
+            autoRunCoverage: rollback.autoRunCoverage,
+            checkForUpdates: rollback.checkForUpdates,
+            automationError: errMsg,
+          };
+        } else {
+          current = { ...current, automationError: errMsg };
+        }
+        set(current);
+        return false;
+      }
+    });
+  }
+
   if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
     window.addEventListener("storage", (event) => {
       if (event.key !== STORAGE_KEY || !event.newValue) return;
-      const refreshed = readPrefs();
-      current = refreshed;
-      setSignalledAsksForReader(refreshed.bellAsksForReader);
-      syncBrandLogoStore(refreshed.logoStyle, refreshed.logoPalette);
-      set(refreshed);
+      const { prefs: refreshed } = readPrefs();
+      current = current.automationLoaded
+        ? {
+            ...refreshed,
+            autoScanGithubAlerts: current.autoScanGithubAlerts,
+            autoRunCoverage: current.autoRunCoverage,
+            checkForUpdates: current.checkForUpdates,
+            automationLoaded: current.automationLoaded,
+            automationUnreadable: current.automationUnreadable,
+            automationError: current.automationError,
+          }
+        : refreshed;
+      setSignalledAsksForReader(current.bellAsksForReader);
+      syncBrandLogoStore(current.logoStyle, current.logoPalette);
+      set(current);
     });
   }
 
@@ -1149,6 +1286,48 @@ function createInterfaceStore() {
     subscribe,
     /** Saves a pending change now; the page-hide handler does the same. */
     flush: () => pendingSave.flush(),
+    /**
+     * Loads the Rust-owned `automation` block from `tools.json` and runs the
+     * one-time migration from legacy `localStorage` keys when `tools.json` has
+     * no `automation` block and is readable.
+     */
+    loadAutomation: (): Promise<void> =>
+      serialAutomation(async () => {
+        try {
+          const view = await invoke<AutomationView>("cmd_automation_get");
+          if (!view.present && !view.unreadable && legacyAutomation !== null) {
+            const legacy = legacyAutomation;
+            const hasNonDefault =
+              legacy.autoScanGithubAlerts !== DEFAULTS.autoScanGithubAlerts ||
+              legacy.autoRunCoverage !== DEFAULTS.autoRunCoverage ||
+              legacy.checkForUpdates !== DEFAULTS.checkForUpdates;
+            if (hasNonDefault) {
+              const saved = await invoke<AutomationView>("cmd_automation_save", {
+                autoScanGithubAlerts: legacy.autoScanGithubAlerts,
+                autoRunCoverage: legacy.autoRunCoverage,
+                checkForUpdates: legacy.checkForUpdates,
+              });
+              adoptAutomation(saved);
+            } else {
+              adoptAutomation(view);
+            }
+            legacyAutomation = null;
+            persist(current);
+            return;
+          }
+          adoptAutomation(view);
+          if (!view.unreadable && legacyAutomation !== null) {
+            legacyAutomation = null;
+            persist(current);
+          }
+        } catch (error) {
+          current = {
+            ...current,
+            automationError: error instanceof Error ? error.message : String(error),
+          };
+          set(current);
+        }
+      }),
     setAccent: (accent: AccentId) => patch({ accent, customAccent: "" }),
     /** A custom accent (`#rrggbb`); the contrast guard decides what it becomes. `""` returns to the preset. */
     setCustomAccent: (hex: string) => patch({ customAccent: hex }),
@@ -1267,9 +1446,18 @@ function createInterfaceStore() {
     zoomIn: () => patch((prefs) => ({ uiFontScale: clampScale(prefs.uiFontScale + 0.05) })),
     zoomOut: () => patch((prefs) => ({ uiFontScale: clampScale(prefs.uiFontScale - 0.05) })),
     resetZoom: () => patch({ uiFontScale: DEFAULTS.uiFontScale }),
-    setAutoRunCoverage: (enabled: boolean) => patch({ autoRunCoverage: enabled }),
-    setAutoScanGithubAlerts: (enabled: boolean) =>
-      patch({ autoScanGithubAlerts: enabled }),
+    setAutoRunCoverage: (enabled: boolean) => {
+      if (current.automationUnreadable || current.autoRunCoverage === enabled) return;
+      const rollback = currentAutomation();
+      patch({ autoRunCoverage: enabled });
+      void saveAutomation(currentAutomation(), rollback);
+    },
+    setAutoScanGithubAlerts: (enabled: boolean) => {
+      if (current.automationUnreadable || current.autoScanGithubAlerts === enabled) return;
+      const rollback = currentAutomation();
+      patch({ autoScanGithubAlerts: enabled });
+      void saveAutomation(currentAutomation(), rollback);
+    },
     setGlobalSurface: (globalSurface: GlobalSurface) => patch({ globalSurface }),
     setFleetOpen: (open: boolean) => patch({ globalSurface: open ? "fleet" : "repository" }),
     toggleFleet: () => patch((prefs) => ({ globalSurface: prefs.globalSurface === "fleet" ? "repository" : "fleet" })),
@@ -1394,14 +1582,21 @@ function createInterfaceStore() {
     setCommitPaneHeight: (px: number) =>
       patch({ commitPaneHeight: clampPaneHeight(px, COMMIT_PANE_BOUNDS) }),
     setOfferCrashReports: (enabled: boolean) => patch({ offerCrashReports: enabled }),
-    setCheckForUpdates: (enabled: boolean) =>
+    setCheckForUpdates: (enabled: boolean) => {
+      if (current.automationUnreadable) return;
+      const changed = current.checkForUpdates !== enabled;
+      const rollback = currentAutomation();
       // Turning the check off also clears the dismissal, so re-enabling it
       // later reports honestly instead of staying silent about a version
       // the user dismissed under different settings.
       patch((prefs) => ({
         checkForUpdates: enabled,
         dismissedUpdateVersion: enabled ? prefs.dismissedUpdateVersion : "",
-      })),
+      }));
+      if (changed) {
+        void saveAutomation(currentAutomation(), rollback);
+      }
+    },
     /**
      * Switches the release check between stable releases only and stable
      * plus betas. The dismissal and last-check timestamp are cleared, since
@@ -1476,30 +1671,94 @@ function createInterfaceStore() {
         savedProfiles: prefs.savedProfiles.filter((entry) => entry.id !== id),
         activeProfileId: prefs.activeProfileId === id ? null : prefs.activeProfileId,
       })),
-    applySettingsPatch: (partial: Partial<InterfacePrefs>) => patch(partial),
+    applySettingsPatch: (partial: Partial<InterfacePrefs>) => {
+      const rollback = currentAutomation();
+      const filtered: Partial<InterfacePrefs> = current.automationUnreadable
+        ? Object.fromEntries(
+            Object.entries(partial).filter(
+              ([key]) =>
+                key !== "autoScanGithubAlerts" &&
+                key !== "autoRunCoverage" &&
+                key !== "checkForUpdates",
+            ),
+          )
+        : partial;
+      patch(filtered);
+      const next = currentAutomation();
+      if (
+        !current.automationUnreadable &&
+        (next.autoScanGithubAlerts !== rollback.autoScanGithubAlerts ||
+          next.autoRunCoverage !== rollback.autoRunCoverage ||
+          next.checkForUpdates !== rollback.checkForUpdates)
+      ) {
+        void saveAutomation(next, rollback);
+      }
+    },
     /** Resets only the keys belonging to a Settings section without touching user libraries. */
-    resetSection: (fields: ReadonlyArray<keyof InterfacePrefs>) =>
+    resetSection: (fields: ReadonlyArray<keyof InterfacePrefs>) => {
+      const rollback = currentAutomation();
       patch(() => {
         const defaults = freshDefaults();
         const next: Partial<InterfacePrefs> = {};
         for (const field of fields) {
+          if (
+            current.automationUnreadable &&
+            (field === "autoScanGithubAlerts" ||
+              field === "autoRunCoverage" ||
+              field === "checkForUpdates")
+          ) {
+            continue;
+          }
           (next as Record<string, unknown>)[field as string] = defaults[field];
         }
         return next;
-      }),
+      });
+      const next = currentAutomation();
+      if (
+        !current.automationUnreadable &&
+        (next.autoScanGithubAlerts !== rollback.autoScanGithubAlerts ||
+          next.autoRunCoverage !== rollback.autoRunCoverage ||
+          next.checkForUpdates !== rollback.checkForUpdates)
+      ) {
+        void saveAutomation(next, rollback);
+      }
+    },
     /** User-facing "Restore defaults" in Settings: preserves saved themes, task boards, and profiles. */
     restoreUserDefaults: () => {
+      const rollback = currentAutomation();
       const defaults = freshDefaults();
       commit({
         ...defaults,
+        autoScanGithubAlerts: current.automationUnreadable
+          ? current.autoScanGithubAlerts
+          : defaults.autoScanGithubAlerts,
+        autoRunCoverage: current.automationUnreadable
+          ? current.autoRunCoverage
+          : defaults.autoRunCoverage,
+        checkForUpdates: current.automationUnreadable
+          ? current.checkForUpdates
+          : defaults.checkForUpdates,
+        automationLoaded: current.automationLoaded,
+        automationUnreadable: current.automationUnreadable,
+        automationError: current.automationError,
         savedThemes: [...current.savedThemes],
         taskBoards: { ...current.taskBoards },
         savedProfiles: [...current.savedProfiles],
       });
+      const next = currentAutomation();
+      if (
+        !current.automationUnreadable &&
+        (next.autoScanGithubAlerts !== rollback.autoScanGithubAlerts ||
+          next.autoRunCoverage !== rollback.autoRunCoverage ||
+          next.checkForUpdates !== rollback.checkForUpdates)
+      ) {
+        void saveAutomation(next, rollback);
+      }
     },
     reset: () => {
       preservedUnknownKeys = {};
       preservedSchemaVersion = INTERFACE_PREFS_SCHEMA_VERSION;
+      legacyAutomation = null;
       commit(freshDefaults());
     },
   };
