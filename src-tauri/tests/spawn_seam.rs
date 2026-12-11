@@ -793,7 +793,7 @@ fn creation_flags_are_set_only_by_procguard() {
              retry without it, a test's DETACHED_PROCESS) are composed with the console flag",
         ),
         (
-            "src/runner/transport/mod.rs",
+            "src/runner/transport.rs",
             1,
             "the SSH runner's own `apply_no_window` (CREATE_NO_WINDOW, unconditionally), which \
              predates the seam's `hide_console`; the seam sets the word again at the spawn, so \

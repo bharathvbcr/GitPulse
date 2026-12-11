@@ -269,46 +269,6 @@ const NO_TS_MIRROR = new Map<string, string>([
     "runner refusal code (runner/error.rs): RunnerRefusal is not serde and reaches the frontend only as the `[code]` prefix of a CommandError message; no frontend code parses that prefix or compares the code strings",
   ],
   [
-    "RemotePosture",
-    "runner transport internals: carried only by structs inside runner/transport (UnidirectionalTrustBoundary, ExecRequest, RemoteExecSpec, MachineStatusSnapshot), none of which a command or event returns",
-  ],
-  [
-    "ClipboardPolicy",
-    "runner transport setting applied in the backend (runner/transport/mod.rs); no command or event returns the variant",
-  ],
-  [
-    "FileUriResolution",
-    "runner transport setting applied in the backend (runner/transport/mod.rs); no command or event returns the variant",
-  ],
-  [
-    "BootstrapTool",
-    "remote bootstrap internals of runner/transport/remote_ops.rs; no command or event returns the variant",
-  ],
-  [
-    "LinuxArch",
-    "remote bootstrap internals of runner/transport/remote_ops.rs (target architecture probe); no command or event returns the variant",
-  ],
-  [
-    "BootstrapTrigger",
-    "remote bootstrap internals of runner/transport/remote_ops.rs; no command or event returns the variant",
-  ],
-  [
-    "BootstrapFallback",
-    "remote bootstrap internals of runner/transport/remote_ops.rs; no command or event returns the variant",
-  ],
-  [
-    "MachineConnectionState",
-    "runner transport supervisor state (runner/transport/supervisor.rs) kept in the backend; no command or event returns the variant",
-  ],
-  [
-    "DisconnectCause",
-    "runner transport supervisor detail (runner/transport/supervisor.rs) kept in the backend; no command or event returns the variant",
-  ],
-  [
-    "ViaTransport",
-    "runner transport selection internal to runner/transport/via.rs; no command or event returns the variant",
-  ],
-  [
     "AttemptTarget",
     "declared in runner/types.rs but not carried by any command or event payload, so the frontend cannot see it",
   ],

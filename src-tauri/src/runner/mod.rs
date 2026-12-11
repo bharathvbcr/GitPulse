@@ -17,8 +17,7 @@ pub mod provision;
 pub mod registry;
 pub mod service;
 pub mod ssh;
-pub mod transport;
-pub mod tunnel;
+pub(crate) mod transport;
 pub mod types;
 pub mod wire;
 
