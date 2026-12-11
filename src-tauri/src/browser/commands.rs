@@ -7,8 +7,8 @@
 use super::{
     policy, sanitize_inspect_option, validate_edit_batch, validate_id, validate_inspect_point,
     write_worktree_edit_manifest, Bounds, BrowserDomEdit, BrowserEditBatchResult,
-    BrowserEditManifest, BrowserEditRejection, BrowserElementPick, BrowserSnapshotPreview,
-    InspectPointOptions, MAX_URL_CHARS,
+    BrowserEditManifest, BrowserElementPick, BrowserSnapshotPreview, InspectPointOptions,
+    MAX_URL_CHARS,
 };
 use serde::Deserialize;
 use tauri::AppHandle;
@@ -49,6 +49,7 @@ pub async fn cmd_browser_open(
     id: String,
     url: String,
     bounds: Bounds,
+    repo_path: String,
 ) -> Result<(), String> {
     validate_id(&id)?;
     bounds.validate()?;
