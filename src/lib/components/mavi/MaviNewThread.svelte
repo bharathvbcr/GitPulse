@@ -5,7 +5,7 @@
    * and agents/models directly at the caret, while anchored popovers in the
    * card toolbar hold agent/model, target, and permission mode choices.
    */
-  import { onMount, tick, untrack } from "svelte";
+  import { onDestroy, onMount, tick, untrack } from "svelte";
   import {
     AtSign,
     Check,
@@ -53,12 +53,9 @@
   import { agentModelCatalogs, loadAgentModels } from "../../terminal/agentModelCatalog";
   import { terminalLaunchRequests } from "../../terminal/launchRequests";
   import { listRepoFiles } from "../../files/repoListing";
-  import { planWorktree, slugFromMessage } from "../../mavi/worktreeStart";
-  import { reportFailure } from "../../stores/mutationOutcome";
-  import { worktreeSetupNotices } from "../../branches/types";
+  import { createDispatchController, type DispatchMode } from "../../mavi/dispatchController.svelte";
   import { toastStore } from "../../stores/toastStore";
-  import { runningAgents, terminalSessions } from "../../terminal/sessionRegistry";
-  import { displayName, isCaseInsensitiveFs, sameRepo } from "../../repos/paths";
+  import { displayName } from "../../repos/paths";
   import { portal } from "../../dom/portal";
   import { LAYERS } from "../../ui/layers";
   import { popupEnter } from "../../ui/headerMotion";
@@ -290,26 +287,28 @@
     allAgentModels.filter((opt) => opt.agent === agent && !opt.isAgentDefault),
   );
 
-  /** A live thread already works in this repository: the host allows one per worktree. */
-  let busyHere = $derived(
-    !!$currentRepoPath &&
-      maviStore.records.some((r) => {
-        if (r.target.kind !== "local") return false;
-        const phase = maviStore.summaryOf(r)?.phase;
-        return !!phase && phase !== "ended" && r.target.root.replace(/[\\/]+$/, "") === $currentRepoPath!.replace(/[\\/]+$/, "");
-      }),
-  );
-  /** Agent terminals already working in this checkout (their edits are not this thread's). */
-  let terminalAgentsHere = $derived(
-    $currentRepoPath
-      ? runningAgents($terminalSessions).filter((record) =>
-          sameRepo(record.checkout ?? record.repoPath, $currentRepoPath!, { caseInsensitive: isCaseInsensitiveFs() }),
-        ).length
-      : 0,
-  );
-  let newWorktree = $state(untrack(() => preferWorktree));
+  const dispatch = createDispatchController({
+    preferWorktree: untrack(() => preferWorktree),
+    slugSource: () => message || fallbackTitleForAttachments(attachments),
+  });
+
+  /** Unified occupancy check on the active checkout (Mavi threads, terminal agents, persisted workbench runs). */
+  let busyHere = $derived(dispatch.currentOccupancy.busy);
+  let newWorktree = $derived(dispatch.mode === "new");
+
   $effect(() => {
-    if (busyHere) newWorktree = true;
+    if (!dispatch.selectedRepoPath && $currentRepoPath) {
+      dispatch.selectRepo($currentRepoPath);
+    }
+  });
+  $effect(() => {
+    if (busyHere && dispatch.mode === "current") {
+      dispatch.setMode("new");
+    }
+  });
+
+  onDestroy(() => {
+    dispatch.destroy();
   });
 
   let starting = $state(false);
@@ -327,6 +326,7 @@
 
   onMount(() => {
     void maviClient.sshHosts().then((list) => (hosts = list)).catch(() => (hosts = []));
+    void dispatch.refresh();
     if (message) fit();
     if (typeof document !== "undefined" && !document.querySelector("[data-dialog-scrim]")) {
       promptEl?.focus();
@@ -346,9 +346,11 @@
   let ready = $derived(
     (message.trim().length > 0 || attachments.length > 0) &&
       (agent === "agy"
-        ? !!$currentRepoPath
+        ? Boolean(dispatch.selectedRepoPath) && !dispatch.blockReason
         : (mode !== "bypass" || acknowledged) &&
-          (where === "local" ? !!$currentRepoPath : host.trim().length > 0 && dir.trim().length > 0 && probeOk)),
+          (where === "local"
+            ? Boolean(dispatch.selectedRepoPath) && !dispatch.blockReason
+            : host.trim().length > 0 && dir.trim().length > 0 && probeOk)),
   );
 
   $effect(() => {
@@ -394,10 +396,10 @@
     if (cmd.id === "worktree") {
       await applyReplacement("");
       if (busyHere) {
-        newWorktree = true;
-        toastStore.info("Another Mavi thread is working in this repository, so a new worktree is required.");
+        dispatch.setMode("new");
+        toastStore.info(dispatch.currentOccupancy.reason ?? "This checkout is occupied, so a new worktree is required.");
       } else {
-        newWorktree = !newWorktree;
+        dispatch.setMode(dispatch.mode === "new" ? "current" : "new");
       }
       return;
     }
@@ -619,6 +621,26 @@
     void attachFiles(images);
   }
 
+  async function resolveLocalRepoPath(): Promise<string | null> {
+    if (dispatch.mode === "new") {
+      const outcome = await dispatch.provisionNewWorktree(message || fallbackTitleForAttachments(attachments));
+      if (!outcome.ok) {
+        error = outcome.error;
+        return null;
+      }
+      for (const notice of outcome.notices) toastStore.warning(notice);
+      return outcome.path;
+    }
+    if (dispatch.mode === "existing") {
+      if (!dispatch.selectedWorktreePath) {
+        error = "Select an idle worktree first.";
+        return null;
+      }
+      return dispatch.selectedWorktreePath;
+    }
+    return dispatch.selectedRepoPath || null;
+  }
+
   async function start() {
     if (!ready || starting) return;
     starting = true;
@@ -626,14 +648,12 @@
     try {
       const finalMessage = message.trim();
       if (agent === "agy") {
-        let repoPath = $currentRepoPath;
+        const repoPath = await resolveLocalRepoPath();
         if (!repoPath) return;
         if (agyModelDiffersFromDefault && applyAgyModelAsDefault) {
           await persistAgyModelDefault(model);
         }
-        if (newWorktree) {
-          repoPath = await createWorktree(repoPath);
-          if (!repoPath) return;
+        if (dispatch.mode === "new") {
           await repoStore.trustRepo(repoPath);
           await repoStore.openRepo(repoPath, { activate: true });
         }
@@ -648,9 +668,9 @@
         return;
       }
 
-      let repoPath = $currentRepoPath;
-      if (where === "local" && newWorktree && repoPath) {
-        repoPath = await createWorktree(repoPath);
+      let repoPath: string | null = null;
+      if (where === "local") {
+        repoPath = await resolveLocalRepoPath();
         if (!repoPath) return;
       }
       const key = await maviStore.create({
@@ -670,37 +690,6 @@
     } finally {
       starting = false;
     }
-  }
-
-  /** Creates the sibling worktree; its path, or null after saying why not. */
-  async function createWorktree(repo: string): Promise<string | null> {
-    const plan = planWorktree(repo, slugFromMessage(message || fallbackTitleForAttachments(attachments)));
-    if (!plan) {
-      error = "Couldn't work out where to put a sibling worktree for this repository.";
-      return null;
-    }
-    const outcome = await repoStore.addWorktree(
-      {
-        targetPath: plan.path,
-        newBranch: plan.branch,
-        startPoint: null,
-        detach: false,
-        cowCaches: true,
-        runHooks: false,
-        zeroCopyDevmap: false,
-        seedDevmap: true,
-        sparsePaths: null,
-      },
-      repoStore.captureTarget() ?? undefined,
-      true,
-    );
-    if (!outcome.ok) {
-      if (outcome.refused) reportFailure(outcome, "Couldn't create the worktree");
-      else error = `Couldn't create the worktree: ${outcome.error ?? "it did not complete."}`;
-      return null;
-    }
-    for (const notice of worktreeSetupNotices(outcome.output ?? {}, "create")) toastStore.warning(notice);
-    return outcome.output?.path ?? plan.path;
   }
 
   function onKeydown(event: KeyboardEvent) {
@@ -988,10 +977,12 @@
             {:else}
               <Laptop size={12} class="text-textMuted" aria-hidden="true" />
               <span class="text-textPrimary truncate max-w-36">
-                {$currentRepoPath ? displayName($currentRepoPath) : "No repository"}
+                {dispatch.selectedRepoPath ? displayName(dispatch.selectedRepoPath) : "No repository"}
               </span>
-              {#if newWorktree && $currentRepoPath}
-                <span class="text-accent">· worktree</span>
+              {#if dispatch.mode === "new" && dispatch.selectedRepoPath}
+                <span class="text-accent">· new worktree</span>
+              {:else if dispatch.mode === "existing" && dispatch.selectedWorktreePath}
+                <span class="text-accent">· {displayName(dispatch.selectedWorktreePath)}</span>
               {/if}
             {/if}
             <ChevronDown size={11} class="text-textMuted" aria-hidden="true" />
@@ -1019,7 +1010,7 @@
                     onclick={() => (where = "local")}
                   >
                     <Laptop size={12} aria-hidden="true" />
-                    <span>This repository</span>
+                    <span>Local</span>
                   </button>
                   <button
                     type="button"
@@ -1036,19 +1027,111 @@
                 </div>
 
                 {#if where === "local"}
-                  {#if $currentRepoPath}
-                    <div class="rounded-lg bg-background/50 px-2.5 py-2 flex flex-col gap-1">
-                      <span class="text-xs font-medium text-textPrimary truncate">{displayName($currentRepoPath)}</span>
-                      <span class="text-micro text-textMuted font-mono truncate" title={$currentRepoPath}>{$currentRepoPath}</span>
+                  {#if dispatch.openRepos.length > 0 || dispatch.selectedRepoPath}
+                    <label class="flex flex-col gap-1">
+                      <span class="text-micro text-textMuted">Repository</span>
+                      {#if dispatch.openRepos.length > 1}
+                        <select
+                          class="gp-select text-xs"
+                          aria-label="Open repository"
+                          value={dispatch.selectedRepoPath}
+                          onchange={(e) => dispatch.selectRepo(e.currentTarget.value)}
+                        >
+                          {#each dispatch.openRepos as repo (repo.path)}
+                            <option value={repo.path}>{repo.name}{repo.branch ? ` (${repo.branch})` : ""}</option>
+                          {/each}
+                        </select>
+                      {:else}
+                        <div class="rounded-lg bg-background/50 px-2.5 py-2 flex flex-col gap-0.5">
+                          <span class="text-xs font-medium text-textPrimary truncate">{displayName(dispatch.selectedRepoPath)}</span>
+                          <span class="text-micro text-textMuted font-mono truncate" title={dispatch.selectedRepoPath}>{dispatch.selectedRepoPath}</span>
+                        </div>
+                      {/if}
+                    </label>
+
+                    <div class="gp-segmented w-full" data-size="sm" role="group" aria-label="Checkout mode">
+                      {#each [
+                        { id: "current" as DispatchMode, label: "Current" },
+                        { id: "existing" as DispatchMode, label: "Existing" },
+                        { id: "new" as DispatchMode, label: "New worktree" },
+                      ] as opt (opt.id)}
+                        <button
+                          type="button"
+                          class="gp-seg-btn flex-1 text-micro"
+                          data-active={dispatch.mode === opt.id}
+                          aria-pressed={dispatch.mode === opt.id}
+                          disabled={opt.id === "current" && dispatch.currentOccupancy.busy}
+                          title={opt.id === "current" && dispatch.currentOccupancy.busy ? dispatch.currentOccupancy.reason ?? "Checkout is occupied" : undefined}
+                          onclick={() => dispatch.setMode(opt.id)}
+                        >
+                          {opt.label}
+                        </button>
+                      {/each}
                     </div>
-                    <Checkbox
-                      label="Run in a new worktree"
-                      description={busyHere
-                        ? "Another Mavi thread is working in this repository; a thread needs a worktree of its own."
-                        : "A sibling worktree on a new mavi/ branch, so this thread's changes stay apart."}
-                      checked={newWorktree}
-                      onchange={(next) => (newWorktree = next)}
-                    />
+
+                    {#if dispatch.mode === "current"}
+                      {#if dispatch.currentOccupancy.busy}
+                        <p class="text-micro text-warning">{dispatch.currentOccupancy.reason}</p>
+                      {:else}
+                        <p class="text-micro text-textMuted">Runs directly in the selected repository checkout.</p>
+                      {/if}
+                    {:else if dispatch.mode === "existing"}
+                      {#if dispatch.existingWorktrees.length > 0}
+                        <label class="flex flex-col gap-1">
+                          <span class="text-micro text-textMuted">Idle worktree</span>
+                          <select
+                            class="gp-select text-xs"
+                            aria-label="Existing worktree"
+                            value={dispatch.selectedWorktreePath}
+                            onchange={(e) => dispatch.setWorktreePath(e.currentTarget.value)}
+                          >
+                            {#if dispatch.idleWorktrees.length === 0}
+                              <option value="">No idle worktrees available</option>
+                            {/if}
+                            {#each dispatch.existingWorktrees as wt (wt.info.path)}
+                              <option value={wt.info.path} disabled={!wt.idle}>
+                                {wt.info.branch ?? wt.info.name}{wt.idle ? "" : " (busy)"}
+                              </option>
+                            {/each}
+                          </select>
+                        </label>
+                      {:else}
+                        <p class="text-micro text-textMuted">No linked worktrees found for this repository.</p>
+                      {/if}
+                    {:else if dispatch.mode === "new"}
+                      <label class="flex flex-col gap-1">
+                        <span class="text-micro text-textMuted">Base branch</span>
+                        <select
+                          class="gp-select text-xs"
+                          aria-label="Base branch"
+                          value={dispatch.startPoint ?? ""}
+                          onchange={(e) => dispatch.setStartPoint(e.currentTarget.value || null)}
+                        >
+                          <option value="">Current HEAD</option>
+                          {#each dispatch.localBranches as branch (branch.name)}
+                            <option value={branch.name}>{branch.name}{branch.is_default ? " (default)" : ""}</option>
+                          {/each}
+                        </select>
+                      </label>
+                      <label class="flex flex-col gap-1">
+                        <span class="text-micro text-textMuted">New branch name</span>
+                        <input
+                          type="text"
+                          class="gp-field text-xs font-mono"
+                          aria-label="Custom branch name"
+                          placeholder={dispatch.worktreePlan?.branch ?? "mavi/<slug>"}
+                          value={dispatch.customBranch}
+                          oninput={(e) => dispatch.setCustomBranch(e.currentTarget.value)}
+                        />
+                      </label>
+                      {#if dispatch.customBranchInvalid}
+                        <p class="text-micro text-danger">Enter a valid branch name.</p>
+                      {:else if dispatch.worktreePlan}
+                        <p class="text-micro text-textMuted font-mono truncate" title={dispatch.worktreePlan.path}>
+                          {dispatch.worktreePlan.branch} → {displayName(dispatch.worktreePlan.path)}
+                        </p>
+                      {/if}
+                    {/if}
                   {:else}
                     <p class="text-meta text-textMuted">Open a repository first.</p>
                   {/if}
@@ -1227,10 +1310,9 @@
     </div>
   {/if}
 
-  {#if terminalAgentsHere > 0 && !newWorktree && (where === "local" || agent === "agy")}
+  {#if dispatch.targetOccupancy.busy && !newWorktree && (where === "local" || agent === "agy")}
     <div class="gp-notice text-meta w-full mx-0" data-tone="warn" role="status">
-      {terminalAgentsHere === 1 ? "An agent terminal is" : `${terminalAgentsHere} agent terminals are`} running in this checkout.
-      Its edits would show in this thread as other changes; a new worktree keeps them apart.
+      {dispatch.targetOccupancy.reason} Switch to an idle worktree or create a new worktree to keep changes isolated.
     </div>
   {/if}
 

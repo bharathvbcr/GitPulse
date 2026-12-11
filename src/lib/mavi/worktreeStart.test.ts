@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { planWorktree, slugFromMessage } from "./worktreeStart";
+import { planWorktree, sanitizeBranchName, slugFromMessage } from "./worktreeStart";
 
 describe("Mavi worktree plans", () => {
   it("names a sibling worktree on a mavi/ branch", () => {
@@ -10,6 +10,16 @@ describe("Mavi worktree plans", () => {
     });
     expect(planWorktree("C:\\code\\app", "x1")?.path).toBe("C:\\code\\app.wt-x1");
     expect(planWorktree("/app", "x")).toBeNull();
+  });
+
+  it("supports editable custom branch overrides while sanitizing segments", () => {
+    expect(sanitizeBranchName("  feat/fix login/v2  ")).toBe("feat/fix-login/v2");
+    expect(sanitizeBranchName("   ///  ")).toBeNull();
+    expect(planWorktree("/Users/me/code/app", "fallback-1234", "release/fix-auth")).toEqual({
+      path: "/Users/me/code/app.wt-fix-auth",
+      branch: "release/fix-auth",
+      slug: "fix-auth",
+    });
   });
 
   it("derives a short slug from the message", () => {
