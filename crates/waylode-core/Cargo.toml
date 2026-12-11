@@ -1,0 +1,134 @@
+[package]
+name = "waylode-core"
+version = "0.2.0-beta.2"
+edition = "2021"
+rust-version = "1.100"
+description = "Headless core library and standalone onboarding CLI for Waylode (zero Tauri/GTK/WebKit dependencies)"
+authors = ["Waylode Team"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/bharathvbcr/GitPulse"
+
+[lib]
+name = "waylode_core"
+path = "../../src-tauri/src/waylode_core_lib.rs"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("gui"))'] }
+
+[[bin]]
+name = "waylode"
+path = "src/bin/waylode.rs"
+required-features = ["full-headless"]
+
+[features]
+default = ["full-headless"]
+# Full headless engine + MCP + worktree + agent_connect + trust + harness + procguard surface.
+# Consumers that only need the declarative host registry and progressive MCP discovery
+# (such as the desktop `src-tauri` crate while compiling its own GUI-enabled modules) can
+# depend on `waylode-core` with `default-features = false`.
+full-headless = [
+    "dep:sha2",
+    "dep:waylode-protocol",
+    "dep:rayon",
+    "dep:tokio",
+    "dep:tokio-tungstenite",
+    "dep:rustls",
+    "dep:rustls-native-certs",
+    "dep:futures-util",
+    "dep:http",
+    "dep:url",
+    "dep:reqwest",
+    "dep:ed25519-dalek",
+    "dep:zeroize",
+    "dep:notify",
+    "dep:regex",
+    "dep:portable-pty",
+    "dep:vt100",
+    "dep:getrandom",
+    "dep:base64",
+    "dep:log",
+    "dep:rusqlite",
+    "dep:dc-redact",
+    "dep:dc-glob",
+    "dep:dc-store",
+    "dep:devmap-query",
+    "dep:devmap-store",
+    "dep:devmap-resolve",
+    "dep:devmap-extract",
+    "dep:dc-regress",
+    "dep:dc-regress-store",
+    "dep:markdev-html",
+    "dep:markdev-highlight",
+    "dep:markdev-vault",
+    "dep:syntect",
+    "dep:tree-sitter",
+    "dep:tree-sitter-javascript",
+    "dep:gix",
+    "dep:libc",
+    "dep:windows-sys",
+]
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+# Full headless engine dependencies (zero Tauri, wry, tao, rfd, GTK, or WebKit)
+sha2 = { version = "0.10", optional = true }
+waylode-protocol = { path = "../../src-tauri/crates/waylode-protocol", optional = true }
+rayon = { version = "1.12", optional = true }
+tokio = { version = "=1.53.3", features = ["rt-multi-thread", "sync", "time", "net", "io-util", "process", "macros", "signal"], optional = true }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+rustls-native-certs = { version = "0.8", optional = true }
+futures-util = { version = "0.3", optional = true }
+http = { version = "1", optional = true }
+url = { version = "2", optional = true }
+reqwest = { version = "0.13.4", default-features = false, features = ["rustls-no-provider"], optional = true }
+ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize"], optional = true }
+zeroize = { version = "1", optional = true }
+notify = { version = "8.2", optional = true }
+regex = { version = "1.13", optional = true }
+portable-pty = { version = "0.9", optional = true }
+vt100 = { version = "0.18.1", optional = true }
+getrandom = { version = "0.4.3", optional = true }
+base64 = { version = "0.23", optional = true }
+log = { version = "0.4", optional = true }
+rusqlite = { version = "0.41.1", features = ["bundled"], optional = true }
+
+dc-redact = { path = "../../src-tauri/vendored/dc-redact", optional = true }
+dc-glob = { path = "../../src-tauri/vendored/dc-glob", optional = true }
+dc-store = { path = "../../src-tauri/vendored/dc-store", optional = true }
+devmap-query = { path = "../../src-tauri/vendored/devmap-query", default-features = false, optional = true }
+devmap-store = { path = "../../src-tauri/vendored/devmap-store", default-features = false, optional = true }
+devmap-resolve = { path = "../../src-tauri/vendored/devmap-resolve", default-features = false, optional = true }
+devmap-extract = { path = "../../src-tauri/vendored/devmap-extract", default-features = false, optional = true }
+dc-regress = { path = "../../src-tauri/vendored/dc-regress", optional = true }
+dc-regress-store = { path = "../../src-tauri/vendored/dc-regress-store", optional = true }
+markdev-html = { path = "../../src-tauri/vendored/markdev-html", default-features = false, optional = true }
+markdev-highlight = { path = "../../src-tauri/vendored/markdev-highlight", optional = true }
+markdev-vault = { path = "../../src-tauri/vendored/markdev-vault", optional = true }
+syntect = { version = "5.2", default-features = false, features = ["default-syntaxes", "regex-fancy"], optional = true }
+tree-sitter = { version = "0.26", optional = true }
+tree-sitter-javascript = { version = "0.25", optional = true }
+gix = { version = "0.91.0", default-features = false, features = ["status", "sha1", "sha256", "parallel", "pack-cache-lru-static", "pack-cache-lru-dynamic"], optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+libc = { version = "0.2", optional = true }
+windows-sys = { version = "0.61.2", optional = true, features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_System_Console",
+  "Win32_System_JobObjects",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tempfile = "3.27"
+proptest = { version = "1.11", default-features = false, features = ["std"] }
+
+[profile.dev]
+debug = "line-tables-only"

@@ -17,6 +17,7 @@ const EXPECTED_SKILLS = [
   "parallel-tasks",
   "tasks",
   "terminal",
+  "waylode-router",
   "worktrees",
   "wrap-up",
 ];

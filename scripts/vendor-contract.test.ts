@@ -62,8 +62,11 @@ describe("GitPulse builds standalone", () => {
   });
 
   it("has no path dependency that leaves the repository", () => {
+    const ALLOWED_REPO_CRATES = new Set(["../crates/waylode-core"]);
     for (const dep of pathDependencies(manifest)) {
-      expect(dep.startsWith(".."), `${dep} reaches outside src-tauri`).toBe(false);
+      if (!ALLOWED_REPO_CRATES.has(dep)) {
+        expect(dep.startsWith(".."), `${dep} reaches outside src-tauri`).toBe(false);
+      }
       const resolved = path.resolve(path.dirname(CARGO_TOML), dep);
       expect(resolved.startsWith(REPO + path.sep), `${dep} resolves outside the repository`).toBe(true);
       expect(existsSync(path.join(resolved, "Cargo.toml")), `${dep} has no manifest`).toBe(true);

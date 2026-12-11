@@ -1562,9 +1562,35 @@ fn cursor_local_plugin_state(cursor_dir: &Path) -> (PluginServer, Option<Connect
     (plugin, legacy_action)
 }
 
+/// Optional filters and profile settings for `waylode connect`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConnectOptions {
+    /// Restrict onboarding to a specific subset of hosts (`None` = all detected hosts).
+    pub hosts: Option<Vec<crate::host_registry::HostId>>,
+    /// Optional progressive MCP profile written to declarative JSON host configs.
+    pub profile: Option<crate::mcp_discovery::McpProfile>,
+    /// When true, also plan/install the `waylode-router` skill with `.waylode-managed` markers.
+    pub install_skills: bool,
+}
+
+impl ConnectOptions {
+    fn includes_host(&self, host: crate::host_registry::HostId) -> bool {
+        match &self.hosts {
+            None => true,
+            Some(list) => list.contains(&host),
+        }
+    }
+}
+
 /// Builds the plan. Reads the filesystem and runs the agents' read-only
 /// `mcp get`; changes nothing.
 pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
+    build_plan_with_options(env, &ConnectOptions::default())
+}
+
+/// Builds the connect plan with optional host filtering, progressive MCP
+/// profile configuration, and router-skill installation.
+pub fn build_plan_with_options(env: &ConnectEnv, options: &ConnectOptions) -> ConnectPlan {
     let mut plan = ConnectPlan {
         available: false,
         reason: String::new(),
@@ -1665,6 +1691,15 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
         let cli_statuses = probe_host_clis_with(env.find_tool);
         let mut devmap_checks: Vec<(Agent, String, Option<Vec<serde_json::Value>>)> = Vec::new();
         for agent in AGENTS {
+            let host_id = match agent {
+                IntegrationHost::Claude => crate::host_registry::HostId::Claude,
+                IntegrationHost::Codex => crate::host_registry::HostId::Codex,
+                IntegrationHost::Antigravity => crate::host_registry::HostId::Antigravity,
+                IntegrationHost::Cursor => crate::host_registry::HostId::Cursor,
+            };
+            if !options.includes_host(host_id) {
+                continue;
+            }
             match agent {
                 IntegrationHost::Claude | IntegrationHost::Codex => {
                     plan.agent_commands.push(AgentCommand {
@@ -2311,6 +2346,83 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                 verify: devmap_integrate_shell_line(host, &command, false),
             });
         }
+
+        // Declarative JSON-config hosts from waylode-core's 9-host registry
+        // (VS Code, Windsurf, Zed, JetBrains, Cline/Roo).
+        for adapter in crate::host_registry::all_adapters() {
+            if matches!(
+                adapter.id,
+                crate::host_registry::HostId::Claude
+                    | crate::host_registry::HostId::Codex
+                    | crate::host_registry::HostId::Antigravity
+                    | crate::host_registry::HostId::Cursor
+            ) {
+                continue;
+            }
+            if !options.includes_host(adapter.id) {
+                continue;
+            }
+            let Some(config_path) = adapter.mcp_config_path(&env.home) else {
+                continue;
+            };
+            let explicit = options
+                .hosts
+                .as_ref()
+                .is_some_and(|list| list.contains(&adapter.id));
+            if !explicit && !adapter.is_detected(&env.home, env.find_tool) {
+                continue;
+            }
+            plan.agents_found.push(adapter.key().to_string());
+            let (state, detail) = inspect_declarative_json_host(adapter, &config_path, &command);
+            plan.actions.push(ConnectAction {
+                id: format!("register:{}", adapter.key()),
+                kind: ConnectActionKind::Register,
+                agent: Some(adapter.key().to_string()),
+                title: format!("Register Waylode MCP in {}", adapter.label),
+                target: config_path.to_string_lossy().into_owned(),
+                state,
+                detail,
+                commands: Vec::new(),
+            });
+        }
+
+        if options.install_skills {
+            for adapter in crate::host_registry::all_adapters() {
+                if !options.includes_host(adapter.id) {
+                    continue;
+                }
+                let explicit = options
+                    .hosts
+                    .as_ref()
+                    .is_some_and(|list| list.contains(&adapter.id));
+                if !explicit
+                    && !plan.agents_found.iter().any(|h| h == adapter.key())
+                    && !adapter.is_detected(&env.home, env.find_tool)
+                {
+                    continue;
+                }
+                let status = crate::host_registry::inspect_router_skill(adapter.id, &env.home);
+                let state = match status.state {
+                    crate::host_registry::SkillInstallState::Todo => ConnectActionState::Todo,
+                    crate::host_registry::SkillInstallState::Done => ConnectActionState::Done,
+                    crate::host_registry::SkillInstallState::Blocked => ConnectActionState::Blocked,
+                };
+                plan.actions.push(ConnectAction {
+                    id: format!("skill:{}", adapter.key()),
+                    kind: ConnectActionKind::Register,
+                    agent: Some(adapter.key().to_string()),
+                    title: format!(
+                        "Install {} skill for {}",
+                        crate::host_registry::ROUTER_SKILL_NAME,
+                        adapter.label
+                    ),
+                    target: status.path,
+                    state,
+                    detail: status.detail,
+                    commands: Vec::new(),
+                });
+            }
+        }
     }
     for note in notes {
         plan.reason.push_str(&note);
@@ -2318,6 +2430,69 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
     }
     plan.reason = plan.reason.trim().to_string();
     plan
+}
+
+fn inspect_declarative_json_host(
+    adapter: &crate::host_registry::HostAdapter,
+    config_path: &Path,
+    expected_command: &str,
+) -> (ConnectActionState, String) {
+    if !config_path.exists() {
+        return (
+            ConnectActionState::Todo,
+            format!(
+                "Will write `{SERVER_NAME}` into {} ({}).",
+                config_path.display(),
+                adapter.mcp_servers_key
+            ),
+        );
+    }
+    let raw = match std::fs::read_to_string(config_path) {
+        Ok(text) => text,
+        Err(e) => {
+            return (
+                ConnectActionState::Blocked,
+                format!("Could not read {}: {e}", config_path.display()),
+            );
+        }
+    };
+    let doc: serde_json::Value = if raw.trim().is_empty() {
+        serde_json::json!({})
+    } else {
+        match serde_json::from_str(&raw) {
+            Ok(val) => val,
+            Err(e) => {
+                return (
+                    ConnectActionState::Blocked,
+                    format!("{} is not valid JSON: {e}", config_path.display()),
+                );
+            }
+        }
+    };
+    match crate::host_registry::read_registered_command(adapter, &doc, SERVER_NAME) {
+        Some(existing) if same_file(Path::new(&existing), Path::new(expected_command)) => (
+            ConnectActionState::Done,
+            format!(
+                "{} already registers `{SERVER_NAME}` pointing to this binary.",
+                adapter.label
+            ),
+        ),
+        Some(existing) => (
+            ConnectActionState::Blocked,
+            format!(
+                "{} already registers `{SERVER_NAME}` pointing to `{existing}`; update it manually if you want to switch.",
+                adapter.label
+            ),
+        ),
+        None => (
+            ConnectActionState::Todo,
+            format!(
+                "Will add `{SERVER_NAME}` to {} ({}).",
+                config_path.display(),
+                adapter.mcp_servers_key
+            ),
+        ),
+    }
 }
 
 /// Windows NTFS link installer: creates a hard link, falling back to a plain
@@ -2398,7 +2573,13 @@ fn apply_link(dest: &Path, source: &Path) -> Result<(), String> {
 /// checked a moment ago, and a state that changed since the preview is
 /// respected.
 pub fn apply(env: &ConnectEnv) -> ConnectOutcome {
-    let plan = build_plan(env);
+    apply_with_options(env, &ConnectOptions::default())
+}
+
+/// Applies the connect plan with optional host filtering, progressive MCP
+/// profile configuration, and router-skill installation.
+pub fn apply_with_options(env: &ConnectEnv, options: &ConnectOptions) -> ConnectOutcome {
+    let plan = build_plan_with_options(env, options);
     let mut results = Vec::new();
     for action in &plan.actions {
         let result = match action.state {
@@ -2427,10 +2608,51 @@ pub fn apply(env: &ConnectEnv) -> ConnectOutcome {
                         }
                     }
                     ConnectActionKind::Register => {
-                        if action.id.starts_with("dedup:antigravity:") {
+                        if let Some(host_key) = action.id.strip_prefix("skill:") {
+                            let host = crate::host_registry::HostId::parse(host_key)
+                                .ok_or_else(|| format!("unknown host {host_key}"));
+                            host.and_then(|h| {
+                                crate::host_registry::install_router_skill(h, &env.home).map(|_| ())
+                            })
+                        } else if action.id.starts_with("dedup:antigravity:") {
                             apply_antigravity_dedup(env, action)
                         } else if action.id.starts_with("cleanup-legacy:") {
                             apply_cleanup_legacy(env, action)
+                        } else if let Some(host_key) = action.id.strip_prefix("register:") {
+                            if let Some(host_id) = crate::host_registry::HostId::parse(host_key) {
+                                if !matches!(
+                                    host_id,
+                                    crate::host_registry::HostId::Claude
+                                        | crate::host_registry::HostId::Codex
+                                        | crate::host_registry::HostId::Antigravity
+                                        | crate::host_registry::HostId::Cursor
+                                ) {
+                                    let adapter = host_id.adapter();
+                                    let config_path =
+                                        adapter.mcp_config_path(&env.home).ok_or_else(|| {
+                                            format!("{} has no JSON config path", adapter.label)
+                                        });
+                                    let mcp_path =
+                                        env.mcp.as_ref().map(|p| p.to_string_lossy().into_owned());
+                                    match (config_path, mcp_path) {
+                                        (Ok(path), Ok(cmd)) => {
+                                            crate::host_registry::upsert_json_host_config(
+                                                adapter,
+                                                &path,
+                                                &cmd,
+                                                options.profile,
+                                                false,
+                                            )
+                                        }
+                                        (Err(e), _) => Err(e),
+                                        (_, Err(e)) => Err(e.clone()),
+                                    }
+                                } else {
+                                    apply_register(env, action)
+                                }
+                            } else {
+                                apply_register(env, action)
+                            }
                         } else {
                             apply_register(env, action)
                         }
@@ -2454,7 +2676,7 @@ pub fn apply(env: &ConnectEnv) -> ConnectOutcome {
     }
     ConnectOutcome {
         results,
-        plan: build_plan(env),
+        plan: build_plan_with_options(env, options),
     }
 }
 
@@ -2593,6 +2815,16 @@ pub fn plan_for_this_app() -> ConnectPlan {
 /// Applies the plan for this machine and this running app.
 pub fn apply_for_this_app() -> ConnectOutcome {
     with_real_env(apply)
+}
+
+/// The plan for this machine with explicit CLI options (`--host`, `--profile`, `--skills`).
+pub fn plan_for_this_app_with_options(options: &ConnectOptions) -> ConnectPlan {
+    with_real_env(|env| build_plan_with_options(env, options))
+}
+
+/// Applies the plan for this machine with explicit CLI options (`--host`, `--profile`, `--skills`).
+pub fn apply_for_this_app_with_options(options: &ConnectOptions) -> ConnectOutcome {
+    with_real_env(|env| apply_with_options(env, options))
 }
 
 fn with_real_env<T>(f: impl FnOnce(&ConnectEnv) -> T) -> T {

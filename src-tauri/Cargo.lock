@@ -6976,10 +6976,19 @@ dependencies = [
  "tree-sitter-javascript",
  "url",
  "vt100",
+ "waylode-core",
  "waylode-protocol",
  "windows-sys 0.61.2",
  "wry",
  "zeroize",
+]
+
+[[package]]
+name = "waylode-core"
+version = "0.2.0-beta.2"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

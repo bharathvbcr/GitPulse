@@ -172,6 +172,7 @@ jobs:
         with:
           workspaces: |
             src-tauri
+            crates/waylode-core
             crates/waylode-worktree
             crates/waylode-gate-proxy
             src-tauri/crates/waylode-vt
@@ -292,6 +293,15 @@ jobs:
 
       - name: Rust Cargo Clippy
         run: cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
+
+      - name: Core Crate Format Check
+        run: cargo fmt --manifest-path crates/waylode-core/Cargo.toml -- --check
+
+      - name: Core Crate Clippy
+        run: cargo clippy --manifest-path crates/waylode-core/Cargo.toml --locked --lib --bins -- -D warnings
+
+      - name: Core Crate Tests
+        run: cargo test --manifest-path crates/waylode-core/Cargo.toml --locked --no-default-features --no-fail-fast -- --test-threads=1
 
       - name: Worktree Crate Format Check
         run: cargo fmt --manifest-path crates/waylode-worktree/Cargo.toml -- --check

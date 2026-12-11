@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "waylode": {
+      "command": "waylode-mcp",
+      "args": [],
+      "env": {
+        "WAYLODE_MCP_PROGRESSIVE": "1",
+        "WAYLODE_MCP_PROFILE": "core"
+      }
+    }
+  }
+}

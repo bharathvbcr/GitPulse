@@ -74,6 +74,8 @@ import { formatUsage, wantsHelp } from "./usage.mjs";
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 const CARGO_MANIFEST = "src-tauri/Cargo.toml";
+// Standalone headless core crate with its own Cargo.lock and target dir.
+const CORE_MANIFEST = "crates/waylode-core/Cargo.toml";
 // Its own workspace, Cargo.lock and target dir: not a member of src-tauri.
 const WORKTREE_MANIFEST = "crates/waylode-worktree/Cargo.toml";
 // Likewise its own workspace, Cargo.lock and target dir.
@@ -295,6 +297,27 @@ export const GATES = [
     produces: ["lcov.info"],
     scratch: [{ kind: "cargo-llvm-cov", manifest: CARGO_MANIFEST }],
     why: "ci.yml runs the suite across all three OSes as serial nextest shards (3 on Linux/macOS, 4 on Windows), while release.yml preflight, coverage.yml, and test-parallel.yml run in-process cargo test / cargo llvm-cov; here every test is its own process, four at a time. Instrumented on an 18-core Mac (2026-11-04, runs interleaved nextest, cargo test, nextest): 908 s and 813 s against 4,300 s, line coverage 90.5% both ways. What this cannot see, in-process CI suites still do: a test that fails only beside another in the same process, and the doctests",
+  },
+  {
+    id: "core-fmt",
+    name: "Core crate format check",
+    program: "cargo",
+    args: ["fmt", "--manifest-path", CORE_MANIFEST, "--", "--check"],
+    covers: [`cargo fmt --manifest-path ${CORE_MANIFEST} -- --check`],
+  },
+  {
+    id: "core-clippy",
+    name: "Core crate lint (clippy)",
+    program: "cargo",
+    args: ["clippy", "--manifest-path", CORE_MANIFEST, "--locked", "--lib", "--bins", "--", "-D", "warnings"],
+    covers: [`cargo clippy --manifest-path ${CORE_MANIFEST} --locked --lib --bins -- -D warnings`],
+  },
+  {
+    id: "core-tests",
+    name: "Core crate tests",
+    program: "cargo",
+    args: ["test", "--manifest-path", CORE_MANIFEST, "--locked", "--no-default-features", "--no-fail-fast", "--", "--test-threads=1"],
+    covers: [`cargo test --manifest-path ${CORE_MANIFEST} --locked --no-default-features --no-fail-fast -- --test-threads=1`],
   },
   {
     id: "worktree-fmt",

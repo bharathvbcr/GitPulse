@@ -1371,7 +1371,9 @@ fn exit_reaping(code: i32) -> ! {
 // ---------------------------------------------------------------------------
 
 /// The first arguments that select a one-shot command instead of serving.
-const CLI_COMMANDS: [&str; 5] = ["tools", "describe", "call", "read", "trust"];
+const CLI_COMMANDS: [&str; 7] = [
+    "tools", "describe", "call", "read", "trust", "connect", "skills",
+];
 
 /// Exit statuses of the one-shot commands. Distinct, so a caller chaining
 /// `&&` never reads "could not look" as "looked and found nothing".
@@ -1440,7 +1442,239 @@ fn run_one_shot(args: &[String]) -> i32 {
     waylode_lib::devmap::live::run_process_short_lived();
     match args.split_first() {
         Some((command, rest)) if command == "trust" => run_trust(rest),
+        Some((command, rest)) if command == "connect" => run_connect_cli(rest),
+        Some((command, rest)) if command == "skills" => run_skills_cli(rest),
         _ => run_command(args),
+    }
+}
+
+fn run_connect_cli(args: &[String]) -> i32 {
+    use waylode_lib::agent_connect::{
+        apply_for_this_app_with_options, plan_for_this_app_with_options, ConnectActionState,
+        ConnectOptions,
+    };
+    use waylode_lib::host_registry::HostId;
+    use waylode_lib::mcp_discovery::McpProfile;
+
+    let mut do_apply = false;
+    let mut json_out = false;
+    let mut hosts: Vec<HostId> = Vec::new();
+    let mut profile = Some(McpProfile::Core);
+    let mut install_skills = true;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--plan" => do_apply = false,
+            "--apply" => do_apply = true,
+            "--json" => json_out = true,
+            "--no-skills" => install_skills = false,
+            "--host" => {
+                let Some(raw) = args.get(i + 1) else {
+                    eprintln!("waylode-mcp connect: --host requires a value");
+                    return exit_status::USAGE;
+                };
+                match HostId::parse(raw) {
+                    Some(h) => hosts.push(h),
+                    None => {
+                        eprintln!("waylode-mcp connect: unknown host '{raw}'");
+                        return exit_status::USAGE;
+                    }
+                }
+                i += 1;
+            }
+            "--profile" => {
+                let Some(raw) = args.get(i + 1) else {
+                    eprintln!("waylode-mcp connect: --profile requires a value");
+                    return exit_status::USAGE;
+                };
+                match McpProfile::parse(raw) {
+                    Some(p) => profile = Some(p),
+                    None => {
+                        eprintln!("waylode-mcp connect: unknown profile '{raw}'");
+                        return exit_status::USAGE;
+                    }
+                }
+                i += 1;
+            }
+            other => {
+                eprintln!("waylode-mcp connect: unknown option '{other}'");
+                return exit_status::USAGE;
+            }
+        }
+        i += 1;
+    }
+
+    let options = ConnectOptions {
+        hosts: if hosts.is_empty() { None } else { Some(hosts) },
+        profile,
+        install_skills,
+    };
+
+    if do_apply {
+        let outcome = apply_for_this_app_with_options(&options);
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&outcome).unwrap_or_else(|_| "{}".into())
+            );
+        } else {
+            for r in &outcome.results {
+                let mark = if r.ok { "OK" } else { "FAIL" };
+                println!("[{mark}] {} — {}", r.id, r.message);
+            }
+        }
+        if outcome.plan.available && outcome.results.iter().all(|r| r.ok) {
+            exit_status::OK
+        } else {
+            exit_status::TOOL_ERROR
+        }
+    } else {
+        let plan = plan_for_this_app_with_options(&options);
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&plan).unwrap_or_else(|_| "{}".into())
+            );
+        } else {
+            for action in &plan.actions {
+                let tag = match action.state {
+                    ConnectActionState::Todo => "TODO",
+                    ConnectActionState::Done => "DONE",
+                    ConnectActionState::Blocked => "BLOCKED",
+                };
+                println!("[{tag}] {} -> {}", action.title, action.target);
+            }
+        }
+        if plan.available {
+            exit_status::OK
+        } else {
+            exit_status::TOOL_ERROR
+        }
+    }
+}
+
+fn run_skills_cli(args: &[String]) -> i32 {
+    use waylode_lib::host_registry::{
+        all_adapters, inspect_router_skill, install_router_skill, HostId, ROUTER_SKILL_NAME,
+    };
+
+    let mut action = "status";
+    let mut json_out = false;
+    let mut hosts: Vec<HostId> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "list" => action = "list",
+            "status" => action = "status",
+            "install" => action = "install",
+            "--json" => json_out = true,
+            "--host" => {
+                let Some(raw) = args.get(i + 1) else {
+                    eprintln!("waylode-mcp skills: --host requires a value");
+                    return exit_status::USAGE;
+                };
+                match HostId::parse(raw) {
+                    Some(h) => hosts.push(h),
+                    None => {
+                        eprintln!("waylode-mcp skills: unknown host '{raw}'");
+                        return exit_status::USAGE;
+                    }
+                }
+                i += 1;
+            }
+            other => {
+                eprintln!("waylode-mcp skills: unknown option '{other}'");
+                return exit_status::USAGE;
+            }
+        }
+        i += 1;
+    }
+
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_default();
+    let targets: Vec<HostId> = if hosts.is_empty() {
+        HostId::ALL.to_vec()
+    } else {
+        hosts
+    };
+
+    match action {
+        "list" => {
+            let items: Vec<_> = all_adapters()
+                .iter()
+                .filter(|a| targets.contains(&a.id))
+                .map(|a| {
+                    json!({
+                        "host": a.key(),
+                        "label": a.label,
+                        "skill": ROUTER_SKILL_NAME,
+                        "path": a.router_skill_dir(&home).join("SKILL.md"),
+                    })
+                })
+                .collect();
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&items).unwrap_or_else(|_| "[]".into())
+                );
+            } else {
+                for item in &items {
+                    println!(
+                        "{:<12} {} -> {}",
+                        item["host"].as_str().unwrap_or(""),
+                        item["label"].as_str().unwrap_or(""),
+                        item["path"].as_str().unwrap_or("")
+                    );
+                }
+            }
+            exit_status::OK
+        }
+        "status" => {
+            let statuses: Vec<_> = targets
+                .iter()
+                .map(|&h| inspect_router_skill(h, &home))
+                .collect();
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&statuses).unwrap_or_else(|_| "[]".into())
+                );
+            } else {
+                for s in &statuses {
+                    println!("[{:?}] {} ({}) — {}", s.state, s.host, s.path, s.detail);
+                }
+            }
+            exit_status::OK
+        }
+        "install" => {
+            let mut results = Vec::new();
+            let mut failed = false;
+            for h in targets {
+                match install_router_skill(h, &home) {
+                    Ok(status) => results.push(json!({ "ok": true, "status": status })),
+                    Err(err) => {
+                        failed = true;
+                        results.push(json!({ "ok": false, "host": h.as_str(), "error": err }));
+                    }
+                }
+            }
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&results).unwrap_or_else(|_| "[]".into())
+                );
+            }
+            if failed {
+                exit_status::TOOL_ERROR
+            } else {
+                exit_status::OK
+            }
+        }
+        _ => exit_status::USAGE,
     }
 }
 
