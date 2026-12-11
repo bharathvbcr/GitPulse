@@ -953,11 +953,13 @@ fn hibernate_main<R: Runtime>(
 }
 
 #[tauri::command(async)]
-pub async fn cmd_webview_idle_hint(app: AppHandle, low_memory: bool) -> Result<(), String> {
-    super::on_main_thread(app, move |app| {
-        if let Some(window) = app.get_webview_window("main") {
-            super::webview_perf::set_webview_idle_hint(&window, low_memory);
-        }
+pub async fn cmd_webview_idle_hint(
+    app: AppHandle,
+    window: WebviewWindow,
+    low_memory: bool,
+) -> Result<(), String> {
+    super::on_main_thread(app, move |_app| {
+        super::webview_perf::set_webview_idle_hint(&window, low_memory);
         Ok(())
     })
     .await

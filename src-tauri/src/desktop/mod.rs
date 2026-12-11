@@ -15,6 +15,7 @@ pub mod launch_agent;
 mod menu;
 pub mod peer_wake;
 pub mod permissions;
+pub mod popout;
 pub mod popover;
 pub mod pressure;
 pub mod shell;
@@ -29,6 +30,7 @@ pub mod webview_perf;
 pub use hibernate::{
     cmd_idle_memory_status, cmd_main_hibernate, cmd_main_ready, cmd_webview_idle_hint,
 };
+pub use popout::cmd_open_popout_window;
 pub use state::MenuState;
 pub use tray::build_tray_menu;
 
@@ -275,20 +277,20 @@ pub fn navigation_allowed(url: &tauri::Url) -> bool {
 
 /// Whether `webview_label` may navigate to `url`.
 ///
-/// Extends [`navigation_allowed`] only for the `"main"` webview's sandboxed
-/// `<iframe srcdoc>` HTML preview: WKWebView and WebKitGTK invoke the webview's
-/// navigation delegate for subframe `about:srcdoc` loads (and in-page
-/// `about:srcdoc#<fragment>` jumps), so refusing them leaves `HtmlPreviewViewer`
-/// blank. Top-level frames cannot load external content via `about:srcdoc`, the
-/// main window's CSP still enforces `script-src 'self'`, and the preview iframe
-/// itself is strictly sandboxed (`sandbox="allow-forms"`, no `allow-scripts` or
-/// `allow-same-origin`). Non-main webviews (such as the status popover) keep
-/// refusing `about:srcdoc`.
+/// Extends [`navigation_allowed`] only for the `"main"` and detached popout
+/// (`"waylode-popout-*"`) webviews' sandboxed `<iframe srcdoc>` HTML preview:
+/// WKWebView and WebKitGTK invoke the webview's navigation delegate for
+/// subframe `about:srcdoc` loads (and in-page `about:srcdoc#<fragment>` jumps),
+/// so refusing them leaves `HtmlPreviewViewer` blank. Top-level frames cannot
+/// load external content via `about:srcdoc`, the window CSP still enforces
+/// `script-src 'self'`, and the preview iframe itself is strictly sandboxed
+/// (`sandbox="allow-forms"`, no `allow-scripts` or `allow-same-origin`). Other
+/// webviews (such as the status popover) keep refusing `about:srcdoc`.
 pub fn navigation_allowed_for_webview(webview_label: &str, url: &tauri::Url) -> bool {
     if navigation_allowed(url) {
         return true;
     }
-    webview_label == "main"
+    (webview_label == "main" || webview_label.starts_with(popout::LABEL_PREFIX))
         && (url.as_str() == "about:srcdoc" || url.as_str().starts_with("about:srcdoc#"))
 }
 
@@ -1982,8 +1984,15 @@ mod tests {
         let allow_popover = |u: &str| {
             navigation_allowed_for_webview(popover::LABEL, &tauri::Url::parse(u).unwrap())
         };
+        let allow_popout = |u: &str| {
+            navigation_allowed_for_webview("waylode-popout-diff-1", &tauri::Url::parse(u).unwrap())
+        };
         assert!(allow_main("about:srcdoc"));
         assert!(allow_main("about:srcdoc#section-1"));
+        assert!(allow_popout("about:srcdoc"));
+        assert!(allow_popout("about:srcdoc#section-1"));
+        assert!(!allow_popout("about:srcdoc?x=1"));
+        assert!(!allow_popout("https://example.com/"));
         assert!(!allow_main("about:srcdoc?"));
         assert!(!allow_main("about:srcdoc?x=1"));
         assert!(!allow_main("about:srcdoc?x=1#section-1"));

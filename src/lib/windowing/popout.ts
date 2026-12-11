@@ -1,3 +1,4 @@
+import { invoke } from "../ipc/invoke";
 import { isTauri } from "../platform";
 
 export type PopoutKind = "diff" | "terminal";
@@ -72,25 +73,25 @@ export async function openPopoutWindow(
   const inTauri = deps.tauri ?? isTauri();
 
   if (inTauri) {
+    const width = kind === "diff" ? 1180 : 960;
+    const height = kind === "diff" ? 820 : 620;
+    const normalizedRepoPath = repoPath && repoPath.trim() ? repoPath.trim() : null;
     try {
       if (deps.createWebviewWindow) {
         await deps.createWebviewWindow(label, {
           url,
           title,
-          width: kind === "diff" ? 1180 : 960,
-          height: kind === "diff" ? 820 : 620,
+          width,
+          height,
         });
       } else {
-        const { WebviewWindow } = await import("@tauri-apps/api/webviewWindow");
-        const win = new WebviewWindow(label, {
-          url,
+        await invoke<void>("cmd_open_popout_window", {
+          label,
+          kind,
+          repoPath: normalizedRepoPath,
           title,
-          width: kind === "diff" ? 1180 : 960,
-          height: kind === "diff" ? 820 : 620,
-        });
-        await new Promise<void>((resolve, reject) => {
-          void win.once("tauri://created", () => resolve());
-          void win.once("tauri://error", (err) => reject(err));
+          width,
+          height,
         });
       }
       return { opened: true, mode: "tauri", label, url };
