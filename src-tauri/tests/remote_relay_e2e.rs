@@ -1117,6 +1117,7 @@ async fn live_relay_free_gate_pro_noise_ik_approvals_steering_and_4003_revocatio
                 cwd: cwd_for_hook,
                 tool_summary: "Run workspace test suite".into(),
                 wait_ms: Some(15_000),
+                requester_sub: None,
             },
             || false,
         )

@@ -19,12 +19,13 @@
 //! - **Audit export:** every ticket, decision, grant, redemption, and refusal
 //!   is recorded for Enterprise `audit_export`.
 
+use crate::alerts::approval_broker::{BrokerError, TrustedApprovalKeyStore};
 use crate::remote::config::RemoteApprovalPolicy;
 use crate::remote::pty_gate::{sha256_hex, BoundedNonceSet, MAX_USED_NONCES};
 use crate::remote::revocations::RevocationCache;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use waylode_protocol::canonical::hex_encode;
 use waylode_protocol::crypto::verify_approval_decision;
 use waylode_protocol::wire::{ApprovalDecisionKind, DeviceCertificate, SignedApprovalDecision};
@@ -89,10 +90,14 @@ pub struct ManviPolicyTicket {
     pub action_sha256: String,
     pub created_at: i64,
     pub expires_at: i64,
+    /// Optional OIDC subject of the requester who triggered the policy denial.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requester_sub: Option<String>,
 }
 
 /// Mobile decision for a Manvi policy ticket wrapping `waylode-protocol`'s
-/// hardware P-256 [`SignedApprovalDecision`].
+/// hardware P-256 [`SignedApprovalDecision`] and optional enterprise consolidated
+/// quorum verdict JWT (`waylode-quorum-verdict+jwt`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManviMobileDecision {
     pub signed: SignedApprovalDecision,
@@ -102,6 +107,10 @@ pub struct ManviMobileDecision {
     /// True when the mobile device performed biometric step-up verification.
     #[serde(default)]
     pub step_up_confirmed: bool,
+    /// Consolidated authority-signed quorum verdict JWS required when this bridge
+    /// is configured with an enterprise [`TrustedApprovalKeyStore`] quorum policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quorum_verdict_jwt: Option<String>,
 }
 
 /// Single-use, hash-bound, TTL'd Manvi override grant minted from a verified
@@ -118,6 +127,9 @@ pub struct ManviSingleUseGrant {
     /// Always `true`: mobile grants are strictly single-use and never cached.
     pub once: bool,
     pub granted_by_device: String,
+    /// Verified OIDC subjects of co-signers when minted via enterprise quorum.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quorum_signers: Vec<String>,
     pub issued_at: i64,
     pub expires_at: i64,
     pub consumed: bool,
@@ -160,6 +172,9 @@ pub enum ManviTicketError {
     GrantAlreadyConsumed(String),
     GrantExpired(String),
     EntropyUnavailable(String),
+    QuorumVerdictRequired,
+    QuorumVerificationFailed(String),
+    SelfApprovalRejected,
 }
 
 impl std::fmt::Display for ManviTicketError {
@@ -200,6 +215,18 @@ impl std::fmt::Display for ManviTicketError {
             ManviTicketError::EntropyUnavailable(m) => {
                 write!(f, "no ticket or grant minted: system randomness unavailable: {m}")
             }
+            ManviTicketError::QuorumVerdictRequired => {
+                write!(
+                    f,
+                    "enterprise quorum policy requires a consolidated JWKS-signed quorum verdict"
+                )
+            }
+            ManviTicketError::QuorumVerificationFailed(m) => {
+                write!(f, "quorum verdict verification failed: {m}")
+            }
+            ManviTicketError::SelfApprovalRejected => {
+                write!(f, "self-approval is rejected by enterprise quorum policy")
+            }
         }
     }
 }
@@ -227,6 +254,7 @@ fn mint_id(
 pub struct ManviTicketBridge {
     host_id: String,
     policy: RemoteApprovalPolicy,
+    quorum_store: Option<Arc<TrustedApprovalKeyStore>>,
     open_tickets: Mutex<HashMap<String, ManviPolicyTicket>>,
     grants: Mutex<HashMap<String, ManviSingleUseGrant>>,
     used_nonces: Mutex<BoundedNonceSet>,
@@ -238,11 +266,20 @@ impl ManviTicketBridge {
         Self {
             host_id: host_id.into(),
             policy,
+            quorum_store: None,
             open_tickets: Mutex::new(HashMap::new()),
             grants: Mutex::new(HashMap::new()),
             used_nonces: Mutex::new(BoundedNonceSet::with_capacity(MAX_USED_NONCES)),
             audit: Mutex::new(VecDeque::new()),
         }
+    }
+
+    /// Attaches an enterprise [`TrustedApprovalKeyStore`] holding cached JWKS
+    /// and quorum policy so `apply_mobile_decision` enforces consolidated
+    /// multi-approver quorum verdicts and OIDC role checks.
+    pub fn with_quorum_store(mut self, store: Arc<TrustedApprovalKeyStore>) -> Self {
+        self.quorum_store = Some(store);
+        self
     }
 
     pub fn policy(&self) -> RemoteApprovalPolicy {
@@ -337,6 +374,7 @@ impl ManviTicketBridge {
             action_sha256: action_sha256.clone(),
             created_at: now_secs,
             expires_at: now_secs + clamped_ttl,
+            requester_sub: None,
         };
         {
             let mut tickets = self
@@ -411,8 +449,8 @@ impl ManviTicketBridge {
             return Err(ManviTicketError::StepUpRequired);
         }
 
-        // Peek open ticket to get expected hash & expiry before verifying signature.
-        let expected_action_sha256 = {
+        // Peek open ticket to get expected hash, requester_sub & expiry before verifying signature.
+        let (expected_action_sha256, requester_sub) = {
             let guard = self
                 .open_tickets
                 .lock()
@@ -425,25 +463,74 @@ impl ManviTicketBridge {
                     decision.signed.ticket_id.clone(),
                 ));
             }
-            existing.action_sha256.clone()
+            (
+                existing.action_sha256.clone(),
+                existing.requester_sub.clone(),
+            )
         };
 
-        // Delegate 100% of cert + mandatory RevocationPolicy::Enforced + P-256
-        // DER signature verification to `waylode-protocol`!
-        let rev_policy = revocations
-            .enforced_policy(now_secs)
+        // When enterprise quorum enforcement is active on `quorum_store`, require
+        // and verify a consolidated authority-signed quorum verdict against cached
+        // JWKS (rejecting self-approvals, expired OIDC claims, and insufficient quorum).
+        let (verified_kind, quorum_signers, nonce_to_commit) = if let Some(ref store) =
+            self.quorum_store
+        {
+            if store.is_quorum_enforced() {
+                let verdict_jwt = decision
+                    .quorum_verdict_jwt
+                    .as_deref()
+                    .ok_or(ManviTicketError::QuorumVerdictRequired)?;
+                let verified = store
+                    .verify_quorum_verdict(
+                        verdict_jwt,
+                        &self.host_id,
+                        &decision.signed.ticket_id,
+                        &expected_action_sha256,
+                        requester_sub.as_deref(),
+                        now_secs,
+                    )
+                    .map_err(|e| match e {
+                        BrokerError::SelfApprovalRejected => ManviTicketError::SelfApprovalRejected,
+                        other => ManviTicketError::QuorumVerificationFailed(other.to_string()),
+                    })?;
+                let signers: Vec<String> = verified.co_signers.into_iter().map(|c| c.sub).collect();
+                (verified.decision, signers, verified.nonce)
+            } else {
+                let rev_policy = revocations
+                    .enforced_policy(now_secs)
+                    .map_err(|e| ManviTicketError::ProtocolVerificationFailed(e.to_string()))?;
+                let kind = verify_approval_decision(
+                    &decision.signed,
+                    device_cert,
+                    revocations.identity_pub_ed25519(),
+                    &self.host_id,
+                    &decision.signed.ticket_id,
+                    &expected_action_sha256,
+                    rev_policy,
+                    now_secs,
+                )
+                .map_err(|e| ManviTicketError::ProtocolVerificationFailed(e.to_string()))?;
+                (kind, Vec::new(), decision.signed.nonce.clone())
+            }
+        } else {
+            // Unattached personal repo mode: delegate 100% of cert + mandatory
+            // RevocationPolicy::Enforced + P-256 DER verification to `waylode-protocol`.
+            let rev_policy = revocations
+                .enforced_policy(now_secs)
+                .map_err(|e| ManviTicketError::ProtocolVerificationFailed(e.to_string()))?;
+            let kind = verify_approval_decision(
+                &decision.signed,
+                device_cert,
+                revocations.identity_pub_ed25519(),
+                &self.host_id,
+                &decision.signed.ticket_id,
+                &expected_action_sha256,
+                rev_policy,
+                now_secs,
+            )
             .map_err(|e| ManviTicketError::ProtocolVerificationFailed(e.to_string()))?;
-        let verified_kind = verify_approval_decision(
-            &decision.signed,
-            device_cert,
-            revocations.identity_pub_ed25519(),
-            &self.host_id,
-            &decision.signed.ticket_id,
-            &expected_action_sha256,
-            rev_policy,
-            now_secs,
-        )
-        .map_err(|e| ManviTicketError::ProtocolVerificationFailed(e.to_string()))?;
+            (kind, Vec::new(), decision.signed.nonce.clone())
+        };
 
         // Commit nonce to prevent replays.
         {
@@ -451,7 +538,7 @@ impl ManviTicketBridge {
                 .used_nonces
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !nonces.insert(decision.signed.nonce.clone()) {
+            if !nonces.insert(nonce_to_commit) {
                 return Err(ManviTicketError::NonceReplayed);
             }
         }
@@ -481,6 +568,7 @@ impl ManviTicketBridge {
                     action_sha256: ticket.action_sha256.clone(),
                     once: true,
                     granted_by_device: decision.signed.device_id.clone(),
+                    quorum_signers,
                     issued_at: now_secs,
                     expires_at: grant_expires,
                     consumed: false,

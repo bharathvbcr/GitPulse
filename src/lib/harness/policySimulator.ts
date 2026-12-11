@@ -38,6 +38,10 @@ export interface CapabilityGrant {
   created_at: string;
   expires_at: string;
   ttl_secs: number;
+  oidc_subject?: string;
+  oidc_role?: string;
+  authority_signature?: string;
+  space_id?: string;
 }
 
 export interface CreateCapabilityGrantInput {
@@ -46,7 +50,8 @@ export interface CreateCapabilityGrantInput {
   pathGlobs: string[];
   argvPrefixes: string[];
   reason: string;
-  grantedBy?: string | null;
+  oidcToken?: string | null;
+  grantAssertionJwt?: string | null;
 }
 
 /**
@@ -82,7 +87,8 @@ export async function createCapabilityGrant(
     pathGlobs: input.pathGlobs,
     argvPrefixes: input.argvPrefixes,
     reason: input.reason,
-    grantedBy: input.grantedBy ?? null,
+    oidcToken: input.oidcToken ?? null,
+    grantAssertionJwt: input.grantAssertionJwt ?? null,
   });
 }
 

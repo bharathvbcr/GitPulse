@@ -38,8 +38,8 @@
 
 pub mod capability;
 pub use capability::{
-    check_grant_match, create_grant, list_active_grants, revoke_grant, CapabilityGrant,
-    CapabilityGrantMatch, CreateGrantRequest,
+    check_grant_match, create_governed_grant, create_grant, list_active_grants, revoke_grant,
+    CapabilityGrant, CapabilityGrantMatch, CreateGrantRequest, GrantGovernanceContext,
 };
 
 use serde::{Deserialize, Serialize};
