@@ -297,7 +297,7 @@ pub async fn cmd_policy_dry_run(
 }
 
 /// Creates a scoped capability grant (`TTL + path-glob + argv-prefix`) in
-/// `<repo>/.waylode/capability-grants.json`.
+/// host-owned user state storage.
 #[tauri::command(async)]
 pub async fn cmd_create_capability_grant(
     repo_path: String,
