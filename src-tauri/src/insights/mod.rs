@@ -20,6 +20,7 @@ mod merge_adv_tests;
 pub mod merge_conflicts;
 #[cfg(test)]
 mod merge_conflicts_bench_tests;
+pub mod merge_preview;
 pub mod spend;
 
 pub use crate::engine::worktree::ScanDeadline;
@@ -36,6 +37,10 @@ pub use entity_collision::{
 };
 pub use live_sessions::{
     sessions, AppStateFacet, SessionRow, SessionsReport, DEFAULT_SESSIONS_CAP,
+};
+pub use merge_preview::{
+    preview_committed_merge, CommittedMergePreview, CommittedSiblingOutcome,
+    CommittedSiblingPreview, EditReplacement, PendingFileEdit,
 };
 
 use crate::codeintel::{self, CodeintelStatus};
