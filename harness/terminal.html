@@ -331,6 +331,8 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             };
           }
           case "cmd_list_branches": case "cmd_get_status": case "cmd_list_remotes": case "cmd_list_submodules": case "cmd_list_worktrees": case "cmd_worktree_routes": return [];
+          case "cmd_add_worktree":
+            return { policy: null, output: { path: args.targetPath, branch: args.newBranch ?? null, head_oid: "d".repeat(40), cache_error: null, hook_error: null, hook_notice: null } };
           case "cmd_task_view": return { available: false, store_path: "", leases: [], error: "" };
           case "cmd_host_load_status": return { ...hostLoadStatusFixture(), profile: { ...hostLoadStatusFixture().profile, tier: hostTier } };
           case "cmd_repository_trust": return { path: args?.repoPath ?? "/fixture/GitPulse", git_dir: "/fixture/GitPulse/.git", common_dir: "/fixture/GitPulse/.git", identity: "fixture", scope: "repository", worktrees: 1 };
