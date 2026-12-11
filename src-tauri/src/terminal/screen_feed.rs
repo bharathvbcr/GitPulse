@@ -29,10 +29,13 @@ use std::sync::{Condvar, Mutex};
 
 use crate::supervisor::lock_or_recover;
 
-/// Bytes one session may have queued. At the parser's speed this is a few tens
-/// of milliseconds of work, which is the longest a screen can trail the bytes
-/// delivered before it starts dropping the oldest of them.
-pub(super) const SESSION_BACKLOG_BYTES: usize = 1024 * 1024;
+/// Bytes one focused/active session may have queued (512 KiB).
+pub(super) const SESSION_BACKLOG_BYTES: usize = super::memory_governor::FOCUSED_BACKLOG_BYTES;
+
+/// Bytes one detached or hidden session may have queued (128 KiB).
+#[cfg(test)]
+pub(super) const BACKGROUND_SESSION_BACKLOG_BYTES: usize =
+    super::memory_governor::BACKGROUND_BACKLOG_BYTES;
 
 /// Bytes every session together may have queued, so many busy sessions cannot
 /// add up to an unbounded amount even though each is within its own bound.
@@ -85,10 +88,10 @@ impl Lag {
     }
 }
 
-#[derive(Default)]
 struct SessionFeed {
     chunks: VecDeque<Vec<u8>>,
     queued: usize,
+    backlog_limit: usize,
     delivered: u64,
     parsed: u64,
     gap_bytes: u64,
@@ -98,6 +101,24 @@ struct SessionFeed {
     scan: bool,
     scheduled: bool,
     epoch: u64,
+}
+
+impl Default for SessionFeed {
+    fn default() -> Self {
+        Self {
+            chunks: VecDeque::new(),
+            queued: 0,
+            backlog_limit: SESSION_BACKLOG_BYTES,
+            delivered: 0,
+            parsed: 0,
+            gap_bytes: 0,
+            unsynced_dropped: 0,
+            need_resync: false,
+            scan: false,
+            scheduled: false,
+            epoch: 0,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -146,6 +167,60 @@ impl ScreenFeed {
         }
     }
 
+    /// Applies a [`BufferTier`] backlog cap (512 KiB focused / 128 KiB background).
+    /// When shrinking, oldest queued bytes past the new cap are dropped and
+    /// accounted in `Lag::gap_bytes` + `need_resync`, and `shrink_to_fit` frees
+    /// excess `VecDeque` capacity.
+    pub(super) fn set_session_tier(&self, session: &str, tier: super::memory_governor::BufferTier) {
+        let new_limit = tier.backlog_bytes();
+        let mut guard = lock_or_recover(&self.state);
+        let FeedState {
+            sessions,
+            ready,
+            queued_total,
+            ..
+        } = &mut *guard;
+        let Some(feed) = sessions.get_mut(session) else {
+            return;
+        };
+        let shrinking = new_limit < feed.backlog_limit;
+        feed.backlog_limit = new_limit;
+        let mut dropped = 0u64;
+        while feed.queued > new_limit {
+            let Some(mut old) = feed.chunks.pop_front() else {
+                break;
+            };
+            let excess = feed.queued - new_limit;
+            if old.len() <= excess {
+                feed.queued -= old.len();
+                *queued_total = queued_total.saturating_sub(old.len());
+                dropped += old.len() as u64;
+            } else {
+                old.drain(..excess);
+                old.shrink_to_fit();
+                feed.queued -= excess;
+                *queued_total = queued_total.saturating_sub(excess);
+                dropped += excess as u64;
+                feed.chunks.push_front(old);
+                break;
+            }
+        }
+        if shrinking {
+            feed.chunks.shrink_to_fit();
+        }
+        if dropped > 0 {
+            feed.gap_bytes = feed.gap_bytes.saturating_add(dropped);
+            feed.unsynced_dropped = feed.unsynced_dropped.saturating_add(dropped);
+            feed.need_resync = true;
+            if !feed.scheduled {
+                feed.scheduled = true;
+                ready.push_back(session.to_owned());
+                drop(guard);
+                self.work.notify_one();
+            }
+        }
+    }
+
     /// Queues `bytes` for the parse and returns at once. Unknown sessions are
     /// ignored (an untracked session has no screen). Never blocks on the
     /// worker: past a bound the oldest queued bytes are dropped as a gap.
@@ -165,17 +240,16 @@ impl ScreenFeed {
         };
         feed.delivered = feed.delivered.saturating_add(bytes.len() as u64);
         feed.scan = scan;
+        let limit = feed.backlog_limit;
         let mut dropped = 0u64;
         let mut keep = bytes;
-        if keep.len() > SESSION_BACKLOG_BYTES {
-            let cut = keep.len() - SESSION_BACKLOG_BYTES;
+        if keep.len() > limit {
+            let cut = keep.len() - limit;
             dropped += cut as u64;
             keep = &keep[cut..];
         }
         // Make room by dropping the oldest of this session's own bytes.
-        while feed.queued + keep.len() > SESSION_BACKLOG_BYTES
-            || *queued_total + keep.len() > TOTAL_BACKLOG_BYTES
-        {
+        while feed.queued + keep.len() > limit || *queued_total + keep.len() > TOTAL_BACKLOG_BYTES {
             let Some(old) = feed.chunks.pop_front() else {
                 break;
             };
@@ -517,5 +591,31 @@ mod tests {
             ))
             .expect("take returned"));
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn background_tier_shrinks_backlog_to_128k_and_preserves_exact_gap_bytes() {
+        let feed = ScreenFeed::default();
+        feed.register("bg");
+        // Queue 384 KiB while focused (under 512 KiB focused cap, zero gaps).
+        let payload = vec![b'a'; 384 * 1024];
+        feed.push("bg", &payload, true);
+        let before = feed.lag("bg").unwrap();
+        assert_eq!(before.gap_bytes, 0);
+        assert_eq!(before.lag_bytes(), (384 * 1024) as u64);
+
+        // Downgrade to Background tier (128 KiB): 256 KiB dropped as gap_bytes.
+        feed.set_session_tier("bg", super::super::memory_governor::BufferTier::Background);
+        let after = feed.lag("bg").unwrap();
+        assert_eq!(after.gap_bytes, (256 * 1024) as u64);
+        assert_eq!(feed.queued_total(), BACKGROUND_SESSION_BACKLOG_BYTES);
+
+        // Draining catches parsed up to delivered with resync set.
+        let (got, resynced, _) = drain(&feed, "bg");
+        assert!(resynced, "shrinking backlog must trigger resync");
+        assert_eq!(got.len(), BACKGROUND_SESSION_BACKLOG_BYTES);
+        let done = feed.lag("bg").unwrap();
+        assert_eq!(done.lag_bytes(), 0);
+        assert_eq!(done.gap_bytes, (256 * 1024) as u64);
     }
 }

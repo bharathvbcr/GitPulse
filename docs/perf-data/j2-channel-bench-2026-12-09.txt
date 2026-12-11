@@ -1,0 +1,16 @@
+# J2 Terminal Channel Benchmark (2026-12-10T07:25:42.963Z)
+host: linux x64 · node v22.23.5 · cpus 4
+params: sets=5 (ABBA, n=10 blocks/arm) · frames_per_block=2000 · batch_size=16
+
+| payload_bytes | baseline_eval_us_median (min..max) | binary_channel_us_median (min..max) | speedup | wire_bytes_eval | wire_bytes_binary | wire_reduction |
+|---:|---:|---:|---:|---:|---:|---:|
+| 32 | 5.77 (4.43..7.66) | 1.26 (0.86..3.83) | 4.6x | 163 | 44 | 3.71x |
+| 256 | 25.94 (24.63..48.76) | 0.98 (0.91..6.65) | 26.3x | 951 | 268 | 3.55x |
+| 512 | 48.49 (47.59..50.26) | 1.07 (1.03..13.00) | 45.5x | 1858 | 524 | 3.55x |
+| 900 | 81.94 (79.19..99.73) | 1.29 (1.25..12.95) | 63.5x | 3227 | 912 | 3.54x |
+| 4096 | 360.29 (352.69..429.00) | 3.08 (2.98..66.36) | 117.2x | 14515 | 4108 | 3.53x |
+
+## Projected CPU at stated multi-pane frame rates (512 B sub-1 KiB agent bursts)
+- 60 frames/s: baseline eval = 0.27% of a core · binary channel = 0.006% of a core
+- 500 frames/s: baseline eval = 2.28% of a core · binary channel = 0.053% of a core
+- 2000 frames/s: baseline eval = 9.14% of a core · binary channel = 0.213% of a core

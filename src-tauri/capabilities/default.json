@@ -384,6 +384,7 @@
     "allow-cmd-terminal-attach",
     "allow-cmd-terminal-backend",
     "allow-cmd-terminal-clipboard-files",
+    "allow-cmd-terminal-fetch-channel-frame",
     "allow-cmd-terminal-console-context",
     "allow-cmd-terminal-context",
     "allow-cmd-terminal-conversations",

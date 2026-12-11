@@ -123,7 +123,6 @@ fn active_workbench_runs_present(db_path: &Path) -> bool {
 }
 
 fn active_agent_terminals_present(dir: &Path) -> bool {
-    use std::io::Read;
     #[cfg(unix)]
     {
         let host_dir = dir.join("pty-host");
@@ -135,42 +134,7 @@ fn active_agent_terminals_present(dir: &Path) -> bool {
             return false;
         }
     }
-    let ledger_path = dir.join(crate::terminal::session_ledger::SESSION_LEDGER_FILE);
-    let Ok(file) = std::fs::File::open(&ledger_path) else {
-        return false;
-    };
-    let mut text = String::new();
-    if file.take(512 * 1024).read_to_string(&mut text).is_err() {
-        return false;
-    }
-    let mut latest: std::collections::HashMap<String, (String, String)> =
-        std::collections::HashMap::new();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-            continue;
-        };
-        let Some(row_id) = val.get("row_id").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let end_state = val
-            .get("end_state")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string();
-        let launcher = val
-            .get("launcher")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string();
-        latest.insert(row_id.to_string(), (end_state, launcher));
-    }
-    latest
-        .values()
-        .any(|(state, launcher)| state == "running" && launcher != "shell" && !launcher.is_empty())
+    crate::terminal::session_ledger::has_running_agent_in_dir(dir)
 }
 
 fn active_work_present(dir: &Path, procs: Option<&ProcView>) -> bool {

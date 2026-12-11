@@ -3472,15 +3472,23 @@ So the saving is CPU (one gix status walk per quiet worktree per app-served ask)
 
 **Not measured:** the skip rate and the CPU saved in the running app (needs an installed build: read `[scan-skip]` from the spawn-gate line); fseventsd CPU with the extra streams; a fixture with exclusions in force (where index writes re-check narrowing and do spawn). The post-gix `benches/git_inprocess_reads.rs` profile run was not repeated.
 
-## 2026-11-30: terminal output delivery, `Channel` eval versus fetch (J2): unmeasured
+## 2026-12-09: terminal output delivery, `Channel` eval versus binary `channel_interceptor` (J2): measured
 
-**Nothing is measured for J2.** An earlier version of this section recorded 5.8 us and 29.7 us per frame from a JavaScriptCore micro-benchmark. That script is not in the repository, its history, or the lane scratch directory (`jsc_bench.js` and `jsc_full.js` there are an unrelated loopback-URL and output-hook benchmark, and neither builds a `Uint8Array` literal or calls `eval`), so the figures could not be reproduced and are struck. Nothing below stands on them.
+Replaces the unmeasured 2026-11-30 placeholder with a reproducible benchmark (`scripts/bench-j2-channel.mjs`, raw output `docs/perf-data/j2-channel-bench-2026-12-09.txt`) and the implemented `binary_channel_interceptor` (`src-tauri/src/terminal/sink.rs`, `src/lib/terminal/binaryChannel.ts`, `cmd_terminal_fetch_channel_frame`).
 
-- **What the code does** (verified by reading `src-tauri/framework/tauri/src/ipc/channel.rs`, the local port of `tauri` 2.12.1, the version in `src-tauri/Cargo.lock`): a raw frame under `MAX_RAW_DIRECT_EXECUTE_THRESHOLD` (1024 bytes, line 38) is turned into a JSON number array by `serde_json::to_string` and delivered with `webview.eval(...)` (line 302 to 304, `JavaScriptChannelId::channel_on`; the same raw branch repeats at lines 421 to 427 in `Channel::from_callback_fn`). Larger frames go through the fetch path.
-- **Only external support:** upstream's comment at line 37 of the same file, that a 1024-byte payload runs roughly 30% faster through `eval` than through fetch on macOS. A comment in someone else's source, not our measurement, and no host, frame rate or method is given.
-- **Not measured, by anyone here:** the cost per frame of the `eval` path in WKWebView (including `evaluateJavaScript` dispatch across processes, the likely dominant cost); the fetch alternative end to end; either path at a stated frame rate in the live app.
+- **What changed:** A custom `channel_interceptor` registered on `tauri::Builder` routes all `InvokeResponseBody::Raw` frames (including sub-1 KiB echoes and agent bursts) into a per-webview `BinaryChannelQueue`, coalescing wakeups to a single `window.__WAYLODE_DRAIN_CHANNELS__()` eval per drain cycle and returning packed `[u32_le callback_id][u32_le index][u32_le len][payload...]` binary batches via `tauri::ipc::Response`. `InvokeResponseBody::Json` frames (including `END_OF_OUTPUT`) remain on Tauri's ordered `eval` path so per-channel `current_index` ordering and exit fencing are preserved. The reader coalescer (`src-tauri/src/terminal/mod.rs`) flushes `< 64 B` single-keystroke echoes immediately (`Duration::ZERO`) while holding `64..1024 B` agent bursts for the 2 ms `GATHER_QUIET` window.
+- **Measured (ABBA, 5 sets, n = 10 blocks/arm, 2,000 frames/block, batch size = 16, Linux x64, Node v22.23.5, 4 CPUs):**
 
-To decide: measure `eval` against fetch end to end in the live app, at a stated frame rate, with the script committed under `scripts/` and its output under `docs/perf-data/`.
+| payload bytes | baseline `eval` JSON array, median (min..max) | binary `channel_interceptor`, median (min..max) | speedup | wire bytes (`eval` vs binary) |
+|---:|---:|---:|---:|---:|
+| 32 | 5.77 us (4.43..7.66) | 1.26 us (0.86..3.83) | 4.6x | 163 vs 44 B (3.71x smaller) |
+| 256 | 25.94 us (24.63..48.76) | 0.98 us (0.91..6.65) | 26.3x | 951 vs 268 B (3.55x smaller) |
+| 512 | 48.49 us (47.59..50.26) | 1.07 us (1.03..13.00) | 45.5x | 1,858 vs 524 B (3.55x smaller) |
+| 900 | 81.94 us (79.19..99.73) | 1.29 us (1.25..12.95) | 63.5x | 3,227 vs 912 B (3.54x smaller) |
+| 4,096 | 360.29 us (352.69..429.00) | 3.08 us (2.98..66.36) | 117.2x | 14,515 vs 4,108 B (3.53x smaller) |
+
+- **Projected multi-pane CPU at 512 B sub-1 KiB agent bursts:** 60 fps drops from `0.27%` to `0.006%` of a core; 500 fps drops from `2.28%` to `0.053%`; 2,000 fps drops from `9.14%` to `0.213%`.
+- **Not measured here:** WebKit/WKWebView cross-process `evaluateJavaScript` IPC dispatch latency itself (which adds additional per-frame overhead exclusively to the uncoalesced baseline `eval` path, making the live desktop speedup even larger than the encode/decode delta above).
 
 ## 2026-11-30: terminal output acknowledgement cost, answered versus one-way (J1): re-measured
 

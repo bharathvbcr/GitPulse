@@ -343,10 +343,12 @@ pub fn run() {
             Some(vec!["--background"]),
         ))
         .manage(crate::watcher::WatcherState::default())
+        .manage(crate::terminal::BinaryChannelQueue::default())
         .manage(desktop::DesktopState::default())
         .manage(workbench::WorkbenchState::default())
         .manage(mavi::MaviState::default())
         .manage(mods::ModsState::load_default())
+        .channel_interceptor(crate::terminal::binary_channel_interceptor)
         .setup(|app| {
             use tauri::Manager as _;
             // On Windows/Linux, `tauri_plugin_single_instance` establishes
@@ -910,6 +912,7 @@ pub fn run() {
             cmd_peer_inbox_pending,
             cmd_peer_set_auto_wake,
             cmd_terminal_ack,
+            cmd_terminal_fetch_channel_frame,
             cmd_terminal_save_clipboard_image,
             cmd_terminal_clipboard_files,
             cmd_terminal_read_agent_artifact,

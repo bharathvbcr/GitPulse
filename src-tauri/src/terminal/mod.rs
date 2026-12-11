@@ -27,6 +27,7 @@ mod ipc;
 #[cfg(unix)]
 mod jobs;
 pub mod lifecycle;
+pub mod memory_governor;
 pub mod orchestrate;
 pub mod port_probe;
 #[cfg(unix)]
@@ -56,9 +57,9 @@ pub use session_ledger::{
     SessionEndState, SessionLedger, SessionLedgerOffer, SessionLedgerView, SessionReopenCheck,
     TerminalResume, SESSION_LEDGER_EVENT,
 };
-#[cfg(feature = "gui")]
-pub use sink::OutputChannel;
 use sink::OutputSlot;
+#[cfg(feature = "gui")]
+pub use sink::{binary_channel_interceptor, BinaryChannelQueue, OutputChannel};
 pub use sink::{OutputSink, END_OF_OUTPUT};
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -4259,6 +4260,9 @@ impl Takeover {
 /// stops it. Returns whether it was live and is now detached; an id that has
 /// already ended is not an error, there is simply nothing left to keep.
 pub fn detach_session(state: &TerminalSessions, session_id: &str) -> Result<bool, String> {
+    state
+        .orchestration
+        .set_session_tier(session_id, memory_governor::BufferTier::Background);
     #[cfg(unix)]
     {
         let detached = state.host.detach(session_id)?;
@@ -4308,6 +4312,9 @@ pub fn attach_session(
     cols: u16,
     output: OutputSink,
 ) -> Result<TerminalSpawned, String> {
+    state
+        .orchestration
+        .set_session_tier(session_id, memory_governor::BufferTier::Focused);
     #[cfg(unix)]
     {
         let out = state.host.attach(session_id, rows, cols, output);
@@ -6043,10 +6050,19 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                                     }
                                 }
                             }
+                            // Single-keystroke echoes under 64 bytes flush
+                            // immediately so typing stays zero-latency; 64 to
+                            // 1,024 byte agent bursts use the 2 ms gather
+                            // window (`GATHER_QUIET`) to coalesce into fewer
+                            // binary IPC frames; larger floods hold up to
+                            // `GATHER_MAX_HOLD`.
+                            const ECHO_FLUSH_THRESHOLD_BYTES: usize = 64;
                             let (limit, quiet) = if hidden {
                                 (HIDDEN_MAX_HOLD, HIDDEN_MAX_HOLD)
                             } else if filled >= GATHER_MIN_BYTES {
                                 (GATHER_MAX_HOLD, GATHER_QUIET)
+                            } else if filled >= ECHO_FLUSH_THRESHOLD_BYTES {
+                                (GATHER_QUIET, GATHER_QUIET)
                             } else {
                                 (Duration::ZERO, Duration::ZERO)
                             };
@@ -7096,9 +7112,11 @@ const MAX_BACKGROUND_REPORT: usize = 256;
 /// including one the view has never mentioned, is treated as seen. The list
 /// is the whole truth each time, so a session that left it is visible again.
 pub fn set_background_sessions(state: &TerminalSessions, session_ids: &[String]) {
+    let bounded = &session_ids[..session_ids.len().min(MAX_BACKGROUND_REPORT)];
+    let hidden: std::collections::HashSet<&str> = bounded.iter().map(String::as_str).collect();
+    state.orchestration.set_background_sessions(&hidden);
     #[cfg(unix)]
     {
-        let bounded = &session_ids[..session_ids.len().min(MAX_BACKGROUND_REPORT)];
         state.host.set_background(bounded);
     }
     #[cfg(not(unix))]
@@ -7113,10 +7131,28 @@ pub(in crate::terminal) fn engine_set_background_sessions(engine: &Engine, sessi
         .take(MAX_BACKGROUND_REPORT)
         .map(String::as_str)
         .collect();
-    for (id, session) in engine.lock_sessions().iter() {
-        session
-            .hidden
-            .store(hidden.contains(id.as_str()), Ordering::Relaxed);
+    let ring_updates: Vec<(Arc<Mutex<ring::Ring>>, memory_governor::BufferTier)> = {
+        let sessions = engine.lock_sessions();
+        let mut updates = Vec::with_capacity(sessions.len());
+        for (id, session) in sessions.iter() {
+            let is_hidden = hidden.contains(id.as_str());
+            let prev = session.hidden.swap(is_hidden, Ordering::Relaxed);
+            if prev != is_hidden {
+                let tier = if is_hidden {
+                    memory_governor::BufferTier::Background
+                } else {
+                    memory_governor::BufferTier::Focused
+                };
+                engine.orchestration.set_session_tier(id, tier);
+                updates.push((session.ring.clone(), tier));
+            }
+        }
+        updates
+    };
+    for (ring, tier) in ring_updates {
+        if let Ok(mut guard) = ring.try_lock() {
+            guard.set_tier(tier);
+        }
     }
 }
 

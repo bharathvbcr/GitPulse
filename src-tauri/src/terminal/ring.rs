@@ -22,8 +22,11 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-/// Bytes a ring keeps.
+/// Bytes a focused ring keeps.
 pub const RING_BYTES: usize = OUTPUT_WINDOW;
+
+/// Bytes a detached or hidden ring keeps.
+pub const BACKGROUND_RING_BYTES: usize = super::memory_governor::BACKGROUND_RING_BYTES;
 
 /// Somewhere a session's every output chunk is also copied, before it is
 /// routed and whatever the route: the terminal host's durable transcript
@@ -109,9 +112,14 @@ impl SizeMark {
 pub(super) struct Ring {
     mark: Arc<SizeMark>,
     bytes: VecDeque<u8>,
+    /// Capacity when the pane is focused/attached.
+    focused_capacity: usize,
+    /// Active capacity (shrinks to `BACKGROUND_RING_BYTES` when detached/hidden).
     capacity: usize,
     /// Every byte ever appended, kept or not.
     written: u64,
+    /// True once any byte has ever been dropped due to capacity or shrinking.
+    dropped_any: bool,
     /// `written` when the session's view last went away, while it is away.
     detached_at: Option<u64>,
     /// Where every appended chunk is also copied, when something armed one.
@@ -142,8 +150,10 @@ impl Ring {
         Self {
             mark: Arc::default(),
             bytes: VecDeque::with_capacity(capacity.min(64 * 1024)),
+            focused_capacity: capacity,
             capacity,
             written: 0,
+            dropped_any: false,
             detached_at: None,
             tap: None,
         }
@@ -157,6 +167,32 @@ impl Ring {
         }
     }
 
+    /// Adjusts the active ring capacity. When shrinking, oldest bytes past
+    /// `new_capacity` are drained and `shrink_to_fit` releases unused heap.
+    pub(super) fn set_capacity(&mut self, new_capacity: usize) {
+        let shrinking = new_capacity < self.capacity;
+        self.capacity = new_capacity;
+        if self.bytes.len() > new_capacity {
+            let overflow = self.bytes.len() - new_capacity;
+            self.bytes.drain(..overflow);
+            self.dropped_any = true;
+        }
+        if shrinking {
+            self.bytes.shrink_to_fit();
+        }
+    }
+
+    /// Applies a [`BufferTier`] from the centralized memory governor.
+    pub(super) fn set_tier(&mut self, tier: super::memory_governor::BufferTier) {
+        let target = match tier {
+            super::memory_governor::BufferTier::Focused => self.focused_capacity,
+            super::memory_governor::BufferTier::Background => {
+                self.focused_capacity.min(BACKGROUND_RING_BYTES)
+            }
+        };
+        self.set_capacity(target);
+    }
+
     /// Keeps `data`, dropping the oldest bytes past the capacity.
     pub(super) fn push(&mut self, data: &[u8]) {
         if let Some(tap) = &self.tap {
@@ -164,10 +200,16 @@ impl Ring {
         }
         self.written = self.written.saturating_add(data.len() as u64);
         self.mark.written.store(self.written, Ordering::Release);
-        let data = &data[data.len().saturating_sub(self.capacity)..];
-        let overflow = (self.bytes.len() + data.len()).saturating_sub(self.capacity);
-        self.bytes.drain(..overflow);
-        self.bytes.extend(data);
+        let kept_tail = &data[data.len().saturating_sub(self.capacity)..];
+        if kept_tail.len() < data.len() {
+            self.dropped_any = true;
+        }
+        let overflow = (self.bytes.len() + kept_tail.len()).saturating_sub(self.capacity);
+        if overflow > 0 {
+            self.bytes.drain(..overflow);
+            self.dropped_any = true;
+        }
+        self.bytes.extend(kept_tail);
     }
 
     /// Where the PTY's size changes are recorded against this ring's output.
@@ -177,21 +219,34 @@ impl Ring {
 
     /// The session's view went away. A second call while it is still away
     /// changes nothing: the first is when output began to go unseen.
+    /// Shrinks the ring to the background tier (64 KiB) to release heap.
     pub(super) fn detached(&mut self) {
         self.detached_at.get_or_insert(self.written);
+        self.set_tier(super::memory_governor::BufferTier::Background);
     }
 
     /// A view takes the session over: what it is shown first.
+    /// Restores the focused tier capacity (512 KiB).
     pub(super) fn attached(&mut self) -> Replay {
         let produced = self
             .detached_at
             .take()
             .map_or(0, |at| self.written.saturating_sub(at));
+        let bytes: Vec<u8> = self.bytes.iter().copied().collect();
+        let lost_while_detached = produced.saturating_sub(bytes.len() as u64);
+        let complete = !self.dropped_any;
+        self.set_tier(super::memory_governor::BufferTier::Focused);
         Replay {
-            bytes: self.bytes.iter().copied().collect(),
-            lost_while_detached: produced.saturating_sub(self.bytes.len() as u64),
-            complete: self.written <= self.capacity as u64,
+            bytes,
+            lost_while_detached,
+            complete,
         }
+    }
+
+    /// Active ring capacity in bytes (for tests).
+    #[cfg(test)]
+    pub(super) fn capacity_limit(&self) -> usize {
+        self.capacity
     }
 
     /// Every byte ever appended, kept or not.
@@ -324,5 +379,38 @@ mod tests {
         assert_eq!(RING_BYTES, OUTPUT_WINDOW);
         assert!(lost_notice(3 * 1024 * 1024).contains("3.0 MiB"));
         assert!(lost_notice(2048).contains("2 KiB"));
+    }
+
+    #[test]
+    fn detached_and_background_tiers_shrink_ring_to_64k_and_restore_on_attach() {
+        let mut ring = Ring::default();
+        assert_eq!(ring.capacity_limit(), RING_BYTES);
+        // Fill 256 KiB while focused.
+        let payload: Vec<u8> = (0..(256 * 1024)).map(|i| (i % 251) as u8).collect();
+        ring.push(&payload);
+        assert_eq!(ring.bytes.len(), 256 * 1024);
+
+        // Detaching shrinks to 64 KiB and calls shrink_to_fit.
+        ring.detached();
+        assert_eq!(ring.capacity_limit(), BACKGROUND_RING_BYTES);
+        assert_eq!(ring.bytes.len(), BACKGROUND_RING_BYTES);
+        assert!(
+            ring.bytes.capacity() <= BACKGROUND_RING_BYTES + 4096,
+            "shrink_to_fit should release excess buffer allocation, cap={}",
+            ring.bytes.capacity()
+        );
+        // Keeps the newest 64 KiB tail.
+        let kept: Vec<u8> = ring.bytes.iter().copied().collect();
+        assert_eq!(kept, payload[payload.len() - BACKGROUND_RING_BYTES..]);
+
+        // Writing 100 KiB while detached retains 64 KiB and reports 36 KiB lost.
+        let detached_chunk = vec![b'd'; 100 * 1024];
+        ring.push(&detached_chunk);
+        let replay = ring.attached();
+        assert_eq!(replay.bytes.len(), BACKGROUND_RING_BYTES);
+        assert_eq!(replay.lost_while_detached, (36 * 1024) as u64);
+        assert!(!replay.complete);
+        // Re-attaching restores the 512 KiB focused capacity.
+        assert_eq!(ring.capacity_limit(), RING_BYTES);
     }
 }

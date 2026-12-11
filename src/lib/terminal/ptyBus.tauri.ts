@@ -1,6 +1,9 @@
 import { Channel } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { installBinaryChannelDrain } from "./binaryChannel";
 import { createPtyBus, type OutputMessage, type PtyBus } from "./ptyBus";
+
+installBinaryChannelDrain();
 
 /**
  * The one bus every terminal tab shares, bound to Tauri's event transport and

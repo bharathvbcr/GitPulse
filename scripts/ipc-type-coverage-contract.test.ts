@@ -108,6 +108,13 @@ const UNCHECKED = new Map<string, { reason: string; orphanCommand?: string }>([
   ["PreviewOutcome", { reason: "devmap preview batch; pending CONTRACTS row" }],
   ["ReliefOutcome", { reason: "internally tagged enum (`state`) the struct checker does not model; mirrored as ReliefOutcome in src/lib/health/hostRelief.ts and held to its variants by enum-variant-contract.test.ts, read by hostRelief.test.ts and the Rust wire-name test the_wire_names_are_the_contract" }],
   ["RepoMapLoad", { reason: "repo map panel load; pending CONTRACTS row" }],
+  [
+    "Response",
+    {
+      reason:
+        "tauri::ipc::Response carrying raw packed binary channel frames from cmd_terminal_fetch_channel_frame ([u32_le callback_id][u32_le index][u32_le len][payload...]), not a JSON serde struct; wire format is pinned by terminal::sink tests and src/lib/terminal/binaryChannel.test.ts",
+    },
+  ],
   ["SearchHit", { reason: "MarkDev / vault search hit; pending CONTRACTS row" }],
   ["ReflinkResult", { reason: "worktree CoW clone result; mirrored in src/lib/branches/types.ts" }],
   ["SyntaxHighlightSpan", { reason: "syntax highlight IPC; pending CONTRACTS row" }],

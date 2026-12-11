@@ -299,26 +299,25 @@ fn s2_03_gone_cwd_clean_exit_bounds_and_corrupt_row() {
         ledger.record_spawn(spawn_spec(&tid, "claude", None, &repo, &repo, None));
         ledger.record_exit(&tid, ExitFacts::reaped(false, Some(0), None));
     }
-    let persisted_lines = fs::read_to_string(&ledger_path)
-        .unwrap()
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .count();
+    let persisted_rows = ledger.persisted_row_count();
     assert!(
-        persisted_lines <= MAX_LEDGER_ROWS,
-        "expected <= {MAX_LEDGER_ROWS} lines, got {persisted_lines}"
+        persisted_rows <= MAX_LEDGER_ROWS,
+        "expected <= {MAX_LEDGER_ROWS} persisted rows, got {persisted_rows}"
     );
     drop(ledger);
 
-    // Corrupt line in JSONL surfaces as Unreadable ("unreadable") and can be dismissed.
+    // Corrupt line in legacy JSONL migrates as Unreadable ("unreadable") and can be dismissed.
+    let corrupt_dir = TempDir::new().unwrap();
+    let corrupt_ledger_path = corrupt_dir.path().join("terminal-sessions.v1.jsonl");
     let mut file = fs::OpenOptions::new()
+        .create(true)
         .append(true)
-        .open(&ledger_path)
+        .open(&corrupt_ledger_path)
         .unwrap();
     writeln!(file, "{{not-valid-json").unwrap();
     drop(file);
 
-    let reopened = SessionLedger::open(&ledger_path);
+    let reopened = SessionLedger::open(&corrupt_ledger_path);
     let view_with_corrupt = reopened.view();
     assert_eq!(view_with_corrupt.unreadable_count, 1);
     let corrupt = view_with_corrupt
