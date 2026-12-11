@@ -587,9 +587,37 @@ fn split_shell_program_and_rest(command: &str) -> Option<(String, &str)> {
     Some((program, trimmed[i..].trim()))
 }
 
+/// Extracts the program path and remaining tokens from a PowerShell
+/// single-quoted call fragment (where `''` escapes a literal `'`).
+fn split_powershell_program_and_rest(invocation: &str) -> Option<(String, &str)> {
+    let trimmed = invocation.trim_start();
+    if !trimmed.starts_with('\'') {
+        return split_shell_program_and_rest(trimmed);
+    }
+    let bytes = trimmed.as_bytes();
+    let mut program = String::new();
+    let mut i = 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                program.push('\'');
+                i += 2;
+                continue;
+            }
+            i += 1;
+            return Some((program, trimmed[i..].trim()));
+        }
+        let ch = trimmed[i..].chars().next()?;
+        program.push(ch);
+        i += ch.len_utf8();
+    }
+    None
+}
+
 /// Returns the managed radar subcommand (`collision-guard`, `command-gate`, or
 /// `session-brief`) if `handler` invokes `waylode-hook` (or legacy
-/// `gitpulse-hook`) in either Unix shell form or Windows exec form.
+/// `gitpulse-hook`) in Unix shell form, Windows exec form, or Windows
+/// PowerShell `session-brief` wrapper form.
 pub fn managed_radar_subcommand(handler: &Value) -> Option<&'static str> {
     let command = handler.get("command").and_then(Value::as_str)?;
     if let Some(args) = handler.get("args").and_then(Value::as_array) {
@@ -597,6 +625,18 @@ pub fn managed_radar_subcommand(handler: &Value) -> Option<&'static str> {
             return None;
         }
         let sub = args.first().and_then(Value::as_str)?;
+        return RADAR_SUBCOMMANDS.iter().copied().find(|&c| c == sub);
+    }
+    if handler.get("shell").and_then(Value::as_str) == Some("powershell") {
+        let invocation = command
+            .rfind("; & ")
+            .map(|idx| &command[idx + 4..])
+            .or_else(|| command.trim_start().strip_prefix("& "))?;
+        let (program, rest) = split_powershell_program_and_rest(invocation)?;
+        if !is_waylode_hook_binary_name(&program) {
+            return None;
+        }
+        let sub = rest.split_whitespace().next()?.trim_end_matches(';');
         return RADAR_SUBCOMMANDS.iter().copied().find(|&c| c == sub);
     }
     let (program, rest) = split_shell_program_and_rest(command)?;
@@ -1489,8 +1529,9 @@ mod tests {
             vec!["collision-guard", "command-gate", "session-brief"]
         );
 
-        // Windows exec form also round-trips through managed_radar_subcommand.
-        let win_bin = Path::new(r"C:\Program Files\Waylode\waylode-hook.exe");
+        // Windows exec + PowerShell session-brief forms also round-trip through
+        // managed_radar_subcommand, merge, and uninstall (including apostrophes).
+        let win_bin = Path::new(r"C:\Users\O'Connor\Program Files\Waylode\waylode-hook.exe");
         let win_hooks = radar_settings_hooks_for(win_bin, true).unwrap();
         let mut win_subs: Vec<&str> = win_hooks
             .as_object()
@@ -1505,6 +1546,16 @@ mod tests {
             win_subs,
             vec!["collision-guard", "command-gate", "session-brief"]
         );
+
+        let (win_installed, win_first) =
+            merge_radar_hooks_into_settings(&json!({}), &win_hooks).unwrap();
+        assert_eq!(win_first.added.len(), 3);
+        let (_, win_second) = merge_radar_hooks_into_settings(&win_installed, &win_hooks).unwrap();
+        assert!(!win_second.changed());
+        assert_eq!(win_second.unchanged.len(), 3);
+        let (win_cleaned, win_removed) = remove_radar_hooks_from_settings(&win_installed).unwrap();
+        assert_eq!(win_removed.len(), 3);
+        assert_eq!(win_cleaned, json!({}));
     }
 
     #[test]
