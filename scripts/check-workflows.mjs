@@ -756,6 +756,37 @@ export const RELEASE_GATE_ALLOWLIST = [
     reason:
       "Selects the Linux leg of the two-leg ARM matrix with startsWith(matrix.platform, 'ubuntu-'), a platform selector in a different spelling from the `==` form the rule accepts. The job itself is dispatch-only.",
   },
+  ...[
+    { workflow: "ci.yml", job: "rust-test-linux" },
+    { workflow: "ci.yml", job: "rust-test-windows" },
+    { workflow: "ci.yml", job: "rust-test-macos" },
+    { workflow: "coverage.yml", job: "coverage" },
+  ].flatMap(({ workflow, job }) => [
+    {
+      workflow,
+      job,
+      step: "Check out Manvi at MANVI_REV",
+      key: "if",
+      reason:
+        "Skipped only on an exact `manvi-cache` hit for the pinned `MANVI_REV` SHA; `Install manvi` still runs unconditionally to verify the restored binary (`--version`) and add it to `$GITHUB_PATH`.",
+    },
+    {
+      workflow,
+      job,
+      step: "Setup Go for Manvi",
+      key: "if",
+      reason:
+        "Skipped only on an exact `manvi-cache` hit for the pinned `MANVI_REV` SHA; Go is only needed when compiling `manvi` on a cache miss, and `Install manvi` still verifies the restored binary unconditionally.",
+    },
+    {
+      workflow,
+      job,
+      step: "Keep the manvi build",
+      key: "if",
+      reason:
+        "Skipped only on an exact `manvi-cache` hit when the pinned `MANVI_REV` binary is already cached, avoiding redundant cache writes without skipping any verification step.",
+    },
+  ]),
 ];
 
 const ALLOW_KEYS = new Set(["if", "continue-on-error", "needs", "matrix.exclude", "uses"]);

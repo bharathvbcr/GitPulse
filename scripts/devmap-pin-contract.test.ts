@@ -51,7 +51,10 @@ export function devmapPinProblems(ci: string): string[] {
     if (keys.length === 0 || keys.some((l) => !/\$\{\{ env\.DEVMAP_REV \}\}/.test(l))) problems.push(`${id} caches devmap on a key that does not include DEVMAP_REV`);
     // `actions/cache` saves in a post step that runs only if the whole job passed. These jobs'
     // suites are red on a runner more often than not, so the verified build is saved on its own.
-    if (/uses: actions\/cache@/.test(job)) problems.push(`${id} caches devmap with actions/cache, which saves only when the whole job succeeds`);
+    // Scope to devmap's own cache step: a job may cache other inputs (e.g. Bun packages) with actions/cache.
+    if (/uses: actions\/cache@[^\n]*\n(?:(?! {6}- )[^\n]*\n)*?\s+key: devmap-/.test(job)) {
+      problems.push(`${id} caches devmap with actions/cache, which saves only when the whole job succeeds`);
+    }
     // The save whose key is devmap's: a job may save other builds too (manvi).
     const save = [...job.matchAll(/actions\/cache\/save@[^\n]*\n(?:(?! {6}- name:)[^\n]*\n)*?\s+key: devmap-/g)][0]?.index ?? -1;
     if (save === -1) problems.push(`${id} never saves its devmap build with actions/cache/save`);
