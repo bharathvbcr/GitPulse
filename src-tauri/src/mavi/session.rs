@@ -949,12 +949,102 @@ impl Session {
     }
 
     /// Answers one open permission request.
+    ///
+    /// When approving a shell or command execution tool, runs `signal_guard::run`
+    /// and `hooks::judge_command` before delivering `Allow` to the agent backend.
+    /// Hard policy blocks refuse delivery and leave the request open; every
+    /// allow, deny, and policy-block verdict is recorded via `ledger::record_outcome`.
     pub(crate) fn answer(
         &self,
         request_id: &str,
         decision: wire::Decision,
         message: Option<&str>,
     ) -> Result<(), String> {
+        self.answer_with(request_id, decision, message, |cwd, command| {
+            crate::hooks::judge_command(crate::harness::Lane::Hook, cwd, command)
+        })
+    }
+
+    fn answer_with<F>(
+        &self,
+        request_id: &str,
+        decision: wire::Decision,
+        message: Option<&str>,
+        judge: F,
+    ) -> Result<(), String>
+    where
+        F: FnOnce(&str, &str) -> crate::harness::ScopedVerdict,
+    {
+        let (peeked_tool, peeked_input) = {
+            let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            core.pending
+                .peek(request_id)
+                .ok_or("That request is no longer waiting for an answer.")?
+        };
+
+        let shell_command = extract_shell_command(&peeked_tool, &peeked_input);
+        let mut policy_verdict: Option<crate::harness::PolicyVerdict> = None;
+
+        if decision == wire::Decision::Allow {
+            if let Some(command) = shell_command.as_deref() {
+                let cwd = match &self.target {
+                    MaviTarget::Local { root } => root.as_str(),
+                    MaviTarget::Ssh { dir, .. } => dir.as_str(),
+                };
+                let hook_input = crate::hooks::HookInput {
+                    cwd: cwd.to_owned(),
+                    tool_name: peeked_tool.clone(),
+                    command: command.to_owned(),
+                    session_id: self.id.clone(),
+                    ..Default::default()
+                };
+                let guard_out = crate::hooks::signal_guard::run(&hook_input);
+                if crate::hooks::signal_guard::refuses(&guard_out) {
+                    let reason = guard_out
+                        .hook_specific_output
+                        .as_ref()
+                        .and_then(|s| s.permission_decision_reason.as_deref())
+                        .unwrap_or("Blocked by signal guard.")
+                        .to_owned();
+                    self.record_approval_ledger(
+                        request_id,
+                        &peeked_tool,
+                        Some(command),
+                        "blocked",
+                        crate::ledger::Outcome::Blocked,
+                        None,
+                        Some(&reason),
+                    );
+                    return Err(reason);
+                }
+
+                let judged = judge(cwd, command);
+                let is_softened_unreadable =
+                    !judged.bound && judged.verdict.is_unreadable_construct();
+                let is_hard_block = judged.verdict.blocks()
+                    && !is_softened_unreadable
+                    && (judged.verdict.severity.eq_ignore_ascii_case("hard")
+                        || judged.verdict.severity.is_empty());
+                if is_hard_block {
+                    let mut refusal = judged.verdict.refusal();
+                    if let Some(why) = judged.unscoped {
+                        refusal.push_str(&format!("\n  scope: {why}"));
+                    }
+                    self.record_approval_ledger(
+                        request_id,
+                        &peeked_tool,
+                        Some(command),
+                        "blocked",
+                        crate::ledger::Outcome::Blocked,
+                        Some(&judged.verdict),
+                        Some(&refusal),
+                    );
+                    return Err(refusal);
+                }
+                policy_verdict = Some(judged.verdict);
+            }
+        }
+
         let (line, tool, input) = {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
             let (tool, input) = core
@@ -987,16 +1077,66 @@ impl Session {
             }
             return Err(e);
         }
-        let decision = match decision {
+        let decision_str = match decision {
             wire::Decision::Allow => "allow",
             wire::Decision::Deny => "deny",
         };
         self.note(
             "mavi_answered",
-            json!({"request_id": request_id, "decision": decision}),
+            json!({"request_id": request_id, "decision": decision_str}),
+        );
+        self.record_approval_ledger(
+            request_id,
+            &tool,
+            shell_command.as_deref(),
+            decision_str,
+            crate::ledger::Outcome::Ok,
+            policy_verdict.as_ref(),
+            message,
         );
         self.emit_status();
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_approval_ledger(
+        &self,
+        request_id: &str,
+        tool: &str,
+        command: Option<&str>,
+        decision: &str,
+        outcome: crate::ledger::Outcome,
+        verdict: Option<&crate::harness::PolicyVerdict>,
+        reason: Option<&str>,
+    ) {
+        let MaviTarget::Local { root } = &self.target else {
+            return;
+        };
+        let mut detail = json!({
+            "request_id": request_id,
+            "tool": tool,
+            "decision": decision,
+        });
+        if let Some(cmd) = command {
+            detail["command"] = json!(cmd);
+        }
+        if let Some(why) = reason {
+            detail["reason"] = json!(why);
+        }
+        let draft = crate::ledger::Draft {
+            repo_path: root.clone(),
+            worktree_path: Some(root.clone()),
+            actor_kind: Some(crate::ledger::ActorKind::Human),
+            actor_id: Some(format!("mavi:{}", self.id)),
+            session_id: Some(self.id.clone()),
+            action: "mavi.approval".to_owned(),
+            object: command.map(str::to_owned).or_else(|| Some(tool.to_owned())),
+            outcome: Some(outcome),
+            verdict_json: verdict.and_then(|v| serde_json::to_string(v).ok()),
+            detail_json: Some(detail.to_string()),
+            ..Default::default()
+        };
+        let _ = crate::ledger::record_outcome(draft, 0);
     }
 
     /// Asks the agent to stop the running turn. Open permission requests are
@@ -1686,9 +1826,102 @@ impl Session {
                     );
                 }
             }
+            if let MaviTarget::Local { root } = &target {
+                if crate::tool_config::turn_checkpoint_settings().enabled {
+                    capture_local_turn_checkpoint(root, &me.id, turn);
+                }
+            }
             me.core.lock().unwrap_or_else(|p| p.into_inner()).finishing = false;
         });
     }
+}
+
+/// Extracts the shell command string from a Mavi permission request when the
+/// tool is a shell or command execution tool.
+fn extract_shell_command(tool: &str, input: &Value) -> Option<String> {
+    let lower = tool.trim().to_ascii_lowercase();
+    let is_shell_tool = matches!(
+        lower.as_str(),
+        "bash"
+            | "shell"
+            | "sh"
+            | "zsh"
+            | "terminal"
+            | "execute"
+            | "run_command"
+            | "command_execution"
+            | "commandexecution"
+            | "exec_command"
+            | "run_shell_command"
+            | "execute_command"
+    );
+    if !is_shell_tool {
+        return None;
+    }
+    for key in ["command", "cmd", "CommandLine", "commandLine"] {
+        if let Some(val) = input.get(key) {
+            if let Some(s) = val.as_str() {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_owned());
+                }
+            } else if let Some(arr) = val.as_array() {
+                let parts: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+                if !parts.is_empty() {
+                    let joined = parts.join(" ");
+                    let trimmed = joined.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Captures a turn-end checkpoint for a local Mavi worktree and records the
+/// outcome in the durable ledger.
+fn capture_local_turn_checkpoint(root: &str, session_id: &str, turn: u32) {
+    let cfg = crate::engine::turn_checkpoint::CaptureConfig::production();
+    let label = format!("Mavi turn {turn}");
+    let result = crate::engine::turn_checkpoint::capture_turn_checkpoint(
+        root,
+        &crate::engine::turn_checkpoint::CaptureRequest {
+            event: crate::engine::turn_checkpoint::TurnEvent::TurnEnd,
+            session_id: Some(session_id),
+            label: Some(&label),
+        },
+        &cfg,
+    );
+    crate::ledger::record_turn_checkpoint_event(
+        root,
+        Some(session_id),
+        result.event.as_str(),
+        result.outcome.as_str(),
+        result.reason.as_deref(),
+        result.ref_name.as_deref(),
+        result.head.as_deref(),
+        &json!({
+            "untracked_found": result.omissions.untracked_found,
+            "untracked_admitted": result.omissions.untracked_admitted,
+            "untracked_omitted": result.omissions.untracked_omitted(),
+            "env_files": result.omissions.env_files,
+            "secret_flagged": result.omissions.secret_flagged,
+            "unreadable_or_special": result.omissions.unreadable_or_special,
+            "too_large": result.omissions.too_large,
+            "nested_repos": result.omissions.nested_repos,
+            "tool_state": result.omissions.tool_state,
+            "wholesale": result.omissions.wholesale,
+            "wholesale_detail": result.omissions.wholesale_detail,
+            "cap_files": result.omissions.cap_files,
+            "cap_bytes": result.omissions.cap_bytes,
+            "found_bytes": result.omissions.found_bytes,
+            "pruned": result.pruned,
+            "prune_error": result.prune_error,
+        }),
+        cfg.now_ms,
+    );
 }
 
 /// What a turn starts from, given the fingerprint read before it: the
@@ -3326,5 +3559,252 @@ done
             Duration::from_secs(5),
             || { session.summary().phase == MaviPhase::Ended }
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn answer_blocks_hard_policy_violation_and_records_durable_ledger_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut git = Command::new("git");
+        assert!(crate::test_support::pin_git(&mut git)
+            .args(["init", "-q"])
+            .current_dir(root)
+            .status_locked()
+            .unwrap()
+            .success());
+        crate::test_support::trust_repo(root);
+        let root_text = root.to_string_lossy().into_owned();
+
+        let delivered = root.join("delivered.jsonl");
+        let script = format!(
+            r#"echo '{{"type":"control_request","request_id":"req-force","request":{{"subtype":"can_use_tool","tool_name":"Bash","input":{{"command":"git push --force origin main"}}}}}}'
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "{}"
+done
+"#,
+            delivered.display()
+        );
+        let mut command = Command::new("sh");
+        command.args(["-c", &script]).current_dir(root);
+        let (emit, _seen) = collector();
+        let session = Session::spawn(
+            "policy-guard-test".into(),
+            MaviTarget::Local {
+                root: root_text.clone(),
+            },
+            "ask".into(),
+            None,
+            command,
+            emit,
+            super::super::history::History::default(),
+        )
+        .unwrap();
+
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || session.summary().pending == 1
+        ));
+
+        let err = session
+            .answer_with("req-force", wire::Decision::Allow, None, |_cwd, cmd| {
+                crate::harness::ScopedVerdict {
+                    bound: true,
+                    unscoped: None,
+                    verdict: crate::harness::PolicyVerdict {
+                        status: crate::harness::PolicyStatus::Blocked,
+                        checked: true,
+                        target: cmd.to_string(),
+                        rule: "command.force_push".to_string(),
+                        severity: "hard".to_string(),
+                        reason: "Force pushes are not allowed.".to_string(),
+                        demoted: String::new(),
+                        grant_id: String::new(),
+                        granted_by: String::new(),
+                        widened: String::new(),
+                        degraded: Vec::new(),
+                        task_id: String::new(),
+                        detail: String::new(),
+                        detail_code: String::new(),
+                    },
+                }
+            })
+            .expect_err("hard policy block must refuse Allow");
+        assert!(
+            err.contains("command.force_push") && err.contains("Force pushes are not allowed."),
+            "unexpected policy error: {err}"
+        );
+        assert!(
+            !delivered.exists(),
+            "Allow must not be delivered to the agent when policy blocks"
+        );
+        assert_eq!(
+            session.summary().pending,
+            1,
+            "blocked Allow must leave the request open so the user can Deny"
+        );
+
+        // Now explicitly deny the pending request: this must deliver and record an Ok row.
+        session
+            .answer("req-force", wire::Decision::Deny, Some("Not allowed"))
+            .unwrap();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || delivered.exists()
+        ));
+        let wire_text = std::fs::read_to_string(&delivered).unwrap();
+        assert!(
+            wire_text.contains("\"behavior\":\"deny\""),
+            "expected deny payload on wire, got: {wire_text}"
+        );
+
+        let events = crate::ledger::tail(&root_text, 0, 50).unwrap();
+        let approval_rows: Vec<_> = events
+            .iter()
+            .filter(|e| e.action == "mavi.approval")
+            .collect();
+        assert_eq!(
+            approval_rows.len(),
+            2,
+            "expected blocked + deny ledger rows"
+        );
+        assert_eq!(approval_rows[0].outcome, "blocked");
+        assert!(approval_rows[0]
+            .detail_json
+            .as_deref()
+            .unwrap_or("")
+            .contains("\"decision\":\"blocked\""));
+        assert!(approval_rows[0]
+            .verdict_json
+            .as_deref()
+            .unwrap_or("")
+            .contains("command.force_push"));
+        assert_eq!(approval_rows[1].outcome, "ok");
+        assert!(approval_rows[1]
+            .detail_json
+            .as_deref()
+            .unwrap_or("")
+            .contains("\"decision\":\"deny\""));
+
+        session.stop();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn answer_blocks_signal_guard_kill_all_before_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut git = Command::new("git");
+        assert!(crate::test_support::pin_git(&mut git)
+            .args(["init", "-q"])
+            .current_dir(root)
+            .status_locked()
+            .unwrap()
+            .success());
+        crate::test_support::trust_repo(root);
+        let root_text = root.to_string_lossy().into_owned();
+
+        let delivered = root.join("delivered-sig.jsonl");
+        let script = format!(
+            r#"echo '{{"type":"control_request","request_id":"req-kill","request":{{"subtype":"can_use_tool","tool_name":"Bash","input":{{"command":"kill -9 -1"}}}}}}'
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "{}"
+done
+"#,
+            delivered.display()
+        );
+        let mut command = Command::new("sh");
+        command.args(["-c", &script]).current_dir(root);
+        let (emit, _seen) = collector();
+        let session = Session::spawn(
+            "signal-guard-test".into(),
+            MaviTarget::Local {
+                root: root_text.clone(),
+            },
+            "ask".into(),
+            None,
+            command,
+            emit,
+            super::super::history::History::default(),
+        )
+        .unwrap();
+
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || session.summary().pending == 1
+        ));
+
+        let err = session
+            .answer("req-kill", wire::Decision::Allow, None)
+            .expect_err("signal_guard must refuse kill -9 -1");
+        assert!(!err.is_empty());
+        assert!(
+            !delivered.exists(),
+            "Allow must not be delivered when signal_guard refuses"
+        );
+
+        let events = crate::ledger::tail(&root_text, 0, 50).unwrap();
+        assert!(events
+            .iter()
+            .any(|e| e.action == "mavi.approval" && e.outcome == "blocked"));
+
+        session.stop();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn capture_local_turn_checkpoint_writes_turn_ref() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut git = Command::new("git");
+        assert!(crate::test_support::pin_git(&mut git)
+            .args(["init", "-q"])
+            .current_dir(root)
+            .status_locked()
+            .unwrap()
+            .success());
+        for args in [
+            vec!["config", "user.name", "Test"],
+            vec!["config", "user.email", "test@example.com"],
+        ] {
+            let mut c = Command::new("git");
+            assert!(crate::test_support::pin_git(&mut c)
+                .args(&args)
+                .current_dir(root)
+                .status_locked()
+                .unwrap()
+                .success());
+        }
+        std::fs::write(root.join("file.txt"), "v1\n").unwrap();
+        let mut add = Command::new("git");
+        assert!(crate::test_support::pin_git(&mut add)
+            .args(["add", "file.txt"])
+            .current_dir(root)
+            .status_locked()
+            .unwrap()
+            .success());
+        let mut commit = Command::new("git");
+        assert!(crate::test_support::pin_git(&mut commit)
+            .args(["commit", "-q", "-m", "init"])
+            .current_dir(root)
+            .status_locked()
+            .unwrap()
+            .success());
+        crate::test_support::trust_repo(root);
+
+        std::fs::write(root.join("file.txt"), "v2\n").unwrap();
+        let root_text = root.to_string_lossy().into_owned();
+        capture_local_turn_checkpoint(&root_text, "mavi-turn-test", 1);
+
+        let listed = crate::engine::turn_checkpoint::list_turn_checkpoints(&root_text, 10).unwrap();
+        assert_eq!(listed.entries.len(), 1);
+        assert!(
+            listed.entries[0]
+                .ref_name
+                .starts_with("refs/gitpulse/turns/"),
+            "expected ref under refs/gitpulse/turns/, got {}",
+            listed.entries[0].ref_name
+        );
+        assert_eq!(listed.entries[0].label, "Mavi turn 1");
     }
 }

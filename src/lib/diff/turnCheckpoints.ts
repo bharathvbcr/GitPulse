@@ -67,6 +67,42 @@ export interface TurnCheckpointRestore {
   forced: boolean;
 }
 
+/** Mirrors `TurnCheckpointSettings` in src-tauri/src/tool_config.rs. */
+export interface TurnCheckpointSettings {
+  enabled: boolean;
+}
+
+export async function getTurnCheckpointSettings(): Promise<TurnCheckpointSettings> {
+  return invoke<TurnCheckpointSettings>("cmd_turn_checkpoint_settings");
+}
+
+export async function saveTurnCheckpointSettings(
+  settings: TurnCheckpointSettings,
+): Promise<TurnCheckpointSettings> {
+  return invoke<TurnCheckpointSettings>("cmd_turn_checkpoint_settings_save", { settings });
+}
+
+/**
+ * Returns true when `cmd_restore_turn_checkpoint` refused because the target
+ * worktree has uncommitted edits and requires `force: true`.
+ */
+export function isDirtyWorktreeError(error: unknown): boolean {
+  const text =
+    typeof error === "string"
+      ? error
+      : error instanceof Error
+        ? error.message
+        : typeof error === "object" && error !== null && "message" in error
+          ? String((error as { message: unknown }).message)
+          : String(error ?? "");
+  const lower = text.toLowerCase();
+  return (
+    lower.includes("uncommitted changes") ||
+    lower.includes("became dirty") ||
+    lower.includes("force=true")
+  );
+}
+
 export async function listTurnCheckpoints(
   repoPath: string,
   limit = 50,
