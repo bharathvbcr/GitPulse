@@ -158,11 +158,19 @@ fn suggested_file_name(format: ExportFormat, suggested: &str) -> String {
 ///
 /// Terminal output may contain credentials printed during a session, so it is
 /// scrubbed through the shared redactor before touching disk. Theme and pulse
-/// card exports are structured non-terminal assets and pass through intact.
+/// card exports are structured non-terminal assets and pass through intact,
+/// as do audit exports (`ledger::audit_export` re-redacts every field) and
+/// patches and patch mailboxes, which must stay byte-exact for `git apply` /
+/// `git am` to accept them.
 pub(crate) fn prepare_export_payload(kind: ExportKind, data: String) -> String {
     match kind {
         ExportKind::TerminalOutput => crate::ledger::redact::scrub_text(&data),
-        ExportKind::Theme | ExportKind::PulseCard => data,
+        ExportKind::Theme
+        | ExportKind::PulseCard
+        | ExportKind::AuditExport
+        | ExportKind::AuditExportCsv
+        | ExportKind::Patch
+        | ExportKind::Mailbox => data,
     }
 }
 
