@@ -594,18 +594,18 @@ describe("TerminalSession bypass prompt and status announcements", () => {
     expect(source).toContain("commandDecorations.clear()");
   });
 
-  it("polls cmd_terminal_listening_ports via createAdaptiveTimer only while onscreen with no devServerUrl yet", () => {
-    expect(source).toContain("createAdaptiveTimer(");
+  it("polls listening ports via sharedPortRadarCoordinator only while onscreen with no devServerUrl yet", () => {
+    expect(source).toContain("sharedPortRadarCoordinator.register(");
     expect(source).toContain('invoke<number[]>("cmd_terminal_listening_ports"');
     expect(source).toContain("if (Array.isArray(ports)) devServerUrl = devServer.answer(ports);");
   });
 
   it("shows the Preview chip only for a port the session listens on, and takes it down when the server stops", () => {
-    // A URL in the output is a hint; it never sets the chip by itself.
-    expect(source).toMatch(/if \(readyUrl\) \{\s*devServer\.hint\(readyUrl\);\s*askDevServerRadar\(\);/);
+    // A URL in the output is a hint; it never sets the chip by itself, and only loopback URLs open the radar hint window.
+    expect(source).toMatch(/if \(readyUrl\) \{\s*portGate\.hint\(Date\.now\(\)\);\s*devServer\.hint\(readyUrl\);\s*askDevServerRadar\(\);/);
     expect(source).not.toContain("devServerUrl = readyUrl");
-    // A shown chip is asked about again on its own cadence and when a command finishes.
-    expect(source).toContain("createAdaptiveTimer(() => askDevServerRadar(), DEV_SERVER_RECHECK_MS)");
+    // A shown chip is asked about again on its own cadence via the shared coordinator and when a command finishes.
+    expect(source).toContain("nextRecheckAt = Date.now() + DEV_SERVER_RECHECK_MS;");
     expect(source).toContain("devServerUrl = devServer.answer(ports, options);");
     expect(source).toContain("if (!devServerUrl || devServerUrl === dismissedDevServerUrl || !onscreen");
     // Replayed history names no server running now.

@@ -102,6 +102,10 @@ pub enum Request {
     ListeningPorts {
         session: String,
     },
+    /// Batched listening-ports probe for multiple sessions using one shared process snapshot.
+    ListeningPortsBatch {
+        sessions: Vec<String>,
+    },
     Background {
         sessions: Vec<String>,
     },

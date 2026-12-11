@@ -3809,6 +3809,25 @@ pub fn session_listening_ports(
     }
 }
 
+/// Batched counterpart to [`session_listening_ports`]: queries multiple
+/// sessions in one host RPC round trip and one shared process-table snapshot.
+pub fn session_listening_ports_batch(
+    state: &TerminalSessions,
+    session_ids: &[String],
+) -> Result<std::collections::HashMap<String, Vec<u16>>, String> {
+    if session_ids.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    #[cfg(unix)]
+    {
+        state.host.listening_ports_batch(session_ids)
+    }
+    #[cfg(not(unix))]
+    {
+        engine_session_listening_ports_batch(&state.engine, session_ids)
+    }
+}
+
 pub(in crate::terminal) fn engine_session_listening_ports(
     engine: &Engine,
     session_id: &str,
@@ -3833,6 +3852,60 @@ pub(in crate::terminal) fn engine_session_listening_ports(
         return Ok(Vec::new());
     };
     Ok(port_probe::listening_loopback_ports_for_root_pid(root))
+}
+
+pub(in crate::terminal) fn engine_session_listening_ports_batch(
+    engine: &Engine,
+    session_ids: &[String],
+) -> Result<std::collections::HashMap<String, Vec<u16>>, String> {
+    let mut results = std::collections::HashMap::with_capacity(session_ids.len());
+    if session_ids.is_empty() {
+        return Ok(results);
+    }
+    // Snapshot session handles in one short lock, then probe each session
+    // while holding at most one child mutex at a time against PID reuse.
+    let handles: Vec<_> = {
+        let sessions = engine.lock_sessions();
+        let mut seen = std::collections::HashSet::with_capacity(session_ids.len());
+        let mut out = Vec::with_capacity(session_ids.len());
+        for session_id in session_ids {
+            if !seen.insert(session_id.as_str()) {
+                continue;
+            }
+            if let Some(session) = sessions.get(session_id.as_str()) {
+                out.push((
+                    session_id.clone(),
+                    session.child.clone(),
+                    session.closing.clone(),
+                ));
+            } else {
+                results.insert(session_id.clone(), Vec::new());
+            }
+        }
+        out
+    };
+    for (session_id, child, closing) in handles {
+        let mut child = child
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if closing.load(Ordering::SeqCst) > 0 {
+            results.insert(session_id, Vec::new());
+            continue;
+        }
+        if child.try_wait().map_err(|e| e.to_string())?.is_some() {
+            results.insert(session_id, Vec::new());
+            continue;
+        }
+        let Some(root) = child.process_id() else {
+            results.insert(session_id, Vec::new());
+            continue;
+        };
+        results.insert(
+            session_id,
+            port_probe::listening_loopback_ports_for_root_pid(root),
+        );
+    }
+    Ok(results)
 }
 
 /// The newest `max_bytes` of a session's saved output, live or finished. Kept by
@@ -7167,6 +7240,7 @@ pub(in crate::terminal) mod engine {
         engine_pty_size as pty_size, engine_reader_wakeups as reader_wakeups,
         engine_resize_session as resize_session, engine_session_context as session_context,
         engine_session_listening_ports as session_listening_ports,
+        engine_session_listening_ports_batch as session_listening_ports_batch,
         engine_set_background_sessions as set_background_sessions,
         engine_shutdown_sessions as shutdown_sessions, MasterHold,
     };
