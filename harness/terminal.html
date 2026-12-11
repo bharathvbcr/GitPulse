@@ -3281,6 +3281,19 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           if (shellRoot && shellRoot.getBoundingClientRect().width < 700) {
             button("Toggle narrow layout").click();
             await wait(250);
+            // Earlier sections (e.g. runFit's restoreRoot) can leave an inline
+            // max-width: 460px while TerminalHost's `narrow` state is false, so
+            // the first click flips `narrow` to true. A second click restores
+            // `narrow = false` and `max-width: 100%` in sync with Svelte.
+            if (shellRoot.getBoundingClientRect().width < 700) {
+              button("Toggle narrow layout").click();
+              await wait(250);
+            }
+            if (shellRoot.getBoundingClientRect().width < 700) {
+              shellRoot.style.maxWidth = "100%";
+              shellRoot.style.width = "";
+              await wait(250);
+            }
           }
 
           const consoleBtn = visible('[data-testid="dock-section-console"]')[0];
