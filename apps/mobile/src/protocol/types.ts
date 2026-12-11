@@ -367,8 +367,26 @@ export type ControlPlaneEvent =
       readonly type: "revocation_list_update";
       readonly revocation_list: SignedRevocationList;
     }
+  | {
+      readonly type: "cert_renew_req";
+      readonly request_id: string;
+      readonly device_id: string;
+    }
+  | {
+      readonly type: "cert_renew_resp";
+      readonly request_id: string;
+      readonly device_id: string;
+      readonly ok: boolean;
+      readonly certificate_b64?: string;
+      readonly issued_at?: number;
+      readonly expires_at?: number;
+      readonly identity_sig_b64?: string;
+      readonly error?: string;
+    }
   | { readonly type: "ping"; readonly ts_ms: number }
   | { readonly type: "pong"; readonly ts_ms: number };
+
+export type CertRenewRespEvent = Extract<ControlPlaneEvent, { readonly type: "cert_renew_resp" }>;
 
 export interface BannerAlert {
   readonly id: string;
@@ -378,12 +396,44 @@ export interface BannerAlert {
     | "steering_expired"
     | "cursor_gap"
     | "revoked"
+    | "cert_expired"
+    | "cert_renew"
     | "pty_locked";
   readonly title: string;
   readonly message: string;
   readonly created_at_ms: number;
   readonly ticket_id?: string;
   readonly session_key?: string;
+}
+
+export interface CertExpiryBadge {
+  readonly label: string;
+  readonly tone: "revoked" | "expired" | "warning" | "ok";
+}
+
+const CERT_WARNING_WINDOW_SECS = 7 * 24 * 60 * 60;
+
+/**
+ * Computes a user-facing validity badge for a paired device row from `PairedDeviceInfo.expires_at`.
+ */
+export function formatCertExpiryBadge(
+  expiresAtSec: number,
+  revoked: boolean,
+  nowSec: number = Math.floor(Date.now() / 1000),
+): CertExpiryBadge {
+  if (revoked) {
+    return { label: "Revoked", tone: "revoked" };
+  }
+  const remainingSec = expiresAtSec - nowSec;
+  if (!Number.isFinite(remainingSec) || remainingSec <= 0) {
+    return { label: "Expired", tone: "expired" };
+  }
+  const remainingDays = Math.ceil(remainingSec / 86_400);
+  if (remainingSec < CERT_WARNING_WINDOW_SECS) {
+    const label = remainingDays <= 1 ? "Expires in <1d" : `Expires in ${remainingDays}d`;
+    return { label, tone: "warning" };
+  }
+  return { label: `Valid · ${remainingDays}d left`, tone: "ok" };
 }
 
 /**

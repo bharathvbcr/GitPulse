@@ -53,6 +53,9 @@ const DOMAIN_TUNNEL_PROLOGUE: &[u8] = b"gitpulse-tunnel/v1\0";
 /// Domain prefix for `DeviceCertificate` v2 IdentityKey signatures.
 const DOMAIN_DEVICE_CERT_V2: &[u8] = b"gitpulse-protocol/v2/device-cert\0";
 
+/// Domain prefix for `POST /v1/devices/me/cert-renew` IdentityKey co-signature proofs.
+const DOMAIN_CERT_RENEW: &[u8] = b"gitpulse-protocol/v1/cert-renew\0";
+
 /// Domain prefix for `SignedRevocationList` IdentityKey signatures.
 pub const DOMAIN_REVOCATION_LIST: &[u8] = b"gitpulse-protocol/v1/revocation-list\0";
 
@@ -309,6 +312,68 @@ pub fn issue_device_certificate(
     let msg = cert_signed_bytes(&cert)?;
     cert.identity_sig_b64 = STANDARD.encode(signing.sign(&msg).to_bytes());
     Ok(cert)
+}
+
+/// Builds the canonical `CertRenewSigningBytes` preimage signed by the Account
+/// `IdentityKey` for `POST /v1/devices/me/cert-renew`:
+/// `"gitpulse-protocol/v1/cert-renew\0" || u16be(len(device_id)) || device_id || u16be(len(cert)) || cert || i64be(issued_at) || i64be(expires_at)`.
+pub fn cert_renew_signing_bytes(
+    device_id: &str,
+    cert_json: &[u8],
+    issued_at: i64,
+    expires_at: i64,
+) -> Result<Vec<u8>> {
+    validate_non_empty_id(device_id, "device_id", 64)?;
+    if cert_json.is_empty() || cert_json.len() > usize::from(u16::MAX) {
+        return Err(ProtocolError::InvalidInput(
+            "renewed certificate JSON bytes must be 1..=65535 bytes".to_string(),
+        ));
+    }
+    if expires_at <= issued_at {
+        return Err(ProtocolError::InvalidInput(
+            "cert-renew expires_at must be > issued_at".to_string(),
+        ));
+    }
+    let mut out = Vec::with_capacity(
+        DOMAIN_CERT_RENEW.len() + 2 + device_id.len() + 2 + cert_json.len() + 16,
+    );
+    out.extend_from_slice(DOMAIN_CERT_RENEW);
+    put_u16_bytes(&mut out, device_id.as_bytes());
+    put_u16_bytes(&mut out, cert_json);
+    out.extend_from_slice(&issued_at.to_be_bytes());
+    out.extend_from_slice(&expires_at.to_be_bytes());
+    Ok(out)
+}
+
+/// Signs a `POST /v1/devices/me/cert-renew` co-signature proof using the Account `IdentityKey`.
+pub fn sign_cert_renew_proof(
+    identity_ed25519_seed: &[u8; 32],
+    device_id: &str,
+    cert_json: &[u8],
+    issued_at: i64,
+    expires_at: i64,
+) -> Result<String> {
+    let msg = cert_renew_signing_bytes(device_id, cert_json, issued_at, expires_at)?;
+    let signing = EdSigningKey::from_bytes(identity_ed25519_seed);
+    Ok(STANDARD.encode(signing.sign(&msg).to_bytes()))
+}
+
+/// Verifies a `POST /v1/devices/me/cert-renew` `identity_sig_b64` proof against `identity_ed25519_pub`.
+pub fn verify_cert_renew_proof(
+    identity_ed25519_pub: &[u8; 32],
+    device_id: &str,
+    cert_json: &[u8],
+    issued_at: i64,
+    expires_at: i64,
+    sig_b64: &str,
+) -> Result<()> {
+    let sig_arr = decode_fixed_b64::<64>(sig_b64, "identity_sig_b64")?;
+    let vk = EdVerifyingKey::from_bytes(identity_ed25519_pub).map_err(|_| {
+        ProtocolError::InvalidInput("invalid IdentityKey Ed25519 pubkey".to_string())
+    })?;
+    let msg = cert_renew_signing_bytes(device_id, cert_json, issued_at, expires_at)?;
+    vk.verify_strict(&msg, &EdSignature::from_bytes(&sig_arr))
+        .map_err(|_| ProtocolError::BadSignature("cert-renew identity_sig_b64".to_string()))
 }
 
 /// Verifies a [`DeviceCertificate`] against a Keychain-pinned Account `IdentityKey` Ed25519
@@ -1524,4 +1589,116 @@ pub(crate) fn decode_fixed_b64<const N: usize>(b64: &str, field: &str) -> Result
         .map_err(|_| ProtocolError::Malformed(format!("{field}: invalid base64")))?;
     raw.try_into()
         .map_err(|_| ProtocolError::Malformed(format!("{field}: expected {N} bytes")))
+}
+
+#[cfg(test)]
+mod cert_renew_tests {
+    use super::*;
+    use crate::wire::ControlPlaneEvent;
+
+    #[test]
+    fn cert_renew_proof_round_trip_and_tamper_detection() {
+        let id_seed = [0x42u8; 32];
+        let id_pub = ed25519_public_from_secret(&id_seed);
+        let wrong_pub = ed25519_public_from_secret(&[0x99u8; 32]);
+        let cert_json = br#"{"version":2,"device_id":"mob-1","expires_at":1702592000}"#;
+        let issued_at = 1_700_000_000i64;
+        let expires_at = issued_at + MAX_CERT_TTL_SECS;
+
+        let preimage = cert_renew_signing_bytes("mob-1", cert_json, issued_at, expires_at).unwrap();
+        assert!(preimage.starts_with(DOMAIN_CERT_RENEW));
+
+        let sig = sign_cert_renew_proof(&id_seed, "mob-1", cert_json, issued_at, expires_at)
+            .expect("sign_cert_renew_proof");
+
+        verify_cert_renew_proof(&id_pub, "mob-1", cert_json, issued_at, expires_at, &sig)
+            .expect("valid proof must verify");
+
+        // Wrong IdentityKey must fail.
+        assert!(matches!(
+            verify_cert_renew_proof(&wrong_pub, "mob-1", cert_json, issued_at, expires_at, &sig),
+            Err(ProtocolError::BadSignature(_))
+        ));
+
+        // Tampered device_id, cert_json, issued_at, or expires_at must fail.
+        assert!(matches!(
+            verify_cert_renew_proof(&id_pub, "mob-2", cert_json, issued_at, expires_at, &sig),
+            Err(ProtocolError::BadSignature(_))
+        ));
+        assert!(matches!(
+            verify_cert_renew_proof(&id_pub, "mob-1", b"{}", issued_at, expires_at, &sig),
+            Err(ProtocolError::BadSignature(_))
+        ));
+        assert!(matches!(
+            verify_cert_renew_proof(&id_pub, "mob-1", cert_json, issued_at + 1, expires_at, &sig),
+            Err(ProtocolError::BadSignature(_))
+        ));
+        assert!(matches!(
+            verify_cert_renew_proof(&id_pub, "mob-1", cert_json, issued_at, expires_at + 1, &sig),
+            Err(ProtocolError::BadSignature(_))
+        ));
+
+        // Invalid inputs fail closed.
+        assert!(matches!(
+            cert_renew_signing_bytes("mob-1", b"", issued_at, expires_at),
+            Err(ProtocolError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            cert_renew_signing_bytes("mob-1", cert_json, issued_at, issued_at),
+            Err(ProtocolError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            cert_renew_signing_bytes("", cert_json, issued_at, expires_at),
+            Err(ProtocolError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn cert_renew_wire_events_serde_round_trip() {
+        let req = ControlPlaneEvent::CertRenewReq {
+            request_id: "req-1".into(),
+            device_id: "mob-1".into(),
+        };
+        let req_json = serde_json::to_string(&req).unwrap();
+        assert!(req_json.contains("\"type\":\"cert_renew_req\""));
+        assert_eq!(
+            serde_json::from_str::<ControlPlaneEvent>(&req_json).unwrap(),
+            req
+        );
+
+        let ok_resp = ControlPlaneEvent::CertRenewResp {
+            request_id: "req-1".into(),
+            device_id: "mob-1".into(),
+            ok: true,
+            certificate_b64: Some("e30=".into()),
+            issued_at: Some(1_700_000_000),
+            expires_at: Some(1_702_592_000),
+            identity_sig_b64: Some("c2ln".into()),
+            error: None,
+        };
+        let ok_json = serde_json::to_string(&ok_resp).unwrap();
+        assert!(ok_json.contains("\"type\":\"cert_renew_resp\""));
+        assert!(!ok_json.contains("\"error\""));
+        assert_eq!(
+            serde_json::from_str::<ControlPlaneEvent>(&ok_json).unwrap(),
+            ok_resp
+        );
+
+        let err_resp = ControlPlaneEvent::CertRenewResp {
+            request_id: "req-2".into(),
+            device_id: "mob-1".into(),
+            ok: false,
+            certificate_b64: None,
+            issued_at: None,
+            expires_at: None,
+            identity_sig_b64: None,
+            error: Some("device_revoked".into()),
+        };
+        let err_json = serde_json::to_string(&err_resp).unwrap();
+        assert!(!err_json.contains("\"certificate_b64\""));
+        assert_eq!(
+            serde_json::from_str::<ControlPlaneEvent>(&err_json).unwrap(),
+            err_resp
+        );
+    }
 }

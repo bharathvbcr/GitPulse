@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import { CameraView, useCameraPermissions } from "expo-camera";
 import {
+  formatCertExpiryBadge,
   parsePairingQrPayload,
   type PairingQrPayload,
 } from "@/protocol/types";
@@ -133,27 +134,55 @@ export default function PairAndDevicesScreen() {
         {state.pairedDevices.length === 0 ? (
           <Text style={styles.hint}>No paired devices synced yet.</Text>
         ) : (
-          state.pairedDevices.map((device) => (
-            <View key={device.device_id} style={styles.deviceRow}>
-              <View style={styles.deviceInfo}>
-                <Text style={styles.deviceName}>
-                  {device.name} ({device.kind})
-                </Text>
-                <Text style={styles.mono}>{device.device_id}</Text>
-                <Text style={styles.hint}>
-                  {device.revoked ? "REVOKED" : device.hardware_backed ? "Hardware P-256" : "Software/TEE"}
-                </Text>
+          state.pairedDevices.map((device) => {
+            const expiryBadge = formatCertExpiryBadge(device.expires_at, device.revoked);
+            return (
+              <View key={device.device_id} style={styles.deviceRow}>
+                <View style={styles.deviceInfo}>
+                  <View style={styles.deviceHeaderRow}>
+                    <Text style={styles.deviceName}>
+                      {device.name} ({device.kind})
+                    </Text>
+                    <View
+                      style={[
+                        styles.expiryBadge,
+                        expiryBadge.tone === "ok"
+                          ? styles.expiryBadgeOk
+                          : expiryBadge.tone === "warning"
+                            ? styles.expiryBadgeWarn
+                            : styles.expiryBadgeDanger,
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.expiryBadgeText,
+                          expiryBadge.tone === "ok"
+                            ? styles.expiryBadgeTextOk
+                            : expiryBadge.tone === "warning"
+                              ? styles.expiryBadgeTextWarn
+                              : styles.expiryBadgeTextDanger,
+                        ]}
+                      >
+                        {expiryBadge.label}
+                      </Text>
+                    </View>
+                  </View>
+                  <Text style={styles.mono}>{device.device_id}</Text>
+                  <Text style={styles.hint}>
+                    {device.revoked ? "REVOKED" : device.hardware_backed ? "Hardware P-256" : "Software/TEE"}
+                  </Text>
+                </View>
+                {!device.revoked && (
+                  <Pressable
+                    style={styles.revokeBtn}
+                    onPress={() => void revokeDevice(device.device_id)}
+                  >
+                    <Text style={styles.revokeText}>Revoke</Text>
+                  </Pressable>
+                )}
               </View>
-              {!device.revoked && (
-                <Pressable
-                  style={styles.revokeBtn}
-                  onPress={() => void revokeDevice(device.device_id)}
-                >
-                  <Text style={styles.revokeText}>Revoke</Text>
-                </Pressable>
-              )}
-            </View>
-          ))
+            );
+          })
         )}
       </View>
     </ScrollView>
@@ -249,8 +278,28 @@ const styles = StyleSheet.create({
     borderTopWidth: 1,
     borderTopColor: colors.border,
   },
-  deviceInfo: { flex: 1 },
+  deviceInfo: { flex: 1, marginRight: spacing.sm },
+  deviceHeaderRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: spacing.xs,
+    marginBottom: 2,
+  },
   deviceName: { color: colors.text, fontWeight: "700", fontSize: 14 },
+  expiryBadge: {
+    borderRadius: radii.pill,
+    borderWidth: 1,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: 2,
+  },
+  expiryBadgeOk: { backgroundColor: colors.successBg, borderColor: colors.success },
+  expiryBadgeWarn: { backgroundColor: colors.warningBg, borderColor: colors.warning },
+  expiryBadgeDanger: { backgroundColor: colors.dangerBg, borderColor: colors.danger },
+  expiryBadgeText: { fontSize: 11, fontWeight: "700" },
+  expiryBadgeTextOk: { color: colors.success },
+  expiryBadgeTextWarn: { color: colors.warning },
+  expiryBadgeTextDanger: { color: colors.danger },
   revokeBtn: {
     backgroundColor: colors.dangerBg,
     borderWidth: 1,

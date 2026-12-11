@@ -9,6 +9,7 @@ import {
   assertValidSignedSteeringConfirm,
   type ApprovalTicket,
   type BannerAlert,
+  type CertRenewRespEvent,
   type ControlPlaneEvent,
   type PairedDeviceInfo,
   type ProbeGap,
@@ -20,9 +21,13 @@ import {
   type SteeringPreviewReq,
   type SteeringPreviewResp,
 } from "../protocol/types";
-import { assertSecureRelayUrl } from "./noiseRelayTransport";
+import {
+  assertSecureRelayUrl,
+  CERT_EXPIRED_CLOSE_REASONS,
+  RELAY_CLOSE_CERT_EXPIRED,
+} from "./noiseRelayTransport";
 
-export { RECONNECT_MIN_MS, RECONNECT_MAX_MS };
+export { RECONNECT_MIN_MS, RECONNECT_MAX_MS, RELAY_CLOSE_CERT_EXPIRED };
 export const RELAY_CLOSE_REVOKED_OR_DOWNGRADED = WS_CLOSE_REVOKED;
 
 export type ConnectionState =
@@ -30,6 +35,7 @@ export type ConnectionState =
   | "connecting"
   | "handshaking"
   | "connected"
+  | "cert_expired"
   | "revoked";
 
 export interface ControlPlaneState {
@@ -147,6 +153,15 @@ export class ControlPlaneClient {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private closedByUser = false;
   private bannerCounter = 0;
+  private rpcCounter = 0;
+  private pendingCertRenews = new Map<
+    string,
+    {
+      resolve: (resp: CertRenewRespEvent) => void;
+      reject: (err: Error) => void;
+      timer: ReturnType<typeof setTimeout>;
+    }
+  >();
 
   private readonly now: () => number;
   private readonly random: () => number;
@@ -219,10 +234,18 @@ export class ControlPlaneClient {
 
     socket.onclose = (event) => {
       this.tunnel = null;
+      this.rejectPendingCertRenews("Tunnel closed before certificate renewal completed.");
       if (event.code === RELAY_CLOSE_REVOKED_OR_DOWNGRADED) {
         this.handleRevocationOrDowngrade(
           event.reason || "Device revoked or remote_control entitlement downgraded (close 4003).",
         );
+        return;
+      }
+      if (
+        event.code === RELAY_CLOSE_CERT_EXPIRED ||
+        (typeof event.reason === "string" && CERT_EXPIRED_CLOSE_REASONS.has(event.reason))
+      ) {
+        this.handleCertExpired(event.reason);
         return;
       }
       this.setState({ connectionState: "disconnected", resyncing: false });
@@ -239,11 +262,39 @@ export class ControlPlaneClient {
   disconnect(): void {
     this.closedByUser = true;
     this.clearReconnectTimer();
+    this.rejectPendingCertRenews("Client disconnected before certificate renewal completed.");
     this.tunnel?.close(1000, "client_disconnect");
     this.tunnel = null;
-    if (this.state.connectionState !== "revoked") {
+    if (
+      this.state.connectionState !== "revoked" &&
+      this.state.connectionState !== "cert_expired"
+    ) {
       this.setState({ connectionState: "disconnected", resyncing: false });
     }
+  }
+
+  /**
+   * Sends a `cert_renew_req` over the active encrypted tunnel and waits for the
+   * matching `cert_renew_resp` from the desktop host.
+   */
+  requestCertRenew(deviceId: string, timeoutMs = 15_000): Promise<CertRenewRespEvent> {
+    if (!this.tunnel || this.state.connectionState !== "connected") {
+      return Promise.reject(new Error("Tunnel is not connected for certificate renewal."));
+    }
+    this.rpcCounter += 1;
+    const requestId = `certrenew-${this.now()}-${this.rpcCounter}`;
+    return new Promise<CertRenewRespEvent>((resolve, reject) => {
+      const timer = this.scheduleTimer(() => {
+        this.pendingCertRenews.delete(requestId);
+        reject(new Error("Timed out waiting for host certificate renewal response."));
+      }, timeoutMs);
+      this.pendingCertRenews.set(requestId, { resolve, reject, timer });
+      this.sendControlFrame({
+        type: "cert_renew_req",
+        request_id: requestId,
+        device_id: deviceId,
+      });
+    });
   }
 
   requestInboxSnapshot(): void {
@@ -570,6 +621,17 @@ export class ControlPlaneClient {
         break;
       }
 
+      case "cert_renew_resp": {
+        const pending = this.pendingCertRenews.get(event.request_id);
+        if (pending) {
+          this.clearTimer(pending.timer);
+          this.pendingCertRenews.delete(event.request_id);
+          pending.resolve(event);
+        }
+        break;
+      }
+
+      case "cert_renew_req":
       case "approval_decide":
       case "steering_preview_resp":
       case "steering_confirm_resp":
@@ -609,6 +671,34 @@ export class ControlPlaneClient {
       title: "Remote Control Disconnected",
       message: reason,
     });
+  }
+
+  private handleCertExpired(reason?: string): void {
+    this.clearReconnectTimer();
+    this.setState({
+      connectionState: "cert_expired",
+      resyncing: false,
+      openTickets: [],
+      ptyGrants: {},
+    });
+    const detail =
+      reason === "host_cert_expired"
+        ? "Your paired desktop host certificate has expired. Open Pair / Devices to re-pair this device."
+        : "Your 30-day device certificate has expired. Automatic reconnection is paused — open Pair / Devices to re-pair.";
+    this.pushBanner({
+      severity: "error",
+      kind: "cert_expired",
+      title: "Device Certificate Expired",
+      message: detail,
+    });
+  }
+
+  private rejectPendingCertRenews(reason: string): void {
+    for (const [id, pending] of this.pendingCertRenews.entries()) {
+      this.clearTimer(pending.timer);
+      this.pendingCertRenews.delete(id);
+      pending.reject(new Error(reason));
+    }
   }
 
   private sendControlFrame(payload: Record<string, unknown>): void {

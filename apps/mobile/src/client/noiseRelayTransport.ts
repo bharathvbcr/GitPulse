@@ -10,6 +10,59 @@ import type {
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
 
+/** Dedicated non-retryable close code when a device or host certificate has expired. */
+export const RELAY_CLOSE_CERT_EXPIRED = 4004;
+
+/** Close reasons that identify a non-retryable certificate expiration failure. */
+export const CERT_EXPIRED_CLOSE_REASONS: ReadonlySet<string> = new Set([
+  "cert_expired",
+  "device_cert_expired",
+  "host_cert_expired",
+]);
+
+export class CertExpiredError extends Error {
+  public readonly target: "device" | "host";
+  public readonly expiresAt: number;
+
+  constructor(target: "device" | "host", expiresAt: number, message?: string) {
+    super(
+      message ??
+        `Fail-closed: ${target === "device" ? "Device" : "Desktop host"} certificate expired at ${expiresAt}.`,
+    );
+    this.name = "CertExpiredError";
+    this.target = target;
+    this.expiresAt = expiresAt;
+  }
+}
+
+export function isCertExpiredError(err: unknown): boolean {
+  if (err instanceof CertExpiredError) return true;
+  const message = err instanceof Error ? err.message : String(err ?? "");
+  if (/revocation/i.test(message)) return false;
+  return /\bexpired\b/i.test(message) && /(cert|certificate)/i.test(message);
+}
+
+function assertCertJsonNotExpired(
+  certJson: string | undefined,
+  target: "device" | "host",
+  nowSec: number,
+): void {
+  if (!certJson || !certJson.trim()) return;
+  let parsed: { expires_at?: unknown };
+  try {
+    parsed = JSON.parse(certJson) as { expires_at?: unknown };
+  } catch {
+    return;
+  }
+  if (
+    typeof parsed.expires_at === "number" &&
+    Number.isFinite(parsed.expires_at) &&
+    parsed.expires_at <= nowSec
+  ) {
+    throw new CertExpiredError(target, parsed.expires_at);
+  }
+}
+
 export interface RawCarrierSocketLike {
   send(data: string): void;
   close(code?: number, reason?: string): void;
@@ -462,6 +515,10 @@ export function createNoiseRelayTransport(
               );
             }
 
+            const nowSec = Math.floor(now() / 1000);
+            assertCertJsonNotExpired(activeHost.deviceCertJson, "device", nowSec);
+            assertCertJsonNotExpired(activeHost.remoteCertJson, "host", nowSec);
+
             const revocations = await fetchJson<SignedRevocationList>(
               "GET",
               "/v1/identity/revocations",
@@ -478,7 +535,7 @@ export function createNoiseRelayTransport(
               remote_cert_json: activeHost.remoteCertJson,
               revocations_json: JSON.stringify(revocations),
               min_revocation_version: revocations.version,
-              now_sec: Math.floor(now() / 1000),
+              now_sec: nowSec,
               stream_id: streamId,
               host_epoch: hostEpoch,
             });
@@ -504,6 +561,18 @@ export function createNoiseRelayTransport(
           };
 
           void setupTunnel().catch((err) => {
+            if (err instanceof CertExpiredError) {
+              failClosedClose(
+                RELAY_CLOSE_CERT_EXPIRED,
+                err.target === "device" ? "device_cert_expired" : "host_cert_expired",
+                err,
+              );
+              return;
+            }
+            if (isCertExpiredError(err)) {
+              failClosedClose(RELAY_CLOSE_CERT_EXPIRED, "cert_expired", err);
+              return;
+            }
             failClosedClose(1011, "noise_ik_handshake_failed", err);
           });
         };
