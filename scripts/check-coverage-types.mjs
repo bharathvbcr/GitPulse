@@ -13,8 +13,8 @@
  *   (c) a shared field whose normalized wire type or backend-required
  *       presence no longer agrees.
  *
- * SCOPE: see CONTRACTS below for exactly what is checked — 178 contracts over
- * 460 structs, spanning both wire surfaces: command returns and event payloads.
+ * SCOPE: see CONTRACTS below for exactly what is checked — 179 contracts over
+ * 461 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -213,6 +213,9 @@ export const CONTRACTS = Object.freeze([
   // clean, complete answer. `MergeCandidate` (the `verdict` of each pair) is an
   // enum, covered by scripts/enum-variant-contract.test.ts.
   { label: "merge-conflicts", rustPath: rust("insights", "merge_conflicts.rs"), tsPath: ts("insights", "types.ts"), structs: ["MergeConflicts", "PairVerdict"] },
+  // On-demand Stage 2 collision classification (`cmd_collision_verdicts`): the
+  // triage table branches on `kind`, `shared_symbols`, `contended_lines`, and `stale`.
+  { label: "entity-collision", rustPath: rust("insights", "entity_collision.rs"), tsPath: ts("insights", "types.ts"), structs: ["EntityCollisionVerdict"] },
   // The Fleet grid's two wire surfaces. The metrics row is the one that must
   // not drift: every field is nullable ON PURPOSE — a null value with a null
   // timestamp is "never scanned", and a field that silently became
@@ -562,6 +565,16 @@ function normalizeRustType(type) {
   if (vector) return `${normalizeRustType(vector[1])}[]`;
   const array = /^\[(.*);\d+\]$/.exec(compact);
   if (array) return `${normalizeRustType(array[1])}[]`;
+  // A Rust tuple `(T, T)` serializes as a JSON array just like `[T; N]`,
+  // meeting TypeScript's `[number, number]`. A mixed tuple stays `[T1,T2]`.
+  const tuple = /^\((.+)\)$/.exec(compact);
+  if (tuple) {
+    const elements = splitTopLevel(tuple[1], ",").filter(Boolean).map(normalizeRustType);
+    if (elements.length > 0 && elements.every((element) => element === elements[0])) {
+      return `${elements[0]}[]`;
+    }
+    return `[${elements.join(",")}]`;
+  }
   // A string-keyed map is a JSON object on the wire, whichever map type and
   // module path wrote it. Only `String` keys: serde writes other key types
   // as strings too, but TypeScript would then claim a key type it never gets.

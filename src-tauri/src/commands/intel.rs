@@ -396,6 +396,30 @@ pub async fn cmd_collision_risk(
     off_thread(move || Ok(crate::insights::collision_risk(&repo_path))).await
 }
 
+/// On-demand symbol-level collision verdicts for a bounded list of overlapping
+/// paths (max 32). Runs entity classification in parallel and honors
+/// `read_cancel` tokens so rapid repository switching aborts stale work.
+#[tauri::command(async)]
+pub async fn cmd_collision_verdicts(
+    repo_path: String,
+    paths: Vec<String>,
+    request_id: Option<String>,
+) -> Result<Vec<crate::insights::EntityCollisionVerdict>, IpcError> {
+    if paths.len() > crate::insights::MAX_COLLISION_VERDICT_PATHS {
+        return Err(IpcError::from(format!(
+            "too many overlapping paths requested ({}; max {})",
+            paths.len(),
+            crate::insights::MAX_COLLISION_VERDICT_PATHS
+        )));
+    }
+    let read = crate::engine::process::read_cancel::ReadScope::open(request_id.as_deref());
+    off_thread(move || {
+        let _cancellable = read.enter();
+        crate::insights::classify_collision_verdicts(&repo_path, &paths)
+    })
+    .await
+}
+
 /// The cheap facet for a whole workspace of repositories, in one round trip.
 ///
 /// Two `git` spawns per repository plus a read-only look at each repository's

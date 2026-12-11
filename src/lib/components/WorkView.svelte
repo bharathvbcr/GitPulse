@@ -38,10 +38,16 @@
       activityModule = null;
       throw error;
     }));
+  let collisionTriageModule: Promise<typeof import("./WorkCollisionTriage.svelte")> | null = null;
+  const loadCollisionTriage = () =>
+    (collisionTriageModule ??= import("./WorkCollisionTriage.svelte").catch((error: unknown) => {
+      collisionTriageModule = null;
+      throw error;
+    }));
 </script>
 
 <script lang="ts">
-  import { tick, untrack } from "svelte";
+  import { untrack } from "svelte";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { openExternal } from "../desktop/openExternal";
   import {
@@ -82,7 +88,10 @@
     type WorkRow,
     type WorktreeBinding,
   } from "../work/projection";
-  import type { CollisionRisk } from "../insights/types";
+  import type {
+    CollisionItem,
+    CollisionRisk,
+  } from "../insights/types";
   import { formatError } from "../ui/formatError";
   import { headline, kindTitle } from "../repos/operation";
   import { agentKind, agentKindsOn, agentSessionSlug } from "../work/agentWorktree";
@@ -188,7 +197,43 @@
     });
   });
 
-  $effect(() => () => { disposed = true; refreshWork.cancel(); });
+  $effect(() => () => {
+    disposed = true;
+    refreshWork.cancel();
+  });
+
+  async function openCollisionDiff(item: CollisionItem): Promise<void> {
+    navigationError = null;
+    const current = $repoStore.currentPath;
+    const target =
+      item.worktrees.find((w) => w.path === current) ?? item.worktrees[0];
+    if (!target || target.path === current) {
+      try {
+        await repoStore.selectFileDiff(item.path);
+      } catch (error) {
+        navigationError = formatError(error);
+      }
+      return;
+    }
+    try {
+      const opened = await repoStore.openRepo(target.path, {
+        onReady: () => {
+          void repoStore.selectFileDiff(item.path);
+        },
+      });
+      if (!opened) navigationError = $repoStore.error || `Couldn't open ${target.path}.`;
+    } catch (error) {
+      navigationError = formatError(error);
+    }
+  }
+
+  async function focusCollisionWorktree(item: CollisionItem): Promise<void> {
+    const current = $repoStore.currentPath;
+    const target =
+      item.worktrees.find((w) => w.path !== current) ?? item.worktrees[0];
+    if (!target) return;
+    await openCheckout(target.path);
+  }
 
   function rowTitle(row: WorkRow): string {
     // "Not bound to a task" is only meaningful where tasks exist. In a
@@ -907,56 +952,15 @@
       </ul>
     </div>
   {/if}
-  {#if collisions && (collisions.overlapping_files > 0 || collisions.unscanned_worktrees > 0 || collisions.failed_worktrees > 0 || collisions.truncated)}
-    <div
-      class="mb-3 w-full rounded-xl border border-warn/35 bg-warn/15 p-2.5 text-meta text-warn"
-    >
-      <div class="flex items-start gap-2 font-medium">
-        <AlertTriangle size={14} class="shrink-0 mt-px" />
-        <span>
-          {#if collisions.overlapping_files > 0}
-            {collisions.overlapping_files} file{collisions.overlapping_files === 1 ? "" : "s"} dirty in more than one worktree
-            ({collisions.worktrees_involved} worktrees).
-          {:else}
-            Overlap results are incomplete.
-          {/if}
-        </span>
-      </div>
-      {#if collisions.items[0]?.entity}
-        {@const entity = collisions.items[0].entity}
-        <p class="mt-1.5 ml-6">
-          {#if entity.kind === "shared_symbol"}
-            Shared symbol{entity.shared_symbols.length === 1 ? "" : "s"} on {entity.path}:
-            {entity.shared_symbols.join(", ") || "unknown"} — real collision when these branches meet.
-          {:else if entity.kind === "contended_line"}
-            {entity.path}: edits touch at adjacent or overlapping lines
-            {entity.contended_lines?.length ? ` (${entity.contended_lines.map(([s, e]) => (s === e ? `${s}` : `${s}-${e}`)).join(", ")})` : ""}
-            — different symbols, but git merges this as a conflict.
-          {:else if entity.kind === "disjoint_symbols"}
-            {entity.path}: same file, distinct symbols on the old-side ranges — file overlap, not a merge promise.
-          {:else}
-            {entity.path}: file-level overlap
-            {entity.reason ? ` (${entity.reason})` : ""}.
-          {/if}
-        </p>
-      {/if}
-      {#if collisions.failed_worktrees > 0 || collisions.unscanned_worktrees > 0 || collisions.truncated}
-        <p class="mt-1">{collisions.scanned_worktrees} scanned · {collisions.failed_worktrees} failed · {collisions.unscanned_worktrees} unscanned{collisions.truncated ? " · results truncated" : ""}</p>
-      {/if}
-      {#if collisions.items.length > 0}
-        <ul class="mt-1.5 ml-6 space-y-0.5 font-mono text-micro">
-          {#each collisions.items.slice(0, 8) as item, i (`${item.path}#${i}`)}
-            <li>
-              {item.path}
-              <span class="text-textMuted">
-                — {item.worktrees.map((w) => w.agent_kind || w.branch || w.path).join(", ")}
-              </span>
-            </li>
-          {/each}
-        </ul>
-        {#if collisions.items.length > 8}<p class="mt-1">Showing 8 of {collisions.items.length} reported overlapping paths.</p>{/if}
-      {/if}
-    </div>
+  {#if collisions && (collisions.overlapping_files > 0 || collisions.unscanned_worktrees > 0 || collisions.failed_worktrees > 0 || collisions.truncated) && $repoStore.currentPath}
+    {#await loadCollisionTriage() then { default: WorkCollisionTriage }}
+      <WorkCollisionTriage
+        repoPath={$repoStore.currentPath}
+        {collisions}
+        onOpenDiff={openCollisionDiff}
+        onFocusWorktree={focusCollisionWorktree}
+      />
+    {/await}
   {/if}
 
   <!-- Stated before the rows, not after them. A join assembled from a source

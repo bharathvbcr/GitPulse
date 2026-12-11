@@ -1179,6 +1179,24 @@ pub fn start_refresh(repo_path: &str, repo_changed: bool) -> LiveRefreshOutcome 
     )
 }
 
+/// Trigger a targeted refresh for a colliding path whose DevMap index is stale,
+/// bypassing the 30-second to 10-minute `Rest` / `Echo` / `Failure` cooldown
+/// while still respecting an in-flight build or a `TooSlow` pause.
+pub fn refresh_for_colliding_path(repo_path: &str, file_path: &str) -> LiveRefreshOutcome {
+    log::info!(
+        target: "devmap",
+        "colliding path refresh requested for {repo_path} ({file_path}); bypassing live cooldown"
+    );
+    live_refresh_with_options(
+        repo_path,
+        false,
+        Instant::now(),
+        LiveBuildRun::Detached,
+        true,
+        true,
+    )
+}
+
 /// The feature id Settings → Features turns watcher-driven refresh off by.
 const LIVE_REFRESH_FEATURE: &str = "bg:devmap-live-refresh";
 
@@ -1460,6 +1478,17 @@ fn live_refresh_gated(
     run: LiveBuildRun,
     edits_refresh: bool,
 ) -> LiveRefreshOutcome {
+    live_refresh_with_options(repo_path, repo_changed, now, run, edits_refresh, false)
+}
+
+fn live_refresh_with_options(
+    repo_path: &str,
+    repo_changed: bool,
+    now: Instant,
+    run: LiveBuildRun,
+    edits_refresh: bool,
+    bypass_cooldown: bool,
+) -> LiveRefreshOutcome {
     // A build an earlier ask started has finished: its outcome is the answer,
     // whatever this ask was for. It is stored before the writer slot is
     // released, so no ask can find the repository idle with it still pending.
@@ -1510,8 +1539,9 @@ fn live_refresh_gated(
     let wait = live_wait(repo_path, now);
     if let Some((remaining, kind)) = wait {
         // A watcher tick inside any wait is folded into the build at its end;
-        // a timed-out build's pause holds against activation as well.
-        if repo_changed || kind == WaitKind::TooSlow {
+        // a timed-out build's pause holds against activation and collision
+        // refreshes as well.
+        if kind == WaitKind::TooSlow || (repo_changed && !bypass_cooldown) {
             return skip_cooldown_outcome(remaining, kind);
         }
     }
@@ -1545,13 +1575,15 @@ fn live_refresh_gated(
         Vec::new()
     };
     let artifacts_missing = !missing.is_empty();
-    if let Some((remaining, WaitKind::Echo)) = wait {
-        // A build that only rewrote artifacts reports the store
-        // `unchanged`, so it raises this wait every time. Letting the wait
-        // then block the next activation is what made a missing
-        // `repo_map.json` unrecoverable without a manual build.
-        if !needs_manifest && !artifacts_missing {
-            return skip_cooldown_outcome(remaining, WaitKind::Echo);
+    if !bypass_cooldown {
+        if let Some((remaining, WaitKind::Echo)) = wait {
+            // A build that only rewrote artifacts reports the store
+            // `unchanged`, so it raises this wait every time. Letting the wait
+            // then block the next activation is what made a missing
+            // `repo_map.json` unrecoverable without a manual build.
+            if !needs_manifest && !artifacts_missing {
+                return skip_cooldown_outcome(remaining, WaitKind::Echo);
+            }
         }
     }
     // Watcher dirty forces stale; status alone can also be stale (daemon).
@@ -1630,9 +1662,11 @@ fn live_refresh_gated(
     // obsolete payload still heals; what waits is an incremental rebuild of a
     // tree a build indexed moments ago, which is what an activation that
     // follows a watcher tick would otherwise start on every focus change.
-    if let Some((remaining, WaitKind::Rest)) = wait {
-        if rebuild == LiveRebuildKind::Incremental {
-            return skip_cooldown_outcome(remaining, WaitKind::Rest);
+    if !bypass_cooldown {
+        if let Some((remaining, WaitKind::Rest)) = wait {
+            if rebuild == LiveRebuildKind::Incremental {
+                return skip_cooldown_outcome(remaining, WaitKind::Rest);
+            }
         }
     }
     let slot = match LiveBuildSlot::claim(repo_path) {
@@ -5156,5 +5190,38 @@ exit 2
             serde_json::to_value(LiveRefreshKind::CooledDown).unwrap(),
             serde_json::json!("cooled_down")
         );
+    }
+
+    #[test]
+    fn colliding_path_refresh_bypasses_rest_cooldown() {
+        let repo = "/tmp/nonexistent-colliding-path-cooldown-test-repo";
+        clear_live_echo_cooldown(repo);
+        let now = Instant::now();
+        raise_live_wait(repo, now, Duration::from_secs(1), WaitKind::Rest);
+
+        let blocked = live_refresh_with_options(
+            repo,
+            true,
+            now + Duration::from_secs(1),
+            LiveBuildRun::Inline,
+            true,
+            false,
+        );
+        assert_eq!(blocked.decision, LiveRefreshDecision::SkipCooldown);
+
+        let bypassed = live_refresh_with_options(
+            repo,
+            true,
+            now + Duration::from_secs(1),
+            LiveBuildRun::Inline,
+            true,
+            true,
+        );
+        assert_ne!(
+            bypassed.decision,
+            LiveRefreshDecision::SkipCooldown,
+            "colliding path refresh must bypass Rest cooldown"
+        );
+        clear_live_echo_cooldown(repo);
     }
 }

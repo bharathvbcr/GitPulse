@@ -32,6 +32,9 @@ pub enum EntityCollisionKind {
     /// file overlap only. The touch rule compares old-side line numbers, so it
     /// is meaningful only when the parties share a HEAD.
     DisjointSymbols,
+    /// All parties applied identical whitespace-normalized hunks against the
+    /// same base commit — duplicate edit, not a blocking conflict.
+    DuplicateEdit,
     /// Index / diff / trackability could not support a symbol join.
     FileLevel,
 }
@@ -98,7 +101,8 @@ impl PartyFailure {
 }
 
 /// What one party's hunks touched: join keys plus the old-side footprint each
-/// hunk occupies, so two parties' edits can be compared for adjacency.
+/// hunk occupies, so two parties' edits can be compared for adjacency, plus
+/// whitespace-normalized hunk content fingerprints for duplicate-edit detection.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PartyEdits {
     pub keys: BTreeSet<String>,
@@ -106,6 +110,10 @@ pub struct PartyEdits {
     /// occupy `[s, e + 1]`, an insertion after line `N` is the point `N + 1`.
     /// Git conflicts two edits whose intervals intersect, touching included.
     pub footprint: Vec<(u64, u64)>,
+    /// Deterministic hashes of `(old_side_anchor, whitespace-normalized +/- lines)`
+    /// for each diff hunk. When every party's non-empty set is identical, the
+    /// overlap is a duplicate edit rather than a blocking conflict.
+    pub hunk_fingerprints: BTreeSet<String>,
 }
 
 #[cfg(test)]
@@ -114,6 +122,7 @@ impl From<BTreeSet<String>> for PartyEdits {
         Self {
             keys,
             footprint: Vec::new(),
+            hunk_fingerprints: BTreeSet::new(),
         }
     }
 }
@@ -333,6 +342,7 @@ pub fn party_edits(
     Ok(PartyEdits {
         keys: out,
         footprint,
+        hunk_fingerprints: BTreeSet::new(),
     })
 }
 
@@ -415,6 +425,26 @@ pub fn classify_parties(
             "fewer than two worktrees produced symbol sets for this path".into(),
             false,
         );
+    }
+
+    // Identical whitespace-normalized hunks across all parties on a verified
+    // base commit represent the same edit applied in multiple worktrees rather
+    // than a blocking symbol or line conflict.
+    let is_duplicate = !parties[0].hunk_fingerprints.is_empty()
+        && parties
+            .windows(2)
+            .all(|w| w[0].hunk_fingerprints == w[1].hunk_fingerprints);
+    if is_duplicate {
+        return EntityCollisionVerdict {
+            path: path.to_string(),
+            kind: EntityCollisionKind::DuplicateEdit,
+            reason: format!(
+                "{path} has identical whitespace-normalized hunks across worktrees — duplicate edit, not a conflict"
+            ),
+            shared_symbols: Vec::new(),
+            contended_lines: Vec::new(),
+            stale: false,
+        };
     }
 
     // A symbol two parties both edited is a collision whatever the others did,
@@ -510,8 +540,17 @@ fn gather_overlapping(item: &CollisionItem) -> (Vec<PartyEdits>, Vec<PartyFailur
     let mut parties = Vec::new();
     let mut failures = Vec::new();
 
+    let party_refs: Vec<&CollisionParty> = item.worktrees.iter().collect();
+    let base_sha = match resolve_shared_base(&item.path, &party_refs) {
+        Ok(base) => base,
+        Err(failure) => {
+            failures.push(failure);
+            return (parties, failures);
+        }
+    };
+
     for party in &item.worktrees {
-        match party_old_side_symbols(&item.path, party, None) {
+        match party_old_side_symbols(&item.path, party, base_sha.as_deref(), None) {
             Ok(edits) => parties.push(edits),
             Err(failure) => failures.push(PartyFailure {
                 reason: format!("{}: {}", short_party(party), failure.reason),
@@ -520,6 +559,108 @@ fn gather_overlapping(item: &CollisionItem) -> (Vec<PartyEdits>, Vec<PartyFailur
         }
     }
     (parties, failures)
+}
+
+/// Resolve a shared base commit across all parties before comparing old-side
+/// line footprints.
+///
+/// - When all parties share the same `HEAD` commit, returns `Ok(Some(head))`.
+/// - When parties have diverged `HEAD` commits, computes their common
+///   `git merge-base` commit so diffs and footprints share one coordinate space.
+/// - When no common merge-base exists (e.g. unrelated histories), checks
+///   whether every party's `HEAD:<path>` blob OID is byte-for-byte identical
+///   (same base coordinate space); otherwise returns a typed `PartyFailure` so
+///   classification stays at `FileLevel` and never produces a false
+///   `DisjointSymbols` verdict from mismatched line numbers.
+fn resolve_shared_base(
+    path: &str,
+    parties: &[&CollisionParty],
+) -> Result<Option<String>, PartyFailure> {
+    if parties.is_empty() {
+        return Ok(None);
+    }
+    let mut repos: Vec<std::path::PathBuf> = Vec::with_capacity(parties.len());
+    let mut heads: Vec<String> = Vec::with_capacity(parties.len());
+    for party in parties {
+        let repo = validate_repo_git_safe(&party.path).map_err(|err| PartyFailure {
+            reason: format!("{}: {}", short_party(party), err.into_message()),
+            ..PartyFailure::read(CommandError::from(""))
+        })?;
+        let repo_str = repo.to_string_lossy();
+        let head = GitReader::head_id(&repo_str).map_err(|err| {
+            let cancelled = read_cancel::is_cancelled_error(&err);
+            PartyFailure {
+                reason: format!("{}: {}", short_party(party), err.into_message()),
+                stale: false,
+                cancelled,
+            }
+        })?;
+        repos.push(repo);
+        if !heads.contains(&head) {
+            heads.push(head);
+        }
+    }
+
+    if heads.len() == 1 {
+        return Ok(heads.into_iter().next());
+    }
+
+    let anchor_repo = repos.first().map(|p| p.as_path()).ok_or_else(|| {
+        PartyFailure::other("no valid worktree repository to compute common merge-base")
+    })?;
+    let mut acc = heads[0].clone();
+    let mut merge_base_ok = true;
+    for next in &heads[1..] {
+        match git_text(anchor_repo, &["merge-base", acc.as_str(), next.as_str()]) {
+            Ok(out) => {
+                let base = out.trim();
+                if base.is_empty() {
+                    merge_base_ok = false;
+                    break;
+                }
+                acc = base.to_string();
+            }
+            Err(err) if read_cancel::is_cancelled_error(&err) => {
+                return Err(PartyFailure::read(err));
+            }
+            Err(_) => {
+                merge_base_ok = false;
+                break;
+            }
+        }
+    }
+    if merge_base_ok {
+        return Ok(Some(acc));
+    }
+
+    // No shared merge-base (e.g., separate repositories or unrelated histories).
+    // Only allow HEAD-relative comparison if every party's committed blob for
+    // `path` is byte-for-byte identical; otherwise keep the verdict at FileLevel.
+    let mut common_blob: Option<String> = None;
+    for repo in &repos {
+        let Some(blob) = file_blob_oid(repo, "HEAD", path) else {
+            return Err(PartyFailure::other(
+                "worktrees have diverged HEAD commits with no common merge-base",
+            ));
+        };
+        match &common_blob {
+            None => common_blob = Some(blob),
+            Some(prev) if prev == &blob => {}
+            Some(_) => {
+                return Err(PartyFailure::other(
+                    "worktrees have diverged HEAD commits with no common merge-base",
+                ));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn file_blob_oid(repo: &Path, commit: &str, file_path: &str) -> Option<String> {
+    let spec = format!("{commit}:{file_path}");
+    let out = git_text(repo, &["rev-parse", "--verify", spec.as_str()]).ok()?;
+    let oid = out.trim();
+    (!oid.is_empty()).then(|| oid.to_string())
 }
 
 fn short_party(party: &CollisionParty) -> String {
@@ -538,6 +679,7 @@ fn short_party(party: &CollisionParty) -> String {
 fn party_old_side_symbols(
     file_path: &str,
     party: &CollisionParty,
+    shared_base: Option<&str>,
     incoming: Option<&[String]>,
 ) -> Result<PartyEdits, PartyFailure> {
     let repo = validate_repo_git_safe(&party.path).map_err(PartyFailure::read)?;
@@ -565,7 +707,28 @@ fn party_old_side_symbols(
     }
 
     let head = GitReader::head_id(&repo_str).map_err(PartyFailure::read)?;
-    let spans = codeintel::symbols_for_file(&repo_str, file_path, &head);
+    let base_sha = shared_base.unwrap_or(head.as_str());
+    let diverged_from_base = base_sha != head;
+
+    let mut spans = codeintel::symbols_for_file(&repo_str, file_path, base_sha);
+    if spans.available && !spans.head_matches && diverged_from_base {
+        // If this file's blob is identical at `base_sha` and `head`, the
+        // party's HEAD-indexed symbol line spans match `base_sha` line-for-line.
+        let same_blob = match (
+            file_blob_oid(&repo, base_sha, file_path),
+            file_blob_oid(&repo, &head, file_path),
+        ) {
+            (Some(base_oid), Some(head_oid)) => base_oid == head_oid,
+            _ => false,
+        };
+        if same_blob {
+            spans = codeintel::symbols_for_file(&repo_str, file_path, &head);
+        } else {
+            return Err(PartyFailure::other(format!(
+                "worktrees have diverged HEAD commits; indexed generation does not match common merge-base {base_sha}"
+            )));
+        }
+    }
     if !spans.available {
         return Err(PartyFailure::other(
             spans
@@ -602,7 +765,8 @@ fn party_old_side_symbols(
         return Err(PartyFailure::other("no indexed symbols for path at HEAD"));
     }
 
-    let (mut hunks, head_diff) = old_side_diff(&repo, file_path).map_err(PartyFailure::read)?;
+    let (mut hunks, mut fingerprints, head_diff) =
+        old_side_diff_against(&repo, file_path, base_sha).map_err(PartyFailure::read)?;
     if let Some(replaced) = incoming {
         let content = read_working_text(&repo, file_path).map_err(PartyFailure::other)?;
         for old in replaced {
@@ -610,49 +774,49 @@ fn party_old_side_symbols(
         }
         hunks.sort();
         hunks.dedup();
+        // Incoming edits carry only `old_string`, not replacement text, so
+        // they cannot establish identical replacement hunks.
+        fingerprints.clear();
     }
     if hunks.is_empty() {
         return Err(PartyFailure::other(
             "no hunks in the worktree diff (binary, mode-only or empty)",
         ));
     }
-    party_edits(file_path, &spans.items, &hunks).map_err(PartyFailure::other)
+    let mut edits = party_edits(file_path, &spans.items, &hunks).map_err(PartyFailure::other)?;
+    edits.hunk_fingerprints = fingerprints;
+    Ok(edits)
 }
 
-/// Old-side hunks of the worktree against HEAD: the union of the staged and
-/// the working-tree edits.
-///
-/// Both diffs are taken against `HEAD`, so every hunk is numbered against the
-/// same HEAD blob the index map describes. A plain `git diff` would number the
-/// unstaged hunks against the index, which a staged line-count change has
-/// already shifted. The union is needed because each half alone misses edits:
-/// `git diff HEAD` cannot see a change staged and then reverted in the working
-/// tree, though the index still carries it into the next commit. A hunk both
-/// show is counted once. HEAD missing (an unborn branch) makes git fail, which
-/// fails the party.
-///
-/// The hunk cap applies to the union. The caller decides what no hunks at all
-/// (a binary or mode-only change, or an empty diff) means: with no incoming
-/// edit there is nothing to place, so no clean split to report.
-///
-/// The text of the `git diff HEAD` half comes back with the hunks: it is the
-/// only one that also numbers the working-tree side, which is what places an
-/// incoming edit in HEAD's coordinates.
-fn old_side_diff(repo: &Path, file_path: &str) -> Result<(Vec<OldSideHunk>, String), CommandError> {
+/// Old-side hunks of the worktree against `base_ref`: the union of the staged
+/// and the working-tree edits, together with whitespace-normalized hunk content
+/// fingerprints.
+fn old_side_diff_against(
+    repo: &Path,
+    file_path: &str,
+    base_ref: &str,
+) -> Result<(Vec<OldSideHunk>, BTreeSet<String>, String), CommandError> {
     // `:(literal)` stops `*?[` in a filename from widening the pathspec.
     // `--no-textconv` keeps a configured textconv filter from rewriting the
     // diff into something whose line numbers are not the file's.
     let spec = format!(":(literal){file_path}");
     let mut hunks = Vec::new();
+    let mut fingerprints = BTreeSet::new();
     let mut head_diff = String::new();
     for staged in [true, false] {
         let mut args = vec!["-c", "core.quotepath=off", "diff"];
         if staged {
             args.push("--cached");
         }
-        args.extend(["--no-textconv", "--unified=0", "HEAD", "--", spec.as_str()]);
+        args.extend([
+            "--no-textconv",
+            "--unified=0",
+            base_ref,
+            "--",
+            spec.as_str(),
+        ]);
         let text = git_text(repo, &args)
-            .map_err(|e| e.wrap(|e| format!("git diff against HEAD failed: {e}")))?;
+            .map_err(|e| e.wrap(|e| format!("git diff against {base_ref} failed: {e}")))?;
         // A diff that says the file differs but prints no hunk header (binary,
         // or anything this parser was not written for) is not "no edits": the
         // working lines cannot be numbered, so no edit can be placed against
@@ -663,7 +827,12 @@ fn old_side_diff(repo: &Path, file_path: &str) -> Result<(Vec<OldSideHunk>, Stri
                     .into(),
             );
         }
-        hunks.extend(parse_old_side_ranges(&text));
+        for (hunk, fp) in parse_hunks_with_fingerprints(&text) {
+            hunks.push(hunk);
+            if let Some(fp) = fp {
+                fingerprints.insert(fp);
+            }
+        }
         if !staged {
             head_diff = text;
         }
@@ -673,7 +842,7 @@ fn old_side_diff(repo: &Path, file_path: &str) -> Result<(Vec<OldSideHunk>, Stri
     if hunks.len() > MAX_HUNKS_PER_PARTY {
         return Err(format!("too many hunks (more than {MAX_HUNKS_PER_PARTY})").into());
     }
-    Ok((hunks, head_diff))
+    Ok((hunks, fingerprints, head_diff))
 }
 
 /// The largest working file an incoming edit is located in. A source file past
@@ -851,12 +1020,20 @@ pub fn classify_incoming(
     };
     let mut parties = Vec::new();
     let mut failures = Vec::new();
+    let all_party_refs: Vec<&CollisionParty> = others.iter().chain(std::iter::once(here)).collect();
+    let base_sha = match resolve_shared_base(path, &all_party_refs) {
+        Ok(base) => base,
+        Err(failure) => {
+            failures.push(failure);
+            return classify_parties(path, &parties, &failures);
+        }
+    };
     for (party, edit) in others
         .iter()
         .map(|party| (party, None))
         .chain(std::iter::once((here, Some(replaced))))
     {
-        match party_old_side_symbols(path, party, edit) {
+        match party_old_side_symbols(path, party, base_sha.as_deref(), edit) {
             Ok(edits) => parties.push(edits),
             Err(failure) => failures.push(PartyFailure {
                 reason: format!("{}: {}", short_party(party), failure.reason),
@@ -880,6 +1057,67 @@ pub fn parse_old_side_ranges(diff: &str) -> Vec<OldSideHunk> {
         .collect()
 }
 
+/// Parse every `@@` hunk together with a whitespace-normalized content
+/// fingerprint (blake3 hash of the old-side anchor and normalized `+`/`-`
+/// body lines). Two worktrees that apply the same logical edit with different
+/// indentation or spacing produce the same fingerprint.
+pub fn parse_hunks_with_fingerprints(diff: &str) -> Vec<(OldSideHunk, Option<String>)> {
+    let mut out = Vec::new();
+    let mut current_hunk: Option<OldSideHunk> = None;
+    let mut body = String::new();
+
+    let flush = |hunk: OldSideHunk, body: &str, out: &mut Vec<(OldSideHunk, Option<String>)>| {
+        let fp = if body.is_empty() {
+            None
+        } else {
+            let anchor = match hunk {
+                OldSideHunk::Modified(r) => format!("M:{}:{}\n", r.start, r.end),
+                OldSideHunk::Insertion { after } => format!("I:{after}\n"),
+                OldSideHunk::Unparsed => return out.push((hunk, None)),
+            };
+            let mut payload = String::with_capacity(anchor.len() + body.len());
+            payload.push_str(&anchor);
+            payload.push_str(body);
+            Some(devmap_query::blake3_hash(payload.as_bytes()))
+        };
+        out.push((hunk, fp));
+    };
+
+    for line in diff.lines() {
+        if line.starts_with("@@") {
+            if let Some(hunk) = current_hunk.take() {
+                flush(hunk, &body, &mut out);
+                body.clear();
+            }
+            current_hunk = Some(parse_hunk_header(line).unwrap_or(OldSideHunk::Unparsed));
+        } else if line.starts_with("diff --git ") {
+            if let Some(hunk) = current_hunk.take() {
+                flush(hunk, &body, &mut out);
+                body.clear();
+            }
+        } else if current_hunk.is_some()
+            && ((line.starts_with('+') && !line.starts_with("+++ "))
+                || (line.starts_with('-') && !line.starts_with("--- ")))
+        {
+            let prefix = &line[..1];
+            body.push_str(prefix);
+            let mut first = true;
+            for token in line[1..].split_whitespace() {
+                if !first {
+                    body.push(' ');
+                }
+                body.push_str(token);
+                first = false;
+            }
+            body.push('\n');
+        }
+    }
+    if let Some(hunk) = current_hunk.take() {
+        flush(hunk, &body, &mut out);
+    }
+    out
+}
+
 fn parse_hunk_header(line: &str) -> Option<OldSideHunk> {
     let mut tokens = line.strip_prefix("@@ ")?.split_whitespace();
     let old = tokens.next()?.strip_prefix('-')?;
@@ -897,6 +1135,136 @@ fn parse_hunk_header(line: &str) -> Option<OldSideHunk> {
             end: start.checked_add(count - 1)?,
         })),
     }
+}
+
+/// Maximum number of overlapping paths accepted in a single on-demand
+/// `cmd_collision_verdicts` request.
+pub const MAX_COLLISION_VERDICT_PATHS: usize = 32;
+
+/// Maximum concurrent classification workers per `classify_collision_verdicts`
+/// request so a batch stays responsive without saturating the process budget.
+const MAX_VERDICT_WORKERS: usize = 4;
+
+/// On-demand parallel classification for a bounded list of overlapping paths in
+/// `repo_path`.
+///
+/// Respects the active `read_cancel` scope (propagating it into worker threads)
+/// so rapid repository switching aborts stale work cleanly, and triggers a
+/// cooldown-bypassing DevMap refresh when a colliding path's index is stale.
+pub fn classify_collision_verdicts(
+    repo_path: &str,
+    paths: &[String],
+) -> Result<Vec<EntityCollisionVerdict>, CommandError> {
+    if paths.len() > MAX_COLLISION_VERDICT_PATHS {
+        return Err(CommandError::from(format!(
+            "too many overlapping paths requested ({}; max {MAX_COLLISION_VERDICT_PATHS})",
+            paths.len()
+        )));
+    }
+    let cancel = read_cancel::current();
+    if cancel.as_ref().is_some_and(|flag| flag.is_cancelled()) {
+        return Err(read_cancel::cancelled());
+    }
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Preserve caller order while deduplicating empty/repeated entries.
+    let mut requested: Vec<String> = Vec::with_capacity(paths.len());
+    for raw in paths {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !requested.iter().any(|existing| existing == trimmed) {
+            requested.push(trimmed.to_string());
+        }
+    }
+    if requested.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let risk = crate::insights::collision_risk(repo_path);
+    if cancel.as_ref().is_some_and(|flag| flag.is_cancelled()) {
+        return Err(read_cancel::cancelled());
+    }
+    if !risk.ok {
+        return Err(CommandError::from(if risk.error.is_empty() {
+            "collision scan failed".to_string()
+        } else {
+            risk.error
+        }));
+    }
+
+    let mut targets: Vec<CollisionItem> = Vec::with_capacity(requested.len());
+    for path in &requested {
+        if let Some(item) = risk
+            .items
+            .iter()
+            .find(|item| item.path == *path && item.worktrees.len() > 1)
+        {
+            targets.push(item.clone());
+        }
+    }
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let worker_count = targets.len().min(MAX_VERDICT_WORKERS);
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let results: std::sync::Mutex<Vec<Option<Result<EntityCollisionVerdict, CommandError>>>> =
+        std::sync::Mutex::new(vec![None; targets.len()]);
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            let targets_ref = &targets;
+            let next_ref = &next_idx;
+            let results_ref = &results;
+            let cancel_ref = cancel.as_ref();
+            scope.spawn(move || {
+                let _cancellable = read_cancel::enter(cancel_ref);
+                loop {
+                    if cancel_ref.is_some_and(|flag| flag.is_cancelled()) {
+                        break;
+                    }
+                    let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= targets_ref.len() {
+                        break;
+                    }
+                    let item = &targets_ref[idx];
+                    let outcome = try_classify_overlapping_path(item);
+                    if let Ok(ref verdict) = outcome {
+                        if verdict.index_stale() {
+                            for party in &item.worktrees {
+                                let _ = crate::devmap::live::refresh_for_colliding_path(
+                                    &party.path,
+                                    &item.path,
+                                );
+                            }
+                        }
+                    }
+                    let mut guard = results_ref
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard[idx] = Some(outcome);
+                }
+            });
+        }
+    });
+
+    if cancel.as_ref().is_some_and(|flag| flag.is_cancelled()) {
+        return Err(read_cancel::cancelled());
+    }
+
+    let slots = results
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut verdicts = Vec::with_capacity(targets.len());
+    for slot in slots {
+        match slot {
+            Some(Ok(verdict)) => verdicts.push(verdict),
+            Some(Err(err)) => return Err(err),
+            None => return Err(read_cancel::cancelled()),
+        }
+    }
+    Ok(verdicts)
 }
 
 /// Attach a symbol verdict to the row `focus` names, and to no other.
@@ -2729,6 +3097,102 @@ class C:
         crate::sysload::no_clock::assert_skips(
             "the_join_over_256_symbols_and_4000_hunks_stays_cheap_and_scales_linearly",
             the_join_over_256_symbols_and_4000_hunks_stays_cheap_and_scales_linearly,
+        );
+    }
+
+    #[test]
+    fn identical_whitespace_normalized_hunks_classify_as_duplicate_edit_not_shared_symbol() {
+        let diff_a =
+            "@@ -5,2 +5,2 @@\n-    let x = old_call(a, b);\n+    let x = new_call(a, b);\n";
+        let diff_b =
+            "@@ -5,2 +5,2 @@\n-  let   x = old_call(a, b);\n+  let   x = new_call(a, b);\n";
+        let parsed_a = parse_hunks_with_fingerprints(diff_a);
+        let parsed_b = parse_hunks_with_fingerprints(diff_b);
+        assert_eq!(parsed_a.len(), 1);
+        assert_eq!(parsed_b.len(), 1);
+        assert!(parsed_a[0].1.is_some());
+        assert_eq!(parsed_a[0].1, parsed_b[0].1);
+
+        let mut left = party_edits("src/x.rs", &[sym("shared", 1, 20)], &[parsed_a[0].0]).unwrap();
+        left.hunk_fingerprints
+            .insert(parsed_a[0].1.clone().unwrap());
+        let mut right = party_edits("src/x.rs", &[sym("shared", 1, 20)], &[parsed_b[0].0]).unwrap();
+        right
+            .hunk_fingerprints
+            .insert(parsed_b[0].1.clone().unwrap());
+
+        let verdict = classify_parties("src/x.rs", &[left, right], &[]);
+        assert_eq!(
+            verdict.kind,
+            EntityCollisionKind::DuplicateEdit,
+            "{verdict:?}"
+        );
+    }
+
+    #[test]
+    fn different_hunk_bodies_on_same_symbol_still_classify_as_shared_symbol() {
+        let diff_a = "@@ -5,1 +5,1 @@\n-let x = 1;\n+let x = 2;\n";
+        let diff_b = "@@ -5,1 +5,1 @@\n-let x = 1;\n+let x = 3;\n";
+        let parsed_a = parse_hunks_with_fingerprints(diff_a);
+        let parsed_b = parse_hunks_with_fingerprints(diff_b);
+        assert_ne!(parsed_a[0].1, parsed_b[0].1);
+
+        let mut left = party_edits("src/x.rs", &[sym("shared", 1, 20)], &[parsed_a[0].0]).unwrap();
+        left.hunk_fingerprints
+            .insert(parsed_a[0].1.clone().unwrap());
+        let mut right = party_edits("src/x.rs", &[sym("shared", 1, 20)], &[parsed_b[0].0]).unwrap();
+        right
+            .hunk_fingerprints
+            .insert(parsed_b[0].1.clone().unwrap());
+
+        let verdict = classify_parties("src/x.rs", &[left, right], &[]);
+        assert_eq!(
+            verdict.kind,
+            EntityCollisionKind::SharedSymbol,
+            "{verdict:?}"
+        );
+        assert_eq!(verdict.shared_symbols, vec!["shared".to_string()]);
+    }
+
+    #[test]
+    fn classify_collision_verdicts_enforces_32_path_cap_and_cancellation() {
+        let too_many: Vec<String> = (0..=MAX_COLLISION_VERDICT_PATHS)
+            .map(|i| format!("src/f{i}.rs"))
+            .collect();
+        let err = classify_collision_verdicts("/no/such/repo", &too_many)
+            .expect_err("over 32 paths must be rejected");
+        assert!(err.into_message().contains("max 32"));
+
+        let cancel = crate::engine::process::read_cancel::ReadCancel::new();
+        cancel.cancel();
+        let _guard = crate::engine::process::read_cancel::enter(Some(&cancel));
+        let cancelled = classify_collision_verdicts("/no/such/repo", &["src/a.rs".into()])
+            .expect_err("cancelled scope must abort immediately");
+        assert!(crate::engine::process::read_cancel::is_cancelled_error(
+            &cancelled
+        ));
+    }
+
+    #[test]
+    fn diverged_heads_with_different_file_blobs_and_no_merge_base_stay_file_level() {
+        let syms = rust_symbols();
+        let left = worktree(
+            RUST_TEXT,
+            &syms,
+            &replace_line(RUST_TEXT, 17, "    let x = 9;"),
+        );
+        let shifted_base = format!("// extra header line\n{RUST_TEXT}");
+        let right = worktree(
+            &shifted_base,
+            &syms,
+            &replace_line(&shifted_base, 22, "    let y = 9;"),
+        );
+        let v = verdict(&left, &right);
+        assert_eq!(v.kind, EntityCollisionKind::FileLevel, "{v:?}");
+        assert!(
+            v.reason.contains("diverged HEAD"),
+            "expected diverged HEAD reason, got: {}",
+            v.reason
         );
     }
 

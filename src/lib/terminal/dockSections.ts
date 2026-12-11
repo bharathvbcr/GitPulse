@@ -114,15 +114,52 @@ export const dockSection = createDockSectionStore();
  */
 export type DockStatus =
   | { readonly kind: "conflict"; readonly tone: "danger"; readonly label: string }
-  | { readonly kind: "collision"; readonly tone: "warn"; readonly label: string }
+  | { readonly kind: "collision"; readonly tone: "danger" | "warn"; readonly label: string }
   | { readonly kind: "unverified"; readonly tone: "neutral"; readonly label: string };
+
+export interface DockCollisionInput {
+  readonly ok: boolean;
+  readonly overlapping_files: number;
+  readonly shared_worktree_files: number;
+  readonly items?: readonly {
+    readonly path: string;
+    readonly entity?: { readonly kind: string } | null;
+  }[];
+}
+
+export function isHardCollisionKind(kind: string | null | undefined): boolean {
+  return kind === "shared_symbol" || kind === "contended_line";
+}
+
+export function summarizeCollisionSeverity(
+  collision: DockCollisionInput | null | undefined,
+): { hardConflicts: number; overlaps: number; classified: number } {
+  if (!collision?.ok || !collision.items?.length) {
+    return {
+      hardConflicts: 0,
+      overlaps: collision?.ok ? collision.overlapping_files : 0,
+      classified: 0,
+    };
+  }
+  let hardConflicts = 0;
+  let overlaps = 0;
+  let classified = 0;
+  for (const item of collision.items) {
+    const kind = item.entity?.kind;
+    if (kind) {
+      classified += 1;
+      if (isHardCollisionKind(kind)) hardConflicts += 1;
+      else overlaps += 1;
+    } else {
+      overlaps += 1;
+    }
+  }
+  return { hardConflicts, overlaps, classified };
+}
 
 export function dockStatus(input: {
   readonly conflictedCount: number;
-  readonly collision:
-    | { readonly ok: boolean; readonly overlapping_files: number; readonly shared_worktree_files: number }
-    | null
-    | undefined;
+  readonly collision: DockCollisionInput | null | undefined;
 }): { primary: DockStatus | null; others: readonly DockStatus[] } {
   const all: DockStatus[] = [];
   const n = input.conflictedCount;
@@ -131,8 +168,18 @@ export function dockStatus(input: {
   if (c && !c.ok) {
     all.push({ kind: "unverified", tone: "neutral", label: "Collisions unverified" });
   } else if (c && c.overlapping_files > 0) {
-    const k = c.overlapping_files;
-    all.push({ kind: "collision", tone: "warn", label: `${k} cross-worktree ${k === 1 ? "collision" : "collisions"}` });
+    const { hardConflicts, overlaps, classified } = summarizeCollisionSeverity(c);
+    if (classified > 0 && hardConflicts > 0) {
+      const hardLabel = `${hardConflicts} symbol ${hardConflicts === 1 ? "conflict" : "conflicts"}`;
+      const label =
+        overlaps > 0
+          ? `${hardLabel} · ${overlaps} ${overlaps === 1 ? "overlap" : "overlaps"}`
+          : hardLabel;
+      all.push({ kind: "collision", tone: "danger", label });
+    } else {
+      const k = c.overlapping_files;
+      all.push({ kind: "collision", tone: "warn", label: `${k} cross-worktree ${k === 1 ? "collision" : "collisions"}` });
+    }
   } else if (c && c.shared_worktree_files > 0) {
     const k = c.shared_worktree_files;
     all.push({ kind: "collision", tone: "warn", label: `${k} shared dirty ${k === 1 ? "file" : "files"}` });
