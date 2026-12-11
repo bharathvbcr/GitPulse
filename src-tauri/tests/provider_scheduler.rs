@@ -1,3 +1,5 @@
+mod common;
+
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use waylode_lib::workbench::provider_scheduler::{
     map_permission_mode_for_fallback, ProviderScheduler, ResumeJobStatus, ScheduleResumeInput,
