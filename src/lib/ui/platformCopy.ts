@@ -423,3 +423,20 @@ export function keepAwakeBrightnessRestoreRefused(display: boolean, keyboard: bo
 export function nonMacPermissionsSummary(os: HostOS): string {
   return `Live per-pane privacy probes apply to macOS. On ${osDisplayName(os)}, Waylode uses standard account file permissions and desktop notifications without separate macOS privacy toggles.`;
 }
+
+/** Compact header status label for automatic turn checkpoint capture. */
+export function turnCheckpointsStatusLabel(os: HostOS, enabled: boolean): string {
+  if (os !== "macos") return "macOS only";
+  return enabled ? "On (macOS)" : "Off (macOS)";
+}
+
+/** Fixed turn-checkpoint disclosures that name macOS capture availability. */
+export const TURN_CHECKPOINTS_COPY = {
+  unsupportedHeading: "Automatic capture is macOS only",
+  unsupportedBody:
+    "Automatic agent turn checkpoints are only captured on macOS. Existing checkpoints recorded on macOS remain readable here if present.",
+  settingNote:
+    "Off by default: when enabled, Waylode automatically snapshots your working tree at agent turn boundaries on macOS so you can inspect diffs and restore earlier turns from the Diff view Turns rail.",
+  settingUnsupportedNote:
+    "Automatic turn checkpoint capture is available only on macOS. Existing checkpoints recorded on macOS remain readable in the Turns rail.",
+} as const;

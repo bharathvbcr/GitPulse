@@ -11,6 +11,7 @@
   } from "@lucide/svelte";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { describeError } from "../ui/copy/describeFailure";
+  import { TURN_CHECKPOINTS_COPY, turnCheckpointsStatusLabel } from "../ui/platformCopy";
   import { shortHash } from "../format";
   import { hostPlatform } from "../stores/platformStore";
   import { askConfirm } from "../stores/modalStore";
@@ -248,13 +249,7 @@
           class="text-micro font-mono leading-tight {isMac && captureEnabled ? 'text-accent' : 'text-textMuted'}"
           data-testid="turn-checkpoints-status-label"
         >
-          {#if !isMac}
-            macOS only
-          {:else if captureEnabled}
-            On (macOS)
-          {:else}
-            Off (macOS)
-          {/if}
+          {turnCheckpointsStatusLabel($hostPlatform.os, captureEnabled)}
         </span>
       </div>
       <div class="shrink-0 flex items-center gap-1.5">
@@ -465,10 +460,10 @@
             >
               <div class="flex items-center gap-1.5 font-medium text-textPrimary">
                 <Info size={13} class="shrink-0 text-textMuted" />
-                <span>Automatic capture is macOS only</span>
+                <span>{TURN_CHECKPOINTS_COPY.unsupportedHeading}</span>
               </div>
               <p class="text-textMuted leading-snug">
-                Automatic agent turn checkpoints are only captured on macOS. Existing checkpoints recorded on macOS remain readable here if present.
+                {TURN_CHECKPOINTS_COPY.unsupportedBody}
               </p>
             </div>
           {:else if emptyKind === "disabled"}

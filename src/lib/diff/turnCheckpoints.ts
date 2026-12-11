@@ -1,9 +1,8 @@
 /**
  * IPC helpers and pure formatters for `refs/gitpulse/turns/` checkpoint browsing.
  */
-import { invoke } from "../ipc/invoke";
+import { invoke, ipcErrorKind } from "../ipc/invoke";
 import type { ConfirmPromptOptions } from "../stores/modalStore";
-import { formatErrorRaw } from "../ui/formatError";
 
 /** Mirrors `TurnCheckpointSettings` in src-tauri/src/tool_config.rs. */
 export interface TurnCheckpointSettings {
@@ -129,15 +128,11 @@ export function classifyTurnCheckpointsEmptyState(state: {
 }
 
 /**
- * Detects the dirty-worktree refusal returned by `restore_turn_checkpoint`
- * (`src-tauri/src/engine/turn_checkpoint.rs`) when `force` is false.
+ * Detects the typed `dirty_worktree` refusal returned by
+ * `cmd_restore_turn_checkpoint` when `force` is false.
  */
 export function isDirtyWorktreeRestoreError(err: unknown): boolean {
-  const message = formatErrorRaw(err).toLowerCase();
-  return (
-    message.includes("working tree has uncommitted changes") ||
-    message.includes("working tree became dirty before restore")
-  );
+  return ipcErrorKind(err) === "dirty_worktree";
 }
 
 export type ConfirmFn = (options: Omit<ConfirmPromptOptions, "mode">) => Promise<boolean>;

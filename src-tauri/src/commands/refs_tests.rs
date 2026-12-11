@@ -53,8 +53,9 @@ fn restore_turn_checkpoint_and_non_standard_ref_inventory_commands_work() {
         None,
         cp_ref.clone(),
         Some(false),
-    ));
-    assert!(refused.is_err());
+    ))
+    .expect_err("dirty worktree restore without force must fail");
+    assert_eq!(refused.kind, crate::ipc_error::IpcErrorKind::DirtyWorktree);
 
     let restored = tauri::async_runtime::block_on(cmd_restore_turn_checkpoint(
         repo_str,

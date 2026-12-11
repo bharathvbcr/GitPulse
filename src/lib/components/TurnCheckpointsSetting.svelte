@@ -12,6 +12,7 @@
     turnCheckpointStore,
   } from "../stores/turnCheckpointStore";
   import { formatError } from "../ui/formatError";
+  import { TURN_CHECKPOINTS_COPY } from "../ui/platformCopy";
   import SettingToggle from "./SettingToggle.svelte";
 
   let {
@@ -64,8 +65,7 @@
   />
   {#if isMac}
     <p class="text-textMuted text-micro leading-snug mt-1" data-testid="turn-checkpoints-setting-note">
-      Off by default: when enabled, Waylode automatically snapshots your working tree at agent turn boundaries on
-      macOS so you can inspect diffs and restore earlier turns from the Diff view Turns rail.
+      {TURN_CHECKPOINTS_COPY.settingNote}
     </p>
   {:else}
     <div
@@ -75,8 +75,7 @@
       data-testid="turn-checkpoints-setting-macos-notice"
     >
       <div class="min-w-0 flex-1">
-        Automatic turn checkpoint capture is available only on macOS. Existing checkpoints recorded on macOS remain
-        readable in the Turns rail.
+        {TURN_CHECKPOINTS_COPY.settingUnsupportedNote}
       </div>
     </div>
   {/if}
