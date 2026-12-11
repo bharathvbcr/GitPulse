@@ -361,8 +361,7 @@ build tools. The [contributor guide](CONTRIBUTING.md) covers setup and platform 
 ```sh
 git clone https://github.com/bharathvbcr/GitPulse.git
 cd GitPulse
-bun install --frozen-lockfile
-git config core.hooksPath .githooks
+bun install --frozen-lockfile   # also installs Lefthook Git hooks
 bun run tauri dev
 ```
 

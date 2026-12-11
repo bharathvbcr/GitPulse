@@ -420,8 +420,7 @@ The short path, after installing its prerequisites, is:
 ```sh
 git clone https://github.com/bharathvbcr/GitPulse.git
 cd GitPulse
-bun install --frozen-lockfile
-git config core.hooksPath .githooks
+bun install --frozen-lockfile   # also installs Lefthook Git hooks
 bun run tauri dev
 ```
 

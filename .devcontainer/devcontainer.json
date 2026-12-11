@@ -10,6 +10,7 @@
   // `bun run ci:local` runnable in the container rather than only on a host
   // that happens to have them.
   "onCreateCommand": "bash .devcontainer/setup.sh",
+  // Installs frontend dependencies and registers Lefthook Git hooks via `prepare`.
   "postCreateCommand": "bun install --frozen-lockfile",
   "customizations": {
     "vscode": {

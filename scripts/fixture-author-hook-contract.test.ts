@@ -494,3 +494,13 @@ describe.skipIf(!gitAvailable || !hasBash)("pre-push across remotes, tags and ma
     expect(result.stderr).toContain("could not list the commits refs/heads/main would push");
   });
 });
+
+describe("lefthook wiring for fixture author hooks", () => {
+  it("delegates pre-commit, pre-merge-commit, and pre-push to .githooks scripts", () => {
+    const config = readFileSync(join(REPO_ROOT, "lefthook.yml"), "utf8");
+    expect(config).toContain(".githooks/pre-commit");
+    expect(config).toContain(".githooks/pre-merge-commit");
+    expect(config).toContain(".githooks/pre-push");
+    expect(config).toContain("use_stdin: true");
+  });
+});

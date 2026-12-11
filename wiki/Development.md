@@ -31,12 +31,13 @@ cargo install cargo-llvm-cov --locked
 ```sh
 git clone https://github.com/bharathvbcr/GitPulse.git
 cd GitPulse
-bun install --frozen-lockfile
-git config core.hooksPath .githooks
+bun install --frozen-lockfile   # installs dependencies and Lefthook Git hooks
 bun run tauri dev
 ```
 
-The pre-push hook refuses a release tag that would publish the wrong tree. `release.yml` builds whatever commit the `v*` tag points at; only the machine holding both the tag and the work can know which commit you meant. Deliberate re-release of an older commit: `git push --no-verify`.
+`bun install --frozen-lockfile` runs `lefthook install` via `prepare` (skipped when `CI` is set or outside a Git worktree), activating `pre-commit` (fixture-identity guard plus parallel, glob-filtered checks for `cargo fmt --check`, `design:gate`, `check:ipc`, `check:types`, `check:workflows`, and `check:release`), `pre-merge-commit`, and `pre-push`. Run the staged pre-commit checks on demand with `bunx lefthook run pre-commit`.
+
+The pre-push hook refuses a release tag that would publish the wrong tree. `release.yml` builds whatever commit the `v*` tag points at; only the machine holding both the tag and the work can know which commit you meant. Deliberate bypass (e.g. re-releasing an older commit): `git push --no-verify` (or `LEFTHOOK=0`).
 
 Vite picks a free port from 5173 (then 5174–5193). Pin with `GITPULSE_DEV_PORT`.
 
