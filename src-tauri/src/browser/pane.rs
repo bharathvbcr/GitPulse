@@ -242,21 +242,6 @@ pub(crate) fn close_for_repository(
     Ok(summary)
 }
 
-/// Closes every pane bound to the worktree identified by `worktree_key`,
-/// returning the closed `(id, scope)` pairs. Main thread only.
-pub(crate) fn close_for_worktree(
-    worktree_key: &DirectoryKey,
-) -> Result<Vec<(String, PaneScope)>, BrowserError> {
-    main_thread()?;
-    let removed = PANES.with(|panes| panes.borrow_mut().remove_for_worktree(worktree_key));
-    let summary: Vec<(String, PaneScope)> = removed
-        .iter()
-        .map(|(id, entry)| (id.clone(), entry.scope.clone()))
-        .collect();
-    drop(removed);
-    Ok(summary)
-}
-
 /// Captures a PNG screenshot of pane `id`'s current rendered viewport via
 /// `-[WKWebView takeSnapshotWithConfiguration:completionHandler:]`, without
 /// injecting any script or touching the page's execution context.

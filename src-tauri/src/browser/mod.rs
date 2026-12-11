@@ -63,10 +63,12 @@ mod pane;
 
 #[cfg(all(target_os = "macos", feature = "gui"))]
 pub use pane::{
-    close, close_all, close_for_repository, close_for_worktree, inspect_point, is_open, open,
-    open_count, pane_scope, set_bounds, set_visible, snapshot_png, with_scoped_webview,
-    with_webview, EventSink,
+    close, close_all, is_open, open, open_count, pane_scope, set_bounds, set_visible, with_webview,
+    EventSink,
 };
+
+#[cfg(all(target_os = "macos", feature = "gui"))]
+pub(crate) use pane::{close_for_repository, inspect_point, snapshot_png, with_scoped_webview};
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -217,6 +219,7 @@ impl<T> PaneRegistry<T> {
             .collect()
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn remove_for_worktree(
         &mut self,
         worktree_key: &crate::repository_trust::DirectoryKey,
