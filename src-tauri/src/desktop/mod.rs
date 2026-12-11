@@ -1802,9 +1802,9 @@ pub(super) fn require_main_window<R: Runtime>(
 }
 
 #[tauri::command]
-pub async fn cmd_set_menu_state(
-    app: AppHandle,
-    window: tauri::WebviewWindow,
+pub async fn cmd_set_menu_state<R: Runtime>(
+    app: AppHandle<R>,
+    window: tauri::WebviewWindow<R>,
     presentation: MenuState,
 ) -> Result<(), String> {
     require_main_window(&window)?;
@@ -1843,9 +1843,9 @@ fn take_pending_open_for<R: Runtime>(
 }
 
 #[tauri::command(async)]
-pub fn cmd_take_pending_open(
-    window: tauri::WebviewWindow,
-    state: State<DesktopState>,
+pub fn cmd_take_pending_open<R: Runtime>(
+    window: tauri::WebviewWindow<R>,
+    state: State<'_, DesktopState>,
 ) -> Option<String> {
     take_pending_open_for(&window, &state)
 }
@@ -1891,9 +1891,9 @@ pub fn recent_menu_entries<R: Runtime>(app: &AppHandle<R>) -> Vec<String> {
 }
 
 #[tauri::command(async)]
-pub async fn cmd_set_recent_menu(
-    app: AppHandle,
-    window: tauri::WebviewWindow,
+pub async fn cmd_set_recent_menu<R: Runtime>(
+    app: AppHandle<R>,
+    window: tauri::WebviewWindow<R>,
     paths: Vec<String>,
 ) -> Result<(), String> {
     require_main_window(&window)?;
@@ -1921,7 +1921,10 @@ fn set_exit_guard_ready_for<R: Runtime>(window: &tauri::WebviewWindow<R>, state:
 
 /// Arms close protection only after the frontend listener is installed.
 #[tauri::command(async)]
-pub fn cmd_set_exit_guard_ready(window: tauri::WebviewWindow, state: State<DesktopState>) {
+pub fn cmd_set_exit_guard_ready<R: Runtime>(
+    window: tauri::WebviewWindow<R>,
+    state: State<'_, DesktopState>,
+) {
     set_exit_guard_ready_for(&window, &state);
 }
 
@@ -1935,9 +1938,9 @@ pub fn cmd_set_exit_guard_ready(window: tauri::WebviewWindow, state: State<Deskt
 /// nobody was asked about does; without a hosted Manvi the runs end with the
 /// process whatever this says.
 #[tauri::command(async)]
-pub fn cmd_exit_app(
-    app: AppHandle,
-    window: tauri::WebviewWindow,
+pub fn cmd_exit_app<R: Runtime>(
+    app: AppHandle<R>,
+    window: tauri::WebviewWindow<R>,
     terminals: Option<String>,
     managed: Option<String>,
 ) -> Result<(), String> {
@@ -1990,9 +1993,9 @@ fn exit_request_answer_for<R: Runtime>(
 
 /// The frontend acknowledges a quit request, or cancels it.
 #[tauri::command(async)]
-pub fn cmd_exit_request_answer(
-    app: AppHandle,
-    window: tauri::WebviewWindow,
+pub fn cmd_exit_request_answer<R: Runtime>(
+    app: AppHandle<R>,
+    window: tauri::WebviewWindow<R>,
     answer: exit::ExitAnswer,
 ) {
     exit_request_answer_for(&app, &window, answer);
@@ -2433,22 +2436,78 @@ mod tests {
         assert!(require_main_window(&main).is_ok());
         assert!(require_main_window(&popout).is_err());
 
+        // Exercise all 9 guarded command handlers directly so removing a guard
+        // from any individual handler fails this test.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        assert!(
+            rt.block_on(cmd_set_menu_state(
+                app.handle().clone(),
+                popout.clone(),
+                MenuState::default(),
+            ))
+            .is_err(),
+            "cmd_set_menu_state must reject popout callers"
+        );
+        assert!(
+            rt.block_on(cmd_set_recent_menu(
+                app.handle().clone(),
+                popout.clone(),
+                vec!["/tmp/repo".into()],
+            ))
+            .is_err(),
+            "cmd_set_recent_menu must reject popout callers"
+        );
+        assert!(
+            cmd_exit_app(app.handle().clone(), popout.clone(), None, None).is_err(),
+            "cmd_exit_app must reject popout callers"
+        );
+        assert!(
+            rt.block_on(hibernate::cmd_webview_idle_hint(
+                app.handle().clone(),
+                popout.clone(),
+                true,
+            ))
+            .is_err(),
+            "cmd_webview_idle_hint must reject popout callers"
+        );
+        assert!(
+            rt.block_on(hibernate::cmd_main_hibernate(
+                app.handle().clone(),
+                popout.clone(),
+                hibernate::HibernationSnapshot::default(),
+            ))
+            .is_err(),
+            "cmd_main_hibernate must reject popout callers"
+        );
+        assert!(
+            hibernate::cmd_main_ready(app.handle().clone(), popout.clone()).is_err(),
+            "cmd_main_ready must reject popout callers"
+        );
+        assert!(
+            hibernate::cmd_main_ready(app.handle().clone(), main.clone()).is_ok(),
+            "cmd_main_ready must accept the main window"
+        );
+
         let state = app.state::<DesktopState>();
         *state.pending_open.lock().unwrap() = Some("/tmp/repo".into());
         assert_eq!(
-            take_pending_open_for(&popout, &state),
+            cmd_take_pending_open(popout.clone(), app.state::<DesktopState>()),
             None,
             "popout must not consume main's pending_open"
         );
         assert_eq!(
-            take_pending_open_for(&main, &state),
+            cmd_take_pending_open(main.clone(), app.state::<DesktopState>()),
             Some("/tmp/repo".into()),
             "main still receives the untouched pending_open"
         );
 
-        set_exit_guard_ready_for(&popout, &state);
+        cmd_set_exit_guard_ready(popout.clone(), app.state::<DesktopState>());
         assert!(!state.exit.is_armed(), "popout must not arm the exit guard");
-        set_exit_guard_ready_for(&main, &state);
+        cmd_set_exit_guard_ready(main.clone(), app.state::<DesktopState>());
         assert!(state.exit.is_armed());
 
         let main_received = Arc::new(Mutex::new(0));
@@ -2481,13 +2540,17 @@ mod tests {
             "popout must never receive gitpulse-exit-requested"
         );
 
-        exit_request_answer_for(app.handle(), &popout, exit::ExitAnswer::Cancel);
+        cmd_exit_request_answer(
+            app.handle().clone(),
+            popout.clone(),
+            exit::ExitAnswer::Cancel,
+        );
         assert_eq!(
             exit::begin(app.handle(), exit::Origin::Internal),
             exit::Begin::AlreadyPending,
             "popout must not cancel main's pending quit"
         );
-        exit_request_answer_for(app.handle(), &main, exit::ExitAnswer::Cancel);
+        cmd_exit_request_answer(app.handle().clone(), main.clone(), exit::ExitAnswer::Cancel);
         assert!(state.exit.take().is_none(), "main settles the pending quit");
     }
 

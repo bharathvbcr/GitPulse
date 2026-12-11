@@ -953,9 +953,9 @@ fn hibernate_main<R: Runtime>(
 }
 
 #[tauri::command(async)]
-pub async fn cmd_webview_idle_hint(
-    app: AppHandle,
-    window: WebviewWindow,
+pub async fn cmd_webview_idle_hint<R: Runtime>(
+    app: AppHandle<R>,
+    window: WebviewWindow<R>,
     low_memory: bool,
 ) -> Result<(), String> {
     super::require_main_window(&window)?;
@@ -969,9 +969,9 @@ pub async fn cmd_webview_idle_hint(
 }
 
 #[tauri::command(async)]
-pub async fn cmd_main_hibernate(
-    app: AppHandle,
-    window: WebviewWindow,
+pub async fn cmd_main_hibernate<R: Runtime>(
+    app: AppHandle<R>,
+    window: WebviewWindow<R>,
     snapshot: HibernationSnapshot,
 ) -> Result<bool, String> {
     super::require_main_window(&window)?;
@@ -1010,7 +1010,10 @@ pub async fn cmd_main_hibernate(
 }
 
 #[tauri::command(async)]
-pub fn cmd_main_ready(app: AppHandle, window: WebviewWindow) -> Result<WakePayload, String> {
+pub fn cmd_main_ready<R: Runtime>(
+    app: AppHandle<R>,
+    window: WebviewWindow<R>,
+) -> Result<WakePayload, String> {
     super::require_main_window(&window)?;
     Ok(main_ready(&app))
 }

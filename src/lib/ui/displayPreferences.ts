@@ -16,15 +16,19 @@ export function createUiScaleApplier(
   resolveZoomSetter: () => Promise<((scale: number) => Promise<void>) | null> = () =>
     nativeZoomSetter(isTauri()),
 ): (scale: number) => Promise<void> {
-  let zoomSetter: ((scale: number) => Promise<void>) | null = null;
-  let zoomSetterResolved = false;
+  let zoomSetterPromise: Promise<((scale: number) => Promise<void>) | null> | null = null;
+  let pending: Promise<void> = Promise.resolve();
 
-  return async (scale: number) => {
-    if (!zoomSetterResolved) {
-      zoomSetter = await resolveZoomSetter();
-      zoomSetterResolved = true;
-    }
-    await applyUiScale(scale, { setZoom: zoomSetter });
+  return (scale: number) => {
+    const run = async () => {
+      if (!zoomSetterPromise) {
+        zoomSetterPromise = resolveZoomSetter();
+      }
+      const zoomSetter = await zoomSetterPromise;
+      await applyUiScale(scale, { setZoom: zoomSetter });
+    };
+    pending = pending.then(run, run);
+    return pending;
   };
 }
 

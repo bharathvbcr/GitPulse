@@ -67,5 +67,8 @@ describe("popout window through Tauri's own WebviewWindow", () => {
   it("names and addresses popouts consistently", () => {
     expect(popoutWindowTitle("diff", "C:\\work\\app\\")).toBe("Waylode Diff — app");
     expect(buildPopoutUrl("terminal", "  ", "http://localhost/?repo=old")).toBe("http://localhost/popout.html?popout=terminal");
+    expect(buildPopoutUrl("diff", "/work/app", "https://example.com/waylode/index.html")).toBe(
+      "https://example.com/waylode/popout.html?popout=diff&repo=%2Fwork%2Fapp",
+    );
   });
 });

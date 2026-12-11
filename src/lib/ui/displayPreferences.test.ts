@@ -20,6 +20,30 @@ describe("displayPreferences", () => {
     expect(setZoom).toHaveBeenNthCalledWith(2, 1.25);
   });
 
+  it("shares in-flight zoom setter resolution and serializes concurrent scale updates", async () => {
+    let resolveSetter!: (fn: (scale: number) => Promise<void>) => void;
+    const applied: number[] = [];
+    const setZoom = vi.fn(async (scale: number) => {
+      applied.push(scale);
+    });
+    const resolveZoomSetter = vi.fn(
+      () =>
+        new Promise<((scale: number) => Promise<void>) | null>((resolve) => {
+          resolveSetter = resolve;
+        }),
+    );
+    const applyScale = createUiScaleApplier(resolveZoomSetter);
+
+    const first = applyScale(1.1);
+    const second = applyScale(1.25);
+    await Promise.resolve();
+    resolveSetter(setZoom);
+    await Promise.all([first, second]);
+
+    expect(resolveZoomSetter).toHaveBeenCalledTimes(1);
+    expect(applied).toEqual([1.1, 1.25]);
+  });
+
   it("subscribes to shared interface and theme stores and cleans up on stop", () => {
     const stop = installDisplayPreferences();
     expect(typeof stop).toBe("function");
