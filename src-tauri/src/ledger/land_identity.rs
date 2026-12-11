@@ -7,7 +7,7 @@
 //! [`REVERT_SEARCH_COMMITS`] commits in `landed_oid..tip` for `"This reverts
 //! commit <full-oid>"` (including revert-of-revert chains).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use rusqlite::{params, Connection};
@@ -31,6 +31,9 @@ const REVERT_PREFIX: &str = "This reverts commit ";
 /// Maximum candidate rows inspected per `(target_ref, source_oid)` lookup.
 const MAX_CANDIDATE_ROWS: usize = 32;
 
+/// Maximum rows returned by [`list_land_identities`] in a single call.
+const MAX_LIST_ROWS: usize = 200;
+
 /// Match returned when `source_oid` has already been landed onto `target_ref`
 /// and its recorded `landed_oid` is still reachable from the branch tip.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,6 +43,21 @@ pub struct LandIdentityMatch {
     pub landed_oid: String,
     pub reverted_by: Option<String>,
     pub recorded_at: String,
+}
+
+/// Persisted landing identity record annotated with current branch reachability
+/// and active revert-chain detection for read-only audit views.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LandIdentityRecord {
+    pub id: i64,
+    pub target_ref: String,
+    pub source_oid: String,
+    pub landed_oid: String,
+    pub status: String,
+    pub invocation_id: Option<String>,
+    pub recorded_at: String,
+    pub reachable: bool,
+    pub reverted_by: Option<String>,
 }
 
 fn normalize_target_ref(target_ref: &str) -> String {
@@ -212,6 +230,183 @@ pub fn check_already_landed(
     }
 
     Ok(None)
+}
+
+/// Lists recent landing identity rows for `repo` newest-first, annotated with
+/// whether each `landed_oid` is still reachable from its `target_ref` tip and
+/// whether an active revert commit exists in `landed_oid..tip`.
+///
+/// Opens `.devcouncil/ledger.sqlite` read-only and returns an empty list when
+/// the ledger database or `land_identities` table does not yet exist.
+pub fn list_land_identities(
+    repo: &Path,
+    target_ref: Option<&str>,
+    include_aborted: bool,
+    limit: usize,
+) -> Result<Vec<LandIdentityRecord>, CommandError> {
+    let canon = repo_key(repo).map_err(|e| CommandError::plain(e.to_string()))?;
+    let db_path = ledger_path(&canon);
+    let Some(conn) = open_readonly(&db_path).map_err(|e| CommandError::plain(e.to_string()))?
+    else {
+        return Ok(Vec::new());
+    };
+    if !has_table(&conn, "land_identities").map_err(|e| CommandError::plain(e.to_string()))? {
+        return Ok(Vec::new());
+    }
+
+    let capped = limit.clamp(1, MAX_LIST_ROWS) as i64;
+    let normalized_filter = target_ref
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(normalize_target_ref);
+
+    let raw_rows = query_recent_rows(
+        &conn,
+        &canon,
+        normalized_filter.as_deref(),
+        include_aborted,
+        capped,
+    )
+    .map_err(|e| CommandError::plain(e.to_string()))?;
+
+    let mut tip_cache: HashMap<String, Option<String>> = HashMap::new();
+    let mut out = Vec::with_capacity(raw_rows.len());
+
+    for row in raw_rows {
+        let tip = if let Some(cached) = tip_cache.get(&row.target_ref) {
+            cached.clone()
+        } else {
+            let resolved = resolve_ref_commit_tip(repo, &row.target_ref)?;
+            tip_cache.insert(row.target_ref.clone(), resolved.clone());
+            resolved
+        };
+
+        let (reachable, reverted_by) = match tip.as_deref() {
+            Some(tip_oid) if row.status != "aborted" => {
+                let is_reach = is_ancestor_or_skip_missing(repo, &row.landed_oid, tip_oid)?;
+                let rev = if is_reach {
+                    find_revert_of(repo, &row.landed_oid, tip_oid)?
+                } else {
+                    None
+                };
+                (is_reach, rev)
+            }
+            _ => (false, None),
+        };
+
+        out.push(LandIdentityRecord {
+            id: row.id,
+            target_ref: row.target_ref,
+            source_oid: row.source_oid,
+            landed_oid: row.landed_oid,
+            status: row.status,
+            invocation_id: row.invocation_id,
+            recorded_at: row.recorded_at,
+            reachable,
+            reverted_by,
+        });
+    }
+
+    Ok(out)
+}
+
+struct RawLandRow {
+    id: i64,
+    target_ref: String,
+    source_oid: String,
+    landed_oid: String,
+    status: String,
+    invocation_id: Option<String>,
+    recorded_at: String,
+}
+
+fn query_recent_rows(
+    conn: &Connection,
+    repo_key: &str,
+    target_ref: Option<&str>,
+    include_aborted: bool,
+    limit: i64,
+) -> Result<Vec<RawLandRow>, LedgerError> {
+    let status_clause = if include_aborted {
+        ""
+    } else {
+        " AND status IN ('confirmed', 'intent')"
+    };
+
+    let sql = if target_ref.is_some() {
+        format!(
+            "SELECT id, target_ref, source_oid, landed_oid, status, invocation_id, recorded_at
+             FROM land_identities
+             WHERE repo_path = ?1 AND target_ref = ?2{status_clause}
+             ORDER BY id DESC
+             LIMIT ?3"
+        )
+    } else {
+        format!(
+            "SELECT id, target_ref, source_oid, landed_oid, status, invocation_id, recorded_at
+             FROM land_identities
+             WHERE repo_path = ?1{status_clause}
+             ORDER BY id DESC
+             LIMIT ?2"
+        )
+    };
+
+    let mut stmt = conn.prepare(&sql).map_err(|e| {
+        LedgerError::new("query_failed", format!("land_identities list prepare: {e}"))
+    })?;
+
+    let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<RawLandRow> {
+        Ok(RawLandRow {
+            id: row.get(0)?,
+            target_ref: row.get(1)?,
+            source_oid: row.get(2)?,
+            landed_oid: row.get(3)?,
+            status: row.get(4)?,
+            invocation_id: row.get(5)?,
+            recorded_at: row.get(6)?,
+        })
+    };
+
+    let mut out = Vec::new();
+    if let Some(target) = target_ref {
+        let rows = stmt
+            .query_map(params![repo_key, target, limit], map_row)
+            .map_err(|e| {
+                LedgerError::new("query_failed", format!("land_identities list query: {e}"))
+            })?;
+        for row in rows {
+            out.push(row.map_err(|e| {
+                LedgerError::new("query_failed", format!("land_identities list row: {e}"))
+            })?);
+        }
+    } else {
+        let rows = stmt
+            .query_map(params![repo_key, limit], map_row)
+            .map_err(|e| {
+                LedgerError::new("query_failed", format!("land_identities list query: {e}"))
+            })?;
+        for row in rows {
+            out.push(row.map_err(|e| {
+                LedgerError::new("query_failed", format!("land_identities list row: {e}"))
+            })?);
+        }
+    }
+    Ok(out)
+}
+
+fn resolve_ref_commit_tip(repo: &Path, target_ref: &str) -> Result<Option<String>, CommandError> {
+    let spec = format!("{target_ref}^{{commit}}");
+    let run = git_captured(repo, &["rev-parse", "--verify", "--end-of-options", &spec])?
+        .require_complete("git rev-parse")?;
+    if !run.success {
+        return Ok(None);
+    }
+    let tip = String::from_utf8_lossy(&run.stdout).trim().to_string();
+    if is_full_oid(&tip) {
+        Ok(Some(tip))
+    } else {
+        Ok(None)
+    }
 }
 
 fn query_candidates(
@@ -473,5 +668,54 @@ mod tests {
             .unwrap()
             .expect("confirmed intent matches");
         assert_eq!(hit.landed_oid, c2);
+    }
+
+    #[test]
+    fn list_land_identities_filters_by_ref_and_annotates_reverts() {
+        let dir = init_repo();
+        let repo = dir.path();
+
+        // No ledger yet -> empty list without error.
+        assert!(list_land_identities(repo, None, false, 50)
+            .unwrap()
+            .is_empty());
+
+        std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+        git(repo, &["add", "a.txt"]);
+        git(repo, &["commit", "-q", "-m", "commit a"]);
+        let c_a = git(repo, &["rev-parse", "HEAD"]);
+
+        std::fs::write(repo.join("b.txt"), "b\n").unwrap();
+        git(repo, &["add", "b.txt"]);
+        git(repo, &["commit", "-q", "-m", "commit b"]);
+        let c_b = git(repo, &["rev-parse", "HEAD"]);
+
+        record_land_identity(repo, "main", &c_a, &c_b).unwrap();
+        record_land_intent(repo, "release/1.0", &c_a, &c_b, "inv-aborted").unwrap();
+        abort_land_intent(repo, "inv-aborted").unwrap();
+
+        // Revert c_b on main.
+        git(repo, &["revert", "--no-edit", &c_b]);
+        let revert_oid = git(repo, &["rev-parse", "HEAD"]);
+
+        let rows = list_land_identities(repo, None, false, 50).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].target_ref, "refs/heads/main");
+        assert_eq!(rows[0].status, "confirmed");
+        assert!(rows[0].reachable);
+        assert_eq!(rows[0].reverted_by.as_deref(), Some(revert_oid.as_str()));
+
+        // Filtering by a different branch returns empty.
+        assert!(list_land_identities(repo, Some("other"), false, 50)
+            .unwrap()
+            .is_empty());
+
+        // Filtering by short branch name matches normalized ref.
+        let main_only = list_land_identities(repo, Some("main"), false, 50).unwrap();
+        assert_eq!(main_only.len(), 1);
+
+        // Including aborted returns both rows.
+        let with_aborted = list_land_identities(repo, None, true, 50).unwrap();
+        assert_eq!(with_aborted.len(), 2);
     }
 }

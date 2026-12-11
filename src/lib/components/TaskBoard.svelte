@@ -106,6 +106,7 @@
   import LazyView, { type ViewLoader } from "./LazyView.svelte";
   import LazyMount from "./LazyMount.svelte";
   import { describeFailure, unknownState } from "../ui/copy/describeFailure";
+  import { openProvenanceInspector } from "../provenance/inspector";
 
   const loadCampaignsMatrixPanel: ViewLoader = () => import("./campaigns/CampaignsMatrixPanel.svelte");
   const loadForgeImportModal = () => import("./forge/ForgeImportModal.svelte");
@@ -2595,6 +2596,15 @@
         break;
       case "enhance":
         if (cards[0]) void openQuickEnhance(cards[0].id);
+        break;
+      case "provenance":
+        if (cards[0]) {
+          openProvenanceInspector({
+            tab: "revisions",
+            taskId: cards[0].id,
+            taskTitle: cards[0].title,
+          });
+        }
         break;
       case "duplicate":
         if (cards[0]) {

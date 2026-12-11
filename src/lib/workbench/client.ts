@@ -1353,3 +1353,118 @@ export function taskOrganization(value: unknown): TaskOrganization {
 export async function organizeTasks(params: OrganizeParams = {}): Promise<TaskOrganization> {
   return taskOrganization(await request("tasks.organize", { ...params }));
 }
+
+/**
+ * Paginated response emitted by dc-store's `series_response` (`items.history`
+ * and `events.list`), where `next_cursor` is an integer sequence/revision watermark.
+ */
+export interface SeriesPage<T> {
+  items: T[];
+  total: number;
+  total_exact: boolean;
+  shown: number;
+  has_more: boolean;
+  next_cursor: number;
+}
+
+/** One persisted task revision snapshot returned by `items.history`. */
+export interface TaskRevision extends Task {
+  deleted?: boolean;
+}
+
+export interface TaskHistoryOptions {
+  limit?: number;
+  newestFirst?: boolean;
+  afterRevision?: number;
+  beforeRevision?: number;
+}
+
+/** One persisted workbench audit event returned by `events.list`. */
+export interface BoardEvent {
+  sequence: number;
+  kind: string;
+  entity_id: string;
+  revision: number;
+  at: number;
+  payload: Record<string, unknown>;
+}
+
+export interface BoardEventPage extends SeriesPage<BoardEvent> {
+  latest_sequence: number;
+}
+
+export interface BoardEventsOptions {
+  limit?: number;
+  after?: number;
+}
+
+export function seriesPage<T>(value: unknown, decode: (raw: unknown) => T): SeriesPage<T> {
+  const raw = object(value);
+  if (raw.ok !== true || !Array.isArray(raw.items) || raw.items.length > 200) return invalid();
+  const total = integer(raw.total);
+  const shown = integer(raw.shown);
+  const more = boolean(raw.has_more);
+  const exact = raw.total_exact === undefined ? true : boolean(raw.total_exact);
+  const cursor = integer(raw.next_cursor);
+  if (shown !== raw.items.length || total < shown || (more && shown === 0)) return invalid();
+  return { items: raw.items.map(decode), total, total_exact: exact, shown, has_more: more, next_cursor: cursor };
+}
+
+export function taskRevision(value: unknown): TaskRevision {
+  const raw = object(value);
+  const decoded = task(raw);
+  const deleted = raw.deleted === undefined ? undefined : boolean(raw.deleted);
+  return deleted === undefined ? decoded : { ...decoded, deleted };
+}
+
+export function boardEvent(value: unknown): BoardEvent {
+  const raw = object(value);
+  const sequence = integer(raw.sequence);
+  const kind = text(raw.kind);
+  const entityId = text(raw.entity_id);
+  const revision = integer(raw.revision);
+  const at = integer(raw.at);
+  const payload = raw.payload === undefined || raw.payload === null ? {} : object(raw.payload);
+  if (!sequence || !kind.trim() || !entityId.trim()) return invalid();
+  return { sequence, kind, entity_id: entityId, revision, at, payload };
+}
+
+/**
+ * Reads persisted revision snapshots for a single task from `items.history`.
+ * Supports cursor pagination via `beforeRevision` (when `newestFirst` is true)
+ * or `afterRevision` (when `newestFirst` is false).
+ */
+export async function getTaskHistory(
+  id: string,
+  options: TaskHistoryOptions = {},
+): Promise<SeriesPage<TaskRevision>> {
+  const limit = Math.max(1, Math.min(200, Math.trunc(options.limit ?? 30)));
+  const newestFirst = options.newestFirst ?? true;
+  const input: Record<string, unknown> = { id, limit, newest_first: newestFirst };
+  if (newestFirst && options.beforeRevision !== undefined) {
+    input.before_revision = options.beforeRevision;
+  } else if (!newestFirst && options.afterRevision !== undefined) {
+    input.after_revision = options.afterRevision;
+  }
+  const result = seriesPage(await request("items.history", input), taskRevision);
+  return result.items.every((entry) => entry.id === id) ? result : invalid();
+}
+
+/**
+ * Reads persisted workbench board events from `events.list` with integer
+ * sequence cursor pagination (`after`).
+ */
+export async function listBoardEvents(
+  options: BoardEventsOptions = {},
+): Promise<BoardEventPage> {
+  const limit = Math.max(1, Math.min(200, Math.trunc(options.limit ?? 30)));
+  const input: Record<string, unknown> = { limit };
+  if (options.after !== undefined && options.after > 0) {
+    input.after = options.after;
+  }
+  const raw = await request("events.list", input);
+  const decoded = seriesPage(raw, boardEvent);
+  const obj = object(raw);
+  const latest = obj.latest_sequence === undefined ? decoded.next_cursor : integer(obj.latest_sequence);
+  return { ...decoded, latest_sequence: latest };
+}

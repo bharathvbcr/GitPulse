@@ -50,6 +50,12 @@ describe("CommandPalette", () => {
     expect(source).toContain("MCP 2.0");
   });
 
+  it("registers Open Provenance Inspector in the command palette", () => {
+    expect(source).toContain('id: "provenance_inspector"');
+    expect(source).toContain("Open Provenance Inspector");
+    expect(source).toContain("openProvenanceInspector");
+  });
+
   it("renders LanguageLogo for symbol and file hits", () => {
     expect(source).toContain("LanguageLogo");
     expect(source).toContain("filePath={cmd.filePath}");
