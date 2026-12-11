@@ -194,8 +194,6 @@ if [ -z "$mode" ] || [ $# -eq 0 ]; then
   echo "Usage: with-display <x11|wayland> <command> [args...]" >&2
   exit 2
 fi
-export WEBKIT_DISABLE_DMABUF_RENDERER="${WEBKIT_DISABLE_DMABUF_RENDERER:-1}"
-export LIBGL_ALWAYS_SOFTWARE="${LIBGL_ALWAYS_SOFTWARE:-1}"
 export NO_AT_BRIDGE="${NO_AT_BRIDGE:-1}"
 case "$mode" in
   x11)

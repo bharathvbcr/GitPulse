@@ -66,6 +66,11 @@ fn every_integration_test_crate_runs_in_the_hermetic_environment() {
 /// that fails between the write and its undo leaves the value for every later
 /// test. `test_support/env.rs` owns the only sanctioned form (`bind_env`, which
 /// serializes and restores on drop).
+///
+/// The one production exception is `src/linux_renderer.rs`, which applies
+/// Linux WebKitGTK/Mesa software-rendering defaults once in `main()` while
+/// still single-threaded, before Tokio or GTK initializes. Only its non-test
+/// section is exempt; any `#[cfg(test)]` code in the same file is still scanned.
 #[test]
 fn no_test_mutates_the_environment_outside_the_env_owner() {
     let mut files = Vec::new();
@@ -73,15 +78,23 @@ fn no_test_mutates_the_environment_outside_the_env_owner() {
     rust_files(&manifest("tests"), &mut files);
     let owner = manifest("src/test_support/env.rs");
     let this = manifest("tests/hermetic_contract.rs");
+    let linux_renderer = manifest("src/linux_renderer.rs");
     let mut offenders = Vec::new();
     for path in files {
         if path == owner || path == this {
             continue;
         }
         let text = std::fs::read_to_string(&path).unwrap();
+        let mut in_test_module = false;
         for (index, line) in text.lines().enumerate() {
             let code = line.trim_start();
             if code.starts_with("//") {
+                continue;
+            }
+            if code.starts_with("#[cfg(test)]") {
+                in_test_module = true;
+            }
+            if path == linux_renderer && !in_test_module {
                 continue;
             }
             if code.contains("set_var(") || code.contains("remove_var(") {

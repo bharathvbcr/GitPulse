@@ -28,7 +28,15 @@ use crate::{
   webview::PageLoadPayload,
 };
 
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(any(
+  target_os = "macos",
+  target_os = "ios",
+  target_os = "linux",
+  target_os = "dragonfly",
+  target_os = "freebsd",
+  target_os = "netbsd",
+  target_os = "openbsd",
+))]
 use crate::app::OnWebContentProcessTerminate;
 
 use super::{
@@ -76,7 +84,15 @@ pub struct WebviewManager<R: Runtime> {
   /// The permission request hook, invoked when the webview requests a permission.
   pub on_permission_request: Option<Arc<crate::webview::PermissionRequestHandler<R>>>,
   /// The web content process termination hook.
-  #[cfg(any(target_os = "macos", target_os = "ios"))]
+  #[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "linux",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+  ))]
   pub on_web_content_process_terminate: Option<Arc<OnWebContentProcessTerminate<R>>>,
   /// The webview protocols available to all webviews.
   pub uri_scheme_protocols: Mutex<HashMap<String, Arc<UriSchemeProtocol<R>>>>,
@@ -344,7 +360,15 @@ impl<R: Runtime> WebviewManager<R> {
         }));
     }
 
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(any(
+      target_os = "macos",
+      target_os = "ios",
+      target_os = "linux",
+      target_os = "dragonfly",
+      target_os = "freebsd",
+      target_os = "netbsd",
+      target_os = "openbsd",
+    ))]
     if pending.on_web_content_process_terminate_handler.is_none() {
       let app_manager_ = manager.manager_owned();
       if app_manager_

@@ -59,6 +59,7 @@ pub mod lappi;
 pub mod leak_scan;
 pub mod ledger;
 pub mod limits;
+pub mod linux_renderer;
 pub mod listeners;
 #[cfg(unix)]
 pub mod local_socket;
@@ -333,7 +334,7 @@ pub fn run() {
         desktop::handle_second_instance(app, &argv, &cwd);
     }));
     // Replaces Tauri's silent, unbounded reload of a crashed page.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     let builder = builder.on_web_content_process_terminate(desktop::webcrash::on_terminated);
     builder
         .plugin(desktop::navigation_guard())

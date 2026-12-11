@@ -138,8 +138,6 @@ export function buildIsolatedEnv(profileRoot, baseEnv, platform = process.platfo
     env.XDG_CONFIG_HOME = config;
     env.XDG_DATA_HOME = data;
     env.XDG_CACHE_HOME = cache;
-    env.WEBKIT_DISABLE_DMABUF_RENDERER ??= "1";
-    env.LIBGL_ALWAYS_SOFTWARE ??= "1";
   }
   return env;
 }

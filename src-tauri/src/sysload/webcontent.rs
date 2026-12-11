@@ -15,12 +15,12 @@
 //! should keep being sampled; a tick that runs late just leaves a longer gap,
 //! which the dump shows as its own `T-` offsets.
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "gui"), test))]
 use std::collections::VecDeque;
 #[cfg(target_os = "macos")]
 use std::sync::Mutex;
 use std::time::Duration;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "gui"), test))]
 use std::time::Instant;
 
 /// Executable-path marker of a WebKit content process.
@@ -37,11 +37,11 @@ pub(crate) const MAX_PROCS: usize = 64;
 /// Gap between samples.
 pub(crate) const SAMPLE_EVERY: Duration = Duration::from_secs(5);
 /// Lines a dump carries.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "gui"), test))]
 pub(crate) const MAX_DUMP_LINES: usize = 40;
 
 /// One content process at one sample. `None` where the OS would not say.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "gui"), test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ProcSample {
     pub pid: i32,
@@ -49,7 +49,7 @@ pub(crate) struct ProcSample {
     pub cpu_ns: Option<u64>,
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "gui"), test))]
 #[derive(Debug, Clone)]
 struct Tick {
     at: Instant,
@@ -59,7 +59,7 @@ struct Tick {
 }
 
 /// The ring and its health counters.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "gui"), test))]
 #[derive(Clone)]
 pub(crate) struct Ring {
     ticks: VecDeque<Tick>,
@@ -71,14 +71,14 @@ pub(crate) struct Ring {
 }
 
 /// A formatted dump: lines oldest first, and what to know about them.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "gui"), test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Dump {
     pub lines: Vec<String>,
     pub note: String,
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "gui"), test))]
 impl Ring {
     pub(crate) const fn new() -> Self {
         Self {
@@ -89,6 +89,7 @@ impl Ring {
         }
     }
 
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn record(&mut self, at: Instant, mut procs: Vec<ProcSample>) {
         let unrecorded = procs.len().saturating_sub(MAX_PROCS);
         procs.truncate(MAX_PROCS);
@@ -103,6 +104,7 @@ impl Ring {
         self.taken += 1;
     }
 
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn record_failure(&mut self, reason: String) {
         self.failed += 1;
         self.last_failure = Some(reason);
@@ -207,6 +209,13 @@ fn ring() -> std::sync::MutexGuard<'static, Ring> {
 #[cfg(target_os = "macos")]
 pub(crate) fn snapshot() -> Ring {
     ring().clone()
+}
+
+/// On Linux the macOS WebContent footprint sampler does not run, so return an
+/// empty ring whose dump records that no footprint samples were collected.
+#[cfg(all(target_os = "linux", feature = "gui"))]
+pub(crate) fn snapshot() -> Ring {
+    Ring::new()
 }
 
 /// Content processes among `pids`, each read with `usage`. A process `usage`
