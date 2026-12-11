@@ -47,6 +47,18 @@ export interface NoiseRelayTransportOptions {
   readonly getDeviceId: () => string;
   readonly getPairedHost: () => PairedRelayHost | null;
   readonly getHostEpoch: () => number;
+  /**
+   * Reads the device's persisted high-water `SignedRevocationList.version`
+   * (scoped by paired host ID) from secure storage so `verify_revocation_list`
+   * rejects rollbacks.
+   */
+  readonly getMinRevocationVersion?: (scopeId?: string) => number | Promise<number>;
+  /**
+   * Persists a newly verified `SignedRevocationList.version` (scoped by paired
+   * host ID) to secure storage. Called strictly after `crypto.tunnelInitiatorNew`
+   * verification succeeds.
+   */
+  readonly setMinRevocationVersion?: (version: number, scopeId?: string) => void | Promise<void>;
   readonly createRawSocket?: (
     url: string,
     headers: Record<string, string>,
@@ -270,6 +282,41 @@ export function createNoiseRelayTransport(
   const now = options.now ?? (() => Date.now());
   const httpBase = toHttpBaseUrl(options.relayBaseUrl);
   const wsOrigin = toWsOrigin(options.relayBaseUrl);
+  const highWaterRevocationVersionByScope = new Map<string, number>();
+  let revocationSetupQueue: Promise<void> = Promise.resolve();
+
+  function runSerializedRevocationSetup<T>(fn: () => Promise<T>): Promise<T> {
+    const next = revocationSetupQueue.then(fn, fn);
+    revocationSetupQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  async function loadMinRevocationVersion(scopeId: string): Promise<number> {
+    let current = highWaterRevocationVersionByScope.get(scopeId) ?? 0;
+    if (options.getMinRevocationVersion) {
+      const persisted = await options.getMinRevocationVersion(scopeId);
+      if (typeof persisted === "number" && Number.isFinite(persisted) && persisted > current) {
+        current = Math.floor(persisted);
+        highWaterRevocationVersionByScope.set(scopeId, current);
+      }
+    }
+    return current;
+  }
+
+  async function saveMinRevocationVersion(scopeId: string, version: number): Promise<void> {
+    const current = highWaterRevocationVersionByScope.get(scopeId) ?? 0;
+    if (!Number.isFinite(version) || version <= current) {
+      return;
+    }
+    const next = Math.floor(version);
+    if (options.setMinRevocationVersion) {
+      await options.setMinRevocationVersion(next, scopeId);
+    }
+    highWaterRevocationVersionByScope.set(scopeId, next);
+  }
 
   async function fetchJson<TResponse>(
     method: "GET" | "POST" | "PUT" | "DELETE",
@@ -342,6 +389,7 @@ export function createNoiseRelayTransport(
       let flushing = false;
       let outSeq = 0;
       const pendingOutbound: string[] = [];
+      let inboundDecryptQueue: Promise<void> = Promise.resolve();
 
       const failClosedClose = (code: number, reason: string, err?: unknown) => {
         if (err !== undefined) {
@@ -474,17 +522,36 @@ export function createNoiseRelayTransport(
 
             const hostEpoch = options.getHostEpoch();
             const streamId = `${activeHost.hostId}:${hostEpoch}`;
-            const init = await crypto.tunnelInitiatorNew({
-              remote_cert_json: activeHost.remoteCertJson,
-              revocations_json: JSON.stringify(revocations),
-              min_revocation_version: revocations.version,
-              now_sec: Math.floor(now() / 1000),
-              stream_id: streamId,
-              host_epoch: hostEpoch,
+            const init = await runSerializedRevocationSetup(async () => {
+              if (closed) {
+                return null;
+              }
+              const minRevocationVersion = await loadMinRevocationVersion(activeHost.hostId);
+              if (closed) {
+                return null;
+              }
+              const created = await crypto.tunnelInitiatorNew({
+                remote_cert_json: activeHost.remoteCertJson,
+                revocations_json: JSON.stringify(revocations),
+                min_revocation_version: minRevocationVersion,
+                now_sec: Math.floor(now() / 1000),
+                stream_id: streamId,
+                host_epoch: hostEpoch,
+              });
+              assertNoRawKeyMaterial(created, "tunnelInitiatorNew");
+              if (closed) {
+                void crypto.tunnelClose(created.session_id).catch(() => {});
+                return null;
+              }
+              // Track session_id before awaiting durable persistence so close() cleans it up.
+              tunnelSessionId = created.session_id;
+              await saveMinRevocationVersion(activeHost.hostId, revocations.version);
+              return created;
             });
-            assertNoRawKeyMaterial(init, "tunnelInitiatorNew");
+            if (!init || closed) {
+              return;
+            }
 
-            tunnelSessionId = init.session_id;
             activeStreamId = streamId;
             activeHostId = activeHost.hostId;
             tunnelReady = false;
@@ -581,16 +648,23 @@ export function createNoiseRelayTransport(
               );
               return;
             }
-            void crypto
-              .tunnelDecrypt(tunnelSessionId, frame.ciphertext_b64)
-              .then((ptB64) => {
-                if (!closed) {
+            const activeSessionId = tunnelSessionId;
+            const ciphertextB64 = frame.ciphertext_b64;
+            inboundDecryptQueue = inboundDecryptQueue.then(async () => {
+              if (closed || tunnelSessionId !== activeSessionId) {
+                return;
+              }
+              try {
+                const ptB64 = await crypto.tunnelDecrypt(activeSessionId, ciphertextB64);
+                if (!closed && tunnelSessionId === activeSessionId) {
                   messageHandler?.({ data: base64ToUtf8(ptB64) });
                 }
-              })
-              .catch((err) => {
-                errorHandler?.(err);
-              });
+              } catch (err) {
+                if (!closed) {
+                  errorHandler?.(err);
+                }
+              }
+            });
             return;
           }
 

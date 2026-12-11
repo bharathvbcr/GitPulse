@@ -190,6 +190,7 @@ pub enum PtyGateDenial {
     PayloadEmpty,
     PayloadTooLarge,
     StepUpMustAllowOnce,
+    StepUpVerificationRequired,
     NonceReplayed,
     ProtocolVerificationFailed(String),
     /// The system entropy source failed, so no consent token was minted.
@@ -222,6 +223,12 @@ impl std::fmt::Display for PtyGateDenial {
             }
             PtyGateDenial::StepUpMustAllowOnce => {
                 write!(f, "pty.input step-up decision must be allow_once")
+            }
+            PtyGateDenial::StepUpVerificationRequired => {
+                write!(
+                    f,
+                    "enterprise policy requires signed biometric step-up verification for pty.input"
+                )
             }
             PtyGateDenial::NonceReplayed => {
                 write!(f, "pty.input step-up nonce already used")
@@ -481,6 +488,9 @@ impl PtyInputGate {
 
         if kind != ApprovalDecisionKind::AllowOnce {
             return Err(PtyGateDenial::StepUpMustAllowOnce);
+        }
+        if self.enterprise_policy == RemoteApprovalPolicy::StepUp && !req.step_up.step_up_verified {
+            return Err(PtyGateDenial::StepUpVerificationRequired);
         }
 
         // 4. Commit nonce only after P-256 signature succeeds.

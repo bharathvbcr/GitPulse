@@ -59,6 +59,64 @@ export interface ControlPlaneContextValue {
 
 const ControlPlaneContext = createContext<ControlPlaneContextValue | null>(null);
 
+const REVOCATION_VERSION_STORAGE_KEY_PREFIX = "waylode.revocation.min_version";
+const inMemoryMinRevocationVersionByScope = new Map<string, number>();
+
+interface SecureStoreLike {
+  getItemAsync?: (key: string) => Promise<string | null>;
+  setItemAsync?: (key: string, value: string) => Promise<void>;
+}
+
+function getOptionalSecureStore(): SecureStoreLike | null {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    return require("expo-secure-store") as SecureStoreLike;
+  } catch {
+    return null;
+  }
+}
+
+function revocationVersionStorageKey(scopeId?: string): string {
+  const normalized = (scopeId ?? "default").replace(/[^a-zA-Z0-9._-]/g, "_");
+  return `${REVOCATION_VERSION_STORAGE_KEY_PREFIX}.${normalized}`;
+}
+
+async function readPersistedMinRevocationVersion(scopeId?: string): Promise<number> {
+  const key = revocationVersionStorageKey(scopeId);
+  const current = inMemoryMinRevocationVersionByScope.get(key) ?? 0;
+  const store = getOptionalSecureStore();
+  if (store?.getItemAsync) {
+    // Fail closed if durable storage throws so setup does not fall back to an in-memory floor.
+    const raw = await store.getItemAsync(key);
+    if (typeof raw === "string") {
+      const parsed = Number.parseInt(raw, 10);
+      if (Number.isFinite(parsed) && parsed > current) {
+        inMemoryMinRevocationVersionByScope.set(key, parsed);
+        return parsed;
+      }
+    }
+  }
+  return current;
+}
+
+async function writePersistedMinRevocationVersion(
+  version: number,
+  scopeId?: string,
+): Promise<void> {
+  const key = revocationVersionStorageKey(scopeId);
+  const current = inMemoryMinRevocationVersionByScope.get(key) ?? 0;
+  if (!Number.isFinite(version) || version <= current) {
+    return;
+  }
+  const next = Math.floor(version);
+  const store = getOptionalSecureStore();
+  if (store?.setItemAsync) {
+    // Persist durably BEFORE advancing the in-memory floor; propagate errors fail-closed.
+    await store.setItemAsync(key, String(next));
+  }
+  inMemoryMinRevocationVersionByScope.set(key, next);
+}
+
 export function ControlPlaneProvider({
   relayWsBaseUrl = "wss://relay.gitpulse.dev/v1/tunnel/ws",
   pairedHost = null,
@@ -84,6 +142,8 @@ export function ControlPlaneProvider({
         getDeviceId: () => deviceIdRef.current,
         getPairedHost: () => pairedHostRef.current,
         getHostEpoch: () => hostEpochRef.current,
+        getMinRevocationVersion: readPersistedMinRevocationVersion,
+        setMinRevocationVersion: writePersistedMinRevocationVersion,
       }),
     [relayWsBaseUrl],
   );

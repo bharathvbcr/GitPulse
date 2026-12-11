@@ -215,6 +215,7 @@ public final class WaylodeCryptoModule: Module {
             let deviceId = try self.ensureDeviceId()
             let nonce = UUID().uuidString.lowercased()
             let issuedAt = Int64(Date().timeIntervalSince1970)
+            let stepUpVerified = false
             let signingBytes = try WaylodeRustBridge.shared.buildApprovalSigningBytes(
                 hostId: hostId,
                 ticketId: ticketId,
@@ -222,7 +223,8 @@ public final class WaylodeCryptoModule: Module {
                 decision: decision,
                 nonce: nonce,
                 issuedAt: issuedAt,
-                expiresAt: expiresAt
+                expiresAt: expiresAt,
+                stepUpVerified: stepUpVerified
             )
             let sigDer = try self.signWithSecureEnclaveP256(signingBytes: signingBytes)
             return [
@@ -233,6 +235,7 @@ public final class WaylodeCryptoModule: Module {
                 "nonce": nonce,
                 "issued_at": issuedAt,
                 "expires_at": expiresAt,
+                "step_up_verified": stepUpVerified,
                 "device_id": deviceId,
                 "sig_p256_der_b64": sigDer.base64EncodedString(),
             ]

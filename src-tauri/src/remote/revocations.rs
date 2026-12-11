@@ -20,10 +20,11 @@
 //! - [`InMemoryTrustAnchor`] is strictly `#[cfg(test)]`-only.
 
 use crate::remote::config::{probe_keychain_status, KeychainStatus};
+use ed25519_dalek::VerifyingKey;
 use std::collections::HashSet;
 use std::time::Duration;
 pub use waylode_protocol::crypto::{
-    issue_device_certificate, issue_revocation_list, verify_device_certificate,
+    issue_device_certificate, issue_revocation_list, sign_relay_request, verify_device_certificate,
     verify_revocation_list, RevocationPolicy,
 };
 pub use waylode_protocol::wire::{DeviceCertificate, DeviceKind, SignedRevocationList};
@@ -33,6 +34,17 @@ use zeroize::Zeroizing;
 /// Default staleness ceiling for the host's cached revocation list (15 minutes).
 pub const DEFAULT_REVOCATION_STALE_TTL: Duration = Duration::from_secs(15 * 60);
 
+/// Default periodic refresh interval for the host's revocation list (5 minutes).
+pub const DEFAULT_REVOCATION_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
+/// Path on `gitpulse-relay` serving the Account IdentityKey-signed revocation list.
+pub const REVOCATIONS_REQUEST_URI: &str = "/v1/identity/revocations";
+
+/// Maximum accepted response body size for `GET /v1/identity/revocations` (1 MiB).
+const MAX_REVOCATION_RESPONSE_BYTES: usize = 1024 * 1024;
+const REVOCATION_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
+const REVOCATION_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Keychain service identifier for Waylode remote-control trust anchors.
 pub const TRUST_ANCHOR_SERVICE: &str = "com.gitpulse.desktop.remote-trust";
 /// Keychain account name storing the 32-byte pinned Account IdentityKey Ed25519 pubkey.
@@ -41,6 +53,8 @@ pub const IDENTITY_PUB_ACCOUNT: &str = "account-identity-ed25519-pub";
 pub const HOST_ED25519_SEED_ACCOUNT: &str = "host-device-ed25519-seed";
 /// Keychain account name storing the 32-byte host static X25519 Noise IK secret.
 pub const HOST_NOISE_X25519_ACCOUNT: &str = "host-noise-static-x25519";
+/// Keychain account name storing the optional 32-byte Enterprise pinned org Ed25519 verifying key.
+pub const ORG_POLICY_VERIFYING_KEY_ACCOUNT: &str = "org-policy-ed25519-pub";
 
 /// Errors produced when loading trust anchors from the platform Keychain.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,6 +88,12 @@ pub trait TrustAnchorProvider: Send + Sync {
     fn host_device_ed25519_seed(&self) -> Result<Zeroizing<[u8; 32]>, TrustAnchorError>;
     /// This host device's static X25519 secret key (32 bytes) for Noise `IK`.
     fn host_noise_static_x25519(&self) -> Result<Zeroizing<[u8; 32]>, TrustAnchorError>;
+    /// Optional Enterprise pinned organization Ed25519 verifying key used by
+    /// `evaluate_relay_gate` to verify offline-signed `org_policy_bundle`s.
+    ///
+    /// Returns `Ok(None)` when no org key is provisioned in the OS Keychain;
+    /// callers with an `org_policy_bundle` MUST fail closed on `Ok(None)` or `Err(_)`.
+    fn pinned_org_verifying_key(&self) -> Result<Option<VerifyingKey>, TrustAnchorError>;
 
     /// Verifies that every required trust anchor and host secret is present and
     /// readable without prompting. Fails closed on locked/missing anchors.
@@ -144,6 +164,29 @@ impl PlatformTrustAnchor {
             ))
         }
     }
+    fn read_optional_fixed_32(
+        &self,
+        account: &str,
+    ) -> Result<Option<Zeroizing<[u8; 32]>>, TrustAnchorError> {
+        match self.keychain_status() {
+            KeychainStatus::Unlocked { .. } => {}
+            KeychainStatus::KeychainLocked { reason } => {
+                return Err(TrustAnchorError::KeychainLocked(reason));
+            }
+            KeychainStatus::Unavailable { .. } => {
+                return Ok(None);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            macos_data_protection::read_optional_item_32(&self.access_group, &self.service, account)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = account;
+            Ok(None)
+        }
+    }
 }
 
 impl TrustAnchorProvider for PlatformTrustAnchor {
@@ -162,6 +205,15 @@ impl TrustAnchorProvider for PlatformTrustAnchor {
 
     fn host_noise_static_x25519(&self) -> Result<Zeroizing<[u8; 32]>, TrustAnchorError> {
         self.read_fixed_32(HOST_NOISE_X25519_ACCOUNT)
+    }
+
+    fn pinned_org_verifying_key(&self) -> Result<Option<VerifyingKey>, TrustAnchorError> {
+        let Some(bytes) = self.read_optional_fixed_32(ORG_POLICY_VERIFYING_KEY_ACCOUNT)? else {
+            return Ok(None);
+        };
+        VerifyingKey::from_bytes(&bytes)
+            .map(Some)
+            .map_err(|e| TrustAnchorError::InvalidKeyMaterial(format!("org verifying key: {e}")))
     }
 }
 
@@ -348,6 +400,25 @@ mod macos_data_protection {
             ))),
         }
     }
+
+    /// Reads an optional 32-byte key from the macOS Data Protection Keychain
+    /// Access Group. Returns `Ok(None)` when the item is absent (`errSecItemNotFound`),
+    /// while preserving fail-closed errors for locked keychains or corrupt material.
+    pub(super) fn read_optional_item_32(
+        access_group: &str,
+        service: &str,
+        account: &str,
+    ) -> Result<Option<Zeroizing<[u8; 32]>>, TrustAnchorError> {
+        match read_item_32(access_group, service, account) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(TrustAnchorError::Unavailable(msg))
+                if msg.contains("not provisioned in access group") =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
+    }
 }
 
 /// Test-only in-memory trust anchor provider.
@@ -361,6 +432,7 @@ pub struct InMemoryTrustAnchor {
     pub identity_pub_ed25519: [u8; 32],
     pub host_ed25519_seed: Zeroizing<[u8; 32]>,
     pub host_noise_static_x25519: Zeroizing<[u8; 32]>,
+    pub org_verifying_key_ed25519: Option<[u8; 32]>,
 }
 
 #[cfg(test)]
@@ -377,7 +449,13 @@ impl InMemoryTrustAnchor {
             identity_pub_ed25519,
             host_ed25519_seed: Zeroizing::new(host_ed25519_seed),
             host_noise_static_x25519: Zeroizing::new(host_noise_static_x25519),
+            org_verifying_key_ed25519: None,
         }
+    }
+
+    pub fn with_org_verifying_key(mut self, org_verifying_key_ed25519: [u8; 32]) -> Self {
+        self.org_verifying_key_ed25519 = Some(org_verifying_key_ed25519);
+        self
     }
 
     pub fn locked(reason: impl Into<String>) -> Self {
@@ -388,6 +466,7 @@ impl InMemoryTrustAnchor {
             identity_pub_ed25519: [0u8; 32],
             host_ed25519_seed: Zeroizing::new([0u8; 32]),
             host_noise_static_x25519: Zeroizing::new([0u8; 32]),
+            org_verifying_key_ed25519: None,
         }
     }
 }
@@ -431,6 +510,21 @@ impl TrustAnchorProvider for InMemoryTrustAnchor {
             KeychainStatus::Unavailable { reason } => {
                 Err(TrustAnchorError::Unavailable(reason.clone()))
             }
+        }
+    }
+
+    fn pinned_org_verifying_key(&self) -> Result<Option<VerifyingKey>, TrustAnchorError> {
+        match &self.status {
+            KeychainStatus::Unlocked { .. } => match self.org_verifying_key_ed25519 {
+                Some(bytes) => VerifyingKey::from_bytes(&bytes).map(Some).map_err(|e| {
+                    TrustAnchorError::InvalidKeyMaterial(format!("org verifying key: {e}"))
+                }),
+                None => Ok(None),
+            },
+            KeychainStatus::KeychainLocked { reason } => {
+                Err(TrustAnchorError::KeychainLocked(reason.clone()))
+            }
+            KeychainStatus::Unavailable { .. } => Ok(None),
         }
     }
 }
@@ -550,5 +644,133 @@ impl RevocationCache {
     ) -> Result<(), ProtocolError> {
         let policy = self.enforced_policy(now_secs)?;
         verify_device_certificate(cert, &self.identity_pub_ed25519, policy, now_secs)
+    }
+}
+
+/// Converts a relay base URL (`wss://...`, `https://...`, or loopback `ws`/`http`)
+/// into the full `GET /v1/identity/revocations` URL, failing closed on cleartext
+/// non-loopback endpoints.
+pub fn build_revocations_url(relay_base_url: &str) -> Result<String, String> {
+    let parsed = url::Url::parse(relay_base_url.trim())
+        .map_err(|e| format!("invalid relay url {relay_base_url:?}: {e}"))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "relay url must include a host".to_string())?;
+    let is_loopback = matches!(host, "127.0.0.1" | "localhost" | "[::1]" | "::1");
+    let http_scheme = match parsed.scheme() {
+        "wss" | "https" => "https",
+        "ws" | "http" if is_loopback => "http",
+        other => {
+            return Err(format!(
+                "refusing cleartext or unsupported scheme '{other}' for non-loopback host '{host}'"
+            ));
+        }
+    };
+    let mut target = parsed.clone();
+    target
+        .set_scheme(http_scheme)
+        .map_err(|_| format!("cannot set scheme '{http_scheme}' on relay url"))?;
+    target.set_path(REVOCATIONS_REQUEST_URI);
+    target.set_query(None);
+    target.set_fragment(None);
+    Ok(target.to_string())
+}
+
+/// Authenticated HTTP client for refreshing `GET /v1/identity/revocations`
+/// from `gitpulse-relay` using the shared `reqwest` + `rustls` (ring) TLS stack.
+#[derive(Clone)]
+pub struct RevocationRefreshClient {
+    http: reqwest::Client,
+    revocations_url: String,
+}
+
+impl RevocationRefreshClient {
+    /// Builds a refresh client bound to `relay_base_url`, reusing the relay's
+    /// `rustls` ring client configuration (no redirects, no proxy, bounded timeouts).
+    pub fn new(relay_base_url: &str) -> Result<Self, String> {
+        let revocations_url = build_revocations_url(relay_base_url)?;
+        let tls = crate::remote::tunnel::relay_tls_client_config()
+            .map_err(|e| format!("revocation refresh tls config: {e}"))?;
+        let http = reqwest::Client::builder()
+            .use_preconfigured_tls(rustls::ClientConfig::clone(&tls))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .timeout(REVOCATION_FETCH_TIMEOUT)
+            .connect_timeout(REVOCATION_CONNECT_TIMEOUT)
+            .user_agent(concat!("Waylode/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|e| format!("build revocation refresh client: {e}"))?;
+        Ok(Self {
+            http,
+            revocations_url,
+        })
+    }
+
+    pub fn revocations_url(&self) -> &str {
+        &self.revocations_url
+    }
+
+    /// Performs an Ed25519-authenticated `GET /v1/identity/revocations` request
+    /// signed via `waylode_protocol::crypto::sign_relay_request`.
+    pub async fn fetch_signed_list(
+        &self,
+        host_device_id: &str,
+        host_ed25519_seed: &[u8; 32],
+        now_ms: i64,
+    ) -> Result<SignedRevocationList, String> {
+        let auth_headers = sign_relay_request(
+            host_device_id,
+            host_ed25519_seed,
+            "GET",
+            REVOCATIONS_REQUEST_URI,
+            now_ms,
+            &[],
+        )
+        .map_err(|e| format!("sign revocation refresh request: {e}"))?;
+
+        let mut req = self.http.get(&self.revocations_url);
+        for (name, value) in auth_headers.pairs() {
+            req = req.header(name, value);
+        }
+
+        let mut resp = req
+            .send()
+            .await
+            .map_err(|e| format!("fetch {REVOCATIONS_REQUEST_URI}: {e}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(format!(
+                "fetch {REVOCATIONS_REQUEST_URI} returned HTTP {}",
+                status.as_u16()
+            ));
+        }
+
+        if let Some(content_len) = resp.content_length() {
+            if content_len > MAX_REVOCATION_RESPONSE_BYTES as u64 {
+                return Err(format!(
+                    "revocation response {content_len} bytes exceeds {MAX_REVOCATION_RESPONSE_BYTES} byte cap"
+                ));
+            }
+        }
+
+        let initial_cap = resp
+            .content_length()
+            .map(|n| (n as usize).min(MAX_REVOCATION_RESPONSE_BYTES))
+            .unwrap_or(0);
+        let mut bytes = Vec::with_capacity(initial_cap);
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| format!("read {REVOCATIONS_REQUEST_URI} body: {e}"))?
+        {
+            if bytes.len().saturating_add(chunk.len()) > MAX_REVOCATION_RESPONSE_BYTES {
+                return Err(format!(
+                    "revocation response exceeds {MAX_REVOCATION_RESPONSE_BYTES} byte cap"
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice::<SignedRevocationList>(&bytes)
+            .map_err(|e| format!("parse SignedRevocationList: {e}"))
     }
 }

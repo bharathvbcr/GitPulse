@@ -575,4 +575,248 @@ describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcemen
     expect(rawSocketOpened).toBe(false);
     expect(closeReasons[0]).toBe("relay_auth_sign_failed");
   });
+
+  it("passes persisted min_revocation_version to tunnelInitiatorNew, fails closed on rollback, and persists only after verification", async () => {
+    let persistedMinVersion = 5;
+    const setCalls: number[] = [];
+    const passedMinVersions: number[] = [];
+    let serverRevVersion = 4; // Lower than persisted watermark (rollback attack!)
+    let serverSig = "validSig==";
+    let rawSocket: RawCarrierSocketLike | null = null;
+    const closeReasons: string[] = [];
+    const errors: unknown[] = [];
+
+    const transport = createNoiseRelayTransport({
+      relayBaseUrl: "wss://relay.gitpulse.dev/v1/tunnel/ws",
+      getDeviceId: () => "ios-dev-42",
+      getHostEpoch: () => 2,
+      getPairedHost: () => ({
+        hostId: "mac-studio-1",
+        remoteCertJson: '{"version":2,"device_id":"mac-studio-1"}',
+      }),
+      getMinRevocationVersion: async () => persistedMinVersion,
+      setMinRevocationVersion: async (next) => {
+        setCalls.push(next);
+        persistedMinVersion = next;
+      },
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            version: serverRevVersion,
+            issued_at: 1700000000,
+            expires_at: 1900000000,
+            revoked_device_ids: [],
+            identity_sig_b64: serverSig,
+          };
+        },
+      }),
+      createRawSocket: () => {
+        const sock: RawCarrierSocketLike = {
+          send() {},
+          close() {},
+          onopen: null,
+          onmessage: null,
+          onclose: null,
+          onerror: null,
+        };
+        rawSocket = sock;
+        return sock;
+      },
+      crypto: {
+        async signRelayRequest() {
+          return {
+            "X-GitPulse-Device": "ios-dev-42",
+            "X-GitPulse-Timestamp": "1700000000000",
+            "X-GitPulse-Signature": "sig==",
+          };
+        },
+        async tunnelInitiatorNew(params) {
+          passedMinVersions.push(params.min_revocation_version);
+          const list = JSON.parse(params.revocations_json) as {
+            version: number;
+            identity_sig_b64: string;
+          };
+          if (list.identity_sig_b64 !== "validSig==") {
+            throw new Error(`InvalidSignature: rejected list version ${list.version}`);
+          }
+          if (list.version < params.min_revocation_version) {
+            throw new Error(
+              `RevocationRollback: got ${list.version}, min ${params.min_revocation_version}`,
+            );
+          }
+          return { session_id: "sess-ok", handshake_init_b64: "init==" };
+        },
+        async tunnelHandshakeComplete(sessionId) {
+          return { session_id: sessionId, handshake_hash_b64: "hash==" };
+        },
+        async tunnelEncrypt(_s, pt) {
+          return pt;
+        },
+        async tunnelDecrypt(_s, ct) {
+          return ct;
+        },
+        async tunnelClose() {},
+      },
+    });
+
+    // 1. Relay serves rolled-back version 4 while persisted high-water mark is 5 -> must fail closed!
+    const sock1 = transport.connectEncrypted("/v1/tunnel/ws?role=client");
+    sock1.onclose = (ev) => closeReasons.push(ev.reason ?? "");
+    sock1.onerror = (err) => errors.push(err);
+    await new Promise((r) => setTimeout(r, 15));
+    rawSocket!.onopen?.();
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(passedMinVersions).toEqual([5]);
+    expect(closeReasons).toEqual(["noise_ik_handshake_failed"]);
+    expect(String(errors[0])).toContain("RevocationRollback");
+    expect(setCalls).toEqual([]);
+    expect(persistedMinVersion).toBe(5);
+
+    // 2. Relay serves newer version 9 (> watermark 5) with INVALID signature -> must NOT persist 9!
+    serverRevVersion = 9;
+    serverSig = "forgedSig==";
+    const sockInvalid = transport.connectEncrypted("/v1/tunnel/ws?role=client");
+    sockInvalid.onclose = (ev) => closeReasons.push(ev.reason ?? "");
+    sockInvalid.onerror = (err) => errors.push(err);
+    await new Promise((r) => setTimeout(r, 15));
+    rawSocket!.onopen?.();
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(passedMinVersions).toEqual([5, 5]);
+    expect(String(errors[1])).toContain("InvalidSignature");
+    expect(setCalls).toEqual([]);
+    expect(persistedMinVersion).toBe(5);
+
+    // 3. Relay serves validly signed newer version 8 -> passes min_revocation_version=5 and persists 8 ONLY after verification.
+    serverRevVersion = 8;
+    serverSig = "validSig==";
+    const sock2 = transport.connectEncrypted("/v1/tunnel/ws?role=client");
+    await new Promise((r) => setTimeout(r, 15));
+    rawSocket!.onopen?.();
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(passedMinVersions).toEqual([5, 5, 5]);
+    expect(setCalls).toEqual([8]);
+    expect(persistedMinVersion).toBe(8);
+    sock2.close();
+  });
+
+  it("serializes concurrent onmessage tunnelDecrypt calls in strict arrival order", async () => {
+    let rawSocket: RawCarrierSocketLike | null = null;
+    const decryptStartOrder: string[] = [];
+    const deliveredOrder: number[] = [];
+    let inFlightDecrypts = 0;
+    let maxConcurrentDecrypts = 0;
+
+    const transport = createNoiseRelayTransport({
+      relayBaseUrl: "wss://relay.gitpulse.dev/v1/tunnel/ws",
+      getDeviceId: () => "ios-dev-42",
+      getHostEpoch: () => 3,
+      getPairedHost: () => ({
+        hostId: "mac-studio-1",
+        remoteCertJson: '{"version":2,"device_id":"mac-studio-1"}',
+      }),
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            version: 1,
+            issued_at: 1700000000,
+            expires_at: 1900000000,
+            revoked_device_ids: [],
+            identity_sig_b64: "validSig==",
+          };
+        },
+      }),
+      createRawSocket: () => {
+        const sock: RawCarrierSocketLike = {
+          send() {},
+          close() {},
+          onopen: null,
+          onmessage: null,
+          onclose: null,
+          onerror: null,
+        };
+        rawSocket = sock;
+        return sock;
+      },
+      crypto: {
+        async signRelayRequest() {
+          return {
+            "X-GitPulse-Device": "ios-dev-42",
+            "X-GitPulse-Timestamp": "1700000000000",
+            "X-GitPulse-Signature": "sig==",
+          };
+        },
+        async tunnelInitiatorNew() {
+          return { session_id: "sess-serial", handshake_init_b64: "init==" };
+        },
+        async tunnelHandshakeComplete(sessionId) {
+          return { session_id: sessionId, handshake_hash_b64: "hash==" };
+        },
+        async tunnelEncrypt(_s, pt) {
+          return pt;
+        },
+        async tunnelDecrypt(_s, ct) {
+          inFlightDecrypts += 1;
+          maxConcurrentDecrypts = Math.max(maxConcurrentDecrypts, inFlightDecrypts);
+          decryptStartOrder.push(ct);
+          // Deliberately make earlier frames slower than later frames to catch any unserialized race!
+          const delayMs = ct === "ct-1" ? 35 : ct === "ct-2" ? 15 : 2;
+          await new Promise((r) => setTimeout(r, delayMs));
+          inFlightDecrypts -= 1;
+          const idx = Number(ct.replace("ct-", ""));
+          return Buffer.from(JSON.stringify({ type: "ping", ts_ms: idx }), "utf8").toString(
+            "base64",
+          );
+        },
+        async tunnelClose() {},
+      },
+    });
+
+    const sock = transport.connectEncrypted("/v1/tunnel/ws?role=client");
+    sock.onmessage = (ev) => {
+      const parsed = JSON.parse(ev.data) as { ts_ms: number };
+      deliveredOrder.push(parsed.ts_ms);
+    };
+
+    await new Promise((r) => setTimeout(r, 15));
+    rawSocket!.onopen?.();
+    await new Promise((r) => setTimeout(r, 15));
+    rawSocket!.onmessage?.({
+      data: JSON.stringify({
+        type: "noise_ik_resp",
+        stream_id: "mac-studio-1:3",
+        handshake_resp_b64: "resp==",
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 15));
+
+    // Fire 3 frames synchronously back-to-back.
+    for (const seq of [1, 2, 3]) {
+      rawSocket!.onmessage?.({
+        data: JSON.stringify({
+          v: 1,
+          frame_id: `mac-studio-1:3:${seq}`,
+          stream_id: "mac-studio-1:3",
+          seq,
+          from_device: "mac-studio-1",
+          to_devices: ["ios-dev-42"],
+          ttl_sec: 60,
+          class: "control",
+          ciphertext_b64: `ct-${seq}`,
+        }),
+      });
+    }
+
+    await new Promise((r) => setTimeout(r, 100));
+    expect(maxConcurrentDecrypts).toBe(1);
+    expect(decryptStartOrder).toEqual(["ct-1", "ct-2", "ct-3"]);
+    expect(deliveredOrder).toEqual([1, 2, 3]);
+    sock.close();
+  });
 });
