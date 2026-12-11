@@ -144,6 +144,12 @@ pub struct GitHubContext {
     /// True when more open pull requests exist than the display cap kept.
     #[serde(default)]
     pub prs_truncated: bool,
+    /// True total open pull requests reported by the forge when available.
+    #[serde(default)]
+    pub prs_total: Option<u64>,
+    /// Opaque pagination cursor for loading the next page of open pull requests.
+    #[serde(default)]
+    pub prs_next_cursor: Option<String>,
     /// Set when the `gh pr list` listing could not run or be parsed, while the
     /// rest of the context is still usable. An empty `pull_requests` with this
     /// set is "could not check", not "no open pull requests".
@@ -151,6 +157,12 @@ pub struct GitHubContext {
     pub prs_error: Option<String>,
     pub issues: Vec<IssueInfo>,
     pub issues_truncated: bool,
+    /// True total open issues reported by the forge when available.
+    #[serde(default)]
+    pub issues_total: Option<u64>,
+    /// Opaque pagination cursor for loading the next page of open issues.
+    #[serde(default)]
+    pub issues_next_cursor: Option<String>,
     pub issues_error: Option<String>,
     pub workflow_runs: Vec<WorkflowRunInfo>,
     /// Set when the `gh` workflow-run listing could not run or be parsed,
@@ -160,10 +172,22 @@ pub struct GitHubContext {
     /// True when more workflow runs exist than the display cap kept.
     #[serde(default)]
     pub runs_truncated: bool,
+    /// True total workflow runs reported by the forge when available.
+    #[serde(default)]
+    pub runs_total: Option<u64>,
+    /// Opaque pagination cursor for loading the next page of workflow runs.
+    #[serde(default)]
+    pub runs_next_cursor: Option<String>,
     #[serde(default)]
     pub releases: Vec<ReleaseInfo>,
     #[serde(default)]
     pub releases_truncated: bool,
+    /// True total releases reported by the forge when available.
+    #[serde(default)]
+    pub releases_total: Option<u64>,
+    /// Opaque pagination cursor for loading the next page of releases.
+    #[serde(default)]
+    pub releases_next_cursor: Option<String>,
     #[serde(default)]
     pub releases_error: Option<String>,
     pub error: Option<String>,
@@ -200,6 +224,12 @@ pub struct GitHubRunsReport {
     pub repo: String,
     pub runs: Vec<WorkflowRunInfo>,
     pub truncated: bool,
+    /// True total workflow runs reported by GitHub Actions when available.
+    #[serde(default)]
+    pub total_count: Option<u64>,
+    /// Opaque pagination cursor (next 1-based page number) when more runs exist.
+    #[serde(default)]
+    pub next_cursor: Option<String>,
     pub error: Option<String>,
     /// Runs that finished red (`outcome: failed`) that the panel's own previous
     /// listing of this repository showed in flight, decided by
@@ -209,6 +239,40 @@ pub struct GitHubRunsReport {
     /// `checked` is what says which.
     #[serde(default)]
     pub went_red: Vec<WorkflowRunInfo>,
+}
+
+/// Which Remote pane section `cmd_github_list_page` paginates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitHubListSection {
+    #[serde(alias = "pull_requests")]
+    Prs,
+    Issues,
+    #[serde(alias = "workflow_runs")]
+    Runs,
+    Releases,
+    Workflows,
+}
+
+/// One on-demand page returned by `cmd_github_list_page`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitHubListPage {
+    pub section: GitHubListSection,
+    #[serde(default)]
+    pub pull_requests: Vec<PullRequestInfo>,
+    #[serde(default)]
+    pub issues: Vec<IssueInfo>,
+    #[serde(default)]
+    pub workflow_runs: Vec<WorkflowRunInfo>,
+    #[serde(default)]
+    pub releases: Vec<ReleaseInfo>,
+    #[serde(default)]
+    pub workflows: Vec<actions::WorkflowInfo>,
+    #[serde(default)]
+    pub total_count: Option<u64>,
+    pub has_more: bool,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
 }
 
 impl GitHubRunsReport {
@@ -222,6 +286,8 @@ impl GitHubRunsReport {
             repo: remote.map(|r| r.name.clone()).unwrap_or_default(),
             runs: Vec::new(),
             truncated: false,
+            total_count: None,
+            next_cursor: None,
             error: Some(error),
             went_red: Vec::new(),
         }
@@ -277,15 +343,17 @@ fn request_workflow_runs_report(repo_path: &str) -> GitHubRunsReport {
     if let Some(reason) = gh_unavailable_reason(&gh) {
         return GitHubRunsReport::unavailable(cli_present, Some(&remote), reason);
     }
-    match list_workflow_runs(&remote) {
-        Ok((runs, truncated)) => GitHubRunsReport {
+    match list_workflow_runs_page(&remote, None, RUN_DISPLAY_LIMIT) {
+        Ok(page) => GitHubRunsReport {
             available: true,
             checked: true,
             cli_present: true,
             owner: remote.owner.clone(),
             repo: remote.name.clone(),
-            runs,
-            truncated,
+            runs: page.items,
+            truncated: page.truncated,
+            total_count: page.total_count,
+            next_cursor: page.next_cursor,
             error: None,
             went_red: Vec::new(),
         },
@@ -909,27 +977,213 @@ struct GhIssue {
     author: Option<GhAuthor>,
 }
 
-fn list_issues(remote: &GitHubRepoRef) -> Result<(Vec<IssueInfo>, bool), CommandError> {
-    const DISPLAY_LIMIT: usize = 50;
-    let fetch_limit = (DISPLAY_LIMIT + 1).to_string();
-    let stdout = run_gh(
-        remote,
-        &[
-            "issue",
-            "list",
-            "--state",
-            "open",
-            "--limit",
-            &fetch_limit,
-            "--json",
-            "number,title,state,url,labels,updatedAt,author",
-        ],
-        Duration::from_secs(45),
-        None,
-    )?;
-    parse_issue_list(&stdout, DISPLAY_LIMIT).map_err(CommandError::from)
+/// Internal paginated result for one GitHub section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GitHubPage<T> {
+    items: Vec<T>,
+    truncated: bool,
+    total_count: Option<u64>,
+    next_cursor: Option<String>,
 }
 
+/// Validates an opaque GraphQL cursor string before passing it to `gh api graphql`.
+fn validate_graphql_cursor(cursor: Option<&str>) -> Result<Option<&str>, CommandError> {
+    let Some(trimmed) = cursor.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if trimmed.len() > 512 || trimmed.chars().any(|c| c.is_control()) {
+        return Err(CommandError::from("Invalid pagination cursor"));
+    }
+    Ok(Some(trimmed))
+}
+
+/// Argv of a paginated `gh api graphql` call pinned to this remote's host.
+/// `page_size` is clamped to `1..=100` and passed as a typed GraphQL Int (`-F first=N`).
+fn gh_graphql_page_args(
+    remote: &GitHubRepoRef,
+    query: &str,
+    page_size: usize,
+    cursor: Option<&str>,
+) -> Vec<String> {
+    let cap = page_size.clamp(1, 100);
+    let mut args: Vec<String> = vec!["api".to_string(), "graphql".to_string()];
+    for (key, value) in [
+        ("owner", remote.owner.as_str()),
+        ("name", remote.name.as_str()),
+        ("query", query),
+    ] {
+        args.push("-f".to_string());
+        args.push(format!("{key}={value}"));
+    }
+    args.push("-F".to_string());
+    args.push(format!("first={cap}"));
+    if let Some(after) = cursor {
+        args.push("-f".to_string());
+        args.push(format!("after={after}"));
+    }
+    args.extend(api_host_flags(remote));
+    args
+}
+
+fn run_gh_graphql_page(
+    remote: &GitHubRepoRef,
+    query: &str,
+    page_size: usize,
+    cursor: Option<&str>,
+) -> Result<Vec<u8>, CommandError> {
+    let cursor = validate_graphql_cursor(cursor)?;
+    let args = gh_graphql_page_args(remote, query, page_size, cursor);
+    let output = capture_gh_args(&args, Duration::from_secs(45))?;
+    if !output.success {
+        let err = crate::engine::process::byte_tail(&output.stderr, MAX_GH_ERROR_BYTES);
+        return Err(if err.is_empty() {
+            format!("gh api graphql exited {}", output.status_code).into()
+        } else {
+            bounded_error(err.trim().to_string()).into()
+        });
+    }
+    Ok(output.stdout)
+}
+
+#[derive(Debug, Deserialize)]
+struct GhGraphQlPageInfo {
+    #[serde(rename = "hasNextPage", default)]
+    has_next_page: bool,
+    #[serde(rename = "endCursor", default)]
+    end_cursor: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhGraphQlError {
+    #[serde(default)]
+    message: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(bound(deserialize = "T: Deserialize<'de>"))]
+struct GhGraphQlEnvelope<T> {
+    #[serde(default = "Option::default")]
+    data: Option<GhGraphQlRepoData<T>>,
+    #[serde(default)]
+    errors: Vec<GhGraphQlError>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(bound(deserialize = "T: Deserialize<'de>"))]
+struct GhGraphQlRepoData<T> {
+    #[serde(default = "Option::default")]
+    repository: Option<T>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(bound(deserialize = "T: Deserialize<'de>"))]
+struct GhGraphQlConnection<T> {
+    #[serde(rename = "totalCount", default)]
+    total_count: Option<u64>,
+    #[serde(rename = "pageInfo")]
+    page_info: GhGraphQlPageInfo,
+    #[serde(default = "Vec::new")]
+    nodes: Vec<Option<T>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhGraphQlLabelNodes {
+    #[serde(default)]
+    nodes: Vec<Option<GhLabel>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhGraphQlIssueNode {
+    number: u64,
+    title: String,
+    state: String,
+    url: String,
+    #[serde(default)]
+    labels: Option<GhGraphQlLabelNodes>,
+    #[serde(rename = "updatedAt", default)]
+    updated_at: String,
+    #[serde(default)]
+    author: Option<GhAuthor>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhGraphQlIssuesRepo {
+    issues: GhGraphQlConnection<GhGraphQlIssueNode>,
+}
+
+const GH_OPEN_ISSUES_GRAPHQL: &str = "\
+query WaylodeOpenIssues($owner: String!, $name: String!, $first: Int!, $after: String) { \
+  repository(owner: $owner, name: $name) { \
+    issues(states: [OPEN], first: $first, after: $after, orderBy: { field: CREATED_AT, direction: DESC }) { \
+      totalCount \
+      pageInfo { hasNextPage endCursor } \
+      nodes { number title state url updatedAt author { login } labels(first: 20) { nodes { name } } } \
+    } \
+  } \
+}";
+
+fn parse_issue_graphql_page(stdout: &[u8]) -> Result<GitHubPage<IssueInfo>, String> {
+    let env: GhGraphQlEnvelope<GhGraphQlIssuesRepo> = serde_json::from_slice(stdout)
+        .map_err(|error| format!("GitHub returned invalid issue GraphQL data: {error}"))?;
+    if !env.errors.is_empty() {
+        let joined: Vec<&str> = env.errors.iter().map(|e| e.message.as_str()).collect();
+        return Err(format!("GitHub GraphQL error: {}", joined.join("; ")));
+    }
+    let conn = env
+        .data
+        .and_then(|d| d.repository)
+        .map(|r| r.issues)
+        .ok_or_else(|| "GitHub repository not found or inaccessible".to_string())?;
+    let items = conn
+        .nodes
+        .into_iter()
+        .flatten()
+        .map(|issue| IssueInfo {
+            number: issue.number,
+            title: sanitize_gh_title(&issue.title),
+            state: issue.state,
+            url: issue.url,
+            labels: issue
+                .labels
+                .map(|l| l.nodes.into_iter().flatten().map(|x| x.name).collect())
+                .unwrap_or_default(),
+            updated_at: issue.updated_at,
+            author: issue.author.map(|author| author.login).unwrap_or_default(),
+        })
+        .collect();
+    let next_cursor = if conn.page_info.has_next_page {
+        conn.page_info
+            .end_cursor
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty())
+    } else {
+        None
+    };
+    Ok(GitHubPage {
+        items,
+        truncated: conn.page_info.has_next_page,
+        total_count: conn.total_count,
+        next_cursor,
+    })
+}
+
+fn list_issues_page(
+    remote: &GitHubRepoRef,
+    cursor: Option<&str>,
+    page_size: usize,
+) -> Result<GitHubPage<IssueInfo>, CommandError> {
+    let stdout = run_gh_graphql_page(remote, GH_OPEN_ISSUES_GRAPHQL, page_size, cursor)?;
+    parse_issue_graphql_page(&stdout).map_err(CommandError::from)
+}
+
+#[allow(dead_code)]
+fn list_issues(remote: &GitHubRepoRef) -> Result<(Vec<IssueInfo>, bool), CommandError> {
+    const DISPLAY_LIMIT: usize = 50;
+    let page = list_issues_page(remote, None, DISPLAY_LIMIT)?;
+    Ok((page.items, page.truncated))
+}
+
+#[allow(dead_code)]
 fn parse_issue_list(stdout: &[u8], display_limit: usize) -> Result<(Vec<IssueInfo>, bool), String> {
     let mut issues: Vec<GhIssue> = serde_json::from_slice(stdout)
         .map_err(|error| format!("GitHub returned invalid issue data: {error}"))?;
@@ -1125,33 +1379,211 @@ fn validate_outbox_idempotency_key(key: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Display cap for the open-PR list. One extra row is fetched so a capped
-/// result is flagged instead of silently looking complete.
+/// Display cap for the open-PR list.
 const PR_DISPLAY_LIMIT: usize = 50;
+/// Display cap for the open-issue list.
+const ISSUE_DISPLAY_LIMIT: usize = 50;
 
+#[derive(Debug, Deserialize)]
+struct GhGraphQlReviewNodes {
+    #[serde(default)]
+    nodes: Vec<Option<GhReview>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhGraphQlCheckContexts {
+    #[serde(default)]
+    nodes: Vec<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhGraphQlStatusRollup {
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    contexts: Option<GhGraphQlCheckContexts>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhGraphQlCommitInner {
+    #[serde(rename = "statusCheckRollup", default)]
+    status_check_rollup: Option<GhGraphQlStatusRollup>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhGraphQlCommitNode {
+    #[serde(default)]
+    commit: Option<GhGraphQlCommitInner>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhGraphQlCommits {
+    #[serde(default)]
+    nodes: Vec<Option<GhGraphQlCommitNode>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhGraphQlPullRequestNode {
+    number: u64,
+    title: String,
+    state: String,
+    #[serde(rename = "headRefName")]
+    head_ref_name: String,
+    #[serde(rename = "baseRefName")]
+    base_ref_name: String,
+    url: String,
+    #[serde(rename = "isDraft", default)]
+    is_draft: bool,
+    #[serde(rename = "isCrossRepository", default)]
+    is_cross_repository: bool,
+    #[serde(rename = "headRepositoryOwner", default)]
+    head_repository_owner: Option<GhOwner>,
+    #[serde(rename = "createdAt", default)]
+    created_at: Option<String>,
+    #[serde(rename = "updatedAt", default)]
+    updated_at: Option<String>,
+    #[serde(rename = "reviewDecision", default)]
+    review_decision: Option<String>,
+    #[serde(default)]
+    reviews: Option<GhGraphQlReviewNodes>,
+    #[serde(default)]
+    commits: Option<GhGraphQlCommits>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhGraphQlPrsRepo {
+    #[serde(rename = "pullRequests")]
+    pull_requests: GhGraphQlConnection<GhGraphQlPullRequestNode>,
+}
+
+const GH_OPEN_PRS_GRAPHQL: &str = "\
+query WaylodeOpenPullRequests($owner: String!, $name: String!, $first: Int!, $after: String) { \
+  repository(owner: $owner, name: $name) { \
+    pullRequests(states: [OPEN], first: $first, after: $after, orderBy: { field: CREATED_AT, direction: DESC }) { \
+      totalCount \
+      pageInfo { hasNextPage endCursor } \
+      nodes { \
+        number title state headRefName baseRefName url isDraft isCrossRepository \
+        headRepositoryOwner { login } createdAt updatedAt reviewDecision \
+        reviews(first: 20) { nodes { submittedAt state } } \
+        commits(last: 1) { nodes { commit { statusCheckRollup { state contexts(first: 20) { nodes { \
+          ... on CheckRun { conclusion status } \
+          ... on StatusContext { state } \
+        } } } } } } \
+      } \
+    } \
+  } \
+}";
+
+fn summarize_graphql_rollup(commits: Option<&GhGraphQlCommits>) -> String {
+    let Some(rollup) = commits
+        .and_then(|c| c.nodes.last())
+        .and_then(|n| n.as_ref())
+        .and_then(|n| n.commit.as_ref())
+        .and_then(|c| c.status_check_rollup.as_ref())
+    else {
+        return "none".into();
+    };
+    let rollup_state = rollup.state.as_deref().unwrap_or("").to_ascii_uppercase();
+    if check_state_is_failure(&rollup_state) {
+        return "failure".into();
+    }
+    if check_state_is_pending(&rollup_state) {
+        return "pending".into();
+    }
+    if rollup_state == "SUCCESS" {
+        return "success".into();
+    }
+    if let Some(contexts) = rollup.contexts.as_ref() {
+        let non_empty: Vec<serde_json::Value> = contexts
+            .nodes
+            .iter()
+            .filter(|v| !v.is_null())
+            .cloned()
+            .collect();
+        if !non_empty.is_empty() {
+            return summarize_checks(&Some(serde_json::Value::Array(non_empty)));
+        }
+    }
+    if rollup_state.is_empty() {
+        "none".into()
+    } else {
+        "unknown".into()
+    }
+}
+
+fn parse_pr_graphql_page(stdout: &[u8]) -> Result<GitHubPage<PullRequestInfo>, String> {
+    let env: GhGraphQlEnvelope<GhGraphQlPrsRepo> = serde_json::from_slice(stdout)
+        .map_err(|e| format!("could not parse gh pull-request GraphQL output: {e}"))?;
+    if !env.errors.is_empty() {
+        let joined: Vec<&str> = env.errors.iter().map(|e| e.message.as_str()).collect();
+        return Err(format!("GitHub GraphQL error: {}", joined.join("; ")));
+    }
+    let conn = env
+        .data
+        .and_then(|d| d.repository)
+        .map(|r| r.pull_requests)
+        .ok_or_else(|| "GitHub repository not found or inaccessible".to_string())?;
+    let items = conn
+        .nodes
+        .into_iter()
+        .flatten()
+        .map(|pr| {
+            let reviews = pr
+                .reviews
+                .map(|r| r.nodes.into_iter().flatten().collect::<Vec<_>>());
+            PullRequestInfo {
+                number: pr.number,
+                title: sanitize_gh_title(&pr.title),
+                state: pr.state,
+                head_ref: pr.head_ref_name,
+                base_ref: pr.base_ref_name,
+                url: pr.url,
+                is_draft: pr.is_draft,
+                ci_status: summarize_graphql_rollup(pr.commits.as_ref()),
+                first_review_at: earliest_review(&reviews),
+                created_at: pr.created_at.unwrap_or_default(),
+                updated_at: pr.updated_at.unwrap_or_default(),
+                review_decision: pr.review_decision.unwrap_or_default(),
+                is_cross_repository: pr.is_cross_repository,
+                head_owner: pr
+                    .head_repository_owner
+                    .map(|o| o.login)
+                    .unwrap_or_default(),
+            }
+        })
+        .collect();
+    let next_cursor = if conn.page_info.has_next_page {
+        conn.page_info
+            .end_cursor
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty())
+    } else {
+        None
+    };
+    Ok(GitHubPage {
+        items,
+        truncated: conn.page_info.has_next_page,
+        total_count: conn.total_count,
+        next_cursor,
+    })
+}
+
+fn list_pull_requests_page(
+    remote: &GitHubRepoRef,
+    cursor: Option<&str>,
+    page_size: usize,
+) -> Result<GitHubPage<PullRequestInfo>, CommandError> {
+    let stdout = run_gh_graphql_page(remote, GH_OPEN_PRS_GRAPHQL, page_size, cursor)?;
+    parse_pr_graphql_page(&stdout).map_err(CommandError::from)
+}
+
+#[allow(dead_code)]
 fn list_pull_requests(
     remote: &GitHubRepoRef,
 ) -> Result<(Vec<PullRequestInfo>, bool), CommandError> {
-    let fetch_limit = (PR_DISPLAY_LIMIT + 1).to_string();
-    let stdout = run_gh(
-        remote,
-        &[
-            "pr",
-            "list",
-            "--state",
-            "open",
-            "--limit",
-            &fetch_limit,
-            "--json",
-            // Every name here is verified against `gh pr list --json` with no
-            // arguments, which prints the valid set. A field gh does not know
-            // fails the WHOLE listing, not just that column.
-            "number,title,state,headRefName,baseRefName,url,isDraft,statusCheckRollup,createdAt,updatedAt,reviewDecision,reviews,isCrossRepository,headRepositoryOwner",
-        ],
-        Duration::from_secs(45),
-        None,
-    )?;
-    parse_pr_list(&stdout, PR_DISPLAY_LIMIT).map_err(CommandError::from)
+    let page = list_pull_requests_page(remote, None, PR_DISPLAY_LIMIT)?;
+    Ok((page.items, page.truncated))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1185,26 +1617,172 @@ struct GhWorkflowRun {
 /// capping is reported, matching every other section's convention.
 const RUN_DISPLAY_LIMIT: usize = 20;
 
+#[derive(Debug, Deserialize)]
+struct GhWorkflowRunRest {
+    id: u64,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    conclusion: Option<String>,
+    #[serde(default)]
+    head_branch: Option<String>,
+    #[serde(default)]
+    html_url: String,
+    #[serde(default)]
+    created_at: Option<String>,
+    #[serde(default)]
+    display_title: Option<String>,
+    #[serde(default)]
+    run_started_at: Option<String>,
+    #[serde(default)]
+    updated_at: Option<String>,
+    #[serde(default)]
+    head_sha: Option<String>,
+    #[serde(default)]
+    event: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhWorkflowRunsRestResponse {
+    #[serde(default)]
+    total_count: Option<u64>,
+    #[serde(default)]
+    workflow_runs: Vec<GhWorkflowRunRest>,
+}
+
+fn is_valid_iso8601_utc_timestamp(ts: &str) -> bool {
+    let bytes = ts.as_bytes();
+    if bytes.len() != 20 {
+        return false;
+    }
+    bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[10] == b'T'
+        && bytes[13] == b':'
+        && bytes[16] == b':'
+        && bytes[19] == b'Z'
+        && [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18]
+            .into_iter()
+            .all(|idx| bytes[idx].is_ascii_digit())
+}
+
+fn parse_workflow_runs_cursor(cursor: Option<&str>) -> Result<(u32, Option<String>), CommandError> {
+    let Some(raw) = cursor.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok((1, None));
+    };
+    if let Some((page_part, ts_part)) = raw.split_once('|') {
+        let page = actions::parse_rest_page_cursor(Some(page_part))?;
+        if !is_valid_iso8601_utc_timestamp(ts_part) {
+            return Err(CommandError::from(
+                "Invalid workflow runs cursor: expected ISO-8601 UTC timestamp.",
+            ));
+        }
+        return Ok((page, Some(ts_part.to_string())));
+    }
+    let page = actions::parse_rest_page_cursor(Some(raw))?;
+    Ok((page, None))
+}
+
+fn parse_workflow_runs_rest_page(
+    stdout: &[u8],
+    page: u32,
+    page_size: usize,
+    created_before: Option<&str>,
+) -> Result<GitHubPage<WorkflowRunInfo>, String> {
+    let parsed: GhWorkflowRunsRestResponse = serde_json::from_slice(stdout)
+        .map_err(|e| format!("could not parse gh workflow-run REST output: {e}"))?;
+    let items: Vec<WorkflowRunInfo> = parsed
+        .workflow_runs
+        .into_iter()
+        .map(|run| {
+            let status = run.status.unwrap_or_default();
+            let conclusion = run.conclusion.unwrap_or_default();
+            WorkflowRunInfo {
+                id: run.id,
+                name: run.name.unwrap_or_default(),
+                title: run.display_title.unwrap_or_default(),
+                outcome: outcome::classify(&status, &conclusion),
+                status,
+                conclusion,
+                head_branch: run.head_branch.unwrap_or_default(),
+                url: run.html_url,
+                created_at: run.created_at.unwrap_or_default(),
+                started_at: run.run_started_at.unwrap_or_default(),
+                updated_at: run.updated_at.unwrap_or_default(),
+                head_sha: run.head_sha.unwrap_or_default(),
+                event: run.event.unwrap_or_default(),
+            }
+        })
+        .collect();
+    let loaded_so_far = u64::from(page.saturating_sub(1))
+        .saturating_mul(page_size as u64)
+        .saturating_add(items.len() as u64);
+    let truncated = match parsed.total_count {
+        Some(total) => !items.is_empty() && loaded_so_far < total,
+        None => items.len() >= page_size,
+    };
+    let bound = created_before
+        .filter(|ts| is_valid_iso8601_utc_timestamp(ts))
+        .map(str::to_string)
+        .or_else(|| {
+            items
+                .iter()
+                .map(|run| run.created_at.as_str())
+                .filter(|ts| is_valid_iso8601_utc_timestamp(ts))
+                .max()
+                .map(str::to_string)
+        });
+    let next_cursor = truncated.then(|| match bound {
+        Some(ts) => format!("{}|{ts}", page.saturating_add(1)),
+        None => page.saturating_add(1).to_string(),
+    });
+    Ok(GitHubPage {
+        items,
+        truncated,
+        total_count: parsed.total_count,
+        next_cursor,
+    })
+}
+
+fn list_workflow_runs_page(
+    remote: &GitHubRepoRef,
+    cursor: Option<&str>,
+    page_size: usize,
+) -> Result<GitHubPage<WorkflowRunInfo>, CommandError> {
+    let (page, created_before) = parse_workflow_runs_cursor(cursor)?;
+    let cap = page_size.clamp(1, 100);
+    let mut endpoint = format!(
+        "repos/{}/{}/actions/runs?per_page={cap}&page={page}",
+        remote.owner, remote.name
+    );
+    if let Some(ref ts) = created_before {
+        endpoint.push_str("&created=%3C%3D");
+        endpoint.push_str(ts);
+    }
+    let output = capture_gh_api(remote, &endpoint, Duration::from_secs(45))?;
+    if !output.success {
+        let err = crate::engine::process::byte_tail(&output.stderr, MAX_GH_ERROR_BYTES);
+        return Err(if err.is_empty() {
+            format!("gh api exited {}", output.status_code).into()
+        } else {
+            bounded_error(err.trim().to_string()).into()
+        });
+    }
+    parse_workflow_runs_rest_page(&output.stdout, page, cap, created_before.as_deref())
+        .map_err(CommandError::from)
+}
+
+#[allow(dead_code)]
 fn list_workflow_runs(
     remote: &GitHubRepoRef,
 ) -> Result<(Vec<WorkflowRunInfo>, bool), CommandError> {
-    let fetch_limit = (RUN_DISPLAY_LIMIT + 1).to_string();
-    let stdout = run_gh(
-        remote,
-        &[
-            "run",
-            "list",
-            "--limit",
-            &fetch_limit,
-            "--json",
-            "databaseId,name,status,conclusion,headBranch,url,createdAt,displayTitle,startedAt,updatedAt,headSha,event",
-        ],
-        Duration::from_secs(45),
-        None,
-    )?;
-    parse_workflow_runs(&stdout, RUN_DISPLAY_LIMIT).map_err(CommandError::from)
+    let page = list_workflow_runs_page(remote, None, RUN_DISPLAY_LIMIT)?;
+    Ok((page.items, page.truncated))
 }
 
+#[allow(dead_code)]
 fn parse_pr_list(
     stdout: &[u8],
     display_limit: usize,
@@ -1238,6 +1816,7 @@ fn parse_pr_list(
     Ok((prs, truncated))
 }
 
+#[allow(dead_code)]
 fn parse_workflow_runs(
     stdout: &[u8],
     display_limit: usize,
@@ -1298,6 +1877,7 @@ const RELEASE_DISPLAY_LIMIT: usize = 50;
 /// fields, so asking for it fails the whole listing ("Unknown JSON field"),
 /// which used to degrade every release panel into an error. Release URLs are
 /// rebuilt from tag names by [`parse_release_list`] instead.
+#[cfg(test)]
 fn release_list_leading_args(fetch_limit: &str) -> Vec<String> {
     [
         "release",
@@ -1312,13 +1892,166 @@ fn release_list_leading_args(fetch_limit: &str) -> Vec<String> {
     .collect()
 }
 
+#[derive(Debug, Deserialize)]
+struct GhGraphQlReleasesRepo {
+    releases: GhGraphQlConnection<GhRelease>,
+}
+
+const GH_RELEASES_GRAPHQL: &str = "\
+query WaylodeReleases($owner: String!, $name: String!, $first: Int!, $after: String) { \
+  repository(owner: $owner, name: $name) { \
+    releases(first: $first, after: $after, orderBy: { field: CREATED_AT, direction: DESC }) { \
+      totalCount \
+      pageInfo { hasNextPage endCursor } \
+      nodes { tagName name isDraft isPrerelease isLatest publishedAt createdAt url } \
+    } \
+  } \
+}";
+
+fn map_gh_release(rel: GhRelease, base_html_url: &str) -> ReleaseInfo {
+    let url = if let Some(u) = rel.url.filter(|s| !s.trim().is_empty()) {
+        u
+    } else if !rel.tag_name.trim().is_empty() {
+        format!(
+            "{}/releases/tag/{}",
+            base_html_url,
+            percent_encode_tag(rel.tag_name.trim())
+        )
+    } else {
+        format!("{}/releases", base_html_url)
+    };
+    ReleaseInfo {
+        tag_name: rel.tag_name,
+        name: rel.name,
+        is_draft: rel.is_draft,
+        is_prerelease: rel.is_prerelease,
+        is_latest: rel.is_latest,
+        published_at: rel.published_at.unwrap_or_default(),
+        created_at: rel.created_at.unwrap_or_default(),
+        url,
+    }
+}
+
+fn parse_release_graphql_page(
+    stdout: &[u8],
+    base_html_url: &str,
+) -> Result<GitHubPage<ReleaseInfo>, String> {
+    let env: GhGraphQlEnvelope<GhGraphQlReleasesRepo> = serde_json::from_slice(stdout)
+        .map_err(|error| format!("GitHub returned invalid release GraphQL data: {error}"))?;
+    if !env.errors.is_empty() {
+        let joined: Vec<&str> = env.errors.iter().map(|e| e.message.as_str()).collect();
+        return Err(format!("GitHub GraphQL error: {}", joined.join("; ")));
+    }
+    let conn = env
+        .data
+        .and_then(|d| d.repository)
+        .map(|r| r.releases)
+        .ok_or_else(|| "GitHub repository not found or inaccessible".to_string())?;
+    let items = conn
+        .nodes
+        .into_iter()
+        .flatten()
+        .map(|rel| map_gh_release(rel, base_html_url))
+        .collect();
+    let next_cursor = if conn.page_info.has_next_page {
+        conn.page_info
+            .end_cursor
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty())
+    } else {
+        None
+    };
+    Ok(GitHubPage {
+        items,
+        truncated: conn.page_info.has_next_page,
+        total_count: conn.total_count,
+        next_cursor,
+    })
+}
+
+fn list_releases_page(
+    remote: &GitHubRepoRef,
+    cursor: Option<&str>,
+    page_size: usize,
+) -> Result<GitHubPage<ReleaseInfo>, CommandError> {
+    let stdout = run_gh_graphql_page(remote, GH_RELEASES_GRAPHQL, page_size, cursor)?;
+    parse_release_graphql_page(&stdout, &remote.html_url()).map_err(CommandError::from)
+}
+
+/// Fetches a single paginated slice of a GitHub Remote pane section on demand.
+/// `page_size` is clamped to `1..=100` to bound latency and memory.
+pub fn load_github_list_page(
+    repo_path: &str,
+    section: GitHubListSection,
+    cursor: Option<&str>,
+    page_size: Option<usize>,
+) -> Result<GitHubListPage, CommandError> {
+    let gh = probe_gh_cli();
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| CommandError::from("No GitHub remote configured"))?;
+    if let Some(reason) = gh_unavailable_reason(&gh) {
+        return Err(CommandError::from(reason));
+    }
+    let default_size = match section {
+        GitHubListSection::Runs => RUN_DISPLAY_LIMIT,
+        _ => PR_DISPLAY_LIMIT,
+    };
+    let cap = page_size.unwrap_or(default_size).clamp(1, 100);
+    let mut page = GitHubListPage {
+        section,
+        pull_requests: Vec::new(),
+        issues: Vec::new(),
+        workflow_runs: Vec::new(),
+        releases: Vec::new(),
+        workflows: Vec::new(),
+        total_count: None,
+        has_more: false,
+        next_cursor: None,
+    };
+    match section {
+        GitHubListSection::Prs => {
+            let p = list_pull_requests_page(&remote, cursor, cap)?;
+            page.pull_requests = p.items;
+            page.total_count = p.total_count;
+            page.has_more = p.truncated;
+            page.next_cursor = p.next_cursor;
+        }
+        GitHubListSection::Issues => {
+            let p = list_issues_page(&remote, cursor, cap)?;
+            page.issues = p.items;
+            page.total_count = p.total_count;
+            page.has_more = p.truncated;
+            page.next_cursor = p.next_cursor;
+        }
+        GitHubListSection::Runs => {
+            let p = list_workflow_runs_page(&remote, cursor, cap)?;
+            page.workflow_runs = p.items;
+            page.total_count = p.total_count;
+            page.has_more = p.truncated;
+            page.next_cursor = p.next_cursor;
+        }
+        GitHubListSection::Releases => {
+            let p = list_releases_page(&remote, cursor, cap)?;
+            page.releases = p.items;
+            page.total_count = p.total_count;
+            page.has_more = p.truncated;
+            page.next_cursor = p.next_cursor;
+        }
+        GitHubListSection::Workflows => {
+            let p = actions::list_workflows_page(&remote, cursor, cap)?;
+            page.workflows = p.items;
+            page.total_count = p.total_count;
+            page.has_more = p.has_more;
+            page.next_cursor = p.next_cursor;
+        }
+    }
+    Ok(page)
+}
+
+#[allow(dead_code)]
 fn list_releases(remote: &GitHubRepoRef) -> Result<(Vec<ReleaseInfo>, bool), CommandError> {
-    let fetch_limit = (RELEASE_DISPLAY_LIMIT + 1).to_string();
-    let leading = release_list_leading_args(&fetch_limit);
-    let refs: Vec<&str> = leading.iter().map(String::as_str).collect();
-    let stdout = run_gh(remote, &refs, Duration::from_secs(45), None)?;
-    parse_release_list(&stdout, &remote.html_url(), RELEASE_DISPLAY_LIMIT)
-        .map_err(CommandError::from)
+    let page = list_releases_page(remote, None, RELEASE_DISPLAY_LIMIT)?;
+    Ok((page.items, page.truncated))
 }
 
 /// Percent-encodes every byte outside a URL-safe tag vocabulary so a
@@ -1342,6 +2075,7 @@ pub(crate) fn percent_encode_tag(tag: &str) -> String {
     out
 }
 
+#[allow(dead_code)]
 fn parse_release_list(
     stdout: &[u8],
     base_html_url: &str,
@@ -3181,15 +3915,23 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
                 html_url: String::new(),
                 pull_requests: Vec::new(),
                 prs_truncated: false,
+                prs_total: None,
+                prs_next_cursor: None,
                 prs_error: None,
                 issues: Vec::new(),
                 issues_truncated: false,
+                issues_total: None,
+                issues_next_cursor: None,
                 runs_error: None,
                 issues_error: None,
                 workflow_runs: Vec::new(),
                 runs_truncated: false,
+                runs_total: None,
+                runs_next_cursor: None,
                 releases: Vec::new(),
                 releases_truncated: false,
+                releases_total: None,
+                releases_next_cursor: None,
                 releases_error: None,
                 error: Some("No GitHub remote configured".into()),
                 warnings: Vec::new(),
@@ -3205,15 +3947,23 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
                 html_url: String::new(),
                 pull_requests: Vec::new(),
                 prs_truncated: false,
+                prs_total: None,
+                prs_next_cursor: None,
                 prs_error: None,
                 issues: Vec::new(),
                 issues_truncated: false,
+                issues_total: None,
+                issues_next_cursor: None,
                 runs_error: None,
                 issues_error: None,
                 workflow_runs: Vec::new(),
                 runs_truncated: false,
+                runs_total: None,
+                runs_next_cursor: None,
                 releases: Vec::new(),
                 releases_truncated: false,
+                releases_total: None,
+                releases_next_cursor: None,
                 releases_error: None,
                 error: Some(e.into_message()),
                 warnings: Vec::new(),
@@ -3231,45 +3981,42 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
             html_url: remote.html_url(),
             pull_requests: Vec::new(),
             prs_truncated: false,
+            prs_total: None,
+            prs_next_cursor: None,
             prs_error: None,
             issues: Vec::new(),
             issues_truncated: false,
+            issues_total: None,
+            issues_next_cursor: None,
             runs_error: None,
             issues_error: None,
             workflow_runs: Vec::new(),
             runs_truncated: false,
+            runs_total: None,
+            runs_next_cursor: None,
             releases: Vec::new(),
             releases_truncated: false,
+            releases_total: None,
+            releases_next_cursor: None,
             releases_error: None,
             error: Some(reason),
             warnings: Vec::new(),
         };
     }
 
-    let (
-        (issues, issues_truncated, issues_error),
-        (releases, releases_truncated, releases_error),
-        pr_outcome,
-        run_outcome,
-    ) = std::thread::scope(|s| {
-        let issues_handle = s.spawn(|| match list_issues(&remote) {
-            Ok((issues, truncated)) => (issues, truncated, None),
-            Err(error) => (Vec::new(), false, Some(error)),
-        });
-        let releases_handle = s.spawn(|| match list_releases(&remote) {
-            Ok((releases, truncated)) => (releases, truncated, None),
-            Err(error) => (Vec::new(), false, Some(error)),
-        });
-        let pr_handle = s.spawn(|| list_pull_requests(&remote));
-        let runs_handle = s.spawn(|| list_workflow_runs(&remote));
+    let (issue_outcome, release_outcome, pr_outcome, run_outcome) = std::thread::scope(|s| {
+        let issues_handle = s.spawn(|| list_issues_page(&remote, None, ISSUE_DISPLAY_LIMIT));
+        let releases_handle = s.spawn(|| list_releases_page(&remote, None, RELEASE_DISPLAY_LIMIT));
+        let pr_handle = s.spawn(|| list_pull_requests_page(&remote, None, PR_DISPLAY_LIMIT));
+        let runs_handle = s.spawn(|| list_workflow_runs_page(&remote, None, RUN_DISPLAY_LIMIT));
 
         (
             issues_handle
                 .join()
-                .unwrap_or_else(|_| (Vec::new(), false, Some("thread panic".into()))),
+                .unwrap_or_else(|_| Err("thread panic".into())),
             releases_handle
                 .join()
-                .unwrap_or_else(|_| (Vec::new(), false, Some("thread panic".into()))),
+                .unwrap_or_else(|_| Err("thread panic".into())),
             pr_handle
                 .join()
                 .unwrap_or_else(|_| Err("thread panic".into())),
@@ -3281,36 +4028,49 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
 
     assemble_github_context(
         remote,
-        (issues, issues_truncated, issues_error),
-        (releases, releases_truncated, releases_error),
+        issue_outcome,
+        release_outcome,
         pr_outcome,
         run_outcome,
     )
 }
 
+#[allow(dead_code)]
 type ListingOutcome<T> = Result<(Vec<T>, bool), CommandError>;
+type PageOutcome<T> = Result<GitHubPage<T>, CommandError>;
 
 /// Folds the four section listings into one context. Pure, so the degradation
 /// rules are testable without spawning `gh`.
 fn assemble_github_context(
     remote: GitHubRepoRef,
-    (issues, issues_truncated, issues_error): (Vec<IssueInfo>, bool, Option<CommandError>),
-    (releases, releases_truncated, releases_error): (Vec<ReleaseInfo>, bool, Option<CommandError>),
-    pr_outcome: ListingOutcome<PullRequestInfo>,
-    run_outcome: ListingOutcome<WorkflowRunInfo>,
+    issue_outcome: PageOutcome<IssueInfo>,
+    release_outcome: PageOutcome<ReleaseInfo>,
+    pr_outcome: PageOutcome<PullRequestInfo>,
+    run_outcome: PageOutcome<WorkflowRunInfo>,
 ) -> GitHubContext {
     let html_url = remote.html_url();
     // Degrade each section independently: a fetch/parse failure keeps the
     // repository facts and carries its reason in both the structured field
     // and `warnings`, never masquerading as an empty-but-complete list.
-    let (pull_requests, prs_truncated, pr_error) = match pr_outcome {
-        Ok((prs, truncated)) => (prs, truncated, None),
-        Err(e) => (Vec::new(), false, Some(e)),
+    let (issues, issues_truncated, issues_total, issues_next_cursor, issues_error) =
+        match issue_outcome {
+            Ok(p) => (p.items, p.truncated, p.total_count, p.next_cursor, None),
+            Err(e) => (Vec::new(), false, None, None, Some(e)),
+        };
+    let (releases, releases_truncated, releases_total, releases_next_cursor, releases_error) =
+        match release_outcome {
+            Ok(p) => (p.items, p.truncated, p.total_count, p.next_cursor, None),
+            Err(e) => (Vec::new(), false, None, None, Some(e)),
+        };
+    let (pull_requests, prs_truncated, prs_total, prs_next_cursor, pr_error) = match pr_outcome {
+        Ok(p) => (p.items, p.truncated, p.total_count, p.next_cursor, None),
+        Err(e) => (Vec::new(), false, None, None, Some(e)),
     };
-    let (workflow_runs, runs_truncated, runs_error) = match run_outcome {
-        Ok((runs, truncated)) => (runs, truncated, None),
-        Err(e) => (Vec::new(), false, Some(e)),
-    };
+    let (workflow_runs, runs_truncated, runs_total, runs_next_cursor, runs_error) =
+        match run_outcome {
+            Ok(p) => (p.items, p.truncated, p.total_count, p.next_cursor, None),
+            Err(e) => (Vec::new(), false, None, None, Some(e)),
+        };
 
     // When every listing failed together — the classic expired-token or
     // rate-limit signature — "four empty sections plus warnings" would
@@ -3371,15 +4131,23 @@ fn assemble_github_context(
         html_url,
         pull_requests,
         prs_truncated,
+        prs_total,
+        prs_next_cursor,
         prs_error: pr_error.map(CommandError::into_message),
         issues,
         issues_truncated,
+        issues_total,
+        issues_next_cursor,
         issues_error: issues_error.map(CommandError::into_message),
         workflow_runs,
         runs_error: runs_error.map(CommandError::into_message),
         runs_truncated,
+        runs_total,
+        runs_next_cursor,
         releases,
         releases_truncated,
+        releases_total,
+        releases_next_cursor,
         releases_error: releases_error.map(CommandError::into_message),
         error: error.map(CommandError::into_message),
         warnings,
@@ -3499,13 +4267,269 @@ mod tests {
         pr_outcome: ListingOutcome<PullRequestInfo>,
         issues_error: Option<CommandError>,
     ) -> GitHubContext {
+        let issue_page = match issues_error {
+            Some(err) => Err(err),
+            None => Ok(GitHubPage {
+                items: Vec::new(),
+                truncated: false,
+                total_count: None,
+                next_cursor: None,
+            }),
+        };
+        let pr_page = pr_outcome.map(|(items, truncated)| GitHubPage {
+            items,
+            truncated,
+            total_count: None,
+            next_cursor: None,
+        });
         assemble_github_context(
             assembly_remote(),
-            (Vec::new(), false, issues_error),
-            (Vec::new(), false, None),
-            pr_outcome,
-            Ok((Vec::new(), false)),
+            issue_page,
+            Ok(GitHubPage {
+                items: Vec::new(),
+                truncated: false,
+                total_count: None,
+                next_cursor: None,
+            }),
+            pr_page,
+            Ok(GitHubPage {
+                items: Vec::new(),
+                truncated: false,
+                total_count: None,
+                next_cursor: None,
+            }),
         )
+    }
+
+    #[test]
+    fn graphql_pr_issue_release_and_rest_run_pages_parse_totals_and_cursors() {
+        let pr_json = serde_json::json!({
+            "data": {
+                "repository": {
+                    "pullRequests": {
+                        "totalCount": 128,
+                        "pageInfo": { "hasNextPage": true, "endCursor": "Y3Vyc29yOjUw" },
+                        "nodes": [{
+                            "number": 99,
+                            "title": "Add pagination",
+                            "state": "OPEN",
+                            "headRefName": "feat/paging",
+                            "baseRefName": "main",
+                            "url": "https://github.com/acme/alpha/pull/99",
+                            "isDraft": false,
+                            "isCrossRepository": false,
+                            "headRepositoryOwner": { "login": "acme" },
+                            "createdAt": "2026-12-01T00:00:00Z",
+                            "updatedAt": "2026-12-02T00:00:00Z",
+                            "reviewDecision": "APPROVED",
+                            "reviews": { "nodes": [{ "submittedAt": "2026-12-01T05:00:00Z", "state": "APPROVED" }] },
+                            "commits": { "nodes": [{ "commit": { "statusCheckRollup": { "state": "SUCCESS", "contexts": { "nodes": [{ "conclusion": "SUCCESS", "status": "COMPLETED" }] } } } }] }
+                        }]
+                    }
+                }
+            }
+        });
+        let pr_page = parse_pr_graphql_page(&serde_json::to_vec(&pr_json).unwrap()).unwrap();
+        assert_eq!(pr_page.total_count, Some(128));
+        assert!(pr_page.truncated);
+        assert_eq!(pr_page.next_cursor.as_deref(), Some("Y3Vyc29yOjUw"));
+        assert_eq!(pr_page.items.len(), 1);
+        assert_eq!(pr_page.items[0].ci_status, "success");
+        assert_eq!(pr_page.items[0].first_review_at, "2026-12-01T05:00:00Z");
+
+        let issue_json = serde_json::json!({
+            "data": {
+                "repository": {
+                    "issues": {
+                        "totalCount": 64,
+                        "pageInfo": { "hasNextPage": false, "endCursor": "end" },
+                        "nodes": [{
+                            "number": 12,
+                            "title": "Bug",
+                            "state": "OPEN",
+                            "url": "https://github.com/acme/alpha/issues/12",
+                            "updatedAt": "2026-12-02T00:00:00Z",
+                            "author": { "login": "ada" },
+                            "labels": { "nodes": [{ "name": "bug" }] }
+                        }]
+                    }
+                }
+            }
+        });
+        let issue_page =
+            parse_issue_graphql_page(&serde_json::to_vec(&issue_json).unwrap()).unwrap();
+        assert_eq!(issue_page.total_count, Some(64));
+        assert!(!issue_page.truncated);
+        assert_eq!(issue_page.next_cursor, None);
+        assert_eq!(issue_page.items[0].labels, vec!["bug"]);
+
+        let rel_json = serde_json::json!({
+            "data": {
+                "repository": {
+                    "releases": {
+                        "totalCount": 73,
+                        "pageInfo": { "hasNextPage": true, "endCursor": "rel-cursor" },
+                        "nodes": [{
+                            "tagName": "v2.0.0",
+                            "name": "v2.0.0",
+                            "isDraft": false,
+                            "isPrerelease": false,
+                            "isLatest": true,
+                            "publishedAt": "2026-12-01T00:00:00Z",
+                            "createdAt": "2026-12-01T00:00:00Z",
+                            "url": ""
+                        }]
+                    }
+                }
+            }
+        });
+        let rel_page = parse_release_graphql_page(
+            &serde_json::to_vec(&rel_json).unwrap(),
+            "https://github.com/acme/alpha",
+        )
+        .unwrap();
+        assert_eq!(rel_page.total_count, Some(73));
+        assert!(rel_page.truncated);
+        assert_eq!(rel_page.next_cursor.as_deref(), Some("rel-cursor"));
+        assert_eq!(
+            rel_page.items[0].url,
+            "https://github.com/acme/alpha/releases/tag/v2.0.0"
+        );
+
+        let run_json = serde_json::json!({
+            "total_count": 45,
+            "workflow_runs": [{
+                "id": 777,
+                "name": "CI",
+                "display_title": "Run CI",
+                "status": "completed",
+                "conclusion": "success",
+                "head_branch": "main",
+                "html_url": "https://github.com/acme/alpha/actions/runs/777",
+                "created_at": "2026-12-01T00:00:00Z",
+                "run_started_at": "2026-12-01T00:00:10Z",
+                "updated_at": "2026-12-01T00:02:00Z",
+                "head_sha": "abc123",
+                "event": "push"
+            }]
+        });
+        let run_page =
+            parse_workflow_runs_rest_page(&serde_json::to_vec(&run_json).unwrap(), 1, 20, None)
+                .unwrap();
+        assert_eq!(run_page.total_count, Some(45));
+        assert!(run_page.truncated);
+        assert_eq!(
+            run_page.next_cursor.as_deref(),
+            Some("2|2026-12-01T00:00:00Z")
+        );
+        assert_eq!(run_page.items[0].id, 777);
+        assert_eq!(run_page.items[0].started_at, "2026-12-01T00:00:10Z");
+    }
+
+    #[test]
+    fn github_list_section_deserializes_frontend_and_canonical_names() {
+        assert_eq!(
+            serde_json::from_str::<GitHubListSection>("\"prs\"").unwrap(),
+            GitHubListSection::Prs
+        );
+        assert_eq!(
+            serde_json::from_str::<GitHubListSection>("\"pull_requests\"").unwrap(),
+            GitHubListSection::Prs
+        );
+        assert_eq!(
+            serde_json::from_str::<GitHubListSection>("\"runs\"").unwrap(),
+            GitHubListSection::Runs
+        );
+        assert_eq!(
+            serde_json::from_str::<GitHubListSection>("\"workflow_runs\"").unwrap(),
+            GitHubListSection::Runs
+        );
+        assert_eq!(
+            serde_json::to_string(&GitHubListSection::Prs).unwrap(),
+            "\"prs\""
+        );
+        assert_eq!(
+            serde_json::to_string(&GitHubListSection::Runs).unwrap(),
+            "\"runs\""
+        );
+    }
+
+    #[test]
+    fn graphql_rollup_state_failure_overrides_truncated_green_contexts() {
+        let pr_json = serde_json::json!({
+            "data": {
+                "repository": {
+                    "pullRequests": {
+                        "totalCount": 1,
+                        "pageInfo": { "hasNextPage": false, "endCursor": null },
+                        "nodes": [{
+                            "number": 99,
+                            "title": "Many checks PR",
+                            "state": "OPEN",
+                            "headRefName": "feat/checks",
+                            "baseRefName": "main",
+                            "url": "https://github.com/acme/alpha/pull/99",
+                            "isDraft": false,
+                            "isCrossRepository": false,
+                            "createdAt": "2026-12-01T00:00:00Z",
+                            "updatedAt": "2026-12-01T01:00:00Z",
+                            "commits": {
+                                "nodes": [{
+                                    "commit": {
+                                        "statusCheckRollup": {
+                                            "state": "FAILURE",
+                                            "contexts": {
+                                                "nodes": [
+                                                    { "conclusion": "SUCCESS", "status": "COMPLETED" }
+                                                ]
+                                            }
+                                        }
+                                    }
+                                }]
+                            }
+                        }]
+                    }
+                }
+            }
+        });
+        let page = parse_pr_graphql_page(&serde_json::to_vec(&pr_json).unwrap()).unwrap();
+        assert_eq!(page.items[0].ci_status, "failure");
+    }
+
+    #[test]
+    fn workflow_runs_cursor_validates_timestamp_and_rejects_malformed() {
+        assert_eq!(parse_workflow_runs_cursor(None).unwrap(), (1, None));
+        assert_eq!(parse_workflow_runs_cursor(Some("3")).unwrap(), (3, None));
+        assert_eq!(
+            parse_workflow_runs_cursor(Some("2|2026-12-01T00:00:00Z")).unwrap(),
+            (2, Some("2026-12-01T00:00:00Z".to_string()))
+        );
+        assert!(parse_workflow_runs_cursor(Some("2|not-a-timestamp")).is_err());
+        assert!(parse_workflow_runs_cursor(Some("2|2026-12-01T00:00:00Z&evil=1")).is_err());
+        assert!(parse_workflow_runs_cursor(Some("0|2026-12-01T00:00:00Z")).is_err());
+    }
+
+    #[test]
+    fn graphql_cursor_validation_and_page_size_clamping() {
+        assert_eq!(validate_graphql_cursor(None).unwrap(), None);
+        assert_eq!(validate_graphql_cursor(Some("   ")).unwrap(), None);
+        assert_eq!(
+            validate_graphql_cursor(Some("abc==")).unwrap(),
+            Some("abc==")
+        );
+        assert!(validate_graphql_cursor(Some("bad\ncursor")).is_err());
+        assert!(validate_graphql_cursor(Some(&"a".repeat(513))).is_err());
+
+        let args = gh_graphql_page_args(&assembly_remote(), "query {}", 999, Some("cur1"));
+        assert!(args.contains(&"first=100".to_string()));
+        assert!(args.contains(&"after=cur1".to_string()));
+
+        // Verify page-fetch entrypoints reject invalid cursors directly before invoking `gh`.
+        let remote = assembly_remote();
+        assert!(list_pull_requests_page(&remote, Some("bad\ncursor"), 20).is_err());
+        assert!(list_issues_page(&remote, Some("bad\ncursor"), 20).is_err());
+        assert!(list_releases_page(&remote, Some("bad\ncursor"), 20).is_err());
+        assert!(list_workflow_runs_page(&remote, Some("2|bad-ts"), 20).is_err());
     }
 
     /// Regression: a failed `gh pr list` became an empty, untruncated list
@@ -5548,10 +6572,21 @@ mod tests {
         let log_dir = dir.join("argv-logs");
         std::fs::create_dir_all(&log_dir).unwrap();
         let unix_log = log_dir.join("unix.log");
+        let graphql_empty = r#"{"data":{"repository":{"pullRequests":{"totalCount":0,"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]},"issues":{"totalCount":0,"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]},"releases":{"totalCount":0,"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]}}}}"#;
+        let runs_empty = r#"{"total_count":0,"workflow_runs":[]}"#;
         let unix_sh = format!(
             "#!/bin/sh\n\
              echo \"$*\" >> {log}\n\
              case \"$1\" in --version) echo 'gh version 2.102.0'; exit 0;; esac\n\
+             if [ \"$1\" = api ]; then\n\
+               for a in \"$@\"; do [ \"$a\" = --repo ] && {{ echo 'unknown flag: --repo' >&2; exit 1; }}; done\n\
+               if [ \"$2\" = graphql ]; then\n\
+                 printf '%s\\n' '{graphql_empty}'\n\
+               else\n\
+                 printf '%s\\n' '{runs_empty}'\n\
+               fi\n\
+               exit 0\n\
+             fi\n\
              for a in \"$@\"; do [ \"$a\" = --hostname ] && {{ echo 'unknown flag: --hostname' >&2; exit 1; }}; done\n\
              echo '[]'\n",
             log = crate::test_support::sh_quote(&unix_log)
@@ -5568,12 +6603,14 @@ mod tests {
                exit /b 0\r\n\
              )\r\n\
              set \"LINE=\"\r\n\
-             set \"BAD=0\"\r\n\
+             set \"BAD_HOST=0\"\r\n\
+             set \"BAD_REPO=0\"\r\n\
              :loop\r\n\
              set \"RAW=%1\"\r\n\
              if not defined RAW goto done\r\n\
              set \"ARG=%~1\"\r\n\
-             if \"!ARG!\"==\"--hostname\" set \"BAD=1\"\r\n\
+             if \"!ARG!\"==\"--hostname\" set \"BAD_HOST=1\"\r\n\
+             if \"!ARG!\"==\"--repo\" set \"BAD_REPO=1\"\r\n\
              if defined LINE (\r\n\
                set \"LINE=!LINE! !ARG!\"\r\n\
              ) else (\r\n\
@@ -5582,8 +6619,20 @@ mod tests {
              shift\r\n\
              goto loop\r\n\
              :done\r\n\
-             >> \"!LOGDIR!\\!FIRST!_!SECOND!.log\" echo(!LINE!\r\n\
-             if \"!BAD!\"==\"1\" (\r\n\
+             >> \"!LOGDIR!\\!FIRST!_!RANDOM!.log\" echo(!LINE!\r\n\
+             if \"!FIRST!\"==\"api\" (\r\n\
+               if \"!BAD_REPO!\"==\"1\" (\r\n\
+                 echo unknown flag: --repo 1>&2\r\n\
+                 exit /b 1\r\n\
+               )\r\n\
+               if \"!SECOND!\"==\"graphql\" (\r\n\
+                 echo {graphql_empty}\r\n\
+               ) else (\r\n\
+                 echo {runs_empty}\r\n\
+               )\r\n\
+               exit /b 0\r\n\
+             )\r\n\
+             if \"!BAD_HOST!\"==\"1\" (\r\n\
                echo unknown flag: --hostname 1>&2\r\n\
                exit /b 1\r\n\
              )\r\n\
@@ -5613,9 +6662,10 @@ mod tests {
         combined
     }
 
-    /// Every repo-context call against a GHES remote must pin the host through
-    /// `--repo HOST/OWNER/REPO`; `gh pr/issue/run/release` have no
-    /// `--hostname` flag, so one in the argv fails the whole panel.
+    /// Every repo-context call against a GHES remote must pin the host
+    /// appropriately: `gh api` calls pin via `--hostname HOST` (never `--repo`),
+    /// while `gh pr/issue/run/release` subcommands pin through
+    /// `--repo HOST/OWNER/REPO` (never `--hostname`).
     #[test]
     fn ghes_remote_calls_pin_the_host_inside_repo_and_never_pass_hostname() {
         let serial = crate::harness::sidecar::test_serial();
@@ -5642,21 +6692,33 @@ mod tests {
         .expect("checkout must not be rejected for --hostname");
 
         let calls = read_fake_gh_logs(&log_dir);
-        for sub in [
-            "pr list",
-            "issue list",
-            "run list",
-            "release list",
-            "pr checkout",
-        ] {
+        assert!(
+            calls
+                .lines()
+                .filter(|l| l.starts_with("api graphql"))
+                .count()
+                >= 3,
+            "expected GraphQL calls for PRs, issues, and releases:\n{calls}"
+        );
+        for line in calls.lines().filter(|l| l.starts_with("api ")) {
             assert!(
-                calls
-                    .lines()
-                    .any(|l| l.starts_with(sub) && l.contains("--repo acme.ghe.com/o/r")),
-                "`gh {sub}` was not pinned with --repo acme.ghe.com/o/r:\n{calls}"
+                line.contains("--hostname acme.ghe.com") && !line.contains("--repo"),
+                "`gh api` call was not hostname-pinned cleanly: {line}"
             );
         }
-        assert!(!calls.contains("--hostname"), "{calls}");
+        assert!(
+            calls
+                .lines()
+                .any(|l| l.starts_with("api repos/o/r/actions/runs")
+                    && l.contains("--hostname acme.ghe.com")),
+            "expected REST actions/runs call pinned to acme.ghe.com:\n{calls}"
+        );
+        assert!(
+            calls.lines().any(|l| l.starts_with("pr checkout")
+                && l.contains("--repo acme.ghe.com/o/r")
+                && !l.contains("--hostname")),
+            "`gh pr checkout` was not pinned with --repo acme.ghe.com/o/r without --hostname:\n{calls}"
+        );
     }
 
     #[test]

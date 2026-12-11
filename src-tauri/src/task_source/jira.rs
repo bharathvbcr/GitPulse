@@ -116,14 +116,16 @@ impl JiraTransport for LiveJiraTransport {
             }
         }
         let limit = filter.limit.unwrap_or(25).clamp(1, 50);
-        let tasks = crate::github::forge::trackers::fetch_jira_issues(
+        let page = crate::github::forge::trackers::fetch_jira_issues(
             base.trim_end_matches('/'),
             &jql,
             config.email.as_deref(),
             limit,
+            None,
         )
         .map_err(|e| TaskSourceError::Transport(e.into_message()))?;
-        Ok(tasks
+        Ok(page
+            .items
             .into_iter()
             .map(|t| RawJiraIssue {
                 key: t.external_key,

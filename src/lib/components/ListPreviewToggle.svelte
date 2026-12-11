@@ -21,6 +21,8 @@
     expanded = $bindable(false),
     /** Rows shown collapsed; the app-wide default unless a list has a reason. */
     previewRows = LIST_PREVIEW_ROWS,
+    /** True when the remote source has more pages beyond the loaded rows. */
+    truncated = false,
     /** Spacing from the owner's layout (`mt-2` under a rail list); never colour or size. */
     class: className = "",
   }: {
@@ -28,6 +30,7 @@
     noun: string;
     expanded?: boolean;
     previewRows?: number;
+    truncated?: boolean;
     class?: string;
   } = $props();
 </script>
@@ -41,6 +44,6 @@
     data-list-preview-toggle
     onclick={() => (expanded = !expanded)}
   >
-    {expandLabel(total, expanded, noun)}
+    {expandLabel(total, expanded, noun, truncated)}
   </button>
 {/if}

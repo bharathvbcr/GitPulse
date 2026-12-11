@@ -14,12 +14,13 @@ import {
   importLinearIssues,
   importTasksToWorkbench,
   loadForgeContext,
+  loadForgeListPage,
   postForgeNote,
   type ForgeRepoRef,
   type WorkbenchImportedTask,
 } from "./client";
 
-describe("forge/client — all 5 Wave-2 multi-forge & tracker IPCs", () => {
+describe("forge/client — multi-forge & tracker IPCs", () => {
   beforeEach(() => {
     invokeMock.mockReset();
   });
@@ -32,7 +33,7 @@ describe("forge/client — all 5 Wave-2 multi-forge & tracker IPCs", () => {
     expect(forgePrNoun("bitbucket")).toBe("Pull Request");
   });
 
-  it("invokes discover, load_context, post_note, linear, and jira with exact Rust arg names", async () => {
+  it("invokes discover, load_context, list_page, post_note, linear, and jira with exact Rust arg names", async () => {
     const repo: ForgeRepoRef = {
       kind: "git_lab",
       host: "gitlab.com",
@@ -49,6 +50,23 @@ describe("forge/client — all 5 Wave-2 multi-forge & tracker IPCs", () => {
     await loadForgeContext(repo);
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_load_context", { repo });
 
+    invokeMock.mockResolvedValueOnce({
+      section: "prs",
+      pull_requests: [],
+      issues: [],
+      workflow_runs: [],
+      total_count: 80,
+      has_more: true,
+      next_cursor: "2",
+    });
+    await loadForgeListPage({ repo, section: "prs", cursor: "2", pageSize: 50 });
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_list_page", {
+      repo,
+      section: "prs",
+      cursor: "2",
+      pageSize: 50,
+    });
+
     invokeMock.mockResolvedValueOnce({ id: "note-1", url: null, body: "LGTM" });
     await postForgeNote(repo, 42, "LGTM");
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_post_note", {
@@ -57,25 +75,28 @@ describe("forge/client — all 5 Wave-2 multi-forge & tracker IPCs", () => {
       body: "LGTM",
     });
 
-    invokeMock.mockResolvedValueOnce([]);
-    await importLinearIssues(" ENG ", 15);
+    invokeMock.mockResolvedValueOnce({ items: [], has_more: true, next_cursor: "lin-2", total_count: null });
+    await importLinearIssues(" ENG ", 15, "lin-1");
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_tracker_import_linear", {
       teamKey: "ENG",
       limit: 15,
+      cursor: "lin-1",
     });
 
-    invokeMock.mockResolvedValueOnce([]);
+    invokeMock.mockResolvedValueOnce({ items: [], has_more: false, next_cursor: null, total_count: 10 });
     await importJiraIssues({
       siteBaseUrl: "https://acme.atlassian.net",
       jql: "project = WAY",
       email: "ada@example.com",
       limit: 10,
+      cursor: "jira-tok-2",
     });
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_tracker_import_jira", {
       siteBaseUrl: "https://acme.atlassian.net",
       jql: "project = WAY",
       email: "ada@example.com",
       limit: 10,
+      cursor: "jira-tok-2",
     });
   });
 

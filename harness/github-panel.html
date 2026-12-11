@@ -100,10 +100,10 @@
             pr(4),
             pr(5, { ci_status: "failure" }),
           ],
-          prs_truncated: true,
-          issues: [issue(11), issue(12), issue(13), issue(14), issue(15)], issues_truncated: true, issues_error: null,
-          workflow_runs: runsA, runs_error: null, runs_truncated: true,
-          releases: [release("v3.0.0", true), release("v2.0.0", false), release("v1.0.0", false)], releases_truncated: false, releases_error: null,
+          prs_truncated: true, prs_total: 12, prs_next_cursor: "pr-cursor-2",
+          issues: [issue(11), issue(12), issue(13), issue(14), issue(15)], issues_truncated: true, issues_total: 18, issues_next_cursor: "issue-cursor-2", issues_error: null,
+          workflow_runs: runsA, runs_error: null, runs_truncated: true, runs_total: 40, runs_next_cursor: "2",
+          releases: [release("v3.0.0", true), release("v2.0.0", false), release("v1.0.0", false)], releases_truncated: false, releases_total: 3, releases_next_cursor: null, releases_error: null,
           warnings: ["gh is older than 2.40; some fields are missing"], error: null,
         },
         [B]: {
@@ -130,9 +130,9 @@
       // Never fetched before the failing read, and ahead of its upstream: the local check must show without gh.
       contexts[E] = { ...structuredClone(contexts[D]), owner: "acme", repo: "epsilon", html_url: "https://github.com/acme/epsilon", pull_requests: [] };
       const workflowsFor = (path) => path === A
-        ? { available: true, cli_present: true, truncated: true, error: null,
+        ? { available: true, cli_present: true, truncated: true, total_count: 18, next_cursor: "2", error: null,
             workflows: Array.from({ length: 12 }, (_, i) => ({ id: i + 1, name: `Workflow ${i + 1}`, path: `.github/workflows/w${i + 1}.yml`, state: "active" })) }
-        : { available: true, cli_present: true, truncated: false, error: null, workflows: [] };
+        : { available: true, cli_present: true, truncated: false, total_count: 0, next_cursor: null, error: null, workflows: [] };
 
       const VERDICT = {
         status: "warned", checked: true, target: "gh", rule: "remote-actions", severity: "warn", reason: "outside the task scope",
@@ -206,6 +206,32 @@
           return { policy: null, output: `Merged #${a.action.number} into main.` };
         },
         cmd_github_workflows: (a) => workflowsFor(a.repoPath),
+        cmd_github_list_page: (a) => {
+          if (a.section === "prs") {
+            return {
+              section: "prs",
+              pull_requests: [pr(5, { ci_status: "failure" }), pr(6), pr(7)],
+              issues: [],
+              workflows: [],
+              workflow_runs: [],
+              releases: [],
+              total_count: 12,
+              has_more: false,
+              next_cursor: null,
+            };
+          }
+          return {
+            section: a.section,
+            pull_requests: [],
+            issues: [],
+            workflows: [],
+            workflow_runs: [],
+            releases: [],
+            total_count: null,
+            has_more: false,
+            next_cursor: null,
+          };
+        },
         cmd_review_outgoing_commits: () => ({
           range: "origin/feat/search..HEAD", total_commits: 2, reviewed_commits: 2, truncated: false, conventional_commits: 1, issue_linked_commits: 0,
           findings: [{ commit_id: "f".repeat(40), short_id: "fffffff", severity: "warning", code: "not-conventional", subject: "wip stuff", detail: "Use type(scope): summary." }],
@@ -333,11 +359,15 @@
           check("the fetch is stamped", () => /fetched /.test(text()));
           check("the issues the context fetched are on screen", () =>
             !!section("Open issues") && words(section("Open issues")).includes("#11 Issue 11"));
-          check("a cut-short pull request listing says so", () => text().includes("Showing 5 pull requests; more open PRs exist."));
-          check("a cut-short issue listing says so", () => text().includes("Showing 5 issues; more open issues exist."));
+          check("a cut-short pull request listing shows true total and Load more", () =>
+            text().includes("12; showing 5 pull requests") && !!$('[data-testid="load-more-prs"]', stage));
+          check("a cut-short issue listing shows true total and Load more", () =>
+            text().includes("18; showing 5 issues") && !!$('[data-testid="load-more-issues"]', stage));
           check("backend warnings are shown, not swallowed", () => text().includes("gh is older than 2.40"));
-          check("the workflow truncation notice counts what was fetched, not the preview", () => text().includes("Showing 12 workflows; more exist."));
-          check("the run truncation notice counts what was fetched, not the preview", () => text().includes("Showing the 15 most recent runs; older runs exist."));
+          check("the workflow pagination footer counts what was fetched vs total, not the preview", () =>
+            text().includes("18; showing 12 workflows") && !!$('[data-testid="load-more-workflows"]', stage));
+          check("the run pagination footer counts what was fetched vs total, not the preview", () =>
+            text().includes("40; showing 15 runs") && !!$('[data-testid="load-more-runs"]', stage));
 
           // ---- the rail: deploy section first, previews second -------------
           const heading = (name) => $$("h3", stage).find((el) => words(el) === name);
@@ -348,7 +378,7 @@
             !!(firebase.compareDocumentPosition(heading("Workflow runs")) & Node.DOCUMENT_POSITION_FOLLOWING) &&
             !!(firebase.compareDocumentPosition(heading("Releases")) & Node.DOCUMENT_POSITION_FOLLOWING));
           const wfRows = () => $$("button[aria-label^='Dispatch ']", section("Workflows"));
-          const wfExpander = () => button("Show all 12 workflows") ?? button("Show fewer", section("Workflows"));
+          const wfExpander = () => button("Show all 12 loaded workflows") ?? button("Show fewer", section("Workflows"));
           check("workflows preview five, with an expander that is collapsed", () =>
             wfRows().length === 5 && wfExpander()?.getAttribute("aria-expanded") === "false");
           const previewRowHeight = $("button[aria-label^='Dispatch ']", section("Workflows")).parentElement.getBoundingClientRect().height;
@@ -365,7 +395,7 @@
           const runsSection = () => section("Workflow runs");
           // The last such control in the section: the duration timeline above the
           // cards has an expander of its own.
-          const runExpander = () => $$("button", runsSection()).filter((el) => ["Show all 15 runs", "Show fewer"].includes(words(el))).at(-1);
+          const runExpander = () => $$("button", runsSection()).filter((el) => ["Show all 15 loaded runs", "Show fewer"].includes(words(el))).at(-1);
           check("runs preview five cards, with a collapsed expander", () =>
             runTitles().length === 5 && runExpander()?.getAttribute("aria-expanded") === "false");
           check("the duration timeline measures every run the filter admits, not the five cards", () =>
