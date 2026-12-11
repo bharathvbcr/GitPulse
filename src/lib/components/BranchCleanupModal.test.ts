@@ -95,3 +95,41 @@ describe("BranchCleanupModal selection", () => {
     expect(source).toContain("cleanedToast(res.deleted.length, branchesToClean.length)");
   });
 });
+
+describe("BranchCleanupModal warnings, non-standard refs, and virtualization", () => {
+  it("renders scanResult.warnings inside a warn-toned gp-notice banner", () => {
+    expect(source).toContain("{#if scanResult && scanResult.warnings.length > 0}");
+    const start = source.indexOf("{#if scanResult && scanResult.warnings.length > 0}");
+    const banner = source.slice(start, source.indexOf("{/if}", start));
+    expect(banner).toContain("gp-notice");
+    expect(banner).toContain('data-tone="warn"');
+    expect(banner).toContain("{#each scanResult.warnings as warning}");
+  });
+
+  it("shows remote_skipped_count under Branches scanned when localOnly is active and unchecked_squash_count beside Squash-merged", () => {
+    expect(source).toContain("localOnly && (scanResult?.remote_skipped_count ?? 0) > 0");
+    expect(source).toContain("excluded");
+    expect(source).toContain("(scanResult?.unchecked_squash_count ?? 0) > 0");
+    expect(source).toContain("{scanResult?.unchecked_squash_count} unchecked");
+  });
+
+  it("renders a collapsible read-only summary for non_standard_refs when total_refs > 0", () => {
+    expect(source).toContain(
+      "{#if scanResult?.non_standard_refs && scanResult.non_standard_refs.total_refs > 0}",
+    );
+    expect(source).toContain("aria-expanded={nonStandardRefsExpanded}");
+    expect(source).toContain("Non-standard refs ({inventory.total_refs} read-only)");
+    expect(source).toContain("{#each inventory.namespaces as ns (ns.namespace)}");
+    expect(source).toContain("{ns.namespace}/* ({ns.count})");
+  });
+
+  it("virtualizes displayedBranches with VirtualList instead of an eager #each loop", () => {
+    expect(source).toContain('import VirtualList from "./VirtualList.svelte";');
+    expect(source).toContain("<VirtualList");
+    expect(source).toContain("items={displayedBranches}");
+    expect(source).toContain("rowHeight={BRANCH_ROW_HEIGHT}");
+    expect(source).toContain("key={(b) => b.full_ref}");
+    expect(source).not.toContain("{#each displayedBranches");
+  });
+});
+

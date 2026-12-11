@@ -239,7 +239,7 @@ pub struct DeadbranchScanResult {
     pub default_branch: String,
     /// Candidate branches matching the requested filter
     pub branches: Vec<StaleBranchInfo>,
-    /// Total branches examined in the repository
+    /// Total branches examined in the repository within the active scan scope
     pub total_scanned: usize,
     /// Total branches older than `days_threshold`
     pub stale_count: usize,
@@ -247,6 +247,12 @@ pub struct DeadbranchScanResult {
     pub merged_count: usize,
     /// Branches detected specifically as squash-merged or rebase-merged via tree comparison
     pub squash_merged_count: usize,
+    /// Remote branches skipped when `include_remote` is false (excluding remote HEAD pointers)
+    #[serde(default)]
+    pub remote_skipped_count: usize,
+    /// Unmerged candidate branches whose squash-merge tree check did not run (cap, deadline, or error)
+    #[serde(default)]
+    pub unchecked_squash_count: usize,
     /// Non-fatal diagnostics or warnings encountered during tree comparison
     pub warnings: Vec<String>,
     /// Read-only inventory of non-standard ref namespaces (`refs/backup/*`, `refs/gitpulse/*`, etc.),
@@ -804,7 +810,6 @@ fn scan_branches(
         locked,
     } = holds;
     let all_branches = GitReader::list_branches(repo_path)?;
-    let total_scanned = all_branches.len();
 
     // A display scan takes the resolution `list_branches` just used, so it
     // cannot disagree with the branches' `is_default`; it costs no process
@@ -825,12 +830,9 @@ fn scan_branches(
     let mut candidates: Vec<StaleBranchInfo> = Vec::new();
     // Per candidate: whether a tree comparison could find anything.
     let mut needs_tree: Vec<bool> = Vec::new();
+    let mut remote_skipped_count = 0usize;
 
     for branch in all_branches {
-        if branch.is_remote && !config.include_remote {
-            continue;
-        }
-
         let (full_ref, short_name) = match (branch.is_remote, branch.remote_name.as_deref()) {
             (true, Some(remote)) => (
                 format!("refs/remotes/{}", branch.name),
@@ -845,8 +847,13 @@ fn scan_branches(
             (false, _) => (format!("refs/heads/{}", branch.name), branch.name.clone()),
         };
 
-        // Don't treat remote HEAD pointers as candidate branches
+        // Don't treat remote HEAD pointers as candidate branches or skipped remote branches
         if short_name == "HEAD" || branch.name.ends_with("/HEAD") {
+            continue;
+        }
+
+        if branch.is_remote && !config.include_remote {
+            remote_skipped_count += 1;
             continue;
         }
 
@@ -902,7 +909,10 @@ fn scan_branches(
         });
     }
 
+    let total_scanned = candidates.len();
+
     // Second pass: deep tree-based squash/rebase merge detection for unmerged non-protected branches
+    let mut unchecked_squash_count = 0usize;
     if let (Some((_, base_oid)), true) = (&base, config.check_squash) {
         let pending: Vec<usize> = candidates
             .iter()
@@ -925,6 +935,7 @@ fn scan_branches(
             })
             .collect();
         let checks = tree_merge_checks(repo, base_oid, &tips);
+        unchecked_squash_count = checks.unchecked;
         for (at, verdict) in pending.into_iter().zip(&checks.verdicts) {
             let class = classify_merge(false, Some(verdict));
             candidates[at].is_merged = class.merged;
@@ -938,6 +949,16 @@ fn scan_branches(
             ));
         }
     } else if config.check_squash {
+        unchecked_squash_count = candidates
+            .iter()
+            .enumerate()
+            .filter(|(at, branch)| {
+                needs_tree[*at]
+                    && !branch.is_merged
+                    && !branch.is_protected
+                    && !branch.is_current_or_worktree
+            })
+            .count();
         warnings.push(format!(
             "Could not resolve tree for default branch '{}'; squash-merge detection skipped",
             default_branch.as_deref().unwrap_or("(none)")
@@ -980,6 +1001,8 @@ fn scan_branches(
             stale_count,
             merged_count,
             squash_merged_count,
+            remote_skipped_count,
+            unchecked_squash_count,
             warnings,
             non_standard_refs,
         },
@@ -2642,5 +2665,121 @@ mod tests {
                 "non-standard ref {r} must remain untouched after scan"
             );
         }
+    }
+
+    #[test]
+    fn scan_total_scanned_excludes_skipped_remotes_and_remote_head_pointers() {
+        let (_dir, _bare, repo) = repo_with_remote_branch("origin", "remote-one");
+        let head = rev(&repo, "HEAD").unwrap();
+        // Add a second local branch, a second remote branch, and an origin/HEAD symbolic ref.
+        git_in(&repo, &["branch", "local-extra"]);
+        git_in(
+            &repo,
+            &["update-ref", "refs/remotes/origin/remote-two", &head],
+        );
+        git_in(
+            &repo,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+        );
+
+        let local_scan = scan_stale_branches(
+            repo.to_str().unwrap(),
+            &DeadbranchConfig {
+                include_remote: false,
+                merged_only: false,
+                days_threshold: 0,
+                ..Default::default()
+            },
+        )
+        .expect("local-only scan");
+
+        // Local branches: main + local-extra (2). Remote branches skipped: origin/main (if present) + remote-one + remote-two, excluding origin/HEAD.
+        assert_eq!(
+            local_scan.total_scanned, 2,
+            "local-only total_scanned must count only local branches: {local_scan:?}"
+        );
+        assert!(
+            local_scan.remote_skipped_count >= 2,
+            "expected skipped remote branches to be counted: {local_scan:?}"
+        );
+        assert!(local_scan.stale_count <= local_scan.total_scanned);
+        assert!(local_scan.merged_count <= local_scan.total_scanned);
+        assert!(local_scan.squash_merged_count <= local_scan.total_scanned);
+
+        let full_scan = scan_stale_branches(
+            repo.to_str().unwrap(),
+            &DeadbranchConfig {
+                include_remote: true,
+                merged_only: false,
+                days_threshold: 0,
+                ..Default::default()
+            },
+        )
+        .expect("remote-inclusive scan");
+
+        assert_eq!(
+            full_scan.remote_skipped_count, 0,
+            "remote-inclusive scan must not skip remote branches"
+        );
+        assert_eq!(
+            full_scan.total_scanned,
+            local_scan.total_scanned + local_scan.remote_skipped_count,
+            "remote-inclusive total_scanned must equal local + skipped remotes (never counting origin/HEAD)"
+        );
+        assert!(
+            full_scan
+                .branches
+                .iter()
+                .all(|b| b.short_name != "HEAD" && !b.name.ends_with("/HEAD")),
+            "remote HEAD pointers must not appear as scanned branches"
+        );
+    }
+
+    #[test]
+    fn scan_records_unchecked_squash_count_when_tree_check_cap_is_exceeded() {
+        const EXTRA_BRANCHES: usize = 3;
+        const UNMERGED_COUNT: usize = MAX_TREE_CHECKS + EXTRA_BRANCHES;
+        let (_dir, repo) = seeded_repo();
+        let root = rev(&repo, "HEAD").unwrap();
+        let tree = rev(&repo, "HEAD^{tree}").unwrap();
+
+        for i in 0..UNMERGED_COUNT {
+            let name = format!("feat/cap-{i:03}");
+            let tip = git_text(&repo, &["commit-tree", &tree, "-p", &root, "-m", &name])
+                .unwrap()
+                .trim()
+                .to_string();
+            git_in(&repo, &["update-ref", &format!("refs/heads/{name}"), &tip]);
+        }
+
+        let scan = scan_stale_branches(
+            repo.to_str().unwrap(),
+            &DeadbranchConfig {
+                include_remote: false,
+                merged_only: false,
+                check_squash: true,
+                days_threshold: 0,
+                ..Default::default()
+            },
+        )
+        .expect("capped squash scan");
+
+        assert_eq!(scan.total_scanned, 1 + UNMERGED_COUNT);
+        assert_eq!(
+            scan.unchecked_squash_count, EXTRA_BRANCHES,
+            "expected {EXTRA_BRANCHES} branches past MAX_TREE_CHECKS cap to be recorded as unchecked: {scan:?}"
+        );
+        assert!(
+            scan.warnings
+                .iter()
+                .any(|w| w.contains(&format!("{EXTRA_BRANCHES} branch(es)")) && w.contains("64")),
+            "expected truncation warning in scan.warnings: {:?}",
+            scan.warnings
+        );
+        assert!(scan.squash_merged_count <= scan.total_scanned);
     }
 }

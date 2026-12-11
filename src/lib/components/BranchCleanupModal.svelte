@@ -13,6 +13,7 @@
   import Checkbox from "./Checkbox.svelte";
   import EmptyState from "./EmptyState.svelte";
   import Skeleton from "./Skeleton.svelte";
+  import VirtualList from "./VirtualList.svelte";
   import { fade, scale } from "svelte/transition";
   import {
     backdropFade,
@@ -36,8 +37,11 @@
   } from "../branches/types";
   import {
     AlertCircle,
+    AlertTriangle,
     Archive,
     Check,
+    ChevronDown,
+    ChevronRight,
     Clock,
     GitBranch,
     GitMerge,
@@ -57,6 +61,8 @@
     onClose?: () => void;
   } = $props();
 
+  const BRANCH_ROW_HEIGHT = 40;
+
   let activeTab = $state<"clean" | "backups">("clean");
   let loading = $state(false);
   let actionInProgress = $state(false);
@@ -67,6 +73,7 @@
   /** A read is in flight; Try again says so, since a repeated identical failure changes nothing else. */
   let backupsLoading = $state(false);
   let selectedRefs = $state<Set<string>>(new Set());
+  let nonStandardRefsExpanded = $state(true);
 
   // Filter state
   let query = $state("");
@@ -415,7 +422,14 @@
         <div class="grid grid-cols-4 gap-3 px-6 py-3 bg-surface text-xs shrink-0">
           <div class="flex flex-col">
             <span class="gp-label">Branches scanned</span>
-            <span class="text-base font-semibold text-textPrimary mt-0.5">{scanResult?.total_scanned ?? "—"}</span>
+            <div class="flex items-baseline gap-2 mt-0.5 flex-wrap">
+              <span class="text-base font-semibold text-textPrimary">{scanResult?.total_scanned ?? "—"}</span>
+              {#if localOnly && (scanResult?.remote_skipped_count ?? 0) > 0}
+                <span class="text-meta text-textMuted">
+                  {plural(scanResult?.remote_skipped_count ?? 0, "remote", "remotes")} excluded
+                </span>
+              {/if}
+            </div>
           </div>
           <div class="flex flex-col">
             <span class="gp-label">Stale (&gt;{minDays}d)</span>
@@ -430,7 +444,17 @@
               Squash-merged
               <span class="text-micro text-accent font-mono" title="Detected via git merge-tree">merge-tree</span>
             </span>
-            <span class="text-base font-semibold text-ok mt-0.5">{scanResult?.squash_merged_count ?? "—"}</span>
+            <div class="flex items-baseline gap-2 mt-0.5 flex-wrap">
+              <span class="text-base font-semibold text-ok">{scanResult?.squash_merged_count ?? "—"}</span>
+              {#if (scanResult?.unchecked_squash_count ?? 0) > 0}
+                <span
+                  class="text-meta text-warn"
+                  title="Squash-merge tree comparison did not run for these branches; they are left as unmerged"
+                >
+                  {scanResult?.unchecked_squash_count} unchecked
+                </span>
+              {/if}
+            </div>
           </div>
         </div>
 
@@ -505,16 +529,65 @@
           </button>
         </div>
 
+        <!-- Scan Warnings Banner -->
+        {#if scanResult && scanResult.warnings.length > 0}
+          <div
+            class="gp-notice mx-0! mt-0! rounded-none! px-6 py-2 flex items-start gap-2 text-xs shrink-0"
+            data-tone="warn"
+            role="status"
+          >
+            <AlertTriangle size={14} class="shrink-0 mt-0.5" style="color: var(--gp-notice-ink)" aria-hidden="true" />
+            <div class="min-w-0 flex-1 flex flex-col gap-0.5">
+              {#each scanResult.warnings as warning}
+                <span>{warning}</span>
+              {/each}
+            </div>
+          </div>
+        {/if}
+
+        <!-- Read-Only Non-Standard Refs Summary -->
+        {#if scanResult?.non_standard_refs && scanResult.non_standard_refs.total_refs > 0}
+          {@const inventory = scanResult.non_standard_refs}
+          <div class="px-6 py-2 bg-surfaceSecondary/30 text-xs shrink-0 flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              class="inline-flex items-center gap-1.5 text-textMuted hover:text-textPrimary font-medium transition-colors"
+              aria-expanded={nonStandardRefsExpanded}
+              onclick={() => (nonStandardRefsExpanded = !nonStandardRefsExpanded)}
+            >
+              {#if nonStandardRefsExpanded}
+                <ChevronDown size={14} aria-hidden="true" />
+              {:else}
+                <ChevronRight size={14} aria-hidden="true" />
+              {/if}
+              <span>Non-standard refs ({inventory.total_refs} read-only)</span>
+            </button>
+            {#if nonStandardRefsExpanded}
+              <div class="flex flex-wrap items-center gap-1.5" aria-label="Non-standard ref namespaces">
+                {#each inventory.namespaces as ns (ns.namespace)}
+                  <span
+                    class="gp-chip font-mono"
+                    data-tone="neutral"
+                    title="Read-only inventory — never deleted by branch cleanup"
+                  >
+                    {ns.namespace}/* ({ns.count})
+                  </span>
+                {/each}
+              </div>
+            {/if}
+          </div>
+        {/if}
+
         <!-- Branch Table / List -->
-        <div class="flex-1 overflow-y-auto min-h-60 max-h-96 flex flex-col gap-0.5">
+        <div class="flex-1 min-h-60 max-h-96 flex flex-col overflow-hidden">
           {#if loading}
-            <div class="p-6" aria-busy="true">
+            <div class="p-6 overflow-y-auto" aria-busy="true">
               <Skeleton variant="tree-row" count={5} />
               <p class="mt-3 text-center text-xs text-textMuted">Scanning branches and squash-merges…</p>
             </div>
           {:else if !scanResult && actionBanner}
             <!-- A scan that could not run is not a clean repository: say it could not be determined. -->
-            <div class="p-6">
+            <div class="p-6 overflow-y-auto">
               <div class="gp-notice mx-0! mt-0! flex items-center gap-2" data-tone="unknown" role="status">
                 <AlertCircle size={14} class="shrink-0" style="color: var(--gp-notice-ink)" />
                 <span class="min-w-0 flex-1">Couldn't scan branches, so none is shown as stale or clean.</span>
@@ -531,7 +604,7 @@
           {:else}
             <!-- Table Header -->
             <div
-              class="sticky top-0 bg-surfaceSecondary px-6 py-2 flex items-center gap-3 text-meta font-semibold text-textMuted"
+              class="bg-surfaceSecondary px-6 py-2 flex items-center gap-3 text-meta font-semibold text-textMuted shrink-0"
               style="z-index: {LAYERS.STICKY};"
             >
               <Checkbox
@@ -540,86 +613,96 @@
                 ariaLabel="Select all candidate branches"
               />
               <span class="flex-1">Branch</span>
-              <span class="w-32">Merge status</span>
+              <span class="w-36">Merge status</span>
               <span class="w-28">Age</span>
               <span class="w-36">Last commit author</span>
             </div>
 
-            {#each displayedBranches as branch (branch.full_ref)}
-              {@const isSelected = selectedRefs.has(branch.full_ref)}
-              {@const badge = severityBadge(branch.severity)}
-              {@const disabled = branch.is_protected || branch.is_current_or_worktree}
+            <VirtualList
+              items={displayedBranches}
+              rowHeight={BRANCH_ROW_HEIGHT}
+              key={(b) => b.full_ref}
+              class="flex-1 min-h-0"
+            >
+              {#snippet row(branch)}
+                {#if branch}
+                  {@const isSelected = selectedRefs.has(branch.full_ref)}
+                  {@const badge = severityBadge(branch.severity)}
+                  {@const disabled = branch.is_protected || branch.is_current_or_worktree}
 
-              <div
-                class="px-6 py-2.5 flex items-center gap-3 text-xs hover:bg-surfaceHover/50 transition-colors {disabled ? 'opacity-50 bg-surfaceSecondary/40' : ''}"
-              >
-                <Checkbox
-                  checked={isSelected}
-                  {disabled}
-                  onchange={() => toggleBranch(branch.full_ref)}
-                  ariaLabel="Select {branch.short_name}"
-                />
+                  <div
+                    class="px-6 flex items-center gap-3 text-xs whitespace-nowrap overflow-hidden hover:bg-surfaceHover/50 transition-colors {disabled ? 'opacity-50 bg-surfaceSecondary/40' : ''}"
+                    style="height: {BRANCH_ROW_HEIGHT}px;"
+                  >
+                    <Checkbox
+                      checked={isSelected}
+                      {disabled}
+                      onchange={() => toggleBranch(branch.full_ref)}
+                      ariaLabel="Select {branch.short_name}"
+                    />
 
-                <div class="flex-1 min-w-0">
-                  <div class="flex items-center gap-2">
-                    <GitBranch size={13} class="text-accent shrink-0" />
-                    <span class="font-medium text-textPrimary truncate">{branch.short_name}</span>
-                    {#if branch.is_remote}
-                      <span class="gp-chip" data-tone="neutral">remote</span>
-                    {/if}
-                    {#if branch.is_protected}
-                      <span class="gp-chip" data-tone="neutral">protected</span>
-                    {/if}
-                    {#if branch.is_current_or_worktree}
-                      <span class="gp-chip" data-tone="warn">worktree in-use</span>
-                    {/if}
-                    {#if branch.is_wip}
-                      <span class="gp-chip" data-tone="info">WIP</span>
-                    {/if}
+                    <div class="flex-1 min-w-0 flex items-center gap-2 overflow-hidden">
+                      <GitBranch size={13} class="text-accent shrink-0" />
+                      <span
+                        class="font-mono font-medium text-textPrimary truncate"
+                        title={branch.last_summary ? `${branch.short_name} — ${branch.last_summary}` : branch.short_name}
+                      >
+                        {branch.short_name}
+                      </span>
+                      {#if branch.is_remote}
+                        <span class="gp-chip shrink-0" data-tone="neutral">remote</span>
+                      {/if}
+                      {#if branch.is_protected}
+                        <span class="gp-chip shrink-0" data-tone="neutral">protected</span>
+                      {/if}
+                      {#if branch.is_current_or_worktree}
+                        <span class="gp-chip shrink-0" data-tone="warn">worktree in-use</span>
+                      {/if}
+                      {#if branch.is_wip}
+                        <span class="gp-chip shrink-0" data-tone="info">WIP</span>
+                      {/if}
+                    </div>
+
+                    <!-- Merge Status Column -->
+                    <div class="w-36 shrink-0 flex items-center gap-1.5 overflow-hidden">
+                      {#if branch.merged_by_tree}
+                        <span class="gp-chip shrink-0" data-tone="ok" title="All changes incorporated into trunk via squash/rebase merge">
+                          <GitMerge size={10} />
+                          Squash-merged
+                        </span>
+                      {:else if branch.is_merged}
+                        <span class="gp-chip shrink-0" data-tone="ok">
+                          <Check size={10} />
+                          Merged
+                        </span>
+                      {:else}
+                        <span class="gp-chip shrink-0" data-tone="warn">
+                          Unmerged
+                        </span>
+                      {/if}
+                      {#if branch.upstream_gone && !branch.is_merged}
+                        <span class="gp-chip shrink-0" data-tone="danger" title="The upstream was deleted, but nothing shows this branch's commits reached the default branch">
+                          Upstream gone
+                        </span>
+                      {/if}
+                    </div>
+
+                    <!-- Age Column -->
+                    <div class="w-28 shrink-0 flex items-center gap-1.5 overflow-hidden">
+                      <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-micro font-medium shrink-0 {badge.bgClass} {badge.textClass} {badge.borderClass}">
+                        <Clock size={10} />
+                        {formatBranchAge(branch.age_days)}
+                      </span>
+                    </div>
+
+                    <!-- Author Column -->
+                    <div class="w-36 shrink-0 truncate text-textMuted">
+                      {branch.last_author || "Unknown"}
+                    </div>
                   </div>
-                  {#if branch.last_summary}
-                    <p class="text-meta text-textMuted truncate mt-0.5">{branch.last_summary}</p>
-                  {/if}
-                </div>
-
-                <!-- Merge Status Column -->
-                <div class="w-32 shrink-0 flex items-center gap-1.5">
-                  {#if branch.merged_by_tree}
-                    <span class="gp-chip" data-tone="ok" title="All changes incorporated into trunk via squash/rebase merge">
-                      <GitMerge size={10} />
-                      Squash-merged
-                    </span>
-                  {:else if branch.is_merged}
-                    <span class="gp-chip" data-tone="ok">
-                      <Check size={10} />
-                      Merged
-                    </span>
-                  {:else}
-                    <span class="gp-chip" data-tone="warn">
-                      Unmerged
-                    </span>
-                  {/if}
-                  {#if branch.upstream_gone && !branch.is_merged}
-                    <span class="gp-chip" data-tone="danger" title="The upstream was deleted, but nothing shows this branch's commits reached the default branch">
-                      Upstream gone
-                    </span>
-                  {/if}
-                </div>
-
-                <!-- Age Column -->
-                <div class="w-28 shrink-0 flex items-center gap-1.5">
-                  <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-micro font-medium {badge.bgClass} {badge.textClass} {badge.borderClass}">
-                    <Clock size={10} />
-                    {formatBranchAge(branch.age_days)}
-                  </span>
-                </div>
-
-                <!-- Author Column -->
-                <div class="w-36 shrink-0 truncate text-textMuted">
-                  {branch.last_author || "Unknown"}
-                </div>
-              </div>
-            {/each}
+                {/if}
+              {/snippet}
+            </VirtualList>
           {/if}
         </div>
 

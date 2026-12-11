@@ -1,4 +1,15 @@
 import type { LowDisk } from "../stores/hostLoadStore";
+import type {
+  NonStandardRefInventory,
+  NonStandardRefNamespaceSummary,
+  NonStandardRefSample,
+} from "../ops/model";
+
+export type {
+  NonStandardRefInventory,
+  NonStandardRefNamespaceSummary,
+  NonStandardRefSample,
+};
 
 export interface BranchInfo {
   name: string;
@@ -63,7 +74,10 @@ export interface DeadbranchScanResult {
   stale_count: number;
   merged_count: number;
   squash_merged_count: number;
+  remote_skipped_count?: number;
+  unchecked_squash_count?: number;
   warnings: string[];
+  non_standard_refs?: NonStandardRefInventory | null;
 }
 
 export interface DeadbranchCleanResult {
