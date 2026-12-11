@@ -1357,9 +1357,10 @@ fn restore_turn_checkpoint_with_force_overwrites_dirty_mutations_and_deletions()
     let snapshots =
         crate::engine::git_writer::GitWriter::list_op_snapshots(&path_of(&dir), 10).unwrap();
     assert_eq!(snapshots.entries[0].op_ref, forced.op_snapshot_ref);
+    assert_eq!(snapshots.entries[0].version, 2);
     assert!(
-        snapshots.entries[0].stash_oid.is_some(),
-        "dirty pre-restore worktree must be pinned via stash_oid in op snapshot"
+        snapshots.entries[0].worktree_tree.is_some(),
+        "dirty pre-restore worktree must be pinned via v2 worktree snapshot"
     );
 }
 

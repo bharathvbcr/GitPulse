@@ -10,12 +10,16 @@
 
 <script lang="ts">
   import type { ReflogEntry } from "../branches/types";
-  import type {
-    OpRefEntry,
-    OpSnapshotList,
-    OpSnapshotSummary,
-    OpUndoOutcome,
-    OpUndoPlan,
+  import {
+    formatOpUndoSummary,
+    previewWorktreeSnapshot,
+    type OpRefEntry,
+    type OpSnapshotList,
+    type OpSnapshotSummary,
+    type OpUndoOutcome,
+    type OpUndoPlan,
+    type SnapshotRefChange,
+    type WorktreeSnapshotPreview,
   } from "../ops/model";
   import type { Guarded } from "../stores/harnessStore";
   import { untrack } from "svelte";
@@ -27,6 +31,7 @@
   import { AlertCircle, History, RotateCcw } from "@lucide/svelte";
   import EmptyState from "./EmptyState.svelte";
   import Checkbox from "./Checkbox.svelte";
+  import ReversibilityReviewPanel from "./ReversibilityReviewPanel.svelte";
   import SettingSegment from "./SettingSegment.svelte";
   import Skeleton from "./Skeleton.svelte";
   import { LAYERS } from "../ui/layers";
@@ -58,7 +63,11 @@
   let opLoading = $state(false);
   let opErrorMsg = $state<string | null>(null);
   let opInflight: AsyncGuard | null = null;
+  let previewInflight: AsyncGuard | null = null;
   let reviewingOp: OpSnapshotSummary | null = $state(null);
+  let reviewPreview: WorktreeSnapshotPreview | null = $state(null);
+  let previewLoading = $state(false);
+  let previewError = $state<string | null>(null);
   let confirmDirty = $state(false);
   let undoing = $state(false);
   let undoError = $state<string | null>(null);
@@ -140,21 +149,62 @@
     }
   }
 
+  function fallbackRefChanges(snap: OpSnapshotSummary): SnapshotRefChange[] {
+    return snap.refs.map((r) => ({
+      refname: r.refname,
+      from_oid: r.current_oid,
+      to_oid: r.oid,
+      status: diffRefStatus(r) === "deleted" ? "restore_deleted" : diffRefStatus(r),
+    }));
+  }
+
+  async function loadReviewPreview(repo: string, snap: OpSnapshotSummary) {
+    previewInflight?.cancel();
+    const guard = createAsyncGuard();
+    previewInflight = guard;
+    previewLoading = true;
+    previewError = null;
+    try {
+      const next = await previewWorktreeSnapshot(repo, snap.op_ref);
+      if (!guard.isLive()) return;
+      reviewPreview = next;
+    } catch (err) {
+      if (!guard.isLive()) return;
+      const reported = reportPanelError("reflog", err);
+      previewError = `${describeFailure({ verb: "preview", object: "this snapshot" }, err).headline} ${reported}`;
+      reviewPreview = null;
+    } finally {
+      if (guard.isLive()) previewLoading = false;
+    }
+  }
+
   function beginReviewUndo(snap: OpSnapshotSummary) {
     if (reviewingOp?.seq === snap.seq) {
+      previewInflight?.cancel();
       reviewingOp = null;
+      reviewPreview = null;
+      previewLoading = false;
+      previewError = null;
       confirmDirty = false;
       undoError = null;
       return;
     }
     reviewingOp = snap;
+    reviewPreview = null;
+    previewError = null;
     confirmDirty = false;
     undoError = null;
     undoSuccess = null;
+    const repo = $repoStore.currentPath;
+    if (repo) void loadReviewPreview(repo, snap);
   }
 
   function cancelReviewUndo() {
+    previewInflight?.cancel();
     reviewingOp = null;
+    reviewPreview = null;
+    previewLoading = false;
+    previewError = null;
     confirmDirty = false;
     undoError = null;
   }
@@ -172,6 +222,10 @@
         refname: r.refname,
         expected_oid: r.current_oid,
       })),
+      expected_created_refs: (reviewPreview?.refs_to_delete ?? []).map((r) => ({
+        refname: r.refname,
+        expected_oid: r.from_oid,
+      })),
       confirm_dirty: confirmDirty,
     };
     try {
@@ -181,8 +235,10 @@
       });
       if ($repoStore.currentPath !== repo) return;
       const outcome = result.output;
-      undoSuccess = `Restored ${plural(outcome.restored_refs, "reference", "references")} from snapshot #${outcome.seq}.`;
+      undoSuccess = formatOpUndoSummary(outcome);
       reviewingOp = null;
+      reviewPreview = null;
+      previewError = null;
       confirmDirty = false;
       await Promise.all([loadOps(), load(), repoStore.refresh(repo)]);
     } catch (err) {
@@ -264,6 +320,7 @@
     return () => {
       inflight?.cancel();
       opInflight?.cancel();
+      previewInflight?.cancel();
     };
   });
 
@@ -283,7 +340,11 @@
         opTotal = 0;
         opErrorMsg = null;
         opLoading = false;
+        previewInflight?.cancel();
         reviewingOp = null;
+        reviewPreview = null;
+        previewLoading = false;
+        previewError = null;
         confirmDirty = false;
         undoError = null;
         undoSuccess = null;
@@ -423,55 +484,38 @@
         </div>
       {/if}
       {#if reviewingOp}
-        <div class="gp-card mx-3 mt-2 p-3 flex flex-col gap-2 shrink-0" role="region" aria-label={`Review undo for snapshot #${reviewingOp.seq}`}>
-          <div class="flex items-start gap-2">
-            <div class="min-w-0 flex-1">
-              <div class="text-textPrimary font-medium truncate">
-                Review undo · Snapshot #{reviewingOp.seq}
-                <span class="ml-1 font-mono text-textMuted">{reviewingOp.op_ref}</span>
-              </div>
-              <div class="text-textMuted font-mono truncate">{reviewingOp.command}</div>
-              {#if reviewingOp.stash_oid}
-                <div class="text-meta text-textMuted mt-0.5">
-                  Pre-op worktree stash preserved at <span class="font-mono">{shortHash(reviewingOp.stash_oid, 8)}</span>
-                </div>
-              {/if}
-            </div>
-            <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={cancelReviewUndo} disabled={undoing}>Cancel</button>
-            <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={confirmUndo} disabled={undoing}>
-              {undoing ? "Restoring…" : "Confirm undo"}
-            </button>
-          </div>
-          {#if undoError}
-            <div class="gp-notice" data-tone="unknown" role="alert">
-              <AlertCircle size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
-              <span class="min-w-0 flex-1 break-words">{undoError}</span>
-            </div>
-          {/if}
-          {#if reviewingOp.refs.length === 0}
-            <div class="text-meta text-textMuted">No branch or tag references were recorded in this snapshot.</div>
-          {:else}
-            <div class="max-h-36 overflow-auto flex flex-col gap-1">
-              {#each reviewingOp.refs as refEntry (refEntry.refname)}
-                {@const status = diffRefStatus(refEntry)}
-                <div class="flex items-center gap-2 text-meta font-mono">
-                  <span class="min-w-0 flex-1 truncate text-textPrimary">{refEntry.refname}</span>
-                  <span class="shrink-0 text-textMuted">{refEntry.current_oid ? shortHash(refEntry.current_oid, 8) : "deleted"}</span>
-                  <span class="shrink-0 text-textMuted">→</span>
-                  <span class="shrink-0 text-textPrimary">{shortHash(refEntry.oid, 8)}</span>
-                  <span class="gp-chip font-sans shrink-0" data-tone={status === "unchanged" ? "neutral" : "warn"}>{status}</span>
-                </div>
-              {/each}
-            </div>
-          {/if}
-          <Checkbox
-            checked={confirmDirty}
-            disabled={undoing}
-            onchange={(next) => {
-              confirmDirty = next;
-            }}
-            label="Confirm dirty working tree overwrite if checked-out HEAD moves"
-          />
+        {@const version = reviewPreview?.version ?? reviewingOp.version ?? 1}
+        {@const deleteCount = reviewPreview?.refs_to_delete.length ?? 0}
+        <div class="mx-3 mt-2 shrink-0">
+          <ReversibilityReviewPanel
+            ariaLabel={`Review undo for snapshot #${reviewingOp.seq}`}
+            title={`Reversibility review · Snapshot #${reviewingOp.seq} (v${version})`}
+            subtitle={`${reviewingOp.op_ref} · ${reviewingOp.command}`}
+            preview={reviewPreview}
+            {previewLoading}
+            {previewError}
+            actionError={undoError}
+            fallbackRefs={fallbackRefChanges(reviewingOp)}
+          >
+            {#snippet headerActions()}
+              <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={cancelReviewUndo} disabled={undoing}>Cancel</button>
+              <button type="button" class="gp-btn shrink-0" data-size="sm" data-variant="danger" onclick={confirmUndo} disabled={undoing || previewLoading}>
+                {undoing ? "Restoring…" : "Confirm undo"}
+              </button>
+            {/snippet}
+            {#snippet footer()}
+              <Checkbox
+                checked={confirmDirty}
+                disabled={undoing}
+                onchange={(next) => {
+                  confirmDirty = next;
+                }}
+                label={deleteCount > 0
+                  ? `Confirm worktree reset and deletion of ${plural(deleteCount, "post-snapshot ref", "post-snapshot refs")}`
+                  : "Confirm dirty working tree overwrite if checked-out HEAD moves"}
+              />
+            {/snippet}
+          </ReversibilityReviewPanel>
         </div>
       {/if}
       {#if opLoading && opEntries.length === 0}
@@ -518,7 +562,9 @@
                 >
                   <td class="px-3 py-1.5 font-mono whitespace-nowrap rounded-l-lg" title={snap.op_ref}>
                     #{snap.seq}
-                    {#if snap.stash_oid}
+                    {#if (snap.version ?? 1) >= 2}
+                      <span class="gp-chip ml-1 font-sans" data-tone="accent" title="Multi-tree v2 worktree snapshot">v2 snapshot</span>
+                    {:else if snap.stash_oid}
                       <span class="gp-chip ml-1 font-sans" title={`Worktree snapshot ${snap.stash_oid}`}>worktree stash</span>
                     {/if}
                   </td>

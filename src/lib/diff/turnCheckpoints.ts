@@ -2,6 +2,13 @@
  * IPC helpers and pure formatters for `refs/gitpulse/turns/` checkpoint browsing.
  */
 import { invoke } from "../ipc/invoke";
+import {
+  previewWorktreeSnapshot,
+  type SnapshotRefChange,
+  type WorktreeSnapshotPreview,
+} from "../ops/model";
+
+export { previewWorktreeSnapshot, type SnapshotRefChange, type WorktreeSnapshotPreview };
 
 /** Mirrors `Omissions` in src-tauri/src/engine/turn_checkpoint.rs: what a checkpoint left out. */
 export interface Omissions {
@@ -65,6 +72,8 @@ export interface TurnCheckpointRestore {
   op_snapshot_ref: string;
   op_snapshot_seq: number;
   forced: boolean;
+  version?: number;
+  omissions?: Omissions;
 }
 
 export async function listTurnCheckpoints(

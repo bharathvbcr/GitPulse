@@ -1,8 +1,11 @@
 <script lang="ts">
-  import { ArrowLeft, Filter, History, RefreshCw, ShieldAlert } from "@lucide/svelte";
+  import { ArrowLeft, Filter, History, RefreshCw, RotateCcw, ShieldAlert } from "@lucide/svelte";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { describeError } from "../ui/copy/describeFailure";
   import { shortHash } from "../format";
+  import { repoStore } from "../stores/repoStore";
+  import Checkbox from "./Checkbox.svelte";
+  import ReversibilityReviewPanel from "./ReversibilityReviewPanel.svelte";
   import UnifiedPatchView from "./UnifiedPatchView.svelte";
   import {
     diffTurnCheckpoint,
@@ -10,10 +13,13 @@
     formatOmissionSummary,
     formatRelativeTurnTime,
     listTurnCheckpoints,
+    previewWorktreeSnapshot,
+    restoreTurnCheckpoint,
     totalOmittedFiles,
     type TurnCheckpointDiff,
     type TurnCheckpointList,
     type TurnCheckpointSummary,
+    type WorktreeSnapshotPreview,
   } from "../diff/turnCheckpoints";
 
   interface Props {
@@ -35,6 +41,16 @@
 
   let listGuard: AsyncGuard | null = null;
   let diffGuard: AsyncGuard | null = null;
+  let previewGuard: AsyncGuard | null = null;
+
+  let reviewingRestore = $state(false);
+  let restorePreview = $state<WorktreeSnapshotPreview | null>(null);
+  let previewLoading = $state(false);
+  let previewError = $state<string | null>(null);
+  let confirmRestoreDirty = $state(false);
+  let restoring = $state(false);
+  let restoreError = $state<string | null>(null);
+  let restoreSuccess = $state<string | null>(null);
 
   const filtered = $derived(filterTurnCheckpoints(listData?.entries ?? [], query));
 
@@ -98,8 +114,66 @@
     }
   }
 
+  function resetRestoreReview() {
+    previewGuard?.cancel();
+    reviewingRestore = false;
+    restorePreview = null;
+    previewLoading = false;
+    previewError = null;
+    confirmRestoreDirty = false;
+    restoreError = null;
+  }
+
+  async function beginReviewRestore() {
+    if (!repoPath || !selected) return;
+    if (reviewingRestore) {
+      resetRestoreReview();
+      return;
+    }
+    reviewingRestore = true;
+    restorePreview = null;
+    previewError = null;
+    restoreError = null;
+    restoreSuccess = null;
+    confirmRestoreDirty = false;
+    previewGuard?.cancel();
+    const guard = createAsyncGuard();
+    previewGuard = guard;
+    previewLoading = true;
+    try {
+      const next = await previewWorktreeSnapshot(repoPath, selected.ref_name);
+      if (guard.isLive()) restorePreview = next;
+    } catch (err) {
+      if (guard.isLive()) previewError = describeError(err, "history");
+    } finally {
+      if (guard.isLive()) previewLoading = false;
+    }
+  }
+
+  async function confirmRestore() {
+    if (!repoPath || !selected || restoring) return;
+    restoring = true;
+    restoreError = null;
+    restoreSuccess = null;
+    try {
+      const outcome = await restoreTurnCheckpoint(repoPath, selected.ref_name, {
+        force: confirmRestoreDirty,
+      });
+      const versionLabel = outcome.version ? `v${outcome.version}` : "checkpoint";
+      restoreSuccess = `Restored ${versionLabel} checkpoint ${shortHash(outcome.commit)}. Pre-restore safety snapshot saved at ${outcome.op_snapshot_ref}.`;
+      resetRestoreReview();
+      await Promise.all([refresh(), repoStore.refresh(repoPath)]);
+    } catch (err) {
+      restoreError = describeError(err, "history");
+    } finally {
+      restoring = false;
+    }
+  }
+
   function selectTurn(entry: TurnCheckpointSummary) {
     selected = entry;
+    resetRestoreReview();
+    restoreSuccess = null;
     const hasPrev = previousIdFor(entry.id) !== null;
     againstPrevious = hasPrev;
     diffData = null;
@@ -113,6 +187,7 @@
 
   function backToList() {
     diffGuard?.cancel();
+    resetRestoreReview();
     selected = null;
     diffData = null;
     diffError = null;
@@ -131,6 +206,7 @@
     return () => {
       listGuard?.cancel();
       diffGuard?.cancel();
+      previewGuard?.cancel();
     };
   });
 
@@ -164,9 +240,54 @@
           {shortHash(selected.commit)}
         {/if}
       </span>
+      <button
+        type="button"
+        class="gp-btn text-micro! shrink-0"
+        data-size="sm"
+        onclick={() => void beginReviewRestore()}
+      >
+        <RotateCcw size={11} />
+        <span>{reviewingRestore ? "Close review" : "Review restore"}</span>
+      </button>
     </div>
 
     <div class="flex-1 min-h-0 overflow-y-auto p-2 space-y-2">
+      {#if restoreSuccess}
+        <div class="gp-notice text-micro" data-tone="ok" role="status">
+          <span class="min-w-0 flex-1 break-words">{restoreSuccess}</span>
+        </div>
+      {/if}
+
+      {#if reviewingRestore}
+        <ReversibilityReviewPanel
+          ariaLabel={`Review restore for checkpoint ${selected.id}`}
+          title={`Reversibility review · Checkpoint (v${restorePreview?.version ?? 2})`}
+          subtitle={`${selected.ref_name} · ${selected.label || selected.id}`}
+          preview={restorePreview}
+          {previewLoading}
+          {previewError}
+          actionError={restoreError}
+        >
+          {#snippet headerActions()}
+            <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={resetRestoreReview} disabled={restoring}>
+              Cancel
+            </button>
+            <button type="button" class="gp-btn shrink-0" data-size="sm" data-variant="danger" onclick={() => void confirmRestore()} disabled={restoring || previewLoading}>
+              {restoring ? "Restoring…" : "Confirm restore"}
+            </button>
+          {/snippet}
+          {#snippet footer()}
+            <Checkbox
+              checked={confirmRestoreDirty}
+              disabled={restoring}
+              onchange={(next) => {
+                confirmRestoreDirty = next;
+              }}
+              label="Confirm overwriting dirty working tree changes (a safety snapshot is recorded first)"
+            />
+          {/snippet}
+        </ReversibilityReviewPanel>
+      {/if}
       <div class="space-y-1">
         <div class="font-medium text-text break-words">{selected.label || selected.id}</div>
         <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-micro font-mono text-textMuted">

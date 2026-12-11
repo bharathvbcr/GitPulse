@@ -66,10 +66,9 @@
 //!   a worktree whose capture is running is answered `coalesced`.
 
 use std::collections::HashSet;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -78,14 +77,18 @@ use sha2::{Digest, Sha256};
 #[cfg(target_os = "macos")]
 use crate::engine::git_cli::find_git_root;
 use crate::engine::git_cli::{
-    git_captured, git_captured_with_stdin, git_text_capped, git_with_index, resolve_git_common_dir,
-    validate_repo, validate_repo_git_safe,
+    git_captured, git_captured_with_stdin, git_text_capped, resolve_git_common_dir, validate_repo,
+    validate_repo_git_safe,
 };
 use crate::engine::git_writer::{
     absent_oid_for_len, is_full_oid, repo_mutation_lock, validate_oid, validate_ref_name,
     GitWriter, MAX_OPS, MAX_REFERENCE_NAME_LENGTH, OP_EXPIRY_SECS, SNAPSHOT_IDENTITY_ARGS,
 };
 use crate::engine::process::BoundedRun;
+use crate::engine::worktree_snapshot::{
+    apply_worktree_snapshot, capture_worktree_snapshot, WorktreeCaptureError,
+    WorktreeSnapshotTrees, WORKTREE_SNAPSHOT_VERSION,
+};
 
 /// Ref prefix under which turn checkpoints are stored.
 pub const TURN_REF_PREFIX: &str = "refs/gitpulse/turns/";
@@ -117,10 +120,6 @@ const KEY_HEX_CHARS: usize = 16;
 const STAMP_DIGITS: usize = 16;
 /// Retries of the create-only ref when the stamp is already taken.
 const REF_CREATE_ATTEMPTS: usize = 8;
-
-/// Git options every staging command runs with: no shared index and no
-/// fsmonitor daemon may be written or started on the checkpoint's behalf.
-const STAGING_FLAGS: [&str; 4] = ["-c", "core.fsmonitor=false", "-c", "core.splitIndex=false"];
 
 /// Which turn boundary a checkpoint was taken at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -423,112 +422,6 @@ impl Drop for CaptureGuard {
     }
 }
 
-// ── private temporary index ───────────────────────────────────────────────────
-
-/// A private index file, removed (with its lock sibling) however the capture
-/// ends: normal return, early error, or a panic unwinding through it.
-struct TempIndex {
-    path: PathBuf,
-}
-
-impl TempIndex {
-    fn create(dir: Option<&Path>) -> Result<Self, String> {
-        let dir = match dir {
-            Some(dir) => dir.to_path_buf(),
-            None => default_index_dir(),
-        };
-        std::fs::create_dir_all(&dir)
-            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-        static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let name = format!(
-            "gitpulse-turn-index-{}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos()),
-            SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        );
-        let path = dir.join(name);
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        options
-            .open(&path)
-            .map_err(|e| format!("cannot create the private index {}: {e}", path.display()))?;
-        Ok(TempIndex { path })
-    }
-
-    /// Seeds the file with the bytes of `source`, the worktree's real index.
-    /// `Ok(false)` when there is no real index to copy.
-    fn seed_from(&self, source: &Path) -> Result<bool, String> {
-        let mut input = match std::fs::File::open(source) {
-            Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(format!("cannot read the index {}: {e}", source.display())),
-        };
-        let mut output = std::fs::OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .open(&self.path)
-            .map_err(|e| format!("cannot open the private index: {e}"))?;
-        std::io::copy(&mut input, &mut output)
-            .map_err(|e| format!("cannot copy the index: {e}"))?;
-        // Git treats an index entry as racily clean, and compares its content
-        // instead of trusting its cached stat, when the entry's cached mtime
-        // is not older than the index file's own mtime. A copy stamped "now"
-        // is newer than every entry, so no entry would look racy and each
-        // would be trusted from its cached stat. An entry that was racily
-        // clean against the original index (edited in the same tick it was
-        // staged, at the same size) would then be trusted too, and `add -u`
-        // would miss the edit. Carrying the source's mtime over keeps exactly
-        // the entries that were racy in the original racy in the copy. If the
-        // time cannot be carried, this is a seed failure and the caller falls
-        // back to `read-tree HEAD`.
-        let modified = input
-            .metadata()
-            .and_then(|meta| meta.modified())
-            .map_err(|e| format!("cannot read the index modified time: {e}"))?;
-        output
-            .set_modified(modified)
-            .map_err(|e| format!("cannot set the private index modified time: {e}"))?;
-        Ok(true)
-    }
-}
-
-impl Drop for TempIndex {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-        let mut lock = self.path.clone().into_os_string();
-        lock.push(".lock");
-        let _ = std::fs::remove_file(PathBuf::from(lock));
-    }
-}
-
-#[cfg(test)]
-fn default_index_dir() -> PathBuf {
-    // A test must not write into the developer's real cache directory.
-    std::env::temp_dir().join("gitpulse-turn-checkpoint-tests")
-}
-
-#[cfg(not(test))]
-fn default_index_dir() -> PathBuf {
-    let base = crate::tool_config::default_cache_dir().unwrap_or_else(std::env::temp_dir);
-    let dir = base.join("turn-checkpoints");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        let _ = std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&dir);
-    }
-    dir
-}
-
 // ── keys, stamps, refs ────────────────────────────────────────────────────────
 
 /// The key of a worktree's line of work. Includes the worktree's own Git
@@ -688,225 +581,6 @@ pub fn sanitize_session(session: Option<&str>) -> String {
     }
 }
 
-// ── untracked files ───────────────────────────────────────────────────────────
-
-fn path_from_bytes(bytes: &[u8]) -> Option<PathBuf> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        Some(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
-    }
-    #[cfg(not(unix))]
-    {
-        std::str::from_utf8(bytes).ok().map(PathBuf::from)
-    }
-}
-
-enum Candidate {
-    File(PathBuf),
-    Symlink(PathBuf),
-}
-
-fn is_env_name(name: &[u8]) -> bool {
-    name.starts_with(b".env")
-}
-
-/// Reads at most `limit` bytes of a regular file without ever blocking on a
-/// special file: opened non-blocking and without following a symlink, and
-/// re-checked as a regular file once open.
-fn read_regular_bounded(path: &Path, limit: u64) -> std::io::Result<Option<Vec<u8>>> {
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
-    }
-    let file = options.open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(std::io::Error::other("not a regular file"));
-    }
-    let mut bytes = Vec::new();
-    file.take(limit + 1).read_to_end(&mut bytes)?;
-    Ok((bytes.len() as u64 <= limit).then_some(bytes))
-}
-
-struct Untracked {
-    admitted: Vec<Vec<u8>>,
-    omissions: Omissions,
-}
-
-fn wholesale(mut omissions: Omissions, code: &str, detail: String) -> Untracked {
-    omissions.untracked_admitted = 0;
-    omissions.wholesale = Some(code.to_string());
-    omissions.wholesale_detail = Some(detail);
-    Untracked {
-        admitted: Vec::new(),
-        omissions,
-    }
-}
-
-/// Decides which untracked files may enter the checkpoint. Every path that is
-/// not admitted is counted under the reason it was left out.
-fn admit_untracked(repo: &Path, index: &Path, cfg: &CaptureConfig) -> Untracked {
-    let mut om = Omissions {
-        cap_files: cfg.max_untracked_files,
-        cap_bytes: cfg.max_untracked_bytes,
-        ..Omissions::default()
-    };
-    let mut args: Vec<&str> = STAGING_FLAGS.to_vec();
-    args.extend(["ls-files", "--others", "--exclude-standard", "-z"]);
-    let listing = match git_with_index(repo, index, &args, b"") {
-        Ok(bytes) => bytes,
-        Err(e) => return wholesale(om, "listing_failed", e.message().to_string()),
-    };
-    let entries: Vec<&[u8]> = listing
-        .split(|b| *b == 0)
-        .filter(|entry| !entry.is_empty())
-        .collect();
-    om.untracked_found = entries.len();
-    if entries.is_empty() {
-        return Untracked {
-            admitted: Vec::new(),
-            omissions: om,
-        };
-    }
-    if entries.len() > cfg.max_untracked_files {
-        let detail = format!(
-            "{} untracked files exceed the cap of {}",
-            entries.len(),
-            cfg.max_untracked_files
-        );
-        return wholesale(om, "cap_exceeded", detail);
-    }
-
-    let mut candidates: Vec<(Vec<u8>, Candidate)> = Vec::new();
-    let mut total_bytes: u64 = 0;
-    for entry in entries {
-        if entry.ends_with(b"/") {
-            om.nested_repos += 1;
-            continue;
-        }
-        if entry.starts_with(b".devcouncil/") || entry.starts_with(b".devmap/") {
-            om.tool_state += 1;
-            continue;
-        }
-        let name = entry.rsplit(|b| *b == b'/').next().unwrap_or(entry);
-        if is_env_name(name) {
-            om.env_files += 1;
-            continue;
-        }
-        let Some(relative) = path_from_bytes(entry) else {
-            om.unreadable_or_special += 1;
-            continue;
-        };
-        let full = repo.join(&relative);
-        let Ok(meta) = std::fs::symlink_metadata(&full) else {
-            om.unreadable_or_special += 1;
-            continue;
-        };
-        let kind = meta.file_type();
-        if kind.is_symlink() {
-            candidates.push((entry.to_vec(), Candidate::Symlink(full)));
-        } else if kind.is_file() {
-            total_bytes = total_bytes.saturating_add(meta.len());
-            if total_bytes > cfg.max_untracked_bytes {
-                om.found_bytes = total_bytes;
-                let detail = format!(
-                    "{} untracked files hold at least {total_bytes} bytes; the cap is {}",
-                    om.untracked_found, cfg.max_untracked_bytes
-                );
-                return wholesale(om, "cap_exceeded", detail);
-            }
-            candidates.push((entry.to_vec(), Candidate::File(full)));
-        } else {
-            om.unreadable_or_special += 1;
-        }
-    }
-    om.found_bytes = total_bytes;
-
-    let started = Instant::now();
-    let mut admitted = Vec::new();
-    for (entry, candidate) in candidates {
-        if started.elapsed() > cfg.scan_budget {
-            let detail = format!("the scan passed its {:?} bound", cfg.scan_budget);
-            return wholesale(om, "scan_timeout", detail);
-        }
-        let read = match &candidate {
-            Candidate::Symlink(path) => std::fs::read_link(path)
-                .map(|target| Some(target.to_string_lossy().into_owned().into_bytes())),
-            Candidate::File(path) => read_regular_bounded(path, MAX_SCAN_FILE_BYTES),
-        };
-        let bytes = match read {
-            Ok(Some(bytes)) => bytes,
-            Ok(None) => {
-                om.too_large += 1;
-                continue;
-            }
-            Err(_) => {
-                om.unreadable_or_special += 1;
-                continue;
-            }
-        };
-        match (cfg.scanner)(&bytes) {
-            Ok(false) => admitted.push(entry),
-            Ok(true) => om.secret_flagged += 1,
-            Err(e) => return wholesale(om, "scan_failed", e),
-        }
-    }
-    om.untracked_admitted = admitted.len();
-    Untracked {
-        admitted,
-        omissions: om,
-    }
-}
-
-/// Stages `paths` (literal, NUL-separated on stdin) into the private index.
-/// A path that vanished between the scan and here is dropped and the rest
-/// retried once: an agent's temporary file must not fail a whole capture.
-fn stage_untracked(
-    repo: &Path,
-    index: &Path,
-    paths: &mut Vec<Vec<u8>>,
-    omissions: &mut Omissions,
-) -> Result<(), String> {
-    if paths.is_empty() {
-        return Ok(());
-    }
-    for attempt in 0..2 {
-        let mut stdin = Vec::new();
-        for path in paths.iter() {
-            stdin.extend_from_slice(path);
-            stdin.push(0);
-        }
-        let mut args: Vec<&str> = STAGING_FLAGS.to_vec();
-        args.extend([
-            "--literal-pathspecs",
-            "add",
-            "--pathspec-from-file=-",
-            "--pathspec-file-nul",
-        ]);
-        match git_with_index(repo, index, &args, &stdin) {
-            Ok(_) => return Ok(()),
-            Err(e) if attempt == 0 => {
-                let before = paths.len();
-                paths.retain(|path| {
-                    path_from_bytes(path)
-                        .is_some_and(|p| std::fs::symlink_metadata(repo.join(p)).is_ok())
-                });
-                let dropped = before - paths.len();
-                if dropped == 0 {
-                    return Err(e.message().to_string());
-                }
-                omissions.unreadable_or_special += dropped;
-                omissions.untracked_admitted = paths.len();
-            }
-            Err(e) => return Err(e.message().to_string()),
-        }
-    }
-    Err("staging untracked files did not settle".into())
-}
-
 // ── capture ───────────────────────────────────────────────────────────────────
 
 fn resolve_head(repo: &Path) -> Result<Option<String>, String> {
@@ -998,65 +672,34 @@ fn capture_inner(
     };
     let line = resolve_line(repo)?;
 
-    let temp = TempIndex::create(cfg.index_dir.as_deref())?;
-    let real_index = run_ok(
-        repo,
-        &["rev-parse", "--path-format=absolute", "--git-path", "index"],
-    )?;
-    // An index that is absent or cannot be copied is seeded from HEAD instead:
-    // never an empty index, which would read as "every tracked file deleted".
-    if !matches!(temp.seed_from(Path::new(&real_index)), Ok(true)) {
-        let _ = std::fs::write(&temp.path, b"");
-        let mut args: Vec<&str> = STAGING_FLAGS.to_vec();
-        args.extend(["read-tree", "HEAD"]);
-        git_with_index(repo, &temp.path, &args, b"")
-            .map_err(|e| Stop::Fail(e.message().to_string()))?;
-    }
-
-    // A parked merge, rebase or cherry-pick leaves unmerged entries, which
-    // `add -u` would resolve by staging the working file. Look first.
-    let mut args: Vec<&str> = STAGING_FLAGS.to_vec();
-    args.extend(["ls-files", "--unmerged", "-z"]);
-    let unmerged = git_with_index(repo, &temp.path, &args, b"")
-        .map_err(|e| Stop::Fail(e.message().to_string()))?;
-    if !unmerged.is_empty() {
-        return Err(Stop::Skip(
-            "the index holds unmerged entries: a merge or rebase is parked".into(),
-        ));
-    }
-
-    let mut args: Vec<&str> = STAGING_FLAGS.to_vec();
-    args.extend(["add", "-u"]);
-    git_with_index(repo, &temp.path, &args, b"")
-        .map_err(|e| Stop::Fail(e.message().to_string()))?;
-
-    #[cfg(test)]
-    if cfg.inject_failure == Some("after_tracked") {
-        return fail("injected failure after staging tracked changes");
-    }
-
-    let mut untracked = admit_untracked(repo, &temp.path, cfg);
-    stage_untracked(
-        repo,
-        &temp.path,
-        &mut untracked.admitted,
-        &mut untracked.omissions,
-    )?;
-    let omissions = untracked.omissions;
-
-    let mut args: Vec<&str> = STAGING_FLAGS.to_vec();
-    args.push("write-tree");
-    let tree_out = git_with_index(repo, &temp.path, &args, b"")
-        .map_err(|e| Stop::Fail(e.message().to_string()))?;
-    let tree = String::from_utf8_lossy(&tree_out).trim().to_string();
-    validate_oid(&tree).map_err(|e| Stop::Fail(e.message().to_string()))?;
-    drop(temp);
+    let captured = capture_worktree_snapshot(repo, cfg, true, true).map_err(|err| match err {
+        WorktreeCaptureError::Skipped(reason) => Stop::Skip(reason),
+        WorktreeCaptureError::Failed(reason) => Stop::Fail(reason),
+        WorktreeCaptureError::DeadlinePassed => Stop::Fail("capture deadline passed".into()),
+    })?;
+    let tree = captured.combined_tree;
+    let omissions = captured.omissions;
 
     let own_prefix = format!("{TURN_REF_PREFIX}{}/", line.key);
     let tips = list_tips(repo, &own_prefix)?;
     if let Some(newest) = tips.last() {
         let (newest_tree, newest_parent) = commit_tree_and_parent(repo, &newest.oid)?;
-        if newest_tree == tree && newest_parent.as_deref() == Some(head.as_str()) {
+        let newest_contents = run_ok(repo, &["cat-file", "commit", &newest.oid])?;
+        let newest_body = newest_contents
+            .split_once("\n\n")
+            .map_or("", |(_, body)| body);
+        let newest_parsed = parse_message(newest_body);
+        let same_state = if newest_parsed.version >= WORKTREE_SNAPSHOT_VERSION {
+            newest_parent.as_deref() == Some(head.as_str())
+                && newest_parsed.index_tree.as_deref() == Some(captured.index_tree.as_str())
+                && newest_parsed.worktree_tree.as_deref() == Some(captured.worktree_tree.as_str())
+                && newest_parsed.untracked_tree.as_deref() == Some(captured.untracked_tree.as_str())
+        } else {
+            newest_tree == tree
+                && newest_parent.as_deref() == Some(head.as_str())
+                && captured.index_tree == captured.worktree_tree
+        };
+        if same_state {
             let mut result = CaptureResult::bare(CaptureOutcome::Unchanged, request.event, None);
             result.reason = Some("the newest checkpoint already holds this tree".into());
             result.key = Some(line.key);
@@ -1070,6 +713,22 @@ fn capture_inner(
         }
     }
 
+    // Pin the v2 manifest tree (index, worktree, untracked) as a lightweight
+    // second parent so Git GC never prunes the three trees while parent #1
+    // stays `HEAD` for `list` and `diff`.
+    let mut pin_args: Vec<&str> = SNAPSHOT_IDENTITY_ARGS.to_vec();
+    pin_args.extend(["commit-tree", &captured.manifest_tree, "-F", "-"]);
+    let pin_run = git_captured_with_stdin(repo, &pin_args, b"turn checkpoint v2 tree-pin\n")
+        .map_err(|e| Stop::Fail(e.message().to_string()))?;
+    if !pin_run.success {
+        return fail(format!(
+            "git commit-tree (pin) failed: {}",
+            stderr_text(&pin_run)
+        ));
+    }
+    let pin_commit = String::from_utf8_lossy(&pin_run.stdout).trim().to_string();
+    validate_oid(&pin_commit).map_err(|e| Stop::Fail(e.message().to_string()))?;
+
     let label = request.label.map(sanitize_label).unwrap_or_default();
     let session = sanitize_session(request.session_id);
     let mut message = format!("turn checkpoint ({})", request.event.as_str());
@@ -1078,14 +737,32 @@ fn capture_inner(
         message.push_str(&label);
     }
     message.push_str(&format!(
-        "\n\nGitPulse-Checkpoint: turn\nGitPulse-Event: {}\nGitPulse-Session: {session}\nGitPulse-Branch: {}\nGitPulse-Untracked: {}\n",
+        "\n\nGitPulse-Checkpoint: turn\nGitPulse-Snapshot-Version: {WORKTREE_SNAPSHOT_VERSION}\nGitPulse-Index-Tree: {}\nGitPulse-Worktree-Tree: {}\nGitPulse-Untracked-Tree: {}\nGitPulse-Event: {}\nGitPulse-Session: {session}\nGitPulse-Branch: {}\nGitPulse-Untracked: {}\n",
+        captured.index_tree,
+        captured.worktree_tree,
+        captured.untracked_tree,
         request.event.as_str(),
         line.branch.as_deref().unwrap_or("detached"),
         omissions.trailer(),
     ));
+    if !captured.omitted_samples.is_empty() {
+        message.push_str(&format!(
+            "GitPulse-Omitted-Samples: {}\n",
+            captured.omitted_samples.join(", ")
+        ));
+    }
 
     let mut commit_args: Vec<&str> = SNAPSHOT_IDENTITY_ARGS.to_vec();
-    commit_args.extend(["commit-tree", &tree, "-p", &head, "-F", "-"]);
+    commit_args.extend([
+        "commit-tree",
+        &tree,
+        "-p",
+        &head,
+        "-p",
+        &pin_commit,
+        "-F",
+        "-",
+    ]);
     let commit_run = git_captured_with_stdin(repo, &commit_args, message.as_bytes())
         .map_err(|e| Stop::Fail(e.message().to_string()))?;
     if !commit_run.success {
@@ -1248,6 +925,11 @@ pub struct TurnCheckpointList {
 }
 
 struct Parsed {
+    version: u32,
+    index_tree: Option<String>,
+    worktree_tree: Option<String>,
+    untracked_tree: Option<String>,
+    omitted_samples: Vec<String>,
     label: String,
     event: Option<String>,
     session_id: Option<String>,
@@ -1263,6 +945,11 @@ fn parse_message(contents: &str) -> Parsed {
         .map(|(_, label)| label.to_string())
         .unwrap_or_default();
     let mut parsed = Parsed {
+        version: 1,
+        index_tree: None,
+        worktree_tree: None,
+        untracked_tree: None,
+        omitted_samples: Vec::new(),
         label: label.chars().take(MAX_LABEL_CHARS).collect(),
         event: None,
         session_id: None,
@@ -1283,6 +970,32 @@ fn parse_message(contents: &str) -> Parsed {
         };
         let value = value.trim();
         match name {
+            "GitPulse-Snapshot-Version" => {
+                if let Ok(v) = value.parse::<u32>() {
+                    parsed.version = v;
+                }
+            }
+            "GitPulse-Index-Tree" if parsed.index_tree.is_none() && validate_oid(value).is_ok() => {
+                parsed.index_tree = Some(value.to_string());
+            }
+            "GitPulse-Worktree-Tree"
+                if parsed.worktree_tree.is_none() && validate_oid(value).is_ok() =>
+            {
+                parsed.worktree_tree = Some(value.to_string());
+            }
+            "GitPulse-Untracked-Tree"
+                if parsed.untracked_tree.is_none() && validate_oid(value).is_ok() =>
+            {
+                parsed.untracked_tree = Some(value.to_string());
+            }
+            "GitPulse-Omitted-Samples" if parsed.omitted_samples.is_empty() => {
+                parsed.omitted_samples = value
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+            }
             "GitPulse-Event" if parsed.event.is_none() => {
                 parsed.event = TurnEvent::parse(value).map(|e| e.as_str().to_string());
             }
@@ -1469,7 +1182,7 @@ pub fn diff_turn_checkpoint(
 
 // ── restore ───────────────────────────────────────────────────────────────────
 
-/// Result of restoring a worktree's tracked tree to a turn checkpoint.
+/// Result of restoring a worktree to a turn checkpoint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnCheckpointRestore {
     pub checkpoint_ref: String,
@@ -1481,6 +1194,63 @@ pub struct TurnCheckpointRestore {
     pub op_snapshot_ref: String,
     pub op_snapshot_seq: u64,
     pub forced: bool,
+    pub version: u32,
+    pub omissions: Omissions,
+}
+
+/// Internal projection of a turn checkpoint used by `preview_worktree_snapshot`.
+pub(crate) struct CheckpointPreviewInfo {
+    pub(crate) version: u32,
+    pub(crate) label: String,
+    pub(crate) index_tree: Option<String>,
+    pub(crate) worktree_tree: String,
+    pub(crate) untracked_tree: Option<String>,
+    pub(crate) omissions: Omissions,
+    pub(crate) omitted_samples: Vec<String>,
+    pub(crate) current_branch: Option<String>,
+    pub(crate) current_head: Option<String>,
+}
+
+pub(crate) fn inspect_checkpoint_for_preview(
+    repo: &Path,
+    worktree: &Path,
+    checkpoint_ref: &str,
+) -> Result<CheckpointPreviewInfo, String> {
+    validate_turn_checkpoint_ref(checkpoint_ref)?;
+    let commit = resolve_exact_turn_ref(repo, checkpoint_ref)?;
+    let (tree, _) = commit_tree_and_parent(repo, &commit)?;
+    validate_oid(&tree).map_err(|e| e.message().to_string())?;
+    let contents = run_ok(repo, &["cat-file", "commit", &commit])?;
+    let body = contents.split_once("\n\n").map_or("", |(_, b)| b);
+    let parsed = parse_message(body);
+    let is_v2 = parsed.version >= WORKTREE_SNAPSHOT_VERSION
+        && parsed.index_tree.is_some()
+        && parsed.worktree_tree.is_some()
+        && parsed.untracked_tree.is_some();
+    let label = if parsed.label.is_empty() {
+        checkpoint_ref
+            .rsplit('/')
+            .next()
+            .unwrap_or(checkpoint_ref)
+            .to_string()
+    } else {
+        parsed.label
+    };
+    Ok(CheckpointPreviewInfo {
+        version: if is_v2 { WORKTREE_SNAPSHOT_VERSION } else { 1 },
+        label,
+        index_tree: if is_v2 { parsed.index_tree } else { None },
+        worktree_tree: if is_v2 {
+            parsed.worktree_tree.unwrap_or_else(|| tree.clone())
+        } else {
+            tree
+        },
+        untracked_tree: if is_v2 { parsed.untracked_tree } else { None },
+        omissions: parsed.omissions,
+        omitted_samples: parsed.omitted_samples,
+        current_branch: resolve_branch(worktree)?,
+        current_head: resolve_head(worktree)?,
+    })
 }
 
 fn validate_turn_checkpoint_ref(checkpoint_ref: &str) -> Result<(), String> {
@@ -1655,11 +1425,44 @@ pub fn restore_turn_checkpoint(
     let commit = resolve_exact_turn_ref(&repo_canon, checkpoint_ref)?;
     let (tree, _) = commit_tree_and_parent(&repo_canon, &commit)?;
     validate_oid(&tree).map_err(|e| e.message().to_string())?;
+    let commit_contents = run_ok(&repo_canon, &["cat-file", "commit", &commit])?;
+    let commit_body = commit_contents.split_once("\n\n").map_or("", |(_, b)| b);
+    let parsed = parse_message(commit_body);
+
+    let (target_trees, version) = match (
+        parsed.version >= WORKTREE_SNAPSHOT_VERSION,
+        parsed.index_tree,
+        parsed.worktree_tree,
+        parsed.untracked_tree,
+    ) {
+        (true, Some(index_tree), Some(worktree_tree), Some(untracked_tree)) => (
+            WorktreeSnapshotTrees::V2 {
+                index_tree,
+                worktree_tree,
+                untracked_tree,
+                omissions: parsed.omissions.clone(),
+            },
+            WORKTREE_SNAPSHOT_VERSION,
+        ),
+        _ => (
+            WorktreeSnapshotTrees::V1Checkpoint {
+                combined_tree: tree.clone(),
+                omissions: parsed.omissions.clone(),
+            },
+            1,
+        ),
+    };
 
     let branch_before = resolve_branch(&wt_canon)?;
     let head_before = resolve_head(&wt_canon)?;
 
-    run_ok(&wt_canon, &["read-tree", "--reset", "-u", &tree])?;
+    let apply_outcome = apply_worktree_snapshot(
+        &wt_canon,
+        &target_trees,
+        op_snapshot.untracked_tree.as_deref(),
+        Some(&op_snapshot.op_ref),
+    )
+    .map_err(|e| e.message().to_string())?;
 
     let branch_after = resolve_branch(&wt_canon)?;
     let head_after = resolve_head(&wt_canon)?;
@@ -1679,6 +1482,8 @@ pub fn restore_turn_checkpoint(
         op_snapshot_ref: op_snapshot.op_ref,
         op_snapshot_seq: op_snapshot.seq,
         forced: force,
+        version,
+        omissions: apply_outcome.omissions,
     })
 }
 

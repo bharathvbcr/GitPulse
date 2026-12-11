@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 
 const { invoke } = vi.hoisted(() => ({
@@ -12,6 +13,7 @@ import {
   formatOmissionSummary,
   formatRelativeTurnTime,
   listTurnCheckpoints,
+  previewWorktreeSnapshot,
   restoreTurnCheckpoint,
   totalOmittedFiles,
   type Omissions,
@@ -80,6 +82,34 @@ describe("turnCheckpoints IPC wrappers", () => {
         },
       ],
     ]);
+  });
+
+  it("calls cmd_preview_worktree_snapshot with exact parameter names", async () => {
+    invoke.mockClear();
+    await previewWorktreeSnapshot("/tmp/repo", "refs/gitpulse/turns/key/001", "/tmp/wt");
+    expect(invoke.mock.calls).toEqual([
+      [
+        "cmd_preview_worktree_snapshot",
+        {
+          repoPath: "/tmp/repo",
+          targetRef: "refs/gitpulse/turns/key/001",
+          worktreePath: "/tmp/wt",
+        },
+      ],
+    ]);
+  });
+
+  it("wires TurnCheckpointsPanel to the shared ReversibilityReviewPanel and post-restore safety summary", () => {
+    const panel = readFileSync(
+      new URL("../components/TurnCheckpointsPanel.svelte", import.meta.url),
+      "utf8",
+    );
+    expect(panel).toContain("previewWorktreeSnapshot(repoPath, selected.ref_name)");
+    expect(panel).toContain("<ReversibilityReviewPanel");
+    expect(panel).toContain("Review restore");
+    expect(panel).toContain("Confirm restore");
+    expect(panel).toContain("restoreTurnCheckpoint(repoPath, selected.ref_name");
+    expect(panel).toContain("Pre-restore safety snapshot saved at ${outcome.op_snapshot_ref}");
   });
 });
 

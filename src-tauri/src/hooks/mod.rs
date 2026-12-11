@@ -15581,9 +15581,10 @@ done
         assert_eq!(snap.op_ref, "refs/gitpulse/ops/1");
         assert_eq!(snap.head_ref.as_deref(), Some("refs/heads/feature"));
         assert_eq!(snap.head_oid.as_deref(), Some(pre_feature_oid.as_str()));
+        assert_eq!(snap.version, 2);
         assert!(
-            snap.stash_oid.is_some(),
-            "dirty tracked tree must yield stash_create oid"
+            snap.worktree_tree.is_some(),
+            "dirty tracked tree must capture v2 worktree snapshot"
         );
         assert!(
             snap.refs

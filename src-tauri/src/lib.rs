@@ -879,6 +879,7 @@ pub fn run() {
             cmd_delete_tag,
             cmd_publish_release,
             cmd_list_op_snapshots,
+            cmd_preview_worktree_snapshot,
             cmd_undo_op_snapshot,
             cmd_harness_status,
             cmd_harness_reconnect,

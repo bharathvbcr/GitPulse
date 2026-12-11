@@ -312,6 +312,7 @@
     "allow-cmd-pick-folder",
     "allow-cmd-preview-conflict",
     "allow-cmd-preview-worktree-hooks",
+    "allow-cmd-preview-worktree-snapshot",
     "allow-cmd-provenance-freshness",
     "allow-cmd-provenance-freshness-batch",
     "allow-cmd-prune-worktree",
