@@ -1,6 +1,7 @@
 import { writable } from "svelte/store";
+import type { OnboardingStateConfig, OnboardingTourStatus } from "./externalTools";
+import { saveTourProgress, setTourOpen } from "./onboardingStore";
 
-// Product learning is independent of optional CLI installation and its config.
 export const TOUR_STEPS = [
   "welcome",
   "repository",
@@ -15,10 +16,17 @@ export const TOUR_STEPS = [
 export type TourStepId = (typeof TOUR_STEPS)[number];
 
 const STORAGE_KEY = "gitpulse.product-tour.v1";
-type TourStatus = "active" | "deferred" | "completed";
+type TourStatus = OnboardingTourStatus;
 interface Progress { version: 1; step: number; status: TourStatus }
 interface TourState extends Progress { open: boolean; error: string | null }
 type TourStorage = Pick<Storage, "getItem" | "setItem">;
+
+interface CreateProductTourOptions {
+  /** Optional async persistence adapter (e.g. Rust `tools.json` via `onboardingStore`). */
+  persist?: (progress: { step: number; status: TourStatus }) => Promise<boolean>;
+  /** Called whenever `open` transitions so overlay coordinators stay in sync. */
+  onOpenChange?: (open: boolean) => void;
+}
 
 function parseProgress(raw: string | null): Progress {
   const initial: Progress = { version: 1, step: 0, status: "active" };
@@ -31,12 +39,34 @@ function parseProgress(raw: string | null): Progress {
   return { version: 1, step: value.step, status: value.status };
 }
 
-export function createProductTour(storage: () => TourStorage) {
+function clampStep(step: number | null | undefined): number {
+  if (typeof step !== "number" || !Number.isFinite(step)) return 0;
+  return Math.max(0, Math.min(TOUR_STEPS.length - 1, Math.trunc(step)));
+}
+
+export function createProductTour(
+  storage: () => TourStorage,
+  options?: CreateProductTourOptions,
+) {
   let state: TourState = { version: 1, step: 0, status: "active", open: false, error: null };
   let initialized = false;
   const { subscribe, set } = writable(state);
-  const publish = (patch: Partial<TourState>) => { state = { ...state, ...patch }; set(state); };
+  const publish = (patch: Partial<TourState>) => {
+    const prevOpen = state.open;
+    state = { ...state, ...patch };
+    set(state);
+    if (state.open !== prevOpen) options?.onOpenChange?.(state.open);
+  };
   function save(progress: Progress): boolean {
+    if (options?.persist) {
+      publish({ ...progress, error: null });
+      void options.persist({ step: progress.step, status: progress.status }).then((ok) => {
+        if (!ok) {
+          publish({ error: "Walkthrough progress couldn't be saved. Try again, or close without saving; it may appear next time Waylode opens." });
+        }
+      });
+      return true;
+    }
     try {
       storage().setItem(STORAGE_KEY, JSON.stringify(progress));
       publish({ ...progress, error: null });
@@ -62,6 +92,23 @@ export function createProductTour(storage: () => TourStorage) {
         publish({ ...progress, open: progress.status === "active" });
       } catch {
         publish({ open: true, error: "Walkthrough progress couldn't be loaded. You can continue from the beginning." });
+      }
+    },
+    /** Applies authoritative walkthrough state hydrated from Rust `tools.json`. */
+    syncFromOnboarding(onboarding: Pick<OnboardingStateConfig, "tour_step" | "tour_status"> | null) {
+      initialized = true;
+      const tourStatus = onboarding?.tour_status;
+      if (tourStatus === "active" || tourStatus === "deferred" || tourStatus === "completed") {
+        publish({
+          version: 1,
+          step: clampStep(onboarding?.tour_step),
+          status: tourStatus,
+          open: tourStatus === "active",
+          error: null,
+        });
+      } else {
+        // Fresh or reset profile: keep gp-welcome unobstructed until the user starts the tour.
+        publish({ version: 1, step: 0, status: "active", open: false, error: null });
       }
     },
     open() {
@@ -92,4 +139,7 @@ export function createProductTour(storage: () => TourStorage) {
 }
 
 export type ProductTourStore = ReturnType<typeof createProductTour>;
-export const productTour = createProductTour(() => window.localStorage);
+export const productTour = createProductTour(() => window.localStorage, {
+  persist: ({ step, status }) => saveTourProgress(step, status),
+  onOpenChange: (open) => setTourOpen(open),
+});

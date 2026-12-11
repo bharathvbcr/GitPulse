@@ -5,23 +5,31 @@ import {
   cancelInstall,
   cloneSource,
   closeSetupWizard,
+  dismissCoachMark,
   dismissFirstRun,
   ensureToolsStatus,
   finishSetup,
+  hydrateOnboarding,
   markOnboardingComplete,
+  mergeLegacyOnboardingState,
   onboardingStore,
   openSetupWizard,
   refreshToolsStatus,
+  resetAllOnboarding,
   resetEnsureToolsStatus,
+  resetOnboardingHydrationForTests,
   retryWizardLoad,
   runInstall,
   runInstallStack,
   runVerify,
+  saveTourProgress,
+  setTourOpen,
   setupOutcome,
   setWizardStep,
   setWizardTool,
   setWizardPreset,
 } from "./onboardingStore";
+import { productTour } from "./productTour";
 import { bestInstallRung } from "./externalTools";
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -535,5 +543,176 @@ describe("bestInstallRung & stack install", () => {
     const installCalls = vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "cmd_external_tool_install");
     expect(installCalls).toHaveLength(1);
     expect(get(onboardingStore.stackInstall).failed).toEqual({ tool: "devmap", reason: "cargo failed" });
+  });
+});
+
+describe("unified onboarding state in tools.json", () => {
+  function memoryStorage(initial: Record<string, string> = {}) {
+    const map = new Map(Object.entries(initial));
+    return {
+      getItem: (key: string) => map.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        map.set(key, value);
+      },
+      removeItem: (key: string) => {
+        map.delete(key);
+      },
+      map,
+    };
+  }
+
+  beforeEach(() => {
+    onboardingStore.config.set(null);
+    resetOnboardingHydrationForTests();
+  });
+
+  it("migrates legacy product-tour and seenCoachMarks into tools.json when absent and is idempotent", async () => {
+    const storage = memoryStorage({
+      "gitpulse.product-tour.v1": JSON.stringify({ version: 1, step: 8, status: "completed" }),
+      gitpulse_interface_prefs: JSON.stringify({ seenCoachMarks: { "coach-palette": true } }),
+    });
+
+    const initialView = {
+      config: {
+        version: 1,
+        devmap: { binary: "/usr/local/bin/devmap" },
+        manvi: {},
+        onboarding: { skipped_tools: [], dismissed: false },
+      },
+      path: "/tmp/tools.json",
+      stale: [],
+    };
+
+    vi.mocked(invoke).mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "cmd_tool_config_get") return initialView;
+      if (cmd === "cmd_tool_config_save") {
+        return { ...initialView, config: args?.config };
+      }
+      return {};
+    });
+
+    const migrated = await hydrateOnboarding(storage);
+    expect(migrated.tour_step).toBe(8);
+    expect(migrated.tour_status).toBe("completed");
+    expect(migrated.seen_coach_marks).toEqual({ "coach-palette": true });
+
+    const saveCalls = vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "cmd_tool_config_save");
+    expect(saveCalls).toHaveLength(1);
+    expect(saveCalls[0]?.[1]).toEqual({
+      config: expect.objectContaining({
+        devmap: { binary: "/usr/local/bin/devmap" },
+        onboarding: expect.objectContaining({
+          tour_step: 8,
+          tour_status: "completed",
+          seen_coach_marks: { "coach-palette": true },
+        }),
+      }),
+    });
+
+    // Idempotent: merging again against migrated tools.json produces no change.
+    const second = mergeLegacyOnboardingState(migrated, storage);
+    expect(second.changed).toBe(false);
+    expect(second.onboarding.tour_status).toBe("completed");
+    expect(second.onboarding.seen_coach_marks).toEqual({ "coach-palette": true });
+  });
+
+  it("does not re-open completed tour or coach marks after localStorage is cleared", async () => {
+    const emptyStorage = memoryStorage({});
+    const completedView = {
+      config: {
+        version: 1,
+        devmap: {},
+        manvi: {},
+        onboarding: {
+          skipped_tools: [],
+          dismissed: true,
+          completed_at: "2026-04-01T00:00:00Z",
+          tour_step: 8,
+          tour_status: "completed" as const,
+          seen_coach_marks: { "coach-palette": true },
+        },
+      },
+      path: "/tmp/tools.json",
+      stale: [],
+    };
+
+    vi.mocked(invoke).mockResolvedValue(completedView);
+    const hydrated = await hydrateOnboarding(emptyStorage);
+    productTour.syncFromOnboarding(hydrated);
+
+    expect(get(productTour).open).toBe(false);
+    expect(get(productTour).status).toBe("completed");
+    expect(get(onboardingStore.seenCoachMarks)["coach-palette"]).toBe(true);
+    expect(get(onboardingStore.showWelcomeChecklist)).toBe(false);
+  });
+
+  it("coordinates overlays so CoachMark never renders while ProductTour or SetupWizard is open", () => {
+    setTourOpen(false);
+    closeSetupWizard();
+    expect(get(onboardingStore.canShowCoachMark)).toBe(true);
+
+    setTourOpen(true);
+    expect(get(onboardingStore.canShowCoachMark)).toBe(false);
+
+    setTourOpen(false);
+    openSetupWizard("devmap", "explain");
+    expect(get(onboardingStore.canShowCoachMark)).toBe(false);
+
+    closeSetupWizard();
+    expect(get(onboardingStore.canShowCoachMark)).toBe(true);
+  });
+
+  it("persists tour progress and coach marks, and resets all onboarding state in one save", async () => {
+    const currentView = {
+      config: {
+        version: 1,
+        devmap: {},
+        manvi: {},
+        onboarding: {
+          skipped_tools: ["manvi"],
+          dismissed: true,
+          completed_at: "2026-04-01T00:00:00Z",
+          tour_step: 4,
+          tour_status: "deferred" as const,
+          seen_coach_marks: { "coach-palette": true },
+        },
+      },
+      path: "/tmp/tools.json",
+      stale: [],
+    };
+    onboardingStore.config.set(currentView);
+    vi.mocked(invoke).mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "cmd_tool_config_save") {
+        return { ...currentView, config: args?.config };
+      }
+      return currentView;
+    });
+
+    await expect(saveTourProgress(5, "active")).resolves.toBe(true);
+    expect(get(onboardingStore.onboarding).tour_step).toBe(5);
+    expect(get(onboardingStore.onboarding).tour_status).toBe("active");
+
+    await dismissCoachMark("coach-extra");
+    expect(get(onboardingStore.seenCoachMarks)["coach-extra"]).toBe(true);
+
+    vi.mocked(invoke).mockClear();
+    await expect(resetAllOnboarding()).resolves.toBe(true);
+
+    const saveCalls = vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "cmd_tool_config_save");
+    expect(saveCalls).toHaveLength(1);
+    expect(saveCalls[0]?.[1]).toEqual({
+      config: expect.objectContaining({
+        onboarding: {
+          completed_at: null,
+          skipped_tools: [],
+          dismissed: false,
+          tour_step: null,
+          tour_status: null,
+          seen_coach_marks: {},
+        },
+      }),
+    });
+    expect(get(onboardingStore.seenCoachMarks)).toEqual({});
+    expect(get(onboardingStore.onboarding).dismissed).toBe(false);
   });
 });

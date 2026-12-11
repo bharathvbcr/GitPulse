@@ -123,13 +123,17 @@ describe("No native window.confirm in Settings panels (SO-12)", () => {
     expect(settings).toContain("Reading plugin info…");
   });
 
-  it("Reset Tips says it worked and forgets when Settings closes", () => {
+  it("Reset onboarding clears tools.json state, says it worked, and forgets when Settings closes", () => {
     const settings = read("SettingsModal.svelte");
-    // The button now lives in AppearanceSettings and is wired to resetTips by SettingsModal.
-    expect(read("AppearanceSettings.svelte")).toContain("onclick={onResetTips}");
-    expect(settings).toContain("onResetTips={resetTips}");
-    expect(settings).toContain('tipsStatus = "Tips restored"');
-    expect(settings).toMatch(/if \(!isOpen\) tipsStatus = ""/);
+    const appearance = read("AppearanceSettings.svelte");
+    // The unified onboarding control lives in AppearanceSettings and is wired to resetOnboarding by SettingsModal.
+    expect(appearance).toContain("onclick={onResetOnboarding}");
+    expect(appearance).toContain("9-step guided walkthrough");
+    expect(appearance).not.toContain("six-step tour");
+    expect(settings).toContain("onResetOnboarding={() => void resetOnboarding()}");
+    expect(settings).toContain("resetAllOnboarding()");
+    expect(settings).toContain('onboardingStatus = ok ? "Onboarding reset" : "Couldn\'t reset onboarding"');
+    expect(settings).toMatch(/if \(!isOpen\) onboardingStatus = ""/);
   });
 });
 

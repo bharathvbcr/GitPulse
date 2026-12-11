@@ -59,6 +59,8 @@
   import { trapFocus } from "../../ui/focusTrap";
   import { isImeComposition } from "../../keyboard/imeGuard";
   import BrandMark from "../BrandMark.svelte";
+  import LazyMount from "../LazyMount.svelte";
+  import { loadWorkspacePresetPicker } from "../lazyLoaders";
 
   const wizard = onboardingStore.wizard;
   const status = onboardingStore.status;
@@ -408,6 +410,10 @@
                 </div>
               </div>
             {/if}
+          </div>
+
+          <div class="rounded-xl border border-edge bg-background/50 px-3.5 py-2.5">
+            <LazyMount load={loadWorkspacePresetPicker} name="the workspace preset picker" />
           </div>
 
           <p class="text-meta text-textPrimary leading-relaxed">

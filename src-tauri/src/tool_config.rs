@@ -10,6 +10,7 @@
 //! dropped, never silently used.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -487,6 +488,93 @@ pub struct OnboardingState {
     pub skipped_tools: Vec<String>,
     #[serde(default)]
     pub dismissed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tour_step: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tour_status: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub seen_coach_marks: BTreeMap<String, bool>,
+}
+
+impl OnboardingState {
+    /// Reads `onboarding` from `tools.json` one field at a time so an unknown
+    /// future key or a single malformed field never breaks parsing of the
+    /// entire `tools.json` file on downgrade.
+    pub fn from_stored(raw: serde_json::Value) -> Self {
+        let mut state = Self::default();
+        let Some(object) = raw.as_object() else {
+            if !raw.is_null() {
+                log::warn!(
+                    target: "tool_config",
+                    "ignoring unreadable onboarding block (not an object), keeping defaults"
+                );
+            }
+            return state;
+        };
+        fn field<T: serde::de::DeserializeOwned>(
+            object: &serde_json::Map<String, serde_json::Value>,
+            name: &str,
+            into: &mut T,
+        ) {
+            if let Some(value) = object.get(name) {
+                match serde_json::from_value(value.clone()) {
+                    Ok(read) => *into = read,
+                    Err(error) => log::warn!(
+                        target: "tool_config",
+                        "ignoring unreadable onboarding.{name}, keeping its default: {error}"
+                    ),
+                }
+            }
+        }
+        field(object, "completed_at", &mut state.completed_at);
+        field(object, "skipped_tools", &mut state.skipped_tools);
+        field(object, "dismissed", &mut state.dismissed);
+        field(object, "tour_step", &mut state.tour_step);
+        field(object, "tour_status", &mut state.tour_status);
+        if let Some(status) = state.tour_status.as_deref() {
+            if !matches!(status, "active" | "deferred" | "completed") {
+                log::warn!(
+                    target: "tool_config",
+                    "ignoring unrecognized onboarding.tour_status `{status}`, clearing it"
+                );
+                state.tour_status = None;
+            }
+        }
+        if let Some(marks_val) = object.get("seen_coach_marks") {
+            match marks_val.as_object() {
+                Some(marks_obj) => {
+                    for (k, v) in marks_obj {
+                        if let Some(b) = v.as_bool() {
+                            if b {
+                                state.seen_coach_marks.insert(k.clone(), true);
+                            }
+                        } else {
+                            log::warn!(
+                                target: "tool_config",
+                                "ignoring non-boolean onboarding.seen_coach_marks.{k}"
+                            );
+                        }
+                    }
+                }
+                None if !marks_val.is_null() => {
+                    log::warn!(
+                        target: "tool_config",
+                        "ignoring unreadable onboarding.seen_coach_marks (not an object), keeping default"
+                    );
+                }
+                None => {}
+            }
+        }
+        state
+    }
+}
+
+fn lenient_onboarding<'de, D>(deserializer: D) -> Result<OnboardingState, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    Ok(OnboardingState::from_stored(raw))
 }
 
 /// How GitPulse handles an agent session asking for attention.
@@ -1953,7 +2041,7 @@ pub struct ToolConfig {
     pub devmap: ToolPaths,
     #[serde(default)]
     pub manvi: ToolPaths,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_onboarding")]
     pub onboarding: OnboardingState,
     /// Absent in a `tools.json` written before this existed, which is exactly
     /// why the default is the shipped behaviour rather than "off".
@@ -7727,6 +7815,56 @@ mod model_setting_tests {
             );
             let err = load().unwrap_err();
             assert!(err.contains("unsupported tools.json version 99"), "{err}");
+        });
+    }
+
+    #[test]
+    fn onboarding_legacy_defaults_round_trip_and_downgrade_safe() {
+        with_temp_config(|path| {
+            // Legacy tools.json without tour_step, tour_status, or seen_coach_marks
+            // deserializes cleanly with default values.
+            write_raw(
+                path,
+                r#"{"version":1,"onboarding":{"dismissed":true,"skipped_tools":["manvi"]}}"#,
+            );
+            let legacy = load().expect("legacy tools.json loads cleanly");
+            assert!(legacy.onboarding.dismissed);
+            assert_eq!(legacy.onboarding.skipped_tools, vec!["manvi"]);
+            assert_eq!(legacy.onboarding.tour_step, None);
+            assert_eq!(legacy.onboarding.tour_status, None);
+            assert!(legacy.onboarding.seen_coach_marks.is_empty());
+
+            // Default OnboardingState omits optional/empty fields when serialized.
+            let default_json = serde_json::to_value(OnboardingState::default()).unwrap();
+            assert_eq!(default_json, serde_json::json!({ "dismissed": false }));
+
+            // Round-trip persistence of tour_step, tour_status, and seen_coach_marks.
+            let mut seen = BTreeMap::new();
+            seen.insert("coach-palette".to_string(), true);
+            let updated = OnboardingState {
+                completed_at: Some("2026-04-01T00:00:00Z".to_string()),
+                skipped_tools: vec!["devmap".to_string()],
+                dismissed: true,
+                tour_step: Some(8),
+                tour_status: Some("completed".to_string()),
+                seen_coach_marks: seen.clone(),
+            };
+            set_onboarding(updated.clone()).expect("save unified onboarding state");
+            let loaded = load().expect("reload unified onboarding state");
+            assert_eq!(loaded.onboarding, updated);
+
+            // Unknown future keys and malformed individual fields degrade leniently
+            // without failing tools.json parsing or dropping valid sibling fields.
+            write_raw(
+                path,
+                r#"{"version":1,"devmap":{"binary":"/tmp/devmap"},"onboarding":{"dismissed":true,"tour_step":"bad","tour_status":"unknown_future","seen_coach_marks":{"coach-palette":true,"bad":123},"future_flag":true}}"#,
+            );
+            let resilient = load().expect("malformed onboarding fields degrade leniently");
+            assert_eq!(resilient.devmap.binary.as_deref(), Some("/tmp/devmap"));
+            assert!(resilient.onboarding.dismissed);
+            assert_eq!(resilient.onboarding.tour_step, None);
+            assert_eq!(resilient.onboarding.tour_status, None);
+            assert_eq!(resilient.onboarding.seen_coach_marks, seen);
         });
     }
 

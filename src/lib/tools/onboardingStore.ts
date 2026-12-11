@@ -20,6 +20,8 @@ import {
   type InstallOutcome,
   type InstallRung,
   type LadderAssessment,
+  type OnboardingStateConfig,
+  type OnboardingTourStatus,
   type PreflightReport,
   type ToolConfigView,
   type ToolsStatus,
@@ -32,6 +34,8 @@ import type { SuiteReport } from "../codeintel/types";
 import type { DevcouncilPreset } from "./devcouncilInstall";
 import { formatError } from "../ui/formatError";
 import { describeError } from "../ui/copy/describeFailure";
+import { isTauri } from "../platform";
+import { interfaceStore } from "../stores/interfaceStore";
 
 export type WizardStep = "explain" | "source" | "preflight" | "install" | "verify" | "connect" | "done";
 
@@ -92,12 +96,222 @@ let progressListener: Promise<UnlistenFn> | null = null;
 // since switched away from is dropped instead of installed against.
 let ladderTicket = 0;
 
+const LEGACY_TOUR_STORAGE_KEY = "gitpulse.product-tour.v1";
+const LEGACY_INTERFACE_PREFS_KEY = "gitpulse_interface_prefs";
+const FALLBACK_ONBOARDING_KEY = "waylode.onboarding.fallback.v1";
+const MAX_TOUR_STEP_INDEX = 8;
+
+const DEFAULT_ONBOARDING: OnboardingStateConfig = {
+  completed_at: null,
+  skipped_tools: [],
+  dismissed: false,
+  tour_step: null,
+  tour_status: null,
+  seen_coach_marks: {},
+};
+
+const onboardingLoaded = writable<boolean>(false);
+const fallbackOnboarding = writable<OnboardingStateConfig | null>(null);
+const tourOpen = writable<boolean>(false);
+
+type OnboardingSyncListener = (state: OnboardingStateConfig) => void;
+const syncListeners = new Set<OnboardingSyncListener>();
+
+function notifyOnboardingSync(state: OnboardingStateConfig) {
+  for (const listener of syncListeners) listener(state);
+}
+
+/** Subscribes to authoritative onboarding state updates loaded from tools.json (or fallback). */
+export function registerOnboardingSyncListener(listener: OnboardingSyncListener): () => void {
+  syncListeners.add(listener);
+  const current = get(config)?.config.onboarding ?? get(fallbackOnboarding);
+  if (current && get(onboardingLoaded)) listener(current);
+  return () => syncListeners.delete(listener);
+}
+
+export function setTourOpen(open: boolean): void {
+  tourOpen.set(open);
+}
+
+function getBrowserStorage(): Storage | null {
+  try {
+    return typeof window !== "undefined" && window.localStorage ? window.localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+function isValidTourStatus(value: unknown): value is OnboardingTourStatus {
+  return value === "active" || value === "deferred" || value === "completed";
+}
+
+function sanitizeCoachMarksRecord(value: unknown): Record<string, boolean> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  const out: Record<string, boolean> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (v === true) out[k] = true;
+  }
+  return out;
+}
+
+/**
+ * Pure one-time merge of legacy `gitpulse.product-tour.v1` and
+ * `gitpulse_interface_prefs.seenCoachMarks` into `OnboardingStateConfig` when
+ * the unified fields are absent. Idempotent: existing values in `tools.json`
+ * are never overwritten by `localStorage`.
+ */
+export function mergeLegacyOnboardingState(
+  current: OnboardingStateConfig,
+  storage: Pick<Storage, "getItem"> | null = getBrowserStorage(),
+): { onboarding: OnboardingStateConfig; changed: boolean } {
+  const existingSeen = sanitizeCoachMarksRecord(current.seen_coach_marks);
+  const next: OnboardingStateConfig = {
+    completed_at: current.completed_at ?? null,
+    skipped_tools: Array.isArray(current.skipped_tools) ? [...current.skipped_tools] : [],
+    dismissed: Boolean(current.dismissed),
+    tour_step: typeof current.tour_step === "number" ? current.tour_step : null,
+    tour_status: isValidTourStatus(current.tour_status) ? current.tour_status : null,
+    seen_coach_marks: existingSeen,
+  };
+  let changed = false;
+
+  if (!storage) return { onboarding: next, changed };
+
+  if (next.tour_status == null && next.tour_step == null) {
+    try {
+      const rawTour = storage.getItem(LEGACY_TOUR_STORAGE_KEY);
+      if (rawTour) {
+        const parsed: unknown = JSON.parse(rawTour);
+        if (
+          parsed &&
+          typeof parsed === "object" &&
+          "version" in parsed &&
+          parsed.version === 1 &&
+          "step" in parsed &&
+          typeof parsed.step === "number" &&
+          Number.isInteger(parsed.step) &&
+          parsed.step >= 0 &&
+          parsed.step <= MAX_TOUR_STEP_INDEX &&
+          "status" in parsed &&
+          isValidTourStatus(parsed.status)
+        ) {
+          next.tour_step = parsed.step;
+          next.tour_status = parsed.status;
+          changed = true;
+        }
+      }
+    } catch {
+      // Ignore corrupt legacy localStorage data.
+    }
+  }
+
+  if (Object.keys(existingSeen).length === 0) {
+    try {
+      const rawPrefs = storage.getItem(LEGACY_INTERFACE_PREFS_KEY);
+      if (rawPrefs) {
+        const parsed: unknown = JSON.parse(rawPrefs);
+        if (parsed && typeof parsed === "object" && "seenCoachMarks" in parsed) {
+          const legacySeen = sanitizeCoachMarksRecord(
+            (parsed as { seenCoachMarks?: unknown }).seenCoachMarks,
+          );
+          if (Object.keys(legacySeen).length > 0) {
+            next.seen_coach_marks = legacySeen;
+            changed = true;
+          }
+        }
+      }
+    } catch {
+      // Ignore corrupt legacy localStorage data.
+    }
+  }
+
+  return { onboarding: next, changed };
+}
+
+function readFallbackOnboarding(storage: Pick<Storage, "getItem"> | null = getBrowserStorage()): OnboardingStateConfig {
+  if (!storage) return { ...DEFAULT_ONBOARDING, skipped_tools: [], seen_coach_marks: {} };
+  try {
+    const raw = storage.getItem(FALLBACK_ONBOARDING_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<OnboardingStateConfig>;
+      return {
+        completed_at: typeof parsed.completed_at === "string" ? parsed.completed_at : null,
+        skipped_tools: Array.isArray(parsed.skipped_tools)
+          ? parsed.skipped_tools.filter((v): v is string => typeof v === "string")
+          : [],
+        dismissed: Boolean(parsed.dismissed),
+        tour_step: typeof parsed.tour_step === "number" ? parsed.tour_step : null,
+        tour_status: isValidTourStatus(parsed.tour_status) ? parsed.tour_status : null,
+        seen_coach_marks: sanitizeCoachMarksRecord(parsed.seen_coach_marks),
+      };
+    }
+  } catch {
+    // Fall through to legacy merge.
+  }
+  return mergeLegacyOnboardingState(DEFAULT_ONBOARDING, storage).onboarding;
+}
+
+function writeFallbackOnboarding(
+  state: OnboardingStateConfig,
+  storage: Pick<Storage, "setItem"> | null = getBrowserStorage(),
+): void {
+  fallbackOnboarding.set(state);
+  if (!storage) return;
+  try {
+    storage.setItem(FALLBACK_ONBOARDING_KEY, JSON.stringify(state));
+  } catch {
+    // Ignore storage quota errors in fallback mode.
+  }
+}
+
+const onboarding = derived([config, fallbackOnboarding], ([$config, $fallback]): OnboardingStateConfig => {
+  const source = $config?.config.onboarding ?? $fallback;
+  if (!source) return DEFAULT_ONBOARDING;
+  return {
+    completed_at: source.completed_at ?? null,
+    skipped_tools: source.skipped_tools ?? [],
+    dismissed: Boolean(source.dismissed),
+    tour_step: source.tour_step ?? null,
+    tour_status: source.tour_status ?? null,
+    seen_coach_marks: source.seen_coach_marks ?? {},
+  };
+});
+
+const seenCoachMarks = derived(onboarding, ($onboarding) => $onboarding.seen_coach_marks ?? {});
+
+/** True when the welcome screen "Get started" checklist should render. */
+const showWelcomeChecklist = derived(
+  [onboarding, onboardingLoaded],
+  ([$onboarding, $loaded]) => {
+    if (!$loaded && isTauri()) return false;
+    if ($onboarding.dismissed) return false;
+    if ($onboarding.completed_at) return false;
+    return true;
+  },
+);
+
+/**
+ * Overlay coordinator for LAYERS.TOUR: CoachMark may only render when
+ * onboarding state has hydrated (in Tauri) and neither SetupWizard nor
+ * ProductTour is open.
+ */
+const canShowCoachMark = derived(
+  [wizard, tourOpen, onboardingLoaded],
+  ([$wizard, $tourOpen, $loaded]) => !$wizard.open && !$tourOpen && ($loaded || !isTauri()),
+);
+
 export const onboardingStore = {
   wizard,
   status,
   suite,
   stackInstall,
   config,
+  onboarding,
+  onboardingLoaded,
+  seenCoachMarks,
+  tourOpen,
+  canShowCoachMark,
+  showWelcomeChecklist,
   loadError,
   installing,
   lastOutcome,
@@ -107,13 +321,6 @@ export const onboardingStore = {
   verify,
   verifying,
   actionError,
-  /** True when either tool is missing and onboarding was not dismissed. */
-  showFirstRunCard: derived([status, config], ([$status, $config]) => {
-    if (!$status || !$config) return false;
-    if ($config.config.onboarding.dismissed) return false;
-    if ($config.config.onboarding.completed_at) return false;
-    return !$status.devmap.installed || !$status.manvi.installed;
-  }),
 };
 
 export async function refreshToolsStatus(): Promise<ToolsStatus | null> {
@@ -167,6 +374,173 @@ export async function refreshToolConfig(): Promise<ToolConfigView | null> {
     loadError.set(describeError(e, "setup"));
     return null;
   }
+}
+
+let hydrationPromise: Promise<OnboardingStateConfig> | null = null;
+
+/**
+ * Loads unified onboarding state asynchronously from Rust `tools.json` without
+ * blocking first paint, running a one-time idempotent migration of legacy
+ * `localStorage` walkthrough and coach-mark state when the new fields are absent.
+ * Falls back gracefully to `localStorage`/in-memory state in non-Tauri browsers.
+ */
+export function hydrateOnboarding(
+  storage: Pick<Storage, "getItem" | "setItem"> | null = getBrowserStorage(),
+): Promise<OnboardingStateConfig> {
+  if (hydrationPromise) return hydrationPromise;
+  hydrationPromise = (async () => {
+    try {
+      const view = await getToolConfig();
+      const { onboarding: merged, changed } = mergeLegacyOnboardingState(
+        view.config.onboarding,
+        storage,
+      );
+      if (changed) {
+        try {
+          const saved = await saveToolConfig({
+            ...view.config,
+            onboarding: merged,
+          });
+          config.set(saved);
+          onboardingLoaded.set(true);
+          notifyOnboardingSync(saved.config.onboarding);
+          return saved.config.onboarding;
+        } catch {
+          // If saving migration fails, still apply merged state in memory.
+          config.set({ ...view, config: { ...view.config, onboarding: merged } });
+          onboardingLoaded.set(true);
+          notifyOnboardingSync(merged);
+          return merged;
+        }
+      }
+      config.set(view);
+      onboardingLoaded.set(true);
+      notifyOnboardingSync(view.config.onboarding);
+      return view.config.onboarding;
+    } catch {
+      const fallback = readFallbackOnboarding(storage);
+      fallbackOnboarding.set(fallback);
+      onboardingLoaded.set(true);
+      notifyOnboardingSync(fallback);
+      return fallback;
+    }
+  })();
+  return hydrationPromise;
+}
+
+/** Test seam: reset one-time hydration and fallback state. */
+export function resetOnboardingHydrationForTests(): void {
+  hydrationPromise = null;
+  onboardingLoaded.set(false);
+  fallbackOnboarding.set(null);
+  tourOpen.set(false);
+}
+
+/**
+ * Updates unified onboarding fields in Rust `tools.json` via `cmd_tool_config_save`,
+ * falling back to `localStorage`/in-memory persistence when Tauri IPC is unavailable.
+ */
+export async function updateOnboardingState(
+  patch: Partial<OnboardingStateConfig>,
+): Promise<boolean> {
+  const current = get(config)?.config ?? (await refreshToolConfig())?.config;
+  if (current) {
+    try {
+      const nextOnboarding: OnboardingStateConfig = {
+        ...current.onboarding,
+        ...patch,
+        skipped_tools: patch.skipped_tools ?? current.onboarding.skipped_tools ?? [],
+        seen_coach_marks: patch.seen_coach_marks ?? current.onboarding.seen_coach_marks ?? {},
+      };
+      const next = await saveToolConfig({
+        ...current,
+        onboarding: nextOnboarding,
+      });
+      config.set(next);
+      onboardingLoaded.set(true);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  if (!isTauri()) {
+    const base = get(fallbackOnboarding) ?? readFallbackOnboarding();
+    const nextOnboarding: OnboardingStateConfig = {
+      ...base,
+      ...patch,
+      skipped_tools: patch.skipped_tools ?? base.skipped_tools ?? [],
+      seen_coach_marks: patch.seen_coach_marks ?? base.seen_coach_marks ?? {},
+    };
+    writeFallbackOnboarding(nextOnboarding);
+    onboardingLoaded.set(true);
+    return true;
+  }
+  return false;
+}
+
+export function saveTourProgress(
+  step: number,
+  tourStatus: OnboardingTourStatus,
+): Promise<boolean> {
+  return updateOnboardingState({
+    tour_step: step,
+    tour_status: tourStatus,
+  });
+}
+
+export async function dismissCoachMark(id: string): Promise<void> {
+  const currentSeen = get(seenCoachMarks);
+  const nextSeen = { ...currentSeen, [id]: true };
+  interfaceStore.dismissCoachMark(id);
+  await updateOnboardingState({ seen_coach_marks: nextSeen });
+}
+
+/**
+ * Resets all onboarding state (walkthrough progress, seen coach marks, welcome
+ * checklist dismissal, and setup completion) in `tools.json` in a single save,
+ * and clears legacy `localStorage` keys so old state cannot re-migrate.
+ */
+export async function resetAllOnboarding(): Promise<boolean> {
+  const resetState: OnboardingStateConfig = {
+    completed_at: null,
+    skipped_tools: [],
+    dismissed: false,
+    tour_step: null,
+    tour_status: null,
+    seen_coach_marks: {},
+  };
+
+  let saved = false;
+  const current = get(config)?.config ?? (await refreshToolConfig())?.config;
+  if (current) {
+    try {
+      const next = await saveToolConfig({
+        ...current,
+        onboarding: resetState,
+      });
+      config.set(next);
+      onboardingLoaded.set(true);
+      saved = true;
+    } catch {
+      return false;
+    }
+  } else if (!isTauri()) {
+    writeFallbackOnboarding(resetState);
+    onboardingLoaded.set(true);
+    saved = true;
+  }
+
+  if (saved) {
+    const storage = getBrowserStorage();
+    try {
+      storage?.removeItem(LEGACY_TOUR_STORAGE_KEY);
+    } catch {
+      // Ignore storage errors.
+    }
+    interfaceStore.resetCoachMarks();
+    notifyOnboardingSync(resetState);
+  }
+  return saved;
 }
 
 export function openSetupWizard(tool: ExternalTool = "devmap", step: WizardStep = "explain") {

@@ -101,7 +101,7 @@
     // --- structure -----------------------------------------------------------
     check("renders the seven groups of the design language", () =>
       ["theme", "colors", "type", "shape", "material", "motion", "density"].every((group) => $(`[data-group="${group}"]`)));
-    check("keeps walkthrough replay and coach marks", () => $('[data-setting="walkthrough-replay"] button') && $('[data-setting="coach-marks"] button'));
+    check("keeps unified onboarding replay and reset controls", () => $('[data-setting="onboarding"]')?.querySelectorAll("button").length === 2);
     check("the class macos survived the theme store, so the glass rules apply", () =>
       (root.classList.contains("macos") && root.classList.contains("dark"))
       || (() => { throw new Error(`root classes "${root.className}"`); })());

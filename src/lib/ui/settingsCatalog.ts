@@ -405,17 +405,11 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
       "branch list sidebar one two three line rows truncated truncate ellipsis name width churn lines changed author age density compact",
   },
   {
-    id: "coach-marks",
+    id: "onboarding",
     section: "appearance",
-    label: "First-run coach marks",
-    keywords: "tips hints onboarding tour tutorial reset",
-  },
-  {
-    id: "walkthrough-replay",
-    section: "appearance",
-    label: "Guided walkthrough",
+    label: "Onboarding & guided walkthrough",
     keywords:
-      "tour guided replay onboarding walkthrough tutorial restart again header title bar",
+      "tips hints coach marks onboarding tour guided replay walkthrough tutorial reset restart again header title bar",
   },
   {
     id: "status-bar",

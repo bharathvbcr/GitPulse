@@ -54,7 +54,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
       "terminal-scrollback",
     ],
   },
-  { section: "appearance", label: "Interface", settings: ["timestamps", "branch-rows", "coach-marks", "walkthrough-replay"] },
+  { section: "appearance", label: "Interface", settings: ["timestamps", "branch-rows", "onboarding"] },
 
   {
     section: "layout",

@@ -29,8 +29,8 @@
       themePreference = next;
       themeStore.setPreference(next);
     }}
-    tipsStatus={tips}
-    onResetTips={() => (tips = "Tips restored")}
+    onboardingStatus={tips}
+    onResetOnboarding={() => (tips = "Onboarding reset")}
     onReplayTour={() => (tours += 1)}
   />
 </div>
