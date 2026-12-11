@@ -861,6 +861,13 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         (path) => invokeFn("cmd_discard_changes", { repoPath: path, filePath }),
         { target, ...WORKTREE_ONLY },
       ),
+    discardSelectivePatch: async (filePatch: FilePatch, target?: MutationTarget | null) =>
+      runMutating(
+        "discard-patch",
+        filePatch.new_path,
+        (path) => invokeFn("cmd_discard_selective_patch", { repoPath: path, filePatch }),
+        { target, ...WORKTREE_ONLY },
+      ),
     // `allowSecrets` is the person's "Commit anyway" after the secret scan
     // refused this commit (`secret_scan_blocked`); nothing else passes it.
     commit: async (message: string, amend: boolean = false, allowSecrets: boolean = false) =>

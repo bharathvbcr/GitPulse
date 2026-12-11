@@ -188,4 +188,20 @@ describe("DiffViewer source contracts", () => {
     expect(source).toContain('event.key === "F12"');
     expect(source).toContain("pendingDiffGdPrefix");
   });
+
+  it("wires hunk and line discard behind captureTarget, askConfirm, and unstaged-only guards", () => {
+    const hunkFn = source.slice(source.indexOf("async function discardHunk"), source.indexOf("async function copySelectedLines"));
+    const selectedFn = source.slice(source.indexOf("async function discardSelected"), source.indexOf("async function copyPatch"));
+    for (const body of [hunkFn, selectedFn]) {
+      expect(body).toContain("const target = repoStore.captureTarget();");
+      expect(body.indexOf("repoStore.captureTarget()")).toBeLessThan(body.indexOf("await askConfirm("));
+      expect(body).toContain("await repoStore.discardSelectivePatch(patch, target)");
+      expect(body).toContain("reportFailure(outcome,");
+      expect(body).toContain("selectedLines = new Set();");
+    }
+    expect(source).toContain("let partialDiscardUnsupported = $derived(!canPartialDiscard(lines));");
+    expect(source).toContain("let discardBlocked = $derived(stagingBlocked || partialDiscardUnsupported);");
+    expect(source).toContain("Discard selected ({selectedLines.size})");
+    expect(source.split("Discard hunk").length - 1).toBeGreaterThanOrEqual(4);
+  });
 });

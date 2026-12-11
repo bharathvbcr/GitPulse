@@ -334,6 +334,20 @@ fn every_judged_writer_runs_the_line_its_command_judged() {
     let (result, seen) = fx.observe(cmd_unstage_selective_patch(repo.clone(), one_line_patch()));
     result.expect("unstage a selected line");
     seen.assert_run_as_judged("unstage selective patch", 1);
+
+    let (result, seen) = fx.observe(cmd_discard_selective_patch(repo.clone(), one_line_patch()));
+    result.expect("discard a selected line");
+    seen.assert_run_as_judged("discard selective patch", 1);
+    assert_eq!(
+        std::fs::read_to_string(fx.path().join("app.txt")).unwrap(),
+        "one\n",
+        "discarded addition must be removed from the working tree"
+    );
+    let op_refs = git_out(fx.path(), &["for-each-ref", "refs/gitpulse/ops/"]);
+    assert!(
+        !op_refs.trim().is_empty(),
+        "selective discard must record a pre-operation undo snapshot under refs/gitpulse/ops/"
+    );
 }
 
 /// A gate that says Blocked stops each command family before anything runs.
@@ -412,12 +426,44 @@ fn a_blocked_selective_patch_starts_no_mutating_child() {
     assert_blocked(result);
     seen.assert_nothing_mutated("unstage selective patch");
 
+    let (result, seen) = fx.observe(cmd_discard_selective_patch(
+        fx.repo.clone(),
+        one_line_patch(),
+    ));
+    assert_blocked(result);
+    seen.assert_nothing_mutated("discard selective patch");
+    assert_eq!(
+        std::fs::read_to_string(fx.path().join("app.txt")).unwrap(),
+        "one\ntwo\n",
+        "a refused discard must leave the working tree untouched"
+    );
+
     assert!(
         git_out(fx.path(), &["diff", "--cached", "--name-only"])
             .trim()
             .is_empty(),
         "nothing reached the index"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn cmd_discard_selective_patch_rejects_dev_null_paths() {
+    let fx = Fixture::new(ALLOW);
+    let mut untracked = one_line_patch();
+    untracked.old_path = "/dev/null".into();
+    let (result, seen) = fx.observe(cmd_discard_selective_patch(fx.repo.clone(), untracked));
+    assert!(
+        result.is_err(),
+        "untracked /dev/null patch must be rejected"
+    );
+    seen.assert_nothing_mutated("discard untracked /dev/null");
+
+    let mut deleted = one_line_patch();
+    deleted.new_path = "/dev/null".into();
+    let (result, seen) = fx.observe(cmd_discard_selective_patch(fx.repo.clone(), deleted));
+    assert!(result.is_err(), "deleted /dev/null patch must be rejected");
+    seen.assert_nothing_mutated("discard deleted /dev/null");
 }
 
 // ---- adversarial review additions (b17/adc5dca5-adv) ----
