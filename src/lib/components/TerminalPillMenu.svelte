@@ -32,7 +32,8 @@
   } from "../terminal/pillSearch";
   import type { PillSessionView, TerminalPillView } from "../terminal/statusPill";
   import { stepSearchIndex, TERMINAL_SEARCH_QUERY_LIMIT } from "../terminal/tabSearch";
-  import { launcherLabel, offeredSessionKind, sessionTypesFor, type SessionKind } from "../terminal/tabs";
+  import { offeredSessionKind, type SessionKind } from "../terminal/tabs";
+  import { launcherRegistry } from "../launchers/registry.svelte";
   import { popover, restoreFocusTo, popoverExit } from "../ui/popover";
   import LauncherIcon from "./LauncherIcon.svelte";
   import RepoLogo from "./RepoLogo.svelte";
@@ -90,7 +91,24 @@
     if (sessionFilter === "current" && filterCounts.current === 0) return "all";
     return sessionFilter;
   });
-  let quickLaunchers = $derived(sessionTypesFor($hostPlatform.browser_sessions));
+  let quickLaunchers = $derived.by(() => {
+    const items: { id: string; kind: SessionKind; label: string; customLauncherId?: string }[] =
+      launcherRegistry.terminalLaunchers.map((d) => ({
+        id: d.id,
+        kind: (d.isBuiltin ? d.id : "shell") as SessionKind,
+        label: d.label,
+        ...(d.isBuiltin ? {} : { customLauncherId: d.id }),
+      }));
+    if ($hostPlatform.browser_sessions) {
+      items.push({ id: "browser", kind: "browser", label: launcherRegistry.labelFor("browser") });
+    }
+    return items;
+  });
+  let customTerminalLaunchers = $derived(
+    launcherRegistry.terminalLaunchers
+      .filter((d) => !d.isBuiltin)
+      .map((d) => ({ id: d.id, label: d.label })),
+  );
   let defaultLauncherKind = $derived(
     offeredSessionKind($interfaceStore.terminalLauncher, $hostPlatform.browser_sessions),
   );
@@ -104,6 +122,7 @@
       currentRepoPath: $repoStore.currentPath,
       defaultLauncher: $interfaceStore.terminalLauncher,
       browserSessions: $hostPlatform.browser_sessions,
+      customLaunchers: customTerminalLaunchers,
       identity: pathOpts,
     }),
   );
@@ -172,7 +191,7 @@
     if (action.kind === "session") {
       void focusListed(action.key);
     } else {
-      void newTerminal(action.launch.repoPath, action.launch.launcher);
+      void newTerminal(action.launch.repoPath, action.launch.launcher, action.launch.customLauncherId);
     }
   }
 
@@ -228,7 +247,7 @@
         const firstLaunch = searchResults.launches[0];
         event.preventDefault();
         event.stopPropagation();
-        void newTerminal(firstLaunch.repoPath, firstLaunch.launcher);
+        void newTerminal(firstLaunch.repoPath, firstLaunch.launcher, firstLaunch.customLauncherId);
         return;
       }
       const selected = searchActions[clampedResultIndex] ?? searchActions[0];
@@ -299,6 +318,7 @@
   async function newTerminal(
     targetPath: string | null = $repoStore.currentPath,
     launcher: SessionKind = $interfaceStore.terminalLauncher,
+    customLauncherId?: string,
   ) {
     if (!targetPath || launching) return;
     launching = true;
@@ -336,7 +356,15 @@
       }
       // Request first, then show the dock: the panel claims the request once
       // it is visible, which may be this open. Same order as the palette.
-      const launched = terminalLaunchRequests.request(launchPath, launcher);
+      const launched = terminalLaunchRequests.request(
+        launchPath,
+        launcher,
+        undefined,
+        undefined,
+        customLauncherId
+          ? { customLauncherId, name: launcherRegistry.labelFor(customLauncherId) }
+          : undefined,
+      );
       repoStore.setTerminalOpen(true);
       await launched;
       closeMenu();
@@ -718,10 +746,10 @@
             onpointerenter={() => {
               if (action !== undefined) selectedActionId = action.id;
             }}
-            onclick={() => void newTerminal(launch.repoPath, launch.launcher)}
+            onclick={() => void newTerminal(launch.repoPath, launch.launcher, launch.customLauncherId)}
           >
             <span class="flex w-full min-w-0 items-center gap-1.5">
-              <LauncherIcon kind={launch.launcher} size={13} />
+              <LauncherIcon kind={launch.customLauncherId ?? launch.launcher} size={13} />
               <span class="min-w-0 flex-1 truncate font-medium text-textPrimary" data-testid="terminal-pill-launch-label">{@render highlightedText(launch.label)}</span>
               <Plus size={12} class="shrink-0 text-textMuted" aria-hidden="true" />
             </span>
@@ -765,18 +793,18 @@
     <div class="gp-menu-sep" role="separator"></div>
     <div class="px-1 py-1" role="group" aria-label="Quick start session" data-testid="terminal-pill-quick-launchers">
       <div class="flex flex-wrap items-center gap-1">
-        {#each quickLaunchers as item (item.kind)}
+        {#each quickLaunchers as item (item.id)}
           <button
             type="button"
-            class="gp-btn h-6! gap-1! px-2! text-micro! {item.kind === defaultLauncherKind ? 'border-accent bg-accent/10 text-textPrimary' : ''}"
+            class="gp-btn h-6! gap-1! px-2! text-micro! {!item.customLauncherId && item.kind === defaultLauncherKind ? 'border-accent bg-accent/10 text-textPrimary' : ''}"
             data-size="sm"
             data-testid="terminal-pill-quick-launcher"
-            data-launcher={item.kind}
+            data-launcher={item.id}
             disabled={launching}
             title={`Start a new ${item.label} session in this repository`}
-            onclick={() => void newTerminal($repoStore.currentPath, item.kind)}
+            onclick={() => void newTerminal($repoStore.currentPath, item.kind, item.customLauncherId)}
           >
-            <LauncherIcon kind={item.kind} size={11} />
+            <LauncherIcon kind={item.id} size={11} />
             <span>{item.label}</span>
           </button>
         {/each}
@@ -829,7 +857,7 @@
       onclick={() => void newTerminal()}
     >
       <LauncherIcon kind={$interfaceStore.terminalLauncher} size={13} />
-      <span class="flex-1 truncate text-left">New {launcherLabel($interfaceStore.terminalLauncher)} session</span>
+      <span class="flex-1 truncate text-left">New {launcherRegistry.labelFor($interfaceStore.terminalLauncher)} session</span>
       <Plus size={12} class="shrink-0 text-textMuted" />
     </button>
   {/if}

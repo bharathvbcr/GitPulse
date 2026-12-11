@@ -104,6 +104,8 @@ interface LaunchRequest {
   purpose?: LaunchPurpose;
   /** Explicit permission mode from unattended kickoff requests (`waylode_kickoff_agent`). */
   permissionMode?: PermissionMode;
+  /** Custom BYO CLI launcher profile id from `tools.json` when launching a custom terminal profile. */
+  customLauncherId?: string;
   complete(error?: string): void;
 }
 
@@ -195,7 +197,14 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
       launcher: SessionKind,
       prompt?: string,
       signal?: AbortSignal,
-      options?: { autoWake?: boolean; resume?: ResumeLaunch; name?: string; purpose?: LaunchPurpose; permissionMode?: PermissionMode },
+      options?: {
+        autoWake?: boolean;
+        resume?: ResumeLaunch;
+        name?: string;
+        purpose?: LaunchPurpose;
+        permissionMode?: PermissionMode;
+        customLauncherId?: string;
+      },
     ): Promise<void> {
       // Validates here, at the boundary, so a bad prompt is refused before a
       // panel is asked to open a tab for it. A promptless launch returns null
@@ -243,6 +252,7 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
           ...(options?.resume ? { resume: { ...options.resume } } : {}),
           ...(trimmedName ? { name: trimmedName } : {}),
           ...(options?.purpose ? { purpose: options.purpose } : {}),
+          ...(options?.customLauncherId?.trim() ? { customLauncherId: options.customLauncherId.trim() } : {}),
         },
         signal,
       );

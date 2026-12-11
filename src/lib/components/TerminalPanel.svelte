@@ -241,12 +241,11 @@
   import ScrollCue from "./ScrollCue.svelte";
   import LauncherIcon from "./LauncherIcon.svelte";
   import RepoLogo from "./RepoLogo.svelte";
+  import { launcherRegistry } from "../launchers/registry.svelte";
   import {
     activateTab,
     childTabsForParent,
-    dockTabTypesFor,
     offeredDockTabKind,
-    sessionTypesFor,
     canOpenTab,
     MAX_STRIP_TABS,
     closeTab,
@@ -261,6 +260,7 @@
     tabFor,
     paneOnScreen,
     setTabAutoWake,
+    setTabCustomLauncherId,
     setTabPermissionMode,
     setTabPurpose,
     setTabResume,
@@ -619,13 +619,43 @@
   let filePanes = $state<Record<string, TerminalFilePane | undefined>>({});
   let panesContainerEl = $state<HTMLDivElement | null>(null);
   /** The session types this host can open; browser sessions are macOS-only. */
-  const sessionTypes = $derived(sessionTypesFor($hostPlatform.browser_sessions));
+  const sessionTypes = $derived.by(() => {
+    const items: { id: string; kind: SessionKind; label: string; customLauncherId?: string }[] =
+      launcherRegistry.terminalLaunchers.map((d) => ({
+        id: d.id,
+        kind: (d.isBuiltin ? d.id : "shell") as SessionKind,
+        label: d.label,
+        ...(d.isBuiltin ? {} : { customLauncherId: d.id }),
+      }));
+    if ($hostPlatform.browser_sessions) {
+      items.push({ id: "browser", kind: "browser", label: launcherRegistry.labelFor("browser") });
+    }
+    return items;
+  });
   const codeViewClick = $derived(platformChord("⌘/Ctrl+Click", "Ctrl+Click", $hostPlatform.os));
   /** All dock tab kinds selectable in Session Typer, including File Explorer. */
-  const dockTabTypes = $derived(dockTabTypesFor($hostPlatform.browser_sessions));
+  const dockTabTypes = $derived<
+    readonly { id: string; kind: TabKind; label: string; customLauncherId?: string }[]
+  >([
+    ...sessionTypes,
+    { id: "file", kind: "file", label: launcherRegistry.labelFor("file") },
+  ]);
   /** What the reader chose last; shown as `nextLauncher` once this host is known to offer it. */
   let chosenLauncher = $state<TabKind>(get(interfaceStore).terminalLauncher);
-  const nextLauncher = $derived(offeredDockTabKind(chosenLauncher, $hostPlatform.browser_sessions));
+  let chosenCustomLauncherId = $state<string | null>(null);
+  const nextCustomLauncherId = $derived(
+    chosenCustomLauncherId &&
+      launcherRegistry.terminalLaunchers.some((d) => !d.isBuiltin && d.id === chosenCustomLauncherId)
+      ? chosenCustomLauncherId
+      : null,
+  );
+  const nextLauncher = $derived<TabKind>(
+    nextCustomLauncherId ? "shell" : offeredDockTabKind(chosenLauncher, $hostPlatform.browser_sessions),
+  );
+  const nextLauncherId = $derived<string>(nextCustomLauncherId ?? nextLauncher);
+  const nextLauncherLabel = $derived(
+    nextLauncher === "file" ? "Files" : launcherRegistry.labelFor(nextLauncherId),
+  );
   const activeLauncher = $derived(tabState.tabs.find((tab) => tab.id === activeId)?.launcher ?? null);
   const activeIsNonTerminal = $derived(activeLauncher === "browser" || activeLauncher === "file");
   let splitGroups = $state<SplitGroup[]>([]);
@@ -2313,15 +2343,16 @@
 
   function openLauncherMenu() {
     launcherQuery = "";
-    launcherHighlight = Math.max(0, dockTabTypes.findIndex((launcher) => launcher.kind === nextLauncher));
+    launcherHighlight = Math.max(0, dockTabTypes.findIndex((launcher) => launcher.id === nextLauncherId));
     closeChrome();
     launcherMenuOpen = true;
     void tick().then(() => launcherSearchInput?.focus());
   }
 
-  function chooseLauncher(kind: TabKind) {
-    chosenLauncher = kind;
-    if (kind !== "file") {
+  function chooseLauncher(kind: TabKind, customLauncherId?: string) {
+    chosenCustomLauncherId = customLauncherId ?? null;
+    chosenLauncher = customLauncherId ? "shell" : kind;
+    if (!customLauncherId && kind !== "file") {
       interfaceStore.setTerminalLauncher(kind);
     }
     launcherMenuOpen = false;
@@ -2631,7 +2662,7 @@
     if (event.key === "Enter") {
       event.preventDefault();
       const launcher = filteredLaunchers[launcherHighlight] ?? filteredLaunchers[0];
-      if (launcher) chooseLauncher(launcher.kind);
+      if (launcher) chooseLauncher(launcher.kind, launcher.customLauncherId);
     }
   }
 
@@ -2855,6 +2886,7 @@
     customName?: string,
     purpose?: "commit",
     permissionMode?: PermissionMode,
+    customLauncherId?: string,
   ): string | null {
     if (!repoPath || !canCreateKind(launcher)) return null;
     focusTabStrip = false;
@@ -2862,6 +2894,14 @@
     const created = openedState.tabs.find((tab) => !tabState.tabs.includes(tab));
     if (!created) return null;
     tabState = openedState;
+    if (customLauncherId) {
+      tabState = setTabCustomLauncherId(
+        tabState,
+        created.id,
+        customLauncherId,
+        customName ?? launcherRegistry.labelFor(customLauncherId),
+      );
+    }
     if (autoWake) tabState = setTabAutoWake(tabState, created.id, true);
     if (purpose) tabState = setTabPurpose(tabState, created.id, purpose);
     if (permissionMode) tabState = setTabPermissionMode(tabState, created.id, permissionMode);
@@ -2875,7 +2915,7 @@
    * repository, which is the only place a session may start. An agent CLI
    * treats its working directory as the project root, so it keeps the root.
    */
-  async function openBeside(launcher: TabKind): Promise<boolean> {
+  async function openBeside(launcher: TabKind, customLauncherId?: string): Promise<boolean> {
     if (!repoPath || !canCreateKind(launcher)) return false;
     if (launcher === "file") {
       focusTabStrip = false;
@@ -2886,9 +2926,18 @@
     }
     const fromId = tabState.activeId;
     // An unreadable context offers no directory, so the tab starts at the root.
-    const read = launcher === "shell" && fromId ? await sessions[fromId]?.readContext() : undefined;
+    const read = !customLauncherId && launcher === "shell" && fromId ? await sessions[fromId]?.readContext() : undefined;
     const dir = startDirFrom(read ?? CONTEXT_UNKNOWN);
-    const createdId = newTab(launcher);
+    const createdId = newTab(
+      launcher,
+      undefined,
+      false,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      customLauncherId,
+    );
     if (!createdId) return false;
     if (dir) tabState = setTabStartDir(tabState, createdId, dir);
     return true;
@@ -3050,6 +3099,7 @@
         claimed.name,
         claimed.purpose,
         claimed.permissionMode,
+        claimed.customLauncherId,
       );
       // Only a prompt-carrying launch is an AGENT session; a plain shell
       // started from the palette must not appear in the agent list that
@@ -4494,7 +4544,7 @@
     kind: TabKind,
     direction: SplitDirection = "row",
     position: "before" | "after" = "after",
-    options?: { startDir?: string | null; initialCommand?: string | null },
+    options?: { startDir?: string | null; initialCommand?: string | null; customLauncherId?: string },
   ): Promise<void> {
     if (!repoPath || !tabState.tabs.some((tab) => tab.id === anchorPaneId)) return;
     if (!canCreateKind(kind)) {
@@ -4566,6 +4616,14 @@
         return;
       }
       nextState = dir ? setTabStartDir(created, added.id, dir) : created;
+      if (options?.customLauncherId) {
+        nextState = setTabCustomLauncherId(
+          nextState,
+          added.id,
+          options.customLauncherId,
+          launcherRegistry.labelFor(options.customLauncherId),
+        );
+      }
       createdId = added.id;
     }
 
@@ -6274,8 +6332,8 @@
             title="Choose what the next session or tab opens"
             onclick={() => launcherMenuOpen ? closeChrome() : openLauncherMenu()}
           >
-            <LauncherIcon kind={nextLauncher} size={12} class="shrink-0" />
-            <span class="terminal-launcher-label truncate">{nextLauncher === "file" ? "Files" : launcherLabel(nextLauncher)}</span>
+            <LauncherIcon kind={nextLauncherId} size={12} class="shrink-0" />
+            <span class="terminal-launcher-label truncate">{nextLauncherLabel}</span>
             <ChevronDown size={11} class="shrink-0" />
           </button>
         </div>
@@ -6284,12 +6342,12 @@
           class="gp-icon-btn"
           data-terminal-new
           disabled={!repoPath || !canCreateKind(nextLauncher)}
-          onclick={() => void openBeside(nextLauncher)}
+          onclick={() => void openBeside(nextLauncher, nextCustomLauncherId ?? undefined)}
           oncontextmenu={(event) => {
             if (!repoPath || !activeId) return;
             openSplitContextMenu("row", event, event.currentTarget as HTMLElement);
           }}
-          aria-label={nextLauncher === "file" ? "New Files tab" : `New ${launcherLabel(nextLauncher)} session`}
+          aria-label={nextLauncher === "file" ? "New Files tab" : `New ${nextLauncherLabel} session`}
           title={capacityTitleFor(nextLauncher)}
         ><Plus size={14} /></button>
       </div>
@@ -6320,17 +6378,17 @@
           class="gp-field w-full mb-1"
         />
         <div class="max-h-48 overflow-auto" role="listbox" aria-label="Session types">
-          {#each filteredLaunchers as launcher, index (launcher.kind)}
+          {#each filteredLaunchers as launcher, index (launcher.id)}
             <button
               type="button"
               role="option"
-              aria-selected={launcher.kind === nextLauncher}
+              aria-selected={launcher.id === nextLauncherId}
               class="gp-menu-item {index === launcherHighlight ? 'bg-accent/15 text-textPrimary' : 'text-textMuted'}"
-              onclick={() => chooseLauncher(launcher.kind)}
+              onclick={() => chooseLauncher(launcher.kind, launcher.customLauncherId)}
             >
-              <LauncherIcon kind={launcher.kind} size={13} class="shrink-0" />
+              <LauncherIcon kind={launcher.id} size={13} class="shrink-0" />
               <span class="truncate">{launcher.label}</span>
-              {#if launcher.kind === nextLauncher}
+              {#if launcher.id === nextLauncherId}
                 <Check size={12} class="ml-auto text-accent shrink-0" />
               {/if}
             </button>
@@ -7097,23 +7155,26 @@
         </button>
         <div class="gp-menu-sep my-0.5" role="separator"></div>
         <span class="gp-label block px-2.5 py-0.5">New Split With…</span>
-        {#each dockTabTypes as item (item.kind)}
+        {#each dockTabTypes as item (item.id)}
           <button
             type="button"
             role="menuitem"
             class="gp-menu-item text-textMuted"
-            data-testid={`terminal-split-ctx-new-${item.kind}`}
+            data-testid={`terminal-split-ctx-new-${item.id}`}
             disabled={!canSplitCustomHere || !canCreateKind(item.kind)}
             onclick={() => {
               const targetId = activeId;
               const kind = item.kind;
+              const customLauncherId = item.customLauncherId;
               const dir = splitMenuDir;
               const pos = splitMenuPos;
               closeChrome();
-              if (targetId) void splitPaneWithNewKind(targetId, kind, dir, pos);
+              if (targetId) {
+                void splitPaneWithNewKind(targetId, kind, dir, pos, customLauncherId ? { customLauncherId } : undefined);
+              }
             }}
           >
-            <LauncherIcon kind={item.kind} size={13} class="shrink-0" />
+            <LauncherIcon kind={item.id} size={13} class="shrink-0" />
             <span class="truncate">New {item.kind === "file" ? "Files pane" : item.label}</span>
           </button>
         {/each}
@@ -7805,18 +7866,18 @@
         <div class="h-full flex flex-col items-center justify-center gap-3 text-textMuted text-xs">
           <span>No sessions open.</span>
           <div class="flex flex-wrap items-center justify-center gap-2 px-4">
-            {#each sessionTypes as launcher (launcher.kind)}
+            {#each sessionTypes as launcher (launcher.id)}
               <button
                 type="button"
                 class="gp-btn"
                 data-size="sm"
-                data-testid={`terminal-empty-launch-${launcher.kind}`}
+                data-testid={`terminal-empty-launch-${launcher.id}`}
                 data-terminal-new-browser={launcher.kind === "browser" ? "" : undefined}
                 disabled={!canCreateKind(launcher.kind)}
                 title={capacityTitleFor(launcher.kind)}
-                onclick={() => newTab(launcher.kind)}
+                onclick={() => newTab(launcher.kind, undefined, false, undefined, undefined, undefined, undefined, launcher.customLauncherId)}
               >
-                <LauncherIcon kind={launcher.kind} size={12} /> {launcher.label}
+                <LauncherIcon kind={launcher.id} size={12} /> {launcher.label}
               </button>
             {/each}
             <button
@@ -8235,6 +8296,7 @@
               onRefused={() => refuseTab(tab.id)}
               tabId={tab.id}
               launcher={tab.launcher}
+              customLauncherId={tab.customLauncherId}
               initialPrompt={tab.initialPrompt}
               initialCommand={tab.initialCommand}
               initialAutoWake={tab.autoWake ?? false}

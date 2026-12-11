@@ -167,6 +167,8 @@ export interface TerminalTab {
   autoWake?: boolean;
   /** What the session was launched for; sent with every spawn of this tab so a restart keeps its model. */
   purpose?: "commit";
+  /** Custom BYO CLI launcher profile id from `tools.json` when this shell tab runs a custom launcher. */
+  customLauncherId?: string;
 }
 
 /**
@@ -496,6 +498,30 @@ function nextTabId(): string {
 
 export function createTab(launcher: TabKind, initialPrompt?: string): TerminalTab {
   return { id: nextTabId(), launcher, title: null, ...(initialPrompt === undefined ? {} : { initialPrompt }) };
+}
+
+/** Attaches a custom launcher profile id (and optional initial display name) to a tab. */
+export function setTabCustomLauncherId(
+  state: TabState,
+  id: string,
+  customLauncherId: string,
+  label?: string,
+): TabState {
+  const cleaned = customLauncherId.trim();
+  if (!cleaned) return state;
+  const display = label ? cleanTabName(label, 120) : "";
+  return {
+    ...state,
+    tabs: state.tabs.map((tab) =>
+      tab.id === id
+        ? {
+            ...tab,
+            customLauncherId: cleaned,
+            ...(display && !tab.name ? { name: display, launchName: display } : {}),
+          }
+        : tab,
+    ),
+  };
 }
 
 export function initialState(launcher: SessionKind = "shell", task?: TaskLaunch): TabState {

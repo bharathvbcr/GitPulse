@@ -34,6 +34,7 @@ pub async fn cmd_terminal_spawn(
     session_id: Option<String>,
     reopen_row_id: Option<String>,
     purpose: Option<String>,
+    custom_launcher_id: Option<String>,
     on_output: crate::terminal::OutputChannel,
 ) -> Result<crate::terminal::TerminalSpawned, IpcError> {
     let state = state.inner().clone();
@@ -43,6 +44,62 @@ pub async fn cmd_terminal_spawn(
         // model (`model_for_launch`) and nothing else below.
         let purpose = crate::tool_config::LaunchPurpose::parse(purpose.as_deref())
             .map_err(CommandError::plain)?;
+        let custom_id = custom_launcher_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if let Some(ref cid) = custom_id {
+            if resume.is_some() || reopen_row_id.is_some() {
+                return Err(CommandError::plain(format!(
+                    "Custom launcher '{cid}' does not support built-in conversation resume."
+                )));
+            }
+            let resolved = crate::tool_config::resolve_custom_launcher(
+                cid,
+                crate::tool_config::CustomLauncherMode::Terminal,
+            )
+            .map_err(CommandError::plain)?;
+            let mut merged_args = resolved.args;
+            if let Some(extra_args) = args {
+                merged_args.extend(extra_args);
+            }
+            let mut merged_env = env.unwrap_or_default();
+            for (k, v) in resolved.env {
+                merged_env.insert(k, v);
+            }
+            let env_opt = if merged_env.is_empty() {
+                None
+            } else {
+                Some(merged_env)
+            };
+            let args_opt = if merged_args.is_empty() {
+                None
+            } else {
+                Some(merged_args)
+            };
+            let spawned = crate::terminal::spawn_session_recorded_isolated(
+                &app,
+                &state,
+                &repo_path,
+                start_dir.as_deref(),
+                rows,
+                cols,
+                Some(resolved.resolved_binary),
+                args_opt,
+                env_opt,
+                crate::terminal::OutputSink::channel(on_output),
+                crate::terminal::session_ledger::SpawnHints {
+                    native_id: None,
+                    mode: None,
+                    reopen_row_id: None,
+                    launcher: Some(crate::terminal::session_identity::Launcher::Shell),
+                    placement: None,
+                },
+                None,
+            )?;
+            return Ok(spawned);
+        }
         // Expanded here, at the boundary, rather than in the caller: the flags
         // for a mode and for resuming/starting a conversation are the
         // workbench's single table (`terminal_command::interactive_args`) and

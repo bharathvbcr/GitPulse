@@ -357,6 +357,7 @@
   import { saveExport } from "../desktop/saveFile";
   import { ptyBus } from "../terminal/ptyBus.tauri";
   import { createTitleCoalescer, launcherLabel, type LauncherKind, type ResumeLaunch } from "../terminal/tabs";
+  import { launcherRegistry } from "../launchers/registry.svelte";
   import { agentPromptArgs, resumeArgs } from "../terminal/launchRequests";
   import { AGY_CONTINUE_SENTINEL, conversationForStart, hostedClaude, resolveTranscriptAnswer, resumers, settleConversation, unindexedExitOffer, type ExitFacts, type ResumeOutcome } from "../terminal/hostedAgent";
   import type { TerminalResume } from "../terminal/sessionLedger";
@@ -526,6 +527,7 @@
     initialPermissionMode = null,
     parentSessionId = null,
     childAlias = null,
+    customLauncherId = undefined,
     onGridChange = () => {},
   }: {
     /** The repository tab hosting this session: its slot, its Sessions row, its close. */
@@ -538,6 +540,8 @@
     checkout?: string;
     tabId: string;
     launcher: LauncherKind;
+    /** Optional custom BYO launcher profile id from `tools.json`. */
+    customLauncherId?: string;
     initialPrompt?: string;
     initialAutoWake?: boolean;
     /** What this session was launched for; selects the model it starts on (`cmd_terminal_spawn`'s `purpose`). */
@@ -2032,7 +2036,7 @@
 
   function createLifecycle() {
     return createSessionLifecycle({
-      key: tabId, repoPath, ...(checkout ? { checkout } : {}), label: launcherLabel(launcher), launcher, bus: ptyBus, registry: terminalSessions,
+      key: tabId, repoPath, ...(checkout ? { checkout } : {}), label: customLauncherId ? launcherRegistry.labelFor(customLauncherId) : launcherLabel(launcher), launcher, bus: ptyBus, registry: terminalSessions,
       renderer: () => renderer,
       singleAttempt: !!taskRunId,
       adopting: () => !taskRunId && attachPending !== null,
@@ -2112,6 +2116,7 @@
             sessionId: !spawnResume || spawnResume.fork ? hostedId : null,
             reopenRowId,
             purpose: purpose ?? null,
+            customLauncherId: customLauncherId ?? null,
             onOutput,
           }));
         },

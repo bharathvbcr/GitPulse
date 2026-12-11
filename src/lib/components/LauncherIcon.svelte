@@ -22,8 +22,7 @@
 
 <script lang="ts">
   import { untrack } from "svelte";
-  import { launcherIcon } from "../terminal/launcherIcons";
-  import type { TabKind } from "../terminal/tabs";
+  import { launcherRegistry } from "../launchers/registry.svelte";
 
   /**
    * What a terminal-dock tab runs, as a glyph. Decorative: every call site
@@ -33,13 +32,13 @@
    * at module scope so the startup entry chunk stays lean.
    */
   interface Props {
-    kind: TabKind | null | undefined;
+    kind: string | null | undefined;
     size?: number;
     class?: string;
   }
   let { kind, size = 12, class: className = "" }: Props = $props();
 
-  const spec = $derived(launcherIcon(kind));
+  const spec = $derived(launcherRegistry.iconFor(kind));
   let BrandMark = $state<typeof BrandMarkComponent | null>(cachedBrandMark);
 
   // Depends on the kind alone: the load writes BrandMark, so reading it
