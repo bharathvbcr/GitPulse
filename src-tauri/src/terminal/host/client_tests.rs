@@ -100,6 +100,7 @@ impl FakeHost {
             dir: self.dir.path().to_path_buf(),
             binary: Some("/nonexistent/gitpulse-ptyd".into()),
             idle_exit: None,
+            detached_shell_ttl: None,
             log_dir: None,
         }
     }
@@ -133,6 +134,7 @@ impl FakeHost {
                 program: "sh".into(),
                 cwd: "/".into(),
                 run_id: None,
+                kill_origin: None,
             },
         };
         for writer in self.writers.lock().unwrap().iter() {
@@ -501,6 +503,7 @@ fn cold_detach_and_shutdown_do_not_spawn_host_when_socket_absent() {
             dir: dir.path().to_path_buf(),
             binary: None,
             idle_exit: None,
+            detached_shell_ttl: None,
             log_dir: None,
         },
         Default::default(),
@@ -525,6 +528,7 @@ fn failed_host_start_records_trouble_for_every_launch_error() {
         dir: dir.path().to_path_buf(),
         binary: Some("/nonexistent/gitpulse-ptyd".into()),
         idle_exit: None,
+        detached_shell_ttl: None,
         log_dir: None,
     });
     let err = client.connect().unwrap_err();
@@ -634,6 +638,7 @@ fn probing_also_discovers_and_controls_legacy_ptyd_in_legacy_dir() {
         dir: primary_dir.path().to_path_buf(),
         binary: None,
         idle_exit: None,
+        detached_shell_ttl: None,
         log_dir: None,
     });
 
@@ -680,6 +685,7 @@ fn probing_recovers_and_controls_protocol_5_gitpulse_ptyd_in_legacy_dir() {
         dir: primary_dir.path().to_path_buf(),
         binary: None,
         idle_exit: None,
+        detached_shell_ttl: None,
         log_dir: None,
     });
 
@@ -775,6 +781,7 @@ fn legacy_kill_and_transcript_fall_through_when_two_dirs_share_a_protocol() {
         dir: dir1.path().to_path_buf(),
         binary: None,
         idle_exit: None,
+        detached_shell_ttl: None,
         log_dir: None,
     });
     // Seed both reports directly via `probe_other_protocols_in`.
@@ -897,6 +904,7 @@ fn legacy_gitpulse_dir_probe_uses_socket_protocol_for_protocol_4_host() {
         dir: own_dir.path().to_path_buf(),
         binary: Some(PathBuf::from("/nonexistent/waylode-ptyd")),
         idle_exit: None,
+        detached_shell_ttl: None,
         log_dir: None,
     };
     let client = HostClient::new(cfg);
@@ -995,6 +1003,7 @@ fn a_hello_answered_as_retiring_waits_for_the_host_to_go_and_starts_another() {
             dir: dir.path().to_path_buf(),
             binary: None,
             idle_exit: None,
+            detached_shell_ttl: None,
             log_dir: None,
         },
         Default::default(),

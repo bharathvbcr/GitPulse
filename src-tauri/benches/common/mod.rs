@@ -571,6 +571,7 @@ pub fn terminals() -> waylode_lib::terminal::TerminalSessions {
             waylode_lib::terminal::host::client::HostConfig {
                 binary: None,
                 idle_exit: Some(Duration::from_secs(3)),
+                detached_shell_ttl: None,
                 log_dir: Some(dir.join("logs")),
                 dir,
             },

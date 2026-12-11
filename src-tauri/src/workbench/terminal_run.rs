@@ -1189,6 +1189,7 @@ mod tests {
                 server::serve(server::ServeConfig {
                     dir,
                     idle_exit: Duration::from_secs(2),
+                    detached_shell_ttl: server::DEFAULT_DETACHED_SHELL_TTL,
                     wakeups: None,
                 })
             })
@@ -1206,6 +1207,7 @@ mod tests {
             dir: dir.path().to_path_buf(),
             binary: Some("/nonexistent/gitpulse-ptyd".into()),
             idle_exit: None,
+            detached_shell_ttl: None,
             log_dir: None,
         };
         let release = root.path().join("release");

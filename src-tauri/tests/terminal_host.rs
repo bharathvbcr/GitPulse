@@ -47,6 +47,7 @@ fn terminals(dir: &Path) -> TerminalSessions {
         dir: dir.to_path_buf(),
         binary: Some(host_binary()),
         idle_exit: Some(Duration::from_secs(3)),
+        detached_shell_ttl: None,
         log_dir: Some(dir.join("logs")),
     })
 }
@@ -694,6 +695,7 @@ fn a_missing_host_binary_fails_closed_instead_of_running_in_process() {
         dir: dir.path().to_path_buf(),
         binary: Some(PathBuf::from("/nonexistent/gitpulse-ptyd")),
         idle_exit: Some(Duration::from_secs(3)),
+        detached_shell_ttl: None,
         log_dir: Some(dir.path().join("logs")),
     });
     assert!(

@@ -306,8 +306,23 @@ export function createSessionLifecycle(options: {
         return;
       } catch { /* the slot was not taken; this lifecycle keeps it below */ }
     }
+    // Always unsubscribe the view's output/notice/error listener once the host
+    // has detached the session, even when `options.keep` returned null, timed
+    // out, or threw. Retain only a lightweight exit-only watcher so the
+    // fallback registry slot stays listed and stoppable until the process ends.
+    subscription?.();
+    subscription = null;
     slot?.setPlacement({ isActive: false, splitSlot: null, attention: null });
     slot?.update("Still running — its tab was closed");
+    subscription = bus.subscribe(target, {
+      onOutput() {},
+      onExit() {
+        if (id !== target) return;
+        attemptEnded = true;
+        release();
+      },
+    });
+    if (!id) { subscription?.(); subscription = null; }
   }
   async function launch(reconnect: boolean) {
     lastLaunch = "failed";
