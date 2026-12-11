@@ -35,7 +35,15 @@ export function verbOf(name: string): ToolVerb {
   if (name === "Grep" || name === "Glob" || name === "LS") return "search";
   if (name === "WebFetch" || name === "WebSearch") return "web";
   if (name === "Task" || name === "Agent") return "agent";
-  if (name === "TodoWrite" || name === "ExitPlanMode" || name === "EnterPlanMode") return "plan";
+  if (
+    name === "TodoWrite" ||
+    name === "TaskCreate" ||
+    name === "TaskUpdate" ||
+    name === "ExitPlanMode" ||
+    name === "EnterPlanMode"
+  ) {
+    return "plan";
+  }
   if (name === "AskUserQuestion") return "ask";
   return "other";
 }
@@ -76,6 +84,46 @@ function plural(n: number, one: string, many: string): string {
   return `${n} ${n === 1 ? one : many}`;
 }
 
+function planProgressSummary(tools: readonly ToolItem[]): string {
+  // Prefer the latest TodoWrite snapshot in this group when present.
+  for (let i = tools.length - 1; i >= 0; i--) {
+    const tool = tools[i]!;
+    if (tool.name !== "TodoWrite" || !Array.isArray(tool.input.todos)) continue;
+    const todos = tool.input.todos;
+    if (todos.length === 0) break;
+    const done = todos.filter((entry) => {
+      if (!entry || typeof entry !== "object") return false;
+      const status = (entry as Record<string, unknown>).status;
+      return status === "completed" || status === "done";
+    }).length;
+    return `Updated plan (${done} of ${todos.length})`;
+  }
+  const taskTools = tools.filter((t) => t.name === "TaskCreate" || t.name === "TaskUpdate");
+  if (taskTools.length > 0) {
+    const seen = new Map<string, string>();
+    let fallbackIndex = 0;
+    for (const tool of taskTools) {
+      const id =
+        typeof tool.input.taskId === "string" || typeof tool.input.taskId === "number"
+          ? String(tool.input.taskId)
+          : typeof tool.input.id === "string"
+            ? tool.input.id
+            : `task:${++fallbackIndex}`;
+      const status = typeof tool.input.status === "string" ? tool.input.status.toLowerCase() : "pending";
+      if (status === "deleted") seen.delete(id);
+      else seen.set(id, status);
+    }
+    if (seen.size > 0) {
+      const done = [...seen.values()].filter((s) => s === "completed" || s === "done").length;
+      if (done > 0 || taskTools.some((t) => t.name === "TaskUpdate")) {
+        return `Updated plan (${done} of ${seen.size})`;
+      }
+      return `Updated plan (${plural(seen.size, "step", "steps")})`;
+    }
+  }
+  return "Updated the plan";
+}
+
 /** One phrase per verb, in the order the agent first did each. */
 export function summarize(tools: readonly ToolItem[]): string {
   const order: ToolVerb[] = [];
@@ -112,7 +160,7 @@ export function summarize(tools: readonly ToolItem[]): string {
         case "agent":
           return `Ran ${plural(n, "subagent", "subagents")}`;
         case "plan":
-          return "Updated the plan";
+          return planProgressSummary(tools);
         case "ask":
           return "Asked a question";
         default:
@@ -141,6 +189,47 @@ export function describeTool(tool: ToolItem, root: string | null): string {
     case "Task":
     case "Agent":
       return typeof input.description === "string" ? input.description : "Subagent";
+    case "TodoWrite": {
+      if (!Array.isArray(input.todos) || input.todos.length === 0) return "Update plan";
+      let done = 0;
+      let active: string | null = null;
+      for (const entry of input.todos) {
+        if (!entry || typeof entry !== "object") continue;
+        const item = entry as Record<string, unknown>;
+        const status = typeof item.status === "string" ? item.status.toLowerCase() : "";
+        if (status === "completed" || status === "done") done += 1;
+        else if (!active && (status === "in_progress" || status === "inprogress" || status === "active")) {
+          const label =
+            typeof item.activeForm === "string" && item.activeForm.trim()
+              ? item.activeForm.trim()
+              : typeof item.content === "string" && item.content.trim()
+                ? item.content.trim()
+                : null;
+          if (label) active = label;
+        }
+      }
+      return active ? `Plan (${done} of ${input.todos.length}) · ${active}` : `Plan (${done} of ${input.todos.length})`;
+    }
+    case "TaskCreate": {
+      const label =
+        (typeof input.subject === "string" && input.subject.trim()) ||
+        (typeof input.title === "string" && input.title.trim()) ||
+        (typeof input.description === "string" && input.description.trim()) ||
+        "";
+      return label || "Create task";
+    }
+    case "TaskUpdate": {
+      const id =
+        typeof input.taskId === "string" || typeof input.taskId === "number"
+          ? `#${input.taskId}`
+          : typeof input.id === "string" && input.id.trim()
+            ? `#${input.id.trim()}`
+            : "";
+      const subject = typeof input.subject === "string" && input.subject.trim() ? input.subject.trim() : "";
+      const status = typeof input.status === "string" && input.status.trim() ? input.status.trim() : "";
+      const label = subject || (id ? `Task ${id}` : "Update task");
+      return status ? `${label} (${status})` : label;
+    }
     default:
       if (shown) return shown;
       if (tool.partialInput) {

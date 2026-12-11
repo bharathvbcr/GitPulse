@@ -60,6 +60,10 @@ const UNOBSERVABLE_KINDS: &[(&str, &str)] = &[
         "Codex keeps no registry of running sessions that GitPulse can read, so its live sessions cannot be counted",
     ),
     (
+        "cursor",
+        "Cursor keeps no registry of running sessions that GitPulse can read, so its live sessions cannot be counted",
+    ),
+    (
         "antigravity",
         "Antigravity keeps no registry of running sessions that GitPulse can read, so its live sessions cannot be counted",
     ),
@@ -2184,6 +2188,12 @@ fn resolve_session_state(
             return ("unknown".into(), "unknown".into(), None);
         }
     }
+    if live.kind == "antigravity" && !live.status.trim().is_empty() {
+        let state = normalize_registry_status(&live.status);
+        if state != "unknown" {
+            return (state.to_owned(), "registry".into(), None);
+        }
+    }
     ("unknown".into(), "none".into(), None)
 }
 
@@ -3734,6 +3744,40 @@ mod tests {
             Some(repo_b.path()),
             "distinct repo_b must still attribute when registry_cwd is repo_a: {facet_b_reg:?}"
         );
+    }
+
+    #[test]
+    fn resolve_session_state_reads_antigravity_live_status_and_marks_cursor_unobservable() {
+        assert!(
+            UNOBSERVABLE_KINDS.iter().any(|(kind, _)| *kind == "cursor"),
+            "cursor must be listed in UNOBSERVABLE_KINDS"
+        );
+        let reg = ClaudeRegistrySnapshot::default();
+        for (raw, expected) in [
+            ("busy", "working"),
+            ("working", "working"),
+            ("idle", "idle"),
+            ("waiting", "blocked"),
+            ("blocked", "blocked"),
+        ] {
+            let mut agy = session_at(7777, Path::new("/tmp/repo"));
+            agy.kind = "antigravity".into();
+            agy.status = raw.into();
+            let (state, source, age) = resolve_session_state(&agy, &reg, None, 100_000);
+            assert_eq!(
+                state, expected,
+                "antigravity status `{raw}` should resolve to `{expected}`"
+            );
+            assert_eq!(source, "registry");
+            assert_eq!(age, None);
+        }
+
+        let mut empty = session_at(7778, Path::new("/tmp/repo"));
+        empty.kind = "antigravity".into();
+        empty.status = "".into();
+        let (state, source, _) = resolve_session_state(&empty, &reg, None, 100_000);
+        assert_eq!(state, "unknown");
+        assert_eq!(source, "none");
     }
 }
 

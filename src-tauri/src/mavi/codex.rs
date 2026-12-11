@@ -227,7 +227,7 @@ pub fn translate_codex_notification(notif: &CodexNotification) -> TranslatedCode
                         if let Some(diff) = item.get("diff").and_then(Value::as_str) {
                             out.lines.push(super::wire::synthetic(
                                 "mavi_codex_diff",
-                                json!({ "files": paths, "diff": diff }),
+                                json!({ "files": paths, "diff": diff, "tool_use_id": item_id }),
                             ));
                         }
                     }
@@ -276,7 +276,17 @@ pub fn translate_codex_notification(notif: &CodexNotification) -> TranslatedCode
                         );
                     }
                 }
+                "plan" | "planUpdate" | "todoList" | "todo_list" => {
+                    if let Some(plan_line) = translate_codex_plan(item) {
+                        out.lines.push(plan_line);
+                    }
+                }
                 _ => {}
+            }
+        }
+        "turn/plan/updated" | "plan/updated" | "codex/event/plan_update" => {
+            if let Some(plan_line) = translate_codex_plan(params) {
+                out.lines.push(plan_line);
             }
         }
         "turn/diff/updated" => {
@@ -427,6 +437,21 @@ pub fn translate_acp_event(event: &AcpEvent) -> TranslatedAcpEvent {
                     Some("read") => "Read",
                     _ => title.as_str(),
                 };
+                let mut input = raw_input
+                    .clone()
+                    .unwrap_or_else(|| json!({ "title": title }));
+                if let Some(first_loc) = locations.first() {
+                    if let Some(map) = input.as_object_mut() {
+                        let has_path = map
+                            .get("file_path")
+                            .or_else(|| map.get("path"))
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.is_empty());
+                        if !has_path && !first_loc.path.is_empty() {
+                            map.insert("file_path".to_string(), json!(first_loc.path));
+                        }
+                    }
+                }
                 out.lines.push(
                     json!({
                         "type": "assistant",
@@ -436,7 +461,7 @@ pub fn translate_acp_event(event: &AcpEvent) -> TranslatedAcpEvent {
                                 "type": "tool_use",
                                 "id": tool_call_id,
                                 "name": tool_name,
-                                "input": raw_input.clone().unwrap_or_else(|| json!({ "title": title }))
+                                "input": input
                             }]
                         }
                     })
@@ -446,6 +471,7 @@ pub fn translate_acp_event(event: &AcpEvent) -> TranslatedAcpEvent {
             SessionUpdate::ToolCallUpdate {
                 tool_call_id,
                 status,
+                content,
                 raw_output,
                 locations,
                 ..
@@ -458,23 +484,28 @@ pub fn translate_acp_event(event: &AcpEvent) -> TranslatedAcpEvent {
                 let is_error = status.as_deref() == Some("failed");
                 let text = raw_output
                     .as_ref()
-                    .map(|v| v.to_string())
-                    .unwrap_or_default();
-                out.lines.push(
-                    json!({
-                        "type": "user",
-                        "message": {
-                            "role": "user",
-                            "content": [{
-                                "type": "tool_result",
-                                "tool_use_id": tool_call_id,
-                                "is_error": is_error,
-                                "content": text
-                            }]
-                        }
+                    .map(|v| {
+                        v.as_str()
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| v.to_string())
                     })
-                    .to_string(),
-                );
+                    .unwrap_or_default();
+                let mut user_line = json!({
+                    "type": "user",
+                    "message": {
+                        "role": "user",
+                        "content": [{
+                            "type": "tool_result",
+                            "tool_use_id": tool_call_id,
+                            "is_error": is_error,
+                            "content": text
+                        }]
+                    }
+                });
+                if let Some(meta) = extract_acp_diff_result(content, raw_output.as_ref()) {
+                    user_line["tool_use_result"] = meta;
+                }
+                out.lines.push(user_line.to_string());
             }
             SessionUpdate::Plan { entries } => {
                 out.lines.push(super::wire::synthetic(
@@ -879,6 +910,115 @@ pub(crate) fn spawn_acp_driver(
         .map_err(|_| "ACP driver exited before reporting startup status.".to_string())?
 }
 
+fn translate_codex_plan(value: &Value) -> Option<String> {
+    let raw_steps = value
+        .get("plan")
+        .or_else(|| value.get("steps"))
+        .or_else(|| value.get("entries"))
+        .or_else(|| value.get("items"))
+        .or_else(|| value.get("todos"))
+        .and_then(Value::as_array)?;
+    let steps: Vec<Value> = raw_steps
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, entry)| {
+            let text = entry
+                .get("step")
+                .or_else(|| entry.get("content"))
+                .or_else(|| entry.get("text"))
+                .or_else(|| entry.get("title"))
+                .or_else(|| entry.get("subject"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            let id = entry
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("step:{}", idx + 1));
+            let raw_status = entry
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("pending")
+                .trim()
+                .to_ascii_lowercase();
+            let status = match raw_status.as_str() {
+                "completed" | "done" | "finished" => "completed",
+                "in_progress" | "inprogress" | "in-progress" | "running" | "active" | "working" => {
+                    "in_progress"
+                }
+                _ => "pending",
+            };
+            Some(json!({ "id": id, "text": text, "status": status }))
+        })
+        .collect();
+    if steps.is_empty() {
+        return None;
+    }
+    let explanation = value
+        .get("explanation")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    Some(super::wire::synthetic(
+        "mavi_plan",
+        json!({
+            "source": "codex",
+            "explanation": explanation,
+            "steps": steps,
+        }),
+    ))
+}
+
+fn extract_acp_diff_result(content: &[Value], raw_output: Option<&Value>) -> Option<Value> {
+    for entry in content {
+        if entry.get("type").and_then(Value::as_str) == Some("diff") {
+            let new_text = entry
+                .get("newText")
+                .or_else(|| entry.get("new_text"))
+                .and_then(Value::as_str);
+            if let Some(new_text) = new_text {
+                let old_text = entry
+                    .get("oldText")
+                    .or_else(|| entry.get("old_text"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                return Some(json!({
+                    "oldText": old_text,
+                    "newText": new_text,
+                    "path": entry.get("path").and_then(Value::as_str),
+                }));
+            }
+        }
+    }
+    if let Some(raw) = raw_output {
+        if let Some(diff) = raw
+            .get("diff")
+            .or_else(|| raw.get("patch"))
+            .and_then(Value::as_str)
+        {
+            if !diff.trim().is_empty() {
+                return Some(json!({ "diff": diff }));
+            }
+        }
+        if let Some(new_text) = raw
+            .get("newText")
+            .or_else(|| raw.get("new_string"))
+            .and_then(Value::as_str)
+        {
+            let old_text = raw
+                .get("oldText")
+                .or_else(|| raw.get("old_string"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            return Some(json!({ "oldText": old_text, "newText": new_text }));
+        }
+    }
+    None
+}
+
 fn extract_delta_text(params: &Value) -> Option<&str> {
     params
         .get("delta")
@@ -1100,5 +1240,57 @@ mod tests {
                 request_id: "tc-9".into()
             }
         );
+    }
+
+    #[test]
+    fn translates_codex_plan_notifications_into_mavi_plan() {
+        let out = translate_codex_notification(&CodexNotification {
+            method: "turn/plan/updated".into(),
+            params: json!({
+                "explanation": "Implement diff parity",
+                "plan": [
+                    { "step": "Inspect reducer", "status": "completed" },
+                    { "step": "Parse hunks", "status": "inProgress" },
+                    { "step": "Run tests", "status": "pending" }
+                ]
+            }),
+        });
+        assert_eq!(out.lines.len(), 1);
+        let v: Value = serde_json::from_str(&out.lines[0]).unwrap();
+        assert_eq!(v["type"], "mavi_plan");
+        assert_eq!(v["source"], "codex");
+        assert_eq!(v["explanation"], "Implement diff parity");
+        assert_eq!(v["steps"][0]["status"], "completed");
+        assert_eq!(v["steps"][1]["status"], "in_progress");
+        assert_eq!(v["steps"][2]["status"], "pending");
+    }
+
+    #[test]
+    fn translates_acp_tool_call_update_diff_into_tool_use_result() {
+        let ev = AcpEvent::SessionUpdate(SessionUpdateNotification {
+            session_id: "s-1".into(),
+            update: SessionUpdate::ToolCallUpdate {
+                tool_call_id: "tc-edit-1".into(),
+                title: Some("Edit lib".into()),
+                kind: Some("edit".into()),
+                status: Some("completed".into()),
+                content: vec![json!({
+                    "type": "diff",
+                    "path": "src/lib.rs",
+                    "oldText": "fn a() {}\n",
+                    "newText": "fn b() {}\n"
+                })],
+                raw_output: None,
+                locations: vec![crate::acp::protocol::ToolCallLocation {
+                    path: "src/lib.rs".into(),
+                    line: Some(1),
+                }],
+            },
+        });
+        let translated = translate_acp_event(&ev);
+        assert_eq!(translated.lines.len(), 1);
+        let v: Value = serde_json::from_str(&translated.lines[0]).unwrap();
+        assert_eq!(v["tool_use_result"]["oldText"], "fn a() {}\n");
+        assert_eq!(v["tool_use_result"]["newText"], "fn b() {}\n");
     }
 }

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { applyLine, emptyThread } from "./reduce";
-import { elapsed, progressHeadline, PROGRESS_ROWS, threadProgress } from "./progress";
+import { elapsed, planHeadline, progressHeadline, PROGRESS_ROWS, threadProgress } from "./progress";
 
 const T0 = 1_795_890_000_000;
 
@@ -75,6 +75,32 @@ describe("threadProgress", () => {
     const [row] = threadProgress(state).items;
     expect(row!.since).toBeNull();
     expect(elapsed(row!.since, T0)).toBe("");
+  });
+
+  it("derives execution plan checklist progress alongside running subagents", () => {
+    const state = emptyThread();
+    applyLine(state, taskCall("t1", "subagent/diff-parser"), 1, T0);
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "mavi_plan",
+        steps: [
+          { id: "1", text: "Inspect schema", status: "completed" },
+          { id: "2", text: "Parse diffs", status: "in_progress" },
+          { id: "3", text: "Verify tests", status: "pending" },
+        ],
+      }),
+      2,
+      T0 + 5_000,
+    );
+    const progress = threadProgress(state);
+    expect(progress.subagents).toBe(1);
+    expect(progress.plan).not.toBeNull();
+    expect(progress.plan?.completed).toBe(1);
+    expect(progress.plan?.total).toBe(3);
+    expect(progress.plan?.active?.text).toBe("Parse diffs");
+    expect(planHeadline(progress.plan!)).toBe("Execution plan · 1 of 3");
+    expect(progressHeadline(progress)).toBe("1 subagent running");
   });
 });
 

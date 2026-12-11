@@ -259,6 +259,28 @@ export interface TurnFiles {
   readonly reason: string | null;
 }
 
+export type PlanStepStatus = "pending" | "in_progress" | "completed";
+
+/** One step in an agent's execution plan checklist. */
+export interface PlanStep {
+  readonly id: string;
+  readonly text: string;
+  readonly status: PlanStepStatus;
+  /** Optional active-form label (e.g. Claude `TodoWrite.activeForm`). */
+  readonly activeText?: string;
+  /** Host time the step was first seen active/created (Unix ms), or null when unknown. */
+  readonly startedAt: number | null;
+  /** Host time the step completed (Unix ms), or null until completed or when unknown. */
+  readonly completedAt: number | null;
+}
+
+/** Normalized execution plan across Claude, Codex, and ACP threads. */
+export interface ThreadPlan {
+  readonly steps: readonly PlanStep[];
+  readonly explanation: string | null;
+  readonly updatedAt: number | null;
+}
+
 export interface ThreadState {
   items: TimelineItem[];
   /** The newest turn number seen. */
@@ -274,6 +296,8 @@ export interface ThreadState {
   costUsd: number;
   /** What Claude Code last listed as running in the background (`background_tasks_changed`). */
   backgroundTasks: BackgroundTask[];
+  /** Latest execution plan checklist from TodoWrite, TaskCreate/TaskUpdate, Codex, or ACP. */
+  plan: ThreadPlan | null;
   /** The host's receive time of the line being applied; null when unknown. Read while applying only. */
   lineAt: number | null;
   turnFiles: Record<number, TurnFiles>;

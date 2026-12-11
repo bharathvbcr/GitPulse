@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { allTurnTotals, changedTurns, collectChanges, describeCode, hasAnyChange, parsePatch } from "./changes";
+import { allTurnTotals, changedTurns, collectChanges, describeCode, hasAnyChange, parsePatch, parseUnifiedDiff } from "./changes";
 import { applyLine, emptyThread } from "./reduce";
 
 describe("parsePatch", () => {
@@ -25,6 +25,32 @@ describe("parsePatch", () => {
       { oldStart: 10, oldLines: 1, newStart: 11, newLines: 1, lines: ["-x", "+y"] },
     ]);
     expect(parsePatch("Binary files a/x.png and b/x.png differ")).toEqual({ hunks: [], binary: true });
+  });
+});
+
+describe("parseUnifiedDiff", () => {
+  it("splits multi-file git diffs by file path and falls back to provided files for headerless hunks", () => {
+    const multi = [
+      "diff --git a/src/a.ts b/src/a.ts",
+      "--- a/src/a.ts",
+      "+++ b/src/a.ts",
+      "@@ -1,2 +1,2 @@",
+      "-oldA",
+      "+newA",
+      "diff --git a/src/b.ts b/src/b.ts",
+      "--- a/src/b.ts",
+      "+++ b/src/b.ts",
+      "@@ -4 +4,2 @@",
+      " keep",
+      "+addedB",
+    ].join("\n");
+    const byFile = parseUnifiedDiff(multi);
+    expect([...byFile.keys()]).toEqual(["src/a.ts", "src/b.ts"]);
+    expect(byFile.get("src/a.ts")?.[0]?.lines).toEqual(["-oldA", "+newA"]);
+    expect(byFile.get("src/b.ts")?.[0]?.lines).toEqual([" keep", "+addedB"]);
+
+    const single = parseUnifiedDiff("@@ -1 +1 @@\n-before\n+after", ["src/only.rs"]);
+    expect(single.get("src/only.rs")?.[0]?.lines).toEqual(["-before", "+after"]);
   });
 });
 

@@ -94,6 +94,14 @@ export function hunksFromInput(tool: Pick<ToolItem, "name" | "input">): MaviHunk
   if (tool.name === "Edit" && typeof input.new_string === "string") {
     return [one(typeof input.old_string === "string" ? input.old_string : "", input.new_string)];
   }
+  if (tool.name === "Edit" && typeof input.newText === "string") {
+    return [one(typeof input.oldText === "string" ? input.oldText : "", input.newText)];
+  }
+  if (tool.name === "Edit" && (typeof input.diff === "string" || typeof input.patch === "string")) {
+    const raw = typeof input.diff === "string" ? input.diff : (input.patch as string);
+    const parsed = parsePatch(raw).hunks;
+    if (parsed.length) return parsed;
+  }
   if (tool.name === "MultiEdit" && Array.isArray(input.edits)) {
     return input.edits
       .map((e) => (e && typeof e === "object" ? (e as Record<string, unknown>) : null))
@@ -316,4 +324,90 @@ export function parsePatch(patch: string): { hunks: MaviHunk[]; binary: boolean 
     else if (line.startsWith("\\")) continue;
   }
   return { hunks, binary };
+}
+
+function stripDiffPrefix(raw: string, prefix: "a/" | "b/"): string {
+  const trimmed = raw.trim().replace(/^"(.*)"$/, "$1");
+  const unprefixed = trimmed.startsWith(prefix) ? trimmed.slice(prefix.length) : trimmed;
+  return unprefixed.replace(/\\/g, "/");
+}
+
+/**
+ * Parses a single-file or multi-file unified diff string (such as Codex
+ * `mavi_codex_diff` payloads) into `MaviHunk` lists keyed by file path.
+ */
+export function parseUnifiedDiff(diff: string, fallbackFiles: readonly string[] = []): Map<string, MaviHunk[]> {
+  const byFile = new Map<string, MaviHunk[]>();
+  if (!diff.trim()) return byFile;
+  const fallback = fallbackFiles.find((f) => f.trim().length > 0)?.replace(/\\/g, "/") ?? "";
+  let currentFile = fallback;
+  let pendingOldFile: string | null = null;
+  let currentHunk: { oldStart: number; oldLines: number; newStart: number; newLines: number; lines: string[] } | null = null;
+  let sawFileHeader = false;
+
+  const ensureList = (file: string): MaviHunk[] => {
+    const key = file || fallback;
+    let list = byFile.get(key);
+    if (!list) {
+      list = [];
+      byFile.set(key, list);
+    }
+    return list;
+  };
+
+  for (const rawLine of diff.split("\n")) {
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    const gitHeader = /^diff --git (?:"?a\/(.+?)"?) (?:"?b\/(.+?)"?)$/.exec(line);
+    if (gitHeader) {
+      currentFile = stripDiffPrefix(gitHeader[2]!, "b/");
+      pendingOldFile = stripDiffPrefix(gitHeader[1]!, "a/");
+      currentHunk = null;
+      sawFileHeader = true;
+      continue;
+    }
+    if (line.startsWith("--- ")) {
+      const candidate = line.slice(4).split("\t")[0] ?? "";
+      if (candidate.trim() !== "/dev/null") {
+        pendingOldFile = stripDiffPrefix(candidate, "a/");
+        if (!sawFileHeader) currentFile = pendingOldFile;
+      }
+      currentHunk = null;
+      continue;
+    }
+    if (line.startsWith("+++ ")) {
+      const candidate = line.slice(4).split("\t")[0] ?? "";
+      if (candidate.trim() === "/dev/null") {
+        if (pendingOldFile) currentFile = pendingOldFile;
+      } else {
+        currentFile = stripDiffPrefix(candidate, "b/");
+      }
+      sawFileHeader = true;
+      currentHunk = null;
+      continue;
+    }
+    const header = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
+    if (header) {
+      const target = currentFile || fallback;
+      if (!target) {
+        currentHunk = null;
+        continue;
+      }
+      currentHunk = {
+        oldStart: Number(header[1]),
+        oldLines: header[2] === undefined ? 1 : Number(header[2]),
+        newStart: Number(header[3]),
+        newLines: header[4] === undefined ? 1 : Number(header[4]),
+        lines: [],
+      };
+      ensureList(target).push(currentHunk);
+      continue;
+    }
+    if (!currentHunk) continue;
+    if (line.startsWith("+") || line.startsWith("-") || line.startsWith(" ")) {
+      currentHunk.lines.push(line);
+    } else if (line.startsWith("\\")) {
+      continue;
+    }
+  }
+  return byFile;
 }
