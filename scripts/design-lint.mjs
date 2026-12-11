@@ -253,7 +253,7 @@ export const APP_CSS = "src/app.css";
  * @typedef {{ type: "text" | "expr", start: number, end: number }} Seg
  * @typedef {{ tag: number, tagName: string, name: string, nameStart: number, segs: Seg[] }} Attr
  * @typedef {{ text: string, start: number, css: boolean }} ColorRegion
- * @typedef {{ file: string, kind: "svelte" | "ts" | "css", src: string, clean: string, classSources: ClassSource[], decls: Decl[], cssRules: CssRule[], userStrings: Lit[], copyStrings: Lit[], labels: Lit[], colorRegions: ColorRegion[], codeRegions: [number, number][], styleRanges: [number, number][], tagNames?: string[], tagParents?: number[], tagStarts?: number[], attrs?: Attr[] }} Model
+ * @typedef {{ file: string, kind: "svelte" | "ts" | "css", src: string, clean: string, classSources: ClassSource[], decls: Decl[], cssRules: CssRule[], userStrings: Lit[], copyStrings: Lit[], scriptCopyStrings: Lit[], labels: Lit[], colorRegions: ColorRegion[], codeRegions: [number, number][], styleRanges: [number, number][], tagNames?: string[], tagParents?: number[], tagStarts?: number[], attrs?: Attr[] }} Model
  * @typedef {{ rule: number, file: string, line: number, col: number, message: string, term?: string }} Violation
  * @typedef {(offset: number, message: string, term?: string) => void} Report
  * @typedef {(file: string, offset: number, message: string, term?: string) => void} RepoReport
@@ -777,7 +777,7 @@ function stringSource(s) {
 export function buildModel(file, src) {
   const kind = kindOf(file);
   /** @type {Model} */
-  const m = { file, kind, src, clean: src, classSources: [], decls: [], cssRules: [], userStrings: [], copyStrings: [], labels: [], colorRegions: [], codeRegions: [], styleRanges: [] };
+  const m = { file, kind, src, clean: src, classSources: [], decls: [], cssRules: [], userStrings: [], copyStrings: [], scriptCopyStrings: [], labels: [], colorRegions: [], codeRegions: [], styleRanges: [] };
   if (kind === "css") {
     // A stylesheet is read twice. The first parse finds the declarations the
     // file OWNS (see isOwnedDeclaration); they are blanked, and the second parse
@@ -921,6 +921,9 @@ export function buildModel(file, src) {
       m.userStrings.push(lit);
       if (!identifier) m.copyStrings.push(lit);
     }
+  }
+  for (const s of scriptJs.strings) {
+    if (s.text.trim() !== "" && isTsCopy(src, s, file)) m.scriptCopyStrings.push(s);
   }
   for (const s of [...scriptJs.strings, ...p.markupJs.strings]) {
     if (CONSOLE_ARG.test(src.slice(Math.max(0, s.start - 40), s.start))) continue;
@@ -1810,6 +1813,18 @@ export const RULES = [
             if (isVendorTermUse(term.term, s.text, hit.index ?? 0, hit[0].length)) continue;
             if (m.kind === "ts" && term.term === "snake_case identifier" && (inErrorCall(m.src, s.start) || isCodeShapedSnake(s.text, hit.index ?? 0, hit[0]))) continue;
             report(s.start + (hit.index ?? 0), `"${hit[0]}" (${term.term}): say "${term.use}"`, term.term);
+          }
+        }
+      }
+      if (m.scriptCopyStrings.length > 0) {
+        const scriptTerms = GLOBAL_BANNED_TERMS.filter(
+          (t) => t.term === "GitPulse" || t.term === "Pure-ODB" || t.term === "ODB",
+        );
+        for (const s of m.scriptCopyStrings) {
+          for (const term of scriptTerms) {
+            for (const hit of s.text.matchAll(term.pattern)) {
+              report(s.start + (hit.index ?? 0), `"${hit[0]}" (${term.term}): say "${term.use}"`, term.term);
+            }
           }
         }
       }
