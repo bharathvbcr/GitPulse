@@ -57,6 +57,7 @@ pub mod ipc_error;
 pub mod isolation;
 pub mod lappi;
 pub mod leak_scan;
+pub mod lease_clock;
 pub mod ledger;
 pub mod limits;
 pub mod listeners;
