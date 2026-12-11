@@ -7,8 +7,8 @@
 //!
 //! Guardrails:
 //! - Untrusted repositories are never polled and never execute routines.
-//! - Every launch checks `RateGovernor` 429 backoff and acquires a concurrency
-//!   slot through `queue_driver`.
+//! - Every launch checks `RateGovernor` 429 backoff, sizes its concurrency
+//!   through `queue_driver`, and acquires a slot from the `RateGovernor`.
 //! - GitHub trigger events are deduplicated by `(routine_id, repository_id, event_key)`
 //!   in `dc-store`'s `work_routine_runs` table.
 //! - Routine runs always prepare managed attempts with `worktree: true`
@@ -838,11 +838,10 @@ fn execute_routine_launch(
         report.refused_rate_limited += 1;
         return Err(err);
     }
-    let _permit = match queue_driver::acquire_queue_dispatch_with(
-        backend.rate_governor(),
-        &routine.provider,
-        RATE_ACQUIRE_TIMEOUT,
-    ) {
+    let _permit = match backend
+        .rate_governor()
+        .acquire_within(&routine.provider, RATE_ACQUIRE_TIMEOUT)
+    {
         Ok(permit) => permit,
         Err(wait) => {
             let reason = wait.to_string();
