@@ -364,6 +364,10 @@ const NO_TS_MIRROR = new Map<string, string>([
     "RateWaitReason",
     "rides in workbench RateLimitWait, used only by rate_governor.rs and queue_driver.rs helpers (dead code outside tests); no command or event returns it",
   ],
+  [
+    "ClientRole",
+    "local Unix socket protocol enum (`terminal/host/proto.rs`) between `waylode-ptyd` and Desktop/Daemon clients; Rust at both ends",
+  ],
 ]);
 
 /** serde's rename_all, for the rules this repo uses. */
