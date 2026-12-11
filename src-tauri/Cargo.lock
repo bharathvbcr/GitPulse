@@ -6976,10 +6976,32 @@ dependencies = [
  "tree-sitter-javascript",
  "url",
  "vt100",
+ "waylode-edition-contract",
+ "waylode-pr-orchestration",
  "waylode-protocol",
  "windows-sys 0.61.2",
  "wry",
  "zeroize",
+]
+
+[[package]]
+name = "waylode-edition-contract"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "ed25519-dalek",
+ "serde",
+ "sha2 0.10.9",
+]
+
+[[package]]
+name = "waylode-pr-orchestration"
+version = "0.1.0"
+dependencies = [
+ "dc-redact",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]

@@ -118,6 +118,10 @@ const UNCHECKED = new Map<string, { reason: string; orphanCommand?: string }>([
   ["WorkspaceSearchResult", { reason: "workspace registry IPC; pending CONTRACTS row" }],
   ["WorkspaceSnapshot", { reason: "workspace registry IPC; pending CONTRACTS row" }],
   ["WorktreeRouteInfo", { reason: "worktree route scanner result; mirrored in src/lib/branches/types.ts" }],
+  ["BestOfNRace", { reason: "defined in shared crate src-tauri/crates/waylode-pr-orchestration/src/best_of_n.rs; mirrored in src/lib/prOrchestration/client.ts" }],
+  ["BranchStackPlan", { reason: "defined in shared crate src-tauri/crates/waylode-pr-orchestration/src/stacked_pr.rs; mirrored in src/lib/prOrchestration/client.ts" }],
+  ["LoadedRuleSet", { reason: "defined in shared crate src-tauri/crates/waylode-pr-orchestration/src/automations.rs; mirrored in src/lib/prOrchestration/client.ts" }],
+  ["PreReviewReport", { reason: "defined in shared crate src-tauri/crates/waylode-pr-orchestration/src/pre_review.rs; mirrored in src/lib/prOrchestration/client.ts" }],
 ]);
 
 /**

@@ -496,6 +496,10 @@
     "allow-cmd-transcript-fts-search",
     "allow-cmd-mcp-inspector-recent",
     "allow-cmd-workspace-import-preview",
-    "allow-cmd-export-diagnostics-bundle"
+    "allow-cmd-export-diagnostics-bundle",
+    "allow-cmd-compute-branch-stack",
+    "allow-cmd-best-of-n-plan",
+    "allow-cmd-pre-review-scan",
+    "allow-cmd-automations-list"
   ]
 }
