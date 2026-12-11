@@ -167,6 +167,17 @@ describe("DockHeader context and status", () => {
     expect(chip).toContain("git unavailable");
   });
 
+  it("summarizes confirmed symbol conflicts vs file-level notices in the collision tooltip", () => {
+    const body = html({
+      status: dockStatus({ conflictedCount: 0, collision: { ok: true, overlapping_files: 3, shared_worktree_files: 0 } }),
+      statusDetail: "a.rs, b.rs, c.rs",
+      collisionBreakdown: { sharedSymbol: 1, contendedLine: 1, disjointSymbols: 0, fileLevel: 1 },
+    });
+    const chip = tagOf(body, 'data-testid="terminal-collision-pill"');
+    expect(chip).toContain("1 shared symbol, 1 contended line, 1 file-level notice");
+    expect(chip).toContain("a.rs, b.rs, c.rs");
+  });
+
   it("offers the way back to Shell only where the panes are off screen, and only with an active session", () => {
     const session = { launcher: "claude" as const, launcherLabel: "Claude", primary: "Fix tests", fullTitle: "Fix tests" };
     // Shell and Files both keep the active session on screen: the chip would repeat it.

@@ -396,6 +396,15 @@ pub async fn cmd_collision_risk(
     off_thread(move || Ok(crate::insights::collision_risk(&repo_path))).await
 }
 
+/// Symbol-level collision verdict for one overlapping path across worktrees.
+#[tauri::command(async)]
+pub async fn cmd_collision_for_path(
+    repo_path: String,
+    path: String,
+) -> Result<crate::insights::CollisionRisk, IpcError> {
+    off_thread(move || Ok(crate::insights::collision_for_path(&repo_path, &path, None))).await
+}
+
 /// The cheap facet for a whole workspace of repositories, in one round trip.
 ///
 /// Two `git` spawns per repository plus a read-only look at each repository's

@@ -506,12 +506,27 @@ pub fn try_classify_overlapping_path(
     Ok(classify_parties(&item.path, &parties, &failures))
 }
 
+fn record_diverged_head_failure(heads: &BTreeSet<String>, failures: &mut Vec<PartyFailure>) {
+    if heads.len() > 1 {
+        let short_heads: Vec<&str> = heads.iter().map(|h| &h[..h.len().min(7)]).collect();
+        failures.push(PartyFailure::other(format!(
+            "diverged HEAD across worktrees ({}); old-side line ranges cannot be compared",
+            short_heads.join(" vs ")
+        )));
+    }
+}
+
 fn gather_overlapping(item: &CollisionItem) -> (Vec<PartyEdits>, Vec<PartyFailure>) {
     let mut parties = Vec::new();
     let mut failures = Vec::new();
+    let mut heads = BTreeSet::new();
 
     for party in &item.worktrees {
-        match party_old_side_symbols(&item.path, party, None) {
+        let (head, outcome) = party_old_side_symbols(&item.path, party, None);
+        if let Some(sha) = head {
+            heads.insert(sha);
+        }
+        match outcome {
             Ok(edits) => parties.push(edits),
             Err(failure) => failures.push(PartyFailure {
                 reason: format!("{}: {}", short_party(party), failure.reason),
@@ -519,6 +534,7 @@ fn gather_overlapping(item: &CollisionItem) -> (Vec<PartyEdits>, Vec<PartyFailur
             }),
         }
     }
+    record_diverged_head_failure(&heads, &mut failures);
     (parties, failures)
 }
 
@@ -539,8 +555,11 @@ fn party_old_side_symbols(
     file_path: &str,
     party: &CollisionParty,
     incoming: Option<&[String]>,
-) -> Result<PartyEdits, PartyFailure> {
-    let repo = validate_repo_git_safe(&party.path).map_err(PartyFailure::read)?;
+) -> (Option<String>, Result<PartyEdits, PartyFailure>) {
+    let repo = match validate_repo_git_safe(&party.path).map_err(PartyFailure::read) {
+        Ok(repo) => repo,
+        Err(err) => return (None, Err(err)),
+    };
     let repo_str = repo.to_string_lossy();
 
     // A read that failed is not "untracked": only a listing that came back
@@ -549,23 +568,48 @@ fn party_old_side_symbols(
     match GitReader::is_tracked(&repo_str, file_path) {
         Ok(true) => {}
         Ok(false) => {
-            return Err(PartyFailure::other(
-                "file is untracked (no HEAD blob for an old-side join)",
-            ))
+            return (
+                None,
+                Err(PartyFailure::other(
+                    "file is untracked (no HEAD blob for an old-side join)",
+                )),
+            )
         }
         Err(error) if read_cancel::is_cancelled_error(&error) => {
-            return Err(PartyFailure::read(error))
+            return (None, Err(PartyFailure::read(error)))
         }
         Err(error) => {
-            return Err(PartyFailure::other(format!(
-                "could not tell whether the file is tracked: {}",
-                error.into_message()
-            )))
+            return (
+                None,
+                Err(PartyFailure::other(format!(
+                    "could not tell whether the file is tracked: {}",
+                    error.into_message()
+                ))),
+            )
         }
     }
 
-    let head = GitReader::head_id(&repo_str).map_err(PartyFailure::read)?;
-    let spans = codeintel::symbols_for_file(&repo_str, file_path, &head);
+    let head = match GitReader::head_id(&repo_str).map_err(PartyFailure::read) {
+        Ok(head) => head,
+        Err(err) => return (None, Err(err)),
+    };
+    let outcome = party_old_side_symbols_at_head(&repo, &repo_str, file_path, &head, incoming);
+    (Some(head), outcome)
+}
+
+fn party_old_side_symbols_at_head(
+    repo: &Path,
+    repo_str: &str,
+    file_path: &str,
+    head: &str,
+    incoming: Option<&[String]>,
+) -> Result<PartyEdits, PartyFailure> {
+    let spans = codeintel::symbols_for_file_with_mode(
+        repo_str,
+        file_path,
+        head,
+        codeintel::FileSymbolsSource::HeadGeneration,
+    );
     if !spans.available {
         return Err(PartyFailure::other(
             spans
@@ -602,9 +646,9 @@ fn party_old_side_symbols(
         return Err(PartyFailure::other("no indexed symbols for path at HEAD"));
     }
 
-    let (mut hunks, head_diff) = old_side_diff(&repo, file_path).map_err(PartyFailure::read)?;
+    let (mut hunks, head_diff) = old_side_diff(repo, file_path).map_err(PartyFailure::read)?;
     if let Some(replaced) = incoming {
-        let content = read_working_text(&repo, file_path).map_err(PartyFailure::other)?;
+        let content = read_working_text(repo, file_path).map_err(PartyFailure::other)?;
         for old in replaced {
             hunks.push(incoming_hunk(&content, old, &head_diff).map_err(PartyFailure::other)?);
         }
@@ -851,12 +895,17 @@ pub fn classify_incoming(
     };
     let mut parties = Vec::new();
     let mut failures = Vec::new();
+    let mut heads = BTreeSet::new();
     for (party, edit) in others
         .iter()
         .map(|party| (party, None))
         .chain(std::iter::once((here, Some(replaced))))
     {
-        match party_old_side_symbols(path, party, edit) {
+        let (head, outcome) = party_old_side_symbols(path, party, edit);
+        if let Some(sha) = head {
+            heads.insert(sha);
+        }
+        match outcome {
             Ok(edits) => parties.push(edits),
             Err(failure) => failures.push(PartyFailure {
                 reason: format!("{}: {}", short_party(party), failure.reason),
@@ -864,6 +913,7 @@ pub fn classify_incoming(
             }),
         }
     }
+    record_diverged_head_failure(&heads, &mut failures);
     classify_parties(path, &parties, &failures)
 }
 
@@ -1295,16 +1345,82 @@ class C:
         symbols: &[codeintel_tests::SeedSymbol<'_>],
         edited: &str,
     ) -> tempfile::TempDir {
-        use crate::test_support::{git_in, write};
+        use crate::procguard::LockedSpawn;
+        use crate::test_support::{git_in, pinned_git_command, write};
         let dir = tempfile::TempDir::new().expect("tempdir");
         git_in(dir.path(), &["init", "-b", "main"]);
         write(dir.path(), FILE, text);
         git_in(dir.path(), &["add", "."]);
-        git_in(dir.path(), &["commit", "-m", "base"]);
+        let output = pinned_git_command()
+            .args([
+                "-c",
+                "user.name=GitPulse",
+                "-c",
+                "user.email=gitpulse@test.local",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "base",
+            ])
+            .current_dir(dir.path())
+            .env("GIT_AUTHOR_DATE", "2025-01-01T00:00:00Z")
+            .env("GIT_COMMITTER_DATE", "2025-01-01T00:00:00Z")
+            .output_locked()
+            .expect("git commit");
+        assert!(
+            output.status.success(),
+            "git commit failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         let head = git_text(dir.path(), &["rev-parse", "HEAD"]).expect("rev-parse");
         codeintel_tests::seed_file_symbols(dir.path(), head.trim(), FILE, text, symbols);
         write(dir.path(), FILE, edited);
         dir
+    }
+
+    #[test]
+    fn diverged_head_worktrees_return_file_level_instead_of_disjoint() {
+        use crate::test_support::{git_in, write};
+        let left = worktree(
+            RUST_TEXT,
+            &rust_symbols(),
+            &replace_line(RUST_TEXT, 17, "    let x = 99;"),
+        );
+        // Right sits on a second commit (diverged HEAD) with its own fresh DevMap index.
+        let right = worktree(RUST_TEXT, &rust_symbols(), RUST_TEXT);
+        write(right.path(), "other.txt", "extra commit\n");
+        git_in(right.path(), &["add", "other.txt"]);
+        git_in(right.path(), &["commit", "-m", "diverge"]);
+        let right_head = git_text(right.path(), &["rev-parse", "HEAD"]).expect("rev-parse");
+        codeintel_tests::seed_file_symbols(
+            right.path(),
+            right_head.trim(),
+            FILE,
+            RUST_TEXT,
+            &rust_symbols(),
+        );
+        write(
+            right.path(),
+            FILE,
+            &replace_line(RUST_TEXT, 21, "    let y = 88;"),
+        );
+
+        let verdict = classify_overlapping_path(&CollisionItem {
+            path: FILE.into(),
+            worktrees: vec![party_of(&left), party_of(&right)],
+            entity: None,
+        });
+        assert_eq!(verdict.kind, EntityCollisionKind::FileLevel, "{verdict:?}");
+        assert!(!verdict.index_stale(), "{verdict:?}");
+        assert!(
+            verdict
+                .reason
+                .to_ascii_lowercase()
+                .contains("diverged head"),
+            "expected diverged-HEAD explanation, got: {}",
+            verdict.reason
+        );
     }
 
     /// `text` with 1-based line `n` replaced by `new`.

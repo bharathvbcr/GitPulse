@@ -35,6 +35,7 @@
   import { popover, popoverExit, restoreFocusTo } from "../ui/popover";
   import { platformChord, shortcutTextLabel } from "../ui/platformCopy";
   import { DOCK_SECTIONS, dockSectionChordLabel, type DockSection, type DockStatus } from "../terminal/dockSections";
+  import { formatCollisionBreakdown, type CollisionVerdictBreakdown } from "../work/collisionPresentation";
   import type { TabKind } from "../terminal/tabs";
   import type { HostOS } from "../platform";
 
@@ -69,6 +70,8 @@
     status?: { primary: DockStatus | null; others: readonly DockStatus[] };
     /** Detail for the primary status chip's tooltip (files, error text). */
     statusDetail?: string | null;
+    /** Optional per-file collision verdict counts for the collision pill tooltip. */
+    collisionBreakdown?: CollisionVerdictBreakdown | null;
     activeSession?: ActiveSessionSummary | null;
     /** The active session is already a highlighted row in the Agents list, so the return chip would repeat it there. */
     activeSessionListed?: boolean;
@@ -119,6 +122,7 @@
     branch = null,
     status = { primary: null, others: [] },
     statusDetail = null,
+    collisionBreakdown = null,
     activeSession = null,
     activeSessionListed = false,
     onReturnToShell,
@@ -179,7 +183,12 @@
   } as const;
   const statusTitle = $derived.by(() => {
     if (!status.primary) return "";
-    const lines = [statusDetail ? `${status.primary.label} — ${statusDetail}` : status.primary.label];
+    const breakdown =
+      status.primary.kind === "collision" && collisionBreakdown
+        ? formatCollisionBreakdown(collisionBreakdown)
+        : "";
+    const detail = [breakdown, statusDetail].filter(Boolean).join(" · ");
+    const lines = [detail ? `${status.primary.label} — ${detail}` : status.primary.label];
     for (const other of status.others) lines.push(other.label);
     return lines.join("\n");
   });

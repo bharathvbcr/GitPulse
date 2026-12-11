@@ -445,3 +445,18 @@ describe("WorkView's lazily loaded disclosures", () => {
     expect(source).toContain("{#key activityAttempt}");
   });
 });
+
+describe("WorkView collision enrichment and actionable rows", () => {
+  it("enriches up to 8 visible overlapping items via cmd_collision_for_path and renders per-row verdicts and claims", () => {
+    expect(source).toContain("getCollisionForPath(repo, item.path)");
+    expect(source).toContain("risk.items.slice(0, 8)");
+    expect(source).not.toContain("collisions.items[0]?.entity");
+    expect(source).toContain("collisionVerdictBadge(verdict)");
+    expect(source).toContain("claimOwnersForItem(item, collisions.file_claims)");
+    expect(source).toContain('data-testid="work-collision-row"');
+    expect(source).toContain('data-testid="work-collision-verdict"');
+    expect(source).toContain('data-testid="work-collision-claim"');
+    expect(source).toContain("onclick={() => void openCollisionDiff(item)}");
+    expect(source).toContain("repoStore.selectFileDiff(item.path, isStaged)");
+  });
+});
