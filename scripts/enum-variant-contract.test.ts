@@ -249,14 +249,6 @@ const NO_TS_MIRROR = new Map<string, string>([
     "rides in PlatformInfo inside the DiagnosticsBundle that desktop/diagnostics.rs serializes into the receipt's bundle_json string; the frontend copies or downloads that text and never parses it",
   ],
   [
-    "PlaybookSkipReason",
-    "internal to github/ci_watch_playbook.rs: no command or event returns it, so no frontend code can see the variant",
-  ],
-  [
-    "PlaybookEvaluation",
-    "internal to github/ci_watch_playbook.rs: no command or event returns it, so no frontend code can see the variant",
-  ],
-  [
     "SecretCopyCategory",
     "produced by leak_scan/worktree_include.rs scan_worktree_include, which only tests call; no command returns it to the frontend",
   ],
@@ -810,6 +802,17 @@ describe("serde enum variants match their TypeScript unions", { timeout: 30_000 
     const ts = tsUnion("IpcErrorKind");
     expect(ts?.file).toBe("lib/ipc/invoke.ts");
     expect([...(ts?.literals ?? [])].sort()).toEqual([...(rust?.unit ?? [])].sort());
+  });
+
+  it("pins CI playbook evaluation enums between Rust and src/lib/github/types.ts", () => {
+    for (const name of ["PlaybookSkipReason", "PlaybookEvaluation"] as const) {
+      const rust = enums.get(name);
+      expect(rust, `${name} is a serialised Rust enum`).toBeDefined();
+      expect(NO_TS_MIRROR.has(name), `${name} crosses IPC and must be mirrored`).toBe(false);
+      const ts = tsUnion(name, rust?.tag);
+      expect(ts?.file).toBe("lib/github/types.ts");
+      expect([...(ts?.literals ?? [])].sort()).toEqual([...(rust?.unit ?? [])].sort());
+    }
   });
 
   it("does not let a data-carrying variant masquerade as a bare string", () => {

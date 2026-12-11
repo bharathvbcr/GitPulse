@@ -10,6 +10,7 @@ use crate::alerts::text::is_hidden;
 use crate::github::outcome::RunOutcome;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::path::Path;
 
 /// Maximum raw/framed bytes retained in an extracted CI failure log snippet.
 pub const MAX_CI_LOG_SNIPPET_BYTES: usize = 16 * 1024;
@@ -150,6 +151,40 @@ impl CiPlaybookEngine {
         }
     }
 
+    pub fn with_history(
+        playbooks: Vec<CiAutoFixPlaybook>,
+        history: BTreeMap<String, PlaybookRetryRecord>,
+    ) -> Self {
+        Self { playbooks, history }
+    }
+
+    /// Loads persisted retry/cooldown history from `path`. Missing or
+    /// unreadable files return an empty map so the watcher starts cleanly.
+    pub fn load_history(path: &Path) -> BTreeMap<String, PlaybookRetryRecord> {
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return BTreeMap::new();
+        };
+        serde_json::from_str(&raw).unwrap_or_else(|error| {
+            log::warn!(
+                target: "workbench",
+                "ignoring unreadable ci playbook history at {}: {error}",
+                path.display()
+            );
+            BTreeMap::new()
+        })
+    }
+
+    /// Persists retry/cooldown history to `path` as JSON.
+    pub fn save_history(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let body = serde_json::to_string_pretty(&self.history).map_err(|e| e.to_string())?;
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, body).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+    }
+
     fn history_key(event: &CiFailureEvent, playbook: &CiAutoFixPlaybook) -> String {
         format!(
             "{}\0{}\0{}\0{}",
@@ -157,16 +192,46 @@ impl CiPlaybookEngine {
         )
     }
 
+    /// Evaluates a CI event in dry-run mode without mutating retry/cooldown history.
+    pub fn preview(&self, event: &CiFailureEvent) -> PlaybookEvaluation {
+        let (playbook, mut record) = match self.match_and_check_guards(event) {
+            Ok(pair) => pair,
+            Err(skip) => return PlaybookEvaluation::Skip(skip),
+        };
+        record.attempts += 1;
+        Self::build_trigger_spec(event, playbook, record.attempts)
+    }
+
     /// Evaluates a CI event against configured playbooks and retry/cooldown guards.
     /// Updates retry state atomically only when returning [`PlaybookEvaluation::Trigger`].
     pub fn evaluate(&mut self, event: &CiFailureEvent) -> PlaybookEvaluation {
+        let (playbook, _) = match self.match_and_check_guards(event) {
+            Ok(pair) => pair,
+            Err(skip) => return PlaybookEvaluation::Skip(skip),
+        };
+
+        let key = Self::history_key(event, &playbook);
+        let record = self.history.entry(key).or_default();
+        record.attempts += 1;
+        record.last_triggered_at_secs = Some(event.observed_at_secs);
+        record.last_head_sha = (!event.head_sha.is_empty()).then(|| event.head_sha.clone());
+        record.last_run_id = Some(event.run_id);
+
+        let attempt_number = record.attempts;
+        Self::build_trigger_spec(event, playbook, attempt_number)
+    }
+
+    fn match_and_check_guards(
+        &self,
+        event: &CiFailureEvent,
+    ) -> Result<(CiAutoFixPlaybook, PlaybookRetryRecord), PlaybookSkipReason> {
         if event.outcome != RunOutcome::Failed {
-            return PlaybookEvaluation::Skip(PlaybookSkipReason::NotAFailure {
+            return Err(PlaybookSkipReason::NotAFailure {
                 outcome: event.outcome,
             });
         }
         if event.branch.trim().is_empty() || event.branch.contains("..") {
-            return PlaybookEvaluation::Skip(PlaybookSkipReason::InvalidOrEmptyBranch);
+            return Err(PlaybookSkipReason::InvalidOrEmptyBranch);
         }
 
         let Some(playbook) = self
@@ -175,14 +240,14 @@ impl CiPlaybookEngine {
             .find(|pb| pb.enabled && playbook_matches(pb, event))
             .cloned()
         else {
-            return PlaybookEvaluation::Skip(PlaybookSkipReason::NoMatchingPlaybook);
+            return Err(PlaybookSkipReason::NoMatchingPlaybook);
         };
 
         let key = Self::history_key(event, &playbook);
-        let record = self.history.entry(key).or_default();
+        let record = self.history.get(&key).cloned().unwrap_or_default();
 
         if playbook.max_retries == 0 || record.attempts >= playbook.max_retries {
-            return PlaybookEvaluation::Skip(PlaybookSkipReason::RetryBudgetExhausted {
+            return Err(PlaybookSkipReason::RetryBudgetExhausted {
                 attempts: record.attempts,
                 max_retries: playbook.max_retries,
             });
@@ -190,7 +255,7 @@ impl CiPlaybookEngine {
 
         if let Some(prev_sha) = record.last_head_sha.as_deref() {
             if !event.head_sha.is_empty() && prev_sha == event.head_sha {
-                return PlaybookEvaluation::Skip(PlaybookSkipReason::DuplicateHeadSha {
+                return Err(PlaybookSkipReason::DuplicateHeadSha {
                     head_sha: event.head_sha.clone(),
                 });
             }
@@ -199,18 +264,20 @@ impl CiPlaybookEngine {
         if let Some(last_ts) = record.last_triggered_at_secs {
             let unlock_at = last_ts.saturating_add(playbook.cooldown_secs);
             if event.observed_at_secs < unlock_at {
-                return PlaybookEvaluation::Skip(PlaybookSkipReason::CooldownActive {
+                return Err(PlaybookSkipReason::CooldownActive {
                     retry_after_secs: unlock_at - event.observed_at_secs,
                 });
             }
         }
 
-        record.attempts += 1;
-        record.last_triggered_at_secs = Some(event.observed_at_secs);
-        record.last_head_sha = (!event.head_sha.is_empty()).then(|| event.head_sha.clone());
-        record.last_run_id = Some(event.run_id);
+        Ok((playbook, record))
+    }
 
-        let attempt_number = record.attempts;
+    fn build_trigger_spec(
+        event: &CiFailureEvent,
+        playbook: CiAutoFixPlaybook,
+        attempt_number: u32,
+    ) -> PlaybookEvaluation {
         let remaining_retries = playbook.max_retries.saturating_sub(attempt_number);
 
         let snippet = extract_framed_log_snippet(&event.raw_log, MAX_CI_LOG_SNIPPET_BYTES);
@@ -603,6 +670,61 @@ mod tests {
         assert!(matches!(
             engine.evaluate(&wrong_branch),
             PlaybookEvaluation::Skip(PlaybookSkipReason::NoMatchingPlaybook)
+        ));
+    }
+
+    #[test]
+    fn preview_is_non_mutating_and_wire_serialization_matches_tagged_contract() {
+        let engine = CiPlaybookEngine::new(vec![sample_playbook()]);
+        let event = sample_event("sha-1", 1_000, "test foo ... FAILED".into());
+
+        let first = engine.preview(&event);
+        let second = engine.preview(&event);
+        assert_eq!(first, second);
+        assert!(
+            engine.history.is_empty(),
+            "dry-run preview must never increment retry history"
+        );
+
+        let trigger_json = serde_json::to_value(&first).unwrap();
+        assert_eq!(trigger_json["decision"], "trigger");
+        assert_eq!(trigger_json["attempt_number"], 1);
+        assert_eq!(trigger_json["playbook_id"], "rust-test-fix");
+
+        let skip = PlaybookEvaluation::Skip(PlaybookSkipReason::CooldownActive {
+            retry_after_secs: 42,
+        });
+        let skip_json = serde_json::to_value(&skip).unwrap();
+        assert_eq!(skip_json["decision"], "skip");
+        assert_eq!(skip_json["kind"], "cooldown_active");
+        assert_eq!(skip_json["retry_after_secs"], 42);
+    }
+
+    #[test]
+    fn retry_and_cooldown_history_round_trips_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ci-playbook-history.json");
+
+        let mut engine = CiPlaybookEngine::new(vec![sample_playbook()]);
+        let event = sample_event("sha-1", 1_000, "test foo ... FAILED".into());
+        assert!(matches!(
+            engine.evaluate(&event),
+            PlaybookEvaluation::Trigger(_)
+        ));
+        engine.save_history(&path).unwrap();
+
+        let reloaded_history = CiPlaybookEngine::load_history(&path);
+        let mut reloaded =
+            CiPlaybookEngine::with_history(vec![sample_playbook()], reloaded_history);
+        assert!(matches!(
+            reloaded.evaluate(&sample_event("sha-1", 2_000, "FAILED".into())),
+            PlaybookEvaluation::Skip(PlaybookSkipReason::DuplicateHeadSha { .. })
+        ));
+        assert!(matches!(
+            reloaded.evaluate(&sample_event("sha-2", 1_100, "FAILED".into())),
+            PlaybookEvaluation::Skip(PlaybookSkipReason::CooldownActive {
+                retry_after_secs: 200
+            })
         ));
     }
 }

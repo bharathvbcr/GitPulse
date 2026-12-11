@@ -104,6 +104,8 @@ const UNCHECKED = new Map<string, { reason: string; orphanCommand?: string }>([
   ["ManviStatus", { reason: "`manvi use --json` read-out; carries a serde(skip) typed selection and a nested selection union a field-for-field row cannot express" }],
   ["MergeTeardownError", { reason: "internally tagged enum (`code`) the struct checker does not model; mirrored in src/lib/branches/types.ts and read by src/lib/branches/mergeTeardown.ts, pinned by the Rust contract test the_result_and_every_error_serialize_to_the_contract_shape" }],
   ["PeerInboxPending", { reason: "the TS PeerInboxPending in src/lib/terminal/peerInbox.ts is the camelCase result of parsePeerInboxPending, which reads each snake_case key (wakes, auto_wake) and drops any wake that names no message, pinned by peerInbox.test.ts and the Rust desktop::peer_wake tests. A CONTRACTS row would report the renaming as drift." }],
+  ["PlaybookEvaluation", { reason: "internally tagged enum (`decision`), not a struct; mirrored in src/lib/github/types.ts and held to its variants by enum-variant-contract.test.ts" }],
+  ["PlaybookLaunchResult", { reason: "CI playbook approval launch result; mirrored in src/lib/github/types.ts — pending CONTRACTS row" }],
   ["PreflightReport", { reason: "mirrored in src/lib/tools/externalTools.ts — pending CONTRACTS row" }],
   ["PreviewOutcome", { reason: "devmap preview batch; pending CONTRACTS row" }],
   ["ReliefOutcome", { reason: "internally tagged enum (`state`) the struct checker does not model; mirrored as ReliefOutcome in src/lib/health/hostRelief.ts and held to its variants by enum-variant-contract.test.ts, read by hostRelief.test.ts and the Rust wire-name test the_wire_names_are_the_contract" }],

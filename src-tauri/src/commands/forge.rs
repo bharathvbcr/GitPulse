@@ -494,3 +494,107 @@ pub async fn cmd_ci_local(
     })
     .await
 }
+
+/// Evaluates a CI failure event against configured playbooks in non-mutating
+/// dry-run preview mode. Never increments retry history or spawns a fix lane;
+/// caches any resulting [`CiFixLaneLaunchSpec`] so the user can approve it via
+/// [`cmd_ci_playbook_approve_launch`].
+#[tauri::command(async)]
+pub async fn cmd_ci_playbook_preview(
+    workbench: State<'_, crate::workbench::WorkbenchState>,
+    event: crate::github::ci_watch_playbook::CiFailureEvent,
+) -> Result<crate::github::ci_watch_playbook::PlaybookEvaluation, IpcError> {
+    let host = workbench.inner().clone();
+    off_thread(move || {
+        let mut event = event;
+        let trust = crate::repository_trust::inspect(&event.repo_path)?;
+        if !trust.scope.runs_code() {
+            return Err(CommandError::from(
+                "Repository must be trusted before previewing CI playbooks.",
+            ));
+        }
+        let hub = host.ci_playbooks();
+        let settings = crate::tool_config::ci_playbook_settings();
+        hub.sync_from_config(settings.playbooks);
+
+        if event.raw_log.is_empty() && event.run_id > 0 {
+            if let Ok(Some(remote)) = discover_github_remote(&event.repo_path) {
+                if let Ok(log) = crate::github::actions::fetch_failed_run_log(
+                    &event.repo_path,
+                    &remote,
+                    event.run_id,
+                ) {
+                    event.raw_log = log;
+                }
+            }
+        }
+
+        Ok::<_, CommandError>(hub.preview(&event))
+    })
+    .await
+}
+
+/// Approves and launches a pending dry-run [`CiFixLaneLaunchSpec`] by
+/// `task_id`. Verifies repository trust, launcher binary availability,
+/// base SHA freshness, and branch concurrency before committing retry history
+/// and spawning the fix lane.
+#[tauri::command(async)]
+pub async fn cmd_ci_playbook_approve_launch(
+    app: tauri::AppHandle,
+    workbench: State<'_, crate::workbench::WorkbenchState>,
+    terminals: State<'_, crate::terminal::TerminalSessions>,
+    task_id: String,
+) -> Result<crate::workbench::ci_watch::PlaybookLaunchResult, IpcError> {
+    let host = workbench.inner().clone();
+    let terminals = terminals.inner().clone();
+    off_thread(move || {
+        let hub = host.ci_playbooks();
+        let pending = hub.pending_launch(&task_id).ok_or_else(|| {
+            CommandError::from(format!(
+                "No pending CI playbook launch spec found for task '{task_id}'."
+            ))
+        })?;
+        let spec = &pending.spec;
+
+        let trust = crate::repository_trust::inspect(&spec.repo_path)?;
+        if !trust.scope.runs_code() {
+            return Err(CommandError::from(
+                "Repository must be trusted before launching a CI fix lane.",
+            ));
+        }
+
+        let backend = crate::workbench::ci_watch::HostBackend {
+            host: host.clone(),
+            app: Some(app.clone()),
+        };
+        crate::workbench::ci_watch::validate_launch_guards(&backend, &hub, spec)
+            .map_err(CommandError::from)?;
+
+        let session_id =
+            match crate::workbench::ci_watch::launch_fix_lane_in_terminal(&app, &terminals, spec) {
+                Ok(id) => id,
+                Err(error) => {
+                    hub.release_branch(&spec.repo_path, &spec.branch);
+                    return Err(CommandError::from(error));
+                }
+            };
+
+        let committed = hub.commit_trigger(&pending.event, Some(&task_id));
+        let attempt_number = match committed {
+            crate::github::ci_watch_playbook::PlaybookEvaluation::Trigger(ref committed_spec) => {
+                committed_spec.attempt_number
+            }
+            _ => spec.attempt_number,
+        };
+
+        Ok::<_, CommandError>(crate::workbench::ci_watch::PlaybookLaunchResult {
+            task_id: spec.task_id.clone(),
+            playbook_id: spec.playbook_id.clone(),
+            branch: spec.branch.clone(),
+            launcher: spec.launcher.clone(),
+            session_id,
+            attempt_number,
+        })
+    })
+    .await
+}

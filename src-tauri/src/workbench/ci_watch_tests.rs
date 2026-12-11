@@ -85,6 +85,14 @@ struct Fake {
     clock: Cell<Duration>,
     epoch: Instant,
     cancelled: Cell<bool>,
+    failed_log: RefCell<Result<String, String>>,
+    failed_log_asked: Cell<usize>,
+    playbook_events: RefCell<Vec<CiPlaybookEvaluationEvent>>,
+    launcher_available: RefCell<Result<(), String>>,
+    branch_head_sha: RefCell<Result<Option<String>, String>>,
+    launch_result: RefCell<Result<String, String>>,
+    launched_specs: RefCell<Vec<CiFixLaneLaunchSpec>>,
+    unix_clock: Cell<Option<i64>>,
 }
 
 impl Fake {
@@ -102,6 +110,16 @@ impl Fake {
             clock: Cell::new(Duration::ZERO),
             epoch: Instant::now(),
             cancelled: Cell::new(false),
+            failed_log: RefCell::new(Ok(
+                "test auth::login ... FAILED\nerror: assertion failed".into()
+            )),
+            failed_log_asked: Cell::new(0),
+            playbook_events: RefCell::new(Vec::new()),
+            launcher_available: RefCell::new(Ok(())),
+            branch_head_sha: RefCell::new(Ok(None)),
+            launch_result: RefCell::new(Ok("session-fix-1".into())),
+            launched_specs: RefCell::new(Vec::new()),
+            unix_clock: Cell::new(None),
         }
     }
     fn say(&self, report: GitHubRunsReport) {
@@ -148,11 +166,33 @@ impl Backend for Fake {
     fn wake(&self) {
         self.wakes.set(self.wakes.get() + 1);
     }
+    fn failed_log(&self, _: &str, _: u64) -> Result<String, String> {
+        self.failed_log_asked.set(self.failed_log_asked.get() + 1);
+        self.failed_log.borrow().clone()
+    }
+    fn emit_playbook_evaluation(&self, event: &CiPlaybookEvaluationEvent) {
+        self.playbook_events.borrow_mut().push(event.clone());
+    }
+    fn launcher_available(&self, _: &str) -> Result<(), String> {
+        self.launcher_available.borrow().clone()
+    }
+    fn branch_head_sha(&self, _: &str, _: &str) -> Result<Option<String>, String> {
+        self.branch_head_sha.borrow().clone()
+    }
+    fn launch_fix_lane(&self, spec: &CiFixLaneLaunchSpec) -> Result<String, String> {
+        let res = self.launch_result.borrow().clone();
+        if res.is_ok() {
+            self.launched_specs.borrow_mut().push(spec.clone());
+        }
+        res
+    }
     fn now(&self) -> Instant {
         self.epoch + self.clock.get()
     }
     fn unix_now(&self) -> i64 {
-        intake::now_millis() / 1000
+        self.unix_clock
+            .get()
+            .unwrap_or_else(|| intake::now_millis() / 1000)
     }
     fn cancelled(&self) -> bool {
         self.cancelled.get()
@@ -1128,4 +1168,273 @@ fn an_enabled_watcher_still_sweeps() {
     assert!(watcher
         .sweep_if_enabled(true, &world.store, &fake)
         .is_some());
+}
+
+// --- multi-prefix watching & playbook engine --------------------------------
+
+fn sample_playbook() -> CiAutoFixPlaybook {
+    CiAutoFixPlaybook {
+        id: "ci-autofix".into(),
+        name: "Auto-fix CI".into(),
+        enabled: true,
+        workflow_pattern: "CI*".into(),
+        check_pattern: "*".into(),
+        branch_prefix: String::new(),
+        launcher: "claude".into(),
+        instruction_template: "Diagnose and fix the failing CI check.".into(),
+        max_retries: 2,
+        cooldown_secs: 300,
+        labels: vec!["ci".into()],
+    }
+}
+
+#[test]
+fn watches_all_five_waylode_branch_prefixes_and_rejects_unwatched_refs() {
+    let watched = [
+        "gitpulse/task-1",
+        "pr/42-fix",
+        "agent/claude-abc123",
+        "waylode-lane/lane-1",
+        "waylode/remote-session",
+    ];
+    for branch in watched {
+        let head_ref = format!("refs/heads/{branch}");
+        assert!(
+            is_watched_head_ref(&head_ref),
+            "expected {head_ref} to be watched"
+        );
+        let run = json!({
+            "id": "r1",
+            "task_id": "t1",
+            "state": "running",
+            "head_ref": head_ref,
+            "git_common_dir": "/work/app/.git",
+            "cwd": "/work/app/.gitpulse/worktrees/w1",
+        });
+        let candidate = candidate_of(&run, 1_000).expect("candidate");
+        assert!(candidate.attempt, "candidate for {branch} must be watched");
+        assert_eq!(candidate.branch.as_deref(), Some(branch));
+    }
+
+    for unwatched in ["main", "feature/foo", "refs/tags/v1.0.0"] {
+        let head_ref = if unwatched.starts_with("refs/") {
+            unwatched.to_string()
+        } else {
+            format!("refs/heads/{unwatched}")
+        };
+        assert!(
+            !is_watched_head_ref(&head_ref),
+            "expected {head_ref} not to be watched"
+        );
+    }
+
+    // Verify attempt_in recognizes all five prefixes in a real store.
+    let world = world();
+    for (idx, branch) in watched.iter().enumerate() {
+        let repo = world.attempt(&format!("p{idx}"), Some(branch));
+        let found = attempt_in(&world.store, repo.path(), branch)
+            .unwrap()
+            .expect("attempt_in should match watched prefix");
+        assert_eq!(found.branch, *branch);
+    }
+}
+
+#[test]
+fn dry_run_playbook_preview_on_failure_has_no_side_effects_and_caches_pending_spec() {
+    let world = world();
+    let _repo = world.attempt("pr", Some("pr/99-auth"));
+    let fake = Fake::new();
+    fake.unix_clock.set(Some(10_000));
+    fake.say(listing(vec![ci_run(501, "in_progress", "", "pr/99-auth")]));
+    fake.say(listing(vec![ci_run(
+        501,
+        "completed",
+        "failure",
+        "pr/99-auth",
+    )]));
+
+    let hub = Arc::new(CiPlaybookHub::with_playbooks(vec![sample_playbook()], None));
+    // Default mode: dry-run preview (auto_launch = false).
+    let mut watcher = Watcher::with_playbooks(hub.clone(), false);
+
+    watcher.sweep(&world.store, &fake);
+    fake.advance(ACTIVE_POLL);
+    let report = watcher.sweep(&world.store, &fake);
+    assert_eq!(report.recorded, 1);
+    assert_eq!(fake.failed_log_asked.get(), 1);
+    assert!(
+        fake.launched_specs.borrow().is_empty(),
+        "dry-run mode must never launch a fix lane"
+    );
+    assert_eq!(
+        hub.history_len(),
+        0,
+        "dry-run preview must never increment PlaybookRetryRecord::attempts"
+    );
+
+    let events = fake.playbook_events.borrow();
+    assert_eq!(events.len(), 1);
+    assert!(events[0].dry_run);
+    assert!(!events[0].auto_launched);
+    let PlaybookEvaluation::Trigger(ref spec) = events[0].evaluation else {
+        panic!("expected Trigger preview, got {:?}", events[0].evaluation);
+    };
+    assert_eq!(spec.branch, "pr/99-auth");
+    assert_eq!(spec.attempt_number, 1);
+    assert!(
+        hub.pending_launch(&spec.task_id).is_some(),
+        "pending dry-run spec must be cached for explicit approval"
+    );
+}
+
+#[test]
+fn opt_in_auto_launch_persists_retry_and_cooldown_across_watcher_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let history_path = dir.path().join("ci-playbook-history.json");
+
+    let world = world();
+    let _repo = world.attempt("ag", Some("agent/claude-1"));
+    let fake = Fake::new();
+    fake.unix_clock.set(Some(20_000));
+    *fake.branch_head_sha.borrow_mut() = Ok(Some(sha('b')));
+
+    fake.say(listing(vec![ci_run(
+        601,
+        "in_progress",
+        "",
+        "agent/claude-1",
+    )]));
+    fake.say(listing(vec![ci_run(
+        601,
+        "completed",
+        "failure",
+        "agent/claude-1",
+    )]));
+
+    let hub1 = Arc::new(CiPlaybookHub::with_playbooks(
+        vec![sample_playbook()],
+        Some(history_path.clone()),
+    ));
+    let mut watcher1 = Watcher::with_playbooks(hub1.clone(), true);
+    watcher1.sweep(&world.store, &fake);
+    fake.advance(ACTIVE_POLL);
+    watcher1.sweep(&world.store, &fake);
+
+    assert_eq!(fake.launched_specs.borrow().len(), 1);
+    assert_eq!(hub1.history_len(), 1);
+    assert!(history_path.exists(), "retry history must be persisted");
+
+    // Simulate restart with a fresh hub loading the persisted history file.
+    let hub2 = Arc::new(CiPlaybookHub::with_playbooks(
+        vec![sample_playbook()],
+        Some(history_path),
+    ));
+    let mut watcher2 = Watcher::with_playbooks(hub2.clone(), true);
+
+    // New run with a different SHA within the 300s cooldown must be skipped by CooldownActive.
+    let mut run2_moving = ci_run(602, "in_progress", "", "agent/claude-1");
+    run2_moving.head_sha = sha('c');
+    let mut run2_failed = ci_run(602, "completed", "failure", "agent/claude-1");
+    run2_failed.head_sha = sha('c');
+    fake.unix_clock.set(Some(20_100));
+    *fake.branch_head_sha.borrow_mut() = Ok(Some(sha('c')));
+    fake.say(listing(vec![run2_moving]));
+    fake.say(listing(vec![run2_failed]));
+
+    watcher2.sweep(&world.store, &fake);
+    fake.advance(ACTIVE_POLL);
+    watcher2.sweep(&world.store, &fake);
+
+    assert_eq!(
+        fake.launched_specs.borrow().len(),
+        1,
+        "cooldown persisted across restart must block second launch"
+    );
+    let events = fake.playbook_events.borrow();
+    assert!(matches!(
+        events.last().map(|e| &e.evaluation),
+        Some(PlaybookEvaluation::Skip(
+            crate::github::ci_watch_playbook::PlaybookSkipReason::CooldownActive {
+                retry_after_secs: 200
+            }
+        ))
+    ));
+}
+
+#[test]
+fn opt_in_auto_launch_guards_against_missing_launcher_stale_sha_and_concurrent_branch() {
+    let world = world();
+    let _repo = world.attempt("wl", Some("waylode-lane/fix-1"));
+
+    // 1. Missing launcher binary blocks launch and does not mutate retry history.
+    let fake = Fake::new();
+    fake.unix_clock.set(Some(30_000));
+    *fake.launcher_available.borrow_mut() = Err("claude is not available on PATH".into());
+    fake.say(listing(vec![ci_run(
+        701,
+        "in_progress",
+        "",
+        "waylode-lane/fix-1",
+    )]));
+    fake.say(listing(vec![ci_run(
+        701,
+        "completed",
+        "failure",
+        "waylode-lane/fix-1",
+    )]));
+    let hub = Arc::new(CiPlaybookHub::with_playbooks(vec![sample_playbook()], None));
+    let mut watcher = Watcher::with_playbooks(hub.clone(), true);
+    watcher.sweep(&world.store, &fake);
+    fake.advance(ACTIVE_POLL);
+    watcher.sweep(&world.store, &fake);
+    assert!(fake.launched_specs.borrow().is_empty());
+    assert_eq!(hub.history_len(), 0);
+
+    // 2. Stale base SHA blocks launch and does not mutate retry history.
+    *fake.launcher_available.borrow_mut() = Ok(());
+    *fake.branch_head_sha.borrow_mut() = Ok(Some(sha('f')));
+    fake.say(listing(vec![ci_run(
+        702,
+        "in_progress",
+        "",
+        "waylode-lane/fix-1",
+    )]));
+    fake.say(listing(vec![ci_run(
+        702,
+        "completed",
+        "failure",
+        "waylode-lane/fix-1",
+    )]));
+    fake.advance(ACTIVE_POLL);
+    watcher.sweep(&world.store, &fake);
+    fake.advance(ACTIVE_POLL);
+    watcher.sweep(&world.store, &fake);
+    assert!(fake.launched_specs.borrow().is_empty());
+    assert_eq!(hub.history_len(), 0);
+
+    // 3. Concurrent active launch on the same branch blocks a second launch.
+    *fake.branch_head_sha.borrow_mut() = Ok(Some(sha('b')));
+    let spec = match hub.preview(&CiFailureEvent {
+        repo_path: "/repo".into(),
+        run_id: 703,
+        workflow_name: "CI".into(),
+        check_name: "test".into(),
+        branch: "waylode/session-1".into(),
+        head_sha: sha('b'),
+        conclusion: "failure".into(),
+        outcome: RunOutcome::Failed,
+        run_url: "https://github.com/acme/app/actions/runs/703".into(),
+        raw_log: "FAILED".into(),
+        observed_at_secs: 30_500,
+    }) {
+        PlaybookEvaluation::Trigger(spec) => spec,
+        other => panic!("expected Trigger, got {other:?}"),
+    };
+    assert!(validate_launch_guards(&fake, &hub, &spec).is_ok());
+    assert!(
+        validate_launch_guards(&fake, &hub, &spec).is_err(),
+        "second concurrent launch on the same branch must be refused"
+    );
+    hub.release_branch(&spec.repo_path, &spec.branch);
+    assert!(validate_launch_guards(&fake, &hub, &spec).is_ok());
 }

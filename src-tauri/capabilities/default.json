@@ -80,6 +80,8 @@
     "allow-cmd-checkout-detached",
     "allow-cmd-cherry-pick",
     "allow-cmd-ci-local",
+    "allow-cmd-ci-playbook-approve-launch",
+    "allow-cmd-ci-playbook-preview",
     "allow-cmd-claim-transfer",
     "allow-cmd-claude-key-delete",
     "allow-cmd-claude-key-save",

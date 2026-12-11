@@ -45,14 +45,18 @@
 
 use super::intake;
 use super::{query, WorkbenchError, WorkbenchState};
+use crate::github::ci_watch_playbook::{
+    CiAutoFixPlaybook, CiFailureEvent, CiFixLaneLaunchSpec, CiPlaybookEngine, PlaybookEvaluation,
+};
 use crate::github::outcome::{Finished, RunOutcome};
 use crate::github::GitHubRunsReport;
 use dc_store::Store;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// A run that ended this long ago is no longer waited on.
@@ -77,7 +81,231 @@ const MAX_ATTEMPTS: u8 = 3;
 /// Run pages read per sweep, 200 runs each, newest first.
 const MAX_PAGES: usize = 3;
 const SWEEP_PERIOD: Duration = Duration::from_secs(5);
-const ATTEMPT_PREFIX: &str = "refs/heads/gitpulse/";
+/// All Waylode branch ref prefixes watched for CI results and playbook evaluation.
+pub(crate) const WATCHED_BRANCH_PREFIXES: &[&str] = &[
+    "refs/heads/gitpulse/",
+    "refs/heads/pr/",
+    "refs/heads/agent/",
+    "refs/heads/waylode-lane/",
+    "refs/heads/waylode/",
+];
+
+/// Returns true when `head_ref` belongs to any watched Waylode branch prefix.
+pub(crate) fn is_watched_head_ref(head_ref: &str) -> bool {
+    WATCHED_BRANCH_PREFIXES
+        .iter()
+        .any(|prefix| head_ref.starts_with(prefix))
+}
+
+/// Tauri event emitted when `ci_watch` evaluates a settled CI failure against
+/// configured playbooks (both dry-run previews and opt-in auto-launches).
+pub const CI_PLAYBOOK_EVALUATION_EVENT: &str = "ci-playbook-evaluation";
+
+/// Maximum pending dry-run launch specs retained for user approval.
+const MAX_PENDING_PLAYBOOK_SPECS: usize = 64;
+
+/// Payload emitted on [`CI_PLAYBOOK_EVALUATION_EVENT`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CiPlaybookEvaluationEvent {
+    pub repo_path: String,
+    pub run_id: u64,
+    pub branch: String,
+    pub dry_run: bool,
+    pub auto_launched: bool,
+    pub evaluation: PlaybookEvaluation,
+}
+
+/// Result returned when an approved or opt-in playbook fix lane is launched.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaybookLaunchResult {
+    pub task_id: String,
+    pub playbook_id: String,
+    pub branch: String,
+    pub launcher: String,
+    pub session_id: String,
+    pub attempt_number: u32,
+}
+
+/// A dry-run playbook trigger awaiting explicit user approval.
+#[derive(Debug, Clone)]
+pub(crate) struct PendingPlaybookLaunch {
+    pub event: CiFailureEvent,
+    pub spec: CiFixLaneLaunchSpec,
+}
+
+#[derive(Default)]
+struct CiPlaybookHubState {
+    engine: CiPlaybookEngine,
+    history_path: Option<PathBuf>,
+    history_loaded: bool,
+    playbooks_overridden: bool,
+    pending: BTreeMap<String, PendingPlaybookLaunch>,
+    pending_order: VecDeque<String>,
+    active_branches: HashSet<(String, String)>,
+}
+
+/// Thread-safe CI playbook engine, persisted retry history, pending dry-run
+/// specs, and active-branch launch guard shared between `Watcher` and IPC.
+#[derive(Default)]
+pub(crate) struct CiPlaybookHub {
+    inner: Mutex<CiPlaybookHubState>,
+}
+
+/// Default on-disk location for persisted playbook retry/cooldown history.
+pub(crate) fn default_history_path() -> Option<PathBuf> {
+    crate::tool_config::config_path().ok().and_then(|path| {
+        path.parent()
+            .map(|dir| dir.join("ci-playbook-history.json"))
+    })
+}
+
+impl CiPlaybookHub {
+    #[cfg(test)]
+    pub(crate) fn with_playbooks(
+        playbooks: Vec<CiAutoFixPlaybook>,
+        history_path: Option<PathBuf>,
+    ) -> Self {
+        let history = history_path
+            .as_deref()
+            .map(CiPlaybookEngine::load_history)
+            .unwrap_or_default();
+        Self {
+            inner: Mutex::new(CiPlaybookHubState {
+                engine: CiPlaybookEngine::with_history(playbooks, history),
+                history_path,
+                history_loaded: true,
+                playbooks_overridden: true,
+                pending: BTreeMap::new(),
+                pending_order: VecDeque::new(),
+                active_branches: HashSet::new(),
+            }),
+        }
+    }
+
+    fn ensure_history_loaded(state: &mut CiPlaybookHubState) {
+        if state.history_loaded {
+            return;
+        }
+        state.history_loaded = true;
+        if state.history_path.is_none() {
+            state.history_path = default_history_path();
+        }
+        if let Some(path) = state.history_path.as_deref() {
+            state.engine.history = CiPlaybookEngine::load_history(path);
+        }
+    }
+
+    /// Syncs configured playbooks from `tools.json` unless overridden by tests.
+    pub(crate) fn sync_from_config(&self, playbooks: Vec<CiAutoFixPlaybook>) {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::ensure_history_loaded(&mut state);
+        if !state.playbooks_overridden {
+            state.engine.playbooks = playbooks;
+        }
+    }
+
+    /// Dry-run evaluation: never mutates retry/cooldown history. Caches any
+    /// resulting launch spec so the user can explicitly approve and launch it.
+    pub(crate) fn preview(&self, event: &CiFailureEvent) -> PlaybookEvaluation {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::ensure_history_loaded(&mut state);
+        let eval = state.engine.preview(event);
+        if let PlaybookEvaluation::Trigger(ref spec) = eval {
+            let task_id = spec.task_id.clone();
+            if !state.pending.contains_key(&task_id) {
+                if state.pending.len() >= MAX_PENDING_PLAYBOOK_SPECS {
+                    if let Some(oldest) = state.pending_order.pop_front() {
+                        state.pending.remove(&oldest);
+                    }
+                }
+                state.pending_order.push_back(task_id.clone());
+            }
+            state.pending.insert(
+                task_id,
+                PendingPlaybookLaunch {
+                    event: event.clone(),
+                    spec: (**spec).clone(),
+                },
+            );
+        }
+        eval
+    }
+
+    pub(crate) fn pending_launch(&self, task_id: &str) -> Option<PendingPlaybookLaunch> {
+        let state = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.pending.get(task_id).cloned()
+    }
+
+    /// Atomically claims `(repo_path, branch)` for an active fix-lane launch.
+    /// Returns `false` if a fix lane is already running for that branch.
+    pub(crate) fn try_claim_branch(&self, repo_path: &str, branch: &str) -> bool {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state
+            .active_branches
+            .insert((repo_path.to_owned(), branch.to_owned()))
+    }
+
+    pub(crate) fn release_branch(&self, repo_path: &str, branch: &str) {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state
+            .active_branches
+            .remove(&(repo_path.to_owned(), branch.to_owned()));
+    }
+
+    /// Commits a live trigger into retry/cooldown history, persists it if a
+    /// history path is configured, and removes any matching pending entry.
+    pub(crate) fn commit_trigger(
+        &self,
+        event: &CiFailureEvent,
+        task_id: Option<&str>,
+    ) -> PlaybookEvaluation {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::ensure_history_loaded(&mut state);
+        let eval = state.engine.evaluate(event);
+        if matches!(eval, PlaybookEvaluation::Trigger(_)) {
+            if let Some(id) = task_id {
+                state.pending.remove(id);
+                state.pending_order.retain(|existing| existing != id);
+            }
+            if let Some(path) = state.history_path.clone() {
+                if let Err(error) = state.engine.save_history(&path) {
+                    log::warn!(
+                        target: "workbench",
+                        "ci watch could not persist playbook retry history: {error}"
+                    );
+                }
+            }
+        }
+        eval
+    }
+
+    #[cfg(test)]
+    pub(crate) fn history_len(&self) -> usize {
+        let state = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.engine.history.len()
+    }
+}
 
 /// A run the watcher is following: where it works and what CI should say about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,7 +356,7 @@ pub(crate) fn candidate_of(run: &Value, now: i64) -> Option<Candidate> {
     Some(Candidate {
         run_id: run["id"].as_str()?.to_owned(),
         task_id: run["task_id"].as_str()?.to_owned(),
-        attempt: head_ref.is_some_and(|name| name.starts_with(ATTEMPT_PREFIX)),
+        attempt: head_ref.is_some_and(is_watched_head_ref),
         branch,
         checkout,
     })
@@ -201,6 +429,22 @@ pub(crate) trait Backend {
     fn dropped(&self) -> u64;
     /// Tells the notification coordinator something new is pending.
     fn wake(&self);
+    /// Fetches a bounded failed-step log for `run_id` in a trusted checkout.
+    fn failed_log(&self, checkout: &str, run_id: u64) -> Result<String, String>;
+    /// Emits a playbook evaluation event to the frontend.
+    fn emit_playbook_evaluation(&self, _event: &CiPlaybookEvaluationEvent) {}
+    /// Verifies the launcher binary named by a playbook is installed on PATH.
+    fn launcher_available(&self, _launcher: &str) -> Result<(), String> {
+        Ok(())
+    }
+    /// Reads the current local tip SHA of `refs/heads/<branch>` in `checkout`.
+    fn branch_head_sha(&self, _checkout: &str, _branch: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+    /// Launches an approved or opt-in fix lane and returns the spawned session id.
+    fn launch_fix_lane(&self, _spec: &CiFixLaneLaunchSpec) -> Result<String, String> {
+        Err("fix lane launcher is not attached".into())
+    }
     fn now(&self) -> Instant;
     fn unix_now(&self) -> i64;
     fn cancelled(&self) -> bool;
@@ -296,6 +540,11 @@ pub(crate) struct Watcher {
     /// health that has not changed is not re-recorded on every wake: each
     /// `note_degraded` logs an error and counts one more failure.
     reported: Option<Option<String>>,
+    /// Shared playbook engine, persisted retry history, and pending dry-run specs.
+    playbooks: Arc<CiPlaybookHub>,
+    /// Defaults to `false` (dry-run preview mode). Only `true` when explicitly
+    /// opted into via `tool_config::ci_playbook_auto_launch_enabled()`.
+    auto_launch: bool,
 }
 
 /// The subsystem name Diagnostics lists while CI cannot be read.
@@ -308,6 +557,18 @@ const FEATURE_ID: &str = "bg:ci-watch";
 const TURNED_OFF: &str = "turned off in Settings → Features; CI results are not being watched";
 
 impl Watcher {
+    pub(crate) fn with_playbooks(playbooks: Arc<CiPlaybookHub>, auto_launch: bool) -> Self {
+        Self {
+            playbooks,
+            auto_launch,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn set_auto_launch(&mut self, auto_launch: bool) {
+        self.auto_launch = auto_launch;
+    }
+
     /// Why CI results cannot currently be trusted to arrive, or `None`. A
     /// repository the user has not trusted is a choice and is not a fault;
     /// `gh` missing, signed out or failing, and a trust store that cannot be
@@ -663,6 +924,14 @@ impl Watcher {
                 Ok(Recorded::New) => {
                     report.recorded += 1;
                     woke = true;
+                    if item.finished.run.outcome == RunOutcome::Failed {
+                        self.evaluate_failed_run(
+                            backend,
+                            &in_repository,
+                            candidate,
+                            &item.finished.run,
+                        );
+                    }
                 }
                 Ok(Recorded::Repeat) => report.already_recorded += 1,
                 Ok(Recorded::Unrecordable(why)) => {
@@ -684,6 +953,174 @@ impl Watcher {
             backend.wake();
         }
     }
+
+    /// Evaluates a newly recorded settled CI failure against configured
+    /// playbooks. Defaults to non-mutating dry-run preview mode unless
+    /// `self.auto_launch` was explicitly opted into and all launch guards pass.
+    fn evaluate_failed_run(
+        &self,
+        backend: &dyn Backend,
+        repo_candidates: &[Candidate],
+        candidate: &Candidate,
+        run: &crate::github::WorkflowRunInfo,
+    ) {
+        let raw_log = backend
+            .failed_log(&candidate.checkout, run.id)
+            .unwrap_or_else(|error| {
+                log::warn!(
+                    target: "workbench",
+                    "ci watch could not fetch failed log for run {}: {error}",
+                    run.id
+                );
+                String::new()
+            });
+        let check_name = if run.name.trim().is_empty() {
+            "workflow".to_string()
+        } else {
+            run.name.clone()
+        };
+        let event = CiFailureEvent {
+            repo_path: candidate.checkout.clone(),
+            run_id: run.id,
+            workflow_name: run.name.clone(),
+            check_name,
+            branch: run.head_branch.clone(),
+            head_sha: run.head_sha.clone(),
+            conclusion: run.conclusion.clone(),
+            outcome: run.outcome,
+            run_url: run.url.clone(),
+            raw_log,
+            observed_at_secs: backend.unix_now().max(0) as u64,
+        };
+
+        // Always preview first so retry/cooldown state is never mutated unless a
+        // live launch is actually admitted.
+        let preview = self.playbooks.preview(&event);
+        if !self.auto_launch {
+            backend.emit_playbook_evaluation(&CiPlaybookEvaluationEvent {
+                repo_path: event.repo_path,
+                run_id: event.run_id,
+                branch: event.branch,
+                dry_run: true,
+                auto_launched: false,
+                evaluation: preview,
+            });
+            return;
+        }
+
+        let PlaybookEvaluation::Trigger(ref spec) = preview else {
+            backend.emit_playbook_evaluation(&CiPlaybookEvaluationEvent {
+                repo_path: event.repo_path,
+                run_id: event.run_id,
+                branch: event.branch,
+                dry_run: false,
+                auto_launched: false,
+                evaluation: preview,
+            });
+            return;
+        };
+
+        // Guard opt-in auto-launches against missing launcher binaries, stale
+        // base SHAs, and concurrent runs on the same branch.
+        let concurrent_candidate = repo_candidates.iter().any(|other| {
+            other.run_id != candidate.run_id
+                && other.checkout == spec.repo_path
+                && other.branch.as_deref() == Some(spec.branch.as_str())
+        });
+        if concurrent_candidate {
+            log::warn!(
+                target: "workbench",
+                "ci watch skipped auto-launch for {}: concurrent run active on branch {}",
+                spec.task_id,
+                spec.branch
+            );
+            backend.emit_playbook_evaluation(&CiPlaybookEvaluationEvent {
+                repo_path: event.repo_path,
+                run_id: event.run_id,
+                branch: event.branch,
+                dry_run: true,
+                auto_launched: false,
+                evaluation: preview,
+            });
+            return;
+        }
+        if let Err(reason) = validate_launch_guards(backend, &self.playbooks, spec) {
+            log::warn!(
+                target: "workbench",
+                "ci watch skipped auto-launch for {}: {reason}",
+                spec.task_id
+            );
+            backend.emit_playbook_evaluation(&CiPlaybookEvaluationEvent {
+                repo_path: event.repo_path,
+                run_id: event.run_id,
+                branch: event.branch,
+                dry_run: true,
+                auto_launched: false,
+                evaluation: preview,
+            });
+            return;
+        }
+
+        match backend.launch_fix_lane(spec) {
+            Ok(_) => {
+                let committed = self
+                    .playbooks
+                    .commit_trigger(&event, Some(spec.task_id.as_str()));
+                backend.emit_playbook_evaluation(&CiPlaybookEvaluationEvent {
+                    repo_path: event.repo_path,
+                    run_id: event.run_id,
+                    branch: event.branch,
+                    dry_run: false,
+                    auto_launched: true,
+                    evaluation: committed,
+                });
+            }
+            Err(error) => {
+                self.playbooks.release_branch(&spec.repo_path, &spec.branch);
+                log::warn!(
+                    target: "workbench",
+                    "ci watch failed to auto-launch fix lane {}: {error}",
+                    spec.task_id
+                );
+                backend.emit_playbook_evaluation(&CiPlaybookEvaluationEvent {
+                    repo_path: event.repo_path,
+                    run_id: event.run_id,
+                    branch: event.branch,
+                    dry_run: true,
+                    auto_launched: false,
+                    evaluation: preview,
+                });
+            }
+        }
+    }
+}
+
+/// Validates launcher binary availability, base SHA freshness, and claims the
+/// branch against concurrent launches. On `Ok(())`, the caller owns the branch
+/// claim and must release it on launch failure.
+pub(crate) fn validate_launch_guards(
+    backend: &dyn Backend,
+    hub: &CiPlaybookHub,
+    spec: &CiFixLaneLaunchSpec,
+) -> Result<(), String> {
+    backend.launcher_available(&spec.launcher)?;
+    if !spec.base_sha.is_empty() {
+        if let Some(current_sha) = backend.branch_head_sha(&spec.repo_path, &spec.branch)? {
+            if !current_sha.eq_ignore_ascii_case(&spec.base_sha) {
+                return Err(format!(
+                    "branch {} moved from {} to {}; refusing stale fix-lane launch",
+                    spec.branch, spec.base_sha, current_sha
+                ));
+            }
+        }
+    }
+    if !hub.try_claim_branch(&spec.repo_path, &spec.branch) {
+        return Err(format!(
+            "a fix lane is already active on branch {}",
+            spec.branch
+        ));
+    }
+    Ok(())
 }
 
 fn group_by_checkout(candidates: &[Candidate]) -> HashMap<String, Vec<Candidate>> {
@@ -781,7 +1218,7 @@ pub(crate) fn attempt_in(
     branch: &str,
 ) -> Result<Option<Attempt>, WorkbenchError> {
     let head_ref = format!("refs/heads/{branch}");
-    if !head_ref.starts_with(ATTEMPT_PREFIX) {
+    if !is_watched_head_ref(&head_ref) {
         return Ok(None);
     }
     let root = checkout
@@ -972,7 +1409,55 @@ fn leave_block(store: &Store, task_id: &str, block: &str) -> Result<(), Workbenc
 
 /// The live backend: GitHub through the existing loader, trust through the
 /// repository trust gate, the clock, and the host's notification coordinator.
-pub(crate) struct HostBackend(pub WorkbenchState);
+pub(crate) struct HostBackend {
+    pub host: WorkbenchState,
+    #[cfg(feature = "gui")]
+    pub app: Option<tauri::AppHandle>,
+}
+
+/// Resolves the current commit SHA of `refs/heads/<branch>` in `checkout`, or
+/// `Ok(None)` if the branch does not exist locally.
+pub(crate) fn read_branch_head_sha(checkout: &str, branch: &str) -> Result<Option<String>, String> {
+    let ref_name = format!("refs/heads/{branch}");
+    match crate::engine::git_cli::git_text(
+        Path::new(checkout),
+        &["rev-parse", "--verify", "--quiet", &ref_name],
+    ) {
+        Ok(sha) => {
+            let trimmed = sha.trim().to_owned();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed))
+            }
+        }
+        Err(_) => Ok(None),
+    }
+}
+
+/// Spawns a terminal session for an approved or opt-in [`CiFixLaneLaunchSpec`].
+#[cfg(feature = "gui")]
+pub(crate) fn launch_fix_lane_in_terminal<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    terminals: &crate::terminal::TerminalSessions,
+    spec: &CiFixLaneLaunchSpec,
+) -> Result<String, String> {
+    let program = super::terminal_command::program(&spec.launcher).map_err(|e| e.message)?;
+    let spawned = crate::terminal::spawn_session_in(
+        app,
+        terminals,
+        &spec.repo_path,
+        None,
+        36,
+        120,
+        Some(program),
+        None,
+        None,
+        crate::terminal::OutputSink::from_fn(|_, _| Ok(())),
+    )
+    .map_err(|e| e.into_message())?;
+    Ok(spawned.id)
+}
 
 impl Backend for HostBackend {
     fn trusted(&self, checkout: &str) -> Result<bool, String> {
@@ -1000,7 +1485,58 @@ impl Backend for HostBackend {
         crate::github::outcome::with_observer(|observer| observer.dropped())
     }
     fn wake(&self) {
-        self.0.wake_notifications();
+        self.host.wake_notifications();
+    }
+    fn failed_log(&self, checkout: &str, run_id: u64) -> Result<String, String> {
+        if !matches!(self.trusted(checkout), Ok(true)) {
+            return Err("the repository is not trusted, so failed logs were not read".into());
+        }
+        let remote = crate::github::discover_github_remote(checkout)
+            .map_err(|error| error.into_message())?
+            .ok_or_else(|| "the repository has no GitHub remote".to_string())?;
+        crate::github::actions::fetch_failed_run_log(checkout, &remote, run_id)
+            .map_err(|error| error.into_message())
+    }
+    fn emit_playbook_evaluation(&self, event: &CiPlaybookEvaluationEvent) {
+        #[cfg(feature = "gui")]
+        if let Some(app) = &self.app {
+            use tauri::Emitter as _;
+            if let Err(error) = app.emit(CI_PLAYBOOK_EVALUATION_EVENT, event) {
+                log::warn!(
+                    target: "workbench",
+                    "ci watch could not emit playbook evaluation event: {error}"
+                );
+            }
+        }
+        #[cfg(not(feature = "gui"))]
+        let _ = event;
+    }
+    fn launcher_available(&self, launcher: &str) -> Result<(), String> {
+        super::terminal_command::program(launcher)
+            .map(|_| ())
+            .map_err(|error| error.message)
+    }
+    fn branch_head_sha(&self, checkout: &str, branch: &str) -> Result<Option<String>, String> {
+        read_branch_head_sha(checkout, branch)
+    }
+    fn launch_fix_lane(&self, spec: &CiFixLaneLaunchSpec) -> Result<String, String> {
+        #[cfg(feature = "gui")]
+        {
+            let app = self
+                .app
+                .as_ref()
+                .ok_or_else(|| "desktop app handle is not attached".to_string())?;
+            let terminals = self
+                .host
+                .attached_terminals()
+                .ok_or_else(|| "terminal sessions are not attached".to_string())?;
+            launch_fix_lane_in_terminal(app, terminals, spec)
+        }
+        #[cfg(not(feature = "gui"))]
+        {
+            let _ = spec;
+            Err("fix lane launch requires the desktop GUI".into())
+        }
     }
     fn now(&self) -> Instant {
         Instant::now()
@@ -1009,7 +1545,7 @@ impl Backend for HostBackend {
         intake::now_millis() / 1000
     }
     fn cancelled(&self) -> bool {
-        self.0.check_open().is_err()
+        self.host.check_open().is_err()
     }
 }
 
@@ -1053,15 +1589,23 @@ pub(crate) fn watcher_store<'a>(
 
 /// Start the watcher thread. A thread that fails to start costs automatic CI
 /// news only: the Remote panel still shows runs.
-pub(crate) fn install(host: WorkbenchState) {
+#[cfg(feature = "gui")]
+pub(crate) fn install(app: tauri::AppHandle, host: WorkbenchState) {
     if let Err(error) = crate::supervisor::spawn_service("workbench-ci-watch", move || {
-        let backend = HostBackend(host.clone());
-        let mut watcher = Watcher::default();
+        let playbooks = host.ci_playbooks();
+        let backend = HostBackend {
+            host: host.clone(),
+            app: Some(app.clone()),
+        };
+        let mut watcher = Watcher::with_playbooks(playbooks.clone(), false);
         // Its own connection, like the verification driver's: a sweep waits on
         // `gh`, and the board's reads must not queue behind that.
         let mut held: Option<(Store, super::store_probe::FileId)> = None;
         while host.check_open().is_ok() {
             let enabled = crate::tool_config::feature_enabled(FEATURE_ID);
+            let pb_settings = crate::tool_config::ci_playbook_settings();
+            playbooks.sync_from_config(pb_settings.playbooks);
+            watcher.set_auto_launch(pb_settings.auto_launch);
             let open = watcher_store(&host, &mut held);
             let report = watcher.tick(enabled, open, &backend);
             if let Some(report) = report.filter(|report| *report != Report::default()) {

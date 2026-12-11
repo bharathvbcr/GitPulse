@@ -242,6 +242,39 @@ pub fn cancel_workflow_run(
     run_gh_in(repo_path, &args)
 }
 
+/// Upper bound on raw bytes retained from `gh run view <id> --log-failed`
+/// before the playbook engine extracts its framed snippet.
+pub const MAX_FAILED_LOG_BYTES: usize = 64 * 1024;
+
+/// The exact argv [`fetch_failed_run_log`] runs.
+pub fn failed_run_log_argv(remote: &GitHubRepoRef, run_id: u64) -> Result<Vec<String>, String> {
+    validate_run_id(run_id)?;
+    let mut args = vec![
+        "gh".to_string(),
+        "run".to_string(),
+        "view".to_string(),
+        run_id.to_string(),
+        "--log-failed".to_string(),
+    ];
+    args.extend(super::gh_repo_flags(remote));
+    Ok(args)
+}
+
+/// Fetches a bounded tail of the failed-step log for a completed GitHub Actions
+/// workflow run inside `repo_path`. Callers must verify repository trust first.
+pub fn fetch_failed_run_log(
+    repo_path: &str,
+    remote: &GitHubRepoRef,
+    run_id: u64,
+) -> Result<String, CommandError> {
+    let args = failed_run_log_argv(remote, run_id)?;
+    let raw = run_gh_in(repo_path, &args)?;
+    Ok(crate::engine::process::byte_tail(
+        raw.as_bytes(),
+        MAX_FAILED_LOG_BYTES,
+    ))
+}
+
 /// Run ids are positive database ids; zero would be a fabricated target.
 fn validate_run_id(run_id: u64) -> Result<(), String> {
     if run_id == 0 {

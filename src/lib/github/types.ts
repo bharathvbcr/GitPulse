@@ -263,3 +263,98 @@ export interface GitHubContext extends GitHubContextBase {
   issues_truncated: boolean;
   issues_error?: string | null;
 }
+
+/** Mirrors `FramedCiLogSnippet` in src-tauri/src/github/ci_watch_playbook.rs. */
+export interface FramedCiLogSnippet {
+  framed_text: string;
+  stripped_bidi_and_control: number;
+  redacted_secrets: number;
+  truncated: boolean;
+  kept_lines: number;
+}
+
+/** Mirrors `CiFixLaneLaunchSpec` in src-tauri/src/github/ci_watch_playbook.rs. */
+export interface CiFixLaneLaunchSpec {
+  playbook_id: string;
+  task_id: string;
+  task_title: string;
+  repo_path: string;
+  branch: string;
+  base_sha: string;
+  launcher: string;
+  prompt: string;
+  attempt_number: number;
+  remaining_retries: number;
+  labels: string[];
+  acceptance_criteria: string[];
+  snippet: FramedCiLogSnippet;
+}
+
+/** Mirrors `CiFailureEvent` in src-tauri/src/github/ci_watch_playbook.rs. */
+export interface CiFailureEvent {
+  repo_path: string;
+  run_id: number;
+  workflow_name: string;
+  check_name: string;
+  branch: string;
+  head_sha: string;
+  conclusion: string;
+  outcome: RunOutcome;
+  run_url: string;
+  raw_log: string;
+  observed_at_secs: number;
+}
+
+/** Mirrors `PlaybookSkipReason` (`#[serde(tag = "kind", rename_all = "snake_case")]`). */
+export type PlaybookSkipReason =
+  | { kind: "not_a_failure"; outcome: RunOutcome }
+  | { kind: "no_matching_playbook" }
+  | { kind: "invalid_or_empty_branch" }
+  | { kind: "retry_budget_exhausted"; attempts: number; max_retries: number }
+  | { kind: "cooldown_active"; retry_after_secs: number }
+  | { kind: "duplicate_head_sha"; head_sha: string };
+
+/** Mirrors `PlaybookEvaluation` (`#[serde(tag = "decision", rename_all = "snake_case")]`). */
+export type PlaybookEvaluation =
+  | {
+      decision: "trigger";
+      playbook_id: string;
+      task_id: string;
+      task_title: string;
+      repo_path: string;
+      branch: string;
+      base_sha: string;
+      launcher: string;
+      prompt: string;
+      attempt_number: number;
+      remaining_retries: number;
+      labels: string[];
+      acceptance_criteria: string[];
+      snippet: FramedCiLogSnippet;
+    }
+  | { decision: "skip"; kind: "not_a_failure"; outcome: RunOutcome }
+  | { decision: "skip"; kind: "no_matching_playbook" }
+  | { decision: "skip"; kind: "invalid_or_empty_branch" }
+  | { decision: "skip"; kind: "retry_budget_exhausted"; attempts: number; max_retries: number }
+  | { decision: "skip"; kind: "cooldown_active"; retry_after_secs: number }
+  | { decision: "skip"; kind: "duplicate_head_sha"; head_sha: string };
+
+/** Mirrors `CiPlaybookEvaluationEvent` emitted on `"ci-playbook-evaluation"`. */
+export interface CiPlaybookEvaluationEvent {
+  repo_path: string;
+  run_id: number;
+  branch: string;
+  dry_run: boolean;
+  auto_launched: boolean;
+  evaluation: PlaybookEvaluation;
+}
+
+/** Mirrors `PlaybookLaunchResult` returned by `cmd_ci_playbook_approve_launch`. */
+export interface PlaybookLaunchResult {
+  task_id: string;
+  playbook_id: string;
+  branch: string;
+  launcher: string;
+  session_id: string;
+  attempt_number: number;
+}
