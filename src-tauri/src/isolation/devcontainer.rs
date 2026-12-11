@@ -293,6 +293,47 @@ fn extract_mount_source(mount: &MountSpec) -> Option<(String, Option<String>)> {
     }
 }
 
+const SENSITIVE_HOST_MOUNT_PREFIXES: &[&str] = &[
+    "/etc",
+    "/private/etc",
+    "/var/run",
+    "/private/var/run",
+    "/run",
+    "/proc",
+    "/sys",
+    "/dev",
+];
+
+fn normalize_posix_mount_path(path: &str) -> String {
+    let replaced = path.replace('\\', "/");
+    let is_abs = replaced.starts_with('/');
+    let segments: Vec<&str> = replaced
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .collect();
+    if is_abs {
+        if segments.is_empty() {
+            "/".to_owned()
+        } else {
+            format!("/{}", segments.join("/"))
+        }
+    } else {
+        segments.join("/")
+    }
+}
+
+fn is_sensitive_host_mount_path(normalized: &str) -> bool {
+    if normalized == "/" {
+        return true;
+    }
+    SENSITIVE_HOST_MOUNT_PREFIXES.iter().any(|dir| {
+        normalized == *dir
+            || normalized
+                .strip_prefix(dir)
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
 /// Checks a mount source for hard-blocked escapes (runtime sockets, protected credential
 /// paths, `..` traversal including `${localWorkspaceFolder}/../...`, host system dirs,
 /// `.git` admin dirs) and strict-mode out-of-workspace host bind mounts.
@@ -317,12 +358,13 @@ fn classify_mount_source(
             "path traversal ('..') in mount source is hard-blocked",
         ));
     }
+    let normalized = normalize_posix_mount_path(&lower);
     for rel in default_protected_home_rel_paths() {
         let rel_l = rel.to_ascii_lowercase();
-        if lower.contains(&format!("/{rel_l}"))
-            || lower.contains(&format!("~/{rel_l}"))
-            || lower.contains(&format!("}}{rel_l}"))
-            || lower.ends_with(&rel_l)
+        if normalized.contains(&format!("/{rel_l}"))
+            || normalized.contains(&format!("~/{rel_l}"))
+            || normalized.contains(&format!("}}{rel_l}"))
+            || normalized.ends_with(&rel_l)
         {
             return Some((
                 FindingSeverity::Block,
@@ -330,15 +372,7 @@ fn classify_mount_source(
             ));
         }
     }
-    if lower == "/"
-        || lower == "/etc"
-        || lower.starts_with("/etc/")
-        || lower == "/var/run"
-        || lower.starts_with("/var/run/")
-        || lower == "/proc"
-        || lower == "/sys"
-        || lower == "/dev"
-    {
+    if is_sensitive_host_mount_path(&normalized) {
         return Some((
             FindingSeverity::Block,
             "mount exposes sensitive host root or runtime directory",
@@ -347,10 +381,10 @@ fn classify_mount_source(
     if mount_type == Some("volume") {
         return None;
     }
-    let is_workspace_var = lower == "${localworkspacefolder}"
-        || lower.starts_with("${localworkspacefolder}/")
-        || lower == "${containerworkspacefolder}"
-        || lower.starts_with("${containerworkspacefolder}/");
+    let is_workspace_var = normalized == "${localworkspacefolder}"
+        || normalized.starts_with("${localworkspacefolder}/")
+        || normalized == "${containerworkspacefolder}"
+        || normalized.starts_with("${containerworkspacefolder}/");
     if !is_workspace_var {
         let sev = if strict {
             FindingSeverity::Block
@@ -860,5 +894,184 @@ mod tests {
                 .iter()
                 .any(|f| f.severity == FindingSeverity::Block));
         }
+    }
+
+    #[test]
+    fn normalizes_posix_mount_paths_without_corrupting_variables() {
+        assert_eq!(normalize_posix_mount_path("/"), "/");
+        assert_eq!(normalize_posix_mount_path("//"), "/");
+        assert_eq!(normalize_posix_mount_path("/."), "/");
+        assert_eq!(normalize_posix_mount_path("/./."), "/");
+        assert_eq!(normalize_posix_mount_path("\\\\"), "/");
+        assert_eq!(normalize_posix_mount_path("///etc"), "/etc");
+        assert_eq!(normalize_posix_mount_path("/etc/./passwd/"), "/etc/passwd");
+        assert_eq!(
+            normalize_posix_mount_path("\\private\\var\\run\\"),
+            "/private/var/run"
+        );
+        assert_eq!(
+            normalize_posix_mount_path("${localworkspacefolder}/./src/"),
+            "${localworkspacefolder}/src"
+        );
+        assert_eq!(
+            normalize_posix_mount_path("${containerworkspacefolder}/"),
+            "${containerworkspacefolder}"
+        );
+    }
+
+    #[test]
+    fn hard_blocks_normalized_and_sensitive_host_mounts_even_when_non_strict() {
+        let bypass_sources = [
+            "//",
+            "/.",
+            "///etc",
+            "/run",
+            "/run/docker.sock",
+            "/private/var/run",
+            "/private/etc",
+            "/proc/1",
+            "/sys/fs/cgroup",
+            "/dev/sda",
+        ];
+
+        for src in bypass_sources {
+            let mounts_json = format!(
+                r#"{{ "image": "ubuntu:24.04", "mounts": ["source={src},target=/host,type=bind"] }}"#
+            );
+            let mounts_spec = parse_devcontainer_jsonc(&mounts_json).unwrap();
+            let mounts_audit = evaluate_devcontainer(&mounts_spec, false);
+            assert!(
+                !mounts_audit.admitted,
+                "mounts source `{src}` must be hard-blocked when strict = false"
+            );
+            assert!(
+                mounts_audit.findings.iter().any(|f| {
+                    f.field == "mounts" && f.value == src && f.severity == FindingSeverity::Block
+                }),
+                "expected Block finding for mounts `{src}`, got: {:?}",
+                mounts_audit.findings
+            );
+
+            let workspace_mount_json = format!(
+                r#"{{ "image": "ubuntu:24.04", "workspaceMount": "source={src},target=/workspace,type=bind" }}"#
+            );
+            let wm_spec = parse_devcontainer_jsonc(&workspace_mount_json).unwrap();
+            let wm_audit = evaluate_devcontainer(&wm_spec, false);
+            assert!(
+                !wm_audit.admitted,
+                "workspaceMount source `{src}` must be hard-blocked when strict = false"
+            );
+            assert!(
+                wm_audit.findings.iter().any(|f| {
+                    f.field == "workspaceMount"
+                        && f.value == src
+                        && f.severity == FindingSeverity::Block
+                }),
+                "expected Block finding for workspaceMount `{src}`, got: {:?}",
+                wm_audit.findings
+            );
+
+            let run_args_json =
+                format!(r#"{{ "image": "ubuntu:24.04", "runArgs": ["-v", "{src}:/host"] }}"#);
+            let run_args_spec = parse_devcontainer_jsonc(&run_args_json).unwrap();
+            let run_args_audit = evaluate_devcontainer(&run_args_spec, false);
+            assert!(
+                !run_args_audit.admitted,
+                "runArgs source `{src}` must be hard-blocked when strict = false"
+            );
+            assert!(
+                run_args_audit.findings.iter().any(|f| {
+                    f.field == "runArgs"
+                        && f.value == format!("{src}:/host")
+                        && f.severity == FindingSeverity::Block
+                }),
+                "expected Block finding for runArgs `{src}`, got: {:?}",
+                run_args_audit.findings
+            );
+        }
+
+        // End-to-end verification via audit_devcontainer_in_repo with strict = false.
+        let temp_dir = tempfile::tempdir().unwrap();
+        let devcontainer_dir = temp_dir.path().join(".devcontainer");
+        std::fs::create_dir_all(&devcontainer_dir).unwrap();
+        let mounts_entries: Vec<String> = [
+            "//",
+            "/.",
+            "/run",
+            "/private/var/run",
+            "/proc/1",
+            "/sys/fs/cgroup",
+            "/dev/sda",
+        ]
+        .iter()
+        .map(|src| format!(r#""source={src},target=/host,type=bind""#))
+        .collect();
+        let devcontainer_json = format!(
+            r#"{{ "image": "ubuntu:24.04", "mounts": [{}] }}"#,
+            mounts_entries.join(", ")
+        );
+        std::fs::write(
+            devcontainer_dir.join("devcontainer.json"),
+            devcontainer_json,
+        )
+        .unwrap();
+
+        let repo_audit = audit_devcontainer_in_repo(temp_dir.path(), false).unwrap();
+        for src in [
+            "//",
+            "/.",
+            "/run",
+            "/private/var/run",
+            "/proc/1",
+            "/sys/fs/cgroup",
+            "/dev/sda",
+        ] {
+            assert!(
+                repo_audit
+                    .findings
+                    .iter()
+                    .any(|f| f.value == src && f.severity == FindingSeverity::Block),
+                "expected Block finding in repo audit for `{src}`, got: {:?}",
+                repo_audit.findings
+            );
+        }
+        assert!(!repo_audit.admitted);
+    }
+
+    #[test]
+    fn admits_safe_workspace_mounts_named_volumes_and_non_sensitive_prefixes() {
+        let safe_json = r#"{
+            "image": "ubuntu:24.04",
+            "workspaceMount": "source=${localWorkspaceFolder}/./src,target=/workspace,type=bind",
+            "mounts": [
+                "source=${localWorkspaceFolder},target=/work,type=bind",
+                "source=${containerWorkspaceFolder}/cache,target=/cache,type=bind",
+                "source=cargo-cache,target=/usr/local/cargo,type=volume"
+            ]
+        }"#;
+        let safe_spec = parse_devcontainer_jsonc(safe_json).unwrap();
+        let safe_audit = evaluate_devcontainer(&safe_spec, true);
+        assert!(
+            safe_audit.admitted,
+            "safe workspace mounts and named volumes should be admitted: {:?}",
+            safe_audit.findings
+        );
+
+        // Non-sensitive sibling prefix (e.g. /etcetera) must not falsely match /etc hard-block.
+        let sibling_json = r#"{
+            "image": "ubuntu:24.04",
+            "mounts": ["source=/etcetera/data,target=/data,type=bind"]
+        }"#;
+        let sibling_spec = parse_devcontainer_jsonc(sibling_json).unwrap();
+        let non_strict_audit = evaluate_devcontainer(&sibling_spec, false);
+        assert!(
+            non_strict_audit.admitted,
+            "non-sensitive sibling prefix should only warn when strict = false: {:?}",
+            non_strict_audit.findings
+        );
+        assert!(non_strict_audit
+            .findings
+            .iter()
+            .any(|f| f.value == "/etcetera/data" && f.severity == FindingSeverity::Warn));
     }
 }
