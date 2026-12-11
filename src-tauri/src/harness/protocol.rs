@@ -24,6 +24,18 @@ pub const OP_CHAT_FORGET: &str = "chat.forget";
 pub const OP_SERVE_STATUS: &str = "serve.status";
 /// Ends every run a hosted server holds, waiting a bounded time (`wait_ms`).
 pub const OP_SERVE_STOP_ALL: &str = "serve.stop_all";
+/// Shared budget-pool operations across grouped managed and Mavi runs.
+pub const OP_BUDGET_REGISTER: &str = "work.budget.register";
+pub const OP_BUDGET_STATUS: &str = "work.budget.status";
+pub const OP_BUDGET_RECORD: &str = "work.budget.record";
+pub const OP_BUDGET_RELEASE: &str = "work.budget.release";
+/// Supervised interactive Mavi session operations hosted by Manvi.
+pub const OP_MAVI_START: &str = "work.mavi.start";
+pub const OP_MAVI_SEND: &str = "work.mavi.send";
+pub const OP_MAVI_POLL: &str = "work.mavi.poll";
+pub const OP_MAVI_ANSWER: &str = "work.mavi.answer";
+pub const OP_MAVI_INTERRUPT: &str = "work.mavi.interrupt";
+pub const OP_MAVI_STOP: &str = "work.mavi.stop";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Request {
@@ -74,6 +86,11 @@ pub struct HelloResult {
     /// advertise the identical operation.
     #[serde(default)]
     pub managed_providers: Option<Vec<String>>,
+    /// Optional supervisor and budget-pool capabilities advertised by Manvi's
+    /// managed runner (`progress_supervisor`, `budget_pool`, `stall_telemetry`,
+    /// `turn_and_budget_caps`, `mavi_session`). `None` on older builds.
+    #[serde(default)]
+    pub managed_capabilities: Option<Vec<String>>,
     /// Each served op's lane and server-side deadline. `None` means this Manvi
     /// predates the field and did not say; it is never read as "no deadlines".
     #[serde(default)]
@@ -129,6 +146,14 @@ impl HelloResult {
                 reason: "this Manvi build does not report which managed adapters it has".into(),
             },
         }
+    }
+
+    /// Reports whether this Manvi build advertised the named managed supervisor
+    /// capability in its `hello` handshake.
+    pub fn supports_managed_capability(&self, capability: &str) -> bool {
+        self.managed_capabilities
+            .as_ref()
+            .is_some_and(|caps| caps.iter().any(|c| c == capability))
     }
 }
 

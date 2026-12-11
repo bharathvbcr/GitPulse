@@ -112,7 +112,7 @@ export function describeSend(result: AgentSendResult): { tone: "note" | "error";
 
 /**
  * The refusal codes Manvi documents as writing nothing to the provider
- * (`docs/WORKBENCH.md`, `work.runs.managed.continue`): the six in
+ * (`docs/WORKBENCH.md`, `work.runs.managed.continue`): the seven in
  * `WROTE_NOTHING` in `src-tauri/src/workbench/managed_run.rs`, which
  * `sendToAgent.test.ts` holds this list to, and `E_CONTINUE_UNSUPPORTED`.
  * `E_CONTINUE_PENDING` and `E_CONTINUE_UNRESOLVED` are not here: the message
@@ -125,6 +125,7 @@ export const WROTE_NOTHING_CODES: readonly string[] = [
   "E_RUN_ENDED",
   "E_DEPENDENCY",
   "E_BAD_REQUEST",
+  "E_BUDGET_EXCEEDED",
   "E_CONTINUE_UNSUPPORTED",
 ];
 

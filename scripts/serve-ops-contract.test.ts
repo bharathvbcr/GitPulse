@@ -352,15 +352,55 @@ describe("the ops GitPulse names are served", () => {
     expect(op).not.toBeNull();
     expect(contract.ops.optional).toContain(op![1]);
     // What GitPulse reads back is a subset of what Manvi answers.
-    expect(declared("ManagedContinueResult")).toEqual(expect.arrayContaining(["state", "request_id", "turn", "max_turns", "idle_deadline"]));
+    expect(declared("ManagedContinueResult")).toEqual(
+      expect.arrayContaining([
+        "state",
+        "request_id",
+        "turn",
+        "max_turns",
+        "idle_deadline",
+        "stalled",
+        "no_progress_steps",
+        "repeated",
+        "truncated_by_steps",
+        "cost_usd",
+        "budget_exceeded",
+      ]),
+    );
 
     const prepAt = managedRs.indexOf("pub(crate) fn prepare_params(");
     expect(prepAt, "prepare_params not found").toBeGreaterThanOrEqual(0);
     const prepRest = managedRs.slice(prepAt);
     const prepKeys = paramKeys(prepRest.slice(0, prepRest.search(/\n\}\n/)));
-    expect(prepKeys).toEqual(expect.arrayContaining(["id", "request_id", "expected_revision", "max_continuations"]));
+    expect(prepKeys).toEqual(
+      expect.arrayContaining([
+        "id",
+        "request_id",
+        "expected_revision",
+        "max_continuations",
+        "max_turns",
+        "max_budget_usd",
+        "stall_limit",
+        "budget_group",
+      ]),
+    );
     expect(undeclared(prepKeys, "ManagedPrepareParams")).toEqual([]);
     expect(missingRequired(prepKeys, "ManagedPrepareParams")).toEqual([]);
+    for (const opName of [
+      "work.budget.register",
+      "work.budget.status",
+      "work.budget.record",
+      "work.budget.release",
+      "work.mavi.start",
+      "work.mavi.send",
+      "work.mavi.poll",
+      "work.mavi.answer",
+      "work.mavi.interrupt",
+      "work.mavi.stop",
+    ]) {
+      expect(contract.ops.optional).toContain(opName);
+    }
+    expect(declared("HelloResult")).toContain("managed_capabilities");
   });
 
   it("what GitPulse sends work.scan.* and work.enhancements.refine is declared, and the root is always sent", () => {

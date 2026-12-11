@@ -28,6 +28,10 @@ fn make_dag(nodes: Vec<CampaignNode>, max_concurrency: usize) -> CampaignDag {
         nodes,
         created_at_ms: 1_000,
         updated_at_ms: 1_000,
+        max_budget_micros: None,
+        spent_micros: 0,
+        budget_group: None,
+        budget_exceeded: false,
     }
 }
 
@@ -278,6 +282,10 @@ fn saves_and_loads_supervisor_in_git_common_dir() {
         ],
         created_at_ms: 100,
         updated_at_ms: 100,
+        max_budget_micros: None,
+        spent_micros: 0,
+        budget_group: None,
+        budget_exceeded: false,
     };
     let sup = CampaignDagSupervisor::new(dag).unwrap();
     let saved_path = save_supervisor(&sup).expect("save supervisor");
@@ -364,4 +372,49 @@ fn replay_bundle_is_deterministic_and_scrubs_secrets_with_dc_redact() {
         "URL password leaked!"
     );
     assert!(!dc_redact::contains_secret(&serialized));
+}
+
+#[test]
+fn campaign_budget_pool_cancels_remaining_lanes_when_exhausted() {
+    let dag = make_dag(
+        vec![
+            CampaignNode::new("a1", "t1", vec![], "claude", NodeRole::Author),
+            CampaignNode::new("a2", "t2", vec![], "codex", NodeRole::Author),
+            CampaignNode::new(
+                "v1",
+                "t3",
+                vec!["a1".into(), "a2".into()],
+                "verifier",
+                NodeRole::Verifier,
+            ),
+        ],
+        2,
+    );
+    let mut sup = CampaignDagSupervisor::new(dag).expect("valid supervisor");
+    sup.set_budget_usd(Some(2.0), Some("camp-1-pool".into()));
+    sup.start_node("a1", 10).expect("start a1");
+    sup.start_node("a2", 11).expect("start a2");
+
+    // First spend stays below cap.
+    assert!(sup.record_spend_usd(1.25, 12).is_ok());
+    assert!(!sup.budget_exceeded());
+
+    // Aggregate spend crosses $2.00 -> cancels all Running and Pending nodes.
+    let err = sup
+        .record_spend_usd(0.80, 15)
+        .expect_err("budget must trip");
+    assert!(matches!(err, CampaignDagError::BudgetExceeded { .. }));
+    assert!(sup.budget_exceeded());
+    assert!(sup.ready_nodes().is_empty());
+    for node in &sup.dag.nodes {
+        assert_eq!(node.status, NodeStatus::Cancelled);
+        assert!(node
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("E_BUDGET_EXCEEDED")));
+    }
+    assert!(matches!(
+        sup.start_node("v1", 20),
+        Err(CampaignDagError::BudgetExceeded { .. })
+    ));
 }

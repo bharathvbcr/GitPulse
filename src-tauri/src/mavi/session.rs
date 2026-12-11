@@ -229,6 +229,7 @@ pub(crate) struct Session {
     events: Mutex<Option<mpsc::Sender<Msg>>>,
     stdin: Arc<Mutex<Option<mpsc::Sender<String>>>>,
     backend_ctrl: Mutex<Option<tokio::sync::mpsc::UnboundedSender<super::codex::BackendControl>>>,
+    live_mode_switch: bool,
     core: Mutex<Core>,
     /// What this thread last told the notification hub it stands asking for
     /// (`super::alerts`). Its own lock, taken before `core` and held while
@@ -329,6 +330,7 @@ impl Session {
             events: Mutex::new(None),
             stdin: Arc::new(Mutex::new(Some(stdin_tx))),
             backend_ctrl: Mutex::new(None),
+            live_mode_switch: true,
             core: Mutex::new(Core {
                 mode,
                 ring: VecDeque::new(),
@@ -391,6 +393,36 @@ impl Session {
         Ok(session)
     }
 
+    /// Starts a local Mavi session hosted through Manvi's `work.mavi.*`
+    /// progress-aware execution supervisor.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_manvi_supervised(
+        id: String,
+        backend: MaviBackend,
+        target: MaviTarget,
+        mode: String,
+        model: Option<String>,
+        config: super::codex::ManviMaviLaunchConfig,
+        emit: Emit,
+        resumed: Option<String>,
+    ) -> Result<Arc<Session>, String> {
+        let (ctrl_tx, ctrl_rx) =
+            tokio::sync::mpsc::unbounded_channel::<super::codex::BackendControl>();
+        let (session, msg_tx) = Self::new_backend_session(
+            id,
+            backend,
+            target,
+            mode,
+            model,
+            emit,
+            resumed,
+            ctrl_tx,
+            backend == MaviBackend::Claude,
+        )?;
+        super::codex::spawn_manvi_driver(config, msg_tx, ctrl_rx)?;
+        Ok(session)
+    }
+
     /// Starts a Mavi session backed by `CodexAppServerClient` (`MaviBackend::Codex`).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_codex(
@@ -413,6 +445,7 @@ impl Session {
             emit,
             resumed.clone(),
             ctrl_tx,
+            false,
         )?;
         super::codex::spawn_codex_driver(config, model, resumed, msg_tx, ctrl_rx)?;
         Ok(session)
@@ -439,6 +472,7 @@ impl Session {
             emit,
             None,
             ctrl_tx,
+            false,
         )?;
         super::codex::spawn_acp_driver(config, cwd, model, msg_tx, ctrl_rx)?;
         Ok(session)
@@ -454,6 +488,7 @@ impl Session {
         emit: Emit,
         resumed: Option<String>,
         ctrl_tx: tokio::sync::mpsc::UnboundedSender<super::codex::BackendControl>,
+        live_mode_switch: bool,
     ) -> Result<(Arc<Session>, mpsc::Sender<Msg>), String> {
         let now = now_ms();
         let session = Arc::new(Session {
@@ -470,6 +505,7 @@ impl Session {
             events: Mutex::new(None),
             stdin: Arc::new(Mutex::new(None)),
             backend_ctrl: Mutex::new(Some(ctrl_tx)),
+            live_mode_switch,
             core: Mutex::new(Core {
                 mode,
                 ring: VecDeque::new(),
@@ -1045,9 +1081,9 @@ impl Session {
         wire_mode: &'static str,
         timeout: Duration,
     ) -> Result<MaviSummary, String> {
-        // `set_permission_mode` is a Claude Code control request; a Codex or
-        // ACP backend has no live switch, so its mode is chosen at start.
-        if self.has_backend_ctrl() {
+        // `set_permission_mode` is supported for Claude sessions (both direct
+        // stdin and Manvi-supervised); Codex and ACP have no live switch.
+        if !self.live_mode_switch {
             return Err(
                 "This thread's agent cannot change mode while running. Stop it and resume in the new mode."
                     .into(),
@@ -1085,7 +1121,15 @@ impl Session {
                 core.pending_mode_switch = None;
             }
         };
-        if let Err(e) = self.write(wire::set_permission_mode(&request_id, wire_mode)) {
+        let send_result = if self.has_backend_ctrl() {
+            self.send_backend(super::codex::BackendControl::SetMode {
+                request_id: request_id.clone(),
+                wire_mode,
+            })
+        } else {
+            self.write(wire::set_permission_mode(&request_id, wire_mode))
+        };
+        if let Err(e) = send_result {
             clear_if_matching();
             return Err(e);
         }

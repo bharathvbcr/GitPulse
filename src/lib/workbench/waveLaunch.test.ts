@@ -1096,4 +1096,39 @@ describe("DAG readiness ordering", () => {
     expect(done.members.find((m) => m.taskId === "b")?.phase).toBe("held");
     expect(w.posts).toEqual([{ id: "a", post: { base: "t0", head: "t1" } }]);
   });
+
+  it("registers a shared budget pool and halts the wave when E_BUDGET_EXCEEDED trips", async () => {
+    const w = world({
+      candidates: [[task("a"), task("b")]],
+      scopes: { a: ["src/a.ts"], b: ["src/b.ts"] },
+    });
+    const registered: { group: string; maxBudgetUsd: number }[] = [];
+    let exhausted = false;
+    w.deps.budgetPool = {
+      register: async (group, maxBudgetUsd) => {
+        registered.push({ group, maxBudgetUsd });
+      },
+      status: async () => ({ spentUsd: exhausted ? 5.2 : 1.0, maxBudgetUsd: 5.0, exhausted }),
+      release: async () => {},
+    };
+    const origLaunch = w.deps.launch;
+    w.deps.launch = async (taskId, opts, signal) => {
+      if (taskId === "b") {
+        exhausted = true;
+        throw Object.assign(new Error("wave pool exhausted"), { code: "E_BUDGET_EXCEEDED" });
+      }
+      return origLaunch(taskId, opts, signal);
+    };
+
+    const done = await (
+      await startWave(
+        { repositoryId: "r", n: 2, waves: 1, maxBudgetUsd: 5.0, budgetGroup: "wave-pool-1" },
+        w.deps,
+      )
+    ).finished;
+    expect(registered).toEqual([{ group: "wave-pool-1", maxBudgetUsd: 5.0 }]);
+    expect(done.state).toBe("halted");
+    expect(done.budgetGroup).toBe("wave-pool-1");
+    expect(done.maxBudgetUsd).toBe(5.0);
+  });
 });

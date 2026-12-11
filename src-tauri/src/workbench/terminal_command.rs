@@ -1284,6 +1284,37 @@ pub(crate) fn interactive_args_with(
     apply_permission_mode(program, permission_mode, acknowledged, with_launch)
 }
 
+/// CLI turn and USD budget cap flags for providers that support them
+/// (`claude --max-turns <N> --max-budget-usd <USD>`).
+///
+/// Retained as a defense-in-depth fallback for interactive terminal launches
+/// that bypass Manvi's managed runner.
+pub(crate) fn budget_cap_flags(
+    provider: &str,
+    max_turns: Option<u32>,
+    max_budget_usd: Option<f64>,
+) -> Result<Vec<String>, String> {
+    if provider.trim() != "claude" {
+        return Ok(Vec::new());
+    }
+    let mut flags = Vec::new();
+    if let Some(turns) = max_turns {
+        if turns == 0 {
+            return Err("max_turns must be at least 1.".into());
+        }
+        flags.push("--max-turns".into());
+        flags.push(turns.to_string());
+    }
+    if let Some(budget) = max_budget_usd {
+        if !budget.is_finite() || budget <= 0.0 {
+            return Err("max_budget_usd must be a positive finite USD amount.".into());
+        }
+        flags.push("--max-budget-usd".into());
+        flags.push(format!("{budget:.2}"));
+    }
+    Ok(flags)
+}
+
 /// What a task attempt adds to its provider's argv beyond policy and prompt.
 #[derive(Default)]
 pub(super) struct Extras<'a> {
@@ -1296,6 +1327,10 @@ pub(super) struct Extras<'a> {
     pub brief_dir: Option<&'a Path>,
     /// The user's launch settings: notifications, setting sources, model.
     pub launch: LaunchOptions<'a>,
+    /// Optional turn cap for interactive CLI fallback launches (`--max-turns`).
+    pub max_turns: Option<u32>,
+    /// Optional USD budget cap for interactive CLI fallback launches (`--max-budget-usd`).
+    pub max_budget_usd: Option<f64>,
 }
 
 fn error(code: &str, message: impl Into<String>) -> WorkbenchError {
@@ -1769,6 +1804,10 @@ pub(super) fn arguments(
     let mut args: Vec<String> = flags.into_iter().map(String::from).collect();
     args.extend(
         launch_flags(provider, &extras.launch)
+            .map_err(|message| error("invalid_input", message))?,
+    );
+    args.extend(
+        budget_cap_flags(provider, extras.max_turns, extras.max_budget_usd)
             .map_err(|message| error("invalid_input", message))?,
     );
     match provider {
@@ -2360,6 +2399,7 @@ mod tests {
                 run_id: Some(RUN),
                 brief_dir: Some(&brief.dir),
                 launch: opts(true, None),
+                ..Extras::default()
             },
         )
         .unwrap();
@@ -2411,6 +2451,7 @@ mod tests {
                     run_id: Some(RUN),
                     brief_dir: Some(&brief.dir),
                     launch: opts(false, None),
+                    ..Extras::default()
                 },
             )
             .unwrap();
@@ -2502,6 +2543,7 @@ mod tests {
                     run_id: Some(RUN),
                     brief_dir: Some(&brief.dir),
                     launch: opts(true, sources),
+                    ..Extras::default()
                 },
             )
             .unwrap()
@@ -3535,6 +3577,7 @@ mod model_tests {
                     model: Some(&choice),
                     hook: None,
                 },
+                ..Extras::default()
             },
         )
         .unwrap();
@@ -4302,6 +4345,7 @@ mod hook_launch_tests {
             run_id: Some(AGY_RUN),
             brief_dir: Some(dir.path()),
             launch: LaunchOptions::default(),
+            ..super::Extras::default()
         };
         let argv =
             super::arguments("agy", "edit", false, "/work/repo", &brief_path, &extras).unwrap();
@@ -4491,5 +4535,39 @@ mod hook_launch_tests {
             .unwrap();
             assert!(grok_spec.unwrap().owner.is_waylode_os_sandbox());
         }
+    }
+
+    #[test]
+    fn budget_cap_flags_inject_claude_limits_before_prompt_separator() {
+        let dir = tempfile::tempdir().unwrap();
+        let brief = dir.path().join("task-brief.md");
+        std::fs::write(&brief, "brief").unwrap();
+        let extras = super::Extras {
+            max_turns: Some(12),
+            max_budget_usd: Some(2.5),
+            ..super::Extras::default()
+        };
+        let argv = super::arguments("claude", "edit", false, "/work/repo", &brief, &extras)
+            .expect("claude args");
+        let sep = argv.iter().position(|a| a == "--").expect("separator");
+        let turns_pos = argv
+            .iter()
+            .position(|a| a == "--max-turns")
+            .expect("--max-turns");
+        let budget_pos = argv
+            .iter()
+            .position(|a| a == "--max-budget-usd")
+            .expect("--max-budget-usd");
+        assert!(turns_pos < sep && budget_pos < sep);
+        assert_eq!(argv[turns_pos + 1], "12");
+        assert_eq!(argv[budget_pos + 1], "2.50");
+
+        // Non-Claude providers ignore Claude-specific cap flags.
+        assert!(super::budget_cap_flags("codex", Some(10), Some(1.0))
+            .unwrap()
+            .is_empty());
+        // Invalid values are refused.
+        assert!(super::budget_cap_flags("claude", Some(0), None).is_err());
+        assert!(super::budget_cap_flags("claude", None, Some(-1.0)).is_err());
     }
 }

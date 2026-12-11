@@ -389,6 +389,7 @@ fn start<R: tauri::Runtime>(
             run_id: Some(&source.id),
             brief_dir: Some(&brief.dir),
             launch: options,
+            ..Default::default()
         },
     )?;
     let isolation_policy = crate::isolation::effective::effective_isolation_policy()

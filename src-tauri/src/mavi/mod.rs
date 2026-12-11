@@ -170,6 +170,18 @@ pub struct StartRequest {
     /// Custom BYO ACP launcher profile id in `tools.json` when `backend == Acp`.
     #[serde(default)]
     launcher_id: Option<String>,
+    /// Optional turn cap enforced by Manvi's execution supervisor (and `--max-turns` fallback).
+    #[serde(default)]
+    max_turns: Option<u32>,
+    /// Optional USD budget cap enforced by Manvi's execution supervisor (and `--max-budget-usd` fallback).
+    #[serde(default)]
+    max_budget_usd: Option<f64>,
+    /// Optional no-progress stall threshold for Manvi's execution supervisor.
+    #[serde(default)]
+    stall_limit: Option<u32>,
+    /// Optional shared `work.budget.*` pool group identifier.
+    #[serde(default)]
+    budget_group: Option<String>,
 }
 
 /// The owner key a local agent orchestrates as, from the page's thread key:
@@ -278,6 +290,11 @@ fn claude_args(request: &StartRequest) -> Result<Vec<String>, String> {
         args.push("--model".into());
         args.push(model.to_owned());
     }
+    args.extend(crate::workbench::terminal_command::budget_cap_flags(
+        "claude",
+        request.max_turns,
+        request.max_budget_usd,
+    )?);
     let expanded = crate::workbench::terminal_command::apply_permission_mode(
         Some("claude"),
         Some(mode),
@@ -357,6 +374,33 @@ fn worktree_root(repo_path: &str) -> Result<PathBuf, String> {
         .find(|candidate| candidate.join(".git").exists())
         .ok_or_else(|| "That folder is not in a Git repository.".to_string())?;
     Ok(root.to_path_buf())
+}
+
+/// Returns true when a local Mavi session should execute through Manvi's
+/// `work.mavi.*` progress-aware execution supervisor:
+/// - Target must be local (SSH threads keep `Session::spawn_with_reconnect`).
+/// - Runtime isolation posture must be `Native` (matching `managed_run.rs`).
+/// - The Manvi sidecar must advertise the `mavi_session` managed capability.
+fn can_use_manvi_mavi_supervisor(target: &MaviTarget) -> bool {
+    if !matches!(target, MaviTarget::Local { .. }) {
+        return false;
+    }
+    let Ok(policy) = crate::isolation::effective::effective_isolation_policy() else {
+        return false;
+    };
+    if policy.posture != crate::isolation::policy::IsolationPosture::Native {
+        return false;
+    }
+    let Ok(val) = crate::harness::sidecar::call(
+        crate::harness::protocol::OP_HELLO,
+        None,
+        Duration::from_secs(2),
+    ) else {
+        return false;
+    };
+    serde_json::from_value::<crate::harness::protocol::HelloResult>(val)
+        .ok()
+        .is_some_and(|hello| hello.supports_managed_capability("mavi_session"))
 }
 
 fn start(
@@ -510,61 +554,147 @@ fn start(
         crate::workbench::terminal_command::validate_model_id("model", m)?;
     }
 
+    let use_manvi_supervisor = can_use_manvi_mavi_supervisor(&target);
+
     let session = match request.backend {
         MaviBackend::Claude => {
-            let args = claude_command_args.expect("claude args built");
-            let command = claude_command.expect("claude command built");
-            let mut history = earlier_turns(&request, &target)?;
-            history.resumed = resume_id;
-            let reconnect = match &target {
-                MaviTarget::Local { .. } => None,
-                MaviTarget::Ssh { host, dir } => {
-                    let host = host.clone();
-                    let dir = dir.clone();
-                    let base_request = request.clone();
-                    let _ = args;
-                    let factory: session::ReconnectFactory =
-                        Arc::new(move |observed_conv_id, current_mode| {
-                            let args =
-                                reconnect_args(&base_request, observed_conv_id, current_mode)?;
-                            let (program, path) = resolve("ssh")?;
-                            let mut command = ssh_command(&program, path);
-                            command.args(ssh::ssh_args(
-                                &host,
-                                &ssh::remote_command(&dir, "claude", &args),
-                            ));
-                            Ok(command)
-                        });
-                    Some(session::ReconnectPolicy {
-                        delays: ssh::SSH_RECONNECT_DELAYS.to_vec(),
-                        factory,
-                    })
+            if use_manvi_supervisor {
+                if let MaviTarget::Local { root } = &target {
+                    let cfg = codex::ManviMaviLaunchConfig {
+                        provider: "claude".into(),
+                        cwd: root.clone(),
+                        permission_mode: mode.clone(),
+                        model: model.clone(),
+                        resume: resume_id.clone(),
+                        max_turns: request.max_turns,
+                        max_budget_usd: request.max_budget_usd,
+                        stall_limit: request.stall_limit,
+                        budget_group: request.budget_group.clone(),
+                    };
+                    match Session::spawn_manvi_supervised(
+                        id.clone(),
+                        MaviBackend::Claude,
+                        target.clone(),
+                        mode.clone(),
+                        model.clone(),
+                        cfg,
+                        emit.clone(),
+                        resume_id.clone(),
+                    ) {
+                        Ok(supervised) => supervised,
+                        Err(_) => {
+                            let args = claude_command_args.expect("claude args built");
+                            let command = claude_command.expect("claude command built");
+                            let mut history = earlier_turns(&request, &target)?;
+                            history.resumed = resume_id;
+                            let _ = args;
+                            Session::spawn_with_reconnect(
+                                id.clone(),
+                                target,
+                                mode,
+                                model,
+                                command,
+                                emit,
+                                history,
+                                None,
+                            )?
+                        }
+                    }
+                } else {
+                    unreachable!("use_manvi_supervisor is only true for Local targets");
                 }
-            };
-            Session::spawn_with_reconnect(
-                id.clone(),
-                target,
-                mode,
-                model,
-                command,
-                emit,
-                history,
-                reconnect,
-            )?
+            } else {
+                let args = claude_command_args.expect("claude args built");
+                let command = claude_command.expect("claude command built");
+                let mut history = earlier_turns(&request, &target)?;
+                history.resumed = resume_id;
+                let reconnect = match &target {
+                    MaviTarget::Local { .. } => None,
+                    MaviTarget::Ssh { host, dir } => {
+                        let host = host.clone();
+                        let dir = dir.clone();
+                        let base_request = request.clone();
+                        let _ = args;
+                        let factory: session::ReconnectFactory =
+                            Arc::new(move |observed_conv_id, current_mode| {
+                                let args =
+                                    reconnect_args(&base_request, observed_conv_id, current_mode)?;
+                                let (program, path) = resolve("ssh")?;
+                                let mut command = ssh_command(&program, path);
+                                command.args(ssh::ssh_args(
+                                    &host,
+                                    &ssh::remote_command(&dir, "claude", &args),
+                                ));
+                                Ok(command)
+                            });
+                        Some(session::ReconnectPolicy {
+                            delays: ssh::SSH_RECONNECT_DELAYS.to_vec(),
+                            factory,
+                        })
+                    }
+                };
+                Session::spawn_with_reconnect(
+                    id.clone(),
+                    target,
+                    mode,
+                    model,
+                    command,
+                    emit,
+                    history,
+                    reconnect,
+                )?
+            }
         }
         MaviBackend::Codex => {
             let (approval_policy, sandbox_mode) =
                 codex::codex_policy_for_mode(&mode, request.acknowledged)?;
-            let (program, _) = resolve("codex")?;
             let MaviTarget::Local { root } = &target else {
                 return Err(CommandError::plain("Codex requires a local worktree."));
             };
-            let mut cfg =
-                crate::remote::codex_app_server::CodexLaunchConfig::default_for_repo(root);
-            cfg.program = PathBuf::from(program);
-            cfg.approval_policy = approval_policy;
-            cfg.sandbox_mode = sandbox_mode;
-            Session::spawn_codex(id.clone(), target, mode, model, cfg, emit, resume_id)?
+            if use_manvi_supervisor {
+                let cfg = codex::ManviMaviLaunchConfig {
+                    provider: "codex".into(),
+                    cwd: root.clone(),
+                    permission_mode: mode.clone(),
+                    model: model.clone(),
+                    resume: resume_id.clone(),
+                    max_turns: request.max_turns,
+                    max_budget_usd: request.max_budget_usd,
+                    stall_limit: request.stall_limit,
+                    budget_group: request.budget_group.clone(),
+                };
+                match Session::spawn_manvi_supervised(
+                    id.clone(),
+                    MaviBackend::Codex,
+                    target.clone(),
+                    mode.clone(),
+                    model.clone(),
+                    cfg,
+                    emit.clone(),
+                    resume_id.clone(),
+                ) {
+                    Ok(supervised) => supervised,
+                    Err(_) => {
+                        let (program, _) = resolve("codex")?;
+                        let mut cfg =
+                            crate::remote::codex_app_server::CodexLaunchConfig::default_for_repo(
+                                root,
+                            );
+                        cfg.program = PathBuf::from(program);
+                        cfg.approval_policy = approval_policy;
+                        cfg.sandbox_mode = sandbox_mode;
+                        Session::spawn_codex(id.clone(), target, mode, model, cfg, emit, resume_id)?
+                    }
+                }
+            } else {
+                let (program, _) = resolve("codex")?;
+                let mut cfg =
+                    crate::remote::codex_app_server::CodexLaunchConfig::default_for_repo(root);
+                cfg.program = PathBuf::from(program);
+                cfg.approval_policy = approval_policy;
+                cfg.sandbox_mode = sandbox_mode;
+                Session::spawn_codex(id.clone(), target, mode, model, cfg, emit, resume_id)?
+            }
         }
         MaviBackend::Acp => {
             let launcher_id = request
@@ -952,6 +1082,10 @@ mod tests {
             thread_key: None,
             backend: MaviBackend::Claude,
             launcher_id: None,
+            max_turns: None,
+            max_budget_usd: None,
+            stall_limit: None,
+            budget_group: None,
         }
     }
 

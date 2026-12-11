@@ -27,6 +27,10 @@
       "work.automation.list",
       "work.automation.prepare",
       "work.automation.put",
+      "work.budget.record",
+      "work.budget.register",
+      "work.budget.release",
+      "work.budget.status",
       "work.decisions.claim",
       "work.decisions.create",
       "work.decisions.decide",
@@ -56,6 +60,12 @@
       "work.items.list",
       "work.items.put",
       "work.items.restore",
+      "work.mavi.answer",
+      "work.mavi.interrupt",
+      "work.mavi.poll",
+      "work.mavi.send",
+      "work.mavi.start",
+      "work.mavi.stop",
       "work.notifications.ack",
       "work.notifications.activate",
       "work.notifications.activations.list",
@@ -171,6 +181,88 @@
         },
         "truncated": {
           "type": "boolean",
+          "required": true
+        }
+      }
+    },
+    "BudgetGroupStatus": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "active_runs": {
+          "type": "integer",
+          "required": true
+        },
+        "exhausted": {
+          "type": "boolean",
+          "required": true
+        },
+        "group_id": {
+          "type": "string",
+          "required": true
+        },
+        "max_budget_usd": {
+          "type": "number",
+          "required": true
+        },
+        "remaining_usd": {
+          "type": "number",
+          "required": true
+        },
+        "spent_usd": {
+          "type": "number",
+          "required": true
+        }
+      }
+    },
+    "BudgetRecordParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "cost_usd": {
+          "type": "number",
+          "required": true
+        },
+        "group_id": {
+          "type": "string",
+          "required": true
+        },
+        "run_id": {
+          "type": "string",
+          "required": false
+        }
+      }
+    },
+    "BudgetRegisterParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "group_id": {
+          "type": "string",
+          "required": true
+        },
+        "max_budget_usd": {
+          "type": "number",
+          "required": true
+        }
+      }
+    },
+    "BudgetReleaseParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "group_id": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    "BudgetStatusParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "group_id": {
+          "type": "string",
           "required": true
         }
       }
@@ -581,6 +673,14 @@
       "type": "object",
       "required": false,
       "fields": {
+        "managed_capabilities": {
+          "type": "array",
+          "required": false,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
         "managed_providers": {
           "type": "array",
           "required": false,
@@ -702,6 +802,14 @@
       "type": "object",
       "required": false,
       "fields": {
+        "budget_exceeded": {
+          "type": "boolean",
+          "required": false
+        },
+        "cost_usd": {
+          "type": "number",
+          "required": false
+        },
         "idle_deadline": {
           "type": "integer",
           "required": false
@@ -710,13 +818,29 @@
           "type": "integer",
           "required": true
         },
+        "no_progress_steps": {
+          "type": "integer",
+          "required": false
+        },
+        "repeated": {
+          "type": "boolean",
+          "required": false
+        },
         "request_id": {
           "type": "string",
+          "required": false
+        },
+        "stalled": {
+          "type": "boolean",
           "required": false
         },
         "state": {
           "type": "string",
           "required": true
+        },
+        "truncated_by_steps": {
+          "type": "boolean",
+          "required": false
         },
         "turn": {
           "type": "integer",
@@ -728,6 +852,10 @@
       "type": "object",
       "required": false,
       "fields": {
+        "budget_group": {
+          "type": "string",
+          "required": false
+        },
         "expected_revision": {
           "type": "integer",
           "required": true
@@ -751,13 +879,25 @@
           "type": "string",
           "required": true
         },
+        "max_budget_usd": {
+          "type": "number",
+          "required": false
+        },
         "max_continuations": {
+          "type": "integer",
+          "required": false
+        },
+        "max_turns": {
           "type": "integer",
           "required": false
         },
         "request_id": {
           "type": "string",
           "required": true
+        },
+        "stall_limit": {
+          "type": "integer",
+          "required": false
         }
       }
     },
@@ -871,6 +1011,283 @@
           "required": true
         },
         "state": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    "MaviAnswerParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "answers": {
+          "type": "map",
+          "required": false,
+          "items": {
+            "type": "array",
+            "required": false,
+            "items": {
+              "type": "string",
+              "required": false
+            }
+          }
+        },
+        "decision": {
+          "type": "string",
+          "required": true
+        },
+        "request_id": {
+          "type": "string",
+          "required": true
+        },
+        "session_id": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    "MaviControlParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "session_id": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    "MaviPollParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "session_id": {
+          "type": "string",
+          "required": true
+        },
+        "wait_ms": {
+          "type": "integer",
+          "required": false
+        }
+      }
+    },
+    "MaviPollResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "budget_exceeded": {
+          "type": "boolean",
+          "required": false
+        },
+        "cost_usd": {
+          "type": "number",
+          "required": false
+        },
+        "ended": {
+          "type": "boolean",
+          "required": true
+        },
+        "events": {
+          "type": "array",
+          "required": true,
+          "items": {
+            "type": "object",
+            "required": false,
+            "fields": {
+              "cancelled_id": {
+                "type": "string",
+                "required": false
+              },
+              "cost_usd": {
+                "type": "number",
+                "required": false
+              },
+              "request": {
+                "type": "object",
+                "required": false,
+                "nullable": true,
+                "fields": {
+                  "digest": {
+                    "type": "string",
+                    "required": false
+                  },
+                  "id": {
+                    "type": "string",
+                    "required": true
+                  },
+                  "kind": {
+                    "type": "string",
+                    "required": true
+                  },
+                  "payload": {
+                    "type": "string",
+                    "required": true
+                  },
+                  "thread_id": {
+                    "type": "string",
+                    "required": false
+                  },
+                  "turn_id": {
+                    "type": "string",
+                    "required": false
+                  }
+                }
+              },
+              "resolved_id": {
+                "type": "string",
+                "required": false
+              },
+              "status": {
+                "type": "string",
+                "required": false
+              },
+              "text": {
+                "type": "string",
+                "required": false
+              },
+              "tools": {
+                "type": "array",
+                "required": false,
+                "items": {
+                  "type": "object",
+                  "required": false,
+                  "fields": {
+                    "id": {
+                      "type": "string",
+                      "required": true
+                    },
+                    "input": {
+                      "type": "string",
+                      "required": false
+                    },
+                    "name": {
+                      "type": "string",
+                      "required": false
+                    },
+                    "output": {
+                      "type": "string",
+                      "required": false
+                    },
+                    "parent_id": {
+                      "type": "string",
+                      "required": false
+                    },
+                    "status": {
+                      "type": "string",
+                      "required": false
+                    }
+                  }
+                }
+              },
+              "truncated_by_steps": {
+                "type": "boolean",
+                "required": false
+              },
+              "turn_id": {
+                "type": "string",
+                "required": false
+              }
+            }
+          }
+        },
+        "exit_error": {
+          "type": "string",
+          "required": false
+        },
+        "no_progress_steps": {
+          "type": "integer",
+          "required": false
+        },
+        "repeated": {
+          "type": "boolean",
+          "required": false
+        },
+        "stalled": {
+          "type": "boolean",
+          "required": false
+        },
+        "truncated_by_steps": {
+          "type": "boolean",
+          "required": false
+        }
+      }
+    },
+    "MaviSendParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "message": {
+          "type": "string",
+          "required": true
+        },
+        "session_id": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    "MaviStartParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "acknowledge_bypass": {
+          "type": "boolean",
+          "required": false
+        },
+        "budget_group": {
+          "type": "string",
+          "required": false
+        },
+        "cwd": {
+          "type": "string",
+          "required": true
+        },
+        "max_budget_usd": {
+          "type": "number",
+          "required": false
+        },
+        "max_turns": {
+          "type": "integer",
+          "required": false
+        },
+        "mode": {
+          "type": "string",
+          "required": true
+        },
+        "provider": {
+          "type": "string",
+          "required": true
+        },
+        "resume": {
+          "type": "string",
+          "required": false
+        },
+        "session_id": {
+          "type": "string",
+          "required": true
+        },
+        "stall_limit": {
+          "type": "integer",
+          "required": false
+        }
+      }
+    },
+    "MaviStartResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "model": {
+          "type": "string",
+          "required": false
+        },
+        "process_id": {
+          "type": "integer",
+          "required": true
+        },
+        "provider_thread_id": {
+          "type": "string",
+          "required": false
+        },
+        "session_id": {
           "type": "string",
           "required": true
         }
@@ -1429,6 +1846,14 @@
           "required": false,
           "nullable": true,
           "fields": {
+            "budget_exceeded": {
+              "type": "boolean",
+              "required": false
+            },
+            "cost_usd": {
+              "type": "number",
+              "required": false
+            },
             "idle_deadline": {
               "type": "integer",
               "required": false
@@ -1437,13 +1862,29 @@
               "type": "integer",
               "required": true
             },
+            "no_progress_steps": {
+              "type": "integer",
+              "required": false
+            },
+            "repeated": {
+              "type": "boolean",
+              "required": false
+            },
             "request_id": {
               "type": "string",
+              "required": false
+            },
+            "stalled": {
+              "type": "boolean",
               "required": false
             },
             "state": {
               "type": "string",
               "required": true
+            },
+            "truncated_by_steps": {
+              "type": "boolean",
+              "required": false
             },
             "turn": {
               "type": "integer",
@@ -1505,6 +1946,14 @@
                 "required": false,
                 "nullable": true,
                 "fields": {
+                  "budget_exceeded": {
+                    "type": "boolean",
+                    "required": false
+                  },
+                  "cost_usd": {
+                    "type": "number",
+                    "required": false
+                  },
                   "idle_deadline": {
                     "type": "integer",
                     "required": false
@@ -1513,13 +1962,29 @@
                     "type": "integer",
                     "required": true
                   },
+                  "no_progress_steps": {
+                    "type": "integer",
+                    "required": false
+                  },
+                  "repeated": {
+                    "type": "boolean",
+                    "required": false
+                  },
                   "request_id": {
                     "type": "string",
+                    "required": false
+                  },
+                  "stalled": {
+                    "type": "boolean",
                     "required": false
                   },
                   "state": {
                     "type": "string",
                     "required": true
+                  },
+                  "truncated_by_steps": {
+                    "type": "boolean",
+                    "required": false
                   },
                   "turn": {
                     "type": "integer",

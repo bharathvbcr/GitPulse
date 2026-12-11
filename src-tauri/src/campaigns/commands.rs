@@ -234,6 +234,10 @@ pub async fn cmd_campaign_create(
             nodes: dag_nodes,
             created_at_ms: ms,
             updated_at_ms: ms,
+            max_budget_micros: None,
+            spent_micros: 0,
+            budget_group: None,
+            budget_exceeded: false,
         };
         let sup =
             CampaignDagSupervisor::new(dag).map_err(|e| CommandError::plain(e.to_string()))?;
