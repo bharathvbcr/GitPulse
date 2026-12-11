@@ -981,7 +981,10 @@ if (params.has("check")) {
       const toolbar = header?.querySelector(":scope > [data-page-header-toolbar]");
       const named = (row, label) => Boolean(row && button(label, row));
       check("the title row holds search, Inbox, Archive, Refresh and New task",
-        Boolean(actionsRow?.querySelector("#task-search")) && ["Inbox", "Archive", "Refresh", "New task"].every(label => named(actionsRow, label)));
+        Boolean(actionsRow?.querySelector("#task-search"))
+        && Boolean(actionsRow?.querySelector('[data-testid="task-inbox-button"]'))
+        && Boolean(actionsRow?.querySelector('[data-testid="task-archive-button"]'))
+        && ["Refresh", "New task"].every(label => named(actionsRow, label)));
       check("the toolbar row is inside the header and holds the layout, view and Manvi tools",
         ["Board", "List", "Filters", "Suggest next", "Organize"].every(label => named(toolbar, label)) && Boolean(toolbar?.querySelector("[data-task-views-toggle]")));
       const controlsIn = row => row ? [...row.querySelectorAll("button, .gp-segmented")].filter(el => el.getClientRects().length && !el.parentElement.closest(".gp-segmented")) : [];
@@ -2430,23 +2433,24 @@ if (params.has("check")) {
     const archive = () => root.querySelector('[data-testid="task-archive"]');
     const archiveRows = () => [...root.querySelectorAll('[data-testid="task-archive-row"]')];
     const archiveSummaryText = () => root.querySelector('[data-testid="task-archive-summary"]')?.textContent.replace(/\s+/g, " ").trim();
-    const archiveToggle = () => [...root.querySelectorAll("header button")].find(el => el.getAttribute("aria-label") === "Archive");
+    const archiveToggle = () => root.querySelector('[data-testid="task-archive-button"]');
+    const archiveTally = () => archiveToggle()?.querySelector(".tally")?.textContent.trim() ?? "";
     // Counted from the fixture rather than written as a literal: earlier
     // checks move tasks between columns and delete some, so a hard-coded
     // total would measure this block's position in the script, not the archive.
     const archivedCount = () => tasks.filter(task => !deleted.has(task.id) && task.archived).length;
     const expected = archivedCount();
     check("the board badges the server's archived total, not a page of it",
-      expected > 30 && archiveToggle()?.textContent.trim() === String(expected));
+      expected > 30 && archiveTally() === String(expected));
     // The dock has its own search, so the board's must not narrow the badge:
     // a filtered board advertising fewer archived tasks misreports the archive.
     {
       const boardSearch = root.querySelector('[aria-label="Search tasks"]');
       await change(boardSearch, "Ready task 01"); await settle(400);
-      const narrowed = archiveToggle()?.textContent.trim();
+      const narrowed = archiveTally();
       await change(boardSearch, ""); await settle(400);
       check("the archive badge counts the scope's archive whatever the board search",
-        narrowed === String(expected) && archiveToggle()?.textContent.trim() === String(expected));
+        narrowed === String(expected) && archiveTally() === String(expected));
     }
     // dc-store schema 11: Done and archived are separate. Archived Done work
     // is off the board, and the Done column holds only what is not archived.
@@ -2563,7 +2567,7 @@ if (params.has("check")) {
     // The pages already loaded are re-read in place: the reader who scrolled
     // to the second page keeps both, against the new total.
     check("a restore refreshes the loaded pages in place, against the new total",
-      archiveToggle().textContent.trim() === String(expected - 2)
+      archiveTally() === String(expected - 2)
       && archiveRows().length === expected - 2
       && archiveSummaryText() === `${expected - 2} archived tasks.`);
     await change(archive().querySelector('[aria-label="Search archived tasks"]'), "Completed task 30");
@@ -2624,7 +2628,7 @@ if (params.has("check")) {
       && !archiveSummaryText().includes("No archived tasks")
       && archiveSummaryText().includes("have not loaded yet")
       && archiveSummaryText().includes("Paused while this window is in the background")
-      && archiveToggle().textContent.trim() === String(expected - 2));
+      && archiveTally() === String(expected - 2));
     window.__gpStubs.clear("hidden");
     document.dispatchEvent(new Event("visibilitychange"));
     await wait(() => archiveRows().length > 0);
@@ -2658,7 +2662,7 @@ if (params.has("check")) {
     check("Archive files a Ready task away without moving it to Done or opening a dialog",
       of(first).status === "ready" && of(first).archived === true && of(first).revision === firstRevision + 1
       && !document.querySelector('[role="dialog"]')
-      && Number(archiveToggle().textContent.trim()) === beforeArchive + 1
+      && Number(archiveTally()) === beforeArchive + 1
       && !card(first));
 
     // The bulk half. An archived task is off the board, so the selection
@@ -2676,7 +2680,7 @@ if (params.has("check")) {
     check("bulk Archive files each task away once, keeping its status",
       [second, third].every(id => of(id).archived === true && of(id).status === "ready" && !card(id))
       && of(second).revision === before.second + 1 && of(third).revision === before.third + 1
-      && Number(archiveToggle().textContent.trim()) === beforeArchive + 3);
+      && Number(archiveTally()) === beforeArchive + 3);
     if (root.querySelector(".selection")) await click("Clear task selection");
 
     // ---- The fuller right-click menu ------------------------------------
@@ -4003,7 +4007,7 @@ if (params.has("check")) {
       const drawn = root.textContent;
       const banned = ["GLOBAL BOARD", "WORKSPACE BOARD", "REPOSITORY BOARD", "Drop a Git repository", "Drop a task here", "Activity inbox", "Add repositories to start creating linked tasks"];
       check(`the board chrome carries none of the generic marketing labels (${banned.filter(label => drawn.includes(label)).join(", ")})`, banned.every(label => !drawn.includes(label)));
-      check("the header offers New task and an Inbox", Boolean(button("New task")) && Boolean(root.querySelector('[aria-label="Inbox"]')));
+      check("the header offers New task and an Inbox", Boolean(button("New task")) && Boolean(root.querySelector('[data-testid="task-inbox-button"]')));
       const urgent = card("task-2")?.querySelector('[aria-label$=" priority"]');
       check("a card names its priority for a screen reader, not by colour alone", /^High priority$/.test(urgent?.getAttribute("aria-label") ?? ""));
 
@@ -4019,7 +4023,7 @@ if (params.has("check")) {
           notice(50, "run_quarantined", "Coding agent was quarantined"),
         ];
         // (This is the notification inbox, not a board column.)
-        const toggle = root.querySelector('.gp-icon-btn[aria-label="Inbox"]');
+        const toggle = root.querySelector('[data-testid="task-inbox-button"]');
         const inbox = () => root.querySelector('section.inbox[aria-label="Inbox"]');
         if (!inbox()) toggle.click();
         // Three notices are a pile: the front card and a button that spreads them.

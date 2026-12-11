@@ -15,11 +15,11 @@ const source = readFileSync(
 describe("compact status popover", () => {
   it("matches the reference's three-card first glance and keeps secondary controls behind Details", () => {
     const { body } = render(StatusPopover, { props: { snapshot: statusFixture("changes"), onaction: () => {} } });
-    expect(body.match(/class="metric\s/g)).toHaveLength(3);
+    expect(body.match(/data-testid="status-metric-/g)).toHaveLength(3);
     expect(body).toContain("fetched 4 min ago");
     expect(body).toContain('class="caption');
     expect(body).not.toContain('>last fetch<');
-    expect(body).not.toContain('aria-label="2 stashes"');
+    expect(body).not.toContain('data-testid="status-stashes"');
     expect(body).not.toContain('aria-label="Go"');
     expect(body).not.toContain('aria-label="Tools"');
     expect(body).not.toContain('aria-label="Command palette"');
@@ -35,9 +35,12 @@ describe("compact status popover", () => {
   });
   it("shows review metrics and the primary action without expanding the details", () => {
     const { body } = render(StatusPopover, { props: { snapshot: statusFixture("changes"), onaction: () => {} } });
-    expect(body).toContain('aria-label="12 changed"');
-    expect(body).toContain('aria-label="4 staged"');
-    expect(body).toContain('aria-label="0 conflicts"');
+    expect(body).toContain('data-testid="status-metric-changed"');
+    expect(body).toContain('data-testid="status-metric-staged"');
+    expect(body).toContain('data-testid="status-metric-conflicts"');
+    expect(body).toContain("<strong>12</strong>");
+    expect(body).toContain("<strong>4</strong>");
+    expect(body).toContain("<strong>0</strong>");
     expect(body).toContain("Review changes");
     expect(body).toContain("ahead");
     expect(body).not.toContain('id="status-details"');
@@ -45,7 +48,8 @@ describe("compact status popover", () => {
   });
   it("keeps missing values distinct from a clean working tree", () => {
     const { body } = render(StatusPopover, { props: { snapshot: statusFixture("unavailable"), onaction: () => {} } });
-    expect(body).toContain('aria-label="Unknown changed"');
+    expect(body).toContain('data-testid="status-metric-changed"');
+    expect(body).toContain('<span class="sr-only"> unknown</span>');
     expect(body).toContain("Status unavailable");
     expect(body).toContain("Try again");
     expect(body).not.toContain("All changes committed");

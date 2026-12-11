@@ -58,6 +58,7 @@
     type AutoScanBackoff,
   } from "../runtime/autoScan";
   import { openExternal as openExternalUrl } from "../desktop/openExternal";
+  import ActionButton from "./ActionButton.svelte";
   import {
     ShieldAlert,
     RefreshCw,
@@ -1403,18 +1404,19 @@
         {#if agentLaunching}<LoaderCircle size={12} class="animate-spin" />{:else}<Terminal size={12} />{/if}
         Run
       </button>
-      <button
-        type="button"
-        class="gp-btn"
-        data-size="sm"
+      <ActionButton
+        size="sm"
+        label={agentCopied ? "Copied" : "Copy prompt"}
+        srContext={agentCopied ? "health agent prompt" : "for health agent"}
         title="Copy the prompt for an agent session you already have open"
-        aria-label={agentCopied ? "Health agent prompt copied" : "Copy health agent prompt"}
+        testId="health-copy-prompt"
         disabled={!agentPrompt}
         onclick={() => void copyHealthAgentPrompt()}
       >
-        {#if agentCopied}<Check size={12} />{:else}<Clipboard size={12} />{/if}
-        {agentCopied ? "Copied" : "Copy prompt"}
-      </button>
+        {#snippet icon()}
+          {#if agentCopied}<Check size={12} />{:else}<Clipboard size={12} />{/if}
+        {/snippet}
+      </ActionButton>
       <button
         type="button"
         class="gp-btn ml-auto shrink-0"

@@ -413,7 +413,7 @@
               === "Fix dependencies,Improve coverage,Fix secrets,Optimize storage");
           check("the bar has Run, Copy and Preview, and Fix with Manvi stays in the header", () =>
             !!agentBar().querySelector('button[aria-label^="Run "]')
-              && !!agentBar().querySelector('button[aria-label="Copy health agent prompt"]')
+              && !!agentBar().querySelector('[data-testid="health-copy-prompt"]')
               && !!agentBar().querySelector('button[aria-expanded]')
               && has(header(), "Fix with Manvi"));
           check("the agent bar does not clip its controls", () =>

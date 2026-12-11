@@ -43,6 +43,7 @@
   import { describeMatch, searchCards, type RankContext, type RankedCard, type SearchOrder } from "../workbench/taskRank";
   import { CANDIDATE_PAGE, MAX_CANDIDATES, bucketByStatus, canLoadMore, candidatesComplete, describeSearch, nextCandidates, planSearch, readAllCandidates, reloadCandidates, type CandidateRead, type CandidateSet, type SearchPlan } from "../workbench/taskSearchPlan";
   import PageHeader from "./PageHeader.svelte";
+  import ActionButton from "./ActionButton.svelte";
   import TaskSearchField from "./TaskSearchField.svelte";
   import { applyOrganizedPriority, cardChrome, cardMatchesFacet, collectFacetOptions, emptyFacet, facetActive, allLoadedCards, priorityLabel, priorityOrderNote, reorderPlan, partitionLanes, listRows, sortByPriority, type TaskFacet, type TaskLane } from "../workbench/taskOrganize";
   import { plural } from "../format";
@@ -3062,14 +3063,34 @@
           <!-- Unread is a call for attention, so it is a corner badge on the
                icon; the archived total is only a size, so it reads as muted
                text beside the icon. Both stay the button's whole text. -->
-          <button type="button" class="gp-icon-btn relative" aria-pressed={showInbox} aria-label="Inbox" title={unreadError ? `Notifications unavailable: ${unreadError}` : "Inbox"} onclick={() => { showInbox = !showInbox; }}>
-            <Inbox size={13} />
-            {#if !unreadError && unread > 0}<span class="gp-attention-badge bg-accent text-onAccent!">{unread}</span>{/if}
-          </button>
-          <button type="button" class="gp-icon-btn" aria-pressed={showArchive} aria-controls="task-archive-dock" aria-label="Archive" title="Archive — tasks filed away from this board, and deleted tasks to restore" onclick={() => { showArchive = !showArchive; }}>
-            <Archive size={13} />
-            {#if archivedCount > 0}<span class="tally">{archivedCount}</span>{/if}
-          </button>
+          <ActionButton
+            variant="icon"
+            class="relative"
+            label="Inbox"
+            hideLabelBelow="always"
+            tally={!unreadError && unread > 0 ? unread : undefined}
+            tallyClass="gp-attention-badge bg-accent text-onAccent!"
+            aria-pressed={showInbox}
+            title={unreadError ? `Notifications unavailable: ${unreadError}` : "Inbox"}
+            testId="task-inbox-button"
+            onclick={() => { showInbox = !showInbox; }}
+          >
+            {#snippet icon()}<Inbox size={13} />{/snippet}
+          </ActionButton>
+          <ActionButton
+            variant="icon"
+            label="Archive"
+            hideLabelBelow="always"
+            tally={archivedCount > 0 ? archivedCount : undefined}
+            tallyClass="tally"
+            aria-pressed={showArchive}
+            aria-controls="task-archive-dock"
+            title="Archive — tasks filed away from this board, and deleted tasks to restore"
+            testId="task-archive-button"
+            onclick={() => { showArchive = !showArchive; }}
+          >
+            {#snippet icon()}<Archive size={13} />{/snippet}
+          </ActionButton>
         {/if}
         <button type="button" class="gp-icon-btn" aria-label="Refresh" title="Refresh" onclick={() => { void boardAgents.refresh(); checkoutToken++; void explicitRefresh(); }} disabled={refreshing || blank || (!initialized && loading)}><RefreshCw size={13} /></button>
         <span class="tool-sep" aria-hidden="true"></span>
@@ -3714,7 +3735,7 @@
   .tool-group-end{margin-left:auto}
   .tool-sep{width:1px;height:16px;margin-inline:2px;flex-shrink:0;background:rgb(var(--c-border) / .7)}
   /* The archived total: muted text beside the icon, on the same 24px pill. */
-  .tally{margin-left:3px;font-size:var(--text-micro);font-variant-numeric:tabular-nums;line-height:1}
+  .board-main :global(.tally){margin-left:3px;font-size:var(--text-micro);font-variant-numeric:tabular-nums;line-height:1}
   /* The shared macOS liquid track is a 34px view switcher; inside a toolbar
      row of 24px buttons it is one size too large. Same track, compact. */
   /* 24px segments in a 1px track inside its 1px edge: 28px overall. */
