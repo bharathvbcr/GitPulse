@@ -1,5 +1,5 @@
 use crate::analyzer::deps::severity_rank;
-use crate::engine::git_cli::{git_text, validate_repo};
+use crate::engine::git_cli::{git_bytes_capped, git_text, git_text_capped, validate_repo};
 use crate::engine::process::{
     capture_command, classify_tool_probe, run_command_in, CapturedOutput, RunError, ToolProbe,
 };
@@ -2931,16 +2931,36 @@ pub fn view_pull_request(repo_path: &str, number: u64) -> Result<PullRequestDeta
     parse_pr_view(&stdout).map_err(CommandError::from)
 }
 
-/// Cap on inline pull request unified-diff payloads returned to the WebView.
+/// Per-file byte cap on inline pull request unified-diff payloads returned to the WebView.
 pub const MAX_PR_DIFF_BYTES: usize = 512 * 1024;
 
-/// Unified diff payload for one pull request (`gh pr diff`).
+/// Alias for [`MAX_PR_DIFF_BYTES`], clarifying that the byte limit applies per file
+/// rather than truncating trailing files in multi-file pull requests.
+pub const MAX_PR_FILE_DIFF_BYTES: usize = MAX_PR_DIFF_BYTES;
+
+/// Manifest entry and load state for one file in a pull request diff.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestDiffFile {
+    pub path: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renamed_from: Option<String>,
+    pub loaded: bool,
+    pub truncated: bool,
+    pub bytes: usize,
+}
+
+/// Unified diff payload for one pull request, assembled manifest-first per file.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PullRequestDiff {
     pub number: u64,
     pub patch: String,
     pub truncated: bool,
     pub total_bytes: usize,
+    pub total_files: usize,
+    pub loaded_files: usize,
+    pub omitted_files: usize,
+    pub files: Vec<PullRequestDiffFile>,
 }
 
 /// Pure argv builder for `gh pr diff <number> --color=never`.
@@ -2948,31 +2968,421 @@ pub fn pr_diff_leading_args(number: &str) -> [&str; 4] {
     ["pr", "diff", number, "--color=never"]
 }
 
-/// Parses and safely bounds raw `gh pr diff` output on a UTF-8 line boundary.
-pub fn parse_pr_diff(number: u64, raw: &str) -> PullRequestDiff {
-    let total_bytes = raw.len();
-    if total_bytes <= MAX_PR_DIFF_BYTES {
-        return PullRequestDiff {
-            number,
-            patch: raw.to_string(),
-            truncated: false,
-            total_bytes,
-        };
+/// Pure argv builder for `gh pr diff <number> --name-only`.
+pub fn pr_diff_name_only_leading_args(number: &str) -> [&str; 4] {
+    ["pr", "diff", number, "--name-only"]
+}
+
+/// Pure argv builder for local `git diff --raw -z` manifest enumeration.
+pub fn local_pr_diff_raw_args(base: &str, head: &str) -> Vec<String> {
+    vec![
+        "diff".into(),
+        "--raw".into(),
+        "-z".into(),
+        "--no-color".into(),
+        "--src-prefix=a/".into(),
+        "--dst-prefix=b/".into(),
+        "--find-renames".into(),
+        "--end-of-options".into(),
+        base.into(),
+        head.into(),
+    ]
+}
+
+/// Pure argv builder for one local file diff using literal pathspecs (`:(top,literal)`)
+/// and `--end-of-options` so filenames starting with `-` or containing globs cannot
+/// inject git flags.
+pub fn local_pr_file_diff_args(
+    base: &str,
+    head: &str,
+    path: &str,
+    renamed_from: Option<&str>,
+) -> Vec<String> {
+    let mut args = vec![
+        "-c".into(),
+        "core.quotePath=false".into(),
+        "diff".into(),
+        "--no-color".into(),
+        "--src-prefix=a/".into(),
+        "--dst-prefix=b/".into(),
+        "--find-renames".into(),
+        "--end-of-options".into(),
+        base.into(),
+        head.into(),
+        "--".into(),
+        format!(":(top,literal){path}"),
+    ];
+    if let Some(old) = renamed_from {
+        if old != path {
+            args.push(format!(":(top,literal){old}"));
+        }
     }
-    let mut end = MAX_PR_DIFF_BYTES;
+    args
+}
+
+/// Bounds a single file patch on a UTF-8 line boundary at `cap` bytes.
+fn bound_utf8_line(raw: &str, cap: usize) -> (&str, bool) {
+    if raw.len() <= cap {
+        return (raw, false);
+    }
+    let mut end = cap;
     while end > 0 && !raw.is_char_boundary(end) {
         end -= 1;
     }
     let line_cut = raw[..end].rfind('\n').filter(|pos| *pos > 0).unwrap_or(end);
-    PullRequestDiff {
-        number,
-        patch: raw[..line_cut].to_string(),
-        truncated: true,
-        total_bytes,
+    (&raw[..line_cut], true)
+}
+
+/// Parses `git diff --raw -z` output into `(post_path, status, renamed_from)`.
+fn parse_raw_diff_manifest(raw: &[u8]) -> Vec<(String, String, Option<String>)> {
+    let mut out = Vec::new();
+    let mut fields = raw.split(|b| *b == 0);
+    while let Some(meta) = fields.next() {
+        if meta.is_empty() || meta.first() != Some(&b':') {
+            continue;
+        }
+        let status_byte = match meta
+            .split(|b| *b == b' ')
+            .next_back()
+            .and_then(|field| field.first())
+        {
+            Some(&b) => b,
+            None => continue,
+        };
+        let Some(old_bytes) = fields.next() else {
+            break;
+        };
+        let old = String::from_utf8_lossy(old_bytes).into_owned();
+        let (path, renamed_from) = if matches!(status_byte, b'R' | b'C') {
+            let Some(new_bytes) = fields.next() else {
+                break;
+            };
+            let new_path = String::from_utf8_lossy(new_bytes).into_owned();
+            let from = if old != new_path { Some(old) } else { None };
+            (new_path, from)
+        } else {
+            (old, None)
+        };
+        let status = match status_byte {
+            b'A' => "added",
+            b'D' => "deleted",
+            b'R' => "renamed",
+            b'C' => "copied",
+            _ => "modified",
+        }
+        .to_string();
+        if !path.is_empty() {
+            out.push((path, status, renamed_from));
+        }
+    }
+    out
+}
+
+/// Extracts `(path, status, renamed_from)` from one `diff --git` section header.
+fn extract_section_meta(section: &str) -> (String, String, Option<String>) {
+    let mut pre: Option<String> = None;
+    let mut post: Option<String> = None;
+    let mut renamed_from: Option<String> = None;
+    let mut header_fallback: Option<String> = None;
+
+    for line in section.lines() {
+        if line.starts_with("@@ ") {
+            break;
+        }
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            if let Some((_, b_part)) = rest.rsplit_once(" b/") {
+                header_fallback = Some(b_part.trim().to_string());
+            }
+        } else if let Some(rest) = line.strip_prefix("rename from ") {
+            renamed_from = Some(rest.trim().to_string());
+        } else if let Some(rest) = line.strip_prefix("--- ") {
+            let clean = rest.trim_end_matches('\t');
+            if clean != "/dev/null" {
+                pre = Some(clean.strip_prefix("a/").unwrap_or(clean).to_string());
+            }
+        } else if let Some(rest) = line.strip_prefix("+++ ") {
+            let clean = rest.trim_end_matches('\t');
+            if clean != "/dev/null" {
+                post = Some(clean.strip_prefix("b/").unwrap_or(clean).to_string());
+            }
+        }
+    }
+
+    match (pre, post) {
+        (None, Some(p)) => (p, "added".to_string(), None),
+        (Some(p), None) => (p, "deleted".to_string(), None),
+        (Some(a), Some(b)) => {
+            if a != b {
+                (b, "renamed".to_string(), Some(a))
+            } else {
+                (b, "modified".to_string(), renamed_from)
+            }
+        }
+        (None, None) => {
+            let path = header_fallback.unwrap_or_default();
+            let status = if renamed_from.is_some() {
+                "renamed"
+            } else {
+                "modified"
+            };
+            (path, status.to_string(), renamed_from)
+        }
     }
 }
 
-/// Fetches the unified diff for one pull request via `gh pr diff`. Read-only.
+/// Splits unified diff output into individual per-file `diff --git` sections.
+fn split_unified_diff_sections(raw: &str) -> Vec<&str> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let mut starts = Vec::new();
+    if raw.starts_with("diff --git ") {
+        starts.push(0);
+    }
+    let mut offset = 0;
+    while let Some(pos) = raw[offset..].find("\ndiff --git ") {
+        let start = offset + pos + 1;
+        starts.push(start);
+        offset = start + "diff --git ".len();
+    }
+    if starts.is_empty() {
+        return vec![raw];
+    }
+    let mut sections = Vec::with_capacity(starts.len());
+    for (idx, &start) in starts.iter().enumerate() {
+        let end = starts.get(idx + 1).copied().unwrap_or(raw.len());
+        sections.push(&raw[start..end]);
+    }
+    sections
+}
+
+/// Parses and bounds raw unified diff output per file on UTF-8 line boundaries,
+/// preserving trailing files in multi-file pull requests larger than 512 KiB.
+pub fn parse_pr_diff(number: u64, raw: &str) -> PullRequestDiff {
+    parse_pr_diff_with_manifest(number, None, raw)
+}
+
+/// Parses raw unified diff output per file and reconciles against an optional
+/// file manifest (e.g. from `gh pr diff --name-only`) so omitted files are
+/// explicitly counted.
+pub fn parse_pr_diff_with_manifest(
+    number: u64,
+    manifest: Option<&[String]>,
+    raw: &str,
+) -> PullRequestDiff {
+    let total_bytes = raw.len();
+    let sections = split_unified_diff_sections(raw);
+
+    // Single headerless buffer (or empty diff): bound directly at MAX_PR_FILE_DIFF_BYTES.
+    if sections.is_empty() || (sections.len() == 1 && !sections[0].starts_with("diff --git ")) {
+        let (bounded, truncated) = bound_utf8_line(raw, MAX_PR_FILE_DIFF_BYTES);
+        let manifest_files: Vec<PullRequestDiffFile> = match manifest {
+            Some(paths) if !paths.is_empty() => paths
+                .iter()
+                .map(|p| PullRequestDiffFile {
+                    path: p.clone(),
+                    status: "modified".to_string(),
+                    renamed_from: None,
+                    loaded: false,
+                    truncated: false,
+                    bytes: 0,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let omitted_files = manifest_files.len();
+        let total_files = if omitted_files > 0 {
+            omitted_files
+        } else if raw.trim().is_empty() {
+            0
+        } else {
+            1
+        };
+        let loaded_files = if omitted_files > 0 || raw.trim().is_empty() {
+            0
+        } else {
+            1
+        };
+        return PullRequestDiff {
+            number,
+            patch: bounded.to_string(),
+            truncated: truncated || omitted_files > 0,
+            total_bytes,
+            total_files,
+            loaded_files,
+            omitted_files,
+            files: manifest_files,
+        };
+    }
+
+    let mut patch = String::with_capacity(raw.len().min(MAX_PR_FILE_DIFF_BYTES * 4));
+    let mut files = Vec::with_capacity(sections.len());
+    let mut seen_paths = std::collections::HashSet::with_capacity(sections.len());
+    let mut any_truncated = false;
+
+    for section in sections {
+        let (path, status, renamed_from) = extract_section_meta(section);
+        let (bounded, file_truncated) = bound_utf8_line(section, MAX_PR_FILE_DIFF_BYTES);
+        if file_truncated {
+            any_truncated = true;
+        }
+        if !patch.is_empty() && !patch.ends_with('\n') {
+            patch.push('\n');
+        }
+        patch.push_str(bounded);
+        if !path.is_empty() {
+            seen_paths.insert(path.clone());
+        }
+        files.push(PullRequestDiffFile {
+            path,
+            status,
+            renamed_from,
+            loaded: true,
+            truncated: file_truncated,
+            bytes: section.len(),
+        });
+    }
+
+    let loaded_files = files.len();
+    let mut omitted_files = 0usize;
+    if let Some(paths) = manifest {
+        for p in paths {
+            if !p.is_empty() && !seen_paths.contains(p) {
+                omitted_files += 1;
+                any_truncated = true;
+                files.push(PullRequestDiffFile {
+                    path: p.clone(),
+                    status: "modified".to_string(),
+                    renamed_from: None,
+                    loaded: false,
+                    truncated: false,
+                    bytes: 0,
+                });
+            }
+        }
+    }
+    let total_files = loaded_files + omitted_files;
+
+    PullRequestDiff {
+        number,
+        patch,
+        truncated: any_truncated,
+        total_bytes,
+        total_files,
+        loaded_files,
+        omitted_files,
+        files,
+    }
+}
+
+/// Attempts to load a pull request diff strictly locally from fetched PR refs
+/// (`refs/pull/<n>/head` or `refs/remotes/<remote>/pull/<n>/head`), enumerating
+/// the manifest via `git diff --raw -z` first and loading each file under
+/// [`MAX_PR_FILE_DIFF_BYTES`].
+fn fetch_local_pull_request_diff(repo: &Path, number: u64) -> Option<PullRequestDiff> {
+    let candidates = [
+        format!("refs/pull/{number}/head"),
+        format!("refs/remotes/origin/pull/{number}/head"),
+        format!("refs/remotes/upstream/pull/{number}/head"),
+    ];
+    let head_oid = candidates.iter().find_map(|ref_name| {
+        let spec = format!("{ref_name}^{{commit}}");
+        git_text(
+            repo,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "--end-of-options",
+                &spec,
+            ],
+        )
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    })?;
+
+    let base_candidates = ["refs/remotes/origin/HEAD", "HEAD"];
+    let base_oid = base_candidates.iter().find_map(|base_ref| {
+        git_text(
+            repo,
+            &["merge-base", "--end-of-options", base_ref, &head_oid],
+        )
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    })?;
+
+    let raw_args = local_pr_diff_raw_args(&base_oid, &head_oid);
+    let raw_refs: Vec<&str> = raw_args.iter().map(String::as_str).collect();
+    let (raw_bytes, raw_incomplete) = git_bytes_capped(repo, &raw_refs, 4 * 1024 * 1024).ok()?;
+    let manifest = parse_raw_diff_manifest(&raw_bytes);
+
+    let mut patch = String::new();
+    let mut files = Vec::with_capacity(manifest.len());
+    let mut total_bytes = 0usize;
+    let mut loaded_files = 0usize;
+    let mut omitted_files = 0usize;
+    let mut any_truncated = raw_incomplete.is_some();
+
+    for (path, status, renamed_from) in manifest {
+        let file_args =
+            local_pr_file_diff_args(&base_oid, &head_oid, &path, renamed_from.as_deref());
+        let file_refs: Vec<&str> = file_args.iter().map(String::as_str).collect();
+        match git_text_capped(repo, &file_refs, MAX_PR_FILE_DIFF_BYTES + 1) {
+            Ok((file_patch, incomplete)) => {
+                let raw_len = file_patch.len();
+                let (bounded, line_truncated) =
+                    bound_utf8_line(&file_patch, MAX_PR_FILE_DIFF_BYTES);
+                let file_truncated = incomplete.is_some() || line_truncated;
+                if file_truncated {
+                    any_truncated = true;
+                }
+                if !patch.is_empty() && !patch.ends_with('\n') && !bounded.is_empty() {
+                    patch.push('\n');
+                }
+                patch.push_str(bounded);
+                total_bytes += raw_len;
+                loaded_files += 1;
+                files.push(PullRequestDiffFile {
+                    path,
+                    status,
+                    renamed_from,
+                    loaded: true,
+                    truncated: file_truncated,
+                    bytes: raw_len,
+                });
+            }
+            Err(_) => {
+                omitted_files += 1;
+                any_truncated = true;
+                files.push(PullRequestDiffFile {
+                    path,
+                    status,
+                    renamed_from,
+                    loaded: false,
+                    truncated: false,
+                    bytes: 0,
+                });
+            }
+        }
+    }
+
+    Some(PullRequestDiff {
+        number,
+        patch,
+        truncated: any_truncated,
+        total_bytes,
+        total_files: loaded_files + omitted_files,
+        loaded_files,
+        omitted_files,
+        files,
+    })
+}
+
+/// Fetches the unified diff for one pull request, preferring local fetched PR
+/// refs (`git diff --raw -z` + per-file literal pathspec diffs) and falling back
+/// to `gh pr diff --name-only` + `gh pr diff`. Read-only.
 pub fn fetch_pull_request_diff(
     repo_path: &str,
     number: u64,
@@ -2981,12 +3391,30 @@ pub fn fetch_pull_request_diff(
         return Err("Invalid pull request number".into());
     }
     let repo = validate_repo(repo_path)?;
+    if let Some(local) = fetch_local_pull_request_diff(&repo, number) {
+        return Ok(local);
+    }
     if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
         return Err(reason.into());
     }
     let remote = discover_github_remote(repo_path)?
         .ok_or_else(|| "No GitHub remote configured".to_string())?;
     let num_str = number.to_string();
+    let manifest: Option<Vec<String>> = run_gh(
+        &remote,
+        &pr_diff_name_only_leading_args(&num_str),
+        Duration::from_secs(30),
+        Some(&repo),
+    )
+    .ok()
+    .map(|bytes| {
+        String::from_utf8_lossy(&bytes)
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(ToOwned::to_owned)
+            .collect()
+    });
     let stdout = run_gh(
         &remote,
         &pr_diff_leading_args(&num_str),
@@ -2994,7 +3422,11 @@ pub fn fetch_pull_request_diff(
         Some(&repo),
     )?;
     let patch = String::from_utf8_lossy(&stdout);
-    Ok(parse_pr_diff(number, &patch))
+    Ok(parse_pr_diff_with_manifest(
+        number,
+        manifest.as_deref(),
+        &patch,
+    ))
 }
 
 /// What a review says.
@@ -6430,5 +6862,156 @@ mod non_ascii_tail_tests {
         assert_eq!(capped.total_bytes, huge.len());
         assert!(capped.patch.len() <= MAX_PR_DIFF_BYTES);
         assert!(capped.patch.ends_with('é'));
+    }
+
+    #[test]
+    fn parse_pr_diff_loads_all_files_in_two_mib_multi_file_pr() {
+        // 10 files x ~210 KiB = ~2.1 MiB total (>4x the legacy 512 KiB single-buffer cap).
+        let mut raw = String::new();
+        let line = format!("+{}\n", "a".repeat(200));
+        for idx in 0..10 {
+            raw.push_str(&format!(
+                "diff --git a/src/file_{idx:02}.rs b/src/file_{idx:02}.rs\n\
+                 index 1111111..2222222 100644\n\
+                 --- a/src/file_{idx:02}.rs\n\
+                 +++ b/src/file_{idx:02}.rs\n\
+                 @@ -1,1 +1,1050 @@\n"
+            ));
+            for _ in 0..1050 {
+                raw.push_str(&line);
+            }
+        }
+        assert!(
+            raw.len() > 2 * 1024 * 1024,
+            "fixture must exceed 2 MiB, got {}",
+            raw.len()
+        );
+
+        let parsed = parse_pr_diff(101, &raw);
+        assert!(!parsed.truncated, "no individual file exceeded 512 KiB");
+        assert_eq!(parsed.total_files, 10);
+        assert_eq!(parsed.loaded_files, 10);
+        assert_eq!(parsed.omitted_files, 0);
+        assert_eq!(parsed.files.len(), 10);
+        assert!(parsed.files.iter().all(|f| f.loaded && !f.truncated));
+        assert!(parsed
+            .patch
+            .contains("diff --git a/src/file_09.rs b/src/file_09.rs"));
+    }
+
+    #[test]
+    fn parse_pr_diff_bounds_oversized_file_without_dropping_trailing_files() {
+        let mut raw = String::from(
+            "diff --git a/src/huge.rs b/src/huge.rs\n\
+             --- a/src/huge.rs\n\
+             +++ b/src/huge.rs\n\
+             @@ -1,1 +1,2000 @@\n",
+        );
+        let chunk = format!("+{}\n", "é".repeat(500));
+        while raw.len() <= MAX_PR_FILE_DIFF_BYTES + 2048 {
+            raw.push_str(&chunk);
+        }
+        let trailing = "diff --git a/src/tail.rs b/src/tail.rs\n\
+                        --- a/src/tail.rs\n\
+                        +++ b/src/tail.rs\n\
+                        @@ -1,1 +1,2 @@\n\
+                        +pub fn trailing() {}\n";
+        raw.push_str(trailing);
+
+        let parsed = parse_pr_diff(102, &raw);
+        assert!(parsed.truncated);
+        assert_eq!(parsed.total_files, 2);
+        assert_eq!(parsed.loaded_files, 2);
+        assert_eq!(parsed.omitted_files, 0);
+        assert!(parsed.files[0].truncated);
+        assert_eq!(parsed.files[0].path, "src/huge.rs");
+        assert!(!parsed.files[1].truncated);
+        assert_eq!(parsed.files[1].path, "src/tail.rs");
+        assert!(parsed.patch.contains("pub fn trailing() {}"));
+    }
+
+    #[test]
+    fn parse_pr_diff_with_manifest_counts_omitted_files() {
+        let raw =
+            "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n+ok\n";
+        let manifest = vec!["src/a.rs".to_string(), "src/missing.rs".to_string()];
+        let parsed = parse_pr_diff_with_manifest(103, Some(&manifest), raw);
+        assert!(parsed.truncated);
+        assert_eq!(parsed.total_files, 2);
+        assert_eq!(parsed.loaded_files, 1);
+        assert_eq!(parsed.omitted_files, 1);
+        assert_eq!(parsed.files[1].path, "src/missing.rs");
+        assert!(!parsed.files[1].loaded);
+    }
+
+    #[test]
+    fn local_pr_diff_args_use_end_of_options_and_literal_pathspecs() {
+        assert_eq!(
+            pr_diff_name_only_leading_args("42"),
+            ["pr", "diff", "42", "--name-only"]
+        );
+        let args =
+            local_pr_file_diff_args("abc123", "def456", "--ext-diff.rs", Some("glob_[a]*.rs"));
+        assert!(args.contains(&"--end-of-options".to_string()));
+        assert!(args.contains(&"--".to_string()));
+        assert!(args.contains(&":(top,literal)--ext-diff.rs".to_string()));
+        assert!(args.contains(&":(top,literal)glob_[a]*.rs".to_string()));
+
+        let raw = b":100644 100644 1111111 2222222 M\0src/a.rs\0:100644 100644 1111111 2222222 R100\0old.rs\0new.rs\0";
+        let parsed = parse_raw_diff_manifest(raw);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(
+            parsed[0],
+            ("src/a.rs".to_string(), "modified".to_string(), None)
+        );
+        assert_eq!(
+            parsed[1],
+            (
+                "new.rs".to_string(),
+                "renamed".to_string(),
+                Some("old.rs".to_string())
+            )
+        );
+    }
+
+    #[test]
+    fn fetch_local_pull_request_diff_streams_multi_file_pr_from_local_ref() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let run = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run(&["init", "-b", "main"]);
+        std::fs::write(repo.join("README.md"), "base\n").unwrap();
+        run(&["add", "README.md"]);
+        run(&["commit", "-m", "base"]);
+
+        run(&["checkout", "-b", "pr-branch"]);
+        let payload = format!("{}\n", "x".repeat(200)).repeat(1600); // ~320 KiB per file
+        for idx in 0..3 {
+            std::fs::write(repo.join(format!("file_{idx}.txt")), &payload).unwrap();
+        }
+        run(&["add", "."]);
+        run(&["commit", "-m", "pr changes"]);
+        run(&["update-ref", "refs/pull/42/head", "HEAD"]);
+        run(&["checkout", "main"]);
+
+        let diff = fetch_local_pull_request_diff(repo, 42).expect("local PR diff should resolve");
+        assert_eq!(diff.number, 42);
+        assert!(!diff.truncated);
+        assert_eq!(diff.total_files, 3);
+        assert_eq!(diff.loaded_files, 3);
+        assert_eq!(diff.omitted_files, 0);
+        assert!(diff.total_bytes > MAX_PR_DIFF_BYTES);
+        assert!(diff.patch.contains("file_2.txt"));
     }
 }

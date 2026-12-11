@@ -83,5 +83,9 @@ describe("PullRequestDetail & UnifiedPatchView inline review comments", () => {
     expect(prSource).toContain('data-testid="pr-send-review-comments"');
     expect(prSource).toContain('data-testid="pr-send-review-comments-mavi"');
     expect(prSource).toContain("Send {prComments.length} review comment");
+    expect(prSource).toContain('data-testid="pr-diff-file-coverage"');
+    expect(prSource).toContain("diff.loaded_files");
+    expect(prSource).toContain("diff.total_files");
+    expect(prSource).toContain("diff.omitted_files");
   });
 });

@@ -71,13 +71,15 @@ pub mod suspects;
 
 pub use blame::{BlameLine, BlameRefusal, FileBlame};
 pub use blast::{
-    blast, AffectedTestFile, BlastReport, ImpactedFile, ImpactedModule, ImpactedSymbol, Owner,
-    SeedSymbol, TestSignal, UnattributedChange, UnattributedReason, DEFAULT_BLAST_DEPTH,
+    blast, blast_commit, AffectedTestFile, BlastReport, ImpactedFile, ImpactedModule,
+    ImpactedSymbol, Owner, SeedSymbol, TestSignal, UnattributedChange, UnattributedReason,
+    DEFAULT_BLAST_DEPTH,
 };
 pub use blob::BlobReader;
 pub use budget::{Budget, Exhausted};
 pub use change::{
-    ChangeRefusal, ChangeSet, ChangeStatus, ChangedRange, FileChange, WHOLE_FILE_END_LINE,
+    changes_for_commit, ChangeCoverage, ChangeRefusal, ChangeSet, ChangeStatus, ChangedRange,
+    FileChange, MergeParentBasis, WHOLE_FILE_END_LINE,
 };
 pub use join::{attribute, Attribution, SymbolBlame};
 pub use rank::{rank, EvidenceClass, RankInputs, Suspect, TouchedSymbol};

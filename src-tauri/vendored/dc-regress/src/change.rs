@@ -41,7 +41,19 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::history::{commit_oid, run_git, HistoryRefusal, LOG_OUTPUT_CAP};
+use crate::budget::Budget;
+use crate::history::{
+    commit_oid, run_git, run_git_with_deadline, HistoryRefusal, HISTORY_DEADLINE, LOG_OUTPUT_CAP,
+};
+
+/// Default number of files requested per `git diff --unified=0` batch.
+///
+/// Batches larger than [`DIFF_OUTPUT_CAP`] bisect deterministically down to a
+/// single file so multi-file diffs never fail with [`ChangeRefusal::DiffTooLarge`].
+const DIFF_BATCH_SIZE: usize = 64;
+
+/// Empty tree object id used when diffing a root commit with no parents.
+const EMPTY_TREE_OID: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 /// Bytes of `git diff --unified=0` output kept.
 ///
@@ -211,13 +223,46 @@ pub struct FileChange {
     pub ranges: Vec<ChangedRange>,
 }
 
-/// Everything a change touched.
+/// File-level coverage of a [`ChangeSet`].
+///
+/// Reports how many files in the diff were analyzed versus skipped (for example
+/// because a single file's patch exceeded [`DIFF_OUTPUT_CAP`] or the shared
+/// analysis [`Budget`] ran out).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ChangeCoverage {
+    pub total_files: usize,
+    pub analyzed_files: usize,
+    pub skipped_files: usize,
+}
+
+/// Explicit parent basis selected when analyzing a merge commit.
+///
+/// Carried on [`ChangeSet`] and [`crate::BlastReport`] whenever a caller opts
+/// into diffing a merge commit against one of its parents, so the choice is
+/// always visible in the output and ambiguity is never hidden.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeParentBasis {
+    pub commit: String,
+    /// One-based parent index (e.g. `1` for first parent `^1`).
+    pub parent_index: usize,
+    pub parent_oid: String,
+    pub total_parents: usize,
+}
+
+/// Everything a change touched.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChangeSet {
     pub files: Vec<FileChange>,
-    /// True when [`MAX_CHANGED_FILES`] trimmed the list, so `files` is a
-    /// prefix rather than the whole change.
+    /// True when any changed files were skipped or omitted, so `files` does not
+    /// represent a complete analysis of the whole change.
     pub capped: bool,
+    /// File-level coverage counts across the change.
+    #[serde(default)]
+    pub coverage: ChangeCoverage,
+    /// Explicit parent basis when a merge commit was analyzed with a caller-supplied
+    /// parent index.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_parent_basis: Option<MergeParentBasis>,
 }
 
 impl ChangeSet {
@@ -259,6 +304,12 @@ impl ChangeSet {
                 }],
             }],
             capped: false,
+            coverage: ChangeCoverage {
+                total_files: 1,
+                analyzed_files: 1,
+                skipped_files: 0,
+            },
+            merge_parent_basis: None,
         }
     }
 }
@@ -311,6 +362,34 @@ pub fn parse_location(at: &str) -> Result<(String, u32, u32), String> {
     Ok((path.to_string(), start, end))
 }
 
+/// Resolves `commit` to its full object id and parent object ids in order.
+fn parents_of(
+    program: &std::ffi::OsStr,
+    repo: &Path,
+    commit: &str,
+) -> Result<(String, Vec<String>), HistoryRefusal> {
+    let commit = commit_oid(program, repo, commit)?;
+    let captured = run_git(
+        program,
+        repo,
+        &[
+            "rev-list",
+            "--parents",
+            "--max-count=1",
+            "--end-of-options",
+            &commit,
+        ],
+        "git rev-list --parents",
+        8 * 1024,
+    )?;
+    // `<commit> <parent>...` — the first field is the commit itself.
+    let stdout = captured.stdout_lossy();
+    let mut fields = stdout.split_whitespace().map(String::from);
+    let resolved = fields.next().unwrap_or(commit);
+    let parents: Vec<String> = fields.collect();
+    Ok((resolved, parents))
+}
+
 /// How many parents `commit` has.
 ///
 /// Read before any diff, because the two ways git answers "what did this merge
@@ -320,20 +399,86 @@ pub fn parent_count(
     repo: &Path,
     commit: &str,
 ) -> Result<usize, HistoryRefusal> {
-    let commit = commit_oid(program, repo, commit)?;
-    let captured = run_git(
-        program,
+    let (_, parents) = parents_of(program, repo, commit)?;
+    Ok(parents.len())
+}
+
+/// The lines `commit` changed.
+///
+/// Merge commits (commits with more than one parent) are refused by default with
+/// [`ChangeRefusal::MergeCommit`]. Callers that want to analyze a merge commit
+/// against a specific parent may supply an explicit 1-based `parent_index`
+/// (e.g. `Some(1)` for the first parent), in which case the returned
+/// [`ChangeSet`] is tagged with [`MergeParentBasis`].
+pub fn changes_for_commit(
+    repo: &Path,
+    commit: &str,
+    parent_index: Option<usize>,
+) -> Result<ChangeSet, ChangeRefusal> {
+    changes_for_commit_with_program(
+        std::ffi::OsStr::new("git"),
         repo,
-        &["rev-list", "--parents", "--max-count=1", &commit],
-        "git rev-list --parents",
-        8 * 1024,
-    )?;
-    // `<commit> <parent>...` — the first field is the commit itself.
-    Ok(captured
-        .stdout_lossy()
-        .split_whitespace()
-        .count()
-        .saturating_sub(1))
+        commit,
+        parent_index,
+        &Budget::default(),
+    )
+}
+
+/// [`changes_for_commit`] with an explicit git program and shared [`Budget`].
+#[doc(hidden)]
+pub fn changes_for_commit_with_program(
+    program: &std::ffi::OsStr,
+    repo: &Path,
+    commit: &str,
+    parent_index: Option<usize>,
+    budget: &Budget,
+) -> Result<ChangeSet, ChangeRefusal> {
+    let git_refusal = |refusal: HistoryRefusal| ChangeRefusal::Git {
+        reason: refusal.describe(),
+    };
+    let (oid, parents) = parents_of(program, repo, commit).map_err(git_refusal)?;
+    if parents.len() > 1 {
+        let Some(idx) = parent_index else {
+            return Err(ChangeRefusal::MergeCommit {
+                commit: oid,
+                parents: parents.len(),
+            });
+        };
+        if idx == 0 || idx > parents.len() {
+            return Err(ChangeRefusal::Git {
+                reason: format!(
+                    "parent index {idx} is out of range for merge commit {oid} with {} parent(s)",
+                    parents.len()
+                ),
+            });
+        }
+        let parent_oid = parents[idx - 1].clone();
+        let mut set = changes_between_bounded(program, repo, &parent_oid, &oid, budget)?;
+        set.merge_parent_basis = Some(MergeParentBasis {
+            commit: oid,
+            parent_index: idx,
+            parent_oid,
+            total_parents: parents.len(),
+        });
+        return Ok(set);
+    }
+
+    if let Some(idx) = parent_index {
+        if idx == 0 || (!parents.is_empty() && idx > parents.len()) {
+            return Err(ChangeRefusal::Git {
+                reason: format!(
+                    "parent index {idx} is out of range for commit {oid} with {} parent(s)",
+                    parents.len()
+                ),
+            });
+        }
+    }
+
+    let base = parents
+        .first()
+        .map(String::as_str)
+        .unwrap_or(EMPTY_TREE_OID);
+    changes_between_bounded(program, repo, base, &oid, budget)
 }
 
 /// The lines `since..until` changed, as post-image ranges.
@@ -365,38 +510,270 @@ pub fn changes_between_with_program(
     since: &str,
     until: &str,
 ) -> Result<ChangeSet, ChangeRefusal> {
+    changes_between_bounded(program, repo, since, until, &Budget::default())
+}
+
+/// [`changes_between_with_program`] under a shared [`Budget`].
+///
+/// Enumerates all changed paths via `git diff --raw -z` first, then streams
+/// `git diff --unified=0` in deterministic path batches that each fit within
+/// [`DIFF_OUTPUT_CAP`]. Every path passed to git uses literal pathspecs
+/// (`:(top,literal)`) after `--end-of-options` and `--`.
+#[doc(hidden)]
+pub fn changes_between_bounded(
+    program: &std::ffi::OsStr,
+    repo: &Path,
+    since: &str,
+    until: &str,
+    budget: &Budget,
+) -> Result<ChangeSet, ChangeRefusal> {
     let git_refusal = |refusal: HistoryRefusal| ChangeRefusal::Git {
         reason: refusal.describe(),
     };
     let since = commit_oid(program, repo, since).map_err(git_refusal)?;
     let until = commit_oid(program, repo, until).map_err(git_refusal)?;
-    // The command is refused in one place, and the wording that helps least —
-    // a byte count for a release-sized range — is replaced by the remedy. The
-    // cap is deliberate: a prefix of a diff is a change set missing exactly
-    // the files it did not reach. Widening it is not the remedy either: past
-    // [`crate::blast::MAX_SEED_SYMBOLS`] the walk is already running from a
-    // trimmed seed set, so a larger range buys a *less* precise answer.
-    let read = |args: &[&str], what: &str| {
-        run_git(program, repo, args, what, DIFF_OUTPUT_CAP).map_err(|refusal| match refusal {
-            HistoryRefusal::OutputCapped { cap, .. } => ChangeRefusal::DiffTooLarge { cap },
-            other => ChangeRefusal::Git {
-                reason: other.describe(),
+    if let Err(stop) = budget.check() {
+        return Err(ChangeRefusal::Git {
+            reason: stop.describe(),
+        });
+    }
+
+    let read_raw = |args: &[&str], what: &str| {
+        let deadline = HISTORY_DEADLINE.min(budget.remaining());
+        run_git_with_deadline(program, repo, args, what, DIFF_OUTPUT_CAP, deadline).map_err(
+            |refusal| match refusal {
+                HistoryRefusal::OutputCapped { cap, .. } => ChangeRefusal::DiffTooLarge { cap },
+                other => ChangeRefusal::Git {
+                    reason: other.describe(),
+                },
             },
-        })
+        )
     };
-    // Two reads of the same diff. The names come from `--raw -z`, which
-    // states each path as the bytes it is and never quotes one; the ranges
-    // come from the patch, whose headers quote any name with a control
-    // character and are not read for names at all.
+
+    // Step 1: Enumerate all changed paths via `--raw -z` first.
     let mut raw_args = vec!["diff", "--raw", "-z"];
     raw_args.extend(DIFF_SHAPE);
-    raw_args.extend([since.as_str(), until.as_str()]);
-    let raw = read(&raw_args, "git diff --raw")?;
-    let mut patch_args = vec!["-c", "core.quotePath=false", "diff", "--unified=0"];
+    raw_args.extend(["--end-of-options", since.as_str(), until.as_str()]);
+    let raw = read_raw(&raw_args, "git diff --raw")?;
+    let entries = parse_raw(&raw.stdout)?;
+    if entries.is_empty() {
+        return Ok(finish_with_coverage(Vec::new(), 0, 0, None));
+    }
+
+    // Fast path for small diffs: try a single patch read first. If it exceeds
+    // DIFF_OUTPUT_CAP, fall through to deterministic batched streaming.
+    if entries.len() <= DIFF_BATCH_SIZE {
+        let mut patch_args = vec!["-c", "core.quotePath=false", "diff", "--unified=0"];
+        patch_args.extend(DIFF_SHAPE);
+        patch_args.extend(["--end-of-options", since.as_str(), until.as_str()]);
+        let deadline = HISTORY_DEADLINE.min(budget.remaining());
+        match run_git_with_deadline(
+            program,
+            repo,
+            &patch_args,
+            "git diff",
+            DIFF_OUTPUT_CAP,
+            deadline,
+        ) {
+            Ok(patch) => return parse_changes(&raw.stdout, &patch.stdout_lossy()),
+            Err(HistoryRefusal::OutputCapped { .. }) => {
+                // Fall through to deterministic path-batched streaming below.
+            }
+            Err(other) => {
+                return Err(ChangeRefusal::Git {
+                    reason: other.describe(),
+                });
+            }
+        }
+    }
+
+    // Step 2: Stream `git diff --unified=0` in deterministic path batches.
+    let total_files = entries.len();
+    let mut files: Vec<FileChange> = Vec::with_capacity(total_files);
+    let mut skipped_files: usize = 0;
+
+    // Separate non-UTF-8 paths (which cannot be passed as UTF-8 pathspecs and
+    // are always recorded as Unreadable) while preserving deterministic order.
+    let mut utf8_entries: Vec<&RawEntry> = Vec::with_capacity(total_files);
+    for entry in &entries {
+        let post = entry.new.as_ref().unwrap_or(&entry.old);
+        if std::str::from_utf8(post).is_err()
+            || std::str::from_utf8(&entry.old).is_err()
+            || entry
+                .new
+                .as_ref()
+                .is_some_and(|n| std::str::from_utf8(n).is_err())
+        {
+            files.push(unreadable_non_utf8(post));
+        } else {
+            utf8_entries.push(entry);
+        }
+    }
+
+    for chunk in utf8_entries.chunks(DIFF_BATCH_SIZE) {
+        if let Err(stop) = budget.check() {
+            // Budget exhausted mid-stream: record remaining entries as skipped
+            // so coverage is exact and BlastReport stays fail-closed.
+            for entry in chunk {
+                files.push(unreadable_entry(entry, stop.describe()));
+                skipped_files += 1;
+            }
+            continue;
+        }
+        collect_patch_batch(
+            program,
+            repo,
+            &since,
+            &until,
+            chunk,
+            budget,
+            &mut files,
+            &mut skipped_files,
+        )?;
+    }
+
+    Ok(finish_with_coverage(
+        files,
+        total_files,
+        skipped_files,
+        None,
+    ))
+}
+
+fn unreadable_non_utf8(post: &[u8]) -> FileChange {
+    FileChange {
+        path: String::from_utf8_lossy(post).into_owned(),
+        renamed_from: None,
+        status: ChangeStatus::Unreadable {
+            reason: "the path is not valid UTF-8, so it cannot name an indexed file".to_string(),
+        },
+        ranges: Vec::new(),
+    }
+}
+
+fn unreadable_entry(entry: &RawEntry, reason: String) -> FileChange {
+    let post = entry.new.as_ref().unwrap_or(&entry.old);
+    let path = String::from_utf8_lossy(post).into_owned();
+    let renamed_from = entry
+        .new
+        .as_ref()
+        .map(|_| String::from_utf8_lossy(&entry.old).into_owned())
+        .filter(|old| *old != path);
+    FileChange {
+        path,
+        renamed_from,
+        status: ChangeStatus::Unreadable { reason },
+        ranges: Vec::new(),
+    }
+}
+
+/// Streams `git diff --unified=0` for one deterministic slice of UTF-8 raw
+/// entries, bisecting automatically whenever a batch exceeds [`DIFF_OUTPUT_CAP`].
+#[allow(clippy::too_many_arguments)]
+fn collect_patch_batch(
+    program: &std::ffi::OsStr,
+    repo: &Path,
+    since: &str,
+    until: &str,
+    batch: &[&RawEntry],
+    budget: &Budget,
+    out: &mut Vec<FileChange>,
+    skipped_files: &mut usize,
+) -> Result<(), ChangeRefusal> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    if let Err(stop) = budget.check() {
+        for entry in batch {
+            out.push(unreadable_entry(entry, stop.describe()));
+            *skipped_files += 1;
+        }
+        return Ok(());
+    }
+
+    let mut pathspecs: Vec<&str> = Vec::with_capacity(batch.len() * 2);
+    for entry in batch {
+        if let Ok(old) = std::str::from_utf8(&entry.old) {
+            pathspecs.push(old);
+        }
+        if let Some(new_bytes) = &entry.new {
+            if let Ok(new_path) = std::str::from_utf8(new_bytes) {
+                if new_bytes != &entry.old {
+                    pathspecs.push(new_path);
+                }
+            }
+        }
+    }
+
+    let mut patch_args: Vec<&str> = Vec::with_capacity(12 + pathspecs.len());
+    patch_args.extend(["-c", "core.quotePath=false", "diff", "--unified=0"]);
     patch_args.extend(DIFF_SHAPE);
-    patch_args.extend([since.as_str(), until.as_str()]);
-    let patch = read(&patch_args, "git diff")?;
-    parse_changes(&raw.stdout, &patch.stdout_lossy())
+    patch_args.extend(["--end-of-options", since, until, "--"]);
+    patch_args.extend(pathspecs);
+
+    let deadline = HISTORY_DEADLINE.min(budget.remaining());
+    match run_git_with_deadline(
+        program,
+        repo,
+        &patch_args,
+        "git diff",
+        DIFF_OUTPUT_CAP,
+        deadline,
+    ) {
+        Ok(patch) => {
+            let parsed = parse_entries_with_patch(batch, &patch.stdout_lossy())?;
+            out.extend(parsed);
+            Ok(())
+        }
+        Err(HistoryRefusal::OutputCapped { cap, .. }) => {
+            if batch.len() > 1 {
+                let mid = batch.len() / 2;
+                collect_patch_batch(
+                    program,
+                    repo,
+                    since,
+                    until,
+                    &batch[..mid],
+                    budget,
+                    out,
+                    skipped_files,
+                )?;
+                collect_patch_batch(
+                    program,
+                    repo,
+                    since,
+                    until,
+                    &batch[mid..],
+                    budget,
+                    out,
+                    skipped_files,
+                )
+            } else {
+                // Single file exceeded DIFF_OUTPUT_CAP: record it as unreadable
+                // and increment skipped_files so the caller stays fail-closed
+                // while still analyzing all other files in the change.
+                out.push(unreadable_entry(
+                    batch[0],
+                    format!("diff for this file exceeded {cap} bytes"),
+                ));
+                *skipped_files += 1;
+                Ok(())
+            }
+        }
+        Err(HistoryRefusal::Deadline { what }) => {
+            for entry in batch {
+                out.push(unreadable_entry(
+                    entry,
+                    format!("{what} exceeded the remaining budget"),
+                ));
+                *skipped_files += 1;
+            }
+            Ok(())
+        }
+        Err(other) => Err(ChangeRefusal::Git {
+            reason: other.describe(),
+        }),
+    }
 }
 
 /// One name from a patch header: the path it states, `None` for `/dev/null`,
@@ -545,13 +922,32 @@ fn file_change(
 /// A file may appear once per `diff --git` block; ranges inside one arrive in
 /// ascending order from git. Merging touching or overlapping ranges keeps the
 /// later line-count arithmetic a plain sum.
-fn finish(mut files: Vec<FileChange>) -> ChangeSet {
+fn finish(files: Vec<FileChange>) -> ChangeSet {
+    let total_files = files.len();
+    finish_with_coverage(files, total_files, 0, None)
+}
+
+fn finish_with_coverage(
+    mut files: Vec<FileChange>,
+    total_files: usize,
+    skipped_files: usize,
+    merge_parent_basis: Option<MergeParentBasis>,
+) -> ChangeSet {
     for file in &mut files {
         file.ranges = merge_ranges(std::mem::take(&mut file.ranges));
     }
-    let capped = files.len() > MAX_CHANGED_FILES;
-    files.truncate(MAX_CHANGED_FILES);
-    ChangeSet { files, capped }
+    let analyzed_files = total_files.saturating_sub(skipped_files);
+    let capped = skipped_files > 0;
+    ChangeSet {
+        files,
+        capped,
+        coverage: ChangeCoverage {
+            total_files,
+            analyzed_files,
+            skipped_files,
+        },
+        merge_parent_basis,
+    }
 }
 
 /// One entry of `git diff --raw -z`.
@@ -619,6 +1015,15 @@ fn parse_raw(raw: &[u8]) -> Result<Vec<RawEntry>, ChangeRefusal> {
 /// because ranges attached to the wrong name are worse than none.
 pub fn parse_changes(raw: &[u8], patch: &str) -> Result<ChangeSet, ChangeRefusal> {
     let entries = parse_raw(raw)?;
+    let refs: Vec<&RawEntry> = entries.iter().collect();
+    let files = parse_entries_with_patch(&refs, patch)?;
+    Ok(finish(files))
+}
+
+fn parse_entries_with_patch(
+    entries: &[&RawEntry],
+    patch: &str,
+) -> Result<Vec<FileChange>, ChangeRefusal> {
     let blocks = scan_blocks(patch)?;
     let lost = |why: String| ChangeRefusal::Git {
         reason: format!("the raw and patch forms of the diff do not line up: {why}"),
@@ -662,15 +1067,7 @@ pub fn parse_changes(raw: &[u8], patch: &str) -> Result<ChangeSet, ChangeRefusal
         let path = match String::from_utf8(post.clone()) {
             Ok(path) => path,
             Err(_) => {
-                files.push(FileChange {
-                    path: String::from_utf8_lossy(post).into_owned(),
-                    renamed_from: None,
-                    status: ChangeStatus::Unreadable {
-                        reason: "the path is not valid UTF-8, so it cannot name an indexed file"
-                            .to_string(),
-                    },
-                    ranges: Vec::new(),
-                });
+                files.push(unreadable_non_utf8(post));
                 continue;
             }
         };
@@ -684,7 +1081,7 @@ pub fn parse_changes(raw: &[u8], patch: &str) -> Result<ChangeSet, ChangeRefusal
         };
         files.push(file_change(path, renamed_from, status, block));
     }
-    Ok(finish(files))
+    Ok(files)
 }
 
 /// A name from a `---`/`+++` line: the path, `None` for `/dev/null`, or the
@@ -1341,6 +1738,12 @@ mod tests {
                 ],
             }],
             capped: false,
+            coverage: ChangeCoverage {
+                total_files: 1,
+                analyzed_files: 1,
+                skipped_files: 0,
+            },
+            merge_parent_basis: None,
         };
         assert_eq!(set.touched_lines(), 4);
     }

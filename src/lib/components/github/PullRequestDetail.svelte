@@ -363,6 +363,14 @@
             </button>
           </div>
         {/if}
+        {#if diff.total_files > 0}
+          <div class="flex flex-wrap items-center gap-2 text-meta text-textMuted font-mono" data-testid="pr-diff-file-coverage">
+            <span>{diff.loaded_files} of {diff.total_files} files loaded</span>
+            {#if diff.omitted_files > 0}
+              <span class="text-warn">{diff.omitted_files} omitted</span>
+            {/if}
+          </div>
+        {/if}
         <UnifiedPatchView
           patch={diff.patch}
           truncated={diff.truncated}

@@ -227,12 +227,26 @@ export interface PullRequestDetail {
   ci_status: string;
 }
 
-/** Mirrors `PullRequestDiff` in src-tauri/src/github/mod.rs (`gh pr diff`). */
+/** Mirrors `PullRequestDiffFile` in src-tauri/src/github/mod.rs. */
+export interface PullRequestDiffFile {
+  path: string;
+  status: string;
+  renamed_from?: string | null;
+  loaded: boolean;
+  truncated: boolean;
+  bytes: number;
+}
+
+/** Mirrors `PullRequestDiff` in src-tauri/src/github/mod.rs (`git diff --raw -z` / `gh pr diff`). */
 export interface PullRequestDiff {
   number: number;
   patch: string;
   truncated: boolean;
   total_bytes: number;
+  total_files: number;
+  loaded_files: number;
+  omitted_files: number;
+  files: PullRequestDiffFile[];
 }
 
 export type PrReviewVerdict = "approve" | "request_changes" | "comment";

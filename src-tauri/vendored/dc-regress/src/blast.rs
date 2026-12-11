@@ -40,8 +40,8 @@ use serde::{Deserialize, Serialize};
 use crate::blob::BlobReader;
 use crate::budget::Budget;
 use crate::change::{
-    changes_between_with_program, ChangeSet, ChangeStatus, ChangedRange, FileChange,
-    WHOLE_FILE_END_LINE,
+    changes_between_bounded, changes_for_commit_with_program, ChangeCoverage, ChangeSet,
+    ChangeStatus, ChangedRange, FileChange, MergeParentBasis, WHOLE_FILE_END_LINE,
 };
 use crate::history;
 use crate::{BlobIdentity, CodeGraph, ConeEntry, GraphSymbol, Unavailable};
@@ -287,6 +287,13 @@ pub struct BlastReport {
     pub unavailable: Vec<Unavailable>,
     /// False whenever anything at all could not be done.
     pub complete: bool,
+    /// File-level coverage counts for the analyzed change.
+    #[serde(default)]
+    pub coverage: ChangeCoverage,
+    /// Explicit parent basis when a merge commit was analyzed with a
+    /// caller-supplied parent index.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_parent_basis: Option<MergeParentBasis>,
 }
 
 impl BlastReport {
@@ -306,6 +313,7 @@ impl BlastReport {
         unavailable: Vec<Unavailable>,
     ) -> Self {
         let complete = unavailable.is_empty();
+        let total_files = changed_files.len();
         Self {
             change,
             changed_files,
@@ -318,7 +326,27 @@ impl BlastReport {
             owners,
             unavailable,
             complete,
+            coverage: ChangeCoverage {
+                total_files,
+                analyzed_files: total_files,
+                skipped_files: 0,
+            },
+            merge_parent_basis: None,
         }
+    }
+
+    /// Attaches explicit change coverage and merge-parent metadata.
+    pub fn with_change_metadata(
+        mut self,
+        coverage: ChangeCoverage,
+        merge_parent_basis: Option<MergeParentBasis>,
+    ) -> Self {
+        self.coverage = coverage;
+        self.merge_parent_basis = merge_parent_basis;
+        if coverage.skipped_files > 0 {
+            self.complete = false;
+        }
+        self
     }
 
     /// An empty answer that says why it is empty.
@@ -409,7 +437,7 @@ pub fn blast_bounded<G: CodeGraph>(
     // One config listing per repository for the whole analysis, not one per read.
     let _config = dc_proc::config_scope();
     let label = format!("{since}..{until}");
-    let change = match changes_between_with_program(program, repo, since, until) {
+    let change = match changes_between_bounded(program, repo, since, until, budget) {
         Ok(change) => change,
         Err(refusal) => {
             return BlastReport::refused(
@@ -424,6 +452,60 @@ pub fn blast_bounded<G: CodeGraph>(
     // so no blob is read just to learn a length.
     blast_change_inner(
         program, repo, graph, &change, &label, until, depth, budget, false,
+    )
+}
+
+/// Run the analysis for a single `commit`, refusing merge commits unless an
+/// explicit 1-based `parent_index` (e.g. `Some(1)` for the first parent) is
+/// supplied.
+pub fn blast_commit<G: CodeGraph>(
+    repo: &Path,
+    graph: &G,
+    commit: &str,
+    parent_index: Option<usize>,
+    depth: u32,
+) -> BlastReport {
+    blast_commit_bounded(
+        std::ffi::OsStr::new("git"),
+        repo,
+        graph,
+        commit,
+        parent_index,
+        depth,
+        &Budget::default(),
+    )
+}
+
+/// [`blast_commit`] with an explicit git program and shared [`Budget`].
+#[doc(hidden)]
+pub fn blast_commit_bounded<G: CodeGraph>(
+    program: &std::ffi::OsStr,
+    repo: &Path,
+    graph: &G,
+    commit: &str,
+    parent_index: Option<usize>,
+    depth: u32,
+    budget: &Budget,
+) -> BlastReport {
+    let _config = dc_proc::config_scope();
+    let label = match parent_index {
+        Some(idx) => format!("{commit}^{idx}..{commit}"),
+        None => commit.to_string(),
+    };
+    let change = match changes_for_commit_with_program(program, repo, commit, parent_index, budget)
+    {
+        Ok(change) => change,
+        Err(refusal) => {
+            return BlastReport::refused(
+                label,
+                vec![Unavailable::ChangeUnreadable {
+                    reason: refusal.describe(),
+                }],
+            )
+        }
+    };
+    blast_change_inner(
+        program, repo, graph, &change, &label, commit, depth, budget, false,
     )
 }
 
@@ -507,10 +589,24 @@ fn blast_change_inner<G: CodeGraph>(
     let mut unavailable: Vec<Unavailable> = Vec::new();
     let mut placement = Placement::default();
 
-    if change.capped {
+    let effective_coverage = if change.coverage.total_files == 0 && !change.files.is_empty() {
+        ChangeCoverage {
+            total_files: change.files.len(),
+            analyzed_files: change.files.len(),
+            skipped_files: 0,
+        }
+    } else {
+        change.coverage
+    };
+
+    if change.capped || effective_coverage.skipped_files > 0 {
         unavailable.push(Unavailable::ChangedFilesCapped {
-            considered: change.files.len(),
-            cap: crate::change::MAX_CHANGED_FILES,
+            considered: effective_coverage.analyzed_files,
+            cap: if effective_coverage.total_files > 0 && effective_coverage.skipped_files > 0 {
+                effective_coverage.total_files
+            } else {
+                crate::change::MAX_CHANGED_FILES
+            },
         });
     }
 
@@ -664,6 +760,7 @@ fn blast_change_inner<G: CodeGraph>(
         owners,
         unavailable,
     )
+    .with_change_metadata(effective_coverage, change.merge_parent_basis.clone())
 }
 
 /// What placing every changed file accumulates: the seed symbols, the
@@ -1223,7 +1320,18 @@ pub fn owners_for_paths_with_program(
     let mut empty_author = false;
     let mut examined = 0usize;
 
-    for path in paths {
+    // Batch owner lookups when many paths changed so large multi-file ranges
+    // (1,000+ files) do not spawn one git process per file and exhaust
+    // OWNER_DEADLINE.
+    const OWNER_BATCH_THRESHOLD: usize = 32;
+    const OWNER_BATCH_SIZE: usize = 64;
+    let batch_size = if paths.len() > OWNER_BATCH_THRESHOLD {
+        OWNER_BATCH_SIZE
+    } else {
+        1
+    };
+
+    for chunk in paths.chunks(batch_size) {
         let remaining = deadline.saturating_sub(started.elapsed());
         if remaining.is_zero() {
             unavailable.push(Unavailable::OwnersUnavailable {
@@ -1236,17 +1344,25 @@ pub fn owners_for_paths_with_program(
         }
 
         let max_count = format!("--max-count={commit_cap}");
-        let what = format!("git log -- {path}");
+        let what = if chunk.len() == 1 {
+            format!("git log -- {}", chunk[0])
+        } else {
+            format!("git log -- ({} paths)", chunk.len())
+        };
+        let mut args: Vec<&str> = Vec::with_capacity(5 + chunk.len());
+        args.extend(["log", &max_count, "--format=%an%x00%ae", "--"]);
+        args.extend(chunk.iter().map(String::as_str));
+
         match history::run_git_with_deadline(
             program,
             repo,
-            &["log", &max_count, "--format=%an%x00%ae", "--", path],
+            &args,
             &what,
             OWNER_OUTPUT_CAP,
             remaining,
         ) {
             Ok(captured) => {
-                examined += 1;
+                examined += chunk.len();
                 for line in captured.stdout_lossy().lines() {
                     let line = line.trim_end_matches('\r');
                     if line.is_empty() {
@@ -1281,7 +1397,7 @@ pub fn owners_for_paths_with_program(
                 if matches!(refusal, history::HistoryRefusal::GitUnavailable { .. }) {
                     break;
                 }
-                examined += 1;
+                examined += chunk.len();
             }
         }
     }
