@@ -466,9 +466,7 @@ where
     let repo = validate_repo(repo_path)?;
     change.validate()?;
     let lock = repo_mutation_lock(&repo);
-    let _guard = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = lock.lock()?;
 
     // Existence is checked under the lock so the error is about the state the
     // command will actually meet, and so "add a remote that already exists"

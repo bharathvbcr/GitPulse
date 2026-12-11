@@ -1141,9 +1141,7 @@ where
 {
     let repo = validate_repo(repo_path)?;
     let _repo_lock = repo_mutation_lock(&repo);
-    let _guard = _repo_lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = _repo_lock.lock()?;
 
     // One listing serves the scan's labels and the refusal below. Unlike the
     // read-only scan, a clean refuses when it cannot list worktrees.
@@ -1454,9 +1452,7 @@ where
 {
     let repo = validate_repo(repo_path)?;
     let _repo_lock = repo_mutation_lock(&repo);
-    let _guard = _repo_lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = _repo_lock.lock()?;
 
     let content = BackupLocation::of(&repo)?.read_contained(backup_path)?;
 

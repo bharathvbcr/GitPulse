@@ -8458,9 +8458,7 @@ fn handle_stack_restack(a: StackRestackArgs) -> Result<Value, String> {
     crate::engine::git_writer::validate_ref_name(&a.onto).map_err(CommandError::into_message)?;
 
     let repo_lock = crate::engine::git_writer::repo_mutation_lock(&repo);
-    let _guard = repo_lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = repo_lock.lock().map_err(CommandError::into_message)?;
 
     let upstream = crate::engine::GitWriter::prepare_restack(
         &repo,

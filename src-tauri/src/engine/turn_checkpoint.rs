@@ -1642,9 +1642,7 @@ pub fn restore_turn_checkpoint(
     .map_err(|e| e.message().to_string())?;
 
     let lock = repo_mutation_lock(&repo_canon);
-    let _guard = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = lock.lock().map_err(|e| e.message().to_string())?;
 
     ensure_no_parked_op(&wt_canon)?;
     if !force && working_tree_has_user_changes(&wt_canon)? {

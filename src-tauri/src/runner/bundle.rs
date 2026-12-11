@@ -649,7 +649,8 @@ pub fn import_into_quarantine(
     bundle: &Path,
 ) -> Result<SnapshotReview, LocalBundleError> {
     let repo = validate_repo(repo_text).map_err(LocalBundleError::Command)?;
-    let _guard = repo_mutation_lock(&repo);
+    let repo_lock = repo_mutation_lock(&repo);
+    let _guard = repo_lock.lock().map_err(LocalBundleError::Command)?;
     let meta = std::fs::symlink_metadata(bundle)
         .map_err(|_| snapshot_refused("Bundle file does not exist."))?;
     if !meta.is_file() || meta.len() > MAX_BUNDLE_BYTES {
