@@ -1355,6 +1355,239 @@ pub fn drop_proposal_by_ref(repo: &Path, ref_name: &str) -> Result<bool, Command
     .into())
 }
 
+/// Request to validate, commit, CAS-land, and drop a resolved conflict proposal tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LandResolvedProposalRequest {
+    pub proposal_ref: String,
+    pub target_branch: String,
+    pub tree_oid: String,
+    pub expected_tip_oid: Option<String>,
+    pub verified_tree_oid: Option<String>,
+    /// Resolution origin: `"human"`, `"cache"`, or `"model"` (fail-safe default).
+    pub origin: String,
+    /// When true, `decide_land` always blocks regardless of tree verification.
+    pub held: bool,
+    /// When true, `decide_land` requires exact `verified_tree_oid == tree_oid`
+    /// even for human/rule resolutions.
+    pub verify_required: bool,
+    pub commit_message: Option<String>,
+}
+
+/// Outcome of landing a resolved Pure-ODB conflict proposal onto its target branch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LandResolvedProposalResult {
+    pub proposal_ref: String,
+    pub target_branch: String,
+    pub before_oid: String,
+    pub landed_oid: String,
+    pub tree_oid: String,
+    pub proposal_dropped: bool,
+}
+
+fn verify_tree_oid(repo: &Path, oid: &str, label: &str) -> Result<(), CommandError> {
+    if !is_full_lowercase_oid(oid) {
+        return Err(format!("{label} must be a full lowercase tree OID, got {oid:?}").into());
+    }
+    let spec = format!("{oid}^{{tree}}");
+    let resolved = git_text(repo, &["rev-parse", "--verify", "--end-of-options", &spec])?;
+    if resolved.trim() != oid {
+        return Err(format!(
+            "{label} {oid} did not resolve to itself (got {:?})",
+            resolved.trim()
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Validates a resolved proposal tree through [`decide_land`], constructs a
+/// two-parent merge commit `[tip_oid, source_commit_oid]` inside a dedicated
+/// [`ObjectQuarantine`] (never touching the working tree or `.git/index`),
+/// CAS-updates `refs/heads/<target_branch>` via `update-ref --no-deref`, and
+/// drops the proposal ref.
+pub fn land_resolved_proposal_tree(
+    repo: &Path,
+    request: &LandResolvedProposalRequest,
+) -> Result<LandResolvedProposalResult, CommandError> {
+    let target_branch = normalize_branch_name(&request.target_branch)?;
+    let pkg = read_proposal_by_ref(repo, &request.proposal_ref)?
+        .ok_or_else(|| format!("Proposal ref {} does not exist", request.proposal_ref))?;
+
+    let expected_hash = branch_proposal_hash(target_branch)?;
+    if pkg.summary.branch_hash != expected_hash {
+        return Err(format!(
+            "Proposal {} targets branch hash {}, not branch {target_branch:?} ({expected_hash})",
+            request.proposal_ref, pkg.summary.branch_hash
+        )
+        .into());
+    }
+
+    verify_tree_oid(repo, &request.tree_oid, "tree_oid")?;
+
+    let expected_tip_oid = request
+        .expected_tip_oid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&pkg.summary.tip_oid);
+    verify_commit_oid(repo, expected_tip_oid, "expected_tip_oid")?;
+    verify_commit_oid(repo, &pkg.summary.source_commit_oid, "source_commit_oid")?;
+
+    // Validate through decide_land before creating any commit or updating any ref.
+    let mut verdicts = Vec::with_capacity(pkg.files.len().max(1));
+    if pkg.files.is_empty() {
+        let key = ConflictFileKey::new(
+            "proposal",
+            "0".repeat(40),
+            "0".repeat(40),
+            "0".repeat(40),
+            "100644",
+            "100644",
+            "100644",
+        );
+        verdicts.push(verdict_for_origin(key, &request.origin, request.held));
+    } else {
+        for file in &pkg.files {
+            let key = ConflictFileKey::new(
+                file.path.clone(),
+                "0".repeat(40),
+                "0".repeat(40),
+                "0".repeat(40),
+                &file.mode,
+                &file.mode,
+                &file.mode,
+            );
+            verdicts.push(verdict_for_origin(key, &request.origin, request.held));
+        }
+    }
+    let answer = LandAnswer { files: verdicts };
+    let decision = decide_land(&LandDecisionInput {
+        answer: Some(&answer),
+        candidate_tree_oid: &request.tree_oid,
+        verified_tree_oid: request.verified_tree_oid.as_deref(),
+        verify_required: request.verify_required,
+    });
+    if !decision.allowed {
+        let why = decision
+            .reason_message()
+            .unwrap_or_else(|| "proposal landing blocked by safety gate".to_string());
+        return Err(format!("Refused to land proposal {}: {why}", request.proposal_ref).into());
+    }
+
+    let resolver_val = if pkg.summary.resolver.trim().is_empty() {
+        "conflict-editor".to_string()
+    } else {
+        sanitize_proposal_trailer_value(&pkg.summary.resolver)?
+    };
+    let requested_by_val = if pkg.summary.requested_by.trim().is_empty() {
+        "user".to_string()
+    } else {
+        sanitize_proposal_trailer_value(&pkg.summary.requested_by)?
+    };
+    validate_trailer_value(&resolver_val)?;
+    validate_trailer_value(&requested_by_val)?;
+
+    let short_source = &pkg.summary.source_commit_oid[..pkg.summary.source_commit_oid.len().min(8)];
+    let subject = request
+        .commit_message
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("Merge resolved proposal {short_source} into {target_branch}"));
+    let message =
+        format!("{subject}\n\nResolver: {resolver_val}\nRequested-By: {requested_by_val}\n");
+
+    // Construct the two-parent merge commit inside a dedicated ObjectQuarantine.
+    let quarantine = ObjectQuarantine::new(repo).map_err(|e| CommandError::plain(e.to_string()))?;
+    let alternates = quarantine_alternates(repo)?;
+    let mut commit_args: Vec<&str> = SNAPSHOT_IDENTITY_ARGS.to_vec();
+    commit_args.extend(["commit-tree", &request.tree_oid, "-p", expected_tip_oid]);
+    if pkg.summary.source_commit_oid != expected_tip_oid {
+        commit_args.extend(["-p", &pkg.summary.source_commit_oid]);
+    }
+    commit_args.extend(["-F", "-"]);
+
+    let commit_out = run_quarantined_with_stdin(
+        repo,
+        &quarantine,
+        &alternates,
+        &commit_args,
+        message.as_bytes(),
+        DEFAULT_TIMEOUT,
+    )?;
+    let landed_oid = String::from_utf8_lossy(&commit_out).trim().to_string();
+    if !is_full_lowercase_oid(&landed_oid) {
+        return Err(format!("commit-tree returned invalid OID: {landed_oid:?}").into());
+    }
+
+    // Migrate the merge commit object from quarantine into the main ODB.
+    let oid_list = format!("{landed_oid}\n");
+    let pack_bytes = run_quarantined_with_stdin(
+        repo,
+        &quarantine,
+        &alternates,
+        &["pack-objects", "--stdout", "-q"],
+        oid_list.as_bytes(),
+        DEFAULT_TIMEOUT,
+    )?;
+    let unpack_run = git_captured_with_stdin(repo, &["unpack-objects", "-q"], &pack_bytes)?
+        .require_complete("git unpack-objects")?;
+    if !unpack_run.success {
+        return Err(format!(
+            "Failed to migrate merge commit from quarantine: {}",
+            String::from_utf8_lossy(&unpack_run.stderr).trim()
+        )
+        .into());
+    }
+    drop(quarantine);
+
+    // CAS-update refs/heads/<target_branch> with expected old tip OID.
+    let target_ref = format!("refs/heads/{target_branch}");
+    let update_run = git_captured(
+        repo,
+        &[
+            "update-ref",
+            "--no-deref",
+            &target_ref,
+            &landed_oid,
+            expected_tip_oid,
+        ],
+    )?
+    .require_complete("git update-ref")?;
+    if !update_run.success {
+        return Err(format!(
+            "CAS ref update failed for {target_ref} (expected {expected_tip_oid}); target branch moved, refresh and try again: {}",
+            String::from_utf8_lossy(&update_run.stderr).trim()
+        )
+        .into());
+    }
+
+    // Drop the proposal ref via CAS (best-effort idempotent if already swept).
+    let proposal_dropped = drop_proposal_by_ref(repo, &request.proposal_ref)?;
+
+    Ok(LandResolvedProposalResult {
+        proposal_ref: request.proposal_ref.clone(),
+        target_branch: target_branch.to_string(),
+        before_oid: expected_tip_oid.to_string(),
+        landed_oid,
+        tree_oid: request.tree_oid.clone(),
+        proposal_dropped,
+    })
+}
+
+fn verdict_for_origin(key: ConflictFileKey, origin: &str, held: bool) -> FileResolutionVerdict {
+    if held {
+        let mut v = FileResolutionVerdict::proposed_by_model(key, None, None);
+        v.hold_reason = Some("held for manual review".to_string());
+        v
+    } else if matches!(origin, "human" | "cache") {
+        FileResolutionVerdict::resolved_by_rule(key, None, None)
+    } else {
+        FileResolutionVerdict::proposed_by_model(key, None, None)
+    }
+}
+
 // ── Coalescing TTL/Cap ProposalSweeper ───────────────────────────────────────
 
 #[derive(Default)]

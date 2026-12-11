@@ -131,17 +131,20 @@
     materializeResolution,
     loadConflictProposal,
     buildResolvedProposalTree,
+    landResolvedProposalTree,
     type ConflictDraft,
     type ConflictFileChoice,
     type ConflictSnapshot,
     type ConflictSaveRequest,
     type ConflictSaveOutcome,
+    type LandResolvedProposalResult,
     type ProposalResolutionChoiceInput,
     type ProposalSessionSnapshot,
     type ResolutionState,
     type ResolvedProposalTree,
     type WholeFileChoice,
   } from "../diff/conflictSession";
+  import { pendingProposalRef } from "../diff/proposalNavigation";
   import { nonStandardRefInventory } from "../ops/model";
   import { editorFileSaveQueue, fileSaveKey } from "../files/serialSave";
   import { askConfirm } from "../stores/modalStore";
@@ -149,6 +152,7 @@
   import ConflictComparison from "./ConflictComparison.svelte";
 
   const contentRevisions = repoStore.contentRevisions;
+  const currentBranchStore = repoStore.currentBranch;
   let conflictedFiles = $derived($repoStore.statuses.filter(s => s.is_conflicted));
   let operationState = $derived($repoStore.operation);
   let parked = $derived(operationState.operation !== null);
@@ -472,14 +476,18 @@
   const reviewedRepository = $derived(
     JSON.stringify([$currentRepoPath, $currentRepoPath ? $contentRevisions[$currentRepoPath] : null]),
   );
+  let proposalPanelOpen = $state(false);
   let proposalRefs = $state<string[]>([]);
   let selectedProposalRef = $state("");
+  let proposalTargetBranch = $state("");
   let proposalSnapshot = $state<ProposalSessionSnapshot | null>(null);
   let proposalChoices = $state<Record<string, ProposalResolutionChoiceInput>>({});
   let proposalLoading = $state(false);
   let proposalBuilding = $state(false);
+  let proposalLanding = $state(false);
   let proposalError = $state<string | null>(null);
   let resolvedProposalTree = $state<ResolvedProposalTree | null>(null);
+  let landedProposal = $state<LandResolvedProposalResult | null>(null);
 
   async function refreshProposalRefs(surfaceError = false) {
     const repo = $currentRepoPath;
@@ -515,9 +523,15 @@
     proposalLoading = true;
     proposalError = null;
     resolvedProposalTree = null;
+    landedProposal = null;
     try {
       const snap = await loadConflictProposal(repo, targetRef);
       proposalSnapshot = snap;
+      selectedProposalRef = snap.proposal_ref;
+      proposalPanelOpen = true;
+      if (!proposalTargetBranch.trim()) {
+        proposalTargetBranch = $currentBranchStore || "main";
+      }
       const nextChoices: Record<string, ProposalResolutionChoiceInput> = {};
       for (const file of snap.files) {
         nextChoices[file.file_path] = file.proposed_marker_free
@@ -549,31 +563,87 @@
     return null;
   }
 
-  async function buildProposalTree() {
+  async function buildProposalTree(): Promise<ResolvedProposalTree | null> {
     const repo = $currentRepoPath;
     const snap = proposalSnapshot;
-    if (!repo || !snap) return;
+    if (!repo || !snap) return null;
     proposalBuilding = true;
     proposalError = null;
+    landedProposal = null;
     try {
       const resolutions = snap.files.map((file) => ({
         file_path: file.file_path,
         revision: file.snapshot.revision ?? null,
         choice: proposalChoices[file.file_path] ?? ("AcceptProposal" as const),
       }));
-      resolvedProposalTree = await buildResolvedProposalTree(repo, {
+      const built = await buildResolvedProposalTree(repo, {
         proposal_ref: snap.proposal_ref,
         expected_proposal_commit_oid: snap.proposal_commit_oid,
         target_tip_oid: snap.tip_oid,
         resolutions,
       });
+      resolvedProposalTree = built;
+      return built;
     } catch (e) {
       proposalError = formatError(e);
       reportPanelError("conflict", e);
+      return null;
     } finally {
       proposalBuilding = false;
     }
   }
+
+  async function commitAndLandProposal() {
+    const repo = $currentRepoPath;
+    const snap = proposalSnapshot;
+    if (!repo || !snap || proposalLanding || proposalBuilding) return;
+    const targetBranch = (proposalTargetBranch.trim() || $currentBranchStore || "main").trim();
+    if (!targetBranch) {
+      proposalError = "Select a target branch before landing this proposal.";
+      return;
+    }
+    proposalLanding = true;
+    proposalError = null;
+    try {
+      const built = resolvedProposalTree ?? (await buildProposalTree());
+      if (!built) return;
+      const landed = await landResolvedProposalTree(repo, {
+        proposal_ref: snap.proposal_ref,
+        target_branch: targetBranch,
+        tree_oid: built.tree_oid,
+        expected_tip_oid: built.target_tip_oid,
+        verified_tree_oid: built.tree_oid,
+        origin: "human",
+        commit_message: null,
+      });
+      landedProposal = landed;
+      proposalSnapshot = null;
+      resolvedProposalTree = null;
+      selectedProposalRef = "";
+      void refreshProposalRefs(false);
+      void repoStore.refresh();
+    } catch (e) {
+      proposalError = formatError(e);
+      reportPanelError("conflict", e);
+    } finally {
+      proposalLanding = false;
+    }
+  }
+
+  $effect(() => {
+    const nav = $pendingProposalRef;
+    const repo = $currentRepoPath;
+    if (!nav || !repo || nav.repoPath !== repo) return;
+    untrack(() => {
+      pendingProposalRef.set(null);
+      proposalPanelOpen = true;
+      selectedProposalRef = nav.proposalRef;
+      if (nav.targetBranch?.trim()) {
+        proposalTargetBranch = nav.targetBranch.trim();
+      }
+      void inspectProposal(nav.proposalRef);
+    });
+  });
 
   $effect(() => {
     void reviewedRepository;
@@ -581,7 +651,7 @@
       reviewGuard?.cancel(); reviewPath = null; reviewDiff = null; reviewError = null; reviewLoading = false;
       recoveryFile = null; recoveryVersion = 0;
       proposalRefs = []; selectedProposalRef = ""; proposalSnapshot = null; proposalChoices = {};
-      proposalError = null; resolvedProposalTree = null;
+      proposalError = null; resolvedProposalTree = null; landedProposal = null;
       void refreshProposalRefs(false);
     });
   });
@@ -597,7 +667,7 @@
     {#if conflictedFiles.length > 0}<span class="file-count">{conflictedFiles.length} file{conflictedFiles.length === 1 ? "" : "s"} to resolve</span>{/if}
   </header>
   {#if storageNotice}<div class="source-notice" role="status">{storageNotice}</div>{/if}
-  <details class="recovery-panel" data-testid="odb-proposal-panel">
+  <details class="recovery-panel" bind:open={proposalPanelOpen} data-testid="odb-proposal-panel">
     <summary>Pure-ODB conflict proposals{#if proposalRefs.length > 0} · {proposalRefs.length}{/if}</summary>
     <div class="mt-2 flex flex-col gap-2">
       <div class="flex flex-wrap items-center gap-1.5">
@@ -639,23 +709,45 @@
       {#if proposalError}
         <div class="source-notice" role="alert" data-testid="proposal-error">{proposalError}</div>
       {/if}
+      {#if landedProposal}
+        <div class="source-notice" role="status" data-testid="proposal-landed-result">
+          Landed <code>{landedProposal.landed_oid.slice(0, 8)}</code> onto <code>refs/heads/{landedProposal.target_branch}</code>{#if landedProposal.proposal_dropped} · proposal ref dropped{/if}.
+        </div>
+      {/if}
       {#if proposalSnapshot}
-        <div data-testid="proposal-snapshot" class="flex flex-col gap-2 rounded-md border border-edge-soft p-2">
-          <div class="flex flex-wrap justify-between gap-2 text-meta">
+        <div data-testid="proposal-snapshot" class="flex flex-col gap-2 rounded-md border border-edge-soft p-2.5 bg-surface/60">
+          <div class="flex flex-wrap items-center justify-between gap-2 text-meta">
             <span><strong>{proposalSnapshot.proposal_ref}</strong> · resolver: {proposalSnapshot.resolver} · by: {proposalSnapshot.requested_by}</span>
-            <span class="font-mono text-textMuted">tip {proposalSnapshot.tip_oid.slice(0, 8)}</span>
+            <div class="flex items-center gap-2">
+              <label class="flex items-center gap-1 text-micro text-textMuted">
+                <span>Target</span>
+                <input
+                  type="text"
+                  class="gp-field w-28 font-mono text-micro"
+                  data-testid="proposal-target-branch-input"
+                  bind:value={proposalTargetBranch}
+                  placeholder={$currentBranchStore || "main"}
+                />
+              </label>
+              <span class="font-mono text-textMuted">tip {proposalSnapshot.tip_oid.slice(0, 8)}</span>
+            </div>
           </div>
           {#each proposalSnapshot.files as pfile (pfile.file_path)}
             {@const choice = proposalChoices[pfile.file_path]}
-            <div class="flex flex-col gap-1.5 rounded-md border border-edge-soft p-1.5" data-testid="proposal-file-row">
+            <div class="flex flex-col gap-1.5 rounded-md border border-edge-soft p-2 bg-background/60" data-testid="proposal-file-row">
               <div class="flex flex-wrap items-center justify-between gap-1.5">
-                <span class="font-mono text-meta">{pfile.file_path}</span>
+                <div class="flex items-center gap-2 min-w-0">
+                  <span class="font-mono text-meta truncate">{pfile.file_path}</span>
+                  <span class="rounded px-1.5 py-0.5 font-mono text-micro {pfile.proposed_marker_free ? 'bg-ok/15 text-ok' : 'bg-warn/15 text-warn'}">
+                    {pfile.proposed_marker_free ? "Marker-free" : "Contains markers"}
+                  </span>
+                </div>
                 <div class="flex items-center gap-1 text-micro">
-                  <span>{pfile.proposed_marker_free ? "Marker-free" : "Contains markers"}</span>
                   <button
                     type="button"
                     class="gp-btn"
                     data-size="sm"
+                    data-variant={isAcceptProposal(choice) ? "primary" : "ghost"}
                     data-testid="proposal-choice-accept"
                     aria-pressed={isAcceptProposal(choice)}
                     onclick={() => setProposalFileChoice(pfile.file_path, "AcceptProposal")}
@@ -664,6 +756,7 @@
                     type="button"
                     class="gp-btn"
                     data-size="sm"
+                    data-variant={sessionChoiceOf(choice) === "Ours" ? "primary" : "ghost"}
                     data-testid="proposal-choice-ours"
                     aria-pressed={sessionChoiceOf(choice) === "Ours"}
                     onclick={() => setProposalFileChoice(pfile.file_path, { SessionChoice: "Ours" })}
@@ -672,6 +765,7 @@
                     type="button"
                     class="gp-btn"
                     data-size="sm"
+                    data-variant={sessionChoiceOf(choice) === "Theirs" ? "primary" : "ghost"}
                     data-testid="proposal-choice-theirs"
                     aria-pressed={sessionChoiceOf(choice) === "Theirs"}
                     onclick={() => setProposalFileChoice(pfile.file_path, { SessionChoice: "Theirs" })}
@@ -683,16 +777,29 @@
               {/if}
             </div>
           {/each}
-          <div class="flex items-center gap-2">
-            <button
-              type="button"
-              class="gp-btn"
-              data-size="sm"
-              data-variant="primary"
-              data-testid="proposal-build-tree-btn"
-              disabled={proposalBuilding || proposalSnapshot.files.length === 0}
-              onclick={() => void buildProposalTree()}
-            >{proposalBuilding ? "Building ODB tree…" : "Build resolved ODB tree"}</button>
+          <div class="flex flex-wrap items-center justify-between gap-2 pt-2">
+            <span class="font-mono text-micro text-textMuted">
+              CAS target refs/heads/{proposalTargetBranch.trim() || $currentBranchStore || "main"} · proposal ref drops on land
+            </span>
+            <div class="flex items-center gap-2">
+              <button
+                type="button"
+                class="gp-btn"
+                data-size="sm"
+                data-testid="proposal-build-tree-btn"
+                disabled={proposalBuilding || proposalLanding || proposalSnapshot.files.length === 0}
+                onclick={() => void buildProposalTree()}
+              >{proposalBuilding ? "Building ODB tree…" : "Build resolved ODB tree"}</button>
+              <button
+                type="button"
+                class="gp-btn"
+                data-size="sm"
+                data-variant="primary"
+                data-testid="proposal-commit-land-btn"
+                disabled={proposalBuilding || proposalLanding || proposalSnapshot.files.length === 0}
+                onclick={() => void commitAndLandProposal()}
+              >{proposalLanding ? "Landing…" : "Commit and land"}</button>
+            </div>
           </div>
         </div>
       {/if}

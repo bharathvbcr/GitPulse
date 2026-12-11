@@ -408,6 +408,7 @@ export interface WorktreeMergeBatchOutcome {
   error_code: string | null;
   error: string | null;
   conflict_paths: string[];
+  proposal_ref?: string | null;
   held_reason: HeldReason | null;
 }
 

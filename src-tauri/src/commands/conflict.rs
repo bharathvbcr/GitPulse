@@ -125,6 +125,53 @@ pub async fn cmd_build_resolved_proposal_tree(
     .await
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LandProposalTreeInput {
+    pub proposal_ref: String,
+    pub target_branch: String,
+    pub tree_oid: String,
+    pub expected_tip_oid: Option<String>,
+    pub verified_tree_oid: Option<String>,
+    pub origin: Option<String>,
+    pub commit_message: Option<String>,
+}
+
+#[tauri::command(async)]
+pub async fn cmd_land_resolved_proposal_tree(
+    repo_path: String,
+    request: LandProposalTreeInput,
+) -> Result<crate::engine::land_proposals::LandResolvedProposalResult, IpcError> {
+    off_thread(move || {
+        crate::engine::process::mark_user_action(&repo_path);
+        let repo = crate::engine::git_cli::validate_repo(&repo_path)?;
+        let target_branch = request
+            .target_branch
+            .strip_prefix("refs/heads/")
+            .unwrap_or(&request.target_branch)
+            .to_string();
+        let target_ref = format!("refs/heads/{target_branch}");
+        let _verdict = guard(
+            &repo_path,
+            &["git", "update-ref", "--no-deref", &target_ref],
+        )
+        .map_err(CommandError::plain)?;
+        let origin = request.origin.unwrap_or_else(|| "model".to_string());
+        let engine_req = crate::engine::land_proposals::LandResolvedProposalRequest {
+            proposal_ref: request.proposal_ref,
+            target_branch,
+            tree_oid: request.tree_oid,
+            expected_tip_oid: request.expected_tip_oid,
+            verified_tree_oid: request.verified_tree_oid,
+            origin,
+            held: false,
+            verify_required: true,
+            commit_message: request.commit_message,
+        };
+        crate::engine::land_proposals::land_resolved_proposal_tree(&repo, &engine_req)
+    })
+    .await
+}
+
 #[cfg(test)]
 #[path = "conflict_tests.rs"]
 mod tests;

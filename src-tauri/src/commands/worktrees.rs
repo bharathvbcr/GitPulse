@@ -509,6 +509,9 @@ pub struct WorktreeMergeBatchOutcome {
     pub error_code: Option<String>,
     pub error: Option<String>,
     pub conflict_paths: Vec<String>,
+    /// Proposal ref (`refs/gitpulse/proposals/...`) persisted on conflict, when created.
+    #[serde(default)]
+    pub proposal_ref: Option<String>,
     pub held_reason: Option<crate::engine::merge_tree::HeldReason>,
 }
 
@@ -527,34 +530,47 @@ fn land_error_parts(
     &'static str,
     String,
     Vec<String>,
+    Option<String>,
     Option<crate::engine::merge_tree::HeldReason>,
 ) {
     use crate::engine::land_queue::LandError;
     match err {
-        LandError::Conflict { message, paths, .. } => ("conflict", message, paths, None),
-        LandError::PermissionDenied { message } => ("permission_denied", message, Vec::new(), None),
-        LandError::InvalidArgument { message } => ("invalid_argument", message, Vec::new(), None),
+        LandError::Conflict {
+            message,
+            paths,
+            proposal_ref,
+            ..
+        } => ("conflict", message, paths, proposal_ref, None),
+        LandError::PermissionDenied { message } => {
+            ("permission_denied", message, Vec::new(), None, None)
+        }
+        LandError::InvalidArgument { message } => {
+            ("invalid_argument", message, Vec::new(), None, None)
+        }
         LandError::Held {
             reason, message, ..
-        } => ("held", message, Vec::new(), Some(reason)),
+        } => ("held", message, Vec::new(), None, Some(reason)),
         LandError::CommitHooks { hooks } => (
             "commit_hooks",
             format!("active commit hooks blocked landing: {}", hooks.join(", ")),
             Vec::new(),
+            None,
             Some(crate::engine::merge_tree::HeldReason::CommitHooks),
         ),
-        LandError::Rejected { message } => ("rejected", message, Vec::new(), None),
-        LandError::CasExhausted { message } => ("cas_exhausted", message, Vec::new(), None),
+        LandError::Rejected { message } => ("rejected", message, Vec::new(), None, None),
+        LandError::CasExhausted { message } => ("cas_exhausted", message, Vec::new(), None, None),
         LandError::Canceled => (
             "canceled",
             "land request canceled".to_string(),
             Vec::new(),
             None,
+            None,
         ),
-        LandError::Failed { message } => ("failed", message, Vec::new(), None),
+        LandError::Failed { message } => ("failed", message, Vec::new(), None, None),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn failed_batch_outcome(
     lane: &WorktreeMergeBatchLane,
     before_oid: Option<&str>,
@@ -562,6 +578,7 @@ fn failed_batch_outcome(
     code: &str,
     message: String,
     conflict_paths: Vec<String>,
+    proposal_ref: Option<String>,
     held_reason: Option<crate::engine::merge_tree::HeldReason>,
 ) -> WorktreeMergeBatchOutcome {
     WorktreeMergeBatchOutcome {
@@ -584,6 +601,7 @@ fn failed_batch_outcome(
         error_code: Some(code.to_string()),
         error: Some(message),
         conflict_paths,
+        proposal_ref,
         held_reason,
     }
 }
@@ -659,6 +677,7 @@ pub(crate) fn worktree_merge_batch_guarded(
                 format!("Invalid branch name {:?}", lane.branch),
                 Vec::new(),
                 None,
+                None,
             ));
             continue;
         }
@@ -670,6 +689,7 @@ pub(crate) fn worktree_merge_batch_guarded(
                 "invalid_argument",
                 format!("Cannot merge branch {branch:?} into itself"),
                 Vec::new(),
+                None,
                 None,
             ));
             continue;
@@ -688,6 +708,7 @@ pub(crate) fn worktree_merge_batch_guarded(
                     "refused",
                     err,
                     Vec::new(),
+                    None,
                     None,
                 ));
                 continue;
@@ -708,6 +729,7 @@ pub(crate) fn worktree_merge_batch_guarded(
                     "invalid_argument",
                     format!("Branch {branch:?} could not be resolved: {}", err.message()),
                     Vec::new(),
+                    None,
                     None,
                 ));
                 continue;
@@ -732,6 +754,7 @@ pub(crate) fn worktree_merge_batch_guarded(
                         &resolved_oid[..resolved_oid.len().min(12)]
                     ),
                     Vec::new(),
+                    None,
                     None,
                 ));
                 continue;
@@ -771,6 +794,7 @@ pub(crate) fn worktree_merge_batch_guarded(
                         landed.reverted_by.as_deref().unwrap_or("")
                     ),
                     Vec::new(),
+                    None,
                     None,
                 ),
                 Ok(landed) => {
@@ -870,11 +894,13 @@ pub(crate) fn worktree_merge_batch_guarded(
                         error_code: None,
                         error: None,
                         conflict_paths: Vec::new(),
+                        proposal_ref: None,
                         held_reason: None,
                     }
                 }
                 Err(err) => {
-                    let (code, message, conflict_paths, held_reason) = land_error_parts(err);
+                    let (code, message, conflict_paths, proposal_ref, held_reason) =
+                        land_error_parts(err);
                     failed_batch_outcome(
                         lane,
                         before_oid.as_deref(),
@@ -882,6 +908,7 @@ pub(crate) fn worktree_merge_batch_guarded(
                         code,
                         message,
                         conflict_paths,
+                        proposal_ref,
                         held_reason,
                     )
                 }
@@ -906,6 +933,7 @@ pub(crate) fn worktree_merge_batch_guarded(
                     "failed",
                     "batch merge produced no outcome".to_string(),
                     Vec::new(),
+                    None,
                     None,
                 )
             })

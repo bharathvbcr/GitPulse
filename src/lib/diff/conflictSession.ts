@@ -60,6 +60,25 @@ export interface ResolvedProposalTree {
   keys: ConflictFileKey[];
 }
 
+export interface LandProposalTreeInput {
+  proposal_ref: string;
+  target_branch: string;
+  tree_oid: string;
+  expected_tip_oid: string | null;
+  verified_tree_oid: string | null;
+  origin: string | null;
+  commit_message: string | null;
+}
+
+export interface LandResolvedProposalResult {
+  proposal_ref: string;
+  target_branch: string;
+  before_oid: string;
+  landed_oid: string;
+  tree_oid: string;
+  proposal_dropped: boolean;
+}
+
 export async function loadConflictProposal(
   repoPath: string,
   proposalRef: string,
@@ -72,6 +91,13 @@ export async function buildResolvedProposalTree(
   request: BuildProposalTreeInput,
 ): Promise<ResolvedProposalTree> {
   return invoke<ResolvedProposalTree>("cmd_build_resolved_proposal_tree", { repoPath, request });
+}
+
+export async function landResolvedProposalTree(
+  repoPath: string,
+  request: LandProposalTreeInput,
+): Promise<LandResolvedProposalResult> {
+  return invoke<LandResolvedProposalResult>("cmd_land_resolved_proposal_tree", { repoPath, request });
 }
 
 export interface ConflictStage {

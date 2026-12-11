@@ -45,6 +45,9 @@
 
 use super::intake;
 use super::{query, WorkbenchError, WorkbenchState};
+use crate::github::ci_watch_playbook::{
+    CiAutoFixPlaybook, CiFailureEvent, CiFixLaneLaunchSpec, CiPlaybookEngine, PlaybookEvaluation,
+};
 use crate::github::outcome::{Finished, RunOutcome};
 use crate::github::GitHubRunsReport;
 use dc_store::Store;
@@ -77,7 +80,17 @@ const MAX_ATTEMPTS: u8 = 3;
 /// Run pages read per sweep, 200 runs each, newest first.
 const MAX_PAGES: usize = 3;
 const SWEEP_PERIOD: Duration = Duration::from_secs(5);
-const ATTEMPT_PREFIX: &str = "refs/heads/gitpulse/";
+const ATTEMPT_PREFIXES: &[&str] = &["refs/heads/gitpulse/", "refs/heads/mavi/"];
+/// Maximum retained advisory fix-lane launch specs in memory.
+const MAX_ADVISORY_LAUNCHES: usize = 64;
+
+/// True when `head_ref` belongs to a watched agent attempt branch
+/// (`refs/heads/gitpulse/<slug>` or `refs/heads/mavi/<slug>`).
+pub(crate) fn is_attempt_ref(head_ref: &str) -> bool {
+    ATTEMPT_PREFIXES
+        .iter()
+        .any(|prefix| head_ref.starts_with(prefix))
+}
 
 /// A run the watcher is following: where it works and what CI should say about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,7 +141,7 @@ pub(crate) fn candidate_of(run: &Value, now: i64) -> Option<Candidate> {
     Some(Candidate {
         run_id: run["id"].as_str()?.to_owned(),
         task_id: run["task_id"].as_str()?.to_owned(),
-        attempt: head_ref.is_some_and(|name| name.starts_with(ATTEMPT_PREFIX)),
+        attempt: head_ref.is_some_and(is_attempt_ref),
         branch,
         checkout,
     })
@@ -264,6 +277,8 @@ pub(crate) struct Report {
     /// Repositories whose listing turned capped this sweep (it was complete, or
     /// unread, the time before).
     pub newly_capped: usize,
+    /// Advisory fix-lane launch specs emitted by `CiPlaybookEngine` this sweep.
+    pub playbook_advisories: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -296,6 +311,11 @@ pub(crate) struct Watcher {
     /// health that has not changed is not re-recorded on every wake: each
     /// `note_degraded` logs an error and counts one more failure.
     reported: Option<Option<String>>,
+    /// Opt-in declarative auto-fix playbook engine evaluated on settled failures.
+    /// Produces reviewable advisory launch specs only; never auto-launches agents.
+    playbook_engine: CiPlaybookEngine,
+    /// Bounded queue of emitted advisory fix-lane launch specs.
+    advisory_launches: VecDeque<CiFixLaneLaunchSpec>,
 }
 
 /// The subsystem name Diagnostics lists while CI cannot be read.
@@ -308,6 +328,27 @@ const FEATURE_ID: &str = "bg:ci-watch";
 const TURNED_OFF: &str = "turned off in Settings → Features; CI results are not being watched";
 
 impl Watcher {
+    /// Creates a watcher pre-configured with opt-in CI fix playbooks.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn with_playbooks(playbooks: Vec<CiAutoFixPlaybook>) -> Self {
+        Self {
+            playbook_engine: CiPlaybookEngine::new(playbooks),
+            ..Self::default()
+        }
+    }
+
+    /// Replaces the active playbook list while preserving retry/cooldown history.
+    #[allow(dead_code)]
+    pub(crate) fn set_playbooks(&mut self, playbooks: Vec<CiAutoFixPlaybook>) {
+        self.playbook_engine.playbooks = playbooks;
+    }
+
+    /// Drains pending advisory fix-lane launch specs emitted on settled failures.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn take_advisory_launches(&mut self) -> Vec<CiFixLaneLaunchSpec> {
+        self.advisory_launches.drain(..).collect()
+    }
+
     /// Why CI results cannot currently be trusted to arrive, or `None`. A
     /// repository the user has not trusted is a choice and is not a fault;
     /// `gh` missing, signed out or failing, and a trust store that cannot be
@@ -663,6 +704,15 @@ impl Watcher {
                 Ok(Recorded::New) => {
                     report.recorded += 1;
                     woke = true;
+                    if item.finished.run.outcome == RunOutcome::Failed {
+                        self.evaluate_playbook_advisory(
+                            store,
+                            candidate,
+                            &item.finished.run,
+                            backend.unix_now().max(0) as u64,
+                            report,
+                        );
+                    }
                 }
                 Ok(Recorded::Repeat) => report.already_recorded += 1,
                 Ok(Recorded::Unrecordable(why)) => {
@@ -682,6 +732,55 @@ impl Watcher {
         }
         if woke {
             backend.wake();
+        }
+    }
+
+    /// Evaluates opt-in CI playbooks on a newly recorded failure and records an
+    /// advisory fix-lane launch spec for human review without auto-launching.
+    fn evaluate_playbook_advisory(
+        &mut self,
+        store: &Store,
+        candidate: &Candidate,
+        run: &crate::github::WorkflowRunInfo,
+        observed_at_secs: u64,
+        report: &mut Report,
+    ) {
+        if self.playbook_engine.playbooks.is_empty() {
+            return;
+        }
+        let workflow_name = if run.name.trim().is_empty() {
+            "workflow".to_owned()
+        } else {
+            run.name.clone()
+        };
+        let event = CiFailureEvent {
+            repo_path: candidate.checkout.clone(),
+            run_id: run.id,
+            workflow_name: workflow_name.clone(),
+            check_name: workflow_name,
+            branch: run.head_branch.clone(),
+            head_sha: run.head_sha.clone(),
+            conclusion: run.conclusion.clone(),
+            outcome: run.outcome,
+            run_url: run.url.clone(),
+            raw_log: String::new(),
+            observed_at_secs,
+        };
+        if let PlaybookEvaluation::Trigger(spec) = self.playbook_engine.evaluate(&event) {
+            let block = advisory_fix_block(&spec, intake::now_millis());
+            if let Err(error) = leave_block(store, &candidate.task_id, &block) {
+                log::warn!(
+                    target: "workbench",
+                    "ci watch emitted advisory fix spec for task {} but could not write its log block: {}",
+                    candidate.task_id,
+                    error.message
+                );
+            }
+            if self.advisory_launches.len() >= MAX_ADVISORY_LAUNCHES {
+                self.advisory_launches.pop_front();
+            }
+            self.advisory_launches.push_back(*spec);
+            report.playbook_advisories += 1;
         }
     }
 }
@@ -762,6 +861,27 @@ pub(crate) fn failure_block(
     )
 }
 
+/// Reviewable advisory block left on a task when a CI playbook matches a
+/// settled failure. Never executes an agent automatically.
+fn advisory_fix_block(spec: &CiFixLaneLaunchSpec, at_ms: i64) -> String {
+    let line = |value: &str| {
+        value
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect::<String>()
+    };
+    format!(
+        "--- CI fix advisory ({}) ---\nplaybook: {}\ntitle: {}\nlauncher: {}\nbranch: {}\nattempt: {} (remaining retries: {})\nReview and confirm in the workbench to launch this fix lane.",
+        intake::timestamp(at_ms),
+        line(&spec.playbook_id),
+        line(&spec.task_title),
+        line(&spec.launcher),
+        line(&spec.branch),
+        spec.attempt_number,
+        spec.remaining_retries,
+    )
+}
+
 /// The agent attempt a checkout is the worktree of.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Attempt {
@@ -781,7 +901,7 @@ pub(crate) fn attempt_in(
     branch: &str,
 ) -> Result<Option<Attempt>, WorkbenchError> {
     let head_ref = format!("refs/heads/{branch}");
-    if !head_ref.starts_with(ATTEMPT_PREFIX) {
+    if !is_attempt_ref(&head_ref) {
         return Ok(None);
     }
     let root = checkout
