@@ -15420,7 +15420,7 @@ mod tests {
                 .expect("live cancel run must return cancelled result");
 
         assert!(
-            started.elapsed() < Duration::from_secs(10),
+            started.elapsed() < crate::test_support::coverage_relaxed(Duration::from_secs(10)),
             "cancelled run should terminate promptly"
         );
         assert!(res.cancelled, "expected cancelled=true, got {res:?}");

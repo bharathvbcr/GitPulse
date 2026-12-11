@@ -2209,7 +2209,7 @@ fn run_captured_observed_cancels_active_process_and_keeps_partial_output() {
     .expect("cancellation must return ObservedRunOutcome::Cancelled");
 
     assert!(
-        started.elapsed() < Duration::from_secs(10),
+        started.elapsed() < crate::test_support::coverage_relaxed(Duration::from_secs(10)),
         "cancellation must terminate child well before 30s sleep"
     );
     match outcome {
