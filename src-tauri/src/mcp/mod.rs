@@ -10654,10 +10654,6 @@ mod tests {
             "no list in any payload this test reaches",
         ),
         (
-            "waylode_codeintel_impact",
-            "the one-generation fixture has no callers",
-        ),
-        (
             "waylode_codeintel_dependencies",
             "the one-generation fixture has no edges",
         ),
@@ -10673,13 +10669,16 @@ mod tests {
             "devmap_dependencies",
             "the one-generation fixture has no edges",
         ),
-        ("devmap_impact", "the one-generation fixture has no callers"),
         ("devmap_trace", "the one-generation fixture has no path"),
         (
             "devmap_dead_symbols",
             "the one-generation fixture reports none",
         ),
         ("devmap_clones", "the one-generation fixture has no clones"),
+        (
+            "devmap_diagnostics",
+            "the one-generation fixture reports no dead symbols",
+        ),
         (
             "devmap_ask_evidence",
             "the one-generation fixture stores '{}' extraction_json so files is empty",
@@ -10862,6 +10861,9 @@ mod tests {
                 let mut arguments = json!({ "repo_path": repo });
                 if tool["inputSchema"]["properties"]["targets"].is_object() {
                     arguments["targets"] = json!(["probe_caller"]);
+                }
+                if name == "devmap_diagnostics" {
+                    arguments["check"] = json!("dead_symbols");
                 }
                 for extra in [
                     "query",
@@ -15690,7 +15692,8 @@ mod tests {
             ("devmap_trace", dm::TraceArgs),
             ("devmap_neighbors", dm::NeighborsArgs),
             ("devmap_dead_symbols", BudgetArgs),
-            ("devmap_clones", BudgetArgs),
+            ("devmap_clones", dm::ClonesArgs),
+            ("devmap_diagnostics", dm::DiagnosticsArgs),
             ("devmap_preview", dm::PreviewArgs),
             ("devmap_explore", dm::ExploreArgs),
             ("devmap_affected_tests", dm::AffectedTestsArgs),
@@ -15844,7 +15847,8 @@ mod tests {
                 ("devmap_trace", dm::TraceArgs),
                 ("devmap_neighbors", dm::NeighborsArgs),
                 ("devmap_dead_symbols", BudgetArgs),
-                ("devmap_clones", BudgetArgs),
+                ("devmap_clones", dm::ClonesArgs),
+                ("devmap_diagnostics", dm::DiagnosticsArgs),
                 ("devmap_preview", dm::PreviewArgs),
                 ("devmap_explore", dm::ExploreArgs),
                 ("devmap_affected_tests", dm::AffectedTestsArgs),

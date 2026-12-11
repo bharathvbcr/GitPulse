@@ -350,7 +350,8 @@ export const CONTRACTS = Object.freeze([
   { label: "awake", rustPath: rust("desktop", "awake", "model.rs"), tsPath: ts("awake", "types.ts"), structs: ["AwakeConfig", "WaitingAudioDevice", "RunningAppInfo", "ThrottledBrowserInfo", "SudoersSetupInfo", "AwakeSummary", "AwakeSnapshot"] },
   { label: "accessibility-display", rustPath: rust("desktop", "accessibility.rs"), tsPath: ts("ui", "transparencyPreference.ts"), structs: ["AccessibilityDisplay"] },
   { label: "native-events", rustPath: rust("desktop", "mod.rs"), tsPath: ts("desktop", "nativeActions.ts"), structs: ["NativeEvent"] },
-  { label: "codeintel", rustPath: rust("codeintel", "mod.rs"), tsPath: ts("codeintel", "types.ts"), structs: ["CodeintelSymbolHit", "CodeintelEdge", "CodeintelDeadSymbol", "CodeintelResponse", "CodeintelStatus"] },
+  { label: "codeintel", rustPath: rust("codeintel", "mod.rs"), tsPath: ts("codeintel", "types.ts"), structs: ["CodeintelSymbolHit", "CodeintelEdge", "CodeintelResponse", "CodeintelStatus"] },
+  { label: "devmap-graph-health", rustPath: rust("devmap", "graph_health.rs"), tsPath: ts("codeintel", "types.ts"), structs: ["CodeGraphGodNode", "CodeGraphImportCycle", "CodeGraphHotspot", "CodeGraphHealth"] },
   // Regression suspects. A named row rather than an entry on the unchecked
   // list: every field here is one the UI reads to tell a refusal apart from a
   // finding — `scope` going missing, `body_changed` narrowing from three

@@ -9,6 +9,7 @@
 
 pub mod cli;
 pub mod diagnostics;
+pub mod graph_health;
 pub mod init;
 pub mod integrate;
 pub mod live;
@@ -24,6 +25,10 @@ pub use cli::{
 #[cfg(feature = "gui")]
 pub use diagnostics::set_app_handle as set_build_progress_handle;
 pub use diagnostics::DevmapBuildProgress;
+pub use graph_health::{
+    load_code_graph_health, parse_code_graph_health, CodeGraphGodNode, CodeGraphHealth,
+    CodeGraphHotspot, CodeGraphImportCycle,
+};
 pub use init::{
     ensure_state_dir_excluded, initialize as initialize_repository, ExcludeOutcome, InitReport,
 };
