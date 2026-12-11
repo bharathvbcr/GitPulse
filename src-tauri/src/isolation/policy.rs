@@ -170,6 +170,14 @@ impl EgressMode {
             Self::DenyAll => "deny_all",
         }
     }
+
+    pub const fn rank(self) -> u8 {
+        match self {
+            Self::Open => 0,
+            Self::Allowlist => 1,
+            Self::DenyAll => 2,
+        }
+    }
 }
 
 /// Host-proxy credential injection rule bound to exact allowed origins.
@@ -513,7 +521,7 @@ pub const fn can_execute_host_mutation(posture: IsolationPosture) -> bool {
     matches!(posture, IsolationPosture::Native)
 }
 
-fn domain_within_cap(domain: &str, cap_list: &[String]) -> bool {
+pub(crate) fn domain_within_cap(domain: &str, cap_list: &[String]) -> bool {
     let norm = domain.trim().trim_end_matches('.').to_ascii_lowercase();
     if norm.is_empty() {
         return false;

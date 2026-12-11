@@ -126,6 +126,31 @@ fn escape_sbpl_string(s: &str) -> String {
     out
 }
 
+/// Waylode and legacy `pty-host` directories holding `waylode-ptyd` Unix domain sockets.
+///
+/// Always masked/denied inside OS sandboxes so a confined agent cannot connect directly
+/// to `ptyd-v<P>.sock` (including when `XDG_CONFIG_HOME` relocates the config directory
+/// or under macOS `EgressMode::Open`).
+fn pty_host_dirs() -> Vec<PathBuf> {
+    #[cfg(unix)]
+    {
+        let mut dirs = Vec::new();
+        if let Some(dir) = crate::terminal::host::default_dir() {
+            dirs.push(dir);
+        }
+        if let Some(dir) = crate::terminal::host::legacy_dir() {
+            if !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+        dirs
+    }
+    #[cfg(not(unix))]
+    {
+        Vec::new()
+    }
+}
+
 fn collect_effective_deny_write(spec: &IsolationSpawnSpec) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = spec.deny_write.iter().map(PathBuf::from).collect();
     if let Some(repo) = &spec.repo_root {
@@ -224,6 +249,29 @@ pub fn build_macos_sbpl_profile(spec: &IsolationSpawnSpec) -> Result<String, Str
         sbpl.push_str(")\n");
     }
 
+    let mut pty_host_seen = BTreeSet::new();
+    let pty_hosts: Vec<PathBuf> = pty_host_dirs()
+        .into_iter()
+        .map(|d| canonicalize_for_sandbox(&d))
+        .filter(|d| pty_host_seen.insert(d.clone()))
+        .collect();
+    if !pty_hosts.is_empty() {
+        sbpl.push_str("(deny file-read* file-write* file-link file-clone\n");
+        for dir in &pty_hosts {
+            let escaped = escape_sbpl_string(&dir.to_string_lossy());
+            sbpl.push_str(&format!("  (subpath \"{escaped}\")\n"));
+            sbpl.push_str(&format!("  (literal \"{escaped}\")\n"));
+        }
+        sbpl.push_str(")\n");
+        sbpl.push_str("(deny network-outbound\n");
+        for dir in &pty_hosts {
+            let escaped = escape_sbpl_string(&dir.to_string_lossy());
+            sbpl.push_str(&format!("  (subpath \"{escaped}\")\n"));
+            sbpl.push_str(&format!("  (literal \"{escaped}\")\n"));
+        }
+        sbpl.push_str(")\n");
+    }
+
     // The Keychain daemon answers a same-user process that asks for an item
     // whose access list trusts it (anything made by `/usr/bin/security`, which
     // any lane can run). Without the lookup no keychain call can complete, so a
@@ -288,8 +336,22 @@ fn host_uid() -> u32 {
 /// masked once. A path that does not exist is skipped: bwrap cannot create a
 /// mount point under the read-only root and would abort the launch.
 fn host_broker_mask_args(root: &Path, uid: u32) -> Vec<String> {
+    let extra_dirs = if root == Path::new("/") {
+        pty_host_dirs()
+    } else {
+        Vec::new()
+    };
+    host_broker_mask_args_with_extra_dirs(root, uid, &extra_dirs)
+}
+
+fn host_broker_mask_args_with_extra_dirs(
+    root: &Path,
+    uid: u32,
+    extra_dirs: &[PathBuf],
+) -> Vec<String> {
     let at = |rel: &str| root.join(rel.trim_start_matches('/'));
-    let dirs = [at(&format!("run/user/{uid}")), at("run/dbus")];
+    let mut dirs = vec![at(&format!("run/user/{uid}")), at("run/dbus")];
+    dirs.extend(extra_dirs.iter().cloned());
     let sockets = [at("var/run/docker.sock"), at("run/docker.sock")];
     let mut seen = BTreeSet::new();
     let mut args = Vec::new();
@@ -958,5 +1020,62 @@ mod tests {
             .windows(3)
             .any(|w| w == ["--ro-bind", "/dev/null", file_canon.as_str()]));
         assert!(!args.iter().any(|a| a.contains("missing-dotfile")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bwrap_and_macos_sbpl_mask_pty_host_directories() {
+        let serial = crate::test_support::env::env_serial();
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let xdg = home.join("xdg");
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("HOME", home.to_str().unwrap())
+            .set("XDG_CONFIG_HOME", xdg.to_str().unwrap());
+
+        let default_pty = crate::terminal::host::default_dir().expect("default pty-host dir");
+        let legacy_pty = crate::terminal::host::legacy_dir().expect("legacy pty-host dir");
+        std::fs::create_dir_all(&default_pty).unwrap();
+        std::fs::create_dir_all(&legacy_pty).unwrap();
+        let default_canon = canonicalize_for_sandbox(&default_pty)
+            .to_string_lossy()
+            .into_owned();
+        let legacy_canon = canonicalize_for_sandbox(&legacy_pty)
+            .to_string_lossy()
+            .into_owned();
+
+        let repo = home.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let mut spec = sample_spec(&repo, &repo.join(".git"), &home.join(".ssh"));
+        spec.deny_read.clear();
+        spec.egress.mode = EgressMode::Open;
+
+        let bwrap_args = build_linux_bwrap_args("/bin/sh", &[], &spec).unwrap();
+        assert!(
+            bwrap_args
+                .windows(2)
+                .any(|w| w == ["--tmpfs", default_canon.as_str()]),
+            "bwrap must mask default pty-host dir '{default_canon}': {bwrap_args:?}"
+        );
+        assert!(
+            bwrap_args
+                .windows(2)
+                .any(|w| w == ["--tmpfs", legacy_canon.as_str()]),
+            "bwrap must mask legacy pty-host dir '{legacy_canon}': {bwrap_args:?}"
+        );
+
+        let sbpl = build_macos_sbpl_profile(&spec).unwrap();
+        assert!(
+            sbpl.contains(&format!("(subpath \"{default_canon}\")")),
+            "SBPL must deny default pty-host dir '{default_canon}':\n{sbpl}"
+        );
+        assert!(
+            sbpl.contains(&format!("(subpath \"{legacy_canon}\")")),
+            "SBPL must deny legacy pty-host dir '{legacy_canon}':\n{sbpl}"
+        );
+        assert!(
+            sbpl.contains("(deny network-outbound\n"),
+            "SBPL must deny network-outbound to pty-host dirs:\n{sbpl}"
+        );
     }
 }
