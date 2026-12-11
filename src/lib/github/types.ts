@@ -238,11 +238,33 @@ export interface PullRequestDiff {
 export type PrReviewVerdict = "approve" | "request_changes" | "comment";
 export type PrMergeMethod = "merge" | "squash" | "rebase";
 
+/** Mirrors `BulkMergeItem` in src-tauri/src/github/mod.rs. */
+export interface BulkMergeItem {
+  number: number;
+  head_oid: string;
+}
+
+/** Mirrors `PrMutationApproval` in src-tauri/src/commands/forge.rs. */
+export interface PrMutationApproval {
+  token: string;
+  digest: string;
+  expires_in_secs: number;
+  commands: string[];
+}
+
 /** Mirrors the `PrAction` enum `cmd_github_pr_action` takes. */
 export type PrAction =
   | { kind: "create"; title: string; body: string; base: string; draft: boolean }
   | { kind: "review"; number: number; verdict: PrReviewVerdict; body: string }
-  | { kind: "merge"; number: number; method: PrMergeMethod; delete_branch: boolean; head_oid: string };
+  | { kind: "merge"; number: number; method: PrMergeMethod; delete_branch: boolean; head_oid: string }
+  | { kind: "close"; number: number; head_oid: string; comment?: string | null; delete_branch: boolean }
+  | {
+      kind: "bulk_merge";
+      items: BulkMergeItem[];
+      method: PrMergeMethod;
+      delete_branch: boolean;
+      dry_run: boolean;
+    };
 
 /**
  * The full context payload. Declared inside GitHubPanel until `check:types`

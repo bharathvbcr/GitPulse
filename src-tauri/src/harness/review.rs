@@ -14,11 +14,315 @@
 //! shows which ranges were landed without one.
 
 use crate::ipc_error::CommandError;
+use std::cell::RefCell;
 use std::path::Path;
 
 use serde_json::{json, Value};
 
 use crate::engine::git_cli;
+
+thread_local! {
+    /// Exact `gh pr merge` / `gh pr close` argvs authorized by a single-use
+    /// backend approval token consumed on the current worker thread.
+    static APPROVED_PR_MUTATION_ARGVS: RefCell<Vec<Vec<String>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// RAII scope carrying the exact `gh pr` argvs authorized by a single-use
+/// backend approval token. Automatically cleared on drop (including panic).
+pub(crate) struct ApprovedPrMutationScope {
+    previous: Vec<Vec<String>>,
+}
+
+impl ApprovedPrMutationScope {
+    /// Activates backend approval for `argvs` on the current thread until this
+    /// guard is dropped.
+    pub(crate) fn enter(argvs: Vec<Vec<String>>) -> Self {
+        let previous = APPROVED_PR_MUTATION_ARGVS.with(|slot| slot.replace(argvs));
+        Self { previous }
+    }
+}
+
+impl Drop for ApprovedPrMutationScope {
+    fn drop(&mut self) {
+        let prev = std::mem::take(&mut self.previous);
+        APPROVED_PR_MUTATION_ARGVS.with(|slot| {
+            *slot.borrow_mut() = prev;
+        });
+    }
+}
+
+fn is_approved_pr_mutation_argv(argv: &[&str]) -> bool {
+    APPROVED_PR_MUTATION_ARGVS.with(|slot| {
+        slot.borrow().iter().any(|allowed| {
+            allowed.len() == argv.len() && allowed.iter().zip(argv).all(|(a, b)| a == b)
+        })
+    })
+}
+
+fn command_basename(token: &str) -> String {
+    let base = token.rsplit(['/', '\\']).next().unwrap_or(token);
+    base.to_ascii_lowercase()
+}
+
+fn is_env_assignment(token: &str) -> bool {
+    let Some((name, _)) = token.split_once('=') else {
+        return false;
+    };
+    !name.is_empty()
+        && name.bytes().enumerate().all(|(i, b)| match (i, b) {
+            (0, b'a'..=b'z' | b'A'..=b'Z' | b'_') => true,
+            (0, _) => false,
+            (_, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_') => true,
+            _ => false,
+        })
+}
+
+/// Whether a direct `argv` invokes a remote pull-request mutation
+/// (`gh pr merge` or `gh pr close`).
+pub(crate) fn is_remote_pr_mutation(argv: &[&str]) -> bool {
+    clause_invokes_remote_pr_mutation(argv)
+}
+
+fn clause_invokes_remote_pr_mutation(tokens: &[&str]) -> bool {
+    let mut i = 0;
+    while i < tokens.len() {
+        let t = tokens[i];
+        if is_env_assignment(t) {
+            i += 1;
+            continue;
+        }
+        let base = command_basename(t);
+        if base == "env" {
+            i += 1;
+            while i < tokens.len() && (tokens[i].starts_with('-') || is_env_assignment(tokens[i])) {
+                i += 1;
+            }
+            continue;
+        }
+        if base == "command" {
+            i += 1;
+            while i < tokens.len() && tokens[i].starts_with('-') {
+                i += 1;
+            }
+            continue;
+        }
+        break;
+    }
+    if i + 2 >= tokens.len() {
+        return false;
+    }
+    let prog = command_basename(tokens[i]);
+    (prog == "gh" || prog == "gh.exe")
+        && tokens[i + 1] == "pr"
+        && matches!(tokens[i + 2], "merge" | "close")
+}
+
+/// Whether a rendered or shell command line invokes `gh pr merge` or
+/// `gh pr close` in any clause or command substitution.
+pub(crate) fn is_remote_pr_mutation_command(command: &str) -> bool {
+    for clause in split_shell_clauses(command) {
+        let refs: Vec<&str> = clause.iter().map(String::as_str).collect();
+        if clause_invokes_remote_pr_mutation(&refs) {
+            return true;
+        }
+    }
+    for sub in extract_command_substitutions(command) {
+        if is_remote_pr_mutation_command(&sub) {
+            return true;
+        }
+    }
+    false
+}
+
+fn split_shell_clauses(command: &str) -> Vec<Vec<String>> {
+    let mut clauses = Vec::new();
+    let mut current = Vec::new();
+    let mut tok = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let chars: Vec<char> = command.chars().collect();
+    let mut i = 0;
+
+    while i < chars.len() {
+        let c = chars[i];
+        if escaped {
+            tok.push(c);
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if let Some(q) = quote {
+            if c == '\\' && q == '"' {
+                escaped = true;
+            } else if c == q {
+                quote = None;
+            } else {
+                tok.push(c);
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            '\\' => escaped = true,
+            '\'' | '"' => quote = Some(c),
+            ' ' | '\t' | '\r' => {
+                if !tok.is_empty() {
+                    current.push(std::mem::take(&mut tok));
+                }
+            }
+            ';' | '\n' => {
+                if !tok.is_empty() {
+                    current.push(std::mem::take(&mut tok));
+                }
+                if !current.is_empty() {
+                    clauses.push(std::mem::take(&mut current));
+                }
+            }
+            '&' => {
+                if !tok.is_empty() {
+                    current.push(std::mem::take(&mut tok));
+                }
+                if !current.is_empty() {
+                    clauses.push(std::mem::take(&mut current));
+                }
+                if i + 1 < chars.len() && chars[i + 1] == '&' {
+                    i += 1;
+                }
+            }
+            '|' => {
+                if !tok.is_empty() {
+                    current.push(std::mem::take(&mut tok));
+                }
+                if !current.is_empty() {
+                    clauses.push(std::mem::take(&mut current));
+                }
+                if i + 1 < chars.len() && chars[i + 1] == '|' {
+                    i += 1;
+                }
+            }
+            _ => tok.push(c),
+        }
+        i += 1;
+    }
+    if !tok.is_empty() {
+        current.push(tok);
+    }
+    if !current.is_empty() {
+        clauses.push(current);
+    }
+    clauses
+}
+
+fn extract_command_substitutions(command: &str) -> Vec<String> {
+    let mut subs = Vec::new();
+    let chars: Vec<char> = command.chars().collect();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut i = 0;
+
+    while i < chars.len() {
+        let c = chars[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if quote == Some('\'') {
+            if c == '\'' {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '\\' {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if c == '\'' && quote.is_none() {
+            quote = Some('\'');
+            i += 1;
+            continue;
+        }
+        if c == '"' {
+            quote = if quote == Some('"') { None } else { Some('"') };
+            i += 1;
+            continue;
+        }
+        if c == '$' && i + 1 < chars.len() && chars[i + 1] == '(' {
+            let start = i + 2;
+            let mut depth = 1usize;
+            let mut j = start;
+            let mut sub_esc = false;
+            let mut sub_quote: Option<char> = None;
+            while j < chars.len() && depth > 0 {
+                let sc = chars[j];
+                if sub_esc {
+                    sub_esc = false;
+                    j += 1;
+                    continue;
+                }
+                if let Some(sq) = sub_quote {
+                    if sc == '\\' && sq == '"' {
+                        sub_esc = true;
+                    } else if sc == sq {
+                        sub_quote = None;
+                    }
+                    j += 1;
+                    continue;
+                }
+                match sc {
+                    '\\' => sub_esc = true,
+                    '\'' | '"' => sub_quote = Some(sc),
+                    '(' => depth += 1,
+                    ')' => depth -= 1,
+                    _ => {}
+                }
+                j += 1;
+            }
+            if depth == 0 {
+                subs.push(chars[start..j - 1].iter().collect());
+                i = j;
+            } else {
+                subs.push(chars[start..].iter().collect());
+                break;
+            }
+            continue;
+        }
+        if c == '`' {
+            let start = i + 1;
+            let mut j = start;
+            let mut sub_esc = false;
+            while j < chars.len() {
+                let sc = chars[j];
+                if sub_esc {
+                    sub_esc = false;
+                    j += 1;
+                    continue;
+                }
+                if sc == '\\' {
+                    sub_esc = true;
+                    j += 1;
+                    continue;
+                }
+                if sc == '`' {
+                    break;
+                }
+                j += 1;
+            }
+            if j < chars.len() {
+                subs.push(chars[start..j].iter().collect());
+                i = j + 1;
+            } else {
+                subs.push(chars[start..].iter().collect());
+                break;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    subs
+}
 
 /// The branch prefix GitPulse gives a new attempt worktree
 /// (`workbench::agent_worktree`).
@@ -197,15 +501,33 @@ pub(crate) const RULE_UNREVIEWED: &str = "review.unreviewed";
 pub(crate) const RULE_STALE: &str = "review.stale";
 pub(crate) const RULE_REFUSED: &str = "review.refused";
 pub(crate) const RULE_UNAVAILABLE: &str = "review.unavailable";
+pub(crate) const RULE_PR_MUTATION_UNAPPROVED: &str = "review.pr_mutation_unapproved";
 
 /// The review gate: `Ok` when the command lands no agent attempt, the gate is
 /// off for this repository, or every attempt landed has a decision that
 /// permits landing exactly its current tip.
 ///
+/// Remote pull-request mutations (`gh pr merge` and `gh pr close`) are always
+/// gated unconditionally and refused unless a valid single-use backend approval
+/// token was consumed for the exact `argv`.
+///
 /// A refusal is GitPulse's own (`checked: false` — the harness is not asked),
 /// returned as a verdict so [`super::guard_command`] records it in the ledger
 /// like every other gate decision.
 pub(crate) fn gate(repo_path: &str, argv: &[&str]) -> Result<(), Box<super::PolicyVerdict>> {
+    if is_remote_pr_mutation(argv) {
+        if is_approved_pr_mutation_argv(argv) {
+            return Ok(());
+        }
+        let target = super::render_command(argv);
+        return Err(refusal(
+            RULE_PR_MUTATION_UNAPPROVED,
+            &target,
+            "Remote pull-request mutation requires a valid single-use backend approval token \
+             minted via cmd_github_approve_pr_mutation."
+                .to_string(),
+        ));
+    }
     let Some(revisions) = landed_revisions(argv) else {
         return Ok(());
     };
@@ -409,6 +731,70 @@ mod tests {
         assert_eq!(argv(&["git", "commit", "-m", "x"]), None);
         assert_eq!(argv(&["git", "merge"]), None);
         assert_eq!(argv(&["gh", "pr", "merge", "1"]), None);
+    }
+
+    #[test]
+    fn remote_pr_mutations_fail_closed_in_review_gate_without_backend_approval() {
+        let dir = crate::test_support::git_repo();
+        let repo = dir.path().to_str().unwrap();
+
+        for argv in [
+            &["gh", "pr", "merge", "1"][..],
+            &[
+                "gh",
+                "pr",
+                "merge",
+                "9",
+                "--squash",
+                "--repo",
+                "acme/gitpulse",
+            ][..],
+            &["gh", "pr", "close", "4"][..],
+            &["/usr/local/bin/gh", "pr", "close", "4", "--delete-branch"][..],
+            &["GH_TOKEN=x", "gh", "pr", "merge", "4"][..],
+        ] {
+            assert!(is_remote_pr_mutation(argv), "{argv:?}");
+            let refused = gate(repo, argv).expect_err("unapproved gh pr mutation must fail closed");
+            assert_eq!(refused.status, super::super::PolicyStatus::Blocked);
+            assert_eq!(refused.rule, RULE_PR_MUTATION_UNAPPROVED);
+        }
+
+        // Non-mutating or create/review gh pr commands are not blocked by this rule.
+        for argv in [
+            &["gh", "pr", "view", "1"][..],
+            &["gh", "pr", "list"][..],
+            &["gh", "pr", "create", "--title", "t", "--body", "b"][..],
+            &["gh", "pr", "review", "1", "--approve"][..],
+        ] {
+            assert!(!is_remote_pr_mutation(argv), "{argv:?}");
+            assert!(gate(repo, argv).is_ok(), "{argv:?}");
+        }
+
+        // An active backend approval scope permits ONLY the exact authorized argv.
+        let allowed = vec![
+            "gh".to_string(),
+            "pr".to_string(),
+            "merge".to_string(),
+            "7".to_string(),
+        ];
+        {
+            let _scope = ApprovedPrMutationScope::enter(vec![allowed]);
+            assert!(gate(repo, &["gh", "pr", "merge", "7"]).is_ok());
+            let mismatch = gate(repo, &["gh", "pr", "merge", "8"])
+                .expect_err("mismatched PR number must still be refused");
+            assert_eq!(mismatch.rule, RULE_PR_MUTATION_UNAPPROVED);
+            let close_mismatch = gate(repo, &["gh", "pr", "close", "7"])
+                .expect_err("mismatched verb must still be refused");
+            assert_eq!(close_mismatch.rule, RULE_PR_MUTATION_UNAPPROVED);
+        }
+        // Dropping the scope immediately restores fail-closed refusal.
+        assert!(gate(repo, &["gh", "pr", "merge", "7"]).is_err());
+
+        // Shell command parser catches compound clauses and substitutions, not quoted text.
+        assert!(is_remote_pr_mutation_command("echo ok && gh pr merge 1"));
+        assert!(is_remote_pr_mutation_command("echo $(gh pr close 2)"));
+        assert!(!is_remote_pr_mutation_command(r#"echo "gh pr merge 1""#));
+        assert!(!is_remote_pr_mutation_command("gh pr view 1"));
     }
 
     fn repo_with_attempt() -> (tempfile::TempDir, String) {

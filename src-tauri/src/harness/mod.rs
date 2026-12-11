@@ -2300,7 +2300,7 @@ fn record_gate(
     // A refusal and a gate that could not run are both "this did not happen".
     // `gated` turns each into an `Err`, and the ledger must agree with it —
     // otherwise the history would show an authorised action the app refused.
-    let blocked = verdict.blocks() || verdict.gate_failed();
+    let blocked = verdict.blocks() || verdict.gate_failed() || is_demoted_pr_mutation(verdict);
 
     let ledger_repo = address
         .map(|address| address.anchor.clone())
@@ -2333,15 +2333,21 @@ fn record_gate(
     });
 }
 
+/// True when a `Demoted` verdict targets a remote PR mutation (`gh pr merge` or
+/// `gh pr close`), which must fail closed rather than proceed under host
+/// posture demotion.
+fn is_demoted_pr_mutation(verdict: &PolicyVerdict) -> bool {
+    verdict.status == PolicyStatus::Demoted
+        && review::is_remote_pr_mutation_command(&verdict.target)
+}
+
 /// The single place a verdict becomes permission to act.
 ///
-/// Two things refuse here, and the second is the one that is easy to miss. A
-/// rule firing is obvious. A gate that *could not run* is not: an unchecked
-/// verdict does not block, so before this seam refused it, a busy or wedged
-/// sidecar let `git push --force` straight through while the UI recorded it as
-/// merely "unguarded" — the check that could not run reporting exactly what a
-/// check that ran and passed reports. See [`PolicyVerdict::gate_failed`] for
-/// why a missing harness is the only unchecked verdict that may proceed.
+/// Three things refuse here:
+/// 1. A rule firing (`verdict.blocks()`).
+/// 2. A gate that *could not run* (`verdict.gate_failed()`).
+/// 3. A `Demoted` verdict targeting `gh pr merge` or `gh pr close`, which must
+///    never rely on host-posture soft-denial demotion.
 fn gated(verdict: PolicyVerdict) -> Result<PolicyVerdict, String> {
     if verdict.blocks() {
         return Err(verdict.refusal());
@@ -2349,12 +2355,63 @@ fn gated(verdict: PolicyVerdict) -> Result<PolicyVerdict, String> {
     if verdict.gate_failed() {
         return Err(verdict.gate_failure());
     }
+    if is_demoted_pr_mutation(&verdict) {
+        return Err(format!(
+            "Remote pull-request mutation refused: policy verdict was demoted [{}]\n  target: {}",
+            if verdict.rule.is_empty() {
+                "demoted"
+            } else {
+                &verdict.rule
+            },
+            verdict.target
+        ));
+    }
     Ok(verdict)
 }
 
 #[cfg(test)]
 mod ledger_seam_tests {
     use super::*;
+
+    #[test]
+    fn gated_rejects_demoted_verdicts_for_remote_pr_mutations() {
+        let make_verdict = |status: PolicyStatus, target: &str| PolicyVerdict {
+            status,
+            checked: true,
+            target: target.to_string(),
+            rule: "command.not_allowed".to_string(),
+            severity: "soft".to_string(),
+            reason: "not in allowlist".to_string(),
+            demoted: if status == PolicyStatus::Demoted {
+                "serve.posture=host".to_string()
+            } else {
+                String::new()
+            },
+            grant_id: String::new(),
+            granted_by: String::new(),
+            widened: String::new(),
+            degraded: Vec::new(),
+            task_id: String::new(),
+            detail: String::new(),
+            detail_code: String::new(),
+        };
+
+        for target in [
+            "gh pr merge 12 --squash --match-head-commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --repo acme/gitpulse",
+            "gh pr close 12 --delete-branch --repo acme/gitpulse",
+            "echo ok && gh pr merge 12",
+            "echo $(gh pr close 12)",
+        ] {
+            let err = gated(make_verdict(PolicyStatus::Demoted, target))
+                .expect_err("Demoted verdict for remote PR mutation must fail closed");
+            assert!(err.contains("demoted"), "{err}");
+        }
+
+        // Non-PR-mutation Demoted verdicts and clean Allowed PR mutations still pass.
+        assert!(gated(make_verdict(PolicyStatus::Demoted, "ls -la")).is_ok());
+        assert!(gated(make_verdict(PolicyStatus::Demoted, "gh pr view 12")).is_ok());
+        assert!(gated(make_verdict(PolicyStatus::Allowed, "gh pr merge 12")).is_ok());
+    }
 
     /// Every guarded mutation reaches the ledger, whatever the gate said.
     ///

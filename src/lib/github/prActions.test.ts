@@ -75,6 +75,38 @@ describe("describePrAction", () => {
     expect(review.message).toContain("Please add tests");
     expect(review.destructive).toBe(false);
   });
+
+  it("describes close and bulk_merge actions with pinned heads", () => {
+    const close = describePrAction(
+      {
+        kind: "close",
+        number: 7,
+        head_oid: pr.head_oid,
+        comment: "Superseded by #8",
+        delete_branch: true,
+      },
+      "acme/gitpulse",
+      { pr },
+    );
+    expect(close.destructive).toBe(true);
+    expect(close.message).toContain("Close #7 Add search without merging?");
+    expect(close.message).toContain("Superseded by #8");
+    expect(close.message).toContain("deleted on GitHub and locally");
+
+    const dryBulk = describePrAction(
+      {
+        kind: "bulk_merge",
+        items: [{ number: 7, head_oid: pr.head_oid }],
+        method: "squash",
+        delete_branch: false,
+        dry_run: true,
+      },
+      "acme/gitpulse",
+      {},
+    );
+    expect(dryBulk.destructive).toBe(false);
+    expect(dryBulk.message).toContain("Dry run only");
+  });
 });
 
 const opened: PrWorktreeOpened = {

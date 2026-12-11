@@ -198,13 +198,208 @@ pub async fn cmd_github_pr_diff(
     off_thread(move || crate::github::fetch_pull_request_diff(&repo_path, number)).await
 }
 
-/// Creates, reviews or merges a pull request through gh. Each is published
-/// on GitHub, so the frontend confirms first. The argv is built once, judged,
-/// and that same argv is what runs.
+/// Single-use backend approval token lifetime (5 minutes).
+const PR_MUTATION_APPROVAL_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Maximum concurrent unconsumed tokens kept in memory.
+const PR_MUTATION_APPROVAL_MAX_ENTRIES: usize = 128;
+
+/// Single-use backend approval minted by [`cmd_github_approve_pr_mutation`] and
+/// consumed by [`cmd_github_pr_action`] for `Merge`, `Close`, and `BulkMerge`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrMutationApproval {
+    pub token: String,
+    pub digest: String,
+    pub expires_in_secs: u64,
+    pub commands: Vec<String>,
+}
+
+struct PrMutationApprovalEntry {
+    digest: String,
+    created_at: std::time::Instant,
+    expires_at: std::time::Instant,
+}
+
+#[derive(Default)]
+struct PrMutationApprovalRegistry {
+    entries: HashMap<String, PrMutationApprovalEntry>,
+}
+
+impl PrMutationApprovalRegistry {
+    fn prune_expired(&mut self, now: std::time::Instant) {
+        self.entries.retain(|_, entry| now <= entry.expires_at);
+    }
+
+    fn mint(&mut self, digest: String, now: std::time::Instant) -> Result<String, CommandError> {
+        self.prune_expired(now);
+        if self.entries.len() >= PR_MUTATION_APPROVAL_MAX_ENTRIES {
+            if let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.created_at)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
+        let mut raw = [0u8; 32];
+        getrandom::fill(&mut raw)
+            .map_err(|_| CommandError::plain("Could not generate approval token randomness"))?;
+        let mut token = String::with_capacity(64);
+        for byte in raw {
+            use std::fmt::Write as _;
+            let _ = write!(&mut token, "{byte:02x}");
+        }
+        self.entries.insert(
+            token.clone(),
+            PrMutationApprovalEntry {
+                digest,
+                created_at: now,
+                expires_at: now + PR_MUTATION_APPROVAL_TTL,
+            },
+        );
+        Ok(token)
+    }
+
+    fn consume(
+        &mut self,
+        token: &str,
+        expected_digest: &str,
+        now: std::time::Instant,
+    ) -> Result<(), CommandError> {
+        self.prune_expired(now);
+        let Some(entry) = self.entries.remove(token) else {
+            return Err(CommandError::plain(
+                "Remote PR mutation requires a valid single-use backend approval token",
+            ));
+        };
+        if now > entry.expires_at {
+            return Err(CommandError::plain(
+                "Remote PR mutation approval token expired; approve the action again",
+            ));
+        }
+        if entry.digest != expected_digest {
+            return Err(CommandError::plain(
+                "Remote PR mutation approval token does not match the requested action",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn pr_mutation_approval_registry() -> &'static std::sync::Mutex<PrMutationApprovalRegistry> {
+    static REGISTRY: std::sync::OnceLock<std::sync::Mutex<PrMutationApprovalRegistry>> =
+        std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| std::sync::Mutex::new(PrMutationApprovalRegistry::default()))
+}
+
+fn pr_mutation_action_digest(
+    repo_path: &str,
+    remote: &crate::github::GitHubRepoRef,
+    action: &crate::github::PrAction,
+    argvs: &[Vec<String>],
+) -> Result<String, CommandError> {
+    let canonical_repo = std::path::Path::new(repo_path)
+        .canonicalize()
+        .unwrap_or_else(|_| std::path::PathBuf::from(repo_path));
+    let payload = serde_json::json!({
+        "repo": canonical_repo.to_string_lossy(),
+        "host": &remote.host,
+        "remote": format!("{}/{}", remote.owner, remote.name),
+        "action": action,
+        "argvs": argvs,
+    });
+    let bytes = serde_json::to_vec(&payload)
+        .map_err(|e| CommandError::plain(format!("Could not encode PR action digest: {e}")))?;
+    crate::tool_install::release::bytes_sha256_hex(&bytes)
+}
+
+fn approve_pr_mutation_in(
+    registry: &std::sync::Mutex<PrMutationApprovalRegistry>,
+    repo_path: &str,
+    action: &crate::github::PrAction,
+    now: std::time::Instant,
+) -> Result<PrMutationApproval, CommandError> {
+    if !action.requires_backend_approval() {
+        return Err(CommandError::plain(
+            "Only merge, close, and bulk-merge pull-request actions require backend approval",
+        ));
+    }
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    let argvs = crate::github::pr_action_argvs(&remote, action, None)?;
+    let digest = pr_mutation_action_digest(repo_path, &remote, action, &argvs)?;
+    let commands = argvs
+        .iter()
+        .map(|argv| {
+            let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+            crate::harness::render_command(&refs)
+        })
+        .collect();
+    let token = {
+        let mut guard = registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.mint(digest.clone(), now)?
+    };
+    Ok(PrMutationApproval {
+        token,
+        digest,
+        expires_in_secs: PR_MUTATION_APPROVAL_TTL.as_secs(),
+        commands,
+    })
+}
+
+fn consume_pr_mutation_approval_in(
+    registry: &std::sync::Mutex<PrMutationApprovalRegistry>,
+    token: Option<&str>,
+    expected_digest: &str,
+    now: std::time::Instant,
+) -> Result<(), CommandError> {
+    let token = token
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| {
+            CommandError::plain(
+                "Remote PR mutation requires a valid single-use backend approval token minted via \
+             cmd_github_approve_pr_mutation",
+            )
+        })?;
+    let mut guard = registry
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.consume(token, expected_digest, now)
+}
+
+/// Mints a short-lived (5-minute), single-use backend approval token bound to
+/// the exact digest of a `Merge`, `Close`, or `BulkMerge` pull-request action,
+/// returning the token alongside the exact rendered `gh pr` commands for preview.
+#[tauri::command(async)]
+pub async fn cmd_github_approve_pr_mutation(
+    repo_path: String,
+    action: crate::github::PrAction,
+) -> Result<PrMutationApproval, IpcError> {
+    off_thread(move || {
+        approve_pr_mutation_in(
+            pr_mutation_approval_registry(),
+            &repo_path,
+            &action,
+            std::time::Instant::now(),
+        )
+    })
+    .await
+}
+
+/// Creates, reviews, merges, closes, or bulk-merges pull requests through gh.
+/// Remote mutations (`Merge`, `Close`, `BulkMerge`) require a single-use
+/// backend approval token minted by [`cmd_github_approve_pr_mutation`] for the
+/// exact action digest. The argv list is built once, judged, and executed
+/// without rebuilding.
 #[tauri::command(async)]
 pub async fn cmd_github_pr_action(
     repo_path: String,
     action: crate::github::PrAction,
+    approval_token: Option<String>,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
         let remote = discover_github_remote(&repo_path)?
@@ -213,10 +408,74 @@ pub async fn cmd_github_pr_action(
             crate::github::PrAction::Create { .. } => GitReader::current_branch(&repo_path)?,
             _ => None,
         };
-        let argv = crate::github::pr_action_argv(&remote, &action, head.as_deref())?;
+        let argvs = crate::github::pr_action_argvs(&remote, &action, head.as_deref())?;
+        if action.requires_backend_approval() {
+            let digest = pr_mutation_action_digest(&repo_path, &remote, &action, &argvs)?;
+            consume_pr_mutation_approval_in(
+                pr_mutation_approval_registry(),
+                approval_token.as_deref(),
+                &digest,
+                std::time::Instant::now(),
+            )?;
+            let _approval_scope =
+                crate::harness::review::ApprovedPrMutationScope::enter(argvs.clone());
+
+            if let crate::github::PrAction::BulkMerge {
+                ref items, dry_run, ..
+            } = action
+            {
+                if dry_run {
+                    let summary = crate::github::run_bulk_merge(
+                        &repo_path,
+                        items,
+                        &argvs,
+                        true,
+                        crate::github::BULK_MERGE_DEFAULT_DELAY,
+                    )?;
+                    return Ok(Guarded {
+                        policy: no_git_verdict(),
+                        output: summary.render_report(),
+                    });
+                }
+                let fold = VerdictFold::default();
+                for argv in &argvs {
+                    let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+                    let rendered = crate::harness::render_command(&refs);
+                    let verdict = guard_allowing(&repo_path, &refs, &[rendered])?;
+                    fold.record(verdict);
+                }
+                let policy = fold.finish().ok_or_else(|| {
+                    CommandError::plain("Bulk merge judged no pull-request commands.")
+                })?;
+                let summary = crate::github::run_bulk_merge(
+                    &repo_path,
+                    items,
+                    &argvs,
+                    false,
+                    crate::github::BULK_MERGE_DEFAULT_DELAY,
+                )?;
+                let report = summary.render_report();
+                if summary.halted_on_rate_limit {
+                    return Err(CommandError::plain(report));
+                }
+                return Ok(Guarded {
+                    policy,
+                    output: report,
+                });
+            }
+
+            let argv = &argvs[0];
+            let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+            let rendered = crate::harness::render_command(&refs);
+            let policy = guard_allowing(&repo_path, &refs, &[rendered])?;
+            let output = crate::github::run_pr_action(&repo_path, argv)?;
+            return Ok(Guarded { policy, output });
+        }
+
+        let argv = &argvs[0];
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;
-        let output = crate::github::run_pr_action(&repo_path, &argv)?;
+        let output = crate::github::run_pr_action(&repo_path, argv)?;
         Ok(Guarded { policy, output })
     })
     .await
@@ -493,4 +752,153 @@ pub async fn cmd_ci_local(
         Ok::<_, CommandError>(report)
     })
     .await
+}
+
+#[cfg(test)]
+mod pr_mutation_approval_tests {
+    use super::*;
+    use crate::github::{BulkMergeItem, PrAction, PrMergeMethod};
+    use crate::test_support::git_in;
+
+    fn repo_with_github_remote() -> tempfile::TempDir {
+        let dir = crate::test_support::git_repo();
+        git_in(
+            dir.path(),
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/acme/gitpulse.git",
+            ],
+        );
+        dir
+    }
+
+    #[test]
+    fn registry_enforces_single_use_digest_binding_and_five_minute_ttl() {
+        let dir = repo_with_github_remote();
+        let repo = dir.path().to_str().unwrap();
+        let registry = std::sync::Mutex::new(PrMutationApprovalRegistry::default());
+        let now = std::time::Instant::now();
+        let oid = "a".repeat(40);
+        let merge = PrAction::Merge {
+            number: 7,
+            method: PrMergeMethod::Squash,
+            delete_branch: false,
+            head_oid: oid.clone(),
+        };
+
+        let approval = approve_pr_mutation_in(&registry, repo, &merge, now).unwrap();
+        assert_eq!(approval.expires_in_secs, 300);
+        assert_eq!(approval.commands.len(), 1);
+        assert!(approval.commands[0].contains("gh pr merge 7"));
+
+        // Mismatched digest is rejected (and invalidates the single-use token).
+        let wrong_digest = "0".repeat(64);
+        assert!(consume_pr_mutation_approval_in(
+            &registry,
+            Some(&approval.token),
+            &wrong_digest,
+            now
+        )
+        .is_err());
+
+        // Mint again: valid consumption succeeds once, then replay fails.
+        let approval2 = approve_pr_mutation_in(&registry, repo, &merge, now).unwrap();
+        assert!(consume_pr_mutation_approval_in(
+            &registry,
+            Some(&approval2.token),
+            &approval2.digest,
+            now + std::time::Duration::from_secs(299)
+        )
+        .is_ok());
+        assert!(consume_pr_mutation_approval_in(
+            &registry,
+            Some(&approval2.token),
+            &approval2.digest,
+            now + std::time::Duration::from_secs(299)
+        )
+        .is_err());
+
+        // Expiration beyond 5 minutes fails closed.
+        let approval3 = approve_pr_mutation_in(&registry, repo, &merge, now).unwrap();
+        assert!(consume_pr_mutation_approval_in(
+            &registry,
+            Some(&approval3.token),
+            &approval3.digest,
+            now + std::time::Duration::from_secs(301)
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn cmd_github_pr_action_rejects_merge_close_and_bulk_merge_without_approval_token() {
+        let dir = repo_with_github_remote();
+        let repo = dir.path().to_str().unwrap().to_string();
+        let oid = "b".repeat(40);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let actions = vec![
+            PrAction::Merge {
+                number: 11,
+                method: PrMergeMethod::Squash,
+                delete_branch: false,
+                head_oid: oid.clone(),
+            },
+            PrAction::Close {
+                number: 12,
+                head_oid: oid.clone(),
+                comment: Some("duplicate".into()),
+                delete_branch: true,
+            },
+            PrAction::BulkMerge {
+                items: vec![BulkMergeItem {
+                    number: 13,
+                    head_oid: oid.clone(),
+                }],
+                method: PrMergeMethod::Merge,
+                delete_branch: false,
+                dry_run: true,
+            },
+        ];
+
+        rt.block_on(async {
+            for action in &actions {
+                let err = cmd_github_pr_action(repo.clone(), action.clone(), None)
+                    .await
+                    .expect_err("unapproved remote PR mutation must be rejected");
+                assert!(
+                    err.message.contains("approval token"),
+                    "expected approval-token refusal, got: {}",
+                    err.message
+                );
+            }
+
+            // Approving BulkMerge { dry_run: true } lets it run once and blocks replay.
+            let dry_bulk = actions[2].clone();
+            let approval = cmd_github_approve_pr_mutation(repo.clone(), dry_bulk.clone())
+                .await
+                .expect("minting approval for dry-run bulk merge should succeed");
+            let guarded =
+                cmd_github_pr_action(repo.clone(), dry_bulk.clone(), Some(approval.token.clone()))
+                    .await
+                    .expect("approved dry-run bulk merge should succeed");
+            assert!(guarded
+                .output
+                .contains("Dry run: 1 pull request(s) planned"));
+
+            let replay = cmd_github_pr_action(repo.clone(), dry_bulk, Some(approval.token))
+                .await
+                .expect_err("replaying a consumed single-use token must fail");
+            assert!(
+                replay.message.contains("approval token"),
+                "{}",
+                replay.message
+            );
+        });
+    }
 }

@@ -32,6 +32,16 @@ pub(super) fn guard(
     crate::harness::guard_command(repo_path, argv)
 }
 
+/// [`guard`] with an explicit command allowlist for a host-approved action.
+pub(super) fn guard_allowing(
+    repo_path: &str,
+    argv: &[&str],
+    allowed: &[String],
+) -> Result<crate::harness::PolicyVerdict, String> {
+    crate::engine::process::mark_user_action(repo_path);
+    crate::harness::guard_command_allowing(repo_path, argv, allowed)
+}
+
 /// [`guard`] for a file write the user clicked: a save, a discard, a conflict
 /// resolution, a move or a cleanup. The harness's file check resolves the
 /// worktree's task binding with git, so the promotion comes first: as a

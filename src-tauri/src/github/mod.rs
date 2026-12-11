@@ -3015,6 +3015,22 @@ pub enum PrMergeMethod {
     Rebase,
 }
 
+/// Hard cap on pull requests merged in a single [`PrAction::BulkMerge`]
+/// approval so serial execution stays bounded within one desktop session.
+pub const BULK_MERGE_MAX_ITEMS: usize = 20;
+
+/// Default inter-request delay between consecutive `gh pr merge` calls in a
+/// serial bulk merge to avoid tripping GitHub's secondary rate limits.
+pub const BULK_MERGE_DEFAULT_DELAY: Duration = Duration::from_secs(2);
+
+/// One pull request targeted by [`PrAction::BulkMerge`], pinned to the head
+/// commit the operator reviewed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BulkMergeItem {
+    pub number: u64,
+    pub head_oid: String,
+}
+
 /// An outward-facing pull-request action. Every variant publishes something
 /// on GitHub, so the frontend confirms each one before sending it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3040,10 +3056,133 @@ pub enum PrAction {
         delete_branch: bool,
         head_oid: String,
     },
+    /// Closes a pull request, pinned to the `head_oid` the operator reviewed.
+    Close {
+        number: u64,
+        head_oid: String,
+        #[serde(default)]
+        comment: Option<String>,
+        delete_branch: bool,
+    },
+    /// Serially merges a bounded batch of pull requests (capped at
+    /// [`BULK_MERGE_MAX_ITEMS`]), with optional dry-run preview.
+    BulkMerge {
+        items: Vec<BulkMergeItem>,
+        method: PrMergeMethod,
+        delete_branch: bool,
+        dry_run: bool,
+    },
 }
 
-/// The exact argv a [`PrAction`] runs, program name included — the single
-/// value both the command gate judges and [`run_pr_action`] executes.
+impl PrAction {
+    /// True when this action mutates remote PR state via `gh pr merge` or
+    /// `gh pr close` and therefore requires a single-use backend approval token.
+    pub fn requires_backend_approval(&self) -> bool {
+        matches!(
+            self,
+            PrAction::Merge { .. } | PrAction::Close { .. } | PrAction::BulkMerge { .. }
+        )
+    }
+}
+
+fn validate_pr_head_oid(head_oid: &str, subject: &str) -> Result<(), CommandError> {
+    if !matches!(head_oid.len(), 40 | 64) || !head_oid.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(
+            format!("{subject} needs the head commit the pull request was reviewed at").into(),
+        );
+    }
+    Ok(())
+}
+
+fn merge_method_flag(method: PrMergeMethod) -> &'static str {
+    match method {
+        PrMergeMethod::Merge => "--merge",
+        PrMergeMethod::Squash => "--squash",
+        PrMergeMethod::Rebase => "--rebase",
+    }
+}
+
+fn build_merge_argv(
+    remote: &GitHubRepoRef,
+    number: u64,
+    method: PrMergeMethod,
+    delete_branch: bool,
+    head_oid: &str,
+    subject: &str,
+) -> Result<Vec<String>, CommandError> {
+    if number == 0 {
+        return Err("Invalid pull request number".into());
+    }
+    validate_pr_head_oid(head_oid, subject)?;
+    let mut args = vec![
+        "gh".to_string(),
+        "pr".to_string(),
+        "merge".to_string(),
+        number.to_string(),
+        merge_method_flag(method).to_string(),
+        "--match-head-commit".to_string(),
+        head_oid.to_string(),
+    ];
+    if delete_branch {
+        args.push("--delete-branch".into());
+    }
+    args.extend(gh_repo_flags(remote));
+    Ok(args)
+}
+
+/// The exact argv list a [`PrAction`] runs, program name included — the single
+/// source of truth both the approval digest, the command gate, and the executor
+/// consume. Single-command actions return a 1-element list; [`PrAction::BulkMerge`]
+/// returns one `gh pr merge` argv per item in serial order.
+pub fn pr_action_argvs(
+    remote: &GitHubRepoRef,
+    action: &PrAction,
+    head_branch: Option<&str>,
+) -> Result<Vec<Vec<String>>, CommandError> {
+    match action {
+        PrAction::BulkMerge {
+            items,
+            method,
+            delete_branch,
+            ..
+        } => {
+            if items.is_empty() {
+                return Err("Bulk merge requires at least one pull request".into());
+            }
+            if items.len() > BULK_MERGE_MAX_ITEMS {
+                return Err(format!(
+                    "Bulk merge is capped at {BULK_MERGE_MAX_ITEMS} pull requests per approval (got {})",
+                    items.len()
+                )
+                .into());
+            }
+            let mut seen = std::collections::HashSet::with_capacity(items.len());
+            let mut argvs = Vec::with_capacity(items.len());
+            for item in items {
+                if !seen.insert(item.number) {
+                    return Err(format!(
+                        "Duplicate pull request #{} in bulk merge batch",
+                        item.number
+                    )
+                    .into());
+                }
+                argvs.push(build_merge_argv(
+                    remote,
+                    item.number,
+                    *method,
+                    *delete_branch,
+                    &item.head_oid,
+                    "Bulk merge",
+                )?);
+            }
+            Ok(argvs)
+        }
+        _ => Ok(vec![pr_action_argv(remote, action, head_branch)?]),
+    }
+}
+
+/// The exact argv a single-command [`PrAction`] runs, program name included —
+/// the single value both the command gate judges and [`run_pr_action`] executes.
 /// `head_branch` is the current branch, needed only by `Create`.
 pub fn pr_action_argv(
     remote: &GitHubRepoRef,
@@ -3116,32 +3255,33 @@ pub fn pr_action_argv(
             delete_branch,
             head_oid,
         } => {
+            return build_merge_argv(remote, *number, *method, *delete_branch, head_oid, "Merge");
+        }
+        PrAction::Close {
+            number,
+            head_oid,
+            comment,
+            delete_branch,
+        } => {
             if *number == 0 {
                 return Err("Invalid pull request number".into());
             }
-            if !matches!(head_oid.len(), 40 | 64)
-                || !head_oid.chars().all(|c| c.is_ascii_hexdigit())
-            {
-                return Err("Merge needs the head commit the pull request was reviewed at".into());
+            validate_pr_head_oid(head_oid, "Close")?;
+            args.extend(["close".to_string(), number.to_string()]);
+            if let Some(text) = comment {
+                validate_gh_body("Close comment", text)?;
+                if !text.trim().is_empty() {
+                    args.extend(["--comment".to_string(), text.clone()]);
+                }
             }
-            let flag = match method {
-                PrMergeMethod::Merge => "--merge",
-                PrMergeMethod::Squash => "--squash",
-                PrMergeMethod::Rebase => "--rebase",
-            };
-            args.extend(
-                [
-                    "merge",
-                    &number.to_string(),
-                    flag,
-                    "--match-head-commit",
-                    head_oid,
-                ]
-                .map(|s| s.to_string()),
-            );
             if *delete_branch {
                 args.push("--delete-branch".into());
             }
+        }
+        PrAction::BulkMerge { .. } => {
+            return Err(
+                "Bulk merge produces multiple commands; use pr_action_argvs instead".into(),
+            );
         }
     }
     args.extend(gh_repo_flags(remote));
@@ -3164,6 +3304,226 @@ pub fn run_pr_action(repo_path: &str, argv: &[String]) -> Result<String, Command
     let stdout = run_command_in("gh", &refs, Duration::from_secs(120), Some(&repo))
         .map_err(|e| e.wrap(|e| bounded_error(e.to_string())))?;
     Ok(String::from_utf8_lossy(&stdout).trim().to_string())
+}
+
+/// Per-PR outcome recorded by [`run_bulk_merge_with`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BulkMergeItemOutcome {
+    pub number: u64,
+    pub head_oid: String,
+    pub command: String,
+    /// One of `"dry_run"`, `"merged"`, `"failed"`, `"rate_limited"`, or `"skipped"`.
+    pub status: String,
+    pub output: String,
+}
+
+/// Summary of a serial [`PrAction::BulkMerge`] run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BulkMergeSummary {
+    pub dry_run: bool,
+    pub halted_on_rate_limit: bool,
+    pub merged_count: usize,
+    pub failed_count: usize,
+    pub skipped_count: usize,
+    pub outcomes: Vec<BulkMergeItemOutcome>,
+}
+
+impl BulkMergeSummary {
+    /// Renders a human-readable line-by-line report for IPC callers.
+    pub fn render_report(&self) -> String {
+        let mut lines = Vec::with_capacity(self.outcomes.len() + 1);
+        if self.dry_run {
+            lines.push(format!(
+                "Dry run: {} pull request(s) planned (no remote mutations executed).",
+                self.outcomes.len()
+            ));
+        } else if self.halted_on_rate_limit {
+            lines.push(format!(
+                "Bulk merge halted on GitHub rate limit: {} merged, {} failed, {} skipped.",
+                self.merged_count, self.failed_count, self.skipped_count
+            ));
+        } else {
+            lines.push(format!(
+                "Bulk merge finished: {} merged, {} failed, {} skipped.",
+                self.merged_count, self.failed_count, self.skipped_count
+            ));
+        }
+        for outcome in &self.outcomes {
+            if outcome.output.is_empty() {
+                lines.push(format!(
+                    "#{} [{}] {}",
+                    outcome.number, outcome.status, outcome.command
+                ));
+            } else {
+                lines.push(format!(
+                    "#{} [{}]: {}",
+                    outcome.number, outcome.status, outcome.output
+                ));
+            }
+        }
+        lines.join("\n")
+    }
+}
+
+/// Returns true when a `gh` error message indicates HTTP 429 or GitHub's
+/// secondary (abuse) rate limit, which must halt a serial bulk merge immediately.
+pub fn is_rate_limit_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("http 429")
+        || lower.contains("status 429")
+        || lower.contains("429 too many requests")
+        || lower.contains("too many requests")
+        || lower.contains("secondary rate limit")
+        || lower.contains("api rate limit exceeded")
+        || lower.contains("rate limit exceeded")
+        || lower.contains("abuse detection")
+        || lower.contains("429:")
+        || lower.contains(" 429 ")
+}
+
+/// Executes a validated `BulkMerge` batch serially using injectable command
+/// execution and delay hooks so pacing, dry-run safety, batch caps, and
+/// rate-limit halting can be tested deterministically.
+pub fn run_bulk_merge_with<R, S>(
+    items: &[BulkMergeItem],
+    argvs: &[Vec<String>],
+    dry_run: bool,
+    delay: Duration,
+    mut run_one: R,
+    mut sleep_fn: S,
+) -> Result<BulkMergeSummary, CommandError>
+where
+    R: FnMut(&[String]) -> Result<String, CommandError>,
+    S: FnMut(Duration),
+{
+    if items.is_empty() {
+        return Err("Bulk merge requires at least one pull request".into());
+    }
+    if items.len() > BULK_MERGE_MAX_ITEMS {
+        return Err(format!(
+            "Bulk merge is capped at {BULK_MERGE_MAX_ITEMS} pull requests per approval (got {})",
+            items.len()
+        )
+        .into());
+    }
+    if items.len() != argvs.len() {
+        return Err("Bulk merge items and command list length mismatch".into());
+    }
+
+    let mut outcomes = Vec::with_capacity(items.len());
+    if dry_run {
+        for (item, argv) in items.iter().zip(argvs.iter()) {
+            let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+            outcomes.push(BulkMergeItemOutcome {
+                number: item.number,
+                head_oid: item.head_oid.clone(),
+                command: crate::harness::render_command(&refs),
+                status: "dry_run".to_string(),
+                output: "dry run — not executed".to_string(),
+            });
+        }
+        return Ok(BulkMergeSummary {
+            dry_run: true,
+            halted_on_rate_limit: false,
+            merged_count: 0,
+            failed_count: 0,
+            skipped_count: 0,
+            outcomes,
+        });
+    }
+
+    let mut merged_count = 0usize;
+    let mut failed_count = 0usize;
+    let mut skipped_count = 0usize;
+    let mut halted_on_rate_limit = false;
+
+    for (idx, (item, argv)) in items.iter().zip(argvs.iter()).enumerate() {
+        if idx > 0 && !delay.is_zero() {
+            sleep_fn(delay);
+        }
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let command = crate::harness::render_command(&refs);
+        match run_one(argv) {
+            Ok(output) => {
+                merged_count += 1;
+                outcomes.push(BulkMergeItemOutcome {
+                    number: item.number,
+                    head_oid: item.head_oid.clone(),
+                    command,
+                    status: "merged".to_string(),
+                    output,
+                });
+            }
+            Err(err) => {
+                let message = err.message().to_string();
+                failed_count += 1;
+                if is_rate_limit_error(&message) {
+                    halted_on_rate_limit = true;
+                    outcomes.push(BulkMergeItemOutcome {
+                        number: item.number,
+                        head_oid: item.head_oid.clone(),
+                        command,
+                        status: "rate_limited".to_string(),
+                        output: message,
+                    });
+                    for (rem_item, rem_argv) in items[idx + 1..].iter().zip(argvs[idx + 1..].iter())
+                    {
+                        let rem_refs: Vec<&str> = rem_argv.iter().map(String::as_str).collect();
+                        skipped_count += 1;
+                        outcomes.push(BulkMergeItemOutcome {
+                            number: rem_item.number,
+                            head_oid: rem_item.head_oid.clone(),
+                            command: crate::harness::render_command(&rem_refs),
+                            status: "skipped".to_string(),
+                            output: "halted due to GitHub rate limit".to_string(),
+                        });
+                    }
+                    break;
+                }
+                outcomes.push(BulkMergeItemOutcome {
+                    number: item.number,
+                    head_oid: item.head_oid.clone(),
+                    command,
+                    status: "failed".to_string(),
+                    output: message,
+                });
+            }
+        }
+    }
+
+    Ok(BulkMergeSummary {
+        dry_run: false,
+        halted_on_rate_limit,
+        merged_count,
+        failed_count,
+        skipped_count,
+        outcomes,
+    })
+}
+
+/// Runs a serial bulk merge against GitHub via [`run_pr_action`] with a
+/// configurable inter-request delay.
+pub fn run_bulk_merge(
+    repo_path: &str,
+    items: &[BulkMergeItem],
+    argvs: &[Vec<String>],
+    dry_run: bool,
+    delay: Duration,
+) -> Result<BulkMergeSummary, CommandError> {
+    if !dry_run {
+        let _ = validate_repo(repo_path)?;
+        if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+            return Err(reason.into());
+        }
+    }
+    run_bulk_merge_with(
+        items,
+        argvs,
+        dry_run,
+        delay,
+        |argv| run_pr_action(repo_path, argv),
+        std::thread::sleep,
+    )
 }
 
 pub fn load_github_context(repo_path: &str) -> GitHubContext {
@@ -4316,6 +4676,308 @@ mod tests {
                 ..
             }
         ));
+        let close: PrAction = serde_json::from_str(
+            r#"{"kind":"close","number":8,"head_oid":"abc","comment":"dup","delete_branch":true}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            close,
+            PrAction::Close {
+                number: 8,
+                delete_branch: true,
+                ..
+            }
+        ));
+        let bulk: PrAction = serde_json::from_str(
+            r#"{"kind":"bulk_merge","items":[{"number":1,"head_oid":"abc"}],"method":"squash","delete_branch":false,"dry_run":true}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            bulk,
+            PrAction::BulkMerge {
+                method: PrMergeMethod::Squash,
+                dry_run: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn pr_action_close_and_bulk_merge_render_and_validate() {
+        let oid_a = "a".repeat(40);
+        let oid_b = "b".repeat(40);
+        let close = PrAction::Close {
+            number: 15,
+            head_oid: oid_a.clone(),
+            comment: Some("Superseded by #16".into()),
+            delete_branch: true,
+        };
+        assert!(close.requires_backend_approval());
+        assert_eq!(
+            pr_action_argv(&acme(), &close, None).unwrap(),
+            [
+                "gh",
+                "pr",
+                "close",
+                "15",
+                "--comment",
+                "Superseded by #16",
+                "--delete-branch",
+                "--repo",
+                "acme/gitpulse"
+            ]
+        );
+        // Invalid head_oid or PR number on Close is rejected.
+        assert!(pr_action_argv(
+            &acme(),
+            &PrAction::Close {
+                number: 0,
+                head_oid: oid_a.clone(),
+                comment: None,
+                delete_branch: false,
+            },
+            None
+        )
+        .is_err());
+        assert!(pr_action_argv(
+            &acme(),
+            &PrAction::Close {
+                number: 15,
+                head_oid: "not-a-sha".into(),
+                comment: None,
+                delete_branch: false,
+            },
+            None
+        )
+        .is_err());
+
+        // BulkMerge renders one argv per item and enforces cap & uniqueness.
+        let bulk = PrAction::BulkMerge {
+            items: vec![
+                BulkMergeItem {
+                    number: 10,
+                    head_oid: oid_a.clone(),
+                },
+                BulkMergeItem {
+                    number: 11,
+                    head_oid: oid_b.clone(),
+                },
+            ],
+            method: PrMergeMethod::Rebase,
+            delete_branch: false,
+            dry_run: false,
+        };
+        assert!(bulk.requires_backend_approval());
+        assert!(pr_action_argv(&acme(), &bulk, None).is_err());
+        let argvs = pr_action_argvs(&acme(), &bulk, None).unwrap();
+        assert_eq!(argvs.len(), 2);
+        assert_eq!(
+            argvs[0],
+            [
+                "gh",
+                "pr",
+                "merge",
+                "10",
+                "--rebase",
+                "--match-head-commit",
+                oid_a.as_str(),
+                "--repo",
+                "acme/gitpulse"
+            ]
+        );
+        assert_eq!(
+            argvs[1],
+            [
+                "gh",
+                "pr",
+                "merge",
+                "11",
+                "--rebase",
+                "--match-head-commit",
+                oid_b.as_str(),
+                "--repo",
+                "acme/gitpulse"
+            ]
+        );
+
+        // Empty batch, duplicate PR numbers, and >20 batch cap are rejected.
+        assert!(pr_action_argvs(
+            &acme(),
+            &PrAction::BulkMerge {
+                items: vec![],
+                method: PrMergeMethod::Squash,
+                delete_branch: false,
+                dry_run: true,
+            },
+            None
+        )
+        .is_err());
+        assert!(pr_action_argvs(
+            &acme(),
+            &PrAction::BulkMerge {
+                items: vec![
+                    BulkMergeItem {
+                        number: 10,
+                        head_oid: oid_a.clone(),
+                    },
+                    BulkMergeItem {
+                        number: 10,
+                        head_oid: oid_b.clone(),
+                    },
+                ],
+                method: PrMergeMethod::Squash,
+                delete_branch: false,
+                dry_run: false,
+            },
+            None
+        )
+        .is_err());
+        let over_cap: Vec<BulkMergeItem> = (1..=(BULK_MERGE_MAX_ITEMS as u64 + 1))
+            .map(|n| BulkMergeItem {
+                number: n,
+                head_oid: oid_a.clone(),
+            })
+            .collect();
+        let cap_err = pr_action_argvs(
+            &acme(),
+            &PrAction::BulkMerge {
+                items: over_cap,
+                method: PrMergeMethod::Squash,
+                delete_branch: false,
+                dry_run: false,
+            },
+            None,
+        )
+        .unwrap_err();
+        assert!(cap_err.message().contains("capped at 20"));
+    }
+
+    #[test]
+    fn serial_bulk_merge_respects_dry_run_cap_pacing_and_429_halt() {
+        let oid = "c".repeat(40);
+        let items = vec![
+            BulkMergeItem {
+                number: 1,
+                head_oid: oid.clone(),
+            },
+            BulkMergeItem {
+                number: 2,
+                head_oid: oid.clone(),
+            },
+            BulkMergeItem {
+                number: 3,
+                head_oid: oid.clone(),
+            },
+        ];
+        let action = PrAction::BulkMerge {
+            items: items.clone(),
+            method: PrMergeMethod::Squash,
+            delete_branch: false,
+            dry_run: true,
+        };
+        let argvs = pr_action_argvs(&acme(), &action, None).unwrap();
+
+        // 1. Dry-run executes nothing and sleeps zero times.
+        let mut ran = 0usize;
+        let mut slept = Vec::new();
+        let dry = run_bulk_merge_with(
+            &items,
+            &argvs,
+            true,
+            Duration::from_millis(500),
+            |_| {
+                ran += 1;
+                Ok(String::new())
+            },
+            |d| slept.push(d),
+        )
+        .unwrap();
+        assert!(dry.dry_run);
+        assert_eq!(ran, 0);
+        assert!(slept.is_empty());
+        assert_eq!(dry.outcomes.len(), 3);
+        assert!(dry.outcomes.iter().all(|o| o.status == "dry_run"));
+
+        // 2. Serial execution paces with fixed delay between consecutive requests.
+        let mut executed = Vec::new();
+        let mut sleeps = Vec::new();
+        let delay = Duration::from_millis(250);
+        let ok_summary = run_bulk_merge_with(
+            &items,
+            &argvs,
+            false,
+            delay,
+            |argv| {
+                executed.push(argv[3].clone());
+                Ok(format!("merged #{}", argv[3]))
+            },
+            |d| sleeps.push(d),
+        )
+        .unwrap();
+        assert!(!ok_summary.halted_on_rate_limit);
+        assert_eq!(ok_summary.merged_count, 3);
+        assert_eq!(ok_summary.failed_count, 0);
+        assert_eq!(ok_summary.skipped_count, 0);
+        assert_eq!(executed, vec!["1", "2", "3"]);
+        assert_eq!(sleeps, vec![delay, delay]);
+
+        // 3. Immediate halt on HTTP 429 or secondary rate limit skips remaining PRs.
+        let mut executed_429 = Vec::new();
+        let mut sleeps_429 = Vec::new();
+        let halted = run_bulk_merge_with(
+            &items,
+            &argvs,
+            false,
+            delay,
+            |argv| {
+                executed_429.push(argv[3].clone());
+                if argv[3] == "2" {
+                    return Err(CommandError::plain(
+                        "gh: HTTP 429 Too Many Requests — secondary rate limit exceeded",
+                    ));
+                }
+                Ok(format!("merged #{}", argv[3]))
+            },
+            |d| sleeps_429.push(d),
+        )
+        .unwrap();
+        assert!(halted.halted_on_rate_limit);
+        assert_eq!(halted.merged_count, 1);
+        assert_eq!(halted.failed_count, 1);
+        assert_eq!(halted.skipped_count, 1);
+        assert_eq!(executed_429, vec!["1", "2"]);
+        assert_eq!(sleeps_429, vec![delay]);
+        assert_eq!(halted.outcomes[0].status, "merged");
+        assert_eq!(halted.outcomes[1].status, "rate_limited");
+        assert_eq!(halted.outcomes[2].status, "skipped");
+
+        // 4. Batch cap is also enforced directly by run_bulk_merge_with.
+        let too_many_items: Vec<BulkMergeItem> = (1..=(BULK_MERGE_MAX_ITEMS as u64 + 1))
+            .map(|n| BulkMergeItem {
+                number: n,
+                head_oid: oid.clone(),
+            })
+            .collect();
+        let too_many_argvs: Vec<Vec<String>> = too_many_items
+            .iter()
+            .map(|i| {
+                vec![
+                    "gh".into(),
+                    "pr".into(),
+                    "merge".into(),
+                    i.number.to_string(),
+                ]
+            })
+            .collect();
+        assert!(run_bulk_merge_with(
+            &too_many_items,
+            &too_many_argvs,
+            false,
+            Duration::ZERO,
+            |_| Ok(String::new()),
+            |_| {},
+        )
+        .is_err());
     }
 
     #[test]
