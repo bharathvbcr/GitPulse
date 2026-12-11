@@ -26,6 +26,10 @@ const GUI_CRATES = [
   "tauri-plugin-single-instance",
   "rfd",
   "wry",
+  "markdev-html",
+  "markdev-highlight",
+  "markdev-vault",
+  "syntect",
 ];
 
 /** The text of one `[table]`, comments dropped, up to the next table header. */
@@ -96,8 +100,10 @@ describe("the gui feature owns every GUI-only crate", () => {
   });
 
   it("gates every integration test and bench that names Tauri or a gui-only module", () => {
-    const guiOnly =
-      /(^|[^"\w])(tauri::|use tauri|tauri_plugin|waylode_lib::(commands|mavi|native_rendering|host_platform|desktop|context|run\b))|quiet_app/;
+    const guiModules = "commands|docs|markdown|mavi|native_rendering|host_platform|desktop|syntax|context|run";
+    const guiOnly = new RegExp(
+      `(^|[^"\\w])(tauri::|use tauri|tauri_plugin|waylode_lib::(${guiModules})\\b|waylode_lib::\\{[^}]*\\b(${guiModules})\\b)|quiet_app`,
+    );
     const missing: string[] = [];
     for (const [dir, kind] of [
       ["tests", "test"],
@@ -105,7 +111,10 @@ describe("the gui feature owns every GUI-only crate", () => {
     ] as const) {
       const base = path.join(REPO_ROOT, "src-tauri", dir);
       for (const file of readdirSync(base).filter((name) => name.endsWith(".rs"))) {
-        if (!guiOnly.test(readFileSync(path.join(base, file), "utf8"))) continue;
+        const source = readFileSync(path.join(base, file), "utf8")
+          .replace(/\/\*[\s\S]*?\*\//g, "")
+          .replace(/^\s*\/\/[^\n]*/gm, "");
+        if (!guiOnly.test(source)) continue;
         const name = file.replace(/\.rs$/, "");
         const block = new RegExp(`\\[\\[${kind}\\]\\]\\s*name = "${name}"([\\s\\S]*?)(?=\\n\\[|$)`).exec(cargo)?.[1] ?? "";
         if (!/required-features\s*=\s*\["gui"\]/.test(block)) missing.push(`${dir}/${file}`);

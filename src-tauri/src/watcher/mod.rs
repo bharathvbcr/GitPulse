@@ -258,10 +258,29 @@ impl ChangeAccumulator {
     }
 }
 
+#[cfg(any(not(feature = "gui"), test))]
+const HEADLESS_MARKDOWN_EXTENSIONS: &[&str] = &["md", "markdown", "mdown", "mdx", "mkd"];
+
+#[cfg(feature = "gui")]
+fn has_markdown_extension(path: &str) -> bool {
+    markdev_vault::note::has_markdown_extension(path)
+}
+
+#[cfg(not(feature = "gui"))]
+fn has_markdown_extension(path: &str) -> bool {
+    path.rsplit_once('.')
+        .map(|(_, ext)| {
+            HEADLESS_MARKDOWN_EXTENSIONS
+                .iter()
+                .any(|known| ext.eq_ignore_ascii_case(known))
+        })
+        .unwrap_or(false)
+}
+
 /// See [`ChangeKind::Documents`]. Fails toward "may": an entry whose kind
 /// cannot be read and that has no extension is assumed to be a directory.
 fn may_hold_documents(path: &Path, relative: &Path) -> bool {
-    if markdev_vault::note::has_markdown_extension(&relative.to_string_lossy()) {
+    if has_markdown_extension(&relative.to_string_lossy()) {
         return true;
     }
     // Followed: a symlinked docs directory holds documents too.
@@ -7134,5 +7153,14 @@ mod tests {
             }
             assert_eq!(reads_of(reads), 4);
         });
+    }
+
+    #[cfg(feature = "gui")]
+    #[test]
+    fn headless_markdown_extensions_match_markdev_vault() {
+        assert_eq!(
+            HEADLESS_MARKDOWN_EXTENSIONS,
+            markdev_vault::note::MARKDOWN_EXTENSIONS
+        );
     }
 }
