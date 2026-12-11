@@ -358,6 +358,19 @@ fn claude_args_with_policy(
     repo_root: Option<&Path>,
     policy: &crate::isolation::policy::IsolationPolicy,
 ) -> Result<Vec<String>, String> {
+    claude_args_with_floor(request, hook, repo_root, policy, None)
+}
+
+/// [`claude_args_with_policy`] that also holds an isolated local launch to the
+/// enterprise posture floor (`reject_degraded_isolation`), as every other
+/// launcher does through `apply_isolation_posture_with_floor`.
+fn claude_args_with_floor(
+    request: &StartRequest,
+    hook: Option<&Path>,
+    repo_root: Option<&Path>,
+    policy: &crate::isolation::policy::IsolationPolicy,
+    floor: Option<&crate::isolation::policy::EnterprisePostureFloor>,
+) -> Result<Vec<String>, String> {
     use crate::isolation::policy::IsolationPosture;
 
     let mode = request.mode.trim();
@@ -440,13 +453,15 @@ fn claude_args_with_policy(
     )?;
     if !remote && policy.posture != IsolationPosture::Native {
         let root = repo_root.unwrap_or_else(|| Path::new("."));
-        let (isolated_args, _) = crate::workbench::terminal_command::apply_isolation_posture(
-            Some("claude"),
-            Some(mode),
-            root,
-            policy,
-            expanded,
-        )?;
+        let (isolated_args, _) =
+            crate::workbench::terminal_command::apply_isolation_posture_with_floor(
+                Some("claude"),
+                Some(mode),
+                root,
+                policy,
+                floor,
+                expanded,
+            )?;
         return Ok(isolated_args.unwrap_or_default());
     }
     Ok(expanded.unwrap_or_default())
@@ -657,11 +672,12 @@ fn start_with_policy(
             // so that is the root its paths are matched against.
             let root_text = crate::engine::process::plain_path_text(&root.to_string_lossy());
             let args = if request.backend == MaviBackend::Claude {
-                Some(claude_args_with_policy(
+                Some(claude_args_with_floor(
                     &request,
                     hook.binary(),
                     Some(&root),
                     &enforced.policy,
+                    enforced.floor.as_ref(),
                 )?)
             } else {
                 None
