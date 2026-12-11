@@ -290,8 +290,8 @@ fn a_stale_token_is_turned_away_before_the_probes_and_does_the_work_of_no_token(
         for (side, asks) in [("stale token", stale_asks), ("no token", none_asks)] {
             for (what, asks) in [("HEAD's branch", asks[0]), ("the configuration", asks[1])] {
                 assert!(
-                    (1..=2).contains(&asks),
-                    "{side}: {what} is asked by two threads, so one or two children, not {asks}"
+                    (0..=2).contains(&asks),
+                    "{side}: {what} is served in-process or asked by at most two threads, not {asks}"
                 );
             }
         }

@@ -805,7 +805,8 @@ pub(crate) struct ParsedWorktree {
 /// second read as an unknown line, or as a bogus entry), and a trailing space
 /// was trimmed into a different directory.
 pub(crate) fn read_worktree_entries(repo: &Path) -> Result<Vec<ParsedWorktree>, CommandError> {
-    if let Some(snapshot) = crate::engine::gix_snapshot::get_snapshot(repo)? {
+    if let Some(snapshot) = crate::engine::gix_snapshot::get_snapshot_labeled(repo, "git worktree")?
+    {
         if let Some(worktrees) = &snapshot.worktrees {
             #[cfg(test)]
             tests::record_in_process_listing(repo);
@@ -9666,7 +9667,7 @@ fn add_sparse_worktree_zero_copy_optional_branch(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::procguard::LockedSpawn;
     use std::path::PathBuf;
@@ -14068,7 +14069,7 @@ some-future-field whatever
         *map.entry(key).or_insert(0) += 1;
     }
 
-    fn in_process_listings_in(root: &Path) -> usize {
+    pub(crate) fn in_process_listings_in(root: &Path) -> usize {
         IN_PROCESS_LISTINGS
             .get_or_init(|| Mutex::new(HashMap::new()))
             .lock()

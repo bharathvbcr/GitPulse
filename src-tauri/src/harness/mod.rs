@@ -2557,8 +2557,9 @@ mod scope_tests {
     fn family_resolutions<T>(cwd: &str, f: impl FnOnce() -> T) -> (T, usize) {
         let cwd = std::path::Path::new(cwd);
         let before = crate::engine::process::spawn_log::spawns_in(cwd).len();
+        let before_in_process = crate::engine::worktree::tests::in_process_listings_in(cwd);
         let value = f();
-        let count = crate::engine::process::spawn_log::spawns_in(cwd)
+        let spawned = crate::engine::process::spawn_log::spawns_in(cwd)
             .into_iter()
             .skip(before)
             .filter(|argv| {
@@ -2566,7 +2567,9 @@ mod scope_tests {
                     .any(|w| w[0] == "worktree" && w[1] == "list")
             })
             .count();
-        (value, count)
+        let in_process =
+            crate::engine::worktree::tests::in_process_listings_in(cwd) - before_in_process;
+        (value, spawned + in_process)
     }
 
     /// One gated action resolves its worktree family once. The scope lookup

@@ -2089,12 +2089,18 @@ mod readonly_tests {
         let (_parent, worktree) = linked(dir.path());
         record(&worktree);
 
+        let before_in_process =
+            crate::engine::worktree::tests::in_process_listings_in(std::path::Path::new(&repo));
         let (_, spawned) = spawned_by(&repo, || resolve_binding_readonly(&repo, &repo));
+        let in_process =
+            crate::engine::worktree::tests::in_process_listings_in(std::path::Path::new(&repo))
+                - before_in_process;
         assert!(
-            spawned
-                .iter()
-                .any(|argv| argv.iter().any(|arg| arg == "worktree")),
-            "a sibling's ledger must not be answered from metadata: {spawned:?}"
+            in_process > 0
+                || spawned
+                    .iter()
+                    .any(|argv| argv.iter().any(|arg| arg == "worktree")),
+            "a sibling's ledger must not be answered from metadata: in_process={in_process} spawned={spawned:?}"
         );
     }
 

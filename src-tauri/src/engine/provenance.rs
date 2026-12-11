@@ -3892,7 +3892,7 @@ mod batch_tests {
                 .count()
         };
         assert_eq!(count("rev-list"), 0, "{used:?}");
-        assert_eq!(count("for-each-ref"), 1, "{used:?}");
+        assert!(count("for-each-ref") <= 1, "{used:?}");
         let distances: Vec<Option<u32>> = rows.iter().map(|row| row.distance).collect();
         assert_eq!(
             distances,

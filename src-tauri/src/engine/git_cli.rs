@@ -4789,7 +4789,7 @@ mod tests {
         }
         assert!(!output.is_silent() || total > 0, "the guard did not run");
         assert_eq!(
-            total, 4,
+            total, 3,
             "the hook's spend changed: {table:?}; if this is the hooks-half cut, lower the pin"
         );
     }

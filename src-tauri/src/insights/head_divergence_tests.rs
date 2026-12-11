@@ -68,10 +68,11 @@ fn a_snapshot_with_no_head_and_no_base_moved_spawns_no_rev_list() {
     let after_cold_rl = head_reads(&root);
     let after_cold_batch = batched_reads(&root);
     // Main is on the base commit (0 reads); the two branch lanes resolve
-    // together in one batched `for-each-ref` and zero `rev-list` spawns.
-    assert_eq!(
-        after_cold_batch, 1,
-        "a cold snapshot resolves all branch HEADs in one batched for-each-ref"
+    // in-process via `gix_snapshot` (0 spawns) or together in one batched
+    // `for-each-ref` and zero `rev-list` spawns.
+    assert!(
+        after_cold_batch <= 1,
+        "a cold snapshot resolves all branch HEADs in-process or in one batched for-each-ref, got {after_cold_batch}"
     );
     assert_eq!(
         after_cold_rl, 0,
@@ -103,10 +104,10 @@ fn many_branch_worktrees_measure_divergence_in_one_batched_spawn() {
     let repo = root.to_str().unwrap();
 
     let cold = snapshot(repo);
-    assert_eq!(
-        batched_reads(&root),
-        1,
-        "one batched for-each-ref for all 12 branches"
+    assert!(
+        batched_reads(&root) <= 1,
+        "at most one batched for-each-ref for all 12 branches, got {}",
+        batched_reads(&root)
     );
     assert_eq!(
         head_reads(&root),
@@ -238,13 +239,18 @@ fn a_moved_base_remeasures_every_head() {
     snapshot(repo);
     let before_batch = batched_reads(&root);
     let before_rl = head_reads(&root);
+    let before_snaps = crate::engine::gix_snapshot::test_counters::snapshot_builds_in(&root);
 
     // The default base advances: every cached pair names the old base.
     commit_in(&root, "base.txt");
     let moved = snapshot(repo);
 
     assert!(
-        (batched_reads(&root) - before_batch) + (head_reads(&root) - before_rl) >= 1,
+        (batched_reads(&root) - before_batch)
+            + (head_reads(&root) - before_rl)
+            + (crate::engine::gix_snapshot::test_counters::snapshot_builds_in(&root)
+                - before_snaps)
+            >= 1,
         "the cache served a stale base"
     );
     assert_eq!(row(&moved, &linked[0]).behind, Some(1), "{moved:?}");

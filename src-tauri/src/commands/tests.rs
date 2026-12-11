@@ -794,6 +794,7 @@ fn many_task_scopes_authenticate_the_repository_once() {
             .iter()
             .filter(|argv| argv.iter().any(|arg| arg == "worktree"))
             .count()
+            + crate::engine::worktree::tests::in_process_listings_in(&repo)
     };
     let ids: Vec<String> = ["T1", "T2", "T3", "T2", "MISSING"]
         .iter()

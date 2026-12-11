@@ -9700,16 +9700,24 @@ done
     #[test]
     fn a_fresh_command_gate_process_does_not_re_authenticate_a_known_family() {
         let bound = BoundFarm::new(2);
+        let repo = Path::new(&bound.farm.repo);
         let call = |farm: &Farm| gate_here(&bash_call(&farm.repo, "ls"));
+        let before = crate::engine::worktree::tests::in_process_listings_in(repo);
         let cold = bound.cost("bash, cold process", call);
+        let cold_listings = cold.worktree_list
+            + (crate::engine::worktree::tests::in_process_listings_in(repo) - before);
         assert_eq!(
-            cold.worktree_list, 1,
-            "the first process asks Git: {cold:?}"
+            cold_listings, 1,
+            "the first process authenticates the family once: {cold:?}"
         );
         for _ in 0..3 {
             bound.fresh_process();
+            let before = crate::engine::worktree::tests::in_process_listings_in(repo);
             let warm = bound.cost("bash, later process", call);
+            let warm_listings = warm.worktree_list
+                + (crate::engine::worktree::tests::in_process_listings_in(repo) - before);
             assert_eq!(warm.total(), 0, "{warm:?}");
+            assert_eq!(warm_listings, 0, "{warm:?}");
         }
     }
 
@@ -9719,10 +9727,16 @@ done
     #[test]
     fn a_changed_registry_makes_the_next_process_ask_git_again() {
         let bound = BoundFarm::new(2);
+        let repo = Path::new(&bound.farm.repo);
         let call = |farm: &Farm| gate_here(&bash_call(&farm.repo, "ls"));
         let _ = bound.cost("bash, cold process", call);
         bound.fresh_process();
+        let before = crate::engine::worktree::tests::in_process_listings_in(repo);
         assert_eq!(bound.cost("bash, unchanged", call).total(), 0);
+        assert_eq!(
+            crate::engine::worktree::tests::in_process_listings_in(repo) - before,
+            0
+        );
         let added = tempfile::tempdir().expect("new worktree parent");
         crate::test_support::git_in(
             Path::new(&bound.farm.repo),
@@ -9735,19 +9749,23 @@ done
             ],
         );
         bound.fresh_process();
+        let before = crate::engine::worktree::tests::in_process_listings_in(repo);
         let after = bound.cost("bash, registry changed", call);
-        assert_eq!(after.worktree_list, 1, "{after:?}");
+        let after_listings = after.worktree_list
+            + (crate::engine::worktree::tests::in_process_listings_in(repo) - before);
+        assert_eq!(after_listings, 1, "{after:?}");
     }
 
     /// The same for the task-bound Edit with no app to ask. What is left is the
-    /// collision scan's own: one listing and one `git status` per worktree, the
-    /// dirty state being live data that nothing may remember. With an app
-    /// attached the scan is the app's, from memory, and the edit costs the hook
-    /// nothing (`a_task_bound_edit_with_the_app_attached_spends_no_git_spawn`).
+    /// collision scan's own: one in-process listing and one `git status` per
+    /// worktree, the dirty state being live data that nothing may remember.
+    /// With an app attached the scan is the app's, from memory, and the edit
+    /// costs the hook nothing (`a_task_bound_edit_with_the_app_attached_spends_no_git_spawn`).
     #[cfg(unix)]
     #[test]
     fn a_fresh_collision_guard_process_pays_only_for_its_scan_when_the_family_is_known() {
         let bound = BoundFarm::new(2);
+        let repo = Path::new(&bound.farm.repo);
         // A planned file: an unplanned one is refused by the scope before any scan.
         let call = |farm: &Farm| {
             guard_here(&edit_call(
@@ -9755,20 +9773,27 @@ done
                 &format!("{}/src/planned.rs", farm.repo),
             ))
         };
+        let before_cold = crate::engine::worktree::tests::in_process_listings_in(repo);
         let cold = bound.cost("edit, cold process", call);
+        let cold_listings = cold.worktree_list
+            + (crate::engine::worktree::tests::in_process_listings_in(repo) - before_cold);
         bound.fresh_process();
+        let before_warm = crate::engine::worktree::tests::in_process_listings_in(repo);
         let warm = bound.cost("edit, later process", call);
+        let warm_listings = warm.worktree_list
+            + (crate::engine::worktree::tests::in_process_listings_in(repo) - before_warm);
         assert_eq!(
-            warm.total() + 1,
-            cold.total(),
-            "the scope lookup's listing is the one spawn a later process saves: {cold:?} {warm:?}"
+            warm_listings + 1,
+            cold_listings,
+            "the scope lookup's listing is the one listing a later process saves: cold={cold:?} ({cold_listings}) warm={warm:?} ({warm_listings})"
         );
-        // One listing and a status per worktree (3): the scan's floor with no app.
+        // One in-process listing (0 git spawns) and a status per worktree (3): the scan's floor with no app.
         assert_eq!(
             (warm.worktree_list, warm.status, warm.other),
-            (1, 3, 0),
+            (0, 3, 0),
             "{warm:?}"
         );
+        assert_eq!(warm_listings, 1, "{warm:?}");
     }
 
     /// With the app attached and the family known, a task-bound edit costs the
@@ -9837,7 +9862,7 @@ done
         );
         assert!(outputs.iter().all(HookOutput::is_silent));
         assert_eq!(cost.status, EDITS * (SIBLINGS + 1), "{cost:?}");
-        assert_eq!(cost.worktree_list, EDITS, "{cost:?}");
+        assert_eq!(cost.worktree_list, 0, "{cost:?}");
     }
 
     #[cfg(unix)]
@@ -10094,7 +10119,7 @@ done
         let cost = spawn_cost(&farm.dirs, &marks);
         assert_eq!(
             (cost.worktree_list, cost.status, cost.other),
-            (1, SIBLINGS + 1, 0),
+            (0, SIBLINGS + 1, 0),
             "{cost:?}"
         );
     }
@@ -10112,7 +10137,7 @@ done
         assert!(asks(&guard_here(&call)));
         let cost = spawn_cost(&farm.dirs, &marks);
         eprintln!("contended edit with the incoming range: {cost:?}");
-        assert_eq!((cost.worktree_list, cost.status), (1, 2), "{cost:?}");
+        assert_eq!((cost.worktree_list, cost.status), (0, 2), "{cost:?}");
     }
 
     /// The scan cap does apply to the path-limited read: at most
@@ -13883,8 +13908,8 @@ done
             let marks = spawn_marks(&farm.dirs);
             let _ = guard_here(&edit_call(&lane, &format!("{}/seed.txt", farm.repo)));
             let outroot = spawn_cost(&farm.dirs, &marks);
-            // Measured on this lane: 3 (1 worktree list, 2 status) each.
-            assert_eq!(inroot.total(), 3, "{inroot:?}");
+            // Measured on this lane: 2 (0 worktree list via gix_snapshot, 2 status) each.
+            assert_eq!(inroot.total(), 2, "{inroot:?}");
             assert!(
                 outroot.total() <= inroot.total(),
                 "{outroot:?} vs {inroot:?}"

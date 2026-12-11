@@ -745,8 +745,18 @@ pub fn trim_idle() -> usize {
 /// replace refs, unreadable refs, excessive ref count) so callers fall back
 /// cleanly to `ref_cache` / `engine::git_cli`.
 pub(crate) fn get_snapshot(repo: &Path) -> Result<Option<Arc<RepoRefSnapshot>>, CommandError> {
+    get_snapshot_labeled(repo, "gix.snapshot")
+}
+
+/// Like [`get_snapshot`], but attributes host-load admission checks to
+/// `admission_label` so deferral diagnostics keep the caller's operation name
+/// (e.g. `"git worktree"`).
+pub(crate) fn get_snapshot_labeled(
+    repo: &Path,
+    admission_label: &str,
+) -> Result<Option<Arc<RepoRefSnapshot>>, CommandError> {
     crate::repository_trust::require_git_safe(repo)?;
-    check_in_process_admission("gix.snapshot")?;
+    check_in_process_admission(admission_label)?;
     #[cfg(test)]
     if process::forced_failure_active() {
         return Ok(None);
@@ -773,16 +783,19 @@ pub(crate) fn get_snapshot(repo: &Path) -> Result<Option<Arc<RepoRefSnapshot>>, 
     // unsettled stamps are still never persisted to SnapshotCache).
     if let Some(fingerprint) = stamp.as_ref().map(Stamp::flight_fingerprint) {
         let flight_key = (key.clone(), fingerprint, process::current_admission());
-        return build_flights().run(flight_key, || build_and_store_snapshot(repo, &key, stamp));
+        return build_flights().run(flight_key, || {
+            build_and_store_snapshot(repo, &key, stamp, admission_label)
+        });
     }
 
-    build_and_store_snapshot(repo, &key, stamp)
+    build_and_store_snapshot(repo, &key, stamp, admission_label)
 }
 
 fn build_and_store_snapshot(
     repo_path: &Path,
     key: &Path,
     stamp: Option<Stamp>,
+    admission_label: &str,
 ) -> Result<Option<Arc<RepoRefSnapshot>>, CommandError> {
     // Re-check cache in case a leader just populated it.
     if let Some(ref stamp) = stamp {
@@ -794,7 +807,7 @@ fn build_and_store_snapshot(
         }
     }
 
-    let Some(repo) = borrow_repo(repo_path)? else {
+    let Some(repo) = borrow_repo_inner(repo_path, admission_label, true)? else {
         return Ok(None);
     };
 
@@ -1519,11 +1532,15 @@ fn compute_ahead_behind_with_graph(
         }
     }
 
+    const COMMON_SLOP_SECS: i64 = 86_400;
+
     let mut graph = repo.revision_graph::<()>(cg);
     let mut flags: HashMap<ObjectId, u8> = HashMap::new();
+    let mut timestamps: HashMap<ObjectId, i64> = HashMap::new();
     let mut in_queue: HashSet<ObjectId> = HashSet::new();
     let mut heap: BinaryHeap<QueueItem> = BinaryHeap::new();
     let mut non_common_in_queue: usize = 0;
+    let mut saw_clock_skew = false;
 
     let base_ts = graph
         .try_lookup(&base_oid)
@@ -1537,6 +1554,7 @@ fn compute_ahead_behind_with_graph(
         .ok()?;
 
     flags.insert(base_oid, BASE);
+    timestamps.insert(base_oid, base_ts);
     in_queue.insert(base_oid);
     heap.push(QueueItem {
         timestamp: base_ts,
@@ -1545,6 +1563,7 @@ fn compute_ahead_behind_with_graph(
     non_common_in_queue += 1;
 
     flags.insert(tip_oid, TIP);
+    timestamps.insert(tip_oid, tip_ts);
     in_queue.insert(tip_oid);
     heap.push(QueueItem {
         timestamp: tip_ts,
@@ -1562,10 +1581,23 @@ fn compute_ahead_behind_with_graph(
             non_common_in_queue = non_common_in_queue.saturating_sub(1);
         }
 
-        // Once no BASE-only or TIP-only commits remain in the heap, we only
-        // need to finish propagating COMMON to already-visited non-COMMON
-        // ancestors (handles clock skew without discovering new commits).
-        let drain_common_only = non_common_in_queue == 0 && cur_flags == COMMON;
+        // Once no BASE-only or TIP-only commits remain in the heap, COMMON only
+        // needs to keep walking through parents whose timestamps are still
+        // recent enough to reach an already-popped non-COMMON commit (which
+        // happens whenever commits share a second or have minor clock skew).
+        let drain_common_cutoff = if non_common_in_queue == 0 && cur_flags == COMMON {
+            let min_interesting_ts = flags
+                .iter()
+                .filter(|&(_, &f)| f != COMMON)
+                .filter_map(|(oid, _)| timestamps.get(oid).copied())
+                .min();
+            match min_interesting_ts {
+                None => break,
+                Some(ts) => Some(ts.saturating_sub(COMMON_SLOP_SECS)),
+            }
+        } else {
+            None
+        };
 
         visited += 1;
         if visited > visit_budget {
@@ -1582,10 +1614,26 @@ fn compute_ahead_behind_with_graph(
 
         for &parent in &parents_buf {
             let prev = flags.get(&parent).copied().unwrap_or(0);
-            if drain_common_only && prev == 0 {
-                // Unvisited parent when no non-common frontier remains cannot
-                // affect ahead/behind counts.
-                continue;
+            let parent_ts = if let Some(&ts) = timestamps.get(&parent) {
+                ts
+            } else {
+                let ts = graph
+                    .try_lookup(&parent)
+                    .ok()??
+                    .committer_timestamp()
+                    .ok()?;
+                timestamps.insert(parent, ts);
+                ts
+            };
+            if parent_ts > item.timestamp {
+                saw_clock_skew = true;
+            }
+            if let Some(cutoff) = drain_common_cutoff {
+                if prev == 0 && !saw_clock_skew && parent_ts < cutoff {
+                    // Unvisited parent strictly older than every remaining
+                    // non-common commit (plus skew slop) cannot reach them.
+                    continue;
+                }
             }
             let next = prev | cur_flags;
             if next == prev {
@@ -1599,14 +1647,9 @@ fn compute_ahead_behind_with_graph(
                     non_common_in_queue = non_common_in_queue.saturating_sub(1);
                 }
             } else {
-                let ts = graph
-                    .try_lookup(&parent)
-                    .ok()??
-                    .committer_timestamp()
-                    .ok()?;
                 in_queue.insert(parent);
                 heap.push(QueueItem {
-                    timestamp: ts,
+                    timestamp: parent_ts,
                     oid: parent,
                 });
                 if next != COMMON {

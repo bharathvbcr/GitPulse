@@ -285,7 +285,10 @@ fn the_repository_address_asks_git_once_and_again_after_a_worktree_is_added() {
     let (main, parent, _linked) = repo_with_worktrees(3);
     let anchor = plain(main.path());
     let dirs = [std::path::PathBuf::from(&anchor)];
-    let listings = || git_count(&dirs, &["worktree", "list"]);
+    let listings = || {
+        git_count(&dirs, &["worktree", "list"])
+            + crate::engine::worktree::tests::in_process_listings_in(&dirs[0])
+    };
 
     let before = listings();
     ledger::bindings::repository_address(&anchor).expect("first address");

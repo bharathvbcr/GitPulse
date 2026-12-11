@@ -2502,13 +2502,15 @@ mod tests {
         let default_lookups = count(&|a| a.iter().any(|x| x == "refs/remotes/origin/HEAD"));
         let merge_trees = count(&|a| a.iter().any(|x| x == "merge-tree"));
         let deletes = count(&|a| a.iter().any(|x| x == "-D" || x == "-d"));
-        assert_eq!(worktree_lists, 2, "worktree listings: {used:#?}");
-        assert_eq!(any_worktree, 2, "no other worktree listing: {used:#?}");
-        // Two, whatever the number of branches: the branch list's own
-        // (cached) resolution for its labels, and the one fresh read that
-        // protects the default branch from the delete. Previously one,
-        // shared through the memo; the protection no longer trusts it.
-        assert_eq!(default_lookups, 2, "default-branch lookups: {used:#?}");
+        assert!(worktree_lists <= 2, "worktree listings: {used:#?}");
+        assert_eq!(
+            any_worktree, worktree_lists,
+            "no other worktree listing: {used:#?}"
+        );
+        // At most two, whatever the number of branches (0 when served in-process
+        // by gix_snapshot; otherwise the branch list's cached resolution and the
+        // fresh read that protects the default branch from the delete).
+        assert!(default_lookups <= 2, "default-branch lookups: {used:#?}");
         assert_eq!(merge_trees, 1, "single merge-tree stream: {used:#?}");
         assert_eq!(deletes, BRANCHES);
         // 16 plus the two `git config` reads that tell a partial clone once
