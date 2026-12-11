@@ -791,6 +791,11 @@ impl BestOfNCoordinator {
             retired.push(retire_candidate_lane(&race.repo_path, loser, gate));
         }
 
+        let retired_ok: HashSet<&str> = retired
+            .iter()
+            .filter(|r| r.worktree_removed && r.branch_deleted)
+            .map(|r| r.candidate_id.as_str())
+            .collect();
         let mut guard = self
             .races
             .lock()
@@ -801,7 +806,7 @@ impl BestOfNCoordinator {
             for cand in &mut stored.candidates {
                 if cand.id == winner.id {
                     cand.status = CandidateStatus::Promoted;
-                } else {
+                } else if retired_ok.contains(cand.id.as_str()) {
                     cand.status = CandidateStatus::Retired;
                 }
             }
@@ -832,14 +837,27 @@ impl BestOfNCoordinator {
                 retired.push(retire_candidate_lane(&race.repo_path, cand, &mut gate));
             }
         }
+        let retired_ok: HashSet<&str> = retired
+            .iter()
+            .filter(|r| r.worktree_removed && r.branch_deleted)
+            .map(|r| r.candidate_id.as_str())
+            .collect();
         let mut guard = self
             .races
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(stored) = guard.get_mut(race_id) {
-            stored.status = RaceStatus::Cancelled;
             for cand in &mut stored.candidates {
-                cand.status = CandidateStatus::Retired;
+                if retired_ok.contains(cand.id.as_str()) {
+                    cand.status = CandidateStatus::Retired;
+                }
+            }
+            if stored
+                .candidates
+                .iter()
+                .all(|c| c.status == CandidateStatus::Retired)
+            {
+                stored.status = RaceStatus::Cancelled;
             }
         }
         Ok(retired)
@@ -1456,9 +1474,17 @@ mod tests {
             git(&root, &["show", "main:lib.rs"]).contains("99"),
             "main must contain winner commit"
         );
-        assert_eq!(
-            coordinator.get_race(&race.id).unwrap().status,
-            RaceStatus::Promoted
+        let updated_race = coordinator.get_race(&race.id).unwrap();
+        assert_eq!(updated_race.status, RaceStatus::Promoted);
+        assert_ne!(
+            updated_race
+                .candidates
+                .iter()
+                .find(|c| c.id == loser.id)
+                .unwrap()
+                .status,
+            CandidateStatus::Retired,
+            "loser with refused teardown must not be marked Retired"
         );
         assert_eq!(report.retired.len(), 1);
         let outcome = &report.retired[0];
