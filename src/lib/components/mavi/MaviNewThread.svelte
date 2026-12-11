@@ -1063,7 +1063,9 @@
                       disabled={activeCatalogLoading}
                       aria-label="Refresh models"
                       title="Refresh model list"
-                      onclick={() => void loadAgentModels(agent, true)}
+                      onclick={() => {
+                        if (agent !== "acp") void loadAgentModels(agent, true);
+                      }}
                     >
                       <RefreshCw size={11} class={activeCatalogLoading ? "animate-spin" : ""} aria-hidden="true" />
                       <span>Refresh</span>
