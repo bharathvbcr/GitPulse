@@ -383,8 +383,7 @@ fn audit_container_flags(
         let mut consumed_next = false;
         let flag_val = |prefixes: &[&str], idx: usize, consumed: &mut bool| -> Option<String> {
             for &p in prefixes {
-                if let Some(rest) = lower.strip_prefix(&format!("{p}=")) {
-                    let _ = rest;
+                if lower.starts_with(p) && lower.as_bytes().get(p.len()) == Some(&b'=') {
                     return Some(arg[p.len() + 1..].to_owned());
                 }
                 if lower == p {
@@ -392,6 +391,14 @@ fn audit_container_flags(
                         *consumed = true;
                         return Some(next.clone());
                     }
+                }
+                if p.len() == 2
+                    && p.starts_with('-')
+                    && !p.starts_with("--")
+                    && lower.starts_with(p)
+                    && arg.len() > p.len()
+                {
+                    return Some(arg[p.len()..].to_owned());
                 }
             }
             None
@@ -511,12 +518,12 @@ fn audit_container_flags(
                         reason: reason.into(),
                     });
                 }
-            } else if strict {
+            } else {
                 findings.push(DevcontainerFinding {
                     severity: FindingSeverity::Block,
                     field: field.into(),
                     value: vol_val,
-                    reason: "unparseable container mount flag blocked in strict mode".into(),
+                    reason: "unparseable container mount flag is blocked".into(),
                 });
             }
             i += if consumed_next { 2 } else { 1 };
@@ -860,5 +867,117 @@ mod tests {
                 .iter()
                 .any(|f| f.severity == FindingSeverity::Block));
         }
+    }
+
+    #[test]
+    fn blocks_attached_short_volume_flags_in_non_strict_mode() {
+        let attached_mounts = [
+            "-v/var/run/docker.sock:/var/run/docker.sock",
+            "-v/:/host",
+            "-v~/.ssh:/root/.ssh",
+            "-v${localWorkspaceFolder}/../secrets:/secrets",
+        ];
+
+        for flag in attached_mounts {
+            for fixture in [
+                format!(r#"{{ "image": "ubuntu:24.04", "runArgs": ["{flag}"] }}"#),
+                format!(r#"{{ "image": "ubuntu:24.04", "build": {{ "options": ["{flag}"] }} }}"#),
+            ] {
+                let spec = parse_devcontainer_jsonc(&fixture).unwrap();
+                let audit = evaluate_devcontainer(&spec, false);
+                assert!(
+                    !audit.admitted,
+                    "attached short volume mount must be blocked in non-strict mode: {fixture}"
+                );
+                assert!(
+                    audit
+                        .findings
+                        .iter()
+                        .any(|f| f.severity == FindingSeverity::Block),
+                    "expected Block finding for {fixture}, got: {:?}",
+                    audit.findings
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fails_closed_on_unparseable_volume_flags_in_non_strict_mode() {
+        let fixtures = [
+            r#"{ "image": "ubuntu:24.04", "runArgs": ["-v", "unparseable-mount"] }"#,
+            r#"{ "image": "ubuntu:24.04", "runArgs": ["-vunparseable-mount"] }"#,
+            r#"{ "image": "ubuntu:24.04", "runArgs": ["--volume=unparseable-mount"] }"#,
+            r#"{ "image": "ubuntu:24.04", "runArgs": ["--mount=type=bind,target=/host"] }"#,
+            r#"{ "image": "ubuntu:24.04", "build": { "options": ["-v="] } }"#,
+        ];
+
+        for fixture in fixtures {
+            let spec = parse_devcontainer_jsonc(fixture).unwrap();
+            let audit = evaluate_devcontainer(&spec, false);
+            assert!(
+                !audit.admitted,
+                "unparseable mount flag must fail closed in non-strict mode: {fixture}"
+            );
+            assert!(
+                audit
+                    .findings
+                    .iter()
+                    .any(|f| f.severity == FindingSeverity::Block),
+                "expected Block finding for {fixture}, got: {:?}",
+                audit.findings
+            );
+        }
+    }
+
+    #[test]
+    fn attached_short_flag_preserves_casing_and_does_not_match_long_flags() {
+        let spec = parse_devcontainer_jsonc(
+            r#"{ "image": "ubuntu:24.04", "runArgs": ["-v/Users/Alice/.ssh:/root/.ssh"] }"#,
+        )
+        .unwrap();
+        let audit = evaluate_devcontainer(&spec, false);
+        assert!(!audit.admitted);
+        assert!(audit.findings.iter().any(|f| {
+            f.severity == FindingSeverity::Block && f.value == "/Users/Alice/.ssh:/root/.ssh"
+        }));
+
+        // Long flags starting with "--" must not be misparsed as attached "-v" short flags.
+        let verbose_spec =
+            parse_devcontainer_jsonc(r#"{ "image": "ubuntu:24.04", "runArgs": ["--verbose"] }"#)
+                .unwrap();
+        let verbose_audit = evaluate_devcontainer(&verbose_spec, false);
+        assert!(verbose_audit.admitted);
+        assert!(verbose_audit
+            .findings
+            .iter()
+            .all(|f| f.severity == FindingSeverity::Warn));
+
+        // Safe attached workspace mount remains admitted.
+        let safe_spec = parse_devcontainer_jsonc(
+            r#"{ "image": "ubuntu:24.04", "runArgs": ["-v${localWorkspaceFolder}:/workspace"] }"#,
+        )
+        .unwrap();
+        let safe_audit = evaluate_devcontainer(&safe_spec, true);
+        assert!(safe_audit.admitted, "findings: {:?}", safe_audit.findings);
+    }
+
+    #[test]
+    fn audit_devcontainer_in_repo_blocks_attached_short_volume_in_non_strict_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let devcontainer_dir = dir.path().join(".devcontainer");
+        std::fs::create_dir_all(&devcontainer_dir).unwrap();
+        std::fs::write(
+            devcontainer_dir.join("devcontainer.json"),
+            r#"{"image":"ubuntu:24.04","runArgs":["-v/var/run/docker.sock:/var/run/docker.sock"]}"#,
+        )
+        .unwrap();
+
+        let audit = audit_devcontainer_in_repo(dir.path(), false).unwrap();
+        assert!(audit.found);
+        assert!(!audit.admitted);
+        assert!(audit
+            .findings
+            .iter()
+            .any(|f| f.severity == FindingSeverity::Block));
     }
 }
