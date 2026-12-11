@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { get } from "svelte/store";
-import { createSessionLifecycle, type SessionTransport } from "./sessionLifecycle";
+import { createSessionLifecycle, REATTACH_WARNING, type SessionTransport } from "./sessionLifecycle";
 import { ProtectedSkip } from "./killOrigin";
 import { IpcError } from "../ipc/invoke";
 import { createSessionRegistry } from "./sessionRegistry";
@@ -14,21 +14,22 @@ type Slot = ReturnType<ReturnType<typeof createSessionRegistry>["reserve"]>;
 
 function deferred<T>() { let resolve!: (value: T) => void; const promise = new Promise<T>((r) => { resolve = r; }); return { promise, resolve }; }
 const flush = async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); };
-type LifecycleExtras = Pick<Parameters<typeof createSessionLifecycle>[0], "idle" | "keep" | "launcher">;
+type LifecycleExtras = Pick<Parameters<typeof createSessionLifecycle>[0], "idle" | "keep" | "launcher" | "reattachDelaysMs">;
 function fixture(overrides: Partial<SessionTransport> = {}, registry = createSessionRegistry(), key = "tab-a", singleAttempt = false, extras: LifecycleExtras = {}) {
   let handlers: PtySessionHandlers | null = null;
   const readyRelease = vi.fn(), unsubscribe = vi.fn();
   const prepare = vi.fn<() => Promise<() => void>>(async () => readyRelease);
   const transport = {
     spawn: vi.fn(overrides.spawn ?? (async () => ({ id: "native-a", shell: "/bin/sh", cwd: "/repo" }))),
+    ...(overrides.attach ? { attach: vi.fn(overrides.attach) } : {}),
     write: vi.fn(overrides.write ?? (async () => {})), resize: vi.fn(overrides.resize ?? (async () => {})), kill: vi.fn(overrides.kill ?? (async () => {})),
     detach: vi.fn(overrides.detach ?? (async () => true)),
   };
-  const hooks = { state: vi.fn(), started: vi.fn(), output: vi.fn(), exit: vi.fn(), reset: vi.fn(), warning: vi.fn() };
+  const hooks = { state: vi.fn(), started: vi.fn(), output: vi.fn(), exit: vi.fn(), reset: vi.fn(), screenReset: vi.fn(), warning: vi.fn() };
   const owner = createSessionLifecycle({ key, repoPath: "/repo", label: "Shell", registry, transport, hooks, singleAttempt, ...extras,
     bus: { prepare, pendingCount: () => 0, openOutput: () => ({ channel: {}, bind: () => {}, release: () => {} }), subscribe(_id, h) { handlers = h; return unsubscribe; } },
   });
-  return { owner, hooks, registry, transport, prepare, readyRelease, unsubscribe, output: (s: string) => handlers?.onOutput(new TextEncoder().encode(s)), error: (message: string) => handlers?.onError?.(message), notice: (message: string) => handlers?.onNotice?.(message), exit: () => handlers?.onExit({ id: "native-a", exit_code: 0, signal: "", error: null, reaped: true, ended_by_gitpulse: false }) };
+  return { owner, hooks, registry, transport, prepare, readyRelease, unsubscribe, output: (s: string) => handlers?.onOutput(new TextEncoder().encode(s)), error: (message: string) => handlers?.onError?.(message), notice: (message: string) => handlers?.onNotice?.(message), reattach: () => handlers?.onReattach?.(), exit: () => handlers?.onExit({ id: "native-a", exit_code: 0, signal: "", error: null, reaped: true, ended_by_gitpulse: false }) };
 }
 
 describe("the session record", () => {
@@ -898,6 +899,145 @@ describe("a start the backend refuses because the repository is not trusted", ()
       await owner.start();
       expect(hooks.trustRefused).not.toHaveBeenCalled();
       owner.dispose(); await flush();
+    }
+  });
+});
+
+describe("frontend-coordinated session reattach", () => {
+  it("calls screenReset, attaches at live dimensions, and emits the reconnect warning only after attach succeeds", async () => {
+    const pendingAttach = deferred<{ id: string; shell: string; cwd: string }>();
+    const attach = vi.fn(() => pendingAttach.promise);
+    const f = fixture({ attach }, createSessionRegistry(), "tab-reattach", false, { reattachDelaysMs: [10, 20] });
+    await f.owner.start();
+
+    f.reattach();
+    await flush();
+
+    expect(f.hooks.screenReset).toHaveBeenCalledTimes(1);
+    expect(f.hooks.reset).not.toHaveBeenCalled();
+    expect(attach).toHaveBeenCalledTimes(1);
+    expect(attach).toHaveBeenCalledWith("native-a");
+    // No premature reconnect warning before attach resolves.
+    expect(f.hooks.warning).not.toHaveBeenCalled();
+
+    pendingAttach.resolve({ id: "native-a", shell: "/bin/sh", cwd: "/repo" });
+    await flush();
+
+    expect(f.hooks.warning).toHaveBeenCalledTimes(1);
+    expect(f.hooks.warning).toHaveBeenCalledWith(REATTACH_WARNING);
+    expect(f.hooks.state).toHaveBeenLastCalledWith("running", undefined);
+    expect(f.owner.write("ls\n")).toBe(true);
+    f.owner.dispose(); await flush();
+  });
+
+  it("deduplicates concurrent reattach signals so adopt running twice does not issue overlapping attach calls", async () => {
+    const pendingAttach = deferred<{ id: string; shell: string; cwd: string }>();
+    const attach = vi.fn(() => pendingAttach.promise);
+    const f = fixture({ attach }, createSessionRegistry(), "tab-dup", false, { reattachDelaysMs: [10] });
+    await f.owner.start();
+
+    f.reattach();
+    f.reattach();
+    f.reattach();
+    await flush();
+
+    expect(attach).toHaveBeenCalledTimes(1);
+    expect(f.hooks.screenReset).toHaveBeenCalledTimes(1);
+
+    pendingAttach.resolve({ id: "native-a", shell: "/bin/sh", cwd: "/repo" });
+    await flush();
+    expect(f.hooks.warning).toHaveBeenCalledTimes(1);
+    f.owner.dispose(); await flush();
+  });
+
+  it("recovers automatically from transient attach failures with bounded retries and emits warning only on success", async () => {
+    vi.useFakeTimers();
+    try {
+      let attempts = 0;
+      const attach = vi.fn(async () => {
+        attempts += 1;
+        if (attempts < 3) throw new Error("host busy");
+        return { id: "native-a", shell: "/bin/sh", cwd: "/repo" };
+      });
+      const f = fixture({ attach }, createSessionRegistry(), "tab-retry", false, { reattachDelaysMs: [50, 100] });
+      await f.owner.start();
+
+      f.reattach();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(attach).toHaveBeenCalledTimes(1);
+      expect(f.hooks.warning).not.toHaveBeenCalled();
+      expect(f.hooks.state).not.toHaveBeenCalledWith("error", expect.anything());
+
+      await vi.advanceTimersByTimeAsync(50);
+      expect(attach).toHaveBeenCalledTimes(2);
+      expect(f.hooks.warning).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(100);
+      expect(attach).toHaveBeenCalledTimes(3);
+      expect(f.hooks.warning).toHaveBeenCalledTimes(1);
+      expect(f.hooks.warning).toHaveBeenCalledWith(REATTACH_WARNING);
+      expect(f.hooks.state).toHaveBeenLastCalledWith("running", undefined);
+      f.owner.dispose(); await flush();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("transitions to error state when retries exhaust and allows one-click manual reattach without killing the process", async () => {
+    vi.useFakeTimers();
+    try {
+      let shouldFail = true;
+      const attach = vi.fn(async () => {
+        if (shouldFail) throw new Error("socket unavailable");
+        return { id: "native-a", shell: "/bin/sh", cwd: "/repo" };
+      });
+      const f = fixture({ attach }, createSessionRegistry(), "tab-exhaust", false, { reattachDelaysMs: [25, 50] });
+      await f.owner.start();
+
+      f.reattach();
+      await vi.advanceTimersByTimeAsync(200);
+
+      expect(attach).toHaveBeenCalledTimes(3); // 1 initial + 2 retries
+      expect(f.hooks.warning).not.toHaveBeenCalled();
+      expect(f.hooks.state).toHaveBeenLastCalledWith("error", expect.stringContaining("Could not reconnect"));
+      expect(f.owner.write("blocked\n")).toBe(false);
+      expect(get(f.registry)).toHaveLength(1);
+
+      // Host recovers; user clicks the existing error banner recovery button (`restart()`).
+      shouldFail = false;
+      const outcome = await f.owner.restart();
+      expect(outcome).toBe("started");
+      expect(f.transport.kill).not.toHaveBeenCalled();
+      expect(f.hooks.reset).not.toHaveBeenCalled();
+      expect(attach).toHaveBeenCalledTimes(4);
+      expect(f.hooks.screenReset).toHaveBeenCalledTimes(2);
+      expect(f.hooks.state).toHaveBeenLastCalledWith("running", undefined);
+      expect(f.hooks.warning).toHaveBeenCalledTimes(1);
+      expect(f.hooks.warning).toHaveBeenCalledWith(REATTACH_WARNING);
+      expect(f.owner.write("resumed\n")).toBe(true);
+      expect(f.transport.write).toHaveBeenCalledWith("native-a", "resumed\n", false);
+      f.owner.dispose(); await flush();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("cancels pending reattach retries when the session exits or the tab disposes", async () => {
+    vi.useFakeTimers();
+    try {
+      const attach = vi.fn(async () => { throw new Error("temporary failure"); });
+      const f = fixture({ attach }, createSessionRegistry(), "tab-cancel", false, { reattachDelaysMs: [100, 200] });
+      await f.owner.start();
+
+      f.reattach();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(attach).toHaveBeenCalledTimes(1);
+
+      f.owner.dispose();
+      await vi.advanceTimersByTimeAsync(500);
+      expect(attach).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
     }
   });
 });

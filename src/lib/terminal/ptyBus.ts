@@ -58,12 +58,22 @@ export interface PtySessionHandlers {
    * error: the session is fine, and status must keep saying it runs.
    */
   onNotice?: (message: string) => void;
+  /**
+   * The host reconnected and holds this session detached (`terminal-reattach`).
+   * Routed only while subscribed so unsubscribed or parked tabs are not woken.
+   */
+  onReattach?: () => void;
 }
 
 /** `terminal-loss`: the host skipped output for a live session's view. */
 export interface TerminalLossEvent {
   id: string;
   message: string;
+}
+
+/** `terminal-reattach`: the host reconnected and needs a live view to reattach. */
+export interface TerminalReattachEvent {
+  id: string;
 }
 
 /** The subset of Tauri's `listen` this needs, injectable for tests. */
@@ -330,12 +340,23 @@ export function createPtyBus(listen: EventListen, makeChannel: ChannelFactory): 
     handlers.get(payload.id)?.onNotice?.(payload.message.slice(0, 1024));
   }
 
+  function handleReattach(payload: TerminalReattachEvent) {
+    if (!payload || typeof payload.id !== "string" || !payload.id.trim()) {
+      report("Invalid terminal reattach event");
+      return;
+    }
+    // Unsubscribed or parked tabs have no handler registered and must not be
+    // woken or attached in the background; they attach when resumed.
+    handlers.get(payload.id)?.onReattach?.();
+  }
+
   function attach(): Promise<void> {
     if (unlisteners.length > 0) return Promise.resolve();
     if (attaching) return attaching;
     const attempt = Promise.allSettled([
       boundedListen<TerminalExitEvent>("terminal-exit", (e) => handleExit(e.payload)),
       boundedListen<TerminalLossEvent>("terminal-loss", (e) => handleLoss(e.payload)),
+      boundedListen<TerminalReattachEvent>("terminal-reattach", (e) => handleReattach(e.payload)),
     ]).then((results) => {
       const releases = results.flatMap((r) => r.status === "fulfilled" ? [r.value] : []);
       const failure = results.find((r) => r.status === "rejected");

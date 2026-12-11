@@ -359,6 +359,9 @@ struct Proxy {
     run_id: Option<String>,
     /// A view in this app shows it.
     viewed: bool,
+    /// A previously viewed session was detached when the host link dropped and
+    /// is waiting for the frontend lifecycle to reattach it.
+    awaiting_reattach: bool,
     /// Its start has not been recorded yet; an exit that arrives first waits.
     starting: bool,
     deferred_exit: Option<WireEnded>,
@@ -387,6 +390,7 @@ impl Proxy {
             observer,
             run_id,
             viewed,
+            awaiting_reattach: false,
             starting,
             deferred_exit: None,
             failing: Arc::default(),
@@ -1166,6 +1170,7 @@ impl HostClient {
     pub fn detach(&self, session: &str) -> Result<bool, String> {
         if let Some(proxy) = lock(&self.inner.proxies).get_mut(session) {
             proxy.viewed = false;
+            proxy.awaiting_reattach = false;
         }
         self.call(
             Request::Detach {
@@ -1178,6 +1183,7 @@ impl HostClient {
     pub fn detach_all(&self) -> Result<usize, String> {
         for proxy in lock(&self.inner.proxies).values_mut() {
             proxy.viewed = false;
+            proxy.awaiting_reattach = false;
         }
         if !self.inner.is_live_or_socket_present() {
             return Ok(0);
@@ -1195,7 +1201,7 @@ impl HostClient {
         output: OutputSink,
     ) -> Result<TerminalSpawned, String> {
         let conn = self.conn()?;
-        let slot = {
+        let (slot, was_awaiting) = {
             let mut proxies = lock(&self.inner.proxies);
             let proxy = proxies
                 .get_mut(session)
@@ -1203,8 +1209,10 @@ impl HostClient {
             if proxy.viewed {
                 return Err("This terminal is already shown in a tab.".into());
             }
+            let was_awaiting = proxy.awaiting_reattach;
             proxy.viewed = true;
-            proxy.output.clone()
+            proxy.awaiting_reattach = false;
+            (proxy.output.clone(), was_awaiting)
         };
         let previous = slot.current();
         slot.replace(output);
@@ -1226,6 +1234,7 @@ impl HostClient {
             slot.replace(previous);
             if let Some(proxy) = lock(&self.inner.proxies).get_mut(session) {
                 proxy.viewed = false;
+                proxy.awaiting_reattach = was_awaiting;
             }
             self.inner
                 .orchestration
@@ -1242,13 +1251,15 @@ impl HostClient {
         output: OutputSink,
     ) -> Option<TerminalSpawned> {
         let conn = self.conn().ok()?;
-        let (session, slot) = {
+        let (session, slot, was_awaiting) = {
             let mut proxies = lock(&self.inner.proxies);
             let (id, proxy) = proxies
                 .iter_mut()
                 .find(|(_, p)| p.run_id.as_deref() == Some(run_id) && !p.starting)?;
+            let was_awaiting = proxy.awaiting_reattach;
             proxy.viewed = true;
-            (id.clone(), proxy.output.clone())
+            proxy.awaiting_reattach = false;
+            (id.clone(), proxy.output.clone(), was_awaiting)
         };
         let previous = slot.current();
         slot.replace(output);
@@ -1272,10 +1283,18 @@ impl HostClient {
             Ok(Some(spawned)) if spawned.id == session => Some(spawned),
             Ok(other) => {
                 slot.replace(previous);
+                if let Some(proxy) = lock(&self.inner.proxies).get_mut(&session) {
+                    proxy.viewed = false;
+                    proxy.awaiting_reattach = was_awaiting;
+                }
                 other
             }
             Err(error) => {
                 slot.replace(previous);
+                if let Some(proxy) = lock(&self.inner.proxies).get_mut(&session) {
+                    proxy.viewed = false;
+                    proxy.awaiting_reattach = was_awaiting;
+                }
                 log::warn!(target: "terminal", "a task terminal could not be taken over: {error}");
                 None
             }
@@ -1429,6 +1448,13 @@ impl HostClient {
     /// Sessions this app holds a proxy for.
     pub fn known_sessions(&self) -> usize {
         lock(&self.inner.proxies).len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_awaiting_reattach(&self, session: &str) -> bool {
+        lock(&self.inner.proxies)
+            .get(session)
+            .is_some_and(|p| p.awaiting_reattach)
     }
 }
 
@@ -1757,13 +1783,22 @@ impl Inner {
             let mut reattach = Vec::new();
             for listing in &listed {
                 match proxies.get_mut(&listing.id) {
-                    // A view here still shows it: the connection was lost and
-                    // the host detached it. It is taken over again below.
-                    Some(proxy) if proxy.viewed && listing.detached && !listing.ending => {
+                    // A view here was showing it (or is already awaiting
+                    // reattach from an earlier reconnect): the connection was
+                    // lost and the host detached it. Notify the frontend
+                    // lifecycle so it can reattach at live viewport dimensions.
+                    Some(proxy)
+                        if (proxy.viewed || proxy.awaiting_reattach)
+                            && listing.detached
+                            && !listing.ending =>
+                    {
                         proxy.viewed = false;
+                        proxy.awaiting_reattach = true;
                         reattach.push(listing.id.clone());
                     }
-                    Some(_) => {}
+                    Some(proxy) => {
+                        proxy.awaiting_reattach = false;
+                    }
                     // Its exit was reported after the listing was taken.
                     None if exited.contains(&listing.id) => {}
                     None => {
@@ -1876,8 +1911,12 @@ impl Inner {
                 run_id,
             });
         }
-        for id in reattach {
-            self.reattach(conn, &id);
+        if !reattach.is_empty() {
+            if let Some(events) = self.events() {
+                for id in reattach {
+                    events.reattach_needed(crate::terminal::TerminalReattachPayload { id });
+                }
+            }
         }
         receipts_error.map_or(Ok(()), Err)
     }
@@ -1929,52 +1968,6 @@ impl Inner {
             }
         }
         conn.close();
-    }
-
-    /// Shows a session again in the view that showed it before the connection
-    /// was lost: the host replays its ring into that view.
-    fn reattach(&self, conn: &Arc<Connection>, session: &str) {
-        let size = conn
-            .call(
-                Request::Size {
-                    session: session.to_owned(),
-                },
-                &[],
-                CALL_DEADLINE,
-            )
-            .and_then(|v| serde_json::from_value::<(u16, u16)>(v).map_err(|e| e.to_string()));
-        let (rows, cols) = match size {
-            Ok(size) => size,
-            Err(error) => {
-                log::warn!(target: "terminal", "a terminal could not be shown again after the host reconnected: {error}");
-                return;
-            }
-        };
-        if let Some(proxy) = lock(&self.proxies).get_mut(session) {
-            proxy.viewed = true;
-        }
-        if let Some(events) = self.events() {
-            events.loss(TerminalLossPayload {
-                id: session.to_owned(),
-                message: "The connection to the terminal host was lost and restored; the screen was redrawn from what it kept.".into(),
-            });
-        }
-        self.orchestration
-            .reset_parser_for_attach_replay(session, rows, cols);
-        if let Err(error) = conn.call(
-            Request::Attach {
-                session: session.to_owned(),
-                rows,
-                cols,
-            },
-            &[],
-            CALL_DEADLINE,
-        ) {
-            log::warn!(target: "terminal", "a terminal could not be shown again after the host reconnected: {error}");
-            if let Some(proxy) = lock(&self.proxies).get_mut(session) {
-                proxy.viewed = false;
-            }
-        }
     }
 
     /// The host has said `id` ended: not held from now, however long recording

@@ -21,8 +21,19 @@ type Slot = ReturnType<ReturnType<typeof createSessionRegistry>["reserve"]>;
  */
 export type LaunchOutcome = "started" | "deferred" | "failed";
 
+/** Informational notice shown once a detached view successfully reattaches after host reconnect. */
+export const REATTACH_WARNING =
+  "The connection to the terminal host was lost and restored; the screen was redrawn from what it kept.";
+/** Backoff delays (ms) between automatic reattach attempts after a transient attach failure. */
+export const REATTACH_RETRY_DELAYS_MS = [150, 400, 1000] as const;
+
 export interface SessionTransport {
   spawn(): Promise<TerminalSpawned>;
+  /**
+   * Reattaches this view to an already-running session at the view's live
+   * viewport dimensions (e.g. after the terminal host reconnected).
+   */
+  attach?(id: string): Promise<TerminalSpawned>;
   write(id: string, data: string, binary: boolean): Promise<void>;
   resize(id: string, rows: number, cols: number): Promise<void>;
   /** `origin` is sent only when a caller named one; absent is `unspecified` (a direct close). */
@@ -45,6 +56,12 @@ export interface SessionHooks {
   output(bytes: Uint8Array, id: string, replay?: boolean): void;
   exit(event: TerminalExitEvent): void;
   reset(): void | Promise<void>;
+  /**
+   * Prepares the view for an in-place reattach replay of the same live process:
+   * flushes buffered frames and clears stale search decorations without wiping
+   * command blocks, chips, or scroll position.
+   */
+  screenReset?(): void;
   warning(message: string): void;
   /**
    * Typed input is queued behind a send the backend has not answered yet. Called
@@ -130,6 +147,8 @@ export function createSessionLifecycle(options: {
   keep?: (sessionId: string) => Promise<((slot: Slot) => void) | null>;
   /** The page's sense of time for every deadline here; absent, the real one. A test seam. */
   clock?: DeadlineClock;
+  /** Backoff delays (ms) between automatic reattach retries; absent, `REATTACH_RETRY_DELAYS_MS`. */
+  reattachDelaysMs?: readonly number[];
   /** Where each resize sent to the backend is recorded; absent, the app-wide log. */
   resizeLog?: ResizeLog;
   /** Which renderer draws this session now, for the resize log. */
@@ -140,6 +159,10 @@ export function createSessionLifecycle(options: {
   let disposed = false;
   let starting: Promise<void> | null = null;
   let restarting: Promise<LaunchOutcome> | null = null;
+  let reattaching: Promise<LaunchOutcome> | null = null;
+  let needsReattach = false;
+  let cancelReattachWait: (() => void) | null = null;
+  const reattachDelays = options.reattachDelaysMs ?? REATTACH_RETRY_DELAYS_MS;
   let closing: Promise<void> | null = null;
   let subscription: (() => void) | null = null;
   let slot: ReturnType<typeof registry.reserve> | null = null;
@@ -181,7 +204,29 @@ export function createSessionLifecycle(options: {
     slot?.update(published ?? status);
     if (!disposed) hooks.state(status, published ?? undefined);
   }
+  function cancelReattachRetry() {
+    const cancel = cancelReattachWait;
+    cancelReattachWait = null;
+    cancel?.();
+  }
+  function waitForReattachRetry(ms: number): Promise<boolean> {
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      const done = (completed: boolean) => {
+        if (settled) return;
+        settled = true;
+        if (cancelReattachWait === abort) cancelReattachWait = null;
+        clearTimeout(timer);
+        resolve(completed);
+      };
+      const abort = () => done(false);
+      cancelReattachWait = abort;
+      const timer = setTimeout(() => done(true), ms);
+    });
+  }
   function release() {
+    cancelReattachRetry();
+    needsReattach = false;
     input?.dispose(); input = null;
     subscription?.(); subscription = null;
     slot?.release(); slot = null;
@@ -212,6 +257,7 @@ export function createSessionLifecycle(options: {
   }
   async function closeCurrent(origin?: KillOrigin) {
     if (closing) return closing;
+    cancelReattachRetry();
     const target = id;
     if (!target) { release(); return; }
     input?.dispose();
@@ -416,6 +462,10 @@ export function createSessionLifecycle(options: {
           hooks.skipped?.();
           hooks.warning(message);
         },
+        onReattach() {
+          if (id !== spawned.id || disposed) return;
+          void reattachCurrent();
+        },
         onExit(event) {
           if (id !== spawned.id) return;
           attemptEnded = true;
@@ -437,6 +487,50 @@ export function createSessionLifecycle(options: {
       if (watchdog !== null) clearTimeout(watchdog);
       ready?.();
     }
+  }
+  function reattachCurrent(): Promise<LaunchOutcome> {
+    if (reattaching) return reattaching;
+    const target = id;
+    if (disposed || !target || closing || !transport.attach) {
+      return Promise.resolve("failed");
+    }
+    const attach = transport.attach;
+    needsReattach = true;
+    reattaching = (async (): Promise<LaunchOutcome> => {
+      if (!disposed && id === target) hooks.screenReset?.();
+      let lastError: unknown = null;
+      for (let attempt = 0; attempt <= reattachDelays.length; attempt++) {
+        if (disposed || id !== target || closing) return "failed";
+        try {
+          const attached = await attach(target);
+          if (disposed || id !== target) return "failed";
+          if (attached.id !== target) {
+            throw new Error("Reconnect returned a different terminal. The existing session remains owned.");
+          }
+          needsReattach = false;
+          if (!input) input = openInput(target);
+          state("running");
+          if (lossNotice) state("error", lossNotice);
+          hooks.warning(REATTACH_WARNING);
+          lastLaunch = "started";
+          void resizeLatest();
+          return "started";
+        } catch (error: unknown) {
+          lastError = error;
+          if (disposed || id !== target || closing) return "failed";
+          if (sessionIsGone(error) || attempt >= reattachDelays.length) break;
+          const waited = await waitForReattachRetry(reattachDelays[attempt]!);
+          if (!waited || disposed || id !== target || closing) return "failed";
+        }
+      }
+      if (disposed || id !== target || closing) return "failed";
+      input?.dispose();
+      input = null;
+      state("error", `Could not reconnect to the terminal after the host restarted. ${describeError(lastError, "terminal")}`);
+      lastLaunch = "failed";
+      return "failed";
+    })().finally(() => { reattaching = null; });
+    return reattaching;
   }
   function start(reconnect = false): Promise<void> {
     if (starting) return starting;
@@ -511,6 +605,9 @@ export function createSessionLifecycle(options: {
       restarting = (async (): Promise<LaunchOutcome> => {
         if (starting) await starting;
         if (disposed) return "failed";
+        if (needsReattach && id && transport.attach) {
+          return await reattachCurrent();
+        }
         lastLaunch = "failed";
         if (options.singleAttempt) { await start(true); return lastLaunch; }
         await closeCurrent();
@@ -552,6 +649,7 @@ export function createSessionLifecycle(options: {
     isCurrent: (sessionId: string) => !disposed && id === sessionId,
     dispose() {
       disposed = true;
+      cancelReattachRetry();
       input?.dispose();
       pendingSize = null;
       // Failures keep the slot in the global registry, with an explicit Try again.

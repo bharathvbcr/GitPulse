@@ -955,4 +955,25 @@ describe("TerminalSession cross-repo, external, and directory links", () => {
       ),
     ).toBe("/etc/passwd is a protected system path.");
   });
+
+  it("wires transport.attach at live xterm dimensions and hooks.screenReset without wiping command blocks", () => {
+    const attachStart = source.indexOf("attach: (sessionId) => {");
+    const writeStart = source.indexOf('write: (sessionId, data, binary) => invoke("cmd_terminal_write"', attachStart);
+    expect(attachStart).toBeGreaterThan(-1);
+    expect(writeStart).toBeGreaterThan(attachStart);
+    const attachBody = source.slice(attachStart, writeStart);
+    expect(attachBody).toContain('invoke<TerminalSpawned>("cmd_terminal_attach", { sessionId, rows, cols, onOutput })');
+    expect(attachBody).toContain("lifecycle?.startedAt(rows, cols)");
+
+    const screenResetStart = source.indexOf("screenReset() {");
+    const warningStart = source.indexOf("warning(message) {", screenResetStart);
+    expect(screenResetStart).toBeGreaterThan(-1);
+    expect(warningStart).toBeGreaterThan(screenResetStart);
+    const screenResetBody = source.slice(screenResetStart, warningStart);
+    expect(screenResetBody).toContain("searchKey = null;");
+    expect(screenResetBody).toContain("searchAddon?.clearDecorations();");
+    expect(screenResetBody).not.toContain("commandBlocks.clear()");
+    expect(screenResetBody).not.toContain("commandDecorations.clear()");
+    expect(screenResetBody).not.toContain("term?.reset()");
+  });
 });

@@ -11,7 +11,7 @@
 
 #[cfg(feature = "gui")]
 use super::{incident, session_ledger};
-use super::{TerminalExitPayload, TerminalLossPayload};
+use super::{TerminalExitPayload, TerminalLossPayload, TerminalReattachPayload};
 #[cfg(feature = "gui")]
 use std::sync::Arc;
 #[cfg(feature = "gui")]
@@ -48,6 +48,10 @@ pub trait SessionEvents: Send + Sync {
     fn host_adopted(&self) {}
     /// A session was recorded in the durable ledger: the recovery view changed.
     fn session_recorded(&self) {}
+    /// A previously viewed session was found detached after the host
+    /// reconnected; its frontend lifecycle should reattach at live dimensions.
+    /// Emitted as `terminal-reattach`.
+    fn reattach_needed(&self, _payload: TerminalReattachPayload) {}
 }
 
 /// The engine's events, inside the app: the Tauri events and banners the
@@ -79,6 +83,12 @@ impl<R: tauri::Runtime> SessionEvents for AppEvents<R> {
     fn loss(&self, payload: TerminalLossPayload) {
         if let Err(error) = self.app.emit("terminal-loss", payload) {
             log::warn!(target: "terminal", "could not report skipped output: {error}");
+        }
+    }
+
+    fn reattach_needed(&self, payload: TerminalReattachPayload) {
+        if let Err(error) = self.app.emit("terminal-reattach", payload) {
+            log::warn!(target: "terminal", "could not request terminal reattach: {error}");
         }
     }
 
