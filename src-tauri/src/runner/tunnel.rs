@@ -12,9 +12,15 @@ use crate::insights::InsightsSnapshot;
 use crate::ndjson::{read_frame, FrameError};
 use crate::procguard::{self, Registration};
 use crate::runner::error::Code;
-use crate::runner::ssh::{classify_failure, scrubbed_env_names, sh_quote};
+use crate::runner::ssh::{classify_failure, scrubbed_env_names};
+use crate::runner::transport::supervisor::{
+    classify_disconnect, DisconnectCause, HeartbeatVerdict, MachineConnectionState,
+    MachineStatusSnapshot, MachineSupervisorRegistry, ReconnectDecision,
+};
 use crate::runner::transport::via::ViaTransport;
-use crate::runner::transport::{apply_no_window, valid_remote_dir, valid_ssh_destination};
+use crate::runner::transport::{
+    apply_no_window, valid_remote_dir, valid_ssh_destination, RemotePosture,
+};
 use crate::supervisor;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -23,7 +29,28 @@ use std::path::PathBuf;
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Callback invoked whenever a supervised machine changes connection state.
+pub type MachineStateListener = Arc<dyn Fn(MachineStatusSnapshot) + Send + Sync>;
+
+/// Monotonic/wall millisecond clock used by [`RemoteWorkspaceClient`] and [`MachineSupervisor`].
+pub type TunnelClock = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+fn system_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// Timeout used for keepalive `daemon.ping` probes issued by the heartbeat watchdog.
+const KEEPALIVE_PING_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum time the reader waits for the stderr drain thread to flush after EOF/early exit.
+const STDERR_DRAIN_WAIT: Duration = Duration::from_millis(80);
+
+/// Maximum backoff delay an inline RPC call will wait before deferring retry to `tick_once`.
+const MAX_INLINE_BACKOFF: Duration = Duration::from_secs(1);
 
 /// Default RPC request timeout when callers do not override it.
 pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
@@ -218,6 +245,9 @@ pub struct TransportStream {
     pub writer: Box<dyn Write + Send>,
     pub reader: Box<dyn BufRead + Send>,
     pub close_hook: Option<Box<dyn FnOnce() + Send>>,
+    /// Bounded tail of SSH stderr drained in the background, used to classify
+    /// auth and host-key refusals on early exit or reader EOF.
+    pub stderr_tail: Option<Arc<Mutex<String>>>,
 }
 
 /// Pluggable transport factory so production uses strict SSH while tests can
@@ -251,11 +281,42 @@ impl SshTunnelTransport {
                 code: r.code,
                 message: r.message,
             })?;
+        // Hard invariant: background tunnels NEVER spawn a ControlMaster socket.
+        // Insert `-o ControlMaster=no` before `--` so OpenSSH applies it before the destination.
+        if !spec.args.iter().any(|a| a == "ControlMaster=no") {
+            if let Some(sep) = spec.args.iter().position(|a| a == "--") {
+                spec.args.insert(sep, "ControlMaster=no".to_string());
+                spec.args.insert(sep, "-o".to_string());
+            } else {
+                spec.args.insert(0, "ControlMaster=no".to_string());
+                spec.args.insert(0, "-o".to_string());
+            }
+        }
         if let Some(ssh) = &self.config.ssh_binary {
             spec.program = ssh.to_string_lossy().into_owned();
         }
         Ok(spec)
     }
+}
+
+fn read_stderr_tail_bounded(stderr_tail: &Option<Arc<Mutex<String>>>) -> String {
+    let Some(tail_arc) = stderr_tail else {
+        return String::new();
+    };
+    let current = lock(tail_arc).clone();
+    if !current.is_empty() {
+        return current;
+    }
+    // Give the stderr drain thread a short window to flush after child exit/EOF.
+    let deadline = std::time::Instant::now() + STDERR_DRAIN_WAIT;
+    while std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+        let text = lock(tail_arc).clone();
+        if !text.is_empty() {
+            return text;
+        }
+    }
+    lock(tail_arc).clone()
 }
 
 impl TunnelTransport for SshTunnelTransport {
@@ -335,6 +396,21 @@ impl TunnelTransport for SshTunnelTransport {
             );
         }
 
+        // If the SSH child exited synchronously (e.g. immediate host-key/auth
+        // refusal or invalid binary), classify its stderr_tail right away so
+        // non-transient refusals surface as TunnelError::Refused.
+        if let Ok(Some(status)) = child.try_wait() {
+            let tail = read_stderr_tail_bounded(&Some(Arc::clone(&stderr_tail)));
+            reap_ssh_child(&mut child, &registration);
+            if !tail.is_empty() {
+                return Err(classify_ssh_disconnect(&tail));
+            }
+            return Err(TunnelError::Transport {
+                message: format!("ssh tunnel exited immediately with {status}"),
+                transient: true,
+            });
+        }
+
         let child_slot = Arc::new(Mutex::new(Some((child, registration))));
         let close_slot = Arc::clone(&child_slot);
         let close_hook: Box<dyn FnOnce() + Send> = Box::new(move || {
@@ -347,14 +423,11 @@ impl TunnelTransport for SshTunnelTransport {
             }
         });
 
-        // Verify the process didn't fail synchronously (e.g. missing key/host error)
-        // by checking `try_wait` briefly if desired; handshake will also catch immediate EOF.
-        let _ = (stderr_tail, sh_quote);
-
         Ok(TransportStream {
             writer: Box::new(BufWriter::new(stdin)),
             reader: Box::new(BufReader::new(stdout)),
             close_hook: Some(close_hook),
+            stderr_tail: Some(stderr_tail),
         })
     }
 }
@@ -376,6 +449,33 @@ pub fn classify_ssh_disconnect(stderr: &str) -> TunnelError {
         TunnelError::Refused {
             code: refusal.code,
             message: refusal.message,
+        }
+    }
+}
+
+/// Maps a [`TunnelError`] onto the [`DisconnectCause`] expected by [`MachineSupervisor`].
+pub fn disconnect_cause_for_error(error: &TunnelError) -> DisconnectCause {
+    match error {
+        TunnelError::Refused { code, message } => match code {
+            Code::SshAuthFailed => {
+                if message
+                    .to_ascii_lowercase()
+                    .contains("too many authentication failures")
+                {
+                    DisconnectCause::TooManyAuthFailures
+                } else {
+                    DisconnectCause::AuthDenied
+                }
+            }
+            Code::HostKeyUnknown | Code::HostKeyChanged | Code::HostKeyAlgorithm => {
+                DisconnectCause::HostKeyRejected
+            }
+            _ => classify_disconnect(message, None),
+        },
+        TunnelError::Protocol(_) => DisconnectCause::ProtocolMismatch,
+        TunnelError::Transport { message, .. } => classify_disconnect(message, None),
+        TunnelError::Rpc(_) | TunnelError::Timeout { .. } | TunnelError::Closed => {
+            DisconnectCause::NetworkDrop
         }
     }
 }
@@ -410,11 +510,16 @@ pub struct TunnelStats {
     pub successful_reconnects: u64,
 }
 
-/// Multiplexed NDJSON client driving a remote `waylode daemon --serve-stdio`.
+/// Multiplexed NDJSON client driving a remote `waylode daemon --serve-stdio`
+/// under a [`MachineSupervisor`] in [`MachineSupervisorRegistry`].
 pub struct RemoteWorkspaceClient {
     transport: Arc<dyn TunnelTransport>,
     request_timeout: Duration,
-    reconnect_policy: ReconnectPolicy,
+    machine_id: String,
+    posture: RemotePosture,
+    supervisor_registry: Arc<Mutex<MachineSupervisorRegistry>>,
+    state_listener: Option<MachineStateListener>,
+    clock: TunnelClock,
     next_id: AtomicU64,
     shutting_down: AtomicBool,
     session: Mutex<Option<Arc<ActiveSession>>>,
@@ -430,24 +535,92 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 impl RemoteWorkspaceClient {
     /// Connects over strict OpenSSH using [`RemoteTunnelConfig`] and completes
-    /// the `waylode-daemon/v1` handshake.
+    /// the `waylode-daemon/v1` handshake using an internal supervisor registry.
     pub fn connect_ssh(config: RemoteTunnelConfig) -> Result<Self, TunnelError> {
-        let timeout = config.request_timeout;
-        let policy = config.reconnect_policy.clone();
-        let transport = Arc::new(SshTunnelTransport::new(config)?);
-        Self::connect_with_transport(transport, timeout, policy)
+        let machine_id = config.destination.clone();
+        let registry = Arc::new(Mutex::new(MachineSupervisorRegistry::new()));
+        Self::connect_ssh_supervised(config, machine_id, RemotePosture::Ungated, registry, None)
     }
 
-    /// Connects using an arbitrary [`TunnelTransport`] (used by tests and custom transports).
+    /// Connects over strict OpenSSH using [`RemoteTunnelConfig`] supervised by
+    /// a shared [`MachineSupervisorRegistry`].
+    pub fn connect_ssh_supervised(
+        config: RemoteTunnelConfig,
+        machine_id: impl Into<String>,
+        posture: RemotePosture,
+        supervisor_registry: Arc<Mutex<MachineSupervisorRegistry>>,
+        state_listener: Option<MachineStateListener>,
+    ) -> Result<Self, TunnelError> {
+        let timeout = config.request_timeout;
+        let transport = Arc::new(SshTunnelTransport::new(config)?);
+        Self::connect_supervised(
+            transport,
+            timeout,
+            machine_id,
+            posture,
+            supervisor_registry,
+            state_listener,
+        )
+    }
+
+    /// Connects using an arbitrary [`TunnelTransport`] with an internal
+    /// [`MachineSupervisorRegistry`] (used by tests and custom transports).
     pub fn connect_with_transport(
         transport: Arc<dyn TunnelTransport>,
         request_timeout: Duration,
-        reconnect_policy: ReconnectPolicy,
+        _reconnect_policy: ReconnectPolicy,
+    ) -> Result<Self, TunnelError> {
+        let registry = Arc::new(Mutex::new(MachineSupervisorRegistry::new()));
+        Self::connect_supervised(
+            transport,
+            request_timeout,
+            "default",
+            RemotePosture::Ungated,
+            registry,
+            None,
+        )
+    }
+
+    /// Connects using an arbitrary [`TunnelTransport`] supervised by a shared
+    /// [`MachineSupervisorRegistry`] and optional state-change listener.
+    pub fn connect_supervised(
+        transport: Arc<dyn TunnelTransport>,
+        request_timeout: Duration,
+        machine_id: impl Into<String>,
+        posture: RemotePosture,
+        supervisor_registry: Arc<Mutex<MachineSupervisorRegistry>>,
+        state_listener: Option<MachineStateListener>,
+    ) -> Result<Self, TunnelError> {
+        Self::connect_supervised_with_clock(
+            transport,
+            request_timeout,
+            machine_id,
+            posture,
+            supervisor_registry,
+            state_listener,
+            Arc::new(system_now_ms),
+        )
+    }
+
+    /// Connects using an arbitrary [`TunnelTransport`], shared supervisor registry,
+    /// and injected millisecond clock (enables deterministic watchdog/backoff tests).
+    pub fn connect_supervised_with_clock(
+        transport: Arc<dyn TunnelTransport>,
+        request_timeout: Duration,
+        machine_id: impl Into<String>,
+        posture: RemotePosture,
+        supervisor_registry: Arc<Mutex<MachineSupervisorRegistry>>,
+        state_listener: Option<MachineStateListener>,
+        clock: TunnelClock,
     ) -> Result<Self, TunnelError> {
         let client = Self {
             transport,
             request_timeout,
-            reconnect_policy,
+            machine_id: machine_id.into(),
+            posture,
+            supervisor_registry,
+            state_listener,
+            clock,
             next_id: AtomicU64::new(1),
             shutting_down: AtomicBool::new(false),
             session: Mutex::new(None),
@@ -460,10 +633,71 @@ impl RemoteWorkspaceClient {
         Ok(client)
     }
 
+    fn now_ms(&self) -> u64 {
+        (self.clock)()
+    }
+
+    fn notify_snapshot(&self, snapshot: MachineStatusSnapshot) {
+        if let Some(listener) = &self.state_listener {
+            listener(snapshot);
+        }
+    }
+
+    fn record_begin_connect(&self) {
+        let now = self.now_ms();
+        let snap = {
+            let mut reg = lock(&self.supervisor_registry);
+            let sup = reg.ensure_machine(&self.machine_id, self.posture, now);
+            sup.begin_connect(now);
+            sup.snapshot(now)
+        };
+        self.notify_snapshot(snap);
+    }
+
+    fn record_connected(&self) {
+        let now = self.now_ms();
+        let snap = {
+            let mut reg = lock(&self.supervisor_registry);
+            let sup = reg.ensure_machine(&self.machine_id, self.posture, now);
+            sup.on_connected(now);
+            sup.snapshot(now)
+        };
+        self.notify_snapshot(snap);
+    }
+
+    fn record_disconnect(&self, cause: DisconnectCause) -> ReconnectDecision {
+        let now = self.now_ms();
+        let (decision, snap) = {
+            let mut reg = lock(&self.supervisor_registry);
+            let sup = reg.ensure_machine(&self.machine_id, self.posture, now);
+            let decision = sup.on_disconnect(cause, now);
+            (decision, sup.snapshot(now))
+        };
+        self.notify_snapshot(snap);
+        decision
+    }
+
+    /// Returns the current [`MachineStatusSnapshot`] from the supervisor registry.
+    pub fn machine_snapshot(&self) -> MachineStatusSnapshot {
+        let now = self.now_ms();
+        let mut reg = lock(&self.supervisor_registry);
+        reg.ensure_machine(&self.machine_id, self.posture, now)
+            .snapshot(now)
+    }
+
     fn establish_initial(&self) -> Result<(), TunnelError> {
-        let sess = self.open_and_handshake()?;
-        *lock(&self.session) = Some(sess);
-        Ok(())
+        self.record_begin_connect();
+        match self.open_and_handshake() {
+            Ok(sess) => {
+                *lock(&self.session) = Some(sess);
+                self.record_connected();
+                Ok(())
+            }
+            Err(err) => {
+                self.record_disconnect(disconnect_cause_for_error(&err));
+                Err(err)
+            }
+        }
     }
 
     fn open_and_handshake(&self) -> Result<Arc<ActiveSession>, TunnelError> {
@@ -482,12 +716,26 @@ impl RemoteWorkspaceClient {
 
         let reader_session = Arc::clone(&session);
         let mut reader = stream.reader;
+        let stderr_tail = stream.stderr_tail;
+        let reader_registry = Arc::clone(&self.supervisor_registry);
+        let reader_machine_id = self.machine_id.clone();
+        let reader_posture = self.posture;
+        let reader_clock = Arc::clone(&self.clock);
+        let reader_listener = self.state_listener.clone();
+
         supervisor::spawn_one_of_many(
             "remote-tunnel-reader",
             "remote workspace tunnel reader",
             move || loop {
                 match read_frame(&mut reader, MAX_FRAME_BYTES) {
                     Ok(Some(line)) => {
+                        let rx_bytes = (line.len().saturating_add(1)) as u64;
+                        let now = (reader_clock)();
+                        {
+                            let mut reg = lock(&reader_registry);
+                            reg.ensure_machine(&reader_machine_id, reader_posture, now)
+                                .observe_rx_bytes(rx_bytes, now);
+                        }
                         let trimmed = line.trim();
                         if trimmed.is_empty() {
                             continue;
@@ -514,10 +762,34 @@ impl RemoteWorkspaceClient {
                         }
                     }
                     Ok(None) => {
-                        reader_session.close(TunnelError::Transport {
-                            message: "remote daemon closed stdout".to_string(),
-                            transient: true,
-                        });
+                        let tail = read_stderr_tail_bounded(&stderr_tail);
+                        let err = if !tail.is_empty() {
+                            classify_ssh_disconnect(&tail)
+                        } else {
+                            TunnelError::Transport {
+                                message: "remote daemon closed stdout".to_string(),
+                                transient: true,
+                            }
+                        };
+                        let was_alive = reader_session.alive.load(Ordering::Acquire);
+                        reader_session.close(err.clone());
+                        if was_alive {
+                            let now = (reader_clock)();
+                            let cause = disconnect_cause_for_error(&err);
+                            let snap = {
+                                let mut reg = lock(&reader_registry);
+                                let sup =
+                                    reg.ensure_machine(&reader_machine_id, reader_posture, now);
+                                // Avoid double-counting if already transitioned off Connected.
+                                if sup.state() == MachineConnectionState::Connected {
+                                    sup.on_disconnect(cause, now);
+                                }
+                                sup.snapshot(now)
+                            };
+                            if let Some(listener) = &reader_listener {
+                                listener(snap);
+                            }
+                        }
                         break;
                     }
                     Err(err @ (FrameError::TooLong(_) | FrameError::NotUtf8)) => {
@@ -525,10 +797,33 @@ impl RemoteWorkspaceClient {
                         continue;
                     }
                     Err(FrameError::Io(io_err)) => {
-                        reader_session.close(TunnelError::Transport {
-                            message: format!("remote daemon stdout read error: {io_err}"),
-                            transient: true,
-                        });
+                        let tail = read_stderr_tail_bounded(&stderr_tail);
+                        let err = if !tail.is_empty() {
+                            classify_ssh_disconnect(&tail)
+                        } else {
+                            TunnelError::Transport {
+                                message: format!("remote daemon stdout read error: {io_err}"),
+                                transient: true,
+                            }
+                        };
+                        let was_alive = reader_session.alive.load(Ordering::Acquire);
+                        reader_session.close(err.clone());
+                        if was_alive {
+                            let now = (reader_clock)();
+                            let cause = disconnect_cause_for_error(&err);
+                            let snap = {
+                                let mut reg = lock(&reader_registry);
+                                let sup =
+                                    reg.ensure_machine(&reader_machine_id, reader_posture, now);
+                                if sup.state() == MachineConnectionState::Connected {
+                                    sup.on_disconnect(cause, now);
+                                }
+                                sup.snapshot(now)
+                            };
+                            if let Some(listener) = &reader_listener {
+                                listener(snap);
+                            }
+                        }
                         break;
                     }
                 }
@@ -577,15 +872,94 @@ impl RemoteWorkspaceClient {
                 return Ok(existing);
             }
         }
-        self.reconnect_bounded()
+        self.reconnect_supervised(true)
     }
 
-    /// Reconnects using bounded exponential backoff when the underlying session dropped.
+    /// Reconnects using [`MachineSupervisor`] decisions from the shared registry.
     pub fn reconnect(&self) -> Result<(), TunnelError> {
-        self.reconnect_bounded().map(|_| ())
+        self.reconnect_supervised(true).map(|_| ())
     }
 
-    fn reconnect_bounded(&self) -> Result<Arc<ActiveSession>, TunnelError> {
+    /// Attempts a single reconnect if the machine supervisor reports a retry is
+    /// due at the current clock timestamp. Returns `Ok(true)` if reconnected,
+    /// `Ok(false)` if already connected or backoff/halt says not due yet.
+    pub fn try_reconnect_if_due(&self) -> Result<bool, TunnelError> {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err(TunnelError::Closed);
+        }
+        if let Some(existing) = lock(&self.session).clone() {
+            if existing.alive.load(Ordering::Acquire) {
+                return Ok(false);
+            }
+        }
+        let now = self.now_ms();
+        let due = {
+            let mut reg = lock(&self.supervisor_registry);
+            let sup = reg.ensure_machine(&self.machine_id, self.posture, now);
+            // Respect NeedsUpdate (ProtocolMismatch) and HostKeyRejected:
+            // retry_due() is always false when next_retry_at_ms is None.
+            sup.state() != MachineConnectionState::Connected && sup.retry_due(now)
+        };
+        if !due {
+            return Ok(false);
+        }
+        self.reconnect_supervised(false).map(|_| true)
+    }
+
+    /// Polls the silent-line [`HeartbeatWatchdog`] using the client's clock.
+    pub fn poll_heartbeat_now(&self) -> (HeartbeatVerdict, Option<ReconnectDecision>) {
+        self.poll_heartbeat(self.now_ms())
+    }
+
+    /// Polls the silent-line [`HeartbeatWatchdog`] at `now_ms`.
+    /// - `SendKeepalive`: issues a bounded `daemon.ping` so inbound reply bytes
+    ///   refresh `observe_rx_bytes`.
+    /// - `SilentLineDead`: closes and reaps the stale SSH child process and
+    ///   notifies the state listener of the transition to `Unreachable`.
+    pub fn poll_heartbeat(&self, now_ms: u64) -> (HeartbeatVerdict, Option<ReconnectDecision>) {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return (HeartbeatVerdict::Healthy, None);
+        }
+        let (verdict, decision, snap_if_dead) = {
+            let mut reg = lock(&self.supervisor_registry);
+            let sup = reg.ensure_machine(&self.machine_id, self.posture, now_ms);
+            let (verdict, decision) = sup.poll_heartbeat(now_ms);
+            let snap = decision.as_ref().map(|_| sup.snapshot(now_ms));
+            (verdict, decision, snap)
+        };
+        match verdict {
+            HeartbeatVerdict::Healthy => {}
+            HeartbeatVerdict::SendKeepalive => {
+                if let Some(session) = lock(&self.session).clone() {
+                    if session.alive.load(Ordering::Acquire) {
+                        let _ = self.call_on_session(
+                            &session,
+                            "daemon.ping",
+                            Value::Null,
+                            KEEPALIVE_PING_TIMEOUT,
+                        );
+                    }
+                }
+            }
+            HeartbeatVerdict::SilentLineDead { silent_for_ms } => {
+                if let Some(stale) = lock(&self.session).take() {
+                    stale.close(TunnelError::Transport {
+                        message: format!("silent line timeout after {silent_for_ms}ms"),
+                        transient: true,
+                    });
+                }
+                if let Some(snap) = snap_if_dead {
+                    self.notify_snapshot(snap);
+                }
+            }
+        }
+        (verdict, decision)
+    }
+
+    fn reconnect_supervised(
+        &self,
+        allow_inline_wait: bool,
+    ) -> Result<Arc<ActiveSession>, TunnelError> {
         let _guard = lock(&self.reconnect_lock);
         if self.shutting_down.load(Ordering::Acquire) {
             return Err(TunnelError::Closed);
@@ -596,41 +970,72 @@ impl RemoteWorkspaceClient {
             }
         }
 
-        let max_attempts = self.reconnect_policy.max_attempts.max(1);
-        let mut last_err = TunnelError::Transport {
-            message: "disconnected".to_string(),
-            transient: true,
+        // Check supervisor state before attempting a new tunnel open.
+        let now = self.now_ms();
+        let (state, retry_after_ms, retry_due, last_cause) = {
+            let mut reg = lock(&self.supervisor_registry);
+            let sup = reg.ensure_machine(&self.machine_id, self.posture, now);
+            let snap = sup.snapshot(now);
+            (
+                snap.state,
+                snap.next_retry_after_ms,
+                sup.retry_due(now),
+                snap.last_disconnect_cause,
+            )
         };
 
-        for attempt in 0..max_attempts {
-            if self.shutting_down.load(Ordering::Acquire) {
-                return Err(TunnelError::Closed);
-            }
-            let delay = self.reconnect_policy.delay_for_attempt(attempt);
-            if !delay.is_zero() {
-                std::thread::sleep(delay);
-            }
-            if self.shutting_down.load(Ordering::Acquire) {
-                return Err(TunnelError::Closed);
-            }
-            self.reconnect_attempts.fetch_add(1, Ordering::Relaxed);
-            match self.open_and_handshake() {
-                Ok(new_session) => {
-                    *lock(&self.session) = Some(Arc::clone(&new_session));
-                    self.successful_reconnects.fetch_add(1, Ordering::Relaxed);
-                    return Ok(new_session);
+        // Respect NeedsUpdate (ProtocolMismatch) and HostKeyRejected: halt auto-retries.
+        if state == MachineConnectionState::NeedsUpdate
+            || last_cause == Some(DisconnectCause::HostKeyRejected)
+        {
+            return Err(TunnelError::Protocol(format!(
+                "automatic tunnel reconnect halted (state={state:?}, cause={last_cause:?})"
+            )));
+        }
+
+        // Never fast-retry or block inline on anti-fail2ban NeedsLogin backoff.
+        if state == MachineConnectionState::NeedsLogin && !retry_due {
+            return Err(TunnelError::Refused {
+                code: Code::SshAuthFailed,
+                message: "SSH authentication requires sign-in; waiting for anti-fail2ban backoff"
+                    .to_string(),
+            });
+        }
+
+        if let Some(wait_ms) = retry_after_ms {
+            if wait_ms > 0 {
+                let wait = Duration::from_millis(wait_ms);
+                if !allow_inline_wait || wait > MAX_INLINE_BACKOFF {
+                    return Err(TunnelError::Transport {
+                        message: format!(
+                            "supervisor backoff active; next retry in {}ms",
+                            wait.as_millis()
+                        ),
+                        transient: true,
+                    });
                 }
-                Err(err) => {
-                    let retryable = err.is_transient();
-                    last_err = err;
-                    if !retryable {
-                        return Err(last_err);
-                    }
+                std::thread::sleep(wait);
+                if self.shutting_down.load(Ordering::Acquire) {
+                    return Err(TunnelError::Closed);
                 }
             }
         }
 
-        Err(last_err)
+        self.record_begin_connect();
+        self.reconnect_attempts.fetch_add(1, Ordering::Relaxed);
+        match self.open_and_handshake() {
+            Ok(new_session) => {
+                *lock(&self.session) = Some(Arc::clone(&new_session));
+                self.successful_reconnects.fetch_add(1, Ordering::Relaxed);
+                self.record_connected();
+                Ok(new_session)
+            }
+            Err(err) => {
+                let cause = disconnect_cause_for_error(&err);
+                let _decision = self.record_disconnect(cause);
+                Err(err)
+            }
+        }
     }
 
     fn call_on_session(
@@ -678,7 +1083,11 @@ impl RemoteWorkspaceClient {
                 message: format!("write failed: {err}"),
                 transient: true,
             };
+            let was_alive = session.alive.load(Ordering::Acquire);
             session.close(transport_err.clone());
+            if was_alive {
+                self.record_disconnect(DisconnectCause::NetworkDrop);
+            }
             return Err(transport_err);
         }
 
@@ -702,8 +1111,9 @@ impl RemoteWorkspaceClient {
         }
     }
 
-    /// Sends a multiplexed RPC request, reconnecting transparently if the prior
-    /// session dropped or hit a transient write/EOF error before a reply arrived.
+    /// Sends a multiplexed RPC request, reconnecting transparently via
+    /// [`MachineSupervisor`] if the prior session dropped or hit a transient
+    /// write/EOF error before a reply arrived.
     pub fn call(
         &self,
         method: &str,
@@ -715,7 +1125,7 @@ impl RemoteWorkspaceClient {
         match self.call_on_session(&session, method, params.clone(), timeout) {
             Ok(val) => Ok(val),
             Err(err) if err.is_transient() && !self.shutting_down.load(Ordering::Acquire) => {
-                let recovered = self.reconnect_bounded()?;
+                let recovered = self.reconnect_supervised(true)?;
                 self.call_on_session(&recovered, method, params, timeout)
             }
             Err(err) => Err(err),
@@ -993,6 +1403,7 @@ mod tests {
                 writer: Box::new(c2s_w),
                 reader: Box::new(BufReader::new(s2c_r)),
                 close_hook: None,
+                stderr_tail: None,
             })
         }
     }
@@ -1008,6 +1419,8 @@ mod tests {
         assert!(spec.args.contains(&"-T".to_string()));
         assert!(spec.args.contains(&"StrictHostKeyChecking=yes".to_string()));
         assert!(spec.args.contains(&"BatchMode=yes".to_string()));
+        assert!(spec.args.contains(&"ControlMaster=no".to_string()));
+        assert!(!spec.args.contains(&"ControlMaster=yes".to_string()));
         assert!(spec.args.contains(&"ForwardAgent=no".to_string()));
         assert!(spec.args.contains(&"ClearAllForwardings=yes".to_string()));
         let remote_cmd = spec.args.last().unwrap();
@@ -1139,5 +1552,231 @@ mod tests {
         client.shutdown();
         assert!(!client.stats().connected);
         assert!(matches!(client.ping(), Err(TunnelError::Closed)));
+    }
+
+    #[test]
+    fn eof_with_stderr_tail_classifies_auth_and_hostkey_refusals_and_updates_supervisor() {
+        struct ImmediateEofTransport {
+            stderr: String,
+        }
+        impl TunnelTransport for ImmediateEofTransport {
+            fn open(&self) -> Result<TransportStream, TunnelError> {
+                let (c2s_w, _c2s_r) = channel_pipe();
+                let (s2c_w, s2c_r) = channel_pipe();
+                drop(s2c_w); // Immediate EOF on stdout.
+                Ok(TransportStream {
+                    writer: Box::new(c2s_w),
+                    reader: Box::new(BufReader::new(s2c_r)),
+                    close_hook: None,
+                    stderr_tail: Some(Arc::new(Mutex::new(self.stderr.clone()))),
+                })
+            }
+        }
+
+        // 1. Permission denied -> TunnelError::Refused(SshAuthFailed) + NeedsLogin with anti-fail2ban backoff.
+        let reg = Arc::new(Mutex::new(MachineSupervisorRegistry::new()));
+        let auth_transport = Arc::new(ImmediateEofTransport {
+            stderr: "user@devbox: Permission denied (publickey).".to_string(),
+        });
+        let err = RemoteWorkspaceClient::connect_supervised(
+            auth_transport,
+            Duration::from_secs(2),
+            "r-auth",
+            RemotePosture::Ungated,
+            Arc::clone(&reg),
+            None,
+        )
+        .err()
+        .expect("auth refusal must fail connect");
+        assert!(
+            matches!(
+                err,
+                TunnelError::Refused {
+                    code: Code::SshAuthFailed,
+                    ..
+                }
+            ),
+            "expected Refused(SshAuthFailed), got {err:?}"
+        );
+        let snap = reg
+            .lock()
+            .unwrap()
+            .snapshot("r-auth", system_now_ms())
+            .unwrap();
+        assert_eq!(snap.state, MachineConnectionState::NeedsLogin);
+        assert_eq!(
+            snap.last_disconnect_cause,
+            Some(DisconnectCause::AuthDenied)
+        );
+        assert!(snap.next_retry_after_ms.is_some());
+
+        // 2. Host key changed -> TunnelError::Refused(HostKeyChanged) + Unreachable with halted retries.
+        let hk_transport = Arc::new(ImmediateEofTransport {
+            stderr: "@@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @@\nHost key verification failed.".to_string(),
+        });
+        let err = RemoteWorkspaceClient::connect_supervised(
+            hk_transport,
+            Duration::from_secs(2),
+            "r-hk",
+            RemotePosture::Ungated,
+            Arc::clone(&reg),
+            None,
+        )
+        .err()
+        .expect("host key refusal must fail connect");
+        assert!(
+            matches!(
+                err,
+                TunnelError::Refused {
+                    code: Code::HostKeyChanged | Code::HostKeyUnknown,
+                    ..
+                }
+            ),
+            "expected Refused(HostKey*), got {err:?}"
+        );
+        let snap = reg
+            .lock()
+            .unwrap()
+            .snapshot("r-hk", system_now_ms())
+            .unwrap();
+        assert_eq!(snap.state, MachineConnectionState::Unreachable);
+        assert_eq!(
+            snap.last_disconnect_cause,
+            Some(DisconnectCause::HostKeyRejected)
+        );
+        assert_eq!(snap.next_retry_after_ms, None);
+    }
+
+    #[test]
+    fn heartbeat_watchdog_tracks_rx_bytes_and_closes_stale_session_at_60s_silence() {
+        let closed_count = Arc::new(AtomicU64::new(0));
+        struct TrackedCloseTransport {
+            closed_count: Arc<AtomicU64>,
+        }
+        impl TunnelTransport for TrackedCloseTransport {
+            fn open(&self) -> Result<TransportStream, TunnelError> {
+                let (c2s_w, c2s_r) = channel_pipe();
+                let (s2c_w, s2c_r) = channel_pipe();
+                std::thread::spawn(move || {
+                    let cfg = DaemonConfig::default();
+                    let _ = serve_streams(BufReader::new(c2s_r), BufWriter::new(s2c_w), &cfg);
+                });
+                let counter = Arc::clone(&self.closed_count);
+                Ok(TransportStream {
+                    writer: Box::new(c2s_w),
+                    reader: Box::new(BufReader::new(s2c_r)),
+                    close_hook: Some(Box::new(move || {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                    })),
+                    stderr_tail: None,
+                })
+            }
+        }
+
+        let now = Arc::new(AtomicU64::new(10_000));
+        let clock: TunnelClock = {
+            let now = Arc::clone(&now);
+            Arc::new(move || now.load(Ordering::SeqCst))
+        };
+        let reg = Arc::new(Mutex::new(MachineSupervisorRegistry::new()));
+        let events: Arc<Mutex<Vec<MachineConnectionState>>> = Arc::new(Mutex::new(Vec::new()));
+        let listener: MachineStateListener = {
+            let events = Arc::clone(&events);
+            Arc::new(move |snap| {
+                events.lock().unwrap().push(snap.state);
+            })
+        };
+
+        let client = RemoteWorkspaceClient::connect_supervised_with_clock(
+            Arc::new(TrackedCloseTransport {
+                closed_count: Arc::clone(&closed_count),
+            }),
+            Duration::from_secs(2),
+            "m-hb",
+            RemotePosture::Ungated,
+            Arc::clone(&reg),
+            Some(listener),
+            clock,
+        )
+        .unwrap();
+
+        // Handshake inbound bytes were observed.
+        let snap = client.machine_snapshot();
+        assert_eq!(snap.state, MachineConnectionState::Connected);
+        assert!(snap.total_rx_bytes > 0);
+
+        // At +15s: watchdog requests keepalive ping, reply bytes arrive and refresh last_rx.
+        now.store(25_000, Ordering::SeqCst);
+        let (verdict, dec) = client.poll_heartbeat(25_000);
+        assert_eq!(verdict, HeartbeatVerdict::SendKeepalive);
+        assert!(dec.is_none());
+        assert!(client.stats().connected);
+
+        // Advance 60s past the last rx (25_000 + 60_000 = 85_000) without any traffic -> SilentLineDead!
+        now.store(85_000, Ordering::SeqCst);
+        let (verdict, dec) = client.poll_heartbeat(85_000);
+        assert!(matches!(
+            verdict,
+            HeartbeatVerdict::SilentLineDead {
+                silent_for_ms: 60_000
+            }
+        ));
+        let dec = dec.expect("silent line dead returns reconnect decision");
+        assert_eq!(dec.cause, DisconnectCause::SilentLineTimeout);
+        assert_eq!(dec.state, MachineConnectionState::Unreachable);
+        assert!(!client.stats().connected);
+        assert_eq!(closed_count.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            client.machine_snapshot().state,
+            MachineConnectionState::Unreachable
+        );
+        assert!(events
+            .lock()
+            .unwrap()
+            .contains(&MachineConnectionState::Unreachable));
+
+        // Supervisor scheduled immediate fast retry at 85_000 -> try_reconnect_if_due recovers.
+        assert!(client.try_reconnect_if_due().unwrap());
+        assert_eq!(
+            client.machine_snapshot().state,
+            MachineConnectionState::Connected
+        );
+        client.shutdown();
+    }
+
+    #[test]
+    fn needs_update_protocol_mismatch_halts_automatic_retries() {
+        let reg = Arc::new(Mutex::new(MachineSupervisorRegistry::new()));
+        let transport = Arc::new(MockDaemonTransport {
+            opens: AtomicU64::new(0),
+            fail_first_after_handshake: AtomicBool::new(false),
+            delay_ping_ms: 0,
+            out_of_order_replies: false,
+        });
+        let client = RemoteWorkspaceClient::connect_supervised(
+            Arc::clone(&transport) as Arc<dyn TunnelTransport>,
+            Duration::from_secs(2),
+            "m-proto",
+            RemotePosture::Ungated,
+            Arc::clone(&reg),
+            None,
+        )
+        .unwrap();
+
+        // Simulate protocol mismatch disconnect and drop active session.
+        if let Some(sess) = lock(&client.session).take() {
+            sess.close(TunnelError::Protocol("protocol mismatch".into()));
+        }
+        client.record_disconnect(DisconnectCause::ProtocolMismatch);
+        assert_eq!(
+            client.machine_snapshot().state,
+            MachineConnectionState::NeedsUpdate
+        );
+
+        // Automatic retry must remain halted.
+        assert!(!client.try_reconnect_if_due().unwrap());
+        assert!(matches!(client.reconnect(), Err(TunnelError::Protocol(_))));
+        assert_eq!(transport.opens.load(Ordering::Relaxed), 1);
+        client.shutdown();
     }
 }

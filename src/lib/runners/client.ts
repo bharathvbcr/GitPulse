@@ -1,3 +1,4 @@
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke } from "../ipc/invoke";
 import type { ChannelFactory, PtyBus } from "../terminal/ptyBus";
 import { ptyBus } from "../terminal/ptyBus.tauri";
@@ -7,6 +8,34 @@ export type Origin = "user" | "provisioned";
 /** Mirrors `SessionState` in src-tauri/src/runner/types.rs (same name, so enum-variant-contract compares them). */
 export type SessionState = "starting" | "active" | "stop_pending" | "ended";
 export type CheckStatus = "pass" | "fail" | "not_run";
+
+/** Mirrors `MACHINE_STATE_EVENT` in src-tauri/src/runner/service.rs. */
+export const RUNNER_MACHINE_STATE_EVENT = "runner-machine-state";
+/** Mirrors `MachineConnectionState` in src-tauri/src/runner/transport/supervisor.rs. */
+export type MachineConnectionState = "connecting" | "connected" | "needs_login" | "needs_update" | "unreachable";
+/** Mirrors `DisconnectCause` in src-tauri/src/runner/transport/supervisor.rs. */
+export type DisconnectCause =
+  | "network_drop"
+  | "silent_line_timeout"
+  | "auth_denied"
+  | "too_many_auth_failures"
+  | "host_key_rejected"
+  | "protocol_mismatch";
+/** Mirrors `RemotePosture` in src-tauri/src/runner/transport/mod.rs. */
+export type RemotePosture = "ungated" | "gated";
+
+/** Mirrors `MachineStatusSnapshot` in src-tauri/src/runner/transport/supervisor.rs. */
+export interface MachineStatusSnapshot {
+  machine_id: string;
+  state: MachineConnectionState;
+  posture: RemotePosture;
+  posture_badge: string;
+  consecutive_network_failures: number;
+  consecutive_auth_failures: number;
+  next_retry_after_ms: number | null;
+  last_disconnect_cause: DisconnectCause | null;
+  total_rx_bytes: number;
+}
 
 export const RUNNER_LAUNCHERS = ["claude", "codex"] as const;
 export type RunnerLauncher = (typeof RUNNER_LAUNCHERS)[number];
@@ -586,4 +615,45 @@ export type VmSize = (typeof VM_SIZES)[number];
 export function tokenSavedLabel(saved: boolean | null): string {
   if (saved === null) return "Saved in Keychain: unknown (the Keychain couldn't be asked)";
   return saved ? "Saved in Keychain: yes" : "Saved in Keychain: no";
+}
+
+/** Human-readable label for a supervised runner's connection state. */
+export function machineStateLabel(state: MachineConnectionState): string {
+  switch (state) {
+    case "connected":
+      return "Connected";
+    case "connecting":
+      return "Connecting";
+    case "needs_login":
+      return "Needs login";
+    case "needs_update":
+      return "Needs update";
+    case "unreachable":
+      return "Unreachable";
+  }
+}
+
+/** Semantic chip tone matching a supervised runner's connection state. */
+export function machineStateTone(state: MachineConnectionState): "ok" | "warn" | "danger" | "neutral" {
+  switch (state) {
+    case "connected":
+      return "ok";
+    case "connecting":
+      return "neutral";
+    case "needs_login":
+    case "needs_update":
+      return "warn";
+    case "unreachable":
+      return "danger";
+  }
+}
+
+/**
+ * Subscribes to live `runner-machine-state` transitions emitted by Rust's
+ * `RunnerService` machine supervisor.
+ */
+export function listenRunnerMachineState(onState: (snapshot: MachineStatusSnapshot) => void): Promise<UnlistenFn> {
+  return listen<MachineStatusSnapshot>(RUNNER_MACHINE_STATE_EVENT, (event) => {
+    onState(event.payload);
+  });
 }
