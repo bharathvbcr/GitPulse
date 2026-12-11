@@ -564,7 +564,7 @@ pub fn compose_project_name(worktree_path: &Path, branch: Option<&str>) -> Strin
     format!("wl-{clipped}-{suffix}")
 }
 
-fn parse_env_assignment_key(line: &str) -> Option<(bool, &str)> {
+fn parse_env_assignment(line: &str) -> Option<(bool, &str, &str)> {
     let trimmed = line.trim_start();
     if trimmed.is_empty() || trimmed.starts_with('#') {
         return None;
@@ -573,12 +573,76 @@ fn parse_env_assignment_key(line: &str) -> Option<(bool, &str)> {
         Some(after) if after.starts_with(char::is_whitespace) => (true, after.trim_start()),
         _ => (false, trimmed),
     };
-    let (key, _val) = rest.split_once('=')?;
+    let (key, raw_val) = rest.split_once('=')?;
     let key = key.trim();
     if key.is_empty() {
         return None;
     }
-    Some((exported, key))
+    let val = raw_val.trim();
+    let unquoted = val
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| val.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+        .unwrap_or(val);
+    Some((exported, key, unquoted))
+}
+
+fn parse_env_assignment_key(line: &str) -> Option<(bool, &str)> {
+    parse_env_assignment(line).map(|(exported, key, _)| (exported, key))
+}
+
+/// Values read back from an existing `<worktree>/.env.worktree` file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorktreeEnvValues {
+    pub port: Option<u16>,
+    pub compose_project_name: Option<String>,
+}
+
+/// Reads `PORT` and `COMPOSE_PROJECT_NAME` from `<worktree_path>/.env.worktree`
+/// when present as a regular, non-symlink file within [`MAX_ENV_WORKTREE_BYTES`].
+/// Returns `Ok(None)` when the file does not exist.
+pub fn read_worktree_env_file(worktree_path: &Path) -> Result<Option<WorktreeEnvValues>, String> {
+    let env_path = worktree_path.join(ENV_WORKTREE_FILE);
+    let meta = match std::fs::symlink_metadata(&env_path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("could not inspect {}: {e}", env_path.display())),
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(format!(
+            "{} must be a regular file, not a symlink or directory",
+            env_path.display()
+        ));
+    }
+    if meta.len() > MAX_ENV_WORKTREE_BYTES {
+        return Err(format!(
+            "{} exceeds {} bytes",
+            env_path.display(),
+            MAX_ENV_WORKTREE_BYTES
+        ));
+    }
+    let content = std::fs::read_to_string(&env_path)
+        .map_err(|e| format!("could not read {}: {e}", env_path.display()))?;
+    let mut values = WorktreeEnvValues::default();
+    for raw_line in content.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        match parse_env_assignment(line) {
+            Some((_, "PORT", val)) if values.port.is_none() => {
+                if let Ok(port) = val.parse::<u16>() {
+                    if port > 0 {
+                        values.port = Some(port);
+                    }
+                }
+            }
+            Some((_, "COMPOSE_PROJECT_NAME", val))
+                if values.compose_project_name.is_none() && !val.is_empty() =>
+            {
+                values.compose_project_name = Some(val.to_owned());
+            }
+            _ => {}
+        }
+    }
+    Ok(Some(values))
 }
 
 /// Writes or updates `<worktree_path>/.env.worktree` with `PORT` and

@@ -56,6 +56,7 @@ use dc_store::Store;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// Verifications this driver keeps in flight at once. Each is a critic turn
@@ -130,6 +131,120 @@ pub(crate) trait Backend {
     fn memo(&self) -> &Memo {
         Memo::shared()
     }
+    /// Shared active-verification tracker enforcing [`MAX_ACTIVE`] across
+    /// automatic sweeps and manual [`run_now`] / [`run_at`] triggers.
+    fn active_verifications(&self) -> Option<&ActiveVerifications> {
+        None
+    }
+}
+
+/// Shared registry of in-flight verifications across the background sweep
+/// driver and manual [`run_now`]/[`run_at`] triggers so every entry point
+/// enforces the same [`MAX_ACTIVE`] concurrency cap.
+#[derive(Default)]
+pub(crate) struct ActiveVerifications {
+    entries: Mutex<HashMap<(String, String), Instant>>,
+}
+
+impl ActiveVerifications {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Evicts entries that have exceeded [`WAIT_LIMIT`] or whose store record
+    /// for `(item_id, head)` is already `settled` or `could_not_run`, so a
+    /// crashed Manvi job cannot block [`MAX_ACTIVE`] permanently.
+    pub(crate) fn reconcile(&self, store: &Store, backend: &dyn Backend) {
+        let snapshot: Vec<((String, String), Instant)> = {
+            let guard = crate::supervisor::lock_or_recover(&self.entries);
+            guard.iter().map(|(k, v)| (k.clone(), *v)).collect()
+        };
+        if snapshot.is_empty() {
+            return;
+        }
+        let now = backend.now();
+        let mut evict: Vec<((String, String), Instant)> = Vec::new();
+        let mut check_ids: Vec<String> = Vec::new();
+        let mut pending: Vec<((String, String), Instant)> = Vec::new();
+        for (key, started) in snapshot {
+            if now.saturating_duration_since(started) >= WAIT_LIMIT {
+                evict.push((key, started));
+            } else {
+                check_ids.push(key.0.clone());
+                pending.push((key, started));
+            }
+        }
+        if !pending.is_empty() {
+            let batch = backend.memo().latest_many(store, &check_ids);
+            for (key, started) in pending {
+                let latest = match &batch {
+                    Ok(found) => Ok(found.get(&key.0).cloned()),
+                    Err(_) => backend.memo().latest(store, &key.0),
+                };
+                if let Ok(Some(record)) = latest {
+                    if record.head == key.1
+                        && (record.state == "settled" || record.state == STATE_COULD_NOT_RUN)
+                    {
+                        evict.push((key, started));
+                    }
+                }
+            }
+        }
+        if !evict.is_empty() {
+            let mut guard = crate::supervisor::lock_or_recover(&self.entries);
+            for (key, started) in evict {
+                if guard.get(&key).is_some_and(|&current| current == started) {
+                    guard.remove(&key);
+                }
+            }
+        }
+    }
+
+    /// Reserves a verification slot for `key` if fewer than [`MAX_ACTIVE`]
+    /// entries are active (or `key` already holds a slot).
+    pub(crate) fn try_acquire(&self, key: (String, String), now: Instant) -> bool {
+        let mut guard = crate::supervisor::lock_or_recover(&self.entries);
+        if guard.len() >= MAX_ACTIVE && !guard.contains_key(&key) {
+            return false;
+        }
+        guard.insert(key, now);
+        true
+    }
+
+    /// Records an already-running verification adopted during a sweep.
+    pub(crate) fn record(&self, key: (String, String), now: Instant) {
+        let mut guard = crate::supervisor::lock_or_recover(&self.entries);
+        guard.entry(key).or_insert(now);
+    }
+
+    /// Releases `key` unconditionally (e.g., when settled or dropped).
+    pub(crate) fn release(&self, key: &(String, String)) {
+        let mut guard = crate::supervisor::lock_or_recover(&self.entries);
+        guard.remove(key);
+    }
+
+    /// Releases `key` only if its recorded start time still matches `started`,
+    /// used when `backend.start` fails so a failed start never leaks a slot.
+    pub(crate) fn release_if_started(&self, key: &(String, String), started: Instant) {
+        let mut guard = crate::supervisor::lock_or_recover(&self.entries);
+        if guard.get(key).is_some_and(|&current| current == started) {
+            guard.remove(key);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        crate::supervisor::lock_or_recover(&self.entries).len()
+    }
+}
+
+fn busy_error() -> WorkbenchError {
+    WorkbenchError::new(
+        "busy",
+        format!(
+            "At most {MAX_ACTIVE} verifications may run at once; wait for an active verification to finish."
+        ),
+    )
 }
 
 /// A verification this process started or adopted.
@@ -335,6 +450,9 @@ impl Driver {
     /// failure is that card's only.
     pub(crate) fn sweep(&mut self, store: &Store, backend: &dyn Backend) -> Report {
         let mut report = Report::default();
+        if let Some(active) = backend.active_verifications() {
+            active.reconcile(store, backend);
+        }
         let cards = match held_cards(store) {
             Ok(cards) => cards,
             Err(error) => {
@@ -375,7 +493,16 @@ impl Driver {
         }
         // A card that was moved, edited out of its claim, deleted or left for
         // a newer head is no longer waited on.
-        self.attempts.retain(|key, _| seen.contains(key));
+        let active = backend.active_verifications();
+        self.attempts.retain(|key, _| {
+            let keep = seen.contains(key);
+            if !keep {
+                if let Some(active) = active {
+                    active.release(key);
+                }
+            }
+            keep
+        });
         self.landed_held.retain(|key, _| seen.contains(key));
         report
     }
@@ -415,10 +542,18 @@ impl Driver {
                     started: now,
                     baseline: revision,
                 });
+                if let Some(active) = backend.active_verifications() {
+                    active.record(key.clone(), now);
+                }
             }
             Step::Start => {
                 if self.attempts.len() >= MAX_ACTIVE {
                     return;
+                }
+                if let Some(active) = backend.active_verifications() {
+                    if !active.try_acquire(key.clone(), now) {
+                        return;
+                    }
                 }
                 match start(store, backend, card, id, target) {
                     Ok(()) => {
@@ -433,8 +568,15 @@ impl Driver {
                     }
                     // Same class as a deferred head read: the base was not
                     // read, so there is no verdict to store.
-                    Err(why) if git_question_unasked(why.message()) => {}
+                    Err(why) if git_question_unasked(why.message()) => {
+                        if let Some(active) = backend.active_verifications() {
+                            active.release_if_started(key, now);
+                        }
+                    }
                     Err(why) => {
+                        if let Some(active) = backend.active_verifications() {
+                            active.release_if_started(key, now);
+                        }
                         self.could_not_run(store, card, id, target, why.message(), report);
                     }
                 }
@@ -472,6 +614,9 @@ impl Driver {
                     }
                 }
                 self.attempts.remove(key);
+                if let Some(active) = backend.active_verifications() {
+                    active.release(key);
+                }
             }
             Step::Park | Step::PassedButChanged => {
                 // The record the step was decided on, not a second read.
@@ -500,10 +645,16 @@ impl Driver {
                     report.parked += 1;
                 }
                 self.attempts.remove(key);
+                if let Some(active) = backend.active_verifications() {
+                    active.release(key);
+                }
             }
             Step::CouldNotRun(why) => {
                 self.could_not_run(store, card, id, target, &why, report);
                 self.attempts.remove(key);
+                if let Some(active) = backend.active_verifications() {
+                    active.release(key);
+                }
             }
         }
     }
@@ -570,6 +721,8 @@ fn start(
         "worktree": target.worktree, "base": base, "head": target.head,
     });
     let params = gate::start_params(&input.to_string()).map_err(|e| e.message)?;
+    let _ =
+        crate::engine::worktree::provision_worktree_env_excluded(Path::new(&target.worktree), None);
     backend
         .start(params)
         .map(|_| ())
@@ -752,7 +905,25 @@ pub(crate) fn run_now(
         "id": id, "request_id": request, "worktree": local.path, "base": base, "head": head,
     });
     let params = gate::start_params(&input.to_string())?;
-    backend.start(params)
+    let active_slot = if let Some(active) = backend.active_verifications() {
+        active.reconcile(store, backend);
+        let key = (id.to_owned(), head.clone());
+        let started = backend.now();
+        if !active.try_acquire(key.clone(), started) {
+            return Err(busy_error());
+        }
+        Some((active, key, started))
+    } else {
+        None
+    };
+    let _ = crate::engine::worktree::provision_worktree_env_excluded(Path::new(&local.path), None);
+    let result = backend.start(params);
+    if result.is_err() {
+        if let Some((active, key, started)) = active_slot {
+            active.release_if_started(&key, started);
+        }
+    }
+    result
 }
 
 /// A settled pass whose head is exactly `candidate`. An older pass of the
@@ -819,7 +990,25 @@ pub(crate) fn run_at(
         "head": head,
     });
     let params = gate::start_params(&input.to_string())?;
-    backend.start(params)
+    let active_slot = if let Some(active) = backend.active_verifications() {
+        active.reconcile(store, backend);
+        let key = (id.to_owned(), head.clone());
+        let started = backend.now();
+        if !active.try_acquire(key.clone(), started) {
+            return Err(busy_error());
+        }
+        Some((active, key, started))
+    } else {
+        None
+    };
+    let _ = crate::engine::worktree::provision_worktree_env_excluded(Path::new(&local.path), None);
+    let result = backend.start(params);
+    if result.is_err() {
+        if let Some((active, key, started)) = active_slot {
+            active.release_if_started(&key, started);
+        }
+    }
+    result
 }
 
 /// Wait until Manvi's newest record is a pass of `candidate`, judged in
@@ -1102,6 +1291,9 @@ impl Backend for HostBackend {
     }
     fn cancelled(&self) -> bool {
         self.0.check_open().is_err()
+    }
+    fn active_verifications(&self) -> Option<&ActiveVerifications> {
+        Some(self.0.active_verifications())
     }
 }
 

@@ -3142,6 +3142,44 @@ fn normalize_task_environment(cmd: &mut CommandBuilder, cwd: &std::path::Path) {
     }
     cmd.env("DEVCOUNCIL_ROOT", cwd);
     cmd.env("PWD", cwd);
+
+    // Linked worktrees (where `.git` is a gitdir pointer file) receive
+    // isolated `PORT`, `COMPOSE_PROJECT_NAME`, and a worktree-local
+    // `CARGO_TARGET_DIR` so concurrent agent sessions never collide on ports,
+    // compose stacks, or Cargo lockfiles.
+    if cwd.join(".git").is_file() {
+        let env_pair = match crate::engine::portless::read_worktree_env_file(cwd) {
+            Ok(Some(values)) => match (values.port, values.compose_project_name) {
+                (Some(port), Some(compose)) => Some((port.to_string(), compose)),
+                _ => crate::engine::worktree::provision_worktree_env_excluded(cwd, None)
+                    .map(|p| (p.port.to_string(), p.compose_project_name)),
+            },
+            Ok(None) => crate::engine::worktree::provision_worktree_env_excluded(cwd, None)
+                .map(|p| (p.port.to_string(), p.compose_project_name)),
+            Err(err) => {
+                log::warn!(
+                    target: "terminal",
+                    "skipping {} for {}: {err}",
+                    crate::engine::portless::ENV_WORKTREE_FILE,
+                    cwd.display()
+                );
+                None
+            }
+        };
+        if let Some((port, compose)) = env_pair {
+            cmd.env("PORT", port);
+            cmd.env("COMPOSE_PROJECT_NAME", compose);
+        }
+        let has_target_dir = cmd
+            .get_env("CARGO_TARGET_DIR")
+            .is_some_and(|v| !v.is_empty());
+        if !has_target_dir {
+            cmd.env(
+                "CARGO_TARGET_DIR",
+                cwd.join(crate::engine::cow_clone::CARGO_TARGET_DIR),
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3213,6 +3251,68 @@ fn task_environment_replaces_root_overrides_but_preserves_auth_and_parent_settin
     assert_eq!(
         ordinary.get_env("DEVCOUNCIL_ROOT"),
         Some(OsStr::new("fixture-parent-root"))
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn task_environment_exports_worktree_isolation_vars_and_target_dir() {
+    use std::ffi::OsStr;
+
+    let repo = crate::test_support::git_repo();
+    crate::test_support::git_in(
+        repo.path(),
+        &["commit", "-q", "--allow-empty", "-m", "init"],
+    );
+    let parent = tempfile::tempdir().unwrap();
+    let linked = parent.path().join("lane-iso");
+    crate::test_support::git_in(
+        repo.path(),
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "lane-iso",
+            linked.to_str().unwrap(),
+        ],
+    );
+
+    let mut cmd = CommandBuilder::new("codex");
+    cmd.env_clear();
+    normalize_task_environment(&mut cmd, &linked);
+
+    let env_vals = crate::engine::portless::read_worktree_env_file(&linked)
+        .expect("read .env.worktree")
+        .expect(".env.worktree must be provisioned for linked worktree");
+    let expected_port = env_vals.port.expect("PORT").to_string();
+    let expected_compose = env_vals.compose_project_name.expect("COMPOSE_PROJECT_NAME");
+
+    assert_eq!(cmd.get_env("PORT"), Some(OsStr::new(&expected_port)));
+    assert_eq!(
+        cmd.get_env("COMPOSE_PROJECT_NAME"),
+        Some(OsStr::new(&expected_compose))
+    );
+    assert_eq!(
+        cmd.get_env("CARGO_TARGET_DIR"),
+        Some(linked.join("target").as_os_str())
+    );
+    assert_eq!(
+        crate::engine::git_cli::git_text(&linked, &["status", "--porcelain"])
+            .unwrap()
+            .trim(),
+        "",
+        "linked worktree git status must stay clean after task env normalization"
+    );
+
+    // Explicitly set CARGO_TARGET_DIR must be preserved.
+    let mut custom = CommandBuilder::new("codex");
+    custom.env_clear();
+    custom.env("CARGO_TARGET_DIR", "/custom/target");
+    normalize_task_environment(&mut custom, &linked);
+    assert_eq!(
+        custom.get_env("CARGO_TARGET_DIR"),
+        Some(OsStr::new("/custom/target"))
     );
 }
 

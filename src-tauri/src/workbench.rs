@@ -157,6 +157,9 @@ struct Inner {
     /// The PTY registry, attached at startup. Run reconciliation reads it to
     /// leave alone any run whose terminal this process still holds.
     terminals: OnceLock<crate::terminal::TerminalSessions>,
+    /// Shared active verification slots enforced across automatic sweeps and
+    /// manual `run_now` / `run_at` triggers.
+    active_verifications: verification_driver::ActiveVerifications,
 }
 
 #[derive(Clone, Default)]
@@ -187,6 +190,10 @@ impl WorkbenchState {
     /// Gives run reconciliation the PTY registry. Set once at startup.
     pub(crate) fn attach_terminals(&self, terminals: crate::terminal::TerminalSessions) {
         let _ = self.0.terminals.set(terminals);
+    }
+
+    pub(crate) fn active_verifications(&self) -> &verification_driver::ActiveVerifications {
+        &self.0.active_verifications
     }
 
     fn terminals(&self) -> Option<&crate::terminal::TerminalSessions> {

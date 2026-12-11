@@ -8,8 +8,8 @@ use super::{complete_task, resolve};
 use crate::ipc_error::CommandError;
 use crate::workbench::verification_driver::{
     base_from_parent_read, decide, judge_candidate_with, run_at, run_now, status, status_batch,
-    target_of, verdict_covers, verification_base, Backend, Driver, Facts, Report, Step, Target,
-    MAX_ACTIVE,
+    target_of, verdict_covers, verification_base, ActiveVerifications, Backend, Driver, Facts,
+    Report, Step, Target, MAX_ACTIVE,
 };
 use crate::workbench::verification_gate::{self as gate, Memo, Record, STATE_COULD_NOT_RUN};
 use crate::workbench::WorkbenchError;
@@ -32,6 +32,8 @@ struct Fake {
     base_is_head: Cell<bool>,
     /// Its own memo, so what one test reads is not another's to evict.
     memo: Memo,
+    /// Shared active-verification slots across Driver::sweep, run_now, and run_at.
+    active: ActiveVerifications,
 }
 
 impl Fake {
@@ -46,6 +48,7 @@ impl Fake {
             base_error: RefCell::new(None),
             base_is_head: Cell::new(false),
             memo: Memo::new(),
+            active: ActiveVerifications::new(),
         }
     }
 }
@@ -84,6 +87,9 @@ impl Backend for Fake {
     }
     fn memo(&self) -> &Memo {
         &self.memo
+    }
+    fn active_verifications(&self) -> Option<&ActiveVerifications> {
+        Some(&self.active)
     }
 }
 
@@ -2308,4 +2314,104 @@ fn attack_a_base_that_spells_the_head_another_way_is_still_an_empty_range() {
         }
     }
     assert!(breaks.is_empty(), "BREAKS:\n{}", breaks.join("\n"));
+}
+
+#[test]
+fn manual_run_now_and_run_at_share_max_active_with_sweep_and_return_busy() {
+    let (_d, store, repo, id_a) = setup();
+    let id_b = filed(&store, &repo, "gp-drv-b", "Second task");
+    let id_c = filed(&store, &repo, "gp-drv-c", "Third task");
+    crate::test_support::git_in(
+        repo.path(),
+        &["commit", "-q", "--allow-empty", "-m", "second commit"],
+    );
+    let head = head_of(&repo);
+
+    claim(&store, &repo, &id_a);
+    claim(&store, &repo, &id_b);
+
+    let fake = Fake::new();
+    let mut driver = Driver::default();
+    let report = driver.sweep(&store, &fake);
+    assert_eq!(report.started, MAX_ACTIVE);
+    assert_eq!(fake.active.len(), MAX_ACTIVE);
+
+    // `.env.worktree` was provisioned on the verification target without dirtying git status.
+    assert!(
+        crate::engine::portless::read_worktree_env_file(repo.path())
+            .expect("read .env.worktree")
+            .is_some_and(|v| v.port.is_some() && v.compose_project_name.is_some()),
+        "verification start must provision .env.worktree"
+    );
+    assert_eq!(
+        crate::engine::git_cli::git_text(repo.path(), &["status", "--porcelain"])
+            .unwrap()
+            .trim(),
+        "",
+        "provisioning .env.worktree during verification must keep git status clean"
+    );
+
+    // Manual `run_now` on a third task must be rejected with `busy`.
+    let err_now = run_now(&store, &fake, &id_c, None)
+        .expect_err("run_now must respect MAX_ACTIVE held by sweep");
+    assert_eq!(err_now.code, "busy", "{err_now:?}");
+
+    // Manual `run_at` on a third task must also be rejected with `busy`.
+    let err_at = run_at(&store, &fake, &id_c, repo.path(), &head)
+        .expect_err("run_at must respect MAX_ACTIVE held by sweep");
+    assert_eq!(err_at.code, "busy", "{err_at:?}");
+    assert_eq!(fake.starts.borrow().len(), MAX_ACTIVE);
+
+    // Settling one active verification frees a slot via reconciliation.
+    store_record(
+        &store,
+        &id_a,
+        &record(&id_a, "passed", "settled", &repo, &head),
+    );
+
+    run_now(&store, &fake, &id_c, None)
+        .expect("settling one active verification must free a slot for run_now");
+    assert_eq!(fake.starts.borrow().len(), MAX_ACTIVE + 1);
+    assert_eq!(fake.active.len(), MAX_ACTIVE);
+}
+
+#[test]
+fn manual_run_now_slots_cap_driver_sweep_and_reconcile_on_timeout_or_failed_start() {
+    let (_d, store, repo, id_a) = setup();
+    let id_b = filed(&store, &repo, "gp-drv-mb", "Manual B");
+    let id_c = filed(&store, &repo, "gp-drv-mc", "Sweep C");
+    crate::test_support::git_in(
+        repo.path(),
+        &["commit", "-q", "--allow-empty", "-m", "second commit"],
+    );
+    claim(&store, &repo, &id_c);
+
+    let fake = Fake::new();
+    // Failed start must release its slot immediately.
+    fake.sidecar_down.set(true);
+    let err = run_now(&store, &fake, &id_a, None).expect_err("sidecar down");
+    assert_eq!(err.code, "worker_error");
+    assert_eq!(fake.active.len(), 0, "failed start must not leak a slot");
+
+    // Fill MAX_ACTIVE slots via manual run_now.
+    fake.sidecar_down.set(false);
+    run_now(&store, &fake, &id_a, None).expect("manual start A");
+    run_now(&store, &fake, &id_b, None).expect("manual start B");
+    assert_eq!(fake.active.len(), MAX_ACTIVE);
+
+    // Automatic sweep must not start a third verification while manual slots are full.
+    let mut driver = Driver::default();
+    let report = driver.sweep(&store, &fake);
+    assert_eq!(
+        report.started, 0,
+        "sweep must respect MAX_ACTIVE held by manual runs"
+    );
+
+    // Advancing past WAIT_LIMIT reconciles stale/crashed entries so sweep can proceed.
+    fake.clock.set(Duration::from_secs(21 * 60));
+    let report = driver.sweep(&store, &fake);
+    assert_eq!(
+        report.started, 1,
+        "stale entries past WAIT_LIMIT must be reconciled"
+    );
 }
