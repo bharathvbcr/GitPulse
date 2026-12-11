@@ -517,8 +517,21 @@ pub struct WorktreeMergeBatchResult {
     pub target_branch: String,
     pub before_oid: Option<String>,
     pub after_oid: Option<String>,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub plan_hash: Option<String>,
     pub policy: crate::harness::PolicyVerdict,
     pub outcomes: Vec<WorktreeMergeBatchOutcome>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct WorktreeMergeBatchOptions {
+    pub remove_worktrees: bool,
+    pub dry_run: bool,
+    pub expected_plan_hash: Option<String>,
+    pub allow_unverified: bool,
+    pub unverified_reason: Option<String>,
 }
 
 fn land_error_parts(
@@ -543,7 +556,10 @@ fn land_error_parts(
             Vec::new(),
             Some(crate::engine::merge_tree::HeldReason::CommitHooks),
         ),
-        LandError::Rejected { message } => ("rejected", message, Vec::new(), None),
+        LandError::Rejected { message } => {
+            let code = crate::engine::land_queue::rejected_error_code(&message);
+            (code, message, Vec::new(), None)
+        }
         LandError::CasExhausted { message } => ("cas_exhausted", message, Vec::new(), None),
         LandError::Canceled => (
             "canceled",
@@ -592,21 +608,33 @@ fn failed_batch_outcome(
 /// [`crate::engine::land_queue::global_land_queue`], isolating per-lane failures
 /// and optionally tearing down cleanly landed worktrees.
 #[tauri::command(async)]
+#[allow(clippy::too_many_arguments)]
 pub async fn cmd_worktree_merge_batch(
     repo_path: String,
     target_branch: Option<String>,
     lanes: Vec<WorktreeMergeBatchLane>,
     remove_worktrees: Option<bool>,
+    dry_run: Option<bool>,
+    expected_plan_hash: Option<String>,
+    allow_unverified: Option<bool>,
+    unverified_reason: Option<String>,
     workbench: State<'_, crate::workbench::WorkbenchState>,
 ) -> Result<WorktreeMergeBatchResult, IpcError> {
     let workbench = workbench.inner().clone();
+    let options = WorktreeMergeBatchOptions {
+        remove_worktrees: remove_worktrees.unwrap_or(false),
+        dry_run: dry_run.unwrap_or(false),
+        expected_plan_hash,
+        allow_unverified: allow_unverified.unwrap_or(false),
+        unverified_reason,
+    };
     off_thread(move || {
         worktree_merge_batch_guarded(
             &workbench,
             &repo_path,
             target_branch.as_deref(),
             &lanes,
-            remove_worktrees.unwrap_or(false),
+            options,
             &|repo, argv| guard(repo, argv),
         )
     })
@@ -618,9 +646,28 @@ pub(crate) fn worktree_merge_batch_guarded(
     repo_path: &str,
     target_branch: Option<&str>,
     lanes: &[WorktreeMergeBatchLane],
-    remove_worktrees: bool,
+    options: WorktreeMergeBatchOptions,
     judge: WorktreeGate<'_>,
 ) -> Result<WorktreeMergeBatchResult, CommandError> {
+    let remove_worktrees = options.remove_worktrees && !options.dry_run;
+    let dry_run = options.dry_run;
+    let expected_plan_hash = options
+        .expected_plan_hash
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let allow_unverified = options.allow_unverified;
+    let unverified_override = if allow_unverified {
+        options
+            .unverified_reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    } else {
+        None
+    };
     if lanes.is_empty() {
         return Err("At least one lane is required for batch merge".into());
     }
@@ -747,16 +794,43 @@ pub(crate) fn worktree_merge_batch_guarded(
         req.squash = squash;
         req.commit_message = lane.commit_message.clone();
         req.hot_files = lane.hot_files.clone().unwrap_or_default();
-        req.verify_in_scratch = lane.verify_in_scratch.unwrap_or(false);
+        req.verify_in_scratch = lane.verify_in_scratch.unwrap_or(!allow_unverified);
+        req.dry_run = dry_run;
+        req.expected_plan_hash = expected_plan_hash.clone();
+        req.unverified_override = unverified_override.clone();
         queued_indices.push(idx);
         requests.push(req);
     }
+
+    let fallback_plan_hash = before_oid
+        .as_deref()
+        .filter(|_| !requests.is_empty())
+        .map(|tip| {
+            crate::engine::land_queue::compute_plan_hash(
+                &target,
+                tip,
+                requests.iter().map(|r| {
+                    (
+                        r.branch.as_str(),
+                        r.source_oid.as_str(),
+                        r.squash,
+                        r.verify_in_scratch,
+                    )
+                }),
+            )
+        });
+    let mut plan_hash: Option<String> = None;
 
     if !requests.is_empty() {
         let queue_outcomes =
             crate::engine::land_queue::global_land_queue().submit_batch_static(requests);
         for (idx, res) in queued_indices.into_iter().zip(queue_outcomes) {
             let lane = &lanes[idx];
+            if let Ok(ref landed) = res {
+                if plan_hash.is_none() {
+                    plan_hash = landed.plan_hash.clone();
+                }
+            }
             outcomes[idx] = Some(match res {
                 Ok(landed) if landed.reverted_by.is_some() => failed_batch_outcome(
                     lane,
@@ -916,6 +990,8 @@ pub(crate) fn worktree_merge_batch_guarded(
         target_branch: target,
         before_oid,
         after_oid,
+        dry_run,
+        plan_hash: plan_hash.or(fallback_plan_hash),
         policy: fold.finish().unwrap_or_else(no_git_verdict),
         outcomes: final_outcomes,
     })
@@ -1971,40 +2047,111 @@ mod tests {
         crate::test_support::trust_repo(repo);
 
         let workbench = crate::workbench::WorkbenchState::default();
+        let lanes = [
+            WorktreeMergeBatchLane {
+                worktree_path: None,
+                branch: "lane/a".to_string(),
+                source_oid: Some(oid_a),
+                squash: Some(true),
+                commit_message: None,
+                hot_files: None,
+                verify_in_scratch: Some(false),
+            },
+            WorktreeMergeBatchLane {
+                worktree_path: None,
+                branch: "lane/conflict".to_string(),
+                source_oid: Some(oid_conflict),
+                squash: Some(true),
+                commit_message: None,
+                hot_files: None,
+                verify_in_scratch: Some(false),
+            },
+            WorktreeMergeBatchLane {
+                worktree_path: None,
+                branch: "lane/b".to_string(),
+                source_oid: Some(oid_b),
+                squash: Some(true),
+                commit_message: None,
+                hot_files: None,
+                verify_in_scratch: Some(false),
+            },
+        ];
+
+        // Unverified without allow_unverified + reason fails closed with not_verified.
+        let refused = worktree_merge_batch_guarded(
+            &workbench,
+            repo.to_str().unwrap(),
+            Some("main"),
+            &lanes,
+            WorktreeMergeBatchOptions::default(),
+            &|r, argv| crate::harness::guard_command(r, argv),
+        )
+        .expect("fail-closed refusal returns isolated outcomes");
+        assert!(!refused.outcomes[0].ok);
+        assert_eq!(
+            refused.outcomes[0].error_code.as_deref(),
+            Some("not_verified")
+        );
+        assert_eq!(refused.before_oid, refused.after_oid);
+
+        // Dry-run returns deterministic plan_hash without advancing main.
+        let preview = worktree_merge_batch_guarded(
+            &workbench,
+            repo.to_str().unwrap(),
+            Some("main"),
+            &lanes,
+            WorktreeMergeBatchOptions {
+                remove_worktrees: true,
+                dry_run: true,
+                expected_plan_hash: None,
+                allow_unverified: true,
+                unverified_reason: Some("test preview without ci".to_string()),
+            },
+            &|r, argv| crate::harness::guard_command(r, argv),
+        )
+        .expect("dry-run preview");
+        assert!(preview.dry_run);
+        let plan_hash = preview.plan_hash.clone().expect("dry-run plan_hash");
+        assert_eq!(plan_hash.len(), 64);
+        assert_eq!(preview.before_oid, preview.after_oid);
+        assert!(preview.outcomes[0].ok);
+        assert_eq!(preview.outcomes[1].error_code.as_deref(), Some("conflict"));
+        assert!(preview.outcomes[2].ok);
+
+        // Mismatched expected_plan_hash fails closed with stale_plan.
+        let stale = worktree_merge_batch_guarded(
+            &workbench,
+            repo.to_str().unwrap(),
+            Some("main"),
+            &lanes,
+            WorktreeMergeBatchOptions {
+                remove_worktrees: false,
+                dry_run: false,
+                expected_plan_hash: Some(
+                    "0000000000000000000000000000000000000000000000000000000000000000".to_string(),
+                ),
+                allow_unverified: true,
+                unverified_reason: Some("test stale".to_string()),
+            },
+            &|r, argv| crate::harness::guard_command(r, argv),
+        )
+        .expect("stale plan returns isolated outcomes");
+        assert!(!stale.outcomes[0].ok);
+        assert_eq!(stale.outcomes[0].error_code.as_deref(), Some("stale_plan"));
+        assert_eq!(stale.before_oid, stale.after_oid);
+
         let res = worktree_merge_batch_guarded(
             &workbench,
             repo.to_str().unwrap(),
             Some("main"),
-            &[
-                WorktreeMergeBatchLane {
-                    worktree_path: None,
-                    branch: "lane/a".to_string(),
-                    source_oid: Some(oid_a),
-                    squash: Some(true),
-                    commit_message: None,
-                    hot_files: None,
-                    verify_in_scratch: None,
-                },
-                WorktreeMergeBatchLane {
-                    worktree_path: None,
-                    branch: "lane/conflict".to_string(),
-                    source_oid: Some(oid_conflict),
-                    squash: Some(true),
-                    commit_message: None,
-                    hot_files: None,
-                    verify_in_scratch: None,
-                },
-                WorktreeMergeBatchLane {
-                    worktree_path: None,
-                    branch: "lane/b".to_string(),
-                    source_oid: Some(oid_b),
-                    squash: Some(true),
-                    commit_message: None,
-                    hot_files: None,
-                    verify_in_scratch: None,
-                },
-            ],
-            false,
+            &lanes,
+            WorktreeMergeBatchOptions {
+                remove_worktrees: false,
+                dry_run: false,
+                expected_plan_hash: Some(plan_hash),
+                allow_unverified: true,
+                unverified_reason: Some("test apply without ci".to_string()),
+            },
             &|r, argv| crate::harness::guard_command(r, argv),
         )
         .expect("worktree_merge_batch_guarded");
@@ -2084,7 +2231,12 @@ mod tests {
             repo.to_str().unwrap(),
             Some("main"),
             std::slice::from_ref(&lane),
-            false,
+            WorktreeMergeBatchOptions {
+                remove_worktrees: false,
+                allow_unverified: true,
+                unverified_reason: Some("test reverted lane".to_string()),
+                ..Default::default()
+            },
             &|r, argv| crate::harness::guard_command(r, argv),
         )
         .expect("initial land");
@@ -2107,7 +2259,12 @@ mod tests {
             repo.to_str().unwrap(),
             Some("main"),
             std::slice::from_ref(&lane),
-            true,
+            WorktreeMergeBatchOptions {
+                remove_worktrees: true,
+                allow_unverified: true,
+                unverified_reason: Some("test reverted lane retry".to_string()),
+                ..Default::default()
+            },
             &|r, argv| crate::harness::guard_command(r, argv),
         )
         .expect("retry returns isolated outcome");

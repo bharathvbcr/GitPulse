@@ -3871,6 +3871,20 @@
   "waylode_worktree_merge_batch": {
     "additionalProperties": false,
     "properties": {
+      "allow_unverified": {
+        "description": "Permit landing without scratch verification when paired with a non-empty unverified_reason audit string (default false)",
+        "type": "boolean"
+      },
+      "dry_run": {
+        "description": "Preview merges and scratch verification strictly read-only (no pack migration, no ref updates, no worktree removal) and return a deterministic SHA-256 plan_hash (default false)",
+        "type": "boolean"
+      },
+      "expected_plan_hash": {
+        "description": "SHA-256 plan_hash returned by a prior dry_run preview; fails closed with stale_plan if the target branch or any lane tip moved (at most 128 bytes, UTF-8)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
       "lanes": {
         "description": "Ordered lanes to coalesce and land through the batched ODB landing queue (1 to 32 lanes)",
         "items": {
@@ -3908,7 +3922,7 @@
               "type": "boolean"
             },
             "verify_in_scratch": {
-              "description": "Check the candidate out in a pooled scratch worktree and run the repository's CI steps against it before advancing target_branch. A failing check, or one with no steps to run, refuses the landing; a passing one records it as verified and advances refs/gitpulse/green. The check can take as long as the repository's gate (default false)",
+              "description": "Check the candidate out in a pooled scratch worktree and run the repository's CI steps against it before advancing target_branch. A failing check, or one with no steps to run, refuses the landing; a passing one records it as verified and advances refs/gitpulse/green. The check can take as long as the repository's gate (default true unless allow_unverified is set)",
               "type": "boolean"
             },
             "worktree_path": {
@@ -3928,7 +3942,7 @@
         "type": "array"
       },
       "remove_worktrees": {
-        "description": "Remove clean lane worktrees and delete their branches after landing (default false; respects lockedBranch/archive/ and creates backup refs)",
+        "description": "Remove clean lane worktrees and delete their branches after landing (default false; respects lockedBranch/archive/ and creates backup refs; ignored during dry_run)",
         "type": "boolean"
       },
       "repo_path": {
@@ -3940,6 +3954,12 @@
       "target_branch": {
         "description": "Target branch to land into (defaults to repository default base branch) (at most 256 bytes, UTF-8)",
         "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      },
+      "unverified_reason": {
+        "description": "Required non-empty audit reason recorded in the Waylode ledger when allow_unverified is true (at most 512 bytes, UTF-8)",
+        "maxLength": 512,
         "minLength": 1,
         "type": "string"
       }

@@ -49,7 +49,7 @@
     eligibleLandWorktrees,
     stepReviewQueue,
   } from "../worktrees/reviewQueue";
-  import type { WorktreeMergeBatchResult } from "../workbench/attemptWorktree";
+  import type { WorktreeMergeBatchLane, WorktreeMergeBatchResult } from "../workbench/attemptWorktree";
   import { openExternal } from "../desktop/openExternal";
   import { isSurfaceShortcutEligible } from "../ui/shortcutGuards";
   import { KEYMAP_ACTION_EVENT, keymapStore } from "../stores/keymapStore";
@@ -171,8 +171,11 @@
   let batchSelected = $state<Set<string>>(new Set());
   let batchRemoveWorktrees = $state(true);
   let batchVerifyInScratch = $state(true);
+  let batchUnverifiedReason = $state("");
   let batchBusy = $state(false);
-  let batchConfirm = $state(false);
+  let batchPhase = $state<"preview" | "apply" | null>(null);
+  let batchPreview = $state<WorktreeMergeBatchResult | null>(null);
+  let batchPreviewLanes = $state<WorktreeMergeBatchLane[]>([]);
   let batchResult = $state<WorktreeMergeBatchResult | null>(null);
   let inflight: AsyncGuard | null = null;
 
@@ -181,6 +184,14 @@
     dirtyQueue.findIndex((wt) => wt.path === $currentRepoPath),
   );
   const eligibleLand = $derived(eligibleLandWorktrees(worktrees));
+  const previewReadyCount = $derived(
+    batchPreview ? batchPreview.outcomes.filter((o) => o.ok).length : 0,
+  );
+  const canApproveLand = $derived(
+    !batchBusy &&
+      Boolean(batchPreview?.plan_hash) &&
+      previewReadyCount > 0,
+  );
   /**
    * Live task attempts, read once per load when this repository has a
    * GitPulse task worktree (the host's own attempt worktrees), so its row can say
@@ -260,6 +271,11 @@
       seedDevmap = true;
       zeroCopyDevmap = false;
       sparsePathsInput = "";
+      batchSelected = new Set();
+      batchPreview = null;
+      batchPreviewLanes = [];
+      batchResult = null;
+      batchUnverifiedReason = "";
       // The hooks consent belongs to the repository it was read for: a ticked
       // box and a preview of that repository's `.gitpulse/hooks` must not be
       // offered for approval under the next one.
@@ -860,27 +876,29 @@
     }
   }
 
+  function clearBatchPreview() {
+    batchPreview = null;
+    batchPreviewLanes = [];
+  }
+
   function toggleBatchSelect(path: string, checked: boolean) {
     const next = new Set(batchSelected);
     if (checked) next.add(path);
     else next.delete(path);
     batchSelected = next;
-    batchConfirm = false;
+    clearBatchPreview();
   }
 
-  async function runBatchLand() {
+  async function runBatchPreview() {
     if (batchBusy || batchSelected.size === 0) return;
-    if (!batchConfirm) {
-      batchConfirm = true;
-      return;
-    }
-    batchConfirm = false;
     const target = repoStore.captureTarget();
     if (!target) return;
     const epoch = tabScope.epoch;
     batchBusy = true;
+    batchPhase = "preview";
     error = null;
     batchResult = null;
+    clearBatchPreview();
     try {
       const lanes = buildBatchMergeLanes(worktrees, batchSelected, { verifyInScratch: batchVerifyInScratch });
       if (lanes.length === 0) return;
@@ -890,16 +908,78 @@
         if (!trusted) return;
       }
       if (!repoStore.targetIsActive(target)) {
-        toastStore.error("Repository changed while confirming batch merge; nothing was run.");
+        toastStore.error("Repository changed while previewing batch merge; nothing was run.");
         return;
       }
       const res = await invoke<WorktreeMergeBatchResult>("cmd_worktree_merge_batch", {
         repoPath: target.path,
         targetBranch: null,
         lanes,
-        removeWorktrees: batchRemoveWorktrees,
+        removeWorktrees: false,
+        dryRun: true,
+        expectedPlanHash: null,
+        allowUnverified: !batchVerifyInScratch,
+        unverifiedReason: !batchVerifyInScratch ? batchUnverifiedReason.trim() || null : null,
       });
-      if (tabScope.isCurrent(epoch)) batchResult = res;
+      if (tabScope.isCurrent(epoch)) {
+        batchPreview = res;
+        batchPreviewLanes = lanes;
+      }
+      const readyCount = res.outcomes.filter((o) => o.ok).length;
+      const blockedCount = res.outcomes.length - readyCount;
+      if (readyCount === 0) {
+        toastStore.warning(`Preview found no clean lanes ready for ${res.target_branch}.`);
+      } else if (blockedCount > 0) {
+        toastStore.warning(`Preview ready: ${readyCount} verified, ${blockedCount} held/conflicted.`);
+      }
+    } catch (err: unknown) {
+      const msg = reportPanelError("worktrees", err);
+      if (tabScope.isCurrent(epoch)) error = msg;
+      else toastStore.error(`Batch preview failed: ${msg}`);
+    } finally {
+      if (tabScope.isCurrent(epoch)) {
+        batchBusy = false;
+        batchPhase = null;
+      }
+    }
+  }
+
+  async function runBatchApproveLand() {
+    if (!canApproveLand || !batchPreview?.plan_hash || batchPreviewLanes.length === 0) return;
+    const target = repoStore.captureTarget();
+    if (!target) return;
+    const epoch = tabScope.epoch;
+    const planHash = batchPreview.plan_hash;
+    const targetBranch = batchPreview.target_branch;
+    const lanes = batchPreviewLanes;
+    batchBusy = true;
+    batchPhase = "apply";
+    error = null;
+    batchResult = null;
+    try {
+      for (const lane of lanes) {
+        if (!lane.worktree_path) continue;
+        const trusted = await repoStore.trustRepo(lane.worktree_path);
+        if (!trusted) return;
+      }
+      if (!repoStore.targetIsActive(target)) {
+        toastStore.error("Repository changed while approving batch merge; nothing was run.");
+        return;
+      }
+      const res = await invoke<WorktreeMergeBatchResult>("cmd_worktree_merge_batch", {
+        repoPath: target.path,
+        targetBranch,
+        lanes,
+        removeWorktrees: batchRemoveWorktrees,
+        dryRun: false,
+        expectedPlanHash: planHash,
+        allowUnverified: !batchVerifyInScratch,
+        unverifiedReason: !batchVerifyInScratch ? batchUnverifiedReason.trim() || null : null,
+      });
+      if (tabScope.isCurrent(epoch)) {
+        batchResult = res;
+        clearBatchPreview();
+      }
       const landedCount = res.outcomes.filter((o) => o.ok).length;
       const failedCount = res.outcomes.length - landedCount;
       for (const outcome of res.outcomes) {
@@ -922,7 +1002,10 @@
       if (tabScope.isCurrent(epoch)) error = msg;
       else toastStore.error(`Land Queue failed: ${msg}`);
     } finally {
-      if (tabScope.isCurrent(epoch)) batchBusy = false;
+      if (tabScope.isCurrent(epoch)) {
+        batchBusy = false;
+        batchPhase = null;
+      }
     }
   }
 
@@ -1139,56 +1222,133 @@
         </div>
       {/if}
       {#if eligibleLand.length > 0}
-        <div class="flex flex-wrap items-center justify-between gap-1.5 pt-0.5">
-          <button
-            type="button"
-            class="gp-btn px-1.5! text-micro"
-            data-size="sm"
-            data-variant="ghost"
-            onclick={() => {
-              if (batchSelected.size === eligibleLand.length) batchSelected = new Set();
-              else batchSelected = new Set(eligibleLand.map((w) => w.path));
-              batchConfirm = false;
-            }}
-          >
-            {batchSelected.size === eligibleLand.length ? "Clear queue" : `Select ${eligibleLand.length} clean`}
-          </button>
-          <button
-            type="button"
-            class="gp-btn px-2! text-micro flex items-center gap-1"
-            data-size="sm"
-            data-variant={batchConfirm ? "danger" : "primary"}
-            disabled={batchBusy || batchSelected.size === 0}
-            data-testid="worktrees-land-queue-btn"
-            onclick={() => void runBatchLand()}
-          >
-            <Layers size={11} />
-            <span>
-              {batchBusy
-                ? "Landing…"
-                : batchConfirm
-                  ? `Confirm Land (${batchSelected.size})`
-                  : `Land Queue (${batchSelected.size})`}
-            </span>
-          </button>
+        <div class="rounded-xl border border-border/35 bg-surface/60 p-2 space-y-2 mt-1" data-testid="worktrees-land-queue-card">
+          <div class="flex flex-wrap items-center justify-between gap-1.5">
+            <div class="flex items-center gap-1.5 min-w-0">
+              <span
+                class="w-2 h-2 rounded-full shrink-0 {batchPreview && previewReadyCount > 0 ? 'bg-ok' : 'bg-textMuted/50'}"
+              ></span>
+              <span class="text-micro font-semibold text-text whitespace-nowrap">Step 1: Preview</span>
+              {#if batchPreview?.plan_hash}
+                <span
+                  class="font-mono text-micro px-1.5 py-0.5 rounded bg-surfaceHover border border-border/35 text-textMuted shrink-0"
+                  data-testid="worktrees-plan-hash-badge"
+                  title={batchPreview.plan_hash}
+                >
+                  Plan {batchPreview.plan_hash.slice(0, 8)}
+                </span>
+              {/if}
+            </div>
+            <div class="flex items-center gap-1 shrink-0 ml-auto">
+              <button
+                type="button"
+                class="gp-btn px-1.5! text-micro"
+                data-size="sm"
+                data-variant="ghost"
+                onclick={() => {
+                  if (batchSelected.size === eligibleLand.length) batchSelected = new Set();
+                  else batchSelected = new Set(eligibleLand.map((w) => w.path));
+                  clearBatchPreview();
+                }}
+              >
+                {batchSelected.size === eligibleLand.length ? "Clear" : `Select ${eligibleLand.length}`}
+              </button>
+              <button
+                type="button"
+                class="gp-btn px-2! text-micro flex items-center gap-1"
+                data-size="sm"
+                data-variant={batchPreview ? "ghost" : "primary"}
+                disabled={batchBusy || batchSelected.size === 0}
+                data-testid="worktrees-preview-batch-btn"
+                onclick={() => void runBatchPreview()}
+              >
+                <span>
+                  {batchBusy && batchPhase === "preview"
+                    ? "Previewing…"
+                    : batchPreview
+                      ? "Re-run Preview"
+                      : `Preview Batch (${batchSelected.size})`}
+                </span>
+              </button>
+            </div>
+          </div>
+
+          <div class="flex flex-col gap-1 text-micro text-textMuted">
+            <Checkbox
+              label="Verify in scratch"
+              checked={batchVerifyInScratch}
+              onchange={(next) => {
+                batchVerifyInScratch = next;
+                clearBatchPreview();
+              }}
+            />
+            <Checkbox
+              label="Remove worktrees after land"
+              checked={batchRemoveWorktrees}
+              onchange={(next) => (batchRemoveWorktrees = next)}
+            />
+            {#if !batchVerifyInScratch}
+              <input
+                type="text"
+                class="w-full rounded-lg border border-border/35 bg-bg text-text text-micro py-1 px-2 mt-0.5 placeholder:text-textMuted/70 focus:outline-none focus:border-accent"
+                placeholder="Audit reason for unverified land (required)"
+                value={batchUnverifiedReason}
+                data-testid="worktrees-unverified-reason-input"
+                oninput={(e) => {
+                  batchUnverifiedReason = (e.currentTarget as HTMLInputElement).value;
+                  clearBatchPreview();
+                }}
+              />
+            {/if}
+          </div>
+
+          {#if batchPreview}
+            <div class="rounded-lg bg-bg/50 px-2 py-1.5 space-y-0.5" data-testid="worktrees-land-queue-preview">
+              {#each batchPreview.outcomes as out (out.branch)}
+                <div class="flex items-center justify-between gap-2 py-0.5">
+                  <span class="font-mono text-micro text-text truncate">{out.branch}</span>
+                  <span class="text-micro shrink-0 {out.ok ? 'text-ok' : 'text-danger'}">
+                    {out.ok
+                      ? out.already_landed
+                        ? "already landed"
+                        : batchVerifyInScratch
+                          ? "verified"
+                          : "ready"
+                      : out.error_code ?? "held"}
+                  </span>
+                </div>
+              {/each}
+            </div>
+          {/if}
+
+          <div class="pt-1 space-y-1.5">
+            {#if batchPreview}
+              <div class="text-micro text-textMuted">
+                {previewReadyCount > 0
+                  ? `${previewReadyCount} ${batchVerifyInScratch ? "verified " : ""}worktree${previewReadyCount === 1 ? "" : "s"} ready for ${batchPreview.target_branch}`
+                  : `No clean worktrees ready for ${batchPreview.target_branch}`}
+              </div>
+            {/if}
+            <button
+              type="button"
+              class="gp-btn w-full justify-center px-3! py-1.5! text-micro flex items-center gap-1.5"
+              data-size="sm"
+              data-variant="primary"
+              disabled={!canApproveLand}
+              data-testid="worktrees-land-queue-btn"
+              onclick={() => void runBatchApproveLand()}
+            >
+              <Layers size={11} />
+              <span>
+                {batchBusy && batchPhase === "apply"
+                  ? "Landing…"
+                  : previewReadyCount > 0
+                    ? `Approve & Land (${previewReadyCount})`
+                    : "Approve & Land"}
+              </span>
+            </button>
+          </div>
         </div>
-        <div class="flex flex-wrap items-center gap-3 pt-0.5 text-micro text-textMuted">
-          <Checkbox
-            label="Verify in scratch"
-            checked={batchVerifyInScratch}
-            onchange={(next) => (batchVerifyInScratch = next)}
-          />
-          <Checkbox
-            label="Remove worktrees after land"
-            checked={batchRemoveWorktrees}
-            onchange={(next) => (batchRemoveWorktrees = next)}
-          />
-        </div>
-        {#if batchConfirm}
-          <p class="text-warn" role="status">
-            Click Confirm Land once more to batch-merge {batchSelected.size} selected branch{batchSelected.size === 1 ? "" : "es"}.
-          </p>
-        {/if}
       {/if}
       {#if batchResult}
         <div class="space-y-0.5 mt-1 pt-1" data-testid="worktrees-land-queue-result">

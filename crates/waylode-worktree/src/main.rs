@@ -355,6 +355,10 @@ enum Subcommand {
         squash: bool,
         message: Option<String>,
         verify_in_scratch: bool,
+        dry_run: bool,
+        apply_plan: Option<String>,
+        allow_unverified: bool,
+        reason: Option<String>,
     },
     Proposals {
         repo: String,
@@ -1029,7 +1033,11 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
             let mut target = None;
             let mut squash = false;
             let mut message = None;
-            let mut verify_in_scratch = false;
+            let mut verify_in_scratch: Option<bool> = None;
+            let mut dry_run = false;
+            let mut apply_plan = None;
+            let mut allow_unverified = false;
+            let mut reason = None;
             let mut i = 0;
             while i < rest.len() {
                 match rest[i].as_str() {
@@ -1048,7 +1056,15 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
                     "--message" => {
                         message = Some(take_val(rest, &mut i, "--message").map_err(map_err)?)
                     }
-                    "--verify-in-scratch" => verify_in_scratch = true,
+                    "--verify-in-scratch" => verify_in_scratch = Some(true),
+                    "--dry-run" => dry_run = true,
+                    "--apply-plan" => {
+                        apply_plan = Some(take_val(rest, &mut i, "--apply-plan").map_err(map_err)?)
+                    }
+                    "--allow-unverified" => allow_unverified = true,
+                    "--reason" => {
+                        reason = Some(take_val(rest, &mut i, "--reason").map_err(map_err)?)
+                    }
                     other => {
                         return Err((json_mode, format!("unknown flag for land-batch: {other}")))
                     }
@@ -1067,7 +1083,11 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
                 target,
                 squash,
                 message,
-                verify_in_scratch,
+                verify_in_scratch: verify_in_scratch.unwrap_or(!allow_unverified),
+                dry_run,
+                apply_plan,
+                allow_unverified,
+                reason,
             }
         }
         "proposals" => {
@@ -2193,6 +2213,10 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             squash,
             message,
             verify_in_scratch,
+            dry_run,
+            apply_plan,
+            allow_unverified,
+            reason,
         } => {
             waylode_lib::repository_trust::require(Path::new(&repo))
                 .map_err(CommandError::into_message)?;
@@ -2268,6 +2292,16 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                     }
                 };
 
+                let unverified_override = if allow_unverified {
+                    reason
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                } else {
+                    None
+                };
+
                 let mut req = waylode_lib::engine::land_queue::LandRequest::new(
                     &anchor,
                     branch,
@@ -2277,14 +2311,46 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                 req.squash = squash;
                 req.commit_message = message.clone();
                 req.verify_in_scratch = verify_in_scratch;
+                req.dry_run = dry_run;
+                req.expected_plan_hash = apply_plan
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                req.unverified_override = unverified_override;
                 queued_indices.push(idx);
                 requests.push(req);
             }
+
+            let fallback_plan_hash =
+                before_oid
+                    .as_deref()
+                    .filter(|_| !requests.is_empty())
+                    .map(|tip| {
+                        waylode_lib::engine::land_queue::compute_plan_hash(
+                            &target_branch,
+                            tip,
+                            requests.iter().map(|r| {
+                                (
+                                    r.branch.as_str(),
+                                    r.source_oid.as_str(),
+                                    r.squash,
+                                    r.verify_in_scratch,
+                                )
+                            }),
+                        )
+                    });
+            let mut plan_hash: Option<String> = None;
 
             if !requests.is_empty() {
                 let results = waylode_lib::engine::land_queue::global_land_queue()
                     .submit_batch_static(requests);
                 for (idx, res) in queued_indices.into_iter().zip(results) {
+                    if let Ok(ref landed) = res {
+                        if plan_hash.is_none() {
+                            plan_hash = landed.plan_hash.clone();
+                        }
+                    }
                     outcomes[idx] = Some(match res {
                         Ok(landed) if landed.reverted_by.is_some() => json!({
                             "branch": landed.branch,
@@ -2334,9 +2400,12 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                                 waylode_lib::engine::land_queue::LandError::CommitHooks {
                                     ..
                                 } => ("commit_hooks", Vec::new()),
-                                waylode_lib::engine::land_queue::LandError::Rejected { .. } => {
-                                    ("rejected", Vec::new())
-                                }
+                                waylode_lib::engine::land_queue::LandError::Rejected {
+                                    message,
+                                } => (
+                                    waylode_lib::engine::land_queue::rejected_error_code(message),
+                                    Vec::new(),
+                                ),
                                 waylode_lib::engine::land_queue::LandError::CasExhausted {
                                     ..
                                 } => ("cas_exhausted", Vec::new()),
@@ -2388,6 +2457,8 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             let failed = final_outcomes.len().saturating_sub(succeeded);
             let mut payload = json!({
                 "ok": failed == 0,
+                "dry_run": dry_run,
+                "plan_hash": plan_hash.or(fallback_plan_hash),
                 "target_branch": target_branch,
                 "before_oid": before_oid,
                 "after_oid": after_oid,
@@ -3042,6 +3113,12 @@ mod tests {
             "main",
             "--squash",
             "--verify-in-scratch",
+            "--dry-run",
+            "--apply-plan",
+            "abc123",
+            "--allow-unverified",
+            "--reason",
+            "emergency hotfix",
             "--json",
         ]))
         .expect("land-batch");
@@ -3060,6 +3137,10 @@ mod tests {
                     squash: true,
                     message: None,
                     verify_in_scratch: true,
+                    dry_run: true,
+                    apply_plan: Some("abc123".to_string()),
+                    allow_unverified: true,
+                    reason: Some("emergency hotfix".to_string()),
                 },
             }
         );
@@ -3310,6 +3391,54 @@ mod tests {
         run_git(repo, &["add", "base.txt"]);
         run_git(repo, &["commit", "-q", "-m", "advance main"]);
 
+        // 4a. land-batch without verification or override fails closed with not_verified
+        let refused = execute_subcommand(Subcommand::LandBatch {
+            repo: repo_str.clone(),
+            branches: vec!["batch/one".to_string()],
+            target: Some("main".to_string()),
+            squash: true,
+            message: None,
+            verify_in_scratch: false,
+            dry_run: false,
+            apply_plan: None,
+            allow_unverified: false,
+            reason: None,
+        })
+        .expect("land-batch refused");
+        assert_eq!(refused["ok"], json!(false), "refused={refused:#}");
+        assert_eq!(
+            refused["outcomes"][0]["error_code"],
+            json!("not_verified"),
+            "refused={refused:#}"
+        );
+
+        // 4b. land-batch --dry-run returns a deterministic plan_hash without mutating main
+        let preview = execute_subcommand(Subcommand::LandBatch {
+            repo: repo_str.clone(),
+            branches: vec![
+                "batch/one".to_string(),
+                "batch/conflict".to_string(),
+                "batch/two".to_string(),
+            ],
+            target: Some("main".to_string()),
+            squash: true,
+            message: None,
+            verify_in_scratch: false,
+            dry_run: true,
+            apply_plan: None,
+            allow_unverified: true,
+            reason: Some("cli test preview".to_string()),
+        })
+        .expect("land-batch dry-run");
+        assert_eq!(preview["dry_run"], json!(true));
+        let plan_hash = preview["plan_hash"]
+            .as_str()
+            .expect("dry-run must return plan_hash")
+            .to_string();
+        assert_eq!(plan_hash.len(), 64);
+        assert_eq!(preview["before_oid"], preview["after_oid"]);
+
+        // 4c. land-batch --apply-plan with matching plan_hash lands clean lanes and isolates conflicts
         let batch = execute_subcommand(Subcommand::LandBatch {
             repo: repo_str,
             branches: vec![
@@ -3321,6 +3450,10 @@ mod tests {
             squash: true,
             message: None,
             verify_in_scratch: false,
+            dry_run: false,
+            apply_plan: Some(plan_hash),
+            allow_unverified: true,
+            reason: Some("cli test apply".to_string()),
         })
         .expect("land-batch");
         assert_eq!(batch["ok"], json!(false), "batch={batch:#}");

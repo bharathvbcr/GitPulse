@@ -2256,7 +2256,7 @@ tool_args! {
             512,
         ),
         verify_in_scratch: Option<bool> = Spec::flag(
-            "Check the candidate out in a pooled scratch worktree and run the repository's CI steps against it before advancing target_branch. A failing check, or one with no steps to run, refuses the landing; a passing one records it as verified and advances refs/gitpulse/green. The check can take as long as the repository's gate (default false)",
+            "Check the candidate out in a pooled scratch worktree and run the repository's CI steps against it before advancing target_branch. A failing check, or one with no steps to run, refuses the landing; a passing one records it as verified and advances refs/gitpulse/green. The check can take as long as the repository's gate (default true unless allow_unverified is set)",
         ),
     }
 }
@@ -2276,7 +2276,23 @@ tool_args! {
             item: MergeBatchLaneArg::object_schema,
         },
         remove_worktrees: Option<bool> = Spec::flag(
-            "Remove clean lane worktrees and delete their branches after landing (default false; respects lockedBranch/archive/ and creates backup refs)",
+            "Remove clean lane worktrees and delete their branches after landing (default false; respects lockedBranch/archive/ and creates backup refs; ignored during dry_run)",
+        ),
+        dry_run: Option<bool> = Spec::flag(
+            "Preview merges and scratch verification strictly read-only (no pack migration, no ref updates, no worktree removal) and return a deterministic SHA-256 plan_hash (default false)",
+        ),
+        expected_plan_hash: Option<String> = Spec::bytes(
+            "SHA-256 plan_hash returned by a prior dry_run preview; fails closed with stale_plan if the target branch or any lane tip moved",
+            1,
+            128,
+        ),
+        allow_unverified: Option<bool> = Spec::flag(
+            "Permit landing without scratch verification when paired with a non-empty unverified_reason audit string (default false)",
+        ),
+        unverified_reason: Option<String> = Spec::bytes(
+            "Required non-empty audit reason recorded in the Waylode ledger when allow_unverified is true",
+            1,
+            512,
         ),
     }
 }
@@ -4851,6 +4867,8 @@ fn build_tools() -> Vec<Value> {
                     "target_branch": { "type": "string" },
                     "before_oid": { "type": ["string", "null"] },
                     "after_oid": { "type": ["string", "null"] },
+                    "dry_run": { "type": "boolean" },
+                    "plan_hash": { "type": ["string", "null"] },
                     "landed_count": { "type": "integer", "minimum": 0 },
                     "failed_count": { "type": "integer", "minimum": 0 },
                     "outcomes": {
@@ -7903,7 +7921,24 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-    let remove_worktrees = a.remove_worktrees.unwrap_or(false);
+    let dry_run = a.dry_run.unwrap_or(false);
+    let remove_worktrees = a.remove_worktrees.unwrap_or(false) && !dry_run;
+    let expected_plan_hash = a
+        .expected_plan_hash
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let allow_unverified = a.allow_unverified.unwrap_or(false);
+    let unverified_override = if allow_unverified {
+        a.unverified_reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    } else {
+        None
+    };
 
     let mut outcomes: Vec<Option<Value>> = vec![None; a.lanes.len()];
     let mut queued_indices: Vec<usize> = Vec::new();
@@ -8002,10 +8037,32 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
         req.squash = squash;
         req.commit_message = lane.commit_message.clone();
         req.hot_files = lane.hot_files.clone().unwrap_or_default();
-        req.verify_in_scratch = lane.verify_in_scratch.unwrap_or(false);
+        req.verify_in_scratch = lane.verify_in_scratch.unwrap_or(!allow_unverified);
+        req.dry_run = dry_run;
+        req.expected_plan_hash = expected_plan_hash.clone();
+        req.unverified_override = unverified_override.clone();
         queued_indices.push(idx);
         requests.push(req);
     }
+
+    let fallback_plan_hash = before_oid
+        .as_deref()
+        .filter(|_| !requests.is_empty())
+        .map(|tip| {
+            crate::engine::land_queue::compute_plan_hash(
+                &target,
+                tip,
+                requests.iter().map(|r| {
+                    (
+                        r.branch.as_str(),
+                        r.source_oid.as_str(),
+                        r.squash,
+                        r.verify_in_scratch,
+                    )
+                }),
+            )
+        });
+    let mut plan_hash: Option<String> = None;
 
     if !requests.is_empty() {
         let queue_outcomes =
@@ -8013,6 +8070,11 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
         for (idx, res) in queued_indices.into_iter().zip(queue_outcomes) {
             let lane = &a.lanes[idx];
             let branch = lane.branch.trim();
+            if let Ok(ref landed) = res {
+                if plan_hash.is_none() {
+                    plan_hash = landed.plan_hash.clone();
+                }
+            }
             outcomes[idx] = Some(match res {
                 Ok(landed) if landed.reverted_by.is_some() => json!({
                     "branch": branch,
@@ -8136,9 +8198,21 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                         }
                     }
 
+                    let ok_status = if landed.already_landed {
+                        "already_landed"
+                    } else if dry_run {
+                        if lane.verify_in_scratch.unwrap_or(!allow_unverified) {
+                            "verified"
+                        } else {
+                            "preview"
+                        }
+                    } else {
+                        "landed"
+                    };
+
                     json!({
                         "branch": branch,
-                        "status": if landed.already_landed { "already_landed" } else { "landed" },
+                        "status": ok_status,
                         "source_oid": landed.source_oid,
                         "landed_oid": landed.landed_oid,
                         "already_landed": landed.already_landed,
@@ -8180,7 +8254,9 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                         crate::engine::land_queue::LandError::InvalidArgument { .. } => {
                             "invalid_argument"
                         }
-                        crate::engine::land_queue::LandError::Rejected { .. } => "rejected",
+                        crate::engine::land_queue::LandError::Rejected { message } => {
+                            crate::engine::land_queue::rejected_error_code(message)
+                        }
                         crate::engine::land_queue::LandError::Canceled => "canceled",
                         _ => "failed",
                     };
@@ -8205,7 +8281,12 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
     let final_outcomes: Vec<Value> = outcomes.into_iter().flatten().collect();
     let landed_count = final_outcomes
         .iter()
-        .filter(|o| matches!(o["status"].as_str(), Some("landed" | "already_landed")))
+        .filter(|o| {
+            matches!(
+                o["status"].as_str(),
+                Some("landed" | "already_landed" | "verified" | "preview")
+            )
+        })
         .count();
     let failed_count = final_outcomes.len().saturating_sub(landed_count);
     let after_oid =
@@ -8216,6 +8297,8 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
 
     Ok(json!({
         "ok": failed_count == 0,
+        "dry_run": dry_run,
+        "plan_hash": plan_hash.or(fallback_plan_hash),
         "target_branch": target,
         "before_oid": before_oid,
         "after_oid": after_oid,

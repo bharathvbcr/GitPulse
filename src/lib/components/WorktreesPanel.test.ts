@@ -456,3 +456,45 @@ describe("WorktreesPanel fork lane flow", () => {
     }
   });
 });
+
+describe("WorktreesPanel two-step preview-before-apply land queue", () => {
+  it("requires Preview Batch dry-run before enabling Approve & Land and binds apply to expectedPlanHash", () => {
+    expect(source).toContain('data-testid="worktrees-land-queue-card"');
+    expect(source).toContain('data-testid="worktrees-preview-batch-btn"');
+    expect(source).toContain('data-testid="worktrees-plan-hash-badge"');
+    expect(source).toContain('data-testid="worktrees-land-queue-preview"');
+    expect(source).toContain('data-testid="worktrees-land-queue-btn"');
+
+    const previewFn = source.slice(
+      source.indexOf("async function runBatchPreview"),
+      source.indexOf("async function runBatchApproveLand"),
+    );
+    expect(previewFn).toContain("dryRun: true,");
+    expect(previewFn).toContain("removeWorktrees: false,");
+    expect(previewFn).toContain("expectedPlanHash: null,");
+
+    const applyFn = source.slice(
+      source.indexOf("async function runBatchApproveLand"),
+      source.indexOf("let wtBracketPrefix"),
+    );
+    expect(applyFn).toContain("dryRun: false,");
+    expect(applyFn).toContain("expectedPlanHash: planHash,");
+
+    // Selection and Verify-in-scratch changes clear the cached preview so Approve & Land disables.
+    const toggleFn = source.slice(
+      source.indexOf("function toggleBatchSelect"),
+      source.indexOf("async function runBatchPreview"),
+    );
+    expect(toggleFn).toContain("clearBatchPreview()");
+    expect(source).toContain("batchVerifyInScratch = next;\n                clearBatchPreview();");
+
+    // Switching repositories clears cached preview state.
+    const reset = source.slice(
+      source.indexOf("const tabScope = repoScope("),
+      source.indexOf("\n  );", source.indexOf("const tabScope = repoScope(")),
+    );
+    expect(reset).toContain("batchPreview = null;");
+    expect(reset).toContain("batchPreviewLanes = [];");
+  });
+});
+
