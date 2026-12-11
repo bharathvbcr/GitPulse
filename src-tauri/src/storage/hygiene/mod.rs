@@ -6,6 +6,7 @@ pub mod global;
 pub(crate) mod long_lived;
 mod profile_backup;
 pub mod providers;
+pub mod sqlite_stores;
 pub(crate) mod tree;
 
 use crate::engine::git_cli::{git_with_stdin, validate_repo};
