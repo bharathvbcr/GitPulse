@@ -5,14 +5,16 @@ import { CapabilityBadge } from "@/components/CapabilityBadge";
 import { ProbeGapCard } from "@/components/ProbeGapCard";
 import { SubagentTree } from "@/components/SubagentTree";
 import {
+  filterInboxSessions,
+  formatDirtyFilesBadge,
+  type InboxFilter,
+} from "@/inbox/filterSessions";
+import {
   deriveCapabilityBadges,
-  type HarnessKind,
   type SessionSnapshot,
 } from "@/protocol/types";
 import { useControlPlane } from "@/state/ControlPlaneContext";
 import { colors, radii, spacing } from "@/theme/tokens";
-
-type InboxFilter = "all" | "approvals" | "attention" | "gaps" | HarnessKind;
 
 const FILTERS: ReadonlyArray<{ id: InboxFilter; label: string }> = [
   { id: "all", label: "All" },
@@ -30,18 +32,10 @@ export default function UnifiedInboxScreen() {
   const { state, dismissBanner, resyncNow } = useControlPlane();
   const [filter, setFilter] = useState<InboxFilter>("all");
 
-  const filteredSessions = useMemo<readonly SessionSnapshot[]>(() => {
-    if (filter === "all" || filter === "gaps") return state.sessions;
-    if (filter === "approvals") {
-      return state.sessions.filter((s) => s.pending_approval_ids.length > 0);
-    }
-    if (filter === "attention") {
-      return state.sessions.filter(
-        (s) => Boolean(s.attention) || s.pending_approval_ids.length > 0,
-      );
-    }
-    return state.sessions.filter((s) => s.harness === filter);
-  }, [state.sessions, filter]);
+  const filteredSessions = useMemo<readonly SessionSnapshot[]>(
+    () => filterInboxSessions(state.sessions, state.probeGaps, filter),
+    [state.sessions, state.probeGaps, filter],
+  );
 
   return (
     <ScrollView style={styles.screen} contentContainerStyle={styles.content}>
@@ -170,6 +164,7 @@ export default function UnifiedInboxScreen() {
         ) : (
           filteredSessions.map((session) => {
             const badges = deriveCapabilityBadges(session);
+            const dirtyBadge = formatDirtyFilesBadge(session.dirty_files);
             return (
               <Pressable
                 key={session.session_key}
@@ -189,9 +184,23 @@ export default function UnifiedInboxScreen() {
                 </View>
 
                 <Text style={styles.sessionTitle}>{session.title}</Text>
-                <Text style={styles.branchText}>
-                  {session.branch ?? "detached"} • {session.worktree_path}
-                </Text>
+                <View style={styles.branchRow}>
+                  <Text style={styles.branchText} numberOfLines={1}>
+                    {session.branch ?? "detached"} • {session.worktree_path}
+                  </Text>
+                  <View
+                    style={[
+                      styles.dirtyPill,
+                      dirtyBadge.tone === "dirty"
+                        ? styles.dirtyPillWarn
+                        : dirtyBadge.tone === "clean"
+                          ? styles.dirtyPillClean
+                          : styles.dirtyPillUnknown,
+                    ]}
+                  >
+                    <Text style={styles.dirtyPillText}>{dirtyBadge.label}</Text>
+                  </View>
+                </View>
 
                 <View style={styles.badgesWrap}>
                   {badges.map((badge) => (
@@ -297,7 +306,24 @@ const styles = StyleSheet.create({
   repoName: { color: colors.text, fontWeight: "800", fontSize: 15 },
   harnessTag: { color: colors.accent, fontSize: 11, fontWeight: "700" },
   sessionTitle: { color: colors.text, fontSize: 13, marginTop: 4 },
-  branchText: { color: colors.textDim, fontFamily: "Courier", fontSize: 11, marginTop: 2 },
+  branchRow: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+    gap: spacing.sm,
+    marginTop: 4,
+  },
+  branchText: { flex: 1, color: colors.textDim, fontFamily: "Courier", fontSize: 11 },
+  dirtyPill: {
+    borderRadius: radii.pill,
+    borderWidth: 1,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: 2,
+  },
+  dirtyPillWarn: { backgroundColor: colors.warningBg, borderColor: colors.warning },
+  dirtyPillClean: { backgroundColor: colors.successBg, borderColor: colors.success },
+  dirtyPillUnknown: { backgroundColor: colors.surfaceElevated, borderColor: colors.border },
+  dirtyPillText: { color: colors.text, fontSize: 10, fontWeight: "700" },
   badgesWrap: { flexDirection: "row", flexWrap: "wrap", gap: spacing.xs, marginTop: spacing.sm },
   attentionLine: { color: colors.warning, fontSize: 12, marginTop: spacing.sm, fontWeight: "600" },
   emptyCard: {

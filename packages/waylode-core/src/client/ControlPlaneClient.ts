@@ -15,11 +15,13 @@
 import {
   assertCleanSignedApprovalDecision,
   assertCleanSignedSteeringConfirm,
+  assertCleanSignedWorkspaceTxCommit,
   type ApprovalResolvedEvent,
   type ApprovalTicket,
   type ControlPlaneEvent,
   type SessionSnapshot,
   type SignedApprovalDecision,
+  type SignedWorkspaceTxCommit,
   type SteeringConfirmReq,
   type SteeringConfirmResp,
   type SteeringPreviewReq,
@@ -276,7 +278,16 @@ export class ControlPlaneClient {
     if (event.type === "steering_confirm_req" && event.req.signed !== undefined) {
       assertCleanSignedSteeringConfirm(event.req.signed);
     }
+    if (event.type === "workspace_tx_commit_req") {
+      assertCleanSignedWorkspaceTxCommit(event.commit);
+    }
     this.ws.send(JSON.stringify(event));
+  }
+
+  /** Submits a hardware-signed P-256 `SignedWorkspaceTxCommit` for a dry-run recipe plan. */
+  public sendWorkspaceTxCommit(commit: SignedWorkspaceTxCommit): void {
+    assertCleanSignedWorkspaceTxCommit(commit);
+    this.sendEvent({ type: "workspace_tx_commit_req", commit });
   }
 
   /** Submits a hardware-signed P-256 `SignedApprovalDecision` (enforces Opus P0-4). */

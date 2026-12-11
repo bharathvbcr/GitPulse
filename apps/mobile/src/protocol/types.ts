@@ -1,32 +1,94 @@
 import {
   assertValidSignedApprovalDecision,
   assertValidSignedSteeringConfirm,
+  assertValidSignedWorkspaceTxCommit,
   type ApprovalDecisionKind,
   type DevicePublicKeys,
   type SignedApprovalDecision,
   type SignedSteeringConfirm,
+  type SignedWorkspaceTxCommit,
 } from "@waylode/crypto";
+import {
+  assertCleanSignedWorkspaceTxCommit,
+  MAX_WORKSPACE_CHUNK_RAW_BYTES,
+  MAX_WORKSPACE_FRAME_BYTES,
+  type ApprovalChannel,
+  type BlastRadiusSummary,
+  type DiffHunkFile,
+  type FrameClass,
+  type OuterFrame,
+  type PairedDeviceInfo,
+  type ProbeGap,
+  type ProbeGapKind,
+  type PtyConsentGrant,
+  type SignedRevocationList,
+  type SteeringConfirmResp,
+  type SteeringDeliveryMode,
+  type SteeringPreviewReq,
+  type SteeringPreviewResp,
+  type SubagentSummary,
+  type WakePushFrame,
+  type WorkspaceInspectReq,
+  type WorkspaceInspectionPayload,
+  type WorkspacePlannedStep,
+  type WorkspaceRecipeKind,
+  type WorkspaceStepKind,
+  type WorkspaceStepReceipt,
+  type WorkspaceStepStatus,
+  type WorkspaceStreamAck,
+  type WorkspaceStreamChunk,
+  type WorkspaceStreamKind,
+  type WorkspaceTxOutcome,
+  type WorkspaceTxPlan,
+  type WorkspaceTxPlanReq,
+  type WorkspaceTxResult,
+} from "@waylode/core/protocol";
 
 export {
+  assertCleanSignedWorkspaceTxCommit,
   assertValidSignedApprovalDecision,
   assertValidSignedSteeringConfirm,
+  assertValidSignedWorkspaceTxCommit,
+  MAX_WORKSPACE_CHUNK_RAW_BYTES,
+  MAX_WORKSPACE_FRAME_BYTES,
+  type ApprovalChannel,
   type ApprovalDecisionKind,
+  type BlastRadiusSummary,
   type DevicePublicKeys,
+  type DiffHunkFile,
+  type FrameClass,
+  type OuterFrame,
+  type PairedDeviceInfo,
+  type ProbeGap,
+  type ProbeGapKind,
+  type PtyConsentGrant,
   type SignedApprovalDecision,
+  type SignedRevocationList,
   type SignedSteeringConfirm,
+  type SignedWorkspaceTxCommit,
+  type SteeringConfirmResp,
+  type SteeringDeliveryMode,
+  type SteeringPreviewReq,
+  type SteeringPreviewResp,
+  type SubagentSummary,
+  type WakePushFrame,
+  type WorkspaceInspectReq,
+  type WorkspaceInspectionPayload,
+  type WorkspacePlannedStep,
+  type WorkspaceRecipeKind,
+  type WorkspaceStepKind,
+  type WorkspaceStepReceipt,
+  type WorkspaceStepStatus,
+  type WorkspaceStreamAck,
+  type WorkspaceStreamChunk,
+  type WorkspaceStreamKind,
+  type WorkspaceTxOutcome,
+  type WorkspaceTxPlan,
+  type WorkspaceTxPlanReq,
+  type WorkspaceTxResult,
 };
 
 export type HarnessKind = "claude" | "antigravity" | "codex" | "manvi";
-
-/** Matches `src-tauri/crates/waylode-protocol/src/wire.rs` `ApprovalChannel` (board #18). */
-export type ApprovalChannel =
-  | "presence_gated_hook"
-  | "codex_app_server"
-  | "codex_tui_hook"
-  | "manvi_policy"
-  | "native_only"
-  | "pty_human"
-  | "observe_only";
 
 /** Matches `src-tauri/crates/waylode-protocol/src/wire.rs` `CapabilitySet` (board #18). */
 export interface CapabilitySet {
@@ -54,45 +116,6 @@ export interface CapabilityBadge {
   readonly label: CapabilityBadgeLabel;
   readonly tone: "success" | "warning" | "info" | "neutral";
   readonly detail: string;
-}
-
-export type ProbeGapKind = "failed" | "skipped" | "truncated" | "stale";
-
-export interface ProbeGap {
-  readonly id: string;
-  readonly repo_path: string;
-  readonly label: string;
-  readonly kind: ProbeGapKind;
-  readonly reason: string;
-}
-
-/** Matches `src-tauri/crates/waylode-protocol/src/wire.rs` `SubagentSummary` (board #18). */
-export interface SubagentSummary {
-  readonly agent_id: string;
-  readonly parent_session_id: string;
-  readonly kind: string;
-  readonly status: "working" | "waiting" | "idle" | "error" | string;
-  readonly label?: string;
-  readonly started_at_ms: number;
-  readonly updated_at_ms: number;
-  readonly attention_observed?: boolean;
-}
-
-export interface BlastRadiusSummary {
-  readonly target_symbol: string;
-  readonly impacted_files: readonly string[];
-  readonly direct_callers: number;
-  readonly affected_tests: readonly string[];
-  readonly unattributed_count: number;
-  readonly walk_incomplete: boolean;
-  readonly truncated: boolean;
-}
-
-export interface DiffHunkFile {
-  readonly path: string;
-  readonly additions: number;
-  readonly deletions: number;
-  readonly unified_diff: string;
 }
 
 /** Matches `src-tauri/crates/waylode-protocol/src/wire.rs` `SessionSnapshot` (board #18). */
@@ -157,30 +180,6 @@ export interface ApprovalResolvedEvent {
   readonly resolved_at: number;
 }
 
-export type SteeringDeliveryMode =
-  | "immediate"
-  | "queued_next_turn"
-  | "wake_resume"
-  | "unsupported";
-
-/** Matches `src-tauri/crates/waylode-protocol/src/wire.rs` `SteeringPreviewReq/Resp` (board #18). */
-export interface SteeringPreviewReq {
-  readonly request_id: string;
-  readonly session_key: string;
-  readonly text: string;
-}
-
-export interface SteeringPreviewResp {
-  readonly request_id: string;
-  readonly session_key: string;
-  readonly expect_route: string;
-  readonly delivery_mode: SteeringDeliveryMode;
-  readonly queued_ttl_sec?: number;
-  readonly confirm_token?: string;
-  readonly warning?: string;
-}
-
-/** Matches `src-tauri/crates/waylode-protocol/src/wire.rs` `SteeringConfirmReq/Resp` (board #18). */
 /**
  * Matches `SteeringConfirmReq` (board #18 + Opus #23 P1 steering authenticity).
  * Carries a hardware P-256 `SignedSteeringConfirm` signed from the native steering sheet
@@ -193,25 +192,6 @@ export interface SteeringConfirmReq {
   readonly text: string;
   readonly confirm_token?: string;
   readonly signed: SignedSteeringConfirm;
-}
-
-export interface SteeringConfirmResp {
-  readonly request_id: string;
-  readonly session_key: string;
-  readonly status: "delivered" | "queued" | "expired" | "rejected";
-  readonly route_used?: string;
-  readonly expires_at?: number;
-  readonly reason?: string;
-}
-
-export interface PtyConsentGrant {
-  readonly session_key: string;
-  readonly host_id: string;
-  readonly device_id: string;
-  readonly scope: "pty.input";
-  readonly granted_at_ms: number;
-  readonly expires_at_ms: number;
-  readonly audit_id: string;
 }
 
 /** Matches `DeviceCertificate` v2 (board #18). */
@@ -228,25 +208,6 @@ export interface DeviceCertificateV2 {
   readonly identity_sig_b64: string;
 }
 
-/** Matches `SignedRevocationList` (board #18). */
-export interface SignedRevocationList {
-  readonly version: number;
-  readonly issued_at: number;
-  readonly expires_at: number;
-  readonly revoked_device_ids: readonly string[];
-  readonly identity_sig_b64: string;
-}
-
-export interface PairedDeviceInfo {
-  readonly device_id: string;
-  readonly name: string;
-  readonly kind: "desktop" | "mobile";
-  readonly approval_pub_p256_b64?: string;
-  readonly hardware_backed: boolean;
-  readonly expires_at: number;
-  readonly revoked: boolean;
-}
-
 export interface PairingQrPayload {
   readonly v: 1;
   readonly host_id: string;
@@ -255,29 +216,6 @@ export interface PairingQrPayload {
   readonly pairing_token: string;
   readonly safety_code: string;
   readonly expires_at_ms: number;
-}
-
-/** Matches `OuterFrame` (`GPTF` v1, board #18). */
-export interface OuterFrame {
-  readonly v: 1;
-  readonly frame_id: string;
-  readonly stream_id: string;
-  readonly seq: number;
-  readonly from_device: string;
-  readonly to_devices: readonly string[];
-  readonly ttl_sec: number;
-  readonly class: "control" | "approval" | "pty";
-  readonly ciphertext_b64: string;
-}
-
-/** Matches `WakePushFrame` (board #18). */
-export interface WakePushFrame {
-  readonly v: 1;
-  readonly kind: "approval" | "attention";
-  readonly host_device: string;
-  readonly stream_seq: number;
-  readonly expires_at: number;
-  readonly preview_ct_b64?: string;
 }
 
 /**
@@ -368,7 +306,15 @@ export type ControlPlaneEvent =
       readonly revocation_list: SignedRevocationList;
     }
   | { readonly type: "ping"; readonly ts_ms: number }
-  | { readonly type: "pong"; readonly ts_ms: number };
+  | { readonly type: "pong"; readonly ts_ms: number }
+  | { readonly type: "workspace_inspect_req"; readonly req: WorkspaceInspectReq }
+  | { readonly type: "workspace_stream_chunk"; readonly chunk: WorkspaceStreamChunk }
+  | { readonly type: "workspace_stream_ack"; readonly ack: WorkspaceStreamAck }
+  | { readonly type: "workspace_tx_plan_req"; readonly req: WorkspaceTxPlanReq }
+  | { readonly type: "workspace_tx_plan_resp"; readonly plan: WorkspaceTxPlan }
+  | { readonly type: "workspace_tx_commit_req"; readonly commit: SignedWorkspaceTxCommit }
+  | { readonly type: "workspace_tx_step_receipt"; readonly receipt: WorkspaceStepReceipt }
+  | { readonly type: "workspace_tx_result"; readonly result: WorkspaceTxResult };
 
 export interface BannerAlert {
   readonly id: string;
@@ -378,7 +324,9 @@ export interface BannerAlert {
     | "steering_expired"
     | "cursor_gap"
     | "revoked"
-    | "pty_locked";
+    | "pty_locked"
+    | "tx_rollback"
+    | "tx_manual_recovery";
   readonly title: string;
   readonly message: string;
   readonly created_at_ms: number;

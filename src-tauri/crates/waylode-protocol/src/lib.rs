@@ -11,5 +11,6 @@ pub mod crypto;
 pub mod error;
 pub mod uniffi_api;
 pub mod wire;
+pub mod workspace_stream;
 
 pub use error::{ProtocolError, Result};
