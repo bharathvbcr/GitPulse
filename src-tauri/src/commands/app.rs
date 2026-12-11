@@ -771,6 +771,32 @@ pub async fn cmd_provenance_freshness_batch(
     .await
 }
 
+/// Lists persisted `land_identities` rows for `repo_path` (newest-first) with
+/// live reachability and bounded revert detection.
+#[tauri::command(async)]
+pub async fn cmd_list_land_identities(
+    repo_path: String,
+    target_ref: Option<String>,
+    limit: Option<usize>,
+) -> Result<Vec<crate::ledger::land_identity::LandIdentityRecord>, IpcError> {
+    let repo = validate_repo(&repo_path).map_err(|e| IpcError::from(e.into_message()))?;
+    let bounded = limit.unwrap_or(50);
+    off_thread(move || {
+        crate::ledger::land_identity::list_land_identities(&repo, target_ref.as_deref(), bounded)
+    })
+    .await
+}
+
+/// Lists all verified `refs/gitpulse/green/*` branch watermarks for `repo_path`
+/// along with commit timestamps and distance from each branch tip.
+#[tauri::command(async)]
+pub async fn cmd_list_green_refs(
+    repo_path: String,
+) -> Result<Vec<crate::engine::GreenRefStatus>, IpcError> {
+    let repo = validate_repo(&repo_path).map_err(|e| IpcError::from(e.into_message()))?;
+    off_thread(move || crate::engine::provenance::list_green_refs(&repo)).await
+}
+
 #[tauri::command]
 pub async fn cmd_cleaner_state() -> Result<crate::storage::hygiene::global::CleanerState, IpcError>
 {

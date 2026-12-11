@@ -257,6 +257,8 @@
     "allow-cmd-ledger-tail",
     "allow-cmd-list-branches",
     "allow-cmd-list-folder-files",
+    "allow-cmd-list-green-refs",
+    "allow-cmd-list-land-identities",
     "allow-cmd-list-op-snapshots",
     "allow-cmd-list-remotes",
     "allow-cmd-list-repo-files",

@@ -117,3 +117,32 @@ export interface ProvenanceFreshness {
   /** Empty when the relation was measured; otherwise why it was not. */
   base_relation_reason: string;
 }
+
+/**
+ * Verified green-ref watermark for a target branch (`refs/gitpulse/green/<branch>`).
+ * Mirrors `GreenRefStatus` in `src-tauri/src/engine/provenance.rs`.
+ */
+export interface GreenRefStatus {
+  branch: string;
+  full_ref: string;
+  verified_oid: string;
+  commit_timestamp: number | null;
+  branch_tip_oid: string | null;
+  commits_ahead: number | null;
+}
+
+/**
+ * Persisted landing record from `.devcouncil/ledger.sqlite` `land_identities`,
+ * enriched with live reachability and revert detection.
+ * Mirrors `LandIdentityRecord` in `src-tauri/src/ledger/land_identity.rs`.
+ */
+export interface LandIdentityRecord {
+  id: number;
+  target_ref: string;
+  source_oid: string;
+  landed_oid: string;
+  status: string;
+  recorded_at: string;
+  reverted_by: string | null;
+  reachable: boolean;
+}

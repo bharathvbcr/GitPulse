@@ -29,6 +29,9 @@ export const loadLanguageSegment: MountLoader = () => import("./LanguageSegment.
 export const loadSlotHost: MountLoader = () => import("./mods/SlotHost.svelte");
 export const loadWorkspacePresetPicker: MountLoader = () =>
   import("./onboarding/WorkspacePresetPicker.svelte");
+export const loadTaskHistoryPane: MountLoader = () => import("./TaskHistoryPane.svelte");
+export const loadBoardActivityDrawer: MountLoader = () => import("./BoardActivityDrawer.svelte");
+export const loadLandedCommitsSection: MountLoader = () => import("./LandedCommitsSection.svelte");
 
 /**
  * Chunks worth having before the first interaction asks for them. Each is

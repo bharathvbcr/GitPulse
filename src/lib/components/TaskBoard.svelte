@@ -5,7 +5,7 @@
   import { createResizeObservation } from "../dom/observeResize";
   import { onMount, tick, untrack } from "svelte";
   import { invoke } from "../ipc/invoke";
-  import { AlertTriangle, Archive, ArrowDownWideNarrow, ArrowUpDown, Bot, Check, CircleAlert, CircleQuestionMark, ListFilter, ChevronDown, ChevronRight, ChevronUp, Clipboard, CornerDownRight, Ellipsis, Eye, EyeOff, FolderSync, Import, Inbox, LayoutGrid, List, Merge, PanelLeft, Plus, RefreshCw, Search, Sparkles, SquarePen, Trash2, Undo2, X } from "@lucide/svelte";
+  import { Activity, AlertTriangle, Archive, ArrowDownWideNarrow, ArrowUpDown, Bot, Check, CircleAlert, CircleQuestionMark, ListFilter, ChevronDown, ChevronRight, ChevronUp, Clipboard, CornerDownRight, Ellipsis, Eye, EyeOff, FolderSync, Import, Inbox, LayoutGrid, List, Merge, PanelLeft, Plus, RefreshCw, Search, Sparkles, SquarePen, Trash2, Undo2, X } from "@lucide/svelte";
   import { isMacOS } from "../platform";
   import { createListenerTracker } from "../dom/listenerTracker";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
@@ -105,11 +105,13 @@
   import Checkbox from "./Checkbox.svelte";
   import LazyView, { type ViewLoader } from "./LazyView.svelte";
   import LazyMount from "./LazyMount.svelte";
+  import { loadBoardActivityDrawer } from "./lazyLoaders";
   import { describeFailure, unknownState } from "../ui/copy/describeFailure";
 
   const loadCampaignsMatrixPanel: ViewLoader = () => import("./campaigns/CampaignsMatrixPanel.svelte");
   const loadForgeImportModal = () => import("./forge/ForgeImportModal.svelte");
   let showCampaigns = $state(false);
+  let showActivity = $state(false);
   let forgeImportOpen = $state(false);
   let forgeImportMounted = $state(false);
   $effect(() => {
@@ -3070,6 +3072,9 @@
             <Archive size={13} />
             {#if archivedCount > 0}<span class="tally">{archivedCount}</span>{/if}
           </button>
+          <button type="button" class="gp-btn" data-size="sm" data-testid="task-activity-toggle" aria-pressed={showActivity} aria-label="Activity" title="Board activity log" onclick={() => { showActivity = !showActivity; }}>
+            <Activity size={12} />Activity
+          </button>
         {/if}
         <button type="button" class="gp-icon-btn" aria-label="Refresh" title="Refresh" onclick={() => { void boardAgents.refresh(); checkoutToken++; void explicitRefresh(); }} disabled={refreshing || blank || (!initialized && loading)}><RefreshCw size={13} /></button>
         <span class="tool-sep" aria-hidden="true"></span>
@@ -3351,6 +3356,19 @@
     {/if}
     {#if pendingUpdate && !moving}<div class="banner error gp-notice gp-notice-error" role="alert">Confirm the interrupted task update before making another change.<button type="button" class="gp-btn" onclick={() => { if(pendingUpdate) void applyUpdate(pendingUpdate); }}>Try again</button></div>{/if}
     {#if showInbox}<AttentionInbox {scope} {active} onopen={openTask} onchange={() => void loadUnread()} />{/if}
+    {#if showActivity}
+      <LazyMount
+        name="board activity"
+        load={loadBoardActivityDrawer}
+        props={{
+          onopen: async (taskId: string) => {
+            showActivity = false;
+            await openTask(taskId);
+          },
+          onclose: () => { showActivity = false; },
+        }}
+      />
+    {/if}
     {#if showArchive}
       <TaskArchive
         {scope}

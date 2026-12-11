@@ -988,6 +988,8 @@ pub fn run() {
             cmd_grants_view,
             cmd_provenance_freshness,
             cmd_provenance_freshness_batch,
+            cmd_list_land_identities,
+            cmd_list_green_refs,
             cmd_local_scan,
             cmd_codeintel_status,
             cmd_codeintel_search,

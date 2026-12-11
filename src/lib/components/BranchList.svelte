@@ -42,6 +42,11 @@
   import FreshnessBadge from "./FreshnessBadge.svelte";
   import { freshnessStore } from "../provenance/store";
   import {
+    formatGreenWatermark,
+    greenRefsStore,
+    greenWatermarkDetail,
+  } from "../provenance/greenRefs";
+  import {
     buildRowOffsets,
     clampScrollTopToOffsets,
     rowTop,
@@ -415,6 +420,7 @@
     const base = defaultBranchName;
     if (!path || tips.length === 0) return;
     void freshness.load(path, tips, base);
+    void greenRefsStore.load(path);
   });
 
   $effect(() => {
@@ -422,6 +428,7 @@
     // verifications painted onto this one's branches. Idempotent, so it
     // cannot drop a load already made for this repository.
     freshnessStore.forRepo($currentRepoPath);
+    greenRefsStore.forRepo($currentRepoPath);
   });
 
   function selectRef(name: string) {
@@ -1125,6 +1132,17 @@
           >
             {@render branchNumbers(branch, statsMissing)}
             <FreshnessBadge freshness={$freshnessStore.byRevision[branch.tip_commit_id] ?? null} compact />
+            {#if !branch.is_remote && $greenRefsStore.byBranch[branch.name]}
+              {@const greenRef = $greenRefsStore.byBranch[branch.name]}
+              <span
+                class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-ok/10 border border-ok/35 text-ok font-mono text-micro shrink-0 whitespace-nowrap"
+                title={greenWatermarkDetail(greenRef)}
+                data-testid="branch-green-watermark"
+              >
+                <span class="w-1.5 h-1.5 rounded-full bg-ok shrink-0" aria-hidden="true"></span>
+                {formatGreenWatermark(greenRef)}
+              </span>
+            {/if}
             {#if rowLines === 2}
               {@render branchAge(branch)}
             {/if}
@@ -1171,6 +1189,17 @@
         {@render branchNumbers(branch, statsMissing)}
         <BranchHealthDot {branch} />
         <FreshnessBadge freshness={$freshnessStore.byRevision[branch.tip_commit_id] ?? null} compact />
+        {#if !branch.is_remote && $greenRefsStore.byBranch[branch.name]}
+          {@const greenRef = $greenRefsStore.byBranch[branch.name]}
+          <span
+            class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-ok/10 border border-ok/35 text-ok font-mono text-micro shrink-0 whitespace-nowrap"
+            title={greenWatermarkDetail(greenRef)}
+            data-testid="branch-green-watermark"
+          >
+            <span class="w-1.5 h-1.5 rounded-full bg-ok shrink-0" aria-hidden="true"></span>
+            {formatGreenWatermark(greenRef)}
+          </span>
+        {/if}
         {#if branch.is_current}
           <span class="w-1.5 h-1.5 rounded-full bg-accent animate-pulse shadow-xs shrink-0"></span>
         {/if}

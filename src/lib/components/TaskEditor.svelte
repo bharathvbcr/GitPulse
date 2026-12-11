@@ -5,6 +5,8 @@
   import { ChevronDown, ChevronUp, Clipboard, X } from "@lucide/svelte";
   import { copyText } from "../desktop/clipboard";
   import TaskAgentPanel from "./TaskAgentPanel.svelte";
+  import LazyMount from "./LazyMount.svelte";
+  import { loadTaskHistoryPane } from "./lazyLoaders";
   import NativeNotificationSettings from "./NativeNotificationSettings.svelte";
   import TaskManviAssist from "./TaskManviAssist.svelte";
   import TaskVerification from "./TaskVerification.svelte";
@@ -516,6 +518,16 @@
   function markDirty(event: Event) {
     if (event.target instanceof Element && event.target.closest("[data-ephemeral]")) return;
     dirty = true;
+  }
+  function restoreRevisionToDraft(revision: Task) {
+    draft = { ...taskDraft(revision), locked_fields: revision.locked_fields ?? [], logs: revision.logs ?? "" };
+    criteria = revision.acceptance_criteria.join("\n");
+    labelChips = [...revision.labels];
+    dirty = true;
+    pending = null;
+    error = "";
+    note = `Restored Revision ${revision.revision} to draft — save to keep it.`;
+    requestedTab = "task";
   }
   async function save(fromManvi = false): Promise<Task | null> {
     if (saving || adding || reloading || confirming || pendingDelete || (enhancementBusy && !fromManvi)) return null;
@@ -1173,6 +1185,21 @@
         onCount={(count) => { workingCount = count; }}
         onAttention={(count) => { askingCount = count; }}
       />
+    </div>
+    <div class="pane" hidden={tab !== "history"} id={panelId(group, "history")} role="tabpanel" aria-labelledby={tabId(group, "history")}>
+      {#if tab === "history"}
+        <LazyMount
+          name="task history"
+          load={loadTaskHistoryPane}
+          props={{
+            taskId: current.id,
+            currentRevision: current.revision,
+            repositories: known,
+            disabled: saving || reloading || confirming || pending !== null || pendingDelete !== null || enhancementBusy,
+            onRestore: restoreRevisionToDraft,
+          }}
+        />
+      {/if}
     </div>
   {/if}
   </div>

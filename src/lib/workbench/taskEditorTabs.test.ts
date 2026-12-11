@@ -13,15 +13,15 @@ describe("editorTabs", () => {
     expect(tabs.map((tab) => tab.id)).toEqual(["task"]);
   });
 
-  it("gives a saved task the two panes, in a fixed order", () => {
-    expect(editorTabs(true).map((tab) => tab.id)).toEqual(["task", "agent"]);
-    expect(editorTabs(true).map((tab) => tab.label)).toEqual(["Task", "Agents"]);
+  it("gives a saved task the three panes, in a fixed order", () => {
+    expect(editorTabs(true).map((tab) => tab.id)).toEqual(["task", "agent", "history"]);
+    expect(editorTabs(true).map((tab) => tab.label)).toEqual(["Task", "Agents", "History"]);
   });
 
   it("hands back a fresh array each call so a caller cannot reorder the source", () => {
     const first = editorTabs(true);
     first.reverse();
-    expect(editorTabs(true).map((tab) => tab.id)).toEqual(["task", "agent"]);
+    expect(editorTabs(true).map((tab) => tab.id)).toEqual(["task", "agent", "history"]);
   });
 
   it("describes every pane it offers", () => {
@@ -50,6 +50,7 @@ describe("resolveEditorTab", () => {
   it("keeps the reader where they were when a draft becomes a saved task", () => {
     expect(resolveEditorTab("task", true)).toBe("task");
     expect(resolveEditorTab("agent", true)).toBe("agent");
+    expect(resolveEditorTab("history", true)).toBe("history");
   });
 
   // Organize and AI were folded into Task. A sheet that still asks for them —
@@ -68,6 +69,7 @@ describe("resolveEditorTab", () => {
 
   it("falls back to Task for a pane this sheet does not offer", () => {
     expect(resolveEditorTab("agent", false)).toBe("task");
+    expect(resolveEditorTab("history", false)).toBe("task");
   });
 
   it("falls back to Task for anything it does not recognize", () => {
@@ -76,6 +78,7 @@ describe("resolveEditorTab", () => {
     expect(resolveEditorTab(7, true)).toBe("task");
     expect(resolveEditorTab("runs", true)).toBe("task");
     expect(isTaskEditorTab("agent")).toBe(true);
+    expect(isTaskEditorTab("history")).toBe(true);
     expect(isTaskEditorTab("runs")).toBe(false);
   });
 

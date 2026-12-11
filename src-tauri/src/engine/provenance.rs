@@ -46,6 +46,19 @@ pub const VERIFICATION_NOTES_REF: &str = "refs/notes/gitpulse/verification";
 pub const SESSION_NOTES_REF: &str = "refs/notes/gitpulse/sessions";
 /// Namespace prefix for monotonically advancing verified green branch pointers.
 pub const GREEN_REF_PREFIX: &str = "refs/gitpulse/green/";
+/// Maximum number of green refs returned by [`list_green_refs`].
+pub const MAX_GREEN_REFS: usize = 200;
+
+/// Verified green-ref watermark for a target branch (`refs/gitpulse/green/<branch>`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GreenRefStatus {
+    pub branch: String,
+    pub full_ref: String,
+    pub verified_oid: String,
+    pub commit_timestamp: Option<i64>,
+    pub branch_tip_oid: Option<String>,
+    pub commits_ahead: Option<u32>,
+}
 /// Maximum byte length of a full Git ref name (matching `git-ai` `MaxReferenceNameLength`).
 const MAX_REF_NAME_BYTES: usize = 1024;
 /// DWIM decoy prefixes rejected when validating a green branch name.
@@ -483,6 +496,88 @@ pub fn advance_green_ref(
         .into());
     }
     Ok(true)
+}
+
+/// Lists all `refs/gitpulse/green/*` watermarks for `repo` (bounded to
+/// [`MAX_GREEN_REFS`]), including the verified commit timestamp and how many
+/// commits the branch tip (`refs/heads/<branch>`) sits ahead of it.
+pub fn list_green_refs(repo: &Path) -> Result<Vec<GreenRefStatus>, CommandError> {
+    let run = git_captured(
+        repo,
+        &[
+            "for-each-ref",
+            "--format=%(refname)%00%(objectname)%00%(committerdate:unix)",
+            GREEN_REF_PREFIX,
+        ],
+    )?
+    .require_complete("git for-each-ref")?;
+    if !run.success {
+        return Err(CommandError::plain(format!(
+            "git for-each-ref {} failed: {}",
+            GREEN_REF_PREFIX,
+            String::from_utf8_lossy(&run.stderr).trim()
+        )));
+    }
+
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let mut results = Vec::new();
+    for line in stdout.lines() {
+        if results.len() >= MAX_GREEN_REFS {
+            break;
+        }
+        let mut parts = line.split('\0');
+        let Some(full_ref) = parts.next() else {
+            continue;
+        };
+        let Some(verified_oid) = parts.next() else {
+            continue;
+        };
+        let ts_raw = parts.next().unwrap_or("");
+        let Some(branch) = full_ref.strip_prefix(GREEN_REF_PREFIX) else {
+            continue;
+        };
+        if branch.is_empty() || !is_full_lowercase_oid(verified_oid) {
+            continue;
+        }
+
+        let commit_timestamp = ts_raw.trim().parse::<i64>().ok();
+        let head_ref = format!("refs/heads/{branch}");
+        let branch_tip_oid = read_exact_ref(repo, &head_ref)?;
+        let commits_ahead = match branch_tip_oid.as_deref() {
+            Some(tip) if tip == verified_oid => Some(0),
+            Some(tip) => count_commits_between(repo, verified_oid, tip)?,
+            None => None,
+        };
+
+        results.push(GreenRefStatus {
+            branch: branch.to_string(),
+            full_ref: full_ref.to_string(),
+            verified_oid: verified_oid.to_string(),
+            commit_timestamp,
+            branch_tip_oid,
+            commits_ahead,
+        });
+    }
+
+    Ok(results)
+}
+
+fn count_commits_between(
+    repo: &Path,
+    from_oid: &str,
+    to_oid: &str,
+) -> Result<Option<u32>, CommandError> {
+    let range = format!("{from_oid}..{to_oid}");
+    let run =
+        git_captured(repo, &["rev-list", "--count", &range])?.require_complete("git rev-list")?;
+    if !run.success {
+        return Ok(None);
+    }
+    let count = String::from_utf8_lossy(&run.stdout)
+        .trim()
+        .parse::<u32>()
+        .ok();
+    Ok(count)
 }
 
 impl ProvenanceFreshness {
@@ -4167,5 +4262,31 @@ mod green_ref_tests {
         };
         write_verification_note(path, &c1, &with_tree).expect("write");
         assert_eq!(read_verification_note(path, &c1).unwrap(), Some(with_tree));
+    }
+
+    #[test]
+    fn list_green_refs_reports_watermark_and_distance_from_tip() {
+        let (dir, c1, c2, _) = repo_with_branch_commits();
+        let repo = dir.path();
+
+        // Initially no green refs.
+        assert!(list_green_refs(repo).unwrap().is_empty());
+
+        // Set green ref on main to c1 while main tip is at c2 (1 commit ahead).
+        assert!(advance_green_ref(repo, "main", &c1).unwrap());
+        let refs = list_green_refs(repo).unwrap();
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].branch, "main");
+        assert_eq!(refs[0].full_ref, "refs/gitpulse/green/main");
+        assert_eq!(refs[0].verified_oid, c1);
+        assert!(refs[0].commit_timestamp.is_some());
+        assert_eq!(refs[0].branch_tip_oid.as_deref(), Some(c2.as_str()));
+        assert_eq!(refs[0].commits_ahead, Some(1));
+
+        // Advance green ref to c2 -> 0 commits ahead.
+        assert!(advance_green_ref(repo, "main", &c2).unwrap());
+        let refs = list_green_refs(repo).unwrap();
+        assert_eq!(refs[0].verified_oid, c2);
+        assert_eq!(refs[0].commits_ahead, Some(0));
     }
 }

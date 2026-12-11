@@ -119,6 +119,27 @@ export interface RunPreparation {
 export type TaskDraft = Omit<Task, keyof RecordVersion | "completed_at" | "parent_item_id" | "children">;
 export type WorkspaceDraft = Omit<Workspace, keyof RecordVersion>;
 export interface Page<T> { items: T[]; total: number; shown: number; has_more: boolean; next_cursor: string | null }
+/** Cursor-paged series response returned by `items.history` and `events.list`. */
+export interface SeriesPage<T> {
+  items: T[];
+  total: number;
+  total_exact: boolean;
+  shown: number;
+  next_cursor: number;
+  has_more: boolean;
+}
+/** One audit row from `work_events` returned by `events.list`. */
+export interface BoardEvent {
+  sequence: number;
+  kind: string;
+  entity_id: string;
+  revision: number;
+  at: number;
+  payload: Record<string, unknown>;
+}
+export interface BoardEventsPage extends SeriesPage<BoardEvent> {
+  latest_sequence: number;
+}
 export type Scope = { kind: "global" } | { kind: "workspace" | "repository"; id: string };
 /**
  * Every store method this client names. `signals.record` is listed so the union covers the store's methods, but
@@ -569,6 +590,28 @@ export function page<T>(value: unknown, decode: (raw: unknown) => T): Page<T> {
   if (shown !== raw.items.length || total < shown || (more && (!cursor || shown === 0)) || (!more && cursor !== null)) return invalid();
   return { items: raw.items.map(decode), total, shown, has_more: more, next_cursor: cursor };
 }
+export function seriesPage<T>(value: unknown, decode: (raw: unknown) => T): SeriesPage<T> {
+  const raw = object(value);
+  if (raw.ok !== true || !Array.isArray(raw.items) || raw.items.length > 200) return invalid();
+  const total = integer(raw.total);
+  const totalExact = boolean(raw.total_exact);
+  const shown = integer(raw.shown);
+  const nextCursor = integer(raw.next_cursor);
+  const more = boolean(raw.has_more);
+  if (shown !== raw.items.length || total < shown || (more && shown === 0)) return invalid();
+  return { items: raw.items.map(decode), total, total_exact: totalExact, shown, next_cursor: nextCursor, has_more: more };
+}
+export function boardEvent(value: unknown): BoardEvent {
+  const raw = object(value);
+  const sequence = integer(raw.sequence);
+  const kind = text(raw.kind);
+  const entityId = text(raw.entity_id);
+  const revision = integer(raw.revision);
+  const at = integer(raw.at);
+  const payload = raw.payload === null || raw.payload === undefined ? {} : object(raw.payload);
+  if (sequence <= 0 || !kind.trim() || !entityId.trim()) return invalid();
+  return { sequence, kind, entity_id: entityId, revision, at, payload };
+}
 export function explainError(error: unknown): string {
   if (error instanceof Error) return error.message;
   if (typeof error === "object" && error !== null && "message" in error && typeof error.message === "string") return error.message;
@@ -889,6 +932,42 @@ export async function getTaskBrief(id: string, expectedRevision: number): Promis
   const brief = record(await request("items.brief.get", { id, expected_revision: expectedRevision }), taskBrief);
   if (brief.id !== id || brief.revision !== expectedRevision) return invalid();
   return brief;
+}
+/** Default page size for `items.history` and `events.list` reads. */
+export const HISTORY_PAGE_SIZE = 30;
+export const EVENTS_PAGE_SIZE = 50;
+function boundedLimit(limit: number, fallback: number): number {
+  if (!Number.isFinite(limit) || limit < 1) return fallback;
+  return Math.min(Math.floor(limit), 200);
+}
+export async function getTaskHistory(
+  id: string,
+  opts: { limit?: number; newestFirst?: boolean; beforeRevision?: number; afterRevision?: number } = {},
+  options?: IpcOptions,
+): Promise<SeriesPage<Task>> {
+  const newestFirst = opts.newestFirst ?? true;
+  const input: Record<string, unknown> = {
+    id,
+    limit: boundedLimit(opts.limit ?? HISTORY_PAGE_SIZE, HISTORY_PAGE_SIZE),
+    newest_first: newestFirst,
+  };
+  if (newestFirst && opts.beforeRevision !== undefined) input.before_revision = Math.max(0, Math.floor(opts.beforeRevision));
+  if (!newestFirst && opts.afterRevision !== undefined) input.after_revision = Math.max(0, Math.floor(opts.afterRevision));
+  return seriesPage(await request("items.history", input, options), task);
+}
+export async function listBoardEvents(
+  opts: { limit?: number; after?: number } = {},
+  options?: IpcOptions,
+): Promise<BoardEventsPage> {
+  const input: Record<string, unknown> = {
+    limit: boundedLimit(opts.limit ?? EVENTS_PAGE_SIZE, EVENTS_PAGE_SIZE),
+  };
+  if (opts.after !== undefined) input.after = Math.max(0, Math.floor(opts.after));
+  const raw = await request("events.list", input, options);
+  const parsed = seriesPage(raw, boardEvent);
+  const obj = object(raw);
+  const latestSequence = integer(obj.latest_sequence);
+  return { ...parsed, latest_sequence: latestSequence };
 }
 export async function getEnhancement(id: string): Promise<Enhancement> { return record(await request("enhancements.get", { id }), enhancement); }
 /** The stored refinement a Manvi refine reply named (`enhancement_id`): its revision is what accepting it is conditional on. */
