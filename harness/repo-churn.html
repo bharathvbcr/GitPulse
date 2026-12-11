@@ -264,7 +264,7 @@
         check("WorktreesPanel: a removable worktree row is rendered", () => remove);
         remove.click();
         await settle(3);
-        const armed = () => buttons().some((b) => (b.getAttribute("aria-label") ?? "").includes("Click again to remove"));
+        const armed = () => Boolean(app.querySelector('[data-testid="worktree-remove-confirm"]'));
         check("WorktreesPanel: the first click arms the removal", armed);
         const worktreeCalls = (await callsDuring(churn)).filter((cmd) => ["cmd_list_worktrees", "cmd_repository_trust", "cmd_task_view", "cmd_worktree_task"].includes(cmd));
         check("WorktreesPanel: the armed confirmation survives unrelated publishes", armed);

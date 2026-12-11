@@ -705,3 +705,11 @@ describe("BranchList keyboard reveal", () => {
     expect(body).not.toContain("viewportHeight");
   });
 });
+
+describe("BranchList worktree badge", () => {
+  it("renders a compact wt chip with owning worktree path tooltip on linked-worktree branches", () => {
+    expect(source).toContain("{#if !branch.is_remote && branch.worktree_path && !branch.is_current}");
+    expect(source).toContain('data-testid="branch-worktree-chip"');
+    expect(source).toContain('title="Checked out in worktree: {branch.worktree_path}"');
+  });
+});

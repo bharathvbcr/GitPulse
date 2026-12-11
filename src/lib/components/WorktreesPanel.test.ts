@@ -17,12 +17,13 @@ describe("WorktreesPanel", () => {
     expect(body).toContain('aria-label="Create worktree"');
   });
 
-  it("gives the two-step remove button a spoken label, including the arm state", () => {
+  it("gives the remove button a spoken label and renders an explicit inline confirm bar", () => {
     // Rows render from backend data (absent in SSR), so the remove control is
     // asserted at source level like DiffViewer.test.ts does.
-    expect(source).toContain("aria-label={removeArmTitle(wt)}");
-    expect(source).toContain("Click again to remove");
-    expect(source).toContain("Remove this worktree");
+    expect(source).toContain('aria-label="Remove this worktree"');
+    expect(source).toContain('"worktree-remove-confirm"');
+    expect(source).toContain('"Confirm remove"');
+    expect(source).toContain("Cancel");
   });
 
   it("drops stale cmd_list_worktrees responses via async guard", () => {
@@ -93,7 +94,7 @@ describe("WorktreesPanel controls say what they do", () => {
   const header = source.slice(source.indexOf("<FolderGit2 size={11} />"), source.indexOf("{#if showAddForm}"));
 
   it("gives prune and AI summary different icons", () => {
-    expect(header).toContain("<Eraser size={11} />");
+    expect(header).toContain("<Eraser size={11}");
     expect(header).not.toContain("<Sparkles");
     const rail = source.slice(source.indexOf("fetchAiSummary(wt)}"));
     expect(rail).toContain("<Sparkles size={10} />");
@@ -107,11 +108,13 @@ describe("WorktreesPanel controls say what they do", () => {
     expect(source).toMatch(/hasOpenTab = \$derived\(\(wt: WorktreeInfo\) =>\s*\$repoStore\.openTabs\.some\(\(tab\) => sameRepo\(tab\.path, wt\.path/);
   });
 
-  it("states the merge confirm once, inline, not again in the button title", () => {
+  it("states the merge confirm once, inline, with explicit Confirm and Cancel buttons", () => {
     expect(source).not.toContain("Click GitMerge icon again");
     expect(source).not.toContain("Click again to confirm merge");
-    expect(source.match(/again to confirm/g)?.length).toBe(1);
-    expect(source).toContain("Press merge again to confirm.");
+    expect(source).not.toContain("holdMergeConfirm");
+    expect(source).not.toContain("mergeTimer");
+    expect(source).toContain('"worktree-merge-confirm"');
+    expect(source).toContain('"Confirm merge"');
   });
 
   it("explains an empty list and offers the next step", () => {
@@ -129,7 +132,7 @@ describe("WorktreesPanel removal safety", () => {
   // "Not scanned for changes" and is removed without force.
   it("arms a clean worktree's remove without naming a cost it does not have", () => {
     // The fixture has no clean linked worktree; the third branch of the label.
-    expect(source).toContain(': "Click again to remove";');
+    expect(source).toContain(": `Remove ${wt.name} and its directory?`");
   });
 
   it("closes the stranded tab instead of leaving it on the removed directory (T-F09)", () => {
@@ -167,6 +170,7 @@ describe("WorktreesPanel removal safety", () => {
   });
 
   it("offers the squash on the armed merge, on by default for an attempt branch, and sends the choice", () => {
+    const arm = source.slice(source.indexOf("function armMerge"), source.indexOf("async function mergeTeardown"));
     const fn = source.slice(source.indexOf("async function mergeTeardown"), source.indexOf("async function fetchAiSummary"));
     // The choice is armed with the confirm and sent; it is never hard-coded.
     expect(fn).not.toContain("squash: false");
@@ -174,11 +178,11 @@ describe("WorktreesPanel removal safety", () => {
     // trust check while another row may have been armed.
     expect(fn).toMatch(/const squash = mergeSquash;[\s\S]*?await repoStore\.trustRepo[\s\S]*?\n\s+squash,\n/);
     expect(fn).not.toContain("squash: mergeSquash");
-    expect(fn).toContain("mergeSquash = squashesByDefault(wt.branch)");
+    expect(arm).toContain("mergeSquash = squashesByDefault(wt.branch)");
     const armed = source.slice(source.indexOf("{#if mergeConfirmPath === wt.path}"));
-    expect(armed.slice(0, 1200)).toContain("Press merge again to confirm.");
-    expect(armed.slice(0, 1200)).toContain("checked={mergeSquash}");
-    expect(armed.slice(0, 1200)).toContain("Squash into one commit");
+    expect(armed.slice(0, 600)).toContain('"Confirm merge"');
+    expect(source).toContain("checked={mergeSquash}");
+    expect(source).toContain("Squash into one commit");
   });
 
   it("keeps the concurrent-session guards across the awaits", () => {
@@ -198,9 +202,9 @@ describe("WorktreesPanel removal safety", () => {
     expect(source).not.toContain('"cmd_worktree_merge_teardown"');
     for (const [start, end, wrapper] of [
       ["async function toggleLock", "async function prune", "repoStore.lockWorktree("],
-      ["async function create", "function removeArmTitle", "repoStore.addWorktree("],
-      ["async function remove", "function open", "repoStore.removeWorktree("],
-      ["async function mergeTeardown", "async function fetchAiSummary", "repoStore.worktreeMergeTeardown("],
+      ["async function create", "function armRemove", "repoStore.addWorktree("],
+      ["function armRemove", "function open", "repoStore.removeWorktree("],
+      ["function armMerge", "async function fetchAiSummary", "repoStore.worktreeMergeTeardown("],
     ] as const) {
       const body = source.slice(source.indexOf(start), source.indexOf(end));
       const captured = body.indexOf("repoStore.captureTarget()");
@@ -213,8 +217,8 @@ describe("WorktreesPanel removal safety", () => {
 
   it("captures the armed confirm's target on the first click, and refuses to run when it is no longer in front", () => {
     for (const [start, end, armed] of [
-      ["async function remove", "function open", "removeTarget = armed;"],
-      ["async function mergeTeardown", "async function fetchAiSummary", "mergeTarget = armed;"],
+      ["function armRemove", "function open", "removeTarget = armed;"],
+      ["function armMerge", "async function fetchAiSummary", "mergeTarget = armed;"],
     ] as const) {
       const body = source.slice(source.indexOf(start), source.indexOf(end));
       const arming = body.indexOf(armed);
@@ -233,7 +237,7 @@ describe("WorktreesPanel removal safety", () => {
   it("says every handled failure: inline for the repository on screen, a toast once it is not, and never a silent merge without a result", () => {
     // The store is told the panel reports the failure (handled), so a failure
     // that reaches neither the inline error nor a toast is lost.
-    const show = source.slice(source.indexOf("function showFailure"), source.indexOf("async function toggleLock"));
+    const show = source.slice(source.indexOf("function showFailure"), source.indexOf("function withPath"));
     expect(show).toMatch(/if \(tabScope\.isCurrent\(epoch\)\) error = message;\s*else toastStore\.error\(/);
     const merge = source.slice(source.indexOf("async function mergeTeardown"), source.indexOf("async function fetchAiSummary"));
     // A trust check that throws is said, not left as an unhandled rejection.
@@ -245,7 +249,7 @@ describe("WorktreesPanel removal safety", () => {
   });
 
   it("freezes worktree creation inputs before calling the store", () => {
-    const body = source.slice(source.indexOf("async function create"), source.indexOf("function removeArmTitle"));
+    const body = source.slice(source.indexOf("async function create"), source.indexOf("function armRemove"));
     const call = body.indexOf("repoStore.addWorktree(");
     expect(call, "the create call").toBeGreaterThan(-1);
     for (const declaration of [
@@ -283,10 +287,10 @@ describe("WorktreesPanel store-emission churn guards", () => {
     expect(effect.slice(effect.indexOf("$effect("))).not.toContain("$repoStore.");
   });
 
-  it("resets the armed remove confirm only on real repo/generation change or unmount", () => {
+  it("resets armed confirms on real repo/generation change or unmount without auto-expiring timers", () => {
     const effect = source.slice(source.indexOf("const generation = $derived($repoStore.generation);"), source.indexOf("async function load"));
-    expect(effect).toContain("clearTimeout(confirmTimer)");
-    // Clearing the timer without disarming would strand a permanently armed confirm.
+    expect(source).not.toContain("confirmTimer");
+    expect(effect).toContain("clearArmedConfirms();");
     expect(effect).toContain("removingPath = null;");
   });
 });
@@ -416,7 +420,7 @@ describe("WorktreesPanel DevMap seeding and sparse-cone provisioning", () => {
 
 describe("WorktreesPanel fork lane flow", () => {
   it("arms with target capture, verifies trust and active target, forks via repoStore.addWorktree(forkFrom), checks transcript, and requests a forked Claude session", () => {
-    const fn = source.slice(source.indexOf("async function forkLane"), source.indexOf("const hasOpenTab ="));
+    const fn = source.slice(source.indexOf("function armFork"), source.indexOf("const isActiveWorktree ="));
     expect(fn).toContain("const armed = repoStore.captureTarget();");
     expect(fn).toContain("forkTarget = armed;");
     expect(fn).toContain("await repoStore.trustRepo(wt.path)");
@@ -438,7 +442,8 @@ describe("WorktreesPanel fork lane flow", () => {
     expect(fn.indexOf("repoStore.targetIsActive(target)")).toBeLessThan(fn.indexOf("repoStore.addWorktree("));
 
     expect(source).toContain('data-testid="worktree-fork"');
-    expect(source).toContain('data-testid="worktree-fork-confirm"');
+    expect(source).toContain('"worktree-fork-confirm"');
+    expect(source).not.toContain("forkTimer");
 
     const effect = source.slice(
       source.indexOf("const generation = $derived($repoStore.generation);"),
@@ -449,10 +454,36 @@ describe("WorktreesPanel fork lane flow", () => {
       source.indexOf("\n  );", source.indexOf("const tabScope = repoScope(")),
     );
     for (const block of [effect, reset]) {
-      expect(block).toContain("forkTarget = null;");
-      expect(block).toContain("clearTimeout(forkTimer)");
-      expect(block).toContain("forkConfirmPath = null;");
+      expect(block).toContain("clearArmedConfirms();");
       expect(block).toContain("forkingPath = null;");
     }
+  });
+});
+
+describe("WorktreesPanel active state, busy feedback, and keyboard visibility", () => {
+  it("highlights the active worktree via sameRepo and shows active/open badges", () => {
+    expect(source).toContain("const isActiveWorktree = $derived((wt: WorktreeInfo) =>");
+    expect(source).toContain("sameRepo($currentRepoPath, wt.path");
+    expect(source).toContain('data-active={active ? "true" : undefined}');
+    expect(source).toContain('data-testid="worktree-active-badge"');
+    expect(source).toContain('data-testid="worktree-open-badge"');
+  });
+
+  it("keeps the action rail visible when armed or busy and exposes task unbind on focus", () => {
+    expect(source).toContain("rowArmedOrBusy");
+    expect(source).toContain("group-focus-within:opacity-100");
+    const unbindAt = source.indexOf("unbindTask(wt)");
+    expect(source.slice(unbindAt, unbindAt + 300)).toContain("group-focus-within:opacity-100");
+  });
+
+  it("tracks reactive busy states, emits completion toasts, and offers Refresh and error retry", () => {
+    expect(source).toContain("let lockingPaths = $state<Set<string>>(new Set());");
+    expect(source).toContain("let isPruning = $state(false);");
+    expect(source).toContain("let syncingPaths = $state<Set<string>>(new Set());");
+    expect(source).toContain('toastStore.success("Pruned stale worktree metadata.")');
+    expect(source).toContain("toastStore.success(`Synced build cache for ${wt.name}.`)");
+    expect(source).toContain('aria-label="Refresh worktrees"');
+    expect(source).toContain('data-testid="worktrees-retry-btn"');
+    expect(source).toContain('event.key === "Escape"');
   });
 });
