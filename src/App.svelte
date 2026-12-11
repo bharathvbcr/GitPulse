@@ -1863,12 +1863,8 @@
   {/if}
   </svelte:boundary>
 
-  <!-- Global Toast Notification Queue -->
-  <ToastContainer />
   <LazyMount load={loadInterruptedAgentsNotice} name="The interrupted-agents notice" />
-  {#if !isPopoutMode}
-    <LazyMount load={loadCrashReportDialog} name="The crash report dialog" />
-  {/if}
+  <LazyMount load={loadCrashReportDialog} name="The crash report dialog" />
   <NativeNotificationBridge />
   <SessionNotificationBridge />
   <MaviBridge />
@@ -2147,13 +2143,7 @@
       <LazyMount load={loadBranchCleanupModal} name="Branch cleanup" props={{ isOpen: isBranchCleanupOpen, onClose: () => (isBranchCleanupOpen = false) }} />
     {/if}
     <LeaderHud />
-    <Tooltip />
   </svelte:boundary>
-  <div data-waylode-protected="true" class="contents">
-    <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("prompt", error)}>
-      <PromptModal />
-    </svelte:boundary>
-  </div>
   <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("diagnostics", error)}>
     {#if diagnosticsMounted}
       <LazyMount load={loadDiagnosticsModal} name="Diagnostics" props={{ isOpen: isDiagnosticsOpen, onClose: () => (isDiagnosticsOpen = false), onReportIssue: () => openHelpPage("issues/new/choose") }} />
@@ -2163,4 +2153,15 @@
   {:else}
     <LazyView load={loadPopoutShell} name="Detached Window" />
   {/if}
+
+  <!-- Shared overlay host layer: mounted once for both main and popout windows. -->
+  <ToastContainer />
+  <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("tooltip", error)}>
+    <Tooltip />
+  </svelte:boundary>
+  <div data-waylode-protected="true" class="contents">
+    <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("prompt", error)}>
+      <PromptModal />
+    </svelte:boundary>
+  </div>
 </div>

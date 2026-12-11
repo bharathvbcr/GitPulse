@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick } from "svelte";
+  import { onMount, tick } from "svelte";
   import { fade, scale } from "svelte/transition";
   import { backdropFade, backdropFadeOut, cardScale } from "../ui/transitions";
   import { trapFocus } from "../ui/focusTrap";
@@ -10,12 +10,15 @@
     completePrompt,
     promptError,
     promptState,
+    registerPromptHost,
   } from "../stores/modalStore";
 
   let inputEl: HTMLInputElement | undefined = $state();
   let confirmEl: HTMLButtonElement | undefined = $state();
   let value = $state("");
   let previousFocus: Element | null = null;
+
+  onMount(() => registerPromptHost());
 
   let pending = $derived($promptState);
   let options = $derived(pending?.options ?? null);
@@ -29,7 +32,9 @@
   $effect(() => {
     const current = pending;
     if (!current) {
-      if (previousFocus instanceof HTMLElement) previousFocus.focus();
+      if (previousFocus instanceof HTMLElement && previousFocus.isConnected) {
+        previousFocus.focus();
+      }
       previousFocus = null;
       return;
     }

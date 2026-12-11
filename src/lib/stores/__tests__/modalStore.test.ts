@@ -1,13 +1,17 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  askChoice,
   askConfirm,
   askText,
   cancelPrompt,
   completePrompt,
+  getPromptHostCount,
   isPromptOpen,
   promptError,
   promptState,
+  registerPromptHost,
 } from "../modalStore";
+import { diagnostics } from "../../diagnostics/diagnostics";
 import { get } from "svelte/store";
 
 describe("modalStore prompts", () => {
@@ -87,5 +91,75 @@ describe("modalStore prompts", () => {
     completePrompt(true);
     await pending;
     expect(isPromptOpen()).toBe(false);
+  });
+});
+
+describe("modalStore prompt host guard", () => {
+  afterEach(() => {
+    cancelPrompt();
+    vi.unstubAllGlobals();
+    diagnostics.clear();
+  });
+
+  it("resolves askConfirm, askText, and askChoice immediately as cancelled when no host is mounted in a browser document", async () => {
+    vi.stubGlobal("document", {});
+    diagnostics.clear();
+    expect(getPromptHostCount()).toBe(0);
+
+    await expect(askConfirm({ title: "Paste 5 lines?" })).resolves.toBe(false);
+    await expect(askText({ title: "Save split layout" })).resolves.toBeNull();
+    await expect(
+      askChoice({ title: "Stop running sessions?", alternateLabel: "Stop" }),
+    ).resolves.toBeNull();
+    expect(get(promptState)).toBeNull();
+
+    const entries = get(diagnostics);
+    expect(entries.some((e) => e.source === "modal" && e.severity === "warning")).toBe(true);
+  });
+
+  it("allows prompts while a host is registered and cancels an open prompt if the last host unmounts", async () => {
+    vi.stubGlobal("document", {});
+    diagnostics.clear();
+
+    const unregister = registerPromptHost();
+    expect(getPromptHostCount()).toBe(1);
+
+    const pending = askConfirm({ title: "Close running terminal?" });
+    expect(isPromptOpen()).toBe(true);
+
+    // Simulates PromptModal unmounting inside its error boundary while a prompt is active.
+    unregister();
+    expect(getPromptHostCount()).toBe(0);
+    await expect(pending).resolves.toBe(false);
+    expect(isPromptOpen()).toBe(false);
+
+    const entries = get(diagnostics);
+    expect(
+      entries.some(
+        (e) =>
+          e.source === "modal" &&
+          e.severity === "warning" &&
+          e.message.includes("Close running terminal?"),
+      ),
+    ).toBe(true);
+  });
+
+  it("treats double-unregister as idempotent without underflowing other hosts", async () => {
+    vi.stubGlobal("document", {});
+    const unregisterFirst = registerPromptHost();
+    const unregisterSecond = registerPromptHost();
+    expect(getPromptHostCount()).toBe(2);
+
+    unregisterFirst();
+    unregisterFirst();
+    expect(getPromptHostCount()).toBe(1);
+
+    const pending = askText({ title: "Layout name" });
+    expect(isPromptOpen()).toBe(true);
+    completePrompt("dev-split");
+    await expect(pending).resolves.toBe("dev-split");
+
+    unregisterSecond();
+    expect(getPromptHostCount()).toBe(0);
   });
 });
