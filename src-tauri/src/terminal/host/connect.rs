@@ -23,9 +23,7 @@
 //! - **Clean EOF teardown:** half-closes the socket write side on stdin EOF so
 //!   in-flight replies flush cleanly before exit.
 
-use super::proto::{
-    self, CapabilityFlags, ClientRole, Envelope, HostFrame, Request, PROTOCOL,
-};
+use super::proto::{self, CapabilityFlags, ClientRole, Envelope, HostFrame, Request, PROTOCOL};
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
@@ -33,9 +31,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-pub use waylode_ptyd_proto::{
-    WireFormat, MAX_MOTD_SKIP_BYTES, MAX_MOTD_SKIP_LINES,
-};
+pub use waylode_ptyd_proto::{WireFormat, MAX_MOTD_SKIP_BYTES, MAX_MOTD_SKIP_LINES};
 
 /// Configuration for `waylode-ptyd connect`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,7 +94,7 @@ pub fn skip_motd_and_read_first(
 #[derive(Debug, PartialEq, Eq)]
 pub enum ConfinementDecision {
     /// Forward the (possibly capability-confined) envelope to the local `waylode-ptyd` daemon.
-    Forward(Envelope),
+    Forward(Box<Envelope>),
     /// Reject locally and reply directly to the stdio peer with an error frame.
     RejectLocally { id: u64, error: String },
 }
@@ -127,11 +123,11 @@ pub fn confine_request(
 ) -> ConfinementDecision {
     let effective = bridge_caps.clamp_for_role(bridge_role);
     if bridge_role == ClientRole::Controller && effective.has_full_control() {
-        return ConfinementDecision::Forward(envelope);
+        return ConfinementDecision::Forward(Box::new(envelope));
     }
     let id = envelope.id;
     match envelope.request {
-        Request::Hello { protocol, build } => ConfinementDecision::Forward(Envelope {
+        Request::Hello { protocol, build } => ConfinementDecision::Forward(Box::new(Envelope {
             id,
             request: Request::HelloPeer {
                 protocol,
@@ -141,7 +137,7 @@ pub fn confine_request(
                 role: bridge_role,
                 capabilities: Some(effective),
             },
-        }),
+        })),
         Request::HelloPeer {
             protocol,
             min_protocol,
@@ -150,10 +146,11 @@ pub fn confine_request(
             role: _,
             capabilities,
         } => {
-            let requested =
-                capabilities.unwrap_or_else(|| CapabilityFlags::for_role(bridge_role));
-            let confined_caps = requested.intersection(effective).clamp_for_role(bridge_role);
-            ConfinementDecision::Forward(Envelope {
+            let requested = capabilities.unwrap_or_else(|| CapabilityFlags::for_role(bridge_role));
+            let confined_caps = requested
+                .intersection(effective)
+                .clamp_for_role(bridge_role);
+            ConfinementDecision::Forward(Box::new(Envelope {
                 id,
                 request: Request::HelloPeer {
                     protocol,
@@ -163,18 +160,18 @@ pub fn confine_request(
                     role: bridge_role,
                     capabilities: Some(confined_caps),
                 },
-            })
+            }))
         }
         Request::SetRole {
             role: ClientRole::Controller,
         } => {
             if effective.can_fit_to_phone_resize() {
-                ConfinementDecision::Forward(Envelope {
+                ConfinementDecision::Forward(Box::new(Envelope {
                     id,
                     request: Request::SetRole {
                         role: ClientRole::Controller,
                     },
-                })
+                }))
             } else {
                 ConfinementDecision::RejectLocally {
                     id,
@@ -184,7 +181,7 @@ pub fn confine_request(
         }
         Request::Resize { .. } => {
             if effective.can_fit_to_phone_resize() {
-                ConfinementDecision::Forward(envelope)
+                ConfinementDecision::Forward(Box::new(envelope))
             } else {
                 ConfinementDecision::RejectLocally {
                     id,
@@ -194,7 +191,7 @@ pub fn confine_request(
         }
         Request::Write { .. } => {
             if effective.can_write_input() {
-                ConfinementDecision::Forward(envelope)
+                ConfinementDecision::Forward(Box::new(envelope))
             } else {
                 ConfinementDecision::RejectLocally {
                     id,
@@ -212,7 +209,7 @@ pub fn confine_request(
             id,
             error: "bridge capabilities do not allow full_control lifecycle operations".into(),
         },
-        other => ConfinementDecision::Forward(Envelope { id, request: other }),
+        other => ConfinementDecision::Forward(Box::new(Envelope { id, request: other })),
     }
 }
 
@@ -524,7 +521,7 @@ mod tests {
         };
         assert_eq!(
             confine_request(ClientRole::Observer, CapabilityFlags::READ_ONLY, hello),
-            ConfinementDecision::Forward(Envelope {
+            ConfinementDecision::Forward(Box::new(Envelope {
                 id: 1,
                 request: Request::HelloPeer {
                     protocol: PROTOCOL,
@@ -534,7 +531,7 @@ mod tests {
                     role: ClientRole::Observer,
                     capabilities: Some(CapabilityFlags::READ_ONLY),
                 },
-            })
+            }))
         );
 
         let escalate = Envelope {
@@ -544,7 +541,11 @@ mod tests {
             },
         };
         assert!(matches!(
-            confine_request(ClientRole::Observer, CapabilityFlags::READ_ONLY, escalate.clone()),
+            confine_request(
+                ClientRole::Observer,
+                CapabilityFlags::READ_ONLY,
+                escalate.clone()
+            ),
             ConfinementDecision::RejectLocally { id: 2, .. }
         ));
 
@@ -557,7 +558,11 @@ mod tests {
             },
         };
         assert!(matches!(
-            confine_request(ClientRole::Observer, CapabilityFlags::READ_ONLY, resize.clone()),
+            confine_request(
+                ClientRole::Observer,
+                CapabilityFlags::READ_ONLY,
+                resize.clone()
+            ),
             ConfinementDecision::RejectLocally { id: 3, .. }
         ));
 
@@ -569,7 +574,11 @@ mod tests {
             },
         };
         assert!(matches!(
-            confine_request(ClientRole::Observer, CapabilityFlags::READ_ONLY, write_req.clone()),
+            confine_request(
+                ClientRole::Observer,
+                CapabilityFlags::READ_ONLY,
+                write_req.clone()
+            ),
             ConfinementDecision::RejectLocally { id: 4, .. }
         ));
 
@@ -581,7 +590,7 @@ mod tests {
                 CapabilityFlags::MOBILE_INTERACTIVE,
                 write_req.clone()
             ),
-            ConfinementDecision::Forward(write_req.clone())
+            ConfinementDecision::Forward(Box::new(write_req.clone()))
         );
         assert_eq!(
             confine_request(
@@ -589,12 +598,12 @@ mod tests {
                 CapabilityFlags::MOBILE_INTERACTIVE,
                 escalate
             ),
-            ConfinementDecision::Forward(Envelope {
+            ConfinementDecision::Forward(Box::new(Envelope {
                 id: 2,
                 request: Request::SetRole {
                     role: ClientRole::Controller,
                 },
-            })
+            }))
         );
         assert_eq!(
             confine_request(
@@ -602,7 +611,7 @@ mod tests {
                 CapabilityFlags::MOBILE_INTERACTIVE,
                 resize.clone()
             ),
-            ConfinementDecision::Forward(resize)
+            ConfinementDecision::Forward(Box::new(resize))
         );
         assert!(matches!(
             confine_request(
@@ -625,7 +634,7 @@ mod tests {
                 CapabilityFlags::CONTROLLER_ALL,
                 write_req.clone()
             ),
-            ConfinementDecision::Forward(write_req)
+            ConfinementDecision::Forward(Box::new(write_req))
         );
     }
 

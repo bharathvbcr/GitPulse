@@ -236,6 +236,8 @@ impl PtydClient {
     }
 
     /// Connects to a remote `waylode-ptyd` daemon over `ssh -T <host> waylode-ptyd connect ...`.
+    // Standalone client crate has no dependency on `waylode_lib::procguard`.
+    #[allow(clippy::disallowed_methods)]
     pub fn connect_ssh(target: &SshTarget, opts: &ConnectOptions) -> Result<Self, ClientError> {
         let remote_cmd = proto::exec_probe_command_for_capabilities(
             opts.role,

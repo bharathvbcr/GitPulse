@@ -104,18 +104,18 @@ fn parse_connect(argv: &[String]) -> Parsed {
                 }
                 None => return Parsed::Error("--role needs 'controller' or 'observer'".into()),
             },
-            "--capabilities" => match args.next() {
-                Some(raw) => match waylode_ptyd_proto::CapabilityFlags::parse_csv(raw) {
-                    Ok(caps) => capabilities = Some(caps),
-                    Err(err) => return Parsed::Error(format!("--capabilities: {err}")),
-                },
-                None => {
-                    return Parsed::Error(
+            "--capabilities" => {
+                match args.next() {
+                    Some(raw) => match waylode_ptyd_proto::CapabilityFlags::parse_csv(raw) {
+                        Ok(caps) => capabilities = Some(caps),
+                        Err(err) => return Parsed::Error(format!("--capabilities: {err}")),
+                    },
+                    None => return Parsed::Error(
                         "--capabilities needs a comma-separated list (e.g. read_only,write_input)"
                             .into(),
-                    )
+                    ),
                 }
-            },
+            }
             "--format" => match args.next().map(|s| s.to_ascii_lowercase()).as_deref() {
                 Some("auto") => format = ConnectFormat::Auto,
                 Some("framed") => format = ConnectFormat::Framed,

@@ -5,6 +5,7 @@
 //! built yet (e.g. standalone crate test runs), the tests return early.
 
 #![cfg(unix)]
+#![allow(clippy::disallowed_methods)]
 
 use serde_json::{json, Value};
 use std::io::{BufReader, Read};
@@ -26,7 +27,7 @@ fn find_ptyd_bin() -> Option<PathBuf> {
         }
     }
     let candidate =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../src-tauri/target/debug/waylode-ptyd");
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/waylode-ptyd");
     if candidate.is_file() {
         return Some(candidate);
     }

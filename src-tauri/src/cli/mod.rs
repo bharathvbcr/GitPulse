@@ -469,7 +469,12 @@ pub fn execute(cmd: CliCommand) -> i32 {
             ssh,
             dir,
             read_only,
-        } => terminal::run_attach(session.as_deref(), ssh.as_deref(), dir.as_deref(), read_only),
+        } => terminal::run_attach(
+            session.as_deref(),
+            ssh.as_deref(),
+            dir.as_deref(),
+            read_only,
+        ),
         CliCommand::Sessions { ssh, dir, json } => {
             terminal::run_sessions(ssh.as_deref(), dir.as_deref(), json)
         }

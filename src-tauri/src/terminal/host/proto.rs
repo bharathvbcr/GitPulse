@@ -559,12 +559,7 @@ mod tests {
         .unwrap();
         assert!(wire_none["request"].get("isolation").is_none());
         let back_none: Envelope = serde_json::from_value(wire_none).unwrap();
-        assert_eq!(
-            back_none.request,
-            Request::Spawn {
-                request: req_none
-            }
-        );
+        assert_eq!(back_none.request, Request::Spawn { request: req_none });
 
         let req_iso = SpawnRequest {
             session_id: "term-1-b".into(),
@@ -607,11 +602,6 @@ mod tests {
         })
         .unwrap();
         let back_iso: Envelope = serde_json::from_str(&wire_iso).unwrap();
-        assert_eq!(
-            back_iso.request,
-            Request::Spawn {
-                request: req_iso
-            }
-        );
+        assert_eq!(back_iso.request, Request::Spawn { request: req_iso });
     }
 }
