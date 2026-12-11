@@ -1891,3 +1891,57 @@ fn approval_state_write_does_not_follow_a_planted_temp_symlink_and_is_private() 
     assert_eq!(mode(dir.path()), 0o700);
     assert!(!tmp.exists(), "the temp name is gone after the rename");
 }
+
+#[test]
+fn waylode_defaults_migrated_with_legacy_cloud_url_backwards_compat() {
+    use super::config::{
+        DEFAULT_KEYCHAIN_ACCESS_GROUP, LEGACY_CLOUD_RELAY_URL, LEGACY_KEYCHAIN_ACCESS_GROUP,
+    };
+    use super::revocations::{LEGACY_TRUST_ANCHOR_SERVICE, TRUST_ANCHOR_SERVICE};
+
+    assert_eq!(DEFAULT_CLOUD_RELAY_URL, "wss://relay.waylode.dev");
+    assert_eq!(LEGACY_CLOUD_RELAY_URL, "wss://relay.gitpulse.dev");
+    assert_eq!(DEFAULT_KEYCHAIN_ACCESS_GROUP, "dev.vbcr.waylode.shared");
+    assert_eq!(LEGACY_KEYCHAIN_ACCESS_GROUP, "com.gitpulse.desktop.shared");
+    assert_eq!(TRUST_ANCHOR_SERVICE, "dev.vbcr.waylode.remote-trust");
+    assert_eq!(
+        LEGACY_TRUST_ANCHOR_SERVICE,
+        "com.gitpulse.desktop.remote-trust"
+    );
+
+    let now = now_secs();
+    let default_pro = RemoteControlConfig {
+        tier: Tier::Pro,
+        remote_control_enabled: true,
+        relay_url: None,
+        ..Default::default()
+    };
+    let eff_default = evaluate_relay_gate(&default_pro, None, now)
+        .expect("default pro config resolves to wss://relay.waylode.dev");
+    assert_eq!(eff_default.relay_url, DEFAULT_CLOUD_RELAY_URL);
+    assert_eq!(
+        eff_default.keychain_access_group,
+        DEFAULT_KEYCHAIN_ACCESS_GROUP
+    );
+
+    let legacy_pro = RemoteControlConfig {
+        tier: Tier::Pro,
+        remote_control_enabled: true,
+        relay_url: Some(LEGACY_CLOUD_RELAY_URL.into()),
+        ..Default::default()
+    };
+    let eff_legacy = evaluate_relay_gate(&legacy_pro, None, now)
+        .expect("legacy wss://relay.gitpulse.dev remains accepted on pro tier");
+    assert_eq!(eff_legacy.relay_url, LEGACY_CLOUD_RELAY_URL);
+
+    let legacy_enterprise = RemoteControlConfig {
+        tier: Tier::Enterprise,
+        remote_control_enabled: true,
+        relay_url: Some(format!("{LEGACY_CLOUD_RELAY_URL}/")),
+        ..Default::default()
+    };
+    let eff_ent = evaluate_relay_gate(&legacy_enterprise, None, now).expect(
+        "legacy cloud relay URL with trailing slash accepted on enterprise without BYOC bundle",
+    );
+    assert_eq!(eff_ent.relay_url, format!("{LEGACY_CLOUD_RELAY_URL}/"));
+}

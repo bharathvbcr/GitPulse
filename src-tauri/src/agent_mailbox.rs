@@ -395,6 +395,17 @@ pub(crate) enum EnvelopeProvenance {
         #[serde(default)]
         bus_seq: u64,
     },
+    /// Message bridged from an E2EE Team Space channel; treated strictly as
+    /// untrusted peer-human input (never `HumanConfirmed`).
+    UntrustedSpacePeer {
+        space_id: String,
+        channel_id: String,
+        seq: u64,
+        sender_account: String,
+        sender_device_id: String,
+        #[serde(default)]
+        repo_root: String,
+    },
 }
 
 impl EnvelopeProvenance {
@@ -413,7 +424,9 @@ impl EnvelopeProvenance {
                 max_hops,
                 ..
             } => *allow_auto_wake && hop < max_hops,
-            Self::SystemSteward { .. } => false,
+            // A Team Space message is untrusted peer-human input: it is shown to a
+            // running turn and is never a reason to start one.
+            Self::SystemSteward { .. } | Self::UntrustedSpacePeer { .. } => false,
         }
     }
 }
@@ -1454,7 +1467,9 @@ impl Mailbox {
         let mut peer_pending = 0usize;
         let counts_as_peer = matches!(
             provenance,
-            EnvelopeProvenance::PeerAgent { .. } | EnvelopeProvenance::TeammatePeerAgent { .. }
+            EnvelopeProvenance::PeerAgent { .. }
+                | EnvelopeProvenance::TeammatePeerAgent { .. }
+                | EnvelopeProvenance::UntrustedSpacePeer { .. }
         ) && !overflow_notice;
         let steward_repo = match &provenance {
             EnvelopeProvenance::SystemSteward { repo_root, .. } => Some(repo_root.as_str()),
@@ -1487,7 +1502,8 @@ impl Mailbox {
                     if matches!(
                         self.read_provenance(&key, id),
                         Ok(ref held @ (EnvelopeProvenance::PeerAgent { .. }
-                            | EnvelopeProvenance::TeammatePeerAgent { .. }))
+                            | EnvelopeProvenance::TeammatePeerAgent { .. }
+                            | EnvelopeProvenance::UntrustedSpacePeer { .. }))
                             if !is_overflow_notice(id, held)
                     ) {
                         peer_pending += 1;
