@@ -314,6 +314,7 @@
   import { isTauri } from "../platform";
   import { hostPlatform } from "../stores/platformStore";
   import { invoke } from "../ipc/invoke";
+  import type { SigninHandoffEvent, SigninHandoffStatus } from "../runners/client";
   import { Terminal as XTerm } from "@xterm/xterm";
   import { SearchAddon } from "@xterm/addon-search";
   import { SerializeAddon } from "@xterm/addon-serialize";
@@ -712,7 +713,7 @@
   let container = $state<HTMLDivElement | null>(null);
   let warning = $state<string | null>(null);
   interface RunnerSigninBanner {
-    status: "waiting" | "delivered" | "failed" | "cancelled";
+    status: SigninHandoffStatus;
     message: string;
     diagnostic: string | null;
     recoveryHint: string | null;
@@ -3269,15 +3270,7 @@
     let unlistenPeerInbox: (() => void) | null = null;
     let unlistenRunnerSignin: (() => void) | null = null;
     if (isTauri()) {
-      void listen<{
-        session_id?: string;
-        terminal_id?: string;
-        status?: "waiting" | "delivered" | "failed" | "cancelled";
-        message?: string | null;
-        code?: string | null;
-        diagnostic?: string | null;
-        recovery_hint?: string | null;
-      }>("runner-signin-status", (event) => {
+      void listen<SigninHandoffEvent>("runner-signin-status", (event) => {
         if (disposed) return;
         const payload = event.payload;
         if (!payload || !payload.status) return;

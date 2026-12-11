@@ -6,7 +6,19 @@ import { ptyBus } from "../terminal/ptyBus.tauri";
 export type Origin = "user" | "provisioned";
 /** Mirrors `SessionState` in src-tauri/src/runner/types.rs (same name, so enum-variant-contract compares them). */
 export type SessionState = "starting" | "active" | "stop_pending" | "ended";
+/** Mirrors `SigninHandoffStatus` in src-tauri/src/runner/service.rs (same name, so enum-variant-contract compares them). */
+export type SigninHandoffStatus = "waiting" | "delivered" | "cancelled" | "failed";
 export type CheckStatus = "pass" | "fail" | "not_run";
+
+/** Mirrors `SigninHandoffEvent` in src-tauri/src/runner/service.rs. */
+export interface SigninHandoffEvent {
+  session_id: string;
+  terminal_id: string;
+  status: SigninHandoffStatus;
+  message?: string | null;
+  diagnostic?: string | null;
+  recovery_hint?: string | null;
+}
 
 export const RUNNER_LAUNCHERS = ["claude", "codex"] as const;
 export type RunnerLauncher = (typeof RUNNER_LAUNCHERS)[number];
