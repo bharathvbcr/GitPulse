@@ -777,6 +777,18 @@ pub async fn cmd_mavi_interrupt(
     off_thread(move || Ok(state.get(&id)?.interrupt()?)).await
 }
 
+/// Clears a watchdog halt (and optionally raises `max_budget_usd`) so the
+/// thread can resume accepting turns.
+#[tauri::command(async)]
+pub async fn cmd_mavi_acknowledge_halt(
+    state: tauri::State<'_, MaviState>,
+    id: String,
+    new_budget_usd: Option<f64>,
+) -> Result<MaviSummary, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || Ok(state.get(&id)?.acknowledge_halt(new_budget_usd)?)).await
+}
+
 /// Changes a running thread's permission mode live over the control stream.
 #[tauri::command(async)]
 pub async fn cmd_mavi_set_mode(

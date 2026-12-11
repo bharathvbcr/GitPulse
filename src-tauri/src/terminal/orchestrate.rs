@@ -10549,7 +10549,7 @@ pub(crate) mod tests {
             .expect_err("close-and-respawn past sliding window must fail closed");
         assert!(
             rate_err.contains("rate limit"),
-            "expected rate limit refusal, got: {rate_err}"
+            "expected rate limit refusal"
         );
 
         // Even if the sliding window is cleared, reaching MAX_LIFETIME_CHILDREN_PER_OWNER fails closed.
@@ -10563,7 +10563,7 @@ pub(crate) mod tests {
             .expect_err("spawning past lifetime cap must fail closed");
         assert!(
             lifetime_err.contains("lifetime child spawn limit"),
-            "expected lifetime cap refusal, got: {lifetime_err}"
+            "expected lifetime cap refusal"
         );
     }
 }
