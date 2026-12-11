@@ -91,6 +91,7 @@ pub mod runner;
 pub(crate) mod secitem;
 pub mod secrets;
 pub mod singleflight;
+pub mod snapshot;
 pub mod stack;
 pub mod storage;
 pub mod supervisor;
@@ -1108,6 +1109,13 @@ pub fn run() {
             cmd_runner_stop,
             cmd_runner_bring_back,
             cmd_runner_cleanup,
+            cmd_snapshot_pick_bundle,
+            cmd_snapshot_export,
+            cmd_snapshot_import,
+            cmd_snapshot_list,
+            cmd_snapshot_review,
+            cmd_snapshot_accept,
+            cmd_snapshot_reject,
             cmd_provision_status,
             cmd_provision_budget_set,
             cmd_provision_create,

@@ -19,6 +19,8 @@
   import CommitReconciler from "./CommitReconciler.svelte";
   import DiffViewer from "./DiffViewer.svelte";
   import LazyView, { type ViewLoader } from "./LazyView.svelte";
+  import { loadSnapshotQuarantinePanel } from "./lazyLoaders";
+  import { snapshotReviewStore } from "../snapshot/reviewStore";
   import SettingSegment from "./SettingSegment.svelte";
   import { suspectsQuery } from "../codeintel/suspectsQuery";
   // The lists Graph can draw above the commit details. "HEAD moves" is the
@@ -56,6 +58,10 @@
   const section = $derived(activeSectionFor("history", $repoStore.viewSections));
   const list = $derived($repoStore.historyList);
   const asksSuspects = $derived(section === "graph" && list === "suspects");
+  const quarantineOpen = $derived(
+    $snapshotReviewStore.open &&
+      (!$snapshotReviewStore.repoPath || $snapshotReviewStore.repoPath === $currentRepoPath),
+  );
 
   // The suspects answer belongs to one repository; a switch drops it before
   // any list or chip can draw it under another repository's name.
@@ -118,7 +124,11 @@
          and replay the entrance fade on every switch, and CommitTable would
          re-hydrate its virtual window from scratch. -->
     {#if section === "diff"}
-      <DiffViewer />
+      {#if quarantineOpen}
+        <LazyView load={loadSnapshotQuarantinePanel} name="Snapshot quarantine review" />
+      {:else}
+        <DiffViewer />
+      {/if}
     {:else}
       <div class="flex-1 flex flex-col min-h-0">
         <!-- What this graph is NOT drawing, above the graph it is about.
