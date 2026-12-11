@@ -61,7 +61,7 @@
   });
 
   $effect(() => {
-    if (disabled && open) open = false;
+    if (disabled) open = false;
   });
 
   function toggle() {
