@@ -43,7 +43,7 @@ const MAX_BATCH: usize = 256;
 /// never kept (see `wire::Prepared`), so this holds hundreds of turns of
 /// finished blocks. Live sessions scale `ring_max_bytes` from
 /// `sysload::profile::ResourceBudgets`.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) const RING_MAX_BYTES: usize = 24 * 1024 * 1024;
 const RING_MAX_ENTRIES: usize = 20_000;
 /// Upper bound on ended-session replay ring bytes after compaction on `Msg::Exit`.
@@ -323,7 +323,7 @@ impl Session {
 
     /// Starts `command` with an optional bounded auto-reconnect policy for
     /// transient SSH transport disconnects.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_with_reconnect(
         id: String,
@@ -908,7 +908,7 @@ impl Session {
         before.saturating_sub(core.ring_bytes)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn ring_bytes(&self) -> usize {
         self.core
             .lock()
