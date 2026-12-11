@@ -48,7 +48,7 @@
   import { scrollEdgeFade } from "../../ui/scrollEdgeFade";
   import { VIEW_REGISTRY } from "../../views/viewRegistry";
   import { featureStore } from "../../features/featureStore";
-  import { enabledSectionIds, enabledViews } from "../../features/clamp";
+  import { elementHidden, enabledSectionIds, enabledViews, surfaceDisabled } from "../../features/clamp";
   import type { ViewTab } from "../../repos/persist";
   import { isImeComposition } from "../../keyboard/imeGuard";
   import type {
@@ -150,13 +150,24 @@
       (!manviReady && ($toolStatus?.manvi?.install_ready ?? true)),
   );
 
+  const fleetOff = $derived(surfaceDisabled("fleet", $featureStore.disabled));
+  const agentsOff = $derived(surfaceDisabled("agents", $featureStore.disabled));
+  const tasksOff = $derived(surfaceDisabled("tasks", $featureStore.disabled));
+  const terminalHidden = $derived(elementHidden("terminal", $featureStore.disabled));
+
   const step = $derived(TOUR_STEPS[$tour.step] ?? "welcome");
   const chapter = $derived(TOUR_CHAPTERS[step]);
   const live = $derived(step !== "welcome" && step !== "ready");
   const selector = $derived.by(() => {
     if (step === "views" && !repositoryVisible) return "[data-tour='unavailable']";
-    if (step === "workspace") return agentsOpen && !fleetOpen ? "[data-tour='agents']" : "[data-tour='fleet']";
-    if (step === "agents-setup") return "[data-tour='agents']";
+    if (step === "workspace") {
+      if (agentsOpen && !fleetOpen && !agentsOff) return "[data-tour='agents']";
+      if (!fleetOff) return "[data-tour='fleet']";
+      if (!agentsOff) return "[data-tour='agents']";
+      return "[data-tour='unavailable']";
+    }
+    if (step === "tasks") return tasksOff ? "[data-tour='unavailable']" : "[data-tour='tasks']";
+    if (step === "agents-setup") return agentsOff ? "[data-tour='unavailable']" : "[data-tour='agents']";
     if (step === "permissions") return "[data-tour='settings']";
     if (step === "tips") return "[data-tour='palette']";
     return `[data-tour='${step}']`;
@@ -189,7 +200,14 @@
     const on = new Set(enabledSectionIds(activeView, $featureStore.disabled));
     return (activeViewMeta.sections ?? []).filter((section) => on.has(section.id));
   });
-  const surfaces = $derived(workspaceSurfaces($hostPlatform.os));
+  const surfaces = $derived(
+    workspaceSurfaces($hostPlatform.os).filter((surface) => {
+      if (surface.id === "fleet") return !fleetOff;
+      if (surface.id === "agents") return !agentsOff;
+      if (surface.id === "dock") return !terminalHidden;
+      return true;
+    }),
+  );
   const privacyCards = $derived(privacyLayers($hostPlatform.os));
   const tipCards = $derived(powerTips($hostPlatform.os));
   const notifEntry = $derived(
@@ -567,13 +585,13 @@
             {/each}
           </div>
           <div class="flex flex-wrap gap-2">
-            {#if onFleet}
+            {#if onFleet && !fleetOff}
               <button type="button" class="gp-btn" onclick={onFleet}>Open Fleet</button>
             {/if}
-            {#if onAgents}
+            {#if onAgents && !agentsOff}
               <button type="button" class="gp-btn" onclick={onAgents}>Open Agents</button>
             {/if}
-            {#if onToggleTerminal}
+            {#if onToggleTerminal && !terminalHidden}
               <button
                 type="button"
                 class="gp-btn"
@@ -594,7 +612,7 @@
                   ? "Fleet is open."
                   : "Terminal Dock is open."}
             </p>
-          {:else if !repositoryPath && onToggleTerminal}
+          {:else if !repositoryPath && onToggleTerminal && !terminalHidden}
             <p class="text-xs">Terminal Dock attaches to an open repository; Fleet and Agents work anytime.</p>
           {/if}
         {:else if step === "tasks"}
@@ -612,7 +630,9 @@
             </div>
           </div>
           <div class="flex flex-wrap gap-2">
-            <button type="button" class="gp-btn" onclick={onTasks}>Open Tasks</button>
+            {#if !tasksOff}
+              <button type="button" class="gp-btn" onclick={onTasks}>Open Tasks</button>
+            {/if}
             <button type="button" class="gp-btn" onclick={onTools}>Set up optional tools</button>
           </div>
           {#if tasksOpen}

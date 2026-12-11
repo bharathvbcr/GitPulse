@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { get, writable } from "svelte/store";
 
 const live = vi.hoisted(() => ({ disabled: [] as string[] }));
 vi.mock("./featureStore", async (importOriginal) => ({
@@ -10,10 +11,13 @@ import {
   DISABLED_REASON,
   HIDDEN_REASON,
   applyFeatureClamp,
+  applyInterfaceFeatureClamp,
+  clampGlobalSurface,
   clampSession,
   clampView,
   elementHidden,
   enabledSectionIds,
+  fallbackSurfaceStop,
   featureReason,
   featureReasonForItem,
   reconcileDisabled,
@@ -21,10 +25,12 @@ import {
   viewDisabled,
   withFeatureState,
 } from "./clamp";
-import { buildMenuState } from "../desktop/menuState";
+import { buildMenuState, canDispatchMenuEvent } from "../desktop/menuState";
 import { emptyProjected } from "../repos/projection";
-import type { InterfacePrefs } from "../stores/interfaceStore";
+import { createInterfaceStore, type InterfacePrefs } from "../stores/interfaceStore";
 import { buildCommands } from "../palette/catalog";
+import { isShortcutCategoryEnabled } from "../components/ShortcutsModal.svelte";
+import { requestTaskOpen, taskOpenRequest } from "../workbench/taskOpen";
 import { VIEW_NAV } from "../views/viewNav";
 import { sectionForChord, sectionShortcutRows, viewShortcutRows } from "../views/viewShortcuts";
 import { visibleViewNav } from "../views/viewVisibility";
@@ -263,6 +269,128 @@ describe("hide ids only hide, and say so", () => {
         expect(viewDisabled(view.id, hidden)).toBe(false);
       }
       expect(surfaceDisabled("agents", hidden)).toBe(false);
+    }
+  });
+});
+
+describe("global surface clamping and central door gates", () => {
+  it("clampGlobalSurface and applyInterfaceFeatureClamp are pure and preserve identity when unchanged", () => {
+    expect(clampGlobalSurface("repository", ["surface:fleet", "surface:tasks", "surface:agents"])).toBe("repository");
+    expect(clampGlobalSurface("fleet", ["surface:fleet"])).toBe("repository");
+    expect(clampGlobalSurface("tasks", ["surface:tasks"])).toBe("repository");
+    expect(clampGlobalSurface("agents", ["surface:agents"])).toBe("repository");
+    expect(clampGlobalSurface("fleet", ["surface:agents"])).toBe("fleet");
+
+    const raw = Object.freeze({ globalSurface: "fleet" as const, density: "comfortable" });
+    expect(applyInterfaceFeatureClamp(raw, [])).toBe(raw);
+    expect(applyInterfaceFeatureClamp(raw, ["surface:agents"])).toBe(raw);
+    const clamped = applyInterfaceFeatureClamp(raw, ["surface:fleet"]);
+    expect(clamped).toEqual({ globalSurface: "repository", density: "comfortable" });
+    expect(raw.globalSurface).toBe("fleet");
+  });
+
+  it("interfaceStore clamps published globalSurface without overwriting localStorage and restores on re-enable", () => {
+    const storeMap = new Map<string, string>();
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    (globalThis as { window?: unknown }).window = {
+      localStorage: {
+        getItem: (key: string) => storeMap.get(key) ?? null,
+        setItem: (key: string, value: string) => { storeMap.set(key, value); },
+        removeItem: (key: string) => { storeMap.delete(key); },
+      },
+    };
+    try {
+      const features = writable<{ disabled: readonly string[] }>({ disabled: [] });
+      const store = createInterfaceStore({ features });
+
+      store.setGlobalSurface("fleet");
+      store.flush();
+      expect(get(store).globalSurface).toBe("fleet");
+      const savedBefore = JSON.parse(storeMap.get("gitpulse_interface_prefs") ?? "{}");
+      expect(savedBefore.globalSurface).toBe("fleet");
+
+      // Disabling surface:fleet clamps subscribers to repository without touching persisted state.
+      features.set({ disabled: ["surface:fleet"] });
+      expect(get(store).globalSurface).toBe("repository");
+
+      // Writes targeting disabled surfaces are ignored.
+      store.setGlobalSurface("fleet");
+      store.setFleetOpen(true);
+      store.toggleFleet();
+      expect(get(store).globalSurface).toBe("repository");
+
+      features.set({ disabled: ["surface:fleet", "surface:tasks", "surface:agents"] });
+      store.setTasksOpen(true);
+      store.setAgentsOpen(true);
+      expect(get(store).globalSurface).toBe("repository");
+
+      store.flush();
+      const savedWhileDisabled = JSON.parse(storeMap.get("gitpulse_interface_prefs") ?? "{}");
+      expect(savedWhileDisabled.globalSurface).toBe("fleet");
+
+      // Re-enabling surface:fleet restores the saved preference automatically.
+      features.set({ disabled: [] });
+      expect(get(store).globalSurface).toBe("fleet");
+    } finally {
+      if (prevWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = prevWindow;
+      }
+    }
+  });
+
+  it("file-reveal-in-explorer is gated by view:code in featureReasonForItem and buildCommands", () => {
+    expect(featureReasonForItem("file-reveal-in-explorer", ["view:code"])).toBe(DISABLED_REASON);
+    expect(featureReasonForItem("file-reveal-in-explorer", [])).toBeUndefined();
+
+    live.disabled = ["view:code"];
+    const item = buildCommands(repoState("work"), () => {}).find((entry) => entry.id === "file-reveal-in-explorer");
+    live.disabled = [];
+    expect(item?.disabledReason).toBe(DISABLED_REASON);
+  });
+
+  it("canDispatchMenuEvent rejects focus-agent when surface:agents is disabled", () => {
+    const repo = repoState("work");
+    const enabledState = buildMenuState(repo, prefs, "system", {}, false, undefined, undefined, 0, 0, undefined, []);
+    const disabledState = buildMenuState(
+      repo, prefs, "system", {}, false, undefined, undefined, 0, 0, undefined, ["surface:agents"],
+    );
+    expect(canDispatchMenuEvent({ id: "focus-agent", path: "term:s-1" }, enabledState, repo)).toBe(true);
+    expect(canDispatchMenuEvent({ id: "focus-agent", path: "term:s-1" }, disabledState, repo)).toBe(false);
+    expect(canDispatchMenuEvent({ id: "focus-agent" }, enabledState, repo)).toBe(false);
+  });
+
+  it("ShortcutsModal omits Diff, Tasks Board, and Fleet categories when their features are disabled", () => {
+    expect(isShortcutCategoryEnabled("Diff", [])).toBe(true);
+    expect(isShortcutCategoryEnabled("Diff", ["section:history:diff"])).toBe(false);
+    expect(isShortcutCategoryEnabled("Diff", ["view:history"])).toBe(false);
+
+    expect(isShortcutCategoryEnabled("Tasks Board", [])).toBe(true);
+    expect(isShortcutCategoryEnabled("Tasks Board", ["surface:tasks"])).toBe(false);
+
+    expect(isShortcutCategoryEnabled("Fleet", [])).toBe(true);
+    expect(isShortcutCategoryEnabled("Fleet", ["surface:fleet"])).toBe(false);
+
+    expect(isShortcutCategoryEnabled("Workspace & Tabs", ["surface:fleet", "surface:tasks", "view:history"])).toBe(true);
+  });
+
+  it("RepoTabBar fallbackStop picks the first enabled and visible surface tab or null", () => {
+    expect(fallbackSurfaceStop([], [])).toBe("fleet");
+    expect(fallbackSurfaceStop(["surface:fleet"], [])).toBe("agents");
+    expect(fallbackSurfaceStop(["surface:fleet", "surface:agents"], [])).toBe("tasks");
+    expect(fallbackSurfaceStop(["surface:fleet"], ["agents"])).toBe("tasks");
+    expect(fallbackSurfaceStop(["surface:fleet", "surface:agents", "surface:tasks"], [])).toBeNull();
+    expect(fallbackSurfaceStop([], ["fleet", "agents", "tasks"])).toBeNull();
+  });
+
+  it("requestTaskOpen rejects without queueing when surface:tasks is disabled", () => {
+    live.disabled = ["surface:tasks"];
+    try {
+      expect(() => requestTaskOpen("task_123")).toThrow(DISABLED_REASON);
+      expect(get(taskOpenRequest)).toBeNull();
+    } finally {
+      live.disabled = [];
     }
   });
 });

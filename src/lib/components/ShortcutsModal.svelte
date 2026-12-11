@@ -1,8 +1,20 @@
+<script module lang="ts">
+  import { sectionDisabled, surfaceDisabled } from "../features/clamp";
+
+  /** Whether a category in the shortcuts cheat sheet is reachable given disabled features. */
+  export function isShortcutCategoryEnabled(title: string, disabled: readonly string[]): boolean {
+    if (title === "Diff") return !sectionDisabled("history", "diff", disabled);
+    if (title === "Tasks Board") return !surfaceDisabled("tasks", disabled);
+    if (title === "Fleet") return !surfaceDisabled("fleet", disabled);
+    return true;
+  }
+</script>
+
 <script lang="ts">
   import { onMount } from "svelte";
   import { sectionShortcutRows, viewShortcutRows } from "../views/viewShortcuts";
   import { featureStore } from "../features/featureStore";
-  import { elementHidden, featureReason, surfaceDisabled } from "../features/clamp";
+  import { elementHidden, featureReason } from "../features/clamp";
   import { resolveKeymap, type KeybindingActionId } from "../keyboard/keymap";
   import {
     findKeybindingConflicts,
@@ -144,53 +156,65 @@
         { keys: ["Enter"], description: "Select highlighted item or run action" },
       ],
     },
-    {
-      title: "Diff",
-      icon: FileDiff,
-      shortcuts: [
-        { keys: ["⌘", "F"], description: "Find in this diff" },
-        { keys: ["F3"], description: "Next match (⇧F3 for previous)" },
-        { keys: ["Esc"], description: "Close the find bar" },
-        { keys: ["Alt", "↑ / ↓"], description: "Previous / next file in this change" },
-        { keys: ["Alt", "PgUp / PgDn"], description: "Previous / next block of changes" },
-        { keys: ["Alt", "H"], description: "Commit history in the file rail, and back to the files" },
-      ],
-    },
-    {
-      title: "Tasks Board",
-      icon: LayoutGrid,
-      shortcuts: [
-        { keys: ["X"], description: "Select or deselect the focused card" },
-        { keys: ["Space"], description: "Toggle card selection when cards are selected (or with ⌘)" },
-        { keys: ["⇧", "↑ / ↓"], description: "Extend selection across visible cards" },
-        { keys: ["⌘", "A"], description: "Select all visible cards" },
-        { keys: ["← / →"], description: "Move focused card to previous / next status column" },
-        { keys: ["Alt", "↑ / ↓"], description: "Nudge focused card priority higher or lower" },
-        { keys: ["E"], description: "Quick-enhance focused card" },
-        { keys: ["O"], description: "Open single selected task" },
-        { keys: ["/"], description: "Focus task search filter" },
-        { keys: ["N"], description: "Create a new task" },
-        { keys: ["A"], description: "Focus quick-add field" },
-        { keys: ["⌘", "⇧", "C"], description: "Copy selected cards for agent" },
-        { keys: ["⌘", "Z"], description: "Undo last card deletion" },
-        { keys: ["Del / Backspace"], description: "Delete selected card(s)" },
-      ],
-    },
-    {
-      title: "Fleet",
-      icon: Layers,
-      shortcuts: [
-        { keys: ["/"], description: "Focus Fleet filter input" },
-        { keys: ["Esc"], description: "Clear Fleet filter or active inspector" },
-        { keys: ["S"], description: "Open Fleet Summary inspector" },
-        { keys: ["P"], description: "Open Fleet Problems inspector" },
-        { keys: ["R"], description: "Rescan all Fleet repositories" },
-        { keys: ["1–9"], description: "Jump to Fleet repository row 1–9" },
-        { keys: ["↑ / ↓"], description: "Navigate Fleet repository rows (Home / End for first / last)" },
-        { keys: ["Enter / Space"], description: "Open selected Fleet repository tab" },
-        { keys: ["Del / Backspace"], description: "Remove selected repository from Fleet" },
-      ],
-    },
+    ...(isShortcutCategoryEnabled("Diff", $featureStore.disabled)
+      ? [
+          {
+            title: "Diff",
+            icon: FileDiff,
+            shortcuts: [
+              { keys: ["⌘", "F"], description: "Find in this diff" },
+              { keys: ["F3"], description: "Next match (⇧F3 for previous)" },
+              { keys: ["Esc"], description: "Close the find bar" },
+              { keys: ["Alt", "↑ / ↓"], description: "Previous / next file in this change" },
+              { keys: ["Alt", "PgUp / PgDn"], description: "Previous / next block of changes" },
+              { keys: ["Alt", "H"], description: "Commit history in the file rail, and back to the files" },
+            ],
+          },
+        ]
+      : []),
+    ...(isShortcutCategoryEnabled("Tasks Board", $featureStore.disabled)
+      ? [
+          {
+            title: "Tasks Board",
+            icon: LayoutGrid,
+            shortcuts: [
+              { keys: ["X"], description: "Select or deselect the focused card" },
+              { keys: ["Space"], description: "Toggle card selection when cards are selected (or with ⌘)" },
+              { keys: ["⇧", "↑ / ↓"], description: "Extend selection across visible cards" },
+              { keys: ["⌘", "A"], description: "Select all visible cards" },
+              { keys: ["← / →"], description: "Move focused card to previous / next status column" },
+              { keys: ["Alt", "↑ / ↓"], description: "Nudge focused card priority higher or lower" },
+              { keys: ["E"], description: "Quick-enhance focused card" },
+              { keys: ["O"], description: "Open single selected task" },
+              { keys: ["/"], description: "Focus task search filter" },
+              { keys: ["N"], description: "Create a new task" },
+              { keys: ["A"], description: "Focus quick-add field" },
+              { keys: ["⌘", "⇧", "C"], description: "Copy selected cards for agent" },
+              { keys: ["⌘", "Z"], description: "Undo last card deletion" },
+              { keys: ["Del / Backspace"], description: "Delete selected card(s)" },
+            ],
+          },
+        ]
+      : []),
+    ...(isShortcutCategoryEnabled("Fleet", $featureStore.disabled)
+      ? [
+          {
+            title: "Fleet",
+            icon: Layers,
+            shortcuts: [
+              { keys: ["/"], description: "Focus Fleet filter input" },
+              { keys: ["Esc"], description: "Clear Fleet filter or active inspector" },
+              { keys: ["S"], description: "Open Fleet Summary inspector" },
+              { keys: ["P"], description: "Open Fleet Problems inspector" },
+              { keys: ["R"], description: "Rescan all Fleet repositories" },
+              { keys: ["1–9"], description: "Jump to Fleet repository row 1–9" },
+              { keys: ["↑ / ↓"], description: "Navigate Fleet repository rows (Home / End for first / last)" },
+              { keys: ["Enter / Space"], description: "Open selected Fleet repository tab" },
+              { keys: ["Del / Backspace"], description: "Remove selected repository from Fleet" },
+            ],
+          },
+        ]
+      : []),
     {
       title: "Palette Modes",
       icon: Layers,

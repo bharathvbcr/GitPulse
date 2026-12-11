@@ -29,7 +29,7 @@
     stashGlance,
   } from "../ui/viewBarGlance";
 
-  let { onOpenAgents }: { onOpenAgents: () => void } = $props();
+  let { onOpenAgents }: { onOpenAgents?: () => void } = $props();
 
   const pathOpts = { caseInsensitive: isCaseInsensitiveFs() };
 
@@ -110,11 +110,11 @@
 <div
   bind:this={strip}
   class="flex h-5 min-w-0 shrink-[1000] flex-wrap items-center gap-x-2 overflow-hidden"
-  class:hidden={!overlap && !pullRequest && !fetched && !stash}
+  class:hidden={!(overlap && onOpenAgents) && !pullRequest && !fetched && !stash}
   data-glance-strip
   data-tauri-drag-region
 >
-  {#if overlap}
+  {#if overlap && onOpenAgents}
     <button
       type="button"
       class="gp-chip shrink-0 cursor-pointer"

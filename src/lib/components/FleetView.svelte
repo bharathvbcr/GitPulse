@@ -48,6 +48,8 @@
 
 <script lang="ts">
   import { untrack } from "svelte";
+  import { featureStore } from "../features/featureStore";
+  import { surfaceDisabled } from "../features/clamp";
   import { recomputeWhileActive } from "../runtime/recomputeWhileActive";
   import GlobalCleaner from "./GlobalCleaner.svelte";
   import LazyView, { type ViewLoader } from "./LazyView.svelte";
@@ -582,12 +584,15 @@
     interfaceStore.setFleetOpen(false);
   }
 
+  const agentsOff = $derived(surfaceDisabled("agents", $featureStore.disabled));
+
   /**
    * The Agents view reads the open repositories, so the repository is opened
    * first — that is what puts its rows on the plane — and the view is shown
    * narrowed to it only once it did. The scope chip there clears it.
    */
   async function openAgents(row: FleetRow) {
+    if (agentsOff) return;
     if (!(await repoStore.openRepo(row.path))) return;
     setAgentsRepositoryScope(row.path);
     interfaceStore.setGlobalSurface("agents");
@@ -1207,19 +1212,28 @@
                       <Trees size={10} class="shrink-0" />{row.work.value.worktrees}
                     </span>
                     {#if row.work.value.agentSessions > 0}
-                      <button
-                        type="button"
-                        class="gp-chip cursor-pointer hover:text-accent"
-                        data-kind="label"
-                        data-tone="neutral"
-                        data-testid="fleet-open-agents"
-                        title={agentKindsTitle(row.work.value.agentKinds)}
-                        onclick={(e) => {
-                          e.stopPropagation();
-                          void openAgents(row);
-                        }}
-                        >{agentSessionsLabel(row.work.value.agentSessions)}</button
-                      >
+                      {#if agentsOff}
+                        <span
+                          class="gp-chip"
+                          data-kind="label"
+                          data-tone="neutral"
+                          >{agentSessionsLabel(row.work.value.agentSessions)}</span
+                        >
+                      {:else}
+                        <button
+                          type="button"
+                          class="gp-chip cursor-pointer hover:text-accent"
+                          data-kind="label"
+                          data-tone="neutral"
+                          data-testid="fleet-open-agents"
+                          title={agentKindsTitle(row.work.value.agentKinds)}
+                          onclick={(e) => {
+                            e.stopPropagation();
+                            void openAgents(row);
+                          }}
+                          >{agentSessionsLabel(row.work.value.agentSessions)}</button
+                        >
+                      {/if}
                     {/if}
                   {/if}
                 </FleetCell>

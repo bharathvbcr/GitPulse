@@ -24,6 +24,8 @@
   import { Bot, FileDiff, Focus, RefreshCw } from "@lucide/svelte";
   import { repoStore } from "../stores/repoStore";
   import { interfaceStore } from "../stores/interfaceStore";
+  import { featureStore } from "../features/featureStore";
+  import { elementHidden, surfaceDisabled } from "../features/clamp";
   import { focusModeStore } from "../stores/focusModeStore";
   import { hostPlatform } from "../stores/platformStore";
   import { shortcutTextLabel } from "../ui/platformCopy";
@@ -122,8 +124,11 @@
   });
 
   const dirty = $derived($repoStore.statuses.length);
+  const agentsOff = $derived(surfaceDisabled("agents", $featureStore.disabled));
+  const terminalHidden = $derived(elementHidden("terminal", $featureStore.disabled));
 
   function openAgents() {
+    if (agentsOff) return;
     setAgentsRepositoryScope(repoPath || null);
     interfaceStore.setAgentsOpen(true);
   }
@@ -230,9 +235,9 @@
     <div bind:this={trailing} class="contents" hidden={concealed} inert={!onRepository} data-viewbar-repo-only>
     <!-- The glance: overlap with other worktrees, the branch's pull request,
          the last fetch, the stash. Absent when there is nothing to say. -->
-    {#if Glance}<Glance onOpenAgents={openAgents} />{/if}
+    {#if Glance}<Glance onOpenAgents={agentsOff ? undefined : openAgents} />{/if}
 
-    {#if agents.state !== "none"}
+    {#if !agentsOff && agents.state !== "none"}
       <button
         type="button"
         class="gp-chip shrink-0 cursor-pointer"
@@ -275,7 +280,9 @@
       <span class="hidden @min-[1600px]:inline">{$focusModeStore.active ? "Exit Focus" : "Focus"}</span>
     </button>
 
-    <TerminalPill />
+    {#if !terminalHidden}
+      <TerminalPill />
+    {/if}
 
     {#if dirty > 0}
       <button
