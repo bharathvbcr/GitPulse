@@ -3,10 +3,85 @@
 use super::*;
 use crate::ipc_error::CommandError;
 
+/// Upper bound on concurrent blocking-pool workers inside [`cmd_resolve_repos_batch`].
+///
+/// Caps simultaneous `resolve_repo_git_safe` executions so restoring a large
+/// workspace (up to `MAX_OPEN_TABS = 1000`) cannot saturate Tokio's blocking
+/// pool or exhaust `RLIMIT_NOFILE` if multiple repositories fall back to
+/// `git rev-parse`.
+pub(crate) const BATCH_RESOLVE_CONCURRENCY: usize = 8;
+
 #[tauri::command(async)]
 pub async fn cmd_resolve_repo(repo_path: String) -> Result<ResolvedRepo, IpcError> {
     // A repository opens in the app on Git and reads alone; an inert one needs no approval.
     off_thread(move || crate::engine::resolve_repo_git_safe(&repo_path)).await
+}
+
+/// Resolves a batch of repository paths in one IPC round trip, preserving input
+/// order and each failed item's structured [`IpcError`] kind (such as
+/// `repository_trust_required`).
+#[tauri::command(async)]
+pub async fn cmd_resolve_repos_batch(
+    repo_paths: Vec<String>,
+) -> Result<Vec<Result<ResolvedRepo, IpcError>>, IpcError> {
+    resolve_repos_batch_with(
+        repo_paths,
+        BATCH_RESOLVE_CONCURRENCY,
+        crate::engine::resolve_repo_git_safe,
+    )
+    .await
+}
+
+pub(super) async fn resolve_repos_batch_with<F>(
+    repo_paths: Vec<String>,
+    max_concurrency: usize,
+    resolve_one: F,
+) -> Result<Vec<Result<ResolvedRepo, IpcError>>, IpcError>
+where
+    F: Fn(&str) -> Result<ResolvedRepo, CommandError> + Send + Sync + 'static,
+{
+    let total = repo_paths.len();
+    if total == 0 {
+        return Ok(Vec::new());
+    }
+    let worker_count = total.min(max_concurrency.max(1));
+    let paths = std::sync::Arc::new(repo_paths);
+    let next_index = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let resolver = std::sync::Arc::new(resolve_one);
+
+    let mut handles = Vec::with_capacity(worker_count);
+    for _ in 0..worker_count {
+        let paths = std::sync::Arc::clone(&paths);
+        let next_index = std::sync::Arc::clone(&next_index);
+        let resolver = std::sync::Arc::clone(&resolver);
+        handles.push(off_thread_for("cmd_resolve_repos_batch", move || {
+            let mut local = Vec::new();
+            loop {
+                let idx = next_index.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if idx >= paths.len() {
+                    break;
+                }
+                let outcome =
+                    crate::ipc_error::run_command_as(Some("cmd_resolve_repos_batch"), || {
+                        resolver(&paths[idx])
+                    });
+                local.push((idx, outcome));
+            }
+            Ok(local)
+        }));
+    }
+
+    let chunks = futures_util::future::try_join_all(handles).await?;
+    let mut ordered: Vec<Option<Result<ResolvedRepo, IpcError>>> = vec![None; total];
+    for chunk in chunks {
+        for (idx, outcome) in chunk {
+            ordered[idx] = Some(outcome);
+        }
+    }
+    Ok(ordered
+        .into_iter()
+        .map(|slot| slot.expect("every batch index is visited exactly once"))
+        .collect())
 }
 
 #[tauri::command(async)]

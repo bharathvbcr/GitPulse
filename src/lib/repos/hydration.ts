@@ -1,5 +1,6 @@
+import { DEFAULT_FAN_OUT, mapItems } from "../async/pool";
 import { parseTagList, type BranchInfo, type TagInfo } from "../branches/types";
-import { ipcErrorKind } from "../ipc/invoke";
+import { ipcErrorKind, readIpcError } from "../ipc/invoke";
 import type { InvokeFn } from "../stores/graphStore";
 import { describeError } from "../ui/copy/describeFailure";
 import type { RepoChange } from "./events";
@@ -118,6 +119,36 @@ export type HydrationSessionPatch =
   | Partial<RepoSession>
   | ((current: RepoSession) => Partial<RepoSession>);
 
+/** Wire shape of each entry returned by `cmd_resolve_repos_batch` (`Result<ResolvedRepo, IpcError>`). */
+export type BatchResolveWireOutcome =
+  | { Ok: ResolvedRepo }
+  | { Err: unknown };
+
+/** Normalized per-path outcome returned by `hydration.resolvePaths`. */
+export type ResolvePathOutcome =
+  | { ok: true; repo: ResolvedRepo }
+  | { ok: false; error: unknown };
+
+function parseBatchResolveOutcome(entry: unknown): ResolvePathOutcome | null {
+  if (entry === null || typeof entry !== "object") return null;
+  if ("Ok" in entry) {
+    const repo = (entry as { Ok: unknown }).Ok;
+    if (
+      repo !== null &&
+      typeof repo === "object" &&
+      typeof (repo as ResolvedRepo).path === "string"
+    ) {
+      return { ok: true, repo: repo as ResolvedRepo };
+    }
+    return null;
+  }
+  if ("Err" in entry) {
+    const raw = (entry as { Err: unknown }).Err;
+    return { ok: false, error: readIpcError(raw) ?? raw };
+  }
+  return null;
+}
+
 function withoutStatuses(patch: Partial<RepoSession>): Partial<RepoSession> {
   const kept = { ...patch };
   delete kept.statuses;
@@ -223,6 +254,43 @@ export function createHydrationController(deps: HydrationDeps) {
 
   async function resolvePath(path: string): Promise<ResolvedRepo> {
     return invokeFn<ResolvedRepo>("cmd_resolve_repo", { repoPath: path });
+  }
+
+  /**
+   * Resolves a list of repository paths in one `cmd_resolve_repos_batch` IPC
+   * call, preserving input order and per-item `IpcError` kinds. Falls back to
+   * bounded `resolvePath` calls when older test mocks do not implement the
+   * batch command.
+   */
+  async function resolvePaths(paths: readonly string[]): Promise<ResolvePathOutcome[]> {
+    if (paths.length === 0) return [];
+    try {
+      const raw = await invokeFn<BatchResolveWireOutcome[]>("cmd_resolve_repos_batch", {
+        repoPaths: paths,
+      });
+      if (Array.isArray(raw) && raw.length === paths.length) {
+        const parsed: ResolvePathOutcome[] = [];
+        let valid = true;
+        for (const entry of raw) {
+          const outcome = parseBatchResolveOutcome(entry);
+          if (!outcome) {
+            valid = false;
+            break;
+          }
+          parsed.push(outcome);
+        }
+        if (valid) return parsed;
+      }
+    } catch {
+      // Older test mocks only handle `cmd_resolve_repo`; fall back cleanly.
+    }
+    return mapItems(paths, DEFAULT_FAN_OUT, async (path) => {
+      try {
+        return { ok: true as const, repo: await resolvePath(path) };
+      } catch (error: unknown) {
+        return { ok: false as const, error };
+      }
+    });
   }
 
   function resolvedFields(id: string, resolved: ResolvedRepo) {
@@ -701,6 +769,7 @@ export function createHydrationController(deps: HydrationDeps) {
     loadMetadataFacet,
     loadSnapshot,
     resolvePath,
+    resolvePaths,
     resolvedFields,
     withCarriedChurn,
     learnFamily,
