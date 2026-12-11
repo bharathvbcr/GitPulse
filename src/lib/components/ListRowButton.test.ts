@@ -16,9 +16,9 @@ describe("ListRowButton", () => {
         children: labelSnippet("src/app.ts"),
       },
     });
-    const trimmed = body.replace(/<!--[\s\S]*?-->/g, "").trim();
-    expect(trimmed).toMatch(/^<button\b[^>]*type="button"[^>]*>/);
-    expect(trimmed).toMatch(/<\/button>$/);
+    const trimmed = body.trim();
+    expect(trimmed).toMatch(/^(?:<!--[^>]*-->\s*)*<button\b[^>]*type="button"[^>]*>/);
+    expect(trimmed).toMatch(/<\/button>(?:\s*<!--[^>]*-->)*$/);
     expect(trimmed).toContain("gp-row");
     expect(trimmed).toContain("<span>src/app.ts</span>");
   });
