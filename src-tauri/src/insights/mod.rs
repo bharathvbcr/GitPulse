@@ -2992,7 +2992,6 @@ fn resolve_bundled_binary(primary_env: &str, legacy_env: &str, stem: &str) -> Bi
 /// The path of a helper executable that ships beside the app (the bundle's
 /// `Contents/MacOS`), or why it could not be found. `primary_env`/`legacy_env`
 /// override, as they do for the copy-paste setup above.
-#[cfg(unix)]
 pub(crate) fn bundled_binary_compat(
     primary_env: &str,
     legacy_env: &str,
