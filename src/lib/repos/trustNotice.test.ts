@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { TrustPreview } from "./repositoryTrust";
-import { INERT_BANNER_TEXT, trustInertRepository, trustNoticeKind } from "./trustNotice";
+import { INERT_BANNER_TEXT, trustInertParentFolder, trustInertRepository, trustNoticeKind } from "./trustNotice";
 
 const base: TrustPreview = {
   path: "/repo",
@@ -55,5 +55,62 @@ describe("trusting an inert repository from its notice", () => {
       inspect: async () => ({ ...base, scope: "inert" }),
     });
     expect(trusted).toBe(false);
+  });
+});
+
+describe("trusting the parent folder of an inert repository from its notice", () => {
+  const folder = { path: "/code", identity: "folder-id" };
+
+  it("grants with expectedIdentity, verifies trust, rehydrates, and announces", async () => {
+    const order: string[] = [];
+    const trusted = await trustInertParentFolder("/code/repo", folder, {
+      grantFolder: async (path, expectedIdentity) => {
+        order.push(`grant ${path}:${expectedIdentity}`);
+        return true;
+      },
+      inspect: async (path) => {
+        order.push(`inspect ${path}`);
+        return { ...base, path, scope: "folder" };
+      },
+      rehydrate: async (path) => void order.push(`rehydrate ${path}`),
+      announceGranted: (path) => void order.push(`announce ${path}`),
+    });
+    expect(trusted).toBe(true);
+    expect(order).toEqual([
+      "grant /code:folder-id",
+      "inspect /code/repo",
+      "rehydrate /code/repo",
+      "announce /code/repo",
+    ]);
+  });
+
+  it("changes nothing when the native confirmation is declined", async () => {
+    const rehydrate = vi.fn(async () => {});
+    const inspect = vi.fn(async () => ({ ...base, scope: "inert" as const }));
+    const announceGranted = vi.fn();
+    const trusted = await trustInertParentFolder("/code/repo", folder, {
+      grantFolder: async () => false,
+      inspect,
+      rehydrate,
+      announceGranted,
+    });
+    expect(trusted).toBe(false);
+    expect(inspect).not.toHaveBeenCalled();
+    expect(rehydrate).not.toHaveBeenCalled();
+    expect(announceGranted).not.toHaveBeenCalled();
+  });
+
+  it("does not rehydrate or announce if the repository is still not fully trusted", async () => {
+    const rehydrate = vi.fn(async () => {});
+    const announceGranted = vi.fn();
+    const trusted = await trustInertParentFolder("/code/repo", folder, {
+      grantFolder: async () => true,
+      inspect: async () => ({ ...base, scope: "inert" }),
+      rehydrate,
+      announceGranted,
+    });
+    expect(trusted).toBe(false);
+    expect(rehydrate).not.toHaveBeenCalled();
+    expect(announceGranted).not.toHaveBeenCalled();
   });
 });

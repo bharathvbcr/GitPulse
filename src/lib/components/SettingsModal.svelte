@@ -156,23 +156,18 @@
   import KeybindingsSettings from "./KeybindingsSettings.svelte";
   import CustomLaunchersEditor from "./settings/CustomLaunchersEditor.svelte";
   import DiagnosticsBundleCard from "./settings/DiagnosticsBundleCard.svelte";
-
-  const loadWorkspaceImporter = () => import("./settings/WorkspaceImportModal.svelte");
-  let workspaceImporterOpen = $state(false);
-  let workspaceImporterMounted = $state(false);
-  $effect(() => {
-    if (workspaceImporterOpen) workspaceImporterMounted = true;
-  });
   import AwakeSettings from "./AwakeSettings.svelte";
 
   let {
     isOpen = false,
     requestedSection = null,
     onClose,
+    onOpenWorkspaceImporter,
   }: {
     isOpen?: boolean;
     requestedSection?: SettingsSectionId | null;
     onClose?: () => void;
+    onOpenWorkspaceImporter?: () => void;
   } = $props();
 
   // Identifiers that are data, not copy: the first agent tool to try, and the
@@ -1823,7 +1818,7 @@
                       type="button"
                       class="gp-btn"
                       data-size="sm"
-                      onclick={() => (workspaceImporterOpen = true)}
+                      onclick={() => onOpenWorkspaceImporter?.()}
                       data-testid="open-workspace-importer-btn"
                     >
                       Import from Cursor / VS Code / GitKraken…
@@ -2307,11 +2302,4 @@
       </div>
     </div>
   </div>
-  {#if workspaceImporterMounted}
-    <LazyMount
-      load={loadWorkspaceImporter}
-      name="Workspace Importer"
-      props={{ isOpen: workspaceImporterOpen, onClose: () => (workspaceImporterOpen = false) }}
-    />
-  {/if}
 {/if}

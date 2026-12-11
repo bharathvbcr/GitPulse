@@ -19,10 +19,17 @@
   import { untrack } from "svelte";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
-  import type { TrustPreview } from "../repos/repositoryTrust";
+  import { folderOffer, type TrustPreview } from "../repos/repositoryTrust";
+  import type { FolderPreview } from "../repos/trustedFolders";
   import { identityKey, isCaseInsensitiveFs } from "../repos/paths";
-  import { announceTrustExtended, trustGranted } from "../repos/trustExtension";
-  import { INERT_BANNER_TEXT, trustInertRepository, trustNoticeKind, type TrustNoticeKind } from "../repos/trustNotice";
+  import { announceTrustExtended, announceTrustGranted, trustGranted } from "../repos/trustExtension";
+  import {
+    INERT_BANNER_TEXT,
+    trustInertParentFolder,
+    trustInertRepository,
+    trustNoticeKind,
+    type TrustNoticeKind,
+  } from "../repos/trustNotice";
 
   /**
    * Set when this repository was approved before the repository became the
@@ -30,12 +37,15 @@
    * that.
    */
   let notice = $state<TrustNoticeKind>("none");
+  let parentFolder = $state<FolderPreview | null>(null);
+  let folderGranting = $state(false);
   let inflight: AsyncGuard | null = null;
 
   $effect(() => {
     const repo = $currentRepoPath;
     untrack(() => {
       notice = "none";
+      parentFolder = null;
       if (repo) void loadTrustScope(repo);
     });
     return () => inflight?.cancel();
@@ -74,10 +84,17 @@
     inflight = guard;
     try {
       const preview = await invoke<TrustPreview>("cmd_repository_trust", { repoPath: repo });
+      const nextNotice = trustNoticeKind(preview);
+      const nextFolder =
+        nextNotice === "inert" && !preview.always_ask ? await folderOffer(preview, invoke) : null;
       if (!guard.isLive()) return;
-      notice = trustNoticeKind(preview);
+      notice = nextNotice;
+      parentFolder = nextFolder;
     } catch {
-      if (guard.isLive()) notice = "none";
+      if (guard.isLive()) {
+        notice = "none";
+        parentFolder = null;
+      }
     }
   }
 
@@ -90,6 +107,26 @@
       rehydrate: (path) => repoStore.hydrateFacet(path, "all"),
       inspect: (path) => invoke<TrustPreview>("cmd_repository_trust", { repoPath: path }),
     });
+    if ($repoStore.currentPath === repo) await loadTrustScope(repo);
+  }
+
+  /** Grants trust to the eligible parent folder via native confirmation and refreshes trust state. */
+  async function trustParentFolder() {
+    const repo = $repoStore.currentPath;
+    const folder = parentFolder;
+    if (!repo || !folder || folderGranting) return;
+    folderGranting = true;
+    try {
+      await trustInertParentFolder(repo, folder, {
+        grantFolder: (path, expectedIdentity) =>
+          invoke<boolean>("cmd_grant_trusted_folder", { path, expectedIdentity }),
+        rehydrate: (path) => repoStore.hydrateFacet(path, "all"),
+        inspect: (path) => invoke<TrustPreview>("cmd_repository_trust", { repoPath: path }),
+        announceGranted: (path) => announceTrustGranted(path),
+      });
+    } finally {
+      folderGranting = false;
+    }
     if ($repoStore.currentPath === repo) await loadTrustScope(repo);
   }
 
@@ -111,13 +148,27 @@
     <ShieldCheck size={11} class="shrink-0 mt-px" style="color: var(--gp-notice-ink)" />
     <div class="min-w-0 flex-1">
       <p class="text-meta leading-snug">{INERT_BANNER_TEXT}</p>
-      <button
-        type="button"
-        onclick={trustInert}
-        class="gp-btn mt-1"
-        data-variant="ghost"
-        data-size="sm"
-      >Trust this repository</button>
+      <div class="flex flex-wrap items-center gap-1.5 mt-1">
+        <button
+          type="button"
+          onclick={trustInert}
+          class="gp-btn"
+          data-variant="ghost"
+          data-size="sm"
+        >Trust this repository</button>
+        {#if parentFolder}
+          <button
+            type="button"
+            onclick={trustParentFolder}
+            disabled={folderGranting}
+            class="gp-btn"
+            data-variant="ghost"
+            data-size="sm"
+            title={`Trust all repositories in ${parentFolder.path}`}
+            data-testid="inert-trust-parent-folder-btn"
+          >Trust parent folder</button>
+        {/if}
+      </div>
     </div>
   </div>
 {:else if notice === "extend"}
