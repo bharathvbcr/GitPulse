@@ -1,7 +1,14 @@
 <script lang="ts">
   import { computePunchCard } from "../../pulse/metrics";
   import type { PulseCommitSummary, PunchCardCell } from "../../pulse/types";
+  import AccessibleDataGrid from "../a11y/AccessibleDataGrid.svelte";
   import { Clock, Moon, ShieldCheck } from "@lucide/svelte";
+
+  interface PunchSlot {
+    dayIdx: number;
+    hour: number;
+    cell: PunchCardCell | null;
+  }
 
   let {
     commits = [],
@@ -17,10 +24,25 @@
   const dayNames = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
   const hourLabels = [0, 3, 6, 9, 12, 15, 18, 21];
 
+  const punchRows = $derived<readonly (readonly PunchSlot[])[]>(
+    dayNames.map((_, dayIdx) =>
+      Array.from({ length: 24 }, (_, hour) => ({
+        dayIdx,
+        hour,
+        cell: punch.cells.find((c) => c.dayOfWeek === dayIdx && c.hour === hour) ?? null,
+      }))
+    )
+  );
+
   function formatHour(h: number): string {
     if (h === 0) return "12am";
     if (h === 12) return "12pm";
     return h < 12 ? `${h}am` : `${h - 12}pm`;
+  }
+
+  function formatSlotLabel(slot: PunchSlot): string {
+    const count = slot.cell?.count ?? 0;
+    return `${dayNames[slot.dayIdx]} at ${formatHour(slot.hour)}: ${count} commit${count === 1 ? "" : "s"}`;
   }
 </script>
 
@@ -62,40 +84,37 @@
       </div>
 
       <!-- 7 day rows -->
-      <div class="flex flex-col gap-1.5">
-        {#each dayNames as dayName, dayIdx}
-          <div class="flex items-center gap-2">
-            <span class="w-8 text-micro font-medium text-textMuted text-right shrink-0">{dayName}</span>
-            <div class="flex-1 grid grid-cols-24 gap-1 items-center h-5">
-              {#each Array(24) as _, h}
-                {@const cell = punch.cells.find((c) => c.dayOfWeek === dayIdx && c.hour === h)}
-                {@const count = cell?.count ?? 0}
-                {@const radius = punch.maxCount > 0 ? Math.max(3, Math.round((count / punch.maxCount) * 14)) : 3}
-                {@const isStandard = dayIdx >= 1 && dayIdx <= 5 && h >= 9 && h < 18}
-
-                <div
-                  role="gridcell"
-                  tabindex="0"
-                  onmouseenter={() => (hoveredCell = cell ?? null)}
-                  onmouseleave={() => (hoveredCell = null)}
-                  class="flex items-center justify-center h-5 w-full cursor-pointer group"
-                >
-                  {#if count > 0}
-                    <div
-                      class="rounded-full bg-accent transition-transform group-hover:scale-125 group-hover:ring-2 group-hover:ring-accent/40"
-                      style="width: {radius}px; height: {radius}px; opacity: {0.3 + 0.7 * (count / punch.maxCount)};"
-                    ></div>
-                  {:else}
-                    <div
-                      class="w-1 h-1 rounded-full {isStandard ? 'bg-border/60' : 'bg-border/30'}"
-                    ></div>
-                  {/if}
-                </div>
-              {/each}
-            </div>
-          </div>
-        {/each}
-      </div>
+      <AccessibleDataGrid
+        rows={punchRows}
+        ariaLabel="Commit punch card"
+        cellLabel={(slot) => formatSlotLabel(slot)}
+        class="flex flex-col gap-1.5"
+        rowClass="flex items-center gap-2"
+        rowHeaderClass="w-8 text-micro font-medium text-textMuted text-right shrink-0"
+        cellsWrapperClass="flex-1 grid grid-cols-24 gap-1 items-center h-5"
+        cellClass="flex items-center justify-center h-5 w-full cursor-pointer group focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-accent rounded-xs"
+        onFocusCell={(slot) => (hoveredCell = slot.cell)}
+        onBlurCell={() => (hoveredCell = null)}
+      >
+        {#snippet rowHeader(dayIdx)}
+          {dayNames[dayIdx]}
+        {/snippet}
+        {#snippet cell(slot)}
+          {@const count = slot.cell?.count ?? 0}
+          {@const radius = punch.maxCount > 0 ? Math.max(3, Math.round((count / punch.maxCount) * 14)) : 3}
+          {@const isStandard = slot.dayIdx >= 1 && slot.dayIdx <= 5 && slot.hour >= 9 && slot.hour < 18}
+          {#if count > 0}
+            <div
+              class="rounded-full bg-accent transition-transform group-hover:scale-125 group-hover:ring-2 group-hover:ring-accent/40"
+              style="width: {radius}px; height: {radius}px; opacity: {0.3 + 0.7 * (count / punch.maxCount)};"
+            ></div>
+          {:else}
+            <div
+              class="w-1 h-1 rounded-full {isStandard ? 'bg-border/60' : 'bg-border/30'}"
+            ></div>
+          {/if}
+        {/snippet}
+      </AccessibleDataGrid>
     </div>
   </div>
 

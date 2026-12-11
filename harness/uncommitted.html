@@ -363,7 +363,7 @@ async function run(){
   await clickPreview("Sidebar",'button[title="3 changed files"]');
   layoutStore.toggleCollapsed();
   await clickPreview("ViewBar",'button[aria-label="Preview 3 uncommitted changes"]');
-  await clickPreview("RepoTabBar",'button[aria-label="Preview uncommitted changes in beta"]',other);
+  await clickPreview("RepoTabBar",'button[aria-label="Preview uncommitted changes in alpha"]',root);
   await clickPreview("WorktreesPanel",'button[title$="in /workspace/beta"]',other);
   await clickPreview("WorkView",'button[title="Preview staged files and modifications"]');
   await clickPreview("WorkView",'button[title="Preview unstaged files and modifications"]',root,false);

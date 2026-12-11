@@ -19,7 +19,8 @@ function read(rel: string): string {
 
 describe("overflow arrows on chrome scrollers", () => {
   it.each([
-    ["lib/components/RepoTabBar.svelte", 'axis="x"'],
+    ["lib/components/a11y/AccessibleTabList.svelte", 'axis="x"'],
+    ["lib/components/VirtualList.svelte", 'axis="y"'],
     ["lib/components/CommitTable.svelte", 'axis="x"'],
     ["lib/components/Sidebar.svelte", 'axis="y"'],
     ["lib/components/FileViewer.svelte", 'axis="x"'],
@@ -31,8 +32,6 @@ describe("overflow arrows on chrome scrollers", () => {
     ["lib/components/files/SvgPreviewViewer.svelte", 'axis="x"'],
     ["lib/components/ViewBar.svelte", 'axis="x"'],
     ["lib/components/BranchList.svelte", 'axis="x"'],
-    ["lib/components/BranchList.svelte", 'axis="y"'],
-    ["lib/components/TerminalPanel.svelte", 'axis="x"'],
     ["lib/components/DiffFileRail.svelte", 'axis="y"'],
   ] as const)("%s mounts ScrollCue on the %s axis", (file, axis) => {
     const source = read(file);
@@ -40,10 +39,18 @@ describe("overflow arrows on chrome scrollers", () => {
     expect(source).toContain(axis);
   });
 
-  it("opts the file explorer and diff file list into VirtualList's cue", () => {
+  it("opts migrated tablists into AccessibleTabList's horizontal cue", () => {
+    expect(read("lib/components/RepoTabBar.svelte")).toContain("scrollCue=");
+    expect(read("lib/components/TerminalPanel.svelte")).toContain("scrollCue");
+    expect(read("lib/components/a11y/AccessibleTabList.svelte")).toContain("scrollCue = false");
+  });
+
+  it("opts the branch list, file explorer, and diff file list into VirtualList/AccessibleTree's cue", () => {
+    expect(read("lib/components/BranchList.svelte")).toContain("scrollCue");
     expect(read("lib/components/files/FileTreePanel.svelte")).toContain("scrollCue");
     expect(read("lib/components/DiffFileRail.svelte")).toContain("scrollCue");
     expect(read("lib/components/VirtualList.svelte")).toContain("scrollCue = false");
+    expect(read("lib/components/a11y/AccessibleTree.svelte")).toContain("scrollCue = false");
   });
 
   it("does not put a cue on source panes that already have a real scrollbar", () => {

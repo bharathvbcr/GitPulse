@@ -13,7 +13,17 @@
     items?: readonly T[];
     itemCount?: number;
     /** Fixed row height in px; rows must not wrap while virtualizing. */
-    rowHeight: number;
+    rowHeight?: number;
+    /**
+     * Optional custom window calculator for callers with variable row heights
+     * (e.g. `AccessibleTree` using `sidebar/rowWindow.ts`). Keeps `VirtualList`
+     * decoupled from variable-height offset math while sharing the scroller.
+     */
+    customWindow?: (
+      scrollTop: number,
+      viewportHeight: number,
+      overscan: number,
+    ) => { start: number; end: number; spacerHeight: number; translateY: number };
     /**
      * Set false to lay every row out in normal flow instead of windowing.
      *
@@ -61,12 +71,29 @@
      * otherwise silent.
      */
     scrollCue?: boolean;
+    /** Bindable reference to the inner scrollable viewport element. */
+    scrollerEl?: HTMLDivElement | undefined;
+    /** Additional classes applied to the inner scroller element. */
+    scrollerClass?: string;
+    /** Optional ARIA role applied to the inner scroller (kept separate from ScrollCue). */
+    scrollerRole?: string;
+    /** Optional aria-label applied to the inner scroller. */
+    scrollerAriaLabel?: string;
+    /** Optional aria-activedescendant applied to the inner scroller. */
+    scrollerAriaActivedescendant?: string;
+    /** Optional tabindex applied to the inner scroller. */
+    scrollerTabindex?: number;
+    /** Optional keydown handler on the inner scroller. */
+    onScrollerKeydown?: (event: KeyboardEvent) => void;
+    /** Optional focus handler on the inner scroller. */
+    onScrollerFocus?: (event: FocusEvent) => void;
   }
 
   let {
     items,
     itemCount,
-    rowHeight,
+    rowHeight = 24,
+    customWindow,
     virtualize = true,
     overscan = 8,
     contentWidth = false,
@@ -75,9 +102,16 @@
     row,
     class: className = "",
     scrollCue = false,
+    scrollerEl = $bindable<HTMLDivElement | undefined>(undefined),
+    scrollerClass = "",
+    scrollerRole,
+    scrollerAriaLabel,
+    scrollerAriaActivedescendant,
+    scrollerTabindex,
+    onScrollerKeydown,
+    onScrollerFocus,
   }: Props = $props();
 
-  let scroller: HTMLDivElement | undefined = $state();
   let viewportHeight = $state(0);
 
   let total = $derived(itemCount ?? items?.length ?? 0);
@@ -90,14 +124,18 @@
   // stays at total * rowHeight, so the scrollbar keeps telling the truth and
   // the 0.5px sync guard lets the bindable converge on its own.
   let effectiveScrollTop = $derived(clampScrollTop(scrollTop, total, rowHeight, viewportHeight));
+  let custom = $derived(customWindow?.(scrollTop, viewportHeight, overscan) ?? null);
   let win = $derived(
-    ensureNonEmptyWindow(
-      computeWindow(effectiveScrollTop, viewportHeight, total, rowHeight, overscan),
-      total,
-      rowHeight,
-      viewportHeight
-    )
+    custom ??
+      ensureNonEmptyWindow(
+        computeWindow(effectiveScrollTop, viewportHeight, total, rowHeight, overscan),
+        total,
+        rowHeight,
+        viewportHeight
+      )
   );
+  let spacerHeight = $derived(custom ? custom.spacerHeight : total * rowHeight);
+  let translateY = $derived(custom ? custom.translateY : win.start * rowHeight);
 
   let keyedRows = $derived(
     key && items
@@ -110,7 +148,7 @@
   }
 
   $effect(() => {
-    const el = scroller;
+    const el = scrollerEl;
     if (!el) return;
     return observeResize(el, (entries) => {
       // A bogus measurement (NaN / ±Infinity / negative) collapses to 0,
@@ -124,52 +162,63 @@
   // Honor an externally written scroll position (split-pane sync). The guard
   // breaks the feedback loop with our own scroll events.
   $effect(() => {
-    const el = scroller;
+    const el = scrollerEl;
     if (el && Math.abs(el.scrollTop - scrollTop) > 0.5) {
       el.scrollTop = scrollTop;
     }
   });
 </script>
 
-{#snippet body()}
-  {#if virtualize}
-    <div style="height: {total * rowHeight}px; position: relative;">
-      <div
-        class="absolute top-0 {contentWidth ? 'left-0 w-max min-w-full' : 'inset-x-0'}"
-        style="transform: translate3d(0, {win.start * rowHeight}px, 0);"
-      >
-        {#if key && keyedRows}
-          {#each keyedRows as r (key(r.item, r.index))}
-            {@render row(r.item, r.index)}
-          {/each}
-        {:else}
-          {#each { length: win.end - win.start } as _, i}
-            {@render row(items?.[win.start + i], win.start + i)}
-          {/each}
-        {/if}
+{#snippet scrollerBox(extraClass: string)}
+  <!-- Justified: when scrollerRole is a composite role (e.g. tree), the scroller
+       is focusable and handles keyboard navigation while ScrollCue stays outside it. -->
+  <!-- svelte-ignore a11y_no_noninteractive_tabindex a11y_no_static_element_interactions -->
+  <div
+    bind:this={scrollerEl}
+    role={scrollerRole}
+    aria-label={scrollerAriaLabel}
+    aria-activedescendant={scrollerAriaActivedescendant}
+    tabindex={scrollerTabindex}
+    onkeydown={onScrollerKeydown}
+    onfocus={onScrollerFocus}
+    onscroll={handleScroll}
+    class="overflow-auto gp-scroll {extraClass} {scrollerClass}"
+  >
+    {#if virtualize}
+      <div style="height: {spacerHeight}px; position: relative;">
+        <div
+          class="absolute top-0 {contentWidth ? 'left-0 w-max min-w-full' : 'inset-x-0'}"
+          style="transform: translate3d(0, {translateY}px, 0);"
+        >
+          {#if key && keyedRows}
+            {#each keyedRows as r (key(r.item, r.index))}
+              {@render row(r.item, r.index)}
+            {/each}
+          {:else}
+            {#each { length: win.end - win.start } as _, i}
+              {@render row(items?.[win.start + i], win.start + i)}
+            {/each}
+          {/if}
+        </div>
       </div>
-    </div>
-  {:else}
-    <!-- Normal flow: each row takes the height its content needs, and the
-         browser does the layout. Scroll binding still works, so split panes
-         stay in lockstep. -->
-    <div class={contentWidth ? "w-max min-w-full" : "contents"}>
-      {#each { length: total } as _, i}
-        {@render row(items?.[i], i)}
-      {/each}
-    </div>
-  {/if}
+    {:else}
+      <!-- Normal flow: each row takes the height its content needs, and the
+           browser does the layout. Scroll binding still works, so split panes
+           stay in lockstep. -->
+      <div class={contentWidth ? "w-max min-w-full" : "contents"}>
+        {#each { length: total } as _, i}
+          {@render row(items?.[i], i)}
+        {/each}
+      </div>
+    {/if}
+  </div>
 {/snippet}
 
 {#if scrollCue}
   <div class="relative min-h-0 min-w-0 {className}">
-    <div bind:this={scroller} onscroll={handleScroll} class="overflow-auto gp-scroll h-full">
-      {@render body()}
-    </div>
-    <ScrollCue target={scroller} axis="y" />
+    {@render scrollerBox("h-full")}
+    <ScrollCue target={scrollerEl} axis="y" />
   </div>
 {:else}
-  <div bind:this={scroller} onscroll={handleScroll} class="overflow-auto gp-scroll relative {className}">
-    {@render body()}
-  </div>
+  {@render scrollerBox(`relative ${className}`)}
 {/if}
