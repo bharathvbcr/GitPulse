@@ -95,6 +95,8 @@ pub struct RunnerView {
     /// RFC 3339.
     pub last_used_at: Option<String>,
     pub sessions: usize,
+    /// True when this runner has a Waylode-pinned `known_hosts` file.
+    pub host_key_pinned: bool,
 }
 
 /// One tracked session on a runner.

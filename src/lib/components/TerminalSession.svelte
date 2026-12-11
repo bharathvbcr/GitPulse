@@ -411,6 +411,16 @@
   import { terminalLaunchRequests } from "../terminal/launchRequests";
   import { requestRepositoryTrust } from "../repos/repositoryTrust";
   import { repoStore } from "../stores/repoStore";
+  import { runnerApi, runnerRefusalText } from "../runners/client";
+  import {
+    markRunnerPty,
+    RUNNER_ATTACH_WATCHDOG_MS,
+    RUNNER_START_WATCHDOG_MS,
+    runnerLabelOfPty,
+    ungatedNotice,
+    UNGATED_WORD,
+    type RunnerTabSpec,
+  } from "../runners/tab";
   import {
     linksForRow,
     resolveLinkAction,
@@ -498,6 +508,7 @@
     taskRunId,
     resume,
     attachSessionId,
+    runner,
     active,
     onscreen = false,
     warming = false,
@@ -549,6 +560,8 @@
     resume?: ResumeLaunch;
     /** Take over this still-running session (left by a reloaded page) instead of starting one. */
     attachSessionId?: string;
+    /** When set, this tab is a window onto a remote runner session. */
+    runner?: RunnerTabSpec;
     initialPermissionMode?: PermissionMode | null;
     parentSessionId?: string | null;
     childAlias?: string | null;
@@ -629,6 +642,17 @@
 
   /** Where the process runs and whose files its output names. */
   const workPath = $derived(checkout ?? repoPath);
+
+  /**
+   * The runner this view is a window onto, or null for a local session. Fixed
+   * at mount so a runner tab never turns into a local shell or unlocks the
+   * handlers for program-written sequences.
+   */
+  const runnerLabel: string | null = untrack(() => runner?.label ?? runnerLabelOfPty(attachSessionId));
+  const isRunner = runnerLabel !== null;
+  /** The session id on the remote runner once started or reconnected. */
+  let runnerSessionId = $state<string | null>(untrack(() => (runner?.kind === "reconnect" ? runner.sessionId : null)));
+  let runnerQuiet = $state<string | null>(null);
 
   /**
    * The backend's id for this PTY, once it has one.
@@ -1546,15 +1570,18 @@
     // pacing from inside the session. The answer goes back as the terminal's
     // own reply, not as typing; see diagnostics/frameProbe.ts.
     created.parser.registerOscHandler(FRAME_PROBE_OSC, (payload) => {
+      if (isRunner) return true;
       const reply = handleFrameProbeCommand(frameProbe, payload);
       if (reply) created.input(reply, false);
       return true;
     });
     created.parser.registerOscHandler(7, (payload) => {
+      if (isRunner) return true;
       osc7Tracker.onPayload(payload);
       return true;
     });
     created.parser.registerOscHandler(133, (payload) => {
+      if (isRunner) return true;
       const mark = parseOsc133(payload);
       if (mark) {
         commandBlocks.onMark(mark, () => created.registerMarker(0));
@@ -1681,6 +1708,7 @@
       return true;
     });
     created.parser.registerOscHandler(7501, (payload) => {
+      if (isRunner) return true;
       const parsed = parseOsc7501(payload);
       if (parsed) osc7501Origin.onStatus(parsed.state === "clear" ? null : parsed);
       return true;
@@ -1914,6 +1942,7 @@
    */
   function resolvePermissionMode(): PermissionMode | null {
     if (taskRunId) return null;
+    if (isRunner) return null;
     // Nothing starts: the process already runs under the mode it started with.
     if (attachSessionId) return null;
     // A resumed conversation continues the attempt, so it keeps that
@@ -2030,9 +2059,44 @@
     }
   }
 
+  /**
+   * Starts or attaches this view's runner session. Once started,
+   * `runnerSessionId` is set and every later spawn only attaches.
+   */
+  async function spawnRunner(spec: RunnerTabSpec, rows: number, cols: number): Promise<TerminalSpawned> {
+    runnerQuiet = null;
+    try {
+      return await withOutput(async (onOutput) => {
+        if (runnerSessionId) return runnerApi.reconnect({ sessionId: runnerSessionId, rows, cols }, onOutput);
+        if (spec.kind === "reconnect") return runnerApi.reconnect({ sessionId: spec.sessionId, rows, cols }, onOutput);
+        const started = await runnerApi.start(
+          {
+            repoPath,
+            runnerId: spec.runnerId,
+            launcher: spec.launcher,
+            mode: spec.mode,
+            prompt: spec.prompt,
+            ...(spec.attemptId ? { attemptId: spec.attemptId } : {}),
+            ...(spec.signinAccount?.trim() ? { signinAccount: spec.signinAccount.trim() } : {}),
+            rows,
+            cols,
+          },
+          onOutput,
+        );
+        runnerSessionId = started.session.id;
+        return started.terminal;
+      });
+    } catch (cause) {
+      const words = runnerRefusalText(cause);
+      if (words === null) runnerQuiet = "Not started: you answered No. Nothing was sent.";
+      throw new Error(words ?? runnerQuiet ?? "Not started.");
+    }
+  }
+
   function createLifecycle() {
     return createSessionLifecycle({
-      key: tabId, repoPath, ...(checkout ? { checkout } : {}), label: launcherLabel(launcher), launcher, bus: ptyBus, registry: terminalSessions,
+      key: tabId, repoPath, ...(checkout ? { checkout } : {}), label: isRunner ? `${launcherLabel(launcher)} on ${runnerLabel}` : launcherLabel(launcher), ...(isRunner ? { runner: true, ...(runnerLabel ? { runnerLabel } : {}) } : { launcher }), bus: ptyBus, registry: terminalSessions,
+      ...(runner ? { startWatchdogMs: runner.kind === "start" ? RUNNER_START_WATCHDOG_MS : RUNNER_ATTACH_WATCHDOG_MS } : {}),
       renderer: () => renderer,
       singleAttempt: !!taskRunId,
       adopting: () => !taskRunId && attachPending !== null,
@@ -2062,6 +2126,8 @@
             startingAtGrid = true;
             try { fitNow("spawn"); } finally { startingAtGrid = false; }
           }
+          if (runner) return spawnRunner(runner, rows, cols);
+          if (isRunner && attachPending === null) throw new Error(`This window onto ${runnerLabel} was taken over after a refresh and cannot start anything itself. Reconnect from Fleet → Machines.`);
           const cfg = launcherConfig(launcher);
           // Once: a later restart of this tab starts a fresh process the
           // ordinary way, because the session it took over has ended.
@@ -2079,7 +2145,7 @@
           // takeover keeps whatever is on record for its PTY and records
           // nothing (`conversationForStart`). A task attempt's run id is its
           // session id, assigned by the backend.
-          if ((launcher === "claude" || launcher === "agy") && !taskRunId) {
+          if ((launcher === "claude" || launcher === "agy") && !taskRunId && !isRunner) {
             const provider = launcher === "agy" ? "agy" : "claude";
             const decided = conversationForStart(hostedClaude, {
               attach: attachTo, resumeId, args: cfg.args,
@@ -2123,6 +2189,7 @@
       // Only a plain shell positively at its prompt may end with its view.
       // An agent, a running job, or a context that cannot be read is kept.
       idle: async (sessionId) => {
+        if (isRunner) return true;
         if (launcher !== "shell") return false;
         const context = parseTerminalContext(await invoke<unknown>("cmd_terminal_context", { sessionId }));
         // `busy` is only the foreground; a `cmd &` or a `^Z`'d editor is a job too.
@@ -2161,7 +2228,9 @@
             devServerUrl = null;
           }
           if (exited) osc7501Origin.onStatus(null);
-          error = status === "error" ? message ?? "Terminal failed" : null;
+          const quiet = status === "error" && runnerQuiet !== null;
+          error = status === "error" && !quiet ? message ?? "Terminal failed" : null;
+          if (quiet) exited = true;
           onStatus(status);
           if (taskRunId) reportAttemptStart(taskRunId, status, message);
         },
@@ -2173,6 +2242,7 @@
           // the notifier.
           // A restart is a new process with a new id. The old id is dead, and
           // left behind it pushes the live one out of the bounded report.
+          if (isRunner && runnerLabel) markRunnerPty(spawned.id, runnerLabel);
           if (nativeSessionId && nativeSessionId !== spawned.id) { terminalAttendance.forget(nativeSessionId); sessionActivity.forget(nativeSessionId); }
           nativeSessionId = spawned.id;
           // This session can now be told what a child of it would be shown at.
@@ -2196,7 +2266,7 @@
           stopAgentMeta = agentEvents.subscribeAgentMeta(spawned.id, (meta) => {
             if (disposed || nativeSessionId !== spawned.id) return;
             if (meta.artifact_dir) agentArtifactDir = meta.artifact_dir;
-            if ((launcher === "claude" || launcher === "agy") && !taskRunId) {
+            if ((launcher === "claude" || launcher === "agy") && !taskRunId && !isRunner) {
               const bound = hostedClaude.bindAgentMeta({
                 terminalId: spawned.id,
                 sessionId: meta.conversation_id,
@@ -2219,7 +2289,9 @@
           if (spawned.id !== attachSessionId) harnessStore.recordAction({
             repoPath,
             kind: "terminal-session",
-            label: `${launcherLabel(launcher)} started in ${spawned.cwd} (${spawned.shell}) — not gate-checked`,
+            label: isRunner
+              ? `${launcherLabel(launcher)} on ${runnerLabel} — ${UNGATED_WORD}: Waylode's command gate does not run there`
+              : `${launcherLabel(launcher)} started in ${spawned.cwd} (${spawned.shell}) — not gate-checked`,
             ok: true,
           });
           // Not while the user is typing somewhere else — a rename field, a
@@ -2241,7 +2313,7 @@
           }
           if (!disposed) {
             if (
-              onscreen && !devServerUrl && $hostPlatform.browser_sessions &&
+              onscreen && !isRunner && !devServerUrl && $hostPlatform.browser_sessions &&
               bytes.length > 0 && bytes.length <= SERVER_URL_SCAN_MAX_BYTES && chunkMayHoldUrlScheme(bytes)
             ) portGate.hint(Date.now());
             // What a taken-over session printed before this view arrived is history,
@@ -2250,7 +2322,7 @@
               ? null
               : scanChunkForServerUrl(
                   bytes,
-                  { browserSessions: $hostPlatform.browser_sessions, onscreen, devServerUrl },
+                  { browserSessions: $hostPlatform.browser_sessions && !isRunner, onscreen, devServerUrl },
                   outputTextDecoder,
                 );
             // Only a hint: the chip waits for the radar to find the port listening,
@@ -2278,7 +2350,11 @@
           const why = event.error || event.signal || (event.exit_code === null ? "exited" : `exit ${event.exit_code}`);
           syncFrames.flush();
           rafWrites.flushSync();
-          term?.writeln(`\r\n\u001b[2m[session closed — ${why}]\u001b[0m`);
+          term?.writeln(
+            isRunner
+              ? `\r\n\u001b[2m[disconnected from ${clean(runnerLabel, 64) ?? "the runner"} — ${why}; the session may still be running there]\u001b[0m`
+              : `\r\n\u001b[2m[session closed — ${why}]\u001b[0m`,
+          );
         },
         // The close was acknowledged; its exit event may not come at all.
         closed() { settleHosted("closed", null); },
@@ -2400,8 +2476,23 @@
    * conversation continues. Its task lists both, so both link back to it.
    */
   const linkedRunId = $derived(taskRunId ?? resume?.runId ?? null);
-  const startingLabel = $derived(`Starting ${launcherLabel(launcher)}…`);
-  const endedLabel = $derived(resumeOffer ? "This session was ended by a signal." : "This session ended.");
+  const startingLabel = $derived(
+    isRunner
+      ? runner?.kind === "start" && !runnerSessionId
+        ? `Moving your work to ${runnerLabel} and starting ${launcherLabel(launcher)}…`
+        : `Attaching to ${runnerLabel}…`
+      : `Starting ${launcherLabel(launcher)}…`,
+  );
+  const endedLabel = $derived(
+    runnerQuiet ??
+      (isRunner
+        ? runner
+          ? `Disconnected from ${runnerLabel}. The session may still be running there; Restart attaches again.`
+          : `Disconnected from ${runnerLabel}. The session may still be running there; reconnect from Fleet → Machines.`
+        : resumeOffer
+          ? "This session was ended by a signal."
+          : "This session ended."),
+  );
   /** What the always-mounted live region says: spawning wins, as it does in the status row. */
   const statusAnnouncement = $derived(spawning ? startingLabel : !error && exited ? endedLabel : "");
 
@@ -3924,6 +4015,15 @@
       style="z-index: {LAYERS.SCROLL_CUE}"
       class="absolute top-1 inset-x-3 flex flex-col items-end gap-1 pointer-events-none *:pointer-events-auto"
     >
+      {#if runnerLabel}
+        <div class="gp-card flex flex-wrap items-center gap-x-2 gap-y-1 text-meta px-3 py-1 bg-surface shadow-lg w-fit max-w-[min(28rem,100%)]" role="note" data-testid="runner-tab-banner">
+          <span class="gp-chip" data-kind="label" data-tone="warn" data-testid="runner-ungated-label">remote · ungated</span>
+          <span class="sr-only">{UNGATED_WORD}</span>
+          <span class="text-textPrimary font-medium" data-testid="runner-tab-label">{runnerLabel}</span>
+          <span class="text-textMuted min-w-0 flex-1" data-testid="runner-ungated-notice">{ungatedNotice(runnerLabel)}</span>
+          <span class="gp-chip" data-kind="label" data-tone="neutral" data-testid="runner-vault-refusal-badge">vault not available on remote runners</span>
+        </div>
+      {/if}
       {#if warning}
         <!-- Compact like the find bar: capped at 28rem or the grid's width, whichever is less, and anchored
              to the corner. An unbreakable word (a URL) breaks anywhere rather than setting the card's
@@ -4107,7 +4207,7 @@
             <RotateCw size={12} /> Resume
           </button>
         {/if}
-        <button type="button" class="gp-btn" data-size="sm" onclick={restart} disabled={!!taskRunId} title={taskRunId ? "Start a new run from the task details." : "Restart this terminal"}>
+        <button type="button" class="gp-btn" data-size="sm" onclick={restart} disabled={!!taskRunId || (isRunner && !runner)} title={taskRunId ? "Start a new run from the task details." : isRunner && !runner ? "This window was taken over after a refresh; reconnect from Fleet → Machines." : "Restart this terminal"}>
           <RotateCw size={12} /> Restart
         </button>
       {:else if hoveredLink}

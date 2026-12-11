@@ -1,4 +1,4 @@
-import { invoke } from "../ipc/invoke";
+import { invoke, ipcErrorKind, readIpcError } from "../ipc/invoke";
 import type { ChannelFactory, PtyBus } from "../terminal/ptyBus";
 import { ptyBus } from "../terminal/ptyBus.tauri";
 
@@ -51,6 +51,7 @@ export interface RunnerView {
   last_probe: RunnerProbe | null;
   last_used_at: string | null;
   sessions: number;
+  host_key_pinned: boolean;
 }
 
 export interface RunnerSession {
@@ -235,6 +236,10 @@ export function addRunner(
 
 export function probeRunner(runnerId: string): Promise<RunnerProbe> {
   return invoke<RunnerProbe>("cmd_runner_probe", { runnerId });
+}
+
+export function pinRunnerHostKey(runnerId: string): Promise<RunnerView> {
+  return invoke<RunnerView>("cmd_runner_pin_host_key", { runnerId });
 }
 
 export function removeRunner(runnerId: string): Promise<void> {
@@ -587,3 +592,54 @@ export function tokenSavedLabel(saved: boolean | null): string {
   if (saved === null) return "Saved in Keychain: unknown (the Keychain couldn't be asked)";
   return saved ? "Saved in Keychain: yes" : "Saved in Keychain: no";
 }
+
+export function refusalCode(error: unknown): string | null {
+  const kind = ipcErrorKind(error);
+  if (kind === "sign_in_required") return "sign_in_required";
+  if (kind !== "runner_refused") return null;
+  const detail = readIpcError(error)?.detail;
+  const code = detail && typeof detail === "object" ? (detail as Record<string, unknown>).code : null;
+  return typeof code === "string" ? code : null;
+}
+
+export function runnerRefusalText(cause: unknown): string | null {
+  const code = refusalCode(cause);
+  if (code === "declined") return null;
+  return cause instanceof Error ? cause.message : typeof cause === "string" ? cause : "The runner session did not start.";
+}
+
+export const runnerApi = {
+  start: (
+    args: {
+      repoPath: string;
+      runnerId: string;
+      launcher: RunnerLauncher;
+      mode: RunnerPermissionMode;
+      prompt: string | null;
+      attemptId?: string;
+      signinAccount?: string | null;
+      rows: number;
+      cols: number;
+    },
+    onOutput: object,
+  ): Promise<RunnerStarted> =>
+    invoke<RunnerStarted>("cmd_runner_start", {
+      repoPath: args.repoPath,
+      runnerId: args.runnerId,
+      launcher: args.launcher,
+      permissionMode: args.mode,
+      prompt: args.prompt,
+      ...(args.attemptId ? { attemptId: args.attemptId } : {}),
+      ...(args.signinAccount?.trim() ? { signinAccount: args.signinAccount.trim() } : {}),
+      rows: args.rows,
+      cols: args.cols,
+      onOutput,
+    }),
+  reconnect: (args: { sessionId: string; rows: number; cols: number }, onOutput: object): Promise<TerminalSpawned> =>
+    invoke<TerminalSpawned>("cmd_runner_reconnect", {
+      sessionId: args.sessionId,
+      rows: args.rows,
+      cols: args.cols,
+      onOutput,
+    }),
+};

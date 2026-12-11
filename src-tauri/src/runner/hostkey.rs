@@ -267,17 +267,8 @@ enum UserRecord {
     NotChecked,
 }
 
-/// Asks `ssh-keygen -F` about each user `known_hosts` file the alias names.
-/// `Err` is a disagreeing key; the files may hash their host fields, which is
-/// why this asks the tool rather than reading lines.
-fn check_user_files(
-    env: &SshEnv,
-    config_stdout: &[u8],
-    host: &str,
-    port: &str,
-    key: &ScannedKey,
-) -> Result<UserRecord, RunnerRefusal> {
-    let keygen = sibling(env, "ssh-keygen");
+/// Collects existing absolute `userknownhostsfile` paths from `ssh -G` stdout.
+fn user_known_hosts_files(config_stdout: &[u8]) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = Vec::new();
     for line in String::from_utf8_lossy(config_stdout).lines() {
         if let Some(("userknownhostsfile", rest)) = line.split_once(' ') {
@@ -295,6 +286,21 @@ fn check_user_files(
             }
         }
     }
+    files
+}
+
+/// Asks `ssh-keygen -F` about each user `known_hosts` file the alias names.
+/// `Err` is a disagreeing key; the files may hash their host fields, which is
+/// why this asks the tool rather than reading lines.
+fn check_user_files(
+    env: &SshEnv,
+    config_stdout: &[u8],
+    host: &str,
+    port: &str,
+    key: &ScannedKey,
+) -> Result<UserRecord, RunnerRefusal> {
+    let keygen = sibling(env, "ssh-keygen");
+    let files = user_known_hosts_files(config_stdout);
     if files.is_empty() {
         return Ok(UserRecord::Clear);
     }
@@ -329,6 +335,79 @@ fn check_user_files(
         }
     }
     Ok(UserRecord::Clear)
+}
+
+/// Extracts matching host keys for `host:port` from the user's `known_hosts`
+/// files named by `ssh -G` (`userknownhostsfile`), using the sibling
+/// `ssh-keygen -F` binary so hashed `known_hosts` entries are matched safely
+/// without manual hash parsing or searching `PATH`.
+pub fn extract_user_host_keys(
+    env: &SshEnv,
+    config_stdout: &[u8],
+    host: &str,
+    port: &str,
+) -> Result<Vec<ScannedKey>, RunnerRefusal> {
+    if !argument_safe(host) || !argument_safe(port) || port.parse::<u16>().is_err() {
+        return Ok(Vec::new());
+    }
+    let files = user_known_hosts_files(config_stdout);
+    if files.is_empty() {
+        return Ok(Vec::new());
+    }
+    let keygen = sibling(env, "ssh-keygen");
+    if !keygen.is_file() {
+        return Ok(Vec::new());
+    }
+    let mut tool_env = env.clone();
+    tool_env.ssh = keygen;
+    let entry = host_entry(host, port);
+    let is_type =
+        |t: &str| (t.starts_with("ssh-") || t.starts_with("ecdsa-")) && !t.contains("-cert-");
+    let mut seen = std::collections::BTreeSet::new();
+    let mut keys = Vec::new();
+    for file in files {
+        let argv = vec![
+            "-F".to_string(),
+            entry.clone(),
+            "-f".to_string(),
+            file.to_string_lossy().into_owned(),
+        ];
+        let Ok(out) = run(&tool_env, &argv, None, TOOL_TIMEOUT, MAX_SCAN_OUTPUT) else {
+            continue;
+        };
+        // 0 found, 1 not found; skip files where ssh-keygen failed.
+        if out.status != 0 {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            let (key_type, key_b64) = match parts[..] {
+                ["@revoked", ..] => continue,
+                ["@cert-authority", ..] => continue,
+                [_, kind, b64, ..] if is_type(kind) => (kind, b64),
+                _ => continue,
+            };
+            if !base64_text(key_b64) || blob_key_type(key_b64).as_deref() != Some(key_type) {
+                continue;
+            }
+            let Ok(fp) = fingerprint(key_b64) else {
+                continue;
+            };
+            if seen.insert((key_type.to_string(), key_b64.to_string())) {
+                keys.push(ScannedKey {
+                    key_type: key_type.to_string(),
+                    key_b64: key_b64.to_string(),
+                    fingerprint: fp,
+                });
+            }
+        }
+    }
+    Ok(keys)
 }
 
 /// Fetches the host key, checks it against every key already on record for the
@@ -387,6 +466,15 @@ pub fn offer(
 /// The `known_hosts` line that pins `key_type key_b64` for `host` on `port`.
 pub fn host_key_line(host: &str, port: &str, key_type: &str, key_b64: &str) -> String {
     format!("{} {key_type} {key_b64}\n", host_entry(host, port))
+}
+
+/// Canonical `known_hosts` lines for every key in `keys`.
+pub fn host_key_lines(host: &str, port: &str, keys: &[ScannedKey]) -> String {
+    let mut out = String::new();
+    for key in keys {
+        out.push_str(&host_key_line(host, port, &key.key_type, &key.key_b64));
+    }
+    out
 }
 
 /// The type a key blob names inside itself (its first length-prefixed string),
@@ -571,6 +659,22 @@ pub fn host_ca_message(alias: &str, ca: &HostCa) -> String {
         key_type = ca.key_type,
         fingerprint = ca.fingerprint,
         pattern = ca.pattern,
+    )
+}
+
+/// The confirmation for pinning host key(s) already recorded in the user's
+/// `known_hosts` for an existing runner that had no Waylode-pinned file.
+pub fn pin_existing_message(alias: &str, host: &str, port: &str, keys: &[ScannedKey]) -> String {
+    let lines: Vec<String> = keys
+        .iter()
+        .map(|k| format!("{}\n{}", k.key_type, k.fingerprint))
+        .collect();
+    format!(
+        "Pin this host key for the runner '{alias}'?\n\n\
+         Waylode found the following key(s) for {host}:{port} in your own known_hosts:\n\n{}\n\n\
+         Pinning copies them into Waylode's own known_hosts so host approvals and Mac Claude \
+         sign-in can verify this host. Say yes only if this fingerprint matches the machine.",
+        lines.join("\n\n"),
     )
 }
 
@@ -835,5 +939,58 @@ mod pinned_fingerprint_tests {
         assert!(pinned_fingerprints(Path::new("/nonexistent/known_hosts")).is_err());
         let big = "# x\n".repeat(20_000);
         assert!(pins(&big).is_err(), "past the bound");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_user_host_keys_reads_matching_entries_via_sibling_ssh_keygen() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_ssh = dir.path().join("ssh");
+        std::fs::write(&fake_ssh, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake_ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let kh = dir.path().join("known_hosts");
+        std::fs::write(&kh, "placeholder\n").unwrap();
+
+        let fake_keygen = dir.path().join("ssh-keygen");
+        let key_a = key(10);
+        let key_b = key(11);
+        let script = format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"-F\" ] && [ \"$2\" = \"[dev.test]:2222\" ] && [ \"$3\" = \"-f\" ]; then\n\
+               printf '# Host [dev.test]:2222 found: line 1\\n'\n\
+               printf '|1|hashed|entry ssh-ed25519 {key_a}\\n'\n\
+               printf '@revoked [dev.test]:2222 ssh-ed25519 {key_b}\\n'\n\
+               printf '[dev.test]:2222 ssh-ed25519 {key_a}\\n'\n\
+               exit 0\n\
+             fi\n\
+             exit 1\n"
+        );
+        std::fs::write(&fake_keygen, script).unwrap();
+        std::fs::set_permissions(&fake_keygen, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = SshEnv {
+            ssh: fake_ssh,
+            config_file: None,
+            known_hosts_file: None,
+            control_dir: None,
+        };
+        let config_stdout = format!("userknownhostsfile {}\n", kh.display());
+        let extracted =
+            extract_user_host_keys(&env, config_stdout.as_bytes(), "dev.test", "2222").unwrap();
+        assert_eq!(extracted.len(), 1, "deduplicated and excludes @revoked");
+        assert_eq!(extracted[0].key_type, "ssh-ed25519");
+        assert_eq!(extracted[0].key_b64, key_a);
+        assert_eq!(extracted[0].fingerprint, fingerprint(&key_a).unwrap());
+
+        let formatted = host_key_lines("dev.test", "2222", &extracted);
+        assert_eq!(formatted, format!("[dev.test]:2222 ssh-ed25519 {key_a}\n"));
+
+        // Non-matching host returns empty without error.
+        let none =
+            extract_user_host_keys(&env, config_stdout.as_bytes(), "other.test", "22").unwrap();
+        assert!(none.is_empty());
     }
 }

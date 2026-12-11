@@ -400,6 +400,7 @@
     "allow-cmd-runner-list",
     "allow-cmd-runner-add",
     "allow-cmd-runner-probe",
+    "allow-cmd-runner-pin-host-key",
     "allow-cmd-runner-remove",
     "allow-cmd-runner-start",
     "allow-cmd-runner-reconnect",

@@ -21,20 +21,34 @@ describe("RunnersPanel", () => {
     expect(body).toContain('data-testid="provision-create-btn"');
   });
 
-  it("wires only safe permission modes (inspect/ask/edit) and all runner lifecycle actions", () => {
+  it("wires only safe permission modes (inspect/ask/edit) and routes launches through terminalLaunchRequests", () => {
     expect(source).toContain("RUNNER_PERMISSION_MODES");
     expect(source).not.toContain('"bypass"');
     expect(source).toContain("addRunner");
     expect(source).toContain("probeRunner");
+    expect(source).toContain("pinRunnerHostKey");
     expect(source).toContain("removeRunner");
-    expect(source).toContain("startRunnerSession");
-    expect(source).toContain("reconnectRunnerSession");
+    expect(source).toContain("terminalLaunchRequests.requestRunner");
+    expect(source).toContain('interfaceStore.setGlobalSurface("repository")');
+    expect(source).toContain("repoStore.setTerminalOpen(true)");
+    expect(source).not.toContain("startRunnerSession");
+    expect(source).not.toContain("reconnectRunnerSession");
     expect(source).toContain("stopRunnerSession");
     expect(source).toContain("bringBackRunnerSession");
     expect(source).toContain("cleanupRunnerSession");
     expect(source).toContain("saveCloudVmsConfig");
     expect(source).toContain("createProvisionedVm");
     expect(source).toContain("teardownProvisionedVm");
+  });
+
+  it("isolates Cloud VMs fetches from SSH runner refresh so disabled cloud_vms never hides SSH runners", () => {
+    const refresh = source.slice(source.indexOf("async function refreshAll"), source.indexOf("async function refreshApprovals"));
+    expect(refresh).toContain("listRunners()");
+    expect(refresh).toContain("refreshCloudVms()");
+    expect(refresh).not.toContain("getProvisionStatus()");
+    expect(refresh).not.toContain("getCloudVmsConfig()");
+    expect(source).toContain('data-testid="cloud-vms-unavailable"');
+    expect(source).toContain('data-testid="runner-pin-hostkey-btn"');
   });
 
   it("reads approvals after the rest of the panel, and takes the hourly estimate from a number input", () => {

@@ -1022,6 +1022,7 @@ impl RunnerService {
                 .iter()
                 .filter(|s| s.state != SessionState::Ended)
                 .count(),
+            host_key_pinned: runner.ssh.known_hosts_file.is_some(),
         }
     }
 
@@ -1837,6 +1838,20 @@ impl RunnerService {
             }
         };
 
+        // When the host was already in the user's known_hosts, probe_via
+        // succeeded without an explicit key or hostkey::offer. Extract the
+        // matching key lines via sibling ssh-keygen -F and pin them into
+        // Waylode's own known_hosts so approvals and Mac Claude sign-in work.
+        if pinned_path.is_none() {
+            let extracted =
+                super::hostkey::extract_user_host_keys(&env, &config.stdout, &host, &port)?;
+            if !extracted.is_empty() {
+                let lines = super::hostkey::host_key_lines(&host, &port, &extracted);
+                let path = self.write_pinned_known_hosts(&id, &lines)?;
+                pinned_path = Some(path);
+            }
+        }
+
         let verdict = if evaluated.probe.ready {
             "The runner passed every required check.".to_string()
         } else {
@@ -1921,6 +1936,85 @@ impl RunnerService {
             return Err(err.into());
         }
         Ok(view)
+    }
+
+    /// Pins the host key for an existing runner that was saved without a
+    /// Waylode-pinned `known_hosts` file, after native fingerprint confirmation.
+    pub fn pin_host_key(&self, runner_id: &str) -> Result<RunnerView, RunnerError> {
+        self.gate(false)?;
+        let file = self.load()?;
+        let runner = Self::runner_in(&file, runner_id)?.clone();
+        if runner.ssh.known_hosts_file.is_some() {
+            return Ok(Self::view(&runner));
+        }
+        let env = self.env_for(&runner);
+        let config = ssh::run(
+            &env,
+            &ssh::config_argv(&env, &runner.alias)?,
+            None,
+            CONFIG_TIMEOUT,
+            ssh::MAX_OUTPUT,
+        )?
+        .check("Reading the ssh configuration")?;
+        let (_target, host, port) = resolved_target_parts(&config.stdout)?;
+
+        let extracted = super::hostkey::extract_user_host_keys(&env, &config.stdout, &host, &port)?;
+        let pin_lines = if !extracted.is_empty() {
+            let message =
+                super::hostkey::pin_existing_message(&runner.alias, &host, &port, &extracted);
+            if !(self.deps().confirm)("Pin host key?", &message) {
+                return Err(refuse(
+                    Code::Declined,
+                    "You declined the host key, so nothing was pinned.",
+                )
+                .into());
+            }
+            super::hostkey::host_key_lines(&host, &port, &extracted)
+        } else {
+            let recorded: Vec<PathBuf> = file
+                .runners
+                .iter()
+                .filter_map(|r| r.ssh.known_hosts_file.as_deref().map(PathBuf::from))
+                .collect();
+            let key = super::hostkey::offer(
+                &env,
+                &config.stdout,
+                &runner.alias,
+                &host,
+                &port,
+                &recorded,
+                &*self.deps().confirm,
+            )?;
+            super::hostkey::host_key_line(&host, &port, &key.key_type, &key.key_b64)
+        };
+
+        let pinned_path = self.write_pinned_known_hosts(&runner.id, &pin_lines)?;
+        let pinned_str = pinned_path
+            .to_str()
+            .ok_or_else(|| {
+                let _ = std::fs::remove_file(&pinned_path);
+                refuse(
+                    Code::InvalidConfig,
+                    "Pinned known_hosts path is not valid UTF-8.",
+                )
+            })?
+            .to_string();
+
+        let mut updated_view: Option<RunnerView> = None;
+        if let Err(err) = self.update(|file| {
+            let target_runner = file
+                .runners
+                .iter_mut()
+                .find(|r| r.id == runner_id)
+                .ok_or_else(|| refuse(Code::UnknownRunner, "No runner has that id."))?;
+            target_runner.ssh.known_hosts_file = Some(pinned_str.clone());
+            updated_view = Some(Self::view(target_runner));
+            Ok(())
+        }) {
+            let _ = std::fs::remove_file(&pinned_path);
+            return Err(err.into());
+        }
+        updated_view.ok_or_else(|| refuse(Code::UnknownRunner, "No runner has that id.").into())
     }
 
     /// Probes a registered runner again and stores what it found.

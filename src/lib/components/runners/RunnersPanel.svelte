@@ -45,12 +45,12 @@
     setRunnerMacSignin,
     listRunnerSessions,
     listRunners,
+    pinRunnerHostKey,
     probeRunner,
-    reconnectRunnerSession,
+    refusalCode,
     removeRunner,
     saveCloudVmsConfig,
     setProvisionBudget,
-    startRunnerSession,
     stopRunnerSession,
     teardownProvisionedVm,
     type ApprovalList,
@@ -67,7 +67,9 @@
     type RunnerView,
     type SnapshotReview,
   } from "../../runners/client";
-  import { currentRepoPath } from "../../stores/repoStore";
+  import { interfaceStore } from "../../stores/interfaceStore";
+  import { currentRepoPath, repoStore } from "../../stores/repoStore";
+  import { terminalLaunchRequests } from "../../terminal/launchRequests";
   import { formatError } from "../../ui/formatError";
 
   let { active = true }: { active?: boolean } = $props();
@@ -80,6 +82,7 @@
   // True until the first approvals read settles, so "couldn't be read" is never shown for "not read yet".
   let approvalsPending = $state(true);
   let cloudConfig = $state<CloudVmsConfigView | null>(null);
+  let cloudVmsUnavailable = $state<string | null>(null);
   let loading = $state(false);
   let error = $state<string | null>(null);
   let notice = $state<string | null>(null);
@@ -120,25 +123,29 @@
   let vmHourlyCents = $state<string | number | null>("");
   let teardownConfirmId = $state<string | null>(null);
 
-  async function refreshAll() {
-    loading = true;
-    error = null;
+  function cloudVmsNoticeFor(err: unknown): string {
+    const code = refusalCode(err);
+    if (code === "labs_disabled") {
+      return "Cloud VMs are disabled in Settings → Features. SSH runners, approvals, and remote sessions remain available.";
+    }
+    if (code === "sign_in_required") {
+      return "Sign in under Settings → Account & Cloud to manage Cloud VMs. SSH runners remain available.";
+    }
+    if (code === "not_in_this_build") {
+      return "Cloud VMs are not included in this build. SSH runners remain available.";
+    }
+    return formatError(err);
+  }
+
+  async function refreshCloudVms() {
     try {
-      const [nextStatus, nextRunners, nextSessions, nextBudget, nextCfg] = await Promise.all([
-        getRunnerStatus(),
-        listRunners(),
-        listRunnerSessions($currentRepoPath),
+      const [nextBudget, nextCfg] = await Promise.all([
         getProvisionStatus(),
         getCloudVmsConfig(),
       ]);
-      status = nextStatus;
-      runners = nextRunners;
-      sessions = nextSessions;
       budget = nextBudget;
       cloudConfig = nextCfg;
-      if (!startRunnerId && nextRunners[0]) {
-        startRunnerId = nextRunners[0].id;
-      }
+      cloudVmsUnavailable = null;
       if (nextCfg) {
         cfgRegion = nextCfg.region || "us-east-1";
         cfgProfile = nextCfg.profile || "";
@@ -148,10 +155,35 @@
         budgetCapDollars = String(Math.round((nextCfg.monthly_budget_cap_cents || nextBudget.monthly_cap_cents || 5000) / 100));
       }
     } catch (err) {
+      budget = null;
+      cloudConfig = null;
+      cloudVmsUnavailable = cloudVmsNoticeFor(err);
+    }
+  }
+
+  async function refreshAll() {
+    loading = true;
+    error = null;
+    try {
+      const [nextStatus, nextRunners, nextSessions] = await Promise.all([
+        getRunnerStatus(),
+        listRunners(),
+        listRunnerSessions($currentRepoPath),
+      ]);
+      status = nextStatus;
+      runners = nextRunners;
+      sessions = nextSessions;
+      if (!startRunnerId && nextRunners[0]) {
+        startRunnerId = nextRunners[0].id;
+      }
+    } catch (err) {
       error = formatError(err);
     } finally {
       loading = false;
     }
+    // Cloud VMs are gated independently from SSH runners so disabling cloud_vms
+    // never aborts runner loading or raises a top-level error.
+    void refreshCloudVms();
     // After the rest has rendered: the approvals read asks ssh about every approved host.
     void refreshApprovals();
   }
@@ -170,21 +202,21 @@
       error = "Enter an ~/.ssh/config Host alias.";
       return;
     }
-    if (!isValidHostPublicKeyFormat(newHostKey)) {
-      error = "A pinned SSH host public key (<type> <base64>) is required — Waylode never trusts on first connection (no TOFU).";
+    if (newHostKey.trim() && !isValidHostPublicKeyFormat(newHostKey)) {
+      error = "Pinned SSH host public key must be formatted as <type> <base64> — Waylode never trusts on first connection (no TOFU).";
       return;
     }
     busyId = "add-runner";
     error = null;
     notice = null;
     try {
-      const added = await addRunner(newAlias, newLabel || null, newHostKey);
+      const added = await addRunner(newAlias, newLabel || null, newHostKey.trim() || null);
       runners = [...runners, added];
       if (!startRunnerId) startRunnerId = added.id;
       newAlias = "";
       newLabel = "";
       newHostKey = "";
-      notice = `Added SSH runner "${added.label}" with pinned host key.`;
+      notice = `Added SSH runner "${added.label}"${added.host_key_pinned ? " with pinned host key" : ""}.`;
     } catch (err) {
       error = formatError(err);
     } finally {
@@ -202,6 +234,24 @@
       notice = probeNotice(probe);
     } catch (err) {
       error = formatError(err);
+    } finally {
+      busyId = null;
+    }
+  }
+
+  async function handlePinHostKey(runnerId: string) {
+    busyId = `pin:${runnerId}`;
+    error = null;
+    notice = null;
+    try {
+      const updated = await pinRunnerHostKey(runnerId);
+      runners = runners.map((r) => (r.id === runnerId ? updated : r));
+      notice = `Pinned host key for "${updated.label}".`;
+      void refreshApprovals();
+    } catch (err) {
+      if (refusalCode(err) !== "declined") {
+        error = formatError(err);
+      }
     } finally {
       busyId = null;
     }
@@ -234,24 +284,27 @@
       error = "Select a runner first.";
       return;
     }
+    const runner = runners.find((r) => r.id === startRunnerId);
+    // Only a name the picker still offers: one picked before the runner,
+    // launcher or switch changed, or since removed, is not sent.
+    const signinAccount = startChoices.includes(startAccount) ? startAccount : null;
     busyId = "start-session";
     error = null;
     notice = null;
     try {
-      const started = await startRunnerSession({
-        repoPath: repo,
+      await repoStore.openRepo(repo, { activate: true });
+      interfaceStore.setGlobalSurface("repository");
+      repoStore.setTerminalOpen(true);
+      await terminalLaunchRequests.requestRunner(repo, {
+        kind: "start",
         runnerId: startRunnerId,
+        label: runner?.label ?? startRunnerId,
         launcher: startLauncher,
-        permissionMode: startMode,
-        acknowledged: false,
-        prompt: startPrompt || null,
-        // Only a name the picker still offers: one picked before the runner,
-        // launcher or switch changed, or since removed, is not sent.
-        signinAccount: startChoices.includes(startAccount) ? startAccount : null,
+        mode: startMode,
+        prompt: startPrompt.trim() || null,
+        ...(signinAccount ? { signinAccount } : {}),
       });
-      sessions = [started.session, ...sessions];
       startPrompt = "";
-      notice = `Started remote ${started.session.launcher} session ${started.session.id} (tab ${started.terminal.id}).`;
     } catch (err) {
       error = formatError(err);
     } finally {
@@ -259,12 +312,21 @@
     }
   }
 
-  async function handleReconnect(sessionId: string) {
-    busyId = `reconnect:${sessionId}`;
+  async function handleReconnect(session: RunnerSession) {
+    busyId = `reconnect:${session.id}`;
     error = null;
+    notice = null;
+    const launcher: RunnerLauncher = session.launcher === "codex" ? "codex" : "claude";
     try {
-      const term = await reconnectRunnerSession({ sessionId });
-      notice = `Reconnected session ${sessionId} in terminal tab ${term.id}.`;
+      await repoStore.openRepo(session.repo_path, { activate: true });
+      interfaceStore.setGlobalSurface("repository");
+      repoStore.setTerminalOpen(true);
+      await terminalLaunchRequests.requestRunner(session.repo_path, {
+        kind: "reconnect",
+        sessionId: session.id,
+        label: session.runner_label,
+        launcher,
+      });
     } catch (err) {
       error = formatError(err);
     } finally {
@@ -538,7 +600,7 @@
           data-testid="runner-hostkey-input"
         />
         <div class="flex items-center justify-between gap-2">
-          <span class="text-micro text-textMuted">Out-of-band host key required (no TOFU).</span>
+          <span class="text-micro text-textMuted">Optional if already in your SSH known hosts; otherwise paste a key (no TOFU).</span>
           <button
             type="submit"
             class="gp-btn"
@@ -569,6 +631,19 @@
                   <div class="text-micro text-textMuted font-mono truncate">{runner.target} · {runner.origin}</div>
                 </div>
                 <div class="flex items-center gap-1 shrink-0">
+                  {#if !runner.host_key_pinned}
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      disabled={busyId === `pin:${runner.id}`}
+                      onclick={() => void handlePinHostKey(runner.id)}
+                      data-testid="runner-pin-hostkey-btn"
+                    >
+                      <ShieldCheck size={11} />
+                      <span>Pin host key</span>
+                    </button>
+                  {/if}
                   <button
                     type="button"
                     class="gp-btn"
@@ -693,6 +768,11 @@
         <span>Cloud VMs (BYOK AWS)</span>
       </h4>
 
+      {#if cloudVmsUnavailable}
+        <div class="gp-notice text-meta" data-tone="neutral" role="status" data-testid="cloud-vms-unavailable">
+          {cloudVmsUnavailable}
+        </div>
+      {:else}
       {#if budget}
         <div class="gp-card p-3 flex flex-col gap-1.5 bg-background/60" data-testid="cloud-budget-card">
           <div class="flex items-center justify-between text-meta">
@@ -815,6 +895,7 @@
           {/each}
         </ul>
       {/if}
+      {/if}
     </div>
   </div>
 
@@ -841,7 +922,7 @@
               </div>
             </div>
             <div class="flex items-center gap-1 shrink-0">
-              <button type="button" class="gp-btn" data-size="sm" onclick={() => void handleReconnect(session.id)} disabled={busyId === `reconnect:${session.id}`}>
+              <button type="button" class="gp-btn" data-size="sm" onclick={() => void handleReconnect(session)} disabled={busyId === `reconnect:${session.id}`}>
                 <RotateCcw size={11} />
                 <span>Reconnect</span>
               </button>
