@@ -135,12 +135,127 @@ pub const NO_DEVMAP_ENV: &str = "WAYLODE_MCP_NO_DEVMAP";
 /// Legacy spelling for [`NO_DEVMAP_ENV`].
 pub const LEGACY_NO_DEVMAP_ENV: &str = "GITPULSE_MCP_NO_DEVMAP";
 
+/// Environment variable selecting the advertised MCP tool profile
+/// (`core`, `worktree`, `review`, or `full`). Falls back to `full` when unset.
+pub const MCP_PROFILE_ENV: &str = "WAYLODE_MCP_PROFILE";
+/// Legacy spelling for [`MCP_PROFILE_ENV`].
+pub const LEGACY_MCP_PROFILE_ENV: &str = "GITPULSE_MCP_PROFILE";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpProfile {
+    Core,
+    Worktree,
+    Review,
+    Full,
+}
+
+impl McpProfile {
+    pub fn from_str_or_default(raw: Option<&str>) -> Self {
+        match raw
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("core") => Self::Core,
+            Some("worktree") => Self::Worktree,
+            Some("review") => Self::Review,
+            _ => Self::Full,
+        }
+    }
+
+    pub fn includes_tool(self, name: &str) -> bool {
+        match self {
+            Self::Full => true,
+            Self::Core => Self::is_core_tool(name) || devmap_parity::TOOL_NAMES.contains(&name),
+            Self::Worktree => {
+                Self::is_core_tool(name)
+                    || Self::is_worktree_tool(name)
+                    || devmap_parity::TOOL_NAMES.contains(&name)
+            }
+            Self::Review => {
+                Self::is_review_tool(name) || devmap_parity::TOOL_NAMES.contains(&name)
+            }
+        }
+    }
+
+    fn is_core_tool(name: &str) -> bool {
+        matches!(
+            name,
+            "waylode_insights"
+                | "waylode_sessions"
+                | "waylode_status"
+                | "waylode_active_changes"
+                | "waylode_collision_risk"
+                | "waylode_change_context"
+                | "waylode_host_load"
+                | "waylode_task_view"
+                | "waylode_list_tasks"
+                | "waylode_get_task"
+                | "waylode_add_task"
+                | "waylode_complete_task"
+        )
+    }
+
+    fn is_worktree_tool(name: &str) -> bool {
+        let Some(rest) = name.strip_prefix(TOOL_PREFIX) else {
+            return false;
+        };
+        rest.starts_with("worktree_")
+            || rest.starts_with("agent_")
+            || rest.starts_with("inbox_")
+            || matches!(
+                rest,
+                "stack_info"
+                    | "stack_restack"
+                    | "checkpoint_restore"
+                    | "turn_checkpoints"
+                    | "land_proposals"
+                    | "merge_conflicts"
+                    | "claim_transfer"
+                    | "kickoff_agent"
+                    | "session_teardown"
+            )
+    }
+
+    fn is_review_tool(name: &str) -> bool {
+        let Some(rest) = name.strip_prefix(TOOL_PREFIX) else {
+            return false;
+        };
+        rest.starts_with("codeintel_")
+            || matches!(
+                rest,
+                "insights"
+                    | "sessions"
+                    | "status"
+                    | "active_changes"
+                    | "collision_risk"
+                    | "change_context"
+                    | "merge_conflicts"
+                    | "ledger_events"
+                    | "turn_checkpoints"
+                    | "provenance"
+                    | "landed"
+                    | "campaign_audit"
+                    | "worktree_radar"
+                    | "stack_info"
+                    | "host_load"
+                    | "task_view"
+                    | "list_tasks"
+                    | "get_task"
+            )
+    }
+}
+
 pub(crate) fn expose_legacy_aliases() -> bool {
     crate::env_compat::is_truthy_compat(EXPOSE_LEGACY_ENV, LEGACY_EXPOSE_LEGACY_ENV)
 }
 
 pub(crate) fn suppress_devmap_tools() -> bool {
     crate::env_compat::is_truthy_compat(NO_DEVMAP_ENV, LEGACY_NO_DEVMAP_ENV)
+}
+
+pub(crate) fn active_mcp_profile() -> McpProfile {
+    let raw = crate::env_compat::var_compat(MCP_PROFILE_ENV, LEGACY_MCP_PROFILE_ENV);
+    McpProfile::from_str_or_default(raw.as_deref())
 }
 
 /// Legacy handshake-based revisions this binary still answers, newest first.
@@ -2874,13 +2989,15 @@ fn collision_risk_output() -> Value {
 /// argument. It is immutable and compiled in, so there is nothing to invalidate.
 pub fn tools() -> Vec<Value> {
     let hide_devmap = suppress_devmap_tools();
+    let profile = active_mcp_profile();
     let base: Vec<Value> = catalog()
         .iter()
         .filter(|entry| {
-            !hide_devmap
-                || !entry["name"]
-                    .as_str()
-                    .is_some_and(|n| devmap_parity::TOOL_NAMES.contains(&n))
+            let Some(name) = entry["name"].as_str() else {
+                return false;
+            };
+            (!hide_devmap || !devmap_parity::TOOL_NAMES.contains(&name))
+                && profile.includes_tool(name)
         })
         .cloned()
         .collect();

@@ -172,6 +172,33 @@ describe("setup prompt", () => {
     const text = buildSetupPrompt(plan({ mcp_path: "/My Apps/it's/waylode-mcp" }));
     expect(text).toContain("ln -s '/My Apps/it'\\''s/waylode-mcp'");
   });
+
+  it("includes delegated IDE host setup commands with WAYLODE_MCP_PROFILE=core", () => {
+    const text = buildSetupPrompt(
+      plan({
+        agent_commands: [
+          ...plan().agent_commands,
+          {
+            agent: "zed",
+            label: "Zed",
+            add: `printf '%s\\n' '{"servers":[{"command":"${MCP}","env":{"WAYLODE_MCP_PROFILE":"core"},"name":"waylode"}]}' | devmap integrate zed --servers-only --scope user --servers-stdin`,
+            verify: `printf '%s\\n' '{"servers":[{"command":"${MCP}","env":{"WAYLODE_MCP_PROFILE":"core"},"name":"waylode"}]}' | devmap integrate zed --servers-only --scope user --servers-stdin --dry-run`,
+          },
+          {
+            agent: "jetbrains",
+            label: "JetBrains",
+            add: `printf '%s\\n' '{"servers":[{"command":"${MCP}","env":{"WAYLODE_MCP_PROFILE":"core"},"name":"waylode"}]}' | devmap integrate jetbrains --servers-only --scope user --servers-stdin`,
+            verify: `printf '%s\\n' '{"servers":[{"command":"${MCP}","env":{"WAYLODE_MCP_PROFILE":"core"},"name":"waylode"}]}' | devmap integrate jetbrains --servers-only --scope user --servers-stdin --dry-run`,
+          },
+        ],
+      }),
+    );
+    expect(text).toContain("WAYLODE_MCP_PROFILE=core");
+    expect(text).toContain("Zed:");
+    expect(text).toContain("JetBrains:");
+    expect(text).toContain("devmap integrate zed --servers-only --scope user --servers-stdin");
+    expect(text).toContain("devmap integrate jetbrains --servers-only --scope user --servers-stdin");
+  });
 });
 
 describe("plan wording", () => {

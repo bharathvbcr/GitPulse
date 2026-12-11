@@ -65,6 +65,8 @@ const SKILL_PARALLEL_TASKS: &str =
     include_str!("../../../plugins/waylode/skills/parallel-tasks/SKILL.md");
 const SKILL_TASKS: &str = include_str!("../../../plugins/waylode/skills/tasks/SKILL.md");
 const SKILL_TERMINAL: &str = include_str!("../../../plugins/waylode/skills/terminal/SKILL.md");
+const SKILL_WAYLODE_ROUTER: &str =
+    include_str!("../../../plugins/waylode/skills/waylode-router/SKILL.md");
 const SKILL_WORKTREES: &str = include_str!("../../../plugins/waylode/skills/worktrees/SKILL.md");
 const SKILL_WRAP_UP: &str = include_str!("../../../plugins/waylode/skills/wrap-up/SKILL.md");
 
@@ -218,7 +220,7 @@ pub fn runtime_capabilities(
 }
 
 /// Installed directory name, then the bundled `SKILL.md` it is written from.
-const SKILLS: [(&str, &str); 12] = [
+const SKILLS: [(&str, &str); 13] = [
     ("waylode-a2a", SKILL_A2A),
     ("waylode-collisions", SKILL_COLLISIONS),
     ("waylode-commit-and-merge", SKILL_COMMIT_AND_MERGE),
@@ -229,6 +231,7 @@ const SKILLS: [(&str, &str); 12] = [
     ("waylode-parallel-tasks", SKILL_PARALLEL_TASKS),
     ("waylode-tasks", SKILL_TASKS),
     ("waylode-terminal", SKILL_TERMINAL),
+    ("waylode-waylode-router", SKILL_WAYLODE_ROUTER),
     ("waylode-worktrees", SKILL_WORKTREES),
     ("waylode-wrap-up", SKILL_WRAP_UP),
 ];

@@ -112,9 +112,11 @@
   </div>
 
   <p class="text-textMuted text-micro leading-snug">
-    Lets Claude Code, Codex, Cursor, and Antigravity start Waylode's MCP server. Links the bundled
-    binaries into <span class="font-mono">~/.local/bin</span> and registers the server with each
-    agent's own command or config. Previewed first; nothing is written until you confirm.
+    Lets Claude Code, Codex, Cursor, Antigravity, and DevMap-integrated editors (VS Code, Windsurf,
+    Zed, JetBrains, Cline / Roo, OpenCode) start Waylode's MCP server. Links the bundled binaries
+    into <span class="font-mono">~/.local/bin</span> and registers the server with each agent's own
+    command, config, or <span class="font-mono">devmap integrate</span>. Previewed first; nothing is
+    written until you confirm.
   </p>
 
   {#if error}
