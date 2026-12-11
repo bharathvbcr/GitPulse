@@ -479,6 +479,8 @@ fn removal_notice(
     let mut parts: Vec<&str> = Vec::new();
     parts.extend(removal.cleanup_error.as_deref());
     parts.extend(removal.sweep_problems.iter().map(String::as_str));
+    parts.extend(removal.hook_error.as_deref());
+    parts.extend(removal.hook_notice.as_deref());
     if parts.is_empty() {
         return None;
     }

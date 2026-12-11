@@ -4756,6 +4756,7 @@ pub fn add_worktree_configured(
         };
         if run_hooks {
             let repo = validate_repo(repo_path)?;
+            let repo_root_text = plain_path_text(&repo.to_string_lossy());
             let branch_name = new_branch.unwrap_or("");
             match run_repo_hooks(
                 &repo,
@@ -4766,6 +4767,8 @@ pub fn add_worktree_configured(
                     ("WAYLODE_WORKTREE_PATH", &created.path),
                     ("GITPULSE_BRANCH", branch_name),
                     ("GITPULSE_WORKTREE_PATH", &created.path),
+                    ("CONDUCTOR_WORKSPACE_PATH", &created.path),
+                    ("CONDUCTOR_ROOT_PATH", &repo_root_text),
                 ],
             ) {
                 Ok(outcome) => created.hook_notice = outcome.skipped,
@@ -4938,6 +4941,7 @@ pub fn add_worktree_with_devmap(
     }
     if run_hooks {
         let repo = validate_repo(repo_path)?;
+        let repo_root_text = plain_path_text(&repo.to_string_lossy());
         let branch_name = new_branch.unwrap_or("");
         match run_repo_hooks(
             &repo,
@@ -4948,6 +4952,8 @@ pub fn add_worktree_with_devmap(
                 ("WAYLODE_WORKTREE_PATH", &created.path),
                 ("GITPULSE_BRANCH", branch_name),
                 ("GITPULSE_WORKTREE_PATH", &created.path),
+                ("CONDUCTOR_WORKSPACE_PATH", &created.path),
+                ("CONDUCTOR_ROOT_PATH", &repo_root_text),
             ],
         ) {
             Ok(outcome) => created.hook_notice = outcome.skipped,
@@ -7748,6 +7754,14 @@ pub struct WorktreeRemoval {
     /// [`MergeTeardownResult::sweep_problems`].
     #[serde(default)]
     pub sweep_problems: Vec<String>,
+    /// A `pre_remove` hook failed, timed out, or was refused during a forced
+    /// removal (non-forced removals abort with an error before removing).
+    #[serde(default)]
+    pub hook_error: Option<String>,
+    /// A `pre_remove` hook was configured in the repository's hooks file but
+    /// was not approved, so it did not run.
+    #[serde(default)]
+    pub hook_notice: Option<String>,
 }
 
 /// Removes a linked worktree. Git refuses the main worktree itself.
@@ -7778,8 +7792,10 @@ pub fn remove_worktree_with(
     // and lock, would only precede the same refusal. Both checks read nothing
     // that needs the repository lock, and the lock's own re-check stays.
     validate_target_path(target_path)?;
-    let target_identity = lane_identity(Path::new(&plain_path_text(target_path)));
-    if read_worktree_entries(&repo)?
+    let plain_target = plain_path_text(target_path);
+    let target_identity = lane_identity(Path::new(&plain_target));
+    let entries = read_worktree_entries(&repo)?;
+    if entries
         .first()
         .is_some_and(|primary| lane_identity(Path::new(&primary.path)) == target_identity)
     {
@@ -7787,9 +7803,37 @@ pub fn remove_worktree_with(
             .to_string()
             .into());
     }
+    let matching_entry = entries
+        .iter()
+        .find(|entry| lane_identity(Path::new(&entry.path)) == target_identity);
+    let mut hook_error = None;
+    let mut hook_notice = None;
+    if let Some(entry) = matching_entry {
+        if Path::new(&plain_target).is_dir() {
+            let branch_name = entry.branch.as_deref().unwrap_or("");
+            let repo_root_text = plain_path_text(&repo.to_string_lossy());
+            match run_repo_hooks(
+                &repo,
+                Path::new(&plain_target),
+                "pre_remove",
+                &[
+                    ("WAYLODE_BRANCH", branch_name),
+                    ("WAYLODE_WORKTREE_PATH", plain_target.as_str()),
+                    ("GITPULSE_BRANCH", branch_name),
+                    ("GITPULSE_WORKTREE_PATH", plain_target.as_str()),
+                    ("CONDUCTOR_WORKSPACE_PATH", plain_target.as_str()),
+                    ("CONDUCTOR_ROOT_PATH", repo_root_text.as_str()),
+                ],
+            ) {
+                Ok(outcome) => hook_notice = outcome.skipped,
+                Err(e) if force => hook_error = Some(e.into_message()),
+                Err(e) => return Err(e),
+            }
+        }
+    }
     // A seeded background index refresh may still be writing into the target;
     // hold its writer slot, bounded, before anything is renamed or deleted.
-    let _no_refresh = crate::devmap::live::quiesce_for_removal(&plain_path_text(target_path))?;
+    let _no_refresh = crate::devmap::live::quiesce_for_removal(&plain_target)?;
     let sweep_problems = sweep_teardown_asides(&repo).notes();
     let aside = {
         let _repo_lock = repo_mutation_lock(&repo);
@@ -7803,12 +7847,14 @@ pub fn remove_worktree_with(
         if finish_vanished_worktree(&repo, target_path)? {
             let _ = crate::engine::agent_bus::release_lanes_matching(
                 repo_path,
-                Some(Path::new(&plain_path_text(target_path))),
+                Some(Path::new(&plain_target)),
                 None,
             );
             return Ok(WorktreeRemoval {
                 cleanup_error: None,
                 sweep_problems,
+                hook_error,
+                hook_notice,
             });
         }
         let target = validate_repo(target_path)?;
@@ -7819,12 +7865,14 @@ pub fn remove_worktree_with(
     };
     let _ = crate::engine::agent_bus::release_lanes_matching(
         repo_path,
-        Some(Path::new(&plain_path_text(target_path))),
+        Some(Path::new(&plain_target)),
         None,
     );
     Ok(WorktreeRemoval {
         cleanup_error: finish_teardown(aside, delete_aside),
         sweep_problems,
+        hook_error,
+        hook_notice,
     })
 }
 
@@ -19962,5 +20010,99 @@ mod scan_once_adversarial_tests {
             git_text(src, &["status", "--porcelain"]).unwrap(),
             src_porcelain
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_worktree_runs_approved_pre_remove_hook_with_conductor_env() {
+        let (dir, wt_dir) = super::tests::teardown_fixture(None);
+        let repo = dir.path();
+        let wt = wt_dir.path();
+        let out_dir = tempfile::tempdir().unwrap();
+        let marker = out_dir.path().join("archive-env.txt");
+        let content = format!(
+            r#"{{"scripts":{{"archive":"printf '%s|%s|%s|%s' \"$WAYLODE_BRANCH\" \"$WAYLODE_WORKTREE_PATH\" \"$CONDUCTOR_WORKSPACE_PATH\" \"$CONDUCTOR_ROOT_PATH\" > '{}'"}}}}"#,
+            marker.display()
+        );
+        std::fs::write(repo.join("conductor.json"), &content).unwrap();
+        crate::engine::worktree_hooks::approve_worktree_hooks(repo, &content).unwrap();
+
+        let removal = remove_worktree(repo.to_str().unwrap(), wt.to_str().unwrap(), false)
+            .expect("approved pre_remove hook should succeed and remove worktree");
+        assert_eq!(removal, WorktreeRemoval::default());
+        assert!(!wt.exists(), "worktree directory should be removed");
+
+        let recorded = std::fs::read_to_string(&marker).expect("archive hook should have run");
+        let parts: Vec<&str> = recorded.split('|').collect();
+        assert_eq!(parts.len(), 4, "unexpected env output: {recorded}");
+        assert!(!parts[0].is_empty(), "WAYLODE_BRANCH should be set");
+        assert_eq!(
+            parts[1], parts[2],
+            "WAYLODE_WORKTREE_PATH should match CONDUCTOR_WORKSPACE_PATH"
+        );
+        assert!(!parts[3].is_empty(), "CONDUCTOR_ROOT_PATH should be set");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_worktree_aborts_on_pre_remove_failure_unless_forced() {
+        let (dir, wt_dir) = super::tests::teardown_fixture(None);
+        let repo = dir.path();
+        let wt = wt_dir.path();
+        let content = r#"{"worktree":{"pre_remove":["exit 7"]}}"#;
+        std::fs::create_dir_all(repo.join(".waylode")).unwrap();
+        std::fs::write(repo.join(".waylode/hooks.json"), content).unwrap();
+        crate::engine::worktree_hooks::approve_worktree_hooks(repo, content).unwrap();
+
+        let err = remove_worktree(repo.to_str().unwrap(), wt.to_str().unwrap(), false)
+            .expect_err("non-forced removal must abort when pre_remove fails");
+        assert!(
+            err.message().contains("pre_remove") && err.message().contains("Some(7)"),
+            "unexpected error: {}",
+            err.message()
+        );
+        assert!(
+            wt.exists(),
+            "worktree must remain intact after non-forced hook failure"
+        );
+
+        let forced = remove_worktree(repo.to_str().unwrap(), wt.to_str().unwrap(), true)
+            .expect("forced removal must proceed despite pre_remove failure");
+        assert!(
+            forced
+                .hook_error
+                .as_deref()
+                .is_some_and(|e| e.contains("pre_remove")),
+            "expected hook_error on forced removal: {forced:?}"
+        );
+        assert!(!wt.exists(), "forced removal must delete the worktree");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_worktree_skips_unapproved_pre_remove_hook_with_notice() {
+        let (dir, wt_dir) = super::tests::teardown_fixture(None);
+        let repo = dir.path();
+        let wt = wt_dir.path();
+        let out_dir = tempfile::tempdir().unwrap();
+        let marker = out_dir.path().join("should-not-exist.txt");
+        let content = format!(
+            r#"{{"scripts":{{"archive":"touch '{}'"}}}}"#,
+            marker.display()
+        );
+        std::fs::write(repo.join("conductor.json"), &content).unwrap();
+
+        let removal = remove_worktree(repo.to_str().unwrap(), wt.to_str().unwrap(), false)
+            .expect("unapproved pre_remove hook should skip with a notice");
+        assert!(
+            removal
+                .hook_notice
+                .as_deref()
+                .is_some_and(|n| n.contains("conductor.json") && n.contains("not been approved")),
+            "expected hook_notice: {removal:?}"
+        );
+        assert!(removal.hook_error.is_none());
+        assert!(!marker.exists(), "unapproved hook must never execute");
+        assert!(!wt.exists(), "worktree should still be removed");
     }
 }
