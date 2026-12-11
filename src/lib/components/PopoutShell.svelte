@@ -41,7 +41,11 @@
   </div>
   <main class="flex-1 min-h-0 flex flex-col">
     {#if target.kind === "diff"}
-      <LazyView load={loadDiffViewer} name="Detached Diff" />
+      <LazyView
+        load={loadDiffViewer}
+        name="Detached Diff"
+        props={{ detached: true }}
+      />
     {:else}
       <LazyView
         load={loadTerminalPanel}
@@ -50,6 +54,7 @@
           repoPath: target.repoPath ?? $repoStore.currentPath,
           visible: true,
           checkouts: $repoStore.openTabs,
+          detached: true,
         }}
       />
     {/if}

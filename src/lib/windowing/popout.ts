@@ -15,7 +15,51 @@ export interface PopoutOpenResult {
   reason?: string;
 }
 
-let popoutCounter = 0;
+export interface ExistingPopoutWindow {
+  unminimize?: () => Promise<void> | void;
+  show?: () => Promise<void> | void;
+  setFocus: () => Promise<void> | void;
+}
+
+/**
+ * Normalizes a repository path before hashing so equivalent paths (differing
+ * only by trailing slashes, path separators, or letter case) map to one
+ * deterministic popout window label.
+ */
+function normalizeRepoPathForLabel(repoPath: string | null): string | null {
+  if (!repoPath) return null;
+  const trimmed = repoPath.trim();
+  if (!trimmed) return null;
+  const unified = trimmed.replace(/\\/g, "/");
+  const stripped = unified.replace(/\/+$/, "");
+  return (stripped || "/").toLowerCase();
+}
+
+/**
+ * Deterministic 64-bit FNV-1a hex digest (16 lowercase hex chars) so labels
+ * stay short and strictly within Tauri's alphanumeric label character set.
+ */
+function hashLabelSuffix(input: string): string {
+  let hash = 0xcbf29ce484222325n;
+  const prime = 0x100000001b3n;
+  const mask = 0xffffffffffffffffn;
+  for (let i = 0; i < input.length; i += 1) {
+    hash ^= BigInt(input.charCodeAt(i));
+    hash = (hash * prime) & mask;
+  }
+  return hash.toString(16).padStart(16, "0");
+}
+
+/**
+ * Builds a deterministic, Tauri-safe `waylode-popout-*` window label for a
+ * surface and repository so repeated clicks or post-hibernation reloads focus
+ * the existing detached window instead of spawning duplicates or colliding.
+ */
+export function popoutWindowLabel(kind: PopoutKind, repoPath: string | null): string {
+  const normalized = normalizeRepoPathForLabel(repoPath);
+  const suffix = normalized === null ? "default" : hashLabelSuffix(normalized);
+  return `waylode-popout-${kind}-${suffix}`;
+}
 
 export function parsePopoutQuery(search: string): PopoutTarget | null {
   if (!search) return null;
@@ -52,6 +96,9 @@ export function popoutWindowTitle(kind: PopoutKind, repoPath: string | null): st
 
 export interface PopoutWindowDeps {
   tauri?: boolean;
+  getWebviewWindow?: (
+    label: string,
+  ) => Promise<ExistingPopoutWindow | null> | ExistingPopoutWindow | null;
   createWebviewWindow?: (
     label: string,
     options: { url: string; title: string; width: number; height: number },
@@ -65,14 +112,35 @@ export async function openPopoutWindow(
   repoPath: string | null,
   deps: PopoutWindowDeps = {},
 ): Promise<PopoutOpenResult> {
-  popoutCounter += 1;
-  const label = `waylode-popout-${kind}-${popoutCounter}`;
+  const label = popoutWindowLabel(kind, repoPath);
   const url = buildPopoutUrl(kind, repoPath, deps.baseHref);
   const title = popoutWindowTitle(kind, repoPath);
   const inTauri = deps.tauri ?? isTauri();
 
   if (inTauri) {
     try {
+      const tauriApi = deps.createWebviewWindow
+        ? null
+        : await import("@tauri-apps/api/webviewWindow");
+
+      const existing = deps.getWebviewWindow
+        ? await deps.getWebviewWindow(label)
+        : tauriApi
+          ? await tauriApi.WebviewWindow.getByLabel(label)
+          : null;
+
+      if (existing) {
+        try {
+          await existing.unminimize?.();
+          await existing.show?.();
+          await existing.setFocus();
+          return { opened: true, mode: "tauri", label, url };
+        } catch {
+          // Handle may be stale if the detached window closed mid-click;
+          // fall through once to create a fresh WebviewWindow.
+        }
+      }
+
       if (deps.createWebviewWindow) {
         await deps.createWebviewWindow(label, {
           url,
@@ -81,7 +149,7 @@ export async function openPopoutWindow(
           height: kind === "diff" ? 820 : 620,
         });
       } else {
-        const { WebviewWindow } = await import("@tauri-apps/api/webviewWindow");
+        const { WebviewWindow } = tauriApi ?? (await import("@tauri-apps/api/webviewWindow"));
         const win = new WebviewWindow(label, {
           url,
           title,

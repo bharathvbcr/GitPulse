@@ -326,6 +326,7 @@
     onOpenExplorerPage,
     onCreateAgentWorktree,
     checkouts = [],
+    detached = false,
   }: {
     repoPath?: string | null;
     /** False while another repository's panel (or a closed dock) is showing. */
@@ -381,7 +382,16 @@
      * only requests for its own checkout.
      */
     checkouts?: readonly (CheckoutTab & HostCandidate)[];
+    /** True when mounted inside a detached PopoutShell window. */
+    detached?: boolean;
   } = $props();
+
+  async function handlePopout() {
+    const result = await openPopoutWindow("terminal", repoPath);
+    if (!result.opened) {
+      toastStore.error(result.reason || "Couldn't open the detached terminal window.");
+    }
+  }
 
   type ExecutionEntry = ConsoleExecutionEntry;
 
@@ -5285,7 +5295,7 @@
     onFindSession={() => (sessionSearchOpen ? closeChrome() : openSessionSearch())}
     {expanded}
     {onToggleExpanded}
-    onPopout={() => void openPopoutWindow("terminal", repoPath)}
+    onPopout={detached ? undefined : handlePopout}
     {onClose}
     bind:overflowEl={sessionListTrigger}
     bind:menuOpen={dockMenuOpen}
