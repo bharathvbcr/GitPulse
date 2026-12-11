@@ -127,10 +127,27 @@ pub(crate) enum HookInjection {
 
 impl HookInjection {
     /// The binary to inject, if this launch injects.
+    #[cfg(test)]
     pub(crate) fn binary(&self) -> Option<&Path> {
         match self {
             Self::Inject(path) => Some(path),
             _ => None,
+        }
+    }
+
+    /// Returns the binary to inject, or refuses the launch when
+    /// `require_fail_closed_hooks` is active and the hook binary is missing.
+    pub(crate) fn require_if_strict(
+        &self,
+        require_fail_closed_hooks: bool,
+    ) -> Result<Option<&Path>, String> {
+        match self {
+            Self::Inject(path) => Ok(Some(path)),
+            Self::NotApplicable => Ok(None),
+            Self::BinaryMissing(reason) if require_fail_closed_hooks => Err(format!(
+                "refusing launch because enterprise posture floor requires fail-closed hooks, but waylode-hook is unavailable: {reason}"
+            )),
+            Self::BinaryMissing(_) => Ok(None),
         }
     }
 }
@@ -622,7 +639,10 @@ mod tests {
             subcommands.push(subcommand.to_owned());
         }
         subcommands.sort();
-        assert_eq!(subcommands, ["collision-guard", "command-gate"]);
+        assert_eq!(
+            subcommands,
+            ["collision-guard", "command-gate", "tool-gate"]
+        );
     }
 
     #[test]
@@ -708,8 +728,11 @@ mod tests {
         let binary = r"C:\Program Files\GitPulse\gitpulse-hook.exe";
         let hooks = settings_hooks_for(Path::new(binary), true).unwrap();
         let pre = hooks["PreToolUse"].as_array().unwrap();
-        assert_eq!(pre.len(), 2);
-        for (group, sub) in pre.iter().zip(["collision-guard", "command-gate"]) {
+        assert_eq!(pre.len(), 3);
+        for (group, sub) in pre
+            .iter()
+            .zip(["collision-guard", "command-gate", "tool-gate"])
+        {
             assert_eq!(
                 group["hooks"][0],
                 json!({
@@ -730,7 +753,7 @@ mod tests {
                     assert!(handler.get("shell").is_none(), "{event}");
                     assert_eq!(
                         handler.get("onFailure").is_some(),
-                        matches!(sub, "collision-guard" | "command-gate"),
+                        matches!(sub, "collision-guard" | "command-gate" | "tool-gate"),
                         "{event} {sub}"
                     );
                 }
@@ -773,11 +796,31 @@ mod tests {
         let theirs = json!({"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "mine"}]}],
                             "Stop": [{"hooks": []}]});
         let merged = merge_hooks(Some(&theirs), ours.clone());
-        assert_eq!(merged["PreToolUse"].as_array().unwrap().len(), 3);
+        assert_eq!(merged["PreToolUse"].as_array().unwrap().len(), 4);
         assert_eq!(merged["PreToolUse"][0]["hooks"][0]["command"], "mine");
         assert!(merged.get("Stop").is_some());
         assert_eq!(merge_hooks(Some(&merged), ours.clone()), merged);
         assert_eq!(merge_hooks(None, ours.clone()), ours);
+    }
+
+    #[test]
+    fn require_if_strict_refuses_binary_missing_when_strict_and_allows_when_non_strict() {
+        let missing = HookInjection::BinaryMissing("not found".into());
+        assert_eq!(missing.require_if_strict(false).unwrap(), None);
+        let err = missing.require_if_strict(true).unwrap_err();
+        assert!(err.contains("fail-closed hooks"), "{err}");
+
+        let ok = HookInjection::Inject(PathBuf::from("/bin/waylode-hook"));
+        assert_eq!(
+            ok.require_if_strict(true).unwrap(),
+            Some(Path::new("/bin/waylode-hook"))
+        );
+        assert_eq!(
+            HookInjection::NotApplicable
+                .require_if_strict(true)
+                .unwrap(),
+            None
+        );
     }
 
     /// The mailbox waiter is a `Stop` entry marked `asyncRewake` with a
@@ -1060,7 +1103,8 @@ mod tests {
                         assert_eq!(gh["command"], binary);
                         let words: Vec<&str> = rest.split_whitespace().collect();
                         assert_eq!(gh["args"], json!(words));
-                        let deciding = matches!(words[0], "collision-guard" | "command-gate");
+                        let deciding =
+                            matches!(words[0], "collision-guard" | "command-gate" | "tool-gate");
                         assert_eq!(
                             gh["onFailure"] == json!("block"),
                             deciding,

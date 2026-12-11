@@ -21,6 +21,8 @@ static BOOT_ID: OnceLock<String> = OnceLock::new();
 pub struct ReconcileReport {
     pub boot_id: String,
     pub removed: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_networks: Vec<String>,
     pub kept: Vec<String>,
     pub errors: Vec<String>,
 }
@@ -77,6 +79,7 @@ pub fn reconcile_managed_lanes(
     };
     let mut seen_daemons = HashSet::new();
     let mut seen_containers = HashSet::new();
+    let mut seen_networks = HashSet::new();
 
     for backend in backends {
         let daemon_key = backend.daemon_dedup_key();
@@ -122,6 +125,38 @@ pub fn reconcile_managed_lanes(
                         .push(format!("failed to remove {}: {e}", container.name)),
                 }
             }
+        }
+
+        // Clean up orphaned per-lane `--internal` OCI networks after container reaping.
+        match backend.list_managed_networks() {
+            Ok(networks) => {
+                for network in networks {
+                    let dedup_id = if network.id.is_empty() {
+                        network.name.clone()
+                    } else {
+                        network.id.clone()
+                    };
+                    if !seen_networks.insert(dedup_id.clone()) {
+                        continue;
+                    }
+                    let same_boot = network.boot_id.as_deref() == Some(boot_id);
+                    let lane_active = network
+                        .lane_id
+                        .as_deref()
+                        .is_some_and(|id| active_lane_ids.contains(id));
+                    if !(same_boot && lane_active) {
+                        match backend.remove_network(&dedup_id) {
+                            Ok(()) => report.removed_networks.push(network.name),
+                            Err(e) => report
+                                .errors
+                                .push(format!("failed to remove network {}: {e}", network.name)),
+                        }
+                    }
+                }
+            }
+            Err(e) => report
+                .errors
+                .push(format!("{} networks: {e}", backend.kind().as_str())),
         }
     }
 

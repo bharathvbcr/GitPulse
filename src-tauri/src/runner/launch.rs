@@ -102,6 +102,7 @@ pub fn agent_flags(
         setting_sources: None,
         model,
         hook: None,
+        require_fail_closed_hooks: false,
     };
     let flags = interactive_args(
         Some(launcher),

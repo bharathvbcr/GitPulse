@@ -388,6 +388,10 @@ pub struct IsolationSpawnSpec {
     pub provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub egress_proxy_addr: Option<String>,
+    /// Optional host Unix domain socket path bridging a Linux `--unshare-net`
+    /// `bwrap` sandbox exclusively to the host loopback egress proxy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_proxy_unix_sock: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub degraded_reason: Option<String>,
 }
@@ -395,8 +399,8 @@ pub struct IsolationSpawnSpec {
 /// Why an `Allowlist` session's egress is not restricted to its allowed
 /// domains: the proxy filters only programs that choose to use it, so the
 /// allowlist holds only where something blocks every other connection.
-const EGRESS_OPEN_CONTAINER: &str = "Network allowlist not enforced: the container's oci default bridge network lets a program connect directly, around the egress proxy.";
-const EGRESS_OPEN_BWRAP: &str = "Network allowlist not enforced: the Linux sandbox cuts network access only for deny-all, so a program can connect directly, around the egress proxy.";
+const EGRESS_OPEN_CONTAINER: &str = "Network allowlist not enforced: the container has no confined egress proxy endpoint to restrict outbound connections to.";
+const EGRESS_OPEN_BWRAP: &str = "Network allowlist not enforced: the Linux sandbox has no egress proxy port to confine connections to.";
 const EGRESS_OPEN_NO_PROXY_PORT: &str = "Network allowlist not enforced: the macOS sandbox has no egress proxy port to confine connections to.";
 const EGRESS_OPEN_UNCONFINED: &str = "Network allowlist not enforced: nothing in this session blocks connections that go around the egress proxy.";
 
@@ -428,14 +432,17 @@ impl IsolationSpawnSpec {
     /// Mirrors the spawn path's branch order: a Waylode OS sandbox first, then
     /// any `Container` posture, then the provider's own sandbox.
     fn allowlist_unenforced(&self) -> Option<&'static str> {
+        let has_proxy_port = self
+            .egress_proxy_addr
+            .as_deref()
+            .and_then(proxy_port)
+            .is_some();
         match self.owner {
-            SandboxOwner::WaylodeSeatbelt => self
-                .egress_proxy_addr
-                .as_deref()
-                .and_then(proxy_port)
-                .is_none()
-                .then_some(EGRESS_OPEN_NO_PROXY_PORT),
-            SandboxOwner::WaylodeBwrap => Some(EGRESS_OPEN_BWRAP),
+            SandboxOwner::WaylodeSeatbelt => (!has_proxy_port).then_some(EGRESS_OPEN_NO_PROXY_PORT),
+            SandboxOwner::WaylodeBwrap => (!has_proxy_port).then_some(EGRESS_OPEN_BWRAP),
+            SandboxOwner::OciContainer if self.posture == IsolationPosture::Container => {
+                (!has_proxy_port).then_some(EGRESS_OPEN_CONTAINER)
+            }
             _ if self.posture == IsolationPosture::Container => Some(EGRESS_OPEN_CONTAINER),
             SandboxOwner::ProviderClaude => None,
             _ => Some(EGRESS_OPEN_UNCONFINED),
@@ -486,6 +493,15 @@ pub struct EnterprisePostureFloor {
     pub allowed_domains_cap: Vec<String>,
     #[serde(default)]
     pub allow_break_glass_devcontainer: bool,
+    /// When true, any launch whose effective isolation carries a `degraded_reason`
+    /// is refused instead of proceeding with reduced containment.
+    #[serde(default)]
+    pub reject_degraded_isolation: bool,
+    /// When true, `waylode-hook` must be present and fails closed (denies tool calls)
+    /// on timeouts, errors, missing harness, unreadable constructs, `bypassPermissions`,
+    /// or unmergeable `--settings` files.
+    #[serde(default)]
+    pub require_fail_closed_hooks: bool,
 }
 
 /// Audit record describing one policy adjustment applied by [`enforce_posture_floor`].
@@ -1101,6 +1117,7 @@ mod tests {
             mandatory_deny_read: vec!["~/.corporate-secrets".into()],
             allowed_domains_cap: vec!["api.anthropic.com".into(), "github.com".into()],
             allow_break_glass_devcontainer: false,
+            ..Default::default()
         };
 
         let (effective, violations) = enforce_posture_floor(&requested, &floor);
@@ -1320,8 +1337,8 @@ mod tests {
     }
 
     #[test]
-    fn oci_container_allowlist_degrades_effective_egress_to_open_honestly() {
-        let spec = IsolationSpawnSpec {
+    fn oci_container_allowlist_reports_enforced_with_proxy_and_degrades_without_proxy() {
+        let mut spec = IsolationSpawnSpec {
             posture: IsolationPosture::Container,
             owner: SandboxOwner::OciContainer,
             runtime: ContainerRuntimeKind::Docker,
@@ -1337,15 +1354,21 @@ mod tests {
             lane_id: Some("lane-1".into()),
             provider: Some("shell".into()),
             egress_proxy_addr: Some("127.0.0.1:49999".into()),
+            egress_proxy_unix_sock: None,
             degraded_reason: None,
         };
         let eff = spec.effective();
-        assert_eq!(eff.egress_mode, EgressMode::Open);
-        assert!(eff
+        assert_eq!(eff.egress_mode, EgressMode::Allowlist);
+        assert_eq!(eff.degraded_reason, None);
+
+        spec.egress_proxy_addr = None;
+        let degraded = spec.effective();
+        assert_eq!(degraded.egress_mode, EgressMode::Open);
+        assert!(degraded
             .degraded_reason
             .as_deref()
             .unwrap_or_default()
-            .contains("oci default bridge"));
+            .contains("Network allowlist not enforced:"));
     }
 
     fn egress_spec(
@@ -1374,14 +1397,16 @@ mod tests {
             lane_id: None,
             provider: None,
             egress_proxy_addr: proxy.map(str::to_owned),
+            egress_proxy_unix_sock: None,
             degraded_reason: None,
         }
     }
 
     /// O1: an `Allowlist` is reported only where connections that go around
-    /// the proxy are blocked. A proxy address alone proves nothing: bwrap,
-    /// any container on the default bridge, and a provider sandbox without a
-    /// domain allowlist all let a program connect directly.
+    /// the proxy are blocked: Seatbelt confined to the proxy port, Linux bwrap
+    /// with `--unshare-net` bridged to the proxy port, OCI containers on a
+    /// per-lane `--internal` network with a proxy port, and Claude Code's own
+    /// domain allowlist.
     #[test]
     fn effective_egress_reports_an_allowlist_only_where_direct_connections_are_blocked() {
         use IsolationPosture::{Contained, Container, Native};
@@ -1398,7 +1423,7 @@ mod tests {
             ),
             (O::WaylodeSeatbelt, Contained, None, false),
             (O::WaylodeSeatbelt, Contained, Some("127.0.0.1"), false),
-            (O::WaylodeBwrap, Contained, port, false),
+            (O::WaylodeBwrap, Contained, port, true),
             (O::WaylodeBwrap, Contained, None, false),
             (O::ProviderClaude, Contained, None, true),
             (O::ProviderClaude, Contained, port, true),
@@ -1406,7 +1431,8 @@ mod tests {
             (O::ProviderCodex, Contained, port, false),
             (O::ProviderCodex, Contained, None, false),
             (O::ProviderAgy, Contained, port, false),
-            (O::OciContainer, Container, port, false),
+            (O::OciContainer, Container, port, true),
+            (O::OciContainer, Container, None, false),
             (O::AppleMicrovm, Container, port, false),
             (O::RemoteContainer, Container, port, false),
             (O::None, Native, port, false),
@@ -1609,6 +1635,8 @@ mod tests {
             mandatory_deny_read: vec!["~/.ssh".into()],
             allowed_domains_cap: vec!["api.anthropic.com".into()],
             allow_break_glass_devcontainer: false,
+            reject_degraded_isolation: true,
+            require_fail_closed_hooks: true,
         };
         let mut bundle = SignedEnterpriseFloorBundle {
             org_id: "acme".into(),

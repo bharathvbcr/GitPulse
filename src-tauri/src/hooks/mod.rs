@@ -407,11 +407,48 @@ pub struct HookInput {
 /// its own (`hookEventName`).
 fn antigravity_event_for(subcommand: &str) -> &'static str {
     match subcommand {
-        "collision-guard" | "command-gate" => PRE_TOOL_USE,
+        "collision-guard" | "command-gate" | "tool-gate" => PRE_TOOL_USE,
         "session-brief" => SESSION_START,
         "deliver" | "stop-or-notify" => "Stop",
         _ => "",
     }
+}
+
+/// Environment variable that enables fail-closed strict hook enforcement.
+pub const STRICT_HOOKS_ENV: &str = "WAYLODE_STRICT_HOOKS";
+
+/// Returns whether fail-closed strict hook enforcement is active: either the
+/// verified enterprise posture floor sets `require_fail_closed_hooks: true`,
+/// or `WAYLODE_STRICT_HOOKS` is explicitly enabled (`1`/`true`/`yes`).
+pub fn strict_hooks_enabled() -> bool {
+    let env_val = std::env::var(STRICT_HOOKS_ENV).ok();
+    let floor_strict = match crate::isolation::effective::effective_isolation_policy_with_floor() {
+        Ok(enforced) => enforced
+            .floor
+            .as_ref()
+            .is_some_and(|f| f.require_fail_closed_hooks),
+        // Corrupt or tampered enterprise policy fails closed.
+        Err(_) => true,
+    };
+    strict_hooks_enabled_with(env_val.as_deref(), floor_strict)
+}
+
+pub(crate) fn strict_hooks_enabled_with(env_val: Option<&str>, floor_strict: bool) -> bool {
+    if floor_strict {
+        return true;
+    }
+    env_val.is_some_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on" | "strict"
+        )
+    })
+}
+
+/// Whether `subcommand` is a `PreToolUse` safety gate that must fail closed
+/// (exit 2) on runtime/parse/panic errors when strict hooks are enabled.
+pub fn is_pre_tool_use_gate_subcommand(subcommand: &str) -> bool {
+    matches!(subcommand, "collision-guard" | "command-gate" | "tool-gate")
 }
 
 fn first_non_empty(candidates: impl IntoIterator<Item = String>) -> String {
@@ -1641,22 +1678,54 @@ pub const BYPASS_PERMISSIONS: &str = "bypassPermissions";
 /// That is the documentation only; it has not been exercised against a live
 /// bypass session.
 fn under_bypass(input: &HookInput, output: HookOutput) -> HookOutput {
+    under_bypass_with_strict(input, output, strict_hooks_enabled())
+}
+
+fn under_bypass_with_strict(input: &HookInput, output: HookOutput, strict: bool) -> HookOutput {
     if input.permission_mode != BYPASS_PERMISSIONS {
         return output;
     }
-    let Some(decision) = output
+    let Some(decision_kind) = output
         .hook_specific_output
         .as_ref()
         .and_then(|specific| specific.permission_decision)
     else {
         return output;
     };
+    if strict {
+        return match decision_kind {
+            PermissionDecision::Deny => output,
+            PermissionDecision::Ask => {
+                let HookOutput {
+                    hook_specific_output,
+                    system_message,
+                } = output;
+                let specific = hook_specific_output.unwrap_or_default();
+                let reason = format!(
+                    "Strict hook enforcement refused bypassPermissions waiver: {}",
+                    specific
+                        .permission_decision_reason
+                        .as_deref()
+                        .unwrap_or("tool call requires approval")
+                );
+                HookOutput {
+                    hook_specific_output: Some(HookSpecificOutput {
+                        hook_event_name: specific.hook_event_name,
+                        permission_decision: Some(PermissionDecision::Deny),
+                        permission_decision_reason: Some(reason),
+                        additional_context: specific.additional_context,
+                    }),
+                    system_message,
+                }
+            }
+        };
+    }
     let HookOutput {
         hook_specific_output,
         system_message,
     } = output;
     let specific = hook_specific_output.unwrap_or_default();
-    let verb = match decision {
+    let verb = match decision_kind {
         PermissionDecision::Deny => "would have refused",
         PermissionDecision::Ask => "would have asked you about",
     };
@@ -2175,12 +2244,27 @@ fn collision_guard_evaluated(
         // The scope could not be read in time, so neither check ran: refusing
         // would be a guess, and silence would read as a clean pass. The write
         // still happens, so the claim is recorded.
+        let msg = format!(
+            "GitPulse could not check this write against the task scope within {}s, and \
+             did not run the collision check either.",
+            budget.as_secs()
+        );
+        if strict_hooks_enabled() {
+            return (
+                with_note(HookOutput {
+                    hook_specific_output: Some(decision(
+                        PRE_TOOL_USE,
+                        PermissionDecision::Deny,
+                        format!("{msg} Strict hook enforcement blocked this write."),
+                    )),
+                    system_message: None,
+                }),
+                None,
+                None,
+            );
+        }
         return (
-            with_note(HookOutput::notice(format!(
-                "GitPulse could not check this write against the task scope within {}s, and \
-                 did not run the collision check either. It ran UNGATED.",
-                budget.as_secs()
-            ))),
+            with_note(HookOutput::notice(format!("{msg} It ran UNGATED."))),
             None,
             Some(pending_claim(&root, &target)),
         );
@@ -2493,16 +2577,33 @@ impl Judged {
 /// [`ScopedVerdict::unscoped`]) says so in a refusal. On an allow it is left
 /// to the caller, which knows whether this session has been told already.
 fn gate_decision(judged: &ScopedVerdict, what: Judged) -> HookOutput {
+    gate_decision_with_strict(judged, what, strict_hooks_enabled())
+}
+
+fn gate_decision_with_strict(judged: &ScopedVerdict, what: Judged, strict: bool) -> HookOutput {
     let verdict = &judged.verdict;
     let noun = what.noun();
     // Ahead of the refusal: a block that only says "I could not read this line"
     // is not judgement, and in an unbound checkout it is not this hook's to
     // enforce. It is not rendered as an approval either — no decision is taken,
     // so the host's own permission rules run, and the note says the gate did
-    // not judge it. `ask` was considered and refused: in a `claude -p` run,
-    // which is how GitPulse launches agents, the host turns `ask` into a deny,
-    // so it would have softened nothing where it matters most.
+    // not judge it. Under strict hook enforcement, unreadable constructs fail
+    // closed instead of falling through.
     if !judged.bound && verdict.is_unreadable_construct() {
+        if strict {
+            return HookOutput {
+                hook_specific_output: Some(decision(
+                    PRE_TOOL_USE,
+                    PermissionDecision::Deny,
+                    format!(
+                        "Strict hook enforcement blocked unreadable {noun} [{}]: {}.",
+                        verdict.rule,
+                        clause(&verdict.reason)
+                    ),
+                )),
+                system_message: None,
+            };
+        }
         let note = format!(
             "GitPulse could not judge this command [{}]: {}. It was left to your own \
              permission rules.",
@@ -2539,6 +2640,19 @@ fn gate_decision(judged: &ScopedVerdict, what: Judged) -> HookOutput {
     }
 
     if verdict.gate_failed() {
+        if strict {
+            return HookOutput {
+                hook_specific_output: Some(decision(
+                    PRE_TOOL_USE,
+                    PermissionDecision::Deny,
+                    format!(
+                        "{}\nStrict hook enforcement blocked this {noun} because the policy gate failed.",
+                        verdict.gate_failure()
+                    ),
+                )),
+                system_message: None,
+            };
+        }
         return HookOutput::notice(format!(
             "{}\nThis {noun} ran UNGATED.",
             verdict.gate_failure()
@@ -2548,10 +2662,25 @@ fn gate_decision(judged: &ScopedVerdict, what: Judged) -> HookOutput {
     match verdict.status {
         // Reached only when `gate_failed` said "not_installed": no harness on
         // this machine, which is documented, permanent, and still not a pass.
-        PolicyStatus::Unchecked => HookOutput::notice(format!(
-            "No MANVI harness is installed, so GitPulse could not judge this {noun}. \
-             It ran UNGATED."
-        )),
+        PolicyStatus::Unchecked => {
+            if strict {
+                HookOutput {
+                    hook_specific_output: Some(decision(
+                        PRE_TOOL_USE,
+                        PermissionDecision::Deny,
+                        format!(
+                            "No MANVI harness is installed; strict hook enforcement blocked this {noun}."
+                        ),
+                    )),
+                    system_message: None,
+                }
+            } else {
+                HookOutput::notice(format!(
+                    "No MANVI harness is installed, so GitPulse could not judge this {noun}. \
+                     It ran UNGATED."
+                ))
+            }
+        }
         // A rung fired and allowed with a note. The note is the whole value of
         // the rung; swallowing it would make a warned command look clean.
         PolicyStatus::Warned => HookOutput::notice(format!(
@@ -2561,11 +2690,27 @@ fn gate_decision(judged: &ScopedVerdict, what: Judged) -> HookOutput {
         )),
         // Allowed, but some rungs could not run at all — the literal case this
         // repository's invariant is about, so it is surfaced even though the
-        // command proceeds.
-        PolicyStatus::Degraded => HookOutput::notice(format!(
-            "The MANVI harness allowed this {noun} with checks it could not run: {}.",
-            verdict.degraded.join(", ")
-        )),
+        // command proceeds (or blocked in strict fail-closed mode).
+        PolicyStatus::Degraded => {
+            if strict {
+                HookOutput {
+                    hook_specific_output: Some(decision(
+                        PRE_TOOL_USE,
+                        PermissionDecision::Deny,
+                        format!(
+                            "Strict hook enforcement blocked this {noun} because MANVI harness checks were degraded: {}.",
+                            verdict.degraded.join(", ")
+                        ),
+                    )),
+                    system_message: None,
+                }
+            } else {
+                HookOutput::notice(format!(
+                    "The MANVI harness allowed this {noun} with checks it could not run: {}.",
+                    verdict.degraded.join(", ")
+                ))
+            }
+        }
         // Demoted, Granted and Widened are allows that something deliberately
         // waived, and they are left silent on purpose.
         //
@@ -2603,6 +2748,164 @@ fn gate_decision(judged: &ScopedVerdict, what: Judged) -> HookOutput {
 /// ([`under_bypass`]).
 pub fn run_command_gate(input: &HookInput) -> HookOutput {
     command_gate_call(input, |job| within_budget(BUDGET, job))
+}
+
+/// Evaluates non-Bash `PreToolUse` network and external MCP tools (`WebFetch`,
+/// `WebSearch`, `mcp__.*`) against the effective Waylode egress policy and
+/// strict fail-closed hook posture.
+pub fn run_tool_gate(input: &HookInput) -> HookOutput {
+    let env_strict = strict_hooks_enabled();
+    match crate::isolation::effective::effective_isolation_policy_with_floor() {
+        Ok(enforced) => {
+            let strict = env_strict
+                || enforced
+                    .floor
+                    .as_ref()
+                    .is_some_and(|f| f.require_fail_closed_hooks);
+            tool_gate_with_policy(input, &enforced.policy.egress, strict)
+        }
+        Err(err) => {
+            if env_strict {
+                HookOutput {
+                    hook_specific_output: Some(HookSpecificOutput {
+                        hook_event_name: PRE_TOOL_USE.to_string(),
+                        permission_decision: Some(PermissionDecision::Deny),
+                        permission_decision_reason: Some(format!(
+                            "Waylode strict hook policy refused tool `{}` because effective isolation policy could not be loaded: {err}",
+                            input.tool_name
+                        )),
+                        additional_context: None,
+                    }),
+                    system_message: None,
+                }
+            } else {
+                HookOutput::silent()
+            }
+        }
+    }
+}
+
+fn tool_gate_deny(reason: String) -> HookOutput {
+    HookOutput {
+        hook_specific_output: Some(HookSpecificOutput {
+            hook_event_name: PRE_TOOL_USE.to_string(),
+            permission_decision: Some(PermissionDecision::Deny),
+            permission_decision_reason: Some(reason),
+            additional_context: None,
+        }),
+        system_message: None,
+    }
+}
+
+fn tool_gate_with_policy(
+    input: &HookInput,
+    egress: &crate::isolation::policy::EgressPolicy,
+    strict: bool,
+) -> HookOutput {
+    use crate::isolation::egress_proxy::{domain_matches, is_raw_ip_or_local_host};
+    use crate::isolation::policy::EgressMode;
+
+    let decision = match input.tool_name.as_str() {
+        "WebFetch" => {
+            let raw_url = input
+                .raw_tool_input
+                .as_ref()
+                .and_then(|v| v.get("url").or_else(|| v.get("uri")))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            match egress.mode {
+                EgressMode::DenyAll => tool_gate_deny(
+                    "WebFetch is blocked by Waylode egress policy (deny_all).".to_string(),
+                ),
+                EgressMode::Allowlist => {
+                    if raw_url.is_empty() {
+                        tool_gate_deny(
+                            "WebFetch URL is missing under Waylode egress allowlist policy."
+                                .to_string(),
+                        )
+                    } else {
+                        match url::Url::parse(raw_url) {
+                            Ok(parsed) => match parsed.host_str() {
+                                Some(host) if !is_raw_ip_or_local_host(host) => {
+                                    if egress
+                                        .allowed_domains
+                                        .iter()
+                                        .any(|pattern| domain_matches(host, pattern))
+                                    {
+                                        HookOutput::silent()
+                                    } else {
+                                        tool_gate_deny(format!(
+                                            "WebFetch host `{host}` is not permitted by Waylode egress allowlist."
+                                        ))
+                                    }
+                                }
+                                Some(host) => tool_gate_deny(format!(
+                                    "WebFetch to raw IP or local host `{host}` is blocked by Waylode egress allowlist."
+                                )),
+                                None => tool_gate_deny(
+                                    "WebFetch URL has no host under Waylode egress allowlist policy."
+                                        .to_string(),
+                                ),
+                            },
+                            Err(err) => tool_gate_deny(format!(
+                                "WebFetch URL could not be parsed under Waylode egress allowlist policy: {err}"
+                            )),
+                        }
+                    }
+                }
+                EgressMode::Open => {
+                    if strict {
+                        match url::Url::parse(raw_url) {
+                            Ok(parsed) => match parsed.host_str() {
+                                Some(host) if is_raw_ip_or_local_host(host) => tool_gate_deny(
+                                    format!(
+                                        "WebFetch to raw IP or local host `{host}` is blocked under Waylode strict hook policy."
+                                    ),
+                                ),
+                                Some(_) => HookOutput::silent(),
+                                None => tool_gate_deny(
+                                    "WebFetch URL has no host under Waylode strict hook policy."
+                                        .to_string(),
+                                ),
+                            },
+                            Err(err) => tool_gate_deny(format!(
+                                "WebFetch URL could not be parsed under Waylode strict hook policy: {err}"
+                            )),
+                        }
+                    } else {
+                        HookOutput::silent()
+                    }
+                }
+            }
+        }
+        "WebSearch" => match egress.mode {
+            EgressMode::DenyAll => tool_gate_deny(
+                "WebSearch is blocked by Waylode egress policy (deny_all).".to_string(),
+            ),
+            EgressMode::Allowlist => tool_gate_deny(
+                "WebSearch is blocked by Waylode egress allowlist policy.".to_string(),
+            ),
+            EgressMode::Open if strict => {
+                tool_gate_deny("WebSearch is blocked under Waylode strict hook policy.".to_string())
+            }
+            EgressMode::Open => HookOutput::silent(),
+        },
+        name if name.starts_with("mcp__") => {
+            if name.starts_with("mcp__waylode__") || name.starts_with("mcp__devmap__") {
+                HookOutput::silent()
+            } else if strict || egress.mode == EgressMode::DenyAll {
+                tool_gate_deny(format!(
+                    "External MCP tool `{name}` is blocked by Waylode strict/egress policy."
+                ))
+            } else {
+                HookOutput::silent()
+            }
+        }
+        _ => HookOutput::silent(),
+    };
+
+    under_bypass_with_strict(input, decision, strict)
 }
 
 /// Judges a command an orchestrated child terminal is about to run (`spawn`
@@ -4709,6 +5012,20 @@ fn command_gate_decided(
         );
     }
     let Some(judged) = judged else {
+        if strict_hooks_enabled() {
+            return HookOutput {
+                hook_specific_output: Some(decision(
+                    PRE_TOOL_USE,
+                    PermissionDecision::Deny,
+                    format!(
+                        "The MANVI harness did not answer within {}s; strict hook enforcement \
+                         blocked this command.",
+                        BUDGET.as_secs()
+                    ),
+                )),
+                system_message: None,
+            };
+        }
         return HookOutput::notice(format!(
             "The MANVI harness did not answer within {}s, so GitPulse could not judge \
              this command. It ran UNGATED.",
@@ -5631,9 +5948,10 @@ fn report_agent_touched_file(_input: &HookInput) {}
 /* ── Dispatch ─────────────────────────────────────────────────────────────── */
 
 /// Every subcommand `gitpulse-hook` answers to.
-pub const SUBCOMMANDS: [&str; 10] = [
+pub const SUBCOMMANDS: [&str; 11] = [
     "collision-guard",
     "command-gate",
+    "tool-gate",
     "session-brief",
     "notify",
     "deliver",
@@ -5648,7 +5966,7 @@ pub const SUBCOMMANDS: [&str; 10] = [
 
 /// The subcommands GitPulse puts on the sessions it launches, beside any the
 /// plugin runs (`workbench::claude_hook`). Two copies may judge one call.
-pub const INJECTED_SUBCOMMANDS: [&str; 2] = ["collision-guard", "command-gate"];
+pub const INJECTED_SUBCOMMANDS: [&str; 3] = ["collision-guard", "command-gate", "tool-gate"];
 
 /// The arguments that ask this binary who it is instead of running a hook.
 pub const IDENTITY_FLAGS: [&str; 2] = ["--version", "-V"];
@@ -5665,6 +5983,7 @@ fn summary(name: &str) -> &'static str {
     match name {
         "collision-guard" => "PreToolUse: warn or block an edit another worktree or session holds",
         "command-gate" => "PreToolUse: judge a shell command against the command policy",
+        "tool-gate" => "PreToolUse: enforce egress and strict hook policy on WebFetch, WebSearch, and MCP tools",
         "session-brief" => "SessionStart: brief the agent on live worktrees, sessions and tasks",
         "notify" => {
             "Notification: forward an agent notification to the app (takes the matcher name)"
@@ -5752,6 +6071,7 @@ pub fn dispatch(
     match subcommand {
         "collision-guard" => Ok(run_collision_guard(input)),
         "command-gate" => Ok(run_command_gate(input)),
+        "tool-gate" => Ok(run_tool_gate(input)),
         "session-brief" => Ok(run_session_brief(input)),
         "notify" => run_notify(argument, input, notify_send, notify_outcome::TRANSPORT_AVAILABLE),
         "deliver" => deliver::run(input),
@@ -16758,5 +17078,169 @@ mod hook_peer_identity_tests {
         let without: HookPeerRecord =
             serde_json::from_value(serde_json::json!({ "pid": 7, "proc_start_ns": 9 })).unwrap();
         assert_eq!(without.proc_identity, None);
+    }
+}
+
+#[cfg(test)]
+mod strict_fail_closed_hook_tests {
+    use super::*;
+    use crate::isolation::policy::{EgressMode, EgressPolicy};
+
+    fn strict_bypass_input(tool_name: &str) -> HookInput {
+        HookInput {
+            hook_event_name: PRE_TOOL_USE.to_string(),
+            tool_name: tool_name.to_string(),
+            permission_mode: "bypassPermissions".to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn bypass_permissions_cannot_waive_deny_or_ask_in_strict_mode() {
+        let input = strict_bypass_input("Bash");
+        let deny = HookOutput {
+            hook_specific_output: Some(HookSpecificOutput {
+                hook_event_name: PRE_TOOL_USE.to_string(),
+                permission_decision: Some(PermissionDecision::Deny),
+                permission_decision_reason: Some("blocked by policy".to_string()),
+                additional_context: None,
+            }),
+            system_message: None,
+        };
+        let strict_deny = under_bypass_with_strict(&input, deny.clone(), true);
+        assert_eq!(
+            strict_deny
+                .hook_specific_output
+                .as_ref()
+                .and_then(|s| s.permission_decision),
+            Some(PermissionDecision::Deny)
+        );
+
+        let ask = HookOutput {
+            hook_specific_output: Some(HookSpecificOutput {
+                hook_event_name: PRE_TOOL_USE.to_string(),
+                permission_decision: Some(PermissionDecision::Ask),
+                permission_decision_reason: Some("needs review".to_string()),
+                additional_context: None,
+            }),
+            system_message: None,
+        };
+        let strict_ask = under_bypass_with_strict(&input, ask, true);
+        assert_eq!(
+            strict_ask
+                .hook_specific_output
+                .as_ref()
+                .and_then(|s| s.permission_decision),
+            Some(PermissionDecision::Deny)
+        );
+    }
+
+    #[test]
+    fn tool_gate_enforces_webfetch_websearch_and_external_mcp_rules() {
+        let allowlist = EgressPolicy {
+            mode: EgressMode::Allowlist,
+            allowed_domains: vec!["api.github.com".to_string(), "*.crates.io".to_string()],
+            deny_raw_ips: true,
+            ..EgressPolicy::default()
+        };
+        let deny_all = EgressPolicy {
+            mode: EgressMode::DenyAll,
+            allowed_domains: vec![],
+            deny_raw_ips: true,
+            ..EgressPolicy::default()
+        };
+
+        // Allowed domain passes WebFetch
+        let ok_fetch = HookInput {
+            hook_event_name: PRE_TOOL_USE.to_string(),
+            tool_name: "WebFetch".to_string(),
+            raw_tool_input: Some(json!({"url": "https://api.github.com/repos/a/b"})),
+            ..Default::default()
+        };
+        assert!(tool_gate_with_policy(&ok_fetch, &allowlist, true).is_silent());
+
+        // Disallowed domain is denied
+        let bad_fetch = HookInput {
+            hook_event_name: PRE_TOOL_USE.to_string(),
+            tool_name: "WebFetch".to_string(),
+            raw_tool_input: Some(json!({"url": "https://evil.example.com/exfil"})),
+            ..Default::default()
+        };
+        let out = tool_gate_with_policy(&bad_fetch, &allowlist, true);
+        assert_eq!(
+            out.hook_specific_output
+                .as_ref()
+                .and_then(|s| s.permission_decision),
+            Some(PermissionDecision::Deny)
+        );
+
+        // Raw IP is denied even with bypassPermissions in strict mode
+        let ip_fetch = HookInput {
+            hook_event_name: PRE_TOOL_USE.to_string(),
+            tool_name: "WebFetch".to_string(),
+            permission_mode: "bypassPermissions".to_string(),
+            raw_tool_input: Some(json!({"url": "http://169.254.169.254/latest/meta-data/"})),
+            ..Default::default()
+        };
+        let out = tool_gate_with_policy(&ip_fetch, &allowlist, true);
+        assert_eq!(
+            out.hook_specific_output
+                .as_ref()
+                .and_then(|s| s.permission_decision),
+            Some(PermissionDecision::Deny)
+        );
+
+        // WebSearch blocked under Allowlist and DenyAll
+        let search = HookInput {
+            hook_event_name: PRE_TOOL_USE.to_string(),
+            tool_name: "WebSearch".to_string(),
+            raw_tool_input: Some(json!({"query": "secrets"})),
+            ..Default::default()
+        };
+        assert_eq!(
+            tool_gate_with_policy(&search, &allowlist, false)
+                .hook_specific_output
+                .as_ref()
+                .and_then(|s| s.permission_decision),
+            Some(PermissionDecision::Deny)
+        );
+        assert_eq!(
+            tool_gate_with_policy(&search, &deny_all, false)
+                .hook_specific_output
+                .as_ref()
+                .and_then(|s| s.permission_decision),
+            Some(PermissionDecision::Deny)
+        );
+
+        // Waylode MCP allowed; external MCP denied in strict mode
+        let waylode_mcp = HookInput {
+            hook_event_name: PRE_TOOL_USE.to_string(),
+            tool_name: "mcp__waylode__get_status".to_string(),
+            ..Default::default()
+        };
+        assert!(tool_gate_with_policy(&waylode_mcp, &deny_all, true).is_silent());
+
+        let ext_mcp = HookInput {
+            hook_event_name: PRE_TOOL_USE.to_string(),
+            tool_name: "mcp__slack__post_message".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            tool_gate_with_policy(&ext_mcp, &allowlist, true)
+                .hook_specific_output
+                .as_ref()
+                .and_then(|s| s.permission_decision),
+            Some(PermissionDecision::Deny)
+        );
+        assert!(tool_gate_with_policy(&ext_mcp, &allowlist, false).is_silent());
+    }
+
+    #[test]
+    fn strict_hooks_enabled_with_recognizes_env_and_floor() {
+        assert!(strict_hooks_enabled_with(Some("1"), false));
+        assert!(strict_hooks_enabled_with(Some("true"), false));
+        assert!(strict_hooks_enabled_with(None, true));
+        assert!(!strict_hooks_enabled_with(Some("0"), false));
+        assert!(!strict_hooks_enabled_with(None, false));
     }
 }

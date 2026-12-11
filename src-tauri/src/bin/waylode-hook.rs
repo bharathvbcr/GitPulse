@@ -90,10 +90,19 @@ fn run_guarded(decide: impl FnOnce() -> i32 + std::panic::UnwindSafe) -> i32 {
     std::panic::catch_unwind(decide).unwrap_or_else(|_| {
         log::error!(target: "hook", "waylode-hook panicked; no decision");
         let code = hooks::worktree::exit_code_after_panic();
-        if code == 0
-            && is_agy_invocation_from(std::env::args().skip(1), hooks::is_antigravity_env())
-        {
-            emit("{}\n".into());
+        if code == 0 {
+            let raw_args: Vec<String> = std::env::args().skip(1).collect();
+            let (_, args) = strip_host_agy_flag(&raw_args);
+            let subcommand = args.first().map(String::as_str).unwrap_or_default();
+            if hooks::is_pre_tool_use_gate_subcommand(subcommand) && hooks::strict_hooks_enabled() {
+                emit_stderr(format!(
+                    "waylode-hook {subcommand} panicked; strict hook enforcement blocked this tool call.\n"
+                ));
+                return 2;
+            }
+            if is_agy_invocation_from(raw_args.iter(), hooks::is_antigravity_env()) {
+                emit("{}\n".into());
+            }
         }
         code
     })
@@ -206,6 +215,13 @@ fn decide() -> i32 {
         Ok(input) => input,
         Err(error) => {
             log::warn!(target: "hook", "waylode-hook {subcommand}: {error}");
+            if hooks::is_pre_tool_use_gate_subcommand(&subcommand) && hooks::strict_hooks_enabled()
+            {
+                emit_stderr(format!(
+                    "waylode-hook {subcommand} could not parse hook input ({error}); strict hook enforcement blocked this tool call.\n"
+                ));
+                return 2;
+            }
             if antigravity_env && !worktree_hook {
                 emit("{}\n".to_string());
             }
@@ -272,6 +288,16 @@ fn decide() -> i32 {
         Err(error) => {
             let diagnostic = hooks::diagnostic(&error);
             log::log!(target: "hook", diagnostic.level, "{}", diagnostic.line);
+            if hooks::is_pre_tool_use_gate_subcommand(&subcommand)
+                && hooks::strict_hooks_enabled()
+                && diagnostic.exit_code == 0
+            {
+                emit_stderr(format!(
+                    "waylode-hook {subcommand} failed ({}); strict hook enforcement blocked this tool call.\n",
+                    diagnostic.line
+                ));
+                return 2;
+            }
             if input.is_antigravity() && diagnostic.exit_code == 0 {
                 emit("{}\n".to_string());
             }

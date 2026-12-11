@@ -606,6 +606,10 @@ pub struct LaunchOptions<'a> {
     /// The `gitpulse-hook` binary to run as this launch's PreToolUse hook,
     /// when the launch is to carry it (see [`claude_hook`]). Claude Code only.
     pub hook: Option<&'a Path>,
+    /// When true (enterprise posture floor `require_fail_closed_hooks`), refuse
+    /// launches whose caller `--settings` cannot be parsed and merged with
+    /// Waylode's injected hooks.
+    pub require_fail_closed_hooks: bool,
 }
 
 /// Every flag an agent launch adds for the user's settings rather than for
@@ -651,12 +655,27 @@ fn caller_settings_at(args: &[String]) -> Option<usize> {
     args[..end].iter().position(|arg| arg == "--settings")
 }
 
+/// Parses a `--settings` argument as either an inline JSON object or a path to
+/// a UTF-8 JSON file containing a JSON object.
+fn parse_settings_object_or_file(
+    raw: &str,
+) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    if let Ok(obj) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(raw) {
+        return Ok(obj);
+    }
+    let contents = std::fs::read_to_string(raw).map_err(|err| {
+        format!("--settings value `{raw}` is neither a JSON object nor a readable file: {err}")
+    })?;
+    serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&contents)
+        .map_err(|err| format!("--settings file `{raw}` does not contain a JSON object: {err}"))
+}
+
 /// Inserts `(key, value)` into an existing `--settings` JSON flag inside `args`,
 /// or inserts a new `--settings` pair before `--` (or `--prompt-interactive`) if absent.
 ///
 /// Fails closed if `--settings=...` is used, if multiple `--settings` flags appear before
-/// `--`, or if `--settings` was provided as a non-JSON path/invalid JSON so a Contained
-/// Claude Code launch never silently proceeds without sandbox/permission rules.
+/// `--`, or if `--settings` is neither a JSON object nor a readable JSON object file so a
+/// Contained Claude Code launch never silently proceeds without sandbox/permission rules.
 fn merge_settings_value_into_args(
     args: &mut Vec<String>,
     key: &str,
@@ -691,11 +710,10 @@ fn merge_settings_value_into_args(
                     .to_owned(),
             );
         };
-        let mut obj = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(raw)
-            .map_err(|_| {
-                "cannot apply Contained Claude Code sandbox: caller --settings must be a JSON object rather than a file path or invalid JSON"
-                    .to_owned()
-            })?;
+        let mut obj = parse_settings_object_or_file(raw).map_err(|_| {
+            "cannot apply Contained Claude Code sandbox: caller --settings must be a JSON object or readable JSON object file"
+                .to_owned()
+        })?;
         obj.insert(key.to_owned(), value);
         args[at + 1] = serde_json::Value::Object(obj).to_string();
         return Ok(());
@@ -762,12 +780,14 @@ pub(crate) fn build_container_spawn_spec(
         lane_id: None,
         provider: norm_provider,
         egress_proxy_addr: None,
+        egress_proxy_unix_sock: None,
         degraded_reason: None,
     }
 }
 
 /// Applies Waylode's configured isolation posture (`Native` / `Contained` / `Container`)
 /// onto already-built launcher arguments without double-sandboxing providers.
+#[cfg(test)]
 pub(crate) fn apply_isolation_posture(
     provider: Option<&str>,
     permission_mode: Option<&str>,
@@ -781,10 +801,38 @@ pub(crate) fn apply_isolation_posture(
     ),
     String,
 > {
+    apply_isolation_posture_with_floor(provider, permission_mode, repo_root, policy, None, args)
+}
+
+/// Applies Waylode's configured isolation posture onto already-built launcher
+/// arguments, additionally honoring an optional verified
+/// [`crate::isolation::policy::EnterprisePostureFloor`]:
+/// - Routes enterprise `codex` / `agy` launches into enforced container lanes when
+///   `mandatory_deny_read` or `allowed_domains_cap` is set (failing closed if no
+///   container runtime is available).
+/// - Rejects any remaining degraded isolation launch when `reject_degraded_isolation`
+///   is enabled.
+pub(crate) fn apply_isolation_posture_with_floor(
+    provider: Option<&str>,
+    permission_mode: Option<&str>,
+    repo_root: &Path,
+    policy: &crate::isolation::policy::IsolationPolicy,
+    floor: Option<&crate::isolation::policy::EnterprisePostureFloor>,
+    args: Option<Vec<String>>,
+) -> Result<
+    (
+        Option<Vec<String>>,
+        Option<crate::isolation::policy::IsolationSpawnSpec>,
+    ),
+    String,
+> {
     use crate::isolation::policy::IsolationPosture;
     use crate::isolation::provider_sandbox::{
-        detect_git_common_dir_best_effort, reject_bypass_args, resolve_contained_strategy,
+        detect_git_common_dir_best_effort, reject_bypass_args,
+        resolve_contained_strategy_with_floor,
     };
+
+    let reject_degraded = floor.is_some_and(|f| f.reject_degraded_isolation);
 
     match policy.posture {
         IsolationPosture::Native => Ok((args, None)),
@@ -792,10 +840,15 @@ pub(crate) fn apply_isolation_posture(
             if let Some(ref raw_args) = args {
                 reject_bypass_args(raw_args)?;
             }
-            Ok((
-                args,
-                Some(build_container_spawn_spec(provider, repo_root, policy)),
-            ))
+            let spec = build_container_spawn_spec(provider, repo_root, policy);
+            if reject_degraded {
+                if let Some(reason) = spec.degraded_reason.as_deref() {
+                    return Err(format!(
+                        "refusing degraded container isolation launch because enterprise posture floor sets reject_degraded_isolation: {reason}"
+                    ));
+                }
+            }
+            Ok((args, Some(spec)))
         }
         IsolationPosture::Contained => {
             if let Some(ref raw_args) = args {
@@ -803,14 +856,23 @@ pub(crate) fn apply_isolation_posture(
             }
             let git_common_dir = detect_git_common_dir_best_effort(repo_root);
             let home_dir = home_dir_best_effort();
-            let strategy = resolve_contained_strategy(
+            let strategy = resolve_contained_strategy_with_floor(
                 provider,
                 permission_mode,
                 repo_root,
                 git_common_dir.as_deref(),
                 policy,
                 home_dir.as_deref(),
+                floor,
             )?;
+
+            if reject_degraded {
+                if let Some(reason) = strategy.spawn_spec.degraded_reason.as_deref() {
+                    return Err(format!(
+                        "refusing degraded isolation launch because enterprise posture floor sets reject_degraded_isolation: {reason}"
+                    ));
+                }
+            }
 
             let mut updated = args.unwrap_or_default();
             let claude_entries = strategy.claude_settings_entries();
@@ -842,21 +904,29 @@ pub(crate) fn apply_isolation_posture(
 ///
 /// `--settings` takes one value, so two occurrences would drop the first —
 /// the notification channel and the command gate along with it. The caller's
-/// keys win; their hooks stay and ours are added after them. A caller value
-/// that is a file path cannot be merged into, so the caller's is kept as it
-/// is and the launch's own settings are dropped, which is logged.
-fn fold_caller_settings(flags: Vec<String>, args: &mut [String], at: usize) -> Vec<String> {
+/// keys win; their hooks stay and ours are added after them. When the caller
+/// passes a file path to a JSON object, the file is read and merged into an
+/// inline JSON object so Waylode's hooks are preserved. If the file cannot be
+/// read or parsed, strict mode (`require_fail_closed_hooks`) refuses the
+/// launch while non-strict mode logs a warning and keeps the caller's value.
+fn fold_caller_settings(
+    flags: Vec<String>,
+    args: &mut [String],
+    at: usize,
+    require_fail_closed_hooks: bool,
+) -> Result<Vec<String>, String> {
     let Some(ours_at) = flags.iter().position(|flag| flag == "--settings") else {
-        return flags;
+        return Ok(flags);
     };
     let ours: Option<serde_json::Map<String, serde_json::Value>> = flags
         .get(ours_at + 1)
         .and_then(|raw| serde_json::from_str(raw).ok());
-    let theirs: Option<serde_json::Map<String, serde_json::Value>> = args
+    let theirs = args
         .get(at + 1)
-        .and_then(|raw| serde_json::from_str(raw).ok());
+        .ok_or_else(|| "caller --settings flag is missing a value".to_owned())
+        .and_then(|raw| parse_settings_object_or_file(raw));
     match (ours, theirs) {
-        (Some(ours), Some(mut theirs)) => {
+        (Some(ours), Ok(mut theirs)) => {
             for (key, value) in ours {
                 if key == "hooks" {
                     let merged = claude_hook::merge_hooks(theirs.get("hooks"), value);
@@ -867,14 +937,19 @@ fn fold_caller_settings(flags: Vec<String>, args: &mut [String], at: usize) -> V
             }
             args[at + 1] = serde_json::Value::Object(theirs).to_string();
         }
+        (Some(_), Err(err)) if require_fail_closed_hooks => {
+            return Err(format!(
+                "refusing launch because enterprise posture floor requires fail-closed hooks and caller --settings could not be merged: {err}"
+            ));
+        }
         _ => log::warn!(
             target: "workbench",
-            "a launch's own --settings was dropped: the caller passed a --settings that is not a JSON object"
+            "a launch's own --settings was dropped: the caller passed a --settings that is not a readable JSON object"
         ),
     }
     let mut rest = flags;
     rest.drain(ours_at..(ours_at + 2).min(rest.len()));
-    rest
+    Ok(rest)
 }
 
 /// A plain agent tab's arguments with the [`launch_flags`] in front.
@@ -894,7 +969,9 @@ pub(crate) fn with_launch_flags(
     };
     let mut caller = args.clone().unwrap_or_default();
     let flags = match caller_settings_at(&caller) {
-        Some(at) => fold_caller_settings(flags, &mut caller, at),
+        Some(at) => {
+            fold_caller_settings(flags, &mut caller, at, options.require_fail_closed_hooks)?
+        }
         None => flags,
     };
     if flags.is_empty() {
@@ -2184,6 +2261,7 @@ mod tests {
             setting_sources,
             model: None,
             hook: None,
+            require_fail_closed_hooks: false,
         }
     }
 
@@ -3492,6 +3570,7 @@ mod model_tests {
                     setting_sources: Some("user"),
                     model: Some(&choice),
                     hook: None,
+                    require_fail_closed_hooks: false,
                 },
                 Some(vec!["--".into(), "Fix the failing test".into()]),
             )
@@ -3534,6 +3613,7 @@ mod model_tests {
                     setting_sources: None,
                     model: Some(&choice),
                     hook: None,
+                    require_fail_closed_hooks: false,
                 },
             },
         )
@@ -3801,6 +3881,7 @@ mod model_tests {
                     setting_sources: None,
                     model: Some(&choice),
                     hook: None,
+                    require_fail_closed_hooks: false,
                 },
             )
             .unwrap_or_else(|error| panic!("{launcher}: {}", error.message));
@@ -3982,7 +4063,7 @@ mod hook_launch_tests {
             .iter()
             .map(|group| &group["hooks"][0])
             .collect();
-        assert_eq!(handlers.len(), 2);
+        assert_eq!(handlers.len(), 3);
         for handler in handlers {
             let command = handler["command"].as_str().unwrap();
             if cfg!(windows) {
@@ -4049,7 +4130,7 @@ mod hook_launch_tests {
         // The caller's own value wins over the launch's.
         assert_eq!(settings["preferredNotifChannel"], "iterm2");
         let groups = settings["hooks"]["PreToolUse"].as_array().unwrap();
-        assert_eq!(groups.len(), 3);
+        assert_eq!(groups.len(), 4);
         assert_eq!(groups[0]["hooks"][0]["command"], "mine");
         assert_eq!(argv[argv.len() - 2..], ["--", "hello"]);
     }
@@ -4061,6 +4142,71 @@ mod hook_launch_tests {
             .unwrap()
             .unwrap();
         assert_eq!(argv, caller);
+    }
+
+    #[test]
+    fn a_readable_settings_file_path_is_merged_and_unreadable_is_refused_when_strict() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("caller-settings.json");
+        std::fs::write(
+            &file,
+            r#"{"model":"opus","hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"mine"}]}]}}"#,
+        )
+        .unwrap();
+        let caller = vec!["--settings".to_owned(), file.to_string_lossy().into_owned()];
+        let mut strict_opts = with_hook(true);
+        strict_opts.require_fail_closed_hooks = true;
+        let argv = with_launch_flags(Some("claude"), &strict_opts, Some(caller))
+            .unwrap()
+            .unwrap();
+        let settings = settings_of(&argv);
+        assert_eq!(settings["model"], "opus");
+        assert_eq!(settings["hooks"]["PreToolUse"].as_array().unwrap().len(), 4);
+
+        // Unreadable file path is refused under strict fail-closed hooks
+        let missing = vec![
+            "--settings".to_owned(),
+            dir.path()
+                .join("does-not-exist.json")
+                .to_string_lossy()
+                .into_owned(),
+        ];
+        let err = with_launch_flags(Some("claude"), &strict_opts, Some(missing)).unwrap_err();
+        assert!(err.contains("fail-closed hooks"), "{err}");
+    }
+
+    #[test]
+    fn reject_degraded_isolation_refuses_degraded_contained_launch() {
+        use crate::isolation::policy::{
+            EgressMode, EgressPolicy, EnterprisePostureFloor, IsolationPolicy, IsolationPosture,
+        };
+        let repo = tempfile::tempdir().unwrap();
+        let policy = IsolationPolicy {
+            posture: IsolationPosture::Contained,
+            egress: EgressPolicy {
+                mode: EgressMode::Allowlist,
+                allowed_domains: vec!["api.github.com".into()],
+                deny_raw_ips: true,
+                ..EgressPolicy::default()
+            },
+            ..IsolationPolicy::default()
+        };
+        let floor = EnterprisePostureFloor {
+            reject_degraded_isolation: true,
+            ..EnterprisePostureFloor::default()
+        };
+        // `codex` with Allowlist and no mandatory_deny_read/allowed_domains_cap on floor
+        // stays ProviderCodex which reports allowlist_unenforced degraded_reason.
+        let err = super::apply_isolation_posture_with_floor(
+            Some("codex"),
+            Some("ask"),
+            repo.path(),
+            &policy,
+            Some(&floor),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("reject_degraded_isolation"), "{err}");
     }
 
     #[test]

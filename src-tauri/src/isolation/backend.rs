@@ -178,6 +178,18 @@ pub struct ManagedContainerInfo {
     pub status: String,
 }
 
+/// Metadata for a `waylode.managed=true` per-lane internal OCI network.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagedNetworkInfo {
+    pub id: String,
+    pub name: String,
+    pub runtime: ContainerRuntimeKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_id: Option<String>,
+}
+
 /// Resource utilization snapshot for a single container lane.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ContainerLaneStats {
@@ -229,6 +241,26 @@ pub fn container_name_for_lane(lane_id: &str) -> String {
         "waylode-lane-default".to_owned()
     } else {
         format!("waylode-lane-{clean}")
+    }
+}
+
+/// Deterministic per-lane internal OCI network name (`waylode-net-<sanitized_id>`).
+pub fn network_name_for_lane(lane_id: &str) -> String {
+    let clean: String = lane_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(48)
+        .collect();
+    if clean.is_empty() {
+        "waylode-net-default".to_owned()
+    } else {
+        format!("waylode-net-{clean}")
     }
 }
 
@@ -339,6 +371,29 @@ pub trait ContainerBackend: Send + Sync {
     fn lane_stats(&self, lane_id: &str) -> Result<ContainerLaneStats, String>;
     fn list_managed(&self) -> Result<Vec<ManagedContainerInfo>, String>;
     fn remove_container(&self, id_or_name: &str) -> Result<(), String>;
+    /// Provisions a per-lane `--internal` network for `EgressMode::Allowlist` so
+    /// the container has no default gateway and can reach only the host egress proxy.
+    /// Returns the internal bridge's host gateway IP if inspectable (e.g. `172.x.0.1`).
+    fn prepare_allowlist_network(
+        &self,
+        _lane_id: &str,
+        _boot_id: &str,
+        _repo_hash: &str,
+    ) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+    /// Removes the per-lane internal network if present (best-effort when absent).
+    fn remove_lane_network(&self, _lane_id: &str) -> Result<(), String> {
+        Ok(())
+    }
+    /// Lists all `waylode.managed=true` networks for orphan reconciliation.
+    fn list_managed_networks(&self) -> Result<Vec<ManagedNetworkInfo>, String> {
+        Ok(Vec::new())
+    }
+    /// Removes a managed network by ID or name during orphan reconciliation.
+    fn remove_network(&self, _id_or_name: &str) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// Probes all local container runtimes supported on this host.

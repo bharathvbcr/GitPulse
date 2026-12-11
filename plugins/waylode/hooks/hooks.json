@@ -20,6 +20,16 @@
             "timeout": 10
           }
         ]
+      },
+      {
+        "matcher": "^(WebFetch|WebSearch|mcp__.*)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "waylode-hook tool-gate",
+            "timeout": 10
+          }
+        ]
       }
     ],
     "PermissionRequest": [

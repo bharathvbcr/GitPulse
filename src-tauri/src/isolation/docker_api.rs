@@ -13,9 +13,10 @@
 
 use crate::isolation::backend::{
     collect_container_env, container_name_for_lane, named_cache_volumes_for_lane,
-    run_command_with_timeout, validate_container_args, validate_container_image, BackendProbe,
-    ContainerBackend, ContainerLaneStats, ContainerLaunchConfig, EphemeralEnvFile,
-    ManagedContainerInfo, CONTAINER_OP_TIMEOUT, PROBE_COMMAND_TIMEOUT,
+    network_name_for_lane, run_command_with_timeout, validate_container_args,
+    validate_container_image, BackendProbe, ContainerBackend, ContainerLaneStats,
+    ContainerLaunchConfig, EphemeralEnvFile, ManagedContainerInfo, ManagedNetworkInfo,
+    CONTAINER_OP_TIMEOUT, PROBE_COMMAND_TIMEOUT,
 };
 use crate::isolation::git_boundary::validate_container_mounts;
 use crate::isolation::policy::{ContainerRuntimeKind, EgressMode};
@@ -41,17 +42,77 @@ impl OciCliBackend {
         }
     }
 
-    /// Returns a truthful degradation notice when `Allowlist` is requested on a default
-    /// bridge network (since `HTTP_PROXY` env vars alone do not block `curl --noproxy '*'`).
+    /// Returns a truthful degradation notice when `Allowlist` is requested without
+    /// an egress proxy endpoint. When `egress_proxy_addr` is present, `OciCliBackend`
+    /// attaches the container to a per-lane `--internal` network with no default
+    /// gateway, so direct IP egress is blocked at the kernel network layer.
     pub fn egress_degraded_reason(cfg: &ContainerLaunchConfig) -> Option<String> {
-        if cfg.egress.mode == EgressMode::Allowlist {
+        if cfg.egress.mode == EgressMode::Allowlist && cfg.egress_proxy_addr.is_none() {
             Some(
-                "oci_bridge_proxy_advisory: default OCI bridge relies on HTTP_PROXY and does not block direct IP egress if a child ignores proxy env"
+                "oci_allowlist_missing_proxy: Allowlist mode requires an egress proxy endpoint on an internal OCI network"
                     .to_owned(),
             )
         } else {
             None
         }
+    }
+
+    /// Builds `docker network create --internal` args for a per-lane allowlist network.
+    pub fn build_internal_network_create_args(
+        lane_id: &str,
+        boot_id: &str,
+        repo_hash: &str,
+    ) -> Vec<String> {
+        vec![
+            "network".to_owned(),
+            "create".to_owned(),
+            "--internal".to_owned(),
+            "--label".to_owned(),
+            "waylode.managed=true".to_owned(),
+            "--label".to_owned(),
+            format!("waylode.boot_id={boot_id}"),
+            "--label".to_owned(),
+            format!("waylode.lane_id={lane_id}"),
+            "--label".to_owned(),
+            format!("waylode.repo_hash={repo_hash}"),
+            network_name_for_lane(lane_id),
+        ]
+    }
+
+    fn inspect_network_gateway(&self, network_name: &str) -> Option<String> {
+        let out = self
+            .run_cli(
+                &[
+                    "network".to_owned(),
+                    "inspect".to_owned(),
+                    "--format".to_owned(),
+                    "{{range .IPAM.Config}}{{.Gateway}}{{end}}".to_owned(),
+                    network_name.to_owned(),
+                ],
+                PROBE_COMMAND_TIMEOUT,
+            )
+            .ok()?;
+        let gw = out.trim();
+        if !gw.is_empty() && gw.parse::<std::net::IpAddr>().is_ok() {
+            Some(gw.to_owned())
+        } else {
+            None
+        }
+    }
+
+    fn proxy_host_from_addr(proxy_addr: &str) -> Option<&str> {
+        let stripped = proxy_addr
+            .trim()
+            .trim_start_matches("http://")
+            .trim_start_matches("https://")
+            .trim_end_matches('/');
+        let host_port = stripped
+            .rsplit_once('@')
+            .map(|(_, hp)| hp)
+            .unwrap_or(stripped);
+        let (host, _port) = host_port.rsplit_once(':')?;
+        let host = host.trim_start_matches('[').trim_end_matches(']');
+        (!host.is_empty()).then_some(host)
     }
 
     /// Builds `docker run` / `podman run` / `kiri run` args, passing `--env-file <path>`
@@ -105,6 +166,30 @@ impl OciCliBackend {
 
         if cfg.egress.mode == EgressMode::DenyAll {
             args.push("--network=none".to_owned());
+        } else if cfg.egress.mode == EgressMode::Allowlist {
+            let proxy_addr = cfg.egress_proxy_addr.as_deref().ok_or_else(|| {
+                "Fail-closed: OCI Allowlist container requires an egress proxy address".to_owned()
+            })?;
+            let net_name = network_name_for_lane(&cfg.lane_id);
+            args.push(format!("--network={net_name}"));
+            if matches!(
+                self.kind,
+                ContainerRuntimeKind::Docker
+                    | ContainerRuntimeKind::Podman
+                    | ContainerRuntimeKind::Orbstack
+                    | ContainerRuntimeKind::Colima
+                    | ContainerRuntimeKind::Rancher
+            ) {
+                let gateway_target = Self::proxy_host_from_addr(proxy_addr)
+                    .filter(|host| {
+                        host.parse::<std::net::IpAddr>()
+                            .is_ok_and(|ip| !ip.is_loopback() && !ip.is_unspecified())
+                    })
+                    .unwrap_or("host-gateway");
+                if gateway_target != "host-gateway" || cfg!(target_os = "linux") {
+                    args.push(format!("--add-host=host.docker.internal:{gateway_target}"));
+                }
+            }
         } else if cfg.egress_proxy_addr.is_some()
             && cfg!(target_os = "linux")
             && matches!(
@@ -301,13 +386,48 @@ impl ContainerBackend for OciCliBackend {
         if let Some(note) = Self::egress_degraded_reason(cfg) {
             log::warn!(target: "isolation", "{note}");
         }
-        let (args, _env_file) = self.prepare_run_invocation(cfg)?;
-        self.run_cli(&args, CONTAINER_OP_TIMEOUT)
+        let created_internal_net = if cfg.egress.mode == EgressMode::Allowlist {
+            let net_name = network_name_for_lane(&cfg.lane_id);
+            let exists = self
+                .run_cli(
+                    &["network".to_owned(), "inspect".to_owned(), net_name],
+                    PROBE_COMMAND_TIMEOUT,
+                )
+                .is_ok();
+            if !exists {
+                let _ =
+                    self.prepare_allowlist_network(&cfg.lane_id, &cfg.boot_id, &cfg.repo_hash)?;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let (args, _env_file) = match self.prepare_run_invocation(cfg) {
+            Ok(v) => v,
+            Err(err) => {
+                if created_internal_net {
+                    let _ = self.remove_lane_network(&cfg.lane_id);
+                }
+                return Err(err);
+            }
+        };
+        match self.run_cli(&args, CONTAINER_OP_TIMEOUT) {
+            Ok(id) => Ok(id),
+            Err(err) => {
+                if created_internal_net {
+                    let _ = self.remove_lane_network(&cfg.lane_id);
+                }
+                Err(err)
+            }
+        }
     }
 
     fn stop_lane(&self, lane_id: &str) -> Result<(), String> {
         let name = container_name_for_lane(lane_id);
         let _ = self.run_cli(&["rm".into(), "-f".into(), name], CONTAINER_OP_TIMEOUT)?;
+        let _ = self.remove_lane_network(lane_id);
         Ok(())
     }
 
@@ -385,6 +505,102 @@ impl ContainerBackend for OciCliBackend {
     fn remove_container(&self, id_or_name: &str) -> Result<(), String> {
         let _ = self.run_cli(
             &["rm".into(), "-f".into(), id_or_name.to_owned()],
+            CONTAINER_OP_TIMEOUT,
+        )?;
+        Ok(())
+    }
+
+    fn prepare_allowlist_network(
+        &self,
+        lane_id: &str,
+        boot_id: &str,
+        repo_hash: &str,
+    ) -> Result<Option<String>, String> {
+        let net_name = network_name_for_lane(lane_id);
+        let create_args = Self::build_internal_network_create_args(lane_id, boot_id, repo_hash);
+        if let Err(err) = self.run_cli(&create_args, CONTAINER_OP_TIMEOUT) {
+            // If a previous run left a network with the same name, inspect it before failing.
+            if self
+                .run_cli(
+                    &["network".to_owned(), "inspect".to_owned(), net_name.clone()],
+                    PROBE_COMMAND_TIMEOUT,
+                )
+                .is_err()
+            {
+                return Err(err);
+            }
+        }
+        Ok(self.inspect_network_gateway(&net_name))
+    }
+
+    fn remove_lane_network(&self, lane_id: &str) -> Result<(), String> {
+        let net_name = network_name_for_lane(lane_id);
+        let out = run_command_with_timeout(
+            &self.binary,
+            &["network".to_owned(), "rm".to_owned(), net_name],
+            CONTAINER_OP_TIMEOUT,
+        )?;
+        if out.success {
+            return Ok(());
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if stderr.to_ascii_lowercase().contains("not found")
+            || stderr.to_ascii_lowercase().contains("no such network")
+        {
+            return Ok(());
+        }
+        Err(format!(
+            "'{} network rm' failed: {}",
+            self.binary,
+            stderr.trim()
+        ))
+    }
+
+    fn list_managed_networks(&self) -> Result<Vec<ManagedNetworkInfo>, String> {
+        let out = self.run_cli(
+            &[
+                "network".into(),
+                "ls".into(),
+                "--filter".into(),
+                "label=waylode.managed=true".into(),
+                "--format".into(),
+                "{{.ID}}|{{.Name}}|{{.Labels}}".into(),
+            ],
+            PROBE_COMMAND_TIMEOUT,
+        )?;
+        let mut items = Vec::new();
+        for line in out.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let cols: Vec<&str> = line.split('|').collect();
+            let labels_raw = cols.get(2).copied().unwrap_or_default();
+            let mut lane_id = None;
+            let mut boot_id = None;
+            for pair in labels_raw.split(',') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    let key = k.trim();
+                    let val = v.trim();
+                    if !val.is_empty() {
+                        if key == "waylode.lane_id" {
+                            lane_id = Some(val.to_owned());
+                        } else if key == "waylode.boot_id" {
+                            boot_id = Some(val.to_owned());
+                        }
+                    }
+                }
+            }
+            items.push(ManagedNetworkInfo {
+                id: cols.first().copied().unwrap_or_default().to_owned(),
+                name: cols.get(1).copied().unwrap_or_default().to_owned(),
+                runtime: self.kind,
+                lane_id,
+                boot_id,
+            });
+        }
+        Ok(items)
+    }
+
+    fn remove_network(&self, id_or_name: &str) -> Result<(), String> {
+        let _ = self.run_cli(
+            &["network".into(), "rm".into(), id_or_name.to_owned()],
             CONTAINER_OP_TIMEOUT,
         )?;
         Ok(())
