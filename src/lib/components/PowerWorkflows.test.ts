@@ -162,15 +162,19 @@ describe("Source wiring contracts for DiffViewer, FileViewer, WorktreesPanel, Co
     expect(source).toContain("let batchVerifyInScratch = $state(true);");
     expect(source).toContain('label="Verify in scratch"');
     expect(source).toContain("{ verifyInScratch: batchVerifyInScratch }");
+    expect(source).toContain('data-testid="worktrees-open-proposal-link"');
+    expect(source).toContain("openConflictProposal(out.proposal_ref!)");
   });
 
   it("wires ConflictEditor pure-ODB proposal inspection & resolved tree builder using $currentRepoPath", async () => {
     const source = readFileSync(new URL("./ConflictEditor.svelte", import.meta.url), "utf8");
     expect(source).toContain("loadConflictProposal");
     expect(source).toContain("buildResolvedProposalTree");
+    expect(source).toContain("landResolvedProposalTree");
     expect(source).toContain("nonStandardRefInventory");
     expect(source).toContain('data-testid="odb-proposal-panel"');
     expect(source).toContain('data-testid="proposal-build-tree-btn"');
+    expect(source).toContain('data-testid="proposal-land-btn"');
 
     // Guard against passing serialized `reviewedRepository` instead of raw `$currentRepoPath`.
     const proposalSection = source.slice(

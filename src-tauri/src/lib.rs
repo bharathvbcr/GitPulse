@@ -749,6 +749,7 @@ pub fn run() {
             cmd_preview_conflict,
             cmd_load_conflict_proposal,
             cmd_build_resolved_proposal_tree,
+            cmd_land_resolved_proposal_tree,
             cmd_detect_language,
             cmd_get_file_blame,
             cmd_list_repo_files,

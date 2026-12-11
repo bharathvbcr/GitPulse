@@ -25,6 +25,7 @@
   import { repoScope } from "../repos/repoScope.svelte";
   import { reportFailure } from "../stores/mutationOutcome";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
+  import { openConflictProposal } from "../ui/workConflicts";
   import {
     FolderGit2,
     Plus,
@@ -1195,8 +1196,18 @@
           {#each batchResult.outcomes as out (out.branch)}
             <div class="flex items-center justify-between gap-1 font-mono">
               <span class="truncate">{out.branch}</span>
-              <span class={out.ok ? "text-ok" : "text-danger"}>
-                {out.ok ? (out.already_landed ? "already landed" : "landed") : out.error_code ?? "held"}
+              <span class="flex items-center gap-2 shrink-0">
+                <span class={out.ok ? "text-ok" : "text-danger"}>
+                  {out.ok ? (out.already_landed ? "already landed" : "landed") : out.error_code ?? "held"}
+                </span>
+                {#if !out.ok && out.proposal_ref}
+                  <button
+                    type="button"
+                    class="text-accent hover:underline font-sans text-micro cursor-pointer"
+                    data-testid="worktrees-open-proposal-link"
+                    onclick={() => openConflictProposal(out.proposal_ref!)}
+                  >Open proposal</button>
+                {/if}
               </span>
             </div>
           {/each}

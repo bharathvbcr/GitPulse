@@ -125,6 +125,60 @@ pub async fn cmd_build_resolved_proposal_tree(
     .await
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LandProposalTreeInput {
+    pub proposal_ref: String,
+    pub tree_oid: String,
+    pub target_branch: Option<String>,
+    pub expected_tip_oid: Option<String>,
+    pub expected_proposal_commit_oid: Option<String>,
+    pub commit_message: Option<String>,
+}
+
+/// Commits a resolved Pure-ODB conflict proposal tree onto its target branch
+/// via atomic CAS (`update-ref --no-deref`) and removes the proposal ref.
+#[tauri::command(async)]
+pub async fn cmd_land_resolved_proposal_tree(
+    repo_path: String,
+    request: LandProposalTreeInput,
+) -> Result<crate::engine::land_proposals::LandedProposalOutcome, IpcError> {
+    off_thread(move || {
+        use crate::engine::land_proposals as lp;
+
+        crate::engine::process::mark_user_action(&repo_path);
+        let repo = crate::engine::git_cli::validate_repo(&repo_path)?;
+        let pkg = lp::read_proposal_by_ref(&repo, &request.proposal_ref)?
+            .ok_or_else(|| format!("Proposal ref {} does not exist", request.proposal_ref))?;
+        let target_branch = lp::resolve_proposal_target_branch(
+            &repo,
+            &pkg.summary.branch_hash,
+            request.target_branch.as_deref(),
+        )?;
+        let target_ref = format!("refs/heads/{target_branch}");
+        guard(
+            &repo_path,
+            &["git", "update-ref", "--no-deref", &target_ref],
+        )?;
+
+        lp::land_resolved_proposal_tree(
+            &repo,
+            &lp::LandResolvedProposalRequest {
+                proposal_ref: request.proposal_ref,
+                tree_oid: request.tree_oid,
+                target_branch: Some(target_branch),
+                expected_tip_oid: request.expected_tip_oid,
+                expected_proposal_commit_oid: request.expected_proposal_commit_oid,
+                commit_message: request.commit_message,
+                verified_tree_oid: None,
+                origin_is_model: false,
+                held: false,
+                verify_required: false,
+            },
+        )
+    })
+    .await
+}
+
 #[cfg(test)]
 #[path = "conflict_tests.rs"]
 mod tests;

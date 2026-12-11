@@ -2449,30 +2449,43 @@
     "additionalProperties": false,
     "properties": {
       "action": {
-        "description": "Action to perform: 'list' proposals, 'read' a proposal package, 'decide' auto-land eligibility, or 'drop' a proposal ref via CAS",
+        "description": "Action to perform: 'list' proposals, 'read' a proposal package, 'decide' auto-land eligibility, 'drop' a proposal ref via CAS, or 'land' a resolved ODB tree via CAS",
         "enum": [
           "list",
           "read",
           "decide",
-          "drop"
+          "drop",
+          "land"
         ],
         "maxLength": 32,
         "type": "string"
       },
       "branch": {
-        "description": "Optional branch filter (for list) or branch name (with source_oid for read/drop) (at most 256 bytes, UTF-8)",
+        "description": "Optional branch filter (for list) or branch name (with source_oid for read/drop/land) (at most 256 bytes, UTF-8)",
         "maxLength": 256,
         "minLength": 1,
         "type": "string"
       },
       "candidate_tree_oid": {
-        "description": "Candidate merged tree OID (40-char lowercase hex) for action 'decide' (at most 64 bytes, UTF-8)",
+        "description": "Candidate merged tree OID (40-char lowercase hex) for action 'decide' or 'land' (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
+      "commit_message": {
+        "description": "Optional merge commit message for action 'land' (at most 4096 bytes, UTF-8)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "expected_tip_oid": {
+        "description": "Optional expected target branch tip OID (40-char lowercase hex) for action 'land' (defaults to the proposal's recorded tip_oid) (at most 64 bytes, UTF-8)",
         "maxLength": 64,
         "minLength": 1,
         "type": "string"
       },
       "held": {
-        "description": "Whether any conflicted file has a hold/disagreement for action 'decide' (default false)",
+        "description": "Whether any conflicted file has a hold/disagreement for action 'decide' or 'land' (default false)",
         "type": "boolean"
       },
       "include_blobs": {
@@ -2480,7 +2493,7 @@
         "type": "boolean"
       },
       "origin": {
-        "description": "Resolution origin for action 'decide': 'human', 'model', or 'cache'",
+        "description": "Resolution origin for action 'decide' or 'land': 'human', 'model', or 'cache'",
         "enum": [
           "human",
           "model",
@@ -2490,11 +2503,11 @@
         "type": "string"
       },
       "policy_allows_auto_land": {
-        "description": "Whether repository policy permits auto-landing without explicit verification for action 'decide' (default false)",
+        "description": "Whether repository policy permits auto-landing without explicit verification for action 'decide' or 'land' (default false)",
         "type": "boolean"
       },
       "ref_name": {
-        "description": "Exact proposal ref (refs/gitpulse/proposals/<hash16>/<oid>) for read/drop (at most 256 bytes, UTF-8)",
+        "description": "Exact proposal ref (refs/gitpulse/proposals/<hash16>/<oid>) for read/drop/land (at most 256 bytes, UTF-8)",
         "maxLength": 256,
         "minLength": 1,
         "type": "string"
@@ -2506,13 +2519,13 @@
         "type": "string"
       },
       "source_oid": {
-        "description": "40-character commit OID for read/drop when ref_name is omitted (at most 64 bytes, UTF-8)",
+        "description": "40-character commit OID for read/drop/land when ref_name is omitted (at most 64 bytes, UTF-8)",
         "maxLength": 64,
         "minLength": 1,
         "type": "string"
       },
       "verified_tree_oid": {
-        "description": "Verified tree OID (40-char lowercase hex) for action 'decide' (at most 64 bytes, UTF-8)",
+        "description": "Verified tree OID (40-char lowercase hex) for action 'decide' or 'land' (at most 64 bytes, UTF-8)",
         "maxLength": 64,
         "minLength": 1,
         "type": "string"
