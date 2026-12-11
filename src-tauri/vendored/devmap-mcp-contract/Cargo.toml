@@ -1,0 +1,23 @@
+[package]
+name = "devmap-mcp-contract"
+version = "0.2.5"
+edition = "2021"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/bharathvbcr/DevCouncil"
+description = "Transport-free MCP tool schemas, argument types, and status contract shared between devmap-serve and Waylode"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "warn"
+
+[dependencies]
+devmap-extract = { path = "../devmap-extract", default-features = false }
+devmap-analyze = { path = "../devmap-analyze", default-features = false }
+devmap-store = { path = "../devmap-store", default-features = false }
+devmap-query = { path = "../devmap-query", default-features = false }
+serde = { version = "1.0", features = ["derive", "rc"] }
+serde_json = { version = "1.0" }
+anyhow = { version = "1.0" }

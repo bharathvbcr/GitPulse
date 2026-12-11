@@ -10547,7 +10547,6 @@ mod tests {
         ),
         ("waylode_provenance", "one provenance record, no list"),
         ("waylode_landed", "one landing record, no list"),
-        ("devmap_status", "one status envelope, no list"),
         ("devmap_preview", "one preview verdict, no list"),
     ];
 
@@ -15683,14 +15682,14 @@ mod tests {
             ("waylode_landed", LandedArgs),
             ("waylode_awake_status", AwakeStatusArgs),
             ("waylode_awake_session", AwakeSessionArgs),
-            ("devmap_status", RepoArgs),
+            ("devmap_status", dm::StatusArgs),
             ("devmap_search", dm::SearchArgs),
             ("devmap_dependencies", dm::DependenciesArgs),
             ("devmap_impact", dm::ImpactArgs),
             ("devmap_trace", dm::TraceArgs),
             ("devmap_neighbors", dm::NeighborsArgs),
-            ("devmap_dead_symbols", BudgetArgs),
-            ("devmap_clones", BudgetArgs),
+            ("devmap_dead_symbols", dm::DeadSymbolsArgs),
+            ("devmap_clones", dm::ClonesArgs),
             ("devmap_preview", dm::PreviewArgs),
             ("devmap_explore", dm::ExploreArgs),
             ("devmap_affected_tests", dm::AffectedTestsArgs),
@@ -15837,14 +15836,14 @@ mod tests {
                 ("waylode_landed", LandedArgs),
                 ("waylode_awake_status", AwakeStatusArgs),
                 ("waylode_awake_session", AwakeSessionArgs),
-                ("devmap_status", RepoArgs),
+                ("devmap_status", dm::StatusArgs),
                 ("devmap_search", dm::SearchArgs),
                 ("devmap_dependencies", dm::DependenciesArgs),
                 ("devmap_impact", dm::ImpactArgs),
                 ("devmap_trace", dm::TraceArgs),
                 ("devmap_neighbors", dm::NeighborsArgs),
-                ("devmap_dead_symbols", BudgetArgs),
-                ("devmap_clones", BudgetArgs),
+                ("devmap_dead_symbols", dm::DeadSymbolsArgs),
+                ("devmap_clones", dm::ClonesArgs),
                 ("devmap_preview", dm::PreviewArgs),
                 ("devmap_explore", dm::ExploreArgs),
                 ("devmap_affected_tests", dm::AffectedTestsArgs),
@@ -16492,7 +16491,7 @@ mod tests {
 
         #[test]
         fn zero_subnormal_and_borderline_confidences_are_read_within_their_range() {
-            let schema = schema_of("devmap_impact");
+            let schema = schema_of("devmap_dependencies");
             let base = {
                 let mut base = sample(&schema);
                 base["repo_path"] = json!("/no/such/repo");
@@ -16522,8 +16521,8 @@ mod tests {
                 let sent: Value = serde_json::from_str(text).unwrap();
                 let mut arguments = base.clone();
                 arguments["min_confidence"] = sent.clone();
-                let verdict = validate_arguments("devmap_impact", &arguments);
-                let parsed = extract::<devmap_parity::ImpactArgs>(&arguments);
+                let verdict = validate_arguments("devmap_dependencies", &arguments);
+                let parsed = extract::<devmap_parity::DependenciesArgs>(&arguments);
                 let value = sent.as_f64().unwrap();
                 if (min..=max).contains(&value) {
                     verdict.unwrap_or_else(|e| panic!("{text}: {e}"));

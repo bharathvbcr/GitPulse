@@ -3,19 +3,22 @@
     "additionalProperties": false,
     "properties": {
       "budget": {
-        "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "default": 2000,
+        "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
       },
       "depth": {
-        "description": "Maximum traversal depth (default 3). A walk stopped by this cap sets walk_incomplete.",
+        "default": 3,
+        "description": "Maximum traversal depth. A walk stopped by this cap sets walk_incomplete in the response — an empty result from a capped walk means 'we stopped looking', not 'nothing is there'.",
         "maximum": 64,
         "minimum": 1,
         "type": "integer"
       },
       "min_confidence": {
-        "description": "Minimum edge confidence in [0,1] (default 0.0)",
+        "default": 0.0,
+        "description": "Minimum edge confidence, in [0,1]. Non-finite values are refused rather than coerced.",
         "maximum": 1.0,
         "minimum": 0.0,
         "type": "number"
@@ -27,10 +30,9 @@
         "type": "string"
       },
       "targets": {
-        "description": "Symbols or file paths (max 16) (each item at most 4096 characters)",
+        "description": "Symbols or file paths the change touches. More than the maximum is refused, never silently trimmed. (each item at most 4096 characters)",
         "items": {
           "maxLength": 4096,
-          "minLength": 1,
           "type": "string"
         },
         "maxItems": 16,
@@ -48,39 +50,44 @@
     "additionalProperties": false,
     "properties": {
       "budget": {
-        "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "default": 2000,
+        "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
       },
       "languages": {
-        "description": "Restrict to files in these languages, as the index labels them (`rust`, `typescript`); a language no indexed file has is refused (each item at most 64 characters)",
+        "description": "Restrict the question to files in these languages, as the index labels them (`go`, `python`, `typescript`, `tsx` — `.tsx` is its own label). Combined with `paths`, a file must satisfy both. A language no indexed file has is refused, and the refusal lists the ones there are. (each item at most 64 characters)",
         "items": {
           "maxLength": 64,
+          "minLength": 1,
           "type": "string"
         },
         "maxItems": 16,
+        "minItems": 1,
         "type": "array"
       },
       "min_confidence": {
-        "description": "Minimum edge confidence in [0,1] (default 0.0)",
+        "default": 1.0,
+        "description": "Minimum edge confidence, in [0,1]. Non-finite values are refused rather than coerced.",
         "maximum": 1.0,
         "minimum": 0.0,
         "type": "number"
       },
       "paths": {
-        "description": "Restrict to files under these repository-relative path prefixes (`src/`); a prefix that matches no indexed file is refused (each item at most 4096 characters)",
+        "description": "Restrict the question to files under these repository-relative path prefixes (`frontend/`, `src/app.tsx`); an absolute path inside the repository is accepted. A prefix matches at a path segment, so `frontend` does not admit `frontend2/`. Applied before ranking, so term weights and the call graph are the scope's own. A prefix that matches no indexed file is refused, never answered empty. The answer's `scope` reports the scoped and whole corpus sizes. (each item at most 4096 characters)",
         "items": {
           "maxLength": 4096,
+          "minLength": 1,
           "type": "string"
         },
         "maxItems": 32,
+        "minItems": 1,
         "type": "array"
       },
       "query": {
         "description": "A plain-language question or description of behaviour. (at most 4096 characters)",
         "maxLength": 4096,
-        "minLength": 1,
         "type": "string"
       },
       "repo_path": {
@@ -100,10 +107,32 @@
     "additionalProperties": false,
     "properties": {
       "budget": {
-        "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "default": 2000,
+        "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
+      },
+      "kind": {
+        "description": "Restrict to one clone kind. Omit for both.",
+        "enum": [
+          "exact",
+          "structural"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      },
+      "min_nodes": {
+        "description": "Ignore groups whose members are smaller than this AST node count.",
+        "maximum": 1000000,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "path": {
+        "description": "Repository-relative file or directory (an absolute path under the indexed root is read as the relative path it denotes): only the groups holding a symbol from it, each with every member listed. Omit for the whole corpus. Refused, never answered empty: a path naming the whole repository, a `..` component, an absolute path outside the root, and a path no indexed file is under. (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
       },
       "repo_path": {
         "description": "Absolute path to a git repository (at most 4096 characters)",
@@ -121,8 +150,9 @@
     "additionalProperties": false,
     "properties": {
       "budget": {
-        "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "default": 2000,
+        "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
       },
@@ -142,21 +172,27 @@
     "additionalProperties": false,
     "properties": {
       "budget": {
-        "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "default": 2000,
+        "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
       },
       "min_confidence": {
-        "description": "Minimum edge confidence in [0,1] (default 0.0)",
+        "default": 0.0,
+        "description": "Minimum edge confidence, in [0,1]. Non-finite values are refused rather than coerced.",
         "maximum": 1.0,
         "minimum": 0.0,
         "type": "number"
       },
       "min_rung": {
-        "description": "Optional minimum resolution rung (at most 4096 characters)",
-        "maxLength": 4096,
-        "minLength": 1,
+        "description": "Admit only edges at or above this rung of the resolution ladder: `deterministic` (one answer the evidence admits — same file, import binding, typed receiver), `high` (adds a unique global match), `speculative` (everything, including `AmbiguousGlobal` fan-out). Omit for no floor. Prefer this to a float `min_confidence`: the rung is the boundary the resolver states. The answer's `rungs` histogram counts the population before the cut, so `filtered_out` says how much this narrowed it. Any other name is refused, never ignored.",
+        "enum": [
+          "deterministic",
+          "high",
+          "speculative"
+        ],
+        "maxLength": 32,
         "type": "string"
       },
       "repo_path": {
@@ -166,9 +202,8 @@
         "type": "string"
       },
       "target": {
-        "description": "File or symbol whose dependencies to read (at most 4096 characters)",
+        "description": "File path or symbol name. (at most 4096 characters)",
         "maxLength": 4096,
-        "minLength": 1,
         "type": "string"
       }
     },
@@ -182,78 +217,87 @@
     "additionalProperties": false,
     "properties": {
       "budget": {
-        "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "default": 8000,
+        "description": "Token budget for the whole answer, divided across definitions, both edge directions and the blast radius. The division actually used is reported in the response's `budget`.",
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
       },
       "depth": {
-        "description": "Maximum traversal depth (default 3). A walk stopped by this cap sets walk_incomplete.",
+        "default": 3,
+        "description": "Maximum traversal depth. A walk stopped by this cap sets walk_incomplete in the response — an empty result from a capped walk means 'we stopped looking', not 'nothing is there'.",
         "maximum": 64,
         "minimum": 1,
         "type": "integer"
       },
       "kind": {
-        "description": "One symbol kind; same as a single entry of kinds (at most 64 characters)",
-        "maxLength": 64,
+        "description": "One symbol kind, ignoring case. Same as a single entry of kinds. (at most 4096 characters)",
+        "maxLength": 4096,
         "minLength": 1,
         "type": "string"
       },
       "kinds": {
-        "description": "Restrict to these symbol kinds (`function`, `struct`), ignoring case; an unknown kind is refused and the known ones listed (each item at most 64 characters)",
+        "description": "Restrict the name query to these symbol kinds (`function`, `struct`, `method`). Matched ignoring case and echoed in canonical spelling. One unknown entry refuses the call and lists the known kinds. Combined with paths and languages, a symbol must pass all three. total counts only matches that pass. (each item at most 64 characters)",
         "items": {
           "maxLength": 64,
+          "minLength": 1,
           "type": "string"
         },
         "maxItems": 16,
+        "minItems": 1,
         "type": "array"
       },
       "language": {
-        "description": "One language; same as a single entry of languages (at most 64 characters)",
-        "maxLength": 64,
+        "description": "One language, as the index labels it. Same as a single entry of languages. (at most 4096 characters)",
+        "maxLength": 4096,
         "minLength": 1,
         "type": "string"
       },
       "languages": {
-        "description": "Restrict to files in these languages, as the index labels them (`rust`, `typescript`); a language no indexed file has is refused (each item at most 64 characters)",
+        "description": "Restrict the name query to files in these languages, as the index labels them (`go`, `python`, `typescript`, `tsx` — `.tsx` is its own label). Combined with `paths`, a file must satisfy both. A language no indexed file has is refused, and the refusal lists the ones there are. (each item at most 64 characters)",
         "items": {
           "maxLength": 64,
+          "minLength": 1,
           "type": "string"
         },
         "maxItems": 16,
+        "minItems": 1,
         "type": "array"
       },
       "limit": {
-        "description": "Maximum definitions to return (default 20)",
+        "default": 20,
+        "description": "Maximum definitions to expand. Echoed in the response so a short list is attributable to the cap rather than to the index.",
         "maximum": 100,
         "minimum": 1,
         "type": "integer"
       },
       "min_confidence": {
-        "description": "Minimum edge confidence in [0,1] (default 0.0)",
+        "default": 0.0,
+        "description": "Minimum edge confidence, in [0,1]. Non-finite values are refused rather than coerced.",
         "maximum": 1.0,
         "minimum": 0.0,
         "type": "number"
       },
       "path": {
-        "description": "One path prefix; same as a single entry of paths (at most 4096 characters)",
+        "description": "One repository-relative path prefix. Same as a single entry of paths. (at most 4096 characters)",
         "maxLength": 4096,
         "minLength": 1,
         "type": "string"
       },
       "paths": {
-        "description": "Restrict to files under these repository-relative path prefixes (`src/`); a prefix that matches no indexed file is refused (each item at most 4096 characters)",
+        "description": "Restrict the name query to files under these repository-relative path prefixes (`frontend/`, `src/app.tsx`); an absolute path inside the repository is accepted. A prefix matches at a path segment, so `frontend` does not admit `frontend2/`. Applied before ranking, so term weights and the call graph are the scope's own. A prefix that matches no indexed file is refused, never answered empty. The answer's `scope` reports the scoped and whole corpus sizes. (each item at most 4096 characters)",
         "items": {
           "maxLength": 4096,
+          "minLength": 1,
           "type": "string"
         },
         "maxItems": 32,
+        "minItems": 1,
         "type": "array"
       },
       "query": {
-        "description": "Symbol name or fragment (at most 4096 characters)",
+        "description": "Symbol name or fragment to explore around. (at most 4096 characters)",
         "maxLength": 4096,
-        "minLength": 1,
         "type": "string"
       },
       "repo_path": {
@@ -273,27 +317,32 @@
     "additionalProperties": false,
     "properties": {
       "budget": {
-        "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "default": 2000,
+        "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
       },
       "depth": {
-        "description": "Maximum traversal depth (default 3). A walk stopped by this cap sets walk_incomplete.",
+        "default": 3,
+        "description": "Maximum traversal depth. A walk stopped by this cap sets walk_incomplete in the response — an empty result from a capped walk means 'we stopped looking', not 'nothing is there'.",
         "maximum": 64,
         "minimum": 1,
         "type": "integer"
       },
-      "min_confidence": {
-        "description": "Minimum edge confidence in [0,1] (default 0.0)",
-        "maximum": 1.0,
-        "minimum": 0.0,
-        "type": "number"
+      "layers": {
+        "default": false,
+        "description": "Also band the reached symbols by hop distance (`blast_radius.layers`). The budget is split between the bands and the edge list.",
+        "type": "boolean"
       },
       "min_rung": {
-        "description": "Optional minimum resolution rung (at most 4096 characters)",
-        "maxLength": 4096,
-        "minLength": 1,
+        "description": "Admit only edges at or above this rung of the resolution ladder: `deterministic` (one answer the evidence admits — same file, import binding, typed receiver), `high` (adds a unique global match), `speculative` (everything, including `AmbiguousGlobal` fan-out). Omit for no floor. Prefer this to a float `min_confidence`: the rung is the boundary the resolver states. The answer's `rungs` histogram counts the population before the cut, so `filtered_out` says how much this narrowed it. Any other name is refused, never ignored.",
+        "enum": [
+          "deterministic",
+          "high",
+          "speculative"
+        ],
+        "maxLength": 32,
         "type": "string"
       },
       "repo_path": {
@@ -303,9 +352,8 @@
         "type": "string"
       },
       "target": {
-        "description": "Symbol or file path (at most 4096 characters)",
+        "description": "File path or symbol name. (at most 4096 characters)",
         "maxLength": 4096,
-        "minLength": 1,
         "type": "string"
       }
     },
@@ -319,22 +367,35 @@
     "additionalProperties": false,
     "properties": {
       "budget": {
-        "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "default": 2000,
+        "description": "Token budget **per target, per direction** — not for the answer as a whole. This tool walks callers and callees separately for each target, and spends this budget on each walk, so a call over the maximum 16 targets can return up to 32x the number given (32 x 2000 tokens at the default). Size it by what one target's callers are worth to you, then multiply by 2x the number of targets to predict the total. Every other tool here spends its budget once.",
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
       },
       "depth": {
-        "description": "Maximum traversal depth (default 3). A walk stopped by this cap sets walk_incomplete.",
+        "default": 3,
+        "description": "Maximum traversal depth. A walk stopped by this cap sets walk_incomplete in the response — an empty result from a capped walk means 'we stopped looking', not 'nothing is there'.",
         "maximum": 64,
         "minimum": 1,
         "type": "integer"
       },
       "min_confidence": {
-        "description": "Minimum edge confidence in [0,1] (default 0.0)",
+        "default": 0.0,
+        "description": "Minimum edge confidence, in [0,1]. Non-finite values are refused rather than coerced.",
         "maximum": 1.0,
         "minimum": 0.0,
         "type": "number"
+      },
+      "min_rung": {
+        "description": "Admit only edges at or above this rung of the resolution ladder: `deterministic` (one answer the evidence admits — same file, import binding, typed receiver), `high` (adds a unique global match), `speculative` (everything, including `AmbiguousGlobal` fan-out). Omit for no floor. Prefer this to a float `min_confidence`: the rung is the boundary the resolver states. The answer's `rungs` histogram counts the population before the cut, so `filtered_out` says how much this narrowed it. Any other name is refused, never ignored.",
+        "enum": [
+          "deterministic",
+          "high",
+          "speculative"
+        ],
+        "maxLength": 32,
+        "type": "string"
       },
       "repo_path": {
         "description": "Absolute path to a git repository (at most 4096 characters)",
@@ -343,10 +404,9 @@
         "type": "string"
       },
       "targets": {
-        "description": "Symbols or file paths (max 16) (each item at most 4096 characters)",
+        "description": "Symbols or file paths. More than the maximum is refused, never silently trimmed. (each item at most 4096 characters)",
         "items": {
           "maxLength": 4096,
-          "minLength": 1,
           "type": "string"
         },
         "maxItems": 16,
@@ -364,21 +424,28 @@
     "additionalProperties": false,
     "properties": {
       "budget": {
-        "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "default": 2000,
+        "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
       },
       "content": {
-        "description": "Proposed full replacement content (at most 1048576 characters)",
+        "description": "Proposed full replacement content for that file.",
         "maxLength": 1048576,
         "type": "string"
       },
       "file": {
-        "description": "Repository-relative path being edited (at most 4096 characters)",
+        "description": "Repository-relative path of the file being edited. (at most 4096 characters)",
         "maxLength": 4096,
-        "minLength": 1,
         "type": "string"
+      },
+      "min_confidence": {
+        "default": 0.5,
+        "description": "Minimum edge confidence, in [0,1]. Non-finite values are refused rather than coerced.",
+        "maximum": 1.0,
+        "minimum": 0.0,
+        "type": "number"
       },
       "repo_path": {
         "description": "Absolute path to a git repository (at most 4096 characters)",
@@ -398,60 +465,66 @@
     "additionalProperties": false,
     "properties": {
       "budget": {
-        "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "default": 2000,
+        "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
       },
       "kind": {
-        "description": "One symbol kind; same as a single entry of kinds (at most 64 characters)",
-        "maxLength": 64,
+        "description": "One symbol kind, ignoring case (function, struct). Same as a single entry of kinds. (at most 4096 characters)",
+        "maxLength": 4096,
         "minLength": 1,
         "type": "string"
       },
       "kinds": {
-        "description": "Restrict to these symbol kinds (`function`, `struct`), ignoring case; an unknown kind is refused and the known ones listed (each item at most 64 characters)",
+        "description": "Restrict the name query to these symbol kinds (`function`, `struct`, `method`). Matched ignoring case and echoed in canonical spelling. One unknown entry refuses the call and lists the known kinds. Combined with paths and languages, a symbol must pass all three. total counts only matches that pass. (each item at most 64 characters)",
         "items": {
           "maxLength": 64,
+          "minLength": 1,
           "type": "string"
         },
         "maxItems": 16,
+        "minItems": 1,
         "type": "array"
       },
       "language": {
-        "description": "One language; same as a single entry of languages (at most 64 characters)",
-        "maxLength": 64,
+        "description": "One language, as the index labels it. Same as a single entry of languages. (at most 4096 characters)",
+        "maxLength": 4096,
         "minLength": 1,
         "type": "string"
       },
       "languages": {
-        "description": "Restrict to files in these languages, as the index labels them (`rust`, `typescript`); a language no indexed file has is refused (each item at most 64 characters)",
+        "description": "Restrict the name query to files in these languages, as the index labels them (`go`, `python`, `typescript`, `tsx` — `.tsx` is its own label). Combined with `paths`, a file must satisfy both. A language no indexed file has is refused, and the refusal lists the ones there are. (each item at most 64 characters)",
         "items": {
           "maxLength": 64,
+          "minLength": 1,
           "type": "string"
         },
         "maxItems": 16,
+        "minItems": 1,
         "type": "array"
       },
       "path": {
-        "description": "One path prefix; same as a single entry of paths (at most 4096 characters)",
+        "description": "One repository-relative path prefix. Same as a single entry of paths. (at most 4096 characters)",
         "maxLength": 4096,
         "minLength": 1,
         "type": "string"
       },
       "paths": {
-        "description": "Restrict to files under these repository-relative path prefixes (`src/`); a prefix that matches no indexed file is refused (each item at most 4096 characters)",
+        "description": "Restrict the name query to files under these repository-relative path prefixes (`frontend/`, `src/app.tsx`); an absolute path inside the repository is accepted. A prefix matches at a path segment, so `frontend` does not admit `frontend2/`. Applied before ranking, so term weights and the call graph are the scope's own. A prefix that matches no indexed file is refused, never answered empty. The answer's `scope` reports the scoped and whole corpus sizes. (each item at most 4096 characters)",
         "items": {
           "maxLength": 4096,
+          "minLength": 1,
           "type": "string"
         },
         "maxItems": 32,
+        "minItems": 1,
         "type": "array"
       },
       "query": {
-        "description": "Symbol name or prefix (at most 4096 characters)",
+        "description": "Symbol name or prefix to search for. (at most 4096 characters)",
         "maxLength": 4096,
-        "minLength": 1,
         "type": "string"
       },
       "repo_path": {
@@ -459,6 +532,11 @@
         "maxLength": 4096,
         "minLength": 1,
         "type": "string"
+      },
+      "semantic": {
+        "default": false,
+        "description": "Rank by name similarity instead of FTS prefix matching.",
+        "type": "boolean"
       }
     },
     "required": [
@@ -486,33 +564,32 @@
     "additionalProperties": false,
     "properties": {
       "budget": {
-        "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "default": 2000,
+        "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
       },
       "depth": {
-        "description": "Maximum traversal depth (default 3). A walk stopped by this cap sets walk_incomplete.",
+        "default": 3,
+        "description": "Maximum traversal depth. A walk stopped by this cap sets walk_incomplete in the response — an empty result from a capped walk means 'we stopped looking', not 'nothing is there'.",
         "maximum": 64,
         "minimum": 1,
         "type": "integer"
       },
       "from": {
-        "description": "Origin symbol or file (at most 4096 characters)",
+        "description": "Origin symbol or file. (at most 4096 characters)",
         "maxLength": 4096,
-        "minLength": 1,
         "type": "string"
       },
-      "min_confidence": {
-        "description": "Minimum edge confidence in [0,1] (default 0.0)",
-        "maximum": 1.0,
-        "minimum": 0.0,
-        "type": "number"
-      },
       "min_rung": {
-        "description": "Optional minimum resolution rung (at most 4096 characters)",
-        "maxLength": 4096,
-        "minLength": 1,
+        "description": "Admit only edges at or above this rung of the resolution ladder: `deterministic` (one answer the evidence admits — same file, import binding, typed receiver), `high` (adds a unique global match), `speculative` (everything, including `AmbiguousGlobal` fan-out). Omit for no floor. Prefer this to a float `min_confidence`: the rung is the boundary the resolver states. The answer's `rungs` histogram counts the population before the cut, so `filtered_out` says how much this narrowed it. Any other name is refused, never ignored.",
+        "enum": [
+          "deterministic",
+          "high",
+          "speculative"
+        ],
+        "maxLength": 32,
         "type": "string"
       },
       "repo_path": {
@@ -522,16 +599,14 @@
         "type": "string"
       },
       "to": {
-        "description": "Destination symbol or file (at most 4096 characters)",
+        "description": "Optional destination; when set, returns paths between the two. (at most 4096 characters)",
         "maxLength": 4096,
-        "minLength": 1,
         "type": "string"
       }
     },
     "required": [
       "repo_path",
-      "from",
-      "to"
+      "from"
     ],
     "type": "object"
   },
