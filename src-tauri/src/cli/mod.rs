@@ -1,5 +1,6 @@
-//! Unified `waylode` CLI dispatch (`status`, `doctor`, `open`, `worktree`, `daemon`).
+//! Unified `waylode` CLI dispatch (`status`, `doctor`, `open`, `worktree`, `daemon`, `audit`).
 
+pub mod audit;
 pub mod daemon;
 pub mod doctor;
 pub mod open;
@@ -29,6 +30,7 @@ pub enum CliCommand {
         serve_stdio: bool,
         repo: Option<String>,
     },
+    Audit(audit::AuditSubcommand),
     Help(&'static str),
 }
 
@@ -99,6 +101,7 @@ pub fn parse_args(args: &[OsString]) -> Option<Result<CliCommand, String>> {
             },
         })),
         "daemon" => Some(parse_daemon(rest)),
+        "audit" => Some(audit::parse_audit(rest).map(CliCommand::Audit)),
         _ => None,
     }
 }
@@ -231,6 +234,7 @@ pub fn execute(cmd: CliCommand) -> i32 {
         CliCommand::Open { path } => open::run(&path),
         CliCommand::Worktree { args } => worktree::run(&args),
         CliCommand::Daemon { serve_stdio, repo } => daemon::run(serve_stdio, repo.as_deref()),
+        CliCommand::Audit(sub) => audit::run(sub),
     }
 }
 

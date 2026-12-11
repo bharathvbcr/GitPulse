@@ -62,6 +62,9 @@ fn legacy_event(object: &str) -> LedgerEvent {
         after_ref: None,
         duration_ms: None,
         detail_json: None,
+        chain_seq: None,
+        prev_sha256: None,
+        row_sha256: None,
     }
 }
 

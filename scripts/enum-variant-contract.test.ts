@@ -364,6 +364,10 @@ const NO_TS_MIRROR = new Map<string, string>([
     "RateWaitReason",
     "rides in workbench RateLimitWait, used only by rate_governor.rs and queue_driver.rs helpers (dead code outside tests); no command or event returns it",
   ],
+  [
+    "AuditExportFormat",
+    "offline audit export format used by `ledger/audit_export.rs` and the `waylode audit export` CLI (`cli/audit.rs`); no Tauri IPC command or event carries it and the Primary frontend has no consumer",
+  ],
 ]);
 
 /** serde's rename_all, for the rules this repo uses. */
