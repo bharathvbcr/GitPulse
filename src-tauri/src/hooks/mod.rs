@@ -2034,6 +2034,12 @@ fn collision_guard_with_mode(
     shared_mode: crate::tool_config::SharedCheckoutGuardMode,
     run: impl FnOnce(WriteJob) -> Option<harness::FileScopeCheck>,
 ) -> HookOutput {
+    if let Some(reason) = ledger_guard::check_file_path(&input.file_path, &input.cwd) {
+        return HookOutput {
+            hook_specific_output: Some(decision(PRE_TOOL_USE, PermissionDecision::Deny, reason)),
+            system_message: None,
+        };
+    }
     let (waivable, enforced, pending) = collision_guard_evaluated(input, budget, shared_mode, run);
     let after_bypass = under_bypass(input, waivable);
     let final_output = match enforced {
@@ -3450,7 +3456,7 @@ mod ref_guard {
     /// Splits a shell string into top-level command segments (`;`, `\n`, `|`,
     /// `||`, `&&`, `&`), respecting `'...'`, `"..."`, and `\` escapes, and also
     /// collects any `$(...)` / `` `...` `` sub-expressions for recursive checks.
-    fn split_segments_and_substitutions(command: &str) -> (Vec<String>, Vec<String>) {
+    pub(super) fn split_segments_and_substitutions(command: &str) -> (Vec<String>, Vec<String>) {
         let mut segments = Vec::new();
         let mut substitutions = Vec::new();
         let mut current = String::new();
@@ -3600,7 +3606,7 @@ mod ref_guard {
         (segments, substitutions)
     }
 
-    fn tokenize_segment(segment: &str) -> Vec<String> {
+    pub(super) fn tokenize_segment(segment: &str) -> Vec<String> {
         let mut tokens = Vec::new();
         let mut current = String::new();
         let mut in_token = false;
@@ -3769,7 +3775,7 @@ mod ref_guard {
             .map(|sub| (sub.as_str(), &tokens[idx + 1..]))
     }
 
-    fn extract_shell_c_script(tokens: &[String]) -> Option<&str> {
+    pub(super) fn extract_shell_c_script(tokens: &[String]) -> Option<&str> {
         let idx = unwrap_prefixes(tokens);
         let exe = tokens.get(idx)?.as_str();
         if !is_shell_exe(exe) {
@@ -4326,6 +4332,178 @@ mod ref_guard {
 }
 // ref_guard:end
 
+/// Blocks managed agent tool calls (Bash commands and file-edit tools) that
+/// target the local audit ledger (`.devcouncil/ledger.sqlite`, `-wal`, `-shm`).
+///
+/// Applied before [`under_bypass`] in both [`command_gate_with`] and
+/// [`collision_guard_with_mode`] so `bypassPermissions` cannot waive audit
+/// ledger protection.
+mod ledger_guard {
+    use std::path::Path;
+
+    const DENY_REASON: &str =
+        "Waylode audit policy blocks modifying, querying directly, or deleting \
+         the local ledger (.devcouncil/ledger.sqlite, .devcouncil/ledger.sqlite-wal, \
+         .devcouncil/ledger.sqlite-shm). Use waylode_ledger_events to read ledger history.";
+
+    fn is_ledger_filename(name: &str) -> bool {
+        let lower = name.to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "ledger.sqlite" | "ledger.sqlite-wal" | "ledger.sqlite-shm"
+        ) || lower.starts_with("ledger.sqlite*")
+            || lower.starts_with("ledger.sqlite?")
+            || lower.starts_with("ledger.sqlite[")
+            || lower.starts_with("ledger.sqlite{")
+    }
+
+    fn normalize_components(raw: &str) -> Vec<String> {
+        let mut s = raw.trim().trim_matches(|c| matches!(c, '"' | '\''));
+        // Strip leading shell redirection operators (`>`, `>>`, `<`, `1>`, `2>`, `&>`, `2>>`, etc.).
+        loop {
+            let trimmed = s.trim_start_matches(|c: char| c.is_ascii_digit() || c == '&');
+            if let Some(rest) = trimmed
+                .strip_prefix(">>")
+                .or_else(|| trimmed.strip_prefix(">|"))
+                .or_else(|| trimmed.strip_prefix('>'))
+                .or_else(|| trimmed.strip_prefix('<'))
+            {
+                s = rest.trim().trim_matches(|c| matches!(c, '"' | '\''));
+            } else {
+                break;
+            }
+        }
+        // Strip SQLite URI prefix (`file:`) and query string (`?mode=rw`).
+        if let Some(rest) = s.strip_prefix("file:").or_else(|| s.strip_prefix("FILE:")) {
+            s = rest.split('?').next().unwrap_or(rest);
+            if let Some(stripped) = s.strip_prefix("//localhost") {
+                s = stripped;
+            }
+        }
+        let unified = s.replace('\\', "/");
+        let mut parts: Vec<String> = Vec::new();
+        for seg in unified.split('/') {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                other => parts.push(other.to_string()),
+            }
+        }
+        parts
+    }
+
+    pub(super) fn is_protected_ledger_path(raw: &str) -> bool {
+        let parts = normalize_components(raw);
+        if parts.len() < 2 {
+            return false;
+        }
+        let last = &parts[parts.len() - 1];
+        let parent = &parts[parts.len() - 2];
+        parent.eq_ignore_ascii_case(".devcouncil") && is_ledger_filename(last)
+    }
+
+    fn path_ends_in_devcouncil(path: &str) -> bool {
+        let parts = normalize_components(path);
+        parts
+            .last()
+            .is_some_and(|last| last.eq_ignore_ascii_case(".devcouncil"))
+    }
+
+    fn token_targets_ledger(token: &str, in_devcouncil: bool) -> bool {
+        if is_protected_ledger_path(token) {
+            return true;
+        }
+        // Check `key=value` flags or assignments (e.g. `--db=.devcouncil/ledger.sqlite`, `of=.devcouncil/ledger.sqlite`).
+        if let Some((_, rhs)) = token.split_once('=') {
+            if is_protected_ledger_path(rhs) {
+                return true;
+            }
+        }
+        // Check embedded paths inside inline scripts (e.g. `python3 -c "open('.devcouncil/ledger.sqlite', 'w')"`).
+        let lower = token.to_ascii_lowercase().replace('\\', "/");
+        if lower.contains(".devcouncil/ledger.sqlite") {
+            return true;
+        }
+        if in_devcouncil {
+            let parts = normalize_components(token);
+            if parts.len() == 1 && is_ledger_filename(&parts[0]) {
+                return true;
+            }
+            if let Some((_, rhs)) = token.split_once('=') {
+                let rhs_parts = normalize_components(rhs);
+                if rhs_parts.len() == 1 && is_ledger_filename(&rhs_parts[0]) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub(super) fn check_file_path(file_path: &str, cwd: &str) -> Option<String> {
+        if file_path.trim().is_empty() {
+            return None;
+        }
+        if is_protected_ledger_path(file_path) {
+            return Some(DENY_REASON.to_string());
+        }
+        let candidate = Path::new(file_path);
+        if !candidate.is_absolute() && !cwd.trim().is_empty() {
+            let joined = Path::new(cwd).join(candidate);
+            if is_protected_ledger_path(&joined.to_string_lossy()) {
+                return Some(DENY_REASON.to_string());
+            }
+            if let Ok(resolved) = super::canonical_enough(&joined) {
+                if is_protected_ledger_path(&resolved.to_string_lossy()) {
+                    return Some(DENY_REASON.to_string());
+                }
+            }
+        } else if let Ok(resolved) = super::canonical_enough(candidate) {
+            if is_protected_ledger_path(&resolved.to_string_lossy()) {
+                return Some(DENY_REASON.to_string());
+            }
+        }
+        None
+    }
+
+    pub(super) fn check_bash_command(command: &str, cwd: &str, depth: usize) -> Option<String> {
+        if command.trim().is_empty() || depth > 8 {
+            return None;
+        }
+        let (segments, substitutions) = super::ref_guard::split_segments_and_substitutions(command);
+        let mut in_devcouncil = path_ends_in_devcouncil(cwd);
+        for segment in segments {
+            let tokens = super::ref_guard::tokenize_segment(&segment);
+            if tokens.is_empty() {
+                continue;
+            }
+            if let Some(script) = super::ref_guard::extract_shell_c_script(&tokens) {
+                if let Some(reason) = check_bash_command(script, cwd, depth + 1) {
+                    return Some(reason);
+                }
+            }
+            for token in &tokens {
+                if token_targets_ledger(token, in_devcouncil) {
+                    return Some(DENY_REASON.to_string());
+                }
+            }
+            // Track `cd .devcouncil` / `pushd .devcouncil` across chained segments.
+            if matches!(tokens[0].as_str(), "cd" | "pushd") {
+                if let Some(dir) = tokens.get(1) {
+                    in_devcouncil = path_ends_in_devcouncil(dir);
+                }
+            }
+        }
+        for sub in substitutions {
+            if let Some(reason) = check_bash_command(&sub, cwd, depth + 1) {
+                return Some(reason);
+            }
+        }
+        None
+    }
+}
+
 /// [`run_command_gate`] with the budgeted runner injected. The tests run the
 /// job on their own thread, because the sidecar's test serial guard is
 /// reentrant only on the thread that holds it — the budget's worker thread
@@ -4335,6 +4513,12 @@ fn command_gate_with(
     run: impl FnOnce(CommandJob) -> Option<ScopedVerdict>,
 ) -> HookOutput {
     if let Some(reason) = ref_guard::check_bash_command(&input.command, 0) {
+        return HookOutput {
+            hook_specific_output: Some(decision(PRE_TOOL_USE, PermissionDecision::Deny, reason)),
+            system_message: None,
+        };
+    }
+    if let Some(reason) = ledger_guard::check_bash_command(&input.command, &input.cwd, 0) {
         return HookOutput {
             hook_specific_output: Some(decision(PRE_TOOL_USE, PermissionDecision::Deny, reason)),
             system_message: None,
@@ -16758,5 +16942,106 @@ mod hook_peer_identity_tests {
         let without: HookPeerRecord =
             serde_json::from_value(serde_json::json!({ "pid": 7, "proc_start_ns": 9 })).unwrap();
         assert_eq!(without.proc_identity, None);
+    }
+}
+
+#[cfg(test)]
+mod ledger_guard_tests {
+    use super::*;
+
+    fn assert_denied(output: &HookOutput, context: &str) {
+        let decision = output
+            .hook_specific_output
+            .as_ref()
+            .and_then(|s| s.permission_decision);
+        assert_eq!(
+            decision,
+            Some(PermissionDecision::Deny),
+            "expected Deny for {context}, got {output:?}"
+        );
+    }
+
+    #[test]
+    fn command_gate_denies_bash_commands_targeting_ledger_files() {
+        let blocked = [
+            ("rm .devcouncil/ledger.sqlite", "/tmp/repo"),
+            ("rm -f .devcouncil/ledger.sqlite-wal", "/tmp/repo"),
+            ("rm .devcouncil/ledger.sqlite-shm", "/tmp/repo"),
+            ("rm .devcouncil/ledger.sqlite*", "/tmp/repo"),
+            (
+                "sqlite3 .devcouncil/ledger.sqlite 'DELETE FROM events;'",
+                "/tmp/repo",
+            ),
+            (
+                "sqlite3 file:.devcouncil/ledger.sqlite?mode=rw",
+                "/tmp/repo",
+            ),
+            (
+                "truncate -s 0 /tmp/repo/.devcouncil/ledger.sqlite",
+                "/tmp/repo",
+            ),
+            ("> .devcouncil/ledger.sqlite", "/tmp/repo"),
+            ("sh -c \"rm .devcouncil/ledger.sqlite\"", "/tmp/repo"),
+            ("cd .devcouncil && rm ledger.sqlite", "/tmp/repo"),
+            ("rm ledger.sqlite-wal", "/tmp/repo/.devcouncil"),
+            (
+                "python3 -c \"open('.devcouncil/ledger.sqlite', 'w')\"",
+                "/tmp/repo",
+            ),
+        ];
+        for (cmd, cwd) in blocked {
+            let input = HookInput {
+                tool_name: "Bash".to_string(),
+                command: cmd.to_string(),
+                cwd: cwd.to_string(),
+                permission_mode: BYPASS_PERMISSIONS.to_string(),
+                ..Default::default()
+            };
+            let output = command_gate_with(&input, |_| None);
+            assert_denied(&output, cmd);
+        }
+    }
+
+    #[test]
+    fn command_gate_allows_normal_commands_unrelated_to_ledger() {
+        for cmd in ["git status", "cargo test --lib", "ls .devcouncil"] {
+            assert_eq!(
+                ledger_guard::check_bash_command(cmd, "/tmp/repo", 0),
+                None,
+                "should not block {cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn collision_guard_denies_file_edits_targeting_ledger_files() {
+        let blocked_paths = [
+            ("/tmp/repo/.devcouncil/ledger.sqlite", "/tmp/repo"),
+            ("/tmp/repo/.devcouncil/ledger.sqlite-wal", "/tmp/repo"),
+            ("/tmp/repo/.devcouncil/ledger.sqlite-shm", "/tmp/repo"),
+            (".devcouncil/ledger.sqlite", "/tmp/repo"),
+            (".devcouncil/./sub/../ledger.sqlite", "/tmp/repo"),
+            ("ledger.sqlite", "/tmp/repo/.devcouncil"),
+        ];
+        for (file_path, cwd) in blocked_paths {
+            let input = HookInput {
+                tool_name: "Write".to_string(),
+                file_path: file_path.to_string(),
+                cwd: cwd.to_string(),
+                permission_mode: BYPASS_PERMISSIONS.to_string(),
+                ..Default::default()
+            };
+            let output = collision_guard_with_mode(
+                &input,
+                Duration::from_secs(1),
+                crate::tool_config::SharedCheckoutGuardMode::Off,
+                |_| None,
+            );
+            assert_denied(&output, file_path);
+        }
+        assert_eq!(
+            ledger_guard::check_file_path("/tmp/repo/src/lib.rs", "/tmp/repo"),
+            None
+        );
     }
 }
