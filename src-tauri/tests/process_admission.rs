@@ -230,6 +230,7 @@ const UNMETERED_ALLOWLIST: &[(&str, &str)] = &[
     ("build_leases.rs", "subprocess-only: drives gitpulse-hook as the build-lease wrapper against a fake cargo; the library supplies the sysload snapshot writer and types and LockedSpawn, and nothing here reaches the metered git gate"),
     ("cli_io_process.rs", "subprocess-only: drives built binaries; hooks and mcp parsers"),
     ("codeintel_real_store.rs", "no git spawn: codeintel reads a store; validate_repo only reads the filesystem"),
+    ("collisions_cli_process.rs", "subprocess-only: drives the waylode-collisions binary; the library supplies logging::LOG_DIR_ENV and LockedSpawn (it runs `git` fixtures through it), and nothing here reaches the metered git gate"),
     ("command_rendering_integration.rs", "no git spawn: harness::render_command renders text"),
     ("conflict_hardening.rs", "no git spawn: diff::ConflictResolver transforms text"),
     ("desktop_menu_integration.rs", "no in-process git: menu events are emitted to the webview; its git is test-side"),

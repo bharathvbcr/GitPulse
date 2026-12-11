@@ -4,6 +4,11 @@
 //! `4` (timeout), and `10` (internal runtime error), SARIF 2.1.0 output validation,
 //! `--path` and `--layers` filtering, and `install-hook` (including `--dry-run`).
 
+// The hermetic test environment: a per-process home, git config and trust
+// store, rewritten before `main`. See `src/test_support/env.rs`.
+#[path = "../src/test_support/env.rs"]
+mod hermetic_env;
+
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};

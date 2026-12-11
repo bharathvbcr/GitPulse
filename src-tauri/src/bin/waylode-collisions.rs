@@ -214,6 +214,10 @@ struct RawLayerResults {
 }
 
 fn main() {
+    // Spend the per-user spawn budget shared with the app, daemon, MCP server,
+    // and hook binary. First, before any spawn builds the gate; this only
+    // records the choice and blocks on nothing.
+    waylode_lib::engine::process::run_process_with_shared_spawn_budget();
     waylode_lib::logging::init();
     waylode_lib::logging::install_panic_hook();
     waylode_lib::devmap::live::run_process_short_lived();
