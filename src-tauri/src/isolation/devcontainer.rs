@@ -272,8 +272,15 @@ fn extract_mount_source(mount: &MountSpec) -> Option<(String, Option<String>)> {
                 }
             }
             if source.is_none() && s.contains(':') {
-                if let Some((src, _)) = s.split_once(':') {
-                    source = Some(src.trim().to_owned());
+                let bytes = s.as_bytes();
+                let split_idx =
+                    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                        s[2..].find(':').map(|idx| idx + 2)
+                    } else {
+                        s.find(':')
+                    };
+                if let Some(idx) = split_idx {
+                    source = Some(s[..idx].trim().to_owned());
                 }
             }
             source.map(|src| (src, mtype))
@@ -326,10 +333,16 @@ fn is_sensitive_host_mount_path(normalized: &str) -> bool {
     if normalized == "/" {
         return true;
     }
+    if !normalized.starts_with('/') {
+        return false;
+    }
     SENSITIVE_HOST_MOUNT_PREFIXES.iter().any(|dir| {
         normalized == *dir
             || normalized
                 .strip_prefix(dir)
+                .is_some_and(|rest| rest.starts_with('/'))
+            || dir
+                .strip_prefix(normalized)
                 .is_some_and(|rest| rest.starts_with('/'))
     })
 }
@@ -533,7 +546,15 @@ fn audit_container_flags(
             continue;
         }
 
-        if let Some(vol_val) = flag_val(&["-v", "--volume", "--mount"], i, &mut consumed_next) {
+        let attached_short_vol =
+            if lower.starts_with("-v") && arg.len() > 2 && !lower.starts_with("-v=") {
+                Some(arg[2..].to_owned())
+            } else {
+                None
+            };
+        if let Some(vol_val) =
+            flag_val(&["-v", "--volume", "--mount"], i, &mut consumed_next).or(attached_short_vol)
+        {
             if let Some((source, mtype)) = extract_mount_source(&MountSpec::Str(vol_val.clone())) {
                 if let Some((sev, reason)) =
                     classify_mount_source(&source, mtype.as_deref(), strict)
@@ -925,6 +946,9 @@ mod tests {
             "//",
             "/.",
             "///etc",
+            "/var",
+            "/private",
+            "/private/var",
             "/run",
             "/run/docker.sock",
             "/private/var/run",
@@ -1036,6 +1060,36 @@ mod tests {
             );
         }
         assert!(!repo_audit.admitted);
+
+        // Attached Docker `-v` shorthand and Windows drive-letter credential mounts must also hard-block.
+        let attached_spec =
+            parse_devcontainer_jsonc(r#"{ "image": "ubuntu:24.04", "runArgs": ["-v/etc:/host"] }"#)
+                .unwrap();
+        let attached_audit = evaluate_devcontainer(&attached_spec, false);
+        assert!(
+            !attached_audit.admitted,
+            "attached -v/etc:/host must be hard-blocked when strict = false: {:?}",
+            attached_audit.findings
+        );
+        assert!(attached_audit
+            .findings
+            .iter()
+            .any(|f| f.field == "runArgs" && f.severity == FindingSeverity::Block));
+
+        let win_cred_spec = parse_devcontainer_jsonc(
+            r#"{ "image": "ubuntu:24.04", "runArgs": ["-v", "C:\\Users\\alice\\.ssh:/root/.ssh"] }"#,
+        )
+        .unwrap();
+        let win_cred_audit = evaluate_devcontainer(&win_cred_spec, false);
+        assert!(
+            !win_cred_audit.admitted,
+            "Windows credential bind mount must be hard-blocked when strict = false: {:?}",
+            win_cred_audit.findings
+        );
+        assert!(win_cred_audit
+            .findings
+            .iter()
+            .any(|f| f.field == "runArgs" && f.severity == FindingSeverity::Block));
     }
 
     #[test]
