@@ -411,6 +411,26 @@ fn start<R: tauri::Runtime>(
         std::process::id(),
         OWNER_SEQUENCE.fetch_add(1, Ordering::Relaxed)
     );
+    let proxy_binding = crate::insights::spend_proxy::prepare_launch(
+        crate::insights::spend_proxy::LaunchSpec {
+            session_id: source.id.clone(),
+            provider: source.provider.clone(),
+            repo_path: source.cwd.clone(),
+            is_remote: false,
+            upstream_overrides: std::collections::BTreeMap::new(),
+        },
+    )
+    .map_err(|message| WorkbenchError::new("spend_proxy_unavailable", message))?;
+    if let Some(warning) = &proxy_binding.ungated_warning {
+        use tauri::Emitter as _;
+        let _ = app.emit("spend-proxy-warning", warning);
+    }
+    let proxy_env: Option<std::collections::HashMap<String, String>> =
+        if proxy_binding.env.is_empty() {
+            None
+        } else {
+            Some(proxy_binding.env.into_iter().collect())
+        };
     let observer = Arc::new(RunObserver {
         app: app.clone(),
         host: state.clone(),
@@ -425,12 +445,13 @@ fn start<R: tauri::Runtime>(
         run_id: source.id,
         owner,
         _brief: Some(brief),
+        proxy_token: proxy_binding.token,
     });
     // The attempt's provider is the launcher it was prepared for (checked by
     // `terminal_command::check` above); the program is only where it lives.
     let launcher = terminal::session_identity::Launcher::from_name(&source.provider)
         .ok_or_else(|| WorkbenchError::new("launch_error", "That provider is not a launcher."))?;
-    terminal::spawn_tracked_session_isolated(
+    terminal::spawn_tracked_session_isolated_with_env(
         app,
         terminals,
         &source.cwd,
@@ -439,6 +460,7 @@ fn start<R: tauri::Runtime>(
         launcher,
         program,
         args,
+        proxy_env,
         output,
         observer,
         isolation,
@@ -458,6 +480,15 @@ struct RunObserver<R: tauri::Runtime> {
     /// The launch's brief, removed when the observer is. `None` for a run
     /// adopted from an earlier app, whose brief went with that app.
     _brief: Option<terminal_command::BriefFile>,
+    proxy_token: Option<String>,
+}
+
+impl<R: tauri::Runtime> Drop for RunObserver<R> {
+    fn drop(&mut self) {
+        if let Some(token) = self.proxy_token.as_deref() {
+            crate::insights::spend_proxy::mark_launch_ended(token);
+        }
+    }
 }
 
 /// The observer for a task run whose terminal outlived the app that launched
@@ -503,6 +534,7 @@ pub(crate) fn adopted_observer<R: tauri::Runtime>(
         run_id: run_id.to_owned(),
         owner,
         _brief: None,
+        proxy_token: None,
     }))
 }
 

@@ -586,6 +586,16 @@ pub fn run() {
             }
             crate::tool_install::set_app_handle(app.handle().clone());
             crate::devmap::set_build_progress_handle(app.handle().clone());
+            {
+                use tauri::Emitter as _;
+                let proxy_emitter_app = app.handle().clone();
+                crate::insights::spend_proxy::install_warning_emitter(std::sync::Arc::new(
+                    move |warning| {
+                        let _ = proxy_emitter_app.emit("spend-proxy-warning", &warning);
+                    },
+                ));
+                crate::insights::spend_proxy::start_zero_traffic_watchdog();
+            }
             if let Err(error) = storage::hygiene::global::start_scheduler() {
                 log::error!("Cleaner scheduler failed to start: {error}", error = error.message());
             }

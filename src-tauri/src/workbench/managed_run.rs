@@ -237,6 +237,37 @@ fn launch_with(
             ),
         ));
     }
+    let provider = row["item"]["provider"]
+        .as_str()
+        .unwrap_or("manvi")
+        .to_string();
+    let repo_path = row["item"]["cwd"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let proxy_binding = crate::insights::spend_proxy::prepare_launch(
+        crate::insights::spend_proxy::LaunchSpec {
+            session_id: id.clone(),
+            provider,
+            repo_path,
+            is_remote: false,
+            upstream_overrides: std::collections::BTreeMap::new(),
+        },
+    )
+    .map_err(|msg| {
+        release_unclaimed(
+            state,
+            &id,
+            WorkbenchError::new("spend_proxy_unavailable", msg),
+        )
+    })?;
+    // Managed runs inherit the spend proxy environment from the Manvi sidecar
+    // process (`harness::sidecar::serve_command`); `ManagedPrepareParams` does
+    // not accept a per-run `env` override, so release this pre-flight token now
+    // to avoid false zero-traffic warnings.
+    if let Some(token) = proxy_binding.token.as_deref() {
+        crate::insights::spend_proxy::mark_launch_ended(token);
+    }
     // Stable for this attempt across UI reloads. The store forbids repeating a
     // consumed claim; only the owning live Manvi session can recover this call.
     let prepared = match call(

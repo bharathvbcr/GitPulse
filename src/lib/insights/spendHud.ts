@@ -29,6 +29,13 @@ export interface SpendBreakerStatus {
   reason?: string;
 }
 
+export interface UngatedLaunchWarning {
+  session_id: string;
+  provider: string;
+  kind: string;
+  message: string;
+}
+
 export interface SpendSummary {
   repo_path: string;
   period_ym: string;
@@ -44,6 +51,7 @@ export interface SpendSummary {
   sessions: SessionSpendRow[];
   breakers: SpendBreakerConfig;
   breaker_status: SpendBreakerStatus;
+  ungated_warnings?: UngatedLaunchWarning[];
 }
 
 export type BudgetAlertLevel = "ok" | "warn" | "tripped";
@@ -177,6 +185,9 @@ export function computeLiveSpendHud(input: {
   ) {
     alertLevel = "warn";
     alertReason = `Daily spend at ${Math.round((costUsd / summary.breakers.daily_cap_usd) * 100)}% of ${formatUsd(summary.breakers.daily_cap_usd)} cap`;
+  } else if (summary?.ungated_warnings && summary.ungated_warnings.length > 0) {
+    alertLevel = "warn";
+    alertReason = summary.ungated_warnings[summary.ungated_warnings.length - 1].message;
   } else if (contextPercent !== null && contextPercent >= 85) {
     alertLevel = "warn";
     alertReason = `Context window ${contextPercent}% full`;

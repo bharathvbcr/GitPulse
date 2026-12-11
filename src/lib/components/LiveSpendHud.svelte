@@ -1,12 +1,15 @@
 <script lang="ts">
   import { untrack } from "svelte";
+  import { listen } from "@tauri-apps/api/event";
   import { AlertTriangle, Coins } from "@lucide/svelte";
+  import { createListenerTracker } from "../dom/listenerTracker";
   import {
     computeLiveSpendHud,
     formatCompactTokens,
     formatUsd,
     spendApi,
     type SpendSummary,
+    type UngatedLaunchWarning,
   } from "../insights/spendHud";
   import type { TokenTotals } from "../ledger/runTimeline";
   import { maviStore } from "../mavi/store.svelte";
@@ -49,6 +52,30 @@
     untrack(() => {
       void refreshSpend(repo);
     });
+  });
+
+  $effect(() => {
+    if (!isTauri()) return;
+    const listeners = createListenerTracker();
+    void listen<UngatedLaunchWarning>("spend-proxy-warning", (event) => {
+      const warning = event.payload;
+      if (warning && summary) {
+        const existing = summary.ungated_warnings ?? [];
+        const already = existing.some(
+          (w) => w.session_id === warning.session_id && w.kind === warning.kind,
+        );
+        if (!already) {
+          summary = { ...summary, ungated_warnings: [...existing, warning] };
+        }
+      }
+      const repo = repoPath;
+      if (repo) {
+        void refreshSpend(repo);
+      }
+    })
+      .then((unlisten) => listeners.track(unlisten))
+      .catch(() => {});
+    return () => listeners.dispose();
   });
 
   const maviSummaries = $derived(
