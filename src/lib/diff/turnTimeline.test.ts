@@ -5,7 +5,6 @@ import {
   UNASSIGNED_SESSION_KEY,
   buildTurnTimelineLanes,
   extractTimelineFilterOptions,
-  isDirtyWorkingTreeError,
   previousTurnIdFor,
   suggestForkBranchName,
   suggestForkWorktreePath,
@@ -155,13 +154,5 @@ describe("fork branch validation and suggestions", () => {
     expect(suggestForkWorktreePath("/work/GitPulse", branch)).toBe(
       "/work/GitPulse-turn-timeline-ui-abcdef1",
     );
-  });
-
-  it("identifies dirty working tree restore errors", () => {
-    expect(
-      isDirtyWorkingTreeError("working tree has uncommitted changes; pass force=true to overwrite them"),
-    ).toBe(true);
-    expect(isDirtyWorkingTreeError("working tree became dirty before restore")).toBe(true);
-    expect(isDirtyWorkingTreeError("checkpoint ref not found")).toBe(false);
   });
 });

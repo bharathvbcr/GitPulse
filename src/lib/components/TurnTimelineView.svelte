@@ -37,7 +37,6 @@
   import {
     buildTurnTimelineLanes,
     extractTimelineFilterOptions,
-    isDirtyWorkingTreeError,
     previousTurnIdFor,
     suggestForkBranchName,
     suggestForkWorktreePath,
@@ -74,7 +73,6 @@
   // Rewind action state
   let rewindOpen = $state(false);
   let rewindForce = $state(false);
-  let rewindNeedsForce = $state(false);
   let rewindBusy = $state(false);
   let rewindError = $state<string | null>(null);
   let rewindResult = $state<TurnCheckpointRestore | null>(null);
@@ -241,7 +239,6 @@
     forkError = null;
     rewindOpen = !rewindOpen;
     rewindForce = false;
-    rewindNeedsForce = false;
     rewindError = null;
   }
 
@@ -256,14 +253,9 @@
       rewindResult = restored;
       rewindOpen = false;
       rewindForce = false;
-      rewindNeedsForce = false;
       void refresh();
     } catch (err) {
-      const msg = describeError(err, "history");
-      rewindError = msg;
-      if (isDirtyWorkingTreeError(msg)) {
-        rewindNeedsForce = true;
-      }
+      rewindError = describeError(err, "history");
     } finally {
       rewindBusy = false;
     }
@@ -774,8 +766,8 @@
                     Rewind tracked files to checkpoint {shortHash(selected.commit)}?
                   </div>
                   <div class="text-textMuted">
-                    Your current branch stays attached and GitPulse automatically records a pre-restore safety snapshot under
-                    <code>refs/gitpulse/ops/*</code> before updating the working tree.
+                    Your current branch stays attached and Waylode automatically records a pre-restore safety snapshot under
+                    <code>refs/gitpulse/ops</code> before updating the working tree.
                   </div>
                 </div>
               </div>
@@ -784,16 +776,14 @@
                 <div class="gp-notice" data-tone="danger" role="alert">{rewindError}</div>
               {/if}
 
-              {#if rewindNeedsForce}
-                <Checkbox
-                  label="Overwrite uncommitted changes in the working tree"
-                  description="Passes force=true to replace dirty tracked files after recording the safety snapshot."
-                  checked={rewindForce}
-                  onchange={(next) => {
-                    rewindForce = next;
-                  }}
-                />
-              {/if}
+              <Checkbox
+                label="Overwrite uncommitted changes in the working tree"
+                description="Passes force=true to replace dirty tracked files after recording the safety snapshot."
+                checked={rewindForce}
+                onchange={(next) => {
+                  rewindForce = next;
+                }}
+              />
 
               <div class="flex items-center justify-end gap-2">
                 <button
@@ -813,7 +803,7 @@
                   class="gp-btn text-micro!"
                   data-size="sm"
                   data-variant="primary"
-                  disabled={rewindBusy || (rewindNeedsForce && !rewindForce)}
+                  disabled={rewindBusy}
                   onclick={() => void confirmRewind()}
                 >
                   {rewindBusy ? "Rewinding…" : rewindForce ? "Overwrite & Rewind" : "Confirm Rewind"}
@@ -866,7 +856,8 @@
                     oninput={(e) => onForkBranchInput((e.currentTarget as HTMLInputElement).value)}
                     placeholder="turn/experiment"
                     aria-label="Fork branch name"
-                    class="w-full rounded border border-border bg-background px-2 py-1 font-mono text-micro text-text outline-none focus:border-accent"
+                    class="gp-field w-full font-mono text-micro"
+                    data-size="sm"
                   />
                 </label>
 
@@ -882,7 +873,8 @@
                       }}
                       placeholder="/path/to/new-worktree"
                       aria-label="Fork worktree path"
-                      class="w-full rounded border border-border bg-background px-2 py-1 font-mono text-micro text-text outline-none focus:border-accent"
+                      class="gp-field w-full font-mono text-micro"
+                      data-size="sm"
                     />
                   </label>
                 {/if}

@@ -219,12 +219,3 @@ export function suggestForkWorktreePath(repoPath: string, branchName: string): s
   const slug = sanitizeSlug(branchName.replace(/\//g, "-")) || "turn-fork";
   return `${parent}${sep}${repoName}-${slug}`;
 }
-
-/**
- * Detects whether a restore error indicates a dirty working tree requiring
- * explicit force confirmation.
- */
-export function isDirtyWorkingTreeError(message: string): boolean {
-  const lower = message.toLowerCase();
-  return lower.includes("uncommitted changes") || lower.includes("became dirty") || lower.includes("force=true");
-}
