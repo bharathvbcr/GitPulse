@@ -436,6 +436,7 @@ pub fn handle_run_event<R: Runtime>(app: &AppHandle<R>, event: &RunEvent) {
             // gone and take over, not hand its request to one that is leaving.
             #[cfg(target_os = "macos")]
             launch::shutdown();
+            crate::browser::shutdown_proxies();
             if let Some(workbench) = app.try_state::<crate::workbench::WorkbenchState>() {
                 workbench.shutdown();
             }

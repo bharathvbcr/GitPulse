@@ -161,6 +161,7 @@ export type PageEvent =
   | { id: string; kind: "loaded"; url: string }
   | { id: string; kind: "title"; title: string }
   | { id: string; kind: "refused"; url: string }
+  | { id: string; kind: "subresource_blocked"; host: string }
   | { id: string; kind: "unreachable"; url: string }
   | { id: string; kind: "terminated" };
 
@@ -248,6 +249,10 @@ export function parsePageEvent(payload: unknown): PageEvent | null {
     case "title": {
       const title = text(raw.title);
       return title === null ? null : { id, kind: "title", title };
+    }
+    case "subresource_blocked": {
+      const host = text(raw.host);
+      return host === null || !host.trim() ? null : { id, kind: "subresource_blocked", host };
     }
     case "terminated":
       return { id, kind: "terminated" };

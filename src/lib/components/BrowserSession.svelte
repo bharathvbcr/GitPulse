@@ -38,6 +38,7 @@
   import {
     browserIpc,
     cropSnapshotToElementBase64,
+    isLoopbackUrl,
     isOccluded,
     lastAddress,
     normalizeAddress,
@@ -295,6 +296,9 @@
         unreachable = false;
         error = `Blocked ${event.url.slice(0, 200)}: browser sessions open local development servers only.`;
         break;
+      case "subresource_blocked":
+        error = `Blocked external request to ${event.host.slice(0, 200)}: browser sessions allow local addresses only.`;
+        break;
       case "unreachable":
         loading = false;
         unreachable = true;
@@ -434,6 +438,11 @@
   async function openOutside() {
     const url = normalizeAddress(address);
     if (!url) return;
+    if (!isLoopbackUrl(url)) {
+      unreachable = false;
+      error = `Blocked ${url.slice(0, 200)}: browser sessions allow local addresses only. Enter a localhost, 127.0.0.1, or [::1] address to open it in your system browser.`;
+      return;
+    }
     try {
       await openExternal(url);
     } catch (cause) {

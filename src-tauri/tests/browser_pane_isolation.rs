@@ -41,6 +41,11 @@
 //! 11. **An agent's request.** A `Request::Browse`, handed to the app's own
 //!     `desktop::answer_forwarded` as the single-instance mailbox does, reaches
 //!     the page as the `gitpulse-browse` event the frontend listens for.
+//! 12. **Subresource egress isolation.** A local page loaded in the pane
+//!     succeeds on loopback `fetch`, `<img>`, and `WebSocket` subresources while
+//!     external `fetch`, `<img>`, `sendBeacon`, and `WebSocket` requests are
+//!     blocked by the local egress proxy and reported via
+//!     `PageEvent::SubresourceBlocked`.
 //!
 //! The test builds without the `custom-protocol` feature, so Tauri runs in
 //! its dev mode (`tauri::is_dev()`), the mode in which `devUrl` is Local. The
@@ -139,6 +144,132 @@ mod mac {
         (port, received)
     }
 
+    /// Minimal 1x1 transparent GIF for loopback `<img>` subresource tests.
+    const PIXEL_GIF: &[u8] = &[
+        0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0xff, 0xff, 0xff, 0x21, 0xf9, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00, 0x2c, 0x00, 0x00,
+        0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x02, 0x02, 0x44, 0x01, 0x00, 0x3b,
+    ];
+
+    /// Minimal RFC 3174 SHA-1 for the RFC 6455 WebSocket handshake in `/ws`.
+    fn sha1(data: &[u8]) -> [u8; 20] {
+        let mut h: [u32; 5] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
+        let mut msg = data.to_vec();
+        let bit_len = (data.len() as u64) * 8;
+        msg.push(0x80);
+        while (msg.len() % 64) != 56 {
+            msg.push(0);
+        }
+        msg.extend_from_slice(&bit_len.to_be_bytes());
+        for chunk in msg.chunks_exact(64) {
+            let mut w = [0u32; 80];
+            for i in 0..16 {
+                w[i] = u32::from_be_bytes([
+                    chunk[4 * i],
+                    chunk[4 * i + 1],
+                    chunk[4 * i + 2],
+                    chunk[4 * i + 3],
+                ]);
+            }
+            for i in 16..80 {
+                w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+            }
+            let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
+            for (i, &wi) in w.iter().enumerate() {
+                let (f, k) = match i {
+                    0..=19 => ((b & c) | ((!b) & d), 0x5a827999u32),
+                    20..=39 => (b ^ c ^ d, 0x6ed9eba1u32),
+                    40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1bbcdcu32),
+                    _ => (b ^ c ^ d, 0xca62c1d6u32),
+                };
+                let temp = a
+                    .rotate_left(5)
+                    .wrapping_add(f)
+                    .wrapping_add(e)
+                    .wrapping_add(k)
+                    .wrapping_add(wi);
+                e = d;
+                d = c;
+                c = b.rotate_left(30);
+                b = a;
+                a = temp;
+            }
+            h[0] = h[0].wrapping_add(a);
+            h[1] = h[1].wrapping_add(b);
+            h[2] = h[2].wrapping_add(c);
+            h[3] = h[3].wrapping_add(d);
+            h[4] = h[4].wrapping_add(e);
+        }
+        let mut out = [0u8; 20];
+        for (i, word) in h.iter().enumerate() {
+            out[4 * i..4 * i + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    fn subresource_probe_page(other_port: u16) -> String {
+        format!(
+            r#"<!doctype html><html><meta charset=utf-8><title>subresource</title><script>
+(async () => {{
+  const r = {{ who: 'subresource' }};
+  // 1. Loopback fetch (same origin + second loopback port)
+  try {{
+    const res = await fetch('/subresource.json');
+    r.localFetch = res.ok && (await res.json()).ok === true;
+  }} catch (e) {{ r.localFetch = 'err: ' + String(e); }}
+  try {{
+    const res = await fetch('http://127.0.0.1:{other_port}/subresource.json');
+    r.otherLoopbackFetch = res.ok && (await res.json()).ok === true;
+  }} catch (e) {{ r.otherLoopbackFetch = 'err: ' + String(e); }}
+  // 2. Loopback <img>
+  r.localImg = await new Promise((resolve) => {{
+    const img = new Image();
+    img.onload = () => resolve(img.naturalWidth > 0);
+    img.onerror = () => resolve(false);
+    img.src = '/pixel.gif';
+  }});
+  // 3. Loopback WebSocket
+  r.localWs = await new Promise((resolve) => {{
+    const timer = setTimeout(() => resolve('timeout'), 5000);
+    const ws = new WebSocket(`ws://${{location.host}}/ws`);
+    ws.onopen = () => ws.send('hi');
+    ws.onmessage = (ev) => {{ clearTimeout(timer); ws.close(); resolve(ev.data === 'ok'); }};
+    ws.onerror = () => {{ clearTimeout(timer); resolve(false); }};
+  }});
+  // 4. External fetch (must fail)
+  try {{
+    const res = await fetch('http://192.0.2.1/blocked');
+    r.extFetch = 'unexpected ' + res.status;
+  }} catch (e) {{ r.extFetch = 'blocked'; }}
+  // 5. External <img> (must fire onerror)
+  r.extImg = await new Promise((resolve) => {{
+    const timer = setTimeout(() => resolve('timeout'), 5000);
+    const img = new Image();
+    img.onload = () => {{ clearTimeout(timer); resolve('loaded'); }};
+    img.onerror = () => {{ clearTimeout(timer); resolve('blocked'); }};
+    img.src = 'http://192.0.2.1/pixel.gif';
+  }});
+  // 6. External sendBeacon (queued to proxy, which rejects it with 403 and emits SubresourceBlocked)
+  r.extBeaconQueued = typeof navigator.sendBeacon === 'function'
+    ? navigator.sendBeacon('http://192.0.2.2/beacon', 'leak')
+    : false;
+  // 7. External WebSocket (must fail without opening)
+  r.extWs = await new Promise((resolve) => {{
+    const timer = setTimeout(() => resolve('timeout'), 5000);
+    let opened = false;
+    const ws = new WebSocket('ws://192.0.2.1:80/ws');
+    ws.onopen = () => {{ opened = true; clearTimeout(timer); ws.close(); resolve('opened'); }};
+    ws.onerror = () => {{ clearTimeout(timer); resolve(opened ? 'opened' : 'blocked'); }};
+    ws.onclose = () => {{ clearTimeout(timer); resolve(opened ? 'opened' : 'blocked'); }};
+  }});
+  // Allow sendBeacon's proxy rejection event to settle before reporting.
+  await new Promise((done) => setTimeout(done, 400));
+  await fetch('/report', {{ method: 'POST', body: JSON.stringify(r) }});
+}})();
+</script></html>"#
+        )
+    }
+
     fn answer(mut stream: TcpStream, reports: Sender<String>) {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
         let mut buf = Vec::new();
@@ -161,6 +292,61 @@ mod mac {
             first.next().unwrap_or_default(),
             first.next().unwrap_or_default(),
         );
+        if method == "GET" && path == "/ws" {
+            let key = head.lines().find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("sec-websocket-key")
+                    .then(|| value.trim().to_owned())
+            });
+            if let Some(key) = key {
+                use base64::Engine as _;
+                let accept = base64::engine::general_purpose::STANDARD.encode(sha1(
+                    format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes(),
+                ));
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                );
+                let _ = stream.flush();
+                // Read client frame and reply with an unmasked text frame "ok".
+                let mut frame = [0u8; 64];
+                let _ = stream.read(&mut frame);
+                let _ = stream.write_all(&[0x81, 0x02, b'o', b'k']);
+                let _ = stream.flush();
+            }
+            return;
+        }
+        if method == "GET" && path == "/pixel.gif" {
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: image/gif\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                PIXEL_GIF.len()
+            );
+            let _ = stream.write_all(PIXEL_GIF);
+            return;
+        }
+        if method == "GET" && path == "/subresource.json" {
+            let payload = r#"{"ok":true}"#;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            return;
+        }
+        if method == "GET" && path.starts_with("/subresource-probe?other=") {
+            let other_port: u16 = path
+                .trim_start_matches("/subresource-probe?other=")
+                .parse()
+                .unwrap_or(0);
+            let html = subresource_probe_page(other_port);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                html.len()
+            );
+            return;
+        }
         let length = head
             .lines()
             .find_map(|line| {
@@ -949,6 +1135,84 @@ mod mac {
                 format!("browse: the page did not start listening: {e}"),
             ),
         }
+
+        // 12. Subresource egress isolation: loopback fetch, <img>, and WebSocket
+        //     succeed while external fetch, <img>, sendBeacon, and WebSocket fail
+        //     and emit `PageEvent::SubresourceBlocked` on macOS 14+.
+        let proxy_events: Arc<Mutex<Vec<PaneEvent>>> = Arc::default();
+        let proxy_collected = proxy_events.clone();
+        let proxy_sink: EventSink =
+            Arc::new(move |event| proxy_collected.lock().unwrap().push(event));
+        let probe_url = format!("{dev_origin}subresource-probe?other={other_port}");
+        let opened_probe = on_main(app, move |app| {
+            let main = app.get_webview_window("main").expect("main window");
+            browser::open(&main, "egress-probe", &probe_url, SMALL, Some(proxy_sink))
+                .map_err(|e| e.to_string())
+        });
+        match opened_probe.and_then(|()| report(main_reports, "subresource")) {
+            Ok(r) => {
+                check.fact(format!("subresource probe: {r}"));
+                check.that(
+                    r["localFetch"] == true,
+                    format!(
+                        "egress: same-origin loopback fetch succeeds (got {})",
+                        r["localFetch"]
+                    ),
+                );
+                check.that(
+                    r["otherLoopbackFetch"] == true,
+                    format!(
+                        "egress: cross-port loopback fetch succeeds (got {})",
+                        r["otherLoopbackFetch"]
+                    ),
+                );
+                check.that(
+                    r["localImg"] == true,
+                    format!("egress: loopback <img> loads (got {})", r["localImg"]),
+                );
+                check.that(
+                    r["localWs"] == true,
+                    format!("egress: loopback WebSocket echoes (got {})", r["localWs"]),
+                );
+                let os_major = objc2_foundation::NSProcessInfo::processInfo()
+                    .operatingSystemVersion()
+                    .majorVersion;
+                if os_major >= 14 {
+                    check.that(
+                        r["extFetch"] == "blocked",
+                        format!("egress: external fetch is blocked (got {})", r["extFetch"]),
+                    );
+                    check.that(
+                        r["extImg"] == "blocked",
+                        format!("egress: external <img> is blocked (got {})", r["extImg"]),
+                    );
+                    check.that(
+                        r["extWs"] == "blocked",
+                        format!("egress: external WebSocket is blocked (got {})", r["extWs"]),
+                    );
+                    let blocked = proxy_events.lock().unwrap().clone();
+                    check.that(
+                        blocked.iter().any(|e| {
+                            e.id == "egress-probe"
+                                && matches!(
+                                    &e.event,
+                                    PageEvent::SubresourceBlocked { host }
+                                        if host.contains("192.0.2.1") || host.contains("192.0.2.2")
+                                )
+                        }),
+                        format!(
+                            "egress: proxy emitted SubresourceBlocked for external requests (got {blocked:?})"
+                        ),
+                    );
+                } else {
+                    check.fact(format!(
+                        "egress: skipping external subresource proxy assertions on macOS {os_major} (< 14)"
+                    ));
+                }
+            }
+            Err(e) => check.that(false, format!("egress: {e}")),
+        }
+        let _ = on_main(app, |_| browser::close("egress-probe"));
         check
     }
 

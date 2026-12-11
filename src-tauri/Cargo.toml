@@ -297,6 +297,7 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "NSEnumerator",
     "NSError",
     "NSObject",
+    "NSProcessInfo",
     "NSSet",
     "NSString",
     "NSValue",
@@ -320,7 +321,7 @@ objc2-user-notifications = { version = "0.3.2", default-features = false, featur
 # the page gets no IPC bridge (see src/browser/mod.rs). The same vendored crate
 # Tauri's runtime uses ([patch.crates-io] below), with the same features, so
 # nothing extra is compiled. Owner-approved 2026-11-09 for M0.
-wry = { version = "0.58.2", default-features = false, features = ["os-webview"], optional = true }
+wry = { version = "0.58.2", default-features = false, features = ["os-webview", "mac-proxy"], optional = true }
 
 [build-dependencies]
 tauri-build = { git = "https://github.com/tauri-apps/tauri", rev = "9379ff12ec0d87b969bb3e845acc5e34f19f5b31", features = [], optional = true }

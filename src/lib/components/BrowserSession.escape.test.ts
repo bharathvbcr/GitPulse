@@ -26,4 +26,17 @@ describe("BrowserSession host focus escape", () => {
     expect(appSource).toContain("escapeBrowserFocus");
     expect(appSource).toContain("nextNeedsYouThread");
   });
+
+  it("guards openOutside with isLoopbackUrl and surfaces blocked external subresources", () => {
+    const browserSource = readFileSync(new URL("./BrowserSession.svelte", import.meta.url), "utf8");
+    const openOutsideStart = browserSource.indexOf("async function openOutside()");
+    expect(openOutsideStart).toBeGreaterThan(-1);
+    const openOutsideSlice = browserSource.slice(openOutsideStart, openOutsideStart + 600);
+    expect(openOutsideSlice).toContain("isLoopbackUrl(url)");
+    expect(openOutsideSlice.indexOf("isLoopbackUrl(url)")).toBeLessThan(
+      openOutsideSlice.indexOf("openExternal(url)"),
+    );
+    expect(openOutsideSlice).toContain("local addresses only");
+    expect(browserSource).toContain('case "subresource_blocked":');
+  });
 });
