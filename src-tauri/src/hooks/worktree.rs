@@ -460,6 +460,19 @@ pub(crate) fn create(input: &HookInput, gate: Gate<'_>, progress: &AtomicI32) ->
     if let Some(cache) = &created.cache_error {
         notes.push(format!("build caches: {cache}"));
     }
+    if let Some(fallback) = &created.rustc_fallback {
+        let config_note = fallback
+            .config_path
+            .as_deref()
+            .map(|p| format!(" (config: {p})"))
+            .unwrap_or_default();
+        notes.push(format!(
+            "build caches: anchor target/ locked; activated waylode-rustc fallback \
+             (RUSTC_WRAPPER={} WAYLODE_BUILD_CACHE_DIR={} WAYLODE_WORKTREE_ROOT={} \
+             CARGO_INCREMENTAL=0){config_note}",
+            fallback.rustc_wrapper, fallback.build_cache_dir, fallback.worktree_root
+        ));
+    }
     if let Some(low) = &created.low_disk {
         notes.push(format!("build caches: {}", low.message()));
     }

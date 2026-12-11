@@ -379,6 +379,19 @@ export type DevmapOutcome =
   | { status: "failed"; error: string };
 
 /**
+ * Opt-in `waylode-rustc` CAS fallback configuration activated only when
+ * `target/` CoW cloning was blocked by an active anchor build and
+ * `waylode-rustc` is installed. Mirrors `engine::cow_clone::RustcCacheFallback`.
+ */
+export interface RustcCacheFallback {
+  rustc_wrapper: string;
+  build_cache_dir: string;
+  worktree_root: string;
+  env: Record<string, string>;
+  config_path?: string | null;
+}
+
+/**
  * A worktree that exists, and what of its optional setup did not happen.
  * Mirrors `engine::worktree::WorktreeCreated`.
  */
@@ -400,6 +413,10 @@ export interface WorktreeCreated {
   disk_unknown?: boolean;
   /** A Cargo target was not cloned because the build-cache clone budget was reached; advice. */
   clone_budget?: string;
+  /** True when cloning the anchor's Cargo `target/` was blocked by an active anchor build. */
+  cargo_target_locked?: boolean;
+  /** Opt-in `waylode-rustc` fallback configuration when `cargo_target_locked` is true. */
+  rustc_fallback?: RustcCacheFallback;
   /** A `post_create` hook failed, timed out, or was refused. */
   hook_error: string | null;
   /** Hooks were asked for but the repository's file was not approved, so none ran. */

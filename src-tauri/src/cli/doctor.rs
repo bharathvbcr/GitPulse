@@ -9,7 +9,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use waylode_lib::engine::process::{capture_command, find_external_tool_with};
 use waylode_lib::procguard::sandbox::{probe_sandbox_support, SandboxSupport};
 
-pub const REQUIRED_BINARIES: [&str; 8] = [
+pub const REQUIRED_BINARIES: [&str; 9] = [
     "devmap",
     "manvi",
     "dcstore",
@@ -18,6 +18,7 @@ pub const REQUIRED_BINARIES: [&str; 8] = [
     "waylode-mcp",
     "waylode-hook",
     "waylode-worktree",
+    "waylode-rustc",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -95,6 +96,9 @@ fn locate_companion_binary(name: &str) -> Option<PathBuf> {
                 return Some(p);
             }
         }
+    }
+    if name == "waylode-rustc" {
+        return waylode_lib::engine::cow_clone::locate_waylode_rustc_binary();
     }
     let exe_name = if cfg!(windows) {
         format!("{name}.exe")
@@ -228,6 +232,7 @@ fn collect_binary_checks() -> Vec<BinaryCheck> {
     checks.push(check_companion_binary("waylode-mcp", &["--version"]));
     checks.push(check_companion_binary("waylode-hook", &[]));
     checks.push(check_companion_binary("waylode-worktree", &["--version"]));
+    checks.push(check_companion_binary("waylode-rustc", &["--version"]));
     checks
 }
 

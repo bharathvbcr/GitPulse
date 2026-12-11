@@ -46,6 +46,12 @@ pub fn locate_worktree_binary() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// Locates the companion `waylode-rustc` binary beside `waylode`, under `~/.local/bin`
+/// or `~/.cargo/bin`, via `WAYLODE_RUSTC_BIN`, or on `PATH`.
+pub fn locate_rustc_binary() -> Option<PathBuf> {
+    waylode_lib::engine::cow_clone::locate_waylode_rustc_binary()
+}
+
 pub fn run(args: &[OsString]) -> i32 {
     let Some(bin) = locate_worktree_binary() else {
         let _ = writeln!(

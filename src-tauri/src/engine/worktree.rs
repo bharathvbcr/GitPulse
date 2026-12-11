@@ -4589,6 +4589,14 @@ pub struct WorktreeCreated {
     /// was reached. Advice, not a failure: the worktree was made.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clone_budget: Option<String>,
+    /// True when cloning the anchor's Cargo `target/` was blocked by an active
+    /// anchor build holding a Cargo lock file.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cargo_target_locked: bool,
+    /// Opt-in `waylode-rustc` CAS fallback configuration activated only when
+    /// `cargo_target_locked` is true and `waylode-rustc` is installed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rustc_fallback: Option<crate::engine::cow_clone::RustcCacheFallback>,
     /// A `post_create` hook failed, timed out, or was refused.
     pub hook_error: Option<String>,
     /// Hooks were asked for and the repository's file lists some that were not
@@ -4746,6 +4754,8 @@ pub fn add_worktree_configured(
             low_disk: None,
             disk_unknown: false,
             clone_budget: None,
+            cargo_target_locked: false,
+            rustc_fallback: None,
             hook_error: None,
             hook_notice: None,
             devmap: sparse.devmap,
@@ -4834,6 +4844,8 @@ pub fn add_worktree_with_devmap(
         low_disk: None,
         disk_unknown: false,
         clone_budget: None,
+        cargo_target_locked: false,
+        rustc_fallback: None,
         hook_error: None,
         hook_notice: None,
         devmap: DevmapOutcome::NotRequested,
@@ -4920,6 +4932,14 @@ pub fn add_worktree_with_devmap(
                 created.low_disk = report.low_disk;
                 created.disk_unknown = report.disk_unknown;
                 created.clone_budget = report.clone_budget;
+                created.cargo_target_locked = report.cargo_target_locked;
+                if report.cargo_target_locked {
+                    created.rustc_fallback =
+                        crate::engine::cow_clone::activate_rustc_fallback_if_locked(
+                            target,
+                            report.cargo_target_locked,
+                        );
+                }
             }
             Err(error) => created.cache_error = Some(error.into_message()),
         }
