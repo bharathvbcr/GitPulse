@@ -5126,6 +5126,28 @@ fn is_protected_push_branch(repo: &Path, branch: &str, is_default: bool) -> bool
         .unwrap_or(false)
 }
 
+/// Builds the typed `PushNonFastForward` error with its structured recovery
+/// detail payload (`branch`, `remote`, `is_default`, `is_protected`,
+/// `stale_lease`). Shared with `ipc_error::tests` so the wire contract fixture
+/// exercises the real producer.
+pub(crate) fn push_non_fast_forward_error(
+    message: String,
+    branch: &str,
+    remote: &str,
+    is_default: bool,
+    is_protected: bool,
+    stale_lease: bool,
+) -> CommandError {
+    let detail = serde_json::json!({
+        "branch": branch,
+        "remote": remote,
+        "is_default": is_default,
+        "is_protected": is_protected,
+        "stale_lease": stale_lease,
+    });
+    CommandError::typed_with_detail(IpcErrorKind::PushNonFastForward, message, detail)
+}
+
 /// Attaches `IpcErrorKind::PushNonFastForward` and structured recovery metadata
 /// when `err` is an unclassified non-fast-forward or stale-lease push refusal.
 fn classify_push_error(
@@ -5161,14 +5183,14 @@ fn classify_push_error(
     let is_default =
         !branch_name.is_empty() && is_default_branch(repo, &branch_name).unwrap_or(false);
     let is_protected = is_protected_push_branch(repo, &branch_name, is_default);
-    let detail = serde_json::json!({
-        "branch": branch_name,
-        "remote": remote_name,
-        "is_default": is_default,
-        "is_protected": is_protected,
-        "stale_lease": stale_lease,
-    });
-    CommandError::typed_with_detail(IpcErrorKind::PushNonFastForward, err.into_message(), detail)
+    push_non_fast_forward_error(
+        err.into_message(),
+        &branch_name,
+        &remote_name,
+        is_default,
+        is_protected,
+        stale_lease,
+    )
 }
 
 /// The one validator for a branch, tag, remote or revision name that reaches a

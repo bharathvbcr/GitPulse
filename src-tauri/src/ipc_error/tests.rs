@@ -112,6 +112,19 @@ fn produced(kind: IpcErrorKind) -> IpcError {
             );
             run_command(|| Err::<(), _>(refused)).expect_err("the body failed")
         }
+        // The real producer, so the committed case carries the exact detail
+        // shape `classify_push_error` emits.
+        IpcErrorKind::PushNonFastForward => {
+            let refused = crate::engine::git_writer::push_non_fast_forward_error(
+                message,
+                "feat/demo",
+                "origin",
+                false,
+                false,
+                false,
+            );
+            run_command(|| Err::<(), _>(refused)).expect_err("the body failed")
+        }
         _ => written_as(kind, message),
     }
 }
@@ -148,7 +161,8 @@ fn the_kind_list_is_the_whole_enum() {
             | IpcErrorKind::AiEndpointUnconfirmed
             | IpcErrorKind::ReadCancelled
             | IpcErrorKind::SecretScanBlocked
-            | IpcErrorKind::EditorNotFound => {}
+            | IpcErrorKind::EditorNotFound
+            | IpcErrorKind::PushNonFastForward => {}
         }
     }
     let mut names: Vec<String> = IpcErrorKind::ALL.into_iter().map(kind_name).collect();
