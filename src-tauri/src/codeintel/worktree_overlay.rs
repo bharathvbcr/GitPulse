@@ -3049,6 +3049,24 @@ mod tests {
             .items
             .iter()
             .any(|s| s.symbol_name == "brand_new_lane_helper"));
+
+        // Old-side collision joins ask for the indexed HEAD generation explicitly,
+        // so uncommitted edits in `ov.added_extractions` do not force `head_matches: false`.
+        let head_syms = crate::codeintel::symbols_for_file_with_mode(
+            wt_str,
+            "src/caller.rs",
+            &head_sha,
+            crate::codeintel::FileSymbolsSource::HeadGeneration,
+        );
+        assert!(head_syms.available, "{head_syms:?}");
+        assert!(
+            head_syms.head_matches,
+            "HeadGeneration mode must resolve HEAD symbols without overlay mismatch: {head_syms:?}"
+        );
+        assert!(head_syms
+            .items
+            .iter()
+            .any(|s| s.symbol_name == "probe_caller"));
     }
 
     #[test]

@@ -95,12 +95,109 @@
           cmd_task_scopes: a => a.taskIds.map(id => ({ id, title: id === "T1" ? "Partly scanned task" : id, status: "in_progress", planned_files: [], agent_appended_files: [], forbidden_changes: [], allowed_commands: [] })),
           cmd_collision_risk: () => {
             if (scenario === "unavailable") throw new Error("Fixture overlap scan unavailable");
+            if (scenario === "collisions") {
+              return {
+                ok: true,
+                error: "",
+                overlapping_files: 3,
+                worktrees_involved: 4,
+                scanned_worktrees: 4,
+                unscanned_worktrees: 0,
+                failed_worktrees: 0,
+                truncated: false,
+                items: [
+                  {
+                    path: "src-tauri/src/insights/entity_collision.rs",
+                    worktrees: [
+                      { path: "/workspace/.claude/worktrees/search", branch: "feat/radar", agent_kind: "claude-code" },
+                      { path: "/workspace/.codex/worktrees/review-flow", branch: "fix/hunks", agent_kind: "codex" },
+                    ],
+                  },
+                  {
+                    path: "src/lib/components/WorkView.svelte",
+                    worktrees: [
+                      { path: "/workspace/.claude/worktrees/search", branch: "feat/radar", agent_kind: "claude-code" },
+                      { path: root, branch: "main", agent_kind: "" },
+                    ],
+                  },
+                  {
+                    path: "src-tauri/src/codeintel/mod.rs",
+                    worktrees: [
+                      { path: "/workspace/.codex/worktrees/review-flow", branch: "fix/hunks", agent_kind: "codex" },
+                      { path: "/workspace/release", branch: "feat/overlay", agent_kind: "" },
+                    ],
+                  },
+                ],
+                shared_worktree_files: 0,
+                shared_worktrees: [],
+                sessions_ok: true,
+                sessions_error: "",
+                file_claims: [
+                  {
+                    source: "observed",
+                    session_id: "sess-1",
+                    path: "src-tauri/src/insights/entity_collision.rs",
+                    worktree: "/workspace/.claude/worktrees/search",
+                    ts_ms: now * 1000,
+                  },
+                ],
+              };
+            }
             return { ok: scenario !== "partial", error: scenario === "partial" ? "Fixture one worktree inaccessible" : "", overlapping_files: scenario === "partial" ? 1 : 0, worktrees_involved: scenario === "partial" ? 2 : 0,
               scanned_worktrees: worktrees.length, unscanned_worktrees: 0, failed_worktrees: scenario === "partial" ? 1 : 0,
               truncated: false, items: scenario === "partial" ? [{ path: "shared-overlap.ts", worktrees: worktrees.slice(0, 2).map(w => ({ path: w.path, branch: w.branch, agent_kind: "" })) }] : [],
               shared_worktree_files: scenario === "partial" ? 2 : 0, sessions_ok: false, sessions_error: "codex: not observable",
               shared_worktrees: scenario === "partial" ? [{ path: root, branch: "main", scanned: true, truncated: false, files: ["src/a.ts", "src/b.ts"],
                 sessions: [11, 12].map(pid => ({ kind: "claude", pid, entrypoint: "cli", status: "busy", cwd: root })) }] : [] };
+          },
+          cmd_collision_for_path: (a) => {
+            const path = a?.path ?? "";
+            const verdicts = {
+              "src-tauri/src/insights/entity_collision.rs": {
+                path,
+                kind: "shared_symbol",
+                reason: "src-tauri/src/insights/entity_collision.rs shares symbol(s) classify_parties across worktrees",
+                shared_symbols: ["classify_parties"],
+                contended_lines: [],
+              },
+              "src/lib/components/WorkView.svelte": {
+                path,
+                kind: "contended_line",
+                reason: "edits touch at line 918 of src/lib/components/WorkView.svelte",
+                shared_symbols: [],
+                contended_lines: [[918, 934]],
+              },
+              "src-tauri/src/codeintel/mod.rs": {
+                path,
+                kind: "file_level",
+                reason: "diverged HEAD across worktrees (a1b2c3d vs e4f5a6b); old-side line ranges cannot be compared",
+                shared_symbols: [],
+                contended_lines: [],
+              },
+              "shared-overlap.ts": {
+                path,
+                kind: "shared_symbol",
+                reason: "shared-overlap.ts shares symbol(s) renderOverview across worktrees",
+                shared_symbols: ["renderOverview"],
+                contended_lines: [],
+              },
+            };
+            const entity = verdicts[path];
+            return {
+              ok: true,
+              error: "",
+              overlapping_files: entity ? 1 : 0,
+              worktrees_involved: entity ? 2 : 0,
+              scanned_worktrees: worktrees.length,
+              unscanned_worktrees: 0,
+              failed_worktrees: 0,
+              truncated: false,
+              items: entity ? [{ path, worktrees: worktrees.slice(0, 2).map(w => ({ path: w.path, branch: w.branch, agent_kind: "" })), entity }] : [],
+              shared_worktree_files: 0,
+              shared_worktrees: [],
+              sessions_ok: true,
+              sessions_error: "",
+            };
           },
         };
         if (scenario === "failed") {

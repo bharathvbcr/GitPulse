@@ -9,6 +9,10 @@ export function getCollisionRisk(repoPath: string): Promise<CollisionRisk> {
   return invoke<CollisionRisk>("cmd_collision_risk", { repoPath });
 }
 
+export function getCollisionForPath(repoPath: string, path: string): Promise<CollisionRisk> {
+  return invoke<CollisionRisk>("cmd_collision_for_path", { repoPath, path });
+}
+
 export function getMcpInfo(): Promise<McpInfo> {
   return invoke<McpInfo>("cmd_mcp_info");
 }

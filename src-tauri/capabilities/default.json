@@ -99,6 +99,7 @@
     "allow-cmd-codeintel-status",
     "allow-cmd-codeintel-suspects",
     "allow-cmd-codeintel-symbols-for-file",
+    "allow-cmd-collision-for-path",
     "allow-cmd-collision-risk",
     "allow-cmd-commit",
     "allow-cmd-commit-graph-write",

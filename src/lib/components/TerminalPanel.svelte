@@ -177,8 +177,9 @@
   import type { AgentOscStatus } from "../terminal/commandBlocks";
   import { gatePostureBadge, isolationReducedBadge, oscAttentionLabel, oscStatusBadge } from "../terminal/dockAgents";
   import type { EffectiveIsolation } from "../isolation/types";
-  import { getCollisionRisk } from "../insights/client";
-  import type { CollisionRisk } from "../insights/types";
+  import { getCollisionForPath, getCollisionRisk } from "../insights/client";
+  import type { CollisionRisk, EntityCollisionVerdict } from "../insights/types";
+  import { summarizeCollisionVerdicts } from "../work/collisionPresentation";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import {
     adjacentPane,
@@ -1775,6 +1776,7 @@
     };
   });
   let collisionSummary = $state<CollisionRisk | null>(null);
+  let collisionSummaryVerdicts = $state<Record<string, EntityCollisionVerdict>>({});
   /** The header's ⋯ menu; the header owns drawing it, the panel closes it with the other chrome. */
   let dockMenuOpen = $state(false);
   let childrenPopoverOpen = $state(false);
@@ -1784,6 +1786,11 @@
   });
   const dockStatusSummary = $derived(
     dockStatus({ conflictedCount: checkoutInfo?.conflictedCount ?? 0, collision: collisionSummary }),
+  );
+  const collisionBreakdown = $derived(
+    collisionSummary && collisionSummary.items.length > 0
+      ? summarizeCollisionVerdicts(collisionSummary.items, collisionSummaryVerdicts)
+      : null,
   );
   const statusDetail = $derived.by(() => {
     const kind = dockStatusSummary.primary?.kind;
@@ -1968,16 +1975,41 @@
     const here = repoPath;
     if (!visible || !here) {
       collisionSummary = null;
+      collisionSummaryVerdicts = {};
       return;
     }
     let cancelled = false;
+    let pollEpoch = 0;
     const poll = () => {
+      const epoch = ++pollEpoch;
       void getCollisionRisk(here)
         .then((risk) => {
-          if (!cancelled) collisionSummary = risk;
+          if (cancelled || epoch !== pollEpoch) return;
+          collisionSummary = risk;
+          collisionSummaryVerdicts = {};
+          for (const item of risk.items.slice(0, 8)) {
+            if (item.entity) {
+              collisionSummaryVerdicts = { ...collisionSummaryVerdicts, [item.path]: item.entity };
+              continue;
+            }
+            void getCollisionForPath(here, item.path)
+              .then((enriched) => {
+                if (cancelled || epoch !== pollEpoch) return;
+                const match = enriched.items.find((entry) => entry.path === item.path) ?? enriched.items[0];
+                if (match?.entity) {
+                  collisionSummaryVerdicts = { ...collisionSummaryVerdicts, [item.path]: match.entity };
+                }
+              })
+              .catch(() => {
+                /* Best-effort symbol verdict enrichment for the dock tooltip. */
+              });
+          }
         })
         .catch(() => {
-          if (!cancelled) collisionSummary = null;
+          if (!cancelled) {
+            collisionSummary = null;
+            collisionSummaryVerdicts = {};
+          }
         });
     };
     poll();
@@ -5252,6 +5284,7 @@
     branch={checkoutInfo?.currentBranch ?? null}
     status={dockStatusSummary}
     {statusDetail}
+    {collisionBreakdown}
     activeSession={activeTab && activeDisplay
       ? {
           launcher: activeTab.launcher,

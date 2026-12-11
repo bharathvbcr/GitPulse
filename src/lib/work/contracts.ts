@@ -82,6 +82,7 @@ export function validateWorkResponse(command: string, value: unknown): void {
         for (const key of ["current_step", "total_steps"]) if (op[key] != null) count(op[key]);
         break;
       }
+      case "cmd_collision_for_path":
       case "cmd_collision_risk": {
         const risk = record(value); flag(risk.ok); flag(risk.truncated); text(risk.error);
         for (const name of ["overlapping_files", "worktrees_involved", "scanned_worktrees", "unscanned_worktrees", "failed_worktrees", "shared_worktree_files"]) count(risk[name]);

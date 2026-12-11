@@ -82,7 +82,14 @@
     type WorkRow,
     type WorktreeBinding,
   } from "../work/projection";
-  import type { CollisionRisk } from "../insights/types";
+  import type { CollisionItem, CollisionRisk, EntityCollisionVerdict } from "../insights/types";
+  import { getCollisionForPath } from "../insights/client";
+  import { validateWorkResponse } from "../work/contracts";
+  import {
+    claimOwnersForItem,
+    collisionVerdictBadge,
+    type VerdictTone,
+  } from "../work/collisionPresentation";
   import { formatError } from "../ui/formatError";
   import { headline, kindTitle } from "../repos/operation";
   import { agentKind, agentKindsOn, agentSessionSlug } from "../work/agentWorktree";
@@ -109,12 +116,45 @@
   let projection = $state<WorkProjection | null>(null);
   let collisions = $state<CollisionRisk | null>(null);
   let collisionError = $state<string | null>(null);
+  let collisionVerdicts = $state<Record<string, EntityCollisionVerdict>>({});
   let loading = $state(false);
   let loadedAt = $state<number | null>(null);
   let refreshError = $state<string | null>(null);
   let navigationError = $state<string | null>(null);
   let refreshEpoch = 0;
+  let collisionEnrichEpoch = 0;
   let disposed = false;
+
+  const VERDICT_BADGE_TONE: Record<VerdictTone, string> = {
+    danger: "border-danger/35 bg-danger/10 text-danger",
+    warn: "border-warn/35 bg-warn/15 text-warn",
+    neutral: "border-border bg-surfaceHover text-textMuted",
+  };
+
+  function enrichVisibleCollisions(repo: string, risk: CollisionRisk | null): void {
+    const epoch = ++collisionEnrichEpoch;
+    collisionVerdicts = {};
+    if (!risk || risk.items.length === 0) return;
+    const live = () => !disposed && $repoStore.currentPath === repo && epoch === collisionEnrichEpoch;
+    for (const item of risk.items.slice(0, 8)) {
+      if (item.entity) {
+        collisionVerdicts = { ...collisionVerdicts, [item.path]: item.entity };
+        continue;
+      }
+      void getCollisionForPath(repo, item.path)
+        .then((enriched) => {
+          if (!live()) return;
+          validateWorkResponse("cmd_collision_for_path", enriched);
+          const match = enriched.items.find((entry) => entry.path === item.path) ?? enriched.items[0];
+          if (match?.entity) {
+            collisionVerdicts = { ...collisionVerdicts, [item.path]: match.entity };
+          }
+        })
+        .catch(() => {
+          /* Per-path symbol enrichment is best-effort; the file-level overlap row stays clickable. */
+        });
+    }
+  }
 
   /**
    * Tone per policy status. Spelled out rather than derived from the name so
@@ -150,6 +190,7 @@
         if (!live()) return;
         collisions = result;
         collisionError = error;
+        enrichVisibleCollisions(repo, result);
       },
       finished(error) {
         if (!live() || epoch !== refreshEpoch) return;
@@ -177,6 +218,8 @@
       refreshError = null;
       collisions = null;
       collisionError = null;
+      collisionVerdicts = {};
+      collisionEnrichEpoch += 1;
     });
   });
   $effect(() => {
@@ -184,7 +227,7 @@
     void generation;
     untrack(() => {
       if (repo) refresh(repo);
-      else { refreshWork.cancel(); loading = false; refreshEpoch += 1; }
+      else { refreshWork.cancel(); loading = false; refreshEpoch += 1; collisionEnrichEpoch += 1; }
     });
   });
 
@@ -245,6 +288,30 @@
       });
       if (!opened) navigationError = $repoStore.error || `Couldn't open ${path}.`;
     } catch (error) { navigationError = formatError(error); }
+  }
+
+  /** Opens a colliding file's diff in one click, switching worktrees only when the file is dirty elsewhere. */
+  async function openCollisionDiff(item: CollisionItem): Promise<void> {
+    const here = $repoStore.currentPath;
+    const inCurrent = here ? item.worktrees.some((party) => party.path === here) : false;
+    if (inCurrent || item.worktrees.length === 0) {
+      const entry = $statuses.find((status) => status.path === item.path);
+      const isStaged = Boolean(entry && entry.is_staged && entry.status_code !== "MM");
+      await repoStore.selectFileDiff(item.path, isStaged);
+      return;
+    }
+    const target = item.worktrees[0].path;
+    navigationError = null;
+    try {
+      const opened = await repoStore.openRepo(target, {
+        onReady: () => {
+          void repoStore.selectFileDiff(item.path, false);
+        },
+      });
+      if (!opened) navigationError = $repoStore.error || `Couldn't open ${target}.`;
+    } catch (error) {
+      navigationError = formatError(error);
+    }
   }
 
   async function openGithub(url: string): Promise<void> {
@@ -909,52 +976,71 @@
   {/if}
   {#if collisions && (collisions.overlapping_files > 0 || collisions.unscanned_worktrees > 0 || collisions.failed_worktrees > 0 || collisions.truncated)}
     <div
-      class="mb-3 w-full rounded-xl border border-warn/35 bg-warn/15 p-2.5 text-meta text-warn"
+      class="mb-3 w-full shrink-0 rounded-xl border border-warn/35 bg-warn/10 overflow-hidden text-meta text-warn"
+      data-testid="work-collision-banner"
     >
-      <div class="flex items-start gap-2 font-medium">
-        <AlertTriangle size={14} class="shrink-0 mt-px" />
-        <span>
-          {#if collisions.overlapping_files > 0}
-            {collisions.overlapping_files} file{collisions.overlapping_files === 1 ? "" : "s"} dirty in more than one worktree
-            ({collisions.worktrees_involved} worktrees).
-          {:else}
-            Overlap results are incomplete.
-          {/if}
-        </span>
+      <div class="flex items-center justify-between gap-2 px-3 py-2 bg-warn/15 font-medium">
+        <div class="flex items-start gap-2">
+          <AlertTriangle size={14} class="shrink-0 mt-px" />
+          <span>
+            {#if collisions.overlapping_files > 0}
+              {collisions.overlapping_files} file{collisions.overlapping_files === 1 ? "" : "s"} dirty in more than one worktree
+              <span class="font-normal text-textMuted">({collisions.worktrees_involved} worktrees)</span>
+            {:else}
+              Overlap results are incomplete.
+            {/if}
+          </span>
+        </div>
       </div>
-      {#if collisions.items[0]?.entity}
-        {@const entity = collisions.items[0].entity}
-        <p class="mt-1.5 ml-6">
-          {#if entity.kind === "shared_symbol"}
-            Shared symbol{entity.shared_symbols.length === 1 ? "" : "s"} on {entity.path}:
-            {entity.shared_symbols.join(", ") || "unknown"} — real collision when these branches meet.
-          {:else if entity.kind === "contended_line"}
-            {entity.path}: edits touch at adjacent or overlapping lines
-            {entity.contended_lines?.length ? ` (${entity.contended_lines.map(([s, e]) => (s === e ? `${s}` : `${s}-${e}`)).join(", ")})` : ""}
-            — different symbols, but git merges this as a conflict.
-          {:else if entity.kind === "disjoint_symbols"}
-            {entity.path}: same file, distinct symbols on the old-side ranges — file overlap, not a merge promise.
-          {:else}
-            {entity.path}: file-level overlap
-            {entity.reason ? ` (${entity.reason})` : ""}.
-          {/if}
-        </p>
-      {/if}
       {#if collisions.failed_worktrees > 0 || collisions.unscanned_worktrees > 0 || collisions.truncated}
-        <p class="mt-1">{collisions.scanned_worktrees} scanned · {collisions.failed_worktrees} failed · {collisions.unscanned_worktrees} unscanned{collisions.truncated ? " · results truncated" : ""}</p>
+        <p class="px-3 pt-1.5 text-micro text-warn">{collisions.scanned_worktrees} scanned · {collisions.failed_worktrees} failed · {collisions.unscanned_worktrees} unscanned{collisions.truncated ? " · results truncated" : ""}</p>
       {/if}
       {#if collisions.items.length > 0}
-        <ul class="mt-1.5 ml-6 space-y-0.5 font-mono text-micro">
+        <ul class="space-y-0.5 p-1">
           {#each collisions.items.slice(0, 8) as item, i (`${item.path}#${i}`)}
+            {@const verdict = collisionVerdicts[item.path] ?? item.entity}
+            {@const badge = verdict ? collisionVerdictBadge(verdict) : null}
+            {@const claimOwners = claimOwnersForItem(item, collisions.file_claims)}
             <li>
-              {item.path}
-              <span class="text-textMuted">
-                — {item.worktrees.map((w) => w.agent_kind || w.branch || w.path).join(", ")}
-              </span>
+              <button
+                type="button"
+                class="group flex w-full items-center justify-between gap-3 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-surfaceHover/70 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-accent"
+                data-testid="work-collision-row"
+                onclick={() => void openCollisionDiff(item)}
+              >
+                <span class="flex min-w-0 flex-wrap items-center gap-2">
+                  <span class="truncate font-mono text-micro text-textMain group-hover:text-accent transition-colors">
+                    {item.path}
+                  </span>
+                  {#if badge}
+                    <span
+                      class="inline-flex items-center rounded border px-1.5 py-0.5 font-mono text-micro {VERDICT_BADGE_TONE[badge.tone]}"
+                      data-testid="work-collision-verdict"
+                      title={badge.title}
+                    >
+                      {badge.label}
+                    </span>
+                  {/if}
+                  <span class="text-micro text-textMuted">
+                    {item.worktrees.map((w) => w.agent_kind || w.branch || w.path).join(", ")}
+                  </span>
+                  {#each claimOwners as owner (owner)}
+                    <span
+                      class="inline-flex items-center rounded border border-border bg-surfaceHover px-1.5 py-0.5 text-micro text-textMuted"
+                      data-testid="work-collision-claim"
+                    >
+                      Claimed: {owner}
+                    </span>
+                  {/each}
+                </span>
+                <ChevronRight size={14} class="shrink-0 text-textMuted group-hover:text-accent transition-colors" />
+              </button>
             </li>
           {/each}
         </ul>
-        {#if collisions.items.length > 8}<p class="mt-1">Showing 8 of {collisions.items.length} reported overlapping paths.</p>{/if}
+        {#if collisions.items.length > 8}
+          <p class="px-3 pb-2 pt-0.5 text-micro text-textMuted">Showing 8 of {collisions.items.length} reported overlapping paths.</p>
+        {/if}
       {/if}
     </div>
   {/if}

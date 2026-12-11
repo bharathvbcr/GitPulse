@@ -126,6 +126,7 @@ describe("validateWorkResponse", () => {
       }],
     };
     expect(() => validateWorkResponse("cmd_collision_risk", risk)).not.toThrow();
+    expect(() => validateWorkResponse("cmd_collision_for_path", risk)).not.toThrow();
     const bad = structuredClone(risk);
     (bad.items[0].entity as Record<string, unknown>).contended_lines = [[4]];
     expect(() => validateWorkResponse("cmd_collision_risk", bad)).toThrow(/contended_lines/);
