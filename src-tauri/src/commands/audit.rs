@@ -711,7 +711,7 @@ mod ledger_tail_filter_tests {
         let agent = row(&repo, Some("claude-uuid"), "session.command", "cargo test");
         let none = row(&repo, None, "git.commit", "abc");
         let ids_wanted = vec!["claude-uuid".to_string(), "pty-1".to_string()];
-        let got = filtered_tail(&repo, 0, 100, false, &ids_wanted, None).unwrap();
+        let got = filtered_tail(&repo, 0, None, 100, false, &ids_wanted, None).unwrap();
         assert_eq!(ids(&got), vec![pty, agent]);
         assert!(!ids(&got).contains(&other) && !ids(&got).contains(&none));
     }
@@ -723,10 +723,27 @@ mod ledger_tail_filter_tests {
         let state = row(&repo, Some("s"), "session.state", "x");
         row(&repo, Some("t"), "session.state", "y");
         let wanted = vec!["s".to_string()];
-        let got =
-            filtered_tail(&repo, 0, 100, false, &wanted, Some("session.state".into())).unwrap();
+        let got = filtered_tail(
+            &repo,
+            0,
+            None,
+            100,
+            false,
+            &wanted,
+            Some("session.state".into()),
+        )
+        .unwrap();
         assert_eq!(ids(&got), vec![state]);
-        let any = filtered_tail(&repo, 0, 100, false, &[], Some("session.state".into())).unwrap();
+        let any = filtered_tail(
+            &repo,
+            0,
+            None,
+            100,
+            false,
+            &[],
+            Some("session.state".into()),
+        )
+        .unwrap();
         assert_eq!(any.len(), 2);
     }
 
@@ -744,13 +761,16 @@ mod ledger_tail_filter_tests {
             ));
         }
         let wanted = vec!["a".to_string(), "b".to_string()];
-        let first = filtered_tail(&repo, 0, 4, false, &wanted, None).unwrap();
+        let first = filtered_tail(&repo, 0, None, 4, false, &wanted, None).unwrap();
         assert_eq!(ids(&first), all[..4].to_vec());
-        let last = filtered_tail(&repo, 0, 4, true, &wanted, None).unwrap();
+        let last = filtered_tail(&repo, 0, None, 4, true, &wanted, None).unwrap();
         assert_eq!(ids(&last), all[2..].to_vec());
         // A cursor skips what the reader already holds.
-        let after = filtered_tail(&repo, all[3], 100, false, &wanted, None).unwrap();
+        let after = filtered_tail(&repo, all[3], None, 100, false, &wanted, None).unwrap();
         assert_eq!(ids(&after), all[4..].to_vec());
+        // A `before` cursor pages strictly older rows.
+        let older = filtered_tail(&repo, 0, Some(all[3]), 100, true, &wanted, None).unwrap();
+        assert_eq!(ids(&older), all[..3].to_vec());
     }
 
     #[test]
@@ -758,7 +778,7 @@ mod ledger_tail_filter_tests {
         let (_dir, repo) = git_repo();
         row(&repo, Some("s0"), "session.command", "ls");
         let many: Vec<String> = (0..=MAX_TAIL_SESSIONS).map(|i| format!("s{i}")).collect();
-        let refused = filtered_tail(&repo, 0, 100, false, &many, None).unwrap_err();
+        let refused = filtered_tail(&repo, 0, None, 100, false, &many, None).unwrap_err();
         assert!(refused.contains("at most"), "{refused}");
     }
 
@@ -766,7 +786,7 @@ mod ledger_tail_filter_tests {
     fn a_repository_with_no_ledger_yet_reads_as_no_rows() {
         let (_dir, repo) = git_repo();
         let wanted = vec!["s".to_string()];
-        assert!(filtered_tail(&repo, 0, 100, false, &wanted, None)
+        assert!(filtered_tail(&repo, 0, None, 100, false, &wanted, None)
             .unwrap()
             .is_empty());
     }

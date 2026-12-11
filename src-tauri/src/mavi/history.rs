@@ -776,7 +776,7 @@ pub(crate) fn list_past_transcripts_in(
             &mut truncated,
         );
     }
-    codex_files.sort_by(|a, b| b.2.cmp(&a.2));
+    codex_files.sort_by_key(|a| std::cmp::Reverse(a.2));
     for (path, bytes, modified_ms) in codex_files {
         if entries.len() >= MAX_LISTED_TRANSCRIPTS {
             truncated = true;
@@ -832,7 +832,7 @@ fn find_codex_transcript_in(
     for root in codex_roots {
         collect_codex_files(root, &mut files, MAX_LISTED_TRANSCRIPTS * 4, &mut ignored);
     }
-    files.sort_by(|a, b| b.2.cmp(&a.2));
+    files.sort_by_key(|a| std::cmp::Reverse(a.2));
     for (path, _, _) in &files {
         if path
             .file_name()
@@ -1493,6 +1493,7 @@ mod tests {
 
         let claude_dirs = crate::workbench::conversation::ClaudeConfigDirs {
             dirs: vec![claude_cfg],
+            error: None,
         };
         let read_claude = read_past_transcript_in(
             &repo,

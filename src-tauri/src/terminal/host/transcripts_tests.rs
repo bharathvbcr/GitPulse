@@ -1205,7 +1205,7 @@ fn list_saved_in_lists_sessions_archived_runs_and_missing_dir() {
     record_for(&store, "term-10-2", None, b"standalone");
 
     let live = HashSet::from(["term-10-2".to_string()]);
-    let (entries, truncated) = list_saved_in(dir.path(), &live).expect("list saved");
+    let (entries, truncated) = list_saved_in(&files(&dir), &live).expect("list saved");
     assert!(!truncated);
     assert_eq!(entries.len(), 3);
 
