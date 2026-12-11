@@ -38,6 +38,8 @@ pub enum ExportKind {
     TerminalOutput,
     Theme,
     PulseCard,
+    AuditExport,
+    AuditExportCsv,
 }
 
 /// The panel's fixed wording and the file type for one kind.
@@ -69,6 +71,18 @@ impl ExportKind {
                 filter: "SVG image",
                 extension: "svg",
                 default_stem: "gitpulse-pulse-card",
+            },
+            ExportKind::AuditExport => ExportFormat {
+                title: "Export audit log (JSON)",
+                filter: "Audit log (JSON)",
+                extension: "json",
+                default_stem: "gitpulse-audit-export",
+            },
+            ExportKind::AuditExportCsv => ExportFormat {
+                title: "Export audit log (CSV)",
+                filter: "Audit log (CSV)",
+                extension: "csv",
+                default_stem: "gitpulse-audit-export",
             },
         }
     }

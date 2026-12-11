@@ -1891,3 +1891,155 @@ fn approval_state_write_does_not_follow_a_planted_temp_symlink_and_is_private() 
     assert_eq!(mode(dir.path()), 0o700);
     assert!(!tmp.exists(), "the temp name is gone after the rename");
 }
+
+#[test]
+fn edition_contract_parity_matches_remote_config() {
+    use super::config::{evaluate_capability_gate, is_primary_offline, RelayCapability};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let schema_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../specs/003-primary-and-labs-editions/contracts/edition-boundary.schema.json");
+    let raw = std::fs::read_to_string(&schema_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", schema_path.display()));
+    let schema: serde_json::Value = serde_json::from_str(&raw).expect("valid JSON schema");
+    let example = &schema["examples"][0];
+    let wire_tiers = example["wire_tiers"]
+        .as_array()
+        .expect("examples[0].wire_tiers array");
+    assert_eq!(wire_tiers.len(), 4);
+
+    // Documented contract-only capabilities without a host-side gate (non-Enterprise only).
+    const SCHEMA_ONLY_EXCEPTIONS: &[&str] = &["unlimited_private_pr_gates", "team_spend_rollups"];
+    // Documented code-only capabilities not listed in the schema example.
+    const CODE_ONLY_EXCEPTIONS: &[&str] = &["team_presence", "team_blast", "cloud_a2a"];
+
+    let by_name: BTreeMap<&str, RelayCapability> = RelayCapability::ALL
+        .iter()
+        .copied()
+        .map(|cap| (cap.as_str(), cap))
+        .collect();
+    assert_eq!(
+        by_name.len(),
+        RelayCapability::ALL.len(),
+        "duplicate RelayCapability::as_str() values"
+    );
+
+    let mut schema_caps = BTreeSet::new();
+    let mut enterprise_caps = Vec::new();
+    let now = now_secs();
+
+    for tier_entry in wire_tiers {
+        let tier_id = tier_entry["tier_id"].as_str().expect("tier_id");
+        let edition = tier_entry["edition"].as_str().expect("edition");
+        let tier = match tier_id {
+            "free" => Tier::Free,
+            "pro" => Tier::Pro,
+            "team" => Tier::Team,
+            "enterprise" => Tier::Enterprise,
+            other => panic!("unexpected tier_id in schema: {other}"),
+        };
+        assert_eq!(
+            tier.edition(),
+            edition,
+            "edition mismatch for tier '{tier_id}'"
+        );
+
+        let caps = tier_entry["capabilities"]
+            .as_array()
+            .expect("capabilities array");
+        for cap_val in caps {
+            let cap_name = cap_val.as_str().expect("capability string");
+            schema_caps.insert(cap_name.to_string());
+
+            if tier == Tier::Enterprise {
+                enterprise_caps.push(cap_name.to_string());
+                assert!(
+                    !SCHEMA_ONLY_EXCEPTIONS.contains(&cap_name),
+                    "Enterprise capability '{cap_name}' must have a host-side gate, not an exception"
+                );
+            }
+
+            if let Some(&rust_cap) = by_name.get(cap_name) {
+                assert_eq!(
+                    rust_cap.minimum_tier(),
+                    tier,
+                    "minimum_tier mismatch for capability '{cap_name}'"
+                );
+                assert_eq!(
+                    rust_cap.minimum_tier().edition(),
+                    edition,
+                    "edition mismatch for capability '{cap_name}'"
+                );
+            } else {
+                assert!(
+                    SCHEMA_ONLY_EXCEPTIONS.contains(&cap_name),
+                    "capability '{cap_name}' in edition-boundary.schema.json has no matching RelayCapability variant in src-tauri/src/remote/config.rs"
+                );
+            }
+        }
+    }
+
+    for &cap in RelayCapability::ALL {
+        let name = cap.as_str();
+        if !schema_caps.contains(name) {
+            assert!(
+                CODE_ONLY_EXCEPTIONS.contains(&name),
+                "RelayCapability::{cap:?} ('{name}') is missing from edition-boundary.schema.json and CODE_ONLY_EXCEPTIONS"
+            );
+        }
+    }
+
+    // All 5 Enterprise capabilities must be strictly gated on Tier::Enterprise.
+    assert_eq!(
+        enterprise_caps.len(),
+        5,
+        "expected 5 Enterprise capabilities in schema, got {enterprise_caps:?}"
+    );
+    for cap_name in &enterprise_caps {
+        let cap = *by_name
+            .get(cap_name.as_str())
+            .unwrap_or_else(|| panic!("missing Enterprise RelayCapability for '{cap_name}'"));
+        assert_eq!(cap.minimum_tier(), Tier::Enterprise);
+
+        // Non-Enterprise tiers must be refused before any network call.
+        for denied_tier in [Tier::Free, Tier::Pro, Tier::Team] {
+            let cfg = RemoteControlConfig {
+                tier: denied_tier,
+                remote_control_enabled: true,
+                signed_in: true,
+                allow_unreviewed_crypto: true,
+                ..Default::default()
+            };
+            let err = evaluate_capability_gate(&cfg, cap, None, now).unwrap_err();
+            assert!(
+                matches!(err, RelayGateError::FreeOrDisabled(_)),
+                "expected FreeOrDisabled for {cap_name} on {denied_tier:?}, got {err:?}"
+            );
+            assert!(
+                err.to_string().contains("enterprise"),
+                "tier-requirement error for {cap_name} on {denied_tier:?} should mention 'enterprise': {err}"
+            );
+        }
+
+        // Enterprise tier with remote_control_enabled + signed_in succeeds.
+        let ent_cfg = RemoteControlConfig {
+            tier: Tier::Enterprise,
+            remote_control_enabled: true,
+            signed_in: true,
+            allow_unreviewed_crypto: true,
+            ..Default::default()
+        };
+        assert!(!is_primary_offline(&ent_cfg));
+        let eff = evaluate_capability_gate(&ent_cfg, cap, None, now)
+            .unwrap_or_else(|e| panic!("Enterprise should allow {cap_name}: {e}"));
+        assert!(eff.allows_capability(cap));
+    }
+
+    // Primary offline mode refuses even Free inbox capability.
+    let offline = RemoteControlConfig::default();
+    assert!(is_primary_offline(&offline));
+    assert!(matches!(
+        evaluate_capability_gate(&offline, RelayCapability::ShareReceivingInbox, None, now),
+        Err(RelayGateError::FreeOrDisabled(_))
+    ));
+}

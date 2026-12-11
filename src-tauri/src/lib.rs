@@ -885,6 +885,7 @@ pub fn run() {
             cmd_claude_key_status,
             cmd_claude_key_save,
             cmd_claude_key_delete,
+            cmd_audit_export_generate,
             cmd_policy_dry_run,
             cmd_create_capability_grant,
             cmd_revoke_capability_grant,
