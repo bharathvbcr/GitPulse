@@ -19,6 +19,10 @@ pub const DEFAULT_BASE_BACKOFF: Duration = Duration::from_millis(500);
 pub const DEFAULT_MAX_BACKOFF: Duration = Duration::from_secs(60);
 /// Default +/- jitter ratio (25%) to desynchronize parallel lane retries.
 pub const DEFAULT_JITTER_RATIO: f64 = 0.25;
+/// Default proactive quota safety floor ratio (10% of provider limit).
+pub const DEFAULT_QUOTA_SAFETY_FLOOR_RATIO: f64 = 0.10;
+/// Default proactive quota safety floor minimum absolute remaining requests.
+pub const DEFAULT_QUOTA_SAFETY_FLOOR_MIN: u64 = 20;
 /// Maximum exponent applied to `base_backoff * 2^exp`.
 const MAX_BACKOFF_EXPONENT: u32 = 7;
 
@@ -69,6 +73,11 @@ pub enum RateWaitReason {
         retry_after_ms: u64,
         consecutive_429s: u32,
     },
+    QuotaExhausted {
+        remaining: u64,
+        limit: u64,
+        retry_after_ms: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -94,11 +103,29 @@ impl std::fmt::Display for RateLimitWait {
                 "provider '{}' in 429 rate-limit backoff ({consecutive_429s}x; retry in {retry_after_ms}ms)",
                 self.provider
             ),
+            RateWaitReason::QuotaExhausted {
+                remaining,
+                limit,
+                retry_after_ms,
+            } => write!(
+                f,
+                "provider '{}' API quota low ({remaining}/{limit} remaining; retry in {retry_after_ms}ms)",
+                self.provider
+            ),
         }
     }
 }
 
 impl std::error::Error for RateLimitWait {}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct QuotaBudgetSnapshot {
+    pub limit: u64,
+    pub remaining: u64,
+    pub reset_epoch_secs: Option<u64>,
+    pub reset_at: Option<String>,
+    pub low_budget: bool,
+}
 
 #[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -108,6 +135,7 @@ pub struct ProviderRateSnapshot {
     pub max_concurrent: usize,
     pub consecutive_429s: u32,
     pub backoff_remaining_ms: u64,
+    pub quota: Option<QuotaBudgetSnapshot>,
 }
 
 #[derive(Debug, Default)]
@@ -116,12 +144,19 @@ struct ProviderState {
     cap_override: Option<usize>,
     consecutive_429s: u32,
     blocked_until: Option<Instant>,
+    quota_limit: Option<u64>,
+    quota_remaining: Option<u64>,
+    quota_reset_epoch_secs: Option<u64>,
+    quota_reset_at: Option<String>,
+    quota_blocked_until: Option<Instant>,
 }
 
 #[derive(Debug)]
 struct GovernorState {
     config: RateGovernorConfig,
     providers: HashMap<String, ProviderState>,
+    quota_safety_floor_ratio: f64,
+    quota_safety_floor_min: u64,
 }
 
 #[derive(Debug)]
@@ -184,6 +219,8 @@ impl RateGovernor {
                 state: Mutex::new(GovernorState {
                     config,
                     providers: HashMap::new(),
+                    quota_safety_floor_ratio: DEFAULT_QUOTA_SAFETY_FLOOR_RATIO,
+                    quota_safety_floor_min: DEFAULT_QUOTA_SAFETY_FLOOR_MIN,
                 }),
                 changed: Condvar::new(),
                 rng_seed: AtomicU64::new(seed.max(1)),
@@ -276,7 +313,8 @@ impl RateGovernor {
                     }
                     let remaining = deadline.saturating_duration_since(now);
                     let slice = match wait.reason {
-                        RateWaitReason::RateLimitBackoff { .. } => wait
+                        RateWaitReason::RateLimitBackoff { .. }
+                        | RateWaitReason::QuotaExhausted { .. } => wait
                             .retry_after
                             .min(remaining)
                             .max(Duration::from_millis(1)),
@@ -316,6 +354,21 @@ impl RateGovernor {
                 });
             }
             entry.blocked_until = None;
+        }
+        if let Some(until) = entry.quota_blocked_until {
+            if until > now {
+                let retry_after = until.saturating_duration_since(now);
+                return Err(RateLimitWait {
+                    provider: key.to_owned(),
+                    reason: RateWaitReason::QuotaExhausted {
+                        remaining: entry.quota_remaining.unwrap_or(0),
+                        limit: entry.quota_limit.unwrap_or(0),
+                        retry_after_ms: u64::try_from(retry_after.as_millis()).unwrap_or(u64::MAX),
+                    },
+                    retry_after,
+                });
+            }
+            entry.quota_blocked_until = None;
         }
         if entry.in_flight >= cap {
             return Err(RateLimitWait {
@@ -444,24 +497,187 @@ impl RateGovernor {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let cap = Self::cap_for(&guard, &key);
-        let (in_flight, consecutive_429s, backoff_remaining_ms) = guard
+        let floor_ratio = guard.quota_safety_floor_ratio;
+        let floor_min = guard.quota_safety_floor_min;
+        let (in_flight, consecutive_429s, backoff_remaining_ms, quota) = guard
             .providers
             .get(&key)
             .map(|entry| {
                 let rem = entry
                     .blocked_until
+                    .or(entry.quota_blocked_until)
                     .and_then(|until| (until > now).then(|| until.saturating_duration_since(now)))
                     .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-                (entry.in_flight, entry.consecutive_429s, rem)
+                let quota = Self::entry_quota_snapshot(entry, floor_ratio, floor_min);
+                (entry.in_flight, entry.consecutive_429s, rem, quota)
             })
-            .unwrap_or((0, 0, 0));
+            .unwrap_or((0, 0, 0, None));
         ProviderRateSnapshot {
             provider: key,
             in_flight,
             max_concurrent: cap,
             consecutive_429s,
             backoff_remaining_ms,
+            quota,
         }
+    }
+
+    /// Configures the proactive quota safety floor used to pause automated
+    /// pagination loops before exhausting a provider's API budget.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn set_quota_safety_floor(&self, ratio: f64, min_requests: u64) {
+        let mut guard = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.quota_safety_floor_ratio = ratio.clamp(0.0, 0.9);
+        guard.quota_safety_floor_min = min_requests;
+    }
+
+    fn is_below_floor(limit: u64, remaining: u64, ratio: f64, min_requests: u64) -> bool {
+        if remaining == 0 {
+            return true;
+        }
+        let pct_floor = ((limit as f64) * ratio).ceil() as u64;
+        let floor = pct_floor.max(min_requests);
+        remaining <= floor
+    }
+
+    fn entry_quota_snapshot(
+        entry: &ProviderState,
+        floor_ratio: f64,
+        floor_min: u64,
+    ) -> Option<QuotaBudgetSnapshot> {
+        let remaining = entry.quota_remaining?;
+        let limit = entry.quota_limit.unwrap_or(remaining);
+        let low_budget = Self::is_below_floor(limit, remaining, floor_ratio, floor_min);
+        Some(QuotaBudgetSnapshot {
+            limit,
+            remaining,
+            reset_epoch_secs: entry.quota_reset_epoch_secs,
+            reset_at: entry.quota_reset_at.clone(),
+            low_budget,
+        })
+    }
+
+    /// Records observed API quota headers / GraphQL `rateLimit` fields for `provider`.
+    /// When `remaining == 0`, schedules a proactive cooldown until reset (clamped to
+    /// `max_backoff`) so callers pause before hitting HTTP 429.
+    pub fn record_quota_budget(
+        &self,
+        provider: &str,
+        limit: Option<u64>,
+        remaining: Option<u64>,
+        reset_epoch_secs: Option<u64>,
+        reset_at: Option<String>,
+    ) -> Option<QuotaBudgetSnapshot> {
+        if limit.is_none()
+            && remaining.is_none()
+            && reset_epoch_secs.is_none()
+            && reset_at.is_none()
+        {
+            return None;
+        }
+        let key = Self::canonical_provider(provider);
+        let now = Instant::now();
+        let now_epoch = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let mut guard = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let max_backoff = guard.config.max_backoff;
+        let base_backoff = guard.config.base_backoff;
+        let floor_ratio = guard.quota_safety_floor_ratio;
+        let floor_min = guard.quota_safety_floor_min;
+
+        let entry = guard.providers.entry(key).or_default();
+        if let Some(l) = limit {
+            entry.quota_limit = Some(l);
+        }
+        if let Some(r) = remaining {
+            entry.quota_remaining = Some(r);
+        }
+        if let Some(ts) = reset_epoch_secs {
+            entry.quota_reset_epoch_secs = Some(ts);
+        }
+        if let Some(at) = reset_at {
+            entry.quota_reset_at = Some(at);
+        }
+
+        if entry.quota_remaining == Some(0) {
+            let wait = entry
+                .quota_reset_epoch_secs
+                .and_then(|ts| ts.checked_sub(now_epoch))
+                .filter(|&secs| secs > 0)
+                .map(Duration::from_secs)
+                .unwrap_or(base_backoff)
+                .min(max_backoff);
+            let until = now + wait;
+            entry.quota_blocked_until = Some(match entry.quota_blocked_until {
+                Some(existing) if existing > until => existing,
+                _ => until,
+            });
+        } else if entry.quota_remaining.is_some_and(|r| r > 0) {
+            entry.quota_blocked_until = None;
+        }
+
+        let snap = Self::entry_quota_snapshot(entry, floor_ratio, floor_min);
+        drop(guard);
+        self.inner.changed.notify_all();
+        snap
+    }
+
+    /// Returns the most recently observed quota budget for `provider`, if any.
+    pub fn quota_budget(&self, provider: &str) -> Option<QuotaBudgetSnapshot> {
+        let key = Self::canonical_provider(provider);
+        let guard = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let floor_ratio = guard.quota_safety_floor_ratio;
+        let floor_min = guard.quota_safety_floor_min;
+        guard
+            .providers
+            .get(&key)
+            .and_then(|entry| Self::entry_quota_snapshot(entry, floor_ratio, floor_min))
+    }
+
+    /// Checks whether an automated multi-page loop (e.g. `Show all N`) may proceed
+    /// for `provider`. Returns `Err(RateLimitWait)` with `QuotaExhausted` when the
+    /// remaining budget has reached the proactive safety floor.
+    pub fn check_auto_pagination_budget(
+        &self,
+        provider: &str,
+    ) -> Result<Option<QuotaBudgetSnapshot>, RateLimitWait> {
+        let key = Self::canonical_provider(provider);
+        let now_epoch = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let Some(snap) = self.quota_budget(&key) else {
+            return Ok(None);
+        };
+        if snap.low_budget {
+            let retry_secs = snap
+                .reset_epoch_secs
+                .and_then(|ts| ts.checked_sub(now_epoch))
+                .unwrap_or(60);
+            let retry_after = Duration::from_secs(retry_secs);
+            return Err(RateLimitWait {
+                provider: key,
+                reason: RateWaitReason::QuotaExhausted {
+                    remaining: snap.remaining,
+                    limit: snap.limit,
+                    retry_after_ms: u64::try_from(retry_after.as_millis()).unwrap_or(u64::MAX),
+                },
+                retry_after,
+            });
+        }
+        Ok(Some(snap))
     }
 
     /// Detects explicit API `429` / rate-limit error phrases in provider output
@@ -646,5 +862,98 @@ mod tests {
             RateGovernor::detect_rate_limit_signal("error: rate_limit_error"),
             Some(Duration::ZERO)
         );
+    }
+
+    #[test]
+    fn proactive_quota_budget_blocks_zero_remaining_and_flags_safety_floor() {
+        let gov = RateGovernor::new(RateGovernorConfig {
+            default_max_concurrent: 4,
+            provider_caps: HashMap::new(),
+            base_backoff: Duration::from_secs(5),
+            max_backoff: Duration::from_secs(60),
+            jitter_ratio: 0.0,
+        });
+
+        let future_reset = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 120;
+
+        // Healthy budget: 4820 / 5000 is well above 10% (500) and 20 requests.
+        let healthy = gov
+            .record_quota_budget(
+                "forge:github.com",
+                Some(5000),
+                Some(4820),
+                Some(future_reset),
+                Some("2026-12-11T17:00:00Z".into()),
+            )
+            .unwrap();
+        assert!(!healthy.low_budget);
+        assert!(gov.check_auto_pagination_budget("forge:github.com").is_ok());
+        assert!(gov.try_acquire("forge:github.com").is_ok());
+
+        // Low budget by 10% floor: 450 / 5000 <= 500 -> pauses auto-pagination, still allows manual acquire.
+        let low_pct = gov
+            .record_quota_budget(
+                "forge:github.com",
+                Some(5000),
+                Some(450),
+                Some(future_reset),
+                None,
+            )
+            .unwrap();
+        assert!(low_pct.low_budget);
+        let pause = gov
+            .check_auto_pagination_budget("forge:github.com")
+            .unwrap_err();
+        assert!(matches!(
+            pause.reason,
+            RateWaitReason::QuotaExhausted {
+                remaining: 450,
+                limit: 5000,
+                ..
+            }
+        ));
+        assert!(gov.try_acquire("forge:github.com").is_ok());
+
+        // Low budget by 20-request floor on a small limit (100): 18 <= 20.
+        let low_min = gov
+            .record_quota_budget(
+                "forge:gitlab.com",
+                Some(100),
+                Some(18),
+                Some(future_reset),
+                None,
+            )
+            .unwrap();
+        assert!(low_min.low_budget);
+        assert!(gov
+            .check_auto_pagination_budget("forge:gitlab.com")
+            .is_err());
+
+        // Zero remaining proactively blocks try_acquire BEFORE an HTTP 429 occurs.
+        let exhausted = gov
+            .record_quota_budget(
+                "forge:api.bitbucket.org",
+                Some(1000),
+                Some(0),
+                Some(future_reset),
+                None,
+            )
+            .unwrap();
+        assert!(exhausted.low_budget);
+        let wait = gov.try_acquire("forge:api.bitbucket.org").unwrap_err();
+        assert!(matches!(
+            wait.reason,
+            RateWaitReason::QuotaExhausted {
+                remaining: 0,
+                limit: 1000,
+                ..
+            }
+        ));
+        // Other hosts remain unaffected.
+        assert!(gov.try_acquire("forge:github.com").is_ok());
     }
 }

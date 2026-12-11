@@ -20,7 +20,10 @@ pub async fn cmd_github_context(repo_path: String) -> GitHubContext {
             html_url: String::new(),
             pull_requests: Vec::new(),
             prs_truncated: false,
+            prs_total_count: None,
+            prs_next_cursor: None,
             prs_error: None,
+            rate_budget: None,
             workflow_runs: Vec::new(),
             runs_error: None,
             runs_truncated: false,
@@ -33,6 +36,28 @@ pub async fn cmd_github_context(repo_path: String) -> GitHubContext {
             releases_truncated: false,
             warnings: Vec::new(),
         })
+}
+
+/// Cursor-paged open pull-request loader across GitHub (GraphQL), GitLab (REST v4),
+/// and Bitbucket (REST 2.0), gated by the shared `RateGovernor`.
+#[tauri::command(async)]
+pub async fn cmd_forge_list_pull_requests_page(
+    repo_path: Option<String>,
+    forge_repo: Option<crate::github::forge::ForgeRepoRef>,
+    cursor: Option<String>,
+    page_size: Option<usize>,
+    auto_paging: Option<bool>,
+) -> Result<crate::github::PullRequestsPage, IpcError> {
+    off_thread(move || {
+        crate::github::load_forge_pull_requests_page(
+            repo_path.as_deref(),
+            forge_repo.as_ref(),
+            cursor.as_deref(),
+            page_size,
+            auto_paging.unwrap_or(false),
+        )
+    })
+    .await
 }
 
 /// The workflow-run listing alone, for the live delivery poll.
