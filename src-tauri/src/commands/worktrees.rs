@@ -502,6 +502,9 @@ pub struct WorktreeMergeBatchOutcome {
     /// landing fails closed (phase A: recorded, nothing refused yet).
     #[serde(default)]
     pub would_refuse: Option<String>,
+    /// `true` when this outcome was produced by a zero-mutation dry run.
+    #[serde(default)]
+    pub dry_run: bool,
     pub worktree_removed: bool,
     pub removal_error: Option<String>,
     pub branch_deleted: bool,
@@ -517,6 +520,8 @@ pub struct WorktreeMergeBatchResult {
     pub target_branch: String,
     pub before_oid: Option<String>,
     pub after_oid: Option<String>,
+    #[serde(default)]
+    pub dry_run: bool,
     pub policy: crate::harness::PolicyVerdict,
     pub outcomes: Vec<WorktreeMergeBatchOutcome>,
 }
@@ -555,6 +560,7 @@ fn land_error_parts(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn failed_batch_outcome(
     lane: &WorktreeMergeBatchLane,
     before_oid: Option<&str>,
@@ -563,6 +569,7 @@ fn failed_batch_outcome(
     message: String,
     conflict_paths: Vec<String>,
     held_reason: Option<crate::engine::merge_tree::HeldReason>,
+    dry_run: bool,
 ) -> WorktreeMergeBatchOutcome {
     WorktreeMergeBatchOutcome {
         branch: lane.branch.clone(),
@@ -577,6 +584,7 @@ fn failed_batch_outcome(
         checkout_note: None,
         green_ref_note: None,
         would_refuse: None,
+        dry_run,
         worktree_removed: false,
         removal_error: None,
         branch_deleted: false,
@@ -597,6 +605,7 @@ pub async fn cmd_worktree_merge_batch(
     target_branch: Option<String>,
     lanes: Vec<WorktreeMergeBatchLane>,
     remove_worktrees: Option<bool>,
+    dry_run: Option<bool>,
     workbench: State<'_, crate::workbench::WorkbenchState>,
 ) -> Result<WorktreeMergeBatchResult, IpcError> {
     let workbench = workbench.inner().clone();
@@ -607,6 +616,7 @@ pub async fn cmd_worktree_merge_batch(
             target_branch.as_deref(),
             &lanes,
             remove_worktrees.unwrap_or(false),
+            dry_run.unwrap_or(false),
             &|repo, argv| guard(repo, argv),
         )
     })
@@ -619,6 +629,7 @@ pub(crate) fn worktree_merge_batch_guarded(
     target_branch: Option<&str>,
     lanes: &[WorktreeMergeBatchLane],
     remove_worktrees: bool,
+    dry_run: bool,
     judge: WorktreeGate<'_>,
 ) -> Result<WorktreeMergeBatchResult, CommandError> {
     if lanes.is_empty() {
@@ -659,6 +670,7 @@ pub(crate) fn worktree_merge_batch_guarded(
                 format!("Invalid branch name {:?}", lane.branch),
                 Vec::new(),
                 None,
+                dry_run,
             ));
             continue;
         }
@@ -671,6 +683,7 @@ pub(crate) fn worktree_merge_batch_guarded(
                 format!("Cannot merge branch {branch:?} into itself"),
                 Vec::new(),
                 None,
+                dry_run,
             ));
             continue;
         }
@@ -689,6 +702,7 @@ pub(crate) fn worktree_merge_batch_guarded(
                     err,
                     Vec::new(),
                     None,
+                    dry_run,
                 ));
                 continue;
             }
@@ -709,6 +723,7 @@ pub(crate) fn worktree_merge_batch_guarded(
                     format!("Branch {branch:?} could not be resolved: {}", err.message()),
                     Vec::new(),
                     None,
+                    dry_run,
                 ));
                 continue;
             }
@@ -733,6 +748,7 @@ pub(crate) fn worktree_merge_batch_guarded(
                     ),
                     Vec::new(),
                     None,
+                    dry_run,
                 ));
                 continue;
             }
@@ -747,7 +763,8 @@ pub(crate) fn worktree_merge_batch_guarded(
         req.squash = squash;
         req.commit_message = lane.commit_message.clone();
         req.hot_files = lane.hot_files.clone().unwrap_or_default();
-        req.verify_in_scratch = lane.verify_in_scratch.unwrap_or(false);
+        req.verify_in_scratch = lane.verify_in_scratch.unwrap_or(true);
+        req.dry_run = dry_run;
         queued_indices.push(idx);
         requests.push(req);
     }
@@ -772,6 +789,7 @@ pub(crate) fn worktree_merge_batch_guarded(
                     ),
                     Vec::new(),
                     None,
+                    dry_run,
                 ),
                 Ok(landed) => {
                     let mut worktree_removed = false;
@@ -779,7 +797,7 @@ pub(crate) fn worktree_merge_batch_guarded(
                     let mut branch_deleted = false;
                     let mut branch_error = None;
 
-                    if remove_worktrees {
+                    if remove_worktrees && !dry_run {
                         let mut safe_to_delete_branch = true;
                         if let Some(wt_path) = lane
                             .worktree_path
@@ -863,6 +881,7 @@ pub(crate) fn worktree_merge_batch_guarded(
                         checkout_note: landed.checkout_note,
                         green_ref_note: landed.green_ref_note,
                         would_refuse: landed.would_refuse,
+                        dry_run: landed.dry_run,
                         worktree_removed,
                         removal_error,
                         branch_deleted,
@@ -883,6 +902,7 @@ pub(crate) fn worktree_merge_batch_guarded(
                         message,
                         conflict_paths,
                         held_reason,
+                        dry_run,
                     )
                 }
             });
@@ -907,6 +927,7 @@ pub(crate) fn worktree_merge_batch_guarded(
                     "batch merge produced no outcome".to_string(),
                     Vec::new(),
                     None,
+                    dry_run,
                 )
             })
         })
@@ -916,6 +937,7 @@ pub(crate) fn worktree_merge_batch_guarded(
         target_branch: target,
         before_oid,
         after_oid,
+        dry_run,
         policy: fold.finish().unwrap_or_else(no_git_verdict),
         outcomes: final_outcomes,
     })
@@ -1971,6 +1993,75 @@ mod tests {
         crate::test_support::trust_repo(repo);
 
         let workbench = crate::workbench::WorkbenchState::default();
+        // Default verify_in_scratch (None -> true) refuses when repo has no CI steps.
+        let refused_default = worktree_merge_batch_guarded(
+            &workbench,
+            repo.to_str().unwrap(),
+            Some("main"),
+            &[WorktreeMergeBatchLane {
+                worktree_path: None,
+                branch: "lane/a".to_string(),
+                source_oid: Some(oid_a.clone()),
+                squash: Some(true),
+                commit_message: None,
+                hot_files: None,
+                verify_in_scratch: None,
+            }],
+            false,
+            false,
+            &|r, argv| crate::harness::guard_command(r, argv),
+        )
+        .expect("default verify_in_scratch returns isolated failure");
+        assert!(
+            !refused_default.outcomes[0].ok,
+            "omitting verify_in_scratch must default to true and fail closed without CI steps: {:?}",
+            refused_default.outcomes[0]
+        );
+        assert_eq!(refused_default.before_oid, refused_default.after_oid);
+
+        // Dry run with remove_worktrees = true must not advance refs or delete branches.
+        let dry_res = worktree_merge_batch_guarded(
+            &workbench,
+            repo.to_str().unwrap(),
+            Some("main"),
+            &[
+                WorktreeMergeBatchLane {
+                    worktree_path: None,
+                    branch: "lane/a".to_string(),
+                    source_oid: Some(oid_a.clone()),
+                    squash: Some(true),
+                    commit_message: None,
+                    hot_files: None,
+                    verify_in_scratch: Some(false),
+                },
+                WorktreeMergeBatchLane {
+                    worktree_path: None,
+                    branch: "lane/conflict".to_string(),
+                    source_oid: Some(oid_conflict.clone()),
+                    squash: Some(true),
+                    commit_message: None,
+                    hot_files: None,
+                    verify_in_scratch: Some(false),
+                },
+            ],
+            true,
+            true,
+            &|r, argv| crate::harness::guard_command(r, argv),
+        )
+        .expect("dry run batch");
+        assert!(dry_res.dry_run);
+        assert_eq!(dry_res.before_oid, dry_res.after_oid);
+        assert!(dry_res.outcomes[0].ok);
+        assert!(dry_res.outcomes[0].dry_run);
+        assert!(!dry_res.outcomes[0].branch_deleted);
+        assert!(!dry_res.outcomes[1].ok);
+        assert_eq!(dry_res.outcomes[1].error_code.as_deref(), Some("conflict"));
+        assert!(
+            crate::engine::git_cli::git_text(repo, &["rev-parse", "--verify", "refs/heads/lane/a"])
+                .is_ok(),
+            "dry run must keep branch lane/a"
+        );
+
         let res = worktree_merge_batch_guarded(
             &workbench,
             repo.to_str().unwrap(),
@@ -1983,7 +2074,7 @@ mod tests {
                     squash: Some(true),
                     commit_message: None,
                     hot_files: None,
-                    verify_in_scratch: None,
+                    verify_in_scratch: Some(false),
                 },
                 WorktreeMergeBatchLane {
                     worktree_path: None,
@@ -1992,7 +2083,7 @@ mod tests {
                     squash: Some(true),
                     commit_message: None,
                     hot_files: None,
-                    verify_in_scratch: None,
+                    verify_in_scratch: Some(false),
                 },
                 WorktreeMergeBatchLane {
                     worktree_path: None,
@@ -2001,14 +2092,16 @@ mod tests {
                     squash: Some(true),
                     commit_message: None,
                     hot_files: None,
-                    verify_in_scratch: None,
+                    verify_in_scratch: Some(false),
                 },
             ],
+            false,
             false,
             &|r, argv| crate::harness::guard_command(r, argv),
         )
         .expect("worktree_merge_batch_guarded");
 
+        assert!(!res.dry_run);
         assert_eq!(res.target_branch, "main");
         assert_eq!(res.outcomes.len(), 3);
         assert!(
@@ -2016,6 +2109,7 @@ mod tests {
             "lane a should land: {:?}",
             res.outcomes[0]
         );
+        assert!(res.outcomes[0].would_refuse.is_some());
         assert!(!res.outcomes[1].ok);
         assert_eq!(res.outcomes[1].error_code.as_deref(), Some("conflict"));
         assert!(res.outcomes[1]
@@ -2075,7 +2169,7 @@ mod tests {
             squash: Some(true),
             commit_message: None,
             hot_files: None,
-            verify_in_scratch: None,
+            verify_in_scratch: Some(false),
         };
 
         // First land succeeds without removing the branch.
@@ -2084,6 +2178,7 @@ mod tests {
             repo.to_str().unwrap(),
             Some("main"),
             std::slice::from_ref(&lane),
+            false,
             false,
             &|r, argv| crate::harness::guard_command(r, argv),
         )
@@ -2108,6 +2203,7 @@ mod tests {
             Some("main"),
             std::slice::from_ref(&lane),
             true,
+            false,
             &|r, argv| crate::harness::guard_command(r, argv),
         )
         .expect("retry returns isolated outcome");

@@ -2256,7 +2256,7 @@ tool_args! {
             512,
         ),
         verify_in_scratch: Option<bool> = Spec::flag(
-            "Check the candidate out in a pooled scratch worktree and run the repository's CI steps against it before advancing target_branch. A failing check, or one with no steps to run, refuses the landing; a passing one records it as verified and advances refs/gitpulse/green. The check can take as long as the repository's gate (default false)",
+            "Check the candidate out in a pooled scratch worktree and run the repository's CI steps against it before advancing target_branch. A failing check, or one with no steps to run, refuses the landing; a passing one records it as verified and advances refs/gitpulse/green. The check can take as long as the repository's gate (default true)",
         ),
     }
 }
@@ -2277,6 +2277,9 @@ tool_args! {
         },
         remove_worktrees: Option<bool> = Spec::flag(
             "Remove clean lane worktrees and delete their branches after landing (default false; respects lockedBranch/archive/ and creates backup refs)",
+        ),
+        dry_run: Option<bool> = Spec::flag(
+            "Preview the batch merge in an object quarantine without advancing target_branch, mutating the main object database, or removing worktrees (default false)",
         ),
     }
 }
@@ -4841,13 +4844,14 @@ fn build_tools() -> Vec<Value> {
         destructive_tool(
             "waylode_worktree_merge_batch",
             "FIFO batched ODB merge landing across parallel worktree lanes",
-            "Coalesce and land 1..=32 parallel worktree branches into target_branch in FIFO order through the ODB batched land_queue (with AlreadyLanded/revert detection, optional verify_in_scratch, hot_files FIFO tickets, lockedBranch/archive/ protection, and backup refs before optional worktree/branch removal; remove_worktrees defaults to false)",
+            "Coalesce and land 1..=32 parallel worktree branches into target_branch in FIFO order through the ODB batched land_queue (with dry_run zero-mutation preview, verify_in_scratch enabled by default, AlreadyLanded/revert detection, hot_files FIFO tickets, lockedBranch/archive/ protection, and backup refs before optional worktree/branch removal; remove_worktrees defaults to false)",
             WorktreeMergeBatchArgs::properties(),
             &WorktreeMergeBatchArgs::required(),
             json!({
                 "type": "object",
                 "properties": {
                     "ok": { "type": "boolean" },
+                    "dry_run": { "type": "boolean" },
                     "target_branch": { "type": "string" },
                     "before_oid": { "type": ["string", "null"] },
                     "after_oid": { "type": ["string", "null"] },
@@ -4860,10 +4864,13 @@ fn build_tools() -> Vec<Value> {
                             "properties": {
                                 "branch": { "type": "string" },
                                 "status": { "type": "string" },
+                                "dry_run": { "type": "boolean" },
                                 "source_oid": { "type": ["string", "null"] },
                                 "landed_oid": { "type": ["string", "null"] },
+                                "batch_tip": { "type": ["string", "null"] },
                                 "already_landed": { "type": "boolean" },
                                 "reverted_by": { "type": ["string", "null"] },
+                                "would_refuse": { "type": ["string", "null"] },
                                 "worktree_removed": { "type": "boolean" },
                                 "branch_deleted": { "type": "boolean" },
                                 "backup_ref": { "type": ["string", "null"] },
@@ -7904,6 +7911,7 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
     let remove_worktrees = a.remove_worktrees.unwrap_or(false);
+    let dry_run = a.dry_run.unwrap_or(false);
 
     let mut outcomes: Vec<Option<Value>> = vec![None; a.lanes.len()];
     let mut queued_indices: Vec<usize> = Vec::new();
@@ -8002,7 +8010,8 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
         req.squash = squash;
         req.commit_message = lane.commit_message.clone();
         req.hot_files = lane.hot_files.clone().unwrap_or_default();
-        req.verify_in_scratch = lane.verify_in_scratch.unwrap_or(false);
+        req.verify_in_scratch = lane.verify_in_scratch.unwrap_or(true);
+        req.dry_run = dry_run;
         queued_indices.push(idx);
         requests.push(req);
     }
@@ -8038,7 +8047,7 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                     let mut backup_ref: Option<String> = None;
                     let mut note: Option<String> = None;
 
-                    if remove_worktrees {
+                    if remove_worktrees && !dry_run {
                         let mut safe_to_delete_branch = true;
                         if let Some(wt_path) = lane
                             .worktree_path
@@ -8139,10 +8148,13 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                     json!({
                         "branch": branch,
                         "status": if landed.already_landed { "already_landed" } else { "landed" },
+                        "dry_run": landed.dry_run,
                         "source_oid": landed.source_oid,
                         "landed_oid": landed.landed_oid,
+                        "batch_tip": landed.batch_tip,
                         "already_landed": landed.already_landed,
                         "reverted_by": Value::Null,
+                        "would_refuse": landed.would_refuse,
                         "worktree_removed": worktree_removed,
                         "branch_deleted": branch_deleted,
                         "backup_ref": backup_ref,
@@ -8216,6 +8228,7 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
 
     Ok(json!({
         "ok": failed_count == 0,
+        "dry_run": dry_run,
         "target_branch": target,
         "before_oid": before_oid,
         "after_oid": after_oid,

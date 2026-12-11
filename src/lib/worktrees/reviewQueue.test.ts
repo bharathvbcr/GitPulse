@@ -51,7 +51,6 @@ describe("worktree reviewQueue and batch land helpers", () => {
     const lanes = buildBatchMergeLanes(
       [...list, wt({ path: "/repo/.gitpulse/worktrees/e", name: "e", branch: "gitpulse/task-e", head: "deadbeef", dirty_files: 0 })],
       new Set(["/repo/.gitpulse/worktrees/b", "/repo/.gitpulse/worktrees/e"]),
-      { verifyInScratch: true },
     );
     expect(lanes).toEqual([
       {
@@ -73,5 +72,12 @@ describe("worktree reviewQueue and batch land helpers", () => {
         verify_in_scratch: true,
       },
     ]);
+
+    const optOut = buildBatchMergeLanes(
+      list,
+      new Set(["/repo/.gitpulse/worktrees/b"]),
+      { verifyInScratch: false },
+    );
+    expect(optOut[0]?.verify_in_scratch).toBe(false);
   });
 });

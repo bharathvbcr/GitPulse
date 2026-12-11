@@ -3871,6 +3871,10 @@
   "waylode_worktree_merge_batch": {
     "additionalProperties": false,
     "properties": {
+      "dry_run": {
+        "description": "Preview the batch merge in an object quarantine without advancing target_branch, mutating the main object database, or removing worktrees (default false)",
+        "type": "boolean"
+      },
       "lanes": {
         "description": "Ordered lanes to coalesce and land through the batched ODB landing queue (1 to 32 lanes)",
         "items": {
@@ -3908,7 +3912,7 @@
               "type": "boolean"
             },
             "verify_in_scratch": {
-              "description": "Check the candidate out in a pooled scratch worktree and run the repository's CI steps against it before advancing target_branch. A failing check, or one with no steps to run, refuses the landing; a passing one records it as verified and advances refs/gitpulse/green. The check can take as long as the repository's gate (default false)",
+              "description": "Check the candidate out in a pooled scratch worktree and run the repository's CI steps against it before advancing target_branch. A failing check, or one with no steps to run, refuses the landing; a passing one records it as verified and advances refs/gitpulse/green. The check can take as long as the repository's gate (default true)",
               "type": "boolean"
             },
             "worktree_path": {

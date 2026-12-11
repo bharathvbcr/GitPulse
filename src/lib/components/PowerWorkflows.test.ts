@@ -157,8 +157,11 @@ describe("Source wiring contracts for DiffViewer, FileViewer, WorktreesPanel, Co
     expect(source).toContain("stepReviewQueue");
     expect(source).toContain('data-testid="worktree-queue-prev"');
     expect(source).toContain('data-testid="worktree-queue-next"');
+    expect(source).toContain('data-testid="worktrees-dry-run-btn"');
+    expect(source).toContain('data-testid="worktrees-dry-run-banner"');
     expect(source).toContain('data-testid="worktrees-land-queue-btn"');
     expect(source).toContain('"cmd_worktree_merge_batch"');
+    expect(source).toContain("dryRun: true");
     expect(source).toContain("let batchVerifyInScratch = $state(true);");
     expect(source).toContain('label="Verify in scratch"');
     expect(source).toContain("{ verifyInScratch: batchVerifyInScratch }");
