@@ -219,10 +219,15 @@
       });
     }
   });
+  // eslint-disable-next-line svelte/prefer-writable-derived -- re-reads external preference on open and syncs store updates
+  let themePreference = $state<ThemePreference>(themeStore.preference());
   const storedThemePreference = themeStore.preferenceState;
-  let themePreference = $derived<ThemePreference>(
-    isOpen ? themeStore.preference() : $storedThemePreference,
-  );
+  $effect(() => {
+    if (isOpen) themePreference = themeStore.preference();
+  });
+  $effect(() => {
+    themePreference = $storedThemePreference;
+  });
   // Only the very first open shows "Checking…"; later opens keep the last known
   // state while the read-back runs, so the toggle does not blink disabled.
   let launchAtLogin = $state<LaunchAtLogin>({ state: "loading" });

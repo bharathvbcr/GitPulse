@@ -157,13 +157,13 @@
     {#if running && progress}
       <!-- While a sweep runs, the button becomes its own pill: a progress ring,
            the count and Stop. -->
+      <!-- prettier-ignore -->
       <div
         class="gp-chip shrink-0 gap-1.5 pr-1"
         data-tone="accent"
         role="group"
         aria-label={runLabel}
-        in:markEnter
-        out:markExit
+        in:markEnter out:markExit
       >
         <svg
           viewBox="0 0 14 14"
@@ -228,9 +228,8 @@
       </button>
     {/if}
 
-    <span class="sr-only" role="status" aria-live="polite" aria-atomic="true">
-      {sweepLine ?? ""}
-    </span>
+    <!-- prettier-ignore -->
+    <span class="sr-only" role="status" aria-live="polite" aria-atomic="true">{sweepLine ?? ""}</span>
 
     <button
       type="button"

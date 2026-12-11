@@ -165,9 +165,9 @@
 
   <div class="mavi-approval-body">
     {#if bypass && tool.name !== "AskUserQuestion"}
+      <!-- prettier-ignore -->
       <p class="text-meta text-textMuted mb-2" data-bypass-note>
-        This thread is in Bypass, and Claude Code still asked: some of its own safety checks stay on
-        in Bypass. Read it before you allow it.
+        This thread is in Bypass, and Claude Code still asked: some of its own safety checks stay on in Bypass. Read it before you allow it.
       </p>
     {/if}
     {#if tool.approval?.hiddenBytes !== undefined}

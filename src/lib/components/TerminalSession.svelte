@@ -1234,23 +1234,13 @@
       if (resolved.kind === "file") {
         if (
           !jumpToCodeView &&
+          // prettier-ignore
           (resolved.repoPath
-            ? onOpenFileSplit?.(
-                resolved.path,
-                resolved.line,
-                resolved.column,
-                resolved.fallbackPath,
-                {
-                  checkout: resolved.repoPath,
-                  folderMode: false,
-                },
-              )
-            : onOpenFileSplit?.(
-                resolved.path,
-                resolved.line,
-                resolved.column,
-                resolved.fallbackPath,
-              ))
+            ? onOpenFileSplit?.(resolved.path, resolved.line, resolved.column, resolved.fallbackPath, {
+                checkout: resolved.repoPath,
+                folderMode: false,
+              })
+            : onOpenFileSplit?.(resolved.path, resolved.line, resolved.column, resolved.fallbackPath))
         ) {
           return;
         }
@@ -1720,8 +1710,8 @@
       // Only typing opens the echo window: a TUI with mouse tracking or focus
       // reporting sends xterm replies continuously, which must not keep it open.
       if (!isTerminalReplyOnly(data)) lastKeystrokeAt = performance.now();
-      if (nativeSessionId && sessionActivity.input(nativeSessionId, data))
-        reportAttentionAnswered(nativeSessionId);
+      // prettier-ignore
+      if (nativeSessionId && sessionActivity.input(nativeSessionId, data)) reportAttentionAnswered(nativeSessionId);
       lifecycle?.write(data);
       onPtyInput?.(data, false);
     });
@@ -2305,12 +2295,9 @@
           // session id, assigned by the backend.
           if ((launcher === "claude" || launcher === "agy") && !taskRunId) {
             const provider = launcher === "agy" ? "agy" : "claude";
+            // prettier-ignore
             const decided = conversationForStart(hostedClaude, {
-              // prettier-ignore
-
-              attach: attachTo,
-              resumeId,
-              args: cfg.args,
+              attach: attachTo, resumeId, args: cfg.args,
               fork,
               record: {
                 repoPath: workPath,
@@ -4022,10 +4009,8 @@
       // A restart or resume cleared the screen on purpose; the old tail is not
       // this session's output.
       const visual = scrollbackSnapshots.take(id);
-      if (!exited) {
-        forgetEndedTail(id);
-        return;
-      }
+      // prettier-ignore
+      if (!exited) { forgetEndedTail(id); return; }
       if (retainedOutput().trim()) return;
       if (visual) {
         current.write(visual);
@@ -4063,11 +4048,9 @@
    */
   $effect(() => {
     // A session with no box has nothing to redraw; the atlas call full-refreshes.
+    // prettier-ignore
     const stop = watchDevicePixelRatio(() =>
-      fits.settle(() => {
-        if (hasRenderedBox(container)) term?.clearTextureAtlas();
-        cellSizeWatch();
-      }, "dpr"),
+      fits.settle(() => { if (hasRenderedBox(container)) term?.clearTextureAtlas(); cellSizeWatch(); }, "dpr"),
     );
     return () => {
       stop();
@@ -4077,7 +4060,8 @@
 
   /** Theme flips re-resolve the palette from CSS variables. */
   $effect(() => {
-    Array.of<unknown>($themeStore);
+    // eslint-disable-next-line @typescript-eslint/no-unused-expressions -- Svelte 5 reactive dependency read
+    $themeStore;
     applyTheme();
   });
 
@@ -4457,10 +4441,10 @@
       {#if findOpen}
         <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
         <!-- Justified: Enter/Escape bubble from the input and search buttons, retaining their ordinary focus order. -->
+        <!-- prettier-ignore -->
         <div
           class="gp-card flex items-center gap-1.5 px-3 h-9 bg-surface shadow-lg w-full max-w-md"
-          role="search"
-          aria-label="Find in terminal"
+          role="search" aria-label="Find in terminal"
           onkeydown={handleFindKey}
         >
           <Search size={13} class="text-textMuted shrink-0" />
@@ -4644,14 +4628,8 @@
         <span aria-hidden="true" class="text-textMuted text-meta">{startingLabel}</span>
       {:else if error}
         <AlertCircle size={13} class="text-danger shrink-0" />
-        <span
-          role="alert"
-          class="text-danger flex-1 min-w-0 break-words whitespace-pre-wrap max-h-24 overflow-y-auto text-meta"
-        >
-          {trustNeeded
-            ? "This repository is not trusted for terminals and agents. Git and Waylode's read tools work here; starting a session in it needs your approval."
-            : error}
-        </span>
+        <!-- prettier-ignore -->
+        <span role="alert" class="text-danger flex-1 min-w-0 break-words whitespace-pre-wrap max-h-24 overflow-y-auto text-meta">{trustNeeded ? "This repository is not trusted for terminals and agents. Git and Waylode's read tools work here; starting a session in it needs your approval." : error}</span>
         {#if trustNeeded}
           <button
             type="button"
@@ -4865,6 +4843,7 @@
     aria-label="Terminal viewport actions"
     tabindex="-1"
   >
+    <!-- prettier-ignore -->
     {#if contextHtmlTarget}
       {@const htmlTarget = contextHtmlTarget}
       <div
@@ -4880,12 +4859,7 @@
         data-testid="terminal-ctx-html-preview"
         onclick={() => {
           const target = htmlTarget;
-          closeContextMenu(
-            () => {
-              void openContextHtml(target, "preview");
-            },
-            { focusTerminal: false },
-          );
+          closeContextMenu(() => { void openContextHtml(target, "preview"); }, { focusTerminal: false });
         }}
       >
         <Eye size={12} class="shrink-0 text-accent" />
@@ -4898,12 +4872,7 @@
         data-testid="terminal-ctx-html-split"
         onclick={() => {
           const target = htmlTarget;
-          closeContextMenu(
-            () => {
-              void openContextHtml(target, "split");
-            },
-            { focusTerminal: false },
-          );
+          closeContextMenu(() => { void openContextHtml(target, "split"); }, { focusTerminal: false });
         }}
       >
         <Columns size={12} class="shrink-0 text-accent" />
@@ -4916,12 +4885,7 @@
         data-testid="terminal-ctx-html-code"
         onclick={() => {
           const target = htmlTarget;
-          closeContextMenu(
-            () => {
-              void openContextHtml(target, "code");
-            },
-            { focusTerminal: false },
-          );
+          closeContextMenu(() => { void openContextHtml(target, "code"); }, { focusTerminal: false });
         }}
       >
         <FileCode size={12} class="shrink-0 text-textMuted" />
@@ -4943,12 +4907,7 @@
         data-testid="terminal-ctx-svg-preview"
         onclick={() => {
           const target = svgTarget;
-          closeContextMenu(
-            () => {
-              void openContextSvg(target, "preview");
-            },
-            { focusTerminal: false },
-          );
+          closeContextMenu(() => { void openContextSvg(target, "preview"); }, { focusTerminal: false });
         }}
       >
         <Eye size={12} class="shrink-0 text-accent" />
@@ -4961,12 +4920,7 @@
         data-testid="terminal-ctx-svg-split"
         onclick={() => {
           const target = svgTarget;
-          closeContextMenu(
-            () => {
-              void openContextSvg(target, "split");
-            },
-            { focusTerminal: false },
-          );
+          closeContextMenu(() => { void openContextSvg(target, "split"); }, { focusTerminal: false });
         }}
       >
         <Columns size={12} class="shrink-0 text-accent" />
@@ -4979,12 +4933,7 @@
         data-testid="terminal-ctx-svg-code"
         onclick={() => {
           const target = svgTarget;
-          closeContextMenu(
-            () => {
-              void openContextSvg(target, "code");
-            },
-            { focusTerminal: false },
-          );
+          closeContextMenu(() => { void openContextSvg(target, "code"); }, { focusTerminal: false });
         }}
       >
         <FileCode size={12} class="shrink-0 text-textMuted" />

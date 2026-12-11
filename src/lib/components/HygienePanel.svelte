@@ -169,16 +169,14 @@
       error = "This path requires manual ignore-rule review.";
       return;
     }
+    // prettier-ignore
     try {
       if (!(await copyText(rule + "\n"))) {
         error = "Clipboard is unavailable. Add this reviewed rule manually: " + rule;
         return;
       }
       notice = `Copied ${rule} — review it in the repository's .gitignore. Tracked files remain tracked.`;
-      // prettier-ignore
-    } catch (e) {
-      error = formatError(e);
-    }
+    } catch (e) { error = formatError(e); }
   }
 
   onMount(() => {

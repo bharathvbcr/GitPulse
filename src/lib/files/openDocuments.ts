@@ -344,7 +344,8 @@ export function editDocument(
       draft: {
         content,
         sourceContent: source,
-        base: existing ? existing.base : (doc.blob?.disk_base ?? null),
+        // prettier-ignore
+        base: existing ? existing.base : doc.blob?.disk_base ?? null,
       },
       refusal: existing ? doc.refusal : null,
     };

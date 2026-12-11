@@ -282,14 +282,8 @@
       target &&
       (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable);
 
-    if (
-      (e.key === "?" || ((e.metaKey || e.ctrlKey) && e.key === "/")) &&
-      !isInput &&
-      // prettier-ignore
-
-      !isOpen &&
-      !isModalOccupied()
-    ) {
+    // prettier-ignore
+    if ((e.key === "?" || ((e.metaKey || e.ctrlKey) && e.key === "/")) && !isInput && !isOpen && !isModalOccupied()) {
       e.preventDefault();
       isOpen = true;
     } else if (e.key === "Escape" && isOpen) {

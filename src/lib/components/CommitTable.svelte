@@ -689,8 +689,10 @@
     tooltipMergeTarget = null;
   }
 
+  /* eslint-disable @typescript-eslint/no-unused-expressions -- Svelte 5 reactive dependency reads */
   $effect(() => {
-    Array.of<unknown>(graphViewportWidth, graphContentWidth);
+    graphViewportWidth;
+    graphContentWidth;
     const viewport = graphViewport;
     if (!viewport) return;
     // `graphViewport` is $state holding a DOM node. Svelte 5 proxies that
@@ -705,8 +707,9 @@
 
   const selectedCommitId = $derived($repoStore.selectedCommitId);
   $effect(() => {
+    filteredRows;
+    /* eslint-enable @typescript-eslint/no-unused-expressions */
     Array.of<unknown>(
-      filteredRows,
       startIndex,
       endIndex,
       containerHeight,
@@ -823,7 +826,10 @@
   // throw away every cached graph tile on a dock resize or a surface switch.
   const graphAccent = $derived($interfaceStore.accent);
   $effect(() => {
-    Array.of<unknown>($themeStore, graphAccent);
+    // eslint-disable-next-line @typescript-eslint/no-unused-expressions -- Svelte 5 reactive dependency read
+    $themeStore;
+    // eslint-disable-next-line @typescript-eslint/no-unused-expressions -- Svelte 5 reactive dependency read
+    graphAccent;
     cachedTheme = null;
     gutterRect = null;
     rootRect = null;

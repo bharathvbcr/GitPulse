@@ -399,12 +399,9 @@
   let facet = $state<WorkFacet>("all");
   let query = $state("");
   let rowLimit = $state(100);
+  // prettier-ignore
   $effect(() => {
-    // prettier-ignore
-
-    void facet;
-    void query;
-    void $currentRepoPath;
+    void facet; void query; void $currentRepoPath;
     untrack(() => {
       rowLimit = 100;
     });
@@ -1060,15 +1057,8 @@
           Couldn't check overlapping files — {collisionError}. Absence of a list is not “no
           collisions”.
         </span>
-        <button
-          type="button"
-          class="gp-btn shrink-0"
-          data-size="sm"
-          disabled={loading}
-          onclick={() => $repoStore.currentPath && void refresh($repoStore.currentPath)}
-        >
-          Rescan
-        </button>
+        <!-- prettier-ignore -->
+        <button type="button" class="gp-btn shrink-0" data-size="sm" disabled={loading} onclick={() => $repoStore.currentPath && void refresh($repoStore.currentPath)}>Rescan</button>
       </div>
     {/if}
     {#if collisions && collisions.shared_worktrees.length > 0}
@@ -1169,15 +1159,8 @@
       <div class="gp-notice mb-3 w-full text-meta" data-tone="unknown">
         <AlertTriangle size={14} class="shrink-0 mt-px text-unknown" />
         <span>{degraded}</span>
-        <button
-          type="button"
-          class="gp-btn shrink-0"
-          data-size="sm"
-          disabled={loading}
-          onclick={() => $repoStore.currentPath && void refresh($repoStore.currentPath)}
-        >
-          Rescan
-        </button>
+        <!-- prettier-ignore -->
+        <button type="button" class="gp-btn shrink-0" data-size="sm" disabled={loading} onclick={() => $repoStore.currentPath && void refresh($repoStore.currentPath)}>Rescan</button>
       </div>
     {/if}
 
@@ -1605,9 +1588,8 @@
               <span class="min-w-0 flex-1">
                 Couldn't load Policy activity. {formatError(error)}
               </span>
-              <button type="button" class="gp-btn" onclick={() => activityAttempt++}>
-                Try again
-              </button>
+              <!-- prettier-ignore -->
+              <button type="button" class="gp-btn" onclick={() => activityAttempt++}>Try again</button>
             </p>
           {/await}
         {/key}

@@ -555,7 +555,9 @@
           class="min-w-0 flex-1 truncate font-medium text-textPrimary"
           data-testid="terminal-pill-session-title"
         >
-          <span class="sr-only">Switch to&nbsp;</span>{@render highlightedText(
+          <!-- prettier-ignore -->
+          <!-- eslint-disable-next-line svelte/no-useless-mustaches -- preserves trailing space for screen readers -->
+          <span class="sr-only">Switch to {" "}</span>{@render highlightedText(
             session.displayTitle ?? session.agentLabel,
           )}
         </span>

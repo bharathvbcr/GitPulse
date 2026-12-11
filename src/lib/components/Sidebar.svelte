@@ -837,14 +837,13 @@
                           class="h-full px-2 py-1.5 rounded-full flex items-center gap-1.5 hover:bg-surfaceHover group transition-colors"
                         >
                           <LanguageLogo filePath={f.path} size={13} class="shrink-0" />
+                          <!-- prettier-ignore -->
                           <button
                             type="button"
                             draggable="true"
                             ondragstart={(e) => startSidebarFileDrag(e, f.path)}
                             ondragend={endSidebarFileDrag}
-                            class="flex-1 min-w-0 truncate text-left font-mono text-meta {pathClass(
-                              f.is_conflicted,
-                            )}"
+                            class="flex-1 min-w-0 truncate text-left font-mono text-meta {pathClass(f.is_conflicted)}"
                             onclick={() => repoStore.selectFileDiff(f.path, true)}
                             title={f.path}
                           >
@@ -931,14 +930,13 @@
                           class="h-full px-2 py-1.5 rounded-full flex items-center gap-1.5 hover:bg-surfaceHover group transition-colors"
                         >
                           <LanguageLogo filePath={f.path} size={13} class="shrink-0" />
+                          <!-- prettier-ignore -->
                           <button
                             type="button"
                             draggable="true"
                             ondragstart={(e) => startSidebarFileDrag(e, f.path)}
                             ondragend={endSidebarFileDrag}
-                            class="flex-1 min-w-0 truncate text-left font-mono text-meta {pathClass(
-                              f.is_conflicted,
-                            )}"
+                            class="flex-1 min-w-0 truncate text-left font-mono text-meta {pathClass(f.is_conflicted)}"
                             onclick={() => repoStore.selectFileDiff(f.path, false)}
                             title={f.path}
                           >
@@ -1071,13 +1069,11 @@
       >
         <FolderTree size={15} />
       </button>
+      <!-- prettier-ignore -->
       <button
         type="button"
         onclick={() => void repoStore.previewUncommitted()}
-        class="text-micro font-mono font-semibold px-1 py-0 rounded-full min-w-[18px] text-center {dirtyCount >
-        0
-          ? 'bg-warn/15 text-warn border border-warn/35'
-          : 'border border-edge bg-surface text-textMuted'}"
+        class="text-micro font-mono font-semibold px-1 py-0 rounded-full min-w-[18px] text-center {dirtyCount > 0 ? 'bg-warn/15 text-warn border border-warn/35' : 'border border-edge bg-surface text-textMuted'}"
         title={`${dirtyCount} changed file${dirtyCount === 1 ? "" : "s"}`}
       >
         {dirtyCount}

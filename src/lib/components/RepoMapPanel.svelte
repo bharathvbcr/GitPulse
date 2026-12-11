@@ -1382,13 +1382,8 @@
             <p class="text-meta text-danger" role="alert" data-testid="docs-broken-error">
               Couldn't check links. {boundStrip(brokenError)}
             </p>
-            <button
-              type="button"
-              class="gp-btn text-meta px-2 py-0.5 mt-1"
-              onclick={() => void reloadDocs()}
-            >
-              Try again
-            </button>
+            <!-- prettier-ignore -->
+            <button type="button" class="gp-btn text-meta px-2 py-0.5 mt-1" onclick={() => void reloadDocs()}>Try again</button>
           {:else if brokenSection === "empty"}
             <p class="text-meta text-textMuted">None found in the indexed vault.</p>
           {:else}

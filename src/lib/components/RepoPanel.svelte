@@ -421,17 +421,8 @@
           <Cloud size={15} class="shrink-0 text-accent" />
           <h2 class="font-semibold text-textPrimary">Remotes</h2>
           <!-- prettier-ignore -->
-
-          <!-- prettier-ignore -->
-
           <span class="truncate text-meta {remotesError ? 'text-danger' : 'text-textMuted'}">
-            {remotesError
-              ? "Couldn't read remotes"
-              : remotesLoaded
-                ? describeRemotes(remotes)
-                : null}{#if !remotesError && !remotesLoaded}<div class="w-28">
-                <Skeleton variant="text" height="0.625rem" />
-              </div>{/if}
+            {remotesError ? "Couldn't read remotes" : remotesLoaded ? describeRemotes(remotes) : null}{#if !remotesError && !remotesLoaded}<div class="w-28"><Skeleton variant="text" height="0.625rem" /></div>{/if}
           </span>
         </div>
         <button
@@ -752,14 +743,9 @@
         <div class="flex items-center gap-2 min-w-0">
           <Package size={15} class="shrink-0 text-accent" />
           <h2 class="font-semibold text-textPrimary">Submodules</h2>
+          <!-- prettier-ignore -->
           <span class="truncate text-meta {submodulesError ? 'text-danger' : 'text-textMuted'}">
-            {submodulesError
-              ? "Couldn't read submodules"
-              : submodulesLoaded
-                ? describeSubmodules(submodules)
-                : null}{#if !submodulesError && !submodulesLoaded}<div class="w-28">
-                <Skeleton variant="text" height="0.625rem" />
-              </div>{/if}
+            {submodulesError ? "Couldn't read submodules" : submodulesLoaded ? describeSubmodules(submodules) : null}{#if !submodulesError && !submodulesLoaded}<div class="w-28"><Skeleton variant="text" height="0.625rem" /></div>{/if}
           </span>
         </div>
         <div class="flex items-center gap-1.5 shrink-0">

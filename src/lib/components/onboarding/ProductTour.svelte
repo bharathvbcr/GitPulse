@@ -862,9 +862,8 @@
             <!-- prettier-ignore -->
 
             <button type="button" class="gp-btn" onclick={onSettings}>Open Settings</button>
-            <button type="button" class="gp-btn" onclick={openPermissionsPanel}>
-              Open Privacy &amp; Permissions
-            </button>
+            <!-- prettier-ignore -->
+            <button type="button" class="gp-btn" onclick={openPermissionsPanel}>Open Privacy &amp; Permissions</button>
             {#if showAllowNotifications}
               <button
                 type="button"

@@ -192,13 +192,8 @@
 
 <!-- The part checkboxes choose what to apply; they are not the task's fields. TaskEditor marks
      its sheet dirty on any input or change reaching its form, and dirty disables Apply. -->
-<section
-  class="refine"
-  aria-label="Refine this task"
-  data-testid="task-refine"
-  oninput={(event) => event.stopPropagation()}
-  onchange={(event) => event.stopPropagation()}
->
+<!-- prettier-ignore -->
+<section class="refine" aria-label="Refine this task" data-testid="task-refine" oninput={(event) => event.stopPropagation()} onchange={(event) => event.stopPropagation()}>
   <div class="bar">
     <button
       type="button"

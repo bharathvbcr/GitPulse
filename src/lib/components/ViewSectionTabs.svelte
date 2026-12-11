@@ -164,9 +164,8 @@
         <!-- The active label always shows. The others show from 1100px (the
              view bar's container width, HEADER_SPEC section 4) and are icons
              below it, where the aria-label keeps their names. -->
-        <span class={isActive ? "" : "hidden @min-[1100px]:inline"} data-section-label>
-          {section.label}
-        </span>
+        <!-- prettier-ignore -->
+        <span class={isActive ? "" : "hidden @min-[1100px]:inline"} data-section-label>{section.label}</span>
         {#if flag}
           <!-- A <b>, not a <span>: the Mac liquid tabs make every span in a
                tab position:relative, which would pull the badge into the row. -->

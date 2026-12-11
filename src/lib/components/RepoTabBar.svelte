@@ -2073,13 +2073,8 @@
          divider rather than empty chrome. The hairline takes no pointer
          events, so the whole zone still drags. A bare drag-region attribute
          starts a drag only on a direct hit, so nothing clickable is affected. -->
-  <div
-    class="flex h-full min-w-6 flex-1 items-center self-stretch pl-2.5"
-    data-tauri-drag-region
-    data-drag-zone
-  >
-    <!-- prettier-ignore -->
-
+  <!-- prettier-ignore -->
+  <div class="flex h-full min-w-6 flex-1 items-center self-stretch pl-2.5" data-tauri-drag-region data-drag-zone>
     <div class="gp-separator pointer-events-none m-0! h-3.5! w-0.5! shrink-0 bg-textMuted/35!" aria-hidden="true" data-drag-zone-rule></div>
   </div>
 

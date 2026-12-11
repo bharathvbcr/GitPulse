@@ -70,18 +70,15 @@
   /** A saved value outside the presets stays selectable instead of silently reading as the first option. */
   const withCurrent = (choices: number[], current: number) =>
     choices.includes(current) ? choices : [...choices, current].sort((a, b) => a - b);
+  // prettier-ignore
   function setScope<K extends keyof ReclaimScopes>(key: K, value: ReclaimScopes[K]) {
     if (!draft) return;
-    // prettier-ignore
-    draft.scopes = { ...scopesOf(draft), [key]: value };
-    edited();
+    draft.scopes = { ...scopesOf(draft), [key]: value }; edited();
   }
+  // prettier-ignore
   function setBudget<K extends keyof CloneBudget>(key: K, value: CloneBudget[K]) {
     if (!draft) return;
-    // prettier-ignore
-
-    draft.clone_budget = { ...cloneBudgetOf(draft), [key]: value };
-    edited();
+    draft.clone_budget = { ...cloneBudgetOf(draft), [key]: value }; edited();
   }
   const paths = (text: string) =>
     text
@@ -472,6 +469,7 @@
               onchange={(next) => setScope("agent_scratch_builds", next)}
             />Remove agent scratch builds
           </label>
+          <!-- prettier-ignore -->
           <p class="text-textMuted">
             Deletes Cargo build folders that agents leave in the scratchpad of a finished session,
             in scratch directories inside a repository that git ignores, and Cargo targets directly
@@ -479,10 +477,8 @@
             with). A folder qualifies only when Cargo made it, no running Claude session has its id,
             no process uses it, and nothing in it changed within the period below. The scratchpad
             and every other file in it stay. Temp directories nobody can account for are listed and
-            never removed. A run applies these rules to what it finds then: folders that newly match
-            since your inspection are included, and folders inside an excluded folder are not.
-            Finished session scratchpads live in the system temp directory, so this scope is not
-            limited to the roots above. Its approval lapses 30 days after your last inspection; a
+            never removed. A run applies these rules to what it finds then: folders that newly match since your inspection are included, and folders inside an excluded folder are not.
+            Finished session scratchpads live in the system temp directory, so this scope is not limited to the roots above. Its approval lapses 30 days after your last inspection; a
             run after that skips it and says so.
           </p>
           <label>

@@ -138,8 +138,8 @@
   const openTabs = $derived($repoStore.openTabs);
   const awaited = $derived.by(() => {
     const pathOpts = { caseInsensitive: isCaseInsensitiveFs() };
-    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive local collection
     // prettier-ignore
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive local collection
     const next = new Set(awaitedTabIds($repoStore.openTabs, $taskTerminalRequests, { caseInsensitive: isCaseInsensitiveFs() }));
     for (const spawn of $pendingChildSpawns) {
       for (const tab of openTabs) {
@@ -284,13 +284,9 @@
       pendingSlideFrom = inFlightOffset();
       const active = document.activeElement;
       if (isOpen) {
+        // prettier-ignore
         returnFocusTo =
-          active instanceof HTMLElement &&
-          active !== document.body &&
-          // prettier-ignore
-
-          !host?.contains(active) &&
-          !active.closest(DOCK_TRIGGER)
+          active instanceof HTMLElement && active !== document.body && !host?.contains(active) && !active.closest(DOCK_TRIGGER)
             ? active
             : null;
         return;
@@ -481,15 +477,11 @@
    * window drag region, where the double-click zooms the window instead
    * (ui/panelDismiss.ts).
    */
+  // prettier-ignore
   $effect(() => {
     const column = host?.parentElement;
     if (!column || !open) return;
-    const scope = {
-      panel: "[data-terminal-dock]",
-      trigger: DOCK_TRIGGER,
-      column,
-      page: "[data-viewbar]",
-    };
+    const scope = { panel: "[data-terminal-dock]", trigger: DOCK_TRIGGER, column, page: "[data-viewbar]" };
     const onDoubleClick = (event: MouseEvent) => {
       if (isWindowDragDoubleClick(event.composedPath())) return;
       if (pageDoubleClickHidesPanel(event.target, scope)) onClose();

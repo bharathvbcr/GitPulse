@@ -160,10 +160,9 @@
             data-testid="host-relief-ending-row"
           >
             <div class="font-mono text-textPrimary break-all">{row.command}</div>
+            <!-- prettier-ignore -->
             <div class="text-textMuted">
-              {row.repo} · {row.agent} · asked to end
-              <span data-testid="host-relief-ending-since">{row.since}</span>. Not confirmed gone
-              yet.
+              {row.repo} · {row.agent} · asked to end <span data-testid="host-relief-ending-since">{row.since}</span>. Not confirmed gone yet.
             </div>
           </li>
         {/each}
@@ -255,10 +254,9 @@
         Resume all
       </button>
       {#if requested && unverified}
+        <!-- prettier-ignore -->
         <span class="text-warn" data-testid="host-relief-requested-stale">
-          Requested, but the memory protection status couldn't be verified. If the supervisor is not
-          running, nothing will act on this and a paused process stays paused until it is resumed by
-          hand (kill -CONT with its pid).
+          Requested, but the memory protection status couldn't be verified. If the supervisor is not running, nothing will act on this and a paused process stays paused until it is resumed by hand (kill -CONT with its pid).
         </span>
       {:else if requested}
         <span class="text-textMuted" data-testid="host-relief-requested">

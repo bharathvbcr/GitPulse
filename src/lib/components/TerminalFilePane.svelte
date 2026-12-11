@@ -253,14 +253,12 @@
     loadError = null;
     const useFolderMode = effectiveFolderMode;
     try {
-      const result = await // prettier-ignore
-      loadDocument(repoPath, target, { force, remount, folderMode: useFolderMode });
+      // prettier-ignore
+      const result = await loadDocument(repoPath, target, { force, remount, folderMode: useFolderMode });
       if (!guard.isLive() || result.status !== "failed") return;
       if (fallbackPath && fallbackPath !== target) {
-        const fallback = await loadDocument(repoPath, fallbackPath, {
-          force,
-          folderMode: useFolderMode,
-        });
+        // prettier-ignore
+        const fallback = await loadDocument(repoPath, fallbackPath, { force, folderMode: useFolderMode });
         if (!guard.isLive()) return;
         if (fallback.status === "loaded") {
           onResolvedPath?.(fallbackPath);
@@ -396,14 +394,8 @@
     inFolderMode: boolean,
   ) {
     lensInflight?.cancel();
-    if (
-      inFolderMode ||
-      !repo ||
-      !targetPath ||
-      mode !== "code" ||
-      typeof line !== "number" ||
-      line < 1
-    ) {
+    // prettier-ignore
+    if (inFolderMode || !repo || !targetPath || mode !== "code" || typeof line !== "number" || line < 1) {
       quickLensSymbol = null;
       quickLensCallers = [];
       quickLensTotalCallers = 0;

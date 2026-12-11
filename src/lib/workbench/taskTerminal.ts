@@ -643,11 +643,8 @@ export async function startPreparedAttempt(
     // `bypass`: a mode that turns off the agent's sandbox is chosen again,
     // with its acknowledgement, every time.
     const settings = options.remember;
-    deps.remember(
-      settings.permission === "bypass"
-        ? { ...settings, permission: defaultHandoff().permission }
-        : settings,
-    );
+    // prettier-ignore
+    deps.remember(settings.permission === "bypass" ? { ...settings, permission: defaultHandoff().permission } : settings);
   }
   const label = PROVIDER_LABELS[run.provider] ?? run.provider;
   if (run.kind === "managed") {

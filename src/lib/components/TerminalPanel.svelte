@@ -1439,14 +1439,8 @@
   let warming = $state<ReadonlySet<string>>(new Set());
   $effect(() => {
     // `warming` is read so the next tab is planned when the last one settles.
-    if (
-      stripRestorePending ||
-      deferredTabs.size === 0 ||
-      !visible ||
-      mode !== "shell" ||
-      warming.size > 0
-    )
-      return;
+    // prettier-ignore
+    if (stripRestorePending || deferredTabs.size === 0 || !visible || mode !== "shell" || warming.size > 0) return;
     const next = prewarm.plan({
       order: tabState.tabs.map((tab) => tab.id),
       activeId: tabState.activeId,
@@ -1491,14 +1485,8 @@
     const key = splitStorageKey(repoPath);
     const readyToHydrate = !isTauri() || $detachedAdoptionSettled || adoptionTimedOut;
     const ids = new Set(tabState.tabs.map((tab) => tab.id));
-    if (
-      !key ||
-      !readyToHydrate ||
-      stripRestorePending ||
-      hydratedSplitForRepo === key ||
-      ids.size === 0
-    )
-      return;
+    // prettier-ignore
+    if (!key || !readyToHydrate || stripRestorePending || hydratedSplitForRepo === key || ids.size === 0) return;
     hydratedSplitForRepo = key;
     untrack(() => {
       if (splitGroups.length > 0) return;
@@ -4391,13 +4379,8 @@
     // A Files tab, through the one owner every tab open uses: a file pane
     // already on screen is repointed rather than another opened, and a kept
     // pane keeps its file. The active pane stays where it was.
-    const err = // prettier-ignore
-      openFileTabFor(filePath, line, column, {
-        focus: true,
-        checkout,
-        keep,
-        activateRepointed: false,
-      });
+    // prettier-ignore
+    const err = openFileTabFor(filePath, line, column, { focus: true, checkout, keep, activateRepointed: false });
     if (err) sessionError = err;
   }
 
@@ -6248,21 +6231,7 @@
                   : "Child session spawned by parent agent"}
               >
                 ↳
-              </span>{/if}{tabLabel(tab)}{#if gatePostureBadge(tab.launcher)}{@const gate =
-                gatePostureBadge(tab.launcher)}{#if gate}<span
-                  class="text-warn"
-                  data-testid="terminal-tab-no-gate"
-                  title={gate.title}
-                >
-                  · {gate.label}
-                </span>{/if}{/if}{#if isolationReducedBadge(tabIsolation[tab.id])}{@const reduced =
-                isolationReducedBadge(tabIsolation[tab.id])}{#if reduced}<span
-                  class="text-warn"
-                  data-testid="terminal-tab-isolation-reduced"
-                  title={reduced.title}
-                >
-                  · {reduced.label}
-                </span>{/if}{/if}{#if tabStatuses[tab.id] === "exited"}<span class="text-textMuted">
+              </span>{/if}{tabLabel(tab)}<!-- prettier-ignore -->{#if gatePostureBadge(tab.launcher)}{@const gate = gatePostureBadge(tab.launcher)}{#if gate}<span class="text-warn" data-testid="terminal-tab-no-gate" title={gate.title}> · {gate.label}</span>{/if}{/if}<!-- prettier-ignore -->{#if isolationReducedBadge(tabIsolation[tab.id])}{@const reduced = isolationReducedBadge(tabIsolation[tab.id])}{#if reduced}<span class="text-warn" data-testid="terminal-tab-isolation-reduced" title={reduced.title}> · {reduced.label}</span>{/if}{/if}{#if tabStatuses[tab.id] === "exited"}<span class="text-textMuted">
                 · Ended
               </span>{:else if tabStatuses[tab.id] === "error"}<span class="text-danger">
                 · Error
@@ -9249,15 +9218,9 @@
                         folderMode: tab.folderMode,
                       }))}
                     onOpenInCodeView={// prettier-ignore
-tab.folderMode || (tab.checkout && repoPath && !sameRepo(tab.checkout, repoPath, pathOpts))
+                    tab.folderMode || (tab.checkout && repoPath && !sameRepo(tab.checkout, repoPath, pathOpts))
                       ? onOpenExternalInCodeView
-                        ? (fp, line) =>
-                            void onOpenExternalInCodeView(
-                              tab.checkout ?? repoPath ?? "",
-                              fp,
-                              line,
-                              Boolean(tab.folderMode),
-                            )
+                        ? (fp, line) => void onOpenExternalInCodeView(tab.checkout ?? repoPath ?? "", fp, line, Boolean(tab.folderMode))
                         : undefined
                       : onOpenInCodeView}
                     onOpenExplorerPage={onOpenExplorerPage}

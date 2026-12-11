@@ -576,12 +576,11 @@
     // cancels the quit and says why: a quit that skipped its questions could end
     // a running agent unasked.
     let quitCode: Awaited<ReturnType<typeof loadQuitCode>>;
+    // prettier-ignore
     try {
       quitCode = await loadQuitCode();
     } catch (error) {
       diagnostics.error("desktop:quit-guard", error);
-      // prettier-ignore
-
       toastStore.error(`Couldn't check what quitting would end, so Waylode stays open. ${formatErrorRaw(error)}`);
       cancelNativeExitRequest();
       return;

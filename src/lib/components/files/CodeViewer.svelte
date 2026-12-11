@@ -725,13 +725,8 @@
     const sendChord = (e.metaKey || e.ctrlKey) && onSendSelectionToAgent;
     // ⌥ changes `key` on macOS, so the chord with it is matched by the physical key.
     // Ctrl+Alt is AltGr on some Windows layouts, where it types a character instead.
-    if (
-      sendChord &&
-      e.altKey &&
-      !e.shiftKey &&
-      e.code === "KeyL" &&
-      !e.getModifierState("AltGraph")
-    ) {
+    // prettier-ignore
+    if (sendChord && e.altKey && !e.shiftKey && e.code === "KeyL" && !e.getModifierState("AltGraph")) {
       e.preventDefault();
       e.stopPropagation();
       addSelectionToTray();

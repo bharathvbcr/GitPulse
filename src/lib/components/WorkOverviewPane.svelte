@@ -203,13 +203,8 @@
     {#if showEditor}
       <!-- One scroller for the pane. The editor keeps the full pane height it
            had as its own section, so resolving is unchanged; Overview follows. -->
-      <section
-        id={WORK_CONFLICTS_ID}
-        tabindex="-1"
-        use:probeDrafts
-        aria-label="Conflicts"
-        class="work-conflicts shrink-0 flex flex-col"
-      >
+      <!-- prettier-ignore -->
+      <section id={WORK_CONFLICTS_ID} tabindex="-1" use:probeDrafts aria-label="Conflicts" class="work-conflicts shrink-0 flex flex-col">
         <LazyView load={loadConflict} name="the conflict editor" />
       </section>
     {:else if blockedVerdict}

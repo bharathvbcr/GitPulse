@@ -702,11 +702,8 @@
         preferredSidePane = "explorer";
       }
       // Tabs restored from storage are open before any mutation announces them.
-      claimDocuments(
-        repo,
-        HOLDER,
-        tabState.tabs.map((tab) => tab.path),
-      );
+      // prettier-ignore
+      claimDocuments(repo, HOLDER, tabState.tabs.map((tab) => tab.path));
       // Leaving a read-only browse folder restores the repository's own active tab
       // so a browse-only file name does not try to load inside the Git repository.
       if (prevWasBrowse && !browsingNow) {
@@ -963,10 +960,8 @@
           {#each openTabs as tab (tab.path)}
             {@const isActive = tab.path === activeTabPath}
             {@const tabDirty = isTabDirty(tab.path)}
-            {@const tabKind = // prettier-ignore
-              isBrowseFolder
-                ? "clean"
-                : classifyFileChange($repoStore.statuses.find((s) => s.path === tab.path))}
+            <!-- prettier-ignore -->
+            {@const tabKind = isBrowseFolder ? "clean" : classifyFileChange($repoStore.statuses.find((s) => s.path === tab.path))}
             <div
               role="tab"
               data-editor-tab={tab.path}
