@@ -541,6 +541,7 @@
     --c-surface:var(--card-base);
     --c-surface-hover:var(--c-pop-soft);
     --c-on-accent:var(--c-pop-on-action);
+    --c-control-border:var(--c-pop-line);
     --gp-edge:var(--line);
     --brand-gradient:linear-gradient(rgb(var(--action)), rgb(var(--action)));
     --shadow-glow:0 1px 2px rgb(var(--c-pop-shadow) / .07);
