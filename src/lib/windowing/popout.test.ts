@@ -214,6 +214,16 @@ describe("popout window through Tauri's own WebviewWindow", () => {
     expect(createWebviewWindow).not.toHaveBeenCalled();
   });
 
+  it("deduplicates concurrent in-flight opens for the same label so rapid double-clicks do not race", async () => {
+    const [first, second] = await Promise.all([
+      openPopoutWindow("diff", "/work/app", { tauri: true, baseHref: "http://localhost:1420/" }),
+      openPopoutWindow("diff", "/work/app/", { tauri: true, baseHref: "http://localhost:1420/" }),
+    ]);
+    expect(first.opened).toBe(true);
+    expect(second).toEqual(first);
+    expect(tauriWindow.created).toHaveLength(1);
+  });
+
   it("reports the window as not opened, with Tauri's reason, when creation fails", async () => {
     tauriWindow.outcome = { kind: "error", error: new Error("a window with that label already exists") };
     const failed = await openPopoutWindow("terminal", "/work/app", { tauri: true, baseHref: "http://localhost/" });

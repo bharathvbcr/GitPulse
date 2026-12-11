@@ -285,7 +285,7 @@
     Trash2,
     WrapText,
   } from "@lucide/svelte";
-  import { openPopoutWindow } from "../windowing/popout";
+  import { openPopoutWithFeedback } from "../windowing/popout";
   import LazyMount from "./LazyMount.svelte";
   import FindField from "./FindField.svelte";
   import { pageSearchScope, registerPageSearch } from "../search/pageSearch.svelte";
@@ -403,10 +403,7 @@
   let { detached = false }: { detached?: boolean } = $props();
 
   async function handlePopout() {
-    const result = await openPopoutWindow("diff", $currentRepoPath);
-    if (!result.opened) {
-      toastStore.error(result.reason || "Couldn't open the detached diff window.");
-    }
+    await openPopoutWithFeedback("diff", $currentRepoPath, (message) => toastStore.error(message));
   }
 
   // Fixed row geometry keeps the virtualized window math trivial and lets a

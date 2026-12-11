@@ -20,6 +20,7 @@
     "core:window:allow-outer-position",
     "core:window:allow-available-monitors",
     "core:window:allow-create",
+    "core:window:allow-get-all-windows",
     "core:window:allow-set-focus",
     "core:window:allow-unminimize",
     "core:window:allow-show",

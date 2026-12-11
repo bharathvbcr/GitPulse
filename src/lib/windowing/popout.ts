@@ -107,6 +107,70 @@ export interface PopoutWindowDeps {
   baseHref?: string;
 }
 
+const inFlightTauriOpens = new Map<string, Promise<PopoutOpenResult>>();
+
+async function openTauriPopoutWindow(
+  kind: PopoutKind,
+  label: string,
+  url: string,
+  title: string,
+  deps: PopoutWindowDeps,
+): Promise<PopoutOpenResult> {
+  try {
+    const tauriApi = deps.createWebviewWindow
+      ? null
+      : await import("@tauri-apps/api/webviewWindow");
+
+    const existing = deps.getWebviewWindow
+      ? await deps.getWebviewWindow(label)
+      : tauriApi
+        ? await tauriApi.WebviewWindow.getByLabel(label)
+        : null;
+
+    if (existing) {
+      try {
+        await existing.unminimize?.();
+        await existing.show?.();
+        await existing.setFocus();
+        return { opened: true, mode: "tauri", label, url };
+      } catch {
+        // Handle may be stale if the detached window closed mid-click;
+        // fall through once to create a fresh WebviewWindow.
+      }
+    }
+
+    if (deps.createWebviewWindow) {
+      await deps.createWebviewWindow(label, {
+        url,
+        title,
+        width: kind === "diff" ? 1180 : 960,
+        height: kind === "diff" ? 820 : 620,
+      });
+    } else {
+      const { WebviewWindow } = tauriApi ?? (await import("@tauri-apps/api/webviewWindow"));
+      const win = new WebviewWindow(label, {
+        url,
+        title,
+        width: kind === "diff" ? 1180 : 960,
+        height: kind === "diff" ? 820 : 620,
+      });
+      await new Promise<void>((resolve, reject) => {
+        void win.once("tauri://created", () => resolve());
+        void win.once("tauri://error", (err) => reject(err));
+      });
+    }
+    return { opened: true, mode: "tauri", label, url };
+  } catch (err) {
+    return {
+      opened: false,
+      mode: "tauri",
+      label,
+      url,
+      reason: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
 export async function openPopoutWindow(
   kind: PopoutKind,
   repoPath: string | null,
@@ -118,59 +182,16 @@ export async function openPopoutWindow(
   const inTauri = deps.tauri ?? isTauri();
 
   if (inTauri) {
-    try {
-      const tauriApi = deps.createWebviewWindow
-        ? null
-        : await import("@tauri-apps/api/webviewWindow");
+    const pending = inFlightTauriOpens.get(label);
+    if (pending) return pending;
 
-      const existing = deps.getWebviewWindow
-        ? await deps.getWebviewWindow(label)
-        : tauriApi
-          ? await tauriApi.WebviewWindow.getByLabel(label)
-          : null;
-
-      if (existing) {
-        try {
-          await existing.unminimize?.();
-          await existing.show?.();
-          await existing.setFocus();
-          return { opened: true, mode: "tauri", label, url };
-        } catch {
-          // Handle may be stale if the detached window closed mid-click;
-          // fall through once to create a fresh WebviewWindow.
-        }
+    const promise = openTauriPopoutWindow(kind, label, url, title, deps).finally(() => {
+      if (inFlightTauriOpens.get(label) === promise) {
+        inFlightTauriOpens.delete(label);
       }
-
-      if (deps.createWebviewWindow) {
-        await deps.createWebviewWindow(label, {
-          url,
-          title,
-          width: kind === "diff" ? 1180 : 960,
-          height: kind === "diff" ? 820 : 620,
-        });
-      } else {
-        const { WebviewWindow } = tauriApi ?? (await import("@tauri-apps/api/webviewWindow"));
-        const win = new WebviewWindow(label, {
-          url,
-          title,
-          width: kind === "diff" ? 1180 : 960,
-          height: kind === "diff" ? 820 : 620,
-        });
-        await new Promise<void>((resolve, reject) => {
-          void win.once("tauri://created", () => resolve());
-          void win.once("tauri://error", (err) => reject(err));
-        });
-      }
-      return { opened: true, mode: "tauri", label, url };
-    } catch (err) {
-      return {
-        opened: false,
-        mode: "tauri",
-        label,
-        url,
-        reason: err instanceof Error ? err.message : String(err),
-      };
-    }
+    });
+    inFlightTauriOpens.set(label, promise);
+    return promise;
   }
 
   // Outside Tauri a popout opens only through an injected opener. There is no
@@ -210,4 +231,25 @@ export async function openPopoutWindow(
     url,
     reason: "Windowing is unavailable in this environment.",
   };
+}
+
+/**
+ * Opens or focuses a popout window and reports any failure through `onError`
+ * with the underlying reason or a clear fallback message.
+ */
+export async function openPopoutWithFeedback(
+  kind: PopoutKind,
+  repoPath: string | null,
+  onError: (message: string) => void,
+  deps: PopoutWindowDeps = {},
+): Promise<PopoutOpenResult> {
+  const result = await openPopoutWindow(kind, repoPath, deps);
+  if (!result.opened) {
+    const fallback =
+      kind === "diff"
+        ? "Couldn't open the detached diff window."
+        : "Couldn't open the detached terminal window.";
+    onError(result.reason || fallback);
+  }
+  return result;
 }

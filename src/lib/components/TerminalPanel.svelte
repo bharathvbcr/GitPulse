@@ -94,7 +94,7 @@
   import type { TerminalRunResult } from "../terminal/runResult";
   import { isImeComposition } from "../keyboard/imeGuard";
   import { copyText } from "../desktop/clipboard";
-  import { openPopoutWindow } from "../windowing/popout";
+  import { openPopoutWithFeedback } from "../windowing/popout";
   import { describeError } from "../ui/copy/describeFailure";
   import TerminalSession from "./TerminalSession.svelte";
   import BrowserSession from "./BrowserSession.svelte";
@@ -387,10 +387,7 @@
   } = $props();
 
   async function handlePopout() {
-    const result = await openPopoutWindow("terminal", repoPath);
-    if (!result.opened) {
-      toastStore.error(result.reason || "Couldn't open the detached terminal window.");
-    }
+    await openPopoutWithFeedback("terminal", repoPath, (message) => toastStore.error(message));
   }
 
   type ExecutionEntry = ConsoleExecutionEntry;
