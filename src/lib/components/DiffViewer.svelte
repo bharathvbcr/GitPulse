@@ -240,6 +240,7 @@
 
 <script lang="ts">
   import { onMount, tick, untrack } from "svelte";
+  import MarkdownBody from "./MarkdownBody.svelte";
   import type { FileBlob } from "../files/types";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { themeStore } from "../stores/themeStore";
@@ -3188,7 +3189,7 @@
             <div class="font-mono text-micro text-accent">
               {comment.filePath}:{comment.startLine}{comment.endLine > comment.startLine ? `-${comment.endLine}` : ""}
             </div>
-            <p class="mt-0.5 text-meta text-textPrimary whitespace-pre-wrap break-words">{comment.note}</p>
+            <MarkdownBody source={comment.note} density="dense" class="mt-0.5 text-meta text-textPrimary select-text" />
           </div>
           <button
             type="button"

@@ -2,8 +2,10 @@ import { describe, expect, it, vi, beforeEach } from "vitest";
 import { STRESS_TIMEOUT_MS, expectWithinBudget, fastestCpuOf, fastestOf } from "../__tests__/perfBudget";
 import {
   MAX_RENDER_BYTES,
+  STATELESS_RENDER_CACHE_LIMIT,
   EMPTY_RENDER,
   calculateDocumentStats,
+  clearMarkDevRenderCache,
   renderMarkDevMarkdown,
 } from "./markdevRender";
 
@@ -14,6 +16,7 @@ vi.mock("@tauri-apps/api/core", () => ({
 
 beforeEach(() => {
   invoke.mockReset();
+  clearMarkDevRenderCache();
 });
 
 describe("markdevRender helpers", () => {
@@ -70,6 +73,71 @@ describe("markdevRender IPC", () => {
     const rendered = await renderMarkDevMarkdown("");
     expect(rendered).toEqual({ html: "", headings: [], frontmatter: [], omittedBytes: 0 });
     expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("caches repeated stateless renders (location = null) without duplicate IPC", async () => {
+    const answer = { html: "<p>Cached</p>", headings: [], frontmatter: [], omittedBytes: 0 };
+    invoke.mockResolvedValueOnce(answer);
+    const first = await renderMarkDevMarkdown("Cached");
+    const second = await renderMarkDevMarkdown("Cached");
+    expect(first).toEqual(answer);
+    expect(second).toEqual(answer);
+    expect(invoke).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not cache location-bound renders", async () => {
+    const firstAnswer = { html: "<p>v1</p>", headings: [], frontmatter: [], omittedBytes: 0 };
+    const secondAnswer = { html: "<p>v2</p>", headings: [], frontmatter: [], omittedBytes: 0 };
+    invoke.mockResolvedValueOnce(firstAnswer).mockResolvedValueOnce(secondAnswer);
+    const loc = { repoPath: "/r", filePath: "README.md" };
+    expect(await renderMarkDevMarkdown("Same", loc)).toEqual(firstAnswer);
+    expect(await renderMarkDevMarkdown("Same", loc)).toEqual(secondAnswer);
+    expect(invoke).toHaveBeenCalledTimes(2);
+  });
+
+  it("evicts the least-recently-used stateless entry when exceeding the cache limit", async () => {
+    invoke.mockImplementation(async (_cmd, args: { text: string }) => ({
+      html: `<p>${args.text}</p>`,
+      headings: [],
+      frontmatter: [],
+      omittedBytes: 0,
+    }));
+
+    for (let i = 0; i < STATELESS_RENDER_CACHE_LIMIT; i += 1) {
+      await renderMarkDevMarkdown(`item-${i}`);
+    }
+    expect(invoke).toHaveBeenCalledTimes(STATELESS_RENDER_CACHE_LIMIT);
+
+    // Promote item-0 to most-recently-used so item-1 becomes the oldest.
+    await renderMarkDevMarkdown("item-0");
+    expect(invoke).toHaveBeenCalledTimes(STATELESS_RENDER_CACHE_LIMIT);
+
+    // Adding one more entry evicts item-1, not item-0.
+    await renderMarkDevMarkdown("item-overflow");
+    expect(invoke).toHaveBeenCalledTimes(STATELESS_RENDER_CACHE_LIMIT + 1);
+
+    await renderMarkDevMarkdown("item-0");
+    expect(invoke).toHaveBeenCalledTimes(STATELESS_RENDER_CACHE_LIMIT + 1);
+
+    await renderMarkDevMarkdown("item-1");
+    expect(invoke).toHaveBeenCalledTimes(STATELESS_RENDER_CACHE_LIMIT + 2);
+  });
+
+  it("does not cache failed stateless renders or oversized inputs", async () => {
+    invoke
+      .mockRejectedValueOnce(new Error("render error"))
+      .mockResolvedValueOnce({ html: "<p>ok</p>", headings: [], frontmatter: [], omittedBytes: 0 });
+
+    await expect(renderMarkDevMarkdown("retry-me")).rejects.toThrow("render error");
+    const retried = await renderMarkDevMarkdown("retry-me");
+    expect(retried.html).toBe("<p>ok</p>");
+    expect(invoke).toHaveBeenCalledTimes(2);
+
+    const oversized = "a".repeat(MAX_RENDER_BYTES + 1);
+    invoke.mockResolvedValue({ html: "<p>truncated</p>", headings: [], frontmatter: [], omittedBytes: 1 });
+    await renderMarkDevMarkdown(oversized);
+    await renderMarkDevMarkdown(oversized);
+    expect(invoke).toHaveBeenCalledTimes(4);
   });
 });
 

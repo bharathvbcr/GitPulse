@@ -222,6 +222,14 @@ mockIPC(async (cmd, args) => {
       rationale: "Written on this Mac by Apple Intelligence. No text left the device.",
     };
   }
+  if (cmd === "cmd_markdown_render") {
+    return {
+      html: `<p>${String(args?.text ?? "").replace(/[<>&]/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;" }[c]))}</p>`,
+      headings: [],
+      frontmatter: [],
+      omittedBytes: 0,
+    };
+  }
   if (cmd !== "cmd_workbench_request") { unknown.push(cmd); throw Error(`Unconfigured command: ${cmd}`); }
   const input = JSON.parse(args.input);
   ipcMethods.push(args.method);

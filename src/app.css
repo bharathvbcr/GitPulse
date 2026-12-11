@@ -3141,6 +3141,28 @@ html.light .gp-markdown {
 .gp-markdown.gp-markdown-compact :is(p, ul, ol, dl, blockquote, table, pre, .gp-md-code, .callout, hr) {
   margin-bottom: 0.5em;
 }
+/* Tight inline cards: review comments, agent inbox messages, task splits, and shared context. */
+.gp-markdown.gp-markdown-dense {
+  font-size: inherit;
+  line-height: 1.4;
+  color: inherit;
+  overflow-wrap: anywhere;
+}
+.gp-markdown.gp-markdown-dense :is(h1, h2, h3, h4, h5, h6) {
+  margin: 0.45em 0 0.2em;
+  font-size: inherit;
+  border: 0;
+  padding: 0;
+}
+.gp-markdown.gp-markdown-dense :is(p, ul, ol, dl, blockquote, table, pre, .gp-md-code, .callout, hr) {
+  margin-bottom: 0.3em;
+}
+.gp-markdown.gp-markdown-dense > :first-child {
+  margin-top: 0;
+}
+.gp-markdown.gp-markdown-dense > :last-child {
+  margin-bottom: 0;
+}
 .gp-md-notice {
   display: flex;
   align-items: flex-start;

@@ -63,22 +63,64 @@ export interface FrontmatterField {
  */
 export const MAX_RENDER_BYTES = 128 * 1024;
 
+/** Maximum number of stateless (`location === null`) renders held in memory. */
+export const STATELESS_RENDER_CACHE_LIMIT = 128;
+
+const statelessRenderCache = new Map<string, RenderedMarkdown>();
+
+function readStatelessCache(markdown: string): RenderedMarkdown | undefined {
+  const cached = statelessRenderCache.get(markdown);
+  if (cached === undefined) return undefined;
+  // Promote to most-recently-used.
+  statelessRenderCache.delete(markdown);
+  statelessRenderCache.set(markdown, cached);
+  return cached;
+}
+
+function writeStatelessCache(markdown: string, rendered: RenderedMarkdown): void {
+  if (markdown.length > MAX_RENDER_BYTES) return;
+  if (statelessRenderCache.has(markdown)) {
+    statelessRenderCache.delete(markdown);
+  }
+  statelessRenderCache.set(markdown, rendered);
+  while (statelessRenderCache.size > STATELESS_RENDER_CACHE_LIMIT) {
+    const oldestKey = statelessRenderCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    statelessRenderCache.delete(oldestKey);
+  }
+}
+
+/** Clears the in-memory stateless Markdown render cache (intended for tests). */
+export function clearMarkDevRenderCache(): void {
+  statelessRenderCache.clear();
+}
+
 /**
  * Renders markdown to sanitized HTML with MarkDev's renderer.
  *
  * With a `location` the note's relative pictures are read from inside the
- * repository and embedded; without one (a commit message) nothing is read.
+ * repository and embedded; without one (a commit message, PR body, or Mavi
+ * reply) nothing is read and the result is memoized in a bounded LRU cache so
+ * tab switches, collapsed thinking blocks, and message lists avoid duplicate IPC.
  */
 export async function renderMarkDevMarkdown(
   markdown: string,
   location: MarkdownLocation | null = null,
 ): Promise<RenderedMarkdown> {
   if (!markdown) return EMPTY_RENDER;
-  return invoke<RenderedMarkdown>("cmd_markdown_render", {
+  if (location === null) {
+    const cached = readStatelessCache(markdown);
+    if (cached !== undefined) return cached;
+  }
+  const rendered = await invoke<RenderedMarkdown>("cmd_markdown_render", {
     text: markdown,
     repoPath: location?.repoPath ?? null,
     filePath: location?.filePath ?? null,
   });
+  if (location === null) {
+    writeStatelessCache(markdown, rendered);
+  }
+  return rendered;
 }
 
 /** Calculates reading metrics and structural stats for a Markdown document. */
