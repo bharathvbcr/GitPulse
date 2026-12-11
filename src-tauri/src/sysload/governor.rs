@@ -1844,7 +1844,7 @@ fn in_process_governor(ask: fn(&Governor, Instant) -> bool) -> bool {
 /// Returns true when the app's in-process governor (backed by the sampler) is
 /// running in this process.
 pub(crate) fn in_process_running() -> bool {
-    APP_GOVERNOR.get().is_some()
+    app_governor().is_some()
 }
 
 /// A person's "Admit anyway": launches pass for [`OVERRIDE_WINDOW`]. Only the
