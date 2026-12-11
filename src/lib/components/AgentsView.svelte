@@ -18,6 +18,7 @@
    */
   import { get } from "svelte/store";
   import {
+    Activity,
     AlertCircle,
     Bell,
     Bot,
@@ -82,7 +83,11 @@
   import { displayName, sameRepo } from "../repos/paths";
   import { maviStore } from "../mavi/store.svelte";
   import { maviAgentRows, maviHeadline } from "../mavi/agentsRows";
+  import { showMaviThread } from "../mavi/navigate";
   import MaviAgentsTable from "./mavi/MaviAgentsTable.svelte";
+  import LiveAgentFollowView from "./LiveAgentFollowView.svelte";
+  import { projectLiveFollow } from "../agents/liveFollow";
+  import { liveFollowStore } from "../agents/liveFollowStore";
   import { createRegisteredRepositories, repositoryPaths, taskProbeFromBoard } from "../agents/tasks";
   import {
     AGENT_COLUMNS,
@@ -131,7 +136,7 @@
   const hidden = $derived(new Set($interfaceStore.agentsHiddenColumns));
   const compact = $derived($interfaceStore.agentsCompact);
   const filter = $derived(isAgentFilter($interfaceStore.agentsFilter) ? $interfaceStore.agentsFilter : "all");
-  let activeView = $state<"plane" | "inbox">("plane");
+  let activeView = $state<"plane" | "follow" | "inbox">("plane");
   let focusedInboxThreadKey = $state<string | null>(null);
   let inboxFocusSeq = $state(0);
   const activeRepoPath = $derived($agentsRepositoryScope || $repoStore.currentPath || "");
@@ -223,6 +228,37 @@
     }),
   );
   const maviRows = $derived(searchMaviRows(rawMaviRows, searchQuery));
+  const followPlaneRows = $derived(flattenAgentTree(scoped, new Set()).map((entry) => entry.row));
+  const followMaviEntries = $derived.by(() => {
+    const recordsByKey = new Map(maviStore.records.map((rec) => [rec.key, rec]));
+    return rawMaviRows.map((row) => {
+      const record = recordsByKey.get(row.key);
+      return {
+        row,
+        summary: record ? maviStore.summaryOf(record) : null,
+        timeline: maviStore.timelines[row.key] ?? null,
+      };
+    });
+  });
+  const sessionLastOutput = $derived.by(() => {
+    const out = new Map<string, number>();
+    for (const [id, act] of $sessionActivity) {
+      if (act.lastOutputAt && act.lastOutputAt > 0) out.set(id, act.lastOutputAt);
+    }
+    return out;
+  });
+  const liveFollowSnapshot = $derived(
+    projectLiveFollow({
+      planeRows: followPlaneRows,
+      maviEntries: followMaviEntries,
+      probes: $agentPlaneStore.probes,
+      touchedBySession: $liveFollowStore.bySession,
+      touchedByRepo: $liveFollowStore.byRepo,
+      previousDigests: $liveFollowStore.previousDigests,
+      sessionLastOutput,
+      paths: pathOpts,
+    }),
+  );
   const groupMode = $derived($interfaceStore.agentsGroupByRepo);
   const effectiveGrouped = $derived(
     filter !== "attention" &&
@@ -734,6 +770,7 @@
   $effect(() => {
     if (!showing) return;
     board.start();
+    const stopFollow = liveFollowStore.start();
     // The "x ago" clock stops while the window is hidden and catches up when
     // it returns, rather than waking the renderer every second behind it.
     const stopClock = createAdaptiveTimer(() => {
@@ -741,6 +778,7 @@
     }, 1000);
     return () => {
       stopClock();
+      stopFollow();
       board.stop();
     };
   });
@@ -792,6 +830,32 @@
         >
           <LayoutList size={12} />
           <span>Plane</span>
+        </button>
+        <button
+          type="button"
+          class="gp-seg-btn inline-flex items-center gap-1.5"
+          data-active={activeView === "follow"}
+          aria-pressed={activeView === "follow"}
+          onclick={() => (activeView = "follow")}
+          data-testid="agents-view-mode-follow"
+        >
+          <Activity size={12} />
+          <span>Follow</span>
+          {#if liveFollowSnapshot.summary.totalCollisions > 0}
+            <span
+              class="gp-chip"
+              data-kind="count"
+              data-size="inline"
+              data-tone={liveFollowSnapshot.summary.criticalCollisions > 0 ? "danger" : "warn"}
+              data-testid="agents-follow-collision-badge"
+            >
+              {liveFollowSnapshot.summary.totalCollisions}
+            </span>
+          {:else if liveFollowSnapshot.summary.activeAgents > 0}
+            <span class="gp-chip" data-kind="count" data-size="inline" data-tone="accent">
+              {liveFollowSnapshot.summary.activeAgents}
+            </span>
+          {/if}
         </button>
         <button
           type="button"
@@ -1043,6 +1107,18 @@
         onopenTask={openInboxTask}
       />
     </div>
+  {:else if activeView === "follow"}
+    <LiveAgentFollowView
+      snapshot={liveFollowSnapshot}
+      {now}
+      {macos}
+      {compact}
+      onShowTerminal={(row) => void showTerminal(row)}
+      onOpenTask={(row) => void openTask(row)}
+      onReviewChanges={(row) => void reviewChanges(row)}
+      onOpenCheckout={(row) => openCheckout(row)}
+      onOpenMavi={(row) => void showMaviThread(row.key)}
+    />
   {:else}
     {#if noteGroups.length > 0}
       <!-- One card, above the table so a hidden column never hides it. A

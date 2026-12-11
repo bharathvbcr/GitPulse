@@ -597,5 +597,16 @@ describe("AgentsView F11 attention UX and SSR rendering", () => {
     interfaceStore.setAgentsGroupByRepo("invalid" as never);
     expect(get(interfaceStore).agentsGroupByRepo).toBe("auto");
   });
+
+  it("exposes the Live Follow mode tab and wires LiveAgentFollowView with local-first actions", () => {
+    const html = render(AgentsView).body;
+    expect(html).toContain('data-testid="agents-view-mode-follow"');
+    expect(source).toContain("liveFollowStore.start()");
+    expect(source).toContain("projectLiveFollow(");
+    expect(source).toContain("<LiveAgentFollowView");
+    expect(source).toContain("onShowTerminal={(row) => void showTerminal(row)}");
+    expect(source).toContain("onReviewChanges={(row) => void reviewChanges(row)}");
+    expect(source).toContain("onOpenCheckout={(row) => openCheckout(row)}");
+  });
 });
 
