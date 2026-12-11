@@ -81,46 +81,49 @@ fn donor(sandbox: &Path) -> PathBuf {
 
 #[test]
 fn cow_checkout_runs_on_text_auto_eol_lf_and_leaves_converted_paths_to_git() {
-    let sandbox = tempfile::TempDir::new().unwrap();
-    let main = donor(sandbox.path());
-    let oracle = sandbox.path().join("oracle");
-    git_in(
-        &main,
-        &["worktree", "add", "-b", "oracle", oracle.to_str().unwrap()],
-    );
-    let lane = sandbox.path().join("lane");
-    add_worktree(
-        main.to_str().unwrap(),
-        lane.to_str().unwrap(),
-        Some("lane"),
-        None,
-        false,
-    )
-    .expect("add_worktree");
+    crate::engine::cow_clone::with_emulated_clone(|| {
+        let sandbox = tempfile::TempDir::new().unwrap();
+        let main = donor(sandbox.path());
+        let oracle = sandbox.path().join("oracle");
+        git_in(
+            &main,
+            &["worktree", "add", "-b", "oracle", oracle.to_str().unwrap()],
+        );
+        let lane = sandbox.path().join("lane");
+        add_worktree(
+            main.to_str().unwrap(),
+            lane.to_str().unwrap(),
+            Some("lane"),
+            None,
+            false,
+        )
+        .expect("add_worktree");
 
-    for rel in CLONEABLE.iter().chain(CHECKED_OUT) {
-        assert_eq!(
-            std::fs::read(lane.join(rel)).unwrap(),
-            std::fs::read(oracle.join(rel)).unwrap(),
-            "{rel} must be byte-identical to a plain `git worktree add`"
-        );
-    }
-    for rel in CLONEABLE {
-        assert_eq!(
-            mtime(&lane.join(rel)),
-            old_time(),
-            "{rel} was not cloned: its mtime was not preserved"
-        );
-    }
-    for rel in CHECKED_OUT {
-        assert_ne!(
-            mtime(&lane.join(rel)),
-            old_time(),
-            "{rel} was cloned from the donor but only git may write it"
-        );
-    }
-    let status = crate::engine::git_cli::git_captured(&lane, &["status", "--porcelain"]).unwrap();
-    assert!(status.stdout.is_empty(), "lane must be clean");
+        for rel in CLONEABLE.iter().chain(CHECKED_OUT) {
+            assert_eq!(
+                std::fs::read(lane.join(rel)).unwrap(),
+                std::fs::read(oracle.join(rel)).unwrap(),
+                "{rel} must be byte-identical to a plain `git worktree add`"
+            );
+        }
+        for rel in CLONEABLE {
+            assert_eq!(
+                mtime(&lane.join(rel)),
+                old_time(),
+                "{rel} was not cloned: its mtime was not preserved"
+            );
+        }
+        for rel in CHECKED_OUT {
+            assert_ne!(
+                mtime(&lane.join(rel)),
+                old_time(),
+                "{rel} was cloned from the donor but only git may write it"
+            );
+        }
+        let status =
+            crate::engine::git_cli::git_captured(&lane, &["status", "--porcelain"]).unwrap();
+        assert!(status.stdout.is_empty(), "lane must be clean");
+    });
 }
 
 #[test]
@@ -242,8 +245,11 @@ fn cow_lane_creation_cost() {
             unsafe { libc::sync() };
             let flushed = started.elapsed().as_secs_f64() * 1000.0;
             let after = load1();
+            #[cfg(target_os = "macos")]
             let (private, logical, files, unread) =
                 crate::storage::clone_size::private_tree_bytes(&lane);
+            #[cfg(not(target_os = "macos"))]
+            let (private, logical, files, unread) = (0u64, 0u64, 0usize, 0usize);
             let contaminated = before > QUIET_LOAD || after > QUIET_LOAD;
             println!(
                 "MEASURE arm={arm} run={run} wall_ms={wall:.0} flushed_ms={flushed:.0} private_bytes={private} logical_bytes={logical} files={files} unread={unread} load_before={before:.1} load_after={after:.1} contaminated={contaminated}"
@@ -391,7 +397,7 @@ fn cow_phase_timings() {
                             std::fs::create_dir_all(parent).unwrap();
                         }
                     }
-                    if try_apfs_clone_regular_file(&repo.join(rel), &dst) {
+                    if try_cow_clone_regular_file(&repo.join(rel), &dst) {
                         cloned.push((rel.clone(), oid.clone()));
                     }
                 }
@@ -528,36 +534,39 @@ fn a_clone_is_never_verified_against_a_file_that_stdin_paths_would_name_instead(
 
 #[test]
 fn paths_stdin_paths_cannot_name_exactly_are_checked_out_by_git_not_cloned() {
-    let sandbox = tempfile::TempDir::new().unwrap();
-    let main = repo_with_awkward_names(sandbox.path(), true);
-    for rel in ["x", "\"x\"", "y", "y\r"] {
-        set_mtime(&main.join(rel));
-    }
-    let _ = crate::engine::git_cli::git_captured(&main, &["update-index", "--refresh"]).unwrap();
-    let lane = sandbox.path().join("lane");
-    add_worktree(
-        main.to_str().unwrap(),
-        lane.to_str().unwrap(),
-        Some("lane"),
-        None,
-        false,
-    )
-    .expect("add_worktree");
+    crate::engine::cow_clone::with_emulated_clone(|| {
+        let sandbox = tempfile::TempDir::new().unwrap();
+        let main = repo_with_awkward_names(sandbox.path(), true);
+        for rel in ["x", "\"x\"", "y", "y\r"] {
+            set_mtime(&main.join(rel));
+        }
+        let _ =
+            crate::engine::git_cli::git_captured(&main, &["update-index", "--refresh"]).unwrap();
+        let lane = sandbox.path().join("lane");
+        add_worktree(
+            main.to_str().unwrap(),
+            lane.to_str().unwrap(),
+            Some("lane"),
+            None,
+            false,
+        )
+        .expect("add_worktree");
 
-    for rel in ["x", "y"] {
-        assert_eq!(mtime(&lane.join(rel)), old_time(), "{rel:?} is cloned");
-    }
-    for rel in ["\"x\"", "y\r"] {
-        assert_ne!(
-            mtime(&lane.join(rel)),
-            old_time(),
-            "{rel:?} cannot be named to `git hash-object --stdin-paths`, so it is not cloned"
-        );
-        assert_eq!(
-            std::fs::read(lane.join(rel)).unwrap(),
-            std::fs::read(main.join(rel)).unwrap()
-        );
-    }
+        for rel in ["x", "y"] {
+            assert_eq!(mtime(&lane.join(rel)), old_time(), "{rel:?} is cloned");
+        }
+        for rel in ["\"x\"", "y\r"] {
+            assert_ne!(
+                mtime(&lane.join(rel)),
+                old_time(),
+                "{rel:?} cannot be named to `git hash-object --stdin-paths`, so it is not cloned"
+            );
+            assert_eq!(
+                std::fs::read(lane.join(rel)).unwrap(),
+                std::fs::read(main.join(rel)).unwrap()
+            );
+        }
+    });
 }
 
 #[cfg(unix)]
@@ -688,32 +697,35 @@ fn when_git_cannot_say_whether_a_hook_runs_the_clone_path_is_not_taken() {
 #[cfg(unix)]
 #[test]
 fn a_hook_that_is_not_executable_does_not_stop_the_clone() {
-    let sandbox = tempfile::TempDir::new().unwrap();
-    let main = sandbox.path().join("main");
-    std::fs::create_dir_all(&main).unwrap();
-    git_in(&main, &["init", "-b", "main"]);
-    trust_repo(&main);
-    std::fs::write(main.join("a.txt"), "a\n").unwrap();
-    git_in(&main, &["add", "."]);
-    git_in(&main, &["commit", "-m", "initial"]);
-    set_mtime(&main.join("a.txt"));
-    std::fs::write(main.join(".git/hooks/post-checkout"), "#!/bin/sh\nexit 1\n").unwrap();
-    let _ = crate::engine::git_cli::git_captured(&main, &["update-index", "--refresh"]).unwrap();
+    crate::engine::cow_clone::with_emulated_clone(|| {
+        let sandbox = tempfile::TempDir::new().unwrap();
+        let main = sandbox.path().join("main");
+        std::fs::create_dir_all(&main).unwrap();
+        git_in(&main, &["init", "-b", "main"]);
+        trust_repo(&main);
+        std::fs::write(main.join("a.txt"), "a\n").unwrap();
+        git_in(&main, &["add", "."]);
+        git_in(&main, &["commit", "-m", "initial"]);
+        set_mtime(&main.join("a.txt"));
+        std::fs::write(main.join(".git/hooks/post-checkout"), "#!/bin/sh\nexit 1\n").unwrap();
+        let _ =
+            crate::engine::git_cli::git_captured(&main, &["update-index", "--refresh"]).unwrap();
 
-    let lane = sandbox.path().join("lane");
-    add_worktree(
-        main.to_str().unwrap(),
-        lane.to_str().unwrap(),
-        Some("lane"),
-        None,
-        false,
-    )
-    .expect("add_worktree");
-    assert_eq!(
-        mtime(&lane.join("a.txt")),
-        old_time(),
-        "git skips a non-executable hook, so the clone path is still right"
-    );
+        let lane = sandbox.path().join("lane");
+        add_worktree(
+            main.to_str().unwrap(),
+            lane.to_str().unwrap(),
+            Some("lane"),
+            None,
+            false,
+        )
+        .expect("add_worktree");
+        assert_eq!(
+            mtime(&lane.join("a.txt")),
+            old_time(),
+            "git skips a non-executable hook, so the clone path is still right"
+        );
+    });
 }
 
 #[test]
@@ -788,4 +800,109 @@ fn a_clone_whose_bytes_are_not_its_blob_is_reported() {
     assert!(clones_that_are_not_their_blob(&repo, &[])
         .unwrap()
         .is_empty());
+}
+
+#[test]
+fn cow_worktree_safely_falls_back_when_reflinks_unsupported() {
+    crate::engine::cow_clone::with_forced_byte_copy(|| {
+        let sandbox = tempfile::TempDir::new().unwrap();
+        let main = sandbox.path().join("main");
+        std::fs::create_dir_all(main.join("src")).unwrap();
+        git_in(&main, &["init", "-b", "main"]);
+        trust_repo(&main);
+        std::fs::write(main.join("src/lib.rs"), "pub fn ok() -> bool { true }\n").unwrap();
+        git_in(&main, &["add", "."]);
+        git_in(&main, &["commit", "-m", "initial"]);
+        set_mtime(&main.join("src/lib.rs"));
+        let _ =
+            crate::engine::git_cli::git_captured(&main, &["update-index", "--refresh"]).unwrap();
+
+        let lane = sandbox.path().join("fallback-lane");
+        add_worktree(
+            main.to_str().unwrap(),
+            lane.to_str().unwrap(),
+            Some("fallback-lane"),
+            None,
+            false,
+        )
+        .expect("add_worktree must fall back cleanly when reflinks are unsupported");
+
+        assert_eq!(
+            std::fs::read_to_string(lane.join("src/lib.rs")).unwrap(),
+            "pub fn ok() -> bool { true }\n"
+        );
+        assert_ne!(
+            mtime(&lane.join("src/lib.rs")),
+            old_time(),
+            "fallback must use plain git checkout rather than cloning"
+        );
+        let status =
+            crate::engine::git_cli::git_captured(&lane, &["status", "--porcelain"]).unwrap();
+        assert!(status.stdout.is_empty(), "fallback worktree must be clean");
+
+        // No probe file may remain in the parent directory after fallback.
+        for entry in std::fs::read_dir(sandbox.path()).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.starts_with(".gp-cow-probe-"),
+                "stale CoW probe file left behind: {name}"
+            );
+        }
+    });
+}
+
+#[test]
+fn concurrent_cow_worktrees_are_isolated_and_clean_up_independently() {
+    crate::engine::cow_clone::with_emulated_clone(|| {
+        let sandbox = tempfile::TempDir::new().unwrap();
+        let main = sandbox.path().join("main");
+        std::fs::create_dir_all(main.join("pkg")).unwrap();
+        git_in(&main, &["init", "-b", "main"]);
+        trust_repo(&main);
+        std::fs::write(main.join("pkg/mod.rs"), "pub const V: u32 = 1;\n").unwrap();
+        git_in(&main, &["add", "."]);
+        git_in(&main, &["commit", "-m", "initial"]);
+
+        let lane_a = sandbox.path().join("lane-a");
+        let lane_b = sandbox.path().join("lane-b");
+        add_worktree(
+            main.to_str().unwrap(),
+            lane_a.to_str().unwrap(),
+            Some("agent/lane-a"),
+            None,
+            false,
+        )
+        .expect("lane-a");
+        add_worktree(
+            main.to_str().unwrap(),
+            lane_b.to_str().unwrap(),
+            Some("agent/lane-b"),
+            None,
+            false,
+        )
+        .expect("lane-b");
+
+        // Mutating lane-a must never affect lane-b or main.
+        std::fs::write(lane_a.join("pkg/mod.rs"), "pub const V: u32 = 99;\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(lane_b.join("pkg/mod.rs")).unwrap(),
+            "pub const V: u32 = 1;\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(main.join("pkg/mod.rs")).unwrap(),
+            "pub const V: u32 = 1;\n"
+        );
+
+        // Removing lane-a leaves lane-b and main intact and clean.
+        remove_worktree(main.to_str().unwrap(), lane_a.to_str().unwrap(), true)
+            .expect("remove lane-a");
+        assert!(!lane_a.exists());
+        assert_eq!(
+            std::fs::read_to_string(lane_b.join("pkg/mod.rs")).unwrap(),
+            "pub const V: u32 = 1;\n"
+        );
+        let status_b =
+            crate::engine::git_cli::git_captured(&lane_b, &["status", "--porcelain"]).unwrap();
+        assert!(status_b.stdout.is_empty(), "lane-b must remain clean");
+    });
 }

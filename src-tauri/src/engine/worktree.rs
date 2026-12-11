@@ -3849,9 +3849,9 @@ pub fn add_worktree(
     let target_path = plain_path_text(target_path);
     let target_path = target_path.as_str();
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     if let Some(created_path) =
-        try_add_worktree_cow_macos(&repo, target_path, new_branch, start_point, detach)?
+        try_add_worktree_cow(&repo, target_path, new_branch, start_point, detach)?
     {
         propagate_claude_account_marker(&repo, Path::new(&created_path));
         return Ok(created_path);
@@ -3963,7 +3963,7 @@ fn propagate_claude_account_marker(source_repo: &Path, new_worktree: &Path) {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn parse_ls_files_stage0(raw: &[u8]) -> Vec<(String, String, String)> {
     let mut entries = Vec::new();
     for rec in raw.split(|&b| b == 0) {
@@ -3988,7 +3988,7 @@ fn parse_ls_files_stage0(raw: &[u8]) -> Vec<(String, String, String)> {
     entries
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn parse_porcelain_dirty_paths_z(raw: &[u8]) -> std::collections::HashSet<String> {
     let mut dirty = std::collections::HashSet::new();
     let fields: Vec<&[u8]> = raw.split(|&b| b == 0).collect();
@@ -4017,26 +4017,13 @@ fn parse_porcelain_dirty_paths_z(raw: &[u8]) -> std::collections::HashSet<String
     dirty
 }
 
-#[cfg(target_os = "macos")]
-fn try_apfs_clone_regular_file(src: &Path, dst: &Path) -> bool {
-    let (Some(src_s), Some(dst_s)) = (src.to_str(), dst.to_str()) else {
-        return false;
-    };
-    let (Ok(src_c), Ok(dst_c)) = (std::ffi::CString::new(src_s), std::ffi::CString::new(dst_s))
-    else {
-        return false;
-    };
-    // SAFETY: `src_c` and `dst_c` are valid NUL-terminated C strings.
-    if unsafe { libc::clonefile(src_c.as_ptr(), dst_c.as_ptr(), 0) } == 0 {
-        true
-    } else {
-        let _ = std::fs::remove_file(dst);
-        false
-    }
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn try_cow_clone_regular_file(src: &Path, dst: &Path) -> bool {
+    crate::engine::cow_clone::try_reflink_regular_file(src, dst)
 }
 
 /// The attributes that decide whether checkout writes the blob's bytes.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const CONVERSION_ATTRS: [&str; 6] = [
     "text",
     "eol",
@@ -4048,7 +4035,7 @@ const CONVERSION_ATTRS: [&str; 6] = [
 
 /// One path's value for each of [`CONVERSION_ATTRS`], as `git check-attr`
 /// prints them: `set`, `unset`, `unspecified` or a string.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ConversionAttrs {
     text: String,
@@ -4059,7 +4046,7 @@ struct ConversionAttrs {
     ident: String,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl ConversionAttrs {
     /// Whether `git checkout` may write bytes other than the blob's for this
     /// path (`git help attributes`: `text`/`eol` with `core.autocrlf` and
@@ -4094,7 +4081,7 @@ impl ConversionAttrs {
 
 /// `core.autocrlf` / `core.eol` that could make checkout write CRLF. Only an
 /// unset key, `false`/`input` and `lf`/`native` rule it out.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn default_eol_may_be_crlf(repo: &Path) -> Result<bool, CommandError> {
     let read = |key: &str| -> Result<Option<String>, CommandError> {
         let out = crate::engine::git_cli::git_captured(repo, &["config", "--get", key])?;
@@ -4117,7 +4104,7 @@ fn default_eol_may_be_crlf(repo: &Path) -> Result<bool, CommandError> {
 /// Parses `git check-attr -z` output (`path NUL attr NUL value NUL`, repeated)
 /// into one [`ConversionAttrs`] per path. A path that does not come back with
 /// every attribute is an error, never a path with nothing to convert.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn parse_conversion_attrs(raw: &[u8]) -> Result<HashMap<String, ConversionAttrs>, CommandError> {
     let mut fields = raw.split(|&b| b == 0).collect::<Vec<_>>();
     if fields.last().is_some_and(|last| last.is_empty()) {
@@ -4169,7 +4156,7 @@ fn parse_conversion_attrs(raw: &[u8]) -> Result<HashMap<String, ConversionAttrs>
 /// bytes, judged against the attributes of the new worktree's own index (what
 /// checkout reads) and the repository's end-of-line configuration. These are
 /// left to `git checkout-index`; everything else may be cloned.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn paths_converted_on_checkout(
     target: &Path,
     paths: &[&str],
@@ -4209,7 +4196,7 @@ fn paths_converted_on_checkout(
 /// file without the execute bit included. Git older than the subcommand exits
 /// 129 (usage), and it predates config-defined hooks too, so there the hook
 /// file is the whole answer ([`post_checkout_hook_file_is_executable`]).
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn post_checkout_hook_runs(repo: &Path) -> Option<bool> {
     let listed = crate::engine::git_cli::git_captured(repo, &["hook", "list", "post-checkout"])
         .ok()
@@ -4221,7 +4208,7 @@ fn post_checkout_hook_runs(repo: &Path) -> Option<bool> {
 /// status (`None` when git could not be run) and, for a git without the
 /// subcommand, the hook-file check. Any other status is git failing, which is
 /// not an answer.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn post_checkout_hook_decision(
     list_status: Option<i32>,
     hook_file: impl FnOnce() -> Option<bool>,
@@ -4237,7 +4224,7 @@ fn post_checkout_hook_decision(
 /// The file `git rev-parse --git-path hooks/post-checkout` names (which
 /// honours `core.hooksPath` and a linked worktree's shared hooks directory), if
 /// it is a regular file with an execute bit.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn post_checkout_hook_file_is_executable(repo: &Path) -> Option<bool> {
     use std::os::unix::fs::PermissionsExt;
 
@@ -4263,7 +4250,7 @@ fn post_checkout_hook_file_is_executable(repo: &Path) -> Option<bool> {
 /// unquotes a line that starts with `"` (C-style), so `"x"` opens `x`; and it
 /// drops a CR before the newline, so `y\r` opens `y`. Such a path cannot be
 /// verified by hashing, and is therefore never cloned.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn named_exactly_by_stdin_paths(rel: &str) -> bool {
     !rel.is_empty() && !rel.starts_with('"') && !rel.contains(['\n', '\r'])
 }
@@ -4272,7 +4259,7 @@ fn named_exactly_by_stdin_paths(rel: &str) -> bool {
 /// index blob. `cloned` is `(path, blob oid)` pairs. A path
 /// [`named_exactly_by_stdin_paths`] says cannot be named is reported as not
 /// matching, never hashed: the hash would be of some other file.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn clones_that_are_not_their_blob(
     target: &Path,
     cloned: &[(String, String)],
@@ -4319,11 +4306,17 @@ fn clones_that_are_not_their_blob(
     Ok(wrong)
 }
 
-/// Zero-copy APFS tracked source materialization (`F15` / `P3.2`):
-/// creates the linked worktree with `--no-checkout`, `clonefile(2)`s clean tracked
+/// Zero-copy tracked source materialization (`F15` / `P3.2`) on macOS (APFS
+/// `clonefile(2)`) and Linux (Btrfs/XFS/bcachefs `ioctl(FICLONE)`):
+/// creates the linked worktree with `--no-checkout`, reflinks clean tracked
 /// regular files whose `(mode, blob_oid)` matches `HEAD`, materializes only dirty,
 /// diverged, or symlink entries via `git checkout-index`, refreshes the index stat
 /// cache, and verifies zero working-tree drift via `git diff-files`.
+///
+/// When the underlying filesystem does not support reflinks (e.g. ext4, tmpfs,
+/// cross-device targets), the initial probe fails before any Git write and this
+/// returns `Ok(None)` so [`add_worktree`] safely falls back to plain
+/// `git worktree add`.
 ///
 /// A clone must be the bytes `git checkout` would write here, which is not what
 /// `git status` calling the donor clean proves. So a path is cloned only when
@@ -4331,8 +4324,8 @@ fn clones_that_are_not_their_blob(
 /// blob unchanged ([`ConversionAttrs::converted_on_checkout`]), and every clone
 /// is then hashed against its blob ([`clones_that_are_not_their_blob`]). The
 /// rest, and any clone that fails the hash, go through `git checkout-index`.
-#[cfg(target_os = "macos")]
-fn try_add_worktree_cow_macos(
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn try_add_worktree_cow(
     repo: &Path,
     target_path: &str,
     new_branch: Option<&str>,
@@ -4419,13 +4412,13 @@ fn try_add_worktree_cow_macos(
         return Ok(None);
     };
 
-    // Probe APFS `clonefile(2)` once in `ancestor` before running any git write.
+    // Probe reflink (APFS `clonefile(2)` / Linux `FICLONE`) once in `ancestor` before running any git write.
     let probe_dst = ancestor.join(format!(
         ".gp-cow-probe-{}-{}",
         std::process::id(),
         donor_clean.len()
     ));
-    if !try_apfs_clone_regular_file(&probe_file, &probe_dst) {
+    if !try_cow_clone_regular_file(&probe_file, &probe_dst) {
         return Ok(None);
     }
     let _ = std::fs::remove_file(&probe_dst);
@@ -4492,7 +4485,7 @@ fn try_add_worktree_cow_macos(
                 }
             }
             let src = repo.join(&rel);
-            if try_apfs_clone_regular_file(&src, &dst) {
+            if try_cow_clone_regular_file(&src, &dst) {
                 cloned.push((rel, oid));
             } else {
                 need_checkout.push(rel);
@@ -4559,7 +4552,7 @@ fn try_add_worktree_cow_macos(
     Ok(Some(target_path.to_string()))
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 #[path = "worktree_cow_tests.rs"]
 mod cow_attribute_tests;
 
@@ -7935,6 +7928,9 @@ pub fn prune_worktree(repo_path: &str) -> Result<(), CommandError> {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
     git_text(&repo, &["worktree", "prune", "--expire", "now"])?;
+    if let Ok(pool_dir) = crate::engine::cow_clone::dedup_cache::resolve_dep_cache_dir(&repo) {
+        let _ = crate::engine::cow_clone::dedup_cache::cleanup_stale_staging(&pool_dir);
+    }
     Ok(())
 }
 

@@ -162,6 +162,9 @@ pub struct CacheReport {
     /// A Cargo `target` was not cloned because the clone budget was reached:
     /// advice, not a failure, naming the count and the setting.
     pub clone_budget: Option<String>,
+    /// Cache directories hydrated from the local deduplicated shared pool
+    /// (`<git-common-dir>/gitpulse/dep-cache/`) when the anchor was locked or lacked one.
+    pub hydrated_from_pool: Vec<String>,
 }
 
 impl CacheReport {
@@ -936,9 +939,32 @@ fn try_clone_file(src: &Path, dst: &Path) -> bool {
     }
     #[cfg(test)]
     if EMULATE_CLONE.with(std::cell::Cell::get) {
-        return fs::copy(src, dst).is_ok();
+        return copy_file_emulated_clone(src, dst);
     }
     false
+}
+
+/// Reflinks a single regular file for CoW worktree materialization on macOS
+/// (APFS `clonefile(2)`) and Linux (Btrfs/XFS/bcachefs `ioctl(FICLONE)`),
+/// preserving permissions and timestamps. Returns `false` when CoW is unsupported
+/// or forced off, leaving no partial file at `dst`.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn try_reflink_regular_file(src: &Path, dst: &Path) -> bool {
+    try_clone_file(src, dst)
+}
+
+#[cfg(test)]
+fn copy_file_emulated_clone(src: &Path, dst: &Path) -> bool {
+    let Ok(meta) = fs::metadata(src) else {
+        return false;
+    };
+    if fs::copy(src, dst).is_err() {
+        let _ = fs::remove_file(dst);
+        return false;
+    }
+    preserve_file_times(dst, &meta);
+    let _ = fs::set_permissions(dst, meta.permissions());
+    true
 }
 
 /// This platform's per-file clone: `clonefile(2)` on macOS, FICLONE on Linux,
@@ -1503,8 +1529,26 @@ fn try_linux_ficlone(src: &Path, dst: &Path) -> Result<bool, ()> {
     // its integer argument and writes no memory of ours.
     let res = unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE, src_file.as_raw_fd()) };
     if res == 0 {
+        if let Ok(meta) = src_file.metadata() {
+            let mut times = fs::FileTimes::new();
+            let mut any = false;
+            if let Ok(accessed) = meta.accessed() {
+                times = times.set_accessed(accessed);
+                any = true;
+            }
+            if let Ok(modified) = meta.modified() {
+                times = times.set_modified(modified);
+                any = true;
+            }
+            if any {
+                let _ = dst_file.set_times(times);
+            }
+            drop(dst_file);
+            let _ = fs::set_permissions(dst, meta.permissions());
+        }
         Ok(true)
     } else {
+        drop(dst_file);
         let _ = fs::remove_file(dst);
         Ok(false)
     }
@@ -2120,11 +2164,19 @@ pub fn clone_ignored_caches(
     let mut cause = LowDiskCause::BelowFloor;
     let mut free_seen: Option<u64> = None;
     let mut cap_seen: Option<u64> = None;
+    let pool_dir = dedup_cache::resolve_dep_cache_dir(worktree).ok();
 
     for (dir_name, is_cargo_target) in &candidates {
         let anchor_dir = anchor.join(dir_name);
         let worktree_dir = worktree.join(dir_name);
-        if !anchor_dir.is_dir() || worktree_dir.symlink_metadata().is_ok() {
+        if worktree_dir.symlink_metadata().is_ok() {
+            continue;
+        }
+        let anchor_present = anchor_dir.is_dir();
+        let pool_has_snapshot = pool_dir
+            .as_deref()
+            .is_some_and(|pool| dedup_cache::has_cached_snapshot(pool, worktree, dir_name));
+        if !anchor_present && !pool_has_snapshot {
             continue;
         }
         if *is_cargo_target && selection.max_target_clones > 0 {
@@ -2169,7 +2221,7 @@ pub fn clone_ignored_caches(
                 }
                 // What the copy may write is what the tree occupies on the
                 // destination volume; a clone-only copy (target/) writes none.
-                let planned = if *is_cargo_target {
+                let planned = if *is_cargo_target || !anchor_present {
                     0
                 } else {
                     match estimate_allocated(&anchor_dir, caps, dest_block(caps, worktree)) {
@@ -2198,7 +2250,11 @@ pub fn clone_ignored_caches(
                     skipped.push(dir_name.clone());
                     continue;
                 }
-                caps.max_bytes = held.bytes;
+                caps.max_bytes = if planned > 0 {
+                    held.bytes
+                } else {
+                    selection.caps.max_bytes.min(free - LOW_DISK_FLOOR)
+                };
                 reservation = Some(held);
             }
             Reading::Unavailable(_) => report.disk_unknown = true,
@@ -2210,8 +2266,58 @@ pub fn clone_ignored_caches(
             }
             reading
         };
-        let copied = if *is_cargo_target {
-            clone_cargo_target(anchor, worktree, &anchor_dir, &worktree_dir, caps)
+        let mut hydrated_via_pool = false;
+        let copied = if !anchor_present {
+            match pool_dir.as_deref() {
+                Some(pool) => match dedup_cache::hydrate_cache_from_pool(
+                    pool,
+                    worktree,
+                    dir_name,
+                    caps,
+                    Some(&recheck),
+                ) {
+                    Ok(Some(res)) => {
+                        hydrated_via_pool = true;
+                        Ok(res)
+                    }
+                    Ok(None) => {
+                        drop(reservation);
+                        continue;
+                    }
+                    Err(stop) => Err(stop),
+                },
+                None => {
+                    drop(reservation);
+                    continue;
+                }
+            }
+        } else if *is_cargo_target {
+            let direct = clone_cargo_target(anchor, worktree, &anchor_dir, &worktree_dir, caps);
+            match direct {
+                Err(CopyStop::Failed(ref err))
+                    if err.message().contains("anchor build in progress") && pool_has_snapshot =>
+                {
+                    if let Some(pool) = pool_dir.as_deref() {
+                        match dedup_cache::hydrate_cache_from_pool(
+                            pool,
+                            worktree,
+                            dir_name,
+                            caps,
+                            Some(&recheck),
+                        ) {
+                            Ok(Some(res)) => {
+                                hydrated_via_pool = true;
+                                Ok(res)
+                            }
+                            Ok(None) => direct,
+                            Err(_) => direct,
+                        }
+                    } else {
+                        direct
+                    }
+                }
+                other => other,
+            }
         } else {
             copy_dir_rechecked(
                 &anchor_dir,
@@ -2226,6 +2332,21 @@ pub fn clone_ignored_caches(
         match copied {
             Ok(res) => {
                 mark_macos_backup_excluded(&worktree_dir);
+                if hydrated_via_pool {
+                    report.hydrated_from_pool.push(dir_name.clone());
+                } else if res.is_cow {
+                    if let Some(pool) = pool_dir.as_deref() {
+                        if !dedup_cache::has_cached_snapshot(pool, anchor, dir_name) {
+                            let _ = dedup_cache::publish_cache_snapshot(
+                                pool,
+                                anchor,
+                                dir_name,
+                                selection.caps,
+                                false,
+                            );
+                        }
+                    }
+                }
                 report.copied.push(res);
             }
             Err(CopyStop::BelowFloor { free }) => {
@@ -4059,6 +4180,7 @@ mod tests {
     }
 }
 
+pub mod dedup_cache;
 pub mod worktree_include;
 
 /// Only the files the anchor's `.worktreeinclude` names, for a worktree made

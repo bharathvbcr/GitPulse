@@ -2013,9 +2013,28 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                 resolve_worktree_family(&repo, &repo).map_err(CommandError::into_message)?;
             let cache_dir = resolve_build_cache_dir(&family.worktree)?;
             let report = inspect_or_prune_cache(&cache_dir, prune, max_bytes)?;
+            let dep_cache = waylode_lib::engine::cow_clone::dedup_cache::resolve_dep_cache_dir(
+                &family.worktree,
+            )
+            .ok()
+            .and_then(|pool_dir| {
+                if prune {
+                    let limit = max_bytes.unwrap_or(
+                        waylode_lib::engine::cow_clone::dedup_cache::DEFAULT_MAX_DEP_CACHE_BYTES,
+                    );
+                    waylode_lib::engine::cow_clone::dedup_cache::prune_dep_cache(&pool_dir, limit)
+                        .ok()
+                        .and_then(|r| serde_json::to_value(r).ok())
+                } else {
+                    waylode_lib::engine::cow_clone::dedup_cache::inspect_dep_cache(&pool_dir)
+                        .ok()
+                        .and_then(|r| serde_json::to_value(r).ok())
+                }
+            });
             Ok(json!({
                 "ok": true,
                 "report": report,
+                "dep_cache": dep_cache,
             }))
         }
         Subcommand::Campaign(camp) => {
