@@ -36,7 +36,7 @@ describe("popout window through Tauri's own WebviewWindow", () => {
     const result = await openPopoutWindow("diff", "/work/app", { tauri: true, baseHref: "http://localhost:1420/" });
     expect(result.opened).toBe(true);
     expect(result.mode).toBe("tauri");
-    expect(result.url).toBe("http://localhost:1420/?popout=diff&repo=%2Fwork%2Fapp");
+    expect(result.url).toBe("http://localhost:1420/popout.html?popout=diff&repo=%2Fwork%2Fapp");
     expect(tauriWindow.created).toEqual([
       {
         label: result.label,
@@ -66,6 +66,6 @@ describe("popout window through Tauri's own WebviewWindow", () => {
 
   it("names and addresses popouts consistently", () => {
     expect(popoutWindowTitle("diff", "C:\\work\\app\\")).toBe("Waylode Diff — app");
-    expect(buildPopoutUrl("terminal", "  ", "http://localhost/?repo=old")).toBe("http://localhost/?popout=terminal");
+    expect(buildPopoutUrl("terminal", "  ", "http://localhost/?repo=old")).toBe("http://localhost/popout.html?popout=terminal");
   });
 });

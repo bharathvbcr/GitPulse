@@ -953,7 +953,12 @@ fn hibernate_main<R: Runtime>(
 }
 
 #[tauri::command(async)]
-pub async fn cmd_webview_idle_hint(app: AppHandle, low_memory: bool) -> Result<(), String> {
+pub async fn cmd_webview_idle_hint(
+    app: AppHandle,
+    window: WebviewWindow,
+    low_memory: bool,
+) -> Result<(), String> {
+    super::require_main_window(&window)?;
     super::on_main_thread(app, move |app| {
         if let Some(window) = app.get_webview_window("main") {
             super::webview_perf::set_webview_idle_hint(&window, low_memory);
@@ -966,8 +971,10 @@ pub async fn cmd_webview_idle_hint(app: AppHandle, low_memory: bool) -> Result<(
 #[tauri::command(async)]
 pub async fn cmd_main_hibernate(
     app: AppHandle,
+    window: WebviewWindow,
     snapshot: HibernationSnapshot,
 ) -> Result<bool, String> {
+    super::require_main_window(&window)?;
     if crate::tool_config::idle_memory_mode() == crate::tool_config::IdleMemoryMode::Off {
         return Ok(false);
     }
@@ -1003,7 +1010,8 @@ pub async fn cmd_main_hibernate(
 }
 
 #[tauri::command(async)]
-pub fn cmd_main_ready(app: AppHandle) -> Result<WakePayload, String> {
+pub fn cmd_main_ready(app: AppHandle, window: WebviewWindow) -> Result<WakePayload, String> {
+    super::require_main_window(&window)?;
     Ok(main_ready(&app))
 }
 

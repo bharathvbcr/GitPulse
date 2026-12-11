@@ -1784,8 +1784,30 @@ async fn await_menu_outcome(
     }
 }
 
+/// Rejects main-window-only commands when invoked from a secondary window
+/// (such as a detached popout or the menu-bar status popover).
+pub(super) fn require_main_window<R: Runtime>(
+    window: &tauri::WebviewWindow<R>,
+) -> Result<(), String> {
+    if window.label() == "main" {
+        Ok(())
+    } else {
+        log::warn!(
+            target: "desktop",
+            "Refused main-only command from window {:?}",
+            window.label()
+        );
+        Err("This command belongs to the main window".into())
+    }
+}
+
 #[tauri::command]
-pub async fn cmd_set_menu_state(app: AppHandle, presentation: MenuState) -> Result<(), String> {
+pub async fn cmd_set_menu_state(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    presentation: MenuState,
+) -> Result<(), String> {
+    require_main_window(&window)?;
     presentation.validate()?;
     let slot = std::sync::Arc::clone(&app.state::<DesktopState>().menu_slot);
     let handle = app.clone();
@@ -1801,13 +1823,31 @@ pub async fn cmd_set_menu_state(app: AppHandle, presentation: MenuState) -> Resu
     await_menu_outcome(receiver).await
 }
 
-#[tauri::command(async)]
-pub fn cmd_take_pending_open(state: State<DesktopState>) -> Option<String> {
+fn take_pending_open_for<R: Runtime>(
+    window: &tauri::WebviewWindow<R>,
+    state: &DesktopState,
+) -> Option<String> {
+    if window.label() != "main" {
+        log::warn!(
+            target: "desktop",
+            "Ignored cmd_take_pending_open from non-main window {:?}",
+            window.label()
+        );
+        return None;
+    }
     let mut pending = state
         .pending_open
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     pending.take()
+}
+
+#[tauri::command(async)]
+pub fn cmd_take_pending_open(
+    window: tauri::WebviewWindow,
+    state: State<DesktopState>,
+) -> Option<String> {
+    take_pending_open_for(&window, &state)
 }
 
 /// Records the recent-repository list and rebuilds the native menu from it.
@@ -1851,7 +1891,12 @@ pub fn recent_menu_entries<R: Runtime>(app: &AppHandle<R>) -> Vec<String> {
 }
 
 #[tauri::command(async)]
-pub async fn cmd_set_recent_menu(app: AppHandle, paths: Vec<String>) -> Result<(), String> {
+pub async fn cmd_set_recent_menu(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    paths: Vec<String>,
+) -> Result<(), String> {
+    require_main_window(&window)?;
     on_main_thread(app, move |app| set_recent_menu(app, paths)).await
 }
 
@@ -1862,10 +1907,22 @@ pub fn cmd_resolve_git_root(path: String) -> Result<String, String> {
         .ok_or_else(|| format!("Not a Git repository: {path}"))
 }
 
+fn set_exit_guard_ready_for<R: Runtime>(window: &tauri::WebviewWindow<R>, state: &DesktopState) {
+    if window.label() != "main" {
+        log::warn!(
+            target: "desktop",
+            "Ignored cmd_set_exit_guard_ready from non-main window {:?}",
+            window.label()
+        );
+        return;
+    }
+    state.exit.arm();
+}
+
 /// Arms close protection only after the frontend listener is installed.
 #[tauri::command(async)]
-pub fn cmd_set_exit_guard_ready(state: State<DesktopState>) {
-    state.exit.arm();
+pub fn cmd_set_exit_guard_ready(window: tauri::WebviewWindow, state: State<DesktopState>) {
+    set_exit_guard_ready_for(&window, &state);
 }
 
 /// Completes a frontend-approved exit (see `exit::approve`). `terminals`
@@ -1880,9 +1937,11 @@ pub fn cmd_set_exit_guard_ready(state: State<DesktopState>) {
 #[tauri::command(async)]
 pub fn cmd_exit_app(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     terminals: Option<String>,
     managed: Option<String>,
 ) -> Result<(), String> {
+    require_main_window(&window)?;
     let sessions = app.state::<crate::terminal::TerminalSessions>();
     // Both choices are validated before either is applied, so a refused
     // request changes nothing.
@@ -1913,10 +1972,30 @@ pub fn cmd_exit_app(
     Ok(())
 }
 
+fn exit_request_answer_for<R: Runtime>(
+    app: &AppHandle<R>,
+    window: &tauri::WebviewWindow<R>,
+    answer: exit::ExitAnswer,
+) {
+    if window.label() != "main" {
+        log::warn!(
+            target: "desktop",
+            "Ignored cmd_exit_request_answer from non-main window {:?}",
+            window.label()
+        );
+        return;
+    }
+    exit::answer(app, answer);
+}
+
 /// The frontend acknowledges a quit request, or cancels it.
 #[tauri::command(async)]
-pub fn cmd_exit_request_answer(app: AppHandle, answer: exit::ExitAnswer) {
-    exit::answer(&app, answer);
+pub fn cmd_exit_request_answer(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    answer: exit::ExitAnswer,
+) {
+    exit_request_answer_for(&app, &window, answer);
 }
 
 #[cfg(test)]
@@ -1952,6 +2031,7 @@ mod tests {
         let allow = |u: &str| navigation_allowed(&tauri::Url::parse(u).unwrap());
         assert!(allow("tauri://localhost/index.html"));
         assert!(allow("http://tauri.localhost/status.html"));
+        assert!(allow("http://tauri.localhost/popout.html?popout=diff"));
         assert!(allow("https://tauri.localhost/"));
         assert!(allow("about:blank"));
         for hostile in [
@@ -2013,10 +2093,10 @@ mod tests {
                 .unwrap();
         let confirmations = Arc::new(Mutex::new(0));
         let received = Arc::clone(&confirmations);
-        app.listen(EXIT_REQUESTED_EVENT, move |_| {
+        main.listen(EXIT_REQUESTED_EVENT, move |_| {
             *received.lock().unwrap() += 1;
         });
-        cmd_set_exit_guard_ready(app.state::<DesktopState>());
+        set_exit_guard_ready_for(&main, &app.state::<DesktopState>());
         assert!(
             request_window_close(&status.as_ref().window()),
             "dismissal must retain the reusable window"
@@ -2039,14 +2119,17 @@ mod tests {
     #[test]
     fn a_quit_is_handed_to_the_frontend_once_and_only_while_it_listens() {
         use std::sync::{Arc, Mutex};
-        use tauri::Listener;
+        use tauri::{Listener, WebviewUrl, WebviewWindowBuilder};
         let app = tauri::test::mock_builder()
             .manage(DesktopState::default())
             .build(crate::context())
             .unwrap();
+        let main = WebviewWindowBuilder::new(&app, "main", WebviewUrl::App("index.html".into()))
+            .build()
+            .unwrap();
         let confirmations = Arc::new(Mutex::new(0));
         let received = Arc::clone(&confirmations);
-        app.listen(EXIT_REQUESTED_EVENT, move |_| {
+        main.listen(EXIT_REQUESTED_EVENT, move |_| {
             *received.lock().unwrap() += 1;
         });
         let handle = app.handle();
@@ -2058,7 +2141,7 @@ mod tests {
         );
         assert_eq!(*confirmations.lock().unwrap(), 0);
 
-        cmd_set_exit_guard_ready(app.state::<DesktopState>());
+        set_exit_guard_ready_for(&main, &app.state::<DesktopState>());
         assert_eq!(
             exit::begin(handle, exit::Origin::Internal),
             exit::Begin::Deferred
@@ -2307,14 +2390,18 @@ mod tests {
 
     #[test]
     fn exit_guard_only_intercepts_user_requests_after_frontend_is_ready() {
+        use tauri::{WebviewUrl, WebviewWindowBuilder};
         let app = tauri::test::mock_builder()
             .manage(DesktopState::default())
             .build(crate::context())
             .unwrap();
+        let main = WebviewWindowBuilder::new(&app, "main", WebviewUrl::App("index.html".into()))
+            .build()
+            .unwrap();
         let handle = app.handle();
         assert_eq!(route_exit_requested(handle, None), exit::Begin::Proceed);
         assert_eq!(route_exit_requested(handle, Some(0)), exit::Begin::Proceed);
-        cmd_set_exit_guard_ready(app.state::<DesktopState>());
+        set_exit_guard_ready_for(&main, &app.state::<DesktopState>());
         assert_eq!(
             route_exit_requested(handle, Some(0)),
             exit::Begin::Proceed,
@@ -2322,6 +2409,86 @@ mod tests {
         );
         assert_eq!(route_exit_requested(handle, None), exit::Begin::Deferred);
         exit::answer(handle, exit::ExitAnswer::Cancel);
+    }
+
+    #[test]
+    fn main_window_guards_reject_and_ignore_popout_callers() {
+        use std::sync::{Arc, Mutex};
+        use tauri::{Listener, WebviewUrl, WebviewWindowBuilder};
+        let app = tauri::test::mock_builder()
+            .manage(DesktopState::default())
+            .build(crate::context())
+            .unwrap();
+        let main = WebviewWindowBuilder::new(&app, "main", WebviewUrl::App("index.html".into()))
+            .build()
+            .unwrap();
+        let popout = WebviewWindowBuilder::new(
+            &app,
+            "waylode-popout-diff-1",
+            WebviewUrl::App("popout.html".into()),
+        )
+        .build()
+        .unwrap();
+
+        assert!(require_main_window(&main).is_ok());
+        assert!(require_main_window(&popout).is_err());
+
+        let state = app.state::<DesktopState>();
+        *state.pending_open.lock().unwrap() = Some("/tmp/repo".into());
+        assert_eq!(
+            take_pending_open_for(&popout, &state),
+            None,
+            "popout must not consume main's pending_open"
+        );
+        assert_eq!(
+            take_pending_open_for(&main, &state),
+            Some("/tmp/repo".into()),
+            "main still receives the untouched pending_open"
+        );
+
+        set_exit_guard_ready_for(&popout, &state);
+        assert!(!state.exit.is_armed(), "popout must not arm the exit guard");
+        set_exit_guard_ready_for(&main, &state);
+        assert!(state.exit.is_armed());
+
+        let main_received = Arc::new(Mutex::new(0));
+        let popout_received = Arc::new(Mutex::new(0));
+        {
+            let count = Arc::clone(&main_received);
+            main.listen(EXIT_REQUESTED_EVENT, move |_| {
+                *count.lock().unwrap() += 1;
+            });
+        }
+        {
+            let count = Arc::clone(&popout_received);
+            popout.listen(EXIT_REQUESTED_EVENT, move |_| {
+                *count.lock().unwrap() += 1;
+            });
+        }
+
+        assert_eq!(
+            exit::begin(app.handle(), exit::Origin::Internal),
+            exit::Begin::Deferred
+        );
+        assert_eq!(
+            *main_received.lock().unwrap(),
+            1,
+            "main must receive gitpulse-exit-requested"
+        );
+        assert_eq!(
+            *popout_received.lock().unwrap(),
+            0,
+            "popout must never receive gitpulse-exit-requested"
+        );
+
+        exit_request_answer_for(app.handle(), &popout, exit::ExitAnswer::Cancel);
+        assert_eq!(
+            exit::begin(app.handle(), exit::Origin::Internal),
+            exit::Begin::AlreadyPending,
+            "popout must not cancel main's pending quit"
+        );
+        exit_request_answer_for(app.handle(), &main, exit::ExitAnswer::Cancel);
+        assert!(state.exit.take().is_none(), "main settles the pending quit");
     }
 
     #[test]

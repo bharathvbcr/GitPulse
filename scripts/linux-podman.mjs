@@ -231,7 +231,7 @@ export function buildContainerScript(opts, display) {
         // Stage frontend sources onto native Linux tmpfs so Vite + Tailwind never
         // crawl thousands of files across macOS -> Linux VirtioFS (~80x faster).
         "rm -rf /tmp/gp-web && mkdir -p /tmp/gp-web/src-tauri",
-        "cp -a /workspace/src /workspace/harness /workspace/public /workspace/scripts /workspace/package.json /workspace/vite.config.ts /workspace/svelte.config.js /workspace/tsconfig*.json /workspace/index.html /workspace/status.html /tmp/gp-web/",
+        "cp -a /workspace/src /workspace/harness /workspace/public /workspace/scripts /workspace/package.json /workspace/vite.config.ts /workspace/svelte.config.js /workspace/tsconfig*.json /workspace/index.html /workspace/status.html /workspace/popout.html /tmp/gp-web/",
         "cp -a /workspace/src-tauri/tauri.conf.json /workspace/src-tauri/Cargo.toml /workspace/src-tauri/vendored /tmp/gp-web/src-tauri/",
         "ln -s /workspace/src-tauri/src /tmp/gp-web/src-tauri/src",
         "ln -s /workspace/node_modules /tmp/gp-web/node_modules",

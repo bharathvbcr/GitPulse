@@ -155,7 +155,6 @@
   const loadHistoryView = () => import("./lib/components/HistoryView.svelte");
   const loadMaviView = () => import("./lib/components/mavi/MaviView.svelte");
   const loadInsightsView = () => import("./lib/components/InsightsView.svelte");
-  const loadPopoutShell = () => import("./lib/components/PopoutShell.svelte");
 
   // Overlays. None of these is on screen at startup and most sessions open
   // none of them, yet all six were parsed at boot because App mounted them
@@ -241,9 +240,6 @@
   import "./lib/diff/conflictSession";
   import { flushPendingWrites } from "./lib/async/deferredWrite";
   import { isSettingsSectionId, type SettingsSectionId } from "./lib/ui/settingsSections";
-
-  const isPopoutMode =
-    typeof window !== "undefined" && /[?&]popout=(diff|terminal)\b/.test(window.location.search);
 
   let isRebaseModalOpen = $state(false);
   let isCloneModalOpen = $state(false);
@@ -1774,7 +1770,6 @@
 <div
   class="gp-shell h-screen w-screen flex flex-col bg-background text-textPrimary overflow-hidden font-sans relative"
 >
-  {#if !isPopoutMode}
   <!-- Top App Navigation Bar -->
   <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("header", error)}>
     <!-- Row 1 of the header (HEADER_SPEC section 2): the title bar. The window
@@ -1866,9 +1861,7 @@
   <!-- Global Toast Notification Queue -->
   <ToastContainer />
   <LazyMount load={loadInterruptedAgentsNotice} name="The interrupted-agents notice" />
-  {#if !isPopoutMode}
-    <LazyMount load={loadCrashReportDialog} name="The crash report dialog" />
-  {/if}
+  <LazyMount load={loadCrashReportDialog} name="The crash report dialog" />
   <NativeNotificationBridge />
   <SessionNotificationBridge />
   <MaviBridge />
@@ -2160,7 +2153,4 @@
     {/if}
   </svelte:boundary>
   <Splash />
-  {:else}
-    <LazyView load={loadPopoutShell} name="Detached Window" />
-  {/if}
 </div>

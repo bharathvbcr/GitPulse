@@ -33,7 +33,7 @@ export function buildPopoutUrl(kind: PopoutKind, repoPath: string | null, baseHr
     (typeof window !== "undefined" && window.location?.href
       ? window.location.href
       : "http://localhost/");
-  const url = new URL(origin);
+  const url = new URL("/popout.html", origin);
   url.searchParams.set("popout", kind);
   if (repoPath && repoPath.trim()) {
     url.searchParams.set("repo", repoPath.trim());

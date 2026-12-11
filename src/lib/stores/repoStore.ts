@@ -24,6 +24,7 @@ import { filterStore } from "./filterStore";
 import { graphStore, type InvokeFn } from "./graphStore";
 import { sessionsByRepo, terminalSessions } from "../terminal/sessionRegistry";
 import { requestRepositoryTrust } from "../repos/repositoryTrust";
+import { parsePopoutQuery } from "../windowing/popout";
 import {
   displayName,
   isCaseInsensitiveFs,
@@ -363,8 +364,11 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       lastPersistedPayload = payload;
       droppedPaths = [];
     }
+    const isPopoutWindow =
+      typeof window !== "undefined" &&
+      parsePopoutQuery(window.location?.search ?? "") !== null;
     const recentsJson = JSON.stringify(recents);
-    if (recentsJson !== lastSentRecentsJson) {
+    if (!isPopoutWindow && recentsJson !== lastSentRecentsJson) {
       lastSentRecentsJson = recentsJson;
       void invokeFn("cmd_set_recent_menu", { paths: recents }).catch((error) => {
         if (lastSentRecentsJson === recentsJson) lastSentRecentsJson = null;

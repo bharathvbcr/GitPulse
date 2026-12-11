@@ -163,7 +163,7 @@ fn request_exit_confirmation<R: Runtime>(app: &AppHandle<R>) -> bool {
     if let Err(error) = reveal_main(app) {
         log::warn!(target: "desktop", "Could not reveal quit confirmation: {error}");
     }
-    match app.emit(EXIT_REQUESTED_EVENT, ()) {
+    match app.emit_to("main", EXIT_REQUESTED_EVENT, ()) {
         Ok(()) => true,
         Err(error) => {
             log::warn!(target: "desktop", "exit-request emit failed: {error}");
