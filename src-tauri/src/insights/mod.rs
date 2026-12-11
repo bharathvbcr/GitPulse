@@ -2528,6 +2528,10 @@ pub fn scan_holders_of_path(
     scan_holders_observed(repo_path, path, &live_sessions::observe(), deadline)
 }
 
+fn is_valid_commit_sha(head: &str) -> bool {
+    !head.is_empty() && !head.bytes().all(|b| b == b'0')
+}
+
 fn scan_holders_observed(
     repo_path: &str,
     path: &str,
@@ -2536,9 +2540,39 @@ fn scan_holders_observed(
 ) -> CollisionRisk {
     match worktree::list_worktrees_lite(repo_path) {
         Ok(list) => {
-            let read = |worktree: &str, deadline: Option<&worktree::ScanDeadline>| -> PathsRead {
-                worktree::changed_paths_only(worktree, path, deadline)
-            };
+            let here_head: Option<&str> = list
+                .iter()
+                .find(|w| !w.is_bare && same_path(&w.path, repo_path))
+                .map(|w| w.head.as_str())
+                .filter(|h| is_valid_commit_sha(h));
+            let read =
+                |worktree_path: &str, deadline: Option<&worktree::ScanDeadline>| -> PathsRead {
+                    let (mut paths, truncated) =
+                        worktree::changed_paths_only(worktree_path, path, deadline)?;
+                    if paths.is_empty() {
+                        if let Some(base_head) = here_head {
+                            if let Some(wt) = list
+                                .iter()
+                                .find(|w| !w.is_bare && same_path(&w.path, worktree_path))
+                            {
+                                if !same_path(&wt.path, repo_path)
+                                    && is_valid_commit_sha(&wt.head)
+                                    && wt.head != base_head
+                                    && worktree::committed_path_changed(
+                                        worktree_path,
+                                        base_head,
+                                        &wt.head,
+                                        path,
+                                        deadline,
+                                    )?
+                                {
+                                    paths.push(path.to_string());
+                                }
+                            }
+                        }
+                    }
+                    Ok((paths, truncated))
+                };
             collision_from_list_reading(
                 &list,
                 &live_in(observation, &list),

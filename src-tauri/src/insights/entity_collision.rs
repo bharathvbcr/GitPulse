@@ -8,14 +8,14 @@
 //! today's file-level notice plus why.
 
 use crate::codeintel::{self, CodeintelFileSymbol};
-use crate::engine::git_cli::git_text;
+use crate::engine::git_cli::{git_text, resolve_git_common_dir};
 use crate::engine::git_reader::GitReader;
 use crate::engine::process::read_cancel;
 use crate::engine::validate_repo_git_safe;
 use crate::insights::{CollisionItem, CollisionParty};
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
 /// How the symbol join classified one overlapping path.
@@ -29,8 +29,9 @@ pub enum EntityCollisionKind {
     ContendedLine,
     /// Both sides resolved symbols, none overlap, and no two parties' edits
     /// touch (adjacent or overlapping old-side lines, which git conflicts) —
-    /// file overlap only. The touch rule compares old-side line numbers, so it
-    /// is meaningful only when the parties share a HEAD.
+    /// file overlap only. The touch rule compares old-side line numbers in the
+    /// shared base commit's coordinates (`HEAD` when parties share it, or their
+    /// common merge-base when diverged).
     DisjointSymbols,
     /// Index / diff / trackability could not support a symbol join.
     FileLevel,
@@ -530,63 +531,37 @@ fn short_party(party: &CollisionParty) -> String {
         .to_string()
 }
 
-/// One party's edits to `file_path`, joined to its symbols. With `incoming`,
-/// the text the tool call is about to replace is folded into the party's
-/// hunks first: the edit is this party's too, and a party whose dirty edits
-/// are elsewhere would otherwise read as disjoint from a symbol it is about to
-/// change.
-fn party_old_side_symbols(
-    file_path: &str,
-    party: &CollisionParty,
-    incoming: Option<&[String]>,
-) -> Result<PartyEdits, PartyFailure> {
-    let repo = validate_repo_git_safe(&party.path).map_err(PartyFailure::read)?;
-    let repo_str = repo.to_string_lossy();
-
-    // A read that failed is not "untracked": only a listing that came back
-    // without the path says that. A cancelled read in particular must reach
-    // the caller as a cancellation.
-    match GitReader::is_tracked(&repo_str, file_path) {
-        Ok(true) => {}
-        Ok(false) => {
-            return Err(PartyFailure::other(
-                "file is untracked (no HEAD blob for an old-side join)",
-            ))
-        }
-        Err(error) if read_cancel::is_cancelled_error(&error) => {
-            return Err(PartyFailure::read(error))
-        }
-        Err(error) => {
-            return Err(PartyFailure::other(format!(
-                "could not tell whether the file is tracked: {}",
-                error.into_message()
-            )))
-        }
-    }
-
-    let head = GitReader::head_id(&repo_str).map_err(PartyFailure::read)?;
-    let spans = codeintel::symbols_for_file(&repo_str, file_path, &head);
+fn validate_spans(
+    spans: &codeintel::CodeintelFileSymbols,
+    requested_rev: &str,
+    base_label: &str,
+    mark_stale: bool,
+) -> Result<(), PartyFailure> {
     if !spans.available {
         return Err(PartyFailure::other(
             spans
                 .reason
+                .clone()
                 .unwrap_or_else(|| "DevMap store unavailable".into()),
         ));
     }
     if !spans.head_matches {
-        // The one typed staleness fact: the index was built for another HEAD.
+        // For same-HEAD lookups, a mismatched head_sha is a typed stale index.
+        // For diverged merge-base lookups (`mark_stale = false`), a missing
+        // merge-base index fails closed (`stale = false`) so the hook escalates
+        // to `Ask`.
         return Err(PartyFailure {
-            reason: spans
-                .reason
-                .unwrap_or_else(|| format!("index head_sha does not equal HEAD ({head})")),
-            stale: true,
+            reason: spans.reason.clone().unwrap_or_else(|| {
+                format!("index head_sha does not equal {base_label} ({requested_rev})")
+            }),
+            stale: mark_stale,
             cancelled: false,
         });
     }
     if spans.items.iter().any(|s| s.span_start_line == 0) {
-        return Err(PartyFailure::other(spans.reason.unwrap_or_else(|| {
-            "symbol line spans could not be computed from the indexed blob".into()
-        })));
+        return Err(PartyFailure::other(spans.reason.clone().unwrap_or_else(
+            || "symbol line spans could not be computed from the indexed blob".into(),
+        )));
     }
     if spans.truncated {
         // A capped page is a prefix of the file's symbols; an edit outside it
@@ -599,14 +574,71 @@ fn party_old_side_symbols(
     if spans.items.iter().all(|s| s.kind == FILE_KIND) {
         // An unindexed path, or the new path of a rename: no rows is not a
         // disjoint set.
-        return Err(PartyFailure::other("no indexed symbols for path at HEAD"));
+        return Err(PartyFailure::other(format!(
+            "no indexed symbols for path at {base_label}"
+        )));
     }
+    Ok(())
+}
 
-    let (mut hunks, head_diff) = old_side_diff(&repo, file_path).map_err(PartyFailure::read)?;
+/// Checks whether `file_path` is tracked in `repo_str`, preserving read
+/// cancellations.
+fn require_tracked(repo_str: &str, file_path: &str) -> Result<(), PartyFailure> {
+    // A read that failed is not "untracked": only a listing that came back
+    // without the path says that. A cancelled read in particular must reach
+    // the caller as a cancellation.
+    match GitReader::is_tracked(repo_str, file_path) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(PartyFailure::other(
+            "file is untracked (no HEAD blob for an old-side join)",
+        )),
+        Err(error) if read_cancel::is_cancelled_error(&error) => Err(PartyFailure::read(error)),
+        Err(error) => Err(PartyFailure::other(format!(
+            "could not tell whether the file is tracked: {}",
+            error.into_message()
+        ))),
+    }
+}
+
+/// One party's edits to `file_path`, joined to its symbols. With `incoming`,
+/// the text the tool call is about to replace is folded into the party's
+/// hunks first: the edit is this party's too, and a party whose dirty edits
+/// are elsewhere would otherwise read as disjoint from a symbol it is about to
+/// change.
+fn party_old_side_symbols(
+    file_path: &str,
+    party: &CollisionParty,
+    incoming: Option<&[String]>,
+) -> Result<PartyEdits, PartyFailure> {
+    let repo = validate_repo_git_safe(&party.path).map_err(PartyFailure::read)?;
+    let repo_str = repo.to_string_lossy();
+    require_tracked(&repo_str, file_path)?;
+
+    let head = GitReader::head_id(&repo_str).map_err(PartyFailure::read)?;
+    let spans = codeintel::symbols_for_file(&repo_str, file_path, &head);
+    validate_spans(&spans, &head, "HEAD", true)?;
+
+    party_edits_at_base(file_path, &repo, "HEAD", &spans.items, incoming)
+}
+
+/// Computes `PartyEdits` for `repo` against `base_rev` (either `"HEAD"` or a
+/// merge-base commit SHA `M`) using pre-validated symbol spans at `base_rev`.
+fn party_edits_at_base(
+    file_path: &str,
+    repo: &Path,
+    base_rev: &str,
+    symbols: &[CodeintelFileSymbol],
+    incoming: Option<&[String]>,
+) -> Result<PartyEdits, PartyFailure> {
+    let repo_str = repo.to_string_lossy();
+    require_tracked(&repo_str, file_path)?;
+
+    let (mut hunks, base_diff) =
+        old_side_diff_against(repo, file_path, base_rev).map_err(PartyFailure::read)?;
     if let Some(replaced) = incoming {
-        let content = read_working_text(&repo, file_path).map_err(PartyFailure::other)?;
+        let content = read_working_text(repo, file_path).map_err(PartyFailure::other)?;
         for old in replaced {
-            hunks.push(incoming_hunk(&content, old, &head_diff).map_err(PartyFailure::other)?);
+            hunks.push(incoming_hunk(&content, old, &base_diff).map_err(PartyFailure::other)?);
         }
         hunks.sort();
         hunks.dedup();
@@ -616,56 +648,100 @@ fn party_old_side_symbols(
             "no hunks in the worktree diff (binary, mode-only or empty)",
         ));
     }
-    party_edits(file_path, &spans.items, &hunks).map_err(PartyFailure::other)
+    party_edits(file_path, symbols, &hunks).map_err(PartyFailure::other)
 }
 
-/// Old-side hunks of the worktree against HEAD: the union of the staged and
-/// the working-tree edits.
+/// Resolves the common merge-base commit between `left` and `right` in `repo`.
+fn merge_base(repo: &Path, left: &str, right: &str) -> Result<String, CommandError> {
+    let out = git_text(repo, &["merge-base", left, right])
+        .map_err(|e| e.wrap(|e| format!("git merge-base failed: {e}")))?;
+    let sha = out.trim();
+    if sha.is_empty() {
+        return Err("git merge-base returned an empty commit id".into());
+    }
+    Ok(sha.to_string())
+}
+
+/// Loads DevMap symbol spans for `file_path` at merge-base commit `merge_base_sha`.
 ///
-/// Both diffs are taken against `HEAD`, so every hunk is numbered against the
-/// same HEAD blob the index map describes. A plain `git diff` would number the
-/// unstaged hunks against the index, which a staged line-count change has
-/// already shifted. The union is needed because each half alone misses edits:
-/// `git diff HEAD` cannot see a change staged and then reverted in the working
-/// tree, though the index still carries it into the next commit. A hunk both
-/// show is counted once. HEAD missing (an unborn branch) makes git fail, which
-/// fails the party.
+/// Checks `here`'s DevMap store first (matching when `here` is still at `M`),
+/// then falls back to `other`'s store (matching when `other` is still at `M`).
+/// Never marks a missing merge-base index as `stale` so the hook escalates to
+/// `PermissionDecision::Ask` instead of downgrading to a passive notice.
+fn load_merge_base_symbols(
+    here_repo_str: &str,
+    other_repo_str: &str,
+    file_path: &str,
+    merge_base_sha: &str,
+) -> Result<Vec<CodeintelFileSymbol>, PartyFailure> {
+    let here_spans = codeintel::symbols_for_file(here_repo_str, file_path, merge_base_sha);
+    match validate_spans(&here_spans, merge_base_sha, "merge-base", false) {
+        Ok(()) => Ok(here_spans.items),
+        Err(here_err) => {
+            // If `here` had a matching generation at `M` that was truncated or
+            // lacked usable spans, fail immediately rather than bypassing it.
+            if here_spans.available && here_spans.head_matches {
+                return Err(here_err);
+            }
+            let other_spans =
+                codeintel::symbols_for_file(other_repo_str, file_path, merge_base_sha);
+            if validate_spans(&other_spans, merge_base_sha, "merge-base", false).is_ok() {
+                return Ok(other_spans.items);
+            }
+            Err(here_err)
+        }
+    }
+}
+
+/// Old-side hunks of the worktree against `base_rev`: the union of the staged
+/// and the working-tree edits relative to `base_rev`.
 ///
-/// The hunk cap applies to the union. The caller decides what no hunks at all
-/// (a binary or mode-only change, or an empty diff) means: with no incoming
-/// edit there is nothing to place, so no clean split to report.
+/// Both diffs are taken against `base_rev` (`"HEAD"` when parties share `HEAD`,
+/// or their common merge-base commit `M` when diverged), so every hunk is
+/// numbered against the same base blob the index map describes and captures
+/// both committed (`M..HEAD`) and uncommitted (`HEAD..worktree`) edits.
 ///
-/// The text of the `git diff HEAD` half comes back with the hunks: it is the
-/// only one that also numbers the working-tree side, which is what places an
-/// incoming edit in HEAD's coordinates.
-fn old_side_diff(repo: &Path, file_path: &str) -> Result<(Vec<OldSideHunk>, String), CommandError> {
+/// The text of the working-tree `git diff <base_rev>` half comes back with the
+/// hunks: it numbers the working-tree side, which places an incoming edit in
+/// `base_rev`'s coordinates.
+fn old_side_diff_against(
+    repo: &Path,
+    file_path: &str,
+    base_rev: &str,
+) -> Result<(Vec<OldSideHunk>, String), CommandError> {
     // `:(literal)` stops `*?[` in a filename from widening the pathspec.
     // `--no-textconv` keeps a configured textconv filter from rewriting the
     // diff into something whose line numbers are not the file's.
     let spec = format!(":(literal){file_path}");
     let mut hunks = Vec::new();
-    let mut head_diff = String::new();
+    let mut base_diff = String::new();
     for staged in [true, false] {
         let mut args = vec!["-c", "core.quotepath=off", "diff"];
         if staged {
             args.push("--cached");
         }
-        args.extend(["--no-textconv", "--unified=0", "HEAD", "--", spec.as_str()]);
+        args.extend([
+            "--no-textconv",
+            "--unified=0",
+            base_rev,
+            "--",
+            spec.as_str(),
+        ]);
         let text = git_text(repo, &args)
-            .map_err(|e| e.wrap(|e| format!("git diff against HEAD failed: {e}")))?;
+            .map_err(|e| e.wrap(|e| format!("git diff against {base_rev} failed: {e}")))?;
         // A diff that says the file differs but prints no hunk header (binary,
         // or anything this parser was not written for) is not "no edits": the
         // working lines cannot be numbered, so no edit can be placed against
-        // HEAD. It fails the party, which asks.
+        // the base. It fails the party, which asks.
         if !text.trim().is_empty() && !text.lines().any(|line| line.starts_with("@@")) {
-            return Err(
-                "the diff against HEAD has no hunks to number lines by (binary or unparsed), so the edit cannot be placed"
-                    .into(),
-            );
+            return Err(format!(
+                "the diff against {base_rev} has no hunks to number lines by (binary or unparsed), so the edit cannot be placed"
+            )
+            .into());
         }
         hunks.extend(parse_old_side_ranges(&text));
         if !staged {
-            head_diff = text;
+            base_diff = text;
         }
     }
     hunks.sort();
@@ -673,7 +749,7 @@ fn old_side_diff(repo: &Path, file_path: &str) -> Result<(Vec<OldSideHunk>, Stri
     if hunks.len() > MAX_HUNKS_PER_PARTY {
         return Err(format!("too many hunks (more than {MAX_HUNKS_PER_PARTY})").into());
     }
-    Ok((hunks, head_diff))
+    Ok((hunks, base_diff))
 }
 
 /// The largest working file an incoming edit is located in. A source file past
@@ -822,14 +898,109 @@ pub enum IncomingEdit {
     Replacing(Vec<String>),
 }
 
+fn verdict_severity(verdict: &EntityCollisionVerdict) -> u8 {
+    match verdict.kind {
+        EntityCollisionKind::SharedSymbol => 4,
+        EntityCollisionKind::ContendedLine => 3,
+        EntityCollisionKind::FileLevel if !verdict.stale => 2,
+        EntityCollisionKind::FileLevel => 1,
+        EntityCollisionKind::DisjointSymbols => 0,
+    }
+}
+
+/// Combines per-sibling verdicts by taking the strictest one:
+/// `SharedSymbol > ContendedLine > FileLevel (non-stale) > FileLevel (stale) > DisjointSymbols`.
+fn strictest_verdict(path: &str, verdicts: Vec<EntityCollisionVerdict>) -> EntityCollisionVerdict {
+    let max_severity = verdicts
+        .iter()
+        .map(verdict_severity)
+        .max()
+        .unwrap_or_default();
+    let tied: Vec<EntityCollisionVerdict> = verdicts
+        .into_iter()
+        .filter(|v| verdict_severity(v) == max_severity)
+        .collect();
+    if tied.len() == 1 {
+        return tied.into_iter().next().unwrap();
+    }
+    let Some(first) = tied.first() else {
+        return EntityCollisionVerdict {
+            path: path.to_string(),
+            kind: EntityCollisionKind::FileLevel,
+            reason: "fewer than two worktrees produced symbol sets for this path".into(),
+            shared_symbols: Vec::new(),
+            contended_lines: Vec::new(),
+            stale: false,
+        };
+    };
+    match first.kind {
+        EntityCollisionKind::SharedSymbol => {
+            let mut names = BTreeSet::new();
+            for v in &tied {
+                names.extend(v.shared_symbols.iter().cloned());
+            }
+            let shared_symbols: Vec<String> = names.into_iter().collect();
+            EntityCollisionVerdict {
+                path: path.to_string(),
+                kind: EntityCollisionKind::SharedSymbol,
+                reason: format!(
+                    "{path} shares symbol(s) {} across worktrees; editing it here will conflict when these branches meet",
+                    shared_symbols.join(", ")
+                ),
+                shared_symbols,
+                contended_lines: Vec::new(),
+                stale: false,
+            }
+        }
+        EntityCollisionKind::ContendedLine => {
+            let mut contended = Vec::new();
+            for v in &tied {
+                contended.extend(v.contended_lines.iter().copied());
+            }
+            contended.sort_unstable();
+            contended.dedup();
+            EntityCollisionVerdict {
+                path: path.to_string(),
+                kind: EntityCollisionKind::ContendedLine,
+                reason: first.reason.clone(),
+                shared_symbols: Vec::new(),
+                contended_lines: contended,
+                stale: false,
+            }
+        }
+        EntityCollisionKind::FileLevel => {
+            let mut reasons = Vec::new();
+            for v in &tied {
+                if !reasons.contains(&v.reason) {
+                    reasons.push(v.reason.clone());
+                }
+            }
+            EntityCollisionVerdict {
+                path: path.to_string(),
+                kind: EntityCollisionKind::FileLevel,
+                reason: reasons.join("; "),
+                shared_symbols: Vec::new(),
+                contended_lines: Vec::new(),
+                stale: first.stale,
+            }
+        }
+        EntityCollisionKind::DisjointSymbols => first.clone(),
+    }
+}
+
 /// The verdict for an edit of `path` that `here` is about to make, against the
 /// edits `others` already hold.
 ///
 /// `here` is a party whether or not it is dirty: the incoming edit is folded
 /// into its hunks, so an edit into a symbol another party changed is a shared
-/// symbol even when everything `here` has changed so far is elsewhere. A whole
-/// file write is file-level without reading anything. An edit that cannot be
-/// located fails `here`, which is file-level and so asks, never disjoint.
+/// symbol even when everything `here` has changed so far is elsewhere. When a
+/// sibling worktree's `HEAD` has diverged from `here`, both worktrees' edits
+/// (committed and uncommitted) and the incoming edit are re-anchored at their
+/// common merge-base commit `M`. Multiple siblings with different merge-bases
+/// are each compared against `here` at their own merge-base and the strictest
+/// verdict is returned. A whole-file write is file-level without reading
+/// anything. An edit that cannot be located fails `here`, which is file-level
+/// and so asks, never disjoint.
 pub fn classify_incoming(
     path: &str,
     others: &[CollisionParty],
@@ -849,22 +1020,189 @@ pub fn classify_incoming(
         }
         IncomingEdit::Replacing(replaced) => replaced.as_slice(),
     };
-    let mut parties = Vec::new();
-    let mut failures = Vec::new();
-    for (party, edit) in others
-        .iter()
-        .map(|party| (party, None))
-        .chain(std::iter::once((here, Some(replaced))))
-    {
-        match party_old_side_symbols(path, party, edit) {
-            Ok(edits) => parties.push(edits),
-            Err(failure) => failures.push(PartyFailure {
-                reason: format!("{}: {}", short_party(party), failure.reason),
-                ..failure
-            }),
-        }
+    if others.is_empty() {
+        return EntityCollisionVerdict {
+            path: path.to_string(),
+            kind: EntityCollisionKind::FileLevel,
+            reason: "fewer than two worktrees produced symbol sets for this path".into(),
+            shared_symbols: Vec::new(),
+            contended_lines: Vec::new(),
+            stale: false,
+        };
     }
-    classify_parties(path, &parties, &failures)
+
+    let here_repo = match validate_repo_git_safe(&here.path) {
+        Ok(repo) => repo,
+        Err(error) => {
+            let failure = PartyFailure::read(error);
+            return classify_parties(
+                path,
+                &[],
+                &[PartyFailure {
+                    reason: format!("{}: {}", short_party(here), failure.reason),
+                    ..failure
+                }],
+            );
+        }
+    };
+    let here_repo_str = here_repo.to_string_lossy().into_owned();
+    let here_head = match GitReader::head_id(&here_repo_str) {
+        Ok(head) => head,
+        Err(error) => {
+            let failure = PartyFailure::read(error);
+            return classify_parties(
+                path,
+                &[],
+                &[PartyFailure {
+                    reason: format!("{}: {}", short_party(here), failure.reason),
+                    ..failure
+                }],
+            );
+        }
+    };
+    let here_common = resolve_git_common_dir(&here_repo).ok();
+
+    let mut here_same_head: Option<Result<PartyEdits, PartyFailure>> = None;
+    let mut merge_base_symbols_cache: HashMap<
+        String,
+        Result<Vec<CodeintelFileSymbol>, PartyFailure>,
+    > = HashMap::new();
+    let mut here_at_base_cache: HashMap<String, Result<PartyEdits, PartyFailure>> = HashMap::new();
+    let mut verdicts = Vec::with_capacity(others.len());
+
+    for other in others {
+        let other_repo = match validate_repo_git_safe(&other.path) {
+            Ok(repo) => repo,
+            Err(error) => {
+                let failure = PartyFailure::read(error);
+                verdicts.push(classify_parties(
+                    path,
+                    &[],
+                    &[PartyFailure {
+                        reason: format!("{}: {}", short_party(other), failure.reason),
+                        ..failure
+                    }],
+                ));
+                continue;
+            }
+        };
+        let other_repo_str = other_repo.to_string_lossy().into_owned();
+        let other_head = match GitReader::head_id(&other_repo_str) {
+            Ok(head) => head,
+            Err(error) => {
+                let failure = PartyFailure::read(error);
+                verdicts.push(classify_parties(
+                    path,
+                    &[],
+                    &[PartyFailure {
+                        reason: format!("{}: {}", short_party(other), failure.reason),
+                        ..failure
+                    }],
+                ));
+                continue;
+            }
+        };
+
+        let same_family = match (&here_common, resolve_git_common_dir(&other_repo).ok()) {
+            (Some(a), Some(b)) => crate::insights::same_path(a, b),
+            _ => false,
+        };
+
+        let mut parties = Vec::with_capacity(2);
+        let mut failures = Vec::new();
+
+        if !same_family || other_head == here_head {
+            match party_old_side_symbols(path, other, None) {
+                Ok(edits) => parties.push(edits),
+                Err(failure) => failures.push(PartyFailure {
+                    reason: format!("{}: {}", short_party(other), failure.reason),
+                    ..failure
+                }),
+            }
+            let here_res = here_same_head
+                .get_or_insert_with(|| party_old_side_symbols(path, here, Some(replaced)));
+            match here_res {
+                Ok(edits) => parties.push(edits.clone()),
+                Err(failure) => failures.push(PartyFailure {
+                    reason: format!("{}: {}", short_party(here), failure.reason.clone()),
+                    stale: failure.stale,
+                    cancelled: failure.cancelled,
+                }),
+            }
+        } else {
+            let base_sha = match merge_base(&here_repo, &here_head, &other_head) {
+                Ok(sha) => sha,
+                Err(error) => {
+                    let failure = PartyFailure::read(error);
+                    verdicts.push(classify_parties(
+                        path,
+                        &[],
+                        &[PartyFailure {
+                            reason: format!("{}: {}", short_party(other), failure.reason),
+                            ..failure
+                        }],
+                    ));
+                    continue;
+                }
+            };
+
+            let symbols_res = match merge_base_symbols_cache.get(&base_sha) {
+                Some(cached) => cached.clone(),
+                None => {
+                    let loaded =
+                        load_merge_base_symbols(&here_repo_str, &other_repo_str, path, &base_sha);
+                    // Only cache positive lookups so a subsequent sibling with
+                    // the same merge-base can still supply its own store if
+                    // this sibling's store was not indexed at `M`.
+                    if loaded.is_ok() {
+                        merge_base_symbols_cache.insert(base_sha.clone(), loaded.clone());
+                    }
+                    loaded
+                }
+            };
+
+            let symbols = match symbols_res {
+                Ok(symbols) => symbols,
+                Err(failure) => {
+                    verdicts.push(classify_parties(
+                        path,
+                        &[],
+                        &[PartyFailure {
+                            reason: format!("{}: {}", short_party(other), failure.reason),
+                            ..failure
+                        }],
+                    ));
+                    continue;
+                }
+            };
+
+            match party_edits_at_base(path, &other_repo, &base_sha, &symbols, None) {
+                Ok(edits) => parties.push(edits),
+                Err(failure) => failures.push(PartyFailure {
+                    reason: format!("{}: {}", short_party(other), failure.reason),
+                    ..failure
+                }),
+            }
+
+            let here_res = here_at_base_cache
+                .entry(base_sha.clone())
+                .or_insert_with(|| {
+                    party_edits_at_base(path, &here_repo, &base_sha, &symbols, Some(replaced))
+                });
+            match here_res {
+                Ok(edits) => parties.push(edits.clone()),
+                Err(failure) => failures.push(PartyFailure {
+                    reason: format!("{}: {}", short_party(here), failure.reason.clone()),
+                    stale: failure.stale,
+                    cancelled: failure.cancelled,
+                }),
+            }
+        }
+
+        verdicts.push(classify_parties(path, &parties, &failures));
+    }
+
+    strictest_verdict(path, verdicts)
 }
 
 /// Parse every `@@ -old_start[,old_lines] +… @@` header into one old-side hunk.
@@ -2734,4 +3072,344 @@ class C:
 
     mod adv_w6_entity_tests;
     mod adversarial_interval_tests;
+
+    mod merge_base_tests {
+        use super::*;
+        use crate::test_support::{git_in, trust_repo, write};
+
+        fn init_base_repo(
+            text: &str,
+            symbols: Option<&[codeintel_tests::SeedSymbol<'_>]>,
+        ) -> (tempfile::TempDir, String) {
+            let dir = tempfile::TempDir::new().expect("tempdir");
+            git_in(dir.path(), &["init", "-b", "main"]);
+            write(dir.path(), FILE, text);
+            git_in(dir.path(), &["add", "."]);
+            git_in(dir.path(), &["commit", "-m", "base"]);
+            let head = git_text(dir.path(), &["rev-parse", "HEAD"])
+                .expect("rev-parse")
+                .trim()
+                .to_string();
+            if let Some(syms) = symbols {
+                codeintel_tests::seed_file_symbols(dir.path(), &head, FILE, text, syms);
+            }
+            (dir, head)
+        }
+
+        fn add_worktree(main_repo: &Path, branch: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+            let parent = tempfile::TempDir::new().expect("wt parent");
+            let wt_path = parent.path().join(branch);
+            let wt_str = wt_path.to_string_lossy().into_owned();
+            git_in(main_repo, &["worktree", "add", "-b", branch, &wt_str]);
+            trust_repo(&wt_path);
+            (parent, wt_path)
+        }
+
+        fn party_path(path: &Path) -> CollisionParty {
+            CollisionParty {
+                path: path.to_string_lossy().into_owned(),
+                branch: None,
+                agent_kind: "claude".into(),
+            }
+        }
+
+        #[test]
+        fn committed_sibling_shared_symbol_asks_with_shared_symbol() {
+            let syms = rust_symbols();
+            let (main_dir, _base_sha) = init_base_repo(RUST_TEXT, Some(&syms));
+            let (_wt_guard, wt_a) = add_worktree(main_dir.path(), "feat-a");
+
+            // Sibling A edits `foo` and commits (working tree is clean).
+            write(&wt_a, FILE, &replace_line(RUST_TEXT, 17, "    let x = 9;"));
+            git_in(&wt_a, &["add", FILE]);
+            git_in(&wt_a, &["commit", "-m", "edit foo"]);
+
+            // scan_holders_of_path detects the committed sibling holder.
+            let risk = crate::insights::scan_holders_of_path(
+                &main_dir.path().to_string_lossy(),
+                FILE,
+                None,
+            );
+            assert!(risk.ok, "{risk:?}");
+            let item = risk
+                .items
+                .iter()
+                .find(|i| i.path == FILE)
+                .expect("committed sibling should be detected by scan_holders_of_path");
+            assert!(
+                item.worktrees
+                    .iter()
+                    .any(|p| crate::insights::same_path(&p.path, &wt_a)),
+                "wt_a missing from holders: {:?}",
+                item.worktrees
+            );
+
+            // Incoming edit to `foo` in main -> SharedSymbol + Ask.
+            let v = classify_incoming(
+                FILE,
+                &[party_path(&wt_a)],
+                &party_path(main_dir.path()),
+                &replacing("    let x = 1;"),
+            );
+            assert_eq!(v.kind, EntityCollisionKind::SharedSymbol, "{v:?}");
+            assert_eq!(v.shared_symbols, vec!["foo".to_string()]);
+            assert!(hook_asks(&v), "SharedSymbol must escalate to Ask: {v:?}");
+        }
+
+        #[test]
+        fn committed_sibling_disjoint_symbol_downgrades_to_passive_notice() {
+            let syms = rust_symbols();
+            let (main_dir, _base_sha) = init_base_repo(RUST_TEXT, Some(&syms));
+            let (_wt_guard, wt_a) = add_worktree(main_dir.path(), "feat-a");
+
+            // Sibling A edits `foo` and commits.
+            write(&wt_a, FILE, &replace_line(RUST_TEXT, 17, "    let x = 9;"));
+            git_in(&wt_a, &["add", FILE]);
+            git_in(&wt_a, &["commit", "-m", "edit foo"]);
+
+            // Worktree B (`main`) edits non-touching `bar` while M is indexed.
+            let v = classify_incoming(
+                FILE,
+                &[party_path(&wt_a)],
+                &party_path(main_dir.path()),
+                &replacing("    let y = 2;"),
+            );
+            assert_eq!(v.kind, EntityCollisionKind::DisjointSymbols, "{v:?}");
+            assert!(
+                !hook_asks(&v),
+                "DisjointSymbols should downgrade to passive notice: {v:?}"
+            );
+        }
+
+        #[test]
+        fn committed_sibling_adjacent_line_returns_contended_line_and_asks() {
+            let syms = class_symbols();
+            let (main_dir, _base_sha) = init_base_repo(CLASS_TEXT, Some(&syms));
+            let (_wt_guard, wt_a) = add_worktree(main_dir.path(), "feat-a");
+
+            // Sibling A edits line 4 (`C.one`) and commits; line 5 is `C.two`.
+            write(
+                &wt_a,
+                FILE,
+                &replace_line(CLASS_TEXT, 4, "        pass  # a"),
+            );
+            git_in(&wt_a, &["add", FILE]);
+            git_in(&wt_a, &["commit", "-m", "edit C.one"]);
+
+            // Worktree B edits adjacent line 5 (`def two(self):`).
+            let v = classify_incoming(
+                FILE,
+                &[party_path(&wt_a)],
+                &party_path(main_dir.path()),
+                &replacing("    def two(self):"),
+            );
+            assert_eq!(v.kind, EntityCollisionKind::ContendedLine, "{v:?}");
+            assert_eq!(v.contended_lines, vec![(5, 5)]);
+            assert!(hook_asks(&v), "ContendedLine must escalate to Ask: {v:?}");
+        }
+
+        #[test]
+        fn diverged_here_shifts_working_lines_back_to_merge_base_coordinates() {
+            let syms = rust_symbols();
+            let (main_dir, base_sha) = init_base_repo(RUST_TEXT, Some(&syms));
+            let (_wt_guard, wt_a) = add_worktree(main_dir.path(), "feat-a");
+
+            // Sibling A commits an edit to `bar` (line 21 at M).
+            write(&wt_a, FILE, &replace_line(RUST_TEXT, 21, "    let y = 9;"));
+            git_in(&wt_a, &["add", FILE]);
+            git_in(&wt_a, &["commit", "-m", "edit bar"]);
+
+            // Worktree B (`main`) commits 3 inserted lines inside `foo`,
+            // shifting `bar` down by 3 lines in working-tree coordinates.
+            let shifted = insert_after(
+                &insert_after(
+                    &insert_after(RUST_TEXT, 17, "    let a = 1;"),
+                    18,
+                    "    let b = 2;",
+                ),
+                19,
+                "    let c = 3;",
+            );
+            write(main_dir.path(), FILE, &shifted);
+            git_in(main_dir.path(), &["add", FILE]);
+            git_in(main_dir.path(), &["commit", "-m", "insert in foo"]);
+            // Seed M in main's store (simulating an index still at M).
+            codeintel_tests::seed_file_symbols(main_dir.path(), &base_sha, FILE, RUST_TEXT, &syms);
+
+            // Incoming edit to `bar` maps back to line 21 at M -> SharedSymbol.
+            let v_shared = classify_incoming(
+                FILE,
+                &[party_path(&wt_a)],
+                &party_path(main_dir.path()),
+                &replacing("    let y = 2;"),
+            );
+            assert_eq!(
+                v_shared.kind,
+                EntityCollisionKind::SharedSymbol,
+                "{v_shared:?}"
+            );
+            assert_eq!(v_shared.shared_symbols, vec!["bar".to_string()]);
+            assert!(hook_asks(&v_shared));
+
+            // Incoming edit to `A.new` maps to lines 6-8 at M -> DisjointSymbols.
+            let v_disjoint = classify_incoming(
+                FILE,
+                &[party_path(&wt_a)],
+                &party_path(main_dir.path()),
+                &replacing("        A"),
+            );
+            assert_eq!(
+                v_disjoint.kind,
+                EntityCollisionKind::DisjointSymbols,
+                "{v_disjoint:?}"
+            );
+            assert!(!hook_asks(&v_disjoint));
+        }
+
+        #[test]
+        fn missing_merge_base_symbol_index_falls_back_to_file_level_and_asks() {
+            let syms = rust_symbols();
+            // Do NOT index M in main_dir.
+            let (main_dir, _base_sha) = init_base_repo(RUST_TEXT, None);
+            let (_wt_guard, wt_a) = add_worktree(main_dir.path(), "feat-a");
+
+            // Sibling A commits an edit to `foo` and indexes only its new HEAD.
+            let edited_a = replace_line(RUST_TEXT, 17, "    let x = 9;");
+            write(&wt_a, FILE, &edited_a);
+            git_in(&wt_a, &["add", FILE]);
+            git_in(&wt_a, &["commit", "-m", "edit foo"]);
+            let head_a = git_text(&wt_a, &["rev-parse", "HEAD"])
+                .expect("rev-parse")
+                .trim()
+                .to_string();
+            codeintel_tests::seed_file_symbols(&wt_a, &head_a, FILE, &edited_a, &syms);
+
+            let v = classify_incoming(
+                FILE,
+                &[party_path(&wt_a)],
+                &party_path(main_dir.path()),
+                &replacing("    let y = 2;"),
+            );
+            assert_eq!(v.kind, EntityCollisionKind::FileLevel, "{v:?}");
+            assert!(
+                !v.index_stale(),
+                "missing merge-base index must not downgrade as stale: {v:?}"
+            );
+            assert!(
+                hook_asks(&v),
+                "missing merge-base index must escalate to Ask: {v:?}"
+            );
+        }
+
+        #[test]
+        fn diverged_whole_file_write_stays_file_level_and_asks() {
+            let syms = rust_symbols();
+            let (main_dir, _base_sha) = init_base_repo(RUST_TEXT, Some(&syms));
+            let (_wt_guard, wt_a) = add_worktree(main_dir.path(), "feat-a");
+
+            write(&wt_a, FILE, &replace_line(RUST_TEXT, 17, "    let x = 9;"));
+            git_in(&wt_a, &["add", FILE]);
+            git_in(&wt_a, &["commit", "-m", "edit foo"]);
+
+            let v = classify_incoming(
+                FILE,
+                &[party_path(&wt_a)],
+                &party_path(main_dir.path()),
+                &IncomingEdit::WholeFile,
+            );
+            assert_eq!(v.kind, EntityCollisionKind::FileLevel, "{v:?}");
+            assert!(!v.index_stale());
+            assert!(hook_asks(&v));
+        }
+
+        #[test]
+        fn multi_sibling_different_merge_bases_takes_strictest_verdict() {
+            let syms = rust_symbols();
+            let (main_dir, m1) = init_base_repo(RUST_TEXT, Some(&syms));
+            let (_wt_a_guard, wt_a) = add_worktree(main_dir.path(), "feat-a");
+
+            // Sibling A branches from M1, commits edit to `foo`, and keeps M1 indexed.
+            codeintel_tests::seed_file_symbols(&wt_a, &m1, FILE, RUST_TEXT, &syms);
+            write(&wt_a, FILE, &replace_line(RUST_TEXT, 17, "    let x = 9;"));
+            git_in(&wt_a, &["add", FILE]);
+            git_in(&wt_a, &["commit", "-m", "edit foo at M1"]);
+
+            // Main advances to M2 (touching another file) and indexes M2.
+            write(main_dir.path(), "other.txt", "hello\n");
+            git_in(main_dir.path(), &["add", "other.txt"]);
+            git_in(main_dir.path(), &["commit", "-m", "advance to M2"]);
+            let m2 = git_text(main_dir.path(), &["rev-parse", "HEAD"])
+                .expect("rev-parse")
+                .trim()
+                .to_string();
+            codeintel_tests::seed_file_symbols(main_dir.path(), &m2, FILE, RUST_TEXT, &syms);
+
+            // Sibling B branches from M2 and commits edit to `bar`.
+            let (_wt_b_guard, wt_b) = add_worktree(main_dir.path(), "feat-b");
+            write(&wt_b, FILE, &replace_line(RUST_TEXT, 21, "    let y = 9;"));
+            git_in(&wt_b, &["add", FILE]);
+            git_in(&wt_b, &["commit", "-m", "edit bar at M2"]);
+
+            // Main edits `bar`: disjoint from wt_a (at M1), shared with wt_b (at M2).
+            // Strictest verdict must be SharedSymbol(["bar"]).
+            let v = classify_incoming(
+                FILE,
+                &[party_path(&wt_a), party_path(&wt_b)],
+                &party_path(main_dir.path()),
+                &replacing("    let y = 2;"),
+            );
+            assert_eq!(v.kind, EntityCollisionKind::SharedSymbol, "{v:?}");
+            assert_eq!(v.shared_symbols, vec!["bar".to_string()]);
+            assert!(hook_asks(&v));
+
+            // Main edits `A.new`: disjoint from both wt_a (at M1) and wt_b (at M2).
+            let v_disjoint = classify_incoming(
+                FILE,
+                &[party_path(&wt_a), party_path(&wt_b)],
+                &party_path(main_dir.path()),
+                &replacing("        A"),
+            );
+            assert_eq!(
+                v_disjoint.kind,
+                EntityCollisionKind::DisjointSymbols,
+                "{v_disjoint:?}"
+            );
+            assert!(!hook_asks(&v_disjoint));
+        }
+
+        #[test]
+        fn sibling_strictly_behind_here_is_not_flagged_by_scan_holders() {
+            let syms = rust_symbols();
+            let (main_dir, _m1) = init_base_repo(RUST_TEXT, Some(&syms));
+            let (_wt_guard, wt_behind) = add_worktree(main_dir.path(), "behind");
+
+            // Main commits an edit to `lib.rs`, while `wt_behind` stays clean at M1.
+            write(
+                main_dir.path(),
+                FILE,
+                &replace_line(RUST_TEXT, 17, "    let x = 9;"),
+            );
+            git_in(main_dir.path(), &["add", FILE]);
+            git_in(main_dir.path(), &["commit", "-m", "main edits foo"]);
+
+            let risk = crate::insights::scan_holders_of_path(
+                &main_dir.path().to_string_lossy(),
+                FILE,
+                None,
+            );
+            assert!(risk.ok, "{risk:?}");
+            let behind_flagged = risk.items.iter().any(|item| {
+                item.path == FILE
+                    && item
+                        .worktrees
+                        .iter()
+                        .any(|p| crate::insights::same_path(&p.path, &wt_behind))
+            });
+            assert!(
+                !behind_flagged,
+                "sibling strictly behind HEAD must not be flagged: {:?}",
+                risk.items
+            );
+        }
+    }
 }
