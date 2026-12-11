@@ -7,10 +7,10 @@ use crate::schema::{
     MIGRATION_V17_TO_V18_RENAME_EDGES, MIGRATION_V17_TO_V18_RENAME_UNRESOLVED,
     MIGRATION_V18_TO_V19, MIGRATION_V19_TO_V20, MIGRATION_V20_TO_V21, MIGRATION_V21_TO_V22,
     MIGRATION_V23_TO_V24, MIGRATION_V25_TO_V26, MIGRATION_V26_TO_V27, MIGRATION_V27_TO_V28,
-    MIGRATION_V28_TO_V29, MIGRATION_V29_TO_V30, MIGRATION_V3_TO_V4, MIGRATION_V4_TO_V5,
-    MIGRATION_V4_TO_V5_EDGE_INDEXES, MIGRATION_V5_TO_V6, MIGRATION_V6_TO_V7, MIGRATION_V7_TO_V8,
-    MIGRATION_V8_TO_V9, MIGRATION_V9_TO_V10, MIN_READER_SCHEMA_VERSION, READER_COMPAT_TABLE,
-    SEED_REBIND_TABLE, VALIDITY_RANGE_TABLES,
+    MIGRATION_V28_TO_V29, MIGRATION_V29_TO_V30, MIGRATION_V30_TO_V31, MIGRATION_V3_TO_V4,
+    MIGRATION_V4_TO_V5, MIGRATION_V4_TO_V5_EDGE_INDEXES, MIGRATION_V5_TO_V6, MIGRATION_V6_TO_V7,
+    MIGRATION_V7_TO_V8, MIGRATION_V8_TO_V9, MIGRATION_V9_TO_V10, MIN_READER_SCHEMA_VERSION,
+    READER_COMPAT_TABLE, SEED_REBIND_TABLE, VALIDITY_RANGE_TABLES,
 };
 use rusqlite::OptionalExtension;
 use rusqlite::{params, Connection, Result, TransactionBehavior};
@@ -289,6 +289,14 @@ impl Store {
         if !Self::has_column(conn, "generations", "policy_rule_set")? {
             conn.execute_batch(MIGRATION_V29_TO_V30)?;
         }
+        Ok(())
+    }
+
+    /// The v31 rung: replace the global `idx_payload_literals_value` index with
+    /// the payload-bucketed `idx_payload_literals_bucket_value` index
+    /// ([`MIGRATION_V30_TO_V31`]).
+    fn migrate_to_v31(conn: &Connection) -> Result<()> {
+        conn.execute_batch(MIGRATION_V30_TO_V31)?;
         Ok(())
     }
 
@@ -801,6 +809,7 @@ impl Store {
             Self::migrate_to_v28(tx)?;
             Self::migrate_to_v29(tx)?;
             Self::migrate_to_v30(tx)?;
+            Self::migrate_to_v31(tx)?;
             // That rung drops the six flat tables the batches above just made
             // empty, which on a store with no content yet leaves their pages
             // on the freelist: a brand-new file that already reads as "worth
@@ -1228,6 +1237,11 @@ impl Store {
             Self::migrate_to_v30(conn)?;
             conn.execute("PRAGMA user_version = 30", [])?;
             version = 30;
+        }
+        if version == 30 {
+            Self::migrate_to_v31(conn)?;
+            conn.execute("PRAGMA user_version = 31", [])?;
+            version = 31;
         }
         if version != CURRENT_SCHEMA_VERSION {
             return Err(Self::unsupported_schema(store, version));

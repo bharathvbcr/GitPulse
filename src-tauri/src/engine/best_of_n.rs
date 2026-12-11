@@ -8,10 +8,12 @@
 //! every losing candidate worktree and branch.
 
 use crate::ci_local::{run_ci_local_for, CiLocalReport};
+use crate::engine::cow_clone::CacheSelection;
 use crate::engine::git_cli::{git_captured, git_text, validate_repo};
 use crate::engine::git_writer::validate_ref_name;
 use crate::engine::worktree::{
-    add_worktree_extended, merge_and_teardown_worktree, remove_worktree, MergeTeardownResult,
+    ensure_gitpulse_lane_excluded, merge_and_teardown_worktree, provision_worktree,
+    remove_worktree, DevmapMode, MergeTeardownResult, WorktreeProvisionRequest,
 };
 use crate::ipc_error::{CommandError, IpcError};
 use serde::{Deserialize, Serialize};
@@ -63,6 +65,8 @@ pub struct BestOfNCandidateSpec {
     pub provider: String,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sparse_paths: Option<Vec<String>>,
 }
 
 /// Lifecycle status of one candidate lane.
@@ -465,6 +469,10 @@ impl BestOfNCoordinator {
             ))
         })?;
 
+        if worktree_parent_dir.is_none() {
+            let _ = ensure_gitpulse_lane_excluded(&repo);
+        }
+        let selection = CacheSelection::for_new_worktree();
         let mut candidates = Vec::with_capacity(specs.len());
         for (idx, spec) in specs.iter().enumerate() {
             let cand_id = format!("cand-{}", idx + 1);
@@ -474,15 +482,19 @@ impl BestOfNCoordinator {
             let wt_path = race_dir.join(format!("{cand_id}-{slug}"));
             let wt_str = wt_path.to_string_lossy().into_owned();
 
-            match add_worktree_extended(
-                &repo_canon,
-                &wt_str,
-                Some(&branch),
-                Some(&base_oid),
-                false,
-                false,
-                false,
-            ) {
+            let mut req = WorktreeProvisionRequest::new(&repo_canon, &wt_str);
+            req.new_branch = Some(&branch);
+            req.start_point = Some(&base_oid);
+            req.caches = Some(selection);
+            req.run_hooks = true;
+            req.devmap = DevmapMode::Stacked;
+            req.sparse_paths = spec
+                .sparse_paths
+                .as_deref()
+                .filter(|paths| !paths.is_empty());
+            req.allow_lane_target = true;
+            let mut gate = |_: &[&str]| Ok(());
+            match provision_worktree(&req, &mut gate) {
                 Ok(created) => {
                     let initial_metrics = CandidateMetrics::default();
                     let initial_score = score_candidate(&initial_metrics);
@@ -1183,16 +1195,19 @@ mod tests {
                         label: "Claude Sonnet".into(),
                         provider: "claude".into(),
                         model: Some("sonnet".into()),
+                        sparse_paths: None,
                     },
                     BestOfNCandidateSpec {
                         label: "Codex".into(),
                         provider: "codex".into(),
                         model: Some("gpt-5-codex".into()),
+                        sparse_paths: None,
                     },
                     BestOfNCandidateSpec {
                         label: "OpenCode ACP".into(),
                         provider: "opencode".into(),
                         model: None,
+                        sparse_paths: None,
                     },
                 ],
                 Some(&wt_parent),
@@ -1291,6 +1306,7 @@ mod tests {
             label: "Only One".into(),
             provider: "claude".into(),
             model: None,
+            sparse_paths: None,
         }];
         assert!(coordinator
             .create_race(&root.to_string_lossy(), "Title", "Prompt", &one, None)
@@ -1301,11 +1317,13 @@ mod tests {
                 label: "Same".into(),
                 provider: "claude".into(),
                 model: None,
+                sparse_paths: None,
             },
             BestOfNCandidateSpec {
                 label: "same".into(),
                 provider: "codex".into(),
                 model: None,
+                sparse_paths: None,
             },
         ];
         assert!(coordinator

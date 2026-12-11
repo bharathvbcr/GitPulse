@@ -80,6 +80,7 @@ pub use submodules::{SubmoduleChange, SubmoduleInfo, SubmoduleList, SubmoduleSta
 pub use worktree::{
     add_sparse_worktree_zero_copy, add_worktree_extended, agent_kind, agent_session_slug,
     expand_sparse_cone_with_devmap, fork_worktree_extended, merge_and_teardown_worktree,
-    merge_teardown_argv, MergeTeardownError, MergeTeardownResult, SparseWorktreeCreated,
-    WorktreeDiffStat, WorktreeDivergence, WorktreeInfo,
+    merge_teardown_argv, provision_devmap_for_worktree, provision_worktree, MergeTeardownError,
+    MergeTeardownResult, SparseWorktreeCreated, WorktreeDiffStat, WorktreeDivergence, WorktreeInfo,
+    WorktreeProvisionRequest,
 };

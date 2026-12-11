@@ -89,7 +89,8 @@ use std::time::Duration;
 use super::HookInput;
 use crate::engine::cow_clone::CacheSelection;
 use crate::engine::worktree::{
-    add_worktree_argv, add_worktree_with_devmap, remove_worktree, remove_worktree_argv, DevmapMode,
+    add_worktree_argv, provision_worktree, remove_worktree, remove_worktree_argv, DevmapMode,
+    WorktreeProvisionRequest,
 };
 use crate::engine::GitWriter;
 use crate::harness::PolicyVerdict;
@@ -404,22 +405,36 @@ pub(crate) fn create(input: &HookInput, gate: Gate<'_>, progress: &AtomicI32) ->
         return Finished::failed(notes, format!("GitPulse failure: {}", error.into_message()));
     }
     let selection = CacheSelection::for_new_worktree();
-    let created = match add_worktree_with_devmap(
-        &root_text,
-        &target,
-        Some(&plan.branch),
-        plan.base.as_deref(),
-        false,
-        Some(&selection),
-        // Approved hooks only: an unapproved or changed file runs nothing and
-        // says so in `hook_notice`.
-        true,
-        // Zero-copy canonical `StackedStore` lease (`stack_lease.json` +
-        // sealed `0444` shared base snapshot) with automatic `DevmapMode::Copy`
-        // fallback if stacked provisioning is skipped or unsupported by the
-        // anchor (skipped, and said, under low disk).
-        DevmapMode::Stacked,
-    ) {
+    let mut req = WorktreeProvisionRequest::new(&root_text, &target);
+    req.new_branch = Some(&plan.branch);
+    req.start_point = plan.base.as_deref();
+    req.caches = Some(selection);
+    // Approved hooks only: an unapproved or changed file runs nothing and
+    // says so in `hook_notice`.
+    req.run_hooks = true;
+    // Zero-copy canonical `StackedStore` lease (`stack_lease.json` +
+    // sealed `0444` shared base snapshot) with automatic `DevmapMode::Copy`
+    // fallback if stacked provisioning is skipped or unsupported by the
+    // anchor (skipped, and said, under low disk).
+    req.devmap = DevmapMode::Stacked;
+    req.allow_lane_target = true;
+    let mut write_gate = |args: &[&str]| -> Result<(), crate::ipc_error::CommandError> {
+        let argv: Vec<&str> = std::iter::once("git").chain(args.iter().copied()).collect();
+        match gate(&root_text, &argv) {
+            Ok(verdict) if verdict.blocks() => Err(crate::ipc_error::CommandError::plain(format!(
+                "refused by policy: {}",
+                verdict.refusal()
+            ))),
+            Ok(verdict) if verdict.gate_failed() => Err(crate::ipc_error::CommandError::plain(
+                format!("GitPulse failure: {}", verdict.gate_failure()),
+            )),
+            Ok(_) => Ok(()),
+            Err(error) => Err(crate::ipc_error::CommandError::plain(format!(
+                "GitPulse failure: the command gate had nothing to judge under: {error}"
+            ))),
+        }
+    };
+    let created = match provision_worktree(&req, &mut write_gate) {
         Ok(created) => created,
         Err(error) => {
             if is_ready(&plan.target, &plan.common) {

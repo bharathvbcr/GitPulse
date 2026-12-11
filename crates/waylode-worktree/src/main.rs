@@ -20,10 +20,7 @@ use serde_json::{json, Value};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use waylode_lib::codeintel::{
-    load_worktree_overlay, provision_worktree_devmap, provision_worktree_devmap_zero_copy,
-    sync_worktree_overlay,
-};
+use waylode_lib::codeintel::{load_worktree_overlay, sync_worktree_overlay};
 use waylode_lib::engine::agent_bus::{
     list_lanes, post_message, read_messages, register_or_update_lane,
     register_or_update_lane_with_conflicts, release_lane, scan_parallel_agent_radar, MessageOrigin,
@@ -32,11 +29,11 @@ use waylode_lib::engine::cow_clone::{clone_ignored_caches, CacheSelection};
 use waylode_lib::engine::git_reader::compute_default_base;
 use waylode_lib::engine::process::capture_command;
 use waylode_lib::engine::worktree::{
-    add_sparse_worktree_zero_copy, add_worktree, add_worktree_argv, add_worktree_with_devmap,
-    expand_sparse_cone_with_devmap, list_worktrees, merge_worktree_pipeline, prune_worktree,
-    reap_processes_in_dir, remove_worktree, remove_worktree_argv, resolve_worktree_family,
+    add_worktree_argv, expand_sparse_cone_with_devmap, list_worktrees, merge_worktree_pipeline,
+    provision_devmap_for_worktree, provision_worktree, prune_worktree, reap_processes_in_dir,
+    remove_worktree, remove_worktree_argv, resolve_worktree_family,
     resolve_worktree_path_for_branch, user_changed_paths, verify_branch_integration, DevmapMode,
-    DevmapOutcome,
+    DevmapOutcome, WorktreeProvisionRequest,
 };
 use waylode_lib::ipc_error::CommandError;
 use waylode_worktree::build_cache::{
@@ -228,14 +225,14 @@ impl CliDevmapMode {
         match explicit {
             Some(mode) => mode,
             None if zero_copy => Self::Stacked,
-            None => Self::Copy,
+            None => Self::Stacked,
         }
     }
 
     fn to_engine_mode(self) -> DevmapMode {
         match self {
             Self::Copy => DevmapMode::Copy,
-            Self::Stacked => DevmapMode::ZeroCopy,
+            Self::Stacked => DevmapMode::Stacked,
             Self::None => DevmapMode::None,
         }
     }
@@ -267,6 +264,7 @@ enum Subcommand {
         branch: String,
         create: bool,
         base: Option<String>,
+        sparse: Vec<String>,
         zero_copy: bool,
         devmap_mode: Option<CliDevmapMode>,
     },
@@ -519,6 +517,7 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
             let mut branch = None;
             let mut create = false;
             let mut base = None;
+            let mut sparse = Vec::new();
             let mut zero_copy = false;
             let mut devmap_mode = None;
             let mut i = 0;
@@ -530,6 +529,10 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
                     }
                     "--create" => create = true,
                     "--base" => base = Some(take_val(rest, &mut i, "--base").map_err(map_err)?),
+                    "--sparse" => {
+                        let v = take_val(rest, &mut i, "--sparse").map_err(map_err)?;
+                        split_csv_into(&v, &mut sparse).map_err(map_err)?;
+                    }
                     "--zero-copy" => zero_copy = true,
                     "--devmap-mode" => {
                         let v = take_val(rest, &mut i, "--devmap-mode").map_err(map_err)?;
@@ -544,6 +547,7 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
                 branch: require_flag(branch, "--branch", "switch").map_err(map_err)?,
                 create,
                 base,
+                sparse,
                 zero_copy,
                 devmap_mode,
             }
@@ -1245,121 +1249,53 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
             waylode_lib::harness::guard_command(&repo, &argv_refs)?;
             let effective_mode = CliDevmapMode::resolve(zero_copy, devmap_mode);
+            let selection = CacheSelection::for_new_worktree();
+            let mut gate = |args: &[&str]| -> Result<(), CommandError> {
+                let argv: Vec<&str> = std::iter::once("git").chain(args.iter().copied()).collect();
+                waylode_lib::harness::guard_command(&repo, &argv)
+                    .map(|_| ())
+                    .map_err(CommandError::plain)
+            };
+            let mut req = WorktreeProvisionRequest::new(&repo, target_str);
+            req.new_branch = Some(&branch);
+            req.start_point = base.as_deref();
+            req.caches = share_cache.then_some(selection);
+            req.run_hooks = true;
+            req.devmap = effective_mode.to_engine_mode();
+            req.sparse_paths = (!sparse.is_empty()).then_some(sparse.as_slice());
+            req.allow_lane_target = true;
+            let created =
+                provision_worktree(&req, &mut gate).map_err(CommandError::into_message)?;
 
             // Only the inline refresh of a copied store reports an outcome.
-            let mut devmap_refresh: Option<Value> = None;
-            // Why a stacked (zero-copy) lane came out without a shared store.
-            let mut zero_copy_refused: Option<String> = None;
-            let (worktree_path, devmap_seeded, zero_copy_devmap, sparse_cone) = if !sparse
-                .is_empty()
+            let zero_copy_devmap = matches!(
+                created.devmap,
+                DevmapOutcome::Provisioned { zero_copy: true }
+            );
+            let zero_copy_refused = if effective_mode == CliDevmapMode::Stacked && !zero_copy_devmap
             {
-                // Every git write the sparse path runs after `worktree add`
-                // passes the same policy gate as the add itself.
-                let mut gate = |args: &[&str]| -> Result<(), CommandError> {
-                    let argv: Vec<&str> =
-                        std::iter::once("git").chain(args.iter().copied()).collect();
-                    waylode_lib::harness::guard_command(&repo, &argv)
-                        .map(|_| ())
-                        .map_err(CommandError::plain)
-                };
-                let created = add_sparse_worktree_zero_copy(
-                    &repo,
-                    target_str,
-                    &branch,
-                    base.as_deref(),
-                    &sparse,
-                    share_cache,
-                    &mut gate,
-                )
-                .map_err(CommandError::into_message)?;
-                (
-                    created.path,
-                    created.zero_copy_devmap,
-                    created.zero_copy_devmap,
-                    Some(created.materialized_cone_dirs),
-                )
-            } else if effective_mode == CliDevmapMode::Stacked {
-                let path = add_worktree(&repo, target_str, Some(&branch), base.as_deref(), false)
-                    .map_err(CommandError::into_message)?;
-                let mut zc_seeded = false;
-                match resolve_worktree_family(&repo, &path) {
-                    Err(e) => {
-                        zero_copy_refused = Some(format!(
-                            "could not resolve the worktree family: {}",
-                            e.into_message()
-                        ));
-                    }
-                    Ok(family) => {
-                        let selection = CacheSelection::default();
-                        let (_, dev_res) = std::thread::scope(|scope| {
-                            let c =
-                                scope.spawn(waylode_lib::engine::process::carry_admission(|| {
-                                    if share_cache {
-                                        let _ = clone_ignored_caches(
-                                            &family.anchor,
-                                            &family.worktree,
-                                            &selection,
-                                        );
-                                    }
-                                }));
-                            let d =
-                                scope.spawn(waylode_lib::engine::process::carry_admission(|| {
-                                    provision_worktree_devmap_zero_copy(
-                                        &family.anchor,
-                                        &family.worktree,
-                                    )
-                                }));
-                            let _ = c.join();
-                            ((), d.join())
-                        });
-                        // A lane without a shared store is still a usable lane,
-                        // but the caller is told why it got one, not just `false`.
-                        match dev_res {
-                            Ok(Ok(p)) => {
-                                zc_seeded = p.seeded && p.zero_copy_base_ref;
-                                if !zc_seeded {
-                                    zero_copy_refused = Some(format!(
-                                    "the donor store was not shared (seeded: {}, zero-copy base ref: {})",
-                                    p.seeded, p.zero_copy_base_ref
-                                ));
-                                }
-                            }
-                            Ok(Err(e)) => zero_copy_refused = Some(e.into_message()),
-                            Err(_) => {
-                                zero_copy_refused =
-                                    Some("zero-copy provisioning panicked".to_string());
-                            }
-                        }
-                    }
+                match &created.devmap {
+                    DevmapOutcome::Skipped { reason } => Some(reason.clone()),
+                    DevmapOutcome::Failed { error } => Some(error.clone()),
+                    _ => None,
                 }
-                (path, zc_seeded, zc_seeded, None)
             } else {
-                // The store is seeded whether or not build caches are shared:
-                // a worktree without one is cold-built by DevMap's own hook
-                // (`add_worktree_extended` seeds none, so `--share-cache`
-                // used to leave every such worktree unseeded).
-                let selection = CacheSelection::default();
-                let engine_mode = effective_mode.to_engine_mode();
-                let created = add_worktree_with_devmap(
-                    &repo,
-                    target_str,
-                    Some(&branch),
-                    base.as_deref(),
-                    false,
-                    share_cache.then_some(&selection),
-                    true,
-                    engine_mode,
-                )
-                .map_err(CommandError::into_message)?;
-                let seeded = matches!(created.devmap, DevmapOutcome::Provisioned { .. });
-                let refresh = (seeded && effective_mode == CliDevmapMode::Copy)
-                    // This process exits when the command returns, and a
-                    // background build would die with it.
-                    .then(|| refresh_seeded_inline(&created.path));
-                let current = refresh.as_ref().is_none_or(|r| r.current);
-                devmap_refresh = refresh.map(|r| r.report);
-                (created.path, seeded && current, false, None)
+                None
             };
+            let copied_store = matches!(
+                created.devmap,
+                DevmapOutcome::Provisioned { zero_copy: false }
+            );
+            let refresh = copied_store
+                // This process exits when the command returns, and a
+                // background build would die with it.
+                .then(|| refresh_seeded_inline(&created.path));
+            let current = refresh.as_ref().is_none_or(|r| r.current);
+            let devmap_refresh: Option<Value> = refresh.map(|r| r.report);
+            let devmap_seeded =
+                matches!(created.devmap, DevmapOutcome::Provisioned { .. }) && current;
+            let worktree_path = created.path;
+            let sparse_cone = created.sparse_cone;
 
             let lane_claim = if let Some(ref agent_id) = agent {
                 let cone_vec = sparse_cone.clone().unwrap_or_default();
@@ -1433,6 +1369,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             branch,
             create,
             base,
+            sparse,
             zero_copy,
             devmap_mode,
         } => {
@@ -1463,22 +1400,31 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                 let argv = add_worktree_argv(target_str, Some(&branch), base.as_deref(), false);
                 let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
                 waylode_lib::harness::guard_command(&repo, &argv_refs)?;
-                let selection = CacheSelection::default();
+                let selection = CacheSelection::for_new_worktree();
                 let effective_mode = CliDevmapMode::resolve(zero_copy, devmap_mode);
-                let created = add_worktree_with_devmap(
-                    &repo,
-                    target_str,
-                    Some(&branch),
-                    base.as_deref(),
-                    false,
-                    Some(&selection),
-                    true,
-                    effective_mode.to_engine_mode(),
-                )
-                .map_err(CommandError::into_message)?;
+                let mut gate = |args: &[&str]| -> Result<(), CommandError> {
+                    let argv: Vec<&str> =
+                        std::iter::once("git").chain(args.iter().copied()).collect();
+                    waylode_lib::harness::guard_command(&repo, &argv)
+                        .map(|_| ())
+                        .map_err(CommandError::plain)
+                };
+                let mut req = WorktreeProvisionRequest::new(&repo, target_str);
+                req.new_branch = Some(&branch);
+                req.start_point = base.as_deref();
+                req.caches = Some(selection);
+                req.run_hooks = true;
+                req.devmap = effective_mode.to_engine_mode();
+                req.sparse_paths = (!sparse.is_empty()).then_some(sparse.as_slice());
+                req.allow_lane_target = true;
+                let created =
+                    provision_worktree(&req, &mut gate).map_err(CommandError::into_message)?;
                 let provisioned = matches!(created.devmap, DevmapOutcome::Provisioned { .. });
-                let refresh = (provisioned && effective_mode == CliDevmapMode::Copy)
-                    .then(|| refresh_seeded_inline(&created.path));
+                let copied_store = matches!(
+                    created.devmap,
+                    DevmapOutcome::Provisioned { zero_copy: false }
+                );
+                let refresh = copied_store.then(|| refresh_seeded_inline(&created.path));
                 let devmap_seeded = provisioned && refresh.as_ref().is_none_or(|r| r.current);
                 return Ok(with_refresh_verdict(json!({
                     "ok": true,
@@ -1487,6 +1433,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                     "created": true,
                     "devmap_seeded": devmap_seeded,
                     "devmap_refresh": refresh.map(|r| r.report),
+                    "sparse_cone": created.sparse_cone,
                 })));
             }
             Err(format!("worktree for branch {branch:?} does not exist"))
@@ -1505,31 +1452,30 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             waylode_lib::harness::guard_command(&repo, &["git", "worktree", "list"])?;
             let selection = CacheSelection {
                 include_virtualenvs: include_venv,
-                ..Default::default()
+                ..CacheSelection::for_new_worktree()
             };
             let effective_mode = CliDevmapMode::resolve(zero_copy, devmap_mode);
             let anchor = &family.anchor;
             let target = &family.worktree;
-            let (cache_res, devmap_res) = std::thread::scope(|scope| {
+            let (cache_res, devmap_outcome) = std::thread::scope(|scope| {
                 // New threads start in the process default (background); both
                 // are part of the command the user asked for.
                 let c = scope.spawn(waylode_lib::engine::process::carry_admission(|| {
                     clone_ignored_caches(anchor, target, &selection)
                 }));
                 let d = scope.spawn(waylode_lib::engine::process::carry_admission(|| {
-                    match effective_mode {
-                        CliDevmapMode::Stacked => {
-                            provision_worktree_devmap_zero_copy(anchor, target).map(Some)
-                        }
-                        CliDevmapMode::Copy => provision_worktree_devmap(anchor, target).map(Some),
-                        CliDevmapMode::None => Ok(None),
-                    }
+                    provision_devmap_for_worktree(
+                        anchor,
+                        target,
+                        effective_mode.to_engine_mode(),
+                        selection.free_space,
+                    )
                 }));
                 let cr = c
                     .join()
                     .unwrap_or_else(|_| Err(CommandError::plain("cache clone worker panicked")));
-                let dr = d.join().unwrap_or_else(|_| {
-                    Err(CommandError::plain("devmap provision worker panicked"))
+                let dr = d.join().unwrap_or_else(|_| DevmapOutcome::Failed {
+                    error: "devmap provision worker panicked".to_string(),
                 });
                 (cr, dr)
             });
@@ -1546,26 +1492,18 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                         .map(str::to_owned)
                 })
                 .collect();
-            let (devmap_seeded, devmap_mode_label) = match devmap_res {
-                Ok(None) => (false, "none".to_string()),
-                Ok(Some(p)) => {
-                    let mode = if !p.seeded {
-                        p.reason.unwrap_or_else(|| "not_seeded".to_string())
-                    } else if p.zero_copy_base_ref {
-                        "zero_copy_base_ref".to_string()
-                    } else if p.used_online_backup {
-                        "online_backup".to_string()
-                    } else if p.is_cow {
-                        "cow_clone".to_string()
-                    } else {
-                        "byte_copy".to_string()
-                    };
-                    (p.seeded, mode)
+            let (devmap_seeded, copied_store, devmap_mode_label) = match &devmap_outcome {
+                DevmapOutcome::NotRequested => (false, false, "none".to_string()),
+                DevmapOutcome::Provisioned { zero_copy: true } => {
+                    (true, false, "zero_copy_base_ref".to_string())
                 }
-                Err(e) => (false, format!("failed: {}", e.message())),
+                DevmapOutcome::Provisioned { zero_copy: false } => {
+                    (true, true, "cow_clone".to_string())
+                }
+                DevmapOutcome::Skipped { reason } => (false, false, reason.clone()),
+                DevmapOutcome::Failed { error } => (false, false, format!("failed: {error}")),
             };
-            let refresh = (devmap_seeded && effective_mode == CliDevmapMode::Copy)
-                .then(|| refresh_seeded_inline(&target.to_string_lossy()));
+            let refresh = copied_store.then(|| refresh_seeded_inline(&target.to_string_lossy()));
             let devmap_seeded = devmap_seeded && refresh.as_ref().is_none_or(|r| r.current);
             let overlay_dirty = if effective_mode == CliDevmapMode::None {
                 0
@@ -2787,6 +2725,7 @@ mod tests {
                     branch: "agent/none".to_string(),
                     create: true,
                     base: None,
+                    sparse: Vec::new(),
                     zero_copy: false,
                     devmap_mode: Some(CliDevmapMode::None),
                 }

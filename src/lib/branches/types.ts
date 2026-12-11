@@ -409,6 +409,8 @@ export interface WorktreeCreated {
    * caller asked for it; `failed` carries the error, `skipped` the reason.
    */
   devmap?: DevmapOutcome;
+  /** Materialized sparse-checkout cone directories when provisioned with `sparse_paths`. */
+  sparse_cone?: string[];
 }
 
 /**

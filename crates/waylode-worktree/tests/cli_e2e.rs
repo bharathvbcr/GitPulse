@@ -427,6 +427,8 @@ fn cli_create_seeds_the_worktree_store_and_builds_it_in_place() {
             "agent/seeded",
             "--target",
             wt.to_str().unwrap(),
+            "--devmap-mode",
+            "copy",
         ],
     );
     assert_eq!(created["devmap_seeded"], true, "{created}");
@@ -531,6 +533,8 @@ fn cli_create_builds_the_seeded_store_even_when_the_git_spawn_budget_is_spent() 
             "agent/spent-budget",
             "--target",
             wt.to_str().unwrap(),
+            "--devmap-mode",
+            "copy",
             "--json",
         ],
     );
@@ -554,6 +558,8 @@ fn cli_switch_create_builds_the_seeded_store_even_when_the_git_spawn_budget_is_s
             "--branch",
             "agent/spent-switch",
             "--create",
+            "--devmap-mode",
+            "copy",
             "--json",
         ],
     );
@@ -588,6 +594,8 @@ fn cli_isolate_builds_the_seeded_store_even_when_the_git_spawn_budget_is_spent()
             anchor.to_str().unwrap(),
             "--worktree",
             wt.to_str().unwrap(),
+            "--devmap-mode",
+            "copy",
             "--json",
         ],
     );
@@ -638,6 +646,8 @@ fn cli_create_reports_a_failed_seeded_refresh_and_exits_three() {
             "agent/failed-refresh",
             "--target",
             wt.to_str().unwrap(),
+            "--devmap-mode",
+            "copy",
             "--json",
         ],
     );

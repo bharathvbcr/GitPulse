@@ -4050,14 +4050,41 @@ fn spawn_child_internal(
         .map_err(|e| e.into_message())?;
         if !wt_path.exists() {
             let wt_str = wt_path.to_string_lossy().into_owned();
-            crate::engine::worktree::add_worktree(
-                canonical_repo,
+            let argv = crate::engine::worktree::add_worktree_argv(
                 &wt_str,
                 Some(&branch),
                 None,
                 false,
-            )
-            .map_err(|e| e.into_message())?;
+            );
+            let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+            crate::harness::guard_command(canonical_repo, &argv_refs)?;
+            crate::engine::worktree::ensure_gitpulse_lane_excluded(repo_buf)
+                .map_err(|e| e.into_message())?;
+            let selection = crate::engine::cow_clone::CacheSelection::for_new_worktree();
+            let mut gate = |args: &[&str]| -> Result<(), crate::ipc_error::CommandError> {
+                let argv: Vec<&str> = std::iter::once("git").chain(args.iter().copied()).collect();
+                crate::harness::guard_command(canonical_repo, &argv)
+                    .map(|_| ())
+                    .map_err(crate::ipc_error::CommandError::plain)
+            };
+            let mut req =
+                crate::engine::worktree::WorktreeProvisionRequest::new(canonical_repo, &wt_str);
+            req.new_branch = Some(&branch);
+            req.caches = Some(selection);
+            req.run_hooks = true;
+            req.devmap = crate::engine::worktree::DevmapMode::Stacked;
+            req.allow_lane_target = true;
+            let created = crate::engine::worktree::provision_worktree(&req, &mut gate)
+                .map_err(|e| e.into_message())?;
+            if matches!(
+                created.devmap,
+                crate::engine::worktree::DevmapOutcome::Provisioned { zero_copy: false }
+            ) {
+                crate::devmap::live::refresh_seeded_worktree(
+                    &created.path,
+                    crate::devmap::live::SeededRefresh::Background,
+                );
+            }
         }
         std::fs::canonicalize(&wt_path).unwrap_or(wt_path)
     } else {
