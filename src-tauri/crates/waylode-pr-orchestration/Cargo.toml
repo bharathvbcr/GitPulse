@@ -1,0 +1,20 @@
+[package]
+name = "waylode-pr-orchestration"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.87"
+description = "Zero-paywall shared PR orchestration library (stacked PRs, read-only inspect pre-review, local automations, and DevMap blast-radius Best-of-N races) for Waylode Primary, Labs, and headless binaries"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "waylode_pr_orchestration"
+path = "src/lib.rs"
+
+[dependencies]
+dc-redact = { path = "../../vendored/dc-redact" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[dev-dependencies]
+tempfile = "3.27"

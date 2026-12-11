@@ -11,15 +11,14 @@
 use crate::daemon_lock::{self, Acquire, Owner};
 use crate::repository_trust;
 use crate::workspace_registry;
-use base64::Engine as _;
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
-/// Exit code emitted by `wayloded --relay` when tier is `free` or remote
-/// control opt-in is disabled. Guaranteed before opening any socket/network.
-pub const EXIT_CODE_FREE_OR_DISABLED: i32 = 4;
+pub use waylode_edition_contract::{
+    CapabilityGateInput, EditionGateError, OrgPolicyBundle, RelayCapability, RemoteApprovalPolicy,
+    Tier, EXIT_CODE_FREE_OR_DISABLED,
+};
 
 /// Dedicated single-owner lock for `wayloded --relay`, distinct from
 /// `wayloded.lock` so attribution catch-up and relay hosting never collide.
@@ -40,168 +39,6 @@ pub const REMOTE_CONFIG_FILE: &str = "remote-control.json";
 /// staleness, or keychain lock.
 pub const REMOTE_APPROVAL_STATE_FILE: &str = "remote-approval.state";
 
-const ORG_BUNDLE_DOMAIN: &[u8] = b"gitpulse-enterprise-policy/v1\0";
-const CLOCK_SKEW_SECS: i64 = 300;
-const MAX_ORG_BUNDLE_TTL_SECS: i64 = 365 * 24 * 3600;
-
-/// Wire tier identifiers matching `gitpulse-relay`'s `internal/entitlements`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum Tier {
-    #[default]
-    Free,
-    Pro,
-    Team,
-    Enterprise,
-}
-
-impl Tier {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Tier::Free => "free",
-            Tier::Pro => "pro",
-            Tier::Team => "team",
-            Tier::Enterprise => "enterprise",
-        }
-    }
-
-    pub fn allows_remote_control(self) -> bool {
-        matches!(self, Tier::Pro | Tier::Team | Tier::Enterprise)
-    }
-}
-
-/// Enterprise policy governing remote approvals (Opus R9).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum RemoteApprovalPolicy {
-    /// Standard hardware P-256 approval signature required (Opus R2).
-    Allow,
-    /// Requires fresh step-up biometric hardware P-256 signature on every action.
-    #[default]
-    StepUp,
-    /// All remote approvals are refused; host stays observe-only for approvals.
-    Deny,
-}
-
-/// Offline org-signed Enterprise license and policy bundle (Opus R9).
-///
-/// Verified against a pinned org Ed25519 verifying key from a non-agent-writable
-/// trust root (MDM / Keychain / embedded enterprise key), never from an
-/// agent-writable user file.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OrgPolicyBundle {
-    pub org_id: String,
-    pub tier: Tier,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub relay_url: Option<String>,
-    pub remote_approval: RemoteApprovalPolicy,
-    #[serde(default)]
-    pub allow_pty_input: bool,
-    /// Unix seconds.
-    pub issued_at: i64,
-    /// Unix seconds.
-    pub expires_at: i64,
-    pub key_id: String,
-    /// Base64-encoded 64-byte Ed25519 signature over canonical bundle payload.
-    pub sig_ed25519_b64: String,
-}
-
-impl OrgPolicyBundle {
-    /// Canonical domain-separated bytes signed by the organization's Ed25519 key.
-    pub fn signing_bytes(&self) -> Vec<u8> {
-        let mut hasher = Sha256::new();
-        hasher.update(ORG_BUNDLE_DOMAIN);
-        let relay = self.relay_url.as_deref().unwrap_or("");
-        let policy = match self.remote_approval {
-            RemoteApprovalPolicy::Allow => "allow",
-            RemoteApprovalPolicy::StepUp => "step_up",
-            RemoteApprovalPolicy::Deny => "deny",
-        };
-        let canonical = format!(
-            "org_id={}\ntier={}\nrelay_url={}\nremote_approval={}\nallow_pty_input={}\nissued_at={}\nexpires_at={}\nkey_id={}\n",
-            self.org_id,
-            self.tier.as_str(),
-            relay,
-            policy,
-            self.allow_pty_input,
-            self.issued_at,
-            self.expires_at,
-            self.key_id,
-        );
-        hasher.update(canonical.as_bytes());
-        let mut out = Vec::with_capacity(ORG_BUNDLE_DOMAIN.len() + 32);
-        out.extend_from_slice(ORG_BUNDLE_DOMAIN);
-        out.extend_from_slice(&hasher.finalize());
-        out
-    }
-
-    /// Creates and signs an offline Enterprise policy bundle (primarily for
-    /// tests and enterprise provisioning tooling).
-    #[allow(clippy::too_many_arguments)]
-    pub fn sign(
-        signing_key: &SigningKey,
-        org_id: impl Into<String>,
-        relay_url: Option<String>,
-        remote_approval: RemoteApprovalPolicy,
-        allow_pty_input: bool,
-        issued_at: i64,
-        expires_at: i64,
-        key_id: impl Into<String>,
-    ) -> Self {
-        let mut bundle = Self {
-            org_id: org_id.into(),
-            tier: Tier::Enterprise,
-            relay_url,
-            remote_approval,
-            allow_pty_input,
-            issued_at,
-            expires_at,
-            key_id: key_id.into(),
-            sig_ed25519_b64: String::new(),
-        };
-        let sig = signing_key.sign(&bundle.signing_bytes());
-        bundle.sig_ed25519_b64 = base64::engine::general_purpose::STANDARD.encode(sig.to_bytes());
-        bundle
-    }
-
-    /// Verifies signature, tier, time window, and field sanity against a pinned
-    /// organization Ed25519 verifying key.
-    pub fn verify(&self, pinned_org_key: &VerifyingKey, now_secs: i64) -> Result<(), String> {
-        if self.org_id.trim().is_empty() || self.org_id.len() > 128 {
-            return Err("enterprise policy bundle has invalid org_id".into());
-        }
-        if self.tier != Tier::Enterprise {
-            return Err(format!(
-                "enterprise policy bundle tier must be 'enterprise', got '{}'",
-                self.tier.as_str()
-            ));
-        }
-        if self.expires_at <= self.issued_at {
-            return Err("enterprise policy bundle expires_at must be after issued_at".into());
-        }
-        if self.expires_at - self.issued_at > MAX_ORG_BUNDLE_TTL_SECS {
-            return Err("enterprise policy bundle lifetime exceeds maximum 365-day ceiling".into());
-        }
-        if self.issued_at > now_secs + CLOCK_SKEW_SECS {
-            return Err("enterprise policy bundle issued_at is in the future".into());
-        }
-        if now_secs >= self.expires_at {
-            return Err("enterprise policy bundle is expired".into());
-        }
-        let sig_bytes = base64::engine::general_purpose::STANDARD
-            .decode(self.sig_ed25519_b64.trim())
-            .map_err(|e| format!("enterprise policy bundle signature is not valid base64: {e}"))?;
-        let sig_arr: [u8; 64] = sig_bytes.try_into().map_err(|_| {
-            "enterprise policy bundle signature must be exactly 64 bytes".to_string()
-        })?;
-        let signature = Signature::from_bytes(&sig_arr);
-        pinned_org_key
-            .verify_strict(&self.signing_bytes(), &signature)
-            .map_err(|_| "enterprise policy bundle signature verification failed".to_string())?;
-        Ok(())
-    }
-}
-
 pub const REMOTE_CONFIG_SCHEMA_VERSION: u32 = 1;
 const MAX_REMOTE_CONFIG_BYTES: u64 = 1024 * 1024;
 
@@ -218,11 +55,20 @@ pub struct RemoteControlConfig {
     pub tier: Tier,
     #[serde(default)]
     pub remote_control_enabled: bool,
+    /// True when the user explicitly signed in to a Waylode Labs account.
+    /// Primary offline mode (`tier == Free && !signed_in` or `!remote_control_enabled`)
+    /// guarantees zero network calls, zero sockets, and zero Keychain prompts.
+    #[serde(default)]
+    pub signed_in: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_url: Option<String>,
     /// Separate entitlement for `pty.input` RCE surface (Opus P0-7); off by default.
     #[serde(default)]
     pub pty_input_entitled: bool,
+    /// Explicit E2EE crypto-audit gate opt-in (`X-Waylode-Crypto-Preview: ack`).
+    /// Fail-closed `false` by default for sealed customer Space payloads.
+    #[serde(default)]
+    pub allow_unreviewed_crypto: bool,
     #[serde(default = "default_keychain_access_group")]
     pub keychain_access_group: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -247,8 +93,10 @@ impl Default for RemoteControlConfig {
             version: REMOTE_CONFIG_SCHEMA_VERSION,
             tier: Tier::Free,
             remote_control_enabled: false,
+            signed_in: false,
             relay_url: None,
             pty_input_entitled: false,
+            allow_unreviewed_crypto: false,
             keychain_access_group: default_keychain_access_group(),
             org_policy_bundle: None,
             workspace_roots: Vec::new(),
@@ -258,6 +106,18 @@ impl Default for RemoteControlConfig {
 }
 
 impl RemoteControlConfig {
+    fn gate_input(&self) -> CapabilityGateInput<'_> {
+        CapabilityGateInput {
+            tier: self.tier,
+            signed_in: self.signed_in,
+            remote_control_enabled: self.remote_control_enabled,
+            allow_unreviewed_crypto: self.allow_unreviewed_crypto,
+            testing_while_billing_pending: false,
+            pty_input_entitled: self.pty_input_entitled,
+            org_policy_bundle: self.org_policy_bundle.as_ref(),
+        }
+    }
+
     /// Loads `remote-control.json` from `config_dir`. When absent, returns the
     /// safe Free/disabled default so `wayloded --relay` refuses with exit 4.
     pub fn load_from_dir(config_dir: &Path) -> Result<Self, String> {
@@ -346,12 +206,17 @@ pub enum RelayGateError {
     InvalidEnterpriseBundle(String),
     /// Invalid or insecure relay URL.
     InvalidRelayUrl(String),
+    /// Pre-audit cryptographic protocol gate is active and `allow_unreviewed_crypto`
+    /// is false.
+    CryptoAuditGateActive(String),
 }
 
 impl RelayGateError {
     pub fn exit_code(&self) -> i32 {
         match self {
-            RelayGateError::FreeOrDisabled(_) => EXIT_CODE_FREE_OR_DISABLED,
+            RelayGateError::FreeOrDisabled(_) | RelayGateError::CryptoAuditGateActive(_) => {
+                EXIT_CODE_FREE_OR_DISABLED
+            }
             RelayGateError::InvalidEnterpriseBundle(_) | RelayGateError::InvalidRelayUrl(_) => 1,
         }
     }
@@ -362,12 +227,90 @@ impl std::fmt::Display for RelayGateError {
         match self {
             RelayGateError::FreeOrDisabled(msg)
             | RelayGateError::InvalidEnterpriseBundle(msg)
-            | RelayGateError::InvalidRelayUrl(msg) => f.write_str(msg),
+            | RelayGateError::InvalidRelayUrl(msg)
+            | RelayGateError::CryptoAuditGateActive(msg) => f.write_str(msg),
         }
     }
 }
 
 impl std::error::Error for RelayGateError {}
+
+impl From<waylode_edition_contract::EditionGateError> for RelayGateError {
+    fn from(err: waylode_edition_contract::EditionGateError) -> Self {
+        match err {
+            waylode_edition_contract::EditionGateError::FreeOrDisabled(msg) => {
+                RelayGateError::FreeOrDisabled(msg)
+            }
+            waylode_edition_contract::EditionGateError::InvalidEnterpriseBundle(msg) => {
+                RelayGateError::InvalidEnterpriseBundle(msg)
+            }
+            waylode_edition_contract::EditionGateError::CryptoAuditGateActive(msg) => {
+                RelayGateError::CryptoAuditGateActive(msg)
+            }
+        }
+    }
+}
+
+/// Returns `true` when this node is running in Primary (offline) mode.
+///
+/// Delegates to [`waylode_edition_contract::is_primary_offline`].
+pub fn is_primary_offline(cfg: &RemoteControlConfig) -> bool {
+    waylode_edition_contract::is_primary_offline(&cfg.gate_input())
+}
+
+/// Evaluates the cryptographic audit gate before any relay session may start.
+///
+/// Delegates to [`waylode_edition_contract::evaluate_crypto_audit_gate`].
+pub fn evaluate_crypto_audit_gate(cfg: &RemoteControlConfig) -> Result<(), RelayGateError> {
+    waylode_edition_contract::evaluate_crypto_audit_gate(&cfg.gate_input()).map_err(Into::into)
+}
+
+/// Evaluates whether `cfg` is permitted to use `capability`, delegating
+/// edition/tier/crypto/org-bundle checks to [`waylode_edition_contract::evaluate_capability_gate`]
+/// and validating the resolved relay URL.
+pub fn evaluate_capability_gate(
+    cfg: &RemoteControlConfig,
+    capability: RelayCapability,
+    pinned_org_key: Option<&VerifyingKey>,
+    now_secs: i64,
+) -> Result<EffectiveRelayConfig, RelayGateError> {
+    let decision = waylode_edition_contract::evaluate_capability_gate(
+        &cfg.gate_input(),
+        capability,
+        pinned_org_key,
+        now_secs,
+    )?;
+
+    let relay_url = decision
+        .relay_url_override
+        .or_else(|| cfg.relay_url.clone().filter(|u| !u.trim().is_empty()))
+        .unwrap_or_else(|| DEFAULT_CLOUD_RELAY_URL.to_string());
+
+    if cfg.tier != Tier::Enterprise
+        && cfg
+            .relay_url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty() && u.trim() != DEFAULT_CLOUD_RELAY_URL)
+        && !cfg.allow_insecure_loopback
+    {
+        return Err(RelayGateError::InvalidRelayUrl(format!(
+            "custom BYOC relay_url is only permitted on enterprise tier (got tier '{}')",
+            cfg.tier.as_str()
+        )));
+    }
+
+    validate_relay_url(&relay_url, cfg.allow_insecure_loopback)?;
+
+    Ok(EffectiveRelayConfig {
+        tier: decision.tier,
+        relay_url,
+        remote_approval_policy: decision.remote_approval_policy,
+        pty_input_entitled: decision.pty_input_entitled,
+        keychain_access_group: cfg.keychain_access_group.clone(),
+        org_id: decision.org_id,
+        workspace_roots: cfg.workspace_roots.clone(),
+    })
+}
 
 /// Validates whether `wayloded --relay` is permitted to start.
 ///

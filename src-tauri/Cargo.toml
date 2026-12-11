@@ -105,6 +105,12 @@ sha2 = "0.10"
 # Shared audited protocol, canonical JSON/SHA-256 hashing, DeviceCertificate +
 # SignedRevocationList verification, and P-256 hardware approval verification.
 waylode-protocol = { path = "crates/waylode-protocol" }
+# Shared zero-paywall PR orchestration (stacked PRs, inspect pre-review, local
+# automations, DevMap blast-radius Best-of-N races). Zero Tauri / edition deps.
+waylode-pr-orchestration = { path = "crates/waylode-pr-orchestration" }
+# Shared public edition-boundary contract (Tier, RelayCapability, OrgPolicyBundle,
+# is_primary_offline, evaluate_capability_gate).
+waylode-edition-contract = { path = "crates/waylode-edition-contract" }
 rayon = "1.12"
 # The async runtime `pools::install_async_runtime` builds and hands to tauri.
 # Pinned to the version already resolved in Cargo.lock (the framework's own

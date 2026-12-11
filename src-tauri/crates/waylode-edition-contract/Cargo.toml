@@ -1,0 +1,20 @@
+[package]
+name = "waylode-edition-contract"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.87"
+description = "Public MIT OR Apache-2.0 edition boundary contract (Tier, RelayCapability, OrgPolicyBundle, is_primary_offline, evaluate_capability_gate) shared by Waylode Primary, Labs, and headless binaries"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "waylode_edition_contract"
+path = "src/lib.rs"
+
+[dependencies]
+base64 = "0.23"
+ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize"] }
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+
+[dev-dependencies]
+serde_json = "1"
