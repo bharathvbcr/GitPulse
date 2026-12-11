@@ -568,7 +568,7 @@
           data-testid="amend-keep-previous-message"
           onclick={() => (keepPreviousMessage = !keepPreviousMessage)}
           class="gp-chip shrink-0 cursor-pointer transition-colors {keepPreviousMessage
-            ? 'bg-accent/15 text-accent border-accent/40'
+            ? 'bg-accent/15 text-accent border-accent/35'
             : 'text-textMuted hover:text-textPrimary'}"
           title="Keep the previous commit message unchanged (git commit --amend --no-edit)"
         >

@@ -44,6 +44,7 @@ const TABLE: Array<[string, string[], string, string[]]> = [
   ["cmd_publish_release",["create_tag_argv", "push_tag_argv"], "push_tag_with_policy", ["push_tag_argv"]],
   ["cmd_stage_selective_patch", ["apply_patch_to_index_argv"], "apply_patch_to_index", ["apply_patch_to_index_argv"]],
   ["cmd_unstage_selective_patch", ["apply_patch_to_index_argv"], "apply_patch_to_index", ["apply_patch_to_index_argv"]],
+  ["cmd_discard_selective_patch", ["discard_selective_patch_argv"], "discard_selective_patch", ["discard_selective_patch_argv"]],
 ];
 
 describe("derived writer commands really share their builder", () => {
