@@ -424,3 +424,73 @@ export interface MergeConflicts {
   truncated: boolean;
   items: PairVerdict[];
 }
+
+/** Symbol reference resolved from a CSR node (`codeintel::worktree_overlay::SemanticSymbolRef`). */
+export interface SemanticSymbolRef {
+  file_path: string;
+  qualified_name: string;
+}
+
+/** 1-hop caller/callee symbol link (`engine::agent_bus::SemanticSymbolLink`). */
+export interface SemanticSymbolLink {
+  caller_file: string;
+  caller_symbol: string;
+  callee_file: string;
+  callee_symbol: string;
+}
+
+/** Pre-edit claim overlap (`engine::agent_bus::ClaimConflict`). */
+export interface ClaimConflict {
+  agent_a: string;
+  branch_a: string;
+  agent_b: string;
+  branch_b: string;
+  overlapping_files: string[];
+  overlapping_symbols: string[];
+}
+
+/** Cross-worktree semantic conflict (`engine::agent_bus::SemanticLaneConflict`). */
+export interface SemanticLaneConflict {
+  worktree_a: string;
+  branch_a: string | null;
+  worktree_b: string;
+  branch_b: string | null;
+  relation: string;
+  direct_dirty_node_overlap: number;
+  caller_callee_linked_nodes: number;
+  direct_symbols?: SemanticSymbolRef[];
+  caller_callee_links?: SemanticSymbolLink[];
+  diagnostics_truncated?: boolean;
+}
+
+/** Quarantined ODB merge conflict (`engine::agent_bus::OdbPairConflict`). */
+export interface OdbPairConflict {
+  worktree_a: string;
+  branch_a: string | null;
+  worktree_b: string;
+  branch_b: string | null;
+  state: string;
+  paths: string[];
+  paths_total: number;
+  reason: string | null;
+}
+
+/** Radar layer error (`engine::agent_bus::RadarScanError`). */
+export interface RadarScanError {
+  worktree: string;
+  error: string;
+}
+
+/** Unified 3-layer parallel agent collision radar (`engine::agent_bus::ParallelAgentRadarReport`). */
+export interface ParallelAgentRadarReport {
+  worktrees_scanned: number;
+  worktrees_unscanned: number;
+  lanes_registered: number;
+  csr_graph_available: boolean;
+  csr_generation: number | null;
+  claim_conflicts: ClaimConflict[];
+  semantic_conflicts: SemanticLaneConflict[];
+  odb_merge_conflicts: OdbPairConflict[];
+  truncated: boolean;
+  scan_errors?: RadarScanError[];
+}

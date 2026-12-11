@@ -31,8 +31,8 @@ pub mod worktree_overlay;
 pub use worktree_overlay::{
     load_worktree_overlay, provision_worktree_devmap, provision_worktree_devmap_stacked,
     provision_worktree_devmap_zero_copy, refuse_legacy_base_store_ref, sync_worktree_overlay,
-    DevmapWorktreeProvision, StackedBaseMeta, WorktreeOverlayReport, MAX_OVERLAY_DIRTY_FILES,
-    MAX_OVERLAY_FILE_BYTES,
+    DevmapWorktreeProvision, SemanticSymbolRef, StackedBaseMeta, WorktreeOverlayReport,
+    MAX_OVERLAY_DIRTY_FILES, MAX_OVERLAY_FILE_BYTES,
 };
 
 pub const DEFAULT_CODEINTEL_BUDGET: u32 = 2000;

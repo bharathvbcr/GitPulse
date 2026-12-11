@@ -6,10 +6,17 @@
   import { toastStore } from "../stores/toastStore";
   import { MERGE_MODES, mergeBlockedReason, mergeCandidates, mergeRef, type MergeRequest } from "../branches/mergeSelection";
   import HookRunNotice from "./HookRunNotice.svelte";
+  import Checkbox from "./Checkbox.svelte";
   import { trapFocus } from "../ui/focusTrap";
   import { portal } from "../dom/portal";
   import { LAYERS } from "../ui/layers";
   import { describeFailure } from "../ui/copy/describeFailure";
+  import {
+    fetchMergePreflight,
+    formatSemanticConflictLines,
+    summarizeMergePreflight,
+    type MergePreflightData,
+  } from "../insights/mergePreflight";
   import { fade, scale } from "svelte/transition";
   import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../ui/transitions";
 
@@ -20,6 +27,9 @@
   let scope = $state<"all" | "local" | "remote">("all");
   let busy = $state(false);
   let error = $state<string | null>(null);
+  let preflightData = $state<MergePreflightData | null>(null);
+  let preflightLoading = $state(false);
+  let overrideSemanticConflicts = $state(false);
   let searchInput: HTMLInputElement | undefined = $state();
   let choicesEl: HTMLDivElement | undefined = $state();
   const MAX_VISIBLE = 100;
@@ -35,9 +45,33 @@
   let blocked = $derived(mergeBlockedReason($repoStore, request));
   let selectionMissing = $derived(selectedRef !== "" && !source);
   let conflicted = $derived($repoStore.operation.operation?.conflicted_total || $repoStore.conflictedCount);
+  let preflightSummary = $derived(
+    source
+      ? summarizeMergePreflight(
+          preflightData,
+          [source.name, ...(request.targetBranch ? [request.targetBranch] : [])],
+          [request.repoPath],
+        )
+      : summarizeMergePreflight(null, []),
+  );
+  let preflightNeedsOverride = $derived(
+    preflightSummary.semanticConflicts.length > 0 && !overrideSemanticConflicts,
+  );
 
   // Child bindings settle after actions; focus only once the input is mounted.
-  onMount(() => { searchInput?.focus(); });
+  onMount(() => {
+    searchInput?.focus();
+    let cancelled = false;
+    preflightLoading = true;
+    void fetchMergePreflight(request.repoPath).then((data) => {
+      if (cancelled) return;
+      preflightData = data;
+      preflightLoading = false;
+    });
+    return () => {
+      cancelled = true;
+    };
+  });
 
   function close() {
     if (!busy) onClose();
@@ -45,6 +79,7 @@
 
   function clearSelection() {
     selectedRef = "";
+    overrideSemanticConflicts = false;
     error = null;
     searchInput?.focus();
   }
@@ -72,6 +107,7 @@
     event.preventDefault();
     if (event.currentTarget instanceof HTMLButtonElement) {
       selectedRef = buttons[next].dataset.mergeRef ?? "";
+      overrideSemanticConflicts = false;
       error = null;
     }
     buttons[next].focus();
@@ -79,7 +115,7 @@
 
   async function submit() {
     // Read fresh state at the click boundary, including the captured destination.
-    if (busy || mergeBlockedReason($repoStore, request)) return;
+    if (busy || mergeBlockedReason($repoStore, request) || preflightNeedsOverride) return;
     const chosen = mergeCandidates($repoStore.branches, request.targetBranch).find(branch => mergeRef(branch) === selectedRef);
     if (!chosen) return;
     busy = true;
@@ -181,7 +217,7 @@
         {@const selected = selectedRef === mergeRef(branch)}
         <button type="button" role="radio" data-merge-choice data-merge-ref={mergeRef(branch)} aria-label="Select {branch.is_remote ? 'remote' : 'local'} branch {branch.name}" aria-checked={selected} tabindex={mergeRef(branch) === tabStop ? 0 : -1} disabled={busy}
           class="w-full flex items-center gap-2.5 text-left rounded-lg p-2.5 mb-0.5 focus-visible:outline-2 focus-visible:outline-accent {selected ? 'bg-accent/10 ring-1 ring-inset ring-accent/40' : 'hover:bg-surfaceHover'}"
-          onclick={() => { selectedRef = mergeRef(branch); error = null; }} onkeydown={navigateChoices}>
+          onclick={() => { selectedRef = mergeRef(branch); overrideSemanticConflicts = false; error = null; }} onkeydown={navigateChoices}>
           {#if branch.is_remote}<Cloud size={15} class="text-textMuted shrink-0" />{:else}<GitBranch size={15} class="text-textMuted shrink-0" />{/if}
           <span class="flex-1 min-w-0"><span class="block font-mono break-all">{branch.name}</span><span class="block text-micro text-textMuted truncate mt-0.5">{branch.is_remote ? "Remote" : "Local"}{branch.last_summary ? ` · ${branch.last_summary}` : ""}</span></span>
           {#if selected}<Check size={16} class="text-accent shrink-0" />{/if}
@@ -198,6 +234,46 @@
       <p id="merge-choice-help" class="text-micro text-textMuted">Use arrow keys to choose a branch. Tab moves to merge options.</p>
       {#if selectionMissing}<p role="alert" class="gp-notice" data-tone="warn">The selected branch is no longer available. Choose another branch.</p>{/if}
       {#if blocked}<p role="status" class="gp-notice" data-tone="warn"><AlertTriangle size={14} class="shrink-0 mt-0.5" style="color: var(--gp-notice-ink)" />{blocked}</p>{/if}
+      {#if source && preflightLoading}
+        <p role="status" class="text-micro text-textMuted">Checking semantic and merge conflicts…</p>
+      {:else if source && preflightSummary.hasConflicts}
+        <div role="alert" class="gp-notice flex-col items-start gap-1.5" data-tone="warn" data-testid="merge-preflight-warning">
+          <div class="flex items-center gap-1.5 font-semibold">
+            <AlertTriangle size={14} class="shrink-0" style="color: var(--gp-notice-ink)" />
+            <span>Preflight detected conflicts before merge</span>
+          </div>
+          {#if preflightSummary.semanticConflicts.length > 0}
+            <div class="space-y-1 text-micro">
+              {#each preflightSummary.semanticConflicts as conflict (conflict.worktree_a + ":" + conflict.worktree_b + ":" + conflict.relation)}
+                <div>
+                  <span class="font-medium">{conflict.branch_a ?? conflict.worktree_a} vs {conflict.branch_b ?? conflict.worktree_b}</span>
+                  <ul class="mt-0.5 pl-3 list-disc font-mono">
+                    {#each formatSemanticConflictLines(conflict) as line (line)}
+                      <li class="break-all">{line}</li>
+                    {/each}
+                  </ul>
+                </div>
+              {/each}
+            </div>
+            <div class="pt-0.5" data-testid="merge-preflight-override">
+              <Checkbox
+                label="Proceed despite semantic conflicts"
+                checked={overrideSemanticConflicts}
+                onchange={(next) => (overrideSemanticConflicts = next)}
+              />
+            </div>
+          {/if}
+          {#if preflightSummary.odbConflicts.length > 0}
+            <div class="space-y-0.5 text-micro">
+              {#each preflightSummary.odbConflicts as odb (odb.other + ":" + odb.paths.join(","))}
+                <p class="font-mono break-all">Git merge conflict with {odb.other}: {odb.paths.slice(0, 3).join(", ")}{odb.pathsTotal > 3 ? ` (+${odb.pathsTotal - 3} more)` : ""}</p>
+              {/each}
+            </div>
+          {/if}
+        </div>
+      {:else if source && preflightSummary.csrDegraded && preflightSummary.degradedReason}
+        <p role="status" class="text-micro text-textMuted" data-testid="merge-preflight-degraded">{preflightSummary.degradedReason}</p>
+      {/if}
       {#if error}<p role="alert" class="gp-notice break-words whitespace-pre-wrap" data-tone="danger">{error}</p>{/if}
       {#if $repoStore.statuses.length > 0 && !blocked && !error}<p class="text-textMuted">You have uncommitted changes. Git may require you to commit or stash them first.</p>{/if}
       <fieldset class="space-y-1.5" disabled={busy}>
@@ -210,7 +286,7 @@
       <div class="flex items-center justify-end gap-2 pt-1">
         {#if conflicted && $repoStore.currentPath === request.repoPath}<button type="button" class="gp-btn" disabled={busy} onclick={() => { openConflicts(); close(); }}>Resolve conflicts</button>{/if}
         <button type="button" class="gp-btn" disabled={busy} onclick={close}>Cancel</button>
-        <button type="button" class="gp-btn" data-variant="primary" disabled={busy || !!blocked || !source} onclick={() => void submit()}>{busy ? "Merging…" : "Merge branch"}</button>
+        <button type="button" class="gp-btn" data-variant="primary" disabled={busy || !!blocked || !source || preflightNeedsOverride} onclick={() => void submit()}>{busy ? "Merging…" : "Merge branch"}</button>
       </div>
     </div>
   </div>

@@ -113,6 +113,8 @@ pub enum HeldReason {
     CheckoutLocked,
     /// A repository hook the object-database commit would skip is active.
     CommitHooks,
+    /// Hunk-scoped CSR preflight detected a direct or 1-hop caller/callee semantic conflict.
+    SemanticConflict,
 }
 
 /// What stops one checkout from being moved.

@@ -12,6 +12,12 @@
 <script lang="ts">
   import { untrack } from "svelte";
   import { describeError } from "../ui/copy/describeFailure";
+  import {
+    fetchMergePreflight,
+    formatSemanticConflictLines,
+    summarizeMergePreflight,
+    type MergePreflightData,
+  } from "../insights/mergePreflight";
   import Checkbox from "./Checkbox.svelte";
   import Skeleton from "./Skeleton.svelte";
   import { worktreeSetupNotices, type WorktreeHooksPreview, type WorktreeInfo, type WorktreeRouteInfo } from "../branches/types";
@@ -152,6 +158,9 @@
   let mergingPath = $state<string | null>(null);
   /** Whether the armed merge lands as one commit; set when the confirm is armed, changeable until it is pressed. */
   let mergeSquash = $state(false);
+  let mergePreflightData = $state<MergePreflightData | null>(null);
+  let mergePreflightLoading = $state(false);
+  let mergeOverrideSemantic = $state(false);
   /**
    * The repository each armed confirm was raised in, captured on the first
    * click. The second click runs there or is refused: it never lands on
@@ -173,6 +182,9 @@
   let batchVerifyInScratch = $state(true);
   let batchBusy = $state(false);
   let batchConfirm = $state(false);
+  let batchOverrideSemantic = $state(false);
+  let batchPreflightData = $state<MergePreflightData | null>(null);
+  let batchPreflightLoading = $state(false);
   let batchResult = $state<WorktreeMergeBatchResult | null>(null);
   let inflight: AsyncGuard | null = null;
 
@@ -181,6 +193,27 @@
     dirtyQueue.findIndex((wt) => wt.path === $currentRepoPath),
   );
   const eligibleLand = $derived(eligibleLandWorktrees(worktrees));
+  const mergeConfirmWorktree = $derived(
+    mergeConfirmPath ? worktrees.find((w) => w.path === mergeConfirmPath) ?? null : null,
+  );
+  const mergePreflightSummary = $derived(
+    mergeConfirmWorktree
+      ? summarizeMergePreflight(
+          mergePreflightData,
+          mergeConfirmWorktree.branch ? [mergeConfirmWorktree.branch] : [],
+          [mergeConfirmWorktree.path],
+        )
+      : summarizeMergePreflight(null, []),
+  );
+  const batchPreflightSummary = $derived.by(() => {
+    if (!batchConfirm || batchSelected.size === 0) return summarizeMergePreflight(null, []);
+    const selectedWts = worktrees.filter((w) => batchSelected.has(w.path));
+    return summarizeMergePreflight(
+      batchPreflightData,
+      selectedWts.map((w) => w.branch ?? "").filter(Boolean),
+      selectedWts.map((w) => w.path),
+    );
+  });
   /**
    * Live task attempts, read once per load when this repository has a
    * GitPulse task worktree (the host's own attempt worktrees), so its row can say
@@ -733,6 +766,19 @@
       mergeTarget = armed;
       mergeConfirmPath = wt.path;
       mergeSquash = squashesByDefault(wt.branch);
+      mergeOverrideSemantic = false;
+      mergePreflightData = null;
+      mergePreflightLoading = true;
+      const armedEpoch = tabScope.epoch;
+      void fetchMergePreflight(armed.path).then((data) => {
+        if (!tabScope.isCurrent(armedEpoch) || mergeConfirmPath !== wt.path) return;
+        mergePreflightData = data;
+        mergePreflightLoading = false;
+      });
+      holdMergeConfirm(wt.path);
+      return;
+    }
+    if (mergePreflightSummary.semanticConflicts.length > 0 && !mergeOverrideSemantic) {
       holdMergeConfirm(wt.path);
       return;
     }
@@ -872,9 +918,26 @@
     if (batchBusy || batchSelected.size === 0) return;
     if (!batchConfirm) {
       batchConfirm = true;
+      batchOverrideSemantic = false;
+      const repoPath = $currentRepoPath;
+      if (repoPath) {
+        batchPreflightData = null;
+        batchPreflightLoading = true;
+        const armedEpoch = tabScope.epoch;
+        void fetchMergePreflight(repoPath).then((data) => {
+          if (!tabScope.isCurrent(armedEpoch) || !batchConfirm) return;
+          batchPreflightData = data;
+          batchPreflightLoading = false;
+        });
+      }
+      return;
+    }
+    if (batchPreflightSummary.semanticConflicts.length > 0 && !batchOverrideSemantic) {
       return;
     }
     batchConfirm = false;
+    const allowSemanticConflicts = batchOverrideSemantic;
+    batchOverrideSemantic = false;
     const target = repoStore.captureTarget();
     if (!target) return;
     const epoch = tabScope.epoch;
@@ -898,6 +961,7 @@
         targetBranch: null,
         lanes,
         removeWorktrees: batchRemoveWorktrees,
+        allowSemanticConflicts,
       });
       if (tabScope.isCurrent(epoch)) batchResult = res;
       const landedCount = res.outcomes.filter((o) => o.ok).length;
@@ -1188,6 +1252,32 @@
           <p class="text-warn" role="status">
             Click Confirm Land once more to batch-merge {batchSelected.size} selected branch{batchSelected.size === 1 ? "" : "es"}.
           </p>
+          {#if batchPreflightLoading}
+            <p class="text-micro text-textMuted" role="status">Checking semantic and merge conflicts…</p>
+          {:else if batchPreflightSummary.hasConflicts}
+            <div class="gp-notice flex-col items-start gap-1 text-micro mt-1" data-tone="warn" role="alert" data-testid="worktrees-batch-preflight-warning">
+              <span class="font-semibold">Semantic or merge conflicts detected across selected worktrees</span>
+              {#each batchPreflightSummary.semanticConflicts as conflict (conflict.worktree_a + ":" + conflict.worktree_b + ":" + conflict.relation)}
+                <div class="font-mono break-all">
+                  {conflict.branch_a ?? conflict.worktree_a} vs {conflict.branch_b ?? conflict.worktree_b}: {formatSemanticConflictLines(conflict).join("; ")}
+                </div>
+              {/each}
+              {#each batchPreflightSummary.odbConflicts as odb (odb.other + ":" + odb.paths.join(","))}
+                <div class="font-mono break-all">
+                  Git merge conflict with {odb.other}: {odb.paths.slice(0, 3).join(", ")}
+                </div>
+              {/each}
+              {#if batchPreflightSummary.semanticConflicts.length > 0}
+                <Checkbox
+                  label="Override semantic conflict hold"
+                  checked={batchOverrideSemantic}
+                  onchange={(next) => (batchOverrideSemantic = next)}
+                />
+              {/if}
+            </div>
+          {:else if batchPreflightSummary.csrDegraded && batchPreflightSummary.degradedReason}
+            <p class="text-micro text-textMuted" role="status">{batchPreflightSummary.degradedReason}</p>
+          {/if}
         {/if}
       {/if}
       {#if batchResult}
@@ -1462,6 +1552,35 @@
             <div class="text-micro font-semibold text-warn pt-0.5" role="status">
               Merge {wt.branch ?? wt.name} into the default branch and remove this worktree? Press merge again to confirm.
             </div>
+            {#if mergePreflightLoading}
+              <p class="text-micro text-textMuted" role="status">Checking semantic and merge conflicts…</p>
+            {:else if mergePreflightSummary.hasConflicts}
+              <div class="gp-notice flex-col items-start gap-1 text-micro mt-1" data-tone="warn" role="alert" data-testid="worktree-merge-preflight-warning">
+                <span class="font-semibold">Preflight detected conflicts for {wt.branch ?? wt.name}</span>
+                {#each mergePreflightSummary.semanticConflicts as conflict (conflict.worktree_a + ":" + conflict.worktree_b + ":" + conflict.relation)}
+                  <div class="font-mono break-all">
+                    {conflict.branch_a ?? conflict.worktree_a} vs {conflict.branch_b ?? conflict.worktree_b}: {formatSemanticConflictLines(conflict).join("; ")}
+                  </div>
+                {/each}
+                {#each mergePreflightSummary.odbConflicts as odb (odb.other + ":" + odb.paths.join(","))}
+                  <div class="font-mono break-all">
+                    Git merge conflict with {odb.other}: {odb.paths.slice(0, 3).join(", ")}
+                  </div>
+                {/each}
+                {#if mergePreflightSummary.semanticConflicts.length > 0}
+                  <Checkbox
+                    label="Proceed despite semantic conflicts"
+                    checked={mergeOverrideSemantic}
+                    onchange={(next) => {
+                      mergeOverrideSemantic = next;
+                      holdMergeConfirm(wt.path);
+                    }}
+                  />
+                {/if}
+              </div>
+            {:else if mergePreflightSummary.csrDegraded && mergePreflightSummary.degradedReason}
+              <p class="text-micro text-textMuted" role="status">{mergePreflightSummary.degradedReason}</p>
+            {/if}
             <Checkbox
               label="Squash into one commit"
               description={MERGE_MODES.find((mode) => mode.mode === "squash")?.detail ?? ""}

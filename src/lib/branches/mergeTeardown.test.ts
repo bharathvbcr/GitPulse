@@ -12,6 +12,7 @@ const valid: MergeTeardownError[] = [
   { code: "candidate_failed", message: "the candidate failed", candidate: "abc" },
   { code: "held", reason: "checkout_dirty", message: "main is dirty", path: "/repo" },
   { code: "held", reason: "commit_hooks", message: "pre-commit is active", path: null },
+  { code: "held", reason: "semantic_conflict", message: "semantic conflict detected", path: null },
   { code: "write_tree_unavailable", message: "git is older than 2.38" },
 ];
 
