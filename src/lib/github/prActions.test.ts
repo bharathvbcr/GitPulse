@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   checkoutPullRequestInPlace,
+  clusterPullRequestDuplicates,
   describePrAction,
   describePrWorktree,
   openPullRequestWorktree,
@@ -159,5 +160,37 @@ describe("opening a pull request", () => {
   it("rejects with the backend's refusal and records nothing", async () => {
     invoke.mockRejectedValue(new Error("Worktree path already exists: /x"));
     await expect(openPullRequestWorktree("/repo", 7)).rejects.toThrow("already exists");
+  });
+
+  it("clusters pull request duplicates via cmd_github_cluster_pr_duplicates", async () => {
+    const report = {
+      run_id: "p1-0",
+      remote_name: "origin",
+      base_ref: "main",
+      base_oid: "1111111111111111111111111111111111111111",
+      fetched_from_remote: true,
+      refs_retained: false,
+      total_requested: 2,
+      total_analyzed: 2,
+      duplicate_clusters: [],
+      unique_pull_requests: [],
+      skipped: [],
+    };
+    invoke.mockResolvedValue(report);
+    const result = await clusterPullRequestDuplicates("/repo", {
+      prNumbers: [10, 11],
+      baseRef: "main",
+      retainRefs: true,
+    });
+    expect(result).toEqual(report);
+    expect(invoke).toHaveBeenCalledWith("cmd_github_cluster_pr_duplicates", {
+      repoPath: "/repo",
+      prNumbers: [10, 11],
+      remoteName: null,
+      baseRef: "main",
+      retainRefs: true,
+      runId: null,
+      offlineOnly: false,
+    });
   });
 });

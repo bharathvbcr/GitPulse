@@ -198,6 +198,36 @@ pub async fn cmd_github_pr_diff(
     off_thread(move || crate::github::fetch_pull_request_diff(&repo_path, number)).await
 }
 
+/// Fetches a bounded batch of pull request refs (unless already present locally)
+/// and clusters exact duplicates in memory via canonical `git patch-id --stable`.
+/// Read-only with zero remote writes and zero persistent cache state.
+#[tauri::command(async)]
+#[allow(clippy::too_many_arguments)]
+pub async fn cmd_github_cluster_pr_duplicates(
+    repo_path: String,
+    pr_numbers: Vec<u64>,
+    remote_name: Option<String>,
+    base_ref: Option<String>,
+    retain_refs: Option<bool>,
+    run_id: Option<String>,
+    offline_only: Option<bool>,
+) -> Result<crate::github::pr_worktree::PrClusterReport, IpcError> {
+    off_thread(move || {
+        crate::github::pr_worktree::cluster_pull_request_duplicates(
+            &repo_path,
+            crate::github::pr_worktree::PrClusterRequest {
+                remote_name,
+                base_ref,
+                pr_numbers,
+                retain_refs: retain_refs.unwrap_or(false),
+                run_id,
+                offline_only: offline_only.unwrap_or(false),
+            },
+        )
+    })
+    .await
+}
+
 /// Creates, reviews or merges a pull request through gh. Each is published
 /// on GitHub, so the frontend confirms first. The argv is built once, judged,
 /// and that same argv is what runs.

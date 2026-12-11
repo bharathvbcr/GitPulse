@@ -14,7 +14,7 @@
  *       presence no longer agrees.
  *
  * SCOPE: see CONTRACTS below for exactly what is checked — 178 contracts over
- * 460 structs, spanning both wire surfaces: command returns and event payloads.
+ * 464 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -194,7 +194,7 @@ export const CONTRACTS = Object.freeze([
   { label: "worktrees", rustPath: rust("engine", "worktree.rs"), tsPath: ts("branches", "types.ts"), structs: ["WorktreeInfo", "WorktreeCreated", "MergeTeardownResult", "WorktreeRemoval"] },
   // The pull request opened in its own worktree: `update_error` decides whether
   // the notice says the branch is the pull request head.
-  { label: "pr-worktree", rustPath: rust("github", "pr_worktree.rs"), tsPath: ts("github", "prActions.ts"), structs: ["PrWorktreeOpened"] },
+  { label: "pr-worktree", rustPath: rust("github", "pr_worktree.rs"), tsPath: ts("github", "prActions.ts"), structs: ["PrWorktreeOpened", "PrClusterMember", "PrDuplicateCluster", "PrClusterSkipped", "PrClusterReport"] },
   // The hooks file as the approval dialog shows it: `approved` decides whether
   // the panel offers to approve, so a renamed field would read as unapproved.
   { label: "worktree-hooks", rustPath: rust("engine", "worktree_hooks.rs"), tsPath: ts("branches", "types.ts"), structs: ["WorktreeHooksPreview", "WorktreeHooksConfig"] },

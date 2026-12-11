@@ -2755,6 +2755,59 @@
     ],
     "type": "object"
   },
+  "waylode_pr_duplicates": {
+    "additionalProperties": false,
+    "properties": {
+      "base_ref": {
+        "description": "Base branch or revision to diff against (default HEAD) (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "offline_only": {
+        "description": "Refuse network fetches and run strictly against already-staged local refs (default false)",
+        "type": "boolean"
+      },
+      "pr_numbers": {
+        "description": "Pull request numbers to fetch and cluster (1..=250)",
+        "items": {
+          "maximum": 1000000000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "maxItems": 250,
+        "minItems": 1,
+        "type": "array"
+      },
+      "remote": {
+        "description": "Optional Git remote name (auto-detected if omitted) (at most 128 bytes, UTF-8)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "retain_refs": {
+        "description": "Retain refs/waylode/pr-tmp/<run_id>/* for offline session reuse (default false)",
+        "type": "boolean"
+      },
+      "run_id": {
+        "description": "Optional batch run identifier to reuse locally staged refs (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "pr_numbers"
+    ],
+    "type": "object"
+  },
   "waylode_provenance": {
     "additionalProperties": false,
     "properties": {

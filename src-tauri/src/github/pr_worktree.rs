@@ -14,12 +14,18 @@
 //! worktree whose add returned. Two opens of one pull request therefore
 //! cannot tear each other down.
 
+use super::forge::{
+    classify_remote_url, configured_self_hosted_gitlab_hosts, pick_forge_remote, ForgeKind,
+};
 use super::{
     bounded_error, gh_repo_flags, gh_unavailable_reason, pick_named_github_remote, probe_gh_cli,
     GitHubRepoRef,
 };
-use crate::engine::git_cli::{git_text, git_text_network, validate_repo};
-use crate::engine::git_writer::validate_ref_name;
+use crate::engine::git_cli::{
+    git_captured, git_captured_with_stdin, git_text, git_text_network, validate_repo,
+    validate_repo_git_safe,
+};
+use crate::engine::git_writer::{repo_mutation_lock, validate_ref_name};
 use crate::engine::process::run_command_in;
 use crate::engine::worktree::{
     add_worktree_argv_configured, add_worktree_configured, prune_worktree_argv,
@@ -28,7 +34,8 @@ use crate::engine::worktree::{
 };
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -895,6 +902,600 @@ fn same_path(left: &Path, right: &Path) -> bool {
         (Ok(left), Ok(right)) => left == right,
         _ => left == right,
     }
+}
+
+/// Hard ceiling on pull request refs fetched and clustered in one on-demand run.
+/// Prevents unbounded wildcard fetches from exhausting Git spawn budgets or memory.
+pub const MAX_PR_BATCH_SIZE: usize = 250;
+
+/// Namespace prefix for temporary on-demand batch PR staging refs.
+/// Deliberately outside [`crate::graph::ref_scope::NAMED_REF_PATTERNS`] so
+/// `RefScope::Named` graph walks and decoration listings stay clean.
+pub const PR_TMP_REF_PREFIX: &str = "refs/waylode/pr-tmp";
+
+/// Maximum diff bytes piped into a single `git patch-id --stable` invocation.
+const PATCH_ID_STDIN_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum length of a caller-supplied batch `run_id`.
+const MAX_BATCH_RUN_ID_LEN: usize = 64;
+
+/// One pull request included in a duplicate cluster or unique result set.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrClusterMember {
+    pub number: u64,
+    pub head_oid: String,
+    pub merge_base_oid: String,
+    pub staging_ref: String,
+}
+
+/// Two or more pull requests sharing an identical canonical `git patch-id --stable` digest.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrDuplicateCluster {
+    pub patch_id: String,
+    pub pull_requests: Vec<PrClusterMember>,
+}
+
+/// A requested pull request that could not be assigned a patch ID.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrClusterSkipped {
+    pub number: u64,
+    pub reason: String,
+}
+
+/// Result of an on-demand batch PR ref fetch and stateless in-memory clustering run.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrClusterReport {
+    pub run_id: String,
+    pub remote_name: String,
+    pub base_ref: String,
+    pub base_oid: String,
+    pub fetched_from_remote: bool,
+    pub refs_retained: bool,
+    pub total_requested: usize,
+    pub total_analyzed: usize,
+    pub duplicate_clusters: Vec<PrDuplicateCluster>,
+    pub unique_pull_requests: Vec<PrClusterMember>,
+    pub skipped: Vec<PrClusterSkipped>,
+}
+
+/// Input parameters for [`cluster_pull_request_duplicates`].
+#[derive(Debug, Clone)]
+pub struct PrClusterRequest {
+    pub remote_name: Option<String>,
+    pub base_ref: Option<String>,
+    pub pr_numbers: Vec<u64>,
+    pub retain_refs: bool,
+    pub run_id: Option<String>,
+    pub offline_only: bool,
+}
+
+fn next_batch_run_id() -> String {
+    static NEXT_RUN: AtomicU64 = AtomicU64::new(0);
+    format!(
+        "p{}-{}",
+        std::process::id(),
+        NEXT_RUN.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+fn validate_batch_run_id(run_id: &str) -> Result<(), CommandError> {
+    if run_id.is_empty() || run_id.len() > MAX_BATCH_RUN_ID_LEN {
+        return Err(
+            format!("Invalid batch run_id: must be 1..={MAX_BATCH_RUN_ID_LEN} characters").into(),
+        );
+    }
+    if run_id.starts_with('.') || run_id.starts_with('-') || run_id.contains("..") {
+        return Err(format!("Invalid batch run_id {run_id:?}").into());
+    }
+    if !run_id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
+    {
+        return Err(format!(
+            "Invalid batch run_id {run_id:?}: only ASCII letters, digits, '.', '_', and '-' are allowed"
+        )
+        .into());
+    }
+    validate_ref_name(&format!("{PR_TMP_REF_PREFIX}/{run_id}/1"))?;
+    Ok(())
+}
+
+/// Builds batch fetch refspecs mapping each PR head ref on `forge` onto
+/// `refs/waylode/pr-tmp/<run_id>/<number>`.
+pub fn build_batch_pr_refspecs(
+    forge: ForgeKind,
+    run_id: &str,
+    pr_numbers: &[u64],
+) -> Result<Vec<String>, CommandError> {
+    validate_batch_run_id(run_id)?;
+    if pr_numbers.is_empty() {
+        return Err("At least one pull request number is required".into());
+    }
+    if pr_numbers.len() > MAX_PR_BATCH_SIZE {
+        return Err(format!(
+            "Batch size {} exceeds maximum of {MAX_PR_BATCH_SIZE} pull requests per run",
+            pr_numbers.len()
+        )
+        .into());
+    }
+    let mut specs = Vec::with_capacity(pr_numbers.len());
+    for &number in pr_numbers {
+        if number == 0 {
+            return Err("Invalid pull request number: 0".into());
+        }
+        let src = forge.pr_head_ref(number);
+        let dst = format!("{PR_TMP_REF_PREFIX}/{run_id}/{number}");
+        specs.push(format!("+{src}:{dst}"));
+    }
+    Ok(specs)
+}
+
+/// Fetches a batch of pull request heads in one `git fetch --no-tags --no-write-fetch-head`
+/// call via [`git_text_network`] under [`repo_mutation_lock`].
+pub fn fetch_pr_batch_refs(
+    repo: &Path,
+    remote_name: &str,
+    forge: ForgeKind,
+    run_id: &str,
+    pr_numbers: &[u64],
+) -> Result<(), CommandError> {
+    if remote_name.is_empty()
+        || remote_name.starts_with('-')
+        || remote_name
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(
+            format!("The remote name {remote_name:?} cannot be fetched from safely").into(),
+        );
+    }
+    let specs = build_batch_pr_refspecs(forge, run_id, pr_numbers)?;
+    let mut args: Vec<&str> = Vec::with_capacity(specs.len() + 5);
+    args.push("fetch");
+    args.push("--no-tags");
+    args.push("--no-write-fetch-head");
+    args.push("--");
+    args.push(remote_name);
+    args.extend(specs.iter().map(String::as_str));
+
+    let lock = repo_mutation_lock(repo);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    git_text_network(repo, &args)?;
+    Ok(())
+}
+
+/// Deletes all temporary staging refs under `refs/waylode/pr-tmp/<run_id>/`
+/// in one `git update-ref --stdin` transaction under [`repo_mutation_lock`].
+pub fn cleanup_pr_batch_refs(repo: &Path, run_id: &str) -> Result<usize, CommandError> {
+    validate_batch_run_id(run_id)?;
+    let prefix = format!("{PR_TMP_REF_PREFIX}/{run_id}/");
+    let lock = repo_mutation_lock(repo);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let listed = git_text(repo, &["for-each-ref", "--format=%(refname)", &prefix])?;
+    let refs: Vec<&str> = listed
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && line.starts_with(&prefix))
+        .collect();
+    if refs.is_empty() {
+        return Ok(0);
+    }
+    let mut stdin = String::new();
+    for r in &refs {
+        stdin.push_str("delete ");
+        stdin.push_str(r);
+        stdin.push('\n');
+    }
+    let run = git_captured_with_stdin(repo, &["update-ref", "--stdin"], stdin.as_bytes())?
+        .require_complete("git update-ref --stdin")?;
+    if !run.success {
+        return Err(format!(
+            "Could not clean up temporary PR refs under {prefix}: {}",
+            bounded_error(String::from_utf8_lossy(&run.stderr).trim().to_string())
+        )
+        .into());
+    }
+    Ok(refs.len())
+}
+
+/// RAII cleanup guard that deletes all temporary staging refs under
+/// `refs/waylode/pr-tmp/<run_id>/` on drop unless explicitly disarmed.
+struct BatchRefCleanupGuard<'a> {
+    repo: &'a Path,
+    run_id: String,
+    armed: bool,
+}
+
+impl<'a> BatchRefCleanupGuard<'a> {
+    fn new(repo: &'a Path, run_id: &str, armed: bool) -> Self {
+        Self {
+            repo,
+            run_id: run_id.to_string(),
+            armed,
+        }
+    }
+
+    fn arm(&mut self) {
+        self.armed = true;
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    fn cleanup_now(&mut self) -> Result<usize, CommandError> {
+        if !self.armed {
+            return Ok(0);
+        }
+        self.armed = false;
+        cleanup_pr_batch_refs(self.repo, &self.run_id)
+    }
+}
+
+impl Drop for BatchRefCleanupGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = cleanup_pr_batch_refs(self.repo, &self.run_id);
+        }
+    }
+}
+
+fn read_batch_staging_refs(
+    repo: &Path,
+    run_id: &str,
+) -> Result<HashMap<u64, String>, CommandError> {
+    let prefix = format!("{PR_TMP_REF_PREFIX}/{run_id}/");
+    let listed = git_text(
+        repo,
+        &["for-each-ref", "--format=%(refname) %(objectname)", &prefix],
+    )?;
+    let mut map = HashMap::new();
+    for line in listed.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(refname), Some(oid)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if let Some(num_str) = refname.strip_prefix(&prefix) {
+            if let Ok(number) = num_str.parse::<u64>() {
+                map.insert(number, oid.to_string());
+            }
+        }
+    }
+    Ok(map)
+}
+
+fn resolve_batch_remote(
+    repo: &Path,
+    requested_remote: Option<&str>,
+) -> Result<(String, ForgeKind), CommandError> {
+    let remote_v = git_text(repo, &["remote", "-v"])?;
+    let extra_hosts = configured_self_hosted_gitlab_hosts();
+
+    if let Some(name) = requested_remote {
+        let trimmed = name.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with('-')
+            || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(format!("The remote name {name:?} cannot be fetched from safely").into());
+        }
+        let mut matched_url: Option<&str> = None;
+        for line in remote_v.lines() {
+            let mut parts = line.split_whitespace();
+            let (Some(rname), Some(url)) = (parts.next(), parts.next()) else {
+                continue;
+            };
+            if matches!(parts.next(), Some("(push)")) {
+                continue;
+            }
+            if rname == trimmed {
+                matched_url = Some(url);
+                break;
+            }
+        }
+        let url = matched_url.ok_or_else(|| {
+            CommandError::plain(format!("Git remote {trimmed:?} is not configured"))
+        })?;
+        let forge = classify_remote_url(url, &extra_hosts)
+            .map(|r| r.kind)
+            .unwrap_or(ForgeKind::GitHub);
+        return Ok((trimmed.to_string(), forge));
+    }
+
+    if let Some(named) = pick_forge_remote(&remote_v, &extra_hosts) {
+        return Ok((named.remote_name, named.repo.kind));
+    }
+
+    // Fallback for local bare remotes or custom enterprise URLs not recognized by host rules.
+    let mut origin: Option<String> = None;
+    let mut first: Option<String> = None;
+    for line in remote_v.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(rname), Some(_url)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if matches!(parts.next(), Some("(push)")) {
+            continue;
+        }
+        if rname == "origin" {
+            origin = Some(rname.to_string());
+            break;
+        }
+        if first.is_none() {
+            first = Some(rname.to_string());
+        }
+    }
+    let fallback = origin
+        .or(first)
+        .ok_or_else(|| CommandError::plain("No Git remote configured"))?;
+    Ok((fallback, ForgeKind::GitHub))
+}
+
+fn flush_patch_id_batch(
+    repo: &Path,
+    stdin_buf: &mut Vec<u8>,
+    patch_ids: &mut HashMap<u64, String>,
+) -> Result<(), CommandError> {
+    if stdin_buf.is_empty() {
+        return Ok(());
+    }
+    let run = git_captured_with_stdin(repo, &["patch-id", "--stable"], stdin_buf)?
+        .require_complete("git patch-id")?;
+    if !run.success {
+        return Err(format!(
+            "git patch-id --stable failed: {}",
+            bounded_error(String::from_utf8_lossy(&run.stderr).trim().to_string())
+        )
+        .into());
+    }
+    for line in String::from_utf8_lossy(&run.stdout).lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(patch_id), Some(tag)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        if let Ok(number) = u64::from_str_radix(tag, 16) {
+            patch_ids.insert(number, patch_id.to_string());
+        }
+    }
+    stdin_buf.clear();
+    Ok(())
+}
+
+/// Fetches a bounded batch of pull request refs (unless already present locally under `run_id`)
+/// and groups exact duplicate pull requests in memory using canonical `git patch-id --stable`.
+///
+/// Zero remote writes, zero SQLite schemas, zero background timers, and zero persistent cache files.
+/// Temporary staging refs live under `refs/waylode/pr-tmp/<run_id>/`, which is outside
+/// `RefScope::Named`, and are automatically cleaned up on error or when `retain_refs` is `false`.
+pub fn cluster_pull_request_duplicates(
+    repo_path: &str,
+    req: PrClusterRequest,
+) -> Result<PrClusterReport, CommandError> {
+    let repo = validate_repo_git_safe(repo_path)?;
+
+    if req.pr_numbers.is_empty() {
+        return Err("At least one pull request number is required".into());
+    }
+    let mut deduped = BTreeSet::new();
+    for number in req.pr_numbers {
+        if number == 0 {
+            return Err("Invalid pull request number: 0".into());
+        }
+        deduped.insert(number);
+    }
+    let pr_numbers: Vec<u64> = deduped.into_iter().collect();
+    if pr_numbers.len() > MAX_PR_BATCH_SIZE {
+        return Err(format!(
+            "Batch size {} exceeds maximum of {MAX_PR_BATCH_SIZE} pull requests per run",
+            pr_numbers.len()
+        )
+        .into());
+    }
+
+    let run_id = match req.run_id {
+        Some(ref id) => {
+            validate_batch_run_id(id)?;
+            id.clone()
+        }
+        None => next_batch_run_id(),
+    };
+
+    let base_ref = req
+        .base_ref
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("HEAD")
+        .to_string();
+    if base_ref.starts_with('-') || base_ref.chars().any(|c| c.is_control()) {
+        return Err(format!("Invalid base ref {base_ref:?}").into());
+    }
+
+    let base_verify = format!("{base_ref}^{{commit}}");
+    let base_run = git_captured(&repo, &["rev-parse", "--verify", &base_verify])?
+        .require_complete("git rev-parse")?;
+    if !base_run.success {
+        return Err(format!(
+            "Could not resolve base ref {base_ref:?}: {}",
+            bounded_error(String::from_utf8_lossy(&base_run.stderr).trim().to_string())
+        )
+        .into());
+    }
+    let base_oid = String::from_utf8_lossy(&base_run.stdout).trim().to_string();
+
+    let existing = read_batch_staging_refs(&repo, &run_id)?;
+    let missing: Vec<u64> = pr_numbers
+        .iter()
+        .copied()
+        .filter(|n| !existing.contains_key(n))
+        .collect();
+
+    let mut cleanup_guard = BatchRefCleanupGuard::new(&repo, &run_id, false);
+    let (remote_name, fetched_from_remote, staging_map) = if missing.is_empty() {
+        let rname = req
+            .remote_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("offline")
+            .to_string();
+        (rname, false, existing)
+    } else {
+        if req.offline_only {
+            return Err(format!(
+                "Offline clustering requested, but {} pull request ref(s) are not present locally under {PR_TMP_REF_PREFIX}/{run_id}",
+                missing.len()
+            )
+            .into());
+        }
+        let (rname, forge_kind) = resolve_batch_remote(&repo, req.remote_name.as_deref())?;
+        // Arm before fetching so any partial fetch, error, or cancellation cleans up all staging refs.
+        cleanup_guard.arm();
+        fetch_pr_batch_refs(&repo, &rname, forge_kind, &run_id, &missing)?;
+        let refreshed = read_batch_staging_refs(&repo, &run_id)?;
+        (rname, true, refreshed)
+    };
+
+    let mut analyzed: BTreeMap<u64, PrClusterMember> = BTreeMap::new();
+    let mut skipped: Vec<PrClusterSkipped> = Vec::new();
+    let mut stdin_buf: Vec<u8> = Vec::new();
+    let mut patch_ids: HashMap<u64, String> = HashMap::new();
+
+    for &number in &pr_numbers {
+        let Some(head_oid) = staging_map.get(&number) else {
+            skipped.push(PrClusterSkipped {
+                number,
+                reason: "ref_not_found".to_string(),
+            });
+            continue;
+        };
+
+        let mb_run = git_captured(&repo, &["merge-base", &base_oid, head_oid])?
+            .require_complete("git merge-base")?;
+        let merge_base_oid = String::from_utf8_lossy(&mb_run.stdout).trim().to_string();
+        if !mb_run.success || merge_base_oid.is_empty() {
+            skipped.push(PrClusterSkipped {
+                number,
+                reason: "no_merge_base".to_string(),
+            });
+            continue;
+        }
+
+        let diff_run = git_captured(
+            &repo,
+            &[
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                &merge_base_oid,
+                head_oid,
+                "--",
+            ],
+        )?
+        .require_complete("git diff")?;
+        if !diff_run.success {
+            return Err(format!(
+                "git diff failed for PR #{number}: {}",
+                bounded_error(String::from_utf8_lossy(&diff_run.stderr).trim().to_string())
+            )
+            .into());
+        }
+        if diff_run.stdout.is_empty() {
+            skipped.push(PrClusterSkipped {
+                number,
+                reason: "empty_diff".to_string(),
+            });
+            continue;
+        }
+
+        analyzed.insert(
+            number,
+            PrClusterMember {
+                number,
+                head_oid: head_oid.clone(),
+                merge_base_oid,
+                staging_ref: format!("{PR_TMP_REF_PREFIX}/{run_id}/{number}"),
+            },
+        );
+
+        let header = format!("commit {number:040x}\n");
+        if !stdin_buf.is_empty()
+            && stdin_buf.len() + header.len() + diff_run.stdout.len() + 1
+                > PATCH_ID_STDIN_CHUNK_BYTES
+        {
+            flush_patch_id_batch(&repo, &mut stdin_buf, &mut patch_ids)?;
+        }
+        stdin_buf.extend_from_slice(header.as_bytes());
+        stdin_buf.extend_from_slice(&diff_run.stdout);
+        if !diff_run.stdout.ends_with(b"\n") {
+            stdin_buf.push(b'\n');
+        }
+    }
+
+    flush_patch_id_batch(&repo, &mut stdin_buf, &mut patch_ids)?;
+
+    let mut groups: BTreeMap<String, Vec<PrClusterMember>> = BTreeMap::new();
+    let mut total_analyzed = 0usize;
+    for (number, member) in analyzed {
+        if let Some(patch_id) = patch_ids.remove(&number) {
+            total_analyzed += 1;
+            groups.entry(patch_id).or_default().push(member);
+        } else {
+            skipped.push(PrClusterSkipped {
+                number,
+                reason: "empty_patch_id".to_string(),
+            });
+        }
+    }
+
+    let mut duplicate_clusters: Vec<PrDuplicateCluster> = Vec::new();
+    let mut unique_pull_requests: Vec<PrClusterMember> = Vec::new();
+    for (patch_id, members) in groups {
+        if members.len() >= 2 {
+            duplicate_clusters.push(PrDuplicateCluster {
+                patch_id,
+                pull_requests: members,
+            });
+        } else if let Some(member) = members.into_iter().next() {
+            unique_pull_requests.push(member);
+        }
+    }
+
+    duplicate_clusters.sort_by_key(|c| {
+        (
+            Reverse(c.pull_requests.len()),
+            c.pull_requests.first().map_or(u64::MAX, |m| m.number),
+        )
+    });
+    unique_pull_requests.sort_by_key(|m| m.number);
+    skipped.sort_by_key(|s| s.number);
+
+    if req.retain_refs {
+        cleanup_guard.disarm();
+    } else {
+        // Also clean up if refs were already present locally and caller asked not to retain them.
+        cleanup_guard.arm();
+        cleanup_guard.cleanup_now()?;
+    }
+
+    Ok(PrClusterReport {
+        run_id,
+        remote_name,
+        base_ref,
+        base_oid,
+        fetched_from_remote,
+        refs_retained: req.retain_refs,
+        total_requested: pr_numbers.len(),
+        total_analyzed,
+        duplicate_clusters,
+        unique_pull_requests,
+        skipped,
+    })
 }
 
 #[cfg(test)]
@@ -2311,5 +2912,345 @@ exec "$real" "$@"
         .lines()
         .map(str::to_string)
         .collect()
+    }
+
+    fn batch_tmp_refs(repo: &Path) -> Vec<String> {
+        git_text(
+            repo,
+            &[
+                "for-each-ref",
+                "--format=%(refname)",
+                &format!("{PR_TMP_REF_PREFIX}/"),
+            ],
+        )
+        .unwrap()
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect()
+    }
+
+    /// Creates a bare upstream repository with `pr_specs` commits published under
+    /// `refs/pull/<number>/head` and a local working repo with `origin` pointing at it.
+    fn make_batch_pr_fixture(
+        pr_specs: &[(u64, &str, &str, &str)],
+    ) -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let bare = dir.path().join("upstream.git");
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+
+        crate::test_support::git_in(&bare, &["init", "--bare", "-q", "-b", "main"]);
+        crate::test_support::git_in(&work, &["init", "-q", "-b", "main"]);
+        std::fs::write(work.join("base.txt"), "base line\n").unwrap();
+        crate::test_support::git_in(&work, &["add", "base.txt"]);
+        crate::test_support::git_in(&work, &["commit", "-q", "-m", "initial base"]);
+        crate::test_support::git_in(&work, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        crate::test_support::git_in(&work, &["push", "-q", "origin", "main"]);
+        let base_oid = git_text(&work, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Create each PR commit off `base_oid` and publish as `refs/pull/<n>/head` on bare.
+        for &(number, filename, content, message) in pr_specs {
+            crate::test_support::git_in(&work, &["checkout", "-q", "--detach", &base_oid]);
+            if !filename.is_empty() {
+                std::fs::write(work.join(filename), content).unwrap();
+                crate::test_support::git_in(&work, &["add", filename]);
+                crate::test_support::git_in(&work, &["commit", "-q", "-m", message]);
+            } else {
+                crate::test_support::git_in(
+                    &work,
+                    &["commit", "-q", "--allow-empty", "-m", message],
+                );
+            }
+            let pr_oid = git_text(&work, &["rev-parse", "HEAD"])
+                .unwrap()
+                .trim()
+                .to_string();
+            crate::test_support::git_in(
+                &work,
+                &[
+                    "push",
+                    "-q",
+                    "origin",
+                    &format!("{pr_oid}:refs/pull/{number}/head"),
+                ],
+            );
+        }
+
+        crate::test_support::git_in(&work, &["checkout", "-q", "main"]);
+        (dir, bare, work)
+    }
+
+    #[test]
+    fn build_batch_pr_refspecs_supports_github_gitlab_and_bitbucket() {
+        let gh = build_batch_pr_refspecs(ForgeKind::GitHub, "run1", &[1, 42]).unwrap();
+        assert_eq!(
+            gh,
+            vec![
+                "+refs/pull/1/head:refs/waylode/pr-tmp/run1/1",
+                "+refs/pull/42/head:refs/waylode/pr-tmp/run1/42",
+            ]
+        );
+        let gl = build_batch_pr_refspecs(ForgeKind::GitLab, "run1", &[7]).unwrap();
+        assert_eq!(
+            gl,
+            vec!["+refs/merge-requests/7/head:refs/waylode/pr-tmp/run1/7"]
+        );
+        let bb = build_batch_pr_refspecs(ForgeKind::Bitbucket, "run1", &[9]).unwrap();
+        assert_eq!(
+            bb,
+            vec!["+refs/pull-requests/9/from:refs/waylode/pr-tmp/run1/9"]
+        );
+    }
+
+    #[test]
+    fn batch_fetch_over_50_prs_clusters_duplicates_without_touching_fetch_head_or_remotes() {
+        // 55 PRs:
+        // - PRs 1, 2, 3 share identical patch (different commit messages -> different commit SHAs)
+        // - PRs 10, 20 share another identical patch
+        // - PR 55 has an empty diff (skipped)
+        // - Remaining 49 PRs are unique
+        let mut owned_specs: Vec<(u64, String, String, String)> = Vec::new();
+        for n in 1..=55u64 {
+            match n {
+                1 | 2 | 3 => owned_specs.push((
+                    n,
+                    "fix.txt".into(),
+                    "duplicate patch alpha\n".into(),
+                    format!("alpha submission #{n}"),
+                )),
+                10 | 20 => owned_specs.push((
+                    n,
+                    "beta.txt".into(),
+                    "duplicate patch beta\n".into(),
+                    format!("beta submission #{n}"),
+                )),
+                55 => owned_specs.push((n, String::new(), String::new(), "empty pr".into())),
+                _ => owned_specs.push((
+                    n,
+                    format!("unique_{n}.txt"),
+                    format!("unique change {n}\n"),
+                    format!("unique pr #{n}"),
+                )),
+            }
+        }
+        let borrowed: Vec<(u64, &str, &str, &str)> = owned_specs
+            .iter()
+            .map(|(n, f, c, m)| (*n, f.as_str(), c.as_str(), m.as_str()))
+            .collect();
+        let (_dir, _bare, work) = make_batch_pr_fixture(&borrowed);
+
+        // Plant a sentinel FETCH_HEAD and record refs/remotes/* before the batch run.
+        let fetch_head_path = work.join(".git").join("FETCH_HEAD");
+        let sentinel =
+            "0000000000000000000000000000000000000000\tnot-for-merge\tbranch 'sentinel'\n";
+        std::fs::write(&fetch_head_path, sentinel).unwrap();
+        let remotes_before = git_text(
+            &work,
+            &[
+                "for-each-ref",
+                "--format=%(refname) %(objectname)",
+                "refs/remotes/",
+            ],
+        )
+        .unwrap();
+
+        let report = cluster_pull_request_duplicates(
+            work.to_str().unwrap(),
+            PrClusterRequest {
+                remote_name: Some("origin".into()),
+                base_ref: Some("main".into()),
+                pr_numbers: (1..=55).collect(),
+                retain_refs: false,
+                run_id: None,
+                offline_only: false,
+            },
+        )
+        .expect("batch clustering over 55 PRs succeeds");
+
+        assert!(report.fetched_from_remote);
+        assert!(!report.refs_retained);
+        assert_eq!(report.total_requested, 55);
+        assert_eq!(report.total_analyzed, 54);
+        assert_eq!(report.duplicate_clusters.len(), 2);
+        assert_eq!(
+            report.duplicate_clusters[0]
+                .pull_requests
+                .iter()
+                .map(|m| m.number)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert_eq!(
+            report.duplicate_clusters[1]
+                .pull_requests
+                .iter()
+                .map(|m| m.number)
+                .collect::<Vec<_>>(),
+            vec![10, 20]
+        );
+        assert_eq!(report.unique_pull_requests.len(), 49);
+        assert_eq!(report.skipped.len(), 1);
+        assert_eq!(report.skipped[0].number, 55);
+        assert_eq!(report.skipped[0].reason, "empty_diff");
+
+        // FETCH_HEAD and refs/remotes/* must be untouched.
+        assert_eq!(std::fs::read_to_string(&fetch_head_path).unwrap(), sentinel);
+        let remotes_after = git_text(
+            &work,
+            &[
+                "for-each-ref",
+                "--format=%(refname) %(objectname)",
+                "refs/remotes/",
+            ],
+        )
+        .unwrap();
+        assert_eq!(remotes_after, remotes_before);
+
+        // Temporary staging refs must be cleaned up when retain_refs is false.
+        assert!(batch_tmp_refs(&work).is_empty());
+    }
+
+    #[test]
+    fn batch_cluster_retains_refs_for_offline_reuse_and_keeps_ref_scope_named_clean() {
+        let (_dir, _bare, work) = make_batch_pr_fixture(&[
+            (4, "dup.txt", "same fix\n", "pr 4"),
+            (5, "dup.txt", "same fix\n", "pr 5"),
+            (6, "solo.txt", "solo fix\n", "pr 6"),
+        ]);
+
+        let named_commits_before = {
+            let mut args = vec!["log", "--format=%H"];
+            args.extend_from_slice(crate::graph::ref_scope::history_rev_args(
+                crate::graph::ref_scope::RefScope::Named,
+            ));
+            git_text(&work, &args).unwrap()
+        };
+
+        // Run 1: fetch and retain staging refs.
+        let retained = cluster_pull_request_duplicates(
+            work.to_str().unwrap(),
+            PrClusterRequest {
+                remote_name: Some("origin".into()),
+                base_ref: Some("main".into()),
+                pr_numbers: vec![4, 5, 6],
+                retain_refs: true,
+                run_id: Some("session-offline-1".into()),
+                offline_only: false,
+            },
+        )
+        .expect("retained clustering succeeds");
+
+        assert!(retained.fetched_from_remote);
+        assert!(retained.refs_retained);
+        assert_eq!(retained.duplicate_clusters.len(), 1);
+        assert_eq!(batch_tmp_refs(&work).len(), 3);
+
+        // Verify RefScope::Named stays completely clean WHILE staging refs are present.
+        for member in &retained.duplicate_clusters[0].pull_requests {
+            assert!(!crate::graph::ref_scope::is_named_ref(&member.staging_ref));
+        }
+        let mut dec_args = vec!["for-each-ref", "--format=%(refname)"];
+        dec_args.extend_from_slice(crate::graph::ref_scope::decoration_patterns(
+            crate::graph::ref_scope::RefScope::Named,
+        ));
+        let named_refs_during = git_text(&work, &dec_args).unwrap();
+        assert!(
+            !named_refs_during.contains(PR_TMP_REF_PREFIX),
+            "RefScope::Named leaked temporary PR refs: {named_refs_during}"
+        );
+        let named_commits_during = {
+            let mut args = vec!["log", "--format=%H"];
+            args.extend_from_slice(crate::graph::ref_scope::history_rev_args(
+                crate::graph::ref_scope::RefScope::Named,
+            ));
+            git_text(&work, &args).unwrap()
+        };
+        assert_eq!(named_commits_during, named_commits_before);
+
+        // Remove the remote completely so any network/remote fetch would fail.
+        git_text(&work, &["remote", "remove", "origin"]).unwrap();
+
+        // Run 2: offline-only re-run reuses the retained local refs and cleans them up.
+        let offline = cluster_pull_request_duplicates(
+            work.to_str().unwrap(),
+            PrClusterRequest {
+                remote_name: None,
+                base_ref: Some("main".into()),
+                pr_numbers: vec![4, 5, 6],
+                retain_refs: false,
+                run_id: Some("session-offline-1".into()),
+                offline_only: true,
+            },
+        )
+        .expect("offline re-run succeeds with zero remote access");
+
+        assert!(!offline.fetched_from_remote);
+        assert!(!offline.refs_retained);
+        assert_eq!(offline.duplicate_clusters.len(), 1);
+        assert_eq!(offline.unique_pull_requests.len(), 1);
+        assert!(batch_tmp_refs(&work).is_empty());
+    }
+
+    #[test]
+    fn batch_cluster_enforces_ceiling_and_cleans_up_on_fetch_error() {
+        let (_dir, _bare, work) = make_batch_pr_fixture(&[(1, "a.txt", "a\n", "pr 1")]);
+
+        // Ceiling enforcement (> MAX_PR_BATCH_SIZE).
+        let too_many: Vec<u64> = (1..=(MAX_PR_BATCH_SIZE as u64 + 1)).collect();
+        let err = cluster_pull_request_duplicates(
+            work.to_str().unwrap(),
+            PrClusterRequest {
+                remote_name: Some("origin".into()),
+                base_ref: Some("main".into()),
+                pr_numbers: too_many,
+                retain_refs: false,
+                run_id: None,
+                offline_only: false,
+            },
+        )
+        .expect_err("over-ceiling batch must be rejected");
+        assert!(err.message().contains("exceeds maximum"));
+
+        // Failed fetch (PR 999 does not exist on remote): must leave zero orphan refs.
+        let fetch_err = cluster_pull_request_duplicates(
+            work.to_str().unwrap(),
+            PrClusterRequest {
+                remote_name: Some("origin".into()),
+                base_ref: Some("main".into()),
+                pr_numbers: vec![1, 999],
+                retain_refs: true,
+                run_id: Some("fail-cleanup-run".into()),
+                offline_only: false,
+            },
+        )
+        .expect_err("missing remote PR ref must fail");
+        assert!(!fetch_err.message().is_empty());
+        assert!(
+            batch_tmp_refs(&work).is_empty(),
+            "failed batch fetch left orphan staging refs behind"
+        );
+
+        // Offline-only with missing local refs fails without fetching.
+        let offline_err = cluster_pull_request_duplicates(
+            work.to_str().unwrap(),
+            PrClusterRequest {
+                remote_name: Some("origin".into()),
+                base_ref: Some("main".into()),
+                pr_numbers: vec![1],
+                retain_refs: false,
+                run_id: Some("missing-offline".into()),
+                offline_only: true,
+            },
+        )
+        .expect_err("offline_only with absent local refs must fail");
+        assert!(offline_err
+            .message()
+            .contains("Offline clustering requested"));
+        assert!(batch_tmp_refs(&work).is_empty());
     }
 }

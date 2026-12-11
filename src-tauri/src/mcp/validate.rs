@@ -449,6 +449,13 @@ pub enum Spec {
         item_max: usize,
         unit: Unit,
     },
+    IntArray {
+        desc: &'static str,
+        min_items: usize,
+        max_items: usize,
+        item_min: i64,
+        item_max: u64,
+    },
     ObjArray {
         desc: &'static str,
         min_items: usize,
@@ -504,6 +511,22 @@ impl Spec {
 
     pub const fn int(desc: &'static str, min: i64, max: u64) -> Self {
         Self::Int { desc, min, max }
+    }
+
+    pub const fn int_array(
+        desc: &'static str,
+        min_items: usize,
+        max_items: usize,
+        item_min: i64,
+        item_max: u64,
+    ) -> Self {
+        Self::IntArray {
+            desc,
+            min_items,
+            max_items,
+            item_min,
+            item_max,
+        }
     }
 
     pub const fn flag(desc: &'static str) -> Self {
@@ -568,6 +591,28 @@ impl Spec {
                     "type": "array",
                     "description": format!("{desc} {}", bound_note(item_max, unit, true)),
                     "items": item,
+                    "maxItems": max_items
+                });
+                if min_items > 0 {
+                    schema["minItems"] = json!(min_items);
+                }
+                schema
+            }
+            Self::IntArray {
+                desc,
+                min_items,
+                max_items,
+                item_min,
+                item_max,
+            } => {
+                let mut schema = json!({
+                    "type": "array",
+                    "description": desc,
+                    "items": {
+                        "type": "integer",
+                        "minimum": item_min,
+                        "maximum": item_max
+                    },
                     "maxItems": max_items
                 });
                 if min_items > 0 {
@@ -764,6 +809,28 @@ macro_rules! integer_arg {
 }
 
 integer_arg!(i64, u64, u32, u8, usize);
+
+impl FromArg for Vec<u64> {
+    const REQUIRED: bool = true;
+
+    fn from_arg(value: &Value, spec: &Spec, path: &str) -> Result<Self, Violation> {
+        let items = value
+            .as_array()
+            .ok_or_else(|| wrong_type(path, "array", value))?;
+        items
+            .iter()
+            .enumerate()
+            .map(|(index, item)| {
+                let at = format!("{path}[{index}]");
+                u64::from_arg(item, spec, &at)
+            })
+            .collect()
+    }
+
+    fn absent(path: &str) -> Result<Self, Violation> {
+        Err(missing(path))
+    }
+}
 
 impl FromArg for f32 {
     const REQUIRED: bool = true;

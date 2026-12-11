@@ -21,6 +21,50 @@ export interface PrWorktreeOpened {
   update_error: string | null;
 }
 
+/** One pull request included in a duplicate cluster or unique result set. Mirrors `github::pr_worktree::PrClusterMember`. */
+export interface PrClusterMember {
+  number: number;
+  head_oid: string;
+  merge_base_oid: string;
+  staging_ref: string;
+}
+
+/** Two or more pull requests sharing an identical canonical `git patch-id --stable` digest. Mirrors `github::pr_worktree::PrDuplicateCluster`. */
+export interface PrDuplicateCluster {
+  patch_id: string;
+  pull_requests: PrClusterMember[];
+}
+
+/** A requested pull request that could not be assigned a patch ID. Mirrors `github::pr_worktree::PrClusterSkipped`. */
+export interface PrClusterSkipped {
+  number: number;
+  reason: string;
+}
+
+/** Result of an on-demand batch PR ref fetch and stateless in-memory clustering run. Mirrors `github::pr_worktree::PrClusterReport`. */
+export interface PrClusterReport {
+  run_id: string;
+  remote_name: string;
+  base_ref: string;
+  base_oid: string;
+  fetched_from_remote: boolean;
+  refs_retained: boolean;
+  total_requested: number;
+  total_analyzed: number;
+  duplicate_clusters: PrDuplicateCluster[];
+  unique_pull_requests: PrClusterMember[];
+  skipped: PrClusterSkipped[];
+}
+
+export interface ClusterPrDuplicatesOptions {
+  prNumbers: number[];
+  remoteName?: string | null;
+  baseRef?: string | null;
+  retainRefs?: boolean;
+  runId?: string | null;
+  offlineOnly?: boolean;
+}
+
 /**
  * The notice for a worktree that was created or reused: where it is, and
  * every step that did not happen. A branch that could not be updated is said
@@ -81,6 +125,25 @@ export async function checkoutPullRequestInPlace(
   });
   harnessStore.recordVerdict(result.policy, repoPath);
   return result;
+}
+
+/**
+ * Fetches a bounded batch of pull request refs (unless already present locally)
+ * and clusters exact duplicates in memory using canonical `git patch-id --stable`.
+ */
+export async function clusterPullRequestDuplicates(
+  repoPath: string,
+  options: ClusterPrDuplicatesOptions,
+): Promise<PrClusterReport> {
+  return invoke<PrClusterReport>("cmd_github_cluster_pr_duplicates", {
+    repoPath,
+    prNumbers: options.prNumbers,
+    remoteName: options.remoteName ?? null,
+    baseRef: options.baseRef ?? null,
+    retainRefs: options.retainRefs ?? false,
+    runId: options.runId ?? null,
+    offlineOnly: options.offlineOnly ?? false,
+  });
 }
 
 export { withVerdict };

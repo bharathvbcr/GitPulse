@@ -53,6 +53,15 @@ impl ForgeKind {
             Self::GitHub | Self::Bitbucket => "Pull Request",
         }
     }
+
+    /// Remote ref path advertised for pull/merge request `number` on this forge.
+    pub fn pr_head_ref(self, number: u64) -> String {
+        match self {
+            Self::GitHub => format!("refs/pull/{number}/head"),
+            Self::GitLab => format!("refs/merge-requests/{number}/head"),
+            Self::Bitbucket => format!("refs/pull-requests/{number}/from"),
+        }
+    }
 }
 
 /// Parsed repository identity across GitHub, GitLab (including nested subgroups), and Bitbucket.
@@ -764,5 +773,18 @@ origin\thttps://github.com/attacker/fake.git (push)
         assert!(validate_https_api_base("https://localhost/api/v4").is_err());
         assert!(validate_https_api_base("https://[::1]/api/v4").is_err());
         assert!(validate_https_api_base("https://user:pass@gitlab.com/api/v4").is_err());
+    }
+
+    #[test]
+    fn pr_head_ref_matches_each_forge_convention() {
+        assert_eq!(ForgeKind::GitHub.pr_head_ref(42), "refs/pull/42/head");
+        assert_eq!(
+            ForgeKind::GitLab.pr_head_ref(42),
+            "refs/merge-requests/42/head"
+        );
+        assert_eq!(
+            ForgeKind::Bitbucket.pr_head_ref(42),
+            "refs/pull-requests/42/from"
+        );
     }
 }

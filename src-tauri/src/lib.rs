@@ -832,6 +832,7 @@ pub fn run() {
             cmd_github_open_pr_worktree,
             cmd_github_pr_view,
             cmd_github_pr_diff,
+            cmd_github_cluster_pr_duplicates,
             cmd_github_pr_action,
             cmd_github_workflows,
             cmd_firebase_status,

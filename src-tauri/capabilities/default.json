@@ -201,6 +201,7 @@
     "allow-cmd-git-preflight",
     "allow-cmd-github-cancel-run",
     "allow-cmd-github-checkout-pr",
+    "allow-cmd-github-cluster-pr-duplicates",
     "allow-cmd-github-code-scanning-alerts",
     "allow-cmd-github-context",
     "allow-cmd-github-create-issue",
