@@ -159,6 +159,121 @@ pub struct CiPlan {
     pub test_scope: CiTestScope,
 }
 
+/// Pre-resolved affected-test manifest computed from a repository's DevMap
+/// graph before a clean scratch checkout is created.
+///
+/// Clean scratch checkouts have an empty working-tree status, so `ci_local`
+/// cannot derive changed-file seeds from `git status` inside them. Callers
+/// such as `land_queue` compute the changed paths against the target tip,
+/// query `codeintel::affected_tests` on the main repository, and pass this
+/// manifest into [`run_ci_local_with_manifest`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreResolvedTestManifest {
+    /// Changed-file seed paths that fed DevMap `affected_tests`.
+    pub seed_paths: Vec<String>,
+    /// Test file paths resolved by DevMap `affected_tests`.
+    pub test_paths: Vec<String>,
+    /// True when pre-resolution failed or DevMap reported `fail_closed: true`;
+    /// `ci_local` must fall back to the full suite.
+    pub fail_closed: bool,
+    /// Human-readable reason when `fail_closed` is true.
+    pub fail_closed_reason: Option<String>,
+}
+
+impl PreResolvedTestManifest {
+    /// Builds a manifest from changed-file seeds and a DevMap
+    /// [`crate::codeintel::CodeintelAffectedTests`] report.
+    pub fn from_affected(
+        seed_paths: Vec<String>,
+        affected: &crate::codeintel::CodeintelAffectedTests,
+    ) -> Self {
+        let mut test_paths: Vec<String> = affected
+            .tests
+            .items
+            .iter()
+            .map(|t| t.path.replace('\\', "/"))
+            .collect();
+        test_paths.sort();
+        test_paths.dedup();
+        let fail_closed = affected.fail_closed || !affected.available;
+        let fail_closed_reason = if fail_closed {
+            affected
+                .fail_closed_reason
+                .clone()
+                .or_else(|| affected.reason.clone())
+                .or_else(|| Some("affected-tests graph is untrusted".into()))
+        } else {
+            None
+        };
+        Self {
+            seed_paths,
+            test_paths,
+            fail_closed,
+            fail_closed_reason,
+        }
+    }
+
+    /// Builds a fail-closed manifest that forces `ci_local` to run the full
+    /// test suite with an explicit reason.
+    pub fn fail_closed(seed_paths: Vec<String>, reason: impl Into<String>) -> Self {
+        Self {
+            seed_paths,
+            test_paths: Vec::new(),
+            fail_closed: true,
+            fail_closed_reason: Some(reason.into()),
+        }
+    }
+
+    fn to_affected_report(&self) -> crate::codeintel::CodeintelAffectedTests {
+        if self.fail_closed {
+            let reason = self
+                .fail_closed_reason
+                .clone()
+                .unwrap_or_else(|| "affected-tests pre-resolution failed closed".into());
+            return crate::codeintel::CodeintelAffectedTests {
+                available: false,
+                reason: Some(reason.clone()),
+                targets: self.seed_paths.clone(),
+                tests: crate::codeintel::CodeintelResponse::unavailable(reason.clone()),
+                blast_radius: crate::codeintel::CodeintelBlastRadius {
+                    seeds: Vec::new(),
+                    unmatched_targets: self.seed_paths.clone(),
+                    layers: crate::codeintel::CodeintelResponse::unavailable(reason.clone()),
+                    total_impacted: 0,
+                },
+                fail_closed: true,
+                fail_closed_reason: Some(reason),
+            };
+        }
+
+        let items: Vec<crate::codeintel::CodeintelAffectedTest> = self
+            .test_paths
+            .iter()
+            .map(|path| crate::codeintel::CodeintelAffectedTest {
+                path: path.clone(),
+                depth: 1,
+                symbols: Vec::new(),
+                reached_symbols: 1,
+            })
+            .collect();
+        let shown = u32::try_from(items.len()).unwrap_or(u32::MAX);
+        crate::codeintel::CodeintelAffectedTests {
+            available: true,
+            reason: None,
+            targets: self.seed_paths.clone(),
+            tests: crate::codeintel::CodeintelResponse::ok(items, shown, shown, false),
+            blast_radius: crate::codeintel::CodeintelBlastRadius {
+                seeds: Vec::new(),
+                unmatched_targets: Vec::new(),
+                layers: crate::codeintel::CodeintelResponse::ok(Vec::new(), 0, 0, false),
+                total_impacted: shown,
+            },
+            fail_closed: false,
+            fail_closed_reason: None,
+        }
+    }
+}
+
 impl CiStep {
     fn rendered_command(&self) -> String {
         let mut line = self.program.clone();
@@ -1295,6 +1410,66 @@ pub fn plan_ci_with_affected(repo_root: &Path, seeds: &[String]) -> CiPlan {
     plan_ci_from_affected(repo_root, seeds, &affected)
 }
 
+fn normalize_manifest_rel_path(path: &str) -> Option<String> {
+    let norm = path.replace('\\', "/");
+    let trimmed = norm.trim_start_matches("./");
+    if trimmed.is_empty() {
+        return None;
+    }
+    let rel = Path::new(trimmed);
+    if rel.is_absolute()
+        || !rel
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// Compose a CI plan from a [`PreResolvedTestManifest`] without re-reading
+/// working-tree git status.
+///
+/// Every test path in the manifest must exist as a file in `repo_root` (the
+/// candidate scratch checkout) before narrowing is permitted; if the candidate
+/// tree renamed, deleted, or invalidated any resolved test file, this fails
+/// closed to [`CiTestScope::full_suite`].
+pub fn plan_ci_from_manifest(repo_root: &Path, manifest: &PreResolvedTestManifest) -> CiPlan {
+    if manifest.fail_closed || manifest.seed_paths.is_empty() {
+        let affected = manifest.to_affected_report();
+        return plan_ci_from_affected(repo_root, &manifest.seed_paths, &affected);
+    }
+
+    let mut missing_or_invalid: Vec<String> = Vec::new();
+    let mut normalized_tests: Vec<String> = Vec::with_capacity(manifest.test_paths.len());
+    for raw_path in &manifest.test_paths {
+        match normalize_manifest_rel_path(raw_path) {
+            Some(rel) if repo_root.join(&rel).is_file() => normalized_tests.push(rel),
+            _ => missing_or_invalid.push(raw_path.clone()),
+        }
+    }
+    if !missing_or_invalid.is_empty() {
+        let reason = format!(
+            "pre-resolved test file(s) missing in candidate checkout: {}",
+            missing_or_invalid.join(", ")
+        );
+        let fallback = PreResolvedTestManifest::fail_closed(manifest.seed_paths.clone(), reason);
+        let affected = fallback.to_affected_report();
+        return plan_ci_from_affected(repo_root, &manifest.seed_paths, &affected);
+    }
+
+    normalized_tests.sort();
+    normalized_tests.dedup();
+    let verified_manifest = PreResolvedTestManifest {
+        seed_paths: manifest.seed_paths.clone(),
+        test_paths: normalized_tests,
+        fail_closed: false,
+        fail_closed_reason: None,
+    };
+    let affected = verified_manifest.to_affected_report();
+    plan_ci_from_affected(repo_root, &verified_manifest.seed_paths, &affected)
+}
+
 /// Quieter, non-interactive npm output without disabling lifecycle scripts
 /// (unlike the audit path, these runs may legitimately use them).
 const NPM_CI_ENV: &[(&str, &str)] = &[
@@ -1693,6 +1868,35 @@ pub fn run_ci_local_for(
         }
     };
     let mut plan = plan_ci_with_affected(&repo, &seeds);
+    if plan.steps.is_empty() {
+        return Err(
+            "No supported CI manifests found (expected package.json, Cargo.toml, go.mod, pytest config, or .waylode/ci.toml)"
+                .into(),
+        );
+    }
+    apply_nextest_if_installed(&mut plan.steps, use_nextest);
+    Ok(finish_run(&repo, plan, started, attempt_task))
+}
+
+/// Runs CI:local against `repo_path` using a [`PreResolvedTestManifest`]
+/// computed before checkout creation, bypassing `GitReader::get_status`.
+///
+/// Designed for clean detached scratch checkouts (such as `land_queue`
+/// candidate verification) where `git status` is empty. Falls back to the full
+/// suite whenever the manifest failed closed, names test files absent from the
+/// candidate checkout, or targets tests without a planned runner. Narrowed
+/// passes still record `"passed-affected"` via [`record_verification_for`].
+pub fn run_ci_local_with_manifest(
+    repo_path: &str,
+    manifest: &PreResolvedTestManifest,
+    attempt_task: Option<&str>,
+) -> Result<CiLocalReport, CommandError> {
+    let repo = validate_repo(repo_path)?;
+    let ci_cfg = load_declarative_ci_config(&repo)?;
+    let use_nextest =
+        ci_cfg.as_ref().and_then(|c| c.nextest).unwrap_or(true) && nextest_installed();
+    let started = Instant::now();
+    let mut plan = plan_ci_from_manifest(&repo, manifest);
     if plan.steps.is_empty() {
         return Err(
             "No supported CI manifests found (expected package.json, Cargo.toml, go.mod, pytest config, or .waylode/ci.toml)"
@@ -3347,5 +3551,135 @@ command = "go test ./integration/..."
                 "{bad_toml:?} must be rejected fail-closed"
             );
         }
+    }
+
+    #[test]
+    fn plan_ci_from_manifest_narrows_when_all_test_files_exist_in_checkout() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("package.json"), "{}").unwrap();
+        std::fs::create_dir_all(dir.path().join("src/lib")).unwrap();
+        std::fs::write(dir.path().join("src/lib/foo.test.ts"), "export {};\n").unwrap();
+
+        let manifest = PreResolvedTestManifest {
+            seed_paths: vec!["src/lib/foo.ts".into()],
+            test_paths: vec!["src/lib/foo.test.ts".into()],
+            fail_closed: false,
+            fail_closed_reason: None,
+        };
+        let plan = plan_ci_from_manifest(dir.path(), &manifest);
+        assert_eq!(plan.test_scope.mode, "affected");
+        assert!(!plan.test_scope.fail_closed);
+        assert_eq!(
+            plan.test_scope.test_files,
+            vec!["src/lib/foo.test.ts".to_string()]
+        );
+        let test_step = plan
+            .steps
+            .iter()
+            .find(|s| s.name.starts_with("Frontend unit tests"))
+            .expect("frontend test step planned");
+        assert!(test_step.name.contains("1 affected"), "{}", test_step.name);
+        assert_eq!(
+            test_step.args,
+            vec![
+                "test".to_string(),
+                "--".to_string(),
+                "src/lib/foo.test.ts".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn plan_ci_from_manifest_fails_closed_when_test_file_missing_in_candidate() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("package.json"), "{}").unwrap();
+        std::fs::create_dir_all(dir.path().join("src/lib")).unwrap();
+        std::fs::write(dir.path().join("src/lib/kept.test.ts"), "export {};\n").unwrap();
+
+        let manifest = PreResolvedTestManifest {
+            seed_paths: vec!["src/lib/foo.ts".into()],
+            test_paths: vec![
+                "src/lib/kept.test.ts".into(),
+                "src/lib/renamed_or_deleted.test.ts".into(),
+            ],
+            fail_closed: false,
+            fail_closed_reason: None,
+        };
+        let plan = plan_ci_from_manifest(dir.path(), &manifest);
+        assert_eq!(plan.test_scope.mode, "full_suite");
+        assert!(plan.test_scope.fail_closed);
+        assert!(
+            plan.test_scope
+                .reason
+                .contains("missing in candidate checkout")
+                && plan
+                    .test_scope
+                    .reason
+                    .contains("src/lib/renamed_or_deleted.test.ts"),
+            "unexpected reason: {}",
+            plan.test_scope.reason
+        );
+        let test_step = plan
+            .steps
+            .iter()
+            .find(|s| s.name.starts_with("Frontend unit tests"))
+            .expect("frontend test step planned");
+        assert_eq!(test_step.args, vec!["test".to_string()]);
+    }
+
+    #[test]
+    fn plan_ci_from_manifest_fails_closed_on_parent_traversal_or_fail_closed_flag() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("package.json"), "{}").unwrap();
+
+        let traversal = PreResolvedTestManifest {
+            seed_paths: vec!["src/lib/foo.ts".into()],
+            test_paths: vec!["../outside.test.ts".into()],
+            fail_closed: false,
+            fail_closed_reason: None,
+        };
+        let plan = plan_ci_from_manifest(dir.path(), &traversal);
+        assert_eq!(plan.test_scope.mode, "full_suite");
+        assert!(plan.test_scope.fail_closed);
+
+        let explicit_fail_closed = PreResolvedTestManifest::fail_closed(
+            vec!["src/lib/foo.ts".into()],
+            "devmap index is stale",
+        );
+        let plan2 = plan_ci_from_manifest(dir.path(), &explicit_fail_closed);
+        assert_eq!(plan2.test_scope.mode, "full_suite");
+        assert!(plan2.test_scope.fail_closed);
+        assert!(
+            plan2.test_scope.reason.contains("devmap index is stale"),
+            "{}",
+            plan2.test_scope.reason
+        );
+    }
+
+    #[test]
+    fn plan_ci_from_manifest_fails_closed_when_test_has_no_planned_runner() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("package.json"), "{}").unwrap();
+        std::fs::create_dir_all(dir.path().join("tests")).unwrap();
+        std::fs::write(
+            dir.path().join("tests/test_api.py"),
+            "def test_ok(): pass\n",
+        )
+        .unwrap();
+
+        let manifest = PreResolvedTestManifest {
+            seed_paths: vec!["api/handler.py".into()],
+            test_paths: vec!["tests/test_api.py".into()],
+            fail_closed: false,
+            fail_closed_reason: None,
+        };
+        let plan = plan_ci_from_manifest(dir.path(), &manifest);
+        assert_eq!(plan.test_scope.mode, "full_suite");
+        assert!(plan.test_scope.fail_closed);
+        assert!(
+            plan.test_scope.reason.contains("no matching CI runner"),
+            "{}",
+            plan.test_scope.reason
+        );
     }
 }
