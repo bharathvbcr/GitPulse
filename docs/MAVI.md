@@ -286,9 +286,29 @@ opt-in test against a real host
 (`WAYLODE_TEST_MAVI_SSH_HOST=<alias> cargo test --lib -- --ignored a_live_host_fingerprints`);
 CI runs no sshd.
 
+## Codex and ACP backends (opt-in)
+
+Mavi defaults to a focused composer showing **Claude Code** and **Antigravity**.
+To test multi-backend threads with **Codex** (`codex app-server`) or custom
+**ACP** launchers, open **Customize** (sliders button in the Mavi header) and
+turn on **Enable Codex & ACP backends** (`enableMultiBackend` in Mavi
+preferences, off by default).
+
+- **Codex** runs `codex app-server` using the thread's permission mode mapped
+  onto Codex approval and sandbox policies.
+- **ACP** runs any custom launcher configured with `mode = "acp"` under
+  **Settings → Tools & Launchers**. Custom launcher profiles are queried only
+  while the toggle is enabled.
+- **Local worktrees only:** Both Codex and ACP require a local repository or
+  worktree; remote SSH threads remain Claude Code only.
+- **Non-destructive toggle:** Turning the toggle back off hides Codex and ACP
+  from the new-thread composer without deleting, modifying, or breaking
+  existing Codex or ACP threads—their records, timeline events, and resume
+  metadata remain intact.
+
 ## Not yet
 
-Codex (`codex app-server`), image attachments, restoring files to a turn,
+Remote SSH support for Codex and ACP, restoring files to a turn,
 and a remote daemon that keeps the agent alive across disconnects.
 
 ## Design sources

@@ -655,6 +655,76 @@ function onMavi(state: ThreadState, line: Json): void {
     case "mavi_redacted":
       push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone: "info", text: "A line held a credential and was withheld." });
       break;
+    case "mavi_codex_turn_started": {
+      const turnId = str(line.turn_id)?.trim();
+      state.activity = turnId ? `Codex turn ${turnId} started` : "Codex turn started";
+      break;
+    }
+    case "mavi_codex_diff": {
+      const files = arr(line.files)
+        .filter((f): f is string => typeof f === "string" && f.trim().length > 0)
+        .map((f) => f.trim());
+      if (files.length > 0) {
+        const existing = state.turnFiles[state.turn];
+        const moved = existing ? [...existing.moved] : [];
+        const seen = new Set(moved.map((m) => m.path));
+        for (const path of files) {
+          if (!seen.has(path)) {
+            seen.add(path);
+            moved.push({ path, code: " M" });
+          }
+        }
+        state.turnFiles[state.turn] = {
+          available: true,
+          partial: existing?.partial ?? false,
+          moved,
+          reason: existing?.reason ?? null,
+        };
+      }
+      const diffText = str(line.diff)?.trim() ?? "";
+      if (files.length > 0 || diffText.length > 0) {
+        const summary =
+          files.length > 0
+            ? `Codex updated diff (${files.length === 1 ? files[0] : `${files.length} files`}).`
+            : "Codex updated the turn diff.";
+        push(state, {
+          kind: "notice",
+          id: `codex-diff:${uid(state)}`,
+          turn: state.turn,
+          tone: "info",
+          text: summary,
+        });
+      }
+      break;
+    }
+    case "mavi_codex_usage": {
+      const cost = num(line.cost_usd);
+      if (cost !== null && cost >= 0) {
+        state.costUsd = cost;
+      }
+      break;
+    }
+    case "mavi_acp_plan": {
+      const steps: string[] = [];
+      for (const entry of arr(line.entries)) {
+        const item = obj(entry);
+        if (!item) continue;
+        const content = str(item.content)?.trim();
+        if (!content) continue;
+        const status = str(item.status)?.trim();
+        steps.push(status ? `- [${status}] ${content}` : `- ${content}`);
+      }
+      if (steps.length > 0) {
+        push(state, {
+          kind: "notice",
+          id: `acp-plan:${uid(state)}`,
+          turn: state.turn,
+          tone: "info",
+          text: `Plan:\n${steps.join("\n")}`,
+        });
+      }
+      break;
+    }
     default:
       break;
   }

@@ -32,6 +32,7 @@ import {
 } from "./threads";
 import type {
   MaviAttachmentDraft,
+  MaviBackend,
   MaviEntry,
   MaviSummary,
   MaviSummaryEngine,
@@ -190,6 +191,8 @@ export interface NewThreadOptions {
   mode: MaviModeId;
   acknowledged?: boolean;
   model?: string;
+  backend?: MaviBackend;
+  launcherId?: string;
   firstMessage: string;
   attachments?: readonly MaviAttachmentDraft[];
   /** The pane the thread opens in; the focused one when absent. */
@@ -440,6 +443,10 @@ class MaviStore {
         record.mode = summary.mode;
         changed = true;
       }
+      if (summary.backend && summary.backend !== "claude" && record.backend !== summary.backend) {
+        record.backend = summary.backend;
+        changed = true;
+      }
       if (this.isShown(record.key)) {
         record.seenAt = Date.now();
         changed = true;
@@ -580,12 +587,21 @@ class MaviStore {
         : { host: options.target.host, dir: options.target.dir, mode: options.mode };
     if (options.acknowledged) request.acknowledged = true;
     if (options.model) request.model = options.model;
+    if (options.backend && options.backend !== "claude") request.backend = options.backend;
+    const launcherId = options.launcherId?.trim() || undefined;
+    if (options.backend === "acp" && launcherId) request.launcherId = launcherId;
     // The key exists before the agent does: the host names the agent's tabs by it.
     const threadKey = newKey();
     request.threadKey = threadKey;
     const summary = await maviClient.start(request);
     const target: MaviTarget = summary.target;
     const now = Date.now();
+    const backend: MaviBackend | undefined =
+      options.backend && options.backend !== "claude"
+        ? options.backend
+        : summary.backend && summary.backend !== "claude"
+          ? summary.backend
+          : undefined;
     const record: ThreadRecord = {
       key: threadKey,
       sessionId: summary.id,
@@ -598,6 +614,8 @@ class MaviStore {
       lastActivityAt: now,
       seenAt: now,
       movedToTerminalAt: null,
+      ...(backend ? { backend } : {}),
+      ...(backend === "acp" && launcherId ? { launcherId } : {}),
     };
     this.records = [record, ...this.records];
     this.summaries[summary.id] = summary;
@@ -631,6 +649,8 @@ class MaviStore {
     if (record.conversationId) base.resume = record.conversationId;
     if (record.model) base.model = record.model;
     if (acknowledged) base.acknowledged = true;
+    if (record.backend && record.backend !== "claude") base.backend = record.backend;
+    if (record.backend === "acp" && record.launcherId) base.launcherId = record.launcherId;
     base.threadKey = key;
     delete this.errors[key];
     const summary = await maviClient.start(base);

@@ -78,6 +78,73 @@ describe("thread records in storage", () => {
     writeThreadRecords(null, [record("a")]);
     writeThreadRecords({ getItem: () => null, setItem: () => { throw new Error("full"); } }, [record("a")]);
   });
+
+  it("round-trips codex and acp backend metadata while remaining backward-compatible when absent", () => {
+    const storage = new MemoryStorage();
+    writeThreadRecords(storage, [
+      record("legacy", { lastActivityAt: 1 }),
+      record("codex-thread", {
+        backend: "codex",
+        conversationId: "thr-codex-99",
+        lastActivityAt: 2,
+      }),
+      record("acp-thread", {
+        backend: "acp",
+        launcherId: "my-acp-bot",
+        conversationId: "acp_sess:42",
+        lastActivityAt: 3,
+      }),
+    ]);
+
+    const loaded = readThreadRecords(storage);
+    expect(loaded.map((r) => r.key)).toEqual(["acp-thread", "codex-thread", "legacy"]);
+    expect(loaded[0]).toMatchObject({
+      key: "acp-thread",
+      backend: "acp",
+      launcherId: "my-acp-bot",
+      conversationId: "acp_sess:42",
+    });
+    expect(loaded[1]).toMatchObject({
+      key: "codex-thread",
+      backend: "codex",
+      conversationId: "thr-codex-99",
+    });
+    expect(loaded[1]!.launcherId).toBeUndefined();
+    expect(loaded[2]!.backend).toBeUndefined();
+    expect(loaded[2]!.launcherId).toBeUndefined();
+    expect(loaded[2]!.conversationId).toBe(UUID);
+  });
+
+  it("defensively drops invalid backend and launcherId values", () => {
+    const storage = new MemoryStorage();
+    storage.setItem(
+      THREADS_STORAGE_KEY,
+      JSON.stringify([
+        {
+          key: "bad-meta",
+          target: { kind: "local", root: "/r" },
+          backend: "unknown-backend",
+          launcherId: "   ",
+          conversationId: "not-a-uuid",
+        },
+        {
+          key: "oversized-launcher",
+          target: { kind: "local", root: "/r" },
+          backend: "acp",
+          launcherId: "x".repeat(65),
+          conversationId: "has spaces!",
+        },
+      ]),
+    );
+    const loaded = readThreadRecords(storage);
+    expect(loaded).toHaveLength(2);
+    expect(loaded[0]!.backend).toBeUndefined();
+    expect(loaded[0]!.launcherId).toBeUndefined();
+    expect(loaded[0]!.conversationId).toBeNull();
+    expect(loaded[1]!.backend).toBe("acp");
+    expect(loaded[1]!.launcherId).toBeUndefined();
+    expect(loaded[1]!.conversationId).toBeNull();
+  });
 });
 
 describe("labels", () => {

@@ -71,6 +71,7 @@ describe("mavi prefs clamping and parsing", () => {
         summarizeOnEnd: true,
         summaryEngine: "ai",
         summaryModel: "claude-haiku-5-5",
+        enableMultiBackend: true,
       }),
     ).toEqual({
       railWidth: 380,
@@ -89,6 +90,7 @@ describe("mavi prefs clamping and parsing", () => {
       summarizeOnEnd: true,
       summaryEngine: "ai",
       summaryModel: "claude-haiku-5-5",
+      enableMultiBackend: true,
     });
 
     expect(
@@ -104,8 +106,10 @@ describe("mavi prefs clamping and parsing", () => {
         summarizeOnEnd: "yes",
         summaryEngine: "local",
         summaryModel: "-bad flag",
+        enableMultiBackend: "yes",
       }),
     ).toEqual(MAVI_PREF_DEFAULTS);
+    expect(MAVI_PREF_DEFAULTS.enableMultiBackend).toBe(false);
 
     expect(isValidSummaryModel("haiku")).toBe(true);
     expect(isValidSummaryModel("claude-haiku-5-5")).toBe(true);
@@ -170,6 +174,7 @@ describe("mavi prefs storage round-trip", () => {
         summarizeOnEnd: true,
         summaryEngine: "ai",
         summaryModel: "sonnet",
+        enableMultiBackend: true,
       }),
     );
 
@@ -191,6 +196,7 @@ describe("mavi prefs storage round-trip", () => {
       summarizeOnEnd: true,
       summaryEngine: "ai",
       summaryModel: "sonnet",
+      enableMultiBackend: true,
     });
 
     const writesBefore = storage.writes;
@@ -212,6 +218,7 @@ describe("mavi prefs storage round-trip", () => {
     prefs.summarizeOnEnd = false;
     prefs.summaryEngine = "claude";
     prefs.summaryModel = "claude-haiku-5-5";
+    prefs.enableMultiBackend = false;
 
     expect(prefs.chatWidth).toBe("compact");
     expect(prefs.density).toBe("spacious");
@@ -227,8 +234,9 @@ describe("mavi prefs storage round-trip", () => {
     expect(prefs.summarizeOnEnd).toBe(false);
     expect(prefs.summaryEngine).toBe("claude");
     expect(prefs.summaryModel).toBe("claude-haiku-5-5");
+    expect(prefs.enableMultiBackend).toBe(false);
 
-    expect(storage.writes).toBe(writesBefore + 16);
+    expect(storage.writes).toBe(writesBefore + 17);
     const reloaded = createMaviPrefs(storage);
     expect(reloaded.snapshot()).toEqual({
       railWidth: 380,
@@ -247,6 +255,7 @@ describe("mavi prefs storage round-trip", () => {
       summarizeOnEnd: false,
       summaryEngine: "claude",
       summaryModel: "claude-haiku-5-5",
+      enableMultiBackend: false,
     });
   });
 

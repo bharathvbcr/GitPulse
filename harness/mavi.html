@@ -329,8 +329,45 @@
           "package.json",
           "docs/MAVI.md",
         ];
+      case "cmd_custom_launchers_list":
+        return [
+          {
+            id: "acp-reviewer",
+            label: "ACP Reviewer",
+            binary: "/usr/local/bin/acp-agent",
+            args: ["--stdio"],
+            env: {},
+            mode: "acp",
+            ready_pattern: null,
+          },
+          {
+            id: "terminal-helper",
+            label: "Terminal Helper",
+            binary: "/usr/local/bin/helper",
+            args: [],
+            env: {},
+            mode: "terminal",
+            ready_pattern: null,
+          },
+        ];
       case "cmd_agent_models": {
-        const launcher = args?.launcher === "agy" ? "agy" : "claude";
+        const launcher = args?.launcher === "agy" ? "agy" : args?.launcher === "codex" ? "codex" : "claude";
+        if (launcher === "codex") {
+          return {
+            launcher: "codex",
+            models: [
+              { id: "o4-mini", label: "o4-mini", source: "cli" },
+              { id: "o3", label: "o3", source: "cli" },
+            ],
+            listing: "listed",
+            command: "codex",
+            fetched_at: Date.now(),
+            cached: false,
+            skipped: 0,
+            truncated: false,
+            error: null,
+          };
+        }
         if (launcher === "agy") {
           return {
             launcher: "agy",

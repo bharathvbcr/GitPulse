@@ -875,4 +875,63 @@ describe("maviStore panes and shared context", () => {
     } as unknown as Parameters<typeof buildClientTranscript>[0];
     expect(buildClientTranscript(tl)).toBe("User: [shared context from “Other”] Carry on");
   });
+
+  it("passes and persists backend and launcherId across create and resume for Codex and ACP", async () => {
+    const store = await freshStore();
+
+    const codexKey = await store.create({
+      target: local,
+      mode: "ask",
+      backend: "codex",
+      model: "o4-mini",
+      firstMessage: "Audit codex",
+    });
+    expect(host.started.at(-1)).toMatchObject({
+      repoPath: "/repo",
+      mode: "ask",
+      backend: "codex",
+      model: "o4-mini",
+    });
+    expect(store.record(codexKey)).toMatchObject({
+      backend: "codex",
+      model: "o4-mini",
+    });
+    expect(store.record(codexKey)!.launcherId).toBeUndefined();
+
+    const acpKey = await store.create({
+      target: local,
+      mode: "edit",
+      backend: "acp",
+      launcherId: "custom-acp",
+      firstMessage: "Run ACP agent",
+    });
+    expect(host.started.at(-1)).toMatchObject({
+      repoPath: "/repo",
+      mode: "edit",
+      backend: "acp",
+      launcherId: "custom-acp",
+    });
+    expect(store.record(acpKey)).toMatchObject({
+      backend: "acp",
+      launcherId: "custom-acp",
+    });
+
+    // Resume forwards persisted backend and launcherId even without UI options.
+    store.record(codexKey)!.sessionId = null;
+    store.record(codexKey)!.conversationId = "thr-codex-1";
+    await store.resume(codexKey);
+    expect(host.started.at(-1)).toMatchObject({
+      repoPath: "/repo",
+      backend: "codex",
+      resume: "thr-codex-1",
+    });
+
+    store.record(acpKey)!.sessionId = null;
+    await store.resume(acpKey);
+    expect(host.started.at(-1)).toMatchObject({
+      repoPath: "/repo",
+      backend: "acp",
+      launcherId: "custom-acp",
+    });
+  });
 });

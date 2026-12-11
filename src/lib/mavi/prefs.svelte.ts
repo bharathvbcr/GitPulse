@@ -47,6 +47,8 @@ export interface MaviPrefs {
   summarizeOnEnd: boolean;
   summaryEngine: MaviSummaryEngine;
   summaryModel: string;
+  /** Opt-in toggle for exposing Codex and custom ACP backends in the new-thread composer. */
+  enableMultiBackend: boolean;
 }
 
 export const MAVI_PREF_DEFAULTS: Readonly<MaviPrefs> = {
@@ -66,6 +68,7 @@ export const MAVI_PREF_DEFAULTS: Readonly<MaviPrefs> = {
   summarizeOnEnd: false,
   summaryEngine: "claude",
   summaryModel: "haiku",
+  enableMultiBackend: false,
 };
 
 export const MAVI_CHAT_WIDTH_CSS: Readonly<Record<MaviChatWidth, string>> = {
@@ -177,6 +180,7 @@ export function parseMaviPrefs(raw: unknown): MaviPrefs {
     summarizeOnEnd: parseBool(obj.summarizeOnEnd, MAVI_PREF_DEFAULTS.summarizeOnEnd),
     summaryEngine: isSummaryEngine(obj.summaryEngine) ? obj.summaryEngine : MAVI_PREF_DEFAULTS.summaryEngine,
     summaryModel: isValidSummaryModel(obj.summaryModel) ? obj.summaryModel : MAVI_PREF_DEFAULTS.summaryModel,
+    enableMultiBackend: parseBool(obj.enableMultiBackend, MAVI_PREF_DEFAULTS.enableMultiBackend),
   };
 }
 
@@ -336,6 +340,14 @@ export class MaviPrefsStore {
   }
   set summaryModel(value: string) {
     this.#state.summaryModel = isValidSummaryModel(value) ? value : MAVI_PREF_DEFAULTS.summaryModel;
+    this.#persist();
+  }
+
+  get enableMultiBackend(): boolean {
+    return this.#state.enableMultiBackend;
+  }
+  set enableMultiBackend(value: boolean) {
+    this.#state.enableMultiBackend = Boolean(value);
     this.#persist();
   }
 

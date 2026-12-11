@@ -462,4 +462,65 @@ describe("mavi_mode", () => {
     applyLine(state, JSON.stringify({ type: "mavi_mode", at: 4000 }));
     expect(state.items).toHaveLength(countBefore);
   });
+
+  it("handles Codex and ACP synthetic events (turn started, diff, usage, plan)", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_user", turn: 1, text: "Refactor parser", at: 1000 }));
+
+    applyLine(state, JSON.stringify({ type: "mavi_codex_turn_started", turn_id: "turn-42" }));
+    expect(state.activity).toBe("Codex turn turn-42 started");
+
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "mavi_codex_diff",
+        files: ["src/parser.ts", "src/lexer.ts"],
+        diff: "@@ -1,2 +1,3 @@",
+      }),
+    );
+    expect(state.turnFiles[1]).toEqual({
+      available: true,
+      partial: false,
+      moved: [
+        { path: "src/parser.ts", code: " M" },
+        { path: "src/lexer.ts", code: " M" },
+      ],
+      reason: null,
+    });
+    expect(state.items.at(-1)).toMatchObject({
+      kind: "notice",
+      tone: "info",
+      text: "Codex updated diff (2 files).",
+    });
+
+    applyLine(state, JSON.stringify({ type: "mavi_codex_usage", cost_usd: 0.125, token_usage: { input: 500 } }));
+    expect(state.costUsd).toBe(0.125);
+
+    // Negative or malformed usage does not corrupt costUsd.
+    applyLine(state, JSON.stringify({ type: "mavi_codex_usage", cost_usd: -5 }));
+    expect(state.costUsd).toBe(0.125);
+
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "mavi_acp_plan",
+        entries: [
+          { content: "Inspect parser", status: "completed" },
+          { content: "Update tests", status: "in_progress" },
+          { content: "   " },
+          null,
+        ],
+      }),
+    );
+    expect(state.items.at(-1)).toMatchObject({
+      kind: "notice",
+      tone: "info",
+      text: "Plan:\n- [completed] Inspect parser\n- [in_progress] Update tests",
+    });
+
+    // Empty plan does not push a spurious notice.
+    const countBefore = state.items.length;
+    applyLine(state, JSON.stringify({ type: "mavi_acp_plan", entries: [] }));
+    expect(state.items).toHaveLength(countBefore);
+  });
 });

@@ -264,6 +264,12 @@
               checked={maviPrefs.summarizeOnEnd}
               onchange={(next) => (maviPrefs.summarizeOnEnd = next)}
             />
+            <Toggle
+              label="Enable Codex & ACP backends"
+              description="Show Codex and custom ACP launcher options in the new-thread composer"
+              checked={maviPrefs.enableMultiBackend}
+              onchange={(next) => (maviPrefs.enableMultiBackend = next)}
+            />
           </div>
         </div>
       </div>
