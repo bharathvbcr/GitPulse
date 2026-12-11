@@ -386,6 +386,7 @@
     "allow-cmd-write-file-content",
     "allow-cmd-create-file",
     "allow-cmd-spend-summary",
+    "allow-cmd-run-spend-summary",
     "allow-cmd-spend-breakers-save",
     "allow-cmd-policy-dry-run",
     "allow-cmd-create-capability-grant",

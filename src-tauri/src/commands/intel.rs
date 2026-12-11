@@ -546,6 +546,16 @@ pub async fn cmd_spend_summary(
     off_thread(move || crate::insights::spend::spend_summary(&repo_path)).await
 }
 
+/// Exact per-run AI spend summary across all dates for one run's session IDs.
+#[tauri::command(async)]
+#[allow(dead_code)]
+pub async fn cmd_run_spend_summary(
+    repo_path: String,
+    session_ids: Vec<String>,
+) -> Result<crate::insights::spend::RunSpendSummary, IpcError> {
+    off_thread(move || crate::insights::spend::run_spend_summary(&repo_path, &session_ids)).await
+}
+
 /// Persist solo daily & per-session USD runaway circuit breakers locally.
 #[tauri::command(async)]
 #[allow(dead_code)]

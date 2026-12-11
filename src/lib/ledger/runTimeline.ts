@@ -420,13 +420,18 @@ export function projectRunTimeline(
         const usage = detail?.usage;
         if (usage === null || typeof usage !== "object") break;
         const counts = usage as Record<string, unknown>;
-        const parts = [counts.input, counts.output, counts.cache_read, counts.cache_creation].map(count);
-        // A response whose counts are not all numbers is not summed in part.
-        if (parts.some((part) => part === null)) break;
-        input += parts[0] as number;
-        output += parts[1] as number;
-        cacheRead += parts[2] as number;
-        cacheCreation += parts[3] as number;
+        const inputCount = count(counts.input);
+        const outputCount = count(counts.output);
+        const cacheReadCount =
+          counts.cache_read === undefined || counts.cache_read === null ? 0 : count(counts.cache_read);
+        const cacheCreationCount =
+          counts.cache_creation === undefined || counts.cache_creation === null ? 0 : count(counts.cache_creation);
+        // Require numeric input/output; omitted cache counts default to zero, malformed values are rejected.
+        if (inputCount === null || outputCount === null || cacheReadCount === null || cacheCreationCount === null) break;
+        input += inputCount;
+        output += outputCount;
+        cacheRead += cacheReadCount;
+        cacheCreation += cacheCreationCount;
         responses += 1;
         touch(finiteTime(row));
         break;

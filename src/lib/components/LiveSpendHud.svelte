@@ -8,20 +8,20 @@
     spendApi,
     type SpendSummary,
   } from "../insights/spendHud";
-  import type { TokenTotals } from "../ledger/runTimeline";
   import { maviStore } from "../mavi/store.svelte";
   import type { MaviSummary } from "../mavi/types";
   import { isTauri } from "../platform";
+  import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
+
+  const POLL_INTERVAL_MS = 10_000;
 
   let {
     variant = "statusbar",
     repoPath = null,
-    runTokens = null,
     model = null,
   }: {
-    variant?: "statusbar" | "terminal" | "run";
+    variant?: "statusbar" | "terminal";
     repoPath?: string | null;
-    runTokens?: TokenTotals | null;
     model?: string | null;
   } = $props();
 
@@ -36,7 +36,7 @@
       if (mine === fetchSeq) summary = next;
     } catch {
       // Backend spend endpoint may be unavailable or pending Wave-2 integration;
-      // live Mavi + RunTimeline metrics still render cleanly.
+      // live Mavi metrics still render cleanly.
     }
   }
 
@@ -49,6 +49,10 @@
     untrack(() => {
       void refreshSpend(repo);
     });
+    if (!isTauri()) return;
+    return createAdaptiveTimer(() => {
+      void refreshSpend(repo);
+    }, POLL_INTERVAL_MS);
   });
 
   const maviSummaries = $derived(
@@ -61,18 +65,11 @@
     computeLiveSpendHud({
       summary,
       maviSummaries,
-      runTokens,
       model,
     }),
   );
 
-  const testId = $derived(
-    variant === "terminal"
-      ? "terminal-spend-hud"
-      : variant === "run"
-        ? "agent-activity-spend-hud"
-        : "statusbar-spend-hud",
-  );
+  const testId = $derived(variant === "terminal" ? "terminal-spend-hud" : "statusbar-spend-hud");
 
   const tone = $derived(
     hud.alertLevel === "tripped" ? "danger" : hud.alertLevel === "warn" ? "warn" : "neutral",
