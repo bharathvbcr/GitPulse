@@ -18,11 +18,16 @@ use wry::{
 /// Where a pane reports what its page did.
 pub type EventSink = Arc<dyn Fn(PaneEvent) + Send + Sync>;
 
+struct PaneEntry {
+    window_label: String,
+    webview: WebView,
+}
+
 thread_local! {
     // AppKit views are main-thread only and `WebView` is neither `Send` nor
     // `Sync`, so the panes live in the main thread's own map and every entry
     // point checks it is running there.
-    static PANES: RefCell<HashMap<String, WebView>> = RefCell::new(HashMap::new());
+    static PANES: RefCell<HashMap<String, PaneEntry>> = RefCell::new(HashMap::new());
 }
 
 fn main_thread() -> Result<MainThreadMarker, BrowserError> {
@@ -138,7 +143,13 @@ pub fn open(
             // SAFETY: `webview.webview()` is a live `WKWebView` on the AppKit main thread.
             let _ = unsafe { crate::desktop::webview_perf::unlock_wkwebview_120hz(raw) };
         }
-        panes.borrow_mut().insert(id.to_owned(), webview);
+        panes.borrow_mut().insert(
+            id.to_owned(),
+            PaneEntry {
+                window_label: window.label().to_owned(),
+                webview,
+            },
+        );
         Ok(())
     })
 }
@@ -146,7 +157,13 @@ pub fn open(
 /// Runs `f` with pane `id`'s webview. Main thread only.
 pub fn with_webview<T>(id: &str, f: impl FnOnce(&WebView) -> T) -> Result<T, BrowserError> {
     main_thread()?;
-    PANES.with(|panes| panes.borrow().get(id).map(f).ok_or(BrowserError::NotOpen))
+    PANES.with(|panes| {
+        panes
+            .borrow()
+            .get(id)
+            .map(|entry| f(&entry.webview))
+            .ok_or(BrowserError::NotOpen)
+    })
 }
 
 pub fn is_open(id: &str) -> bool {
@@ -178,21 +195,40 @@ pub fn close(id: &str) -> Result<(), BrowserError> {
     main_thread()?;
     // Taken out of the map before it is dropped, so nothing the drop runs can
     // find the map borrowed.
-    let webview = PANES.with(|panes| panes.borrow_mut().remove(id));
-    match webview {
-        Some(webview) => {
-            drop(webview);
+    let entry = PANES.with(|panes| panes.borrow_mut().remove(id));
+    match entry {
+        Some(entry) => {
+            drop(entry);
             Ok(())
         }
         None => Err(BrowserError::NotOpen),
     }
 }
 
+/// Removes every pane owned by `window_label`; returns how many were closed.
+/// Main thread only.
+pub fn close_for_window(window_label: &str) -> Result<usize, BrowserError> {
+    main_thread()?;
+    // Taken out of the map before dropping so Drop callbacks never see PANES borrowed.
+    let removed: Vec<PaneEntry> = PANES.with(|panes| {
+        let mut panes = panes.borrow_mut();
+        let ids: Vec<String> = panes
+            .iter()
+            .filter(|(_, entry)| entry.window_label == window_label)
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.into_iter().filter_map(|id| panes.remove(&id)).collect()
+    });
+    let count = removed.len();
+    drop(removed);
+    Ok(count)
+}
+
 /// Removes every pane; returns how many there were. Main thread only.
 pub fn close_all() -> Result<usize, BrowserError> {
     main_thread()?;
-    let panes: Vec<WebView> =
-        PANES.with(|panes| panes.borrow_mut().drain().map(|(_, w)| w).collect());
+    let panes: Vec<PaneEntry> =
+        PANES.with(|panes| panes.borrow_mut().drain().map(|(_, entry)| entry).collect());
     let count = panes.len();
     drop(panes);
     Ok(count)

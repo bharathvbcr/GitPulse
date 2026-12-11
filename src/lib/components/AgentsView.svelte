@@ -42,7 +42,9 @@
     ShieldAlert,
     SquareTerminal,
     X,
+    PictureInPicture2,
   } from "@lucide/svelte";
+  import { openPopoutWindow } from "../windowing/popout";
   import { agentRowActions, type AgentRowAction } from "../agents/rowActions";
   import { fetchAgentPeers, partitionPeersByLiveness } from "../agents/collaboration";
   import { terminalLaunchRequests } from "../terminal/launchRequests";
@@ -127,7 +129,9 @@
   const registered = createRegisteredRepositories();
   const registeredStatus = registered.status;
 
-  const showing = $derived($interfaceStore.globalSurface === "agents");
+  let { active = undefined }: { active?: boolean } = $props();
+
+  const showing = $derived(active ?? $interfaceStore.globalSurface === "agents");
   const hidden = $derived(new Set($interfaceStore.agentsHiddenColumns));
   const compact = $derived($interfaceStore.agentsCompact);
   const filter = $derived(isAgentFilter($interfaceStore.agentsFilter) ? $interfaceStore.agentsFilter : "all");
@@ -824,6 +828,17 @@
             Cancel
           </button>
         {/if}
+        <button
+          type="button"
+          class="gp-icon-btn text-textMuted"
+          data-size="sm"
+          data-testid="agents-popout-btn"
+          title="Pop out Agents into a separate window"
+          aria-label="Pop out Agents"
+          onclick={() => void openPopoutWindow("agents", activeRepoPath || $repoStore.currentPath)}
+        >
+          <PictureInPicture2 size={13} />
+        </button>
         <button
           type="button"
           class="gp-icon-btn"

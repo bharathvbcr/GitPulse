@@ -5,7 +5,9 @@
     Binary,
     Maximize2,
     ExternalLink,
+    PictureInPicture2,
   } from "@lucide/svelte";
+  import { openPopoutWindow } from "../../windowing/popout";
   import { openInDefaultApp } from "../../desktop/openInShell";
   import { repoStore } from "../../stores/repoStore";
   import type { LineEnding } from "../../files/types";
@@ -197,6 +199,18 @@
             data-size="sm"
           >+</button>
         </div>
+
+        <button
+          type="button"
+          class="gp-icon-btn text-textMuted"
+          data-size="sm"
+          data-testid="media-popout-btn"
+          title="Pop out MediaViewer into a separate window"
+          aria-label="Pop out MediaViewer"
+          onclick={() => void openPopoutWindow("files", effectiveRepoPath, { filePath })}
+        >
+          <PictureInPicture2 size={13} />
+        </button>
       </div>
         </div>
       </div>
@@ -276,8 +290,8 @@
         <span class="text-faint">•</span>
         <span class="font-mono text-textMuted">{blob.mime}</span>
       </div>
-      {#if !readOnly}
       <div class="flex items-center gap-2 shrink-0">
+        {#if !readOnly}
         <button
           type="button"
           onclick={openMediaInDefaultApp}
@@ -287,8 +301,19 @@
           <ExternalLink size={12} />
           <span>Open in external app</span>
         </button>
+        {/if}
+        <button
+          type="button"
+          class="gp-icon-btn text-textMuted"
+          data-size="sm"
+          data-testid="media-popout-btn"
+          title="Pop out MediaViewer into a separate window"
+          aria-label="Pop out MediaViewer"
+          onclick={() => void openPopoutWindow("files", effectiveRepoPath, { filePath })}
+        >
+          <PictureInPicture2 size={13} />
+        </button>
       </div>
-      {/if}
         </div>
       </div>
       <ScrollCue target={binaryBar} axis="x" />

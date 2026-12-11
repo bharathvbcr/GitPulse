@@ -25,7 +25,9 @@
     Globe,
     RotateCcw,
     AlertTriangle,
+    PictureInPicture2,
   } from "@lucide/svelte";
+  import { openPopoutWindow } from "../../windowing/popout";
   import { invoke } from "../../ipc/invoke";
   import { getFolderFileBlob, isExplorerBrowseFolder } from "../../files/explorerFolder";
   import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
@@ -68,7 +70,7 @@
 
   let {
     filePath,
-    blob,
+    blob = null,
     repoPathOverride = null,
     readOnly = false,
     folderMode = false,
@@ -81,7 +83,7 @@
     onSendSelectionToAgent,
   }: {
     filePath: string;
-    blob: {
+    blob?: {
       path: string;
       is_binary: boolean;
       is_image: boolean;
@@ -91,7 +93,7 @@
       invalid_utf8_bytes?: number;
       disk_base?: string | null;
       eol?: LineEnding | null;
-    };
+    } | null;
     repoPathOverride?: string | null;
     readOnly?: boolean;
     folderMode?: boolean;
@@ -105,7 +107,61 @@
   } = $props();
 
   const repoPath = $derived(repoPathOverride ?? $currentRepoPath);
-  const sourceContent = $derived(blob.text || "");
+
+  let standaloneBlob = $state<FileBlob | null>(null);
+  let standaloneLoading = $state(false);
+  let standaloneError = $state<string | null>(null);
+  let standaloneBlobGuard: AsyncGuard | null = null;
+
+  $effect(() => {
+    if (blob !== null) {
+      standaloneBlobGuard?.cancel();
+      standaloneBlob = null;
+      standaloneLoading = false;
+      standaloneError = null;
+      return;
+    }
+    const repo = repoPath;
+    const file = filePath;
+    const useFolderBlob = folderMode || (repo ? isExplorerBrowseFolder(repo) : false);
+    if (!repo || !file) {
+      standaloneBlobGuard?.cancel();
+      standaloneBlob = null;
+      standaloneLoading = false;
+      standaloneError = null;
+      return;
+    }
+    standaloneBlobGuard?.cancel();
+    const guard = createAsyncGuard();
+    standaloneBlobGuard = guard;
+    standaloneLoading = true;
+    standaloneError = null;
+    const loadPromise = useFolderBlob
+      ? getFolderFileBlob(repo, file)
+      : invoke<FileBlob>("cmd_get_file_blob", {
+          repoPath: repo,
+          filePath: file,
+          commitId: null,
+          withDigest: true,
+        });
+    void loadPromise
+      .then((fetched) => {
+        if (!guard.isCurrent()) return;
+        standaloneBlob = fetched;
+      })
+      .catch((err: unknown) => {
+        if (!guard.isCurrent()) return;
+        standaloneBlob = null;
+        standaloneError = describeError(err, "repo");
+      })
+      .finally(() => {
+        if (guard.isCurrent()) standaloneLoading = false;
+      });
+    return () => guard.cancel();
+  });
+
+  const effectiveBlob = $derived(blob ?? standaloneBlob);
+  const sourceContent = $derived(effectiveBlob?.text || "");
   const rawContent = $derived(draftContent ?? sourceContent);
 
   const RERENDER_DELAY_MS = 150;
@@ -285,10 +341,10 @@
     }),
   );
 
-  // Include `blob.disk_base` so saves and disk reloads (e.g. Follow Agent)
+  // Include `effectiveBlob?.disk_base` so saves and disk reloads (e.g. Follow Agent)
   // re-read local CSS & images automatically without re-fetching per keystroke.
   const assetSignature = $derived(
-    `${repoPath ?? ""}\0${filePath}\0${folderMode ? "1" : "0"}\0${blob.disk_base ?? ""}\0${refreshNonce}\0${prepared.stats.localStylesheetRefs.join("|")}\0${prepared.stats.localImageRefs.join("|")}`,
+    `${repoPath ?? ""}\0${filePath}\0${folderMode ? "1" : "0"}\0${effectiveBlob?.disk_base ?? ""}\0${refreshNonce}\0${prepared.stats.localStylesheetRefs.join("|")}\0${prepared.stats.localImageRefs.join("|")}`,
   );
 
   // Resolve repo-local CSS and images only when their reference set, file, disk revision, or Refresh changes.
@@ -1019,6 +1075,18 @@
             <span class="hidden @3xl/htmlview:inline">Open in browser</span>
           </button>
           {/if}
+
+          <button
+            type="button"
+            class="gp-icon-btn text-textMuted"
+            data-size="sm"
+            data-testid="html-preview-popout-btn"
+            title="Pop out HTML Preview into a separate window"
+            aria-label="Pop out HTML Preview"
+            onclick={() => void openPopoutWindow("html-preview", repoPath, { filePath })}
+          >
+            <PictureInPicture2 size={13} />
+          </button>
         </div>
       </div>
     </div>
@@ -1089,16 +1157,30 @@
     bind:this={viewportEl}
     class="flex-1 flex flex-row min-h-0 min-w-0 overflow-hidden relative"
   >
-    {#if viewMode === "preview"}
+    {#if blob === null && standaloneLoading}
+      <div class="flex-1 flex items-center justify-center p-6 text-xs text-textMuted" data-testid="html-preview-loading">
+        Loading HTML preview…
+      </div>
+    {:else if blob === null && standaloneError}
+      <div class="flex-1 flex items-center justify-center p-6" data-testid="html-preview-error">
+        <div class="gp-notice gp-notice-error text-meta max-w-md" role="alert">
+          {standaloneError}
+        </div>
+      </div>
+    {:else if blob === null && !filePath}
+      <div class="flex-1 flex items-center justify-center p-6 text-xs text-textMuted" data-testid="html-preview-empty">
+        No HTML file selected for preview.
+      </div>
+    {:else if viewMode === "preview"}
       {@render previewFrame()}
     {:else if viewMode === "code"}
       <div class="grid grid-rows-[minmax(0,1fr)] grid-cols-[minmax(0,1fr)] flex-1 min-h-0 min-w-0 overflow-hidden">
         <CodeViewer
           {filePath}
           content={sourceContent}
-          eol={blob.eol ?? null}
-          invalidUtf8Bytes={blob.invalid_utf8_bytes ?? 0}
-          diskBase={blob.disk_base ?? null}
+          eol={effectiveBlob?.eol ?? null}
+          invalidUtf8Bytes={effectiveBlob?.invalid_utf8_bytes ?? 0}
+          diskBase={effectiveBlob?.disk_base ?? null}
           {readOnly}
           {draftContent}
           {dirty}
@@ -1130,9 +1212,9 @@
           <CodeViewer
             {filePath}
             content={sourceContent}
-            eol={blob.eol ?? null}
-            invalidUtf8Bytes={blob.invalid_utf8_bytes ?? 0}
-            diskBase={blob.disk_base ?? null}
+            eol={effectiveBlob?.eol ?? null}
+            invalidUtf8Bytes={effectiveBlob?.invalid_utf8_bytes ?? 0}
+            diskBase={effectiveBlob?.disk_base ?? null}
             {readOnly}
             {draftContent}
             {dirty}

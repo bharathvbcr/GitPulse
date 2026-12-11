@@ -56,7 +56,9 @@
     Activity,
     Columns2,
     XCircle,
+    PictureInPicture2,
   } from "@lucide/svelte";
+  import { openPopoutWindow } from "../windowing/popout";
   import { describeError } from "../ui/copy/describeFailure";
   import { isSurfaceShortcutEligible, isSurfaceShortcutVisible } from "../ui/shortcutGuards";
   import { copyText } from "../desktop/clipboard";
@@ -121,6 +123,9 @@
     pinEditorTab,
     type EditorTabState as Tabs,
   } from "../files/editorTabs";
+
+  let { initialFilePath = null }: { initialFilePath?: string | null } = $props();
+  let appliedInitialFile = false;
 
   /** Id of the editor region the open-file tabs control. */
   const EDITOR_PANE_ID = "gitpulse-editor-pane";
@@ -632,6 +637,16 @@
   });
 
   $effect(() => {
+    const targetFile = initialFilePath;
+    const repo = activeRoot;
+    if (!targetFile || appliedInitialFile || !repo || hydratedRepo !== repo) return;
+    appliedInitialFile = true;
+    untrack(() => {
+      pinFile(targetFile);
+    });
+  });
+
+  $effect(() => {
     const repo = activeRoot;
     if (repo === hydratedRepo) return;
     const prevRepo = hydratedRepo;
@@ -1023,6 +1038,18 @@
       >
         <Activity size={12} />
         <span>Live pulse</span>
+      </button>
+
+      <button
+        type="button"
+        class="gp-icon-btn text-textMuted"
+        data-size="sm"
+        data-testid="files-popout-btn"
+        title="Pop out FileViewer into a separate window"
+        aria-label="Pop out FileViewer"
+        onclick={() => void openPopoutWindow("files", activeRoot, { filePath: activeTabPath })}
+      >
+        <PictureInPicture2 size={13} />
       </button>
     </div>
   </div>

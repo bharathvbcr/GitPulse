@@ -36,7 +36,9 @@
     Square,
     SquareTerminal,
     X,
+    PictureInPicture2,
   } from "@lucide/svelte";
+  import { openPopoutWindow } from "../../windowing/popout";
   import { bringBackToMavi, canContinueInTerminal, continueInTerminal, openShellHere, terminalHolding } from "../../mavi/handoff";
   import { focusTerminalSession } from "../../terminal/sessionFocus";
   import { terminalDropZones } from "../../terminal/dropZoneRegistry";
@@ -80,6 +82,7 @@
     onFocus,
     onToggleRail,
     onSplit,
+    onPopout,
     onClose,
     onShowChanges,
     onToggleChanges,
@@ -101,6 +104,7 @@
     onFocus: () => void;
     onToggleRail?: () => void;
     onSplit: () => void;
+    onPopout?: (threadKey: string | null) => void;
     onClose: () => void;
     onShowChanges: () => void;
     onToggleChanges: () => void;
@@ -689,6 +693,21 @@
           onclick={onSplit}
         >
           <Columns2 size={14} aria-hidden="true" />
+        </button>
+        <button
+          type="button"
+          class="gp-icon-btn text-textMuted"
+          data-size="sm"
+          data-testid="mavi-popout-btn"
+          title="Pop out Mavi into a separate window"
+          aria-label="Pop out Mavi"
+          onclick={() => {
+            const key = record?.key ?? threadKey;
+            if (onPopout) onPopout(key);
+            else void openPopoutWindow("mavi", $currentRepoPath, { threadKey: key });
+          }}
+        >
+          <PictureInPicture2 size={13} />
         </button>
         {#if paneCount > 1}
           <button

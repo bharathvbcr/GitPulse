@@ -34,7 +34,9 @@
     Trash2,
     TextSearch,
     SquareArrowOutUpRight,
+    PictureInPicture2,
   } from "@lucide/svelte";
+  import { openPopoutWindow } from "../../windowing/popout";
   import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
   import { debounce } from "../../async/debounce";
   import { formatError } from "../../ui/formatError";
@@ -1541,6 +1543,17 @@
         data-size="sm"
       >
         <SlidersHorizontal size={13} />
+      </button>
+      <button
+        type="button"
+        class="gp-icon-btn text-textMuted"
+        data-size="sm"
+        data-testid="file-tree-popout-btn"
+        title="Pop out File Explorer into a separate window"
+        aria-label="Pop out File Explorer"
+        onclick={() => void openPopoutWindow("files", repoPath ?? $currentRepoPath, { filePath: selectedFile })}
+      >
+        <PictureInPicture2 size={13} />
       </button>
       {#if headerActions}
         <span class="mx-0.5 h-4 w-px bg-edge shrink-0" aria-hidden="true"></span>
