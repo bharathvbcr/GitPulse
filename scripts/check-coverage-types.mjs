@@ -405,6 +405,7 @@ export const CONTRACTS = Object.freeze([
   { label: "conflict-proposal-request", rustPath: rust("commands", "conflict.rs"), tsPath: ts("diff", "conflictSession.ts"), structs: ["ProposalFileResolutionInput", "BuildProposalTreeInput"] },
   { label: "conflict-file-key", rustPath: rust("engine", "land_proposals.rs"), tsPath: ts("diff", "conflictSession.ts"), structs: ["ConflictFileKey"] },
   { label: "non-standard-ref-inventory", rustPath: rust("ops.rs"), tsPath: ts("ops", "model.ts"), structs: ["NonStandardRefSample", "NonStandardRefNamespaceSummary", "NonStandardRefInventory"] },
+  { label: "hidden-snapshot-purge", rustPath: rust("engine", "git_writer.rs"), tsPath: ts("ops", "model.ts"), structs: ["HiddenSnapshotPurgeResult"] },
   { label: "system-permissions", rustPath: rust("desktop", "permissions.rs"), tsPath: ts("desktop", "permissions.ts"), structs: ["AppBundleTrustInfo", "SystemPermissionEntry", "NeverRequestedPermission", "SystemPermissionsSnapshot"] },
   { label: "trusted-repositories", rustPath: rust("repository_trust.rs"), tsPath: ts("desktop", "permissions.ts"), structs: ["TrustedRepositoryEntry"] },
   { label: "isolation-commands", rustPath: rust("isolation", "effective.rs"), tsPath: ts("isolation", "types.ts"), structs: ["EnforcedIsolationPolicy"] },

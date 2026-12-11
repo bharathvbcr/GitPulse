@@ -763,6 +763,7 @@ pub fn run() {
             cmd_diff_turn_checkpoint,
             cmd_restore_turn_checkpoint,
             cmd_non_standard_ref_inventory,
+            cmd_purge_hidden_snapshot_refs,
             cmd_reset_preview,
             cmd_search_content,
             cmd_get_language_stats,

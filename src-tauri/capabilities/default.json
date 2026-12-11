@@ -318,6 +318,7 @@
     "allow-cmd-publish-release",
     "allow-cmd-pull",
     "allow-cmd-pull-rebase-config",
+    "allow-cmd-purge-hidden-snapshot-refs",
     "allow-cmd-push",
     "allow-cmd-quick-commit",
     "allow-cmd-rebase-interactive",

@@ -5341,6 +5341,15 @@ pub struct OpUndoOutcome {
     pub head_after: Option<String>,
 }
 
+/// Result of manually purging all hidden Waylode/GitPulse snapshot refs and
+/// pruning unreachable loose objects from `.git/objects`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HiddenSnapshotPurgeResult {
+    pub deleted_refs: Vec<String>,
+    pub deleted_count: usize,
+    pub pruned: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct OpSnapshotRefRecord {
     refname: String,
@@ -6262,7 +6271,31 @@ impl GitWriter {
         let head_ref = read_head_symbolic_ref(&repo)?;
         let head_oid = read_head_oid(&repo)?;
         let live_refs = read_heads_and_tags(&repo)?;
-        let stash_oid = crate::engine::stash::stash_create_in(&repo)?;
+        let (stash_oid, stash_skipped_reason) = if head_oid.is_some() {
+            match crate::leak_scan::snapshot::scan_tracked_and_staged(
+                &repo,
+                crate::leak_scan::snapshot::SnapshotScanLimits::PRE_OP,
+            ) {
+                Ok(tally) if tally.is_clean() => {
+                    (crate::engine::stash::stash_create_in(&repo)?, None)
+                }
+                Ok(tally) => {
+                    let reason = format!(
+                        "skipped worktree stash capture: {}",
+                        crate::leak_scan::snapshot::format_tally_reason(&tally)
+                    );
+                    log::warn!("op snapshot: {reason}");
+                    (None, Some(reason))
+                }
+                Err(err) => {
+                    let reason = format!("skipped worktree stash capture: {err}");
+                    log::warn!("op snapshot: {reason}");
+                    (None, Some(reason))
+                }
+            }
+        } else {
+            (None, None)
+        };
         let tree_oid = resolve_snapshot_tree_oid(&repo, head_oid.as_deref())?;
         let absent_oid = repo_absent_oid(&repo, head_oid.as_deref(), &live_refs)?;
 
@@ -6434,6 +6467,7 @@ impl GitWriter {
             &op_ref,
             next_seq,
             stash_oid.as_deref(),
+            stash_skipped_reason.as_deref(),
             live_refs.len(),
             prune_error.as_deref(),
             ask.request_id,
@@ -6476,6 +6510,99 @@ impl GitWriter {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         prune_op_snapshots_locked(&repo, now_secs, max_ops, expiry_secs, None)
+    }
+
+    /// Manually deletes all hidden Waylode/GitPulse snapshot refs under
+    /// `refs/gitpulse/*` and `refs/waylode/*` under `repo_mutation_lock`, then
+    /// runs `git prune --expire=now` to immediately reclaim unreachable loose
+    /// objects from `.git/objects`.
+    pub fn purge_hidden_snapshot_refs(
+        repo_path: &str,
+    ) -> Result<HiddenSnapshotPurgeResult, CommandError> {
+        Self::purge_hidden_snapshot_refs_with_gate(repo_path, &mut |_| Ok(()))
+    }
+
+    /// Policy-gated variant of [`Self::purge_hidden_snapshot_refs`]. Authorizes
+    /// `git update-ref --stdin` (when refs exist to delete) and
+    /// `git prune --expire=now` through `gate` before mutating refs or objects.
+    pub(crate) fn purge_hidden_snapshot_refs_with_gate(
+        repo_path: &str,
+        gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    ) -> Result<HiddenSnapshotPurgeResult, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let lock = repo_mutation_lock(&repo);
+        let _guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let listed = git_captured(
+            &repo,
+            &[
+                "for-each-ref",
+                "--format=%(refname)",
+                "refs/gitpulse",
+                "refs/waylode",
+            ],
+        )?;
+        if !listed.success {
+            return Err(format!(
+                "Failed to list hidden snapshot refs: {}",
+                String::from_utf8_lossy(&listed.stderr).trim()
+            )
+            .into());
+        }
+
+        let mut deleted_refs: Vec<String> = String::from_utf8_lossy(&listed.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|r| r.starts_with("refs/gitpulse/") || r.starts_with("refs/waylode/"))
+            .map(str::to_string)
+            .collect();
+        deleted_refs.sort();
+        deleted_refs.dedup();
+
+        if !deleted_refs.is_empty() {
+            gate(&["git", "update-ref", "--stdin"])?;
+        }
+        gate(&["git", "prune", "--expire=now"])?;
+
+        if !deleted_refs.is_empty() {
+            let mut batch = Vec::new();
+            batch.extend_from_slice(b"start\0");
+            for refname in &deleted_refs {
+                batch.extend_from_slice(b"delete ");
+                batch.extend_from_slice(refname.as_bytes());
+                batch.push(0);
+                batch.push(0);
+            }
+            batch.extend_from_slice(b"prepare\0commit\0");
+            let delete_run =
+                git_captured_with_stdin(&repo, &["update-ref", "--stdin", "-z"], &batch)?;
+            if !delete_run.success {
+                return Err(format!(
+                    "Failed to delete hidden snapshot refs: {}",
+                    String::from_utf8_lossy(&delete_run.stderr).trim()
+                )
+                .into());
+            }
+        }
+
+        let prune_run = git_captured(&repo, &["prune", "--expire=now"])?;
+        if !prune_run.success {
+            return Err(format!(
+                "Deleted {} hidden snapshot ref(s), but git prune --expire=now failed: {}",
+                deleted_refs.len(),
+                String::from_utf8_lossy(&prune_run.stderr).trim()
+            )
+            .into());
+        }
+
+        let deleted_count = deleted_refs.len();
+        Ok(HiddenSnapshotPurgeResult {
+            deleted_refs,
+            deleted_count,
+            pruned: true,
+        })
     }
 
     /// Lists recorded snapshots under `refs/gitpulse/ops/*` newest first,
@@ -6654,7 +6781,8 @@ impl GitWriter {
         }
 
         // Validate any recorded pre-op stash before mutating refs so a missing or
-        // corrupt stash object fails closed without leaving half-restored state.
+        // corrupt stash object (or one containing secrets) fails closed without
+        // leaving half-restored state.
         if let Some(ref stash_oid) = payload.stash_oid {
             validate_oid(stash_oid)?;
             let check = git_captured(
@@ -6667,6 +6795,51 @@ impl GitWriter {
                     plan.seq
                 )
                 .into());
+            }
+            let scan_limits = crate::leak_scan::snapshot::SnapshotScanLimits::RESTORE;
+            let head_diff_tally =
+                crate::leak_scan::snapshot::scan_diff_against_head(&repo, stash_oid, scan_limits)
+                    .map_err(|e| {
+                    CommandError::plain(format!(
+                        "Cannot undo op snapshot {}: pre-restore secret scan failed ({e}).",
+                        plan.seq
+                    ))
+                })?;
+            if !head_diff_tally.is_clean() {
+                return Err(format!(
+                    "Cannot undo op snapshot {}: pre-op stash blocked by secret scan ({}).",
+                    plan.seq,
+                    crate::leak_scan::snapshot::format_tally_reason(&head_diff_tally)
+                )
+                .into());
+            }
+            // Also scan the stash's index commit (`stash^2` vs `stash^1`) if present,
+            // since `git stash apply --index` restores staged changes too.
+            let stash_index_ref = format!("{stash_oid}^2");
+            let stash_base_ref = format!("{stash_oid}^1");
+            let has_index_parent =
+                git_captured(&repo, &["rev-parse", "--verify", "-q", &stash_index_ref])?;
+            if has_index_parent.success {
+                let idx_tally = crate::leak_scan::snapshot::scan_diff_against_base(
+                    &repo,
+                    &stash_base_ref,
+                    &stash_index_ref,
+                    scan_limits,
+                )
+                .map_err(|e| {
+                    CommandError::plain(format!(
+                        "Cannot undo op snapshot {}: pre-restore stash index scan failed ({e}).",
+                        plan.seq
+                    ))
+                })?;
+                if !idx_tally.is_clean() {
+                    return Err(format!(
+                        "Cannot undo op snapshot {}: pre-op stash index blocked by secret scan ({}).",
+                        plan.seq,
+                        crate::leak_scan::snapshot::format_tally_reason(&idx_tally)
+                    )
+                    .into());
+                }
             }
             gate(&["git", "stash", "apply", "--index", stash_oid])?;
         }
@@ -13156,6 +13329,258 @@ mod move_path_leftovers {
             "{err:?}"
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), future);
+    }
+
+    fn secret_test_repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        crate::test_support::git_in(dir.path(), &["init", "-q", "-b", "main"]);
+        crate::test_support::git_in(dir.path(), &["commit", "-q", "--allow-empty", "-m", "init"]);
+        dir
+    }
+
+    fn secret_test_rev(dir: &Path, spec: &str) -> String {
+        git_text(dir, &["rev-parse", spec])
+            .unwrap()
+            .trim()
+            .to_string()
+    }
+
+    #[test]
+    fn op_snapshot_skips_stash_when_tracked_or_staged_file_contains_secret() {
+        let dir = secret_test_repo();
+        let p = dir.path();
+        let repo_str = p.to_str().unwrap();
+        std::fs::write(p.join("app.txt"), "clean\n").unwrap();
+        crate::test_support::git_in(p, &["add", "app.txt"]);
+        crate::test_support::git_in(p, &["commit", "-q", "-m", "add app"]);
+
+        let secret = format!("{}{}", "ghp_", "a".repeat(36));
+        let secret_content = format!("token = \"{secret}\"\n");
+        std::fs::write(p.join("app.txt"), &secret_content).unwrap();
+
+        let snap = GitWriter::record_op_snapshot_with_limits(
+            repo_str,
+            "git add app.txt",
+            Some("sess-secret"),
+            None,
+            1_700_000_000_000,
+            MAX_OPS,
+            OP_EXPIRY_SECS,
+        )
+        .expect("op snapshot should still record ref state");
+
+        assert!(
+            snap.stash_oid.is_none(),
+            "stash_create_in must be skipped when tracked file holds a secret"
+        );
+        assert!(snap.op_ref.starts_with(OP_REF_PREFIX));
+
+        // Verify the secret blob was never written to .git/objects.
+        let expected_blob_oid =
+            git_captured_with_stdin(p, &["hash-object", "--stdin"], secret_content.as_bytes())
+                .unwrap();
+        let blob_oid = String::from_utf8_lossy(&expected_blob_oid.stdout)
+            .trim()
+            .to_string();
+        let blob_exists = git_captured(p, &["cat-file", "-e", &blob_oid]).unwrap();
+        assert!(
+            !blob_exists.success,
+            "secret blob must not be written into .git/objects"
+        );
+
+        // Verify ledger recorded the warning without leaking the secret value.
+        let ledger_path = crate::ledger::ledger_path(repo_str);
+        let conn = rusqlite::Connection::open(ledger_path).expect("open ledger");
+        let detail: String = conn
+            .query_row(
+                "SELECT detail_json FROM events WHERE object = ?1 ORDER BY id DESC LIMIT 1",
+                rusqlite::params![snap.op_ref],
+                |row| row.get(0),
+            )
+            .expect("ledger row for op snapshot");
+        assert!(detail.contains("stash_skipped_reason"));
+        assert!(!detail.contains(&secret));
+
+        // Also test a staged file containing a secret (even if reverted on disk).
+        crate::test_support::git_in(p, &["add", "app.txt"]);
+        std::fs::write(p.join("app.txt"), "clean\n").unwrap();
+        let snap2 = GitWriter::record_op_snapshot_with_limits(
+            repo_str,
+            "git commit -m test",
+            Some("sess-secret"),
+            None,
+            1_700_000_001_000,
+            MAX_OPS,
+            OP_EXPIRY_SECS,
+        )
+        .expect("op snapshot should still record ref state for staged secret");
+        assert!(
+            snap2.stash_oid.is_none(),
+            "stash_create_in must be skipped when staged index holds a secret"
+        );
+    }
+
+    #[test]
+    fn undo_op_snapshot_blocks_legacy_stash_containing_secret() {
+        let dir = secret_test_repo();
+        let p = dir.path();
+        let repo_str = p.to_str().unwrap();
+        std::fs::write(p.join("config.txt"), "safe\n").unwrap();
+        crate::test_support::git_in(p, &["add", "config.txt"]);
+        crate::test_support::git_in(p, &["commit", "-q", "-m", "add config"]);
+        let head_oid = secret_test_rev(p, "HEAD");
+
+        // Plant a legacy op snapshot whose stash contains a secret (simulating
+        // a snapshot written before pre-write scanning existed).
+        let secret = format!("{}{}", "ghp_", "b".repeat(36));
+        std::fs::write(p.join("config.txt"), format!("key = \"{secret}\"\n")).unwrap();
+        let stash_oid = crate::engine::stash::stash_create_in(p)
+            .expect("create legacy stash")
+            .expect("stash oid");
+        // Clean working tree so undo can run cleanly.
+        crate::test_support::git_in(p, &["checkout", "--", "config.txt"]);
+
+        let tree_oid = secret_test_rev(p, "HEAD^{tree}");
+        let payload = OpSnapshotPayload {
+            v: OP_SNAPSHOT_VERSION,
+            seq: 1,
+            created_at: 1_700_000_000,
+            command: "git checkout".to_string(),
+            head_ref: Some("refs/heads/main".to_string()),
+            head_oid: Some(head_oid.clone()),
+            stash_oid: Some(stash_oid.clone()),
+            refs: vec![OpSnapshotRefRecord {
+                refname: "refs/heads/main".to_string(),
+                oid: head_oid.clone(),
+            }],
+        };
+        let payload_bytes = serde_json::to_vec(&payload).unwrap();
+        let commit_run = git_captured_with_stdin(
+            p,
+            &[
+                "-c",
+                "user.name=Waylode",
+                "-c",
+                "user.email=waylode@local",
+                "-c",
+                "commit.gpgsign=false",
+                "commit-tree",
+                &tree_oid,
+                "-p",
+                &head_oid,
+                "-p",
+                &stash_oid,
+                "-F",
+                "-",
+            ],
+            &payload_bytes,
+        )
+        .unwrap();
+        assert!(commit_run.success);
+        let snap_oid = String::from_utf8_lossy(&commit_run.stdout)
+            .trim()
+            .to_string();
+        crate::test_support::git_in(p, &["update-ref", "refs/gitpulse/ops/1", &snap_oid]);
+
+        let plan = GitWriter::prepare_op_undo(repo_str, 1).expect("prepare undo plan");
+        let err = GitWriter::undo_op_snapshot_with_gate(repo_str, &plan, &mut |_| Ok(()))
+            .expect_err("legacy op snapshot with secret must be blocked");
+        assert!(err.message().contains("secret scan"));
+        assert!(!err.message().contains(&secret));
+        assert_eq!(
+            std::fs::read_to_string(p.join("config.txt")).unwrap(),
+            "safe\n"
+        );
+    }
+
+    #[test]
+    fn purge_hidden_snapshot_refs_deletes_all_hidden_refs_and_prunes_unreachable_blobs() {
+        let dir = secret_test_repo();
+        let p = dir.path();
+        let repo_str = p.to_str().unwrap();
+        let main_oid = secret_test_rev(p, "HEAD");
+        crate::test_support::git_in(p, &["tag", "v1"]);
+
+        // Create an orphan blob + tree + commit reachable ONLY from hidden refs.
+        let hidden_blob_run = git_captured_with_stdin(
+            p,
+            &["hash-object", "-w", "--stdin"],
+            b"orphan-snapshot-blob\n",
+        )
+        .unwrap();
+        assert!(hidden_blob_run.success);
+        let hidden_blob_oid = String::from_utf8_lossy(&hidden_blob_run.stdout)
+            .trim()
+            .to_string();
+        let mktree_input = format!("100644 blob {hidden_blob_oid}\thidden.txt\n");
+        let tree_run = git_captured_with_stdin(p, &["mktree"], mktree_input.as_bytes()).unwrap();
+        assert!(tree_run.success);
+        let hidden_tree_oid = String::from_utf8_lossy(&tree_run.stdout).trim().to_string();
+        let commit_run = git_captured_with_stdin(
+            p,
+            &[
+                "-c",
+                "user.name=Waylode",
+                "-c",
+                "user.email=waylode@local",
+                "-c",
+                "commit.gpgsign=false",
+                "commit-tree",
+                &hidden_tree_oid,
+                "-p",
+                &main_oid,
+                "-F",
+                "-",
+            ],
+            b"hidden snapshot\n",
+        )
+        .unwrap();
+        assert!(commit_run.success);
+        let hidden_commit_oid = String::from_utf8_lossy(&commit_run.stdout)
+            .trim()
+            .to_string();
+
+        let hidden_refs = [
+            "refs/gitpulse/ops/1",
+            "refs/gitpulse/turns/deadbeef00000001/0000000000000001",
+            "refs/gitpulse/proposals/0123456789abcdef/commit1",
+            "refs/waylode/handoffs/h-1",
+        ];
+        for r in hidden_refs {
+            crate::test_support::git_in(p, &["update-ref", r, &hidden_commit_oid]);
+        }
+
+        // Blob exists before purge.
+        assert!(
+            git_captured(p, &["cat-file", "-e", &hidden_blob_oid])
+                .unwrap()
+                .success
+        );
+
+        let result = GitWriter::purge_hidden_snapshot_refs(repo_str).expect("purge succeeds");
+        assert!(result.pruned);
+        assert_eq!(result.deleted_count, hidden_refs.len());
+        for r in hidden_refs {
+            assert!(result.deleted_refs.contains(&r.to_string()));
+            assert!(
+                !git_captured(p, &["show-ref", "--verify", "--quiet", r])
+                    .unwrap()
+                    .success,
+                "hidden ref {r} must be deleted"
+            );
+        }
+
+        // Standard refs must be untouched.
+        assert_eq!(secret_test_rev(p, "refs/heads/main"), main_oid);
+        assert_eq!(secret_test_rev(p, "refs/tags/v1"), main_oid);
+
+        // Unreachable snapshot blob must be pruned from .git/objects.
+        assert!(
+            !git_captured(p, &["cat-file", "-e", &hidden_blob_oid])
+                .unwrap()
+                .success,
+            "unreachable snapshot blob must be pruned by git prune --expire=now"
+        );
     }
 }
 

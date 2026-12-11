@@ -949,7 +949,11 @@ pub fn create_proposal(
     let requested_by = sanitize_proposal_trailer_value(&request.requested_by)?;
 
     let mut parsed_files = Vec::with_capacity(request.files.len());
-    for file in &request.files {
+    let mut scan_tally = crate::leak_scan::Tally::default();
+    let scan_limits = crate::leak_scan::snapshot::SnapshotScanLimits::PROPOSAL;
+    let scan_started = std::time::Instant::now();
+    let mut scan_budget_left = scan_limits.total_bytes;
+    for (idx, file) in request.files.iter().enumerate() {
         if !matches!(file.mode.as_str(), "100644" | "100755" | "120000") {
             return Err(format!(
                 "Unsupported Git mode {:?} for proposed file {:?}",
@@ -965,7 +969,43 @@ pub fn create_proposal(
             .into());
         }
         let segments = validate_proposed_path(&file.path)?;
+        if let Some(reason) = crate::engine::handoff::secret_like_reason(&file.path) {
+            return Err(format!("Proposed file {:?} is refused: {reason}", file.path).into());
+        }
+        if scan_started.elapsed() >= scan_limits.time {
+            scan_tally.skip_many(
+                &file.path,
+                crate::leak_scan::SkipReason::TimeLimit,
+                None,
+                (request.files.len() - idx) as u64,
+            );
+            break;
+        }
+        let byte_len = file.bytes.len() as u64;
+        if byte_len > scan_limits.file_bytes {
+            scan_tally.skip(
+                &file.path,
+                crate::leak_scan::SkipReason::Oversized,
+                Some(byte_len),
+            );
+        } else if byte_len > scan_budget_left {
+            scan_tally.skip(
+                &file.path,
+                crate::leak_scan::SkipReason::BudgetExhausted,
+                Some(byte_len),
+            );
+        } else {
+            scan_budget_left -= byte_len;
+            scan_tally.scan_blob(&file.path, &file.bytes);
+        }
         parsed_files.push((file, segments));
+    }
+    if !scan_tally.is_clean() {
+        return Err(format!(
+            "Proposal refused by secret scan: {}",
+            crate::leak_scan::snapshot::format_tally_reason(&scan_tally)
+        )
+        .into());
     }
 
     // Read observed current ref before quarantine/migration if caller did not supply CAS expected_old.
@@ -2292,5 +2332,51 @@ mod tests {
             verify_required: true,
         });
         assert!(!d.allowed);
+    }
+
+    #[test]
+    fn create_proposal_refuses_secret_like_path_and_secret_content() {
+        let (_dir, repo) = init_test_repo();
+        let (_base, tip_oid, source_oid) = setup_conflict_pair(&repo);
+        let secret = format!("{}{}", "ghp_", "f".repeat(36));
+
+        // 1. Secret-like path (`.env`) -> refused before quarantine.
+        let env_req = CreateProposalRequest {
+            branch: "main".to_string(),
+            tip_oid: tip_oid.clone(),
+            source_commit_oid: source_oid.clone(),
+            resolver: "test-resolver".to_string(),
+            requested_by: "test-agent".to_string(),
+            expected_old_oid: None,
+            files: vec![ProposedFileInput {
+                path: ".env".to_string(),
+                mode: "100644".to_string(),
+                bytes: b"FOO=bar\n".to_vec(),
+            }],
+        };
+        let env_err =
+            create_proposal(&repo, &env_req).expect_err("secret-like path must be refused");
+        assert!(env_err.message().contains("refused"));
+        assert!(list_proposals(&repo, Some("main")).unwrap().is_empty());
+
+        // 2. Normal path containing a credential -> refused by Tally::scan_blob.
+        let content_req = CreateProposalRequest {
+            branch: "main".to_string(),
+            tip_oid,
+            source_commit_oid: source_oid,
+            resolver: "test-resolver".to_string(),
+            requested_by: "test-agent".to_string(),
+            expected_old_oid: None,
+            files: vec![ProposedFileInput {
+                path: "src/config.txt".to_string(),
+                mode: "100644".to_string(),
+                bytes: format!("token = \"{secret}\"\n").into_bytes(),
+            }],
+        };
+        let content_err = create_proposal(&repo, &content_req)
+            .expect_err("proposed file containing a secret must be refused");
+        assert!(content_err.message().contains("secret scan"));
+        assert!(!content_err.message().contains(&secret));
+        assert!(list_proposals(&repo, Some("main")).unwrap().is_empty());
     }
 }

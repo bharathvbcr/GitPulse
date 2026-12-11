@@ -18,6 +18,7 @@
 //! that run git.
 
 pub mod range;
+pub mod snapshot;
 pub mod staged;
 pub mod worktree;
 pub mod worktree_include;
