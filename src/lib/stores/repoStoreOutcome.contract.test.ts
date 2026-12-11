@@ -183,7 +183,13 @@ describe("components never send a mutating command themselves", () => {
     ]) {
       expect(commands.has(routed), routed).toBe(true);
     }
-    for (const read of ["cmd_list_worktrees", "cmd_deadbranch_scan", "cmd_list_repo_files", "cmd_get_status"]) {
+    for (const read of [
+      "cmd_list_worktrees",
+      "cmd_deadbranch_scan",
+      "cmd_deadbranch_scan_page",
+      "cmd_list_repo_files",
+      "cmd_get_status",
+    ]) {
       expect(commands.has(read), read).toBe(false);
     }
   });

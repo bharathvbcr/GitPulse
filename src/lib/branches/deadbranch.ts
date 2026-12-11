@@ -3,21 +3,45 @@ import { invoke } from "../ipc/invoke";
 import type {
   DeadbranchBackupInfo,
   DeadbranchConfig,
+  DeadbranchScanPageResult,
   DeadbranchScanResult,
   DeadbranchSeverity,
   StaleBranchInfo,
 } from "./types";
 
+export const DEADBRANCH_PAGE_SIZE = 100;
+
 /**
  * Scans a repository for stale branches, ancestry merges, and squash/rebase merges via `git merge-tree`.
+ * Returns summary metrics, a `scan_id` for pagination/search, and the first page of matching branches.
  */
 export async function deadbranchScan(
   repoPath: string,
   config?: DeadbranchConfig,
+  pageSize?: number,
 ): Promise<DeadbranchScanResult> {
   return invoke<DeadbranchScanResult>("cmd_deadbranch_scan", {
     repoPath,
     config: config ?? null,
+    pageSize: pageSize ?? null,
+  });
+}
+
+/**
+ * Fetches a page of branches from an active backend scan session, with optional server-side search.
+ */
+export async function deadbranchScanPage(
+  scanId: string,
+  offset: number,
+  limit: number,
+  query?: string,
+): Promise<DeadbranchScanPageResult> {
+  const trimmed = query?.trim();
+  return invoke<DeadbranchScanPageResult>("cmd_deadbranch_scan_page", {
+    scanId,
+    offset,
+    limit,
+    query: trimmed ? trimmed : null,
   });
 }
 

@@ -114,6 +114,7 @@
     "allow-cmd-deadbranch-list-backups",
     "allow-cmd-deadbranch-restore",
     "allow-cmd-deadbranch-scan",
+    "allow-cmd-deadbranch-scan-page",
     "allow-cmd-degraded-subsystems",
     "allow-cmd-delete-branch",
     "allow-cmd-delete-path",

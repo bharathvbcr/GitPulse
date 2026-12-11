@@ -94,4 +94,60 @@ describe("BranchCleanupModal selection", () => {
   it("reports the deleted count against the selection", () => {
     expect(source).toContain("cleanedToast(res.deleted.length, branchesToClean.length)");
   });
+
+  it("scopes the header checkbox to the current page while preserving cross-page selections", () => {
+    expect(source).toContain('ariaLabel="Select all on current page"');
+    expect(source).toContain("indeterminate={somePageSelected}");
+    expect(source).toContain("selected across all pages");
+    // togglePageSelection mutates a copy of selectedRefs instead of wiping other pages.
+    const start = source.indexOf("function togglePageSelection()");
+    const fn = source.slice(start, source.indexOf("\n  }", start));
+    expect(fn).toContain("const next = new Set(selectedRefs);");
+    expect(fn).toContain("next.delete(b.full_ref);");
+    expect(fn).toContain("next.add(b.full_ref);");
+  });
+});
+
+describe("BranchCleanupModal pagination, warnings, and non-standard refs", () => {
+  it("requests paginated scans and pages via deadbranchScanPage with debounced server-side search", () => {
+    expect(source).toContain("DEADBRANCH_PAGE_SIZE");
+    expect(source).toContain("deadbranchScanPage(");
+    expect(source).toContain("oninput={onQueryInput}");
+    expect(source).toContain("Showing {rangeStart.toLocaleString()}-{rangeEnd.toLocaleString()} of {totalMatching.toLocaleString()} matching");
+    expect(source).toContain("Previous");
+    expect(source).toContain("Next");
+    expect(source).toContain("Page {currentPage} of {totalPages}");
+  });
+
+  it("renders scope-accurate scan counts, remote skipped context, and unchecked squash count", () => {
+    expect(source).toContain("scanResult.total_scanned.toLocaleString()");
+    expect(source).toContain("scanResult.remote_skipped_count");
+    expect(source).toContain("scanResult.unchecked_squash_count");
+  });
+
+  it("renders all backend warnings in a gp-notice banner", () => {
+    expect(source).toContain("scanResult && scanResult.warnings.length > 0");
+    expect(source).toContain('class="gp-notice mx-0! mt-0! flex items-start gap-2" data-tone="warn" role="status"');
+    expect(source).toContain("{#each scanResult.warnings as warning, idx (idx)}");
+  });
+
+  it("renders a collapsible read-only non_standard_refs disclosure bar excluded from selection", () => {
+    expect(source).toContain("scanResult?.non_standard_refs && scanResult.non_standard_refs.total_refs > 0");
+    expect(source).toContain("aria-expanded={nonStandardExpanded}");
+    expect(source).toContain("Non-standard refs ({inv.total_refs} read-only)");
+    expect(source).toContain("never deleted by branch cleanup");
+  });
+
+  it("handles scan_session_expired errors with an actionable one-click rescan notice", () => {
+    expect(source).toContain('ipcErrorKind(err) === "scan_session_expired"');
+    expect(source).toContain("sessionExpired = true;");
+    expect(source).toContain("{#if sessionExpired}");
+    expect(source).toContain("This scan session expired.");
+  });
+
+  it("invalidates active scan sessions on repo change, rescan, cleanup, and restore", () => {
+    const matches = source.match(/invalidateScanSession\(\)/g) ?? [];
+    // runScan, repo-change effect, executeClean, executeRestore (+ function definition = 5)
+    expect(matches.length).toBeGreaterThanOrEqual(5);
+  });
 });

@@ -21,23 +21,29 @@
     cardScaleOut,
   } from "../ui/transitions";
   import {
+    DEADBRANCH_PAGE_SIZE,
     deadbranchListBackups,
     deadbranchScan,
-    filterStaleBranches,
+    deadbranchScanPage,
     formatBackupTimestamp,
     formatBranchAge,
     cleanedToast,
     preselectMerged,
     severityBadge,
   } from "../branches/deadbranch";
+  import { ipcErrorKind } from "../ipc/invoke";
   import type {
     DeadbranchBackupInfo,
     DeadbranchScanResult,
+    StaleBranchInfo,
   } from "../branches/types";
   import {
     AlertCircle,
+    AlertTriangle,
     Archive,
     Check,
+    ChevronDown,
+    ChevronRight,
     Clock,
     GitBranch,
     GitMerge,
@@ -59,8 +65,17 @@
 
   let activeTab = $state<"clean" | "backups">("clean");
   let loading = $state(false);
+  let pageLoading = $state(false);
   let actionInProgress = $state(false);
   let scanResult = $state<DeadbranchScanResult | null>(null);
+  let activeScanId = $state<string | null>(null);
+  let pageBranches = $state<StaleBranchInfo[]>([]);
+  let totalMatching = $state(0);
+  let pageOffset = $state(0);
+  let pageLimit = $state(DEADBRANCH_PAGE_SIZE);
+  let hasMore = $state(false);
+  let sessionExpired = $state(false);
+  let nonStandardExpanded = $state(false);
   let backups = $state<DeadbranchBackupInfo[]>([]);
   /** Why the backup list could not be read; null while it was read (even if empty). */
   let backupsError = $state<string | null>(null);
@@ -88,7 +103,25 @@
   let backupsTarget: MutationTarget | null = null;
   // Latest request wins: a response that is not the newest is dropped.
   let scanSeq = 0;
+  let pageSeq = 0;
   let backupsSeq = 0;
+  let searchDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function cancelSearchDebounce() {
+    if (searchDebounceTimer !== null) {
+      clearTimeout(searchDebounceTimer);
+      searchDebounceTimer = null;
+    }
+  }
+
+  function invalidateScanSession() {
+    cancelSearchDebounce();
+    activeScanId = null;
+    pageOffset = 0;
+    hasMore = false;
+    sessionExpired = false;
+    pageSeq += 1;
+  }
 
   /** "Couldn't <verb> <object>. <Reason>." for the banner. */
   function failure(verb: string, object: string, cause: unknown): string {
@@ -116,46 +149,120 @@
     return false;
   }
 
-  const displayedBranches = $derived.by(() => {
-    if (!scanResult) return [];
-    return filterStaleBranches(
-      scanResult.branches,
-      query,
-      minDays,
-      mergedOnly,
-      localOnly,
-    );
+  const selectableOnPage = $derived(
+    pageBranches.filter((b) => !b.is_protected && !b.is_current_or_worktree),
+  );
+
+  const allPageSelected = $derived(
+    selectableOnPage.length > 0 &&
+      selectableOnPage.every((b) => selectedRefs.has(b.full_ref)),
+  );
+
+  const somePageSelected = $derived(
+    selectableOnPage.some((b) => selectedRefs.has(b.full_ref)) && !allPageSelected,
+  );
+
+  const currentPage = $derived(
+    totalMatching === 0 ? 1 : Math.floor(pageOffset / pageLimit) + 1,
+  );
+
+  const totalPages = $derived(
+    Math.max(1, Math.ceil(totalMatching / pageLimit)),
+  );
+
+  const rangeStart = $derived(
+    totalMatching === 0 || pageBranches.length === 0 ? 0 : pageOffset + 1,
+  );
+
+  const rangeEnd = $derived(
+    totalMatching === 0 || pageBranches.length === 0 ? 0 : pageOffset + pageBranches.length,
+  );
+
+  const nonStandardSummaryText = $derived.by(() => {
+    const inv = scanResult?.non_standard_refs;
+    if (!inv || inv.namespaces.length === 0) return "";
+    return inv.namespaces.map((ns) => `${ns.namespace}/* (${ns.count})`).join(", ");
   });
 
-  const selectableBranches = $derived(
-    displayedBranches.filter((b) => !b.is_protected && !b.is_current_or_worktree),
-  );
+  async function loadPage(nextOffset: number, searchQuery: string = query) {
+    if (!activeScanId) return;
+    const seq = ++pageSeq;
+    pageLoading = true;
+    try {
+      const page = await deadbranchScanPage(
+        activeScanId,
+        Math.max(0, nextOffset),
+        pageLimit,
+        searchQuery,
+      );
+      if (seq !== pageSeq) return;
+      pageBranches = page.branches;
+      totalMatching = page.total_matching;
+      pageOffset = page.offset;
+      pageLimit = page.limit;
+      hasMore = page.has_more;
+      sessionExpired = false;
+    } catch (err: unknown) {
+      if (seq !== pageSeq) return;
+      if (ipcErrorKind(err) === "scan_session_expired") {
+        activeScanId = null;
+        sessionExpired = true;
+      } else {
+        actionBanner = {
+          text: failure("load", "branch page", err),
+          kind: "err",
+        };
+      }
+    } finally {
+      if (seq === pageSeq) pageLoading = false;
+    }
+  }
 
-  const allSelected = $derived(
-    selectableBranches.length > 0 &&
-      selectableBranches.every((b) => selectedRefs.has(b.full_ref)),
-  );
+  function onQueryInput() {
+    cancelSearchDebounce();
+    if (!activeScanId) return;
+    searchDebounceTimer = setTimeout(() => {
+      searchDebounceTimer = null;
+      void loadPage(0, query);
+    }, 200);
+  }
 
   async function runScan() {
     const target = repoStore.captureTarget();
     if (!target) return;
+    invalidateScanSession();
     const seq = ++scanSeq;
     loading = true;
     actionBanner = null;
     try {
-      const res = await deadbranchScan(target.path, {
-        days_threshold: minDays,
-        merged_only: mergedOnly,
-        check_squash: checkSquash,
-        include_remote: !localOnly,
-      });
+      const res = await deadbranchScan(
+        target.path,
+        {
+          days_threshold: minDays,
+          merged_only: mergedOnly,
+          check_squash: checkSquash,
+          include_remote: !localOnly,
+        },
+        DEADBRANCH_PAGE_SIZE,
+      );
       if (seq !== scanSeq) return;
       scanResult = res;
       scanTarget = target;
+      activeScanId = res.scan_id || null;
+      pageBranches = res.branches;
+      totalMatching = res.total_matching;
+      pageOffset = res.offset;
+      pageLimit = res.limit || DEADBRANCH_PAGE_SIZE;
+      hasMore = res.has_more;
+      sessionExpired = false;
 
       // By default select the un-protected, non-worktree branches that are merged.
       // A gone upstream alone is not merged, so it is not pre-selected.
       selectedRefs = preselectMerged(res.branches);
+
+      if (query.trim() && activeScanId) {
+        await loadPage(0, query);
+      }
     } catch (err: unknown) {
       if (seq !== scanSeq) return;
       actionBanner = {
@@ -210,8 +317,15 @@
   $effect(() => {
     if (isOpen && scanRepoPath) {
       untrack(() => {
+        invalidateScanSession();
+        query = "";
+        nonStandardExpanded = false;
         void runScan();
         void loadBackups();
+      });
+    } else if (!isOpen) {
+      untrack(() => {
+        cancelSearchDebounce();
       });
     }
   });
@@ -226,16 +340,22 @@
     selectedRefs = next;
   }
 
-  function toggleAll() {
-    if (allSelected) {
-      selectedRefs = new Set();
+  function togglePageSelection() {
+    const next = new Set(selectedRefs);
+    if (allPageSelected) {
+      for (const b of selectableOnPage) {
+        next.delete(b.full_ref);
+      }
     } else {
-      const next = new Set<string>();
-      for (const b of selectableBranches) {
+      for (const b of selectableOnPage) {
         next.add(b.full_ref);
       }
-      selectedRefs = next;
     }
+    selectedRefs = next;
+  }
+
+  function clearSelection() {
+    selectedRefs = new Set();
   }
 
   async function executeClean() {
@@ -259,6 +379,7 @@
       };
 
       if (res.deleted.length > 0) {
+        invalidateScanSession();
         toastStore.info(cleanedToast(res.deleted.length, branchesToClean.length));
         await runScan();
         await loadBackups();
@@ -289,6 +410,7 @@
         kind: res.failed.length === 0 ? "ok" : "err",
       };
       if (res.restored.length > 0) {
+        invalidateScanSession();
         toastStore.info(`Restored ${plural(res.restored.length, "branch", "branches")}.`);
         await runScan();
       }
@@ -415,40 +537,65 @@
         <div class="grid grid-cols-4 gap-3 px-6 py-3 bg-surface text-xs shrink-0">
           <div class="flex flex-col">
             <span class="gp-label">Branches scanned</span>
-            <span class="text-base font-semibold text-textPrimary mt-0.5">{scanResult?.total_scanned ?? "—"}</span>
+            <span class="text-base font-semibold text-textPrimary mt-0.5 tabular-nums">
+              {scanResult ? scanResult.total_scanned.toLocaleString() : "—"}
+            </span>
+            {#if scanResult}
+              <span class="text-micro text-textMuted">
+                {#if localOnly}
+                  Local only{scanResult.remote_skipped_count > 0 ? ` · ${scanResult.remote_skipped_count.toLocaleString()} remote skipped` : ""}
+                {:else}
+                  Local + remote
+                {/if}
+              </span>
+            {/if}
           </div>
           <div class="flex flex-col">
             <span class="gp-label">Stale (&gt;{minDays}d)</span>
-            <span class="text-base font-semibold text-warn mt-0.5">{scanResult?.stale_count ?? "—"}</span>
+            <span class="text-base font-semibold text-warn mt-0.5 tabular-nums">
+              {scanResult ? scanResult.stale_count.toLocaleString() : "—"}
+            </span>
           </div>
           <div class="flex flex-col">
             <span class="gp-label">Total merged</span>
-            <span class="text-base font-semibold text-ok mt-0.5">{scanResult?.merged_count ?? "—"}</span>
+            <span class="text-base font-semibold text-ok mt-0.5 tabular-nums">
+              {scanResult ? scanResult.merged_count.toLocaleString() : "—"}
+            </span>
           </div>
           <div class="flex flex-col">
-            <span class="gp-label flex items-center gap-1">
+            <span class="gp-label flex items-center gap-1.5">
               Squash-merged
-              <span class="text-micro text-accent font-mono" title="Detected via git merge-tree">merge-tree</span>
+              <span class="gp-chip font-mono" data-tone="neutral" title="Detected via git merge-tree">merge-tree</span>
             </span>
-            <span class="text-base font-semibold text-ok mt-0.5">{scanResult?.squash_merged_count ?? "—"}</span>
+            <div class="flex items-baseline gap-2 mt-0.5">
+              <span class="text-base font-semibold text-ok tabular-nums">
+                {scanResult ? scanResult.squash_merged_count.toLocaleString() : "—"}
+              </span>
+              {#if scanResult && scanResult.unchecked_squash_count > 0}
+                <span class="text-micro text-warn tabular-nums">
+                  {scanResult.unchecked_squash_count.toLocaleString()} unchecked
+                </span>
+              {/if}
+            </div>
           </div>
         </div>
 
         <!-- Filter Controls -->
-        <div class="px-6 py-3 bg-surfaceSecondary/20 flex flex-wrap items-center gap-4 text-xs shrink-0">
+        <div class="px-6 py-2.5 bg-surfaceSecondary/20 flex flex-wrap items-center gap-4 text-xs shrink-0">
           <!-- Search input -->
           <div class="relative flex-1 min-w-44">
             <Search size={13} class="absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted" />
             <input
               type="text"
               bind:value={query}
-              placeholder="Filter branches or authors…"
-              aria-label="Filter branches or authors"
+              oninput={onQueryInput}
+              placeholder="Search branches or authors…"
+              aria-label="Search branches or authors"
               class="gp-field w-full pl-8"
             />
           </div>
 
-          <!-- Days Slider / Number -->
+          <!-- Days Number -->
           <div class="flex items-center gap-2">
             <span class="text-textMuted">Min age:</span>
             <input
@@ -505,6 +652,96 @@
           </button>
         </div>
 
+        <!-- Warnings, Expired Session Notice, and Non-Standard Refs Disclosure -->
+        {#if sessionExpired || (scanResult && scanResult.warnings.length > 0) || (scanResult?.non_standard_refs && scanResult.non_standard_refs.total_refs > 0)}
+          <div class="px-6 pt-2.5 pb-1 flex flex-col gap-1.5 bg-surface shrink-0">
+            {#if sessionExpired}
+              <div class="gp-notice mx-0! mt-0! flex items-center justify-between gap-3" data-tone="warn" role="alert">
+                <div class="flex items-center gap-2 min-w-0">
+                  <AlertTriangle size={14} class="shrink-0" style="color: var(--gp-notice-ink)" />
+                  <span>This scan session expired. Run a fresh scan to continue browsing pages.</span>
+                </div>
+                <button
+                  type="button"
+                  class="gp-btn shrink-0"
+                  data-size="sm"
+                  onclick={() => void runScan()}
+                  disabled={loading}
+                >
+                  <RefreshCw size={12} />
+                  <span>Rescan</span>
+                </button>
+              </div>
+            {/if}
+
+            {#if scanResult && scanResult.warnings.length > 0}
+              <div class="gp-notice mx-0! mt-0! flex items-start gap-2" data-tone="warn" role="status">
+                <AlertTriangle size={14} class="shrink-0 mt-0.5" style="color: var(--gp-notice-ink)" />
+                <div class="flex flex-col gap-1 min-w-0">
+                  {#each scanResult.warnings as warning, idx (idx)}
+                    <span>{warning}</span>
+                  {/each}
+                </div>
+              </div>
+            {/if}
+
+            {#if scanResult?.non_standard_refs && scanResult.non_standard_refs.total_refs > 0}
+              {@const inv = scanResult.non_standard_refs}
+              <div class="rounded-lg border border-border/35 bg-surfaceSecondary/30 overflow-hidden">
+                <button
+                  type="button"
+                  class="w-full px-3 py-1.5 flex items-center justify-between gap-2 text-xs text-textMuted hover:text-textPrimary hover:bg-surfaceHover/40 transition-colors text-left"
+                  aria-expanded={nonStandardExpanded}
+                  onclick={() => (nonStandardExpanded = !nonStandardExpanded)}
+                >
+                  <span class="flex items-center gap-1.5 min-w-0 truncate">
+                    {#if nonStandardExpanded}
+                      <ChevronDown size={14} class="shrink-0" />
+                    {:else}
+                      <ChevronRight size={14} class="shrink-0" />
+                    {/if}
+                    <span class="truncate">
+                      Non-standard refs ({inv.total_refs} read-only) · <span class="font-mono">{nonStandardSummaryText}</span>
+                    </span>
+                  </span>
+                  <span class="text-micro shrink-0">{nonStandardExpanded ? "Hide" : "View"}</span>
+                </button>
+
+                {#if nonStandardExpanded}
+                  <div class="px-3 pb-2.5 pt-2 bg-surface/60 flex flex-col gap-2 text-meta">
+                    <p class="text-textMuted">
+                      Read-only inventory of backup and tool refs. These namespaces are never deleted by branch cleanup.
+                    </p>
+                    <div class="max-h-36 overflow-y-auto flex flex-col gap-2">
+                      {#each inv.namespaces as ns (ns.namespace)}
+                        <div class="flex flex-col gap-1">
+                          <div class="flex items-center justify-between text-xs">
+                            <span class="font-mono font-medium text-textPrimary">{ns.namespace}/*</span>
+                            <span class="text-textMuted tabular-nums">{ns.count} ref{ns.count === 1 ? "" : "s"}</span>
+                          </div>
+                          {#if ns.samples.length > 0}
+                            <div class="pl-2 flex flex-col gap-0.5 font-mono text-micro text-textMuted">
+                              {#each ns.samples as sample (sample.refname)}
+                                <div class="flex items-center justify-between gap-2">
+                                  <span class="truncate">{sample.refname}</span>
+                                  <span class="shrink-0">{sample.object_id.slice(0, 7)}</span>
+                                </div>
+                              {/each}
+                              {#if ns.truncated}
+                                <span class="font-sans text-textMuted">Showing first {ns.samples.length} of {ns.count} refs</span>
+                              {/if}
+                            </div>
+                          {/if}
+                        </div>
+                      {/each}
+                    </div>
+                  </div>
+                {/if}
+              </div>
+            {/if}
+          </div>
+        {/if}
+
         <!-- Branch Table / List -->
         <div class="flex-1 overflow-y-auto min-h-60 max-h-96 flex flex-col gap-0.5">
           {#if loading}
@@ -521,12 +758,12 @@
                 <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void runScan()}>Rescan</button>
               </div>
             </div>
-          {:else if displayedBranches.length === 0}
+          {:else if pageBranches.length === 0}
             <EmptyState
               compact
               icon={Shield}
               title="No candidate stale branches found"
-              hint="Nothing in this repository matches the current filters."
+              hint={query.trim() ? "No scanned branches match your search query." : "Nothing in this repository matches the current filters."}
             />
           {:else}
             <!-- Table Header -->
@@ -534,94 +771,135 @@
               class="sticky top-0 bg-surfaceSecondary px-6 py-2 flex items-center gap-3 text-meta font-semibold text-textMuted"
               style="z-index: {LAYERS.STICKY};"
             >
-              <Checkbox
-                checked={allSelected}
-                onchange={toggleAll}
-                ariaLabel="Select all candidate branches"
-              />
+              <span title="Select all on current page">
+                <Checkbox
+                  checked={allPageSelected}
+                  indeterminate={somePageSelected}
+                  onchange={togglePageSelection}
+                  ariaLabel="Select all on current page"
+                />
+              </span>
               <span class="flex-1">Branch</span>
               <span class="w-32">Merge status</span>
               <span class="w-28">Age</span>
               <span class="w-36">Last commit author</span>
             </div>
 
-            {#each displayedBranches as branch (branch.full_ref)}
-              {@const isSelected = selectedRefs.has(branch.full_ref)}
-              {@const badge = severityBadge(branch.severity)}
-              {@const disabled = branch.is_protected || branch.is_current_or_worktree}
+            <div class={pageLoading ? "opacity-60 pointer-events-none transition-opacity" : ""}>
+              {#each pageBranches as branch (branch.full_ref)}
+                {@const isSelected = selectedRefs.has(branch.full_ref)}
+                {@const badge = severityBadge(branch.severity)}
+                {@const disabled = branch.is_protected || branch.is_current_or_worktree}
 
-              <div
-                class="px-6 py-2.5 flex items-center gap-3 text-xs hover:bg-surfaceHover/50 transition-colors {disabled ? 'opacity-50 bg-surfaceSecondary/40' : ''}"
-              >
-                <Checkbox
-                  checked={isSelected}
-                  {disabled}
-                  onchange={() => toggleBranch(branch.full_ref)}
-                  ariaLabel="Select {branch.short_name}"
-                />
+                <div
+                  class="px-6 py-2.5 flex items-center gap-3 text-xs hover:bg-surfaceHover/50 transition-colors {disabled ? 'opacity-50 bg-surfaceSecondary/40' : ''}"
+                >
+                  <Checkbox
+                    checked={isSelected}
+                    {disabled}
+                    onchange={() => toggleBranch(branch.full_ref)}
+                    ariaLabel="Select {branch.short_name}"
+                  />
 
-                <div class="flex-1 min-w-0">
-                  <div class="flex items-center gap-2">
-                    <GitBranch size={13} class="text-accent shrink-0" />
-                    <span class="font-medium text-textPrimary truncate">{branch.short_name}</span>
-                    {#if branch.is_remote}
-                      <span class="gp-chip" data-tone="neutral">remote</span>
-                    {/if}
-                    {#if branch.is_protected}
-                      <span class="gp-chip" data-tone="neutral">protected</span>
-                    {/if}
-                    {#if branch.is_current_or_worktree}
-                      <span class="gp-chip" data-tone="warn">worktree in-use</span>
-                    {/if}
-                    {#if branch.is_wip}
-                      <span class="gp-chip" data-tone="info">WIP</span>
+                  <div class="flex-1 min-w-0">
+                    <div class="flex items-center gap-2">
+                      <GitBranch size={13} class="text-accent shrink-0" />
+                      <span class="font-medium font-mono text-textPrimary truncate">{branch.name}</span>
+                      {#if branch.is_remote}
+                        <span class="gp-chip" data-tone="neutral">remote</span>
+                      {/if}
+                      {#if branch.is_protected}
+                        <span class="gp-chip" data-tone="warn">protected</span>
+                      {/if}
+                      {#if branch.is_current_or_worktree}
+                        <span class="gp-chip" data-tone="warn">worktree in-use</span>
+                      {/if}
+                      {#if branch.is_wip}
+                        <span class="gp-chip" data-tone="info">WIP</span>
+                      {/if}
+                    </div>
+                    {#if branch.last_summary}
+                      <p class="text-meta text-textMuted truncate mt-0.5">{branch.last_summary}</p>
                     {/if}
                   </div>
-                  {#if branch.last_summary}
-                    <p class="text-meta text-textMuted truncate mt-0.5">{branch.last_summary}</p>
-                  {/if}
-                </div>
 
-                <!-- Merge Status Column -->
-                <div class="w-32 shrink-0 flex items-center gap-1.5">
-                  {#if branch.merged_by_tree}
-                    <span class="gp-chip" data-tone="ok" title="All changes incorporated into trunk via squash/rebase merge">
-                      <GitMerge size={10} />
-                      Squash-merged
-                    </span>
-                  {:else if branch.is_merged}
-                    <span class="gp-chip" data-tone="ok">
-                      <Check size={10} />
-                      Merged
-                    </span>
-                  {:else}
-                    <span class="gp-chip" data-tone="warn">
-                      Unmerged
-                    </span>
-                  {/if}
-                  {#if branch.upstream_gone && !branch.is_merged}
-                    <span class="gp-chip" data-tone="danger" title="The upstream was deleted, but nothing shows this branch's commits reached the default branch">
-                      Upstream gone
-                    </span>
-                  {/if}
-                </div>
+                  <!-- Merge Status Column -->
+                  <div class="w-32 shrink-0 flex items-center gap-1.5">
+                    {#if branch.merged_by_tree}
+                      <span class="gp-chip" data-tone="ok" title="All changes incorporated into trunk via squash/rebase merge">
+                        <GitMerge size={10} />
+                        Squash-merged
+                      </span>
+                    {:else if branch.is_merged}
+                      <span class="gp-chip" data-tone="ok">
+                        <Check size={10} />
+                        Merged
+                      </span>
+                    {:else}
+                      <span class="gp-chip" data-tone="warn">
+                        Unmerged
+                      </span>
+                    {/if}
+                    {#if branch.upstream_gone && !branch.is_merged}
+                      <span class="gp-chip" data-tone="danger" title="The upstream was deleted, but nothing shows this branch's commits reached the default branch">
+                        Upstream gone
+                      </span>
+                    {/if}
+                  </div>
 
-                <!-- Age Column -->
-                <div class="w-28 shrink-0 flex items-center gap-1.5">
-                  <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-micro font-medium {badge.bgClass} {badge.textClass} {badge.borderClass}">
-                    <Clock size={10} />
-                    {formatBranchAge(branch.age_days)}
-                  </span>
-                </div>
+                  <!-- Age Column -->
+                  <div class="w-28 shrink-0 flex items-center gap-1.5">
+                    <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-micro font-medium {badge.bgClass} {badge.textClass} {badge.borderClass}">
+                      <Clock size={10} />
+                      {formatBranchAge(branch.age_days)}
+                    </span>
+                  </div>
 
-                <!-- Author Column -->
-                <div class="w-36 shrink-0 truncate text-textMuted">
-                  {branch.last_author || "Unknown"}
+                  <!-- Author Column -->
+                  <div class="w-36 shrink-0 truncate text-textMuted">
+                    {branch.last_author || "Unknown"}
+                  </div>
                 </div>
-              </div>
-            {/each}
+              {/each}
+            </div>
           {/if}
         </div>
+
+        <!-- Horizontal Pagination Bar -->
+        {#if scanResult && !loading}
+          <div class="px-6 py-2 bg-surfaceSecondary/20 flex items-center justify-between text-xs text-textMuted shrink-0">
+            <span class="tabular-nums">
+              {#if totalMatching === 0}
+                Showing 0 of 0 matching branches
+              {:else}
+                Showing {rangeStart.toLocaleString()}-{rangeEnd.toLocaleString()} of {totalMatching.toLocaleString()} matching {totalMatching === 1 ? "branch" : "branches"}
+              {/if}
+            </span>
+            <div class="flex items-center gap-2">
+              <button
+                type="button"
+                class="gp-btn"
+                data-size="sm"
+                onclick={() => void loadPage(Math.max(0, pageOffset - pageLimit))}
+                disabled={pageOffset === 0 || pageLoading || !activeScanId}
+              >
+                Previous
+              </button>
+              <span class="px-2 text-textPrimary tabular-nums">
+                Page {currentPage} of {totalPages}
+              </span>
+              <button
+                type="button"
+                class="gp-btn"
+                data-size="sm"
+                onclick={() => void loadPage(pageOffset + pageLimit)}
+                disabled={!hasMore || pageLoading || !activeScanId}
+              >
+                Next
+              </button>
+            </div>
+          </div>
+        {/if}
 
         <!-- Footer / Clean Execution Bar -->
         <div class="px-6 py-4 bg-surfaceSecondary/40 flex items-center justify-between gap-4 text-xs shrink-0">
@@ -640,10 +918,21 @@
             />
           </div>
 
-          <div class="flex items-center gap-3">
-            <span class="text-textMuted font-medium">
-              {selectedRefs.size} of {selectableBranches.length} selected
-            </span>
+          <div class="flex items-center gap-3 shrink-0">
+            <div class="flex items-center gap-2">
+              <span class="text-textMuted font-medium tabular-nums whitespace-nowrap">
+                {selectedRefs.size.toLocaleString()} selected across all pages
+              </span>
+              {#if selectedRefs.size > 0}
+                <button
+                  type="button"
+                  class="text-accent hover:underline font-medium"
+                  onclick={clearSelection}
+                >
+                  Clear
+                </button>
+              {/if}
+            </div>
 
             <button
               type="button"

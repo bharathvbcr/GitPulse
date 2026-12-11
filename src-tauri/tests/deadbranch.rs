@@ -2,9 +2,9 @@ use std::fs;
 use std::path::Path;
 use tempfile::TempDir;
 use waylode_lib::engine::deadbranch::{
-    age_severity, clean_branches, create_backup, is_branch_merged_by_tree, list_backups,
-    matches_glob, restore_backup, scan_stale_branches, DeadbranchConfig, StaleBranchInfo,
-    TreeMerge,
+    age_severity, clean_branches, create_backup, get_scan_page, is_branch_merged_by_tree,
+    list_backups, matches_glob, restore_backup, scan_stale_branches, scan_stale_branches_paginated,
+    DeadbranchConfig, StaleBranchInfo, TreeMerge,
 };
 use waylode_lib::engine::git_cli::git_text;
 
@@ -334,4 +334,118 @@ fn a_branch_held_by_a_linked_worktree_is_marked_and_refused() {
         "{err}",
         err = err.message()
     );
+}
+
+#[test]
+fn paginated_scan_counts_pages_search_and_invalidation_on_clean() {
+    let repo = TestRepo::init();
+    repo.write("README.md", "seed\n");
+    repo.commit_all("Seed");
+    let head = git_text(repo.dir.path(), &["rev-parse", "HEAD"])
+        .unwrap()
+        .trim()
+        .to_string();
+
+    for name in [
+        "feat/alpha",
+        "feat/beta",
+        "feat/gamma",
+        "chore/delta",
+        "fix/epsilon",
+    ] {
+        run_git(repo.dir.path(), &["branch", name]);
+    }
+    run_git(
+        repo.dir.path(),
+        &["update-ref", "refs/remotes/origin/main", &head],
+    );
+    run_git(
+        repo.dir.path(),
+        &["update-ref", "refs/remotes/origin/feat/remote-one", &head],
+    );
+    run_git(
+        repo.dir.path(),
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ],
+    );
+
+    // Local-only paginated scan: 6 local branches (main + 5), 2 remotes skipped, origin/HEAD excluded.
+    let local_scan = scan_stale_branches_paginated(
+        &repo.path_str(),
+        &DeadbranchConfig {
+            include_remote: false,
+            merged_only: false,
+            days_threshold: 0,
+            check_squash: false,
+            ..Default::default()
+        },
+        Some(2),
+    )
+    .expect("paginated local scan");
+
+    assert!(!local_scan.scan_id.is_empty());
+    assert_eq!(local_scan.total_scanned, 6);
+    assert_eq!(local_scan.remote_skipped_count, 2);
+    assert_eq!(local_scan.total_matching, 6);
+    assert_eq!(local_scan.offset, 0);
+    assert_eq!(local_scan.limit, 2);
+    assert_eq!(local_scan.branches.len(), 2);
+    assert!(local_scan.has_more);
+    assert!(local_scan.stale_count <= local_scan.total_scanned);
+    assert!(local_scan.merged_count <= local_scan.total_scanned);
+    assert!(local_scan.squash_merged_count <= local_scan.total_scanned);
+
+    // Fetch second and third pages.
+    let p1 = get_scan_page(&local_scan.scan_id, 2, 2, None).expect("page 1");
+    assert_eq!(p1.branches.len(), 2);
+    assert_eq!(p1.offset, 2);
+    assert!(p1.has_more);
+
+    let p2 = get_scan_page(&local_scan.scan_id, 4, 2, None).expect("page 2");
+    assert_eq!(p2.branches.len(), 2);
+    assert_eq!(p2.offset, 4);
+    assert!(!p2.has_more);
+
+    // Server-side search filtering.
+    let filtered = get_scan_page(&local_scan.scan_id, 0, 10, Some("FEAT/")).expect("search");
+    assert_eq!(filtered.total_matching, 3);
+    assert_eq!(filtered.branches.len(), 3);
+    assert!(!filtered.has_more);
+
+    // Cleaning a branch invalidates the cached scan session.
+    let clean = clean_branches(
+        &repo.path_str(),
+        &["refs/heads/feat/alpha".to_string()],
+        false,
+        false,
+    )
+    .expect("clean feat/alpha");
+    assert_eq!(clean.deleted.len(), 1);
+
+    let expired = get_scan_page(&local_scan.scan_id, 0, 2, None)
+        .expect_err("cleaned repo must invalidate active scan session");
+    assert!(
+        expired.message().contains("expired"),
+        "expected expired session error, got: {}",
+        expired.message()
+    );
+
+    // Remote-inclusive scan counts all 5 remaining local + 2 remote branches (7 total, 0 skipped).
+    let remote_scan = scan_stale_branches_paginated(
+        &repo.path_str(),
+        &DeadbranchConfig {
+            include_remote: true,
+            merged_only: false,
+            days_threshold: 0,
+            check_squash: false,
+            ..Default::default()
+        },
+        Some(10),
+    )
+    .expect("remote-inclusive scan");
+    assert_eq!(remote_scan.total_scanned, 7);
+    assert_eq!(remote_scan.remote_skipped_count, 0);
 }
