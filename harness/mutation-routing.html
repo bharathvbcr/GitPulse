@@ -289,9 +289,9 @@ const sentTo = cmd => sent.filter(s => s.cmd === cmd);
 
   // remove: armed on the first click, counted while pending, journalled
   button("Remove this worktree").click();
-  await until(() => button("Click again to remove"), "remove armed");
+  await until(() => button("Confirm remove"), "remove armed");
   hold("cmd_remove_worktree");
-  button("Click again to remove").click();
+  button("Confirm remove").click();
   await until(() => sentTo("cmd_remove_worktree").length === 1, "remove sent");
   check("a pending remove is counted by the quit guard, so quitting waits for it", () => busy() === 1);
   check("and names the repository the row was armed in and the worktree", () => sentTo("cmd_remove_worktree")[0].repoPath === A && sentTo("cmd_remove_worktree")[0].targetPath === LANE && sentTo("cmd_remove_worktree")[0].force === false);
@@ -299,19 +299,20 @@ const sentTo = cmd => sent.filter(s => s.cmd === cmd);
   await until(() => busy() === 0, "remove settled");
   check("the remove is in the policy journal for A", () => journal().some(a => a.kind === "worktree-remove" && a.ok && ownedBy(a, A)));
   button("Remove this worktree").click();
-  await until(() => button("Click again to remove"), "remove armed again");
+  await until(() => button("Confirm remove"), "remove armed again");
   failNext.cmd_remove_worktree = true;
-  button("Click again to remove").click();
+  button("Confirm remove").click();
   await until(() => sentTo("cmd_remove_worktree").length === 2 && busy() === 0, "refused remove settled");
   await wait(150);
   check("a refused remove is journalled as failed and said once", () => journal().some(a => a.kind === "worktree-remove" && a.ok === false && ownedBy(a, A)) && failureShownOnce("cmd_remove_worktree refused by fixture"));
 
   // merge-teardown: armed, counted, one at a time, journalled
   button("Merge lane into the default branch and remove it").click();
-  await until(() => document.body.textContent.includes("Press merge again to confirm"), "merge armed");
+  await until(() => button("Confirm merge"), "merge armed");
   hold("cmd_worktree_merge_teardown");
-  button("Merge lane into the default branch and remove it").click();
+  button("Confirm merge").click();
   await until(() => sentTo("cmd_worktree_merge_teardown").length === 1, "merge sent");
+  button("Merging…")?.click();
   button("Merge lane into the default branch and remove it")?.click();
   await wait(150);
   check("a pending merge-teardown is counted by the quit guard and names A, the worktree and the tip the row showed", () => busy() === 1 && sentTo("cmd_worktree_merge_teardown")[0].repoPath === A && sentTo("cmd_worktree_merge_teardown")[0].worktreePath === LANE && sentTo("cmd_worktree_merge_teardown")[0].expectedTip === "b".repeat(40));
@@ -322,9 +323,9 @@ const sentTo = cmd => sent.filter(s => s.cmd === cmd);
 
   // merge-teardown refuses when the repository changed between the confirm and the run
   button("Merge lane into the default branch and remove it").click();
-  await until(() => document.body.textContent.includes("Press merge again to confirm"), "merge armed again");
+  await until(() => button("Confirm merge"), "merge armed again");
   hold("trust");
-  button("Merge lane into the default branch and remove it").click();
+  button("Confirm merge").click();
   await wait(100);
   await repoStore.activateTab(tabId(B));
   harnessStore.activateRepository(B);
@@ -339,9 +340,9 @@ const sentTo = cmd => sent.filter(s => s.cmd === cmd);
 
   // remove refuses, like merge, when the repository changed between the confirm and the run
   button("Remove this worktree").click();
-  await until(() => button("Click again to remove"), "remove armed before the trust wait");
+  await until(() => button("Confirm remove"), "remove armed before the trust wait");
   hold("trust");
-  button("Click again to remove").click();
+  button("Confirm remove").click();
   await wait(100);
   await repoStore.activateTab(tabId(B));
   harnessStore.activateRepository(B);
@@ -355,23 +356,23 @@ const sentTo = cmd => sent.filter(s => s.cmd === cmd);
 
   // a trust check that itself fails is said, for remove and for merge, and sends nothing
   button("Remove this worktree").click();
-  await until(() => button("Click again to remove"), "remove armed before a failing trust check");
+  await until(() => button("Confirm remove"), "remove armed before a failing trust check");
   failNext.trust = true;
-  button("Click again to remove").click();
+  button("Confirm remove").click();
   await wait(300);
   check("a remove whose trust check fails says so once and sends nothing", () => sentTo("cmd_remove_worktree").length === 2 && failureShownOnce("trust check refused by fixture"));
   button("Merge lane into the default branch and remove it").click();
-  await until(() => document.body.textContent.includes("Press merge again to confirm"), "merge armed before a failing trust check");
+  await until(() => button("Confirm merge"), "merge armed before a failing trust check");
   failNext.trust = true;
-  button("Merge lane into the default branch and remove it").click();
+  button("Confirm merge").click();
   await wait(300);
   check("a merge whose trust check fails says so and sends nothing", () => sentTo("cmd_worktree_merge_teardown").length === 1 && inlineError("trust check refused by fixture") && busy() === 0);
 
   // a failure for a repository left behind is still said (the store was told the panel reports it)
   button("Remove this worktree").click();
-  await until(() => button("Click again to remove"), "remove armed before the switch");
+  await until(() => button("Confirm remove"), "remove armed before the switch");
   hold("cmd_remove_worktree");
-  button("Click again to remove").click();
+  button("Confirm remove").click();
   await until(() => sentTo("cmd_remove_worktree").length === 3, "remove sent before the switch");
   await repoStore.activateTab(tabId(B));
   harnessStore.activateRepository(B);
@@ -389,38 +390,39 @@ const sentTo = cmd => sent.filter(s => s.cmd === cmd);
   const mergesBefore = sentTo("cmd_worktree_merge_teardown").length;
   check("the merge of a plain branch that no one asked to squash, sent earlier in this run, kept its commits",() => sentTo("cmd_worktree_merge_teardown")[0].squash === false);
   button("Merge att into the default branch and remove it").click();
-  await until(() => squashBox(), "squash choice shown with the armed merge");
-  check("an attempt branch's armed merge has squash on, and still reads Press merge again to confirm", () => squashBox().checked === true && document.body.textContent.includes("Press merge again to confirm"));
-  button("Merge att into the default branch and remove it").click();
+  await until(() => squashBox() && button("Confirm merge"), "squash choice shown with the armed merge");
+  check("an attempt branch's armed merge has squash on, and shows the inline confirm bar", () => squashBox().checked === true && Boolean(button("Confirm merge")));
+  button("Confirm merge").click();
   await until(() => sentTo("cmd_worktree_merge_teardown").length === mergesBefore + 1, "attempt merge sent");
   await until(() => busy() === 0, "attempt merge settled");
   check("and the attempt branch is sent squashed, held to the tip the row showed", () => sentTo("cmd_worktree_merge_teardown")[mergesBefore].squash === true && sentTo("cmd_worktree_merge_teardown")[mergesBefore].worktreePath === `${A}/.claude/worktrees/att` && sentTo("cmd_worktree_merge_teardown")[mergesBefore].expectedTip === "c".repeat(40));
   await until(() => button("Merge lane into the default branch and remove it"), "rows back after the attempt merge");
   button("Merge lane into the default branch and remove it").click();
-  await until(() => squashBox(), "squash choice shown for the plain branch");
+  await until(() => squashBox() && button("Confirm merge"), "squash choice shown for the plain branch");
   check("a plain branch's armed merge has squash off", () => squashBox().checked === false);
   squashBox().click();
   await wait(60);
-  check("choosing it keeps the confirm armed", () => squashBox()?.checked === true && document.body.textContent.includes("Press merge again to confirm"));
-  button("Merge lane into the default branch and remove it").click();
+  check("choosing it keeps the confirm armed", () => squashBox()?.checked === true && Boolean(button("Confirm merge")));
+  button("Confirm merge").click();
   await until(() => sentTo("cmd_worktree_merge_teardown").length === mergesBefore + 2, "plain branch merge sent");
   await until(() => busy() === 0, "plain branch merge settled");
   check("and the plain branch is sent squashed because the reader asked", () => sentTo("cmd_worktree_merge_teardown")[mergesBefore + 1].squash === true && sentTo("cmd_worktree_merge_teardown")[mergesBefore + 1].worktreePath.endsWith("/lane"));
   await until(() => button("Lock lane"), "A's rows back after the squash merges");
 
-  // the squash choice is the confirmed row's, though another row is armed while the trust check is out
+  // the squash choice is the confirmed row's, even if another row is clicked or the box is toggled while the trust check is out
   button("Merge lane into the default branch and remove it").click();
-  await until(() => squashBox() && squashBox().checked === false, "plain branch armed with squash off");
+  await until(() => squashBox() && squashBox().checked === false && button("Confirm merge"), "plain branch armed with squash off");
   const mergesBeforeRace = sentTo("cmd_worktree_merge_teardown").length;
   hold("trust");
-  button("Merge lane into the default branch and remove it").click();
+  button("Confirm merge").click();
   await wait(100);
   button("Merge att into the default branch and remove it").click();
-  await until(() => squashBox() && squashBox().checked === true, "the attempt branch armed meanwhile, with squash on");
+  squashBox()?.click();
+  await wait(60);
   releaseAll("trust");
   await until(() => sentTo("cmd_worktree_merge_teardown").length === mergesBeforeRace + 1, "plain branch merge sent after the trust wait");
   await until(() => busy() === 0, "plain branch merge settled after the trust wait");
-  check("a merge confirmed with squash off is sent with squash off though another row was armed during the trust check", () => { const s = sentTo("cmd_worktree_merge_teardown")[mergesBeforeRace]; return s.squash === false && s.worktreePath.endsWith("/lane"); });
+  check("a merge confirmed with squash off is sent with squash off though another row was clicked or the box toggled during the trust check", () => { const s = sentTo("cmd_worktree_merge_teardown")[mergesBeforeRace]; return s.squash === false && s.worktreePath.endsWith("/lane"); });
   await until(() => button("Lock lane"), "A's rows back after the raced merge");
 
   // attempt review: the committed range is read in the attempt's own checkout, qualified before Approve, and landed at the approved commit
