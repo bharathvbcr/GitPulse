@@ -28,7 +28,7 @@ function fixture(overrides: Partial<SessionTransport> = {}, registry = createSes
   const owner = createSessionLifecycle({ key, repoPath: "/repo", label: "Shell", registry, transport, hooks, singleAttempt, ...extras,
     bus: { prepare, pendingCount: () => 0, openOutput: () => ({ channel: {}, bind: () => {}, release: () => {} }), subscribe(_id, h) { handlers = h; return unsubscribe; } },
   });
-  return { owner, hooks, registry, transport, prepare, readyRelease, unsubscribe, output: (s: string) => handlers?.onOutput(new TextEncoder().encode(s)), error: (message: string) => handlers?.onError?.(message), notice: (message: string) => handlers?.onNotice?.(message), exit: () => handlers?.onExit({ id: "native-a", exit_code: 0, signal: "", error: null, reaped: true, ended_by_gitpulse: false }) };
+  return { owner, hooks, registry, transport, prepare, readyRelease, unsubscribe, output: (s: string) => handlers?.onOutput(new TextEncoder().encode(s)), error: (message: string) => handlers?.onError?.(message), notice: (message: string) => handlers?.onNotice?.(message), screenReset: () => handlers?.onScreenReset?.(), exit: () => handlers?.onExit({ id: "native-a", exit_code: 0, signal: "", error: null, reaped: true, ended_by_gitpulse: false }) };
 }
 
 describe("the session record", () => {
@@ -794,6 +794,20 @@ describe("a view that goes away without Close", () => {
     expect(f.hooks.warning).toHaveBeenCalledWith(expect.stringContaining("skipped"));
     expect(f.hooks.state).not.toHaveBeenCalled();
     expect(get(f.registry)[0].status).toBe("running");
+    await f.owner.close(); f.owner.dispose(); await flush();
+  });
+
+  it("routes screen_reset to hooks.screenReset without calling warning or skipped", async () => {
+    const f = fixture();
+    await f.owner.start();
+    const skipped = vi.fn();
+    const screenReset = vi.fn();
+    (f.hooks as { skipped?: () => void; screenReset?: () => void }).skipped = skipped;
+    (f.hooks as { skipped?: () => void; screenReset?: () => void }).screenReset = screenReset;
+    f.screenReset();
+    expect(screenReset).toHaveBeenCalledTimes(1);
+    expect(skipped).not.toHaveBeenCalled();
+    expect(f.hooks.warning).not.toHaveBeenCalled();
     await f.owner.close(); f.owner.dispose(); await flush();
   });
 

@@ -58,12 +58,19 @@ export interface PtySessionHandlers {
    * error: the session is fine, and status must keep saying it runs.
    */
   onNotice?: (message: string) => void;
+  /**
+   * The backend is about to replay a full screen into this view (e.g. host
+   * reconnect reattach). Not a warning: lets the view clear stale search state
+   * and prepare for the incoming reset without surfacing a banner.
+   */
+  onScreenReset?: () => void;
 }
 
-/** `terminal-loss`: the host skipped output for a live session's view. */
+/** `terminal-loss`: the host skipped output for a live session's view, or signalled a screen reset. */
 export interface TerminalLossEvent {
   id: string;
   message: string;
+  kind?: "screen_reset";
 }
 
 /** The subset of Tauri's `listen` this needs, injectable for tests. */
@@ -321,7 +328,15 @@ export function createPtyBus(listen: EventListen, makeChannel: ChannelFactory): 
   }
 
   function handleLoss(payload: TerminalLossEvent) {
-    if (!payload || typeof payload.id !== "string" || typeof payload.message !== "string" || !payload.message.trim()) {
+    if (!payload || typeof payload.id !== "string") {
+      report("Invalid terminal loss event");
+      return;
+    }
+    if (payload.kind === "screen_reset") {
+      handlers.get(payload.id)?.onScreenReset?.();
+      return;
+    }
+    if (typeof payload.message !== "string" || !payload.message.trim()) {
       report("Invalid terminal loss event");
       return;
     }

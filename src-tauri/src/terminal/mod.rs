@@ -268,6 +268,33 @@ fn output_payload_names_the_reserved_length() {
 pub struct TerminalLossPayload {
     pub id: String,
     pub message: String,
+    /// Optional machine-readable loss kind (e.g. `"screen_reset"`). Omitted on
+    /// the wire when `None` so existing host protocols and listeners stay
+    /// byte-for-byte compatible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+}
+
+impl TerminalLossPayload {
+    /// Constructs a user-facing `terminal-loss` notice (`kind: None`).
+    pub fn notice(id: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            message: message.into(),
+            kind: None,
+        }
+    }
+
+    /// Constructs a `screen_reset` signal emitted immediately before an attach
+    /// replay so the frontend can arm screen-reset handling and clear stale
+    /// search state without showing a user-facing warning.
+    pub fn screen_reset(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            message: String::new(),
+            kind: Some("screen_reset".into()),
+        }
+    }
 }
 
 /// What a view is told when it fell behind and output was dropped for it.
@@ -4208,10 +4235,10 @@ impl Takeover {
             self.output.replace(output);
             let replay = ring.attached();
             if replay.lost_while_detached > 0 {
-                self.events.loss(TerminalLossPayload {
-                    id: self.spawned.id.clone(),
-                    message: ring::lost_notice(replay.lost_while_detached),
-                });
+                self.events.loss(TerminalLossPayload::notice(
+                    self.spawned.id.clone(),
+                    ring::lost_notice(replay.lost_while_detached),
+                ));
             }
             let sink = self.output.current();
             replay_is_whole = replay.complete && self.size_mark.all_drawn_at_current_size();
@@ -5761,10 +5788,10 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                                     "{program_for_log} terminal: view did not acknowledge output for {}ms; skipping output until it catches up (process left running)",
                                     stall.as_millis()
                                 );
-                                thread_events.loss(TerminalLossPayload {
-                                    id: sid_for_thread.clone(),
-                                    message: SHED_NOTICE.into(),
-                                });
+                                thread_events.loss(TerminalLossPayload::notice(
+                                    sid_for_thread.clone(),
+                                    SHED_NOTICE,
+                                ));
                             }
                             return requests;
                         }
@@ -5799,10 +5826,10 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                                 log::warn!(target: "terminal", "{program_for_log} terminal: failed to send output to its view, skipping output: {error}");
                             }
                             if output_flow.shed(n) {
-                                thread_events.loss(TerminalLossPayload {
-                                    id: sid_for_thread.clone(),
-                                    message: SHED_NOTICE.into(),
-                                });
+                                thread_events.loss(TerminalLossPayload::notice(
+                                    sid_for_thread.clone(),
+                                    SHED_NOTICE,
+                                ));
                             }
                             if to_view {
                                 answer_wait.withdraw(data)
@@ -5817,10 +5844,10 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                 if let Err(error) = delivery {
                     if hidden.load(Ordering::Relaxed) {
                         if output_flow.shed(n) {
-                            thread_events.loss(TerminalLossPayload {
-                                id: sid_for_thread.clone(),
-                                message: SHED_NOTICE.into(),
-                            });
+                            thread_events.loss(TerminalLossPayload::notice(
+                                sid_for_thread.clone(),
+                                SHED_NOTICE,
+                            ));
                         }
                     } else if !dead_flag.swap(true, Ordering::SeqCst) {
                         *failure = Some(error);

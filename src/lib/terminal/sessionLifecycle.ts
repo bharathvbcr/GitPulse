@@ -59,6 +59,11 @@ export interface SessionHooks {
    * the next chunk, or the emulator can swallow what follows.
    */
   skipped?(): void;
+  /**
+   * The backend signalled an upcoming screen reset (`terminal-loss` with
+   * `kind: "screen_reset"`) before an attach replay.
+   */
+  screenReset?(): void;
   /** This tab now holds a session slot; called once per slot taken. */
   admitted?(): void;
   /**
@@ -415,6 +420,10 @@ export function createSessionLifecycle(options: {
           if (id !== spawned.id || disposed) return;
           hooks.skipped?.();
           hooks.warning(message);
+        },
+        onScreenReset() {
+          if (id !== spawned.id || disposed) return;
+          hooks.screenReset?.();
         },
         onExit(event) {
           if (id !== spawned.id) return;

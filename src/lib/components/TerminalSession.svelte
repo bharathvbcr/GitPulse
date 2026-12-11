@@ -2304,6 +2304,10 @@
           rafWrites.flushSync();
           syncFrames.push(CAN, () => {});
         },
+        screenReset() {
+          if (disposed) return;
+          searchKey = null;
+        },
         admitted() { onAdmitted?.(); },
         refused(message) { return onRefused?.(message) ?? false; },
         trustRefused(path) { trustNeeded = path ?? repoPath; },
