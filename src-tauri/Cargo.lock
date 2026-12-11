@@ -6976,10 +6976,37 @@ dependencies = [
  "tree-sitter-javascript",
  "url",
  "vt100",
+ "waylode-core",
  "waylode-protocol",
  "windows-sys 0.61.2",
  "wry",
  "zeroize",
+]
+
+[[package]]
+name = "waylode-core"
+version = "0.2.0-beta.2"
+dependencies = [
+ "dc-glob",
+ "dc-redact",
+ "dc-regress",
+ "dc-regress-store",
+ "devmap-extract",
+ "devmap-query",
+ "devmap-resolve",
+ "devmap-store",
+ "getrandom 0.4.3",
+ "gix",
+ "libc",
+ "log",
+ "rayon",
+ "regex",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

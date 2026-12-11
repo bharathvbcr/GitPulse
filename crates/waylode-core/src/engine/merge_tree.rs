@@ -1,0 +1,1757 @@
+//! Lane integration in the object database.
+//!
+//! `merge-tree` writes the merged tree into the repository's own object
+//! database (not a quarantine: that tree is deleted with the quarantine, so
+//! it cannot be committed). `commit-tree` records it, and `update-ref` moves
+//! `refs/heads/<target>` only when the tip is still the one this call read.
+//! The checkout is fast-forwarded afterwards only when it is clean and already
+//! on that branch. A conflict, a rejected candidate, or a tip that moved is
+//! reported without changing any worktree.
+//!
+//! The in-checkout merge stays in `worktree` and is used only when this git
+//! has no `merge-tree` write. This module does not build that merge.
+
+use crate::engine::cow_clone::{clone_ignored_caches, CacheSelection};
+use crate::engine::git_cli::{
+    git_captured, git_supports, git_text, resolve_git_common_dir, resolve_git_dir,
+    without_lazy_fetch, HOOK_LIST, MERGE_TREE_WRITE_TREE,
+};
+use crate::engine::git_writer::{is_full_oid, GitWriter};
+use crate::engine::object_quarantine::{
+    parse_merge_tree_output, refuse_partial_clone, MergeOutcome, QuarantineError,
+};
+use crate::engine::process::plain_path_text;
+use crate::ipc_error::CommandError;
+use crate::sysload::{free_bytes, FreeSpace, Reading, LOW_DISK_FLOOR};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+/// How this call decides whether `merge-tree` can write a tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteTreeMode {
+    /// Ask the installed git's version.
+    Detect,
+    /// Treat the write as available. Tests use this; production does not.
+    #[cfg(test)]
+    ForceSupported,
+    /// Treat the write as unavailable, so the caller takes the fallback or
+    /// refuses. Tests use this so an old git need not be installed.
+    #[cfg(test)]
+    ForceUnsupported,
+}
+
+/// Which integrator a merge-and-teardown uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IntegrateConfig {
+    /// The wave sets this: below git 2.38 it refuses instead of merging in
+    /// the checkout. The Worktrees panel leaves it false and takes the fallback.
+    pub require_write_tree: bool,
+    pub write_tree: WriteTreeMode,
+}
+
+impl Default for IntegrateConfig {
+    fn default() -> Self {
+        Self {
+            require_write_tree: false,
+            write_tree: WriteTreeMode::Detect,
+        }
+    }
+}
+
+/// Whether `mode` may compute the merge in the object database.
+pub fn write_tree_available(mode: WriteTreeMode) -> bool {
+    match mode {
+        WriteTreeMode::Detect => git_supports(MERGE_TREE_WRITE_TREE),
+        #[cfg(test)]
+        WriteTreeMode::ForceSupported => true,
+        #[cfg(test)]
+        WriteTreeMode::ForceUnsupported => false,
+    }
+}
+
+/// Sentence a result carries when the checkout was not moved to the new tip.
+pub const CHECKOUT_NOT_ADVANCED: &str = "checkout not advanced";
+
+/// The option a refusal and a fallback both name, so a reader can tell which
+/// git capability was missing.
+pub const WRITE_TREE_FLAG: &str = "merge-tree --write-tree";
+
+/// What the wave says when this git cannot write a merge tree. Nothing is merged.
+pub fn wave_unsupported_message() -> String {
+    format!(
+        "This git is older than 2.38, so {WRITE_TREE_FLAG} is unavailable. \
+         The wave will not merge in the checkout. Nothing was merged."
+    )
+}
+
+/// What a successful in-checkout fallback says, so the panel can show it.
+pub fn fallback_note() -> String {
+    format!(
+        "Git is older than 2.38, so this lane was merged in the checkout. \
+         {WRITE_TREE_FLAG} is unavailable."
+    )
+}
+
+/// A candidate check: sees the detached scratch worktree and the candidate
+/// commit, and may reject it before the target ref moves.
+pub type CandidateVerifier<'a> = dyn FnMut(&Path, &str) -> Result<(), String> + 'a;
+
+/// Why a checkout that has the target branch checked out cannot be moved with
+/// it. Typed, so the wave can hold the task instead of halting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeldReason {
+    /// A checkout with the target has uncommitted files.
+    CheckoutDirty,
+    /// A checkout with the target could not be read, so it is not known clean.
+    CheckoutUnreadable,
+    /// A checkout with the target has `index.lock` held by someone.
+    CheckoutLocked,
+    /// A repository hook the object-database commit would skip is active.
+    CommitHooks,
+}
+
+/// What stops one checkout from being moved.
+pub enum HolderProblem {
+    Dirty,
+    IndexLocked,
+    Unreadable(String),
+}
+
+/// A worktree (the main checkout or a linked one) that has the target branch
+/// checked out. Moving `refs/heads/<target>` moves its HEAD with it.
+pub struct CheckoutHolder {
+    pub path: PathBuf,
+    pub problem: Option<HolderProblem>,
+}
+
+/// Every checkout that has the target checked out, read under the repository lock.
+pub struct CheckoutTouch {
+    pub holders: Vec<CheckoutHolder>,
+}
+
+/// Why the object-database integration did not move the target.
+#[derive(Debug)]
+pub enum IntegrateFailure {
+    Conflict {
+        message: String,
+        paths: Vec<String>,
+        total: usize,
+        /// The tree `merge-tree` wrote. No commit was created from it.
+        candidate: String,
+    },
+    /// The candidate commit exists and was rejected before the ref moved.
+    CandidateFailed {
+        message: String,
+        candidate: String,
+    },
+    Refused {
+        message: String,
+    },
+    /// This git rejected the write. The caller falls back or refuses.
+    Unsupported {
+        message: String,
+    },
+    /// A checkout that has the target is not safe to move. Nothing was moved.
+    Held {
+        reason: HeldReason,
+        message: String,
+        path: Option<String>,
+    },
+    /// The commit would skip these active repository hooks. The caller takes
+    /// the in-checkout merge, which runs them, or refuses.
+    CommitHooks {
+        hooks: Vec<String>,
+    },
+}
+
+/// The target ref now points at `candidate_oid`.
+pub struct ObjectLanded {
+    pub candidate_oid: String,
+    pub checkout_note: Option<String>,
+    pub checkout_advanced: bool,
+    pub green_ref_note: Option<String>,
+}
+
+/// Computes the merge of `branch_sha` into `target_sha` and, when it is clean
+/// and the candidate is accepted, moves `refs/heads/<target>` with
+/// compare-and-swap. `verify`, when set, sees a detached scratch worktree of
+/// the candidate commit and may reject it before that move.
+///
+/// Caller holds the repository mutation lock. `target_sha` is the tip read
+/// under that lock. A caller that has to wait on verification uses [`prepare`]
+/// and [`land`] instead, and does not hold the lock between them.
+#[allow(clippy::too_many_arguments)]
+pub fn integrate(
+    repo: &Path,
+    branch: &str,
+    target: &str,
+    target_sha: &str,
+    branch_sha: &str,
+    squash: bool,
+    checkout: &CheckoutTouch,
+    verify: Option<&mut CandidateVerifier<'_>>,
+    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+) -> Result<ObjectLanded, IntegrateFailure> {
+    let candidate = prepare(repo, branch, target, target_sha, branch_sha, squash, gate)?;
+    let mut verified = false;
+    if let Some(verify) = verify {
+        verify_in_scratch(repo, &candidate, verify, gate)?;
+        verified = true;
+    }
+    land_verified(
+        repo, branch, target, target_sha, &candidate, checkout, verified, gate,
+    )
+}
+
+/// Writes the candidate commit and does not move the target ref.
+///
+/// The candidate is the branch tip on a fast-forward, the target tip when a
+/// squash would be empty, and a new commit otherwise. A conflict returns the
+/// merged tree and writes no commit.
+pub fn prepare(
+    repo: &Path,
+    branch: &str,
+    target: &str,
+    target_sha: &str,
+    branch_sha: &str,
+    squash: bool,
+    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+) -> Result<String, IntegrateFailure> {
+    prepare_with_message(
+        repo, branch, target, target_sha, branch_sha, squash, None, gate,
+    )
+}
+
+/// Like [`prepare`], using `commit_message` when supplied and non-blank.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_with_message(
+    repo: &Path,
+    branch: &str,
+    target: &str,
+    target_sha: &str,
+    branch_sha: &str,
+    squash: bool,
+    commit_message: Option<&str>,
+    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+) -> Result<String, IntegrateFailure> {
+    refuse_partial_clone(repo).map_err(refused)?;
+    let fast_forward = is_ancestor(repo, target_sha, branch_sha)?;
+    // A squash always records a commit, and a non-fast-forward records a merge
+    // commit. Both need an identity before any object is written, matching the
+    // in-checkout path, which asks before it stages.
+    if squash || !fast_forward {
+        GitWriter::require_commit_identity(repo).map_err(refused)?;
+    }
+
+    let merged_tree = match merge_trees(repo, target_sha, branch_sha, gate)? {
+        MergeOutcome::Clean { tree } => tree,
+        MergeOutcome::Conflicted {
+            tree,
+            paths,
+            paths_total,
+        } => {
+            return Err(IntegrateFailure::Conflict {
+                message: conflict_message(branch, target, &paths, paths_total),
+                paths,
+                total: paths_total,
+                candidate: tree,
+            });
+        }
+    };
+
+    let target_tree = tree_of(repo, target_sha)?;
+    if !squash && fast_forward {
+        // The branch tip already contains the target. Recording another commit
+        // would hide that it was a fast-forward.
+        return Ok(branch_sha.to_string());
+    }
+    if squash && merged_tree == target_tree {
+        // Nothing new: the change is already on the target. An empty commit
+        // would also leave a parked squash message behind, which the
+        // in-checkout path deletes instead of committing.
+        return Ok(target_sha.to_string());
+    }
+    // `commit-tree` runs no hooks. The in-checkout merge ran pre-commit,
+    // pre-merge-commit and commit-msg (secret scanners live there), so a
+    // repository that has any of them active does not get its commit written
+    // behind them.
+    let hooks = active_commit_hooks(repo, gate).map_err(refused)?;
+    if !hooks.is_empty() {
+        return Err(IntegrateFailure::CommitHooks { hooks });
+    }
+    let message = match commit_message.filter(|m| !m.trim().is_empty()) {
+        Some(custom) => custom.to_string(),
+        None if squash => format!("Merge branch '{branch}' (squashed)"),
+        None => format!("Merge branch '{branch}' into {target}"),
+    };
+    let second = if squash { None } else { Some(branch_sha) };
+    commit_tree(repo, &merged_tree, target_sha, second, &message, gate)
+}
+
+/// Whether `candidate` is already covered by a verdict the caller holds.
+///
+/// The target tip is not a new tree. The verified tip, and any commit with
+/// that tip's tree, was judged before this merge. Anything else is a combined
+/// tree and has to be judged on its own before the ref moves.
+pub fn already_covered(
+    repo: &Path,
+    candidate: &str,
+    target_sha: &str,
+    verified_tip: Option<&str>,
+) -> Result<bool, IntegrateFailure> {
+    if candidate == target_sha {
+        return Ok(true);
+    }
+    let Some(verified) = verified_tip else {
+        return Ok(false);
+    };
+    if candidate == verified {
+        return Ok(true);
+    }
+    Ok(tree_of(repo, candidate)? == tree_of(repo, verified)?)
+}
+
+fn refused(error: CommandError) -> IntegrateFailure {
+    IntegrateFailure::Refused {
+        message: error.into_message(),
+    }
+}
+
+fn refused_text(message: impl Into<String>) -> IntegrateFailure {
+    IntegrateFailure::Refused {
+        message: message.into(),
+    }
+}
+
+pub fn is_ancestor(
+    repo: &Path,
+    ancestor: &str,
+    descendant: &str,
+) -> Result<bool, IntegrateFailure> {
+    let run = git_captured(repo, &["merge-base", "--is-ancestor", ancestor, descendant])
+        .map_err(refused)?;
+    match run.status_code {
+        0 => Ok(true),
+        1 => Ok(false),
+        code => Err(refused_text(format!(
+            "Could not tell whether {descendant} contains {ancestor} (git exit {code}): {}. Nothing was merged.",
+            String::from_utf8_lossy(&run.stderr).trim()
+        ))),
+    }
+}
+
+fn merge_trees(
+    repo: &Path,
+    target_sha: &str,
+    branch_sha: &str,
+    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+) -> Result<MergeOutcome, IntegrateFailure> {
+    let args = [
+        "merge-tree",
+        "--write-tree",
+        "--name-only",
+        "--no-messages",
+        "-z",
+        target_sha,
+        branch_sha,
+    ];
+    gate(&args).map_err(refused)?;
+    let run = without_lazy_fetch(|| git_captured(repo, &args))
+        .map_err(refused)?
+        .require_complete("git merge-tree")
+        .map_err(|error| refused_text(error.message().to_string()))?;
+    parse_merge_tree_output(
+        &run.stdout,
+        run.status_code,
+        &String::from_utf8_lossy(&run.stderr),
+    )
+    .map_err(|error| match error {
+        QuarantineError::Unsupported(reason) => IntegrateFailure::Unsupported { message: reason },
+        other => refused_text(other.to_string()),
+    })
+}
+
+pub fn tree_of(repo: &Path, oid: &str) -> Result<String, IntegrateFailure> {
+    let spec = format!("{oid}^{{tree}}");
+    let text = git_text(repo, &["rev-parse", "--verify", spec.as_str()]).map_err(refused)?;
+    let tree = text.trim();
+    if !is_full_oid(tree) {
+        return Err(refused_text(format!(
+            "{oid} has no tree this call can record. Nothing was merged."
+        )));
+    }
+    Ok(tree.to_string())
+}
+
+fn commit_tree(
+    repo: &Path,
+    tree: &str,
+    first_parent: &str,
+    second_parent: Option<&str>,
+    message: &str,
+    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+) -> Result<String, IntegrateFailure> {
+    let mut owned = vec![
+        "commit-tree".to_string(),
+        tree.to_string(),
+        "-p".to_string(),
+        first_parent.to_string(),
+    ];
+    if let Some(second) = second_parent {
+        owned.push("-p".to_string());
+        owned.push(second.to_string());
+    }
+    owned.push("-m".to_string());
+    owned.push(message.to_string());
+    let args: Vec<&str> = owned.iter().map(String::as_str).collect();
+    gate(&args).map_err(refused)?;
+    let text = git_text(repo, &args).map_err(refused)?;
+    let oid = text.trim();
+    if !is_full_oid(oid) {
+        return Err(refused_text(format!(
+            "commit-tree did not return a commit id ({oid}). Nothing was merged."
+        )));
+    }
+    Ok(oid.to_string())
+}
+
+static SCRATCH_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+const MAX_VERIFIED_CANDIDATE_CACHE: usize = 256;
+
+fn verified_candidates() -> &'static Mutex<VecDeque<(PathBuf, String)>> {
+    static VERIFIED: OnceLock<Mutex<VecDeque<(PathBuf, String)>>> = OnceLock::new();
+    VERIFIED.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+fn verified_repo_key(repo: &Path) -> PathBuf {
+    resolve_git_common_dir(repo)
+        .ok()
+        .and_then(|p| p.canonicalize().ok())
+        .or_else(|| repo.canonicalize().ok())
+        .unwrap_or_else(|| repo.to_path_buf())
+}
+
+fn record_verified_candidate(repo: &Path, candidate: &str) {
+    let key = (verified_repo_key(repo), candidate.to_string());
+    let mut cache = verified_candidates()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !cache.contains(&key) {
+        if cache.len() >= MAX_VERIFIED_CANDIDATE_CACHE {
+            cache.pop_front();
+        }
+        cache.push_back(key);
+    }
+}
+
+fn take_verified_candidate(repo: &Path, candidate: &str) -> bool {
+    let key = (verified_repo_key(repo), candidate.to_string());
+    let mut cache = verified_candidates()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(pos) = cache.iter().position(|entry| entry == &key) {
+        cache.remove(pos);
+        true
+    } else {
+        false
+    }
+}
+
+/// Checks `candidate` out, detached, and runs `verify` before the target moves.
+///
+/// Reuses a `flock`-guarded pooled scratch worktree under
+/// `<common>/gitpulse/verify-scratch/` seeded with CoW-cloned `node_modules`/
+/// `target` caches and reset via `git clean -fdx -e target -e node_modules` +
+/// `git read-tree --reset -u <candidate>`, falling back automatically to a
+/// clean detached `temp_dir()` checkout when busy or when free disk is below
+/// [`LOW_DISK_FLOOR`].
+pub fn verify_in_scratch(
+    repo: &Path,
+    candidate: &str,
+    verify: &mut CandidateVerifier<'_>,
+    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+) -> Result<(), IntegrateFailure> {
+    verify_in_scratch_with_free_space(repo, candidate, Some(verify), gate, free_bytes).map(|_| ())
+}
+
+/// Why a scratch checkout used a cold detached `temp_dir()` instead of the
+/// pooled, cache-seeded worktree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScratchFallback {
+    /// Another process or lane holds `pool.lock`.
+    PoolBusy,
+    /// Free disk is below [`LOW_DISK_FLOOR`].
+    LowDisk,
+    /// The pool directory or the common git dir could not be used.
+    PoolUnavailable,
+    /// The pooled worktree could not be reset or added.
+    PoolSetupFailed,
+}
+
+impl ScratchFallback {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::PoolBusy => "pool busy",
+            Self::LowDisk => "low disk",
+            Self::PoolUnavailable => "pool unavailable",
+            Self::PoolSetupFailed => "pool setup failed",
+        }
+    }
+
+    pub fn note(self) -> String {
+        format!(
+            "cold scratch fallback: {} (a detached temp_dir checkout was used instead of the pooled scratch worktree, so its target/node_modules caches were not reused)",
+            self.reason()
+        )
+    }
+}
+
+/// What a scratch checkout did, beyond its verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScratchReport {
+    /// `Some` when the pooled worktree was not used.
+    pub fallback: Option<ScratchFallback>,
+    /// `true` only when a verifier ran against the checkout and passed.
+    /// A checkout with no verifier is not a verdict.
+    pub verified: bool,
+}
+
+/// Checks `candidate` out in scratch and, when `verify` is `Some`, runs it.
+///
+/// With `verify: None` the candidate is only checked out: nothing ran, so
+/// the candidate is not recorded as verified and `ScratchReport::verified` is
+/// `false`. Every fallback to a cold `temp_dir()` checkout is logged and
+/// returned in the report.
+pub fn verify_in_scratch_with_free_space(
+    repo: &Path,
+    candidate: &str,
+    verify: Option<&mut CandidateVerifier<'_>>,
+    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    free_space: FreeSpace,
+) -> Result<ScratchReport, IntegrateFailure> {
+    let Ok(common) = resolve_git_common_dir(repo) else {
+        log::warn!("Cold scratch fallback (pool unavailable): the git common dir of {} could not be resolved", repo.display());
+        return verify_in_detached_temp_dir(
+            repo,
+            candidate,
+            verify,
+            gate,
+            ScratchFallback::PoolUnavailable,
+        );
+    };
+    let pool_root = common.join("gitpulse").join("verify-scratch");
+    if let Err(err) = crate::fs_entry::ensure_private_dir(&pool_root) {
+        log::warn!(
+            "Cold scratch fallback (pool unavailable): pooled verify scratch dir {} unavailable ({err}); using temp_dir",
+            pool_root.display()
+        );
+        return verify_in_detached_temp_dir(
+            repo,
+            candidate,
+            verify,
+            gate,
+            ScratchFallback::PoolUnavailable,
+        );
+    }
+
+    if let Reading::Value(free) = crate::engine::cow_clone::read_free(free_space, &pool_root) {
+        if free < LOW_DISK_FLOOR {
+            log::warn!(
+                "Cold scratch fallback (low disk): free disk ({free} B) is below LOW_DISK_FLOOR ({LOW_DISK_FLOOR} B); using detached temp_dir for verify_in_scratch"
+            );
+            return verify_in_detached_temp_dir(
+                repo,
+                candidate,
+                verify,
+                gate,
+                ScratchFallback::LowDisk,
+            );
+        }
+    }
+
+    let lock_path = pool_root.join("pool.lock");
+    let Some(_pool_guard) = try_acquire_pool_lock(&lock_path) else {
+        log::warn!(
+            "Cold scratch fallback (pool busy): {} is held; using detached temp_dir for verify_in_scratch",
+            lock_path.display()
+        );
+        return verify_in_detached_temp_dir(
+            repo,
+            candidate,
+            verify,
+            gate,
+            ScratchFallback::PoolBusy,
+        );
+    };
+
+    // The common dir comes from the repository's trust identity, spelled
+    // `\\?\C:\...` on Windows, and `git worktree add` refuses that spelling
+    // ("could not create leading directories ... Invalid argument"): the pool
+    // was never set up there and every verify fell back cold. Off Windows the
+    // path is unchanged.
+    let pooled = pool_root.join("worktree");
+    let checkout_dir = match pooled.to_str() {
+        Some(text) => PathBuf::from(plain_path_text(text)),
+        None => pooled,
+    };
+    match prepare_pooled_worktree(repo, &common, &checkout_dir, candidate, gate, free_space) {
+        Ok(true) => {}
+        Ok(false) => {
+            drop(_pool_guard);
+            log::warn!("Cold scratch fallback (pool setup failed): using detached temp_dir for verify_in_scratch");
+            return verify_in_detached_temp_dir(
+                repo,
+                candidate,
+                verify,
+                gate,
+                ScratchFallback::PoolSetupFailed,
+            );
+        }
+        Err(failure) => return Err(failure),
+    }
+
+    let Some(verify) = verify else {
+        return Ok(ScratchReport {
+            fallback: None,
+            verified: false,
+        });
+    };
+    match verify(&checkout_dir, candidate) {
+        Ok(()) => {
+            record_verified_candidate(repo, candidate);
+            Ok(ScratchReport {
+                fallback: None,
+                verified: true,
+            })
+        }
+        Err(why) => Err(IntegrateFailure::CandidateFailed {
+            message: format!(
+                "The candidate {candidate} for merging into the target failed verification ({why}). \
+                 Nothing was merged."
+            ),
+            candidate: candidate.to_string(),
+        }),
+    }
+}
+
+struct PoolLockGuard {
+    file: std::fs::File,
+}
+
+impl Drop for PoolLockGuard {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+fn try_acquire_pool_lock(lock_path: &Path) -> Option<PoolLockGuard> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(lock_path).ok()?;
+    match file.try_lock() {
+        Ok(()) => Some(PoolLockGuard { file }),
+        Err(_) => None,
+    }
+}
+
+fn is_pooled_worktree_valid(common: &Path, checkout_dir: &Path) -> bool {
+    if !checkout_dir.is_dir() || !checkout_dir.join(".git").exists() {
+        return false;
+    }
+    let Ok(wt_common) = resolve_git_common_dir(checkout_dir) else {
+        return false;
+    };
+    let Ok(canon_wt) = wt_common.canonicalize() else {
+        return false;
+    };
+    let Ok(canon_common) = common.canonicalize() else {
+        return false;
+    };
+    if canon_wt != canon_common {
+        return false;
+    }
+    let Ok(git_dir) = resolve_git_dir(checkout_dir) else {
+        return false;
+    };
+    !git_dir.join("index.lock").exists()
+}
+
+/// Returns `Ok(true)` if the pooled worktree is ready at `candidate`, `Ok(false)`
+/// if pooled setup failed non-fatally and the caller should fall back to
+/// `temp_dir()`, or `Err` on a `gate` refusal.
+fn prepare_pooled_worktree(
+    repo: &Path,
+    common: &Path,
+    checkout_dir: &Path,
+    candidate: &str,
+    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    free_space: FreeSpace,
+) -> Result<bool, IntegrateFailure> {
+    let mut ready = false;
+    if is_pooled_worktree_valid(common, checkout_dir) {
+        ready = reset_pooled_worktree(checkout_dir, candidate, gate)?;
+    }
+    if !ready {
+        if checkout_dir.exists() {
+            let _ = std::fs::remove_dir_all(checkout_dir);
+        }
+        let _ = git_text(repo, &["worktree", "prune"]);
+        let Some(path_str) = checkout_dir.to_str() else {
+            return Ok(false);
+        };
+        let add = ["worktree", "add", "--detach", path_str, candidate];
+        gate(&add).map_err(refused)?;
+        if let Err(err) = git_text(repo, &add) {
+            log::warn!(
+                "Pooled verify worktree add failed at {} ({}); falling back to temp_dir",
+                checkout_dir.display(),
+                err.message()
+            );
+            let _ = std::fs::remove_dir_all(checkout_dir);
+            let _ = git_text(repo, &["worktree", "prune"]);
+            return Ok(false);
+        }
+    }
+
+    let selection = CacheSelection {
+        free_space,
+        ..CacheSelection::default()
+    };
+    match clone_ignored_caches(repo, checkout_dir, &selection) {
+        Ok(report) => {
+            if let Some(err) = report.error() {
+                log::warn!("Pooled verify cache seed partial warning: {err}");
+            }
+        }
+        Err(err) => {
+            log::warn!(
+                "Pooled verify cache seed skipped ({}); continuing without pre-seeded caches",
+                err.message()
+            );
+        }
+    }
+    Ok(true)
+}
+
+fn reset_pooled_worktree(
+    checkout_dir: &Path,
+    candidate: &str,
+    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+) -> Result<bool, IntegrateFailure> {
+    let clean = ["clean", "-fdx", "-e", "target", "-e", "node_modules"];
+    gate(&clean).map_err(refused)?;
+    if let Err(err) = git_text(checkout_dir, &clean) {
+        log::warn!(
+            "Pooled verify clean failed ({}); recreating pooled worktree",
+            err.message()
+        );
+        return Ok(false);
+    }
+
+    let read_tree = ["read-tree", "--reset", "-u", candidate];
+    gate(&read_tree).map_err(refused)?;
+    if let Err(err) = git_text(checkout_dir, &read_tree) {
+        log::warn!(
+            "Pooled verify read-tree failed ({}); recreating pooled worktree",
+            err.message()
+        );
+        return Ok(false);
+    }
+
+    let update_head = ["update-ref", "--no-deref", "HEAD", candidate];
+    gate(&update_head).map_err(refused)?;
+    if let Err(err) = git_text(checkout_dir, &update_head) {
+        log::warn!(
+            "Pooled verify HEAD update failed ({}); recreating pooled worktree",
+            err.message()
+        );
+        return Ok(false);
+    }
+
+    Ok(true)
+}
+
+fn verify_in_detached_temp_dir(
+    repo: &Path,
+    candidate: &str,
+    verify: Option<&mut CandidateVerifier<'_>>,
+    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    fallback: ScratchFallback,
+) -> Result<ScratchReport, IntegrateFailure> {
+    let scratch = std::env::temp_dir().join(format!(
+        "gitpulse-candidate-{}-{}",
+        std::process::id(),
+        SCRATCH_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    if scratch.exists() {
+        return Err(refused_text(format!(
+            "The scratch checkout {} already exists, so {} was not checked. Nothing was merged.",
+            scratch.display(),
+            candidate
+        )));
+    }
+    let path = scratch.to_str().ok_or_else(|| {
+        refused_text(
+            "The scratch checkout path is not UTF-8, so the candidate was not checked. Nothing was merged.",
+        )
+    })?;
+    let add = ["worktree", "add", "--detach", path, candidate];
+    gate(&add).map_err(refused)?;
+    git_text(repo, &add).map_err(refused)?;
+
+    let ran = verify.is_some();
+    let verdict = match verify {
+        Some(verify) => verify(Path::new(path), candidate),
+        None => Ok(()),
+    };
+
+    let remove = ["worktree", "remove", "--force", path];
+    let removed = gate(&remove).and_then(|()| git_text(repo, &remove));
+    let leftover = match &removed {
+        Err(error) => format!(
+            " The scratch worktree at {path} could not be removed: {}.",
+            error.message()
+        ),
+        Ok(_) => String::new(),
+    };
+    match verdict {
+        Err(why) => Err(IntegrateFailure::CandidateFailed {
+            message: format!(
+                "The candidate {candidate} for merging into the target failed verification ({why}). \
+                 Nothing was merged.{leftover}"
+            ),
+            candidate: candidate.to_string(),
+        }),
+        Ok(()) => match removed {
+            Ok(_) => {
+                if ran {
+                    record_verified_candidate(repo, candidate);
+                }
+                Ok(ScratchReport {
+                    fallback: Some(fallback),
+                    verified: ran,
+                })
+            }
+            Err(_) => Err(refused_text(format!(
+                "The candidate {candidate} was verified, but its scratch worktree could not be removed.{leftover} Nothing was merged."
+            ))),
+        },
+    }
+}
+
+fn conflict_message(branch: &str, target: &str, paths: &[String], total: usize) -> String {
+    let shown: Vec<&str> = paths.iter().take(5).map(String::as_str).collect();
+    let more = if total > shown.len() {
+        format!(" and {} more", total - shown.len())
+    } else {
+        String::new()
+    };
+    format!(
+        "Merging {branch} into {target} conflicted in {total} file(s): {}{more}. \
+         Nothing was merged and no worktree was changed.",
+        shown.join(", ")
+    )
+}
+
+/// The hook events `git commit` and `git merge` run for the commit this
+/// integration records, any of which can abort it, and `commit-tree` runs none.
+const COMMIT_HOOKS: [&str; 4] = [
+    "pre-commit",
+    "pre-merge-commit",
+    "prepare-commit-msg",
+    "commit-msg",
+];
+
+/// The commit hooks that are active for `repo`, as git 2.54 would run them.
+/// [`active_commit_hooks_with`] with this git's own `hook list` support.
+pub fn active_commit_hooks(
+    repo: &Path,
+    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+) -> Result<Vec<String>, CommandError> {
+    active_commit_hooks_with(repo, git_supports(HOOK_LIST), gate)
+}
+
+/// The names in [`COMMIT_HOOKS`] that are active for `repo`. Two sources, both
+/// fail closed:
+/// - the hooks directory git would use (`core.hooksPath` respected): a regular
+///   file with an executable bit. A directory that cannot be read is an error,
+///   not "none";
+/// - `git hook list <event>` when `hook_list` is set (git 2.54+), which also
+///   reports hooks defined in configuration with no file anywhere. Exit 0 lists
+///   hooks, exit 1 with "no hooks found" is none, and anything else (a failed
+///   run, another exit code) counts as hooks present.
+///
+/// Below 2.54 there are no config hooks, so the directory is the whole answer.
+pub fn active_commit_hooks_with(
+    repo: &Path,
+    hook_list: bool,
+    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+) -> Result<Vec<String>, CommandError> {
+    let spelled = git_text(repo, &["rev-parse", "--git-path", "hooks"])?;
+    let dir = repo.join(spelled.trim());
+    let mut active: Vec<String> = Vec::new();
+    for name in COMMIT_HOOKS {
+        match std::fs::metadata(dir.join(name)) {
+            Ok(meta) if meta.is_file() && is_executable(&meta) => active.push(name.to_string()),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(CommandError::plain(format!(
+                    "The hook {name} in {} could not be checked ({error}), so nothing was merged.",
+                    dir.display()
+                )))
+            }
+        }
+        if hook_list {
+            if let Some(found) = listed_hook(repo, name, gate)? {
+                if !active.iter().any(|seen| seen.starts_with(name)) {
+                    active.push(found);
+                }
+            }
+        }
+    }
+    Ok(active)
+}
+
+/// `git hook list <event>` in `repo`: the event (with the reason, when git
+/// could not say) if anything may run for it, `None` when git says there is
+/// nothing.
+fn listed_hook(
+    repo: &Path,
+    event: &str,
+    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+) -> Result<Option<String>, CommandError> {
+    let args = ["hook", "list", event];
+    gate(&args)?;
+    let run = match git_captured(repo, &args) {
+        Ok(run) => run,
+        Err(error) => {
+            return Ok(Some(format!(
+                "{event} (git hook list could not run: {})",
+                error.message()
+            )))
+        }
+    };
+    Ok(classify_hook_list(
+        event,
+        run.status_code,
+        &String::from_utf8_lossy(&run.stderr),
+    ))
+}
+
+/// What `git hook list <event>` said: exit 0 lists hooks, exit 1 with "no hooks
+/// found" is none, anything else is hooks that may run (fail closed).
+pub fn classify_hook_list(event: &str, status: i32, stderr: &str) -> Option<String> {
+    match status {
+        0 => Some(event.to_string()),
+        1 if stderr.contains("no hooks found") => None,
+        code => Some(format!(
+            "{event} (git hook list exited {code}: {})",
+            stderr.trim()
+        )),
+    }
+}
+
+#[cfg(unix)]
+fn is_executable(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn is_executable(_: &std::fs::Metadata) -> bool {
+    true
+}
+
+/// What the panel says when it merged in the checkout because the object
+/// database would have skipped these hooks.
+pub fn hooks_fallback_note(hooks: &[String]) -> String {
+    format!(
+        "This repository has active {} hook(s), which an object-database commit would skip, \
+         so this lane was merged in the checkout.",
+        hooks.join(", ")
+    )
+}
+
+/// What the wave says when it will not skip those hooks. Nothing was merged.
+pub fn hooks_refusal_message(hooks: &[String]) -> String {
+    format!(
+        "This repository has active {} hook(s), which the object-database commit would skip. \
+         The wave will not land a commit behind them. Nothing was merged.",
+        hooks.join(", ")
+    )
+}
+
+fn no_checkout_note(target: &str) -> String {
+    format!(
+        "{CHECKOUT_NOT_ADVANCED}: no checkout has {target} checked out, so no files were changed."
+    )
+}
+
+struct IncomingEntry {
+    old_mode: String,
+    new_mode: String,
+    path: String,
+}
+
+fn held(reason: HeldReason, target: &str, shown: &str, why: &str) -> IntegrateFailure {
+    IntegrateFailure::Held {
+        reason,
+        message: format!(
+            "{target} is checked out in {shown}, which {why}. Moving {target} would change \
+             that checkout underneath whoever is using it, so nothing was merged and nothing \
+             was moved."
+        ),
+        path: Some(shown.to_string()),
+    }
+}
+
+fn incoming_changes(
+    repo: &Path,
+    old_tree: &str,
+    new_tree: &str,
+) -> Result<(Vec<IncomingEntry>, bool), IntegrateFailure> {
+    let run = git_captured(
+        repo,
+        &[
+            "diff-tree",
+            "-r",
+            "--no-renames",
+            "--raw",
+            "-z",
+            old_tree,
+            new_tree,
+        ],
+    )
+    .map_err(refused)?
+    .require_complete("git diff-tree")
+    .map_err(refused)?;
+    if run.status_code != 0 {
+        return Err(refused_text(format!(
+            "Could not inspect incoming tree diff ({} -> {}, git exit {}): {}. Nothing was merged.",
+            old_tree,
+            new_tree,
+            run.status_code,
+            String::from_utf8_lossy(&run.stderr).trim()
+        )));
+    }
+    parse_diff_tree_raw_z(&run.stdout)
+}
+
+fn parse_diff_tree_raw_z(bytes: &[u8]) -> Result<(Vec<IncomingEntry>, bool), IntegrateFailure> {
+    if bytes.is_empty() {
+        return Ok((Vec::new(), false));
+    }
+    let mut entries = Vec::new();
+    let mut touches_gitlink = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let Some(meta_rel_end) = bytes[i..].iter().position(|&b| b == 0) else {
+            return Err(refused_text(
+                "git diff-tree returned a truncated raw entry; refusing to advance checkouts.",
+            ));
+        };
+        let meta = std::str::from_utf8(&bytes[i..i + meta_rel_end]).map_err(|_| {
+            refused_text("git diff-tree returned non-UTF-8 metadata; refusing to advance.")
+        })?;
+        i += meta_rel_end + 1;
+
+        let Some(rest) = meta.strip_prefix(':') else {
+            return Err(refused_text(format!(
+                "Unexpected git diff-tree raw header '{meta}'; refusing to advance."
+            )));
+        };
+        let parts: Vec<&str> = rest.split_ascii_whitespace().collect();
+        if parts.len() != 5 {
+            return Err(refused_text(format!(
+                "Unexpected git diff-tree raw fields in '{meta}'; refusing to advance."
+            )));
+        }
+        let (old_mode, new_mode, status) = (parts[0], parts[1], parts[4]);
+        if !matches!(status, "A" | "M" | "D" | "T") {
+            return Err(refused_text(format!(
+                "Unexpected git diff-tree status '{status}'; refusing to advance."
+            )));
+        }
+
+        let Some(path_rel_end) = bytes[i..].iter().position(|&b| b == 0) else {
+            return Err(refused_text(
+                "git diff-tree returned a truncated path entry; refusing to advance.",
+            ));
+        };
+        let path = std::str::from_utf8(&bytes[i..i + path_rel_end]).map_err(|_| {
+            refused_text(
+                "Incoming change has a non-UTF-8 path; refusing to advance dirty checkouts.",
+            )
+        })?;
+        i += path_rel_end + 1;
+
+        if path.is_empty()
+            || path.starts_with('/')
+            || path.ends_with('/')
+            || path
+                .split('/')
+                .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        {
+            return Err(refused_text(format!(
+                "Incoming change path '{path}' is unsafe; refusing to advance."
+            )));
+        }
+        if old_mode == "160000" || new_mode == "160000" {
+            touches_gitlink = true;
+        }
+        entries.push(IncomingEntry {
+            old_mode: old_mode.to_string(),
+            new_mode: new_mode.to_string(),
+            path: path.to_string(),
+        });
+    }
+    Ok((entries, touches_gitlink))
+}
+
+fn holder_ignores_case(holder: &Path) -> Result<bool, IntegrateFailure> {
+    let platform_ci = cfg!(any(target_os = "macos", target_os = "windows"));
+    let shown = holder.display().to_string();
+    let run =
+        git_captured(holder, &["config", "--bool", "--get", "core.ignorecase"]).map_err(|e| {
+            held(
+                HeldReason::CheckoutUnreadable,
+                "target",
+                &shown,
+                &format!("could not read core.ignorecase ({})", e.message()),
+            )
+        })?;
+    match run.status_code {
+        0 => Ok(platform_ci
+            || String::from_utf8_lossy(&run.stdout)
+                .trim()
+                .eq_ignore_ascii_case("true")),
+        1 => Ok(platform_ci),
+        code => Err(held(
+            HeldReason::CheckoutUnreadable,
+            "target",
+            &shown,
+            &format!(
+                "could not read core.ignorecase (git exit {code}: {})",
+                String::from_utf8_lossy(&run.stderr).trim()
+            ),
+        )),
+    }
+}
+
+fn normalize_rel_path(raw: &str, ignore_case: bool) -> Option<String> {
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return None;
+    }
+    if ignore_case {
+        Some(trimmed.to_ascii_lowercase())
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn paths_overlap(a: &str, b: &str) -> bool {
+    a == b
+        || (a.len() > b.len() && a.as_bytes()[b.len()] == b'/' && a.starts_with(b))
+        || (b.len() > a.len() && b.as_bytes()[a.len()] == b'/' && b.starts_with(a))
+}
+
+fn mode_file_type(mode: &str) -> &str {
+    mode.get(..3).unwrap_or(mode)
+}
+
+fn has_symlink_ancestor(root: &Path, rel_path: &str) -> Result<bool, std::io::Error> {
+    let mut parts = rel_path.split('/').peekable();
+    let mut cur = root.to_path_buf();
+    while let Some(part) = parts.next() {
+        if parts.peek().is_none() {
+            break;
+        }
+        cur.push(part);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => return Ok(true),
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(false)
+}
+
+/// Validates every checkout holding `target` against the 5 disjoint-dirty guards.
+/// Clean holders and strictly disjoint dirty holders pass; anything unsafe or
+/// unreadable fails closed before `refs/heads/<target>` moves.
+fn refuse_unsafe_holders(
+    repo: &Path,
+    target: &str,
+    old_tree: &str,
+    new_tree: &str,
+    checkout: &CheckoutTouch,
+) -> Result<(), IntegrateFailure> {
+    if checkout.holders.is_empty() {
+        return Ok(());
+    }
+    for holder in &checkout.holders {
+        let shown = holder.path.display().to_string();
+        match &holder.problem {
+            None | Some(HolderProblem::Dirty) => {}
+            Some(HolderProblem::IndexLocked) => {
+                return Err(held(
+                    HeldReason::CheckoutLocked,
+                    target,
+                    &shown,
+                    "has its index.lock held",
+                ));
+            }
+            Some(HolderProblem::Unreadable(why)) => {
+                return Err(held(
+                    HeldReason::CheckoutUnreadable,
+                    target,
+                    &shown,
+                    &format!("could not be checked ({why})"),
+                ));
+            }
+        }
+    }
+
+    let (incoming, touches_gitlink) = incoming_changes(repo, old_tree, new_tree)?;
+
+    for holder in &checkout.holders {
+        let shown = holder.path.display().to_string();
+
+        // Guard 2: index.lock, parked operation, and unmerged entries on EVERY holder.
+        let git_dir = resolve_git_dir(&holder.path).map_err(|e| {
+            held(
+                HeldReason::CheckoutUnreadable,
+                target,
+                &shown,
+                &format!("could not be checked ({})", e.message()),
+            )
+        })?;
+        match std::fs::symlink_metadata(git_dir.join("index.lock")) {
+            Ok(_) => {
+                return Err(held(
+                    HeldReason::CheckoutLocked,
+                    target,
+                    &shown,
+                    "has its index.lock held",
+                ));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(held(
+                    HeldReason::CheckoutUnreadable,
+                    target,
+                    &shown,
+                    &format!("could not check index.lock ({err})"),
+                ));
+            }
+        }
+        match crate::engine::repo_op::detect_kind(&holder.path) {
+            Ok(None) => {}
+            Ok(Some(kind)) => {
+                return Err(held(
+                    HeldReason::CheckoutDirty,
+                    target,
+                    &shown,
+                    &format!("has a {} in progress", kind.label()),
+                ));
+            }
+            Err(err) => {
+                return Err(held(
+                    HeldReason::CheckoutUnreadable,
+                    target,
+                    &shown,
+                    &format!("could not check for a parked operation ({})", err.message()),
+                ));
+            }
+        }
+        match crate::engine::repo_op::conflicted_paths(&holder.path) {
+            Ok((_, 0)) => {}
+            Ok((_, total)) => {
+                return Err(held(
+                    HeldReason::CheckoutDirty,
+                    target,
+                    &shown,
+                    &format!("has {total} unmerged file(s)"),
+                ));
+            }
+            Err(err) => {
+                return Err(held(
+                    HeldReason::CheckoutUnreadable,
+                    target,
+                    &shown,
+                    &format!("could not check unmerged files ({})", err.message()),
+                ));
+            }
+        }
+
+        // Guard 3: untruncated dirty path scan on each holder.
+        let holder_str = holder.path.to_str().ok_or_else(|| {
+            held(
+                HeldReason::CheckoutUnreadable,
+                target,
+                &shown,
+                "could not be checked (its path is not UTF-8)",
+            )
+        })?;
+        let (dirty_paths, truncated) = match crate::engine::worktree::user_changed_paths(holder_str)
+        {
+            Ok(res) => res,
+            Err(err) if err.message().contains("exceeded scan cap") => {
+                return Err(held(
+                    HeldReason::CheckoutDirty,
+                    target,
+                    &shown,
+                    "has too many uncommitted files to verify disjointness",
+                ));
+            }
+            Err(err) => {
+                return Err(held(
+                    HeldReason::CheckoutUnreadable,
+                    target,
+                    &shown,
+                    &format!("could not be checked ({})", err.message()),
+                ));
+            }
+        };
+        if truncated {
+            return Err(held(
+                HeldReason::CheckoutDirty,
+                target,
+                &shown,
+                "has too many uncommitted files to verify disjointness (scan truncated)",
+            ));
+        }
+
+        // Guards 1 & 4: when the holder has uncommitted files, enforce submodule
+        // refusal and path/prefix-ancestry disjointness (case-folded when needed).
+        if !dirty_paths.is_empty() {
+            if touches_gitlink {
+                return Err(held(
+                    HeldReason::CheckoutDirty,
+                    target,
+                    &shown,
+                    "has uncommitted files and the merge updates a submodule (160000)",
+                ));
+            }
+            let ignore_case = holder_ignores_case(&holder.path)?;
+            if ignore_case
+                && (dirty_paths.iter().any(|p| !p.is_ascii())
+                    || incoming.iter().any(|e| !e.path.is_ascii()))
+            {
+                return Err(held(
+                    HeldReason::CheckoutDirty,
+                    target,
+                    &shown,
+                    "has uncommitted files with non-ASCII paths on a case-insensitive filesystem",
+                ));
+            }
+            let mut norm_incoming = Vec::with_capacity(incoming.len());
+            for entry in &incoming {
+                let Some(norm) = normalize_rel_path(&entry.path, ignore_case) else {
+                    return Err(held(
+                        HeldReason::CheckoutDirty,
+                        target,
+                        &shown,
+                        "has uncommitted files and an incoming path cannot be normalized",
+                    ));
+                };
+                norm_incoming.push(norm);
+            }
+            for raw_dirty in &dirty_paths {
+                let Some(norm_dirty) = normalize_rel_path(raw_dirty, ignore_case) else {
+                    return Err(held(
+                        HeldReason::CheckoutDirty,
+                        target,
+                        &shown,
+                        "has uncommitted files with an unsafe path",
+                    ));
+                };
+                if let Some(clash) = norm_incoming
+                    .iter()
+                    .find(|inc| paths_overlap(inc, &norm_dirty))
+                {
+                    return Err(held(
+                        HeldReason::CheckoutDirty,
+                        target,
+                        &shown,
+                        &format!(
+                            "has uncommitted files overlapping incoming change '{clash}' ({raw_dirty})"
+                        ),
+                    ));
+                }
+            }
+        }
+
+        // Guard 5: incoming added or mode-type-changed paths must not exist on disk
+        // (catches APFS case collisions with staged files and gitignored files).
+        for entry in &incoming {
+            let is_added = entry.old_mode == "000000";
+            let is_type_change = !is_added
+                && entry.new_mode != "000000"
+                && mode_file_type(&entry.old_mode) != mode_file_type(&entry.new_mode);
+            if !is_added && !(is_type_change && !dirty_paths.is_empty()) {
+                continue;
+            }
+            match has_symlink_ancestor(&holder.path, &entry.path) {
+                Ok(false) => {}
+                Ok(true) => {
+                    return Err(held(
+                        HeldReason::CheckoutDirty,
+                        target,
+                        &shown,
+                        &format!(
+                            "has a symlinked parent directory for incoming path '{}'",
+                            entry.path
+                        ),
+                    ));
+                }
+                Err(err) => {
+                    return Err(held(
+                        HeldReason::CheckoutDirty,
+                        target,
+                        &shown,
+                        &format!("could not inspect parent path for '{}' ({err})", entry.path),
+                    ));
+                }
+            }
+            match std::fs::symlink_metadata(holder.path.join(&entry.path)) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(_) => {
+                    return Err(held(
+                        HeldReason::CheckoutDirty,
+                        target,
+                        &shown,
+                        &format!(
+                            "already has '{}' on disk (uncommitted, staged, or gitignored)",
+                            entry.path
+                        ),
+                    ));
+                }
+                Err(err) => {
+                    return Err(held(
+                        HeldReason::CheckoutDirty,
+                        target,
+                        &shown,
+                        &format!(
+                            "could not verify path '{}' is absent on disk ({err})",
+                            entry.path
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Brings one checkout's index and files from `from_tree` to `to_tree`. The
+/// index is refreshed first, so a file whose bytes are unchanged but whose
+/// mtime moved (an editor save) is not mistaken for a local edit.
+fn advance_checkout(
+    path: &Path,
+    from_tree: &str,
+    to_tree: &str,
+    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+) -> Result<(), CommandError> {
+    let refresh = ["update-index", "-q", "--refresh"];
+    gate(&refresh)?;
+    git_text(path, &refresh)?;
+    let read = ["read-tree", "-m", "-u", from_tree, to_tree];
+    gate(&read)?;
+    git_text(path, &read).map(|_| ())
+}
+
+/// SHA-256 of the raw staged index diff against `old_tree` (`git diff-index --cached --raw -z <old_tree>`).
+/// Preserves pre-existing staged edits across disjoint-dirty advance and rollback.
+fn cached_index_digest(path: &Path, old_tree: &str) -> Result<[u8; 32], CommandError> {
+    let run = git_captured(path, &["diff-index", "--cached", "--raw", "-z", old_tree])?
+        .require_complete("git diff-index")?;
+    if run.status_code != 0 {
+        return Err(CommandError::plain(format!(
+            "git diff-index --cached --raw -z {old_tree} exited {}: {}",
+            run.status_code,
+            String::from_utf8_lossy(&run.stderr).trim()
+        )));
+    }
+    Ok(Sha256::digest(&run.stdout).into())
+}
+
+/// Puts back what a failed [`advance_checkout`] left half done: the
+/// checkouts already advanced move back via reverse `read-tree -m -u` (never
+/// `--reset`), then the ref returns to `target_sha` (a compare-and-swap from
+/// `candidate`, so a ref somebody else has since moved is left alone), and
+/// `failed` (plus any rolled-back holder) is verified against its
+/// `pre_cached_digest` against `old_tree`.
+#[allow(clippy::too_many_arguments)]
+fn restore_after_failed_advance(
+    repo: &Path,
+    target: &str,
+    target_sha: &str,
+    candidate: &str,
+    failed: &CheckoutHolder,
+    failed_pre_digest: [u8; 32],
+    advanced: &[(&CheckoutHolder, [u8; 32])],
+    trees: (&str, &str),
+    why: &CommandError,
+    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+) -> String {
+    let (old_tree, new_tree) = trees;
+    let mut unresolved: Vec<String> = Vec::new();
+    for (holder, pre_digest) in advanced.iter().rev() {
+        match advance_checkout(&holder.path, new_tree, old_tree, gate) {
+            Err(error) => {
+                unresolved.push(format!(
+                    "{} could not be moved back ({})",
+                    holder.path.display(),
+                    error.message()
+                ));
+            }
+            Ok(()) => match cached_index_digest(&holder.path, old_tree) {
+                Ok(digest) if digest == *pre_digest => {}
+                Ok(_) => unresolved.push(format!(
+                    "the staged index of {} changed during rollback",
+                    holder.path.display()
+                )),
+                Err(error) => unresolved.push(format!(
+                    "the staged index of {} could not be verified ({})",
+                    holder.path.display(),
+                    error.message()
+                )),
+            },
+        }
+    }
+    let refname = format!("refs/heads/{target}");
+    let back = ["update-ref", refname.as_str(), target_sha, candidate];
+    if let Err(error) = gate(&back).and_then(|()| git_text(repo, &back)) {
+        unresolved.push(format!(
+            "{refname} could not be put back at {target_sha} ({})",
+            error.message()
+        ));
+    }
+    match cached_index_digest(&failed.path, old_tree) {
+        Ok(digest) if digest == failed_pre_digest => {}
+        Ok(_) => unresolved.push(format!(
+            "the staged index of {} no longer matches its pre-merge state",
+            failed.path.display()
+        )),
+        Err(error) => unresolved.push(format!(
+            "the staged index of {} could not be verified ({})",
+            failed.path.display(),
+            error.message()
+        )),
+    }
+    let shown = failed.path.display();
+    if unresolved.is_empty() {
+        format!(
+            "The checkout {shown} could not be updated to the new {target} ({}), so {target} was \
+             put back at {target_sha} and nothing was merged.",
+            why.message()
+        )
+    } else {
+        format!(
+            "The checkout {shown} could not be updated to the new {target} ({}), and the \
+             restore was incomplete: {}. Run `git status` in each checkout named here before \
+             doing anything else; the lane was kept.",
+            why.message(),
+            unresolved.join("; ")
+        )
+    }
+}
+
+/// Lists every checkout holding `target` (main or linked worktree) with its
+/// cleanliness status, for callers inside `engine` (e.g. `land_queue`).
+pub fn checkout_holders_for_target(
+    repo: &Path,
+    target: &str,
+) -> Result<CheckoutTouch, IntegrateFailure> {
+    let entries = crate::engine::worktree::read_worktree_entries(repo).map_err(|e| {
+        refused_text(format!(
+            "The worktrees that have {target} checked out could not be listed ({}), so nothing was merged.",
+            e.message()
+        ))
+    })?;
+    let mut holders = Vec::new();
+    for entry in entries
+        .iter()
+        .filter(|entry| entry.branch.as_deref() == Some(target))
+    {
+        let path = PathBuf::from(&entry.path);
+        let problem = if entry.is_prunable || !path.is_dir() {
+            Some(HolderProblem::Unreadable(
+                "its directory is missing; `git worktree prune` removes the stale entry".into(),
+            ))
+        } else {
+            match resolve_git_dir(&path) {
+                Ok(git_dir) => {
+                    if std::fs::symlink_metadata(git_dir.join("index.lock")).is_ok() {
+                        Some(HolderProblem::IndexLocked)
+                    } else if let Some(text) = path.to_str() {
+                        match crate::engine::worktree::user_changed_paths(text) {
+                            Ok((paths, _)) if paths.is_empty() => None,
+                            Ok(_) => Some(HolderProblem::Dirty),
+                            Err(err) => Some(HolderProblem::Unreadable(err.into_message())),
+                        }
+                    } else {
+                        Some(HolderProblem::Unreadable("its path is not UTF-8".into()))
+                    }
+                }
+                Err(err) => Some(HolderProblem::Unreadable(err.into_message())),
+            }
+        };
+        holders.push(CheckoutHolder { path, problem });
+    }
+    Ok(CheckoutTouch { holders })
+}
+
+/// Moves the target ref, then every checkout that has it.
+///
+/// Before anything moves, each checkout with the target must pass the
+/// disjoint-dirty and safety guards; one that does not refuses the integration
+/// with a typed reason naming it. Nothing is detached: a live session keeps its
+/// HEAD. The ref moves by compare-and-swap, then each checkout's index and
+/// files follow with `read-tree -m -u` (not a merge: the CAS has already
+/// refused a target that moved). If one cannot follow, the others and the ref
+/// are put back and the failure says what could not be, so HEAD, index and
+/// files never silently disagree.
+///
+/// When `candidate` recently passed [`verify_in_scratch`], best-effort
+/// advances `refs/gitpulse/green/<target>` after landing without ever failing
+/// the already-landed merge on a non-fatal green-ref error.
+pub fn land(
+    repo: &Path,
+    branch: &str,
+    target: &str,
+    target_sha: &str,
+    candidate: &str,
+    checkout: &CheckoutTouch,
+    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+) -> Result<ObjectLanded, IntegrateFailure> {
+    let verified = take_verified_candidate(repo, candidate);
+    land_verified(
+        repo, branch, target, target_sha, candidate, checkout, verified, gate,
+    )
+}
+
+/// Like [`land`], with explicit `verified` flag indicating whether `candidate`
+/// passed verification and should best-effort advance `refs/gitpulse/green/<target>`.
+#[allow(clippy::too_many_arguments)]
+pub fn land_verified(
+    repo: &Path,
+    branch: &str,
+    target: &str,
+    target_sha: &str,
+    candidate: &str,
+    checkout: &CheckoutTouch,
+    verified: bool,
+    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+) -> Result<ObjectLanded, IntegrateFailure> {
+    let moving = candidate != target_sha;
+    // Read before the ref moves: nothing after the CAS may fail for want of them.
+    let trees = if moving {
+        let old_tree = tree_of(repo, target_sha)?;
+        let new_tree = tree_of(repo, candidate)?;
+        refuse_unsafe_holders(repo, target, &old_tree, &new_tree, checkout)?;
+        let mut pre_digests = Vec::with_capacity(checkout.holders.len());
+        for holder in &checkout.holders {
+            let digest = cached_index_digest(&holder.path, &old_tree).map_err(|e| {
+                held(
+                    HeldReason::CheckoutUnreadable,
+                    target,
+                    &holder.path.display().to_string(),
+                    &format!("could not snapshot staged index ({})", e.message()),
+                )
+            })?;
+            pre_digests.push(digest);
+        }
+        Some((old_tree, new_tree, pre_digests))
+    } else {
+        None
+    };
+
+    let refname = format!("refs/heads/{target}");
+    let update = [
+        "update-ref".to_string(),
+        refname,
+        candidate.to_string(),
+        target_sha.to_string(),
+    ];
+    let update_args: Vec<&str> = update.iter().map(String::as_str).collect();
+    if let Err(error) = gate(&update_args).and_then(|()| git_text(repo, &update_args)) {
+        return Err(refused_text(format!(
+            "{target} changed while {branch} was being integrated, so the update was refused and nothing was written to refs/heads/{target}: {}",
+            error.message()
+        )));
+    }
+
+    if let Some((old_tree, new_tree, pre_digests)) = &trees {
+        let mut advanced: Vec<(&CheckoutHolder, [u8; 32])> = Vec::new();
+        for (holder, &pre_digest) in checkout.holders.iter().zip(pre_digests.iter()) {
+            if let Err(why) = advance_checkout(&holder.path, old_tree, new_tree, gate) {
+                return Err(refused_text(restore_after_failed_advance(
+                    repo,
+                    target,
+                    target_sha,
+                    candidate,
+                    holder,
+                    pre_digest,
+                    &advanced,
+                    (old_tree, new_tree),
+                    &why,
+                    gate,
+                )));
+            }
+            advanced.push((holder, pre_digest));
+        }
+    }
+
+    let green_ref_note = if verified {
+        match crate::engine::provenance::advance_green_ref(repo, target, candidate) {
+            Ok(moved) => {
+                if moved {
+                    log::info!("Advanced refs/gitpulse/green/{target} to {candidate}");
+                }
+                None
+            }
+            Err(err) => {
+                let msg = format!(
+                    "advisory: refs/gitpulse/green/{target} was not updated ({})",
+                    err.message()
+                );
+                log::warn!("{msg}");
+                Some(msg)
+            }
+        }
+    } else {
+        None
+    };
+
+    let held = !checkout.holders.is_empty();
+    Ok(ObjectLanded {
+        candidate_oid: candidate.to_string(),
+        checkout_advanced: held,
+        checkout_note: if held {
+            None
+        } else {
+            Some(no_checkout_note(target))
+        },
+        green_ref_note,
+    })
+}

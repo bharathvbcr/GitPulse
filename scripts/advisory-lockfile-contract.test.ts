@@ -64,6 +64,7 @@ describe("advisory-sensitive lockfiles stay on the fixed parents", () => {
   it("keeps every Cargo.lock off heapless 0.8 and rustix below 1.1.6", () => {
     const locks: Array<[string, string]> = [
       ["src-tauri/Cargo.lock", LOCK],
+      ["crates/waylode-core/Cargo.lock", readFileSync(join(REPO, "crates", "waylode-core", "Cargo.lock"), "utf8")],
       ["crates/waylode-worktree/Cargo.lock", readFileSync(join(REPO, "crates", "waylode-worktree", "Cargo.lock"), "utf8")],
     ];
     for (const [label, text] of locks) {

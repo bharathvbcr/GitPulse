@@ -1,10 +1,7 @@
 pub mod cargo_supply;
-pub mod conventional;
 pub mod coverage;
 pub mod deps;
-pub mod filter;
-pub mod language;
-pub mod loc_counter;
+pub use waylode_core::analyzer::{conventional, filter, language, loc_counter};
 
 pub use conventional::{ConventionalCommit, ConventionalCommitParser};
 pub use coverage::{CoverageReport, CoverageScanner, FileCoverage};

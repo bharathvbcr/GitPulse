@@ -456,6 +456,7 @@ fn run_cycle(repo: &str, cycle: u64) -> CycleReport {
 }
 
 fn main() {
+    waylode_lib::core_hooks::install();
     // Agent and scheduled work: shed before the app the user is looking at is
     // deferred, on every thread this process starts. First, so no thread has
     // already been given the app's default.

@@ -1,0 +1,65 @@
+[package]
+name = "waylode-core"
+version = "0.2.0-beta.2"
+edition = "2021"
+rust-version = "1.100"
+description = "Headless Git, worktree, DevMap, and code-intelligence core library for Waylode"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "waylode_core"
+path = "src/lib.rs"
+
+[features]
+default = []
+# Exposes `test_support` helpers so downstream crates (e.g. `src-tauri` tests)
+# can reuse the core test fixtures without duplicating them.
+test-support = ["dep:tempfile"]
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+rayon = "1.12"
+regex = "1.13"
+getrandom = "0.4.3"
+log = "0.4"
+rusqlite = { version = "0.41.1", features = ["bundled"] }
+tempfile = { version = "3.27", optional = true }
+
+dc-redact = { path = "../../src-tauri/vendored/dc-redact" }
+dc-glob = { path = "../../src-tauri/vendored/dc-glob" }
+dc-regress = { path = "../../src-tauri/vendored/dc-regress" }
+dc-regress-store = { path = "../../src-tauri/vendored/dc-regress-store" }
+
+devmap-query = { path = "../../src-tauri/vendored/devmap-query", default-features = false }
+devmap-store = { path = "../../src-tauri/vendored/devmap-store", default-features = false }
+devmap-resolve = { path = "../../src-tauri/vendored/devmap-resolve", default-features = false }
+devmap-extract = { path = "../../src-tauri/vendored/devmap-extract", default-features = false }
+
+gix = { version = "0.91.0", default-features = false, features = [
+    "status",
+    "sha1",
+    "sha256",
+    "parallel",
+    "pack-cache-lru-static",
+    "pack-cache-lru-dynamic",
+] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+libc = "0.2"
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tempfile = "3.27"
+proptest = { version = "1.11", default-features = false, features = ["std"] }

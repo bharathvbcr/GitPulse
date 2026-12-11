@@ -22,7 +22,7 @@
 //! reported as unknown (`None`, with a note), never as absent or as zero.
 
 mod advice;
-pub(crate) mod index_file;
+pub(crate) use waylode_core::repo_tuning_index::index_file;
 pub use advice::*;
 
 use crate::engine::git_reader::{ConfigEntry, ConfigScope};
@@ -249,30 +249,7 @@ fn parse_git_unsigned(value: &str) -> Option<u64> {
 // Index header
 // ---------------------------------------------------------------------------
 
-/// The twelve leading bytes of `.git/index` (gitformat-index).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct IndexHeader {
-    pub version: u32,
-    pub entries: u32,
-}
-
-/// Parses the index header. Accepts versions 2, 3 and 4 (the ones git writes);
-/// a longer slice is fine, only the first twelve bytes are read. Total over
-/// arbitrary input: it returns an error, never panics.
-pub fn parse_index_header(bytes: &[u8]) -> Result<IndexHeader, String> {
-    let head = bytes
-        .get(..INDEX_HEADER_LEN)
-        .ok_or_else(|| format!("only {} bytes, an index header is 12", bytes.len()))?;
-    if &head[0..4] != b"DIRC" {
-        return Err("not a git index (bad signature)".to_string());
-    }
-    let version = u32::from_be_bytes([head[4], head[5], head[6], head[7]]);
-    if !(2..=4).contains(&version) {
-        return Err(format!("unsupported index version {version}"));
-    }
-    let entries = u32::from_be_bytes([head[8], head[9], head[10], head[11]]);
-    Ok(IndexHeader { version, entries })
-}
+pub use waylode_core::repo_tuning_index::{parse_index_header, IndexHeader};
 
 /// What one index file turned out to be.
 enum IndexFile {

@@ -22,7 +22,7 @@ name = "waylode-rustc"
 path = "src/bin/waylode-rustc.rs"
 
 [dependencies]
-waylode = { path = "../../src-tauri" }
+waylode-core = { path = "../waylode-core" }
 devmap-query = { path = "../../src-tauri/vendored/devmap-query", default-features = false }
 log = "0.4"
 serde = { version = "1.0", features = ["derive"] }
@@ -33,25 +33,5 @@ devmap-extract = { path = "../../src-tauri/vendored/devmap-extract", default-fea
 devmap-store = { path = "../../src-tauri/vendored/devmap-store", default-features = false }
 rusqlite = { version = "0.41.1", features = ["bundled"] }
 tempfile = "3.27"
-
-[patch.crates-io]
-tauri-build = { git = "https://github.com/tauri-apps/tauri", rev = "9379ff12ec0d87b969bb3e845acc5e34f19f5b31" }
-tauri-codegen = { git = "https://github.com/tauri-apps/tauri", rev = "9379ff12ec0d87b969bb3e845acc5e34f19f5b31" }
-tauri-macros = { git = "https://github.com/tauri-apps/tauri", rev = "9379ff12ec0d87b969bb3e845acc5e34f19f5b31" }
-tauri-plugin = { git = "https://github.com/tauri-apps/tauri", rev = "9379ff12ec0d87b969bb3e845acc5e34f19f5b31" }
-tauri-utils = { git = "https://github.com/tauri-apps/tauri", rev = "9379ff12ec0d87b969bb3e845acc5e34f19f5b31" }
-libappindicator-sys = { path = "../../src-tauri/framework/libappindicator-sys" }
-muda = { path = "../../src-tauri/framework/muda" }
-notify = { path = "../../src-tauri/framework/notify" }
-tao = { path = "../../src-tauri/framework/tao" }
-tauri = { path = "../../src-tauri/framework/tauri" }
-tauri-runtime = { path = "../../src-tauri/framework/tauri-runtime" }
-tauri-runtime-wry = { path = "../../src-tauri/framework/tauri-runtime-wry" }
-wry = { path = "../../src-tauri/framework/wry" }
-
-[patch."https://github.com/tauri-apps/tauri"]
-tauri = { path = "../../src-tauri/framework/tauri" }
-tauri-runtime = { path = "../../src-tauri/framework/tauri-runtime" }
-tauri-runtime-wry = { path = "../../src-tauri/framework/tauri-runtime-wry" }
 
 

@@ -38,7 +38,7 @@ pub(crate) mod notifications;
 #[path = "workbench/notifications_headless.rs"]
 pub(crate) mod notifications;
 mod organize;
-pub(crate) mod process_birth;
+pub(crate) use waylode_core::process_birth;
 mod queue_driver;
 pub(crate) mod rate_governor;
 mod receipts;

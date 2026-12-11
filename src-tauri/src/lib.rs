@@ -22,28 +22,29 @@ pub mod analyzer;
 pub mod browser;
 pub mod campaigns;
 pub mod ci_local;
-pub mod codeintel;
+pub use waylode_core::codeintel;
 #[cfg(feature = "gui")]
 pub mod commands;
+pub mod core_hooks;
 pub(crate) mod coverage_toolchain;
 pub mod daemon;
 pub mod daemon_lock;
-pub(crate) mod deadline;
+pub(crate) use waylode_core::deadline;
 #[cfg(feature = "gui")]
 pub mod desktop;
 #[cfg(not(feature = "gui"))]
 #[path = "desktop_headless.rs"]
 pub mod desktop;
 pub mod devmap;
-pub mod diff;
+pub use waylode_core::diff;
 pub mod docs;
 pub mod engine;
-pub mod env_compat;
+pub use waylode_core::env_compat;
 pub mod firebase;
-mod fs_entry;
+pub(crate) use waylode_core::fs_entry;
 pub mod github;
 pub mod grants;
-pub mod graph;
+pub use waylode_core::graph;
 pub mod harness;
 pub mod hooks;
 #[cfg(feature = "gui")]
@@ -53,17 +54,17 @@ pub mod host_platform;
 pub mod idle_trim;
 pub mod ingest;
 pub mod insights;
-pub mod ipc_error;
+pub use waylode_core::ipc_error;
 pub mod isolation;
 pub mod lappi;
 pub mod leak_scan;
 pub mod ledger;
-pub mod limits;
+pub use waylode_core::limits;
 pub mod listeners;
 #[cfg(unix)]
 pub mod local_socket;
 pub mod logging;
-pub mod lru_map;
+pub use waylode_core::lru_map;
 pub mod markdown;
 #[cfg(feature = "gui")]
 pub mod mavi;
@@ -76,8 +77,8 @@ pub mod mods;
 #[cfg(feature = "gui")]
 pub mod native_rendering;
 pub mod ndjson;
-pub mod ops;
-pub mod output;
+pub use waylode_core::ops;
+pub use waylode_core::output;
 mod pools;
 // Linux only: the group-of-one rule it exercises is applied there only, and it
 // reads /etc/passwd and /etc/group. Its oracle's own tests run on every unix.
@@ -90,8 +91,8 @@ pub(crate) mod rt;
 pub mod runner;
 pub(crate) mod secitem;
 pub mod secrets;
-pub mod singleflight;
-pub mod stack;
+pub use waylode_core::singleflight;
+pub use waylode_core::stack;
 pub mod storage;
 pub mod supervisor;
 pub mod syntax;
@@ -112,7 +113,7 @@ pub mod tool_install;
 pub mod trust_cli;
 pub mod updates;
 pub mod watcher;
-pub(crate) mod win_private;
+pub(crate) use waylode_core::win_private;
 pub mod workbench;
 pub mod workspace;
 pub mod workspace_registry;
@@ -249,6 +250,7 @@ fn prompt_blocked_profile_migration(reason: &str) -> bool {
 #[cfg(feature = "gui")]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    crate::core_hooks::install();
     // First: tauri builds its default async runtime on the first use of any
     // `async_runtime` function, after which this cannot replace it.
     let pool_notes = [pools::install_async_runtime(), pools::install_rayon_pool()];
