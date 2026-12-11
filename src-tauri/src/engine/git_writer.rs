@@ -295,6 +295,50 @@ pub enum IndexAction {
     Unstage,
 }
 
+/// Active repository commit-signing settings read from Git configuration
+/// without invoking a signing program.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitSigningConfig {
+    /// Whether `commit.gpgsign` is enabled for this repository.
+    pub gpg_sign: bool,
+    /// Active `gpg.format` (`openpgp`, `ssh`, `x509`, etc.), defaulting to `openpgp`.
+    pub format: String,
+    /// Active `user.signingkey`, or `None` when unset or blank.
+    pub signing_key: Option<String>,
+}
+
+impl Default for CommitSigningConfig {
+    fn default() -> Self {
+        Self {
+            gpg_sign: false,
+            format: "openpgp".to_string(),
+            signing_key: None,
+        }
+    }
+}
+
+/// Per-commit signing override mode for `git commit`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommitSigningMode {
+    /// Defer to the repository's configured `commit.gpgsign` setting.
+    #[default]
+    Default,
+    /// Explicitly sign this commit (`-S` or `--gpg-sign=<key>`).
+    Sign,
+    /// Explicitly skip signing this commit (`--no-gpg-sign`).
+    NoSign,
+}
+
+/// Optional per-commit signing and signoff flags passed to `git commit`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CommitOptions {
+    pub signing_mode: CommitSigningMode,
+    pub signing_key: Option<String>,
+    pub signoff: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct StashSaveOptions {
@@ -1821,6 +1865,85 @@ Unset the local override with `git config --local --unset-all user.name` and \
         Self::identity_in(&repo)
     }
 
+    /// Reads the repository's active commit-signing configuration
+    /// (`commit.gpgsign`, `gpg.format`, `user.signingkey`) via `git config --get`
+    /// without invoking any signing program. Unset keys (exit code 1) fall back
+    /// to signing off, format `"openpgp"`, and no key without failing.
+    pub fn commit_signing_config(repo_path: &str) -> Result<CommitSigningConfig, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let gpg_sign = config_get_optional(&repo, "commit.gpgsign")?
+            .as_deref()
+            .is_some_and(parse_git_bool);
+        let format = config_get_optional(&repo, "gpg.format")?
+            .map(|v| v.trim().to_ascii_lowercase())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "openpgp".to_string());
+        let signing_key = config_get_optional(&repo, "user.signingkey")?
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        Ok(CommitSigningConfig {
+            gpg_sign,
+            format,
+            signing_key,
+        })
+    }
+
+    /// Validates an optional custom signing key before placing it in
+    /// `--gpg-sign=<key>`. Blank overrides trim back to `None` (emitting `-S`),
+    /// while values starting with `-` or containing control characters are
+    /// rejected to prevent flag injection.
+    pub fn validate_signing_key(key: &str) -> Result<Option<String>, CommandError> {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        if trimmed.starts_with('-') || trimmed.chars().any(char::is_control) {
+            return Err("Signing key cannot start with '-' or contain control characters".into());
+        }
+        Ok(Some(trimmed.to_string()))
+    }
+
+    /// Builds the exact `git commit` argv, program included, shared between the
+    /// policy gate and [`Self::commit_inner`].
+    pub fn commit_argv(
+        message: &str,
+        amend: bool,
+        options: &CommitOptions,
+    ) -> Result<Vec<String>, CommandError> {
+        let validated_key = match options.signing_key.as_deref() {
+            Some(raw) => Self::validate_signing_key(raw)?,
+            None => None,
+        };
+        let mut args = vec!["git".to_string(), "commit".to_string()];
+        if amend && message.is_empty() {
+            args.push("--amend".into());
+            args.push("--no-edit".into());
+        } else {
+            args.push("-m".into());
+            args.push(message.to_string());
+            if amend {
+                args.push("--amend".into());
+            }
+        }
+        match options.signing_mode {
+            CommitSigningMode::Default => {}
+            CommitSigningMode::Sign => {
+                if let Some(key) = validated_key {
+                    args.push(format!("--gpg-sign={key}"));
+                } else {
+                    args.push("-S".into());
+                }
+            }
+            CommitSigningMode::NoSign => {
+                args.push("--no-gpg-sign".into());
+            }
+        }
+        if options.signoff {
+            args.push("-s".into());
+        }
+        Ok(args)
+    }
+
     pub fn commit(repo_path: &str, message: &str, amend: bool) -> Result<String, CommandError> {
         Self::commit_with_policy(repo_path, message, amend, SecretPolicy::Enforce)
     }
@@ -1834,32 +1957,47 @@ Unset the local override with `git config --local --unset-all user.name` and \
         amend: bool,
         secrets: SecretPolicy,
     ) -> Result<String, CommandError> {
+        Self::commit_with_options(
+            repo_path,
+            message,
+            amend,
+            secrets,
+            &CommitOptions::default(),
+        )
+    }
+
+    /// [`Self::commit_with_policy`] with per-commit signing and signoff options.
+    pub fn commit_with_options(
+        repo_path: &str,
+        message: &str,
+        amend: bool,
+        secrets: SecretPolicy,
+        options: &CommitOptions,
+    ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
         if message.trim().is_empty() && !(amend && message.is_empty()) {
             return Err("Commit message must not be empty".into());
         }
+        // Validate options up front before acquiring the mutation lock.
+        let _ = Self::commit_argv(message, amend, options)?;
         Self::require_identity(&repo)?;
         let _repo_lock = repo_mutation_lock(&repo);
         let _guard = _repo_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard_staged_secrets(&repo, &[], secrets)?;
-        Self::commit_inner(&repo, message, amend)
+        Self::commit_inner(&repo, message, amend, options)
     }
 
-    fn commit_inner(repo: &Path, message: &str, amend: bool) -> Result<String, CommandError> {
+    fn commit_inner(
+        repo: &Path,
+        message: &str,
+        amend: bool,
+        options: &CommitOptions,
+    ) -> Result<String, CommandError> {
         Self::refuse_fixture_identity(repo, amend)?;
-        let mut args = vec!["commit"];
-        if amend && message.is_empty() {
-            args.push("--amend");
-            args.push("--no-edit");
-        } else {
-            args.push("-m");
-            args.push(message);
-            if amend {
-                args.push("--amend");
-            }
-        }
+        let argv = Self::commit_argv(message, amend, options)?;
+        let args: Vec<&str> = argv.iter().skip(1).map(String::as_str).collect();
         git_text(repo, &args)
     }
 
@@ -1887,21 +2025,34 @@ Unset the local override with `git config --local --unset-all user.name` and \
         message: &str,
         secrets: SecretPolicy,
     ) -> Result<String, CommandError> {
+        Self::quick_commit_with_options(repo_path, message, secrets, &CommitOptions::default())
+    }
+
+    /// [`Self::quick_commit_with_policy`] with per-commit signing and signoff options.
+    pub fn quick_commit_with_options(
+        repo_path: &str,
+        message: &str,
+        secrets: SecretPolicy,
+        options: &CommitOptions,
+    ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
         if message.trim().is_empty() {
             return Err("Commit message must not be empty".into());
         }
+        // Validate options up front before staging anything.
+        let _ = Self::commit_argv(message, false, options)?;
         let _repo_lock = repo_mutation_lock(&repo);
         let _guard = _repo_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Self::quick_commit_inner(&repo, message, secrets)
+        Self::quick_commit_inner(&repo, message, secrets, options)
     }
 
     fn quick_commit_inner(
         repo: &Path,
         message: &str,
         secrets: SecretPolicy,
+        options: &CommitOptions,
     ) -> Result<String, CommandError> {
         Self::require_commit_identity(repo)?;
         let unmerged = git_text(repo, &["ls-files", "--unmerged"])?;
@@ -1910,7 +2061,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         }
         git_text(repo, Self::QUICK_COMMIT_ADD_ARGV)?;
         guard_staged_secrets(repo, &[], secrets)?;
-        Self::commit_inner(repo, message, false)
+        Self::commit_inner(repo, message, false, options)
     }
 
     /// Commit exactly `files`, preserving unrelated staged and unstaged work,
@@ -2775,7 +2926,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
                                 format!("Rebase step failed (squash {}): {}", step.commit_id, e)
                             })
                         })?;
-                        Self::commit_inner(&repo, "", true)?;
+                        Self::commit_inner(&repo, "", true, &CommitOptions::default())?;
                     }
                     RebaseActionKind::Fixup => {
                         git_text(&repo, &["cherry-pick", "-n", &step.commit_id]).map_err(|e| {
@@ -2797,7 +2948,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
                         let original =
                             git_text(&repo, &["log", "-1", "--format=%B", &step.commit_id])?;
                         let message = reworded_message(&original, new_msg);
-                        Self::commit_inner(&repo, &message, true)?;
+                        Self::commit_inner(&repo, &message, true, &CommitOptions::default())?;
                     }
                 }
             }
@@ -4859,6 +5010,34 @@ fn config_get_outcome(name: &str, run: BoundedRun) -> Result<Option<String>, Com
 
 fn config_get_exact(repo: &Path, name: &str) -> Result<Option<String>, CommandError> {
     config_get_outcome(name, git_captured(repo, &["config", "--get", name])?)
+}
+
+/// Reads an optional git config key with `git config --get`, treating exit
+/// code 1 (unset key) as `Ok(None)` without failing.
+fn config_get_optional(repo: &Path, name: &str) -> Result<Option<String>, CommandError> {
+    let run = git_captured(repo, &["config", "--get", name])?.require_complete("git config")?;
+    if run.cancelled {
+        return Err(format!("Reading {name} from git config was cancelled").into());
+    }
+    match run.status_code {
+        0 => Ok(Some(
+            String::from_utf8_lossy(&run.stdout).trim().to_string(),
+        )),
+        1 => Ok(None),
+        code => Err(format!(
+            "Could not read {name} from git config (exit {code}): {}",
+            String::from_utf8_lossy(&run.stderr).trim()
+        )
+        .into()),
+    }
+}
+
+/// Parses Git's truthy boolean config spellings (`true`, `yes`, `on`, `1`).
+fn parse_git_bool(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "true" | "yes" | "on" | "1"
+    )
 }
 
 /// Whether a branch publishes somewhere by its own configuration.

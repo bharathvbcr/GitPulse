@@ -221,6 +221,16 @@ pub async fn cmd_verify_commit_signature(
     off_thread(move || verify_commit_signature(&repo_path, &commit_id)).await
 }
 
+/// Reads the repository's active commit-signing settings (`commit.gpgsign`,
+/// `gpg.format`, `user.signingkey`) via `git config --get` without running a
+/// signing program.
+#[tauri::command(async)]
+pub async fn cmd_get_commit_signing_config(
+    repo_path: String,
+) -> Result<CommitSigningConfig, IpcError> {
+    off_thread(move || GitWriter::commit_signing_config(&repo_path)).await
+}
+
 #[tauri::command(async)]
 pub async fn cmd_get_file_content(
     repo_path: String,

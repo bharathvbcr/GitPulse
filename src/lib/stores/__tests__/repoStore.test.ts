@@ -2827,6 +2827,59 @@ describe("repoStore diff selection", () => {
     expect(outcome.error).toContain("conflict");
     expect(get(store).error).toContain("conflict");
   });
+
+  it("getCommitSigningConfig reads config and falls back cleanly on error", async () => {
+    const invoke = makeInvoke({
+      cmd_get_commit_signing_config: async (_cmd, args) => {
+        if (args?.repoPath === "/r/fail") {
+          throw new Error("config unavailable");
+        }
+        return {
+          gpg_sign: true,
+          format: "ssh",
+          signing_key: "ssh-ed25519 AAAATest",
+        } as never;
+      },
+    });
+    const { store } = makeStore(invoke);
+    await store.openRepo("/r/signed");
+    expect(await store.getCommitSigningConfig()).toEqual({
+      gpg_sign: true,
+      format: "ssh",
+      signing_key: "ssh-ed25519 AAAATest",
+    });
+    expect(await store.getCommitSigningConfig("/r/fail")).toEqual({
+      gpg_sign: false,
+      format: "openpgp",
+      signing_key: null,
+    });
+  });
+
+  it("commit and quickCommit forward CommitOptions to IPC", async () => {
+    const calls: Array<{ cmd: string; options: unknown }> = [];
+    const invoke = makeInvoke({
+      cmd_commit: async (_cmd, args) => {
+        calls.push({ cmd: "cmd_commit", options: args?.options });
+        return undefined as never;
+      },
+      cmd_quick_commit: async (_cmd, args) => {
+        calls.push({ cmd: "cmd_quick_commit", options: args?.options });
+        return undefined as never;
+      },
+    });
+    const { store } = makeStore(invoke);
+    await store.openRepo("/r/opts");
+    const opts = { signing_mode: "sign" as const, signing_key: "KEY123", signoff: true };
+    await store.commit("feat: signed", false, false, opts);
+    await store.quickCommit("feat: quick signed", false, {
+      signing_mode: "no_sign",
+      signoff: true,
+    });
+    expect(calls).toEqual([
+      { cmd: "cmd_commit", options: opts },
+      { cmd: "cmd_quick_commit", options: { signing_mode: "no_sign", signoff: true } },
+    ]);
+  });
 });
 
 describe("repoStore snapshot hydration ordering", () => {

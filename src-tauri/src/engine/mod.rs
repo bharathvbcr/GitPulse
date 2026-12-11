@@ -69,8 +69,9 @@ pub use git_reader::{
     PulseReport, ReflogEntry, RepoLanguageStat, TagInfo, TagList,
 };
 pub use git_writer::{
-    GitWriter, OpRefEntry, OpSnapshotList, OpSnapshotSummary, OpUndoExpectation, OpUndoOutcome,
-    OpUndoPlan, RebaseActionKind, RebaseStep, ResetMode,
+    CommitOptions, CommitSigningConfig, CommitSigningMode, GitWriter, OpRefEntry, OpSnapshotList,
+    OpSnapshotSummary, OpUndoExpectation, OpUndoOutcome, OpUndoPlan, RebaseActionKind, RebaseStep,
+    ResetMode,
 };
 pub use provenance::{ProvenanceFreshness, SessionEpisodeNote, VerificationNote};
 pub use remotes::{RemoteChange, RemoteInfo, RemoteList};
