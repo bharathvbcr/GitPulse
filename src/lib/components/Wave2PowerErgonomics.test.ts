@@ -73,7 +73,7 @@ describe("Wave-2 Power Ergonomics UI wiring", () => {
     expect(panel).toContain("disabled={broadcastEligible.length < 2}");
     expect(panel).toContain("!broadcastTargets.includes(sourceTabId)");
     expect(session).toContain("export function sendRawInput");
-    expect(session).toContain("if (!replyOnly) onPtyInput?.(data, false);");
+    expect(session).toContain("if (shouldBroadcastPtyInput(data, false)) onPtyInput?.(data, false);");
     expect(session).not.toContain("onPtyInput?.(data, true)");
     expect(session).toContain("adaptBroadcastPaste(data, Boolean(term?.modes.bracketedPasteMode), binary)");
     expect(TERMINAL_AGENT_SCROLLBACK_DEFAULT).toBe(4000);
