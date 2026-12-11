@@ -90,6 +90,8 @@
    *   cascade over the snapshot on screen or it is a trap.
    */
 
+  const branchesStore = repoStore.branches;
+
   let payload = $state<StackHierarchyPayload | null>(null);
   let isLoading = $state(false);
   let loadError = $state<string | null>(null);
@@ -422,7 +424,7 @@
 
       const { forge, pullRequests, lookupOk } = await fetchStackForgeContext(repoPath);
       const shortNoun = forge ? forgePrShortNoun(forge.kind) : "PR";
-      const defaultInfo = $repoStore.branches.find(
+      const defaultInfo = $branchesStore.find(
         (b) => !b.is_remote && b.name === defaultBranch,
       );
       const rebaseOntoRef =
@@ -433,7 +435,7 @@
       const mergePlan = planPostMergeSync(
         stackNodes,
         defaultBranch,
-        $repoStore.branches,
+        $branchesStore,
         staleBranches,
         pullRequests,
         { rebaseOntoRef, openPrsKnown: lookupOk },
