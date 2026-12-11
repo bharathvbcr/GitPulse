@@ -1114,16 +1114,19 @@ fn pty_input_gate_single_unlock_authorizes_noise_frames_and_fails_closed_on_lock
     let frame_1 = PtyInputFrameRequest {
         session_id: "sess-pty-1".into(),
         consent_token_id: consent.token_id.clone(),
+        mobile_device_id: "mob-iphone-1".into(),
         payload_b64: base64::engine::general_purpose::STANDARD.encode(b"echo hi\r"),
     };
     assert_eq!(
-        gate.authorize_unlocked_input(&frame_1, &mob_cert, &rev_cache, now),
+        gate.authorize_unlocked_input(&frame_1, &rev_cache, now),
         Err(PtyGateDenial::UnlockRequired)
     );
 
-    // Sign ONE hardware P-256 unlock decision bound to (host, session, consent_token_id, device).
-    let binding_hash =
-        pty_unlock_binding_sha256("host-1", "sess-pty-1", &consent.token_id, "mob-iphone-1");
+    // Sign ONE hardware P-256 unlock decision bound to (session, consent_token_id).
+    let binding_hash = pty_unlock_binding_sha256("sess-pty-1", &consent.token_id);
+    let mut nonce_bytes = [0u8; 16];
+    getrandom::fill(&mut nonce_bytes).expect("os entropy available for unlock nonce");
+    let unlock_nonce = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(nonce_bytes);
     let signed_unlock = sign_approval_decision_software(
         &mob_p256_secret,
         "mob-iphone-1",
@@ -1131,7 +1134,7 @@ fn pty_input_gate_single_unlock_authorizes_noise_frames_and_fails_closed_on_lock
         &consent.token_id,
         &binding_hash,
         ApprovalDecisionKind::AllowOnce,
-        "unlock-nonce-1",
+        &unlock_nonce,
         now - 2,
         now + 60,
     )
@@ -1140,36 +1143,37 @@ fn pty_input_gate_single_unlock_authorizes_noise_frames_and_fails_closed_on_lock
         &PtyInputUnlockRequest {
             session_id: "sess-pty-1".into(),
             consent_token_id: consent.token_id.clone(),
-            signed_unlock,
+            step_up: signed_unlock,
         },
         &mob_cert,
         &rev_cache,
         now,
     )
     .expect("single unlock succeeds");
-    assert!(gate.is_session_unlocked(&consent.token_id, now));
+    assert!(gate.is_session_unlocked(&consent.token_id, "sess-pty-1", "mob-iphone-1", now));
 
     // Multiple subsequent Noise IK keystroke frames succeed within the active window.
     let bytes_1 = gate
-        .authorize_unlocked_input(&frame_1, &mob_cert, &rev_cache, now + 5)
+        .authorize_unlocked_input(&frame_1, &rev_cache, now + 5)
         .expect("first frame authorized");
     assert_eq!(bytes_1, b"echo hi\r");
 
     let frame_2 = PtyInputFrameRequest {
         session_id: "sess-pty-1".into(),
         consent_token_id: consent.token_id.clone(),
+        mobile_device_id: "mob-iphone-1".into(),
         payload_b64: base64::engine::general_purpose::STANDARD.encode(b"\x03"),
     };
     let bytes_2 = gate
-        .authorize_unlocked_input(&frame_2, &mob_cert, &rev_cache, now + 10)
+        .authorize_unlocked_input(&frame_2, &rev_cache, now + 10)
         .expect("second frame authorized");
     assert_eq!(bytes_2, b"\x03");
 
     // Manual lock immediately fails closed.
     gate.lock_session(&consent.token_id);
-    assert!(!gate.is_session_unlocked(&consent.token_id, now + 11));
+    assert!(!gate.is_session_unlocked(&consent.token_id, "sess-pty-1", "mob-iphone-1", now + 11));
     assert_eq!(
-        gate.authorize_unlocked_input(&frame_2, &mob_cert, &rev_cache, now + 11),
+        gate.authorize_unlocked_input(&frame_2, &rev_cache, now + 11),
         Err(PtyGateDenial::UnlockRequired)
     );
 
@@ -1182,7 +1186,7 @@ fn pty_input_gate_single_unlock_authorizes_noise_frames_and_fails_closed_on_lock
 #[test]
 fn ptyd_handoff_multiplexes_transcript_attach_resize_write_and_drops_oldest() {
     use crate::terminal::host::proto::{self, Envelope, Hello, HostFrame, Request, PROTOCOL};
-    use crate::terminal::TranscriptRead;
+    use crate::terminal::{TranscriptRead, TranscriptTail};
     use std::io::BufReader;
     use std::os::unix::net::UnixListener;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1227,11 +1231,23 @@ fn ptyd_handoff_multiplexes_transcript_attach_resize_write_and_drops_oldest() {
                     );
                 }
                 Request::Transcript { .. } => {
-                    let replay = TranscriptRead {
-                        data: "replayed-history\r\n".into(),
+                    let replay_bytes = b"replayed-history\r\n";
+                    let replay = TranscriptRead::Found(TranscriptTail {
+                        data_b64: base64::engine::general_purpose::STANDARD.encode(replay_bytes),
+                        bytes: replay_bytes.len(),
+                        retained: replay_bytes.len() as u64,
+                        total_bytes: replay_bytes.len() as u64,
                         truncated: false,
-                        total_bytes: 18,
-                    };
+                        rotated: false,
+                        clipped: false,
+                        gap_markers: 0,
+                        unrecorded_bytes: 0,
+                        redacted: false,
+                        live: true,
+                        settled: true,
+                        recording_error: None,
+                        run_id: None,
+                    });
                     let _ = proto::write_frame(
                         &mut stream,
                         &HostFrame::Reply {
@@ -1242,7 +1258,7 @@ fn ptyd_handoff_multiplexes_transcript_attach_resize_write_and_drops_oldest() {
                         &[],
                     );
                 }
-                Request::Attach { session_id, .. } => {
+                Request::Attach { session, .. } => {
                     let _ = proto::write_frame(
                         &mut stream,
                         &HostFrame::Reply {
@@ -1255,7 +1271,7 @@ fn ptyd_handoff_multiplexes_transcript_attach_resize_write_and_drops_oldest() {
                     // Emit a live Output frame right after Attach succeeds.
                     let _ = proto::write_frame(
                         &mut stream,
-                        &HostFrame::Output { session_id },
+                        &HostFrame::Output { session },
                         b"live-chunk",
                     );
                 }
@@ -1307,9 +1323,12 @@ fn ptyd_handoff_multiplexes_transcript_attach_resize_write_and_drops_oldest() {
         .expect("daemon hello");
 
     let transcript = coord
-        .attach_session("sess-mux-1", Some(8192), Duration::from_secs(2))
+        .attach_session("sess-mux-1", 24, 80, 8192, 16, Duration::from_secs(2))
         .expect("attach session");
-    assert_eq!(transcript.data, "replayed-history\r\n");
+    assert_eq!(
+        transcript.as_deref(),
+        Some(b"replayed-history\r\n".as_slice())
+    );
 
     // Wait briefly for live Output frame to arrive in LossyPtyStreamBuffer.
     let mut chunks = Vec::new();
@@ -1326,7 +1345,7 @@ fn ptyd_handoff_multiplexes_transcript_attach_resize_write_and_drops_oldest() {
     assert!(chunks.iter().any(|c| c == b"live-chunk"));
 
     coord
-        .resize_session("sess-mux-1", 100, 35, Duration::from_secs(2))
+        .resize_session("sess-mux-1", 35, 100, Duration::from_secs(2))
         .expect("resize session");
     assert_eq!(*seen_resize.lock().unwrap(), Some((100, 35)));
 
