@@ -6584,6 +6584,44 @@ pub fn record_land_would_refuse(
     })
 }
 
+/// Appends a permanent ledger audit row for a landing that bypassed scratch
+/// verification via an explicit, policy-approved break-glass reason.
+#[allow(clippy::too_many_arguments)]
+pub fn record_land_break_glass(
+    repo_path: &str,
+    target_branch: &str,
+    branch: &str,
+    source_oid: &str,
+    landed_oid: &str,
+    reason: &str,
+    now_ms: u64,
+) -> Option<i64> {
+    let (anchor, worktree, task_id, stamp) = op_log_context(repo_path, None, now_ms);
+    let detail = serde_json::json!({
+        "source": "land_queue",
+        "break_glass": true,
+        "reason": reason,
+        "target_branch": target_branch,
+        "branch": branch,
+        "source_oid": source_oid,
+        "landed_oid": landed_oid,
+    });
+    record(Draft {
+        repo_path: anchor,
+        worktree_path: worktree,
+        actor_kind: Some(ActorKind::System),
+        actor_id: Some("land-queue".to_string()),
+        task_id,
+        action: "land.break_glass".to_string(),
+        object: Some(branch.to_string()),
+        outcome: Some(Outcome::Ok),
+        after_ref: Some(landed_oid.to_string()),
+        detail_json: serde_json::to_string(&detail).ok(),
+        event_stamp: Some(stamp),
+        ..Default::default()
+    })
+}
+
 /// Appends the command's ledger row when taking the pre-op snapshot failed or
 /// could not reach the app recorder, recording `"unsnapshotted"` so the loss
 /// is never silent. `request_id` is the mailbox request's id, shared by the

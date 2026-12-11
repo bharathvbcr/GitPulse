@@ -278,6 +278,51 @@ impl WorkbenchState {
         }
     }
 
+    /// Runs `verification_gate::check` in-process against the profile store for
+    /// any bulk-merge lane linked to a board task. Never creates a profile when
+    /// none exists; if `explicit_task_id` is supplied and no profile exists,
+    /// fails closed.
+    pub(crate) fn check_lane_verification(
+        &self,
+        repo_path: &str,
+        worktree_path: Option<&str>,
+        explicit_task_id: Option<&str>,
+        source_oid: &str,
+    ) -> Result<(), String> {
+        let has_explicit = explicit_task_id
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        let has_wt = worktree_path.map(str::trim).is_some_and(|s| !s.is_empty());
+        if !has_explicit && !has_wt {
+            return Ok(());
+        }
+        let exists = self
+            .profile_path()
+            .map_err(|e| format!("Could not resolve workbench profile: {}", e.message))?
+            .exists();
+        if !exists {
+            if has_explicit {
+                return Err(
+                    "No workbench profile exists, so no work.verify.task verdict can be verified for this task."
+                        .to_string(),
+                );
+            }
+            return Ok(());
+        }
+        self.with_store(|store| {
+            verification_gate::check_lane_for_merge(
+                verification_gate::Memo::shared(),
+                store,
+                repo_path,
+                worktree_path,
+                explicit_task_id,
+                source_oid,
+            )
+            .map_err(|msg| WorkbenchError::new("verification_gate_held", msg))
+        })
+        .map_err(|e| e.message)
+    }
+
     /// The limit the next preparation passes to the store.
     ///
     /// A state with a test-supplied profile and no test-supplied limit uses

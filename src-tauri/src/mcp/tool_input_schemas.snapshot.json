@@ -3882,6 +3882,12 @@
               "minLength": 1,
               "type": "string"
             },
+            "break_glass_reason": {
+              "description": "Explicit non-empty audit reason required when verify_in_scratch is false; validated by the repository harness policy gate and recorded in the ledger (at most 1024 characters)",
+              "maxLength": 1024,
+              "minLength": 1,
+              "type": "string"
+            },
             "commit_message": {
               "description": "Optional commit message when squash is true (at most 4096 characters)",
               "maxLength": 4096,
@@ -3897,6 +3903,12 @@
               "maxItems": 64,
               "type": "array"
             },
+            "proposal_ref": {
+              "description": "Optional ODB conflict proposal ref (refs/gitpulse/proposals/...) backing this lane; evaluated by decide_land before publication (at most 256 bytes, UTF-8)",
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string"
+            },
             "source_oid": {
               "description": "Optional expected 40-char commit OID of branch tip (refuses with 'moved' if tip changed) (at most 64 bytes, UTF-8)",
               "maxLength": 64,
@@ -3907,8 +3919,20 @@
               "description": "Squash lane commits into a single commit on target_branch (default false)",
               "type": "boolean"
             },
+            "task_id": {
+              "description": "Optional board task id linked to this lane; when set (or linked via worktree run), requires a settled work.verify.task passed verdict for source_oid (at most 128 bytes, UTF-8)",
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            },
+            "verified_tree_oid": {
+              "description": "Optional 40-char lowercase verified tree OID checked by decide_land for proposal-backed lanes (at most 64 bytes, UTF-8)",
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            },
             "verify_in_scratch": {
-              "description": "Check the candidate out in a pooled scratch worktree and run the repository's CI steps against it before advancing target_branch. A failing check, or one with no steps to run, refuses the landing; a passing one records it as verified and advances refs/gitpulse/green. The check can take as long as the repository's gate (default false)",
+              "description": "Check the candidate out in a pooled scratch worktree and run the repository's CI steps against it before advancing target_branch. A failing check, or one with no steps to run, refuses the landing; a passing one records it as verified and advances refs/gitpulse/green. The check can take as long as the repository's gate (default true)",
               "type": "boolean"
             },
             "worktree_path": {

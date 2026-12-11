@@ -62,6 +62,77 @@ fn proposal_commands_load_and_build_resolved_tree() {
     assert!(snapshot.files[0].proposed_marker_free);
 
     let built = tauri::async_runtime::block_on(cmd_build_resolved_proposal_tree(
+        repo_str.clone(),
+        BuildProposalTreeInput {
+            proposal_ref: summary.ref_name.clone(),
+            expected_proposal_commit_oid: Some(summary.proposal_commit_oid.clone()),
+            target_tip_oid: None,
+            resolutions: vec![ProposalFileResolutionInput {
+                file_path: "shared.txt".to_string(),
+                revision: Some(snapshot.files[0].snapshot.revision.clone()),
+                choice: ProposalResolutionChoiceInput::AcceptProposal,
+                hold_reason: None,
+            }],
+            verified_tree_oid: None,
+            verify_required: None,
+        },
+    ))
+    .expect("cmd_build_resolved_proposal_tree");
+    assert_eq!(built.resolved_files, vec!["shared.txt".to_string()]);
+    assert!(!built.tree_oid.is_empty());
+
+    // Held conflict resolution must fail closed via decide_land.
+    let held_err = tauri::async_runtime::block_on(cmd_build_resolved_proposal_tree(
+        repo_str.clone(),
+        BuildProposalTreeInput {
+            proposal_ref: summary.ref_name.clone(),
+            expected_proposal_commit_oid: Some(summary.proposal_commit_oid.clone()),
+            target_tip_oid: None,
+            resolutions: vec![ProposalFileResolutionInput {
+                file_path: "shared.txt".to_string(),
+                revision: Some(snapshot.files[0].snapshot.revision.clone()),
+                choice: ProposalResolutionChoiceInput::AcceptProposal,
+                hold_reason: Some("dual-model disagreement".to_string()),
+            }],
+            verified_tree_oid: Some(built.tree_oid.clone()),
+            verify_required: Some(true),
+        },
+    ))
+    .expect_err("held resolution must fail closed");
+    assert!(
+        held_err.message.contains("dual-model disagreement"),
+        "expected HeldDisagreement message, got: {}",
+        held_err.message
+    );
+
+    // Mismatched verified_tree_oid must fail closed via decide_land.
+    let mismatch_err = tauri::async_runtime::block_on(cmd_build_resolved_proposal_tree(
+        repo_str.clone(),
+        BuildProposalTreeInput {
+            proposal_ref: summary.ref_name.clone(),
+            expected_proposal_commit_oid: Some(summary.proposal_commit_oid.clone()),
+            target_tip_oid: None,
+            resolutions: vec![ProposalFileResolutionInput {
+                file_path: "shared.txt".to_string(),
+                revision: Some(snapshot.files[0].snapshot.revision.clone()),
+                choice: ProposalResolutionChoiceInput::AcceptProposal,
+                hold_reason: None,
+            }],
+            verified_tree_oid: Some("1".repeat(40)),
+            verify_required: Some(true),
+        },
+    ))
+    .expect_err("mismatched verified_tree_oid must fail closed");
+    assert!(
+        mismatch_err
+            .message
+            .contains("does not match candidate tree"),
+        "expected TreeMismatch message, got: {}",
+        mismatch_err.message
+    );
+
+    // Matching verified_tree_oid with no holds succeeds.
+    let verified = tauri::async_runtime::block_on(cmd_build_resolved_proposal_tree(
         repo_str,
         BuildProposalTreeInput {
             proposal_ref: summary.ref_name,
@@ -71,10 +142,12 @@ fn proposal_commands_load_and_build_resolved_tree() {
                 file_path: "shared.txt".to_string(),
                 revision: Some(snapshot.files[0].snapshot.revision.clone()),
                 choice: ProposalResolutionChoiceInput::AcceptProposal,
+                hold_reason: None,
             }],
+            verified_tree_oid: Some(built.tree_oid.clone()),
+            verify_required: Some(true),
         },
     ))
-    .expect("cmd_build_resolved_proposal_tree");
-    assert_eq!(built.resolved_files, vec!["shared.txt".to_string()]);
-    assert!(!built.tree_oid.is_empty());
+    .expect("matching verified_tree_oid should succeed");
+    assert_eq!(verified.tree_oid, built.tree_oid);
 }

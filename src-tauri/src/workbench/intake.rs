@@ -2148,7 +2148,7 @@ fn check_reason<'a>(reason: &'a str, doing: &str) -> Result<&'a str, WorkbenchEr
 
 /// The board record of the repository an agent names, which has to exist
 /// already for any write but an add.
-fn board_repository(store: &Store, repo_path: &str) -> Result<Value, WorkbenchError> {
+pub(super) fn board_repository(store: &Store, repo_path: &str) -> Result<Value, WorkbenchError> {
     let local = resolve_for_agent(repo_path)?;
     find(store, &local.identity)?.ok_or_else(|| {
         WorkbenchError::new(
@@ -2216,7 +2216,7 @@ fn why_gone(body: &Value) -> Gone {
 /// A live task by key or item id; a deleted one is named as deleted, with
 /// where its work went, rather than reported as never having existed. An
 /// agent launched on a task that was merged or deleted under it is told so.
-fn find_live_task(
+pub(super) fn find_live_task(
     store: &Store,
     repository_id: &str,
     task: &str,
