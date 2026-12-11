@@ -2487,12 +2487,15 @@
   let creatingWorktreePreset = $state(false);
   let dockWorktreeOverride = $state<boolean | null>(null);
   const defaultWorktreeSetting = $derived(defaultsToAgentWorktree($agentDefaultsStore.defaults));
-  let syncedDefaultWorktree = $state(defaultsToAgentWorktree(get(agentDefaultsStore).defaults));
+  let syncedDefaultWorktree = defaultsToAgentWorktree(get(agentDefaultsStore).defaults);
   $effect(() => {
-    if (defaultWorktreeSetting !== syncedDefaultWorktree) {
-      syncedDefaultWorktree = defaultWorktreeSetting;
-      dockWorktreeOverride = null;
-    }
+    const nextDefault = defaultWorktreeSetting;
+    untrack(() => {
+      if (nextDefault !== syncedDefaultWorktree) {
+        syncedDefaultWorktree = nextDefault;
+        dockWorktreeOverride = null;
+      }
+    });
   });
   const dockWorktreeEnabled = $derived(dockWorktreeOverride ?? defaultWorktreeSetting);
   const worktreeToggleAvailable = $derived(
