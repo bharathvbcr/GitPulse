@@ -19,11 +19,15 @@ export const WORK_CONFLICTS_ID = "work-conflicts";
  */
 const pending = writable(false);
 const pendingReveal = writable(false);
+const pendingProposalRef = writable<string | null>(null);
 const panelOpen = writable(false);
 const draftProbe = writable(0);
 
 /** Read-only view for the Overview pane, which consumes requests. */
 export const conflictsFocusRequest = { subscribe: pending.subscribe };
+
+/** Read-only view for `ConflictEditor`, which preselects and loads a requested proposal ref. */
+export const proposalRefFocusRequest = { subscribe: pendingProposalRef.subscribe };
 
 /** Read-only view of whether the Overview conflict editor is currently open. */
 export const conflictsPanelOpen = { subscribe: panelOpen.subscribe };
@@ -66,8 +70,22 @@ export const takeConflictsReveal = (): boolean => takeFlag(pendingReveal);
  */
 export const takeConflictsFocus = (): boolean => takeFlag(pending);
 
+/** Takes and clears the pending proposal ref requested for `ConflictEditor`. */
+export function takePendingProposalRef(): string | null {
+  const ref = get(pendingProposalRef);
+  if (ref !== null) pendingProposalRef.set(null);
+  return ref;
+}
+
 /** The one door to the conflict editor: Overview, scrolled to the editor. */
 export function openConflicts(): void {
   requestConflictsFocus({ reveal: true });
   repoStore.setActiveTab("work", "overview");
+}
+
+/** Opens the conflict editor on Overview with a specific ODB proposal ref preselected. */
+export function openConflictProposal(proposalRef: string): void {
+  const trimmed = proposalRef.trim();
+  if (trimmed) pendingProposalRef.set(trimmed);
+  openConflicts();
 }

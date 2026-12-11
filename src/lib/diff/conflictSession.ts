@@ -60,6 +60,26 @@ export interface ResolvedProposalTree {
   keys: ConflictFileKey[];
 }
 
+export interface LandProposalTreeInput {
+  proposal_ref: string;
+  tree_oid: string;
+  target_branch: string | null;
+  expected_tip_oid: string | null;
+  expected_proposal_commit_oid: string | null;
+  commit_message: string | null;
+}
+
+export interface LandedProposalOutcome {
+  proposal_ref: string;
+  target_branch: string;
+  target_ref: string;
+  previous_tip_oid: string;
+  landed_commit_oid: string;
+  tree_oid: string;
+  source_commit_oid: string;
+  proposal_dropped: boolean;
+}
+
 export async function loadConflictProposal(
   repoPath: string,
   proposalRef: string,
@@ -72,6 +92,17 @@ export async function buildResolvedProposalTree(
   request: BuildProposalTreeInput,
 ): Promise<ResolvedProposalTree> {
   return invoke<ResolvedProposalTree>("cmd_build_resolved_proposal_tree", { repoPath, request });
+}
+
+/**
+ * Commits a resolved Pure-ODB conflict proposal tree onto its target branch via
+ * atomic CAS (`update-ref --no-deref`) and removes the proposal ref.
+ */
+export async function landResolvedProposalTree(
+  repoPath: string,
+  request: LandProposalTreeInput,
+): Promise<LandedProposalOutcome> {
+  return invoke<LandedProposalOutcome>("cmd_land_resolved_proposal_tree", { repoPath, request });
 }
 
 export interface ConflictStage {

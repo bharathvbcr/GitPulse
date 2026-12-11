@@ -131,17 +131,20 @@
     materializeResolution,
     loadConflictProposal,
     buildResolvedProposalTree,
+    landResolvedProposalTree,
     type ConflictDraft,
     type ConflictFileChoice,
     type ConflictSnapshot,
     type ConflictSaveRequest,
     type ConflictSaveOutcome,
+    type LandedProposalOutcome,
     type ProposalResolutionChoiceInput,
     type ProposalSessionSnapshot,
     type ResolutionState,
     type ResolvedProposalTree,
     type WholeFileChoice,
   } from "../diff/conflictSession";
+  import { proposalRefFocusRequest, takePendingProposalRef } from "../ui/workConflicts";
   import { nonStandardRefInventory } from "../ops/model";
   import { editorFileSaveQueue, fileSaveKey } from "../files/serialSave";
   import { askConfirm } from "../stores/modalStore";
@@ -472,14 +475,17 @@
   const reviewedRepository = $derived(
     JSON.stringify([$currentRepoPath, $currentRepoPath ? $contentRevisions[$currentRepoPath] : null]),
   );
+  let proposalPanelOpen = $state(false);
   let proposalRefs = $state<string[]>([]);
   let selectedProposalRef = $state("");
   let proposalSnapshot = $state<ProposalSessionSnapshot | null>(null);
   let proposalChoices = $state<Record<string, ProposalResolutionChoiceInput>>({});
   let proposalLoading = $state(false);
   let proposalBuilding = $state(false);
+  let proposalLanding = $state(false);
   let proposalError = $state<string | null>(null);
   let resolvedProposalTree = $state<ResolvedProposalTree | null>(null);
+  let landedProposalOutcome = $state<LandedProposalOutcome | null>(null);
 
   async function refreshProposalRefs(surfaceError = false) {
     const repo = $currentRepoPath;
@@ -515,6 +521,7 @@
     proposalLoading = true;
     proposalError = null;
     resolvedProposalTree = null;
+    landedProposalOutcome = null;
     try {
       const snap = await loadConflictProposal(repo, targetRef);
       proposalSnapshot = snap;
@@ -581,10 +588,71 @@
       reviewGuard?.cancel(); reviewPath = null; reviewDiff = null; reviewError = null; reviewLoading = false;
       recoveryFile = null; recoveryVersion = 0;
       proposalRefs = []; selectedProposalRef = ""; proposalSnapshot = null; proposalChoices = {};
-      proposalError = null; resolvedProposalTree = null;
+      proposalError = null; resolvedProposalTree = null; landedProposalOutcome = null;
       void refreshProposalRefs(false);
     });
   });
+
+  $effect(() => {
+    const requested = $proposalRefFocusRequest;
+    if (!requested) return;
+    untrack(() => {
+      const targetRef = takePendingProposalRef();
+      if (!targetRef) return;
+      proposalPanelOpen = true;
+      selectedProposalRef = targetRef;
+      if (!proposalRefs.includes(targetRef)) {
+        proposalRefs = [targetRef, ...proposalRefs];
+      }
+      void inspectProposal(targetRef);
+    });
+  });
+
+  async function landProposalTree() {
+    const repo = $currentRepoPath;
+    const snap = proposalSnapshot;
+    if (!repo || !snap) return;
+    proposalLanding = true;
+    proposalError = null;
+    landedProposalOutcome = null;
+    try {
+      let tree = resolvedProposalTree;
+      if (!tree || tree.proposal_ref !== snap.proposal_ref) {
+        const resolutions = snap.files.map((file) => ({
+          file_path: file.file_path,
+          revision: file.snapshot.revision ?? null,
+          choice: proposalChoices[file.file_path] ?? ("AcceptProposal" as const),
+        }));
+        tree = await buildResolvedProposalTree(repo, {
+          proposal_ref: snap.proposal_ref,
+          expected_proposal_commit_oid: snap.proposal_commit_oid,
+          target_tip_oid: snap.tip_oid,
+          resolutions,
+        });
+        resolvedProposalTree = tree;
+      }
+      const outcome = await landResolvedProposalTree(repo, {
+        proposal_ref: tree.proposal_ref,
+        tree_oid: tree.tree_oid,
+        target_branch: null,
+        expected_tip_oid: tree.target_tip_oid,
+        expected_proposal_commit_oid: tree.proposal_commit_oid,
+        commit_message: null,
+      });
+      landedProposalOutcome = outcome;
+      proposalSnapshot = null;
+      resolvedProposalTree = null;
+      proposalChoices = {};
+      selectedProposalRef = "";
+      void refreshProposalRefs(false);
+      void repoStore.refreshStatus();
+    } catch (e) {
+      proposalError = formatError(e);
+      reportPanelError("conflict", e);
+    } finally {
+      proposalLanding = false;
+    }
+  }
 </script>
 
 <svelte:window onkeydown={handleKeys} />
@@ -597,7 +665,7 @@
     {#if conflictedFiles.length > 0}<span class="file-count">{conflictedFiles.length} file{conflictedFiles.length === 1 ? "" : "s"} to resolve</span>{/if}
   </header>
   {#if storageNotice}<div class="source-notice" role="status">{storageNotice}</div>{/if}
-  <details class="recovery-panel" data-testid="odb-proposal-panel">
+  <details class="recovery-panel" data-testid="odb-proposal-panel" bind:open={proposalPanelOpen}>
     <summary>Pure-ODB conflict proposals{#if proposalRefs.length > 0} · {proposalRefs.length}{/if}</summary>
     <div class="mt-2 flex flex-col gap-2">
       <div class="flex flex-wrap items-center gap-1.5">
@@ -683,22 +751,40 @@
               {/if}
             </div>
           {/each}
-          <div class="flex items-center gap-2">
-            <button
-              type="button"
-              class="gp-btn"
-              data-size="sm"
-              data-variant="primary"
-              data-testid="proposal-build-tree-btn"
-              disabled={proposalBuilding || proposalSnapshot.files.length === 0}
-              onclick={() => void buildProposalTree()}
-            >{proposalBuilding ? "Building ODB tree…" : "Build resolved ODB tree"}</button>
+          <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+            <span class="font-mono text-micro text-textMuted">
+              Ready to CAS-land into target branch and drop proposal ref
+            </span>
+            <div class="flex items-center gap-2">
+              <button
+                type="button"
+                class="gp-btn"
+                data-size="sm"
+                data-testid="proposal-build-tree-btn"
+                disabled={proposalBuilding || proposalLanding || proposalSnapshot.files.length === 0}
+                onclick={() => void buildProposalTree()}
+              >{proposalBuilding ? "Building ODB tree…" : "Build resolved ODB tree"}</button>
+              <button
+                type="button"
+                class="gp-btn"
+                data-size="sm"
+                data-variant="primary"
+                data-testid="proposal-land-btn"
+                disabled={proposalLanding || proposalBuilding || proposalSnapshot.files.length === 0}
+                onclick={() => void landProposalTree()}
+              >{proposalLanding ? "Landing…" : "Commit and land"}</button>
+            </div>
           </div>
         </div>
       {/if}
       {#if resolvedProposalTree}
         <div class="source-notice" role="status" data-testid="proposal-resolved-tree">
           Resolved ODB tree <code>{resolvedProposalTree.tree_oid}</code> ({resolvedProposalTree.resolved_files.length} file{resolvedProposalTree.resolved_files.length === 1 ? "" : "s"}).
+        </div>
+      {/if}
+      {#if landedProposalOutcome}
+        <div class="source-notice" role="status" data-testid="proposal-landed-outcome">
+          Landed <code>{landedProposalOutcome.landed_commit_oid.slice(0, 8)}</code> onto <code>{landedProposalOutcome.target_branch}</code>{landedProposalOutcome.proposal_dropped ? " and cleared proposal ref" : ""}.
         </div>
       {/if}
     </div>

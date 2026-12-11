@@ -1355,6 +1355,335 @@ pub fn drop_proposal_by_ref(repo: &Path, ref_name: &str) -> Result<bool, Command
     .into())
 }
 
+// ── Land Resolved Proposal Tree via CAS ──────────────────────────────────────
+
+/// Request to commit a resolved ODB tree onto a target branch via CAS and
+/// remove the proposal ref.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LandResolvedProposalRequest {
+    pub proposal_ref: String,
+    pub tree_oid: String,
+    /// Optional target branch name (with or without `refs/heads/`). When
+    /// omitted, uniquely resolved from local `refs/heads/` matching the
+    /// proposal ref's `branch_hash`.
+    pub target_branch: Option<String>,
+    /// Expected target branch tip OID (defaults to the proposal's `tip_oid`).
+    /// Landing is rejected if the target branch moved away from this OID.
+    pub expected_tip_oid: Option<String>,
+    /// Optional expected proposal commit OID to guard against concurrent
+    /// proposal overwrites.
+    pub expected_proposal_commit_oid: Option<String>,
+    /// Optional commit message for the created merge commit.
+    pub commit_message: Option<String>,
+    /// Verified tree OID passed to [`decide_land`].
+    pub verified_tree_oid: Option<String>,
+    /// Whether the resolution originated from a model (requiring exact
+    /// `verified_tree_oid == tree_oid` in [`decide_land`]).
+    pub origin_is_model: bool,
+    /// Whether any conflicted file is held for manual review.
+    pub held: bool,
+    /// Whether verification is required even for rule/human resolutions.
+    pub verify_required: bool,
+}
+
+/// Outcome of landing a resolved ODB proposal tree onto its target branch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LandedProposalOutcome {
+    pub proposal_ref: String,
+    pub target_branch: String,
+    pub target_ref: String,
+    pub previous_tip_oid: String,
+    pub landed_commit_oid: String,
+    pub tree_oid: String,
+    pub source_commit_oid: String,
+    pub proposal_dropped: bool,
+}
+
+/// Resolves and validates the local target branch name corresponding to a
+/// proposal ref's 16-char `branch_hash`.
+pub fn resolve_proposal_target_branch(
+    repo: &Path,
+    branch_hash: &str,
+    explicit_branch: Option<&str>,
+) -> Result<String, CommandError> {
+    if let Some(branch) = explicit_branch {
+        let normalized = normalize_branch_name(branch)?;
+        let hash = branch_proposal_hash(normalized)?;
+        if hash != branch_hash {
+            return Err(format!(
+                "Target branch {normalized:?} does not match proposal branch hash {branch_hash}"
+            )
+            .into());
+        }
+        return Ok(normalized.to_string());
+    }
+
+    let raw = git_text(
+        repo,
+        &["for-each-ref", "--format=%(refname)", "refs/heads/"],
+    )?;
+    let mut matches = Vec::new();
+    for line in raw.lines() {
+        let Some(short) = line.trim().strip_prefix("refs/heads/") else {
+            continue;
+        };
+        if let Ok(hash) = branch_proposal_hash(short) {
+            if hash == branch_hash {
+                matches.push(short.to_string());
+            }
+        }
+    }
+    match matches.len() {
+        0 => Err(format!(
+            "No local branch under refs/heads/ matches proposal branch hash {branch_hash}"
+        )
+        .into()),
+        1 => Ok(matches.remove(0)),
+        _ => Err(format!(
+            "Multiple local branches match proposal branch hash {branch_hash}; specify target_branch explicitly"
+        )
+        .into()),
+    }
+}
+
+/// Reads an exact local branch ref OID without DWIM fallback. Rejects symbolic
+/// refs and non-commit targets.
+fn read_exact_branch_ref(repo: &Path, target_ref: &str) -> Result<Option<String>, CommandError> {
+    validate_ref_name(target_ref)?;
+    let raw = git_text(
+        repo,
+        &[
+            "for-each-ref",
+            "--format=%(refname)%00%(objectname)%00%(objecttype)%00%(symref)",
+            target_ref,
+        ],
+    )?;
+    for line in raw.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split('\0');
+        let found_ref = parts.next().unwrap_or_default();
+        if found_ref != target_ref {
+            continue;
+        }
+        let oid = parts.next().unwrap_or_default().trim();
+        let obj_type = parts.next().unwrap_or_default().trim();
+        let symref = parts.next().unwrap_or_default().trim();
+        if !symref.is_empty() {
+            return Err(
+                format!("Refusing symbolic target branch ref {target_ref} -> {symref}").into(),
+            );
+        }
+        if obj_type != "commit" {
+            return Err(format!(
+                "Target branch ref {target_ref} points to non-commit object type {obj_type:?}"
+            )
+            .into());
+        }
+        if !is_full_lowercase_oid(oid) {
+            return Err(format!("Target branch ref {target_ref} holds invalid OID {oid:?}").into());
+        }
+        return Ok(Some(oid.to_string()));
+    }
+    Ok(None)
+}
+
+fn verify_tree_oid(repo: &Path, oid: &str, label: &str) -> Result<(), CommandError> {
+    if !is_full_lowercase_oid(oid) {
+        return Err(format!("{label} must be a full lowercase tree OID, got {oid:?}").into());
+    }
+    let spec = format!("{oid}^{{tree}}");
+    let resolved = git_text(repo, &["rev-parse", "--verify", "--end-of-options", &spec])?;
+    if resolved.trim() != oid {
+        return Err(format!(
+            "{label} {oid} did not resolve to a tree object (got {:?})",
+            resolved.trim()
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Creates a merge commit from a resolved ODB tree inside an isolated
+/// [`ObjectQuarantine`], enforces [`decide_land`], CAS-updates the target
+/// branch via `update-ref --no-deref`, and idempotently deletes the proposal
+/// ref. Rejects landing if the target branch moved since proposal creation or
+/// tree build, instructing the caller to rebuild the resolved tree.
+pub fn land_resolved_proposal_tree(
+    repo: &Path,
+    request: &LandResolvedProposalRequest,
+) -> Result<LandedProposalOutcome, CommandError> {
+    validate_proposal_ref(&request.proposal_ref)?;
+    let pkg = read_proposal_by_ref(repo, &request.proposal_ref)?
+        .ok_or_else(|| format!("Proposal ref {} does not exist", request.proposal_ref))?;
+
+    if let Some(expected) = &request.expected_proposal_commit_oid {
+        if pkg.summary.proposal_commit_oid != *expected {
+            return Err(format!(
+                "Proposal ref {} moved from {expected} to {}; reload the proposal",
+                request.proposal_ref, pkg.summary.proposal_commit_oid
+            )
+            .into());
+        }
+    }
+
+    verify_tree_oid(repo, &request.tree_oid, "tree_oid")?;
+
+    let dummy_key = ConflictFileKey::new(
+        "proposal",
+        "0".repeat(40),
+        "0".repeat(40),
+        "0".repeat(40),
+        "100644",
+        "100644",
+        "100644",
+    );
+    let verdict = if request.held {
+        FileResolutionVerdict::held(
+            dummy_key,
+            if request.origin_is_model {
+                ResolutionOrigin::Model
+            } else {
+                ResolutionOrigin::Rule
+            },
+            "held for manual review",
+        )
+    } else if request.origin_is_model {
+        FileResolutionVerdict::proposed_by_model(dummy_key, None, None)
+    } else {
+        FileResolutionVerdict::resolved_by_rule(dummy_key, None, None)
+    };
+    let answer = LandAnswer {
+        files: vec![verdict],
+    };
+    let decision = decide_land(&LandDecisionInput {
+        answer: Some(&answer),
+        candidate_tree_oid: &request.tree_oid,
+        verified_tree_oid: request.verified_tree_oid.as_deref(),
+        verify_required: request.verify_required,
+    });
+    if !decision.allowed {
+        let reason = decision
+            .reason_message()
+            .unwrap_or_else(|| "blocked by decide_land safety gate".to_string());
+        return Err(format!("Landing refused by decide_land: {reason}").into());
+    }
+
+    let target_branch = resolve_proposal_target_branch(
+        repo,
+        &pkg.summary.branch_hash,
+        request.target_branch.as_deref(),
+    )?;
+    let target_ref = format!("refs/heads/{target_branch}");
+
+    let expected_tip = request
+        .expected_tip_oid
+        .as_deref()
+        .unwrap_or(&pkg.summary.tip_oid);
+    verify_commit_oid(repo, expected_tip, "expected_tip_oid")?;
+    verify_commit_oid(repo, &pkg.summary.source_commit_oid, "source_commit_oid")?;
+
+    let current_tip = read_exact_branch_ref(repo, &target_ref)?
+        .ok_or_else(|| format!("Target branch {target_ref} does not exist"))?;
+    if current_tip != expected_tip {
+        return Err(format!(
+            "Target branch {target_branch} moved from {} to {} since proposal creation; rebuild the resolved tree before landing.",
+            &expected_tip[..8],
+            &current_tip[..8]
+        )
+        .into());
+    }
+
+    let message = request
+        .commit_message
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            format!(
+                "Merge conflict proposal {} into {target_branch}\n",
+                &pkg.summary.source_commit_oid[..8]
+            )
+        });
+
+    let quarantine = ObjectQuarantine::new(repo).map_err(|e| CommandError::plain(e.to_string()))?;
+    let alternates = quarantine_alternates(repo)?;
+
+    let mut commit_args: Vec<&str> = vec!["commit-tree", &request.tree_oid, "-p", expected_tip];
+    if pkg.summary.source_commit_oid != expected_tip {
+        commit_args.extend(["-p", &pkg.summary.source_commit_oid]);
+    }
+    commit_args.extend(["-F", "-"]);
+
+    let commit_out = run_quarantined_with_stdin(
+        repo,
+        &quarantine,
+        &alternates,
+        &commit_args,
+        message.as_bytes(),
+        DEFAULT_TIMEOUT,
+    )?;
+    let landed_commit_oid = String::from_utf8_lossy(&commit_out).trim().to_string();
+    if !is_full_lowercase_oid(&landed_commit_oid) {
+        return Err(format!("commit-tree returned invalid OID: {landed_commit_oid:?}").into());
+    }
+
+    let oid_list = format!("{landed_commit_oid}\n");
+    let pack_bytes = run_quarantined_with_stdin(
+        repo,
+        &quarantine,
+        &alternates,
+        &["pack-objects", "--stdout", "-q"],
+        oid_list.as_bytes(),
+        DEFAULT_TIMEOUT,
+    )?;
+    let unpack_run = git_captured_with_stdin(repo, &["unpack-objects", "-q"], &pack_bytes)?
+        .require_complete("git unpack-objects")?;
+    if !unpack_run.success {
+        return Err(format!(
+            "Failed to migrate merge commit from quarantine: {}",
+            String::from_utf8_lossy(&unpack_run.stderr).trim()
+        )
+        .into());
+    }
+    drop(quarantine);
+
+    let update_run = git_captured(
+        repo,
+        &[
+            "update-ref",
+            "--no-deref",
+            &target_ref,
+            &landed_commit_oid,
+            expected_tip,
+        ],
+    )?
+    .require_complete("git update-ref")?;
+    if !update_run.success {
+        return Err(format!(
+            "Target branch {target_branch} moved concurrently (expected {}); rebuild the resolved tree before landing: {}",
+            &expected_tip[..8],
+            String::from_utf8_lossy(&update_run.stderr).trim()
+        )
+        .into());
+    }
+
+    let proposal_dropped = drop_proposal_by_ref(repo, &request.proposal_ref)?;
+
+    Ok(LandedProposalOutcome {
+        proposal_ref: request.proposal_ref.clone(),
+        target_branch,
+        target_ref,
+        previous_tip_oid: expected_tip.to_string(),
+        landed_commit_oid,
+        tree_oid: request.tree_oid.clone(),
+        source_commit_oid: pkg.summary.source_commit_oid,
+        proposal_dropped,
+    })
+}
+
 // ── Coalescing TTL/Cap ProposalSweeper ───────────────────────────────────────
 
 #[derive(Default)]

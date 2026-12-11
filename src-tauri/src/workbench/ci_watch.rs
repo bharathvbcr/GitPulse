@@ -13,7 +13,7 @@
 //! The rules, each pinned by a test:
 //! - **What is watched.** A run that is live, or ended within
 //!   [`FINISHED_WINDOW_SECS`], whose branch is an attempt branch
-//!   (`refs/heads/gitpulse/…`). A repository is polled only while it has such a
+//!   (`refs/heads/gitpulse/…` or `refs/heads/mavi/…`). A repository is polled only while it has such a
 //!   run, and a finished CI run is attributed to an attempt only by the branch
 //!   GitHub says it ran on. Never by commit: an attempt's recorded commit is
 //!   where it started, so CI on it is the base branch's own. A signal's branch
@@ -77,7 +77,13 @@ const MAX_ATTEMPTS: u8 = 3;
 /// Run pages read per sweep, 200 runs each, newest first.
 const MAX_PAGES: usize = 3;
 const SWEEP_PERIOD: Duration = Duration::from_secs(5);
-const ATTEMPT_PREFIX: &str = "refs/heads/gitpulse/";
+const ATTEMPT_PREFIXES: &[&str] = &["refs/heads/gitpulse/", "refs/heads/mavi/"];
+
+fn is_attempt_ref(head_ref: &str) -> bool {
+    ATTEMPT_PREFIXES
+        .iter()
+        .any(|prefix| head_ref.starts_with(prefix))
+}
 
 /// A run the watcher is following: where it works and what CI should say about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,7 +134,7 @@ pub(crate) fn candidate_of(run: &Value, now: i64) -> Option<Candidate> {
     Some(Candidate {
         run_id: run["id"].as_str()?.to_owned(),
         task_id: run["task_id"].as_str()?.to_owned(),
-        attempt: head_ref.is_some_and(|name| name.starts_with(ATTEMPT_PREFIX)),
+        attempt: head_ref.is_some_and(is_attempt_ref),
         branch,
         checkout,
     })
@@ -781,7 +787,7 @@ pub(crate) fn attempt_in(
     branch: &str,
 ) -> Result<Option<Attempt>, WorkbenchError> {
     let head_ref = format!("refs/heads/{branch}");
-    if !head_ref.starts_with(ATTEMPT_PREFIX) {
+    if !is_attempt_ref(&head_ref) {
         return Ok(None);
     }
     let root = checkout
@@ -1081,6 +1087,34 @@ mod tests;
 #[cfg(test)]
 mod watcher_store_tests {
     use super::*;
+
+    #[test]
+    fn candidate_of_marks_gitpulse_and_mavi_branches_as_attempts() {
+        let make_run = |head_ref: &str| {
+            json!({
+                "id": "run-1",
+                "task_id": "task-1",
+                "state": "running",
+                "head_ref": head_ref,
+                "git_common_dir": "/tmp/repo/.git",
+                "cwd": "/tmp/repo-wt",
+            })
+        };
+
+        let gitpulse = candidate_of(&make_run("refs/heads/gitpulse/task-1"), 1_000)
+            .expect("gitpulse candidate");
+        assert!(gitpulse.attempt);
+        assert_eq!(gitpulse.branch.as_deref(), Some("gitpulse/task-1"));
+
+        let mavi =
+            candidate_of(&make_run("refs/heads/mavi/fix-auth"), 1_000).expect("mavi candidate");
+        assert!(mavi.attempt);
+        assert_eq!(mavi.branch.as_deref(), Some("mavi/fix-auth"));
+
+        let main = candidate_of(&make_run("refs/heads/main"), 1_000).expect("main candidate");
+        assert!(!main.attempt);
+        assert_eq!(main.branch.as_deref(), Some("main"));
+    }
 
     #[test]
     fn watcher_store_reopens_when_profile_inode_is_replaced_on_disk() {

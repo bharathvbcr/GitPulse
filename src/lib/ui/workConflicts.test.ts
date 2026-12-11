@@ -9,11 +9,14 @@ import {
   conflictDraftProbe,
   conflictsFocusRequest,
   conflictsPanelOpen,
+  openConflictProposal,
   openConflicts,
+  proposalRefFocusRequest,
   requestConflictsFocus,
   setConflictsPanelOpen,
   takeConflictsFocus,
   takeConflictsReveal,
+  takePendingProposalRef,
 } from "./workConflicts";
 
 const lib = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -23,6 +26,7 @@ describe("the conflict editor's door", () => {
   beforeEach(() => {
     takeConflictsFocus();
     takeConflictsReveal();
+    takePendingProposalRef();
     setConflictsPanelOpen(false);
   });
   afterEach(() => {
@@ -99,6 +103,18 @@ describe("the conflict editor's door", () => {
     // The native tray, status popover and its `3` key reach Overview through
     // App's setTab, which asks for the editor while a merge is stopped.
     expect(read("../App.svelte")).toMatch(/section === "overview" &&[\s\S]{0,200}requestConflictsFocus\(\);/);
+  });
+
+  it("preselects a proposal ref when opened via openConflictProposal and clears on read", () => {
+    const navigate = vi.spyOn(repoStore, "setActiveTab").mockImplementation(() => {});
+    const ref = "refs/gitpulse/proposals/0123456789abcdef/deadbeef";
+    openConflictProposal(ref);
+    expect(navigate).toHaveBeenCalledWith("work", "overview");
+    expect(get(conflictsFocusRequest)).toBe(true);
+    expect(get(proposalRefFocusRequest)).toBe(ref);
+    expect(takePendingProposalRef()).toBe(ref);
+    expect(takePendingProposalRef()).toBeNull();
+    expect(get(proposalRefFocusRequest)).toBeNull();
   });
 
   it("is consumed by the pane that renders the editor, which takes it even when nothing is parked", () => {

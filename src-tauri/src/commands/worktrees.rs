@@ -509,6 +509,10 @@ pub struct WorktreeMergeBatchOutcome {
     pub error_code: Option<String>,
     pub error: Option<String>,
     pub conflict_paths: Vec<String>,
+    /// Persisted ODB conflict proposal ref (`refs/gitpulse/proposals/...`) when
+    /// a conflict outcome produced a proposal package.
+    #[serde(default)]
+    pub proposal_ref: Option<String>,
     pub held_reason: Option<crate::engine::merge_tree::HeldReason>,
 }
 
@@ -528,30 +532,42 @@ fn land_error_parts(
     String,
     Vec<String>,
     Option<crate::engine::merge_tree::HeldReason>,
+    Option<String>,
 ) {
     use crate::engine::land_queue::LandError;
     match err {
-        LandError::Conflict { message, paths, .. } => ("conflict", message, paths, None),
-        LandError::PermissionDenied { message } => ("permission_denied", message, Vec::new(), None),
-        LandError::InvalidArgument { message } => ("invalid_argument", message, Vec::new(), None),
+        LandError::Conflict {
+            message,
+            paths,
+            proposal_ref,
+            ..
+        } => ("conflict", message, paths, None, proposal_ref),
+        LandError::PermissionDenied { message } => {
+            ("permission_denied", message, Vec::new(), None, None)
+        }
+        LandError::InvalidArgument { message } => {
+            ("invalid_argument", message, Vec::new(), None, None)
+        }
         LandError::Held {
             reason, message, ..
-        } => ("held", message, Vec::new(), Some(reason)),
+        } => ("held", message, Vec::new(), Some(reason), None),
         LandError::CommitHooks { hooks } => (
             "commit_hooks",
             format!("active commit hooks blocked landing: {}", hooks.join(", ")),
             Vec::new(),
             Some(crate::engine::merge_tree::HeldReason::CommitHooks),
+            None,
         ),
-        LandError::Rejected { message } => ("rejected", message, Vec::new(), None),
-        LandError::CasExhausted { message } => ("cas_exhausted", message, Vec::new(), None),
+        LandError::Rejected { message } => ("rejected", message, Vec::new(), None, None),
+        LandError::CasExhausted { message } => ("cas_exhausted", message, Vec::new(), None, None),
         LandError::Canceled => (
             "canceled",
             "land request canceled".to_string(),
             Vec::new(),
             None,
+            None,
         ),
-        LandError::Failed { message } => ("failed", message, Vec::new(), None),
+        LandError::Failed { message } => ("failed", message, Vec::new(), None, None),
     }
 }
 
@@ -584,6 +600,7 @@ fn failed_batch_outcome(
         error_code: Some(code.to_string()),
         error: Some(message),
         conflict_paths,
+        proposal_ref: None,
         held_reason,
     }
 }
@@ -870,12 +887,14 @@ pub(crate) fn worktree_merge_batch_guarded(
                         error_code: None,
                         error: None,
                         conflict_paths: Vec::new(),
+                        proposal_ref: None,
                         held_reason: None,
                     }
                 }
                 Err(err) => {
-                    let (code, message, conflict_paths, held_reason) = land_error_parts(err);
-                    failed_batch_outcome(
+                    let (code, message, conflict_paths, held_reason, proposal_ref) =
+                        land_error_parts(err);
+                    let mut outcome = failed_batch_outcome(
                         lane,
                         before_oid.as_deref(),
                         lane.source_oid.clone(),
@@ -883,7 +902,9 @@ pub(crate) fn worktree_merge_batch_guarded(
                         message,
                         conflict_paths,
                         held_reason,
-                    )
+                    );
+                    outcome.proposal_ref = proposal_ref;
+                    outcome
                 }
             });
         }
@@ -2128,6 +2149,76 @@ mod tests {
             )
             .is_ok(),
             "branch lane/reverted must still exist"
+        );
+    }
+
+    #[test]
+    fn worktree_merge_batch_returns_proposal_ref_on_conflict() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path();
+        crate::test_support::git_in(repo, &["init", "-b", "main", "."]);
+        crate::test_support::git_in(repo, &["config", "user.name", "Tester"]);
+        crate::test_support::git_in(repo, &["config", "user.email", "test@example.com"]);
+        std::fs::write(repo.join("shared.txt"), "base\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "shared.txt"]);
+        crate::test_support::git_in(repo, &["commit", "-m", "base"]);
+        let base_oid = crate::engine::git_cli::git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        crate::test_support::git_in(repo, &["checkout", "-q", "-b", "mavi/fix-auth", &base_oid]);
+        std::fs::write(repo.join("shared.txt"), "theirs\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "shared.txt"]);
+        crate::test_support::git_in(repo, &["commit", "-q", "-m", "feat"]);
+        let source_oid = crate::engine::git_cli::git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        crate::test_support::git_in(repo, &["checkout", "-q", "main"]);
+        std::fs::write(repo.join("shared.txt"), "ours\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "shared.txt"]);
+        crate::test_support::git_in(repo, &["commit", "-q", "-m", "main"]);
+        crate::test_support::trust_repo(repo);
+
+        let workbench = crate::workbench::WorkbenchState::default();
+        let lane = WorktreeMergeBatchLane {
+            worktree_path: None,
+            branch: "mavi/fix-auth".to_string(),
+            source_oid: Some(source_oid),
+            squash: Some(false),
+            commit_message: None,
+            hot_files: None,
+            verify_in_scratch: None,
+        };
+
+        let result = worktree_merge_batch_guarded(
+            &workbench,
+            repo.to_str().unwrap(),
+            Some("main"),
+            std::slice::from_ref(&lane),
+            false,
+            &|r, argv| crate::harness::guard_command(r, argv),
+        )
+        .expect("batch returns isolated conflict outcome");
+        assert_eq!(result.outcomes.len(), 1);
+        let out = &result.outcomes[0];
+        assert!(!out.ok);
+        assert_eq!(out.error_code.as_deref(), Some("conflict"));
+        let proposal_ref = out
+            .proposal_ref
+            .as_deref()
+            .expect("conflict outcome must include proposal_ref");
+        assert!(
+            proposal_ref.starts_with("refs/gitpulse/proposals/"),
+            "unexpected proposal_ref: {proposal_ref}"
+        );
+        assert!(
+            crate::engine::land_proposals::read_proposal_by_ref(repo, proposal_ref)
+                .unwrap()
+                .is_some(),
+            "persisted proposal ref must be readable"
         );
     }
 }
