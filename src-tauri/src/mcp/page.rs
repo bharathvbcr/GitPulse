@@ -37,6 +37,11 @@ impl CursorError {
                 "invalid cursor: issued for {got}, replayed against {expected}; \
                  restart the listing without a cursor"
             ),
+            Self::Stale { minted_for, now } if minted_for == now => {
+                "invalid cursor: the list contents changed since it was issued; \
+                 restart the listing without a cursor"
+                    .to_string()
+            }
             Self::Stale { minted_for, now } => format!(
                 "invalid cursor: the list changed since it was issued \
                  ({minted_for} entries then, {now} now); restart the listing without a cursor"
@@ -45,8 +50,37 @@ impl CursorError {
     }
 }
 
-fn encode(list: &str, offset: usize, total: usize) -> String {
-    URL_SAFE_NO_PAD.encode(format!("{list}:{offset}:{total}"))
+fn catalog_fingerprint(items: &[Value]) -> u64 {
+    // FNV-1a 64-bit over each item's primary identifier so a catalog change
+    // that preserves total length (e.g. toggling equal-sized McpFamily sets)
+    // still invalidates previously minted cursors.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for item in items {
+        let key = item
+            .get("name")
+            .or_else(|| item.get("uri"))
+            .or_else(|| item.get("uriTemplate"))
+            .and_then(Value::as_str);
+        if let Some(key) = key {
+            for b in key.as_bytes() {
+                hash ^= u64::from(*b);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        } else {
+            let serialized = item.to_string();
+            for b in serialized.as_bytes() {
+                hash ^= u64::from(*b);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn encode(list: &str, offset: usize, total: usize, fingerprint: u64) -> String {
+    URL_SAFE_NO_PAD.encode(format!("{list}:{offset}:{total}:{fingerprint:016x}"))
 }
 
 /// Resolve `cursor` to a start offset into a `total`-entry list named `list`.
@@ -56,6 +90,15 @@ pub fn offset(
     cursor: Option<&str>,
     list: &'static str,
     total: usize,
+) -> Result<usize, CursorError> {
+    offset_checked(cursor, list, total, None)
+}
+
+fn offset_checked(
+    cursor: Option<&str>,
+    list: &'static str,
+    total: usize,
+    expected_fingerprint: Option<u64>,
 ) -> Result<usize, CursorError> {
     let Some(cursor) = cursor else {
         return Ok(0);
@@ -68,7 +111,11 @@ pub fn offset(
         .ok()
         .and_then(|bytes| String::from_utf8(bytes).ok())
         .ok_or(CursorError::Malformed)?;
-    let mut parts = decoded.rsplitn(3, ':');
+    let mut parts = decoded.rsplitn(4, ':');
+    let minted_fp: u64 = parts
+        .next()
+        .and_then(|fp| u64::from_str_radix(fp, 16).ok())
+        .ok_or(CursorError::Malformed)?;
     let minted_total: usize = parts
         .next()
         .and_then(|t| t.parse().ok())
@@ -77,8 +124,8 @@ pub fn offset(
         .next()
         .and_then(|o| o.parse().ok())
         .ok_or(CursorError::Malformed)?;
-    // `rsplitn(3, ..)` puts everything before the last two separators here, so
-    // a list name containing a colon survives the round trip intact.
+    // `rsplitn(4, ..)` puts everything before the last three separators here,
+    // so a list name containing a colon survives the round trip intact.
     let minted_list = parts.next().ok_or(CursorError::Malformed)?;
 
     if minted_list != list {
@@ -92,6 +139,14 @@ pub fn offset(
             minted_for: minted_total,
             now: total,
         });
+    }
+    if let Some(expected_fp) = expected_fingerprint {
+        if minted_fp != expected_fp {
+            return Err(CursorError::Stale {
+                minted_for: minted_total,
+                now: total,
+            });
+        }
     }
     if offset > total {
         return Err(CursorError::Malformed);
@@ -116,9 +171,10 @@ pub fn slice(
     list: &'static str,
 ) -> Result<Page, CursorError> {
     let total = items.len();
-    let start = offset(cursor, list, total)?;
+    let fingerprint = catalog_fingerprint(&items);
+    let start = offset_checked(cursor, list, total, Some(fingerprint))?;
     let end = start.saturating_add(PAGE_SIZE).min(total);
-    let next_cursor = (end < total).then(|| encode(list, end, total));
+    let next_cursor = (end < total).then(|| encode(list, end, total, fingerprint));
     Ok(Page {
         items: items.into_iter().skip(start).take(end - start).collect(),
         next_cursor,
@@ -218,6 +274,29 @@ mod tests {
             .unwrap();
         let page = slice(items(PAGE_SIZE + 1), Some(&cursor), "resources:templates").unwrap();
         assert_eq!(page.items.len(), 1);
+    }
+
+    #[test]
+    fn a_cursor_from_a_same_length_changed_catalog_is_refused() {
+        let first_catalog: Vec<Value> = (0..PAGE_SIZE + 2)
+            .map(|i| json!({ "name": format!("tool_a_{i}") }))
+            .collect();
+        let second_catalog: Vec<Value> = (0..PAGE_SIZE + 2)
+            .map(|i| json!({ "name": format!("tool_b_{i}") }))
+            .collect();
+        let cursor = slice(first_catalog, None, "tools")
+            .unwrap()
+            .next_cursor
+            .unwrap();
+        let error = slice(second_catalog, Some(&cursor), "tools").unwrap_err();
+        assert_eq!(
+            error,
+            CursorError::Stale {
+                minted_for: PAGE_SIZE + 2,
+                now: PAGE_SIZE + 2,
+            }
+        );
+        assert!(error.message().contains("contents changed"));
     }
 
     #[test]

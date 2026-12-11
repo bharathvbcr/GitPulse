@@ -31,6 +31,8 @@ pub const LEGACY_SCHEME: &str = "gitpulse://";
 pub enum Target {
     /// A fixed server document: `waylode://server/<name>`.
     Server(String),
+    /// A canonical tool's schema document: `waylode://tools/<name>/schema`.
+    ToolSchema(String),
     /// One facet of one repository.
     Repo { facet: String, path: String },
 }
@@ -165,6 +167,27 @@ pub fn parse(uri: &str) -> Result<Target, UriError> {
             return Err(UriError::MissingPath);
         }
         return Ok(Target::Server(decode_path(encoded_path)?));
+    }
+
+    if facet == "tools" {
+        let Some((encoded_name, suffix)) = encoded_path.split_once('/') else {
+            return Err(UriError::MissingPath);
+        };
+        if encoded_name.is_empty() || suffix != "schema" {
+            return Err(UriError::MissingPath);
+        }
+        let decoded_name = decode_path(encoded_name)?;
+        if decoded_name.contains('\0') {
+            return Err(UriError::InteriorNul);
+        }
+        if decoded_name.contains('/')
+            || decoded_name.contains('\\')
+            || decoded_name == ".."
+            || decoded_name == "."
+        {
+            return Err(UriError::Traversal(decoded_name));
+        }
+        return Ok(Target::ToolSchema(decoded_name));
     }
 
     if encoded_path.is_empty() {
@@ -343,6 +366,32 @@ mod tests {
             parse("gitpulse://server/manifest").unwrap(),
             Target::Server("manifest".into())
         );
+    }
+
+    #[test]
+    fn tool_schema_uris_parse_and_reject_malformed_shapes() {
+        assert_eq!(
+            parse("waylode://tools/waylode_insights/schema").unwrap(),
+            Target::ToolSchema("waylode_insights".into())
+        );
+        assert_eq!(
+            parse("gitpulse://tools/waylode_insights/schema").unwrap(),
+            Target::ToolSchema("waylode_insights".into())
+        );
+        assert_eq!(parse("waylode://tools"), Err(UriError::MissingPath));
+        assert_eq!(
+            parse("waylode://tools/waylode_insights"),
+            Err(UriError::MissingPath)
+        );
+        assert_eq!(parse("waylode://tools//schema"), Err(UriError::MissingPath));
+        assert_eq!(
+            parse("waylode://tools/waylode_insights/other"),
+            Err(UriError::MissingPath)
+        );
+        assert!(matches!(
+            parse("waylode://tools/../schema"),
+            Err(UriError::Traversal(_))
+        ));
     }
 
     #[test]
