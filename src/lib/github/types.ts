@@ -238,11 +238,123 @@ export interface PullRequestDiff {
 export type PrReviewVerdict = "approve" | "request_changes" | "comment";
 export type PrMergeMethod = "merge" | "squash" | "rebase";
 
-/** Mirrors the `PrAction` enum `cmd_github_pr_action` takes. */
-export type PrAction =
-  | { kind: "create"; title: string; body: string; base: string; draft: boolean }
+/** Mirrors `ForgeCapabilities` in `src-tauri/src/github/forge/mod.rs`. */
+export interface ForgeCapabilities {
+  supports_draft: boolean;
+  supports_ready: boolean;
+  supports_edit: boolean;
+  supports_retarget: boolean;
+  supports_review_approve: boolean;
+  supports_review_request_changes: boolean;
+  supports_review_comment: boolean;
+  supports_merge: boolean;
+  supports_merge_squash: boolean;
+  supports_merge_rebase: boolean;
+  supports_close: boolean;
+  supports_reopen: boolean;
+  supports_update_branch: boolean;
+  supports_reviewers: boolean;
+  supports_labels: boolean;
+}
+
+export function capabilitiesForForge(
+  kind: "git_hub" | "git_lab" | "bitbucket" = "git_hub",
+): ForgeCapabilities {
+  switch (kind) {
+    case "git_lab":
+      return {
+        supports_draft: true,
+        supports_ready: true,
+        supports_edit: true,
+        supports_retarget: true,
+        supports_review_approve: true,
+        supports_review_request_changes: false,
+        supports_review_comment: true,
+        supports_merge: true,
+        supports_merge_squash: true,
+        supports_merge_rebase: false,
+        supports_close: true,
+        supports_reopen: true,
+        supports_update_branch: true,
+        supports_reviewers: true,
+        supports_labels: true,
+      };
+    case "bitbucket":
+      return {
+        supports_draft: false,
+        supports_ready: false,
+        supports_edit: true,
+        supports_retarget: true,
+        supports_review_approve: true,
+        supports_review_request_changes: true,
+        supports_review_comment: true,
+        supports_merge: true,
+        supports_merge_squash: true,
+        supports_merge_rebase: false,
+        supports_close: true,
+        supports_reopen: false,
+        supports_update_branch: false,
+        supports_reviewers: false,
+        supports_labels: false,
+      };
+    case "git_hub":
+    default:
+      return {
+        supports_draft: true,
+        supports_ready: true,
+        supports_edit: true,
+        supports_retarget: true,
+        supports_review_approve: true,
+        supports_review_request_changes: true,
+        supports_review_comment: true,
+        supports_merge: true,
+        supports_merge_squash: true,
+        supports_merge_rebase: true,
+        supports_close: true,
+        supports_reopen: true,
+        supports_update_branch: true,
+        supports_reviewers: true,
+        supports_labels: true,
+      };
+  }
+}
+
+/** Mirrors the `ForgePrAction` enum `cmd_forge_pr_action` takes. */
+export type ForgePrAction =
+  | {
+      kind: "create";
+      title: string;
+      body: string;
+      base: string;
+      draft: boolean;
+      reviewers?: string[];
+      labels?: string[];
+    }
+  | { kind: "ready"; number: number }
+  | {
+      kind: "edit";
+      number: number;
+      title?: string;
+      body?: string;
+      base?: string;
+      add_labels?: string[];
+      remove_labels?: string[];
+      add_reviewers?: string[];
+    }
   | { kind: "review"; number: number; verdict: PrReviewVerdict; body: string }
-  | { kind: "merge"; number: number; method: PrMergeMethod; delete_branch: boolean; head_oid: string };
+  | {
+      kind: "merge";
+      number: number;
+      method: PrMergeMethod;
+      delete_branch: boolean;
+      head_oid: string;
+    }
+  | { kind: "close"; number: number; comment?: string }
+  | { kind: "reopen"; number: number }
+  | { kind: "update_branch"; number: number };
+
+/** Backward-compatible alias for `ForgePrAction`. */
+export type PrAction = ForgePrAction;
 
 /**
  * The full context payload. Declared inside GitHubPanel until `check:types`

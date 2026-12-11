@@ -49,7 +49,6 @@
   } from "../stack/submitStack";
   import { invalidateGitHubContext, readGitHubContext } from "../ipc/githubContext";
   import type { GitHubContext, PrAction } from "../github/types";
-  import { copyText } from "../desktop/clipboard";
   import { toastStore } from "../stores/toastStore";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { reportPanelError } from "../diagnostics/report";
@@ -175,8 +174,8 @@
     submitError = null;
     submitNotice = null;
     let createdCount = 0;
+    let retargetedCount = 0;
     let pushedCount = 0;
-    const manualBaseUpdates: string[] = [];
 
     try {
       for (const item of plan.items) {
@@ -204,7 +203,11 @@
             base: item.baseBranch,
             draft: stackPrDraft,
           };
-          const res: Guarded<string> = await invoke("cmd_github_pr_action", { repoPath, action });
+          const res: Guarded<string> = await invoke("cmd_forge_pr_action", {
+            repoPath,
+            action,
+            forgeOverride: null,
+          });
           harnessStore.recordVerdict(res.policy, repoPath);
           harnessStore.recordAction({
             repoPath,
@@ -215,9 +218,26 @@
           });
           createdCount += 1;
         } else if (item.action === "update_base" && item.existingPr) {
-          manualBaseUpdates.push(
-            `gh pr edit ${item.existingPr.number} --base ${item.baseBranch}`,
-          );
+          submitProgress = `Retargeting #${item.existingPr.number} → ${item.baseBranch}…`;
+          const action: PrAction = {
+            kind: "edit",
+            number: item.existingPr.number,
+            base: item.baseBranch,
+          };
+          const res: Guarded<string> = await invoke("cmd_forge_pr_action", {
+            repoPath,
+            action,
+            forgeOverride: null,
+          });
+          harnessStore.recordVerdict(res.policy, repoPath);
+          harnessStore.recordAction({
+            repoPath,
+            kind: "pr-edit",
+            label: `pr edit #${item.existingPr.number} --base ${item.baseBranch}`,
+            ok: true,
+            verdict: res.policy,
+          });
+          retargetedCount += 1;
         }
       }
       invalidateGitHubContext(repoPath);
@@ -226,9 +246,7 @@
       const summary = [
         pushedCount > 0 ? `Pushed ${pushedCount} branch(es)` : null,
         createdCount > 0 ? `Created ${createdCount} chained PR(s)` : null,
-        manualBaseUpdates.length > 0
-          ? `Retarget existing PR bases with: ${manualBaseUpdates.join(" && ")}`
-          : null,
+        retargetedCount > 0 ? `Retargeted ${retargetedCount} existing PR(s)` : null,
       ]
         .filter(Boolean)
         .join(" · ");
@@ -722,16 +740,8 @@
                   bind:value={stackPrTitles[item.branch]}
                 />
               {:else if item.action === "update_base" && item.existingPr}
-                <div class="flex items-center gap-2 text-micro text-textMuted font-mono">
-                  <span class="truncate">gh pr edit {item.existingPr.number} --base {item.baseBranch}</span>
-                  <button
-                    type="button"
-                    class="gp-btn shrink-0"
-                    data-size="sm"
-                    onclick={() => void copyText(`gh pr edit ${item.existingPr?.number} --base ${item.baseBranch}`)}
-                  >
-                    Copy cmd
-                  </button>
+                <div class="text-micro text-textMuted font-mono">
+                  Will retarget #{item.existingPr.number} base branch to {item.baseBranch}
                 </div>
               {/if}
             </div>

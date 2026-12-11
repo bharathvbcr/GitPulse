@@ -22,7 +22,7 @@ beforeEach(() => {
   confirmed.value = true;
   invoke.mockImplementation(async (command: string) => {
     if (command === "cmd_github_context") return context;
-    if (command === "cmd_github_pr_action") return { output: "merged", policy: null };
+    if (command === "cmd_forge_pr_action") return { output: "merged", policy: null };
     throw new Error(`unexpected ${command}`);
   });
 });
@@ -40,7 +40,7 @@ describe("a pull-request action invalidates the shared GitHub context", () => {
   it("a refused or failed action invalidates too, since it may have been applied in part", async () => {
     await readGitHubContext("/repo");
     invoke.mockImplementation(async (command: string) => {
-      if (command === "cmd_github_pr_action") throw new Error("merge conflict");
+      if (command === "cmd_forge_pr_action") throw new Error("merge conflict");
       return context;
     });
     await expect(confirmAndRunPrAction("/repo", merge, "o/r", {})).rejects.toThrow("merge conflict");

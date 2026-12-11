@@ -75,6 +75,53 @@ describe("describePrAction", () => {
     expect(review.message).toContain("Please add tests");
     expect(review.destructive).toBe(false);
   });
+
+  it("formats GitLab and Bitbucket lifecycle actions with forge-appropriate nouns and prefixes", () => {
+    const ready = describePrAction(
+      { kind: "ready", number: 184 },
+      "waylode/core",
+      { forgeKind: "git_lab", pr: { ...pr, number: 184, title: "Unify forge mutations" } },
+    );
+    expect(ready.title).toBe("Mark Ready for Review");
+    expect(ready.message).toContain("Mark !184 Unify forge mutations ready for review?");
+    expect(ready.message).toContain("published on GitLab (waylode/core)");
+    expect(ready.destructive).toBe(false);
+
+    const edit = describePrAction(
+      { kind: "edit", number: 184, base: "main", title: "New title" },
+      "waylode/core",
+      { forgeKind: "git_lab", pr: { ...pr, number: 184, title: "Old" } },
+    );
+    expect(edit.title).toBe("Update Merge Request");
+    expect(edit.message).toContain("Target branch: main");
+    expect(edit.message).toContain("Title: New title");
+
+    const closeBitbucket = describePrAction(
+      { kind: "close", number: 12 },
+      "acme/repo",
+      { forgeKind: "bitbucket" },
+    );
+    expect(closeBitbucket.title).toBe("Decline Pull Request");
+    expect(closeBitbucket.message).toContain("Decline #12?");
+    expect(closeBitbucket.destructive).toBe(true);
+
+    const reopenGitlab = describePrAction(
+      { kind: "reopen", number: 184 },
+      "waylode/core",
+      { forgeKind: "git_lab" },
+    );
+    expect(reopenGitlab.title).toBe("Reopen Merge Request");
+    expect(reopenGitlab.message).toContain("Reopen !184?");
+    expect(reopenGitlab.destructive).toBe(false);
+
+    const updateBranch = describePrAction(
+      { kind: "update_branch", number: 184 },
+      "waylode/core",
+      { forgeKind: "git_lab" },
+    );
+    expect(updateBranch.title).toBe("Update Branch");
+    expect(updateBranch.message).toContain("Update !184 with the latest commits from its base branch on GitLab?");
+  });
 });
 
 const opened: PrWorktreeOpened = {

@@ -61,6 +61,10 @@ export function forgePrNoun(kind: ForgeKind): string {
   return kind === "git_lab" ? "Merge Request" : "Pull Request";
 }
 
+export function forgePrPrefix(kind: ForgeKind): string {
+  return kind === "git_lab" ? "!" : "#";
+}
+
 export function discoverForgeRemote(repoPath: string): Promise<ForgeRepoRef | null> {
   return invoke<ForgeRepoRef | null>("cmd_forge_discover", { repoPath });
 }
@@ -69,16 +73,27 @@ export function loadForgeContext(repo: ForgeRepoRef): Promise<GitHubContext> {
   return invoke<GitHubContext>("cmd_forge_load_context", { repo });
 }
 
-export function postForgeNote(
+export async function postForgeNote(
   repo: ForgeRepoRef,
   prNumber: number,
   body: string,
+  repoPath = "",
 ): Promise<ForgeNoteReceipt> {
-  return invoke<ForgeNoteReceipt>("cmd_forge_post_note", {
-    repo,
-    prNumber,
-    body,
+  const result = await invoke<{ output: string }>("cmd_forge_pr_action", {
+    repoPath,
+    action: {
+      kind: "review",
+      number: prNumber,
+      verdict: "comment",
+      body,
+    },
+    forgeOverride: repo,
   });
+  return {
+    id: String(prNumber),
+    url: result.output.startsWith("https://") ? result.output : null,
+    body: body.trim(),
+  };
 }
 
 export function importLinearIssues(

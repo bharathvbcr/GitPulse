@@ -571,28 +571,6 @@ pub async fn cmd_forge_load_context(
     off_thread(move || Ok(crate::github::forge::load_non_github_forge_context(&repo))).await
 }
 
-/// Post a note/comment on a GitLab MR or Bitbucket PR.
-#[tauri::command(async)]
-pub async fn cmd_forge_post_note(
-    repo: crate::github::forge::ForgeRepoRef,
-    pr_number: u64,
-    body: String,
-) -> Result<crate::github::forge::ForgeNoteReceipt, IpcError> {
-    off_thread(move || {
-        use crate::github::forge::{
-            bitbucket::BitbucketProvider, gitlab::GitLabProvider, ForgeKind, ForgeProvider,
-        };
-        match repo.kind {
-            ForgeKind::GitLab => GitLabProvider::new().post_note(&repo, pr_number, &body),
-            ForgeKind::Bitbucket => BitbucketProvider::new().post_note(&repo, pr_number, &body),
-            ForgeKind::GitHub => Err(CommandError::plain(
-                "Use GitHub CLI actions for GitHub pull requests.",
-            )),
-        }
-    })
-    .await
-}
-
 /// Import issues from Linear GraphQL using local keychain or `LINEAR_API_KEY`.
 #[tauri::command(async)]
 pub async fn cmd_tracker_import_linear(

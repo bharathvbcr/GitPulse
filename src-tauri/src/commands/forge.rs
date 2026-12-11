@@ -180,14 +180,36 @@ pub async fn cmd_github_open_pr_worktree(
     .await
 }
 
-/// One pull request in detail (`gh pr view`). Read-only and ungated, like the
-/// listings in [`cmd_github_context`].
+/// One pull request or merge request in detail across GitHub, GitLab, and
+/// Bitbucket. Read-only and ungated, like the listings in [`cmd_github_context`].
 #[tauri::command(async)]
-pub async fn cmd_github_pr_view(
+pub async fn cmd_forge_pr_view(
     repo_path: String,
     number: u64,
+    forge_override: Option<crate::github::forge::ForgeRepoRef>,
 ) -> Result<crate::github::PullRequestDetail, IpcError> {
-    off_thread(move || crate::github::view_pull_request(&repo_path, number)).await
+    off_thread(move || {
+        use crate::github::forge::{
+            bitbucket::BitbucketProvider, discover_forge_remote, gitlab::GitLabProvider, ForgeKind,
+            ForgeProvider,
+        };
+        let remote = match forge_override {
+            Some(r) => r,
+            None => discover_forge_remote(&repo_path)?
+                .ok_or_else(|| "No supported forge remote configured".to_string())?,
+        };
+        match remote.kind {
+            ForgeKind::GitHub => {
+                crate::github::GitHubForgeProvider::new(&repo_path)
+                    .get_pull_request_detail(&remote, number)
+            }
+            ForgeKind::GitLab => GitLabProvider::new().get_pull_request_detail(&remote, number),
+            ForgeKind::Bitbucket => {
+                BitbucketProvider::new().get_pull_request_detail(&remote, number)
+            }
+        }
+    })
+    .await
 }
 
 #[tauri::command(async)]
@@ -198,26 +220,64 @@ pub async fn cmd_github_pr_diff(
     off_thread(move || crate::github::fetch_pull_request_diff(&repo_path, number)).await
 }
 
-/// Creates, reviews or merges a pull request through gh. Each is published
-/// on GitHub, so the frontend confirms first. The argv is built once, judged,
-/// and that same argv is what runs.
+/// Executes any pull-request or merge-request lifecycle mutation across GitHub,
+/// GitLab, and Bitbucket through one forge-aware policy gate.
+///
+/// For GitHub, the exact `gh` argv is built once, judged, and that same argv
+/// executes. For GitLab and Bitbucket, a canonical secret-free policy descriptor
+/// is judged before the HTTPS request runs (Keychain tokens are never passed to
+/// the gate or logged).
 #[tauri::command(async)]
-pub async fn cmd_github_pr_action(
+pub async fn cmd_forge_pr_action(
     repo_path: String,
-    action: crate::github::PrAction,
+    action: crate::github::forge::ForgePrAction,
+    forge_override: Option<crate::github::forge::ForgeRepoRef>,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
-        let remote = discover_github_remote(&repo_path)?
-            .ok_or_else(|| "No GitHub remote configured".to_string())?;
+        use crate::github::forge::{
+            bitbucket::BitbucketProvider, discover_forge_remote, forge_action_policy_descriptor,
+            gitlab::GitLabProvider, ForgeKind, ForgePrAction, ForgeProvider,
+        };
+        let remote = match forge_override {
+            Some(r) => r,
+            None => discover_forge_remote(&repo_path)?
+                .ok_or_else(|| "No supported forge remote configured".to_string())?,
+        };
         let head = match action {
-            crate::github::PrAction::Create { .. } => GitReader::current_branch(&repo_path)?,
+            ForgePrAction::Create { .. } => GitReader::current_branch(&repo_path)?,
             _ => None,
         };
-        let argv = crate::github::pr_action_argv(&remote, &action, head.as_deref())?;
-        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-        let policy = guard(&repo_path, &refs)?;
-        let output = crate::github::run_pr_action(&repo_path, &argv)?;
-        Ok(Guarded { policy, output })
+        match remote.kind {
+            ForgeKind::GitHub => {
+                let provider = crate::github::GitHubForgeProvider::new(&repo_path);
+                let argv = provider.build_action_argv(&remote, &action, head.as_deref())?;
+                let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+                let policy = guard(&repo_path, &refs)?;
+                let output = provider.execute_judged_argv(&argv)?;
+                Ok(Guarded { policy, output })
+            }
+            ForgeKind::GitLab => {
+                let descriptor =
+                    forge_action_policy_descriptor(&remote, &action, head.as_deref())?;
+                let refs: Vec<&str> = descriptor.iter().map(String::as_str).collect();
+                let policy = guard(&repo_path, &refs)?;
+                let output =
+                    GitLabProvider::new().execute_pr_action(&remote, &action, head.as_deref())?;
+                Ok(Guarded { policy, output })
+            }
+            ForgeKind::Bitbucket => {
+                let descriptor =
+                    forge_action_policy_descriptor(&remote, &action, head.as_deref())?;
+                let refs: Vec<&str> = descriptor.iter().map(String::as_str).collect();
+                let policy = guard(&repo_path, &refs)?;
+                let output = BitbucketProvider::new().execute_pr_action(
+                    &remote,
+                    &action,
+                    head.as_deref(),
+                )?;
+                Ok(Guarded { policy, output })
+            }
+        }
     })
     .await
 }
