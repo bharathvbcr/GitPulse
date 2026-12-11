@@ -171,6 +171,26 @@ export function collectChanges(state: ThreadState, root: string | null, scope: C
     entry.turns.add(item.turn);
     byPath.set(key, entry);
   }
+  for (const diff of state.codexDiffs ?? []) {
+    if (!inScope(diff.turn)) continue;
+    const key = shortPath(diff.path, root);
+    const entry = byPath.get(key) ?? { edits: [], turns: new Set<number>() };
+    // Avoid duplicating hunks if an Edit tool on the same turn already carries them.
+    const alreadyHasHunks = entry.edits.some((e) => e.turn === diff.turn && e.hunks.length > 0);
+    if (!alreadyHasHunks && diff.hunks.length > 0) {
+      entry.edits.push({
+        toolId: diff.id,
+        toolName: "Patch",
+        turn: diff.turn,
+        state: "applied",
+        hunks: diff.hunks,
+        fromInput: false,
+        requestId: null,
+      });
+    }
+    entry.turns.add(diff.turn);
+    byPath.set(key, entry);
+  }
   const out: FileChange[] = [];
   const codes = new Map<string, string>();
   for (const [turnText, files] of Object.entries(state.turnFiles)) {
@@ -219,6 +239,9 @@ export function changedTurns(state: ThreadState): number[] {
   for (const item of state.items) {
     if (item.kind === "tool" && isEditTool(item.name)) turns.add(item.turn);
   }
+  for (const diff of state.codexDiffs ?? []) {
+    turns.add(diff.turn);
+  }
   for (const [turn, files] of Object.entries(state.turnFiles)) {
     if (files.moved.length) turns.add(Number(turn));
   }
@@ -259,6 +282,17 @@ export function allTurnTotals(state: ThreadState, root: string | null): Map<numb
     t.added += added;
     t.removed += removed;
   }
+  for (const diff of state.codexDiffs ?? []) {
+    const t = of(diff.turn);
+    const rel = shortPath(diff.path, root);
+    const seenInTurn = files.get(diff.turn)!;
+    if (!seenInTurn.has(rel)) {
+      seenInTurn.add(rel);
+      const { added, removed } = countLines(diff.hunks);
+      t.added += added;
+      t.removed += removed;
+    }
+  }
   for (const [turnText, moved] of Object.entries(state.turnFiles)) {
     const turn = Number(turnText);
     if (!moved.moved.length) continue;
@@ -271,6 +305,7 @@ export function allTurnTotals(state: ThreadState, root: string | null): Map<numb
 
 /** Whether the thread changed any file; stops at the first. */
 export function hasAnyChange(state: ThreadState): boolean {
+  if (state.codexDiffs && state.codexDiffs.length > 0) return true;
   for (const files of Object.values(state.turnFiles)) if (files.moved.length) return true;
   for (let i = state.items.length - 1; i >= 0; i--) {
     const item = state.items[i]!;
@@ -316,4 +351,56 @@ export function parsePatch(patch: string): { hunks: MaviHunk[]; binary: boolean 
     else if (line.startsWith("\\")) continue;
   }
   return { hunks, binary };
+}
+
+/**
+ * Splits a single-file or multi-file unified diff (`mavi_codex_diff` or
+ * broker-captured worktree patch) into per-file `MaviHunk[]` streams.
+ */
+export function parseUnifiedDiff(
+  diff: string,
+  fallbackFiles: readonly string[] = [],
+): Map<string, { hunks: MaviHunk[]; binary: boolean }> {
+  const out = new Map<string, { hunks: MaviHunk[]; binary: boolean }>();
+  if (!diff.trim()) return out;
+
+  const segments: Array<{ path: string; lines: string[] }> = [];
+  let currentPath: string | null = null;
+  let currentLines: string[] = [];
+
+  const flush = () => {
+    if (!currentLines.length) return;
+    const path = currentPath ?? fallbackFiles[0] ?? "patch";
+    segments.push({ path, lines: currentLines });
+    currentLines = [];
+  };
+
+  for (const line of diff.split("\n")) {
+    const gitMatch = /^diff --git a\/.+ b\/(.+)$/.exec(line);
+    if (gitMatch) {
+      flush();
+      currentPath = gitMatch[1]!.replace(/^"|"$/g, "");
+      currentLines.push(line);
+      continue;
+    }
+    const plusMatch = /^\+\+\+ (?:b\/)?(.+?)(?:\t.*)?$/.exec(line);
+    if (plusMatch && plusMatch[1] !== "/dev/null" && !currentLines.some((l) => l.startsWith("@@ "))) {
+      currentPath = plusMatch[1]!.replace(/^"|"$/g, "");
+    }
+    currentLines.push(line);
+  }
+  flush();
+
+  for (const seg of segments) {
+    const parsed = parsePatch(seg.lines.join("\n"));
+    if (parsed.hunks.length === 0 && !parsed.binary) continue;
+    const prev = out.get(seg.path);
+    if (prev) {
+      prev.hunks.push(...parsed.hunks);
+      prev.binary = prev.binary || parsed.binary;
+    } else {
+      out.set(seg.path, parsed);
+    }
+  }
+  return out;
 }

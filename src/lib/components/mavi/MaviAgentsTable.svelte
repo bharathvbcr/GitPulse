@@ -17,10 +17,14 @@
     rows,
     compact = false,
     columnVisible,
+    selectedKey = null,
+    onSelect,
   }: {
     rows: readonly MaviAgentRow[];
     compact?: boolean;
     columnVisible: (key: "checkout" | "presence" | "attention" | "parallel" | "changes") => boolean;
+    selectedKey?: string | null;
+    onSelect?: (row: MaviAgentRow) => void;
   } = $props();
 
   function attentionChipTone(status: ThreadStatus): "warn" | "danger" | "ok" {
@@ -73,7 +77,17 @@
       {#each rows as row (row.key)}
         {@const tone = statusTone(row.status)}
         {@const cellPad = compact ? "py-2" : "py-2.5"}
-        <tr class="hover:bg-surfaceHover/60" data-testid="agents-mavi-row" data-thread={row.key}>
+        <tr
+          class="hover:bg-surfaceHover/60 cursor-pointer"
+          class:bg-surfaceHover={selectedKey === row.key}
+          data-testid="agents-mavi-row"
+          data-thread={row.key}
+          data-selected={selectedKey === row.key ? "true" : undefined}
+          onclick={(event) => {
+            if ((event.target as HTMLElement | null)?.closest("button, a, input")) return;
+            onSelect?.(row);
+          }}
+        >
           <th scope="row" class="{cellPad} pl-4 pr-4 font-normal text-left align-top">
             <div class="flex items-center gap-2 min-w-0">
               <span class="mavi-status-dot shrink-0" class:animate-pulse={tone === "accent"} data-tone={tone} aria-hidden="true"></span>

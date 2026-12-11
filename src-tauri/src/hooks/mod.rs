@@ -5498,11 +5498,6 @@ fn report_agent_session_meta(_repo_root: &str, _input: &HookInput) {}
 
 /// Repo-relative edit or Antigravity plan artifact extracted from a successful
 /// file-modifying `PostToolUse` hook payload for live "Follow Agent" split panes.
-///
-/// Only `report_agent_touched_file` (macOS) sends it, and the tests read it on
-/// every host, so it exists on macOS and under `cfg(test)`.
-#[cfg(unix)]
-#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TouchedFileReport {
     pub repo: String,
@@ -5510,8 +5505,6 @@ pub(crate) struct TouchedFileReport {
     pub artifact: bool,
 }
 
-#[cfg(unix)]
-#[cfg(any(target_os = "macos", test))]
 fn normalize_normal_relative(rel: &Path) -> Option<String> {
     let mut parts = Vec::new();
     for component in rel.components() {
@@ -5533,8 +5526,6 @@ fn normalize_normal_relative(rel: &Path) -> Option<String> {
     }
 }
 
-#[cfg(unix)]
-#[cfg(any(target_os = "macos", test))]
 pub(crate) fn extract_touched_file_report(input: &HookInput) -> Option<TouchedFileReport> {
     if input.incoming.is_none()
         || input.hook_event_name == "PostToolUseFailure"
@@ -5593,40 +5584,46 @@ pub(crate) fn extract_touched_file_report(input: &HookInput) -> Option<TouchedFi
     }
 }
 
-#[cfg(target_os = "macos")]
-fn report_agent_touched_file(input: &HookInput) {
-    use crate::desktop::instance::{reach_owner, Request};
-
-    let Some(terminal_id) = session_env() else {
-        return;
-    };
-    if !crate::alerts::bridge::valid_key(&terminal_id) {
-        return;
+/// Cross-platform config directory for the local telemetry broker socket.
+/// Returns `None` under `#[cfg(test)]` so hook unit tests never contact a
+/// live developer instance.
+fn broker_profile_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        None
     }
+    #[cfg(not(test))]
+    {
+        crate::tool_config::default_config_dir()
+    }
+}
+
+/// Cross-platform touched-file reporter backed by the local telemetry broker
+/// socket (replaces the deprecated macOS-only `desktop::instance` gate).
+fn report_agent_touched_file(input: &HookInput) {
     let Some(report) = extract_touched_file_report(input) else {
         return;
     };
-    let Some(dir) = scan_profile(&report.repo) else {
+    let Some(dir) = broker_profile_dir() else {
         return;
     };
-    let request = Request::AgentTouchedFile {
-        terminal_id,
-        repo: report.repo,
-        path: report.path,
-        artifact: report.artifact,
-    };
-    if request.validate().is_err() {
-        return;
-    }
+    let terminal_id = session_env().filter(|id| crate::alerts::bridge::valid_key(id));
+    let pid = Some(std::process::id());
+    let repo = report.repo;
+    let path = report.path;
+    let artifact = report.artifact;
     let _ = within_budget(Duration::from_millis(250), move || {
-        if let Some(owner) = reach_owner(&dir, Duration::from_millis(200)) {
-            let _ = owner.forward(&request);
-        }
+        let _ = crate::telemetry_broker::socket::report_touched_file(
+            &dir,
+            terminal_id,
+            pid,
+            repo,
+            path,
+            artifact,
+            Duration::from_millis(200),
+        );
     });
 }
-
-#[cfg(not(target_os = "macos"))]
-fn report_agent_touched_file(_input: &HookInput) {}
 
 /* ── Dispatch ─────────────────────────────────────────────────────────────── */
 

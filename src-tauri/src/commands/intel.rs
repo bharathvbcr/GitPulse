@@ -623,3 +623,15 @@ pub async fn cmd_tracker_import_jira(
     })
     .await
 }
+
+/// Returns the current localhost telemetry broker snapshot (session identity,
+/// live turn state, normalized plan steps, and attributed unified file diffs).
+#[tauri::command(async)]
+pub async fn cmd_telemetry_broker_snapshot(
+) -> Result<crate::telemetry_broker::BrokerSnapshot, IpcError> {
+    off_thread(move || {
+        let now = crate::telemetry_broker::now_unix_ms();
+        Ok(crate::telemetry_broker::global().snapshot(now))
+    })
+    .await
+}

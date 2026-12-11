@@ -1319,9 +1319,20 @@ where
     let mut last_scan: Option<Instant> = None;
     // What the pending window has touched; taken by each emission.
     let mut change = ChangeAccumulator::default();
-    let emit = |change: &mut ChangeAccumulator| RepoChangedPayload {
-        path: path.clone(),
-        change: change.take(),
+    let emit = |change: &mut ChangeAccumulator| {
+        let settled = change.take();
+        if !settled.paths.is_empty() {
+            let now_ms = crate::telemetry_broker::now_unix_ms();
+            let broker = crate::telemetry_broker::global();
+            for rel in &settled.paths {
+                let _ =
+                    broker.record_worktree_file_change(&path, rel, None, None, "watcher", now_ms);
+            }
+        }
+        RepoChangedPayload {
+            path: path.clone(),
+            change: settled,
+        }
     };
     let filter = watcher.filter();
     // The rule set the callback filters with is the one this loop classifies

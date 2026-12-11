@@ -43,6 +43,12 @@ import { agentKind } from "../work/agentWorktree";
 import { nearestContaining } from "./cwd";
 import { plural } from "../format";
 import { asksForReader, type SessionAttentionUrgency } from "../terminal/sessionActivity";
+import {
+  matchBrokerSession,
+  type BrokerFileDiff,
+  type BrokerPlanStep,
+  type BrokerSnapshot,
+} from "./broker";
 
 /** Repositories one sweep will read. The rest are reported as skipped. */
 export const MAX_AGENT_REPOS = 64;
@@ -242,6 +248,8 @@ export interface PlaneInput {
   /** Null when the caller is not watching task attempts at all. */
   tasks: TaskProbe | null;
   paths: PathIdentityOptions;
+  /** Optional localhost telemetry broker snapshot enriching parent & child rows. */
+  broker?: BrokerSnapshot | null;
 }
 
 /**
@@ -322,6 +330,24 @@ export interface AgentRow {
    * no probe listed live sessions, which is unknown rather than idle.
    */
   outsideSessions: number;
+  /** Process PID when known (child sessions or broker-matched rows). */
+  pid?: number | null;
+  /** Normalized turn state from the local telemetry broker (`working`, `needs_you`, `idle`, `done`, `unknown`). */
+  brokerState?: string | null;
+  /** Broker session start timestamp (Unix ms). */
+  brokerStartedAt?: number | null;
+  /** Broker last-update timestamp (Unix ms). */
+  brokerUpdatedAt?: number | null;
+  /** Normalized execution plan steps from the broker. */
+  planSteps?: readonly BrokerPlanStep[];
+  /** Unified file diffs attributed to this session by the broker. */
+  modifiedFiles?: readonly BrokerFileDiff[];
+  /** Total added lines across broker-attributed file diffs. */
+  addedLines?: number;
+  /** Total removed lines across broker-attributed file diffs. */
+  removedLines?: number;
+  /** Entrypoint label reported by the broker (e.g. `external-cli`, `ide`). */
+  entrypoint?: string | null;
 }
 
 export interface AgentPlane {
@@ -900,6 +926,8 @@ interface LiveProcess {
   parentPid: number | null;
   cwd: string;
   status: string;
+  sessionId: string | null;
+  entrypoint: string | null;
 }
 
 /** Ancestors one placement follows. Deeper is a loop or a table that is not a tree. */
@@ -922,6 +950,8 @@ function collectProcesses(snapshots: readonly InsightsSnapshot[]): Map<number, L
           parentPid: session.parent_pid ?? null,
           cwd: session.cwd,
           status: session.status,
+          sessionId: session.session_id ?? null,
+          entrypoint: session.entrypoint ?? null,
         });
       }
     }
@@ -1064,9 +1094,9 @@ function childSessionRow(id: string, process: LiveProcess, above: AgentRow): Age
     attentionChannel: null,
     attentionDetail: null,
     attentionAt: null,
-    sessionId: null,
-    fullyIdle: false,
-    providerSessionId: null,
+    sessionId: process.sessionId ? clean(process.sessionId, 128) : null,
+    fullyIdle: status === "idle" || status === "done",
+    providerSessionId: process.sessionId ? clean(process.sessionId, 128) : null,
     parallelCount: above.parallelCount,
     parallelFloor: above.parallelFloor,
     dirtyFiles: null,
@@ -1075,6 +1105,8 @@ function childSessionRow(id: string, process: LiveProcess, above: AgentRow): Age
     taskRunId: null,
     activeSubagents: [],
     outsideSessions: 0,
+    pid: process.pid,
+    entrypoint: process.entrypoint ? clean(process.entrypoint, 40) : null,
   };
 }
 
@@ -1527,7 +1559,10 @@ export function projectAgentPlane(input: PlaneInput): AgentPlane {
     });
   }
   for (const row of rows) {
-    if (row.parentId === null) settleRollups(row);
+    if (row.parentId === null) {
+      enrichRowTreeWithBroker(row, input.broker, paths);
+      settleRollups(row);
+    }
   }
   return {
     rows,
@@ -1552,6 +1587,49 @@ export function projectAgentPlane(input: PlaneInput): AgentPlane {
     failed,
     skipped,
   };
+}
+
+function enrichRowTreeWithBroker(
+  row: AgentRow,
+  broker: BrokerSnapshot | null | undefined,
+  paths: PathIdentityOptions,
+): void {
+  if (broker && broker.sessions.length > 0) {
+    const matched = matchBrokerSession(
+      broker,
+      {
+        kind: row.kind,
+        pid: row.pid ?? null,
+        sessionId: row.sessionId,
+        providerSessionId: row.providerSessionId,
+        worktreePath: row.worktreePath,
+      },
+      paths,
+    );
+    if (matched) {
+      if (!row.providerSessionId && matched.sessionId) row.providerSessionId = matched.sessionId;
+      if (!row.sessionId && matched.sessionId) row.sessionId = matched.sessionId;
+      if (!row.pid && matched.pid) row.pid = matched.pid;
+      if (!row.entrypoint && matched.entrypoint) row.entrypoint = matched.entrypoint;
+      row.brokerState = matched.state;
+      row.brokerStartedAt = matched.startedAtMs;
+      row.brokerUpdatedAt = matched.updatedAtMs;
+      row.planSteps = matched.plan;
+      row.modifiedFiles = matched.files;
+      row.addedLines = matched.addedLines;
+      row.removedLines = matched.removedLines;
+      if (!row.dirtyKnown && matched.files.length > 0) {
+        row.dirtyFiles = matched.files.length;
+        row.dirtyKnown = true;
+      }
+      if (!row.attentionObserved && matched.state !== "unknown") {
+        row.attentionObserved = true;
+      }
+    }
+  }
+  for (const child of row.children) {
+    enrichRowTreeWithBroker(child, broker, paths);
+  }
 }
 
 function matchesAgentFilter(row: AgentRow, filter: AgentFilter): boolean {

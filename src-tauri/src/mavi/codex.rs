@@ -276,7 +276,35 @@ pub fn translate_codex_notification(notif: &CodexNotification) -> TranslatedCode
                         );
                     }
                 }
+                "plan" | "todoList" | "todo_list" => {
+                    if let Some(entries) = item
+                        .get("entries")
+                        .or_else(|| item.get("plan"))
+                        .or_else(|| item.get("todos"))
+                        .or_else(|| item.get("steps"))
+                        .and_then(Value::as_array)
+                    {
+                        out.lines.push(super::wire::synthetic(
+                            "mavi_codex_plan",
+                            json!({ "entries": entries }),
+                        ));
+                    }
+                }
                 _ => {}
+            }
+        }
+        "turn/plan/updated" | "codex/event/plan_update" => {
+            if let Some(entries) = params
+                .get("plan")
+                .or_else(|| params.get("entries"))
+                .or_else(|| params.get("steps"))
+                .or_else(|| params.pointer("/payload/plan"))
+                .and_then(Value::as_array)
+            {
+                out.lines.push(super::wire::synthetic(
+                    "mavi_codex_plan",
+                    json!({ "entries": entries }),
+                ));
             }
         }
         "turn/diff/updated" => {
