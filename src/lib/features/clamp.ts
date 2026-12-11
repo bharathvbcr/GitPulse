@@ -1,6 +1,7 @@
 import {
   hideFeatureId,
   isKnownFeature,
+  isOptInFeature,
   isPinned,
   sectionFeatureId,
   surfaceFeatureId,
@@ -40,6 +41,29 @@ export function featureReason(id: string, disabled: readonly string[]): string |
 /** A disabled list is user data and may carry pinned ids; those never count. */
 export function isFeatureDisabled(id: string, disabled: readonly string[]): boolean {
   return !isPinned(id) && disabled.includes(id);
+}
+
+/**
+ * Effective enablement for any catalog feature.
+ *
+ * Opt-in features (`isOptInFeature`) fail closed: they are enabled only after
+ * Rust has answered (`loaded`), the block is readable (`!unreadable`), and
+ * `enabled` lists `id`. Default-on features fail open: they are enabled unless
+ * `disabled` lists `id`.
+ */
+export function isFeatureEnabled(
+  id: string,
+  state: {
+    readonly disabled: readonly string[];
+    readonly enabled: readonly string[];
+    readonly loaded: boolean;
+    readonly unreadable: boolean;
+  },
+): boolean {
+  if (isOptInFeature(id)) {
+    return state.loaded && !state.unreadable && state.enabled.includes(id);
+  }
+  return !isFeatureDisabled(id, state.disabled);
 }
 
 /** True when a global surface (Fleet, Tasks, Agents) is turned off. */
@@ -142,14 +166,24 @@ export function clampSession(
   return { activeTab: tab, viewSections: sections };
 }
 
-/** `disabled` with `id` turned on or off; pinned ids are never added. */
+/** `disabled` with `id` turned on or off; pinned and opt-in ids are never added. */
 export function withFeatureState(
   disabled: readonly string[],
   id: string,
   on: boolean,
 ): string[] {
   const rest = disabled.filter((entry) => entry !== id);
-  return on || isPinned(id) ? rest : [...rest, id];
+  return on || isPinned(id) || isOptInFeature(id) ? rest : [...rest, id];
+}
+
+/** `enabled` with opt-in `id` turned on or off; non-opt-in ids are never added. */
+export function withEnabledState(
+  enabled: readonly string[],
+  id: string,
+  on: boolean,
+): string[] {
+  const rest = enabled.filter((entry) => entry !== id);
+  return on && isOptInFeature(id) ? [...rest, id] : rest;
 }
 
 /**
@@ -191,20 +225,51 @@ export function applyFeatureClamp<
 }
 
 /**
- * Drops what cannot be a disabled feature: anything this build does not know
- * and anything pinned. Order follows the input, duplicates collapse.
+ * Drops what cannot be a disabled feature: anything this build does not know,
+ * anything pinned, and opt-in features (which live in `enabled`). Order follows
+ * the input, duplicates collapse.
  */
 export function reconcileDisabled(raw: unknown): string[] {
   if (!Array.isArray(raw)) return [];
   const seen = new Set<string>();
   for (const entry of raw) {
-    if (typeof entry === "string" && isKnownFeature(entry) && !isPinned(entry)) seen.add(entry);
+    if (
+      typeof entry === "string" &&
+      isKnownFeature(entry) &&
+      !isPinned(entry) &&
+      !isOptInFeature(entry)
+    ) {
+      seen.add(entry);
+    }
   }
   return [...seen];
 }
 
-/** Ids a build does not know. Rust keeps them on write, so a save must too. */
+/** Ids a build does not know in `disabled`. Rust keeps them on write, so a save must too. */
 export function unknownDisabled(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  for (const entry of raw) {
+    if (typeof entry === "string" && !isKnownFeature(entry) && !isPinned(entry)) seen.add(entry);
+  }
+  return [...seen];
+}
+
+/**
+ * Drops what cannot be an opt-in enabled feature: anything not in
+ * `OPT_IN_BACKGROUND_FEATURES`. Order follows the input, duplicates collapse.
+ */
+export function reconcileEnabled(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  for (const entry of raw) {
+    if (typeof entry === "string" && isOptInFeature(entry)) seen.add(entry);
+  }
+  return [...seen];
+}
+
+/** Ids a build does not know in `enabled`. Rust keeps them on write, so a save must too. */
+export function unknownEnabled(raw: unknown): string[] {
   if (!Array.isArray(raw)) return [];
   const seen = new Set<string>();
   for (const entry of raw) {

@@ -4,6 +4,7 @@ import {
   BACKGROUND_FEATURES,
   FEATURE_CATALOG,
   HIDE_FEATURES,
+  OPT_IN_BACKGROUND_FEATURES,
   PINNED_FEATURES,
   SURFACE_FEATURES,
   type NamedFeature,
@@ -36,6 +37,25 @@ describe("background feature parity with Rust", () => {
   it("lists no TS id Rust does not know", () => {
     expect(rust).toEqual(expect.arrayContaining(ts));
     expect(new Set(ts).size).toBe(ts.length);
+  });
+
+  const optInLiteral =
+    /pub const KNOWN_OPT_IN_BACKGROUND_FEATURES:\s*&\[&str\]\s*=\s*&\[([^\]]*)\]/.exec(source);
+  const rustOptIn = [...(optInLiteral?.[1] ?? "").matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+  const tsOptIn = OPT_IN_BACKGROUND_FEATURES.map((feature) => feature.id);
+
+  it("finds KNOWN_OPT_IN_BACKGROUND_FEATURES in Rust and matches TS opt-in catalog", () => {
+    expect(
+      optInLiteral,
+      "KNOWN_OPT_IN_BACKGROUND_FEATURES is not in tool_config.rs",
+    ).not.toBeNull();
+    expect(rustOptIn.length).toBeGreaterThan(0);
+    expect([...rustOptIn].sort()).toEqual([...tsOptIn].sort());
+    expect(new Set(tsOptIn).size).toBe(tsOptIn.length);
+    // Default-on and opt-in lists must never overlap.
+    for (const id of tsOptIn) {
+      expect(ts).not.toContain(id);
+    }
   });
 
   // Rust leaves pinned ids out of what cmd_features and waylode_status report.

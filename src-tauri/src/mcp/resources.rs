@@ -701,11 +701,15 @@ pub fn status_document(repo: &str) -> Result<Value, String> {
     }))
 }
 
-/// The features the person turned off (read-only). A config that cannot be
-/// read is `unreadable` with nothing listed, never "nothing is off".
+/// The features the person turned off or opted into (read-only). A config that
+/// cannot be read is `unreadable` with both lists empty, never "nothing is off".
 fn features_facet() -> Value {
     let view = crate::tool_config::features_view();
-    json!({ "disabled": view.disabled, "unreadable": view.unreadable })
+    json!({
+        "disabled": view.disabled,
+        "enabled": view.enabled,
+        "unreadable": view.unreadable,
+    })
 }
 
 pub(super) fn repo_facet(facet: &str, repo: &str) -> Result<Value, ReadError> {
@@ -1217,14 +1221,18 @@ mod tests {
 
         std::fs::write(
             &config,
-            r#"{"version":1,"features":{"disabled":["bg:ci-watch"]}}"#,
+            r#"{"version":1,"features":{"disabled":["bg:ci-watch","bg:github-alerts"],"enabled":["bg:auto-coverage"]}}"#,
         )
         .unwrap();
         crate::tool_config::invalidate_cache();
         let status = status_document(&repo).expect("status");
         assert_eq!(
             status["features"],
-            json!({"disabled": ["bg:ci-watch"], "unreadable": false}),
+            json!({
+                "disabled": ["bg:ci-watch", "bg:github-alerts"],
+                "enabled": ["bg:auto-coverage"],
+                "unreadable": false,
+            }),
             "{status}"
         );
 
@@ -1233,7 +1241,7 @@ mod tests {
         let status = status_document(&repo).expect("status");
         assert_eq!(
             status["features"],
-            json!({"disabled": [], "unreadable": true}),
+            json!({"disabled": [], "enabled": [], "unreadable": true}),
             "{status}"
         );
     }

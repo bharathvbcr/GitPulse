@@ -504,8 +504,9 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
   {
     id: "features-background",
     section: "features",
-    label: "Turn background work off",
-    keywords: "disable stop ci watch verification sweep code map live refresh devmap polling gh github actions background worker",
+    label: "Background work",
+    keywords:
+      "disable enable stop ci watch verification sweep code map live refresh devmap polling gh github actions background worker dependabot code scanning codeql security alerts launch automatic tests test suite coverage lcov cpu artifacts run update updates update check version release releases network",
   },
   {
     id: "graph-width",
@@ -566,18 +567,6 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     section: "diff",
     label: "External editor",
     keywords: "open in editor external ide vs code vscode antigravity cursor zed line goto launch preferred default auto",
-  },
-  {
-    id: "auto-github-alerts",
-    section: "analysis",
-    label: "Check GitHub alerts on launch",
-    keywords: "dependabot code scanning codeql github security gh alerts launch automatic",
-  },
-  {
-    id: "auto-coverage",
-    section: "analysis",
-    label: "Generate coverage automatically",
-    keywords: "tests test suite coverage lcov cpu artifacts run",
   },
   {
     id: "mcp-plugin",
@@ -728,12 +717,6 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     keywords: "privacy label nutrition camera microphone screen recording accessibility input monitoring keylogging contacts calendar photos telemetry analytics local-first",
   },
   {
-    id: "update-check",
-    section: "updates",
-    label: "Check for new releases",
-    keywords: "update updates version release github network automatic",
-  },
-  {
     id: "update-betas",
     section: "updates",
     label: "Include beta releases",
@@ -855,8 +838,7 @@ export const SECTION_RESET_FIELDS: Partial<
   ],
   graph: ["graphWidthMode", "graphRefScope", "showGraphAvatars", "showGithubAvatars"],
   diff: ["diffLayout", "diffWordWrap", "diffSyntaxHighlight", "diffIgnoreWhitespace", "tabWidth"],
-  analysis: ["autoRunCoverage", "autoScanGithubAlerts"],
-  updates: ["checkForUpdates", "includeBetaUpdates"],
+  updates: ["includeBetaUpdates"],
 };
 
 export function isSectionModified(

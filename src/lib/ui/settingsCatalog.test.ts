@@ -55,7 +55,10 @@ describe("matchSettings", () => {
     expect(matchSettings("side by side").settings).toContain("diff-layout");
     expect(matchSettings("indent").settings).toContain("tab-width");
     expect(matchSettings("animation").settings).toContain("motion");
-    expect(matchSettings("dependabot").settings).toContain("auto-github-alerts");
+    expect(matchSettings("dependabot").settings).toContain("features-background");
+    expect(matchSettings("dependabot").sections).toContain("features");
+    expect(matchSettings("coverage").settings).toContain("features-background");
+    expect(matchSettings("update check").settings).toContain("features-background");
     // The title-bar label does not say "local model"; the keyword column does.
     expect(matchSettings("local model").settings).toContain("harness-badges");
   });
@@ -189,7 +192,7 @@ describe("host-gated settings", () => {
     const unsupported = unsupportedSettingIds(capabilities(false));
     // A portable setting caught by the gate would vanish from a host that can
     // run it perfectly well.
-    for (const id of ["theme", "accent", "tab-width", "status-bar", "update-check"]) {
+    for (const id of ["theme", "accent", "tab-width", "status-bar", "features-background"]) {
       expect(unsupported.has(id)).toBe(false);
     }
   });

@@ -266,15 +266,24 @@ describe("SettingsModal view visibility", () => {
   });
 });
 
-describe("SettingsModal automatic GitHub alerts", () => {
-  it("checks GitHub alerts on launch by default and names the gh CLI cost", () => {
-    const analysis = panel(open(), "analysis");
-    expect(analysis).toContain(
-      'aria-label="Automatically check GitHub Dependabot and code scanning alerts when a repository opens"',
-    );
-    expect(analysis).toContain("On by default");
-    expect(analysis).toContain("GitHub CLI");
-    expect(analysis).toContain("Critical and high");
+describe("SettingsModal unified Background work", () => {
+  it("renders all five background automation controls in Features -> Background work and retires Analysis", () => {
+    const body = open();
+    expect(body).not.toContain('id="settings-panel-analysis"');
+    const features = panel(body, "features");
+    for (const id of [
+      "bg:ci-watch",
+      "bg:devmap-live-refresh",
+      "bg:github-alerts",
+      "bg:auto-coverage",
+      "bg:update-check",
+    ]) {
+      expect(features, id).toContain(`data-feature-id="${id}"`);
+    }
+    expect(features).toContain("Check GitHub alerts on launch");
+    expect(features).toContain("On by default");
+    expect(features).toContain("GitHub CLI");
+    expect(features).toContain("Critical and high");
   });
 });
 
@@ -296,25 +305,15 @@ describe("SettingsModal bell toggle", () => {
 });
 
 describe("SettingsModal automatic coverage toggle", () => {
-  it("offers automatic coverage generation as an explicit opt-in, off by default", () => {
-    const body = open();
-    expect(body).toContain(
-      'aria-label="Automatically generate coverage for repositories that have none"',
-    );
-    // Rendered from the stored preference, which defaults to off.
-    expect(body).toContain('aria-checked="false"');
-  });
-
-  it("states the cost before the user turns it on", () => {
-    // Running a repository's test suites and writing artifacts into its
-    // working tree is not what a settings toggle is normally assumed to do.
-    // Scoped to the Analysis panel: the Updates panel also opens "Off by
-    // default", and an unscoped assertion passed with this copy deleted.
-    const analysis = panel(open(), "analysis");
-    expect(analysis).not.toBe("");
-    expect(analysis).toContain("Off by default");
-    expect(analysis).toContain("writes coverage artifacts into the working tree");
-    expect(analysis).toContain("never reported as a clean result");
+  it("offers automatic coverage generation in Features -> Background work as an opt-in, off by default", () => {
+    const features = panel(open(), "features");
+    const start = features.indexOf('data-feature-id="bg:auto-coverage"');
+    expect(start).toBeGreaterThan(-1);
+    const chunk = prose(features.slice(start, start + 1500));
+    expect(chunk).toContain("Generate coverage automatically");
+    expect(chunk).toContain("Off by default");
+    expect(chunk).toContain("writes coverage artifacts into the working tree");
+    expect(chunk).not.toContain("checked");
   });
 });
 
@@ -804,10 +803,11 @@ describe("SettingsModal Updates panel", () => {
   const body = open();
   const updates = panel(body, "updates");
 
-  it("renders installed version, build channel, and last-checked metadata without adding catalog-untracked data-setting rows", () => {
+  it("renders installed version, build channel, last-checked metadata, and link to Background work without adding catalog-untracked data-setting rows", () => {
     expect(updates).toContain("data-installed-version");
     expect(updates).toContain("Last checked:");
-    expect(updates).toContain('data-setting="update-check"');
+    expect(updates).not.toContain('data-setting="update-check"');
+    expect(updates).toContain("Open Background work");
     expect(updates).toContain('data-setting="update-betas"');
     expect(updates).toContain('data-setting="update-now"');
   });

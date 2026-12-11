@@ -2,11 +2,22 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://waylode.dev/specs/005/feature-settings.schema.json",
   "title": "Waylode feature enablement (spec 005): the `features` block of tools.json",
-  "description": "Owner: src-tauri/src/tool_config.rs. Enablement only narrows; it never grants a capability the edition gate (spec 003) refuses. An absent block means every feature is enabled.",
+  "description": "Owner: src-tauri/src/tool_config.rs. Enablement never grants a capability the edition gate (spec 003) refuses. An absent block means every default-on feature is enabled and every opt-in background job is disabled.",
   "type": "object",
   "additionalProperties": true,
   "properties": {
     "disabled": {
+      "type": "array",
+      "maxItems": 64,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "maxLength": 64,
+        "pattern": "^(view:[a-z]+|section:[a-z]+:[a-z]+|(bg|surface|hide):-*[a-z][a-z-]*)$"
+      }
+    },
+    "enabled": {
+      "description": "Opt-in (default-off) background jobs explicitly enabled by the user. Fails closed when absent or unreadable.",
       "type": "array",
       "maxItems": 64,
       "uniqueItems": true,
@@ -24,7 +35,12 @@
         "section:insights:coverage",
         "surface:fleet",
         "hide:host-load",
-        "bg:ci-watch"
+        "bg:ci-watch",
+        "bg:github-alerts"
+      ],
+      "enabled": [
+        "bg:auto-coverage",
+        "bg:update-check"
       ]
     }
   ],
@@ -39,9 +55,18 @@
       ]
     },
     "background": {
+      "description": "Default-on background jobs. Absent or unreadable fails open.",
       "enum": [
         "bg:ci-watch",
-        "bg:devmap-live-refresh"
+        "bg:devmap-live-refresh",
+        "bg:github-alerts"
+      ]
+    },
+    "optInBackground": {
+      "description": "Opt-in (default-off) background jobs. Absent or unreadable fails closed.",
+      "enum": [
+        "bg:auto-coverage",
+        "bg:update-check"
       ]
     },
     "surface": {

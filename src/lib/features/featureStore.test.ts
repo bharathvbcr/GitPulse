@@ -1,20 +1,38 @@
 import { describe, expect, it, vi } from "vitest";
 import { get } from "svelte/store";
 import { memoryStorage } from "../repos/persist";
-import { createFeatureStore, FEATURES_CACHE_KEY, type FeaturesView } from "./featureStore";
+import {
+  createFeatureStore,
+  FEATURES_CACHE_KEY,
+  LEGACY_INTERFACE_PREFS_KEY,
+  type FeaturesView,
+} from "./featureStore";
+import { isFeatureEnabled } from "./clamp";
 
 function answer(over: Partial<FeaturesView> = {}): FeaturesView {
-  return { disabled: [], unreadable: false, error: null, knownBackground: [], ...over };
+  return {
+    disabled: [],
+    enabled: [],
+    unreadable: false,
+    error: null,
+    knownBackground: ["bg:ci-watch", "bg:devmap-live-refresh", "bg:github-alerts"],
+    knownOptInBackground: ["bg:auto-coverage", "bg:update-check"],
+    ...over,
+  };
 }
 
 describe("featureStore", () => {
-  it("renders from the sanitized last-known copy before Rust answers", () => {
+  it("renders from the sanitized last-known copy before Rust answers, keeping opt-in jobs off", () => {
     const storage = memoryStorage({
       [FEATURES_CACHE_KEY]: JSON.stringify(["view:mavi", "view:work", "view:nope"]),
     });
     const store = createFeatureStore({ invoke: vi.fn(), storage });
-    expect(get(store).disabled).toEqual(["view:mavi"]);
-    expect(get(store).loaded).toBe(false);
+    const s = get(store);
+    expect(s.disabled).toEqual(["view:mavi"]);
+    expect(s.enabled).toEqual([]);
+    expect(s.loaded).toBe(false);
+    expect(isFeatureEnabled("bg:auto-coverage", s)).toBe(false);
+    expect(isFeatureEnabled("bg:update-check", s)).toBe(false);
   });
 
   it("ignores a corrupt copy", () => {
@@ -24,12 +42,19 @@ describe("featureStore", () => {
 
   it("replaces the state and the copy with Rust's answer, and only then writes the copy", async () => {
     const storage = memoryStorage();
-    const invoke = vi.fn().mockResolvedValue(answer({ disabled: ["view:code", "view:zzz"] }));
+    const invoke = vi
+      .fn()
+      .mockResolvedValue(answer({ disabled: ["view:code", "view:zzz"], enabled: ["bg:auto-coverage"] }));
     const store = createFeatureStore({ invoke: invoke as never, storage });
     expect(storage.getItem(FEATURES_CACHE_KEY)).toBeNull();
     await store.load();
     expect(invoke).toHaveBeenCalledWith("cmd_features");
-    expect(get(store)).toMatchObject({ disabled: ["view:code"], unknown: ["view:zzz"], loaded: true });
+    expect(get(store)).toMatchObject({
+      disabled: ["view:code"],
+      enabled: ["bg:auto-coverage"],
+      unknown: ["view:zzz"],
+      loaded: true,
+    });
     expect(JSON.parse(storage.getItem(FEATURES_CACHE_KEY) ?? "null")).toEqual(["view:code"]);
   });
 
@@ -58,13 +83,44 @@ describe("featureStore", () => {
     expect(get(store).disabled).toEqual(["view:mavi"]);
   });
 
-  it("refuses to save while the block is unreadable, without calling Rust", async () => {
-    const invoke = vi.fn().mockResolvedValueOnce(answer({ unreadable: true, error: "not an object" }));
+  it("toggles opt-in background jobs through enabled without clobbering unknown enabled ids", async () => {
+    const invoke = vi
+      .fn()
+      .mockResolvedValueOnce(answer({ enabled: ["bg:future-opt-in"] }))
+      .mockResolvedValueOnce(answer({ enabled: ["bg:auto-coverage", "bg:future-opt-in"] }))
+      .mockResolvedValueOnce(answer({ enabled: ["bg:future-opt-in"] }));
+    const store = createFeatureStore({ invoke: invoke as never, storage: memoryStorage() });
+    await store.load();
+    expect(isFeatureEnabled("bg:auto-coverage", get(store))).toBe(false);
+
+    expect(await store.setFeature("bg:auto-coverage", true)).toBe(true);
+    expect(invoke).toHaveBeenLastCalledWith("cmd_features_save", {
+      disabled: [],
+      enabled: ["bg:auto-coverage", "bg:future-opt-in"],
+    });
+    expect(isFeatureEnabled("bg:auto-coverage", get(store))).toBe(true);
+
+    expect(await store.setFeature("bg:auto-coverage", false)).toBe(true);
+    expect(invoke).toHaveBeenLastCalledWith("cmd_features_save", {
+      disabled: [],
+      enabled: ["bg:future-opt-in"],
+    });
+    expect(isFeatureEnabled("bg:auto-coverage", get(store))).toBe(false);
+  });
+
+  it("refuses to save while the block is unreadable, without calling Rust, and keeps opt-in off", async () => {
+    const invoke = vi
+      .fn()
+      .mockResolvedValueOnce(
+        answer({ unreadable: true, enabled: ["bg:auto-coverage"], error: "not an object" }),
+      );
     const store = createFeatureStore({ invoke: invoke as never, storage: memoryStorage() });
     await store.load();
     expect(await store.save(["view:mavi"])).toBe(false);
     expect(invoke).toHaveBeenCalledTimes(1);
-    expect(get(store)).toMatchObject({ unreadable: true, error: "not an object" });
+    expect(get(store)).toMatchObject({ unreadable: true, enabled: [], error: "not an object" });
+    expect(isFeatureEnabled("bg:auto-coverage", get(store))).toBe(false);
+    expect(isFeatureEnabled("bg:github-alerts", get(store))).toBe(true);
   });
 
   it("refuses to save before Rust has answered, without calling Rust", async () => {
@@ -129,5 +185,97 @@ describe("featureStore", () => {
     await store.load();
     expect(await store.save(["view:mavi"])).toBe(false);
     expect(get(store)).toMatchObject({ disabled: ["view:code"], error: "too many ids" });
+  });
+
+  describe("one-time migration from legacy localStorage toggles", () => {
+    it("transfers non-default legacy values to tools.json once and strips them from localStorage", async () => {
+      const storage = memoryStorage({
+        [LEGACY_INTERFACE_PREFS_KEY]: JSON.stringify({
+          accent: "emerald",
+          includeBetaUpdates: true,
+          autoScanGithubAlerts: false,
+          autoRunCoverage: true,
+          checkForUpdates: true,
+        }),
+      });
+      const invoke = vi
+        .fn()
+        .mockResolvedValueOnce(answer({ disabled: ["bg:ci-watch"], enabled: [] }))
+        .mockImplementationOnce(async (_cmd: string, args: { disabled: string[]; enabled: string[] }) =>
+          answer({ disabled: args.disabled, enabled: args.enabled }),
+        )
+        .mockResolvedValueOnce(
+          answer({
+            disabled: ["bg:ci-watch", "bg:github-alerts"],
+            enabled: ["bg:auto-coverage", "bg:update-check"],
+          }),
+        );
+
+      const store = createFeatureStore({ invoke: invoke as never, storage });
+      await store.load();
+
+      expect(invoke).toHaveBeenCalledTimes(2);
+      expect(invoke).toHaveBeenNthCalledWith(2, "cmd_features_save", {
+        disabled: ["bg:ci-watch", "bg:github-alerts"],
+        enabled: ["bg:auto-coverage", "bg:update-check"],
+      });
+      expect(get(store)).toMatchObject({
+        disabled: ["bg:ci-watch", "bg:github-alerts"],
+        enabled: ["bg:auto-coverage", "bg:update-check"],
+        loaded: true,
+      });
+
+      const remaining = JSON.parse(storage.getItem(LEGACY_INTERFACE_PREFS_KEY) ?? "{}");
+      expect(remaining).toEqual({ accent: "emerald", includeBetaUpdates: true });
+      expect("autoScanGithubAlerts" in remaining).toBe(false);
+      expect("autoRunCoverage" in remaining).toBe(false);
+      expect("checkForUpdates" in remaining).toBe(false);
+
+      // A second load does not call cmd_features_save again.
+      await store.load();
+      expect(invoke).toHaveBeenCalledTimes(3);
+      expect(invoke).toHaveBeenNthCalledWith(3, "cmd_features");
+    });
+
+    it("does not overwrite an unreadable tools.json or strip legacy localStorage keys", async () => {
+      const original = JSON.stringify({
+        autoScanGithubAlerts: false,
+        autoRunCoverage: true,
+        checkForUpdates: true,
+      });
+      const storage = memoryStorage({ [LEGACY_INTERFACE_PREFS_KEY]: original });
+      const invoke = vi
+        .fn()
+        .mockResolvedValueOnce(answer({ unreadable: true, error: "bad json" }));
+
+      const store = createFeatureStore({ invoke: invoke as never, storage });
+      await store.load();
+
+      expect(invoke).toHaveBeenCalledTimes(1);
+      expect(invoke).not.toHaveBeenCalledWith("cmd_features_save", expect.anything());
+      expect(storage.getItem(LEGACY_INTERFACE_PREFS_KEY)).toBe(original);
+    });
+
+    it("strips default-valued or corrupt legacy keys without calling cmd_features_save", async () => {
+      const storage = memoryStorage({
+        [LEGACY_INTERFACE_PREFS_KEY]: JSON.stringify({
+          accent: "blue",
+          autoScanGithubAlerts: true,
+          autoRunCoverage: "yes",
+          checkForUpdates: 1,
+        }),
+      });
+      const invoke = vi.fn().mockResolvedValueOnce(answer());
+
+      const store = createFeatureStore({ invoke: invoke as never, storage });
+      await store.load();
+
+      expect(invoke).toHaveBeenCalledTimes(1);
+      expect(get(store).disabled).toEqual([]);
+      expect(get(store).enabled).toEqual([]);
+      expect(JSON.parse(storage.getItem(LEGACY_INTERFACE_PREFS_KEY) ?? "{}")).toEqual({
+        accent: "blue",
+      });
+    });
   });
 });

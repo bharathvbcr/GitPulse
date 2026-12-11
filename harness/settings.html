@@ -238,6 +238,30 @@
       }
       window.__TAURI_INTERNALS__ = {
         invoke: async (cmd, args) => {
+          if (cmd === "cmd_features") {
+            if (!window.__gpFeatures) window.__gpFeatures = { disabled: [], enabled: [] };
+            return {
+              disabled: [...window.__gpFeatures.disabled],
+              enabled: [...window.__gpFeatures.enabled],
+              unreadable: false,
+              error: null,
+              knownBackground: ["bg:ci-watch", "bg:devmap-live-refresh", "bg:github-alerts"],
+              knownOptInBackground: ["bg:auto-coverage", "bg:update-check"],
+            };
+          }
+          if (cmd === "cmd_features_save") {
+            if (!window.__gpFeatures) window.__gpFeatures = { disabled: [], enabled: [] };
+            window.__gpFeatures.disabled = Array.isArray(args?.disabled) ? [...args.disabled] : [];
+            if (Array.isArray(args?.enabled)) window.__gpFeatures.enabled = [...args.enabled];
+            return {
+              disabled: [...window.__gpFeatures.disabled],
+              enabled: [...window.__gpFeatures.enabled],
+              unreadable: false,
+              error: null,
+              knownBackground: ["bg:ci-watch", "bg:devmap-live-refresh", "bg:github-alerts"],
+              knownOptInBackground: ["bg:auto-coverage", "bg:update-check"],
+            };
+          }
           if (cmd === "cmd_agent_defaults") return agentView();
           if (cmd === "cmd_agent_models") {
             window.__gpModelCalls.push({ ...args });
@@ -445,10 +469,12 @@
       const { mount } = await import("svelte");
       const SettingsHost = (await import("./SettingsHost.svelte")).default;
       const { interfaceStore } = await import("../src/lib/stores/interfaceStore");
+      const { featureStore } = await import("../src/lib/features/featureStore");
       const { themeStore } = await import("../src/lib/stores/themeStore");
       const { applyAccent } = await import("../src/lib/ui/accents");
       const { applyTabWidth } = await import("../src/lib/ui/codeDisplay");
       const { applyReduceMotion } = await import("../src/lib/motion/motionPreference");
+      await featureStore.load();
 
       // The same three appliers App.svelte runs, wired the same way. Their
       // presence in App.svelte is pinned by src/App.test.ts; what this page

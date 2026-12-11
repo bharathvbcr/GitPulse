@@ -18,7 +18,6 @@ export const SETTINGS_SECTION_IDS = [
   "profiles",
   "graph",
   "diff",
-  "analysis",
   "keybindings",
   "agents",
   "permissions",
@@ -82,11 +81,6 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
     id: "diff",
     label: "Diff & code",
     summary: "How a diff opens, and how code is drawn everywhere.",
-  },
-  {
-    id: "analysis",
-    label: "Analysis",
-    summary: "Work Waylode may run against the repository itself.",
   },
   {
     id: "keybindings",

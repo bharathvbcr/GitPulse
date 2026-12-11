@@ -3024,9 +3024,10 @@ fn build_tools() -> Vec<Value> {
                         "type": "object",
                         "properties": {
                             "disabled": { "type": "array", "items": { "type": "string" } },
+                            "enabled": { "type": "array", "items": { "type": "string" } },
                             "unreadable": { "type": "boolean" }
                         },
-                        "required": ["disabled", "unreadable"]
+                        "required": ["disabled", "enabled", "unreadable"]
                     }
                 },
                 "required": ["repo_path", "ledger", "codeintel", "worktrees", "features"]

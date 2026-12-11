@@ -421,11 +421,6 @@ export interface InterfacePrefs extends AppearancePrefs {
   terminalLauncher: SessionKind;
   /** Map of dismissed coach mark IDs. */
   seenCoachMarks: Record<string, boolean>;
-  /**
-   * Opt-in automatic release check. Off by default: GitPulse makes no network
-   * request about itself until the user asks for one.
-   */
-  checkForUpdates: boolean;
   /** Epoch ms of the last completed automatic check; 0 means never. */
   lastUpdateCheckAt: number;
   /**
@@ -441,20 +436,6 @@ export interface InterfacePrefs extends AppearancePrefs {
    * a stable release. Off by default: nobody is offered a beta unasked.
    */
   includeBetaUpdates: boolean;
-  /**
-   * Opt-in automatic coverage generation. Off by default: generating coverage
-   * runs the repository's own test suites, which costs minutes of CPU and
-   * writes artifacts (coverage.out, .coverage, lcov.info) into the working
-   * tree. GitPulse does not do that to a repository until the user asks.
-   */
-  autoRunCoverage: boolean;
-  /**
-   * Automatic GitHub Dependabot and code scanning fetch when a repository
-   * opens. On by default: the same `gh` CLI path the Health panel already
-   * uses. Critical and high findings toast; a check that did not run does
-   * not. Stored `false` stays off.
-   */
-  autoScanGithubAlerts: boolean;
   /**
    * Whether a terminal bell or OSC notice counts as an agent waiting on the
    * reader, on the board, the task pane, the Agents view and the menu-bar
@@ -731,13 +712,10 @@ const DEFAULTS: InterfacePrefs = {
   terminalAgentComposer: false,
   terminalLauncher: "shell",
   seenCoachMarks: {},
-  checkForUpdates: false,
   lastUpdateCheckAt: 0,
   offerCrashReports: true,
   dismissedUpdateVersion: "",
   includeBetaUpdates: false,
-  autoRunCoverage: false,
-  autoScanGithubAlerts: true,
   bellAsksForReader: false,
   bellAsksForReaderRev: BELL_ASKS_FOR_READER_REV,
   watchScope: "narrow",
@@ -761,6 +739,9 @@ const RETIRED_PREF_KEYS = new Set<string>([
   "showWalkthroughButton",
   "showHeaderActionLabels",
   "fleetOpen",
+  "autoScanGithubAlerts",
+  "autoRunCoverage",
+  "checkForUpdates",
 ]);
 const UNSAFE_OBJECT_KEYS = new Set<string>(["__proto__", "constructor", "prototype"]);
 const MAX_PRESERVED_UNKNOWN_KEYS = 64;
@@ -1011,23 +992,10 @@ function readPrefs(): InterfacePrefs {
           ? clampPaneHeight(parsed.commitPaneHeight, COMMIT_PANE_BOUNDS)
           : DEFAULTS.commitPaneHeight,
       seenCoachMarks: sanitizeCoachMarks(parsed.seenCoachMarks),
-      // Anything other than an explicit `true` leaves the check off. A
-      // corrupt or partially-written value must never opt a user in.
-      checkForUpdates: parsed.checkForUpdates === true,
       // The one opt-out here: only an explicit `false` turns the offer off.
       offerCrashReports: parsed.offerCrashReports !== false,
       // Same rule: only an explicit `true` puts a user on the beta channel.
       includeBetaUpdates: parsed.includeBetaUpdates === true,
-      // Same rule, and it matters more here: this one runs the repository's
-      // test suites and writes files into the working tree.
-      autoRunCoverage: parsed.autoRunCoverage === true,
-      // Missing key follows the default (on). Only an explicit false
-      // disables launch scans; a corrupt value does not quietly opt out
-      // of a check the Health panel still offers by hand.
-      autoScanGithubAlerts: bool(
-        parsed.autoScanGithubAlerts,
-        DEFAULTS.autoScanGithubAlerts,
-      ),
       bellAsksForReader: migrateBellAsksForReader(
         parsed.bellAsksForReader,
         parsed.bellAsksForReaderRev,
@@ -1267,9 +1235,6 @@ function createInterfaceStore() {
     zoomIn: () => patch((prefs) => ({ uiFontScale: clampScale(prefs.uiFontScale + 0.05) })),
     zoomOut: () => patch((prefs) => ({ uiFontScale: clampScale(prefs.uiFontScale - 0.05) })),
     resetZoom: () => patch({ uiFontScale: DEFAULTS.uiFontScale }),
-    setAutoRunCoverage: (enabled: boolean) => patch({ autoRunCoverage: enabled }),
-    setAutoScanGithubAlerts: (enabled: boolean) =>
-      patch({ autoScanGithubAlerts: enabled }),
     setGlobalSurface: (globalSurface: GlobalSurface) => patch({ globalSurface }),
     setFleetOpen: (open: boolean) => patch({ globalSurface: open ? "fleet" : "repository" }),
     toggleFleet: () => patch((prefs) => ({ globalSurface: prefs.globalSurface === "fleet" ? "repository" : "fleet" })),
@@ -1394,14 +1359,6 @@ function createInterfaceStore() {
     setCommitPaneHeight: (px: number) =>
       patch({ commitPaneHeight: clampPaneHeight(px, COMMIT_PANE_BOUNDS) }),
     setOfferCrashReports: (enabled: boolean) => patch({ offerCrashReports: enabled }),
-    setCheckForUpdates: (enabled: boolean) =>
-      // Turning the check off also clears the dismissal, so re-enabling it
-      // later reports honestly instead of staying silent about a version
-      // the user dismissed under different settings.
-      patch((prefs) => ({
-        checkForUpdates: enabled,
-        dismissedUpdateVersion: enabled ? prefs.dismissedUpdateVersion : "",
-      })),
     /**
      * Switches the release check between stable releases only and stable
      * plus betas. The dismissal and last-check timestamp are cleared, since

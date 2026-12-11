@@ -129,7 +129,7 @@
         cmd_mavi_list: () => [],
         // Settings → Features as a fresh install reads it: everything on. The
         // header and its guide cards count sections against this list.
-        cmd_features: () => ({ disabled: [], unreadable: false, error: null, knownBackground: [] }),
+        cmd_features: () => ({ disabled: [], enabled: [], unreadable: false, error: null, knownBackground: ["bg:ci-watch", "bg:devmap-live-refresh", "bg:github-alerts"], knownOptInBackground: ["bg:auto-coverage", "bg:update-check"] }),
         // No mods installed, so nothing is injected into the shell under test.
         cmd_mods_list: () => ({ safeMode: false, safeModeReason: null, modsDir: "/tmp/gitpulse-harness-mods", stateError: null, mods: [] }),
         // No other agents in either repository.
@@ -206,7 +206,7 @@
         cmd_devmap_integration_survey: () => [],
         // Settings -> Features as the backend reads an untouched tools.json: nothing turned off,
         // and the background features this build knows (tool_config::KNOWN_BACKGROUND_FEATURES).
-        cmd_features: () => ({ disabled: [], unreadable: false, error: null, knownBackground: ["bg:ci-watch", "bg:devmap-live-refresh"] }),
+        cmd_features: () => ({ disabled: [], enabled: [], unreadable: false, error: null, knownBackground: ["bg:ci-watch", "bg:devmap-live-refresh", "bg:github-alerts"], knownOptInBackground: ["bg:auto-coverage", "bg:update-check"] }),
         // No mods installed, Safe Mode off (mods::registry::ModsSnapshot, camelCase on the wire).
         cmd_mods_list: () => ({ safeMode: false, safeModeReason: null, modsDir: "/fixture/home/.waylode/mods", stateError: null, mods: [] }),
         // The terminal dock and the agents surface read the A2A peer listing: no peers, no handoffs.

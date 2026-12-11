@@ -7,7 +7,7 @@
     PINNED_SURFACES,
     type FeatureKind,
   } from "../features/catalog";
-  import { isFeatureDisabled } from "../features/clamp";
+  import { isFeatureEnabled } from "../features/clamp";
 
   /**
    * One group of Settings → Features. Turning a feature off closes every door
@@ -48,7 +48,7 @@
     background: {
       title: "Background work",
       blurb:
-        "Work Waylode does on its own, with no window open. Turning one off stops it in the app itself, so it holds for agents too.",
+        "Work Waylode does on its own. Turning one off stops it for both the app and coding agents.",
     },
   };
 
@@ -77,8 +77,8 @@
 
 {#if features.unreadable}
   <p class="text-micro text-warning" role="alert">
-    The features block in tools.json couldn't be read, so everything is on and changes are
-    refused until it is fixed or removed.{features.error ? ` ${features.error}` : ""}
+    The features block in tools.json couldn't be read, so default-on features stay on, opt-in
+    jobs stay off, and changes are refused until it is fixed or removed.{features.error ? ` ${features.error}` : ""}
   </p>
 {:else if features.error}
   <p class="text-micro text-warning" role="alert">{features.error}</p>
@@ -111,7 +111,7 @@
       <Checkbox
         label={entry.label}
         description={entry.summary}
-        checked={!isFeatureDisabled(entry.id, features.disabled)}
+        checked={isFeatureEnabled(entry.id, features)}
         disabled={!features.loaded || features.unreadable || saving}
         onchange={(picked) => void toggle(entry.id, picked)}
       />

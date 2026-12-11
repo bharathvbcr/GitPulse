@@ -193,28 +193,15 @@ describe("interfaceStore", () => {
     expect(get(interfaceStore).seenCoachMarks).toEqual({});
   });
 
-  it("leaves the release check opt-in by default", () => {
+  it("keeps update metadata defaults in interfaceStore while retiring legacy toggle keys", () => {
     interfaceStore.reset();
     const prefs = get(interfaceStore);
-    expect(prefs.checkForUpdates).toBe(false);
     expect(prefs.lastUpdateCheckAt).toBe(0);
     expect(prefs.dismissedUpdateVersion).toBe("");
-  });
-
-  it("leaves automatic coverage generation opt-in by default", () => {
-    // This one runs the repository's own test suites and writes artifacts
-    // into the working tree; it must never be on unless the user said so.
-    interfaceStore.reset();
-    expect(get(interfaceStore).autoRunCoverage).toBe(false);
-  });
-
-  it("checks GitHub alerts on launch by default", () => {
-    interfaceStore.reset();
-    expect(get(interfaceStore).autoScanGithubAlerts).toBe(true);
-    interfaceStore.setAutoScanGithubAlerts(false);
-    expect(get(interfaceStore).autoScanGithubAlerts).toBe(false);
-    interfaceStore.reset();
-    expect(get(interfaceStore).autoScanGithubAlerts).toBe(true);
+    expect(prefs.includeBetaUpdates).toBe(false);
+    expect("checkForUpdates" in prefs).toBe(false);
+    expect("autoRunCoverage" in prefs).toBe(false);
+    expect("autoScanGithubAlerts" in prefs).toBe(false);
   });
 
   it("starts with the Fleet dashboard closed", () => {
@@ -352,27 +339,31 @@ describe("interfaceStore", () => {
     }
   });
 
-  it("honours an explicit stored false for GitHub launch scans", async () => {
+  it("strips retired background toggle keys on subsequent saves", async () => {
     const restore = Object.getOwnPropertyDescriptor(globalThis, "window");
-    const load = async (stored: unknown) => {
-      const storage = memoryStorage({
-        gitpulse_interface_prefs: JSON.stringify({ autoScanGithubAlerts: stored }),
-      });
-      Object.defineProperty(globalThis, "window", {
-        value: { localStorage: storage },
-        configurable: true,
-        writable: true,
-      });
-      vi.resetModules();
-      return get((await import("../interfaceStore")).interfaceStore).autoScanGithubAlerts;
-    };
+    const storage = memoryStorage({
+      gitpulse_interface_prefs: JSON.stringify({
+        accent: "blue",
+        autoScanGithubAlerts: false,
+        autoRunCoverage: true,
+        checkForUpdates: true,
+      }),
+    });
+    Object.defineProperty(globalThis, "window", {
+      value: { localStorage: storage },
+      configurable: true,
+      writable: true,
+    });
+    vi.resetModules();
     try {
-      expect(await load(false)).toBe(false);
-      expect(await load(true)).toBe(true);
-      // Missing or corrupt values follow the default (on), not coverage's
-      // fail-closed-off rule: turning this off is opt-out, not opt-in.
-      expect(await load(undefined)).toBe(true);
-      expect(await load("no")).toBe(true);
+      const { interfaceStore: store } = await import("../interfaceStore");
+      store.setAccent("emerald");
+      store.flush();
+      const persisted = JSON.parse(storage.getItem("gitpulse_interface_prefs") ?? "{}");
+      expect(persisted.accent).toBe("emerald");
+      expect("autoScanGithubAlerts" in persisted).toBe(false);
+      expect("autoRunCoverage" in persisted).toBe(false);
+      expect("checkForUpdates" in persisted).toBe(false);
     } finally {
       if (restore) Object.defineProperty(globalThis, "window", restore);
       else delete (globalThis as { window?: unknown }).window;
@@ -480,70 +471,15 @@ describe("interfaceStore", () => {
     }
   });
 
-  it("toggles automatic coverage generation", () => {
-    interfaceStore.setAutoRunCoverage(true);
-    expect(get(interfaceStore).autoRunCoverage).toBe(true);
-    interfaceStore.setAutoRunCoverage(false);
-    expect(get(interfaceStore).autoRunCoverage).toBe(false);
-  });
-
-  it("refuses to opt a user in from a corrupt stored value", async () => {
-    // Anything other than an explicit `true` leaves it off: a partially
-    // written blob must not start test suites on the next launch. Prefs are
-    // read once when the store is created, so each case needs a fresh module
-    // reading a fresh blob. The suite runs without a DOM, so `window` is
-    // stubbed with the in-memory storage the app already uses in tests.
-    const restore = Object.getOwnPropertyDescriptor(globalThis, "window");
-    const load = async (stored: unknown) => {
-      const storage = memoryStorage({
-        gitpulse_interface_prefs: JSON.stringify({ autoRunCoverage: stored }),
-      });
-      Object.defineProperty(globalThis, "window", {
-        value: { localStorage: storage },
-        configurable: true,
-        writable: true,
-      });
-      vi.resetModules();
-      return get((await import("../interfaceStore")).interfaceStore).autoRunCoverage;
-    };
-    try {
-      for (const stored of ["true", 1, "yes", {}, [], null]) {
-        expect(await load(stored), `stored: ${JSON.stringify(stored)}`).toBe(false);
-      }
-      // The control: an explicit `true` does opt in, so the cases above are
-      // not passing merely because the reader ignores the field.
-      expect(await load(true)).toBe(true);
-    } finally {
-      if (restore) Object.defineProperty(globalThis, "window", restore);
-      else delete (globalThis as { window?: unknown }).window;
-      vi.resetModules();
-    }
-  });
-
-  it("toggles the release check and records completed checks", () => {
-    interfaceStore.setCheckForUpdates(true);
-    expect(get(interfaceStore).checkForUpdates).toBe(true);
-
+  it("records completed release checks and version dismissals", () => {
     interfaceStore.markUpdateChecked(1_700_000_000_000);
     expect(get(interfaceStore).lastUpdateCheckAt).toBe(1_700_000_000_000);
-  });
 
-  it("clears a dismissal when the check is turned off", () => {
-    // Re-enabling later must report honestly rather than stay silent about a
-    // version dismissed under settings the user has since changed.
-    interfaceStore.setCheckForUpdates(true);
     interfaceStore.dismissUpdateVersion("1.2.3");
     expect(get(interfaceStore).dismissedUpdateVersion).toBe("1.2.3");
 
-    interfaceStore.setCheckForUpdates(false);
+    interfaceStore.dismissUpdateVersion("");
     expect(get(interfaceStore).dismissedUpdateVersion).toBe("");
-  });
-
-  it("keeps a dismissal across an unrelated toggle-on", () => {
-    interfaceStore.setCheckForUpdates(true);
-    interfaceStore.dismissUpdateVersion("1.2.3");
-    interfaceStore.setCheckForUpdates(true);
-    expect(get(interfaceStore).dismissedUpdateVersion).toBe("1.2.3");
   });
 });
 

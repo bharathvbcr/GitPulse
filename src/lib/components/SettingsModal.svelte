@@ -473,6 +473,23 @@
     if (card) revealCard(card);
   }
 
+  /** Jumps to Settings → Features → Background work from another section (e.g. Updates). */
+  async function openBackgroundWorkSettings() {
+    query = "";
+    activeSection = "features";
+    await tick();
+    const panelEl = document.getElementById("settings-panel-features");
+    const row = panelEl
+      ? Array.from(panelEl.querySelectorAll<HTMLElement>("[data-setting]")).find(
+          (el) => el.dataset.setting === "features-background",
+        )
+      : null;
+    if (row) {
+      if (!row.hasAttribute("tabindex")) row.tabIndex = -1;
+      revealCard(row);
+    }
+  }
+
   /**
    * The card holding a group's first visible setting: what its pill jumps to,
    * and what the scroll position is measured against.
@@ -1691,31 +1708,6 @@
                   </div>
                   </section>
                 </div>
-              {:else if entry.id === "analysis"}
-                <section
-                  class="gp-card p-4 flex flex-col gap-1"
-                  hidden={!any(["auto-github-alerts", "auto-coverage"])}
-                >
-                  <h3 class="gp-label mb-1">When a repository opens</h3>
-                  <div data-setting="auto-github-alerts" hidden={!shown("auto-github-alerts")}>
-                    <SettingToggle
-                      label="Check GitHub alerts on launch"
-                      description="On by default. When a repository opens, Waylode uses the GitHub CLI, its credentials, and the network to fetch Dependabot and code scanning alerts. Critical and high findings raise a warning. A check that did not run is listed in Health, never toasted as an all-clear."
-                      ariaLabel="Automatically check GitHub Dependabot and code scanning alerts when a repository opens"
-                      checked={$interfaceStore.autoScanGithubAlerts}
-                      onchange={(next) => interfaceStore.setAutoScanGithubAlerts(next)}
-                    />
-                  </div>
-                  <div data-setting="auto-coverage" hidden={!shown("auto-coverage")}>
-                    <SettingToggle
-                      label="Generate coverage automatically"
-                      description="Off by default. When on, opening a repository with missing coverage runs its test suites once per session — minutes of CPU on a large repository — and writes coverage artifacts into the working tree. A run that only completes because files were excluded is always labelled, never reported as a clean result."
-                      ariaLabel="Automatically generate coverage for repositories that have none"
-                      checked={$interfaceStore.autoRunCoverage}
-                      onchange={(next) => interfaceStore.setAutoRunCoverage(next)}
-                    />
-                  </div>
-                </section>
               {:else if entry.id === "keybindings"}
                 <div class="flex flex-col gap-4">
                   <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["keybindings-editor"])}>
@@ -2146,7 +2138,7 @@
               {:else if entry.id === "updates"}
                 <section
                   class="gp-card p-4 flex flex-col gap-2"
-                  hidden={!any(["update-check", "update-betas", "update-now"])}
+                  hidden={!any(["update-betas", "update-now"])}
                 >
                   <div class="flex flex-wrap items-center justify-between gap-2">
                     <h3 class="gp-label">Releases</h3>
@@ -2156,14 +2148,22 @@
                       <span>Last checked: {lastCheckedLabel}</span>
                     </div>
                   </div>
-                  <div data-setting="update-check" hidden={!shown("update-check")}>
-                    <SettingToggle
-                      label="Check for new releases"
-                      description="Off by default. When on, Waylode contacts its own public repository at most once a day to compare release tags. It never downloads or installs anything."
-                      ariaLabel="Automatically check for new Waylode releases"
-                      checked={$interfaceStore.checkForUpdates}
-                      onchange={(next) => interfaceStore.setCheckForUpdates(next)}
-                    />
+                  <div class="py-1.5 flex items-center justify-between gap-3">
+                    <div class="flex flex-col gap-0.5">
+                      <span class="text-textPrimary text-meta font-medium">Automatic release checks</span>
+                      <span class="text-textMuted text-micro">
+                        Managed under Settings → Features → Background work (off by default).
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onclick={() => void openBackgroundWorkSettings()}
+                      class="gp-btn shrink-0"
+                      data-variant="secondary"
+                      data-size="sm"
+                    >
+                      Open Background work
+                    </button>
                   </div>
 
                   <div data-setting="update-betas" hidden={!shown("update-betas")}>

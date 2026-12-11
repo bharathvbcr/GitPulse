@@ -25,11 +25,18 @@ export interface NamedFeature {
   readonly summary: string;
 }
 
-export type BackgroundFeature = NamedFeature;
+export interface BackgroundFeature extends NamedFeature {
+  /** True when the job is off by default and must be explicitly opted into. */
+  readonly defaultOff?: boolean;
+}
 
 export type GlobalSurfaceName = "fleet" | "tasks" | "agents";
 export type HideName = "terminal" | "manvi" | "host-load";
 
+/**
+ * Default-on background work. Mirrored by `KNOWN_BACKGROUND_FEATURES` in
+ * `src-tauri/src/tool_config.rs` (held equal by `featureParity.test.ts`).
+ */
 export const BACKGROUND_FEATURES: readonly BackgroundFeature[] = [
   {
     id: "bg:ci-watch",
@@ -42,7 +49,44 @@ export const BACKGROUND_FEATURES: readonly BackgroundFeature[] = [
     summary:
       "Rebuilds the code map when files change. Manual builds and worktree seeding still run.",
   },
+  {
+    id: "bg:github-alerts",
+    label: "Check GitHub alerts on launch",
+    summary:
+      "On by default. Fetches Dependabot and code scanning alerts via the GitHub CLI when a repository opens. Critical and high findings raise a warning. Requires Insights → Health.",
+  },
 ];
+
+/**
+ * Opt-in (default-off) background work. Fails closed when absent or unreadable.
+ * Mirrored by `KNOWN_OPT_IN_BACKGROUND_FEATURES` in `src-tauri/src/tool_config.rs`
+ * (held equal by `featureParity.test.ts`).
+ */
+export const OPT_IN_BACKGROUND_FEATURES: readonly BackgroundFeature[] = [
+  {
+    id: "bg:auto-coverage",
+    label: "Generate coverage automatically",
+    summary:
+      "Off by default. Runs repository test suites once per session when coverage is missing and writes coverage artifacts into the working tree.",
+    defaultOff: true,
+  },
+  {
+    id: "bg:update-check",
+    label: "Check for new releases",
+    summary:
+      "Off by default. Contacts the public repository at most once a day for release tags. Beta channel stays in Updates.",
+    defaultOff: true,
+  },
+];
+
+const OPT_IN_IDS: ReadonlySet<string> = new Set(
+  OPT_IN_BACKGROUND_FEATURES.map((entry) => entry.id),
+);
+
+/** True when `id` is an opt-in (default-off) feature tracked in `features.enabled`. */
+export function isOptInFeature(id: string): boolean {
+  return OPT_IN_IDS.has(id);
+}
 
 /**
  * Whole surfaces beside the repository views. Off closes every door to the
@@ -175,12 +219,13 @@ const VIEW_AND_SECTION_ENTRIES: readonly FeatureEntry[] = REGISTERED_VIEWS.flatM
   return entries;
 });
 
-/** Every id a user can turn off: registry order, surfaces, hides, then the background workers. */
+/** Every id a user can toggle: registry order, surfaces, hides, then the background workers. */
 export const FEATURE_CATALOG: readonly FeatureEntry[] = [
   ...VIEW_AND_SECTION_ENTRIES,
   ...SURFACE_FEATURES.map((feature) => ({ ...feature, kind: "surface" as const })),
   ...HIDE_FEATURES.map((feature) => ({ ...feature, kind: "hide" as const })),
   ...BACKGROUND_FEATURES.map((feature) => ({ ...feature, kind: "background" as const })),
+  ...OPT_IN_BACKGROUND_FEATURES.map((feature) => ({ ...feature, kind: "background" as const })),
 ];
 
 const KNOWN_IDS: ReadonlySet<string> = new Set(FEATURE_CATALOG.map((entry) => entry.id));

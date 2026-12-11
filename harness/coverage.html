@@ -55,6 +55,15 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
       const CARGO_MANIFEST_FAILURE = "info: cargo-llvm-cov currently setting cfg(coverage); you can opt-out it by passing --no-cfg-coverage\nerror: ojas-metal/Cargo.toml: can't find `metal_bench` example at `examples/metal_bench.rs` or `examples/metal_bench/main.rs`.\nerror: could not parse `ojas-metal` (manifest) due to 1 previous error";
       let runDelay = 0;
       let scans = 0;
+      let featuresState = { disabled: [], enabled: [] };
+      const featuresView = () => ({
+        disabled: [...featuresState.disabled],
+        enabled: [...featuresState.enabled],
+        unreadable: false,
+        error: null,
+        knownBackground: ["bg:ci-watch", "bg:devmap-live-refresh", "bg:github-alerts"],
+        knownOptInBackground: ["bg:auto-coverage", "bg:update-check"],
+      });
       const runs = [];
       // Knobs for the run/scan scenarios in coverageChecks.js. Every one is null
       // (or zero) outside a scenario, so the checks above see the fixtures they
@@ -116,6 +125,13 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
           case "cmd_stash_list": return { entries: [], truncated: false };
           case "cmd_list_tags": return { tags: [], truncated: false };
           case "cmd_branch_stats": return {};
+          case "cmd_features": return featuresView();
+          case "cmd_features_save":
+            featuresState = {
+              disabled: Array.isArray(args?.disabled) ? [...args.disabled] : [],
+              enabled: Array.isArray(args?.enabled) ? [...args.enabled] : featuresState.enabled,
+            };
+            return featuresView();
           case "cmd_repo_operation": case "cmd_workspace_sync": return null;
           default: throw new Error(`Unimplemented fixture: ${cmd}`);
         }
@@ -123,13 +139,14 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
       const { mount, tick } = await import("svelte");
       const { repoStore } = await import("../src/lib/stores/repoStore");
       const { interfaceStore } = await import("../src/lib/stores/interfaceStore");
+      const { featureStore } = await import("../src/lib/features/featureStore");
       const { terminalSessions } = await import("../src/lib/terminal/sessionRegistry");
       const { currentSessionLimit } = await import("../src/lib/terminal/sessionLimit");
       const SESSION_LIMIT = currentSessionLimit();
       const { coverageMetric } = await import("../src/lib/metrics/repoMetrics");
       const { get } = await import("svelte/store");
       const Host = (await import("./CoverageHost.svelte")).default;
-      interfaceStore.setAutoRunCoverage(false);
+      await featureStore.load();
       // The dock is per repository tab now and every tab starts with it
       // closed, so there is no workspace-wide flag left to clear here.
       interfaceStore.setTerminalDockHeight(260);

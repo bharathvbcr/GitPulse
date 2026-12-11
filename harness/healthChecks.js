@@ -14,7 +14,7 @@
 import { get } from "svelte/store";
 import { repoStore } from "../src/lib/stores/repoStore";
 import { harnessStore } from "../src/lib/stores/harnessStore";
-import { interfaceStore } from "../src/lib/stores/interfaceStore";
+import { featureStore } from "../src/lib/features/featureStore";
 import { resetScanFailuresForTest } from "../src/lib/runtime/autoScan";
 import { terminalLaunchRequests } from "../src/lib/terminal/launchRequests";
 import { PROVIDER_LABELS } from "../src/lib/workbench/taskHandoff";
@@ -203,13 +203,13 @@ export async function runHealthChecks(ctx) {
         && has(summaryLine, "last checked") && has(summaryLine, "may be cached")
         && !!summaryLine.querySelector('[role="status"]');
     });
-    interfaceStore.setAutoScanGithubAlerts(false);
+    await featureStore.setFeature("bg:github-alerts", false);
     mark = ipcLog.length;
     await switchTo("/fixture/NoAuto");
     await wait(300);
     check("with the preference off a new repository makes no GitHub request and says nothing was checked", () =>
       calls(mark, "cmd_github").length === 0 && has(section("dependabot"), "Not checked") && has(section("code-scanning"), "Not checked"));
-    interfaceStore.setAutoScanGithubAlerts(true);
+    await featureStore.setFeature("bg:github-alerts", true);
     mark = ipcLog.length;
     await switchTo("/fixture/Auto");
     await wait(300);

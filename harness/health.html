@@ -38,6 +38,15 @@
       // once already.
       let mode = "findings";
       let githubMode = "alerts";
+      let featuresState = { disabled: [], enabled: [] };
+      const featuresView = () => ({
+        disabled: [...featuresState.disabled],
+        enabled: [...featuresState.enabled],
+        unreadable: false,
+        error: null,
+        knownBackground: ["bg:ci-watch", "bg:devmap-live-refresh", "bg:github-alerts"],
+        knownOptInBackground: ["bg:auto-coverage", "bg:update-check"],
+      });
       // Knobs for healthChecks.js; all null/zero outside its scenarios.
       const ipcLog = [], aiCalls = [], runs = [];
       const knobs = { scanDelay: 0, deps: null, dead: null, secrets: null, fixHandler: null, runHandler: null, runDelay: 0, openFail: false, severity: "HIGH", hostLoad: null, hostLoadLeases: null, hostLoadIdle: null, manviSteward: null };
@@ -246,6 +255,13 @@
           case "cmd_stash_list": return { entries: [], truncated: false };
           case "cmd_list_tags": return { tags: [], truncated: false };
           case "cmd_branch_stats": return {};
+          case "cmd_features": return featuresView();
+          case "cmd_features_save":
+            featuresState = {
+              disabled: Array.isArray(args?.disabled) ? [...args.disabled] : [],
+              enabled: Array.isArray(args?.enabled) ? [...args.enabled] : featuresState.enabled,
+            };
+            return featuresView();
           case "cmd_repo_operation": case "cmd_workspace_sync": return null;
           default: throw new Error(`Unimplemented fixture: ${cmd}`);
         }
@@ -253,7 +269,7 @@
 
       const { mount, unmount, tick } = await import("svelte");
       const { repoStore } = await import("../src/lib/stores/repoStore");
-      const { interfaceStore } = await import("../src/lib/stores/interfaceStore");
+      const { featureStore } = await import("../src/lib/features/featureStore");
       const { createChecks, CheckFailed } = await import("./checks.ts");
       const { HEALTH_SECTIONS } = await import("../src/lib/health/sections.ts");
       const { get } = await import("svelte/store");
@@ -267,7 +283,7 @@
       const { setAutoScanSettleMsForTest, AUTO_SCAN_SETTLE_MS } = await import("../src/lib/runtime/autoScan.ts");
       setAutoScanSettleMsForTest(0);
 
-      interfaceStore.setAutoScanGithubAlerts(true);
+      await featureStore.load();
       await repoStore.openRepo("/fixture/Other");
       await repoStore.openRepo("/fixture/GitPulse");
       const root = document.querySelector("#app");
