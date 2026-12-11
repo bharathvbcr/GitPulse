@@ -1,7 +1,8 @@
 use crate::analyzer::deps::severity_rank;
 use crate::engine::git_cli::{git_text, validate_repo};
 use crate::engine::process::{
-    capture_command, classify_tool_probe, run_command_in, CapturedOutput, RunError, ToolProbe,
+    build_capture_command, capture_command, classify_tool_probe, run_bounded_capped,
+    run_command_in, CapturedOutput, RunError, ToolProbe,
 };
 use crate::ipc_error::CommandError;
 pub mod actions;
@@ -608,6 +609,111 @@ pub(crate) fn gh_unavailable_reason(probe: &ToolProbe) -> Option<String> {
 /// the report's error beside it.
 pub(crate) fn gh_cli_reported_present(probe: &ToolProbe) -> bool {
     !matches!(probe, ToolProbe::NotFound(_))
+}
+
+/// Non-secret GitHub CLI readiness for onboarding and preflight cards.
+/// Never carries tokens, cookies, or raw `gh auth status` output.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GhAuthStatus {
+    pub cli_present: bool,
+    pub authenticated: bool,
+    pub host: String,
+    pub detail: Option<String>,
+}
+
+impl GhAuthStatus {
+    /// Transport/pool fallback when the probe task could not run.
+    pub fn transport_failure(host: String) -> Self {
+        Self {
+            cli_present: false,
+            authenticated: false,
+            host,
+            detail: Some("GitHub CLI authentication could not be checked right now.".to_string()),
+        }
+    }
+}
+
+const GH_AUTH_TIMEOUT: Duration = Duration::from_secs(10);
+const GH_AUTH_OUTPUT_CAP: usize = 64 * 1024;
+
+/// Resolves the GitHub host to check for `repo_path`, defaulting to `github.com`.
+fn target_gh_host(repo_path: Option<&str>) -> String {
+    repo_path
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .and_then(|path| discover_github_remote(path).ok().flatten())
+        .map(|remote| remote.host)
+        .filter(|host| is_github_host(host))
+        .unwrap_or_else(|| "github.com".to_string())
+}
+
+/// Maps a `gh --version` probe into an early-return `GhAuthStatus` when `gh`
+/// is not confirmed present.
+pub(crate) fn gh_auth_status_from_cli_probe(probe: &ToolProbe, host: &str) -> Option<GhAuthStatus> {
+    match probe {
+        ToolProbe::Present(_) => None,
+        ToolProbe::NotFound(_) => Some(GhAuthStatus {
+            cli_present: false,
+            authenticated: false,
+            host: host.to_string(),
+            detail: Some(
+                "GitHub CLI (`gh`) is not installed or not on PATH. Install from https://cli.github.com/"
+                    .to_string(),
+            ),
+        }),
+        ToolProbe::FoundButFailed(_) | ToolProbe::NotRun(_) => Some(GhAuthStatus {
+            cli_present: gh_cli_reported_present(probe),
+            authenticated: false,
+            host: host.to_string(),
+            detail: gh_unavailable_reason(probe),
+        }),
+    }
+}
+
+/// Read-only probe for `gh --version` and `gh auth status --hostname <host>`.
+/// Runs through `engine::process::run_bounded_capped` (and `procguard`) with a
+/// tight timeout and output cap, returning only presence, auth boolean, host,
+/// and static non-secret hints.
+pub fn probe_gh_auth_status(repo_path: Option<&str>) -> GhAuthStatus {
+    let host = target_gh_host(repo_path);
+    let cli_probe = probe_gh_cli();
+    if let Some(status) = gh_auth_status_from_cli_probe(&cli_probe, &host) {
+        return status;
+    }
+
+    let path_var = std::env::var_os("PATH");
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    let cmd = build_capture_command(
+        "gh",
+        &["auth", "status", "--hostname", &host],
+        None,
+        &[("GH_PROMPT_DISABLED", "1")],
+        path_var.as_deref(),
+        home.as_deref(),
+    );
+
+    match run_bounded_capped(cmd, "gh", GH_AUTH_TIMEOUT, None, GH_AUTH_OUTPUT_CAP) {
+        Ok(run) if run.success => GhAuthStatus {
+            cli_present: true,
+            authenticated: true,
+            host,
+            detail: None,
+        },
+        Ok(_) => GhAuthStatus {
+            cli_present: true,
+            authenticated: false,
+            host: host.clone(),
+            detail: Some(format!(
+                "Not signed in to {host}. Run `gh auth login` in your terminal."
+            )),
+        },
+        Err(_) => GhAuthStatus {
+            cli_present: true,
+            authenticated: false,
+            host,
+            detail: Some("GitHub CLI authentication could not be checked right now.".to_string()),
+        },
+    }
 }
 
 /// True for hosts GitHub actually serves: `github.com`, any subdomain of it,
@@ -6295,6 +6401,42 @@ mod non_ascii_tail_tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn gh_auth_status_degrades_cleanly_when_cli_absent_or_unprobed() {
+        assert!(gh_auth_status_from_cli_probe(
+            &ToolProbe::Present("gh version 2.60.0".into()),
+            "github.com"
+        )
+        .is_none());
+
+        let missing = gh_auth_status_from_cli_probe(
+            &ToolProbe::NotFound("no such program".into()),
+            "github.com",
+        )
+        .expect("missing gh");
+        assert!(!missing.cli_present);
+        assert!(!missing.authenticated);
+        assert_eq!(missing.host, "github.com");
+        assert!(missing
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("not installed"));
+
+        let deferred = gh_auth_status_from_cli_probe(
+            &ToolProbe::NotRun("deferred under load".into()),
+            "acme.ghe.com",
+        )
+        .expect("deferred gh");
+        assert!(deferred.cli_present);
+        assert!(!deferred.authenticated);
+        assert_eq!(deferred.host, "acme.ghe.com");
+        assert!(deferred.detail.is_some());
+
+        assert_eq!(target_gh_host(None), "github.com");
+        assert_eq!(target_gh_host(Some("   ")), "github.com");
     }
 
     #[cfg(unix)]

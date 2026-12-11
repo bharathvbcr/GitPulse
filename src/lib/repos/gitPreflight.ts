@@ -13,6 +13,8 @@ export interface GitPreflight {
   status: GitPreflightStatus;
   version: string | null;
   message: string | null;
+  supports_clone: boolean;
+  supports_submodules: boolean;
 }
 
 const STATUSES: readonly GitPreflightStatus[] = ["ok", "missing", "outdated", "broken", "unchecked"];
@@ -26,7 +28,14 @@ export function parseGitPreflight(value: unknown): GitPreflight {
     throw new Error("Invalid git preflight status");
   }
   const text = (field: unknown) => (typeof field === "string" ? field : null);
-  return { status: status as GitPreflightStatus, version: text(record.version), message: text(record.message) };
+  return {
+    status: status as GitPreflightStatus,
+    version: text(record.version),
+    message: text(record.message),
+    supports_clone: typeof record.supports_clone === "boolean" ? record.supports_clone : false,
+    supports_submodules:
+      typeof record.supports_submodules === "boolean" ? record.supports_submodules : false,
+  };
 }
 
 /**
@@ -37,6 +46,27 @@ export function parseGitPreflight(value: unknown): GitPreflight {
 export function preflightProblem(preflight: GitPreflight): string | null {
   if (preflight.status === "ok" || preflight.status === "unchecked") return null;
   return preflight.message ?? "Git couldn't be used.";
+}
+
+/** True when the startup probe was deferred under load and can be retried. */
+export function preflightNeedsRecheck(preflight: GitPreflight): boolean {
+  return preflight.status === "unchecked";
+}
+
+/** Message to pair with a Recheck action when the probe was deferred. */
+export function preflightUncheckedHint(preflight: GitPreflight): string | null {
+  if (preflight.status !== "unchecked") return null;
+  return preflight.message ?? "Git couldn't be checked yet while Waylode was starting.";
+}
+
+/**
+ * Upgrade hint when Git meets the base 2.36 floor but is below 2.45.1,
+ * which is required for cloning repositories safely (CVE-2024-32002).
+ */
+export function preflightCloneHint(preflight: GitPreflight): string | null {
+  if (preflight.status !== "ok" || preflight.supports_clone) return null;
+  const current = preflight.version ? ` (${preflight.version})` : "";
+  return `Git${current} works for local repositories, but cloning requires Git 2.45.1 or newer. Update Git (for example \`brew install git\`) to enable cloning.`;
 }
 
 /** Mirrors the Rust `GitIdentity`. */

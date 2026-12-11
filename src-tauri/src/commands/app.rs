@@ -675,6 +675,22 @@ pub async fn cmd_tool_preflight(
     off_thread(move || Ok(crate::tool_install::preflight(tool))).await
 }
 
+/// Runs `waylode doctor --json` through bounded subprocess execution and returns
+/// a compact environment health summary, degrading cleanly when the CLI is absent.
+#[tauri::command(async)]
+pub async fn cmd_waylode_doctor_summary() -> crate::doctor_summary::WaylodeDoctorSummary {
+    off_thread(|| {
+        Ok::<_, String>(crate::doctor_summary::run_waylode_doctor_summary())
+            .map_err(CommandError::from)
+    })
+    .await
+    .unwrap_or_else(|_| {
+        crate::doctor_summary::WaylodeDoctorSummary::unavailable(
+            "Could not run `waylode doctor --json` right now.",
+        )
+    })
+}
+
 #[tauri::command(async)]
 pub async fn cmd_tool_verify(
     tool: crate::tool_install::ExternalTool,

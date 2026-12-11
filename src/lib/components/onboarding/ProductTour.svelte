@@ -16,6 +16,8 @@
     ListChecks,
     Keyboard,
     Search,
+    Clipboard,
+    RefreshCw,
   } from "@lucide/svelte";
   import { isTauri } from "../../platform";
   import { productTour, TOUR_STEPS, type ProductTourStore } from "../../tools/productTour";
@@ -27,6 +29,15 @@
     runInstall,
     runInstallStack,
   } from "../../tools/onboardingStore";
+  import { repoStore } from "../../stores/repoStore";
+  import type { GitIdentity } from "../../repos/gitPreflight";
+  import { fetchGhAuthStatus, type GhAuthStatus } from "../../tools/onboardingPreflight";
+  import {
+    claudeCredentialProblem,
+    claudeKey,
+    type ClaudeCredentialStatus,
+  } from "../../workbench/claudeKey";
+  import { copyText } from "../../desktop/clipboard";
   import {
     AGENT_TOOL_HIGHLIGHTS,
     powerTips,
@@ -59,6 +70,8 @@
   } from "../../desktop/permissions";
   import Logo from "../Logo.svelte";
   import BrandMark from "../BrandMark.svelte";
+  import IdentityPrompt from "../IdentityPrompt.svelte";
+  import DoctorSummaryCard from "./DoctorSummaryCard.svelte";
 
   let {
     tour = productTour,
@@ -126,6 +139,36 @@
   let wasSettingsOpen = false;
   let wasWizardOpen = false;
   let toolsLoaded = $state(false);
+  let gitIdentity = $state<GitIdentity | null>(null);
+  let identityLoading = $state(false);
+  let identityCheckedPath = $state<string | null>(null);
+  let identityDismissed = $state(false);
+  let ghAuthStatus = $state<GhAuthStatus | null>(null);
+  let ghAuthLoading = $state(false);
+  let copiedGhLogin = $state(false);
+  let repoReadinessToken = 0;
+  let claudeStatus = $state<ClaudeCredentialStatus | null>(null);
+  let claudeLoading = $state(false);
+  let claudeError = $state<string | null>(null);
+  let claudeLoaded = $state(false);
+  let claudeCheckToken = 0;
+
+  const identityMissing = $derived(
+    !!repositoryPath &&
+      identityCheckedPath === repositoryPath &&
+      !identityLoading &&
+      gitIdentity !== null &&
+      (!gitIdentity.name?.trim() || !gitIdentity.email?.trim()),
+  );
+  const identityReady = $derived(
+    !!repositoryPath &&
+      gitIdentity !== null &&
+      Boolean(gitIdentity.name?.trim()) &&
+      Boolean(gitIdentity.email?.trim()),
+  );
+  const claudeProblem = $derived(
+    claudeStatus ? claudeCredentialProblem(claudeStatus) : null,
+  );
 
   const toolStatus = onboardingStore.status;
   const suiteReport = onboardingStore.suite;
@@ -232,12 +275,30 @@
     const returnedFromWizard = wasWizardOpen && !$wizardState.open;
     wasWizardOpen = $wizardState.open;
 
+    if (step === "repository" && repositoryPath) {
+      const currentPath = repositoryPath;
+      untrack(() => {
+        if (identityCheckedPath !== currentPath) {
+          identityDismissed = false;
+          void loadRepositoryReadiness(currentPath);
+        }
+      });
+    }
+
     if (step === "agents-setup" || step === "ready") {
       untrack(() => {
         if (!toolsLoaded || returnedFromSettings || returnedFromWizard) {
           toolsLoaded = true;
           void refreshToolsStatus();
           void refreshSuiteStatus(repositoryPath);
+        }
+      });
+    }
+
+    if (step === "agents-setup") {
+      untrack(() => {
+        if (!claudeLoaded || returnedFromSettings) {
+          void loadClaudeStatus();
         }
       });
     }
@@ -255,6 +316,73 @@
       return () => window.removeEventListener("focus", onFocus);
     }
   });
+
+  async function loadRepositoryReadiness(path: string) {
+    const token = ++repoReadinessToken;
+    identityLoading = true;
+    ghAuthLoading = true;
+    copiedGhLogin = false;
+    try {
+      const [identityResult, ghResult] = await Promise.allSettled([
+        repoStore.gitIdentity(),
+        fetchGhAuthStatus(path),
+      ]);
+      if (token !== repoReadinessToken) return;
+      gitIdentity = identityResult.status === "fulfilled" ? identityResult.value : null;
+      identityCheckedPath = path;
+      ghAuthStatus =
+        ghResult.status === "fulfilled"
+          ? ghResult.value
+          : {
+              cli_present: false,
+              authenticated: false,
+              host: "github.com",
+              detail: "Couldn't check GitHub CLI status right now.",
+            };
+    } finally {
+      if (token === repoReadinessToken) {
+        identityLoading = false;
+        ghAuthLoading = false;
+      }
+    }
+  }
+
+  async function refreshGitIdentityOnly() {
+    if (!repositoryPath) return;
+    const path = repositoryPath;
+    identityLoading = true;
+    try {
+      gitIdentity = await repoStore.gitIdentity();
+      identityCheckedPath = path;
+      identityDismissed = false;
+    } catch {
+      gitIdentity = null;
+    } finally {
+      identityLoading = false;
+    }
+  }
+
+  async function copyGhAuthLogin() {
+    copiedGhLogin = await copyText("gh auth login");
+  }
+
+  async function loadClaudeStatus() {
+    const token = ++claudeCheckToken;
+    claudeLoading = true;
+    claudeError = null;
+    try {
+      const next = await claudeKey.status();
+      if (token !== claudeCheckToken) return;
+      claudeStatus = next;
+      claudeLoaded = true;
+    } catch {
+      if (token !== claudeCheckToken) return;
+      claudeError = "Couldn't check Claude credential status right now.";
+      claudeLoaded = true;
+    } finally {
+      if (token === claudeCheckToken) claudeLoading = false;
+    }
+  }
 
   async function loadPermissionsSnapshot(force = false) {
     if (permissionsLoading || (permissionsLoaded && !force)) return;
@@ -505,6 +633,94 @@
             <p role="status" class="tour-success">
               <Check size={15} /> Repository open. Continue when you’re ready.
             </p>
+            <div class="tour-tile space-y-2.5" data-testid="tour-repo-readiness">
+              <div class="flex items-center justify-between gap-2">
+                <span class="text-xs font-semibold text-textPrimary">Repository readiness</span>
+                <button
+                  type="button"
+                  class="gp-btn inline-flex items-center gap-1"
+                  data-size="sm"
+                  disabled={identityLoading || ghAuthLoading}
+                  onclick={() => repositoryPath && void loadRepositoryReadiness(repositoryPath)}
+                >
+                  <RefreshCw size={11} class={identityLoading || ghAuthLoading ? "animate-spin" : ""} />
+                  <span>Rescan</span>
+                </button>
+              </div>
+
+              <div class="space-y-1.5">
+                <div class="flex items-center justify-between gap-2">
+                  <span class="text-xs text-textPrimary font-medium">Git identity</span>
+                  {#if identityLoading}
+                    <span class="gp-chip text-micro">Checking…</span>
+                  {:else if identityReady && gitIdentity}
+                    <span class="gp-chip text-micro" data-tone="ok">Ready</span>
+                  {:else if identityMissing}
+                    <span class="gp-chip text-micro" data-tone="warn">Missing</span>
+                  {:else}
+                    <span class="gp-chip text-micro">Unchecked</span>
+                  {/if}
+                </div>
+                {#if identityReady && gitIdentity}
+                  <p class="text-micro text-textMuted font-mono truncate">
+                    {gitIdentity.name} &lt;{gitIdentity.email}&gt;
+                  </p>
+                {:else if identityMissing && !identityDismissed}
+                  <IdentityPrompt
+                    submitLabel="Save identity"
+                    subtitle="Git needs a name and an email before you can create commits in this repository."
+                    onSaved={() => void refreshGitIdentityOnly()}
+                    onDismiss={() => { identityDismissed = true; }}
+                  />
+                {:else if identityMissing && identityDismissed}
+                  <div class="flex items-center justify-between gap-2 text-micro text-warn">
+                    <span>Git user.name or user.email is still unset.</span>
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      onclick={() => { identityDismissed = false; }}
+                    >
+                      Configure now
+                    </button>
+                  </div>
+                {/if}
+              </div>
+
+              <div class="space-y-1.5 pt-2">
+                <div class="flex items-center justify-between gap-2">
+                  <span class="text-xs text-textPrimary font-medium">GitHub CLI (<code class="font-mono">gh</code>)</span>
+                  {#if ghAuthLoading && !ghAuthStatus}
+                    <span class="gp-chip text-micro">Checking…</span>
+                  {:else if ghAuthStatus?.cli_present && ghAuthStatus.authenticated}
+                    <span class="gp-chip text-micro" data-tone="ok">Authenticated ({ghAuthStatus.host})</span>
+                  {:else if ghAuthStatus?.cli_present}
+                    <span class="gp-chip text-micro" data-tone="warn">Not signed in</span>
+                  {:else if ghAuthStatus}
+                    <span class="gp-chip text-micro" data-tone="warn">Not installed</span>
+                  {/if}
+                </div>
+                {#if ghAuthStatus && !ghAuthStatus.authenticated}
+                  {#if ghAuthStatus.detail}
+                    <p class="text-micro text-textMuted leading-snug">{ghAuthStatus.detail}</p>
+                  {/if}
+                  {#if ghAuthStatus.cli_present}
+                    <div class="flex items-center gap-2 rounded-lg border border-edge/65 bg-surfaceHover/50 px-2.5 py-1.5">
+                      <code class="font-mono text-micro text-textPrimary flex-1">gh auth login</code>
+                      <button
+                        type="button"
+                        class="gp-btn shrink-0 inline-flex items-center gap-1"
+                        data-size="sm"
+                        onclick={() => void copyGhAuthLogin()}
+                      >
+                        <Clipboard size={10} />
+                        <span>{copiedGhLogin ? "Copied" : "Copy"}</span>
+                      </button>
+                    </div>
+                  {/if}
+                {/if}
+              </div>
+            </div>
           {:else}
             <p class="text-xs">
               No repository open yet. Canceling the picker keeps you here; you can try again or skip.
@@ -727,6 +943,43 @@
               </div>
             {/each}
           </div>
+          <div class="tour-tile space-y-1.5" data-testid="tour-claude-readiness">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-xs font-semibold text-textPrimary">Claude credential readiness</span>
+              <div class="flex items-center gap-1.5">
+                {#if claudeLoading && !claudeStatus}
+                  <span class="gp-chip text-micro">Checking…</span>
+                {:else if claudeStatus && !claudeProblem}
+                  <span class="gp-chip text-micro" data-tone="ok">
+                    {claudeStatus.account ? `Account: ${claudeStatus.account.name}` : "Keychain key saved"}
+                  </span>
+                {:else if claudeStatus || claudeError}
+                  <span class="gp-chip text-micro" data-tone="warn">Not configured</span>
+                {/if}
+                <button
+                  type="button"
+                  class="gp-btn inline-flex items-center gap-1"
+                  data-size="sm"
+                  disabled={claudeLoading}
+                  aria-label="Rescan Claude credential status"
+                  onclick={() => void loadClaudeStatus()}
+                >
+                  <RefreshCw size={11} class={claudeLoading ? "animate-spin" : ""} />
+                </button>
+              </div>
+            </div>
+            {#if claudeError}
+              <p class="text-micro text-textMuted leading-snug">{claudeError}</p>
+            {:else if claudeProblem}
+              <p class="text-micro text-textMuted leading-snug">{claudeProblem}</p>
+            {:else if claudeStatus}
+              <p class="text-micro text-textMuted leading-snug">
+                {claudeStatus.account
+                  ? `Manvi will bill the ${claudeStatus.account.name} account from ~/.anthropic-accounts.`
+                  : "A Claude API key is saved in your system Keychain for Manvi."}
+              </p>
+            {/if}
+          </div>
           <div class="flex flex-wrap gap-2">
             <button type="button" class="gp-btn" onclick={onTools}>Advanced setup…</button>
             <button type="button" class="gp-btn" onclick={openAgentSettingsPanel}>
@@ -854,6 +1107,7 @@
               {/each}
             </ul>
           </div>
+          <DoctorSummaryCard compact />
           <p class="text-xs">
             Skipped steps stay optional. Finishing records the tour as complete; it does not grant access or confirm a repository operation.
           </p>

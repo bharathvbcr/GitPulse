@@ -58,6 +58,12 @@ pub struct GitPreflight {
     pub version: Option<String>,
     /// What to tell the user; `None` when `status` is `Ok`.
     pub message: Option<String>,
+    /// Whether the probed git meets [`MIN_CLONE_GIT_VERSION`] (2.45.1).
+    #[serde(default)]
+    pub supports_clone: bool,
+    /// Whether the probed git meets [`MIN_SUBMODULE_GIT_VERSION`] (2.50.1).
+    #[serde(default)]
+    pub supports_submodules: bool,
 }
 
 /// `2.39.3` from `git version 2.39.3 (Apple Git-146)` or
@@ -108,6 +114,8 @@ pub(crate) fn assess(probe: ToolProbe) -> GitPreflight {
                 status: GitPreflightStatus::Ok,
                 version: Some(line),
                 message: None,
+                supports_clone: version >= MIN_CLONE_GIT_VERSION,
+                supports_submodules: version >= MIN_SUBMODULE_GIT_VERSION,
             },
             Some(found @ (major, minor, patch)) => {
                 let needs = missing_hard_features(found)
@@ -122,6 +130,8 @@ pub(crate) fn assess(probe: ToolProbe) -> GitPreflight {
                          newer, for {needs}. Update Git, then restart Waylode."
                     )),
                     version: Some(line),
+                    supports_clone: false,
+                    supports_submodules: false,
                 }
             }
             None => GitPreflight {
@@ -131,6 +141,8 @@ pub(crate) fn assess(probe: ToolProbe) -> GitPreflight {
                      Waylode needs Git {min} or newer."
                 )),
                 version: Some(line),
+                supports_clone: false,
+                supports_submodules: false,
             },
         },
         ToolProbe::NotFound(_) => GitPreflight {
@@ -140,6 +152,8 @@ pub(crate) fn assess(probe: ToolProbe) -> GitPreflight {
                 "Git was not found. Install Git {min} or newer (https://git-scm.com/downloads), \
                  then restart Waylode."
             )),
+            supports_clone: false,
+            supports_submodules: false,
         },
         ToolProbe::FoundButFailed(detail) => GitPreflight {
             status: GitPreflightStatus::Broken,
@@ -148,11 +162,15 @@ pub(crate) fn assess(probe: ToolProbe) -> GitPreflight {
                 "Git is installed but could not run: {detail}. On macOS, run \
                  `xcode-select --install` or install Git {min} or newer."
             )),
+            supports_clone: false,
+            supports_submodules: false,
         },
         ToolProbe::NotRun(detail) => GitPreflight {
             status: GitPreflightStatus::Unchecked,
             version: None,
             message: Some(format!("Git could not be checked yet: {detail}")),
+            supports_clone: false,
+            supports_submodules: false,
         },
     }
 }
@@ -557,6 +575,8 @@ mod tests {
             status,
             version: version.map(str::to_string),
             message: Some("no".into()),
+            supports_clone: false,
+            supports_submodules: false,
         };
         for status in [
             GitPreflightStatus::Unchecked,
@@ -635,8 +655,43 @@ mod tests {
             status: GitPreflightStatus::Ok,
             version: Some("git version banana".into()),
             message: None,
+            supports_clone: false,
+            supports_submodules: false,
         };
         assert!(assess_for_clone(&unreadable, false).is_err());
+    }
+
+    #[test]
+    fn preflight_reports_clone_and_submodule_support_flags() {
+        let floor_only = preflight_of("git version 2.36.0");
+        assert_eq!(floor_only.status, GitPreflightStatus::Ok);
+        assert!(!floor_only.supports_clone);
+        assert!(!floor_only.supports_submodules);
+
+        let before_clone = preflight_of("git version 2.45.0");
+        assert_eq!(before_clone.status, GitPreflightStatus::Ok);
+        assert!(!before_clone.supports_clone);
+        assert!(!before_clone.supports_submodules);
+
+        let clone_ok = preflight_of("git version 2.45.1");
+        assert_eq!(clone_ok.status, GitPreflightStatus::Ok);
+        assert!(clone_ok.supports_clone);
+        assert!(!clone_ok.supports_submodules);
+
+        let submodule_ok = preflight_of("git version 2.50.1");
+        assert_eq!(submodule_ok.status, GitPreflightStatus::Ok);
+        assert!(submodule_ok.supports_clone);
+        assert!(submodule_ok.supports_submodules);
+
+        for probe in [
+            ToolProbe::NotFound("no git".into()),
+            ToolProbe::FoundButFailed("shim".into()),
+            ToolProbe::NotRun("busy".into()),
+        ] {
+            let p = assess(probe);
+            assert!(!p.supports_clone);
+            assert!(!p.supports_submodules);
+        }
     }
 
     /// Adversarial version lines: every one either reads as the version it

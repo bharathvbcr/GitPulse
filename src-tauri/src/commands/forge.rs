@@ -4,6 +4,16 @@ use super::*;
 use crate::ipc_error::CommandError;
 
 #[tauri::command(async)]
+pub async fn cmd_gh_auth_status(repo_path: Option<String>) -> crate::github::GhAuthStatus {
+    off_thread(move || {
+        Ok::<_, String>(crate::github::probe_gh_auth_status(repo_path.as_deref()))
+            .map_err(CommandError::from)
+    })
+    .await
+    .unwrap_or_else(|_| crate::github::GhAuthStatus::transport_failure("github.com".to_string()))
+}
+
+#[tauri::command(async)]
 pub async fn cmd_github_context(repo_path: String) -> GitHubContext {
     // `load_github_context` shells out to `gh` (up to 45s per call), so it
     // must not occupy an async worker thread. A pool failure surfaces the

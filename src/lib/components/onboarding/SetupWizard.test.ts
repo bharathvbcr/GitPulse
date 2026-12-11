@@ -84,4 +84,9 @@ describe("SetupWizard dialog accessibility", () => {
     expect(source).toContain('$wizard.preset !== "all"');
     expect(source).toContain("Install DevCouncil & Manvi");
   });
+
+  it("renders the compact waylode doctor summary card in the preflight step", () => {
+    expect(source).toContain('import DoctorSummaryCard from "./DoctorSummaryCard.svelte"');
+    expect(source).toContain("<DoctorSummaryCard />");
+  });
 });

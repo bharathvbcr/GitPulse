@@ -45,4 +45,24 @@ describe("ProductTour scroll edge", () => {
     expect(source).toContain("runInstallStack");
     expect(source).toContain("Install DevCouncil &amp; Manvi");
   });
+
+  it("mounts inline Git identity, gh auth, Claude readiness, and waylode doctor cards without changing TOUR_STEPS", () => {
+    expect(TOUR_STEPS).toEqual([
+      "welcome",
+      "repository",
+      "views",
+      "workspace",
+      "tasks",
+      "agents-setup",
+      "permissions",
+      "tips",
+      "ready",
+    ]);
+    expect(source).toContain('data-testid="tour-repo-readiness"');
+    expect(source).toContain("<IdentityPrompt");
+    expect(source).toContain("fetchGhAuthStatus");
+    expect(source).toContain('data-testid="tour-claude-readiness"');
+    expect(source).toContain("claudeKey.status");
+    expect(source).toContain("<DoctorSummaryCard");
+  });
 });

@@ -10172,6 +10172,8 @@ mod tests {
             status,
             version: Some(line.to_string()),
             message: Some("too old".into()),
+            supports_clone: false,
+            supports_submodules: false,
         };
         let err =
             require_force_if_includes(&probe(GitPreflightStatus::Outdated, "git version 2.29.3"))
