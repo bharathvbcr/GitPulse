@@ -25,6 +25,9 @@ const GH_CALL_TIMEOUT: Duration = Duration::from_secs(60);
 /// is reported instead of silently looking complete.
 pub const WORKFLOW_DISPLAY_LIMIT: usize = 50;
 
+/// Upper bound on failed log tails returned to the UI (64 KiB).
+pub const FAILED_LOG_MAX_BYTES: usize = 64 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkflowInfo {
     pub id: u64,
@@ -304,6 +307,433 @@ pub fn load_workflows_report(repo_path: &str) -> WorkflowsReport {
     }
 }
 
+/// One step inside a GitHub Actions job (`gh run view <id> --json jobs`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowJobStep {
+    pub name: String,
+    pub status: String,
+    pub conclusion: String,
+    pub number: u64,
+}
+
+/// One job inside a GitHub Actions workflow run (`gh run view <id> --json jobs`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowJobInfo {
+    pub id: u64,
+    pub name: String,
+    pub status: String,
+    pub conclusion: String,
+    pub url: String,
+    pub started_at: String,
+    pub completed_at: String,
+    pub steps: Vec<WorkflowJobStep>,
+}
+
+/// Wire payload of `cmd_github_run_jobs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowRunJobsReport {
+    pub available: bool,
+    pub cli_present: bool,
+    pub run_id: u64,
+    pub jobs: Vec<WorkflowJobInfo>,
+    pub error: Option<String>,
+}
+
+impl WorkflowRunJobsReport {
+    pub fn unavailable(run_id: u64, cli_present: bool, error: Option<String>) -> Self {
+        Self {
+            available: false,
+            cli_present,
+            run_id,
+            jobs: Vec::new(),
+            error,
+        }
+    }
+}
+
+/// Wire payload of `cmd_github_run_failed_log`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowRunFailedLogReport {
+    pub available: bool,
+    pub cli_present: bool,
+    pub run_id: u64,
+    pub job_id: Option<u64>,
+    pub log: String,
+    pub truncated: bool,
+    pub total_bytes: usize,
+    pub error: Option<String>,
+}
+
+impl WorkflowRunFailedLogReport {
+    pub fn unavailable(
+        run_id: u64,
+        job_id: Option<u64>,
+        cli_present: bool,
+        error: Option<String>,
+    ) -> Self {
+        Self {
+            available: false,
+            cli_present,
+            run_id,
+            job_id,
+            log: String::new(),
+            truncated: false,
+            total_bytes: 0,
+            error,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct GhRunJobsPayload {
+    #[serde(default)]
+    jobs: Vec<GhRunJob>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhRunJob {
+    #[serde(rename = "databaseId", default)]
+    database_id: u64,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    conclusion: String,
+    #[serde(default)]
+    url: String,
+    #[serde(rename = "startedAt", default)]
+    started_at: String,
+    #[serde(rename = "completedAt", default)]
+    completed_at: String,
+    #[serde(default)]
+    steps: Vec<GhRunJobStep>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhRunJobStep {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    conclusion: String,
+    #[serde(default)]
+    number: u64,
+}
+
+const BIDI_OVERRIDE_CHARS: &[char] = &[
+    '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}',
+    '\u{2069}',
+];
+
+/// Strips ANSI escape sequences (CSI, OSC, and 2-byte ESC sequences),
+/// bidirectional overrides, hidden format chars, and unsafe control chars
+/// while keeping `\n` and `\t` (normalizing `\r\n` to `\n`).
+pub fn strip_ansi_and_controls(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    // CSI sequence: parameter/intermediate bytes 0x20..=0x3F, final 0x40..=0x7E.
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    // OSC sequence terminated by BEL (\x07) or ST (ESC \).
+                    while let Some(next) = chars.next() {
+                        if next == '\x07' {
+                            break;
+                        }
+                        if next == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(next) if (' '..='~').contains(&next) => {
+                    chars.next();
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if c == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+                out.push('\n');
+            }
+            continue;
+        }
+        if c == '\n' || c == '\t' {
+            out.push(c);
+            continue;
+        }
+        if c.is_control() || BIDI_OVERRIDE_CHARS.contains(&c) || crate::alerts::text::is_hidden(c) {
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Strips control/bidi/ANSI sequences from single-line job and step names.
+fn sanitize_single_line(input: &str) -> String {
+    strip_ansi_and_controls(input)
+        .replace(['\n', '\t'], " ")
+        .trim()
+        .to_string()
+}
+
+/// Keeps the tail of a sanitized log within `max_bytes` on a valid UTF-8 char
+/// boundary, preferring to start on a newline boundary when one is nearby.
+pub fn cap_log_tail(sanitized: &str, max_bytes: usize) -> (String, bool) {
+    if sanitized.len() <= max_bytes {
+        return (sanitized.to_string(), false);
+    }
+    if max_bytes == 0 {
+        return (String::new(), true);
+    }
+    let mut start = sanitized.len().saturating_sub(max_bytes);
+    while start < sanitized.len() && !sanitized.is_char_boundary(start) {
+        start += 1;
+    }
+    if let Some(nl_offset) = sanitized[start..].find('\n') {
+        if nl_offset < 256 && start + nl_offset + 1 < sanitized.len() {
+            start += nl_offset + 1;
+        }
+    }
+    (sanitized[start..].to_string(), true)
+}
+
+/// Exact argv for fetching jobs and steps of a workflow run (`gh run view <run_id> --json jobs`).
+pub fn run_jobs_argv(remote: &GitHubRepoRef, run_id: u64) -> Result<Vec<String>, String> {
+    validate_run_id(run_id)?;
+    let mut args = vec![
+        "gh".to_string(),
+        "run".to_string(),
+        "view".to_string(),
+        run_id.to_string(),
+        "--json".to_string(),
+        "jobs".to_string(),
+    ];
+    args.extend(super::gh_repo_flags(remote));
+    Ok(args)
+}
+
+/// Exact argv for fetching failed logs of a workflow run (`gh run view <run_id> --log-failed`),
+/// optionally filtered to a single job via `--job <job_id>`.
+pub fn run_failed_log_argv(
+    remote: &GitHubRepoRef,
+    run_id: u64,
+    job_id: Option<u64>,
+) -> Result<Vec<String>, String> {
+    validate_run_id(run_id)?;
+    if let Some(jid) = job_id {
+        if jid == 0 {
+            return Err("Invalid workflow job id".into());
+        }
+    }
+    let mut args = vec![
+        "gh".to_string(),
+        "run".to_string(),
+        "view".to_string(),
+        run_id.to_string(),
+        "--log-failed".to_string(),
+    ];
+    if let Some(jid) = job_id {
+        args.push("--job".to_string());
+        args.push(jid.to_string());
+    }
+    args.extend(super::gh_repo_flags(remote));
+    Ok(args)
+}
+
+pub fn parse_run_jobs(stdout: &[u8]) -> Result<Vec<WorkflowJobInfo>, String> {
+    let payload: GhRunJobsPayload = serde_json::from_slice(stdout)
+        .map_err(|error| format!("could not parse gh run jobs output: {error}"))?;
+    Ok(payload
+        .jobs
+        .into_iter()
+        .map(|job| WorkflowJobInfo {
+            id: job.database_id,
+            name: sanitize_single_line(&job.name),
+            status: sanitize_single_line(&job.status),
+            conclusion: sanitize_single_line(&job.conclusion),
+            url: sanitize_single_line(&job.url),
+            started_at: sanitize_single_line(&job.started_at),
+            completed_at: sanitize_single_line(&job.completed_at),
+            steps: job
+                .steps
+                .into_iter()
+                .map(|step| WorkflowJobStep {
+                    name: sanitize_single_line(&step.name),
+                    status: sanitize_single_line(&step.status),
+                    conclusion: sanitize_single_line(&step.conclusion),
+                    number: step.number,
+                })
+                .collect(),
+        })
+        .collect())
+}
+
+/// Fetches jobs and steps for one Actions run on demand. Read-only.
+pub fn load_run_jobs_report(repo_path: &str, run_id: u64) -> WorkflowRunJobsReport {
+    if let Err(err) = validate_run_id(run_id) {
+        return WorkflowRunJobsReport::unavailable(run_id, false, Some(err));
+    }
+    let gh = probe_gh_cli();
+    let cli_present = gh_cli_reported_present(&gh);
+    let remote = match discover_github_remote(repo_path) {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            return WorkflowRunJobsReport::unavailable(
+                run_id,
+                cli_present,
+                Some("No GitHub remote configured".into()),
+            )
+        }
+        Err(e) => {
+            return WorkflowRunJobsReport::unavailable(run_id, cli_present, Some(e.into_message()))
+        }
+    };
+    if let Some(reason) = gh_unavailable_reason(&gh) {
+        return WorkflowRunJobsReport::unavailable(run_id, cli_present, Some(reason));
+    }
+    let args = match run_jobs_argv(&remote, run_id) {
+        Ok(a) => a,
+        Err(e) => return WorkflowRunJobsReport::unavailable(run_id, true, Some(e)),
+    };
+    let repo = match validate_repo(repo_path) {
+        Ok(r) => r,
+        Err(e) => return WorkflowRunJobsReport::unavailable(run_id, true, Some(e.into_message())),
+    };
+    let refs: Vec<&str> = args.iter().skip(1).map(String::as_str).collect();
+    let output = match capture_command("gh", &refs, Some(&repo), GH_CALL_TIMEOUT, &[]) {
+        Ok(out) => out,
+        Err(e) => return WorkflowRunJobsReport::unavailable(run_id, true, Some(e.into_message())),
+    };
+    if !output.success {
+        let err = crate::engine::process::byte_tail(&output.stderr, MAX_GH_ERROR_BYTES);
+        let msg = if err.is_empty() {
+            format!("gh exited {}", output.status_code)
+        } else {
+            err.trim().to_string()
+        };
+        return WorkflowRunJobsReport::unavailable(run_id, true, Some(msg));
+    }
+    match parse_run_jobs(&output.stdout) {
+        Ok(jobs) => WorkflowRunJobsReport {
+            available: true,
+            cli_present: true,
+            run_id,
+            jobs,
+            error: None,
+        },
+        Err(e) => WorkflowRunJobsReport::unavailable(run_id, true, Some(e)),
+    }
+}
+
+/// Fetches bounded, sanitized failed logs for one Actions run (and optional job)
+/// on demand. Read-only.
+pub fn load_run_failed_log_report(
+    repo_path: &str,
+    run_id: u64,
+    job_id: Option<u64>,
+) -> WorkflowRunFailedLogReport {
+    if let Err(err) = validate_run_id(run_id) {
+        return WorkflowRunFailedLogReport::unavailable(run_id, job_id, false, Some(err));
+    }
+    if let Some(0) = job_id {
+        return WorkflowRunFailedLogReport::unavailable(
+            run_id,
+            job_id,
+            false,
+            Some("Invalid workflow job id".into()),
+        );
+    }
+    let gh = probe_gh_cli();
+    let cli_present = gh_cli_reported_present(&gh);
+    let remote = match discover_github_remote(repo_path) {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            return WorkflowRunFailedLogReport::unavailable(
+                run_id,
+                job_id,
+                cli_present,
+                Some("No GitHub remote configured".into()),
+            )
+        }
+        Err(e) => {
+            return WorkflowRunFailedLogReport::unavailable(
+                run_id,
+                job_id,
+                cli_present,
+                Some(e.into_message()),
+            )
+        }
+    };
+    if let Some(reason) = gh_unavailable_reason(&gh) {
+        return WorkflowRunFailedLogReport::unavailable(run_id, job_id, cli_present, Some(reason));
+    }
+    let args = match run_failed_log_argv(&remote, run_id, job_id) {
+        Ok(a) => a,
+        Err(e) => return WorkflowRunFailedLogReport::unavailable(run_id, job_id, true, Some(e)),
+    };
+    let repo = match validate_repo(repo_path) {
+        Ok(r) => r,
+        Err(e) => {
+            return WorkflowRunFailedLogReport::unavailable(
+                run_id,
+                job_id,
+                true,
+                Some(e.into_message()),
+            )
+        }
+    };
+    let refs: Vec<&str> = args.iter().skip(1).map(String::as_str).collect();
+    let output = match capture_command("gh", &refs, Some(&repo), GH_CALL_TIMEOUT, &[]) {
+        Ok(out) => out,
+        Err(e) => {
+            return WorkflowRunFailedLogReport::unavailable(
+                run_id,
+                job_id,
+                true,
+                Some(e.into_message()),
+            )
+        }
+    };
+    if !output.success {
+        let err = crate::engine::process::byte_tail(&output.stderr, MAX_GH_ERROR_BYTES);
+        let msg = if err.is_empty() {
+            format!("gh exited {}", output.status_code)
+        } else {
+            err.trim().to_string()
+        };
+        return WorkflowRunFailedLogReport::unavailable(run_id, job_id, true, Some(msg));
+    }
+    let sanitized = strip_ansi_and_controls(&output.stdout_text());
+    let total_bytes = sanitized.len();
+    let (log, truncated) = cap_log_tail(&sanitized, FAILED_LOG_MAX_BYTES);
+    WorkflowRunFailedLogReport {
+        available: true,
+        cli_present: true,
+        run_id,
+        job_id,
+        log,
+        truncated,
+        total_bytes,
+        error: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -440,8 +870,109 @@ mod tests {
             trigger_workflow_argv(&r, "ci.yml", "main").unwrap(),
             rerun_run_argv(&r, 1).unwrap(),
             cancel_run_argv(&r, 1).unwrap(),
+            run_jobs_argv(&r, 1).unwrap(),
+            run_failed_log_argv(&r, 1, None).unwrap(),
+            run_failed_log_argv(&r, 1, Some(2)).unwrap(),
         ] {
             assert_eq!(argv.first().map(String::as_str), Some("gh"));
         }
+    }
+
+    #[test]
+    fn run_jobs_and_failed_log_argv_validate_and_pin_repo() {
+        let ghes = remote("acme.ghe.com");
+        assert_eq!(
+            run_jobs_argv(&ghes, 99).unwrap(),
+            vec![
+                "gh",
+                "run",
+                "view",
+                "99",
+                "--json",
+                "jobs",
+                "--repo",
+                "acme.ghe.com/acme/gitpulse"
+            ]
+        );
+        assert_eq!(
+            run_failed_log_argv(&remote("github.com"), 99, None).unwrap(),
+            vec![
+                "gh",
+                "run",
+                "view",
+                "99",
+                "--log-failed",
+                "--repo",
+                "acme/gitpulse"
+            ]
+        );
+        assert_eq!(
+            run_failed_log_argv(&remote("github.com"), 99, Some(555)).unwrap(),
+            vec![
+                "gh",
+                "run",
+                "view",
+                "99",
+                "--log-failed",
+                "--job",
+                "555",
+                "--repo",
+                "acme/gitpulse"
+            ]
+        );
+        assert!(run_jobs_argv(&ghes, 0).is_err());
+        assert!(run_failed_log_argv(&ghes, 0, None).is_err());
+        assert!(run_failed_log_argv(&ghes, 99, Some(0)).is_err());
+    }
+
+    #[test]
+    fn parse_run_jobs_extracts_jobs_and_failed_steps() {
+        let json = serde_json::json!({
+            "jobs": [
+                {
+                    "databaseId": 1001,
+                    "name": "rust-tests (ubuntu-latest)",
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "url": "https://github.com/acme/gitpulse/actions/runs/99/job/1001",
+                    "startedAt": "2026-12-11T00:00:00Z",
+                    "completedAt": "2026-12-11T00:01:42Z",
+                    "steps": [
+                        {"name": "Checkout", "status": "completed", "conclusion": "success", "number": 1},
+                        {"name": "Run cargo test --workspace", "status": "completed", "conclusion": "failure", "number": 2}
+                    ]
+                }
+            ]
+        });
+        let jobs = parse_run_jobs(json.to_string().as_bytes()).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].id, 1001);
+        assert_eq!(jobs[0].name, "rust-tests (ubuntu-latest)");
+        assert_eq!(jobs[0].conclusion, "failure");
+        assert_eq!(jobs[0].steps.len(), 2);
+        assert_eq!(jobs[0].steps[1].name, "Run cargo test --workspace");
+        assert_eq!(jobs[0].steps[1].conclusion, "failure");
+        assert!(parse_run_jobs(b"not json").is_err());
+    }
+
+    #[test]
+    fn strip_ansi_and_controls_removes_escapes_and_bidi_while_keeping_newlines() {
+        let raw = "\x1b[31merror\x1b[0m: test\u{202E} failed\x07\r\n\tleft: \"a\"\x1b]0;title\x07\nright: \"b\"";
+        assert_eq!(
+            strip_ansi_and_controls(raw),
+            "error: test failed\n\tleft: \"a\"\nright: \"b\""
+        );
+    }
+
+    #[test]
+    fn cap_log_tail_keeps_last_bytes_on_utf8_boundary() {
+        let body = format!(
+            "prefix\n{}é\nfinal error line",
+            "x".repeat(FAILED_LOG_MAX_BYTES)
+        );
+        let (tail, truncated) = cap_log_tail(&body, FAILED_LOG_MAX_BYTES);
+        assert!(truncated);
+        assert!(tail.len() <= FAILED_LOG_MAX_BYTES);
+        assert!(tail.ends_with("final error line"));
     }
 }

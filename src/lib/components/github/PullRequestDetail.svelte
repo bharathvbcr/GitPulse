@@ -14,7 +14,7 @@
   import { describeFailure } from "../../ui/copy/describeFailure";
   import Skeleton from "../Skeleton.svelte";
   import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
-  import { verdictLabel } from "../../stores/harnessStore";
+  import { verdictLabel, type Guarded } from "../../stores/harnessStore";
   import {
     checkoutPullRequestInPlace,
     confirmAndRunPrAction,
@@ -22,9 +22,27 @@
     openPullRequestWorktree,
     withVerdict,
   } from "../../github/prActions";
-  import type { PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff } from "../../github/types";
+  import type { PrMergeMethod, PrReviewVerdict, PullRequestCheck, PullRequestDetail, PullRequestDiff } from "../../github/types";
   import { shortHash } from "../../format";
   import UnifiedPatchView from "../UnifiedPatchView.svelte";
+  import RunFailureDetail from "./RunFailureDetail.svelte";
+  import {
+    checkStatusLabel,
+    isCheckFailed,
+    isCheckPassed,
+    isCheckPending,
+  } from "../../github/ciAgentPrompt";
+  import { openExternal } from "../../desktop/openExternal";
+  import {
+    ChevronDown,
+    ChevronRight,
+    CircleCheck,
+    CircleDot,
+    CircleX,
+    ExternalLink,
+    LoaderCircle,
+  } from "@lucide/svelte";
+  import { SvelteSet } from "svelte/reactivity";
   import {
     dispatchReviewCommentsToAgent,
     reviewCommentsStore,
@@ -171,13 +189,48 @@
       `Merged #${number}.`,
     );
   }
-  let activeTab = $state<"overview" | "files">("overview");
+  let activeTab = $state<"overview" | "files" | "checks">("overview");
   let diff = $state<PullRequestDiff | null>(null);
   let diffLoading = $state(false);
   let diffError = $state<string | null>(null);
   let diffGuard: AsyncGuard | null = null;
   let loadedDiffKey = "";
   let sendingComments = $state(false);
+  let expandedChecks = new SvelteSet<string>();
+  let rerunningRunId = $state<number | null>(null);
+
+  const checks = $derived(detail?.checks ?? []);
+  const failedChecksCount = $derived(checks.filter((c) => isCheckFailed(c)).length);
+
+  function checkRowKey(check: PullRequestCheck, index: number): string {
+    return `${index}:${check.workflow_name}:${check.name}:${check.details_url}`;
+  }
+
+  function toggleCheckRow(key: string) {
+    if (expandedChecks.has(key)) {
+      expandedChecks.delete(key);
+    } else {
+      expandedChecks.add(key);
+    }
+  }
+
+  async function rerunCheckRun(runId: number) {
+    if (rerunningRunId !== null) return;
+    rerunningRunId = runId;
+    actionError = null;
+    try {
+      const result = await invoke<Guarded<string>>("cmd_github_rerun_run", {
+        repoPath,
+        runId,
+      });
+      onChanged(withVerdict(result.output || `Re-running workflow run #${runId}.`, result.policy));
+      await load();
+    } catch (error) {
+      actionError = failure("re-run", "the workflow run", error);
+    } finally {
+      rerunningRunId = null;
+    }
+  }
 
   const reviewScopeKey = $derived(`pr:${repoPath}:${number}:${detail?.head_oid ?? ""}`);
   const prComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
@@ -235,7 +288,7 @@
     }
   }
 
-  function selectTab(tab: "overview" | "files") {
+  function selectTab(tab: "overview" | "files" | "checks") {
     activeTab = tab;
     if (tab === "files") void loadDiff();
   }
@@ -248,6 +301,7 @@
     diffLoading = false;
     diffError = null;
     loadedDiffKey = "";
+    expandedChecks.clear();
     return () => {
       diffGuard?.cancel();
     };
@@ -316,8 +370,143 @@
         {/if}
         <span>Files ({detail.changed_files})</span>
       </button>
+      <button
+        type="button"
+        role="tab"
+        class="gp-seg-btn px-2! text-micro flex items-center gap-1.5"
+        aria-selected={activeTab === "checks"}
+        data-active={activeTab === "checks" ? "true" : "false"}
+        data-testid="pr-checks-tab"
+        onclick={() => selectTab("checks")}
+      >
+        {#if macos && activeTab === "checks"}
+          <span
+            class="gp-liquid-selection gp-gpu"
+            aria-hidden="true"
+            in:receiveSelection={{ key: "pr-detail-view" }}
+            out:sendSelection={{ key: "pr-detail-view" }}
+          ></span>
+        {/if}
+        <span>Checks ({checks.length})</span>
+        {#if failedChecksCount > 0}
+          <span class="gp-chip" data-tone="danger" data-testid="pr-checks-failed-count">
+            {failedChecksCount} failed
+          </span>
+        {/if}
+      </button>
     </div>
-    {#if activeTab === "files"}
+    {#if activeTab === "checks"}
+      <div class="space-y-1.5" data-testid="pr-checks-panel">
+        {#if checks.length === 0}
+          <div class="text-textMuted italic py-1">No status checks reported for this pull request.</div>
+        {:else}
+          <div class="space-y-1.5">
+            {#each checks as check, idx (checkRowKey(check, idx))}
+              {@const key = checkRowKey(check, idx)}
+              {@const failed = isCheckFailed(check)}
+              {@const passed = isCheckPassed(check)}
+              {@const pending = isCheckPending(check)}
+              {@const canExpand = check.run_id !== null}
+              {@const isExpanded = expandedChecks.has(key)}
+              <div class="px-3 py-2 rounded-xl border border-edge space-y-2 {isExpanded ? 'bg-surface' : 'bg-surface/70'}" data-testid="pr-check-row">
+                <div class="flex items-center justify-between gap-2">
+                  {#if canExpand}
+                    <button
+                      type="button"
+                      class="flex items-center gap-2 min-w-0 flex-1 text-left cursor-pointer hover:text-accent transition-colors"
+                      aria-expanded={isExpanded}
+                      onclick={() => toggleCheckRow(key)}
+                    >
+                      {#if failed}
+                        <CircleX size={14} class="text-danger shrink-0" />
+                      {:else if passed}
+                        <CircleCheck size={14} class="text-ok shrink-0" />
+                      {:else if pending}
+                        <LoaderCircle size={14} class="text-warn animate-spin shrink-0" />
+                      {:else}
+                        <CircleDot size={14} class="text-textMuted shrink-0" />
+                      {/if}
+                      <span class="truncate text-textPrimary font-medium">
+                        {#if check.workflow_name && check.workflow_name !== check.name}
+                          <span class="text-textMuted font-normal">{check.workflow_name} / </span>
+                        {/if}
+                        {check.name}
+                      </span>
+                    </button>
+                  {:else}
+                    <div class="flex items-center gap-2 min-w-0 flex-1">
+                      {#if failed}
+                        <CircleX size={14} class="text-danger shrink-0" />
+                      {:else if passed}
+                        <CircleCheck size={14} class="text-ok shrink-0" />
+                      {:else if pending}
+                        <LoaderCircle size={14} class="text-warn animate-spin shrink-0" />
+                      {:else}
+                        <CircleDot size={14} class="text-textMuted shrink-0" />
+                      {/if}
+                      <span class="truncate text-textPrimary font-medium">
+                        {#if check.workflow_name && check.workflow_name !== check.name}
+                          <span class="text-textMuted font-normal">{check.workflow_name} / </span>
+                        {/if}
+                        {check.name}
+                      </span>
+                    </div>
+                  {/if}
+                  <div class="flex items-center gap-2 shrink-0">
+                    <span class="text-micro font-mono {failed ? 'text-danger' : passed ? 'text-ok' : pending ? 'text-warn' : 'text-textMuted'}">
+                      {checkStatusLabel(check)}
+                    </span>
+                    {#if canExpand}
+                      <button
+                        type="button"
+                        class="gp-icon-btn"
+                        aria-expanded={isExpanded}
+                        aria-label="{isExpanded ? 'Collapse' : 'Expand'} check {check.name}"
+                        onclick={() => toggleCheckRow(key)}
+                      >
+                        {#if isExpanded}
+                          <ChevronDown size={14} />
+                        {:else}
+                          <ChevronRight size={14} />
+                        {/if}
+                      </button>
+                    {:else if check.details_url}
+                      <button
+                        type="button"
+                        class="gp-icon-btn"
+                        title="Open check details"
+                        aria-label="Open check {check.name} on GitHub"
+                        onclick={() => void openExternal(check.details_url)}
+                      >
+                        <ExternalLink size={13} />
+                      </button>
+                    {/if}
+                  </div>
+                </div>
+                {#if isExpanded && check.run_id !== null}
+                  <RunFailureDetail
+                    {repoPath}
+                    runId={check.run_id}
+                    workflowName={check.workflow_name}
+                    checkName={check.name}
+                    branch={detail.head_ref}
+                    headSha={detail.head_oid}
+                    url={check.details_url}
+                    prNumber={detail.number}
+                    prTitle={detail.title}
+                    expectFailure={failed}
+                    agentButtonLabel="Send to agent"
+                    canRerun={failed || passed}
+                    rerunning={rerunningRunId === check.run_id}
+                    onRerun={() => void rerunCheckRun(check.run_id!)}
+                  />
+                {/if}
+              </div>
+            {/each}
+          </div>
+        {/if}
+      </div>
+    {:else if activeTab === "files"}
       {#if diffLoading && !diff}
         <Skeleton variant="text" count={4} />
       {:else if diffError}

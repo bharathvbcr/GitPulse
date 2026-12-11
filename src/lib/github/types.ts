@@ -99,6 +99,47 @@ export interface WorkflowsReport {
   error: string | null;
 }
 
+/** One step inside a GitHub Actions job (`gh run view <id> --json jobs`). */
+export interface WorkflowJobStep {
+  name: string;
+  status: string;
+  conclusion: string;
+  number: number;
+}
+
+/** One job inside a GitHub Actions workflow run (`gh run view <id> --json jobs`). */
+export interface WorkflowJobInfo {
+  id: number;
+  name: string;
+  status: string;
+  conclusion: string;
+  url: string;
+  started_at: string;
+  completed_at: string;
+  steps: WorkflowJobStep[];
+}
+
+/** Wire shape of `cmd_github_run_jobs`. */
+export interface WorkflowRunJobsReport {
+  available: boolean;
+  cli_present: boolean;
+  run_id: number;
+  jobs: WorkflowJobInfo[];
+  error: string | null;
+}
+
+/** Wire shape of `cmd_github_run_failed_log`. */
+export interface WorkflowRunFailedLogReport {
+  available: boolean;
+  cli_present: boolean;
+  run_id: number;
+  job_id: number | null;
+  log: string;
+  truncated: boolean;
+  total_bytes: number;
+  error: string | null;
+}
+
 /** One executed (or skipped) step of a local CI run. */
 export interface CiStepResult {
   name: string;
@@ -204,6 +245,16 @@ export interface PullRequestInfo {
   head_owner?: string;
 }
 
+/** One individual check entry preserved from a pull request's `statusCheckRollup`. */
+export interface PullRequestCheck {
+  name: string;
+  status: string;
+  conclusion: string;
+  workflow_name: string;
+  details_url: string;
+  run_id: number | null;
+}
+
 /** Mirrors `PullRequestDetail` in src-tauri/src/github/mod.rs (`gh pr view`). */
 export interface PullRequestDetail {
   number: number;
@@ -225,6 +276,7 @@ export interface PullRequestDetail {
   merge_state: string;
   review_decision: string;
   ci_status: string;
+  checks: PullRequestCheck[];
 }
 
 /** Mirrors `PullRequestDiff` in src-tauri/src/github/mod.rs (`gh pr diff`). */
