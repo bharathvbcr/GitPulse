@@ -99,7 +99,12 @@ export async function confirmAndRunPrAction(
   const confirmation = describePrAction(action, slug, context);
   const confirmed = await askConfirm(confirmation);
   if (!confirmed) return null;
-  const label = action.kind === "create" ? `pr create ${action.base}` : `pr ${action.kind} #${action.number}`;
+  const label =
+    action.kind === "create"
+      ? `pr create ${action.base}`
+      : action.kind === "bulk_plan"
+        ? `pr bulk_plan (${action.plan.items.length} items)`
+        : `pr ${action.kind} #${action.number}`;
   try {
     const result = await invoke<Guarded<string>>("cmd_github_pr_action", { repoPath, action });
     harnessStore.recordVerdict(result.policy, repoPath);
@@ -193,6 +198,39 @@ export function describePrAction(
         message: lines.join("\n\n"),
         confirmLabel: "Merge",
         destructive: true,
+      };
+    }
+    case "close": {
+      const pr = context.pr;
+      const lines = [
+        `Close #${action.number}${pr ? ` ${pr.title}` : ""}?`,
+        `Pinned to head commit ${shortHash(action.head_oid)}.`,
+      ];
+      if (action.delete_branch) {
+        lines.push(`The branch${pr ? ` ${pr.head_ref}` : ""} will also be deleted.`);
+      }
+      lines.push(published);
+      return {
+        title: "Close Pull Request",
+        message: lines.join("\n\n"),
+        confirmLabel: "Close Pull Request",
+        destructive: true,
+      };
+    }
+    case "bulk_plan": {
+      const count = action.plan.items.length;
+      return {
+        title: action.dry_run ? "Preview Bulk PR Plan" : "Execute Bulk PR Plan",
+        message: [
+          action.dry_run
+            ? `Compute a local dry-run bulk plan for ${count} pull request(s) in ${action.plan.repo}?`
+            : `Execute the signed bulk plan for ${count} pull request(s) in ${action.plan.repo}?`,
+          action.dry_run
+            ? "No remote mutations will be performed."
+            : `${published} Each PR is pinned to its reviewed head commit.`,
+        ].join("\n\n"),
+        confirmLabel: action.dry_run ? "Preview Plan" : "Execute Plan",
+        destructive: !action.dry_run,
       };
     }
   }

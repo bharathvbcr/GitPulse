@@ -6,6 +6,7 @@ use crate::engine::process::{
 use crate::ipc_error::CommandError;
 pub mod actions;
 pub mod avatars;
+pub mod batch_queue;
 pub mod ci_watch_playbook;
 pub mod forge;
 pub mod outcome;
@@ -3040,6 +3041,26 @@ pub enum PrAction {
         delete_branch: bool,
         head_oid: String,
     },
+    /// Closes a pull request pinned to `head_oid`.
+    Close {
+        number: u64,
+        head_oid: String,
+        #[serde(default)]
+        comment: Option<String>,
+        #[serde(default)]
+        delete_branch: bool,
+    },
+    /// Executes or dry-runs a mixed merge/close bulk PR plan backed by the
+    /// resumable SQLite batch queue and a signed single-use approval ticket.
+    BulkPlan {
+        plan: crate::grants::approval_ticket::BulkPlan,
+        #[serde(default)]
+        dry_run: bool,
+        #[serde(default)]
+        approval_ticket: Option<crate::grants::approval_ticket::ApprovalTicket>,
+        #[serde(default)]
+        job_id: Option<String>,
+    },
 }
 
 /// The exact argv a [`PrAction`] runs, program name included — the single
@@ -3143,9 +3164,60 @@ pub fn pr_action_argv(
                 args.push("--delete-branch".into());
             }
         }
+        PrAction::Close {
+            number,
+            head_oid,
+            comment,
+            delete_branch,
+        } => {
+            if *number == 0 {
+                return Err("Invalid pull request number".into());
+            }
+            if !matches!(head_oid.len(), 40 | 64)
+                || !head_oid.chars().all(|c| c.is_ascii_hexdigit())
+            {
+                return Err("Close needs the head commit the pull request was reviewed at".into());
+            }
+            args.extend(["close".to_string(), number.to_string()]);
+            if let Some(body) = comment.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                validate_gh_body("Close comment", body)?;
+                args.extend(["--comment".to_string(), body.to_string()]);
+            }
+            if *delete_branch {
+                args.push("--delete-branch".into());
+            }
+        }
+        PrAction::BulkPlan { .. } => {
+            return Err(
+                "BulkPlan executes via the resumable batch queue rather than a single gh pr argv"
+                    .into(),
+            );
+        }
     }
     args.extend(gh_repo_flags(remote));
     Ok(args)
+}
+
+/// Builds the exact `gh pr ...` argv for a single [`BulkPlanItem`].
+pub fn bulk_item_argv(
+    remote: &GitHubRepoRef,
+    item: &crate::grants::approval_ticket::BulkPlanItem,
+) -> Result<Vec<String>, CommandError> {
+    let action = match item.action {
+        crate::grants::approval_ticket::BulkPlanAction::Merge => PrAction::Merge {
+            number: item.number,
+            method: item.method.unwrap_or(PrMergeMethod::Merge),
+            delete_branch: item.delete_branch,
+            head_oid: item.head_oid.clone(),
+        },
+        crate::grants::approval_ticket::BulkPlanAction::Close => PrAction::Close {
+            number: item.number,
+            head_oid: item.head_oid.clone(),
+            comment: item.comment.clone(),
+            delete_branch: item.delete_branch,
+        },
+    };
+    pr_action_argv(remote, &action, None)
 }
 
 /// Runs an argv [`pr_action_argv`] built — the same value the gate judged,

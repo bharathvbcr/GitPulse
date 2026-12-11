@@ -36,7 +36,13 @@
 //! that limitation and the ledger's location without offering an unsafe second
 //! write path.
 
+pub mod approval_ticket;
 pub mod capability;
+pub use approval_ticket::{
+    compute_plan_digest, issue_approval_ticket, load_or_create_host_public_key,
+    verify_and_consume_ticket_for_command, verify_approval_ticket, ApprovalTicket, BulkPlan,
+    BulkPlanAction, BulkPlanItem, HumanConfirmation,
+};
 pub use capability::{
     check_grant_match, create_grant, list_active_grants, revoke_grant, CapabilityGrant,
     CapabilityGrantMatch, CreateGrantRequest,
