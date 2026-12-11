@@ -72,7 +72,15 @@ describe("LivePulseDashboard", () => {
     expect(source).toContain("filePath={s.path}");
   });
 
-  it("does not constrain the Active Changes list to a fixed small height window", () => {
+  it("windows Active changes through VirtualList with unique keys and bounded height", () => {
+    expect(source).toContain('import VirtualList from "../VirtualList.svelte"');
+    expect(source).toContain("items={statuses}");
+    expect(source).toContain("rowHeight={CHANGE_ROW_HEIGHT}");
+    expect(source).toContain("key={(_, i) => statusKeys[i]}");
+    expect(source).toContain("scrollCue");
+    expect(source).toContain("uniqueRowKeys(statuses.map((s) => s.path))");
+    expect(source).toContain("Math.min(count, MAX_LIST_ROWS) * CHANGE_ROW_HEIGHT");
+    expect(source).toContain("listHeight(statuses.length)");
     expect(source).not.toContain("max-h-64");
   });
 

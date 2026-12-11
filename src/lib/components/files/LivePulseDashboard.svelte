@@ -32,10 +32,12 @@
     statusBadgeLabel,
     statusLiveKey,
     summarizeStatuses,
+    uniqueRowKeys,
   } from "../../files/fileStatus";
   import { formatPathParts } from "../../files/formatPath";
   import LanguageLogo from "../LanguageLogo.svelte";
   import Skeleton from "../Skeleton.svelte";
+  import VirtualList from "../VirtualList.svelte";
 
   let {
     selectedFile = null,
@@ -105,6 +107,16 @@
     void maviStore.open(key);
   }
 
+  // An agent can touch hundreds or thousands of files in one pass. Active
+  // changes renders through VirtualList over fixed-height rows inside a box
+  // that grows up to MAX_LIST_ROWS rows and then scrolls, so the DOM stays
+  // bounded however many files changed. CHANGE_ROW_HEIGHT includes the 6px
+  // bottom gap (pb-1.5) between cards; windowing positions rows by this
+  // number, so a row must not wrap or grow past it.
+  const CHANGE_ROW_HEIGHT = 56;
+  const MAX_LIST_ROWS = 8;
+  const listHeight = (count: number) => Math.min(count, MAX_LIST_ROWS) * CHANGE_ROW_HEIGHT;
+
   let rawStatuses = $derived($repoStore.statuses);
   // Files an agent is editing right now lead the list.
   let statuses = $derived(
@@ -112,6 +124,9 @@
       ? [...rawStatuses].sort((a, b) => Number(!!agentByPath.get(b.path)?.working) - Number(!!agentByPath.get(a.path)?.working))
       : rawStatuses,
   );
+  // Row identity for VirtualList's keyed each, unique even if a status source
+  // ever reports one path twice (see uniqueRowKeys).
+  let statusKeys = $derived(uniqueRowKeys(statuses.map((s) => s.path)));
   let dash = $derived(summarizeStatuses(statuses));
 
   let stagedFiles = $derived(statuses.filter((s) => classifyFileChange(s) === "staged"));
@@ -391,83 +406,95 @@
           <span class="text-micro text-textMuted">No pending or uncommitted modifications</span>
         </div>
       {:else}
-        <div class="space-y-1.5 pr-0.5">
-          {#each statuses as s}
-            {@const isSelected = selectedFile === s.path}
-            {@const kind = classifyFileChange(s)}
-            <div
-              class="p-2 rounded-xl border transition-colors flex items-center justify-between gap-2 {isSelected
-                ? 'border-accent bg-accent/10 shadow-xs'
-                : 'border-edgeSoft bg-surface/50 hover:border-border'}"
-            >
-              <button
-                type="button"
-                onclick={() => onSelectFile?.(s.path)}
-                class="flex-1 min-w-0 text-left cursor-pointer"
-              >
-                <div class="flex items-center gap-1.5 min-w-0">
-                  <LanguageLogo filePath={s.path} size={12} class="shrink-0" />
-                  <span class="px-1 py-0.2 text-micro font-semibold rounded {statusBadgeClass(kind)}">{statusBadgeLabel(kind)}</span>
-                  <span class="min-w-0 text-xs font-medium text-textPrimary truncate">{formatPathParts(s.path).name}</span>
-                  {#if agentByPath.get(s.path)}
-                    {@const agent = agentByPath.get(s.path)!}
-                    <span
-                      class="gp-chip shrink-0"
-                      data-kind="label"
-                      data-tone={agent.working ? "accent" : "neutral"}
-                      title="Edited by the Mavi thread “{agent.title}”"
+        <div style="height: {listHeight(statuses.length)}px">
+          <VirtualList
+            items={statuses}
+            rowHeight={CHANGE_ROW_HEIGHT}
+            key={(_, i) => statusKeys[i]}
+            scrollCue
+            class="h-full"
+          >
+            {#snippet row(s)}
+              {#if s}
+                {@const isSelected = selectedFile === s.path}
+                {@const kind = classifyFileChange(s)}
+                <div class="pb-1.5 pr-0.5" style="height: {CHANGE_ROW_HEIGHT}px">
+                  <div
+                    class="h-full px-2 py-1.5 rounded-xl border transition-colors flex items-center justify-between gap-2 overflow-hidden {isSelected
+                      ? 'border-accent bg-accent/10 shadow-xs'
+                      : 'border-edgeSoft bg-surface/50 hover:border-border'}"
+                  >
+                    <button
+                      type="button"
+                      onclick={() => onSelectFile?.(s.path)}
+                      class="flex-1 min-w-0 text-left cursor-pointer"
                     >
-                      <MessagesSquare size={9} aria-hidden="true" />{agent.working ? "Agent editing" : "Agent"}
-                    </span>
-                  {/if}
-                </div>
-                <div class="text-micro text-textMuted font-mono truncate max-w-[180px] pl-4">
-                  {s.path}
-                </div>
-              </button>
+                      <div class="flex items-center gap-1.5 min-w-0">
+                        <LanguageLogo filePath={s.path} size={12} class="shrink-0" />
+                        <span class="px-1 py-0.2 text-micro font-semibold rounded shrink-0 {statusBadgeClass(kind)}">{statusBadgeLabel(kind)}</span>
+                        <span class="min-w-0 text-xs font-medium text-textPrimary truncate">{formatPathParts(s.path).name}</span>
+                        {#if agentByPath.get(s.path)}
+                          {@const agent = agentByPath.get(s.path)!}
+                          <span
+                            class="gp-chip shrink-0"
+                            data-kind="label"
+                            data-tone={agent.working ? "accent" : "neutral"}
+                            title="Edited by the Mavi thread “{agent.title}”"
+                          >
+                            <MessagesSquare size={9} aria-hidden="true" />{agent.working ? "Agent editing" : "Agent"}
+                          </span>
+                        {/if}
+                      </div>
+                      <div class="text-micro text-textMuted font-mono truncate pl-4">
+                        {s.path}
+                      </div>
+                    </button>
 
-              <div class="flex items-center gap-1 shrink-0">
-                {#if s.additions > 0 || s.deletions > 0}
-                  <span class="text-micro font-mono text-ok">+{s.additions}</span>
-                  <span class="text-micro font-mono text-danger">-{s.deletions}</span>
-                {/if}
+                    <div class="flex items-center gap-1 shrink-0">
+                      {#if s.additions > 0 || s.deletions > 0}
+                        <span class="text-micro font-mono text-ok">+{s.additions}</span>
+                        <span class="text-micro font-mono text-danger">-{s.deletions}</span>
+                      {/if}
 
-                {#if s.is_staged}
-                  <button
-                    type="button"
-                    onclick={() => unstageFile(s.path)}
-                    title="Unstage"
-                    aria-label="Unstage"
-                    class="gp-icon-btn hover:text-warn"
-                    data-size="sm"
-                  >
-                    <Undo2 size={12} />
-                  </button>
-                {:else}
-                  <button
-                    type="button"
-                    onclick={() => stageFile(s.path)}
-                    title="Stage"
-                    aria-label="Stage"
-                    class="gp-icon-btn hover:text-ok"
-                    data-size="sm"
-                  >
-                    <Check size={12} />
-                  </button>
-                  <button
-                    type="button"
-                    onclick={() => discardFile(s.path)}
-                    title="Discard changes"
-                    aria-label="Discard changes"
-                    class="gp-icon-btn hover:text-danger"
-                    data-size="sm"
-                  >
-                    <Undo2 size={12} />
-                  </button>
-                {/if}
-              </div>
-            </div>
-          {/each}
+                      {#if s.is_staged}
+                        <button
+                          type="button"
+                          onclick={() => unstageFile(s.path)}
+                          title="Unstage"
+                          aria-label="Unstage"
+                          class="gp-icon-btn hover:text-warn"
+                          data-size="sm"
+                        >
+                          <Undo2 size={12} />
+                        </button>
+                      {:else}
+                        <button
+                          type="button"
+                          onclick={() => stageFile(s.path)}
+                          title="Stage"
+                          aria-label="Stage"
+                          class="gp-icon-btn hover:text-ok"
+                          data-size="sm"
+                        >
+                          <Check size={12} />
+                        </button>
+                        <button
+                          type="button"
+                          onclick={() => discardFile(s.path)}
+                          title="Discard changes"
+                          aria-label="Discard changes"
+                          class="gp-icon-btn hover:text-danger"
+                          data-size="sm"
+                        >
+                          <Undo2 size={12} />
+                        </button>
+                      {/if}
+                    </div>
+                  </div>
+                </div>
+              {/if}
+            {/snippet}
+          </VirtualList>
         </div>
       {/if}
     </div>
