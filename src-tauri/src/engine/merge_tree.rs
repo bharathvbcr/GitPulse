@@ -100,6 +100,35 @@ pub(crate) fn fallback_note() -> String {
 /// commit, and may reject it before the target ref moves.
 pub(crate) type CandidateVerifier<'a> = dyn FnMut(&Path, &str) -> Result<(), String> + 'a;
 
+/// In-process DevMap breaking-change check for a landing candidate (`base_oid..candidate_oid`).
+///
+/// Fails closed when breaking changes or degraded analysis states are detected,
+/// unless `approved` is `true` (explicit human approval for this landing).
+/// When `require_check` is `false` and the repository has no committed DevMap
+/// store, returns `Ok(())` so repositories without DevMap are unaffected.
+pub(crate) fn run_devmap_breaking_verifier(
+    repo: &Path,
+    base_oid: &str,
+    candidate_oid: &str,
+    approved: bool,
+    require_check: bool,
+    cancel: Option<&devmap_query::Cancel>,
+) -> Result<(), String> {
+    if approved {
+        return Ok(());
+    }
+    let repo_str = repo.to_string_lossy();
+    if !require_check && !crate::codeintel::has_committed_devmap_store(&repo_str) {
+        return Ok(());
+    }
+    let report =
+        crate::codeintel::diff_check_range(&repo_str, base_oid, Some(candidate_oid), cancel);
+    if report.has_breaking_or_degraded() {
+        return Err(report.summary_reason());
+    }
+    Ok(())
+}
+
 /// Why a checkout that has the target branch checked out cannot be moved with
 /// it. Typed, so the wave can hold the task instead of halting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

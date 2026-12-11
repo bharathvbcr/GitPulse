@@ -88,6 +88,11 @@ pub struct PrWorktreeOpened {
     /// opened: this is what the person is told so a stale `pr/N` is never
     /// mistaken for the pull request's current head.
     pub update_error: Option<String>,
+    /// Range-based DevMap breaking-change check for this pull request against
+    /// the repository's base (`HEAD..head_oid`). `None` when the repository has
+    /// no committed DevMap store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_check: Option<crate::codeintel::CodeintelDiffCheckReport>,
 }
 
 /// `gh pr view` fields this opener reads. The list is the wire contract.
@@ -382,8 +387,10 @@ fn create_worktree(
     // A refused cleanup must not spawn git and must not fail the open.
     let _ = rollback_staging(attempt, gate);
     let head_oid = head_oid(&repo, &repo_key, &branch_ref, gate)?;
+    let diff_check = compute_pr_diff_check(&repo_key, &head_oid);
     let mut opened = opened_from(target, branch, false, head_oid, view, Some(created));
     opened.update_error = update_error;
+    opened.diff_check = diff_check;
     Ok(opened)
 }
 
@@ -497,8 +504,10 @@ fn reuse_worktree(
     // already existed, so it is not removed.
     let update_error = update_in_worktree(Path::new(&path), repo_key, remote_name, number, gate)?;
     let head_oid = head_oid(repo, repo_key, &format!("refs/heads/{branch}"), gate)?;
+    let diff_check = compute_pr_diff_check(repo_key, &head_oid);
     let mut opened = opened_from(path, branch.to_string(), true, head_oid, &view, None);
     opened.update_error = update_error;
+    opened.diff_check = diff_check;
     Ok(opened)
 }
 
@@ -648,7 +657,26 @@ fn opened_from(
             .unwrap_or_default(),
         created,
         update_error: None,
+        diff_check: None,
     }
+}
+
+/// Runs the in-process range-based DevMap breaking-change check for a pull
+/// request worktree (`HEAD..head_oid`) when the repository has a committed
+/// DevMap store. Returns `None` when no DevMap store is present.
+pub(crate) fn compute_pr_diff_check(
+    repo_key: &str,
+    head_oid: &str,
+) -> Option<crate::codeintel::CodeintelDiffCheckReport> {
+    if !crate::codeintel::has_committed_devmap_store(repo_key) {
+        return None;
+    }
+    Some(crate::devmap::diff_check_pr_range(
+        repo_key,
+        "HEAD",
+        Some(head_oid),
+        None,
+    ))
 }
 
 fn head_oid(

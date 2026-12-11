@@ -197,10 +197,27 @@ pub(crate) const RULE_UNREVIEWED: &str = "review.unreviewed";
 pub(crate) const RULE_STALE: &str = "review.stale";
 pub(crate) const RULE_REFUSED: &str = "review.refused";
 pub(crate) const RULE_UNAVAILABLE: &str = "review.unavailable";
+pub(crate) const RULE_BREAKING_CHANGES: &str = "review.breaking_changes";
+
+/// Runs the in-process DevMap range check for `HEAD..tip` when the repository
+/// has a committed DevMap store. Returns `Some(reason)` when breaking changes
+/// or degraded states are detected and require explicit human approval.
+fn breaking_change_reason_for_attempt(repo_path: &str, tip: &str) -> Option<String> {
+    if !crate::codeintel::has_committed_devmap_store(repo_path) {
+        return None;
+    }
+    let report = crate::codeintel::diff_check_range(repo_path, "HEAD", Some(tip), None);
+    if report.has_breaking_or_degraded() {
+        Some(report.summary_reason())
+    } else {
+        None
+    }
+}
 
 /// The review gate: `Ok` when the command lands no agent attempt, the gate is
-/// off for this repository, or every attempt landed has a decision that
-/// permits landing exactly its current tip.
+/// off for this repository (and no attempt introduces breaking changes), or
+/// every attempt landed has a decision that permits landing exactly its
+/// current tip.
 ///
 /// A refusal is GitPulse's own (`checked: false` — the harness is not asked),
 /// returned as a verdict so [`super::guard_command`] records it in the ledger
@@ -214,14 +231,16 @@ pub(crate) fn gate(repo_path: &str, argv: &[&str]) -> Result<(), Box<super::Poli
     let refuse = |rule: &str, reason: String| refusal(rule, &target, reason);
     let enabled = common_dir(repo)
         .and_then(|dir| crate::tool_config::review_gate_enabled(&dir).map_err(CommandError::from));
-    if matches!(enabled, Ok(false)) {
+    let gate_off = matches!(enabled, Ok(false));
+    let has_devmap = crate::codeintel::has_committed_devmap_store(repo_path);
+    if gate_off && !has_devmap {
         return Ok(());
     }
     let landed = match attempts_landed(repo, &revisions) {
         Ok(landed) => landed,
         // A revision that cannot be resolved lands nothing Git will accept;
         // whether it is an attempt is only the gate's business when it is on.
-        Err(_) if enabled.is_err() => return Ok(()),
+        Err(_) if enabled.is_err() || gate_off => return Ok(()),
         Err(error) => {
             return Err(refuse(
                 RULE_UNAVAILABLE,
@@ -243,17 +262,42 @@ pub(crate) fn gate(repo_path: &str, argv: &[&str]) -> Result<(), Box<super::Poli
     }
     let state = crate::workbench::review::store();
     for attempt in landed {
+        let breaking_reason = breaking_change_reason_for_attempt(repo_path, &attempt.tip);
+        if gate_off && breaking_reason.is_none() {
+            continue;
+        }
         let short = &attempt.tip[..attempt.tip.len().min(12)];
         let run = crate::workbench::review::attempt_run(&state, &attempt.branch).map_err(|e| {
-            refuse(
-                RULE_UNAVAILABLE,
-                format!(
-                    "could not read the task run for {}: {}",
-                    attempt.branch, e.message
-                ),
-            )
+            if let Some(ref reason) = breaking_reason {
+                refuse(
+                    RULE_BREAKING_CHANGES,
+                    format!(
+                        "{}@{short} has breaking changes ({reason}) and no review approval could \
+                         be verified ({}). Record an explicit approval before landing.",
+                        attempt.branch, e.message
+                    ),
+                )
+            } else {
+                refuse(
+                    RULE_UNAVAILABLE,
+                    format!(
+                        "could not read the task run for {}: {}",
+                        attempt.branch, e.message
+                    ),
+                )
+            }
         })?;
         let Some(run) = run else {
+            if let Some(reason) = breaking_reason {
+                return Err(refuse(
+                    RULE_BREAKING_CHANGES,
+                    format!(
+                        "{}@{short} has breaking changes ({reason}) and no task run review decision \
+                         is recorded for this commit tip. Record an explicit approval before landing.",
+                        attempt.branch
+                    ),
+                ));
+            }
             return Err(refuse(
                 RULE_UNREVIEWED,
                 format!(
@@ -265,7 +309,11 @@ pub(crate) fn gate(repo_path: &str, argv: &[&str]) -> Result<(), Box<super::Poli
         };
         if !crate::workbench::review::ended(&run) {
             return Err(refuse(
-                RULE_UNREVIEWED,
+                if breaking_reason.is_some() {
+                    RULE_BREAKING_CHANGES
+                } else {
+                    RULE_UNREVIEWED
+                },
                 format!(
                     "the attempt on {} is still {}; its commits can be reviewed once it has ended.",
                     attempt.branch,
@@ -290,6 +338,16 @@ pub(crate) fn gate(repo_path: &str, argv: &[&str]) -> Result<(), Box<super::Poli
         match review {
             ReviewStatus::Approved { .. } | ReviewStatus::Overridden { .. } => {}
             ReviewStatus::Unreviewed => {
+                if let Some(reason) = breaking_reason {
+                    return Err(refuse(
+                        RULE_BREAKING_CHANGES,
+                        format!(
+                            "{}@{short} introduces breaking changes ({reason}). Record an explicit \
+                             review decision approving this commit tip before landing.",
+                            attempt.branch
+                        ),
+                    ));
+                }
                 return Err(refuse(
                     RULE_UNREVIEWED,
                     format!(
@@ -297,9 +355,20 @@ pub(crate) fn gate(repo_path: &str, argv: &[&str]) -> Result<(), Box<super::Poli
                          (approve, request changes or deny), or record a merge without review there, saying why.",
                         attempt.branch
                     ),
-                ))
+                ));
             }
             ReviewStatus::Stale { reviewed_head } => {
+                if let Some(reason) = breaking_reason {
+                    return Err(refuse(
+                        RULE_BREAKING_CHANGES,
+                        format!(
+                            "{}@{short} introduces breaking changes ({reason}) and was only approved at {}. \
+                             Record a new review decision for {short} before landing.",
+                            attempt.branch,
+                            &reviewed_head[..reviewed_head.len().min(12)]
+                        ),
+                    ));
+                }
                 return Err(refuse(
                     RULE_STALE,
                     format!(
@@ -307,18 +376,34 @@ pub(crate) fn gate(repo_path: &str, argv: &[&str]) -> Result<(), Box<super::Poli
                         attempt.branch,
                         &reviewed_head[..reviewed_head.len().min(12)]
                     ),
-                ))
+                ));
             }
             ReviewStatus::ChangesRequested { note } => {
                 return Err(refuse(
-                    RULE_REFUSED,
-                    format!("changes were requested on {}@{short}.{}", attempt.branch, with_note(note)),
+                    if breaking_reason.is_some() {
+                        RULE_BREAKING_CHANGES
+                    } else {
+                        RULE_REFUSED
+                    },
+                    format!(
+                        "changes were requested on {}@{short}.{}",
+                        attempt.branch,
+                        with_note(note)
+                    ),
                 ))
             }
             ReviewStatus::Denied { note } => {
                 return Err(refuse(
-                    RULE_REFUSED,
-                    format!("{}@{short} was denied in review.{}", attempt.branch, with_note(note)),
+                    if breaking_reason.is_some() {
+                        RULE_BREAKING_CHANGES
+                    } else {
+                        RULE_REFUSED
+                    },
+                    format!(
+                        "{}@{short} was denied in review.{}",
+                        attempt.branch,
+                        with_note(note)
+                    ),
                 ))
             }
         }
@@ -472,5 +557,64 @@ mod tests {
         assert_eq!(payload["files_changed"], 1);
         assert_eq!(payload["head_oid"], tip.as_str());
         assert_eq!(payload["diff_digest"].as_str().unwrap().len(), 64);
+    }
+
+    #[test]
+    fn breaking_change_gate_refuses_unapproved_attempt_even_when_gate_off() {
+        let dir = crate::test_support::git_repo();
+        let repo = dir.path();
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let api_src = "pub fn stable_api(x: i32) -> i32 { x + 1 }\n";
+        let caller_src = "pub fn use_api() -> i32 { stable_api(1) }\n";
+        std::fs::write(repo.join("src/api.rs"), api_src).unwrap();
+        std::fs::write(repo.join("src/caller.rs"), caller_src).unwrap();
+        git_in(repo, &["add", "src/api.rs", "src/caller.rs"]);
+        git_in(repo, &["commit", "-q", "-m", "base"]);
+        let base_sha = git_cli::git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Seed DevMap store at base.
+        drop(crate::codeintel::diff_check::seed_test_devmap_store(
+            repo,
+            &base_sha,
+            &[
+                ("src/api.rs", "stable_api", "src/api.rs::stable_api"),
+                ("src/caller.rs", "use_api", "src/caller.rs::use_api"),
+            ],
+            &[(
+                "src/caller.rs",
+                "src/caller.rs::use_api",
+                "src/api.rs",
+                "src/api.rs::stable_api",
+                0.95,
+            )],
+        ));
+
+        // Create an attempt branch that changes `stable_api`'s signature.
+        git_in(repo, &["switch", "-q", "-c", "gitpulse/break-1234"]);
+        std::fs::write(
+            repo.join("src/api.rs"),
+            "pub fn stable_api(x: i32, y: i32) -> i32 { x + y }\n",
+        )
+        .unwrap();
+        git_in(repo, &["add", "src/api.rs"]);
+        git_in(repo, &["commit", "-q", "-m", "breaking signature change"]);
+        git_in(repo, &["switch", "-q", "main"]);
+
+        // Isolate workbench profile so no prior review exists.
+        let profile = tempfile::tempdir().unwrap();
+        let _guard = crate::workbench::review::use_test_profile(profile.path());
+
+        let repo_str = repo.to_string_lossy();
+        let err = gate(&repo_str, &["git", "merge", "gitpulse/break-1234"])
+            .expect_err("attempt with breaking changes must be refused without human approval");
+        assert_eq!(err.rule, RULE_BREAKING_CHANGES);
+        assert!(
+            err.reason.contains("breaking changes"),
+            "unexpected reason: {}",
+            err.reason
+        );
     }
 }
