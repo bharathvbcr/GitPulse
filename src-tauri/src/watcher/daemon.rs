@@ -1149,8 +1149,7 @@ fn run_worker_thread(rx: Arc<Mutex<Receiver<WorkerJob>>>, scheduler_tx: SyncSend
                 let detail = panic_payload_text(&*panic);
                 log::error!(
                     target: "watcher",
-                    "watcher worker PANICKED for session {:?}: {detail}; reaping session",
-                    session_id
+                    "watcher worker PANICKED: {detail}; reaping session"
                 );
                 let _ = scheduler_tx.send(DaemonMsg::WorkerResult(WorkerResult::Panicked {
                     session_id,
@@ -1474,8 +1473,7 @@ impl Scheduler {
             let detail = panic_payload_text(&*panic);
             log::error!(
                 target: "watcher",
-                "watcher scheduler PANICKED for session {:?}: {detail}; reaping session",
-                id
+                "watcher scheduler PANICKED: {detail}; reaping session"
             );
             self.reap_session(id, false);
         }
@@ -1809,8 +1807,7 @@ impl Scheduler {
             WorkerResult::Panicked { session_id, detail } => {
                 log::warn!(
                     target: "watcher",
-                    "reaping session {:?} after worker panic: {detail}",
-                    session_id
+                    "reaping watcher session after worker panic: {detail}"
                 );
                 self.reap_session(session_id, false);
             }
