@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import type { ConfigContext, ExpoConfig } from "expo/config";
 
 export const WAYLODE_IOS_APP_GROUP = "group.com.gitpulse.mobile";
@@ -5,6 +7,8 @@ export const WAYLODE_BUNDLE_ID = "com.gitpulse.mobile";
 export const WAYLODE_NSE_BUNDLE_ID = "com.gitpulse.mobile.NotificationService";
 export const WAYLODE_ANDROID_PACKAGE = "com.gitpulse.mobile";
 export const WAYLODE_CODE_SIGNING_CERT_PATH = "./certificates/code-signing-certificate.pem";
+export const WAYLODE_DEFAULT_UPDATES_URL = "https://updates.gitpulse.dev/v1/manifest";
+const ZERO_UUID_RE = /00000000-0000-0000-0000-000000000000/i;
 
 export interface WaylodeUpdatesConfig {
   url: string;
@@ -22,10 +26,62 @@ export interface WaylodeMobileConfig extends ExpoConfig {
   updates: WaylodeUpdatesConfig;
 }
 
-export function buildMobileAppConfig(context: Partial<ConfigContext> = {}): WaylodeMobileConfig {
+export interface BuildMobileAppConfigOptions {
+  /** Self-hosted OTA update URL supplied by enterprise MDM AppConfig. */
+  mdmUpdatesUrl?: string;
+}
+
+/**
+ * Resolves the effective OTA updates URL, giving precedence to an MDM-supplied
+ * self-hosted update URL when valid and non-empty.
+ */
+export function resolveEffectiveUpdatesUrl(
+  baseUrl: string,
+  mdmUpdatesUrl?: string | null,
+): string {
+  const candidate = mdmUpdatesUrl?.trim() || baseUrl.trim();
+  validateUpdatesUrl(candidate);
+  return candidate;
+}
+
+function validateUpdatesUrl(rawUrl: string | undefined): void {
+  const trimmed = rawUrl?.trim() ?? "";
+  if (!trimmed) {
+    throw new Error("SECURITY VIOLATION (Opus M3): expo-updates updates.url is mandatory.");
+  }
+  if (ZERO_UUID_RE.test(trimmed)) {
+    throw new Error(
+      "SECURITY VIOLATION (Opus M3): Placeholder zero-UUID updates.url is forbidden. Configure WAYLODE_UPDATES_URL or MDM updates_url.",
+    );
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`SECURITY VIOLATION (Opus M3): Malformed updates.url "${trimmed}".`);
+  }
+  if (parsed.protocol !== "https:" || !parsed.hostname) {
+    throw new Error(
+      `SECURITY VIOLATION (Opus M3): updates.url must use https:// (got "${parsed.protocol}").`,
+    );
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("SECURITY VIOLATION (Opus M3): updates.url must not contain credentials.");
+  }
+}
+
+export function buildMobileAppConfig(
+  context: Partial<ConfigContext> = {},
+  options: BuildMobileAppConfigOptions = {},
+): WaylodeMobileConfig {
   const base = context.config ?? {};
+  const mdmUpdatesUrl =
+    options.mdmUpdatesUrl?.trim() ||
+    envCompat("WAYLODE_MDM_UPDATES_URL", "GITPULSE_MDM_UPDATES_URL");
   const updatesUrl =
-    envCompat("WAYLODE_UPDATES_URL", "GITPULSE_UPDATES_URL") ?? "https://u.expo.dev/00000000-0000-0000-0000-000000000000";
+    mdmUpdatesUrl ??
+    envCompat("WAYLODE_UPDATES_URL", "GITPULSE_UPDATES_URL") ??
+    WAYLODE_DEFAULT_UPDATES_URL;
   const codeSigningCert =
     envCompat("WAYLODE_CODE_SIGNING_CERT", "GITPULSE_CODE_SIGNING_CERT") ?? WAYLODE_CODE_SIGNING_CERT_PATH;
 
@@ -140,6 +196,8 @@ export function validateMobileAppConfig(config: Partial<WaylodeMobileConfig>): v
   }
 
   const updates = config.updates;
+  validateUpdatesUrl(updates?.url);
+
   if (!updates?.codeSigningCertificate || updates.codeSigningCertificate.trim().length === 0) {
     throw new Error(
       "SECURITY VIOLATION (Opus M3): expo-updates codeSigningCertificate is mandatory.",
@@ -150,6 +208,26 @@ export function validateMobileAppConfig(config: Partial<WaylodeMobileConfig>): v
   if (certLower.includes("private") || certLower.endsWith(".key")) {
     throw new Error(
       "SECURITY VIOLATION (Opus M3): Private signing keys MUST NEVER be referenced in app.config.ts.",
+    );
+  }
+
+  const resolvedCertPath = path.isAbsolute(updates.codeSigningCertificate)
+    ? updates.codeSigningCertificate
+    : path.resolve(__dirname, updates.codeSigningCertificate);
+  if (!fs.existsSync(resolvedCertPath)) {
+    throw new Error(
+      `SECURITY VIOLATION (Opus M3): OTA codeSigningCertificate file not found at "${updates.codeSigningCertificate}". Provision an offline-generated X.509 certificate.`,
+    );
+  }
+  const certPem = fs.readFileSync(resolvedCertPath, "utf8");
+  if (certPem.includes("PRIVATE KEY")) {
+    throw new Error(
+      "SECURITY VIOLATION (Opus M3): Private signing keys MUST NEVER be stored in codeSigningCertificate.",
+    );
+  }
+  if (!certPem.includes("-----BEGIN CERTIFICATE-----")) {
+    throw new Error(
+      `SECURITY VIOLATION (Opus M3): codeSigningCertificate "${updates.codeSigningCertificate}" is not a valid PEM X.509 certificate.`,
     );
   }
 

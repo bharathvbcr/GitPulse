@@ -7,6 +7,17 @@ import type {
   ControlPlaneTransport,
   EncryptedTunnelSocket,
 } from "./ControlPlaneClient";
+import {
+  assertRelayOriginAllowed,
+  enforceTlsPinning,
+  type MdmSecurityPolicy,
+  type TlsPinVerifier,
+} from "../security/mdmPolicy";
+import {
+  assertOidcSessionValid,
+  buildOidcAuthHeaders,
+  type OidcSession,
+} from "../security/oidcAuth";
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
 
@@ -54,6 +65,12 @@ export interface NoiseRelayTransportOptions {
   readonly fetchImpl?: RelayFetchImpl;
   readonly crypto?: NoiseRelayCryptoFacade;
   readonly now?: () => number;
+  /** Enterprise MDM policy enforcing allowed_relay_origins, TLS pinning, and mandatory OIDC. */
+  readonly mdmPolicy?: MdmSecurityPolicy | null;
+  /** Active corporate OIDC PKCE session provider (required when MDM sets oidcRequired). */
+  readonly getOidcSession?: () => OidcSession | null;
+  /** TLS CA / SPKI pin verification callback invoked before any relay fetch or WS upgrade. */
+  readonly verifyTlsPin?: TlsPinVerifier;
 }
 
 export class RelayHttpError extends Error {
@@ -74,7 +91,13 @@ export class RelayHttpError extends Error {
  * - Cleartext `http://` / `ws://` is permitted ONLY for strict loopback hosts
  *   (`127.0.0.1`, `localhost`, `[::1]`).
  */
-export function assertSecureRelayUrl(rawUrl: string): URL {
+export function assertSecureRelayUrl(
+  rawUrl: string,
+  mdmPolicy?: MdmSecurityPolicy | null,
+): URL {
+  if (mdmPolicy) {
+    return assertRelayOriginAllowed(rawUrl, mdmPolicy);
+  }
   const trimmed = rawUrl.trim();
   if (!trimmed) {
     throw new Error("SECURITY VIOLATION: Relay URL must be non-empty.");
@@ -268,6 +291,10 @@ export function createNoiseRelayTransport(
   const crypto = (options.crypto ?? WaylodeCrypto) as NoiseRelayCryptoFacade;
   const createRawSocket = options.createRawSocket ?? defaultCreateRawSocket;
   const now = options.now ?? (() => Date.now());
+  const mdmPolicy = options.mdmPolicy ?? null;
+  if (mdmPolicy) {
+    assertSecureRelayUrl(options.relayBaseUrl, mdmPolicy);
+  }
   const httpBase = toHttpBaseUrl(options.relayBaseUrl);
   const wsOrigin = toWsOrigin(options.relayBaseUrl);
 
@@ -280,14 +307,22 @@ export function createNoiseRelayTransport(
     assertCryptoFacadeAvailable(crypto);
     const normalizedPath = path.startsWith("/") ? path : `/${path}`;
     const targetUrl = `${httpBase}${normalizedPath}`;
-    assertSecureRelayUrl(targetUrl);
+    assertSecureRelayUrl(targetUrl, mdmPolicy);
+
+    const oidcSession = options.getOidcSession?.() ?? null;
+    assertOidcSessionValid(mdmPolicy, oidcSession, Math.floor(now() / 1000));
+    await enforceTlsPinning(targetUrl, mdmPolicy, options.verifyTlsPin);
 
     const bodyStr = body !== undefined ? JSON.stringify(body) : "";
     const bodyB64 = bodyStr ? utf8ToBase64(bodyStr) : "";
 
     const signed = await crypto.signRelayRequest(method, normalizedPath, now(), bodyB64);
     assertNoRawKeyMaterial(signed, "signRelayRequest");
-    const authHeaders: Record<string, string> = { ...signed, ...(extraHeaders ?? {}) };
+    const authHeaders: Record<string, string> = {
+      ...buildOidcAuthHeaders(oidcSession),
+      ...signed,
+      ...(extraHeaders ?? {}),
+    };
 
     const fetchFn =
       options.fetchImpl ??
@@ -425,7 +460,10 @@ export function createNoiseRelayTransport(
         try {
           requestUri = normalizeRequestUri(urlOrUri);
           fullUrl = `${wsOrigin}${requestUri}`;
-          assertSecureRelayUrl(fullUrl);
+          assertSecureRelayUrl(fullUrl, mdmPolicy);
+          const oidcSession = options.getOidcSession?.() ?? null;
+          assertOidcSessionValid(mdmPolicy, oidcSession, Math.floor(now() / 1000));
+          await enforceTlsPinning(fullUrl, mdmPolicy, options.verifyTlsPin);
         } catch (err) {
           failClosedClose(1008, "insecure_relay_url", err);
           return;
@@ -433,9 +471,14 @@ export function createNoiseRelayTransport(
 
         let authHeaders: Record<string, string>;
         try {
+          const oidcSession = options.getOidcSession?.() ?? null;
           const signed = await crypto.signRelayRequest("GET", requestUri, now(), "");
           assertNoRawKeyMaterial(signed, "signRelayRequest");
-          authHeaders = { ...(extraHeaders ?? {}), ...signed };
+          authHeaders = {
+            ...buildOidcAuthHeaders(oidcSession),
+            ...(extraHeaders ?? {}),
+            ...signed,
+          };
         } catch (err) {
           failClosedClose(1008, "relay_auth_sign_failed", err);
           return;

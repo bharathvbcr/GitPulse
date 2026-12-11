@@ -7,6 +7,7 @@ import {
   type DecryptedPushPreview,
   type DenyOnlySignRequest,
   type DevicePublicKeys,
+  type ManagedAppConfig,
   type NativeApprovalSheetOutcome,
   type NativeApprovalSheetRequest,
   type NativeWaylodeCryptoBinding,
@@ -256,5 +257,27 @@ export const WaylodeCrypto = {
     const result = await resolveNativeBinding().authenticateBiometricStepUp(reason);
     assertNoRawKeyMaterial(result, "authenticateBiometricStepUp");
     return result;
+  },
+
+  /**
+   * Reads enterprise MDM Managed App Configuration from iOS `com.apple.configuration.managed`
+   * or Android `RestrictionsManager.applicationRestrictions`. Returns `null` on unmanaged devices.
+   */
+  async getManagedAppConfig(): Promise<ManagedAppConfig | null> {
+    try {
+      const binding = resolveNativeBinding();
+      if (typeof binding.getManagedAppConfig !== "function") {
+        return null;
+      }
+      const cfg = await binding.getManagedAppConfig();
+      if (!cfg) return null;
+      assertNoRawKeyMaterial(cfg, "getManagedAppConfig");
+      return cfg;
+    } catch (err) {
+      if (err instanceof Error && err.message.includes("SECURITY VIOLATION")) {
+        throw err;
+      }
+      return null;
+    }
   },
 };
