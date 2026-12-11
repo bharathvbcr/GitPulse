@@ -19046,9 +19046,10 @@ mod deferral_retry_tests {
             ),
         ] {
             let err = handle_tool_call(name, &args).expect_err("must be refused by default");
+            // Keep refusal text out of assertion panic logs (CodeQL cleartext-logging).
             assert!(
                 err.contains("'integrations_write' tool family"),
-                "{name} expected integrations_write refusal, got: {err}"
+                "{name} was not refused for missing integrations_write tool family"
             );
         }
     }
@@ -19060,7 +19061,7 @@ mod deferral_retry_tests {
 
         super::tests::with_awake_family_on(|| {
             // 1. Secret in comment body must be rejected before enqueueing.
-            let secret_err = handle_tool_call(
+            let refusal = handle_tool_call(
                 "waylode_forge_propose_comment",
                 &json!({
                     "repo_path": repo,
@@ -19070,9 +19071,10 @@ mod deferral_retry_tests {
                 }),
             )
             .expect_err("secret must be rejected");
+            // Keep refusal text out of assertion panic logs (CodeQL cleartext-logging).
             assert!(
-                secret_err.contains("secret_detected"),
-                "expected secret_detected, got: {secret_err}"
+                refusal.contains("secret_detected"),
+                "comment containing a secret was not rejected with secret_detected"
             );
 
             // 2. Clean comment proposal enqueues confirmed=false, state=pending, posts inbox ask.
@@ -19224,8 +19226,7 @@ mod deferral_retry_tests {
         let err = resources::read(&uri).expect_err("forge resource must be refused when integrations_read=false");
         assert!(
             err.message().contains("integrations_read"),
-            "expected integrations_read refusal, got: {}",
-            err.message()
+            "forge resource was not refused for disabled integrations_read"
         );
     }
 }
