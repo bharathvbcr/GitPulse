@@ -3,8 +3,8 @@
 //! module docs in `browser/mod.rs` for why they are raw wry.
 
 use super::{
-    cap, policy, Bounds, BrowserError, PageEvent, PaneEvent, MAX_PANES, MAX_TITLE_CHARS,
-    MAX_URL_CHARS,
+    cap, gateway, policy, Bounds, BrowserError, EventSink, PageEvent, PaneEvent, MAX_PANES,
+    MAX_TITLE_CHARS, MAX_URL_CHARS,
 };
 use objc2::MainThreadMarker;
 use std::cell::RefCell;
@@ -14,9 +14,6 @@ use wry::dpi::{LogicalPosition, LogicalSize};
 use wry::{
     NewWindowResponse, PageLoadEvent, Rect, WebView, WebViewBuilder, WebViewBuilderExtDarwin,
 };
-
-/// Where a pane reports what its page did.
-pub type EventSink = Arc<dyn Fn(PaneEvent) + Send + Sync>;
 
 thread_local! {
     // AppKit views are main-thread only and `WebView` is neither `Send` nor
@@ -67,7 +64,9 @@ fn builder(
         .with_incognito(true)
         .with_devtools(cfg!(debug_assertions))
         // Asked for every frame's navigations, so a remote iframe is refused;
-        // the refusal is reported, since it is otherwise silent.
+        // the refusal is reported, since it is otherwise silent. For panes
+        // managed by the CSP gateway, any direct loopback navigation that would
+        // bypass the gateway is re-routed through the gateway so CSP stays enforced.
         .with_navigation_handler(move |url| {
             let allowed = policy::allows_navigation(&url);
             if !allowed {
@@ -77,11 +76,30 @@ fn builder(
                     },
                     &nav_id,
                 );
+                return false;
             }
-            allowed
+            if url != "about:blank"
+                && gateway::has_session_global(&nav_id)
+                && !gateway::is_gateway_url_global(&url)
+            {
+                if let Ok(gw_url) =
+                    gateway::global().and_then(|gw| gw.register_url(&nav_id, &url, None))
+                {
+                    PANES.with(|panes| {
+                        if let Ok(map) = panes.try_borrow() {
+                            if let Some(webview) = map.get(&nav_id) {
+                                let _ = webview.load_url(&gw_url);
+                            }
+                        }
+                    });
+                }
+                return false;
+            }
+            true
         })
         .with_on_page_load_handler(move |event, url| {
-            let url = cap(&url, MAX_URL_CHARS);
+            let display = gateway::display_url(Some(&load_id), &url);
+            let url = cap(&display, MAX_URL_CHARS);
             let event = match event {
                 PageLoadEvent::Started => PageEvent::Loading { url },
                 PageLoadEvent::Finished => PageEvent::Loaded { url },
@@ -176,6 +194,7 @@ pub fn set_visible(id: &str, visible: bool) -> Result<(), BrowserError> {
 /// Removes pane `id` from the window. Main thread only.
 pub fn close(id: &str) -> Result<(), BrowserError> {
     main_thread()?;
+    gateway::unregister_global(id);
     // Taken out of the map before it is dropped, so nothing the drop runs can
     // find the map borrowed.
     let webview = PANES.with(|panes| panes.borrow_mut().remove(id));
@@ -191,6 +210,7 @@ pub fn close(id: &str) -> Result<(), BrowserError> {
 /// Removes every pane; returns how many there were. Main thread only.
 pub fn close_all() -> Result<usize, BrowserError> {
     main_thread()?;
+    gateway::unregister_all_global();
     let panes: Vec<WebView> =
         PANES.with(|panes| panes.borrow_mut().drain().map(|(_, w)| w).collect());
     let count = panes.len();

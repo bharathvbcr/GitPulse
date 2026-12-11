@@ -45,10 +45,12 @@
     overlapsRect,
     paneShown,
     rememberAddress,
+    resolveExternalOpenUrl,
     sameBounds,
     samplePoints,
     toWindowPoints,
     unreachableMessage,
+    unwrapGatewayUrl,
     pageEventsReady,
     type BrowserElementPick,
     type BrowserSnapshotPreview,
@@ -269,24 +271,28 @@
 
   function onPage(event: PageEvent) {
     switch (event.kind) {
-      case "loading":
+      case "loading": {
+        const displayUrl = unwrapGatewayUrl(event.url);
         terminated = false;
         unreachable = false;
         loading = true;
         error = null;
-        if (!editing) address = event.url;
-        if (event.url !== "about:blank") onUrl?.(event.url);
+        if (!editing) address = displayUrl;
+        if (displayUrl !== "about:blank") onUrl?.(displayUrl);
         break;
-      case "loaded":
+      }
+      case "loaded": {
+        const displayUrl = unwrapGatewayUrl(event.url);
         terminated = false;
         unreachable = false;
         loading = false;
-        if (!editing) address = event.url;
-        if (event.url !== "about:blank") {
-          rememberAddress(event.url);
-          onUrl?.(event.url);
+        if (!editing) address = displayUrl;
+        if (displayUrl !== "about:blank") {
+          rememberAddress(displayUrl);
+          onUrl?.(displayUrl);
         }
         break;
+      }
       case "title":
         if (event.title.trim()) onTitle?.(event.title);
         break;
@@ -299,6 +305,9 @@
         loading = false;
         unreachable = true;
         error = unreachableMessage(event.url);
+        break;
+      case "csp_violation":
+        error = `Blocked external resource (${event.directive}): ${event.blocked_uri.slice(0, 200)}`;
         break;
       case "terminated":
         loading = false;
@@ -432,12 +441,17 @@
 
   /** The address bar's address in the system browser, for what this session cannot do. */
   async function openOutside() {
-    const url = normalizeAddress(address);
-    if (!url) return;
+    const resolved = resolveExternalOpenUrl(address);
+    if (!resolved) return;
+    if (!resolved.ok) {
+      error = resolved.error;
+      return;
+    }
+    error = null;
     try {
-      await openExternal(url);
+      await openExternal(resolved.url);
     } catch (cause) {
-      error = `Couldn't open ${url} in your browser. ${describeError(cause, "browser")}`;
+      error = `Couldn't open ${resolved.url} in your browser. ${describeError(cause, "browser")}`;
     }
   }
 
