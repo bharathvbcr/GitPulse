@@ -477,7 +477,6 @@ export function createNoiseRelayTransport(
             const init = await crypto.tunnelInitiatorNew({
               remote_cert_json: activeHost.remoteCertJson,
               revocations_json: JSON.stringify(revocations),
-              min_revocation_version: revocations.version,
               now_sec: Math.floor(now() / 1000),
               stream_id: streamId,
               host_epoch: hostEpoch,

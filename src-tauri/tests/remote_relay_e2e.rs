@@ -1,6 +1,6 @@
 //! Live end-to-end integration test exercising the real Go `gitpulse-relay`
 //! binary alongside Rust `wayloded`, `waylode-protocol`, `HostNoiseManager`,
-//! `RevocationCache`, `ApprovalBroker`, and `SteeringIngressGate` over real
+//! `RevocationStore`, `ApprovalBroker`, and `SteeringIngressGate` over real
 //! loopback TCP/HTTP/WebSocket connections.
 //!
 //! Runs against `GITPULSE_RELAY_DIR` (defaulting to a
@@ -34,7 +34,7 @@ use waylode_lib::remote::config::{
 };
 use waylode_lib::remote::revocations::{
     issue_device_certificate, issue_revocation_list, DeviceCertificate, DeviceKind,
-    RevocationCache, SignedRevocationList,
+    RevocationStore, SignedRevocationList,
 };
 use waylode_lib::remote::tunnel::{
     sign_relay_request, ApprovalChannel, ApprovalDecisionKind, ApprovalTicket, CapabilitySet,
@@ -914,7 +914,7 @@ async fn live_relay_free_gate_pro_noise_ik_approvals_steering_and_4003_revocatio
         serde_json::from_slice(&get_rev.body).expect("parse live SignedRevocationList");
     assert_eq!(live_rev_list.version, 1);
 
-    let mut host_rev_cache = RevocationCache::new(identity_pub, Duration::from_secs(900));
+    let mut host_rev_cache = RevocationStore::new(identity_pub, Duration::from_secs(900));
     host_rev_cache
         .update(live_rev_list.clone(), now)
         .expect("install live revocation list into host cache");

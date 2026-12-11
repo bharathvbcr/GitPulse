@@ -90,6 +90,17 @@ function makeMockBinding(
     async tunnelInitiatorNew() {
       return { session_id: "sess-1", handshake_init_b64: "initB64==" };
     },
+    async ingestRevocationUpdate(accountId, revocationsJson) {
+      const parsed = JSON.parse(revocationsJson) as {
+        version: number;
+        revoked_device_ids: string[];
+      };
+      return {
+        account_id: accountId,
+        min_version: parsed.version,
+        revoked_device_ids: parsed.revoked_device_ids,
+      };
+    },
     async tunnelHandshakeComplete() {
       return { session_id: "sess-1", handshake_hash_b64: "hashB64==" };
     },

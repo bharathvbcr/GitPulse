@@ -136,6 +136,12 @@ export interface NativeSteeringSheetOutcome {
   readonly error_message?: string;
 }
 
+export interface RevocationUpdateResult {
+  readonly account_id: string;
+  readonly min_version: number;
+  readonly revoked_device_ids: readonly string[];
+}
+
 export interface VerifyApprovalDecisionParams {
   readonly decision_json: string;
   readonly cert_json: string;
@@ -143,17 +149,17 @@ export interface VerifyApprovalDecisionParams {
   readonly expected_ticket_id: string;
   readonly expected_input_sha256: string;
   readonly revocations_json: string;
-  readonly min_revocation_version: number;
   readonly now_sec: number;
+  readonly account_id?: string;
 }
 
 export interface TunnelInitiatorParams {
   readonly remote_cert_json: string;
   readonly revocations_json: string;
-  readonly min_revocation_version: number;
   readonly now_sec: number;
   readonly stream_id: string;
   readonly host_epoch: number;
+  readonly account_id?: string;
 }
 
 export interface BiometricStepUpResult {
@@ -181,6 +187,12 @@ export interface NativeWaylodeCryptoBinding {
     session_id: string;
     handshake_init_b64: string;
   }>;
+  ingestRevocationUpdate(
+    accountId: string,
+    revocationsJson: string,
+    nowSec: number,
+    identityPubEd25519B64?: string,
+  ): Promise<RevocationUpdateResult>;
   tunnelHandshakeComplete(
     sessionId: string,
     msg2B64: string,

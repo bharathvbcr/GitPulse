@@ -25,6 +25,7 @@ public final class WaylodeCryptoModule: Module {
     static let x25519KeyAccount = "gitpulse.identity.x25519.v1"
     static let pinnedAccountIdentityPubAccount = "gitpulse.account.identity_pub_ed25519.v1"
     static let deviceIdAccount = "gitpulse.device.id.v1"
+    static let defaultRevocationAccountId = "default"
 
     public func definition() -> ModuleDefinition {
         Name("WaylodeCrypto")
@@ -95,7 +96,6 @@ public final class WaylodeCryptoModule: Module {
             guard
                 let remoteCertJson = params["remote_cert_json"] as? String,
                 let revocationsJson = params["revocations_json"] as? String,
-                let minRevVersion = params["min_revocation_version"] as? Int,
                 let nowSec = params["now_sec"] as? Int64,
                 let streamId = params["stream_id"] as? String,
                 let hostEpoch = params["host_epoch"] as? Int
@@ -104,24 +104,69 @@ public final class WaylodeCryptoModule: Module {
                     NSLocalizedDescriptionKey: "Malformed tunnelInitiatorNew params",
                 ])
             }
+            let accountId = (params["account_id"] as? String)?.isEmpty == false
+                ? (params["account_id"] as! String)
+                : Self.defaultRevocationAccountId
 
             var xSecret = try self.loadSharedKeychainSecret(account: Self.x25519KeyAccount)
             defer { xSecret.resetBytes(in: 0..<xSecret.count) }
             let identityPub = try self.loadSharedKeychainSecret(account: Self.pinnedAccountIdentityPubAccount)
+            try self.hydrateRevocationAccountIfNeeded(
+                accountId: accountId,
+                identityPubEd25519: identityPub,
+                nowSec: nowSec
+            )
 
             let result = try WaylodeRustBridge.shared.tunnelInitiatorNew(
                 localX25519Secret: xSecret,
                 remoteCertJson: remoteCertJson,
                 identityPubEd25519: identityPub,
                 revocationsJson: revocationsJson,
-                minRevocationVersion: UInt64(max(0, minRevVersion)),
+                accountId: accountId,
                 nowSec: nowSec,
                 streamId: streamId,
                 hostEpoch: UInt64(max(0, hostEpoch))
             )
+            try self.persistRevocationAccountState(accountId: accountId, fallbackListJson: revocationsJson)
             return [
                 "session_id": result.sessionId,
                 "handshake_init_b64": result.handshakeInitB64,
+            ]
+        }
+
+        AsyncFunction("ingestRevocationUpdate") { (accountId: String, revocationsJson: String, nowSec: Int64, identityPubEd25519B64: String?) throws -> [String: Any] in
+            let normalizedAccountId = accountId.isEmpty ? Self.defaultRevocationAccountId : accountId
+            let identityPub: Data
+            if let pubB64 = identityPubEd25519B64, !pubB64.isEmpty {
+                guard let decoded = Data(base64Encoded: pubB64), decoded.count == 32 else {
+                    throw NSError(domain: "WaylodeCrypto", code: 1009, userInfo: [
+                        NSLocalizedDescriptionKey: "Invalid base64 identityPubEd25519B64 for revocation update",
+                    ])
+                }
+                identityPub = decoded
+            } else {
+                identityPub = try self.loadSharedKeychainSecret(account: Self.pinnedAccountIdentityPubAccount)
+            }
+
+            try self.hydrateRevocationAccountIfNeeded(
+                accountId: normalizedAccountId,
+                identityPubEd25519: identityPub,
+                nowSec: nowSec
+            )
+            let ingested = try WaylodeRustBridge.shared.ingestRevocationUpdate(
+                accountId: normalizedAccountId,
+                identityPubEd25519: identityPub,
+                revocationsJson: revocationsJson,
+                nowSec: nowSec
+            )
+            try self.persistRevocationAccountState(
+                accountId: normalizedAccountId,
+                fallbackListJson: ingested.verifiedListJson
+            )
+            return [
+                "account_id": ingested.accountId,
+                "min_version": ingested.minVersion,
+                "revoked_device_ids": ingested.revokedDeviceIds,
             ]
         }
 
@@ -246,12 +291,29 @@ public final class WaylodeCryptoModule: Module {
                 let expectedTicketId = params["expected_ticket_id"] as? String,
                 let expectedInputSha256 = params["expected_input_sha256"] as? String,
                 let revocationsJson = params["revocations_json"] as? String,
-                let minRevVersion = params["min_revocation_version"] as? Int,
                 let nowSec = params["now_sec"] as? Int64
             else {
                 throw NSError(domain: "WaylodeCrypto", code: 1007)
             }
+            let accountId = (params["account_id"] as? String)?.isEmpty == false
+                ? (params["account_id"] as! String)
+                : Self.defaultRevocationAccountId
             let identityPub = try self.loadSharedKeychainSecret(account: Self.pinnedAccountIdentityPubAccount)
+            try self.hydrateRevocationAccountIfNeeded(
+                accountId: accountId,
+                identityPubEd25519: identityPub,
+                nowSec: nowSec
+            )
+            let ingested = try WaylodeRustBridge.shared.ingestRevocationUpdate(
+                accountId: accountId,
+                identityPubEd25519: identityPub,
+                revocationsJson: revocationsJson,
+                nowSec: nowSec
+            )
+            try self.persistRevocationAccountState(
+                accountId: accountId,
+                fallbackListJson: ingested.verifiedListJson
+            )
             return try WaylodeRustBridge.shared.verifyApprovalDecision(
                 decisionJson: decisionJson,
                 certJson: certJson,
@@ -260,7 +322,7 @@ public final class WaylodeCryptoModule: Module {
                 expectedTicketId: expectedTicketId,
                 expectedInputSha256: expectedInputSha256,
                 revocationsJson: revocationsJson,
-                minRevocationVersion: UInt64(max(0, minRevVersion)),
+                minRevocationVersion: ingested.minVersion,
                 nowSec: nowSec
             )
         }
@@ -444,6 +506,96 @@ public final class WaylodeCryptoModule: Module {
             ])
         }
         return data
+    }
+
+    private func loadSharedKeychainDataOptional(account: String) -> Data? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.appGroup,
+            kSecAttrAccount as String: account,
+            kSecAttrAccessGroup as String: Self.appGroup,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        guard status == errSecSuccess, let data = item as? Data else {
+            return nil
+        }
+        return data
+    }
+
+    private func saveSharedKeychainData(account: String, data: Data) throws {
+        let addQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.appGroup,
+            kSecAttrAccount as String: account,
+            kSecAttrAccessGroup as String: Self.appGroup,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+            kSecValueData as String: data,
+        ]
+        SecItemDelete(addQuery as CFDictionary)
+        let status = SecItemAdd(addQuery as CFDictionary, nil)
+        guard status == errSecSuccess else {
+            throw NSError(domain: "WaylodeCrypto", code: Int(status), userInfo: [
+                NSLocalizedDescriptionKey: "Failed saving shared App Group Keychain item for \(account)",
+            ])
+        }
+    }
+
+    private func sanitizeRevocationAccountKey(_ accountId: String) -> String {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._-"))
+        return String(accountId.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" })
+    }
+
+    private func revocationFloorAccount(for accountId: String) -> String {
+        return "gitpulse.revocations.\(sanitizeRevocationAccountKey(accountId)).min_version.v1"
+    }
+
+    private func revocationListAccount(for accountId: String) -> String {
+        return "gitpulse.revocations.\(sanitizeRevocationAccountKey(accountId)).list_json.v1"
+    }
+
+    private func hydrateRevocationAccountIfNeeded(
+        accountId: String,
+        identityPubEd25519: Data,
+        nowSec: Int64
+    ) throws {
+        let persistedMinVersion: UInt64
+        if let floorData = loadSharedKeychainDataOptional(account: revocationFloorAccount(for: accountId)),
+           let floorStr = String(data: floorData, encoding: .utf8),
+           let parsed = UInt64(floorStr.trimmingCharacters(in: .whitespacesAndNewlines)) {
+            persistedMinVersion = parsed
+        } else {
+            persistedMinVersion = 0
+        }
+
+        let persistedListJson: String?
+        if let listData = loadSharedKeychainDataOptional(account: revocationListAccount(for: accountId)) {
+            persistedListJson = String(data: listData, encoding: .utf8)
+        } else {
+            persistedListJson = nil
+        }
+
+        try WaylodeRustBridge.shared.hydrateRevocationAccount(
+            accountId: accountId,
+            identityPubEd25519: identityPubEd25519,
+            persistedMinVersion: persistedMinVersion,
+            persistedListJson: persistedListJson,
+            nowSec: nowSec
+        )
+    }
+
+    private func persistRevocationAccountState(accountId: String, fallbackListJson: String?) throws {
+        let minVersion = WaylodeRustBridge.shared.minRevocationVersion(accountId: accountId)
+        guard let floorData = String(minVersion).data(using: .utf8) else {
+            return
+        }
+        try saveSharedKeychainData(account: revocationFloorAccount(for: accountId), data: floorData)
+        if let listJson = WaylodeRustBridge.shared.verifiedRevocationListJson(accountId: accountId) ?? fallbackListJson,
+           let listData = listJson.data(using: .utf8) {
+            try saveSharedKeychainData(account: revocationListAccount(for: accountId), data: listData)
+        }
     }
 
     private func ensureDeviceId() throws -> String {

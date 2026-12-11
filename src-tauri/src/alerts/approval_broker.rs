@@ -43,9 +43,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use waylode_protocol::canonical as proto_canonical;
-use waylode_protocol::crypto::{
-    verify_approval_decision, verify_device_certificate, verify_revocation_list, RevocationPolicy,
-};
+use waylode_protocol::crypto::{verify_approval_decision, RevocationPolicy};
 pub use waylode_protocol::wire::{
     ApprovalDecisionKind as ApprovalDecision, DeviceCertificate, SignedApprovalDecision,
     SignedRevocationList,
@@ -53,6 +51,7 @@ pub use waylode_protocol::wire::{
 use waylode_protocol::ProtocolError;
 
 use crate::agent_mailbox::{process_human_issuance_ledger, HumanIssuanceLedger};
+use crate::remote::revocations::{RevocationStore, DEFAULT_REVOCATION_STALE_TTL};
 
 /// Socket file name inside Waylode's config directory (`0600` in `0700`).
 pub const SOCKET_NAME: &str = "approval-broker.sock";
@@ -242,31 +241,54 @@ pub struct TrustedApprovalKeyStore {
 struct TrustAnchorInner {
     identity_pub_ed25519: Option<[u8; 32]>,
     certs: HashMap<String, DeviceCertificate>,
-    revocation_list: Option<SignedRevocationList>,
-    min_revocation_version: u64,
-}
-
-impl TrustAnchorInner {
-    fn enforced_policy(
-        &self,
-        identity_pub: &[u8; 32],
-        now_sec: i64,
-    ) -> Result<RevocationPolicy<'_>, BrokerError> {
-        let list = self.revocation_list.as_ref().ok_or_else(|| {
-            BrokerError::RevocationListMissingOrStale("no signed revocation list installed".into())
-        })?;
-        verify_revocation_list(list, identity_pub, self.min_revocation_version, now_sec)
-            .map_err(|e| map_protocol_error(e, "revocation-list"))?;
-        Ok(RevocationPolicy::Enforced {
-            list,
-            min_version: self.min_revocation_version,
-        })
-    }
+    revocation_store: Option<Arc<Mutex<RevocationStore>>>,
 }
 
 impl TrustedApprovalKeyStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates a trust store backed by the shared Keychain-persisted [`RevocationStore`].
+    pub fn with_revocation_store(revocation_store: Arc<Mutex<RevocationStore>>) -> Self {
+        let identity_pub = {
+            let guard = revocation_store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard.identity_pub_ed25519()
+        };
+        Self {
+            inner: Mutex::new(TrustAnchorInner {
+                identity_pub_ed25519: Some(identity_pub),
+                certs: HashMap::new(),
+                revocation_store: Some(revocation_store),
+            }),
+        }
+    }
+
+    /// Attaches the shared Keychain-backed [`RevocationStore`] to this approval key store.
+    pub fn set_revocation_store(&self, revocation_store: Arc<Mutex<RevocationStore>>) {
+        let identity_pub = {
+            let guard = revocation_store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard.identity_pub_ed25519()
+        };
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.identity_pub_ed25519 = Some(identity_pub);
+        guard.revocation_store = Some(revocation_store);
+    }
+
+    /// Returns a clone of the shared [`RevocationStore`] handle if configured.
+    pub fn revocation_store(&self) -> Option<Arc<Mutex<RevocationStore>>> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.revocation_store.clone()
     }
 
     /// Configures the Account `IdentityKey` Ed25519 public key in broker memory.
@@ -278,47 +300,85 @@ impl TrustedApprovalKeyStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.identity_pub_ed25519 = Some(pubkey);
+        let needs_store = match guard.revocation_store.as_ref() {
+            Some(existing) => {
+                let store = existing
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                store.identity_pub_ed25519() != &pubkey
+            }
+            None => true,
+        };
+        if needs_store {
+            guard.revocation_store = Some(Arc::new(Mutex::new(RevocationStore::new(
+                pubkey,
+                DEFAULT_REVOCATION_STALE_TTL,
+            ))));
+        }
     }
 
     /// Checks whether this broker is cryptographically ready to verify remote
     /// mobile approvals at `now_sec` (Account `IdentityKey` configured AND an
     /// unexpired, valid [`SignedRevocationList`] installed).
     pub fn check_remote_readiness(&self, now_sec: i64) -> Result<(), &'static str> {
-        let guard = self
-            .inner
+        let store = {
+            let guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = guard
+                .identity_pub_ed25519
+                .ok_or("trust_anchor_unconfigured")?;
+            guard
+                .revocation_store
+                .clone()
+                .ok_or("revocation_list_missing_or_stale")?
+        };
+        let rev = store
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let identity_pub = guard
-            .identity_pub_ed25519
-            .ok_or("trust_anchor_unconfigured")?;
-        guard
-            .enforced_policy(&identity_pub, now_sec)
+        rev.enforced_policy(now_sec)
             .map_err(|_| "revocation_list_missing_or_stale")?;
         Ok(())
     }
 
-    /// Installs a verified Account IdentityKey-signed [`SignedRevocationList`],
-    /// enforcing strictly monotonic `version >= min_revocation_version` and
-    /// immediately evicting any revoked device certificates.
+    /// Installs a verified Account IdentityKey-signed [`SignedRevocationList`] into
+    /// the shared [`RevocationStore`], enforcing strictly monotonic
+    /// `version >= min_revocation_version` and immediately evicting any revoked
+    /// device certificates.
     pub fn install_revocation_list(
         &self,
         list: SignedRevocationList,
         now_sec: i64,
     ) -> Result<(), BrokerError> {
+        let store = {
+            let guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = guard
+                .identity_pub_ed25519
+                .ok_or(BrokerError::TrustAnchorUnconfigured)?;
+            guard
+                .revocation_store
+                .clone()
+                .ok_or(BrokerError::TrustAnchorUnconfigured)?
+        };
+        let revoked_ids = list.revoked_device_ids.clone();
+        {
+            let mut rev = store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            rev.update(list, now_sec)
+                .map_err(|e| map_protocol_error(e, "revocation-list"))?;
+        }
         let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let identity_pub = guard
-            .identity_pub_ed25519
-            .ok_or(BrokerError::TrustAnchorUnconfigured)?;
-        verify_revocation_list(&list, &identity_pub, guard.min_revocation_version, now_sec)
-            .map_err(|e| map_protocol_error(e, "revocation-list"))?;
-        guard.min_revocation_version = list.version;
-        for revoked_id in &list.revoked_device_ids {
+        for revoked_id in &revoked_ids {
             guard.certs.remove(revoked_id);
         }
-        guard.revocation_list = Some(list);
         Ok(())
     }
 
@@ -331,16 +391,31 @@ impl TrustedApprovalKeyStore {
         cert: DeviceCertificate,
         now_sec: i64,
     ) -> Result<(), BrokerError> {
+        let store = {
+            let guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = guard
+                .identity_pub_ed25519
+                .ok_or(BrokerError::TrustAnchorUnconfigured)?;
+            guard.revocation_store.clone().ok_or_else(|| {
+                BrokerError::RevocationListMissingOrStale(
+                    "no signed revocation list installed".into(),
+                )
+            })?
+        };
+        {
+            let rev = store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            rev.verify_device_certificate(&cert, now_sec)
+                .map_err(|e| map_protocol_error(e, &cert.device_id))?;
+        }
         let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let identity_pub = guard
-            .identity_pub_ed25519
-            .ok_or(BrokerError::TrustAnchorUnconfigured)?;
-        let policy = guard.enforced_policy(&identity_pub, now_sec)?;
-        verify_device_certificate(&cert, &identity_pub, policy, now_sec)
-            .map_err(|e| map_protocol_error(e, &cert.device_id))?;
         guard.certs.insert(cert.device_id.clone(), cert);
         Ok(())
     }
@@ -357,14 +432,28 @@ impl TrustedApprovalKeyStore {
         expected_input_sha256: &str,
         now_sec: i64,
     ) -> Result<ApprovalDecision, BrokerError> {
-        let guard = self
-            .inner
+        let (identity_pub, store, cert_opt) = {
+            let guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let identity_pub = guard
+                .identity_pub_ed25519
+                .ok_or(BrokerError::TrustAnchorUnconfigured)?;
+            let store = guard.revocation_store.clone().ok_or_else(|| {
+                BrokerError::RevocationListMissingOrStale(
+                    "no signed revocation list installed".into(),
+                )
+            })?;
+            let cert_opt = guard.certs.get(&decision.device_id).cloned();
+            (identity_pub, store, cert_opt)
+        };
+        let rev = store
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let identity_pub = guard
-            .identity_pub_ed25519
-            .ok_or(BrokerError::TrustAnchorUnconfigured)?;
-        let policy = guard.enforced_policy(&identity_pub, now_sec)?;
+        let policy = rev
+            .enforced_policy(now_sec)
+            .map_err(|e| map_protocol_error(e, "revocation-list"))?;
         // Check explicit revocation even if the cert was already evicted from `certs`.
         if let RevocationPolicy::Enforced { list, .. } = policy {
             if list
@@ -375,13 +464,11 @@ impl TrustedApprovalKeyStore {
                 return Err(BrokerError::DeviceRevoked(decision.device_id.clone()));
             }
         }
-        let cert = guard
-            .certs
-            .get(&decision.device_id)
-            .ok_or_else(|| BrokerError::UntrustedDevice(decision.device_id.clone()))?;
+        let cert =
+            cert_opt.ok_or_else(|| BrokerError::UntrustedDevice(decision.device_id.clone()))?;
         verify_approval_decision(
             decision,
-            cert,
+            &cert,
             &identity_pub,
             expected_host_id,
             expected_ticket_id,
@@ -391,16 +478,24 @@ impl TrustedApprovalKeyStore {
         )
         .map_err(|e| map_protocol_error(e, &decision.device_id))
     }
+
     /// Test-only helper to seed an already-expired revocation list directly so
     /// tests verify fail-closed expiry handling deterministically without sleep.
     #[cfg(test)]
     fn seed_revocation_list_for_test(&self, list: SignedRevocationList) {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.min_revocation_version = guard.min_revocation_version.max(list.version);
-        guard.revocation_list = Some(list);
+        let store = {
+            let guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.revocation_store.clone()
+        };
+        if let Some(store) = store {
+            let mut rev = store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            rev.seed_list_for_test(list);
+        }
     }
 }
 

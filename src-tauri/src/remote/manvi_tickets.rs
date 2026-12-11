@@ -21,7 +21,7 @@
 
 use crate::remote::config::RemoteApprovalPolicy;
 use crate::remote::pty_gate::{sha256_hex, BoundedNonceSet, MAX_USED_NONCES};
-use crate::remote::revocations::RevocationCache;
+use crate::remote::revocations::RevocationStore;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, OnceLock};
@@ -375,7 +375,7 @@ impl ManviTicketBridge {
         &self,
         decision: &ManviMobileDecision,
         device_cert: &DeviceCertificate,
-        revocations: &RevocationCache,
+        revocations: &RevocationStore,
         now_secs: i64,
     ) -> Result<ManviDecisionOutcome, ManviTicketError> {
         if self.policy == RemoteApprovalPolicy::Deny {

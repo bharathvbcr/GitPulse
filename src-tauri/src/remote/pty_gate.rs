@@ -14,7 +14,7 @@
 //!      bound to `(session_id, mobile_device_id)` (never read from an agent-writable file);
 //!    - a fresh mobile hardware **P-256** [`SignedApprovalDecision`] verified via
 //!      `waylode_protocol::crypto::verify_approval_decision` against the
-//!      Keychain-pinned Account `IdentityKey` and mandatory non-stale [`RevocationCache`];
+//!      Keychain-pinned Account `IdentityKey` and mandatory non-stale [`RevocationStore`];
 //!    - an unspent nonce and valid payload digest (`<= 16 KiB`).
 //! 4. Every attempt (both allowed and denied) is appended to [`PtyAuditEntry`]
 //!    log with its SHA-256 digest and outcome (never logging raw keystrokes).
@@ -28,7 +28,7 @@
 //! (`<= 15m`), session-scoped, device-scoped, and revocable immediately by Desktop.
 
 use crate::remote::config::RemoteApprovalPolicy;
-use crate::remote::revocations::RevocationCache;
+use crate::remote::revocations::RevocationStore;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -384,7 +384,7 @@ impl PtyInputGate {
         &self,
         req: &SignedPtyInputRequest,
         device_cert: &DeviceCertificate,
-        revocations: &RevocationCache,
+        revocations: &RevocationStore,
         now_secs: i64,
     ) -> Result<Vec<u8>, PtyGateDenial> {
         let result = self.evaluate(req, device_cert, revocations, now_secs);
@@ -417,7 +417,7 @@ impl PtyInputGate {
         &self,
         req: &SignedPtyInputRequest,
         device_cert: &DeviceCertificate,
-        revocations: &RevocationCache,
+        revocations: &RevocationStore,
         now_secs: i64,
     ) -> Result<Vec<u8>, PtyGateDenial> {
         if !self.pty_input_entitled {

@@ -385,6 +385,7 @@ describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcemen
         },
         async tunnelInitiatorNew(params) {
           tunnelCalls.push(`init:${params.stream_id}:${params.host_epoch}`);
+          expect("min_revocation_version" in params).toBe(false);
           expect(params.stream_id).toBe("mac-studio-1:7");
           expect(params.host_epoch).toBe(7);
           return { session_id: "noise-sess-99", handshake_init_b64: "noiseInitPayload==" };
@@ -574,5 +575,171 @@ describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcemen
     await new Promise((r) => setTimeout(r, 20));
     expect(rawSocketOpened).toBe(false);
     expect(closeReasons[0]).toBe("relay_auth_sign_failed");
+  });
+
+  it("routes revocation_list_update through native ingestRevocationUpdate and rejects forged, expired, or rolled-back updates without altering state", async () => {
+    let persistedFloor = 3;
+    const nowSec = 1_750_000_000;
+    const sockets: Array<{
+      open: () => void;
+      receive: (payload: Record<string, unknown>) => void;
+    }> = [];
+    const transport = {
+      protocol: "noise_ik_gptf_v1" as const,
+      connectEncrypted(): EncryptedTunnelSocket {
+        const ws: EncryptedTunnelSocket = {
+          sendEncryptedEvent() {},
+          close() {},
+          onopen: null,
+          onmessage: null,
+          onclose: null,
+          onerror: null,
+        };
+        sockets.push({
+          open: () => ws.onopen?.(),
+          receive: (payload) => ws.onmessage?.({ data: JSON.stringify(payload) }),
+        });
+        return ws;
+      },
+    };
+
+    const client = new ControlPlaneClient({
+      relayWsBaseUrl: "wss://relay.gitpulse.dev/v1/tunnel/ws",
+      deviceId: "ios-dev-1",
+      accountId: "acct-primary",
+      transport,
+      now: () => nowSec * 1000,
+      ingestRevocationUpdate: async (accountId, revocationsJson, verifiedAtSec) => {
+        expect(accountId).toBe("acct-primary");
+        const parsed = JSON.parse(revocationsJson) as {
+          version: number;
+          expires_at: number;
+          revoked_device_ids: string[];
+          identity_sig_b64: string;
+        };
+        if (parsed.identity_sig_b64 !== "valid-ed25519-sig") {
+          throw new Error("invalid signature");
+        }
+        if (verifiedAtSec >= parsed.expires_at) {
+          throw new Error("revocation list expired");
+        }
+        if (parsed.version < persistedFloor) {
+          throw new Error(`revocation rollback: got ${parsed.version} < ${persistedFloor}`);
+        }
+        persistedFloor = parsed.version;
+        return {
+          account_id: accountId,
+          min_version: persistedFloor,
+          revoked_device_ids: parsed.revoked_device_ids,
+        };
+      },
+    });
+
+    client.connect();
+    sockets[0]!.open();
+    sockets[0]!.receive({
+      type: "inbox_snapshot",
+      host_id: "mac-1",
+      host_epoch: 1,
+      seq: 1,
+      sessions: [],
+      open_tickets: [],
+      probe_gaps: [],
+      pty_grants: [],
+      paired_devices: [
+        {
+          device_id: "ios-dev-1",
+          label: "My iPhone",
+          platform: "ios",
+          last_seen_at: nowSec,
+          revoked: false,
+        },
+        {
+          device_id: "ios-dev-2",
+          label: "Spare iPad",
+          platform: "ios",
+          last_seen_at: nowSec,
+          revoked: false,
+        },
+      ],
+    });
+
+    // 1. Forged signature trying to revoke our own device -> MUST be rejected without state change.
+    sockets[0]!.receive({
+      type: "revocation_list_update",
+      revocation_list: {
+        version: 4,
+        issued_at: nowSec - 10,
+        expires_at: nowSec + 3600,
+        revoked_device_ids: ["ios-dev-1"],
+        identity_sig_b64: "forged-sig",
+      },
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(client.getState().connectionState).toBe("connected");
+    expect(persistedFloor).toBe(3);
+
+    // 2. Expired timestamp -> MUST be rejected without state change.
+    sockets[0]!.receive({
+      type: "revocation_list_update",
+      revocation_list: {
+        version: 4,
+        issued_at: nowSec - 7200,
+        expires_at: nowSec - 10,
+        revoked_device_ids: ["ios-dev-1"],
+        identity_sig_b64: "valid-ed25519-sig",
+      },
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(client.getState().connectionState).toBe("connected");
+    expect(persistedFloor).toBe(3);
+
+    // 3. Rolled-back version (v2 < floor v3) -> MUST be rejected without state change.
+    sockets[0]!.receive({
+      type: "revocation_list_update",
+      revocation_list: {
+        version: 2,
+        issued_at: nowSec - 10,
+        expires_at: nowSec + 3600,
+        revoked_device_ids: ["ios-dev-1"],
+        identity_sig_b64: "valid-ed25519-sig",
+      },
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(client.getState().connectionState).toBe("connected");
+    expect(persistedFloor).toBe(3);
+
+    // 4. Valid monotonic v4 revoking peer ios-dev-2 -> accepted and updates pairedDevices.
+    sockets[0]!.receive({
+      type: "revocation_list_update",
+      revocation_list: {
+        version: 4,
+        issued_at: nowSec - 10,
+        expires_at: nowSec + 3600,
+        revoked_device_ids: ["ios-dev-2"],
+        identity_sig_b64: "valid-ed25519-sig",
+      },
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(persistedFloor).toBe(4);
+    expect(client.getState().connectionState).toBe("connected");
+    expect(client.getState().pairedDevices.find((d) => d.device_id === "ios-dev-2")?.revoked).toBe(
+      true,
+    );
+
+    // 5. Valid monotonic v5 revoking our own device -> transitions to revoked.
+    sockets[0]!.receive({
+      type: "revocation_list_update",
+      revocation_list: {
+        version: 5,
+        issued_at: nowSec - 5,
+        expires_at: nowSec + 3600,
+        revoked_device_ids: ["ios-dev-2", "ios-dev-1"],
+        identity_sig_b64: "valid-ed25519-sig",
+      },
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(persistedFloor).toBe(5);
+    expect(client.getState().connectionState).toBe("revoked");
   });
 });

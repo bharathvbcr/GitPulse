@@ -7,7 +7,7 @@
 
 use crate::remote::config::{KeychainStatus, REMOTE_APPROVAL_STATE_FILE};
 use crate::remote::pty_gate::{BoundedNonceSet, MAX_USED_NONCES};
-use crate::remote::revocations::{RevocationCache, TrustAnchorError, TrustAnchorProvider};
+use crate::remote::revocations::{RevocationStore, TrustAnchorError, TrustAnchorProvider};
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -133,7 +133,7 @@ impl SteeringIngressGate {
     }
 
     /// Strictly verifies a remote [`SignedSteeringConfirm`] via `waylode-protocol`
-    /// with a mandatory non-stale [`RevocationCache`].
+    /// with a mandatory non-stale [`RevocationStore`].
     #[allow(clippy::too_many_arguments)]
     pub fn verify_strict(
         &self,
@@ -143,7 +143,7 @@ impl SteeringIngressGate {
         expected_request_id: &str,
         expected_route: &str,
         device_cert: &DeviceCertificate,
-        revocations: &RevocationCache,
+        revocations: &RevocationStore,
         now_secs: i64,
     ) -> Result<SteeringIngressVerdict, ProtocolError> {
         let policy = revocations.enforced_policy(now_secs)?;
@@ -191,7 +191,7 @@ impl SteeringIngressGate {
         expected_request_id: &str,
         expected_route: &str,
         device_cert: Option<&DeviceCertificate>,
-        revocations: &RevocationCache,
+        revocations: &RevocationStore,
         now_secs: i64,
     ) -> SteeringIngressVerdict {
         let (Some(signed), Some(cert)) = (signed, device_cert) else {
@@ -321,7 +321,7 @@ pub fn build_host_tunnel_url(
 
 /// Manages per-mobile-device `waylode_protocol::crypto::TunnelSession`s on the
 /// host, tied to a single `host_epoch`, `EpochHandshakeReplayGuard`, and
-/// mandatory [`RevocationCache`].
+/// mandatory [`RevocationStore`].
 pub struct HostNoiseManager {
     host_device_id: String,
     host_epoch: u64,
@@ -369,7 +369,7 @@ impl HostNoiseManager {
         &mut self,
         host_noise_static_x25519: &[u8; 32],
         cert: &DeviceCertificate,
-        revocations: &RevocationCache,
+        revocations: &RevocationStore,
         msg1: &[u8],
         now_secs: i64,
     ) -> Result<Vec<u8>, ProtocolError> {
@@ -392,7 +392,7 @@ impl HostNoiseManager {
     }
 
     /// Drops any session whose device ID appears in `revocations`.
-    pub fn evict_revoked(&mut self, revocations: &RevocationCache) -> Vec<String> {
+    pub fn evict_revoked(&mut self, revocations: &RevocationStore) -> Vec<String> {
         let revoked: Vec<String> = self
             .sessions
             .keys()
@@ -450,7 +450,7 @@ impl HostNoiseManager {
     pub fn open_from_mobile(
         &mut self,
         frame: &OuterFrame,
-        revocations: &RevocationCache,
+        revocations: &RevocationStore,
     ) -> Result<ControlPlaneEvent, ProtocolError> {
         if frame.v != GPTF_VERSION {
             return Err(ProtocolError::Malformed(format!(
@@ -655,7 +655,7 @@ pub struct HostTunnelParams {
 pub async fn run_host_tunnel_once(
     params: &HostTunnelParams,
     trust: &dyn TrustAnchorProvider,
-    revocations: &Arc<Mutex<RevocationCache>>,
+    revocations: &Arc<Mutex<RevocationStore>>,
     noise_mgr: &Arc<Mutex<HostNoiseManager>>,
     snapshot_provider: &dyn InboxSnapshotProvider,
     inbound_tx: Option<&mpsc::Sender<(String, ControlPlaneEvent)>>,
@@ -1009,7 +1009,7 @@ mod tests {
         .unwrap();
         let rev_list =
             issue_revocation_list(&identity_seed, 1, now - 60, now + 3600, vec![]).unwrap();
-        let mut rev_cache = RevocationCache::new(identity_pub, Duration::from_secs(300));
+        let mut rev_cache = RevocationStore::new(identity_pub, Duration::from_secs(300));
         rev_cache.update(rev_list, now).unwrap();
 
         let mut host_mgr = HostNoiseManager::new("host-mac-1", 42);

@@ -1000,12 +1000,14 @@ fn kat_pinned_golden_digest_and_uniffi_tunnel_roundtrip() {
 
     let host_cert_json = serde_json::to_string(&host_cert).unwrap();
     let mobile_cert_json = serde_json::to_string(&mobile_cert).unwrap();
-    let mut init = uniffi_api::tunnel_initiator_new(
+    let rev_sm = uniffi_api::RevocationStateMachine::default();
+    let (mut init, _) = uniffi_api::tunnel_initiator_new(
+        &rev_sm,
+        "primary",
         &MOBILE_X_SECRET,
         &host_cert_json,
         &identity_pub,
         None,
-        0,
         NOW,
         "dev_host_01:9",
         9,
@@ -1431,4 +1433,173 @@ fn kat_cross_language_vector_files_match_byte_for_byte() {
     )
     .unwrap();
     assert_eq!(re_signed, signed_steer);
+}
+
+#[test]
+fn revocation_state_machine_enforces_monotonic_floor_restart_hydration_and_multi_account() {
+    let (identity_pub, host_cert, _mobile_cert) = fixture_certs();
+    let other_seed = [0x99u8; 32];
+    let other_pub = ed25519_public_from_secret(&other_seed);
+    let host_cert_json = serde_json::to_string(&host_cert).unwrap();
+
+    let srl_v1 = issue_revocation_list(&IDENTITY_SEED, 1, NOW - 60, NOW + 600, vec![]).unwrap();
+    let srl_v3 = issue_revocation_list(
+        &IDENTITY_SEED,
+        3,
+        NOW - 30,
+        NOW + 600,
+        vec!["dev_old".to_string()],
+    )
+    .unwrap();
+    let srl_v2_replay =
+        issue_revocation_list(&IDENTITY_SEED, 2, NOW - 20, NOW + 600, vec![]).unwrap();
+    let srl_v4_expired =
+        issue_revocation_list(&IDENTITY_SEED, 4, NOW - 600, NOW - 1, vec![]).unwrap();
+    let srl_v4_forged = issue_revocation_list(&other_seed, 4, NOW - 10, NOW + 600, vec![]).unwrap();
+    let srl_v4_host_revoked = issue_revocation_list(
+        &IDENTITY_SEED,
+        4,
+        NOW - 10,
+        NOW + 600,
+        vec!["dev_host_01".to_string()],
+    )
+    .unwrap();
+
+    let srl_v1_json = serde_json::to_string(&srl_v1).unwrap();
+    let srl_v3_json = serde_json::to_string(&srl_v3).unwrap();
+    let srl_v2_replay_json = serde_json::to_string(&srl_v2_replay).unwrap();
+    let srl_v4_expired_json = serde_json::to_string(&srl_v4_expired).unwrap();
+    let srl_v4_forged_json = serde_json::to_string(&srl_v4_forged).unwrap();
+    let srl_v4_host_revoked_json = serde_json::to_string(&srl_v4_host_revoked).unwrap();
+
+    let sm = uniffi_api::RevocationStateMachine::new(900);
+
+    // 1. tunnel_initiator_new verifies revocations_json and atomically advances floor to v3.
+    let (_hs, ingest) = uniffi_api::tunnel_initiator_new(
+        &sm,
+        "primary",
+        &MOBILE_X_SECRET,
+        &host_cert_json,
+        &identity_pub,
+        Some(&srl_v3_json),
+        NOW,
+        "dev_host_01:1",
+        1,
+    )
+    .unwrap();
+    let ingest = ingest.expect("must return verified ingest result");
+    assert_eq!(ingest.version, 3);
+    assert_eq!(sm.min_version("primary"), 3);
+
+    // 2. Replay v2 must be rejected without mutating state.
+    let err = sm
+        .ingest_revocation_update("primary", &identity_pub, &srl_v2_replay_json, NOW)
+        .err()
+        .unwrap();
+    assert!(matches!(
+        err,
+        ProtocolError::RevocationRollback { got: 2, min: 3 }
+    ));
+    assert_eq!(sm.min_version("primary"), 3);
+
+    // 3. Forged signature and expired list must be rejected without mutating state.
+    let err = sm
+        .ingest_revocation_update("primary", &identity_pub, &srl_v4_forged_json, NOW)
+        .err()
+        .unwrap();
+    assert!(matches!(err, ProtocolError::BadSignature(_)));
+    assert_eq!(sm.min_version("primary"), 3);
+
+    let err = sm
+        .ingest_revocation_update("primary", &identity_pub, &srl_v4_expired_json, NOW)
+        .err()
+        .unwrap();
+    assert!(matches!(err, ProtocolError::Expired(_)));
+    assert_eq!(sm.min_version("primary"), 3);
+
+    // 4. Simulated cold restart: new state machine hydrated from persisted (v3, srl_v3_json).
+    let restarted = uniffi_api::RevocationStateMachine::new(900);
+    let snap = restarted
+        .hydrate_account("primary", &identity_pub, 3, Some(&srl_v3_json), NOW)
+        .unwrap();
+    assert!(snap.has_fresh_list);
+    assert_eq!(snap.min_version, 3);
+    assert_eq!(snap.revoked_device_ids, vec!["dev_old".to_string()]);
+
+    // Replayed v1 or v2 after restart must fail closed!
+    let err = uniffi_api::tunnel_initiator_new(
+        &restarted,
+        "primary",
+        &MOBILE_X_SECRET,
+        &host_cert_json,
+        &identity_pub,
+        Some(&srl_v1_json),
+        NOW,
+        "dev_host_01:2",
+        2,
+    )
+    .err()
+    .unwrap();
+    assert!(matches!(
+        err,
+        ProtocolError::RevocationRollback { got: 1, min: 3 }
+    ));
+
+    // Reusing persisted verified list (revocations_json = None) works immediately within stale_ttl.
+    let (_hs2, ingest2) = uniffi_api::tunnel_initiator_new(
+        &restarted,
+        "primary",
+        &MOBILE_X_SECRET,
+        &host_cert_json,
+        &identity_pub,
+        None,
+        NOW + 100,
+        "dev_host_01:3",
+        3,
+    )
+    .unwrap();
+    assert!(ingest2.is_none());
+
+    // Past stale_ttl, omitting revocations_json fails closed.
+    let err = uniffi_api::tunnel_initiator_new(
+        &restarted,
+        "primary",
+        &MOBILE_X_SECRET,
+        &host_cert_json,
+        &identity_pub,
+        None,
+        NOW + 1000,
+        "dev_host_01:4",
+        4,
+    )
+    .err()
+    .unwrap();
+    assert!(matches!(err, ProtocolError::Expired(_)));
+
+    // Revoking host in v4 advances floor to 4 AND rejects the host handshake.
+    let err = uniffi_api::tunnel_initiator_new(
+        &restarted,
+        "primary",
+        &MOBILE_X_SECRET,
+        &host_cert_json,
+        &identity_pub,
+        Some(&srl_v4_host_revoked_json),
+        NOW,
+        "dev_host_01:5",
+        5,
+    )
+    .err()
+    .unwrap();
+    assert!(matches!(err, ProtocolError::Revoked(_)));
+    assert_eq!(restarted.min_version("primary"), 4);
+
+    // 5. Multi-account isolation: peer account has its own independent floor.
+    let peer_srl = issue_revocation_list(&other_seed, 7, NOW - 10, NOW + 600, vec![]).unwrap();
+    let peer_srl_json = serde_json::to_string(&peer_srl).unwrap();
+    let peer_res = restarted
+        .ingest_revocation_update("acct-peer", &other_pub, &peer_srl_json, NOW)
+        .unwrap();
+    assert_eq!(peer_res.version, 7);
+    assert_eq!(restarted.min_version("acct-peer"), 7);
+    assert_eq!(restarted.min_version("primary"), 4);
 }

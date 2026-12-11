@@ -13,6 +13,7 @@ import {
   type NativeSteeringSheetOutcome,
   type NativeSteeringSheetRequest,
   type RelayAuthHeaders,
+  type RevocationUpdateResult,
   type SignedApprovalDecision,
   type TunnelInitiatorParams,
   type VerifyApprovalDecisionParams,
@@ -112,6 +113,25 @@ export const WaylodeCrypto = {
     const init = await resolveNativeBinding().tunnelInitiatorNew(params);
     assertNoRawKeyMaterial(init, "tunnelInitiatorNew");
     return init;
+  },
+
+  async ingestRevocationUpdate(
+    accountId: string,
+    revocationsJson: string,
+    nowSec: number,
+    identityPubEd25519B64?: string,
+  ): Promise<RevocationUpdateResult> {
+    if (!accountId || !revocationsJson) {
+      throw new Error("ingestRevocationUpdate requires non-empty accountId and revocationsJson.");
+    }
+    const result = await resolveNativeBinding().ingestRevocationUpdate(
+      accountId,
+      revocationsJson,
+      nowSec,
+      identityPubEd25519B64,
+    );
+    assertNoRawKeyMaterial(result, "ingestRevocationUpdate");
+    return result;
   },
 
   async tunnelHandshakeComplete(

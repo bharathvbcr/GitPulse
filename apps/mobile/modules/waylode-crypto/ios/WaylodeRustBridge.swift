@@ -26,6 +26,76 @@ final class WaylodeRustBridge {
     private let lock = NSLock()
     private var pendingHandshakes: [String: AnyObject] = [:]
     private var tunnelHandles: [String: AnyObject] = [:]
+    #if canImport(WaylodeProtocol)
+    private let revocationStateMachine = WaylodeProtocol.RevocationStateMachine(staleTtlSecs: 900)
+    #endif
+
+    struct RevocationIngestOutcome {
+        let accountId: String
+        let minVersion: UInt64
+        let revokedDeviceIds: [String]
+        let verifiedListJson: String
+    }
+
+    func hydrateRevocationAccount(
+        accountId: String,
+        identityPubEd25519: Data,
+        persistedMinVersion: UInt64,
+        persistedListJson: String?,
+        nowSec: Int64
+    ) throws {
+        #if canImport(WaylodeProtocol)
+        try revocationStateMachine.hydrateAccount(
+            accountId: accountId,
+            identityPubEd25519: identityPubEd25519,
+            persistedMinVersion: persistedMinVersion,
+            persistedListJson: persistedListJson,
+            nowSec: nowSec
+        )
+        #else
+        throw BridgeError.frameworkUnavailable("revocation_state_machine_hydrate_account")
+        #endif
+    }
+
+    func ingestRevocationUpdate(
+        accountId: String,
+        identityPubEd25519: Data,
+        revocationsJson: String,
+        nowSec: Int64
+    ) throws -> RevocationIngestOutcome {
+        #if canImport(WaylodeProtocol)
+        let res = try revocationStateMachine.ingestRevocationUpdate(
+            accountId: accountId,
+            identityPubEd25519: identityPubEd25519,
+            revocationsJson: revocationsJson,
+            nowSec: nowSec
+        )
+        return RevocationIngestOutcome(
+            accountId: res.accountId,
+            minVersion: res.minVersion,
+            revokedDeviceIds: res.revokedDeviceIds,
+            verifiedListJson: res.verifiedListJson
+        )
+        #else
+        throw BridgeError.frameworkUnavailable("ingest_revocation_update")
+        #endif
+    }
+
+    func minRevocationVersion(accountId: String) -> UInt64 {
+        #if canImport(WaylodeProtocol)
+        return revocationStateMachine.minRevocationVersion(accountId: accountId)
+        #else
+        return 0
+        #endif
+    }
+
+    func verifiedRevocationListJson(accountId: String) -> String? {
+        #if canImport(WaylodeProtocol)
+        return revocationStateMachine.exportAccountSnapshot(accountId: accountId)?.verifiedListJson
+        #else
+        return nil
+        #endif
+    }
 
     func hashCanonical(toolName: String, toolInputJson: String, cwd: String) throws -> String {
         #if canImport(WaylodeProtocol)
@@ -188,7 +258,7 @@ final class WaylodeRustBridge {
         remoteCertJson: String,
         identityPubEd25519: Data,
         revocationsJson: String,
-        minRevocationVersion: UInt64,
+        accountId: String,
         nowSec: Int64,
         streamId: String,
         hostEpoch: UInt64
@@ -199,7 +269,8 @@ final class WaylodeRustBridge {
             remoteCertJson: remoteCertJson,
             identityPubEd25519: identityPubEd25519,
             revocationsJson: revocationsJson,
-            minRevocationVersion: minRevocationVersion,
+            stateMachine: revocationStateMachine,
+            accountId: accountId,
             nowSec: nowSec,
             streamId: streamId,
             hostEpoch: hostEpoch

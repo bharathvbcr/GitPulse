@@ -21,6 +21,7 @@ import {
   type SteeringPreviewResp,
 } from "../protocol/types";
 import { assertSecureRelayUrl } from "./noiseRelayTransport";
+import { WaylodeCrypto, type RevocationUpdateResult } from "../../modules/waylode-crypto/src";
 
 export { RECONNECT_MIN_MS, RECONNECT_MAX_MS };
 export const RELAY_CLOSE_REVOKED_OR_DOWNGRADED = WS_CLOSE_REVOKED;
@@ -71,7 +72,13 @@ export interface ControlPlaneTransport {
 export interface ControlPlaneClientOptions {
   readonly relayWsBaseUrl: string;
   readonly deviceId: string;
+  readonly accountId?: string;
   readonly transport: ControlPlaneTransport;
+  readonly ingestRevocationUpdate?: (
+    accountId: string,
+    revocationsJson: string,
+    nowSec: number,
+  ) => Promise<RevocationUpdateResult>;
   readonly now?: () => number;
   readonly random?: () => number;
   readonly scheduleTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
@@ -152,6 +159,12 @@ export class ControlPlaneClient {
   private readonly random: () => number;
   private readonly scheduleTimer: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
   private readonly clearTimer: (id: ReturnType<typeof setTimeout>) => void;
+  private readonly accountId: string;
+  private readonly ingestRevocationUpdate: (
+    accountId: string,
+    revocationsJson: string,
+    nowSec: number,
+  ) => Promise<RevocationUpdateResult>;
 
   constructor(private readonly options: ControlPlaneClientOptions) {
     assertSecureRelayUrl(options.relayWsBaseUrl);
@@ -168,6 +181,11 @@ export class ControlPlaneClient {
     this.random = options.random ?? (() => Math.random());
     this.scheduleTimer = options.scheduleTimer ?? ((fn, ms) => setTimeout(fn, ms));
     this.clearTimer = options.clearTimer ?? ((id) => clearTimeout(id));
+    this.accountId = options.accountId ?? "default";
+    this.ingestRevocationUpdate =
+      options.ingestRevocationUpdate ??
+      ((accountId, revocationsJson, nowSec) =>
+        WaylodeCrypto.ingestRevocationUpdate(accountId, revocationsJson, nowSec));
   }
 
   getState(): ControlPlaneState {
@@ -555,18 +573,7 @@ export class ControlPlaneClient {
       }
 
       case "revocation_list_update": {
-        const revokedSet = new Set(event.revocation_list.revoked_device_ids);
-        if (revokedSet.has(this.options.deviceId)) {
-          this.handleRevocationOrDowngrade(
-            `This device was revoked (SignedRevocationList v${event.revocation_list.version}).`,
-          );
-        } else {
-          this.setState({
-            pairedDevices: this.state.pairedDevices.map((d) =>
-              revokedSet.has(d.device_id) ? { ...d, revoked: true } : d,
-            ),
-          });
-        }
+        void this.handleRevocationListUpdate(event.revocation_list);
         break;
       }
 
@@ -589,6 +596,37 @@ export class ControlPlaneClient {
     }
     if (parsed && typeof parsed === "object" && "type" in parsed) {
       this.applyEvent(parsed as ControlPlaneEvent);
+    }
+  }
+
+  private async handleRevocationListUpdate(
+    revocationList: Extract<ControlPlaneEvent, { type: "revocation_list_update" }>["revocation_list"],
+  ): Promise<void> {
+    const nowSec = Math.floor(this.now() / 1000);
+    let verified: RevocationUpdateResult;
+    try {
+      verified = await this.ingestRevocationUpdate(
+        this.accountId,
+        JSON.stringify(revocationList),
+        nowSec,
+      );
+    } catch {
+      // Fail-closed: forged signature, expired timestamp, or rolled-back version
+      // MUST be rejected without altering client state.
+      return;
+    }
+
+    const revokedSet = new Set(verified.revoked_device_ids);
+    if (revokedSet.has(this.options.deviceId)) {
+      this.handleRevocationOrDowngrade(
+        `This device was revoked (SignedRevocationList v${verified.min_version}).`,
+      );
+    } else {
+      this.setState({
+        pairedDevices: this.state.pairedDevices.map((d) =>
+          revokedSet.has(d.device_id) ? { ...d, revoked: true } : d,
+        ),
+      });
     }
   }
 

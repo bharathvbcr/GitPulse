@@ -88,7 +88,7 @@ class WaylodeCryptoModule : Module() {
         AsyncFunction("tunnelInitiatorNew") { params: Map<String, Any?> ->
             val remoteCertJson = params["remote_cert_json"] as? String ?: ""
             val revocationsJson = params["revocations_json"] as? String ?: ""
-            val minRevVersion = (params["min_revocation_version"] as? Number)?.toLong() ?: 0L
+            val accountId = (params["account_id"] as? String)?.takeIf { it.isNotEmpty() } ?: "default"
             val nowSec = (params["now_sec"] as? Number)?.toLong() ?: (System.currentTimeMillis() / 1000L)
             val streamId = params["stream_id"] as? String ?: ""
             val hostEpoch = (params["host_epoch"] as? Number)?.toLong() ?: 0L
@@ -97,7 +97,7 @@ class WaylodeCryptoModule : Module() {
                 reactContext,
                 remoteCertJson,
                 revocationsJson,
-                minRevVersion,
+                accountId,
                 nowSec,
                 streamId,
                 hostEpoch,
@@ -105,6 +105,25 @@ class WaylodeCryptoModule : Module() {
             mapOf(
                 "session_id" to sessionId,
                 "handshake_init_b64" to initB64,
+            )
+        }
+
+        AsyncFunction("ingestRevocationUpdate") { accountId: String, revocationsJson: String, nowSec: Long, identityPubEd25519B64: String? ->
+            val normalizedAccountId = accountId.ifEmpty { "default" }
+            val identityPubOverride = identityPubEd25519B64
+                ?.takeIf { it.isNotEmpty() }
+                ?.let { Base64.decode(it, Base64.DEFAULT) }
+            val result = WaylodeRustBridge.ingestRevocationUpdate(
+                reactContext,
+                normalizedAccountId,
+                revocationsJson,
+                nowSec,
+                identityPubOverride,
+            )
+            mapOf(
+                "account_id" to result.accountId,
+                "min_version" to result.minVersion,
+                "revoked_device_ids" to result.revokedDeviceIds,
             )
         }
 
@@ -262,6 +281,16 @@ class WaylodeCryptoModule : Module() {
 
         AsyncFunction("verifyApprovalDecision") { params: Map<String, Any?> ->
             val identityPub = WaylodeRustBridge.loadPinnedAccountIdentityPub(reactContext)
+            val revocationsJson = params["revocations_json"] as? String ?: ""
+            val accountId = (params["account_id"] as? String)?.takeIf { it.isNotEmpty() } ?: "default"
+            val nowSec = (params["now_sec"] as? Number)?.toLong() ?: (System.currentTimeMillis() / 1000L)
+            val ingested = WaylodeRustBridge.ingestRevocationUpdate(
+                reactContext,
+                accountId,
+                revocationsJson,
+                nowSec,
+                identityPub,
+            )
             WaylodeRustBridge.nativeVerifyApprovalDecision(
                 decisionJson = params["decision_json"] as? String ?: "",
                 certJson = params["cert_json"] as? String ?: "",
@@ -269,9 +298,9 @@ class WaylodeCryptoModule : Module() {
                 expectedHostId = params["expected_host_id"] as? String ?: "",
                 expectedTicketId = params["expected_ticket_id"] as? String ?: "",
                 expectedInputSha256 = params["expected_input_sha256"] as? String ?: "",
-                revocationsJson = params["revocations_json"] as? String ?: "",
-                minRevocationVersion = (params["min_revocation_version"] as? Number)?.toLong() ?: 0L,
-                nowSec = (params["now_sec"] as? Number)?.toLong() ?: (System.currentTimeMillis() / 1000L),
+                revocationsJson = revocationsJson,
+                minRevocationVersion = ingested.minVersion,
+                nowSec = nowSec,
             )
         }
 

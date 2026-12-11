@@ -94,12 +94,34 @@ object WaylodeRustBridge {
         body: ByteArray,
     ): Map<String, String>
 
+    data class RevocationIngestOutcome(
+        val accountId: String,
+        val minVersion: Long,
+        val revokedDeviceIds: List<String>,
+        val verifiedListJson: String,
+    )
+
+    external fun nativeRevocationHydrateAccount(
+        accountId: String,
+        identityPubEd25519: ByteArray,
+        persistedMinVersion: Long,
+        persistedListJson: String?,
+        nowSec: Long,
+    )
+
+    external fun nativeIngestRevocationUpdate(
+        accountId: String,
+        identityPubEd25519: ByteArray,
+        revocationsJson: String,
+        nowSec: Long,
+    ): RevocationIngestOutcome
+
     external fun nativeTunnelInitiatorNew(
         localX25519Secret: ByteArray,
         remoteCertJson: String,
         identityPubEd25519: ByteArray,
         revocationsJson: String,
-        minRevocationVersion: Long,
+        accountId: String,
         nowSec: Long,
         streamId: String,
         hostEpoch: Long,
@@ -151,30 +173,81 @@ object WaylodeRustBridge {
         }
     }
 
+    private fun sanitizeAccountKey(accountId: String): String =
+        accountId.replace(Regex("[^A-Za-z0-9._-]"), "_")
+
+    private fun hydrateRevocationAccount(
+        context: Context,
+        accountId: String,
+        identityPub: ByteArray,
+        nowSec: Long,
+    ) {
+        val safeKey = sanitizeAccountKey(accountId)
+        val persistedMinVersion = unwrapIdentitySecret(context, "revocation_min_version_$safeKey")
+            ?.let { String(it, Charsets.UTF_8).trim().toLongOrNull() }
+            ?: 0L
+        val persistedListJson = unwrapIdentitySecret(context, "revocation_list_json_$safeKey")
+            ?.let { String(it, Charsets.UTF_8) }
+        nativeRevocationHydrateAccount(
+            accountId,
+            identityPub,
+            persistedMinVersion,
+            persistedListJson,
+            nowSec,
+        )
+    }
+
+    private fun persistRevocationState(
+        context: Context,
+        accountId: String,
+        minVersion: Long,
+        verifiedListJson: String,
+    ) {
+        val safeKey = sanitizeAccountKey(accountId)
+        wrapIdentitySecret(context, "revocation_min_version_$safeKey", minVersion.toString().toByteArray(Charsets.UTF_8))
+        wrapIdentitySecret(context, "revocation_list_json_$safeKey", verifiedListJson.toByteArray(Charsets.UTF_8))
+    }
+
+    fun ingestRevocationUpdate(
+        context: Context,
+        accountId: String,
+        revocationsJson: String,
+        nowSec: Long,
+        identityPubOverride: ByteArray? = null,
+    ): RevocationIngestOutcome {
+        val identityPub = identityPubOverride ?: loadPinnedAccountIdentityPub(context)
+        hydrateRevocationAccount(context, accountId, identityPub, nowSec)
+        val outcome = nativeIngestRevocationUpdate(accountId, identityPub, revocationsJson, nowSec)
+        persistRevocationState(context, accountId, outcome.minVersion, outcome.verifiedListJson)
+        return outcome
+    }
+
     fun tunnelInitiatorNew(
         context: Context,
         remoteCertJson: String,
         revocationsJson: String,
-        minRevocationVersion: Long,
+        accountId: String,
         nowSec: Long,
         streamId: String,
         hostEpoch: Long,
     ): Pair<String, String> {
         val secret = unwrapIdentitySecret(context, "x25519_v1")
             ?: throw IllegalStateException("X25519 identity key not initialized")
-        val identityPub = unwrapIdentitySecret(context, "account_identity_pub_ed25519_v1")
-            ?: throw IllegalStateException("Pinned account IdentityKey pubkey missing")
+        val identityPub = loadPinnedAccountIdentityPub(context)
+        hydrateRevocationAccount(context, accountId, identityPub, nowSec)
         return try {
             val (handle, firstMessage) = nativeTunnelInitiatorNew(
                 secret,
                 remoteCertJson,
                 identityPub,
                 revocationsJson,
-                minRevocationVersion,
+                accountId,
                 nowSec,
                 streamId,
                 hostEpoch,
             )
+            val ingested = nativeIngestRevocationUpdate(accountId, identityPub, revocationsJson, nowSec)
+            persistRevocationState(context, accountId, ingested.minVersion, ingested.verifiedListJson)
             val sessionId = UUID.randomUUID().toString()
             pendingHandshakes[sessionId] = handle
             sessionId to Base64.encodeToString(firstMessage, Base64.NO_WRAP)

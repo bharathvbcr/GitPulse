@@ -29,7 +29,7 @@ use super::ptyd_handoff::{
 };
 use super::revocations::{
     issue_device_certificate, issue_revocation_list, DeviceCertificate, DeviceKind,
-    InMemoryTrustAnchor, PlatformTrustAnchor, RevocationCache, SignedRevocationList,
+    InMemoryTrustAnchor, PlatformTrustAnchor, RevocationStore, SignedRevocationList,
     TrustAnchorProvider,
 };
 use super::tunnel::{
@@ -89,7 +89,7 @@ fn build_verified_mobile_fixture(
     [u8; 32], // mobile_p256_secret
     [u8; 32], // mobile_x25519_secret
     DeviceCertificate,
-    RevocationCache,
+    RevocationStore,
 ) {
     let identity_seed = [0xA1u8; 32];
     let identity_pub = ed25519_public_from_secret(&identity_seed);
@@ -113,7 +113,7 @@ fn build_verified_mobile_fixture(
 
     let rev_list =
         issue_revocation_list(&identity_seed, 5, now - 30, now + 3600, revoked_ids).unwrap();
-    let mut cache = RevocationCache::new(identity_pub, Duration::from_secs(900));
+    let mut cache = RevocationStore::new(identity_pub, Duration::from_secs(900));
     cache.update(rev_list, now).unwrap();
 
     (
@@ -376,7 +376,7 @@ fn revocation_cache_fails_closed_when_missing_stale_or_rolled_back() {
     let now = now_secs();
     let identity_seed = [0x55u8; 32];
     let identity_pub = ed25519_public_from_secret(&identity_seed);
-    let mut cache = RevocationCache::new(identity_pub, Duration::from_secs(600));
+    let mut cache = RevocationStore::new(identity_pub, Duration::from_secs(600));
 
     assert!(cache.should_bypass_remote_holds(now));
     assert!(cache.enforced_policy(now).is_err());
@@ -415,9 +415,90 @@ fn revocation_cache_fails_closed_when_missing_stale_or_rolled_back() {
 
 #[test]
 fn trust_anchor_reports_locked_keychain_without_hanging() {
-    let locked = InMemoryTrustAnchor::locked("screen is locked");
+    let locked = Arc::new(InMemoryTrustAnchor::locked("screen is locked"));
     assert!(locked.keychain_status().is_locked());
-    assert!(RevocationCache::from_trust_anchor(&locked, Duration::from_secs(60)).is_err());
+    assert!(RevocationStore::from_trust_anchor(locked, Duration::from_secs(60)).is_err());
+}
+
+#[test]
+fn revocation_store_persists_floor_and_list_across_host_restart_and_backs_approval_broker() {
+    let now = 1_800_000_000i64;
+    let id_seed = [0x41u8; 32];
+    let id_pub = ed25519_public_from_secret(&id_seed);
+    let host_ed = [0x42u8; 32];
+    let host_x = [0x43u8; 32];
+
+    let keychain = Arc::new(InMemoryTrustAnchor::unlocked(id_pub, host_ed, host_x));
+
+    // Initial boot: empty store fails closed, then ingests v3.
+    let mut store =
+        RevocationStore::from_trust_anchor_at(keychain.clone(), Duration::from_secs(900), now)
+            .expect("unlocked keychain");
+    assert!(store.is_stale(now));
+    assert_eq!(store.min_revocation_version(), 0);
+
+    let srl_v3 = issue_revocation_list(
+        &id_seed,
+        3,
+        now - 30,
+        now + 600,
+        vec!["mob-revoked-1".into()],
+    )
+    .unwrap();
+    store.update(srl_v3, now).unwrap();
+    assert_eq!(store.min_revocation_version(), 3);
+    assert!(store.is_revoked("mob-revoked-1"));
+
+    // Simulated host reboot: new RevocationStore hydrated from the same Keychain.
+    let restarted = Arc::new(Mutex::new(
+        RevocationStore::from_trust_anchor_at(keychain.clone(), Duration::from_secs(900), now + 60)
+            .expect("restarted store"),
+    ));
+    {
+        let mut guard = restarted.lock().unwrap();
+        // Immediately enforces persisted list within stale_ttl without network fetch.
+        assert!(!guard.is_stale(now + 60));
+        assert_eq!(guard.min_revocation_version(), 3);
+        assert!(guard.is_revoked("mob-revoked-1"));
+        assert!(guard.enforced_policy(now + 60).is_ok());
+
+        // Replayed v2 after restart MUST be rejected.
+        let srl_v2_replay = issue_revocation_list(&id_seed, 2, now, now + 600, vec![]).unwrap();
+        let err = guard.update(srl_v2_replay, now + 60).unwrap_err();
+        assert!(matches!(
+            err,
+            ProtocolError::RevocationRollback { got: 2, min: 3 }
+        ));
+    }
+
+    // Shared RevocationStore backs ApprovalBroker's TrustedApprovalKeyStore directly:
+    // advancing revocation in the store immediately updates ApprovalBroker with zero drift.
+    let broker_keys =
+        crate::alerts::approval_broker::TrustedApprovalKeyStore::with_revocation_store(
+            restarted.clone(),
+        );
+    assert!(broker_keys.check_remote_readiness(now + 60).is_ok());
+
+    let srl_v4 = issue_revocation_list(
+        &id_seed,
+        4,
+        now + 60,
+        now + 900,
+        vec!["mob-revoked-1".into(), "mob-revoked-2".into()],
+    )
+    .unwrap();
+    restarted.lock().unwrap().update(srl_v4, now + 60).unwrap();
+
+    // Past stale_ttl, a restarted store fails closed on the cached list BUT still
+    // preserves the persisted monotonic floor v4!
+    let stale_restarted = RevocationStore::from_trust_anchor_at(
+        keychain.clone(),
+        Duration::from_secs(900),
+        now + 2000,
+    )
+    .expect("stale restarted store");
+    assert!(stale_restarted.is_stale(now + 2000));
+    assert_eq!(stale_restarted.min_revocation_version(), 4);
 }
 
 // ---------------------------------------------------------------------------
@@ -430,7 +511,7 @@ fn handshake_mobile_and_host(
     host_x_secret: &[u8; 32],
     mob_x_secret: &[u8; 32],
     mob_cert: &DeviceCertificate,
-    rev_cache: &RevocationCache,
+    rev_cache: &RevocationStore,
 ) -> waylode_protocol::crypto::TunnelSession {
     let host_x_pub = x25519_public_from_secret(host_x_secret);
     let stream_id = host_mgr.stream_id();
@@ -1502,7 +1583,7 @@ fn steering_ingress_gate_requires_p256_signature_and_mandatory_revocations_befor
 
 /// Consumes the actual cross-language KAT vector files committed in
 /// `crates/waylode-protocol/tests/vectors/*.json` directly through our
-/// `RevocationCache`, `SteeringIngressGate`, and `waylode-protocol` wrappers!
+/// `RevocationStore`, `SteeringIngressGate`, and `waylode-protocol` wrappers!
 #[test]
 fn host_remote_wrappers_pass_all_waylode_protocol_kat_vector_files() {
     // 1. revocation_list_v1.json
@@ -1515,7 +1596,7 @@ fn host_remote_wrappers_pass_all_waylode_protocol_kat_vector_files() {
     let list: SignedRevocationList = serde_json::from_value(rev_vec["list"].clone()).unwrap();
     let valid_at = rev_vec["valid_at_sec"].as_i64().unwrap();
 
-    let mut cache = RevocationCache::new(id_pub, Duration::from_secs(900));
+    let mut cache = RevocationStore::new(id_pub, Duration::from_secs(900));
     cache.update(list, valid_at).unwrap();
     assert!(cache.is_revoked("dev_lost_01"));
     assert!(cache.is_revoked("dev_stolen_02"));

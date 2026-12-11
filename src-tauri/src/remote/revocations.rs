@@ -21,7 +21,8 @@
 
 use crate::remote::config::{probe_keychain_status, KeychainStatus};
 use std::collections::HashSet;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub use waylode_protocol::crypto::{
     issue_device_certificate, issue_revocation_list, verify_device_certificate,
     verify_revocation_list, RevocationPolicy,
@@ -41,6 +42,10 @@ pub const IDENTITY_PUB_ACCOUNT: &str = "account-identity-ed25519-pub";
 pub const HOST_ED25519_SEED_ACCOUNT: &str = "host-device-ed25519-seed";
 /// Keychain account name storing the 32-byte host static X25519 Noise IK secret.
 pub const HOST_NOISE_X25519_ACCOUNT: &str = "host-noise-static-x25519";
+/// Keychain account name storing the persisted monotonic `min_revocation_version` floor.
+pub const REVOCATION_MIN_VERSION_ACCOUNT: &str = "revocation-min-version";
+/// Keychain account name storing the last verified `SignedRevocationList` JSON.
+pub const REVOCATION_LIST_JSON_ACCOUNT: &str = "revocation-list-json";
 
 /// Errors produced when loading trust anchors from the platform Keychain.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,6 +79,35 @@ pub trait TrustAnchorProvider: Send + Sync {
     fn host_device_ed25519_seed(&self) -> Result<Zeroizing<[u8; 32]>, TrustAnchorError>;
     /// This host device's static X25519 secret key (32 bytes) for Noise `IK`.
     fn host_noise_static_x25519(&self) -> Result<Zeroizing<[u8; 32]>, TrustAnchorError>;
+
+    /// Loads the persisted monotonic `min_revocation_version` floor from OS Keychain /
+    /// Secret Service. Returns `Ok(None)` when no floor has been persisted yet.
+    fn load_revocation_min_version(&self) -> Result<Option<u64>, TrustAnchorError> {
+        Ok(None)
+    }
+
+    /// Persists the monotonic `min_revocation_version` floor into OS Keychain /
+    /// Secret Service (never an agent-writable `0600` file).
+    fn save_revocation_min_version(&self, _version: u64) -> Result<(), TrustAnchorError> {
+        Err(TrustAnchorError::Unavailable(
+            "OS Keychain revocation floor persistence unavailable on this provider".into(),
+        ))
+    }
+
+    /// Loads the last verified [`SignedRevocationList`] JSON from OS Keychain /
+    /// Secret Service. Callers MUST re-verify against `pinned_identity_key_ed25519`
+    /// and `stale_ttl` before granting trust.
+    fn load_revocation_list_json(&self) -> Result<Option<String>, TrustAnchorError> {
+        Ok(None)
+    }
+
+    /// Persists the last verified [`SignedRevocationList`] JSON into OS Keychain /
+    /// Secret Service (never an agent-writable `0600` file).
+    fn save_revocation_list_json(&self, _json: &str) -> Result<(), TrustAnchorError> {
+        Err(TrustAnchorError::Unavailable(
+            "OS Keychain revocation list persistence unavailable on this provider".into(),
+        ))
+    }
 
     /// Verifies that every required trust anchor and host secret is present and
     /// readable without prompting. Fails closed on locked/missing anchors.
@@ -144,6 +178,60 @@ impl PlatformTrustAnchor {
             ))
         }
     }
+    fn read_optional_bytes(&self, account: &str) -> Result<Option<Vec<u8>>, TrustAnchorError> {
+        match self.keychain_status() {
+            KeychainStatus::Unlocked { .. } => {}
+            KeychainStatus::KeychainLocked { reason } => {
+                return Err(TrustAnchorError::KeychainLocked(reason));
+            }
+            KeychainStatus::Unavailable { reason } => {
+                return Err(TrustAnchorError::Unavailable(reason));
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            macos_data_protection::read_item_bytes_optional(
+                &self.access_group,
+                &self.service,
+                account,
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = account;
+            Err(TrustAnchorError::Unavailable(
+                "OS Secret Service trust anchor is not provisioned on this platform".into(),
+            ))
+        }
+    }
+
+    fn write_bytes(&self, account: &str, bytes: &[u8]) -> Result<(), TrustAnchorError> {
+        match self.keychain_status() {
+            KeychainStatus::Unlocked { .. } => {}
+            KeychainStatus::KeychainLocked { reason } => {
+                return Err(TrustAnchorError::KeychainLocked(reason));
+            }
+            KeychainStatus::Unavailable { reason } => {
+                return Err(TrustAnchorError::Unavailable(reason));
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            macos_data_protection::write_item_bytes(
+                &self.access_group,
+                &self.service,
+                account,
+                bytes,
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (account, bytes);
+            Err(TrustAnchorError::Unavailable(
+                "OS Secret Service trust anchor is not provisioned on this platform".into(),
+            ))
+        }
+    }
 }
 
 impl TrustAnchorProvider for PlatformTrustAnchor {
@@ -163,6 +251,40 @@ impl TrustAnchorProvider for PlatformTrustAnchor {
     fn host_noise_static_x25519(&self) -> Result<Zeroizing<[u8; 32]>, TrustAnchorError> {
         self.read_fixed_32(HOST_NOISE_X25519_ACCOUNT)
     }
+
+    fn load_revocation_min_version(&self) -> Result<Option<u64>, TrustAnchorError> {
+        let Some(bytes) = self.read_optional_bytes(REVOCATION_MIN_VERSION_ACCOUNT)? else {
+            return Ok(None);
+        };
+        let raw = String::from_utf8(bytes).map_err(|_| {
+            TrustAnchorError::InvalidKeyMaterial("revocation min version is not UTF-8".into())
+        })?;
+        let parsed = raw.trim().parse::<u64>().map_err(|_| {
+            TrustAnchorError::InvalidKeyMaterial("revocation min version is not u64".into())
+        })?;
+        Ok(Some(parsed))
+    }
+
+    fn save_revocation_min_version(&self, version: u64) -> Result<(), TrustAnchorError> {
+        self.write_bytes(
+            REVOCATION_MIN_VERSION_ACCOUNT,
+            version.to_string().as_bytes(),
+        )
+    }
+
+    fn load_revocation_list_json(&self) -> Result<Option<String>, TrustAnchorError> {
+        let Some(bytes) = self.read_optional_bytes(REVOCATION_LIST_JSON_ACCOUNT)? else {
+            return Ok(None);
+        };
+        let raw = String::from_utf8(bytes).map_err(|_| {
+            TrustAnchorError::InvalidKeyMaterial("revocation list JSON is not UTF-8".into())
+        })?;
+        Ok(Some(raw))
+    }
+
+    fn save_revocation_list_json(&self, json: &str) -> Result<(), TrustAnchorError> {
+        self.write_bytes(REVOCATION_LIST_JSON_ACCOUNT, json.as_bytes())
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -181,6 +303,7 @@ mod macos_data_protection {
     type OSStatus = i32;
 
     const ERR_SEC_SUCCESS: OSStatus = 0;
+    const ERR_SEC_DUPLICATE_ITEM: OSStatus = -25299;
     const ERR_SEC_ITEM_NOT_FOUND: OSStatus = -25300;
     const ERR_SEC_INTERACTION_NOT_ALLOWED: OSStatus = -25308;
     const ERR_SEC_MISSING_ENTITLEMENT: OSStatus = -34018;
@@ -195,9 +318,13 @@ mod macos_data_protection {
         static kSecAttrAccessGroup: CFStringRef;
         static kSecUseDataProtectionKeychain: CFStringRef;
         static kSecReturnData: CFStringRef;
+        static kSecValueData: CFStringRef;
         static kSecMatchLimit: CFStringRef;
         static kSecMatchLimitOne: CFStringRef;
         fn SecItemCopyMatching(query: CFDictionaryRef, result: *mut CFTypeRef) -> OSStatus;
+        fn SecItemAdd(attributes: CFDictionaryRef, result: *mut CFTypeRef) -> OSStatus;
+        fn SecItemUpdate(query: CFDictionaryRef, attributes_to_update: CFDictionaryRef)
+            -> OSStatus;
     }
 
     #[link(name = "CoreFoundation", kind = "framework")]
@@ -220,6 +347,7 @@ mod macos_data_protection {
             key_callbacks: *const c_void,
             value_callbacks: *const c_void,
         ) -> CFDictionaryRef;
+        fn CFDataCreate(allocator: CFAllocatorRef, bytes: *const u8, length: CFIndex) -> CFDataRef;
         fn CFDataGetLength(the_data: CFDataRef) -> CFIndex;
         fn CFDataGetBytePtr(the_data: CFDataRef) -> *const u8;
         fn CFRelease(cf: CFTypeRef);
@@ -348,6 +476,216 @@ mod macos_data_protection {
             ))),
         }
     }
+
+    /// Reads an arbitrary byte blob from the macOS Data Protection Keychain.
+    /// Returns `Ok(None)` when the item has not been provisioned yet.
+    pub(super) fn read_item_bytes_optional(
+        access_group: &str,
+        service: &str,
+        account: &str,
+    ) -> Result<Option<Vec<u8>>, TrustAnchorError> {
+        let cf_service = cf_string(service)?;
+        let cf_account = cf_string(account)?;
+        let cf_group = cf_string(access_group)?;
+
+        let (keys, values) = unsafe {
+            (
+                [
+                    kSecClass as CFTypeRef,
+                    kSecAttrService as CFTypeRef,
+                    kSecAttrAccount as CFTypeRef,
+                    kSecAttrAccessGroup as CFTypeRef,
+                    kSecUseDataProtectionKeychain as CFTypeRef,
+                    kSecReturnData as CFTypeRef,
+                    kSecMatchLimit as CFTypeRef,
+                ],
+                [
+                    kSecClassGenericPassword as CFTypeRef,
+                    cf_service.0,
+                    cf_account.0,
+                    cf_group.0,
+                    kCFBooleanTrue as CFTypeRef,
+                    kCFBooleanTrue as CFTypeRef,
+                    kSecMatchLimitOne as CFTypeRef,
+                ],
+            )
+        };
+
+        let dict_ptr = unsafe {
+            CFDictionaryCreate(
+                std::ptr::null(),
+                keys.as_ptr(),
+                values.as_ptr(),
+                keys.len() as CFIndex,
+                &kCFTypeDictionaryKeyCallBacks as *const c_void,
+                &kCFTypeDictionaryValueCallBacks as *const c_void,
+            )
+        };
+        if dict_ptr.is_null() {
+            return Err(TrustAnchorError::Unavailable(
+                "CFDictionaryCreate returned null".into(),
+            ));
+        }
+        let _dict = CfGuard(dict_ptr);
+
+        let mut out: CFTypeRef = std::ptr::null();
+        let status = unsafe { SecItemCopyMatching(dict_ptr, &mut out) };
+        let _out_guard = CfGuard(out);
+
+        match status {
+            ERR_SEC_SUCCESS => {
+                if out.is_null() {
+                    return Ok(None);
+                }
+                let len = unsafe { CFDataGetLength(out as CFDataRef) };
+                if len < 0 {
+                    return Err(TrustAnchorError::InvalidKeyMaterial(format!(
+                        "Keychain item '{account}' returned negative length"
+                    )));
+                }
+                let slice = unsafe {
+                    std::slice::from_raw_parts(CFDataGetBytePtr(out as CFDataRef), len as usize)
+                };
+                Ok(Some(slice.to_vec()))
+            }
+            ERR_SEC_ITEM_NOT_FOUND => Ok(None),
+            ERR_SEC_INTERACTION_NOT_ALLOWED => Err(TrustAnchorError::KeychainLocked(format!(
+                "Data Protection Keychain locked for '{account}' (OSStatus {status})"
+            ))),
+            ERR_SEC_MISSING_ENTITLEMENT => Err(TrustAnchorError::Unavailable(format!(
+                "Data Protection Keychain entitlement missing for access group '{access_group}' (OSStatus {status})"
+            ))),
+            other => Err(TrustAnchorError::Unavailable(format!(
+                "Data Protection Keychain lookup for '{account}' failed (OSStatus {other})"
+            ))),
+        }
+    }
+
+    /// Persists an arbitrary byte blob into the macOS Data Protection Keychain.
+    pub(super) fn write_item_bytes(
+        access_group: &str,
+        service: &str,
+        account: &str,
+        bytes: &[u8],
+    ) -> Result<(), TrustAnchorError> {
+        let cf_service = cf_string(service)?;
+        let cf_account = cf_string(account)?;
+        let cf_group = cf_string(access_group)?;
+        let cf_data_ptr =
+            unsafe { CFDataCreate(std::ptr::null(), bytes.as_ptr(), bytes.len() as CFIndex) };
+        if cf_data_ptr.is_null() {
+            return Err(TrustAnchorError::Unavailable(
+                "CFDataCreate returned null".into(),
+            ));
+        }
+        let cf_data = CfGuard(cf_data_ptr);
+
+        let (add_keys, add_vals) = unsafe {
+            (
+                [
+                    kSecClass as CFTypeRef,
+                    kSecAttrService as CFTypeRef,
+                    kSecAttrAccount as CFTypeRef,
+                    kSecAttrAccessGroup as CFTypeRef,
+                    kSecUseDataProtectionKeychain as CFTypeRef,
+                    kSecValueData as CFTypeRef,
+                ],
+                [
+                    kSecClassGenericPassword as CFTypeRef,
+                    cf_service.0,
+                    cf_account.0,
+                    cf_group.0,
+                    kCFBooleanTrue as CFTypeRef,
+                    cf_data.0,
+                ],
+            )
+        };
+        let add_dict = unsafe {
+            CFDictionaryCreate(
+                std::ptr::null(),
+                add_keys.as_ptr(),
+                add_vals.as_ptr(),
+                add_keys.len() as CFIndex,
+                &kCFTypeDictionaryKeyCallBacks as *const c_void,
+                &kCFTypeDictionaryValueCallBacks as *const c_void,
+            )
+        };
+        if add_dict.is_null() {
+            return Err(TrustAnchorError::Unavailable(
+                "CFDictionaryCreate add failed".into(),
+            ));
+        }
+        let _add_guard = CfGuard(add_dict);
+        let status = unsafe { SecItemAdd(add_dict, std::ptr::null_mut()) };
+        if status == ERR_SEC_SUCCESS {
+            return Ok(());
+        }
+        if status == ERR_SEC_INTERACTION_NOT_ALLOWED {
+            return Err(TrustAnchorError::KeychainLocked(format!(
+                "Data Protection Keychain locked for '{account}' (OSStatus {status})"
+            )));
+        }
+        if status == ERR_SEC_DUPLICATE_ITEM {
+            let (q_keys, q_vals) = unsafe {
+                (
+                    [
+                        kSecClass as CFTypeRef,
+                        kSecAttrService as CFTypeRef,
+                        kSecAttrAccount as CFTypeRef,
+                        kSecAttrAccessGroup as CFTypeRef,
+                        kSecUseDataProtectionKeychain as CFTypeRef,
+                    ],
+                    [
+                        kSecClassGenericPassword as CFTypeRef,
+                        cf_service.0,
+                        cf_account.0,
+                        cf_group.0,
+                        kCFBooleanTrue as CFTypeRef,
+                    ],
+                )
+            };
+            let q_dict = unsafe {
+                CFDictionaryCreate(
+                    std::ptr::null(),
+                    q_keys.as_ptr(),
+                    q_vals.as_ptr(),
+                    q_keys.len() as CFIndex,
+                    &kCFTypeDictionaryKeyCallBacks as *const c_void,
+                    &kCFTypeDictionaryValueCallBacks as *const c_void,
+                )
+            };
+            let (u_keys, u_vals) = unsafe { ([kSecValueData as CFTypeRef], [cf_data.0]) };
+            let u_dict = unsafe {
+                CFDictionaryCreate(
+                    std::ptr::null(),
+                    u_keys.as_ptr(),
+                    u_vals.as_ptr(),
+                    1,
+                    &kCFTypeDictionaryKeyCallBacks as *const c_void,
+                    &kCFTypeDictionaryValueCallBacks as *const c_void,
+                )
+            };
+            let _qg = CfGuard(q_dict);
+            let _ug = CfGuard(u_dict);
+            if !q_dict.is_null() && !u_dict.is_null() {
+                let upd = unsafe { SecItemUpdate(q_dict, u_dict) };
+                if upd == ERR_SEC_SUCCESS {
+                    return Ok(());
+                }
+                if upd == ERR_SEC_INTERACTION_NOT_ALLOWED {
+                    return Err(TrustAnchorError::KeychainLocked(format!(
+                        "Data Protection Keychain locked for '{account}' (OSStatus {upd})"
+                    )));
+                }
+                return Err(TrustAnchorError::Unavailable(format!(
+                    "Data Protection Keychain update for '{account}' failed (OSStatus {upd})"
+                )));
+            }
+        }
+        Err(TrustAnchorError::Unavailable(format!(
+            "Data Protection Keychain write for '{account}' failed (OSStatus {status})"
+        )))
+    }
 }
 
 /// Test-only in-memory trust anchor provider.
@@ -361,6 +699,8 @@ pub struct InMemoryTrustAnchor {
     pub identity_pub_ed25519: [u8; 32],
     pub host_ed25519_seed: Zeroizing<[u8; 32]>,
     pub host_noise_static_x25519: Zeroizing<[u8; 32]>,
+    pub revocation_min_version: Arc<std::sync::Mutex<Option<u64>>>,
+    pub revocation_list_json: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 #[cfg(test)]
@@ -377,6 +717,8 @@ impl InMemoryTrustAnchor {
             identity_pub_ed25519,
             host_ed25519_seed: Zeroizing::new(host_ed25519_seed),
             host_noise_static_x25519: Zeroizing::new(host_noise_static_x25519),
+            revocation_min_version: Arc::new(std::sync::Mutex::new(None)),
+            revocation_list_json: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -388,6 +730,8 @@ impl InMemoryTrustAnchor {
             identity_pub_ed25519: [0u8; 32],
             host_ed25519_seed: Zeroizing::new([0u8; 32]),
             host_noise_static_x25519: Zeroizing::new([0u8; 32]),
+            revocation_min_version: Arc::new(std::sync::Mutex::new(None)),
+            revocation_list_json: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 }
@@ -433,38 +777,177 @@ impl TrustAnchorProvider for InMemoryTrustAnchor {
             }
         }
     }
+
+    fn load_revocation_min_version(&self) -> Result<Option<u64>, TrustAnchorError> {
+        match &self.status {
+            KeychainStatus::Unlocked { .. } => Ok(*self
+                .revocation_min_version
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)),
+            KeychainStatus::KeychainLocked { reason } => {
+                Err(TrustAnchorError::KeychainLocked(reason.clone()))
+            }
+            KeychainStatus::Unavailable { reason } => {
+                Err(TrustAnchorError::Unavailable(reason.clone()))
+            }
+        }
+    }
+
+    fn save_revocation_min_version(&self, version: u64) -> Result<(), TrustAnchorError> {
+        match &self.status {
+            KeychainStatus::Unlocked { .. } => {
+                *self
+                    .revocation_min_version
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(version);
+                Ok(())
+            }
+            KeychainStatus::KeychainLocked { reason } => {
+                Err(TrustAnchorError::KeychainLocked(reason.clone()))
+            }
+            KeychainStatus::Unavailable { reason } => {
+                Err(TrustAnchorError::Unavailable(reason.clone()))
+            }
+        }
+    }
+
+    fn load_revocation_list_json(&self) -> Result<Option<String>, TrustAnchorError> {
+        match &self.status {
+            KeychainStatus::Unlocked { .. } => Ok(self
+                .revocation_list_json
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()),
+            KeychainStatus::KeychainLocked { reason } => {
+                Err(TrustAnchorError::KeychainLocked(reason.clone()))
+            }
+            KeychainStatus::Unavailable { reason } => {
+                Err(TrustAnchorError::Unavailable(reason.clone()))
+            }
+        }
+    }
+
+    fn save_revocation_list_json(&self, json: &str) -> Result<(), TrustAnchorError> {
+        match &self.status {
+            KeychainStatus::Unlocked { .. } => {
+                *self
+                    .revocation_list_json
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(json.to_string());
+                Ok(())
+            }
+            KeychainStatus::KeychainLocked { reason } => {
+                Err(TrustAnchorError::KeychainLocked(reason.clone()))
+            }
+            KeychainStatus::Unavailable { reason } => {
+                Err(TrustAnchorError::Unavailable(reason.clone()))
+            }
+        }
+    }
 }
 
-/// Host-side cache for the Account IdentityKey-signed [`SignedRevocationList`]
-/// (Opus R3). Delegates all cryptographic verification to `waylode-protocol`.
-#[derive(Debug, Clone)]
-pub struct RevocationCache {
+fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+/// Unified host-side revocation store backed by OS Keychain / Secret Service via
+/// [`TrustAnchorProvider`] (Opus R3).
+///
+/// Persists both the monotonic `min_revocation_version` floor and the last verified
+/// [`SignedRevocationList`] JSON in OS Keychain (never an agent-writable `0600` file),
+/// and serves [`RevocationPolicy::Enforced`] to `HostNoiseManager`, `PtyInputGate`,
+/// `ManviTicketGate`, and `ApprovalBroker`.
+#[derive(Clone)]
+pub struct RevocationStore {
     identity_pub_ed25519: [u8; 32],
     stale_ttl: Duration,
+    provider: Option<Arc<dyn TrustAnchorProvider>>,
     current_list: Option<SignedRevocationList>,
-    current_version: u64,
+    min_revocation_version: u64,
     last_refreshed_at: Option<i64>,
     revoked_ids: HashSet<String>,
 }
 
-impl RevocationCache {
-    /// Creates a new fail-closed cache pinned to the IdentityKey loaded from
-    /// a [`TrustAnchorProvider`]. Starts empty/stale until a valid signed list
-    /// is ingested.
+impl std::fmt::Debug for RevocationStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RevocationStore")
+            .field("stale_ttl", &self.stale_ttl)
+            .field("has_provider", &self.provider.is_some())
+            .field("min_revocation_version", &self.min_revocation_version)
+            .field("last_refreshed_at", &self.last_refreshed_at)
+            .field("revoked_count", &self.revoked_ids.len())
+            .finish()
+    }
+}
+
+impl RevocationStore {
+    /// Creates a new Keychain-backed store pinned to the IdentityKey loaded from
+    /// `provider`, hydrating any persisted `min_revocation_version` floor and
+    /// verifying any persisted [`SignedRevocationList`] JSON against
+    /// `pinned_identity_key_ed25519` and `stale_ttl` at the current wall clock.
     pub fn from_trust_anchor(
-        provider: &dyn TrustAnchorProvider,
+        provider: Arc<dyn TrustAnchorProvider>,
         stale_ttl: Duration,
     ) -> Result<Self, TrustAnchorError> {
-        let pub_bytes = provider.pinned_identity_key_ed25519()?;
-        Ok(Self::new(pub_bytes, stale_ttl))
+        Self::from_trust_anchor_at(provider, stale_ttl, now_unix_secs())
     }
 
+    /// Deterministic clock variant of [`Self::from_trust_anchor`] for testing cold-start
+    /// hydration and `stale_ttl` enforcement.
+    pub fn from_trust_anchor_at(
+        provider: Arc<dyn TrustAnchorProvider>,
+        stale_ttl: Duration,
+        now_secs: i64,
+    ) -> Result<Self, TrustAnchorError> {
+        let identity_pub_ed25519 = provider.pinned_identity_key_ed25519()?;
+        let mut min_revocation_version = provider.load_revocation_min_version()?.unwrap_or(0);
+        let mut current_list = None;
+        let mut last_refreshed_at = None;
+        let mut revoked_ids = HashSet::new();
+
+        if let Some(raw_json) = provider.load_revocation_list_json()? {
+            if let Ok(list) = serde_json::from_str::<SignedRevocationList>(&raw_json) {
+                let age = now_secs.saturating_sub(list.issued_at);
+                let within_ttl = age <= i64::try_from(stale_ttl.as_secs()).unwrap_or(i64::MAX);
+                if within_ttl
+                    && verify_revocation_list(
+                        &list,
+                        &identity_pub_ed25519,
+                        min_revocation_version,
+                        now_secs,
+                    )
+                    .is_ok()
+                {
+                    min_revocation_version = min_revocation_version.max(list.version);
+                    revoked_ids = list.revoked_device_ids.iter().cloned().collect();
+                    last_refreshed_at = Some(list.issued_at);
+                    current_list = Some(list);
+                }
+            }
+        }
+
+        Ok(Self {
+            identity_pub_ed25519,
+            stale_ttl,
+            provider: Some(provider),
+            current_list,
+            min_revocation_version,
+            last_refreshed_at,
+            revoked_ids,
+        })
+    }
+
+    /// Creates an in-memory store (without Keychain persistence) for isolated unit tests.
     pub fn new(identity_pub_ed25519: [u8; 32], stale_ttl: Duration) -> Self {
         Self {
             identity_pub_ed25519,
             stale_ttl,
+            provider: None,
             current_list: None,
-            current_version: 0,
+            min_revocation_version: 0,
             last_refreshed_at: None,
             revoked_ids: HashSet::new(),
         }
@@ -475,25 +958,59 @@ impl RevocationCache {
     }
 
     pub fn current_version(&self) -> u64 {
-        self.current_version
+        self.min_revocation_version
+    }
+
+    pub fn min_revocation_version(&self) -> u64 {
+        self.min_revocation_version
+    }
+
+    pub fn current_list(&self) -> Option<&SignedRevocationList> {
+        self.current_list.as_ref()
+    }
+
+    pub fn revoked_ids_sorted(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.revoked_ids.iter().cloned().collect();
+        ids.sort();
+        ids
     }
 
     /// Ingests a freshly fetched [`SignedRevocationList`] via
     /// `waylode_protocol::crypto::verify_revocation_list`, enforcing strict
-    /// Ed25519 verification, monotonic version progression, and expiry bounds.
+    /// Ed25519 verification, monotonic version progression against the persisted
+    /// floor, expiry bounds, and Keychain persistence.
     pub fn update(
         &mut self,
         list: SignedRevocationList,
         now_secs: i64,
     ) -> Result<(), ProtocolError> {
-        let min_version = if self.last_refreshed_at.is_some() {
-            self.current_version
-        } else {
-            0
-        };
-        verify_revocation_list(&list, &self.identity_pub_ed25519, min_version, now_secs)?;
+        verify_revocation_list(
+            &list,
+            &self.identity_pub_ed25519,
+            self.min_revocation_version,
+            now_secs,
+        )?;
 
-        self.current_version = list.version;
+        if let Some(provider) = &self.provider {
+            let serialized = serde_json::to_string(&list)
+                .map_err(|e| ProtocolError::Json(format!("serialize revocation list: {e}")))?;
+            provider
+                .save_revocation_min_version(list.version)
+                .map_err(|e| {
+                    ProtocolError::InvalidInput(format!(
+                        "failed persisting revocation min_version to keychain: {e}"
+                    ))
+                })?;
+            provider
+                .save_revocation_list_json(&serialized)
+                .map_err(|e| {
+                    ProtocolError::InvalidInput(format!(
+                        "failed persisting revocation list to keychain: {e}"
+                    ))
+                })?;
+        }
+
+        self.min_revocation_version = list.version;
         self.revoked_ids = list.revoked_device_ids.iter().cloned().collect();
         self.current_list = Some(list);
         self.last_refreshed_at = Some(now_secs);
@@ -525,7 +1042,7 @@ impl RevocationCache {
 
     /// Produces a mandatory [`RevocationPolicy::Enforced`] for `waylode-protocol`
     /// verifiers. Fails closed with [`ProtocolError::Expired`] whenever the
-    /// cache is missing or stale past TTL.
+    /// store is missing or stale past TTL.
     pub fn enforced_policy(&self, now_secs: i64) -> Result<RevocationPolicy<'_>, ProtocolError> {
         if self.is_stale(now_secs) {
             return Err(ProtocolError::Expired(
@@ -537,7 +1054,7 @@ impl RevocationCache {
         })?;
         Ok(RevocationPolicy::Enforced {
             list,
-            min_version: self.current_version,
+            min_version: self.min_revocation_version,
         })
     }
 
@@ -550,5 +1067,15 @@ impl RevocationCache {
     ) -> Result<(), ProtocolError> {
         let policy = self.enforced_policy(now_secs)?;
         verify_device_certificate(cert, &self.identity_pub_ed25519, policy, now_secs)
+    }
+
+    /// Test-only helper to seed an already-expired revocation list directly so
+    /// tests verify fail-closed expiry handling deterministically without sleep.
+    #[cfg(test)]
+    pub(crate) fn seed_list_for_test(&mut self, list: SignedRevocationList) {
+        self.min_revocation_version = self.min_revocation_version.max(list.version);
+        self.revoked_ids = list.revoked_device_ids.iter().cloned().collect();
+        self.last_refreshed_at = Some(list.issued_at);
+        self.current_list = Some(list);
     }
 }
