@@ -1007,8 +1007,13 @@ impl WorkbenchState {
             model,
             provider,
             destination,
-            complete: std::sync::Arc::new(move |params| {
+            complete: std::sync::Arc::new(move |mut params| {
                 let answer = state.worker(Some(selection.clone())).and_then(|worker| {
+                    // Older Manvi binaries enforce `RejectUnknownMembers(true)` on
+                    // `work.assist.complete`, so only forward `caller_class` when
+                    // the worker's `hello` handshake advertises support for it.
+                    let hello = worker.handshake().ok().map(|(_, h)| h);
+                    gate_assist_caller_class(&mut params, hello.as_ref());
                     let answer = state.call_worker(
                         Arc::clone(&worker),
                         crate::ai::OP_ASSIST_COMPLETE,
@@ -1087,6 +1092,19 @@ impl WorkbenchState {
             &hello,
             crate::ai::OP_ASSIST_COMPLETE,
         ))
+    }
+
+    /// Whether the worker for `selection` advertises `caller_class` support
+    /// for `caller_class` on `work.assist.complete`.
+    pub(crate) fn assist_supports_caller_class(
+        &self,
+        selection: &crate::harness::sidecar::ModelSelection,
+        caller_class: &str,
+    ) -> bool {
+        self.worker(Some(selection.clone()))
+            .ok()
+            .and_then(|worker| worker.handshake().ok())
+            .is_some_and(|(_, hello)| hello.supports_assist_caller_class(caller_class))
     }
 
     /// Stops the live profile worker whatever it was spawned with, so the next
@@ -1426,6 +1444,31 @@ fn upgrade_owned_profile(store: &Store, profile: &Path) -> Result<(), WorkbenchE
 /// What a person is told when Manvi's worker refuses because the profile has
 /// not been upgraded: the host owns that step, so the way out is to let it.
 const SCHEMA_UPGRADE_REQUIRED: &str = "The task profile is on an older schema and Manvi's worker does not upgrade a shared profile. Waylode upgrades it, after a backup, the first time it opens the profile: restart Waylode, and see Diagnostics if it reports the upgrade failed.";
+
+/// Strips `caller_class` from `work.assist.complete` params unless the running
+/// Manvi binary explicitly advertised support for that class in `hello`.
+/// Older Manvi binaries enforce `RejectUnknownMembers(true)` on
+/// `work.assist.complete`, so sending `caller_class` unconditionally would fail
+/// every call against an older binary.
+pub(crate) fn gate_assist_caller_class(
+    params: &mut Value,
+    hello: Option<&crate::harness::protocol::HelloResult>,
+) {
+    let Some(obj) = params.as_object_mut() else {
+        return;
+    };
+    let Some(class) = obj
+        .get("caller_class")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+    else {
+        return;
+    };
+    let supported = hello.is_some_and(|h| h.supports_assist_caller_class(&class));
+    if !supported {
+        obj.remove("caller_class");
+    }
+}
 
 fn worker_error(profile: &Path, error: crate::harness::HarnessError) -> WorkbenchError {
     match error {
