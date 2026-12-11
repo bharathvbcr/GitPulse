@@ -121,8 +121,15 @@ describe("native workbench boundary", () => {
 
   it.each(["revision_conflict", "not_found", "busy", "store_error"])("preserves native %s errors for recovery decisions", async (code) => {
     native.mockRejectedValueOnce({ code, message: "A specific storage failure" });
-    await expect(getTask(item.id)).rejects.toMatchObject({ code, message: "A specific storage failure" });
+    await expect(getTask(item.id)).rejects.toMatchObject({ code, message: "A specific storage failure", retryable: false });
     expect(native).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves wire retryable flags on WorkbenchError", async () => {
+    native.mockRejectedValueOnce({ code: "busy", message: "Worker busy", retryable: true });
+    await expect(getTask(item.id)).rejects.toMatchObject({ code: "busy", message: "Worker busy", retryable: true });
+    native.mockRejectedValueOnce({ code: "invalid_input", message: "Bad input", retryable: false });
+    await expect(getTask(item.id)).rejects.toMatchObject({ code: "invalid_input", message: "Bad input", retryable: false });
   });
 
   it.each([undefined, null, 5, { ok: true }, "{truncated", "x".repeat(2 * 1024 * 1024 + 1)])("rejects malformed or oversized native envelopes %#", async (value) => {
