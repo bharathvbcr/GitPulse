@@ -22,6 +22,12 @@ fn now_secs() -> i64 {
         .as_secs() as i64
 }
 
+fn random_test_nonce() -> String {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).expect("OS CSPRNG should provide test nonce entropy");
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
 fn kat_p256_keypair() -> ([u8; 32], Vec<u8>) {
     let secret = [0x66u8; 32];
     let pub_sec1 = base64::engine::general_purpose::STANDARD
@@ -322,6 +328,7 @@ fn remote_pty_tunnel_handler_attaches_resizes_enforces_p256_writes_and_tears_dow
     let cmd = b"git status\r";
     let cmd_b64 = base64::engine::general_purpose::STANDARD.encode(cmd);
     let cmd_hash = sha256_hex(cmd);
+    let first_nonce = random_test_nonce();
     let step_up = sign_approval_decision_software(
         &mob_p256_secret,
         "mob-iphone-1",
@@ -329,7 +336,7 @@ fn remote_pty_tunnel_handler_attaches_resizes_enforces_p256_writes_and_tears_dow
         &consent.token_id,
         &cmd_hash,
         ApprovalDecisionKind::AllowOnce,
-        "pty-nonce-1",
+        &first_nonce,
         now - 5,
         now + 30,
     )
@@ -353,6 +360,7 @@ fn remote_pty_tunnel_handler_attaches_resizes_enforces_p256_writes_and_tears_dow
     assert_eq!(recorded_writes.lock().unwrap().len(), 1);
 
     // 5. Expired consent is rejected and audited.
+    let second_nonce = random_test_nonce();
     let fresh_step_up = sign_approval_decision_software(
         &mob_p256_secret,
         "mob-iphone-1",
@@ -360,7 +368,7 @@ fn remote_pty_tunnel_handler_attaches_resizes_enforces_p256_writes_and_tears_dow
         &consent.token_id,
         &cmd_hash,
         ApprovalDecisionKind::AllowOnce,
-        "pty-nonce-2",
+        &second_nonce,
         now + 125,
         now + 150,
     )
