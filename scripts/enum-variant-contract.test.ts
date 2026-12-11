@@ -96,8 +96,12 @@ const NO_TS_MIRROR = new Map<string, string>([
     "read from `remote-control.json` by `wayloded` and the approval path; no IPC command carries it and the frontend never branches on it",
   ],
   [
-    "KeychainStatus",
-    "internally tagged enum, not a unit enum; reported by the remote-control config code so `wayloded --relay` never hangs on a locked Keychain; no IPC command carries it and the frontend never reads it",
+    "RelayControlRequest",
+    "local Unix-socket protocol between Desktop/CLI callers and the running `wayloded --relay` daemon (remote/control_socket.rs); both ends are Rust and it never crosses the Tauri IPC boundary",
+  ],
+  [
+    "RelayControlResponse",
+    "local Unix-socket reply from the running `wayloded --relay` daemon to Desktop/CLI callers (remote/control_socket.rs); both ends are Rust and it never crosses the Tauri IPC boundary",
   ],
   [
     "PtyGateDenial",

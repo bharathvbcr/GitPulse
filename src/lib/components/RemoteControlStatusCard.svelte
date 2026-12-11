@@ -8,36 +8,13 @@
    * revocation buttons, and terminal consent pickers live in the `wayloded relay`
    * CLI rather than inside Desktop UI.
    */
-  import { invoke } from "@tauri-apps/api/core";
+  import { invoke } from "../ipc/invoke";
+  import { copyText } from "../desktop/clipboard";
+  import type { RemoteStatusDto } from "../remote/types";
   import { onMount } from "svelte";
   import { Check, Copy, RefreshCw } from "@lucide/svelte";
   import { formatError } from "../ui/formatError";
   import SettingToggle from "./SettingToggle.svelte";
-
-  export interface KeychainStatusDto {
-    state: "unlocked" | "keychain_locked" | "unavailable";
-    access_group?: string;
-    reason?: string;
-  }
-
-  export interface RemoteStatusDto {
-    tier: string;
-    remote_control_enabled: boolean;
-    relay_url: string;
-    host_device_id: string | null;
-    daemon_running: boolean;
-    daemon_pid: number | null;
-    tunnel_connected: boolean;
-    active_mobile_sessions: number;
-    paired_devices_count: number;
-    revocation_version: number;
-    revocation_stale: boolean;
-    active_pty_leases: number;
-    pty_input_entitled: boolean;
-    keychain_status: KeychainStatusDto;
-    last_error: string | null;
-    can_toggle: boolean;
-  }
 
   interface CliAction {
     id: string;
@@ -103,7 +80,11 @@
 
   async function copyCommand(action: CliAction) {
     try {
-      await navigator.clipboard.writeText(action.command);
+      const ok = await copyText(action.command);
+      if (!ok) {
+        error = "Could not copy command to clipboard";
+        return;
+      }
       copiedId = action.id;
       setTimeout(() => {
         if (copiedId === action.id) copiedId = null;

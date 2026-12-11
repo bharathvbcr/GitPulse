@@ -5,7 +5,8 @@
 //! `wayloded relay <init|pair|revoke|grant-pty>` CLI subcommands. Desktop only
 //! reads status and starts/stops `wayloded --relay`.
 
-use crate::ipc_error::CommandError;
+#[cfg(feature = "gui")]
+use crate::ipc_error::IpcError;
 use crate::remote::cli::load_paired_devices;
 use crate::remote::config::{
     probe_keychain_status, relay_running, KeychainStatus, RemoteControlConfig,
@@ -171,16 +172,16 @@ pub fn toggle_relay_daemon_for_dir(
 
 #[cfg(feature = "gui")]
 #[tauri::command]
-pub fn cmd_remote_status() -> Result<RemoteStatusDto, CommandError> {
+pub fn cmd_remote_status() -> Result<RemoteStatusDto, IpcError> {
     let config_dir = crate::storage::paths::app_config_dir()
-        .ok_or_else(|| CommandError::from("application config directory unavailable"))?;
-    remote_status_for_dir(&config_dir).map_err(CommandError::from)
+        .ok_or_else(|| IpcError::from("application config directory unavailable"))?;
+    remote_status_for_dir(&config_dir).map_err(IpcError::from)
 }
 
 #[cfg(feature = "gui")]
 #[tauri::command]
-pub fn cmd_remote_toggle_daemon(enable: bool) -> Result<RemoteStatusDto, CommandError> {
+pub fn cmd_remote_toggle_daemon(enable: bool) -> Result<RemoteStatusDto, IpcError> {
     let config_dir = crate::storage::paths::app_config_dir()
-        .ok_or_else(|| CommandError::from("application config directory unavailable"))?;
-    toggle_relay_daemon_for_dir(&config_dir, enable).map_err(CommandError::from)
+        .ok_or_else(|| IpcError::from("application config directory unavailable"))?;
+    toggle_relay_daemon_for_dir(&config_dir, enable).map_err(IpcError::from)
 }
