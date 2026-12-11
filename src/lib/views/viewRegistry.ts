@@ -226,6 +226,13 @@ export const VIEW_REGISTRY: Readonly<Record<ViewTab, ViewRegistration>> = {
         summary: "Where disk went: git objects, worktrees, and ignored build artifacts.",
         paletteCommand: "Scan repository disk usage",
       },
+      {
+        id: "search",
+        label: "Search",
+        summary:
+          "Cross-session provenance search across saved transcripts, ledger events, and turn checkpoints, plus live MCP call inspection.",
+        paletteCommand: "Open Search — search transcripts, ledger events and checkpoints",
+      },
     ],
   },
 };

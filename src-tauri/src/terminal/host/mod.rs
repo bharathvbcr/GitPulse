@@ -16,7 +16,7 @@ pub mod legacy;
 pub mod proto;
 mod receipts;
 pub mod server;
-mod transcripts;
+pub(crate) mod transcripts;
 
 use std::path::PathBuf;
 
@@ -32,6 +32,11 @@ pub const LEGACY_BINARY_ENV: &str = "GITPULSE_PTYD";
 const RECEIPTS_DIR: &str = "receipts";
 /// Where each session's saved output lives inside the host directory.
 const TRANSCRIPTS_DIR: &str = "transcripts";
+
+/// Default on-disk directory where saved terminal transcripts live.
+pub(crate) fn default_transcripts_dir() -> Option<PathBuf> {
+    default_dir().map(|dir| dir.join(TRANSCRIPTS_DIR))
+}
 
 /// The host directory in Waylode's config directory.
 pub fn default_dir() -> Option<PathBuf> {
