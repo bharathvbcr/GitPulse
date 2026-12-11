@@ -2092,6 +2092,7 @@ fn a_version_1_preview_that_wrote_every_field_keeps_its_approval() {
     let (_temp, cleaner, _root) = fixture();
     let set = serde_json::json!({
         "worktree_caches": true, "agent_scratch_builds": false,
+        "shared_build_caches": false,
         "per_tree_vetoes": false, "prune_worktrees": false,
         "worktree_idle_days": 7
     });
@@ -4608,4 +4609,213 @@ fn oversized_unstacked_devcouncil_in_worktree_is_reported() {
     assert_eq!(issues.len(), 1, "{issues:?}");
     assert!(issues[0].contains("lane-a"), "{issues:?}");
     assert!(issues[0].contains("devmap build --stacked"), "{issues:?}");
+}
+
+#[test]
+fn a_version_2_preview_without_shared_build_caches_requires_fresh_preview() {
+    let (_temp, cleaner, _root) = fixture();
+    let set = serde_json::json!({
+        "worktree_caches": true,
+        "agent_scratch_builds": true,
+        "per_tree_vetoes": false,
+        "prune_worktrees": false,
+        "worktree_idle_days": 7,
+        "agent_scratch_days": 7
+    });
+    let mut state = serde_json::to_value(Saved::default()).unwrap();
+    state["config"]["version"] = 2.into();
+    state["config"]["scopes"] = set.clone();
+    state["previewed_scopes"] = set;
+    fs::create_dir_all(&cleaner.dir).unwrap();
+    fs::write(
+        cleaner.dir.join("state.json"),
+        serde_json::to_vec(&state).unwrap(),
+    )
+    .unwrap();
+
+    let saved = cleaner.read().unwrap();
+    assert!(
+        saved.config.scopes.shared_build_caches,
+        "omitted v3 field defaults to true"
+    );
+    let previewed = saved.previewed_scopes.unwrap();
+    assert!(
+        !previewed.shared_build_caches,
+        "v2 previewed_scopes pins shared_build_caches to false"
+    );
+    assert!(
+        !cleaner.state().unwrap().scopes_previewed,
+        "fresh preview is required before scheduled deletion"
+    );
+    let used = saved
+        .config
+        .scopes
+        .effective(saved.previewed_scopes, 0, super::current_time());
+    assert!(
+        !used.any(),
+        "unseen v3 scope must not be approved: {used:?}"
+    );
+}
+
+#[cfg(unix)]
+fn age_build_cache_file(path: &Path, days: u64) {
+    let past = std::time::SystemTime::now() - std::time::Duration::from_secs(days * 86_400);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(past)
+        .unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn inspect_roots_discovers_oversized_build_cache_without_scanning_git_internals() {
+    let _serial = crate::storage::hygiene::tests::serial();
+    let (_temp, cleaner, root) = fixture();
+    let repo = root.join("cached-repo");
+    fs::create_dir_all(&repo).unwrap();
+    crate::test_support::git_in(&repo, &["init", "-q"]);
+    fs::write(repo.join("README.md"), "hello\n").unwrap();
+    crate::test_support::git_in(&repo, &["add", "."]);
+    crate::test_support::git_in(&repo, &["commit", "-q", "-m", "init"]);
+
+    // Plant oversized files inside .git/objects and .git/target that MUST never be scanned.
+    let git_target = repo.join(".git/target");
+    fs::create_dir_all(&git_target).unwrap();
+    fs::write(
+        git_target.join("CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55\n",
+    )
+    .unwrap();
+    fs::write(git_target.join("blob.bin"), vec![0u8; 8192]).unwrap();
+
+    // Plant an oversized <git-common-dir>/gitpulse/build-cache/.
+    let cache_dir = repo.join(".git/gitpulse/build-cache");
+    fs::create_dir_all(cache_dir.join("blobs/aa")).unwrap();
+    fs::create_dir_all(cache_dir.join("direct/bb")).unwrap();
+    let b1 = cache_dir.join("blobs/aa/b1");
+    let b2 = cache_dir.join("blobs/aa/b2");
+    fs::write(&b1, vec![b'a'; 4096]).unwrap();
+    fs::write(&b2, vec![b'b'; 4096]).unwrap();
+    age_build_cache_file(&b1, 3);
+    age_build_cache_file(&b2, 2);
+
+    let mut cfg = config(&cleaner, &root);
+    cfg.scopes.shared_build_caches = true;
+    cfg.scopes.build_cache_max_bytes = 2048;
+    cfg.scopes.worktree_caches = false;
+    cfg.scopes.agent_scratch_builds = false;
+
+    let inv = cleaner.inspect_roots(&cfg, cfg.scopes, true).unwrap();
+    assert!(
+        inv.candidates
+            .iter()
+            .all(|c| c.scope == super::SCOPE_BUILD_CACHE),
+        "only build-cache candidate should be reported, never .git internals: {inv:?}"
+    );
+    assert_eq!(inv.candidates.len(), 1, "{inv:?}");
+    let cand = &inv.candidates[0];
+    assert!(cand.path.ends_with("gitpulse/build-cache"), "{cand:?}");
+    assert!(cand.bytes > 0, "{cand:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn scheduled_run_prunes_oversized_build_cache_for_dirty_active_repo() {
+    let _serial = crate::storage::hygiene::tests::serial();
+    let (_temp, cleaner, root) = fixture();
+    let repo = root.join("dirty-cached-repo");
+    fs::create_dir_all(&repo).unwrap();
+    crate::test_support::git_in(&repo, &["init", "-q"]);
+    fs::write(repo.join("README.md"), "hello\n").unwrap();
+    crate::test_support::git_in(&repo, &["add", "."]);
+    crate::test_support::git_in(&repo, &["commit", "-q", "-m", "init"]);
+    // Make working tree dirty so normal repo hygiene would skip it.
+    let dirty_file = repo.join("uncommitted.txt");
+    fs::write(&dirty_file, "work in progress\n").unwrap();
+
+    let cache_dir = repo.join(".git/gitpulse/build-cache");
+    fs::create_dir_all(cache_dir.join("blobs/aa")).unwrap();
+    let b1 = cache_dir.join("blobs/aa/b1");
+    let b2 = cache_dir.join("blobs/aa/b2");
+    fs::write(&b1, vec![b'a'; 4096]).unwrap();
+    fs::write(&b2, vec![b'b'; 4096]).unwrap();
+    age_build_cache_file(&b1, 3);
+    age_build_cache_file(&b2, 2);
+
+    let mut cfg = config(&cleaner, &root);
+    cfg.scopes.shared_build_caches = true;
+    cfg.scopes.build_cache_max_bytes = 2048;
+    cfg.scopes.worktree_caches = false;
+    cfg.scopes.agent_scratch_builds = false;
+    let saved = cleaner.save(cfg).unwrap();
+    cleaner.inventory().unwrap();
+    cleaner
+        .cancel
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let mut run = journaled_run(&cleaner, "build-cache-dirty-run");
+    let _run_lock = cleaner.lock("run.lock").unwrap();
+    cleaner
+        .perform_with_gate(&saved.config, &mut run, |_, _, _| Ok(()))
+        .unwrap();
+
+    assert!(
+        dirty_file.exists(),
+        "dirty working tree file must remain untouched"
+    );
+    assert_eq!(run.items.len(), 1, "{run:?}");
+    assert_eq!(run.items[0].status, "completed", "{run:?}");
+    let after =
+        crate::storage::build_cache::inspect_or_prune_cache(&cache_dir, false, Some(2048)).unwrap();
+    assert!(
+        after.total_bytes <= 2048,
+        "cache should be pruned under cap: {after:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn scheduled_run_skips_locked_build_cache_without_failing_run() {
+    let _serial = crate::storage::hygiene::tests::serial();
+    let (_temp, cleaner, root) = fixture();
+    let repo = root.join("locked-cached-repo");
+    fs::create_dir_all(&repo).unwrap();
+    crate::test_support::git_in(&repo, &["init", "-q"]);
+    fs::write(repo.join("README.md"), "hello\n").unwrap();
+    crate::test_support::git_in(&repo, &["add", "."]);
+    crate::test_support::git_in(&repo, &["commit", "-q", "-m", "init"]);
+
+    let cache_dir = repo.join(".git/gitpulse/build-cache");
+    fs::create_dir_all(cache_dir.join("blobs/aa")).unwrap();
+    let b1 = cache_dir.join("blobs/aa/b1");
+    fs::write(&b1, vec![b'a'; 4096]).unwrap();
+    age_build_cache_file(&b1, 3);
+
+    // Hold a shared lock simulating an active waylode-rustc compile.
+    let _shared = crate::storage::build_cache::acquire_shared_lock(&cache_dir).unwrap();
+
+    let mut cfg = config(&cleaner, &root);
+    cfg.scopes.shared_build_caches = true;
+    cfg.scopes.build_cache_max_bytes = 1024;
+    cfg.scopes.worktree_caches = false;
+    cfg.scopes.agent_scratch_builds = false;
+    let saved = cleaner.save(cfg).unwrap();
+    cleaner.inventory().unwrap();
+    cleaner
+        .cancel
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let mut run = journaled_run(&cleaner, "build-cache-locked-run");
+    let _run_lock = cleaner.lock("run.lock").unwrap();
+    cleaner
+        .perform_with_gate(&saved.config, &mut run, |_, _, _| Ok(()))
+        .unwrap();
+
+    assert!(b1.exists(), "locked build cache must not be deleted");
+    assert_eq!(run.items.len(), 1, "{run:?}");
+    assert_eq!(run.items[0].status, "skipped", "{run:?}");
+    assert!(
+        run.items[0].message.contains("lock") || run.items[0].message.contains("in use"),
+        "{run:?}"
+    );
 }

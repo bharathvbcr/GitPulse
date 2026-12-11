@@ -12,14 +12,15 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Policy version. Version 2 flipped the default of `worktree_caches` and
-/// `agent_scratch_builds` from off to on. A file written at version 1 omits a
-/// scope field at its old default of off, so it reads those fields at the new
-/// default (on) in `config.scopes`, while its recorded preview keeps them
-/// pinned off (`pin_version_1_scope_defaults`): the preview never covered the
-/// new set, so nothing runs until a person inspects again. It is rewritten at
-/// version 2. A build that only knows version 1 refuses a version 2 file
-/// ("newer than this build supports") rather than misread it.
-const VERSION: u32 = 2;
+/// `agent_scratch_builds` from off to on. Version 3 adds `shared_build_caches`
+/// (on by default) and `build_cache_max_bytes` (default 4 GiB). Files written
+/// at an older version omit newer scope fields, so `config.scopes` reads them
+/// at the new defaults while `previewed_scopes` pins them off
+/// (`pin_older_scope_defaults`): the preview never covered the new set, so
+/// nothing runs until a person inspects again. It is rewritten at version 3.
+/// Older builds refuse a version 3 file ("newer than this build supports")
+/// rather than misread it.
+const VERSION: u32 = 3;
 /// The oldest policy version this build still reads (and migrates).
 const OLDEST_READABLE_VERSION: u64 = 1;
 const MAX_STATE_BYTES: u64 = 1024 * 1024;
@@ -143,6 +144,23 @@ pub struct ReclaimScopes {
         skip_serializing_if = "is_default_agent_days"
     )]
     pub agent_scratch_days: u32,
+    /// Prune oversized shared Rust compiler caches at
+    /// `<git-common-dir>/gitpulse/build-cache/` for every discovered repository
+    /// when total bytes (blobs, manifests, and stale `.gp-tmp-*` staging files)
+    /// exceed `build_cache_max_bytes`. Uses non-blocking `LOCK_EX | LOCK_NB`
+    /// plus a modification-time grace window so active `waylode-rustc` builds
+    /// are never raced. On by default in policy version 3; omitted from saved
+    /// state while at default.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub shared_build_caches: bool,
+    /// Per-repository byte cap for `<git-common-dir>/gitpulse/build-cache/`.
+    /// When exceeded, LRU entries are evicted down to 80% of this cap.
+    /// Defaults to 4 GiB (`build_cache::DEFAULT_MAX_CACHE_BYTES`).
+    #[serde(
+        default = "default_build_cache_max_bytes",
+        skip_serializing_if = "is_default_build_cache_max_bytes"
+    )]
+    pub build_cache_max_bytes: u64,
 }
 /// `git worktree list`, one of the three read-only questions (with `check-ignore`
 /// and `ls-files` in `agent.rs`) the cleaner asks that are admitted while the
@@ -165,6 +183,12 @@ fn default_agent_scratch_days() -> u32 {
 fn is_default_agent_days(days: &u32) -> bool {
     *days == default_agent_scratch_days()
 }
+fn default_build_cache_max_bytes() -> u64 {
+    crate::storage::build_cache::DEFAULT_MAX_CACHE_BYTES
+}
+fn is_default_build_cache_max_bytes(bytes: &u64) -> bool {
+    *bytes == default_build_cache_max_bytes()
+}
 fn default_true() -> bool {
     true
 }
@@ -183,17 +207,20 @@ impl Default for ReclaimScopes {
             worktree_idle_days: default_worktree_idle_days(),
             agent_scratch_builds: true,
             agent_scratch_days: default_agent_scratch_days(),
+            shared_build_caches: true,
+            build_cache_max_bytes: default_build_cache_max_bytes(),
         }
     }
 }
 impl ReclaimScopes {
     /// Every scope off, at the default retention. What a run uses when no
-    /// preview covers the saved set, and what a version 1 file's omitted
+    /// preview covers the saved set, and what older files' omitted
     /// scope fields mean. Not `default()`: that is what a new install saves.
     pub(crate) fn none() -> Self {
         Self {
             worktree_caches: false,
             agent_scratch_builds: false,
+            shared_build_caches: false,
             ..Self::default()
         }
     }
@@ -205,6 +232,7 @@ impl ReclaimScopes {
             || self.per_tree_vetoes
             || self.prune_worktrees
             || self.agent_scratch_builds
+            || self.shared_build_caches
     }
     /// Whether a preview taken at `previewed_at` no longer covers the agent
     /// scratch scope at `now`. A scope that is off has nothing to lapse.
@@ -235,6 +263,7 @@ impl ReclaimScopes {
             ReclaimScopes {
                 worktree_idle_days: self.worktree_idle_days,
                 agent_scratch_days: self.agent_scratch_days,
+                build_cache_max_bytes: self.build_cache_max_bytes,
                 ..ReclaimScopes::none()
             }
         }
@@ -339,6 +368,9 @@ impl CleanerConfig {
             .map_err(|e| format!("Worktree idle days: {e}"))?;
         devmap_query::hygiene::validate_retention(self.scopes.agent_scratch_days, true)
             .map_err(|e| format!("Agent scratch retention days: {e}"))?;
+        if !(1..=1024u64.pow(4)).contains(&self.scopes.build_cache_max_bytes) {
+            return Err("Shared build-cache byte cap is outside its supported bounds".into());
+        }
         if self.clone_budget.max_target_clones > 1000
             || self.clone_budget.max_private_bytes > 1024u64.pow(5)
         {
@@ -379,6 +411,7 @@ pub struct CleanerCandidate {
 const SCOPE_REPOSITORY: &str = "repository";
 const SCOPE_WORKTREE_CACHE: &str = "worktree-cache";
 const SCOPE_PRUNE_WORKTREE: &str = "prune-worktree";
+const SCOPE_BUILD_CACHE: &str = "build-cache";
 fn repository_scope() -> String {
     SCOPE_REPOSITORY.into()
 }
@@ -738,6 +771,11 @@ impl Cleaner {
             // fresh judgement the delete step makes (live session, process
             // use, producer evidence, age), which has no state to read here.
             super::agent::SCOPE_SESSION => Ok(()),
+            // A shared compiler build cache under `<git-common-dir>/gitpulse/build-cache`
+            // holds only content-addressed rustc artifacts, never uncommitted user
+            // changes or Git objects; active `waylode-rustc` builds are protected by
+            // `LOCK_EX | LOCK_NB` and the modification-time grace window.
+            SCOPE_BUILD_CACHE => Ok(()),
             // Scratch output is ignored by git, so a dirty tree elsewhere is
             // no reason to keep it; an active task lease is.
             super::agent::SCOPE_REPOSITORY | super::agent::SCOPE_CLAUDE => {
@@ -1287,6 +1325,7 @@ impl Cleaner {
         };
         let start = Instant::now();
         let discovered: BTreeSet<PathBuf> = found.repos.clone();
+        let mut seen_build_caches: BTreeSet<PathBuf> = BTreeSet::new();
         // The agent scratch scope reads the process table and the agent
         // detectors once for the whole inspection; a check that cannot run
         // keeps what it guards, so a failure here only costs candidates.
@@ -1433,6 +1472,16 @@ impl Cleaner {
             // worktrees cannot spend the inventory budget before the
             // repository itself is read.
             let mut diag_listed: Option<Vec<crate::engine::worktree::WorktreeInfo>> = None;
+            if scopes.shared_build_caches {
+                self.build_cache_candidate(
+                    &repo,
+                    repo_path,
+                    &excludes,
+                    scopes.build_cache_max_bytes,
+                    &mut seen_build_caches,
+                    &mut result,
+                );
+            }
             if scopes.worktree_caches || scopes.prune_worktrees {
                 self.worktree_candidates(
                     &repo,
@@ -1540,6 +1589,85 @@ impl Cleaner {
         });
         result.issues.truncate(128);
         Ok(result)
+    }
+    /// Resolves `<git-common-dir>/gitpulse/build-cache/` directly for one
+    /// discovered repository (without relaxing `.git` skipping in discovery)
+    /// and offers it as a candidate when its total bytes (blobs, manifests,
+    /// and stale `.gp-tmp-*` files) exceed `max_bytes`.
+    fn build_cache_candidate(
+        &self,
+        repo: &Path,
+        repo_path: &str,
+        excludes: &[PathBuf],
+        max_bytes: u64,
+        seen_build_caches: &mut BTreeSet<PathBuf>,
+        result: &mut CleanerInventory,
+    ) {
+        if self.cancel.load(Ordering::SeqCst) || result.candidates.len() >= 512 {
+            result.partial = true;
+            result.scopes_complete = false;
+            return;
+        }
+        let cache_dir = match crate::storage::build_cache::resolve_repo_build_cache_dir(repo) {
+            Ok(dir) => dir,
+            Err(e) => {
+                result.partial = true;
+                result.scopes_complete = false;
+                push_issue(
+                    &mut result.issues,
+                    format!("{repo_path}: could not resolve shared build-cache path: {e}"),
+                );
+                return;
+            }
+        };
+        if !seen_build_caches.insert(cache_dir.clone()) {
+            return;
+        }
+        if excludes.iter().any(|e| cache_dir.starts_with(e)) {
+            return;
+        }
+        if !cache_dir.exists() {
+            return;
+        }
+        if let Err(e) = tree::no_symlinks(&cache_dir) {
+            push_issue(
+                &mut result.issues,
+                format!("{repo_path}: skipped shared build cache (symlink safety): {e}"),
+            );
+            return;
+        }
+        let options = crate::storage::build_cache::PruneOptions::for_hygiene(max_bytes);
+        match crate::storage::build_cache::inspect_or_prune_cache_with_options(
+            &cache_dir,
+            false,
+            options,
+            &self.cancel,
+        ) {
+            Ok(report) if report.total_bytes > max_bytes => {
+                result.candidates.push(CleanerCandidate {
+                    repo_path: repo_path.into(),
+                    path: cache_dir.to_string_lossy().into_owned(),
+                    provider: "Waylode shared Rust build cache".into(),
+                    bytes: report.total_bytes,
+                    scope: SCOPE_BUILD_CACHE.into(),
+                    private_bytes: Some(report.reclaimable_bytes),
+                    branch: None,
+                    evidence: vec![format!(
+                        "{} blobs, {} manifests, {} stale temp files (cap {} bytes)",
+                        report.blob_count, report.manifest_count, report.stale_tmp_count, max_bytes
+                    )],
+                });
+            }
+            Ok(_) => {}
+            Err(e) => {
+                result.partial = true;
+                result.scopes_complete = false;
+                push_issue(
+                    &mut result.issues,
+                    format!("{repo_path}: shared build-cache scan failed: {e}"),
+                );
+            }
+        }
     }
     /// Candidates the worktree scopes offer in one repository's linked
     /// worktrees: their regenerable build caches (`worktree_caches`) and the
@@ -2033,6 +2161,70 @@ impl Cleaner {
                     }
                     return Err(error);
                 }
+                if candidate.scope == SCOPE_BUILD_CACHE {
+                    let remaining = config.max_run_bytes.saturating_sub(attempted);
+                    let estimated_reclaim = candidate.private_bytes.unwrap_or(candidate.bytes);
+                    if estimated_reclaim > remaining {
+                        return Err("Candidate exceeds the remaining byte budget".into());
+                    }
+                    attempted_targets += 1;
+                    row.status = "running".into();
+                    run.items.push(row.clone());
+                    if let Err(error) = self.record(run) {
+                        journal_failed = true;
+                        return Err(error);
+                    }
+                    let _mutation_lock = self.lock("mutation.lock")?;
+                    self.still_authorized(config, &run.id)?;
+                    if discovery::roots(&config.exclusions, true)?
+                        .iter()
+                        .any(|p| Path::new(&candidate.path).starts_with(p))
+                    {
+                        return Err("Target is excluded".into());
+                    }
+                    let expected_cache_dir =
+                        crate::storage::build_cache::resolve_repo_build_cache_dir(Path::new(
+                            &candidate.repo_path,
+                        ))
+                        .map_err(CommandError::from)?;
+                    if expected_cache_dir != Path::new(&candidate.path) {
+                        return Err("Shared build-cache path changed; inspect again".into());
+                    }
+                    tree::no_symlinks(&expected_cache_dir)?;
+                    gate(&candidate.repo_path, None, &candidate.path)?;
+                    self.still_authorized(config, &run.id)?;
+                    let options = crate::storage::build_cache::PruneOptions::for_hygiene(
+                        scopes.build_cache_max_bytes,
+                    );
+                    let report = crate::storage::build_cache::inspect_or_prune_cache_with_options(
+                        &expected_cache_dir,
+                        true,
+                        options,
+                        &self.cancel,
+                    )
+                    .map_err(CommandError::from)?;
+                    if report.locked {
+                        row.status = "skipped".into();
+                        row.message =
+                            "Build cache is locked by an active waylode-rustc build; skipped."
+                                .into();
+                        row.bytes_before = report.total_bytes;
+                        row.bytes_after = Some(report.total_bytes);
+                        return Ok(());
+                    }
+                    attempted = attempted.saturating_add(report.pruned_bytes);
+                    row.status = "completed".into();
+                    row.bytes_before = report.total_bytes.saturating_add(report.pruned_bytes);
+                    row.bytes_after = Some(report.total_bytes);
+                    row.message = format!(
+                        "Pruned {} blobs, {} manifests, and {} stale temp files ({} bytes reclaimed).",
+                        report.pruned_blobs,
+                        report.pruned_manifests,
+                        report.pruned_tmp_files,
+                        report.pruned_bytes
+                    );
+                    return Ok(());
+                }
                 if candidate.scope == SCOPE_PRUNE_WORKTREE {
                     let missing = !Path::new(&candidate.path).is_dir();
                     // `git worktree remove` (never forced) for live directories,
@@ -2396,7 +2588,7 @@ fn read_bounded(path: &Path) -> Result<Vec<u8>, CommandError> {
 fn parse_saved(bytes: &[u8]) -> Result<Saved, CommandError> {
     let mut value: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|e| format!("Cleaner state is invalid: {e}"))?;
-    let mut older_version = false;
+    let mut parsed_version = u64::from(VERSION);
     if let Some(raw_version) = value.get("config").and_then(|c| c.get("version")) {
         let Some(version) = raw_version.as_u64() else {
             return Err("Unsupported cleaner policy version (non-integer version)".into());
@@ -2413,10 +2605,11 @@ fn parse_saved(bytes: &[u8]) -> Result<Saved, CommandError> {
             )
             .into());
         }
-        older_version = version < u64::from(VERSION);
+        parsed_version = version;
     }
+    let older_version = parsed_version < u64::from(VERSION);
     if older_version {
-        pin_version_1_scope_defaults(&mut value);
+        pin_older_scope_defaults(&mut value, parsed_version);
     }
     let mut saved: Saved =
         serde_json::from_value(value).map_err(|e| format!("Cleaner state is invalid: {e}"))?;
@@ -2506,26 +2699,36 @@ fn adopt_legacy_policy_for_profile(target_dir: &Path) {
     }
 }
 
-/// Reads a version 1 file's omitted fields in its recorded preview as they
-/// meant then: off. Version 1 left a field out of `previewed_scopes` at its
-/// default, which was off; version 2's default is on, so without this an
-/// all-off set a person previewed would read as the on set and approve it
-/// unseen. Only the preview is pinned. `config.scopes` takes the new defaults
-/// for omitted fields (owner decision), so an existing install shows both
-/// scopes ticked, yet its preview no longer equals the set and
-/// `ReclaimScopes::effective` approves nothing until a person inspects again.
-fn pin_version_1_scope_defaults(value: &mut serde_json::Value) {
+/// Reads an older policy file's omitted fields in its recorded preview as they
+/// meant in that version: off. Version 1 left `worktree_caches` and
+/// `agent_scratch_builds` off by default; version 2 did not have
+/// `shared_build_caches`. Without pinning them off in `previewed_scopes`, an
+/// older preview would deserialize with the new default-on values and approve
+/// unseen scopes. Only the preview is pinned: `config.scopes` takes the new
+/// defaults for omitted fields, so `ReclaimScopes::effective` approves nothing
+/// until a person inspects again.
+fn pin_older_scope_defaults(value: &mut serde_json::Value, version: u64) {
     const OFF_BEFORE_VERSION_2: [&str; 2] = ["worktree_caches", "agent_scratch_builds"];
+    const OFF_BEFORE_VERSION_3: [&str; 1] = ["shared_build_caches"];
     let Some(previewed) = value
         .get_mut("previewed_scopes")
         .and_then(|p| p.as_object_mut())
     else {
         return;
     };
-    for field in OFF_BEFORE_VERSION_2 {
-        previewed
-            .entry(field)
-            .or_insert(serde_json::Value::Bool(false));
+    if version < 2 {
+        for field in OFF_BEFORE_VERSION_2 {
+            previewed
+                .entry(field)
+                .or_insert(serde_json::Value::Bool(false));
+        }
+    }
+    if version < 3 {
+        for field in OFF_BEFORE_VERSION_3 {
+            previewed
+                .entry(field)
+                .or_insert(serde_json::Value::Bool(false));
+        }
     }
 }
 
@@ -2652,6 +2855,7 @@ pub(crate) fn quiet_worktree(worktree: &str, branch: Option<&str>) -> Result<(),
 /// tree it judges: the repository, the producing project, or the worktree.
 fn veto_key(candidate: &CleanerCandidate, scopes: ReclaimScopes) -> String {
     match candidate.scope.as_str() {
+        SCOPE_BUILD_CACHE => candidate.path.clone(),
         SCOPE_PRUNE_WORKTREE => candidate.path.clone(),
         super::agent::SCOPE_SESSION => candidate.path.clone(),
         super::agent::SCOPE_REPOSITORY | super::agent::SCOPE_CLAUDE => candidate.repo_path.clone(),
@@ -2948,9 +3152,10 @@ mod schema_version_tests {
     fn read_reports_future_schema_version_before_deny_unknown_fields() {
         let dir = tempfile::tempdir().unwrap();
         let state_path = dir.path().join("state.json");
+        let future_version = VERSION + 1;
         std::fs::write(
             &state_path,
-            r#"{"config":{"version":3,"future_setting":true},"history":[],"future_top_level":1}"#,
+            format!(r#"{{"config":{{"version":{future_version},"future_setting":true}},"history":[],"future_top_level":1}}"#),
         )
         .unwrap();
         let cleaner = Cleaner::new(dir.path().to_path_buf());
@@ -2959,7 +3164,8 @@ mod schema_version_tests {
             .expect_err("future hygiene state version must fail closed");
         let msg = err.into_message();
         assert!(
-            msg.contains("schema version 3") && msg.contains("newer than this build supports"),
+            msg.contains(&format!("schema version {future_version}"))
+                && msg.contains("newer than this build supports"),
             "expected version mismatch error before deny_unknown_fields, got: {msg}"
         );
     }

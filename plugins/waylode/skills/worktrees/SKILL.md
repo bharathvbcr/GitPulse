@@ -23,6 +23,7 @@ Use Waylode's worktree tools instead of raw `git worktree` / `git rebase` plumbi
 | `waylode_worktree_overlay_sync` | write | Compile/sync a zero-copy lane's DevMap delta overlay against its working tree |
 | `waylode_worktree_commit` | write | Scoped, secret-gated commit inside a worktree without shelling out to raw git |
 | `waylode_worktree_prune` | write, destructive | 6-point verified worktree removal (`dry_run: true` first; honours locks, claims, and live sessions) |
+| `waylode_worktree_cache_prune` | write, destructive | Inspect (`prune: false`, default) or lock-safely LRU-prune the shared `<git-common-dir>/gitpulse/build-cache/` directory |
 | `waylode_turn_checkpoints` | read | List per-turn worktree snapshots or read a bounded patch by `id` |
 | `waylode_checkpoint_restore` | write, destructive | Restore a worktree from a turn checkpoint or list/undo pre-op git snapshots |
 | `waylode_merge_conflicts` | read | Pairwise ODB-quarantined merge-conflict matrix across all worktrees |
@@ -87,4 +88,5 @@ When working on stacked feature branches (e.g., `feat/part-2` built on `feat/par
 1. Release any lane claim you hold first with `waylode_worktree_release` (an active claim blocks pruning).
 2. Always run `waylode_worktree_prune` with `dry_run: true` first, then without `dry_run` after checking every row in `outcomes`.
 3. Never pass `force: true` unless the owner explicitly approved discarding uncommitted files. Locked worktrees, `gitpulse.lockedBranch` entries, `archive/**`, and live sessions are always protected.
-4. For merging verified branches into the default branch, use `waylode:commit-and-merge`; for full multi-agent teardown and cleanup, use `waylode:wrap-up`.
+4. **Shared build-cache stats & pruning (`waylode_worktree_cache_prune`):** call with `prune: false` (default) to inspect blob, manifest, and stale `.gp-tmp-*` staging bytes in `<git-common-dir>/gitpulse/build-cache/`. Pass `prune: true` (and optional `max_bytes`, default 4 GiB) to remove stale staging files and LRU-evict down to 80% of the cap; if a concurrent `waylode-rustc` compilation holds the shared cache lock, it skips cleanly with `locked: true` without deleting anything.
+5. For merging verified branches into the default branch, use `waylode:commit-and-merge`; for full multi-agent teardown and cleanup, use `waylode:wrap-up`.

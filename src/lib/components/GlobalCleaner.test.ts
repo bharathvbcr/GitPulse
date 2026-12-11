@@ -62,8 +62,9 @@ describe("GlobalCleaner reclaim scopes and clone budget", () => {
       "Judge uncommitted work per directory, not per repository",
       "Remove stale linked worktrees",
       "Remove agent scratch builds",
+      "Prune shared Rust build caches above cap",
     ]) expect(source).toContain(`ariaLabel="${label}"`);
-    for (const key of ["worktree_caches", "per_tree_vetoes", "prune_worktrees", "worktree_idle_days", "agent_scratch_builds", "agent_scratch_days"]) expect(source).toContain(`"${key}"`);
+    for (const key of ["worktree_caches", "per_tree_vetoes", "prune_worktrees", "worktree_idle_days", "agent_scratch_builds", "agent_scratch_days", "shared_build_caches", "build_cache_max_bytes"]) expect(source).toContain(`"${key}"`);
     expect(source).toContain("scopesOf(draft)");
     expect(source).toContain("[7, 14, 30, 90]");
   });

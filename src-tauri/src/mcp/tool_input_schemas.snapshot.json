@@ -3581,6 +3581,31 @@
     ],
     "type": "object"
   },
+  "waylode_worktree_cache_prune": {
+    "additionalProperties": false,
+    "properties": {
+      "max_bytes": {
+        "description": "Maximum cache size in bytes when pruning (defaults to 4 GiB)",
+        "maximum": 1099511627776,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "prune": {
+        "description": "Evict stale temporary files and oldest cache entries down to 80% of max_bytes when total size exceeds the cap. Default false (read-only stats)",
+        "type": "boolean"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
+    ],
+    "type": "object"
+  },
   "waylode_worktree_claim": {
     "additionalProperties": false,
     "properties": {

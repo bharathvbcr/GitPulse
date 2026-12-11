@@ -995,6 +995,14 @@ tool_args! {
 }
 
 tool_args! {
+    struct WorktreeCachePruneArgs {
+        repo_path: String = repo_spec(),
+        prune: Option<bool> = Spec::flag("Evict stale temporary files and oldest cache entries down to 80% of max_bytes when total size exceeds the cap. Default false (read-only stats)"),
+        max_bytes: Option<u64> = Spec::int("Maximum cache size in bytes when pruning (defaults to 4 GiB)", 1, 1_099_511_627_776),
+    }
+}
+
+tool_args! {
     struct WorktreeMergeArgs {
         repo_path: String = repo_spec(),
         source_branch: String = path_spec("Branch to merge into target"),
@@ -3538,6 +3546,80 @@ fn build_tools() -> Vec<Value> {
             }),
         ),
         destructive_tool(
+            "waylode_worktree_cache_prune",
+            "Prune worktree build cache",
+            "Inspect or prune the repository's shared <git-common-dir>/gitpulse/build-cache/ directory used by zero-copy agentic worktrees. Defaults to read-only stats (prune: false). When prune is true, acquires a non-blocking exclusive advisory lock, removes stale .gp-tmp-* staging files, and evicts oldest blobs and manifests down to 80% of max_bytes (default 4 GiB) if over cap; returns locked: true without deleting anything when a concurrent waylode-rustc compilation holds a shared lock.",
+            WorktreeCachePruneArgs::properties(),
+            &WorktreeCachePruneArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "cache_dir": { "type": "string" },
+                    "blob_count": { "type": "integer" },
+                    "manifest_count": { "type": "integer" },
+                    "total_blob_bytes": { "type": "integer" },
+                    "total_manifest_bytes": { "type": "integer" },
+                    "stale_tmp_count": { "type": "integer" },
+                    "stale_tmp_bytes": { "type": "integer" },
+                    "total_bytes": { "type": "integer" },
+                    "reclaimable_bytes": { "type": "integer" },
+                    "pruned_blobs": { "type": "integer" },
+                    "pruned_manifests": { "type": "integer" },
+                    "pruned_tmp_files": { "type": "integer" },
+                    "pruned_bytes": { "type": "integer" },
+                    "locked": { "type": "boolean" },
+                    "counters": {
+                        "type": "object",
+                        "properties": {
+                            "probes": { "type": "integer" },
+                            "hits": { "type": "integer" },
+                            "zero_copy_hits": { "type": "integer" },
+                            "misses": { "type": "integer" },
+                            "passthroughs": { "type": "integer" },
+                            "stage2_invalidations": { "type": "integer" },
+                            "bytes_saved": { "type": "integer" },
+                            "bytes_stored": { "type": "integer" },
+                            "restore_failures": { "type": "integer" },
+                            "store_failures": { "type": "integer" },
+                            "stats_resets": { "type": "integer" }
+                        },
+                        "required": [
+                            "probes",
+                            "hits",
+                            "zero_copy_hits",
+                            "misses",
+                            "passthroughs",
+                            "stage2_invalidations",
+                            "bytes_saved",
+                            "bytes_stored",
+                            "restore_failures",
+                            "store_failures",
+                            "stats_resets"
+                        ]
+                    }
+                },
+                "required": [
+                    "ok",
+                    "cache_dir",
+                    "blob_count",
+                    "manifest_count",
+                    "total_blob_bytes",
+                    "total_manifest_bytes",
+                    "stale_tmp_count",
+                    "stale_tmp_bytes",
+                    "total_bytes",
+                    "reclaimable_bytes",
+                    "pruned_blobs",
+                    "pruned_manifests",
+                    "pruned_tmp_files",
+                    "pruned_bytes",
+                    "locked",
+                    "counters"
+                ]
+            }),
+        ),
+        destructive_tool(
             "waylode_worktree_merge",
             "Merge worktree",
             "Automated merge pipeline: 6-point check, quarantined 3-way conflict detection, squash or merge commit, and optional worktree/branch teardown (remove_worktree defaults to false). Protects gitpulse.lockedBranch and archive/* branches, creates a refs/gitpulse/backups/<branch>-<ts> backup ref before branch deletion, and keeps the worktree and its branch (`worktree_kept_reason` says why) whenever an attributed live agent session or spared process works in it",
@@ -5200,7 +5282,7 @@ fn discover_result(modern: bool) -> Value {
             json!({
                 "supportedVersions": [PROTOCOL_VERSION],
                 "capabilities": capabilities(),
-                "instructions": "Waylode control plane (86 canonical tools by default: 74 waylode_* + 12 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_codeintel_*, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
+                "instructions": "Waylode control plane (87 canonical tools by default: 75 waylode_* + 12 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_codeintel_*, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_cache_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
             }),
         ),
         DISCOVER_TTL_MS,
@@ -6373,6 +6455,54 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 "overlay_dirty_files": overlay_dirty,
                 "overlay_error": overlay_error
             }))
+        }
+        "waylode_worktree_cache_prune" => {
+            let a: WorktreeCachePruneArgs = parse(name, arguments)?;
+            crate::repository_trust::require(std::path::Path::new(&a.repo_path))
+                .map_err(CommandError::into_message)?;
+            let prune = a.prune.unwrap_or(false);
+            let cache_dir = crate::storage::build_cache::resolve_repo_build_cache_dir(
+                std::path::Path::new(&a.repo_path),
+            )
+            .map_err(|e| {
+                format!(
+                    "could not resolve git common dir for repository {}: {e}",
+                    a.repo_path
+                )
+            })?;
+            if prune {
+                let cache_dir_str = cache_dir.to_string_lossy().into_owned();
+                let max_bytes_str = a
+                    .max_bytes
+                    .unwrap_or(crate::storage::build_cache::DEFAULT_MAX_CACHE_BYTES)
+                    .to_string();
+                crate::harness::guard_command(
+                    &a.repo_path,
+                    &[
+                        "waylode-worktree",
+                        "cache-stats",
+                        "--repo",
+                        &a.repo_path,
+                        "--prune",
+                        "--max-bytes",
+                        &max_bytes_str,
+                        "--cache-dir",
+                        &cache_dir_str,
+                    ],
+                )?;
+            }
+            if cache_dir.exists() {
+                crate::storage::hygiene::tree::no_symlinks(&cache_dir)
+                    .map_err(|e| format!("refused unsafe build cache directory: {e}"))?;
+            }
+            let report =
+                crate::storage::build_cache::inspect_or_prune_cache(&cache_dir, prune, a.max_bytes)
+                    .map_err(|e| e.to_string())?;
+            let mut out = serde_json::to_value(&report).map_err(|e| e.to_string())?;
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert("ok".to_string(), json!(true));
+            }
+            Ok(out)
         }
         "waylode_worktree_prune" => {
             let a: WorktreePruneArgs = parse(name, arguments)?;
@@ -9634,6 +9764,7 @@ mod tests {
                             | "waylode_worktree_switch"
                             | "waylode_worktree_isolate"
                             | "waylode_worktree_prune"
+                            | "waylode_worktree_cache_prune"
                             | "waylode_worktree_merge"
                             | "waylode_worktree_merge_batch"
                             | "waylode_worktree_commit"
@@ -9679,6 +9810,7 @@ mod tests {
                         "waylode_delete_task"
                             | "waylode_merge_tasks"
                             | "waylode_worktree_prune"
+                            | "waylode_worktree_cache_prune"
                             | "waylode_worktree_merge"
                             | "waylode_worktree_merge_batch"
                             | "waylode_checkpoint_restore"
@@ -10486,6 +10618,10 @@ mod tests {
     const NO_ARRAY_IN_SCHEMA: &[(&str, &str)] = &[
         ("waylode_complete_task", "one task record back, no list"),
         ("waylode_delete_task", "one deletion receipt, no list"),
+        (
+            "waylode_worktree_cache_prune",
+            "scalar build-cache stats and prune report, no list",
+        ),
         ("waylode_browser_open", "one request receipt, no list"),
         (
             "waylode_terminal_spawn",
@@ -11699,6 +11835,14 @@ mod tests {
                 "repo_path": wt_repo,
                 "dry_run": false,
                 "reap_processes": false
+            }),
+            &mut validated,
+        );
+        call_writer(
+            "waylode_worktree_cache_prune",
+            json!({
+                "repo_path": wt_repo,
+                "prune": false
             }),
             &mut validated,
         );
@@ -14306,6 +14450,10 @@ mod tests {
                 json!({ "repo_path": repo, "dry_run": false }),
             ),
             (
+                "waylode_worktree_cache_prune",
+                json!({ "repo_path": repo, "prune": false }),
+            ),
+            (
                 "waylode_worktree_merge",
                 json!({ "repo_path": repo, "source_branch": "feat/untrusted" }),
             ),
@@ -15630,6 +15778,7 @@ mod tests {
             ("waylode_worktree_switch", WorktreeSwitchArgs),
             ("waylode_worktree_isolate", WorktreeIsolateArgs),
             ("waylode_worktree_prune", WorktreePruneArgs),
+            ("waylode_worktree_cache_prune", WorktreeCachePruneArgs),
             ("waylode_worktree_merge", WorktreeMergeArgs),
             ("waylode_worktree_claim", WorktreeClaimArgs),
             ("waylode_worktree_release", WorktreeReleaseArgs),
@@ -15784,6 +15933,7 @@ mod tests {
                 ("waylode_worktree_switch", WorktreeSwitchArgs),
                 ("waylode_worktree_isolate", WorktreeIsolateArgs),
                 ("waylode_worktree_prune", WorktreePruneArgs),
+                ("waylode_worktree_cache_prune", WorktreeCachePruneArgs),
                 ("waylode_worktree_merge", WorktreeMergeArgs),
                 ("waylode_worktree_claim", WorktreeClaimArgs),
                 ("waylode_worktree_release", WorktreeReleaseArgs),
@@ -18403,6 +18553,67 @@ mod deferral_retry_tests {
         )
         .expect("decide held");
         assert_eq!(held["decision"]["allowed"], false, "{held}");
+    }
+
+    #[test]
+    fn worktree_cache_prune_stats_prune_and_locked_skip() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        crate::test_support::git_in(repo, &["init", "-q"]);
+        let repo_path = repo.canonicalize().unwrap().to_string_lossy().into_owned();
+        let cache_dir = crate::storage::build_cache::resolve_repo_build_cache_dir(
+            std::path::Path::new(&repo_path),
+        )
+        .expect("resolve build cache dir");
+        std::fs::create_dir_all(cache_dir.join("blobs/aa")).unwrap();
+        std::fs::create_dir_all(cache_dir.join("direct/bb")).unwrap();
+        std::fs::write(cache_dir.join("blobs/aa/blob1"), vec![b'x'; 2048]).unwrap();
+        std::fs::write(cache_dir.join("blobs/aa/blob2"), vec![b'y'; 2048]).unwrap();
+        std::fs::write(cache_dir.join("blobs/aa/.gp-tmp-123-0"), vec![b't'; 512]).unwrap();
+        std::fs::write(
+            cache_dir.join("direct/bb/m1.json"),
+            r#"{"schema_version":1,"outputs":[{"relative_path":"a","blob_hash":"blob1","size":2048}]}"#,
+        )
+        .unwrap();
+
+        // Read-only stats mode does not delete anything.
+        let stats = handle_tool_call(
+            "waylode_worktree_cache_prune",
+            &json!({ "repo_path": repo_path, "prune": false, "max_bytes": 1024 }),
+        )
+        .expect("stats mode succeeds");
+        assert_eq!(stats["ok"], true, "{stats}");
+        assert_eq!(stats["blob_count"], 2, "{stats}");
+        assert_eq!(stats["stale_tmp_count"], 1, "{stats}");
+        assert_eq!(stats["pruned_blobs"], 0, "{stats}");
+        assert_eq!(stats["locked"], false, "{stats}");
+        assert!(stats["reclaimable_bytes"].as_u64().unwrap() > 0, "{stats}");
+
+        // While a shared lock is held by a concurrent build, prune skips cleanly without error.
+        let _shared = crate::storage::build_cache::acquire_shared_lock(&cache_dir)
+            .expect("acquire shared lock");
+        let locked_out = handle_tool_call(
+            "waylode_worktree_cache_prune",
+            &json!({ "repo_path": repo_path, "prune": true, "max_bytes": 1024 }),
+        )
+        .expect("locked prune returns Ok with locked=true");
+        assert_eq!(locked_out["ok"], true, "{locked_out}");
+        assert_eq!(locked_out["locked"], true, "{locked_out}");
+        assert_eq!(locked_out["pruned_blobs"], 0, "{locked_out}");
+        assert!(cache_dir.join("blobs/aa/blob1").exists());
+        drop(_shared);
+
+        // Once unlocked, prune reclaims stale tmp + oversized blobs/manifests down to <= 80% of cap.
+        let pruned = handle_tool_call(
+            "waylode_worktree_cache_prune",
+            &json!({ "repo_path": repo_path, "prune": true, "max_bytes": 1024 }),
+        )
+        .expect("unlocked prune succeeds");
+        assert_eq!(pruned["ok"], true, "{pruned}");
+        assert_eq!(pruned["locked"], false, "{pruned}");
+        assert_eq!(pruned["pruned_tmp_files"], 1, "{pruned}");
+        assert!(pruned["pruned_blobs"].as_u64().unwrap() >= 2, "{pruned}");
+        assert!(pruned["total_bytes"].as_u64().unwrap() <= 1024, "{pruned}");
     }
 }
 
