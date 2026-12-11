@@ -3451,6 +3451,33 @@ pub fn mcp_ungated_tool_names() -> impl Iterator<Item = &'static str> {
     UNGATED_TOOLS.iter().map(|(name, _)| *name)
 }
 
+/// All `McpFamily` variants in a stable display order.
+const ALL_MCP_FAMILIES: &[McpFamily] =
+    &[Insights, Worktrees, Tasks, Devmap, Terminal, Browser, Awake];
+
+/// Returns the `McpFamily` keys that gate `tool_name`, or `["core"]` for
+/// ungated tools (empty if unclassified).
+pub fn mcp_tool_family_keys(tool_name: &str) -> Vec<&'static str> {
+    match mcp_tool_gate(tool_name) {
+        Some(McpGate::Families(families)) => families.iter().map(|f| f.key()).collect(),
+        Some(McpGate::Ungated(_)) => vec!["core"],
+        None => Vec::new(),
+    }
+}
+
+/// Returns the `McpFamily` keys currently enabled in `tools.json` (plus defaults
+/// when unreadable). Disabled families are omitted so discovery instructions and
+/// catalogs never advertise turned-off capabilities.
+pub fn mcp_enabled_family_keys() -> Vec<&'static str> {
+    let mcp = load_or_default().mcp;
+    ALL_MCP_FAMILIES
+        .iter()
+        .copied()
+        .filter(|family| family.allowed(&mcp))
+        .map(McpFamily::key)
+        .collect()
+}
+
 /// The gate for a resource facet (`waylode://<facet>{+repo_path}`). A facet
 /// answers to the family whose tool serves the same document.
 pub fn mcp_resource_gate(facet: &str) -> Option<McpGate> {

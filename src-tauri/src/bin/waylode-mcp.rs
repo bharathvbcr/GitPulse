@@ -1117,8 +1117,10 @@ Stdout carries only the answer; warnings go to stderr. A terminal tool
 self-contained call (exec with keep_open=false, open_file) is useful there.
 
 OPTIONS:
-    -h, --help       Print this message
-    -V, --version    Print the version
+    -h, --help            Print this message
+    -V, --version         Print the version
+    --legacy-flat-tools   Expose the filtered canonical tool list in tools/list
+                          instead of the default 3-tool meta-facade
 
 ENVIRONMENT:
     WAYLODE_MCP_CALL_TIMEOUT_MS       Per-request deadline in ms (default 60000,
@@ -1132,6 +1134,9 @@ ENVIRONMENT:
                                       600000 (ten minutes); zero or junk = default.
     WAYLODE_MCP_MAX_RESPONSE_BYTES    Test/diagnostic knob: lowers the response
                                       cap below the 4 MiB frame; never raises it.
+    WAYLODE_MCP_FLAT_TOOLS=1          Expose the filtered canonical tool list in
+                                      tools/list instead of the 3-tool facade
+                                      (same as --legacy-flat-tools).
     WAYLODE_MCP_EXPOSE_LEGACY=1       Include deprecated gitpulse_* aliases in
                                       tools/list and prompts/list.
     WAYLODE_MCP_NO_DEVMAP=1           Suppress the 11 embedded devmap_* tools
@@ -1190,7 +1195,9 @@ fn usage(agent: bool) -> String {
 /// writes to — a `waylode-mcp --help` that never returns.
 #[derive(Debug, PartialEq, Eq)]
 enum Invocation {
-    Serve,
+    Serve {
+        legacy_flat_tools: bool,
+    },
     Help,
     Version,
     /// A one-shot command ([`CLI_COMMANDS`]), with its whole argument list.
@@ -1200,7 +1207,12 @@ enum Invocation {
 
 fn invocation(args: &[String]) -> Invocation {
     match args {
-        [] => Invocation::Serve,
+        [] => Invocation::Serve {
+            legacy_flat_tools: false,
+        },
+        [only] if only == "--legacy-flat-tools" => Invocation::Serve {
+            legacy_flat_tools: true,
+        },
         [only] if only == "--help" || only == "-h" => Invocation::Help,
         [only] if only == "--version" || only == "-V" => Invocation::Version,
         [first, ..] if CLI_COMMANDS.contains(&first.as_str()) => Invocation::Command(args.to_vec()),
@@ -1253,7 +1265,12 @@ fn answer_command_line() -> Option<Vec<String>> {
         }
     };
     let text = match invocation(&args) {
-        Invocation::Serve => return None,
+        Invocation::Serve { legacy_flat_tools } => {
+            if legacy_flat_tools {
+                mcp::set_legacy_flat_tools(true);
+            }
+            return None;
+        }
         Invocation::Command(args) => return Some(args),
         Invocation::Help => usage(waylode_lib::agent_env::running_under_current().is_some()),
         Invocation::Version => version_text(),
@@ -2638,7 +2655,18 @@ mod cli_tests {
             invocation(&args(&["serve"])),
             Invocation::Unknown("serve".into())
         );
-        assert_eq!(invocation(&[]), Invocation::Serve);
+        assert_eq!(
+            invocation(&[]),
+            Invocation::Serve {
+                legacy_flat_tools: false
+            }
+        );
+        assert_eq!(
+            invocation(&args(&["--legacy-flat-tools"])),
+            Invocation::Serve {
+                legacy_flat_tools: true
+            }
+        );
     }
 
     #[test]

@@ -101,6 +101,10 @@ pub fn complete(params: &Value) -> Result<Value, CompleteError> {
             crate::tool_config::mcp_worktree_listing_allowed(),
             cached_worktrees,
         ),
+        "name" => super::facade::enabled_canonical_tool_names()
+            .into_iter()
+            .filter(|name| name.starts_with(prefix))
+            .collect(),
         // Reachable only if a prompt gains an argument with no source here; an
         // empty list is the truthful answer, not an error.
         _ => Vec::new(),
@@ -130,6 +134,9 @@ fn template_arguments(uri: &str) -> Result<Vec<&'static str>, CompleteError> {
         .or_else(|| uri.strip_prefix(super::uri::LEGACY_SCHEME))
         .map(|rest| rest.split(['/', '{']).next().unwrap_or_default())
         .unwrap_or_default();
+    if facet == "tools" {
+        return Ok(vec!["name"]);
+    }
     if super::resources::facet_names().contains(&facet) {
         // A facet whose family is off is not completed, as it is not read.
         if let Some(refusal) = crate::tool_config::mcp_resource_refusal(facet) {

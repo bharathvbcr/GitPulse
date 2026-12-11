@@ -147,9 +147,21 @@ fn gitpulse_mcp_stdio_speaks_2026_07_28_twice() {
             .iter()
             .map(|t| t["name"].as_str().unwrap_or(""))
             .collect();
-        assert!(
-            names.contains(&"waylode_insights"),
+        assert_eq!(
+            names,
+            vec![
+                "waylode_catalog_search",
+                "waylode_tool_describe",
+                "waylode_tool_invoke"
+            ],
             "launch {launch}: {names:?}"
+        );
+        let tools_json_bytes = serde_json::to_string(&replies[1]["result"]["tools"])
+            .expect("serialize tools")
+            .len();
+        assert!(
+            tools_json_bytes < 4096,
+            "launch {launch}: default tools/list was {tools_json_bytes} bytes, expected < 4096"
         );
 
         assert_modern_complete(&replies[2], 3);
@@ -759,7 +771,15 @@ impl Session {
             let tools_json = home.join("tools.json");
             std::fs::write(&tools_json, r#"{"version":1,"mcp":{"awake":true}}"#)
                 .expect("write tools.json");
-            command.env(waylode_lib::tool_config::TOOL_CONFIG_ENV, tools_json);
+            command
+                .arg("--legacy-flat-tools")
+                .env(waylode_lib::tool_config::TOOL_CONFIG_ENV, tools_json);
+        })
+    }
+
+    fn open_flat() -> Self {
+        Self::open_with(|_home, command| {
+            command.arg("--legacy-flat-tools");
         })
     }
 
@@ -1144,7 +1164,7 @@ fn every_integer_argument_is_held_to_its_advertised_bounds_on_the_wire() {
 /// the bound a client reads is the bound the binary enforces.
 #[test]
 fn every_string_argument_is_held_to_its_advertised_limit_on_the_wire() {
-    let mut session = Session::open();
+    let mut session = Session::open_flat();
     let tools = advertised_tools(&mut session);
     let mut id = 5000u64;
     let mut checked = 0;
@@ -1192,6 +1212,122 @@ fn every_string_argument_is_held_to_its_advertised_limit_on_the_wire() {
 /// Was broken on 8026dd7e (fixed here): `devmap_parity::handle` answered
 /// an unknown `devmap_*` name in-band with "Unknown DevMap tool", which `run` did not
 /// recognise as the protocol error it maps "Unknown tool:" to.
+#[test]
+fn facade_discovery_schema_resource_invoke_and_legacy_flat_flag_work_over_stdio() {
+    let mut session = Session::open();
+
+    // 1. Default tools/list exposes only the 3 facade tools under 4 KB.
+    let tools = advertised_tools(&mut session);
+    let names: Vec<&str> = tools
+        .iter()
+        .map(|t| t["name"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "waylode_catalog_search",
+            "waylode_tool_describe",
+            "waylode_tool_invoke"
+        ]
+    );
+    assert!(serde_json::to_string(&tools).unwrap().len() < 4096);
+
+    // 2. Search, describe, read waylode://tools/waylode_insights/schema, and invoke.
+    let replies = session.ask(
+        vec![
+            call_frame(
+                101,
+                "waylode_catalog_search",
+                r#"{"query":"worktree merge"}"#,
+            ),
+            call_frame(
+                102,
+                "waylode_tool_describe",
+                r#"{"tool_name":"waylode_insights"}"#,
+            ),
+            (
+                103,
+                line(
+                    103,
+                    "resources/read",
+                    json!({ "uri": "waylode://tools/waylode_insights/schema" }),
+                ),
+            ),
+            call_frame(
+                104,
+                "waylode_tool_invoke",
+                r#"{"tool_name":"waylode_host_load","arguments":{}}"#,
+            ),
+            (
+                105,
+                line(
+                    105,
+                    "resources/read",
+                    json!({ "uri": "waylode://tools/waylode_awake_session/schema" }),
+                ),
+            ),
+        ],
+        WAIT,
+    );
+
+    assert_eq!(
+        replies[&101]["result"]["isError"], false,
+        "{}",
+        replies[&101]
+    );
+    let search_names: Vec<&str> = replies[&101]["result"]["structuredContent"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(
+        search_names.contains(&"waylode_worktree_merge"),
+        "{search_names:?}"
+    );
+
+    assert_eq!(
+        replies[&102]["result"]["isError"], false,
+        "{}",
+        replies[&102]
+    );
+    assert!(
+        replies[&102]["result"]["structuredContent"]["inputSchema"]["properties"]["repo_path"]
+            .is_object()
+    );
+
+    assert!(replies[&103]["error"].is_null(), "{}", replies[&103]);
+    let schema_text = replies[&103]["result"]["contents"][0]["text"]
+        .as_str()
+        .unwrap();
+    let schema_doc: Value = serde_json::from_str(schema_text).unwrap();
+    assert_eq!(schema_doc["name"], "waylode_insights");
+    assert!(schema_doc["inputSchema"]["properties"]["repo_path"].is_object());
+
+    assert_eq!(
+        replies[&104]["result"]["isError"], false,
+        "{}",
+        replies[&104]
+    );
+    assert!(replies[&104]["result"]["structuredContent"].is_object());
+
+    // Disabled default-off awake family tool schema must return -32602 error.
+    assert_eq!(replies[&105]["error"]["code"], -32602, "{}", replies[&105]);
+
+    // 3. Passing --legacy-flat-tools restores canonical tools while still excluding disabled families.
+    let mut flat = Session::open_flat();
+    let flat_tools = advertised_tools(&mut flat);
+    let flat_names: Vec<&str> = flat_tools
+        .iter()
+        .map(|t| t["name"].as_str().unwrap_or(""))
+        .collect();
+    assert!(flat_names.contains(&"waylode_insights"), "{flat_names:?}");
+    assert!(
+        !flat_names.contains(&"waylode_awake_session"),
+        "default-off awake tool must be excluded in --legacy-flat-tools mode"
+    );
+}
+
 #[test]
 fn an_unknown_tool_is_a_protocol_error_whatever_its_prefix() {
     let mut session = Session::open();

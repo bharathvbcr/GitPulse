@@ -171,9 +171,9 @@ pub fn list() -> Vec<Value> {
         .collect()
 }
 
-/// Repository-scoped facets, as RFC 6570 templates.
+/// Repository-scoped facets and on-demand tool schemas, as RFC 6570 templates.
 pub fn templates() -> Vec<Value> {
-    FACETS
+    let mut out: Vec<Value> = FACETS
         .iter()
         .map(|facet| {
             json!({
@@ -184,7 +184,15 @@ pub fn templates() -> Vec<Value> {
                 "mimeType": "application/json",
             })
         })
-        .collect()
+        .collect();
+    out.push(json!({
+        "uriTemplate": format!("{}tools/{{name}}/schema", uri::SCHEME),
+        "name": "tool-schema",
+        "title": "Tool JSON schema",
+        "description": "Full inputSchema, optional outputSchema, annotations, and usage guidance for one enabled canonical tool.",
+        "mimeType": "application/json",
+    }));
+    out
 }
 
 /// Facet names, for `completion/complete` and for the catalog contract test.
@@ -225,6 +233,9 @@ impl From<UriError> for ReadError {
 pub fn read(target_uri: &str) -> Result<Vec<Value>, ReadError> {
     let payload = match uri::parse(target_uri)? {
         Target::Server(name) => server_document(&name)?,
+        Target::ToolSchema(name) => {
+            super::facade::tool_schema_document(&name).map_err(ReadError::NotFound)?
+        }
         Target::Repo { facet, path } => {
             // A facet answers to the same `mcp` family as the tool that serves
             // the document, so switching a family off closes both doors.
@@ -947,6 +958,51 @@ mod tests {
         let legacy = read("gitpulse://server/manifest").expect("legacy manifest reads");
         assert_eq!(legacy[0]["uri"], "gitpulse://server/manifest");
         assert_eq!(legacy[0]["text"], manifest[0]["text"]);
+    }
+
+    #[test]
+    fn tool_schema_template_serves_enabled_tool_and_refuses_unknown_or_disabled() {
+        let serial = crate::test_support::env::env_serial();
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let tools_json = dir.path().join("tools.json");
+        std::fs::write(&tools_json, r#"{"version":1}"#).expect("write tools.json");
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &tools_json)
+            .invalidating(crate::tool_config::invalidate_cache);
+
+        assert!(
+            templates()
+                .iter()
+                .any(|t| t["uriTemplate"] == "waylode://tools/{name}/schema"),
+            "templates() must advertise waylode://tools/{{name}}/schema"
+        );
+
+        let contents =
+            read("waylode://tools/waylode_insights/schema").expect("read waylode_insights schema");
+        assert_eq!(
+            contents[0]["uri"],
+            "waylode://tools/waylode_insights/schema"
+        );
+        assert_eq!(contents[0]["mimeType"], "application/json");
+        let doc: Value = serde_json::from_str(contents[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(doc["name"], "waylode_insights");
+        assert!(doc["inputSchema"]["properties"]["repo_path"].is_object());
+
+        // Disabled awake family tool must return NotFound without leaking schema.
+        let disabled = read("waylode://tools/waylode_awake_session/schema")
+            .expect_err("disabled tool schema must fail");
+        assert!(
+            matches!(disabled, ReadError::NotFound(ref m) if m.contains("awake")),
+            "{disabled:?}"
+        );
+
+        // Unknown tool must return NotFound.
+        let unknown =
+            read("waylode://tools/waylode_nonexistent/schema").expect_err("unknown tool must fail");
+        assert!(
+            matches!(unknown, ReadError::NotFound(ref m) if m.contains("Unknown tool")),
+            "{unknown:?}"
+        );
     }
 
     /// A row written before the append cap existed can hold a megabyte in one

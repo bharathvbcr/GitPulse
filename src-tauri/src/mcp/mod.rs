@@ -47,6 +47,7 @@ mod adversarial_tests;
 mod budget;
 pub mod complete;
 pub mod devmap_parity;
+pub(crate) mod facade;
 #[cfg(test)]
 mod git_argv_injection_tests;
 #[cfg(test)]
@@ -134,6 +135,26 @@ pub const LEGACY_EXPOSE_LEGACY_ENV: &str = "GITPULSE_MCP_EXPOSE_LEGACY";
 pub const NO_DEVMAP_ENV: &str = "WAYLODE_MCP_NO_DEVMAP";
 /// Legacy spelling for [`NO_DEVMAP_ENV`].
 pub const LEGACY_NO_DEVMAP_ENV: &str = "GITPULSE_MCP_NO_DEVMAP";
+
+/// Opt-in environment flag to expose the flat canonical tool catalog in
+/// `tools/list` instead of the default 3-tool meta-facade (also enabled by
+/// `--legacy-flat-tools` on `waylode-mcp`).
+pub const FLAT_TOOLS_ENV: &str = "WAYLODE_MCP_FLAT_TOOLS";
+/// Legacy spelling for [`FLAT_TOOLS_ENV`].
+pub const LEGACY_FLAT_TOOLS_ENV: &str = "GITPULSE_MCP_FLAT_TOOLS";
+
+static LEGACY_FLAT_TOOLS_FLAG: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Enables or disables `--legacy-flat-tools` mode for `tools/list`.
+pub fn set_legacy_flat_tools(enabled: bool) {
+    LEGACY_FLAT_TOOLS_FLAG.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn flat_tools_enabled() -> bool {
+    LEGACY_FLAT_TOOLS_FLAG.load(std::sync::atomic::Ordering::Relaxed)
+        || crate::env_compat::is_truthy_compat(FLAT_TOOLS_ENV, LEGACY_FLAT_TOOLS_ENV)
+}
 
 pub(crate) fn expose_legacy_aliases() -> bool {
     crate::env_compat::is_truthy_compat(EXPOSE_LEGACY_ENV, LEGACY_EXPOSE_LEGACY_ENV)
@@ -2903,6 +2924,28 @@ pub fn tools() -> Vec<Value> {
     expanded
 }
 
+/// Tools returned by MCP `tools/list`.
+///
+/// By default returns the 3-tool discovery and invocation facade (<4 KB total)
+/// so clients keep startup context constant regardless of catalog growth. When
+/// `--legacy-flat-tools` or `WAYLODE_MCP_FLAT_TOOLS=1` is set, returns the flat
+/// canonical tool list filtered to exclude disabled `McpFamily` tools.
+pub fn listed_tools() -> Vec<Value> {
+    if !flat_tools_enabled() {
+        return facade::facade_tools().to_vec();
+    }
+    tools()
+        .into_iter()
+        .filter(|entry| {
+            let Some(name) = entry["name"].as_str() else {
+                return false;
+            };
+            let canonical = canonical_tool_name(name);
+            crate::tool_config::mcp_tool_refusal(canonical.as_ref()).is_none()
+        })
+        .collect()
+}
+
 /// The catalog itself, borrowed. Callers that only read it should use this and
 /// skip the clone.
 fn catalog() -> &'static [Value] {
@@ -5192,6 +5235,24 @@ pub fn tool_catalog() -> Vec<McpToolInfo> {
         .collect()
 }
 
+fn discover_instructions() -> String {
+    let mut families = crate::tool_config::mcp_enabled_family_keys();
+    if suppress_devmap_tools() {
+        families.retain(|family| *family != "devmap");
+    }
+    families.push("core");
+    let family_list = families.join(", ");
+    if flat_tools_enabled() {
+        format!(
+            "Waylode control plane (legacy flat-tools mode). Enabled tool families: {family_list}. Full schemas are also readable via waylode://tools/{{name}}/schema and repository views via waylode://<facet>{{+repo_path}} (waylode://server/manifest lists server capabilities). Pass absolute repo_path on every repository-scoped call."
+        )
+    } else {
+        format!(
+            "Waylode control plane via 3-tool facade: call waylode_catalog_search to find enabled tools by keyword/family/read_only, waylode_tool_describe (or resource waylode://tools/{{name}}/schema) to inspect full JSON schemas, and waylode_tool_invoke to execute any enabled canonical tool. Enabled families: {family_list}. Views are also addressable as waylode://<facet>{{+repo_path}} resources. Pass absolute repo_path on every repository-scoped call."
+        )
+    }
+}
+
 fn discover_result(modern: bool) -> Value {
     cacheable(
         modern,
@@ -5200,7 +5261,7 @@ fn discover_result(modern: bool) -> Value {
             json!({
                 "supportedVersions": [PROTOCOL_VERSION],
                 "capabilities": capabilities(),
-                "instructions": "Waylode control plane (86 canonical tools by default: 74 waylode_* + 12 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_codeintel_*, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
+                "instructions": discover_instructions(),
             }),
         ),
         DISCOVER_TTL_MS,
@@ -5279,7 +5340,11 @@ fn tool_exec_error(modern: bool, message: impl Into<String>) -> Value {
 fn validate_arguments(requested: &str, arguments: &Value) -> Result<(), String> {
     let canonical = canonical_tool_name(requested);
     let name = canonical.as_ref();
-    let Some(tool) = catalog().iter().find(|t| t["name"] == name) else {
+    let Some(tool) = catalog()
+        .iter()
+        .chain(facade::facade_tools().iter())
+        .find(|t| t["name"] == name)
+    else {
         return Ok(());
     };
     let violations = validate::validate(arguments, &tool["inputSchema"]);
@@ -5720,6 +5785,9 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
     // schema cannot (a number that is not exactly an integer). Neither step
     // ever substitutes a default for an argument that was sent.
     validate_arguments(name, arguments)?;
+    if let Some(outcome) = facade::try_handle(name, arguments) {
+        return outcome;
+    }
     match name {
         "waylode_insights" => {
             let a: RepoArgs = parse(name, arguments)?;
@@ -8927,7 +8995,7 @@ pub fn run(ready: Ready) -> JsonRpcResponse {
         // legacy clients use it as a liveness check. Answering it in the legacy
         // era only keeps those working without inventing a modern method.
         "ping" if !modern => ok(id, json!({})),
-        "tools/list" => match paged("tools", tools(), "tools", TOOLS_TTL_MS) {
+        "tools/list" => match paged("tools", listed_tools(), "tools", TOOLS_TTL_MS) {
             Ok(result) => ok(id, result),
             Err(error) => invalid_params(id, error.message()),
         },
@@ -9003,17 +9071,15 @@ pub fn run(ready: Ready) -> JsonRpcResponse {
                 );
             }
             let started = std::time::Instant::now();
-            let repo_path_arg = arguments
-                .get("repo_path")
-                .and_then(Value::as_str)
-                .map(str::to_string);
+            let (telemetry_name, repo_path_arg) =
+                facade::resolve_telemetry_target(name, &arguments);
             match handle_tool_call(name, &arguments) {
                 Ok(payload) => {
                     let flags = inspector::extract_payload_flags(&payload);
                     let room = budget::tool_budget(&id);
                     let completed = complete_tool_result(modern, payload, room);
                     inspector::record_completed_call(
-                        name,
+                        &telemetry_name,
                         repo_path_arg,
                         started.elapsed(),
                         flags,
@@ -9024,14 +9090,24 @@ pub fn run(ready: Ready) -> JsonRpcResponse {
                 // Unknown tool is a protocol error: no argument the model could
                 // change would make the call succeed.
                 Err(message) if message.starts_with("Unknown tool:") => {
-                    inspector::record_failed_call(name, repo_path_arg, started.elapsed(), &message);
+                    inspector::record_failed_call(
+                        &telemetry_name,
+                        repo_path_arg,
+                        started.elapsed(),
+                        &message,
+                    );
                     err(id, -32602, message, None)
                 }
                 // Everything else — including argument validation — is a tool
                 // execution error, which the spec asks be returned in-band so
                 // the model can correct itself and retry.
                 Err(message) => {
-                    inspector::record_failed_call(name, repo_path_arg, started.elapsed(), &message);
+                    inspector::record_failed_call(
+                        &telemetry_name,
+                        repo_path_arg,
+                        started.elapsed(),
+                        &message,
+                    );
                     ok(id, tool_exec_error(modern, message))
                 }
             }
@@ -9197,6 +9273,12 @@ mod tests {
 
     #[test]
     fn modern_tools_list_is_cacheable_and_ordered() {
+        let serial = crate::test_support::env::env_serial();
+        let _off = crate::test_support::env::bind_env(&serial)
+            .remove(FLAT_TOOLS_ENV)
+            .remove(LEGACY_FLAT_TOOLS_ENV);
+        set_legacy_flat_tools(false);
+
         let result = modern_call("tools/list", json!({}));
         assert_eq!(result["ttlMs"], TOOLS_TTL_MS);
         assert_eq!(result["cacheScope"], "public");
@@ -9206,9 +9288,15 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names[0], "waylode_insights");
-        assert!(names.contains(&"waylode_collision_risk"));
-        let listed = tools();
+        assert_eq!(
+            names,
+            vec![
+                "waylode_catalog_search",
+                "waylode_tool_describe",
+                "waylode_tool_invoke"
+            ]
+        );
+        let listed = listed_tools();
         let again: Vec<&str> = listed.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(names, again);
     }

@@ -605,7 +605,10 @@ fn an_oversized_result_is_reported_and_the_session_survives() {
     // The transport backstop lowered to 16 KiB makes an ordinary `tools/list`
     // (tens of KiB) too big for one frame. Before the split a failed write
     // ended the session with exit 0 and no answer for the request at all.
-    let mut server = Server::start(&[("GITPULSE_MCP_MAX_RESPONSE_BYTES", "16384")]);
+    let mut server = Server::start(&[
+        ("GITPULSE_MCP_MAX_RESPONSE_BYTES", "16384"),
+        ("WAYLODE_MCP_FLAT_TOOLS", "1"),
+    ]);
     server.write(request(json!("big"), "tools/list", json!({})).as_bytes());
     server.write(request(json!("next"), "server/discover", json!({})).as_bytes());
 
@@ -1144,7 +1147,10 @@ fn an_idle_server_does_not_wake_on_a_timer() {
 
 #[test]
 fn concurrent_oversized_responses_and_notifications_each_get_one_whole_line() {
-    let mut server = Server::start(&[("GITPULSE_MCP_MAX_RESPONSE_BYTES", "16384")]);
+    let mut server = Server::start(&[
+        ("GITPULSE_MCP_MAX_RESPONSE_BYTES", "16384"),
+        ("WAYLODE_MCP_FLAT_TOOLS", "1"),
+    ]);
     let mut input = String::new();
     for n in 0..16 {
         input.push_str(&request(json!(format!("big{n}")), "tools/list", json!({})));
