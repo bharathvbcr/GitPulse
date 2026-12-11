@@ -363,7 +363,6 @@ pub fn reject_bypass_args(args: &[String]) -> Result<(), String> {
                 | "--dangerously-skip-permissions"
                 | "--yolo"
                 | "--permission-mode=bypasspermissions"
-                | "--sandbox=danger-full-access"
         ) {
             return Err(format!(
                 "Refusing bypass flag '{trimmed}' under isolated posture."
@@ -379,12 +378,28 @@ pub fn reject_bypass_args(args: &[String]) -> Result<(), String> {
                 }
             }
         }
-        if lower == "--sandbox" {
+        if let Some(rest) = lower
+            .strip_prefix("--sandbox=")
+            .or_else(|| {
+                lower
+                    .strip_prefix("-s")
+                    .map(|r| r.strip_prefix('=').unwrap_or(r))
+            })
+            .filter(|r| !r.is_empty())
+        {
+            if is_danger_full_access_value(rest) {
+                return Err(format!(
+                    "Refusing bypass flag '{trimmed}' under isolated posture."
+                ));
+            }
+        }
+        if lower == "--sandbox" || lower == "-s" {
             if let Some(next) = iter.peek() {
-                if next.trim().eq_ignore_ascii_case("danger-full-access") {
-                    return Err(
-                        "Refusing '--sandbox danger-full-access' under isolated posture.".into(),
-                    );
+                if is_danger_full_access_value(next) {
+                    return Err(format!(
+                        "Refusing '{trimmed} {}' under isolated posture.",
+                        next.trim()
+                    ));
                 }
             }
         }
@@ -413,18 +428,20 @@ pub fn reject_bypass_args(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn is_danger_full_access_value(val: &str) -> bool {
+    val.trim()
+        .trim_matches(|c| matches!(c, '"' | '\''))
+        .trim()
+        .eq_ignore_ascii_case("danger-full-access")
+}
+
 fn is_danger_full_access_config(expr: &str) -> bool {
     let clean = expr.trim();
     let Some((k, v)) = clean.split_once('=') else {
         return false;
     };
     let key = k.trim().to_ascii_lowercase();
-    let val = v
-        .trim()
-        .trim_matches('"')
-        .trim_matches('\'')
-        .to_ascii_lowercase();
-    key == "sandbox_mode" && val == "danger-full-access"
+    key == "sandbox_mode" && is_danger_full_access_value(v)
 }
 
 /// Resolves the [`ContainedStrategy`] for launching `provider` under `Contained` posture.
@@ -1229,6 +1246,12 @@ mod tests {
             vec!["--permission-mode=bypassPermissions".to_owned()],
             vec!["--sandbox".to_owned(), "danger-full-access".to_owned()],
             vec!["--sandbox=danger-full-access".to_owned()],
+            vec!["--sandbox=\"danger-full-access\"".to_owned()],
+            vec!["-s".to_owned(), "danger-full-access".to_owned()],
+            vec!["-s".to_owned(), "DANGER-FULL-ACCESS".to_owned()],
+            vec!["-s=danger-full-access".to_owned()],
+            vec!["-s=\"danger-full-access\"".to_owned()],
+            vec!["-sdanger-full-access".to_owned()],
             vec![
                 "-c".to_owned(),
                 "sandbox_mode=danger-full-access".to_owned(),
@@ -1245,6 +1268,23 @@ mod tests {
                 "expected refusal for {flag_list:?}"
             );
         }
-        assert!(reject_bypass_args(&["--permission-mode".into(), "acceptEdits".into()]).is_ok());
+        for allowed in [
+            vec!["--permission-mode".to_owned(), "acceptEdits".to_owned()],
+            vec!["-s".to_owned(), "workspace-write".to_owned()],
+            vec!["-s".to_owned(), "read-only".to_owned()],
+            vec!["-s=workspace-write".to_owned()],
+            vec!["-sread-only".to_owned()],
+            vec!["-s".to_owned()],
+            vec![
+                "--".to_owned(),
+                "-s".to_owned(),
+                "danger-full-access".to_owned(),
+            ],
+        ] {
+            assert!(
+                reject_bypass_args(&allowed).is_ok(),
+                "expected allowed for {allowed:?}"
+            );
+        }
     }
 }

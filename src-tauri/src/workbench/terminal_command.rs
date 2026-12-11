@@ -4453,6 +4453,46 @@ mod hook_launch_tests {
             Some("Refusing bypass flag '--yolo' under isolated posture.")
         );
 
+        for short_bypass in [
+            vec!["-s".to_owned(), "danger-full-access".to_owned()],
+            vec!["-s=danger-full-access".to_owned()],
+            vec!["-sdanger-full-access".to_owned()],
+        ] {
+            assert!(
+                super::apply_isolation_posture(
+                    Some("codex"),
+                    None,
+                    dir.path(),
+                    &policy,
+                    Some(short_bypass.clone()),
+                )
+                .is_err(),
+                "Contained must refuse {short_bypass:?}"
+            );
+            assert!(
+                super::apply_isolation_posture(
+                    Some("codex"),
+                    None,
+                    dir.path(),
+                    &container_policy,
+                    Some(short_bypass.clone()),
+                )
+                .is_err(),
+                "Container must refuse {short_bypass:?}"
+            );
+        }
+        assert!(
+            super::apply_isolation_posture(
+                Some("codex"),
+                None,
+                dir.path(),
+                &policy,
+                Some(vec!["-s".to_owned(), "workspace-write".to_owned()]),
+            )
+            .is_ok(),
+            "Contained must allow safe -s workspace-write"
+        );
+
         let (codex_args, codex_spec) =
             super::apply_isolation_posture(Some("codex"), None, dir.path(), &policy, None).unwrap();
         assert_eq!(
