@@ -1270,6 +1270,7 @@ fn answer_command_line() -> Option<Vec<String>> {
 }
 
 fn main() {
+    waylode_lib::core_hooks::install();
     // Agent and scheduled work: shed before the app the user is looking at is
     // deferred, on every thread this process starts. First, so no thread has
     // already been given the app's default.

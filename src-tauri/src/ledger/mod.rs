@@ -35,10 +35,10 @@ mod blob_id;
 mod cap;
 mod consolidated;
 pub mod freshness;
-pub mod ids;
+pub use waylode_core::ids;
 pub mod land_identity;
 pub mod lifecycle;
-pub mod redact;
+pub use waylode_core::redact;
 pub mod transcript_fts;
 
 #[cfg(test)]
@@ -934,6 +934,18 @@ pub struct LedgerError {
 impl std::fmt::Display for LedgerError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "[{}] {}", self.code, self.message)
+    }
+}
+
+impl From<LedgerError> for crate::ipc_error::IpcError {
+    fn from(error: LedgerError) -> Self {
+        let kind = if error.code == "not_initialized" {
+            crate::ipc_error::IpcErrorKind::LedgerNotInitialised
+        } else {
+            crate::ipc_error::IpcErrorKind::LedgerFailed
+        };
+        crate::ipc_error::IpcError::new(kind, error.message)
+            .with_detail(serde_json::json!({ "code": error.code }))
     }
 }
 

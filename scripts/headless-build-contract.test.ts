@@ -235,3 +235,36 @@ describe("the headless gates cover what the manifest and workflow claim", () => 
     expect(ci).toMatch(/name: Headless Tests\s+if: \$\{\{ !cancelled\(\) && runner\.os == 'Linux' \}\}\s+run: bun run check:headless-tests/);
   });
 });
+
+describe("waylode-core and waylode-worktree stay free of GUI, Tauri, and src-tauri coupling", () => {
+  const coreCargo = readFileSync(path.join(REPO_ROOT, "crates", "waylode-core", "Cargo.toml"), "utf8");
+  const worktreeCargo = readFileSync(path.join(REPO_ROOT, "crates", "waylode-worktree", "Cargo.toml"), "utf8");
+
+  it("waylode-worktree depends on waylode-core, never src-tauri, and carries no patch tables", () => {
+    expect(worktreeCargo).toMatch(/waylode-core\s*=\s*\{[^}]*path\s*=\s*"\.\.\/waylode-core"/);
+    expect(worktreeCargo).not.toContain("../../src-tauri");
+    expect(worktreeCargo).not.toMatch(/^\s*\[patch\./m);
+  });
+
+  it("waylode-core declares zero GUI, Tauri, markdown, syntax, PTY, watcher, or relay crates", () => {
+    const forbidden = [
+      "tauri",
+      "tauri-build",
+      "gtk",
+      "webkit2gtk",
+      "syntect",
+      "markdev-",
+      "portable-pty",
+      "vt100",
+      "tokio",
+      "tokio-tungstenite",
+      "reqwest",
+      "notify",
+    ];
+    for (const crate of forbidden) {
+      expect(coreCargo, `waylode-core must not depend on ${crate}`).not.toMatch(
+        new RegExp(`^\s*${crate.replace("-", "\-")}[a-z0-9_-]*\s*=`, "m"),
+      );
+    }
+  });
+});

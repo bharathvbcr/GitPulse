@@ -41,6 +41,7 @@ use std::io;
 use waylode_lib::hooks::{self, HELP_FLAGS, IDENTITY_FLAGS, SUBCOMMANDS};
 
 fn main() {
+    waylode_lib::core_hooks::install();
     // A hook runs git for the user's own agent, so it spends the per-user
     // spawn budget the app and the agent servers spend. First, before any
     // spawn builds the gate; this only records the choice and blocks on nothing.

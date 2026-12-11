@@ -38,24 +38,24 @@
 //! [`Platform`].
 
 pub mod activity;
-mod disk;
+use waylode_core::sysload::disk;
 mod diskrate;
 mod exec_probe;
 mod governor;
 pub mod isolation;
 pub mod lease;
-mod probe;
+use waylode_core::sysload::probe;
 pub(crate) mod procscan;
 mod profile;
 pub mod relief;
 pub(crate) mod relief_status;
 pub(crate) mod sampler;
-mod sensor;
+use waylode_core::sysload::sensor;
 mod snapshot;
 mod thresholds;
 mod trace;
 pub(crate) mod webcontent;
-pub(crate) mod winproc;
+pub(crate) use waylode_core::sysload::winproc;
 
 pub use exec_probe::ExecLatency;
 pub use isolation::container_lane_memory_budget;

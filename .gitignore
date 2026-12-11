@@ -424,6 +424,7 @@ blob-report/
 *.pdb
 
 /src-tauri/crates/waylode-protocol/target/
+/crates/waylode-core/target/
 /crates/waylode-worktree/target/
 
 # DevCouncil local state

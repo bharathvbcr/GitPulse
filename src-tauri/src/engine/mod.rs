@@ -1,44 +1,16 @@
-pub mod agent_bus;
 pub mod best_of_n;
-pub mod budget;
-pub mod campaign_formal;
-pub mod churn_store;
-pub mod commit_signature;
 pub mod content_search;
-pub mod cow_clone;
 pub mod dcgrep;
-pub mod deadbranch;
 pub mod folder_browse;
-pub mod git_cli;
-pub mod git_reader;
-pub mod git_writer;
-pub mod gix_status;
-pub mod handoff;
-pub mod land_proposals;
-pub mod land_queue;
-pub mod merge_tree;
-#[cfg(test)]
-mod merge_tree_adversarial_tests;
-#[cfg(test)]
-mod merge_tree_tests;
-pub mod object_quarantine;
-pub mod portless;
-pub mod process;
-pub mod provenance;
-pub mod ref_cache;
-pub mod remotes;
-pub mod repo_op;
-pub mod sqlite_wal;
-pub mod stash;
 pub mod submodules;
-pub mod text_shape;
 pub mod tuning_apply;
-pub mod turn_checkpoint;
-pub mod worktree;
-#[cfg(all(test, unix))]
-mod worktree_family_adversarial_tests;
-mod worktree_family_disk;
-pub mod worktree_hooks;
+
+pub use waylode_core::engine::{
+    agent_bus, budget, campaign_formal, churn_store, commit_signature, cow_clone, deadbranch,
+    git_cli, git_reader, git_writer, gix_status, handoff, land_proposals, land_queue, merge_tree,
+    object_quarantine, portless, process, provenance, ref_cache, remotes, repo_op, sqlite_wal,
+    stash, text_shape, turn_checkpoint, worktree, worktree_family_disk, worktree_hooks,
+};
 
 pub use agent_bus::{
     list_lanes, post_message, read_messages, register_or_update_lane,

@@ -102,6 +102,7 @@ serde_json = "1.0"
 # Hashes a transcript row's identity into its ulid (ledger::ids::identity_ulid).
 # Already in the lock through other crates, so it adds no package.
 sha2 = "0.10"
+waylode-core = { path = "../crates/waylode-core" }
 # Shared audited protocol, canonical JSON/SHA-256 hashing, DeviceCertificate +
 # SignedRevocationList verification, and P-256 hardware approval verification.
 waylode-protocol = { path = "crates/waylode-protocol" }
@@ -326,6 +327,7 @@ wry = { version = "0.58.2", default-features = false, features = ["os-webview"],
 tauri-build = { git = "https://github.com/tauri-apps/tauri", rev = "9379ff12ec0d87b969bb3e845acc5e34f19f5b31", features = [], optional = true }
 
 [dev-dependencies]
+waylode-core = { path = "../crates/waylode-core", features = ["test-support"] }
 tempfile = "3.27"
 # Property tests for the git output parsers (engine/git_reader.rs). Default
 # features are off: `fork` and `timeout` add rusty-fork and a second tempfile

@@ -85,6 +85,7 @@ fn parse(argv: &[String]) -> Parsed {
 }
 
 fn main() {
+    waylode_lib::core_hooks::install();
     // From the per-user spawn budget every GitPulse process shares, before any
     // spawn builds the gate.
     waylode_lib::engine::process::run_process_with_shared_spawn_budget();
