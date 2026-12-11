@@ -3494,6 +3494,10 @@ fn build_tools() -> Vec<Value> {
                     "worktree_path": { "type": "string" },
                     "caches_cloned": { "type": "array", "items": { "type": "string" } },
                     "cache_error": { "type": ["string", "null"] },
+                    "target_cache_source": {
+                        "type": ["string", "null"],
+                        "enum": ["anchor", "snapshot", "sibling", "skipped_active_build", null]
+                    },
                     "devmap_seeded": { "type": "boolean" },
                     "devmap_mode": { "type": "string" },
                     "overlay_dirty_files": { "type": ["integer", "null"], "minimum": 0, "description": "Files the overlay holds as modified or deleted. Null when the overlay sync failed (see `overlay_error`): zero means it was read and nothing was dirty" },
@@ -6321,7 +6325,11 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             });
             // A cache copy that failed is reported, not raised: the devmap and
             // overlay work below already happened and must not be hidden by an Err.
-            let (caches_cloned, cache_error): (Vec<String>, Option<String>) = match cache_res {
+            let (caches_cloned, cache_error, target_cache_source): (
+                Vec<String>,
+                Option<String>,
+                Option<crate::engine::cow_clone::TargetCacheSource>,
+            ) = match cache_res {
                 Ok(report) => (
                     report
                         .copied
@@ -6334,8 +6342,9 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                         })
                         .collect(),
                     report.error(),
+                    report.target_source,
                 ),
-                Err(e) => (Vec::new(), Some(e.into_message())),
+                Err(e) => (Vec::new(), Some(e.into_message()), None),
             };
             let (devmap_seeded, devmap_mode, devmap_failed) = match devmap_res {
                 Ok(p) => {
@@ -6368,6 +6377,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 "worktree_path": a.worktree_path,
                 "caches_cloned": caches_cloned,
                 "cache_error": cache_error,
+                "target_cache_source": target_cache_source,
                 "devmap_seeded": devmap_seeded,
                 "devmap_mode": devmap_mode,
                 "overlay_dirty_files": overlay_dirty,

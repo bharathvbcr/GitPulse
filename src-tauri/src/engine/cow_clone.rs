@@ -145,6 +145,31 @@ impl CacheSelection {
     }
 }
 
+/// Where a linked worktree's Cargo `target/` cache came from during provisioning.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetCacheSource {
+    /// Cloned directly from the anchor checkout's `target/`.
+    Anchor,
+    /// Cloned from a clean snapshot under `<git-common-dir>/gitpulse/target-snapshots/`.
+    Snapshot,
+    /// Cloned from an idle linked sibling worktree's `target/`.
+    Sibling,
+    /// Skipped because the anchor had an active Cargo build lock and no clean fallback was available.
+    SkippedActiveBuild,
+}
+
+impl TargetCacheSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Anchor => "anchor",
+            Self::Snapshot => "snapshot",
+            Self::Sibling => "sibling",
+            Self::SkippedActiveBuild => "skipped_active_build",
+        }
+    }
+}
+
 /// What copying the caches produced: the copies made, the failures (each
 /// named), and, apart from them, what was skipped for want of disk. A skip is
 /// advice, not a failure: the worktree is as usable without its caches.
@@ -162,6 +187,10 @@ pub struct CacheReport {
     /// A Cargo `target` was not cloned because the clone budget was reached:
     /// advice, not a failure, naming the count and the setting.
     pub clone_budget: Option<String>,
+    /// Where the Cargo `target/` cache came from (anchor, clean snapshot, idle
+    /// sibling, or skipped due to an active build), when a Cargo `target/` was
+    /// considered during cache cloning.
+    pub target_source: Option<TargetCacheSource>,
 }
 
 impl CacheReport {
@@ -1564,22 +1593,37 @@ fn count_dir_stats(
 /// uses, so every one that exists is taken: a lock nobody holds costs nothing.
 const CARGO_LOCK_FILES: [&str; 3] = [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"];
 
-/// Takes, without waiting, every `<target>/<profile>/<lock>` of [`CARGO_LOCK_FILES`] the
-/// anchor has — the locks cargo holds for a whole build of that profile — so no
-/// anchor build writes the tree while it is cloned. Released when the files
-/// drop. A profile with no lock file has no build to wait for.
-fn hold_cargo_build_locks(target: &Path) -> Result<Vec<fs::File>, CommandError> {
-    let profiles =
-        fs::read_dir(target).map_err(|e| format!("Cannot read '{}': {e}", target.display()))?;
+/// Why acquiring Cargo reader locks failed.
+enum CargoLockError {
+    /// An exclusive Cargo build lock is currently held (`WouldBlock`).
+    WouldBlock(CommandError),
+    /// A non-contention I/O or limit error.
+    Other(CommandError),
+}
+
+/// Takes, without waiting, shared reader locks on every `<target>/<profile>/<lock>` of
+/// [`CARGO_LOCK_FILES`] the source has — the locks cargo holds exclusively for a build of
+/// that profile — so no build writes the tree while it is cloned, while allowing concurrent
+/// worktree provisioners to clone in parallel. Released when the files drop. A profile with
+/// no lock file has no build to wait for.
+fn hold_cargo_build_locks(target: &Path) -> Result<Vec<fs::File>, CargoLockError> {
+    let profiles = fs::read_dir(target).map_err(|e| {
+        CargoLockError::Other(format!("Cannot read '{}': {e}", target.display()).into())
+    })?;
     let mut held = Vec::new();
     for (index, profile) in profiles.enumerate() {
         if index >= MAX_TARGET_PROFILES {
-            return Err(format!(
-                "'{}' holds more than {MAX_TARGET_PROFILES} entries, so its build locks were not all checked",
-                target.display()
-            ).into());
+            return Err(CargoLockError::Other(
+                format!(
+                    "'{}' holds more than {MAX_TARGET_PROFILES} entries, so its build locks were not all checked",
+                    target.display()
+                )
+                .into(),
+            ));
         }
-        let profile = profile.map_err(|e| format!("Cannot list '{}': {e}", target.display()))?;
+        let profile = profile.map_err(|e| {
+            CargoLockError::Other(format!("Cannot list '{}': {e}", target.display()).into())
+        })?;
         for lock_name in CARGO_LOCK_FILES {
             let lock_path = profile.path().join(lock_name);
             let file = match fs::File::open(&lock_path) {
@@ -1587,24 +1631,38 @@ fn hold_cargo_build_locks(target: &Path) -> Result<Vec<fs::File>, CommandError> 
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 // A profile entry that is a file, not a directory.
                 Err(_) if !profile.path().is_dir() => continue,
-                Err(e) => return Err(format!("Cannot open '{}': {e}", lock_path.display()).into()),
+                Err(e) => {
+                    return Err(CargoLockError::Other(
+                        format!("Cannot open '{}': {e}", lock_path.display()).into(),
+                    ))
+                }
             };
-            match file.try_lock() {
+            match file.try_lock_shared() {
                 Ok(()) => held.push(file),
                 Err(fs::TryLockError::WouldBlock) => {
-                    return Err(format!(
-                        "anchor build in progress ('{}' is locked)",
-                        lock_path.display()
-                    )
-                    .into())
+                    return Err(CargoLockError::WouldBlock(
+                        format!(
+                            "anchor build in progress ('{}' is locked)",
+                            lock_path.display()
+                        )
+                        .into(),
+                    ))
                 }
                 Err(fs::TryLockError::Error(e)) => {
-                    return Err(format!("Cannot lock '{}': {e}", lock_path.display()).into())
+                    return Err(CargoLockError::Other(
+                        format!("Cannot lock '{}': {e}", lock_path.display()).into(),
+                    ))
                 }
             }
         }
     }
     Ok(held)
+}
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_REWRITE_HOOK: std::cell::RefCell<Option<Box<dyn FnMut(&Path)>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Points a cloned target directory's recorded build-script output at the
@@ -1615,6 +1673,12 @@ fn rewrite_build_outputs(
     staging: &Path,
     replacements: &[(&str, &str)],
 ) -> Result<(), CommandError> {
+    #[cfg(test)]
+    BEFORE_REWRITE_HOOK.with(|hook| {
+        if let Some(cb) = hook.borrow_mut().as_mut() {
+            cb(staging);
+        }
+    });
     let profiles =
         fs::read_dir(staging).map_err(|e| format!("Cannot read '{}': {e}", staging.display()))?;
     for (index, profile) in profiles.enumerate() {
@@ -2210,17 +2274,95 @@ pub fn clone_ignored_caches(
             }
             reading
         };
-        let copied = if *is_cargo_target {
-            clone_cargo_target(anchor, worktree, &anchor_dir, &worktree_dir, caps)
-        } else {
-            copy_dir_rechecked(
-                &anchor_dir,
-                &worktree_dir,
-                caps,
-                CopyRules::default(),
-                Some(&recheck),
-            )
-        };
+        if *is_cargo_target {
+            let target_res = clone_cargo_target(anchor, worktree, &anchor_dir, &worktree_dir, caps);
+            drop(reservation);
+            report.disk_unknown |= unknown_mid_copy.get();
+            match target_res {
+                Ok(res) => {
+                    mark_macos_backup_excluded(&worktree_dir);
+                    report.copied.push(res);
+                    record_target_source(&mut report.target_source, TargetCacheSource::Anchor);
+                    maybe_refresh_target_snapshot(
+                        anchor,
+                        &anchor_dir,
+                        dir_name,
+                        caps,
+                        selection.free_space,
+                    );
+                }
+                Err(TargetCloneError::ActiveBuild(anchor_reason)) => {
+                    // Anchor holds an exclusive Cargo build lock. Probe same-volume
+                    // fallbacks in order: (1) clean anchor snapshot under
+                    // `<git-common-dir>/gitpulse/target-snapshots/`, (2) idle linked
+                    // sibling worktree whose Cargo locks permit `try_lock_shared()`.
+                    if let Some(res) = try_clone_target_from_snapshot(
+                        anchor,
+                        worktree,
+                        dir_name,
+                        &worktree_dir,
+                        caps,
+                    ) {
+                        mark_macos_backup_excluded(&worktree_dir);
+                        report.copied.push(res);
+                        record_target_source(
+                            &mut report.target_source,
+                            TargetCacheSource::Snapshot,
+                        );
+                    } else {
+                        let sibling_list =
+                            siblings.get_or_insert_with(|| other_worktrees(anchor, worktree));
+                        if let Some(res) = try_clone_target_from_siblings(
+                            sibling_list,
+                            worktree,
+                            dir_name,
+                            &worktree_dir,
+                            caps,
+                        ) {
+                            mark_macos_backup_excluded(&worktree_dir);
+                            report.copied.push(res);
+                            record_target_source(
+                                &mut report.target_source,
+                                TargetCacheSource::Sibling,
+                            );
+                        } else {
+                            record_target_source(
+                                &mut report.target_source,
+                                TargetCacheSource::SkippedActiveBuild,
+                            );
+                            report
+                                .failures
+                                .push(format!("{dir_name}: {}", anchor_reason.into_message()));
+                        }
+                    }
+                }
+                Err(TargetCloneError::Stop(CopyStop::BelowFloor { free })) => {
+                    cause = LowDiskCause::BelowFloor;
+                    free_seen = Some(free);
+                    skipped.push(dir_name.clone());
+                }
+                Err(TargetCloneError::Stop(CopyStop::CapHit { .. })) => {
+                    if caps.max_bytes < selection.caps.max_bytes {
+                        cause = LowDiskCause::BelowFloor;
+                    } else {
+                        cause = LowDiskCause::ByteCap;
+                        cap_seen = Some(caps.max_bytes);
+                    }
+                    skipped.push(dir_name.clone());
+                }
+                Err(TargetCloneError::Stop(stop)) => report
+                    .failures
+                    .push(format!("{dir_name}: {}", stop.into_message())),
+            }
+            continue;
+        }
+        let copied = copy_dir_rechecked(
+            &anchor_dir,
+            &worktree_dir,
+            caps,
+            CopyRules::default(),
+            Some(&recheck),
+        );
         drop(reservation);
         report.disk_unknown |= unknown_mid_copy.get();
         match copied {
@@ -2265,38 +2407,130 @@ pub fn clone_ignored_caches(
     Ok(report)
 }
 
-/// Clones the anchor's Cargo target directory: a real directory, under its
-/// build locks, by clone only, with recorded build-script paths rewritten
-/// to the destination before the copy is renamed into place.
+/// Records the Cargo `target/` source in `slot`, keeping the most informative
+/// outcome when a repository has multiple Cargo targets (preferring skips or
+/// fallbacks over plain anchor clones so they are never masked).
+fn record_target_source(slot: &mut Option<TargetCacheSource>, next: TargetCacheSource) {
+    fn rank(src: TargetCacheSource) -> u8 {
+        match src {
+            TargetCacheSource::Anchor => 1,
+            TargetCacheSource::Snapshot => 2,
+            TargetCacheSource::Sibling => 3,
+            TargetCacheSource::SkippedActiveBuild => 4,
+        }
+    }
+    if slot.is_none_or(|prev| rank(next) >= rank(prev)) {
+        *slot = Some(next);
+    }
+}
+
+/// Returns true when `a` and `b` reside on the same filesystem volume.
+fn same_volume(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        let va = volume_of(a);
+        let vb = volume_of(b);
+        va != 0 && va == vb
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        true
+    }
+}
+
+/// Why cloning a Cargo `target/` directory did not succeed.
+enum TargetCloneError {
+    /// An active Cargo build holds an exclusive lock on the source `target/`.
+    ActiveBuild(CommandError),
+    /// Any other failure or bound stop.
+    Stop(CopyStop),
+}
+
+/// Clones a Cargo target directory: a real directory, under its shared build
+/// reader locks, by clone only, releasing the locks immediately after the CoW
+/// tree copy into staging finishes and before rewriting recorded build-script
+/// paths to the destination.
 fn clone_cargo_target(
-    anchor_root: &Path,
+    source_root: &Path,
     worktree_root: &Path,
-    anchor_dir: &Path,
+    source_dir: &Path,
     worktree_dir: &Path,
     caps: CowCaps,
-) -> Result<ReflinkResult, CopyStop> {
-    let from_target = utf8_path(anchor_dir, "Source")?.trim_end_matches(['/', '\\']);
-    let to_target = utf8_path(worktree_dir, "Destination")?.trim_end_matches(['/', '\\']);
-    let from_root = utf8_path(anchor_root, "Source")?.trim_end_matches(['/', '\\']);
-    let to_root = utf8_path(worktree_root, "Destination")?.trim_end_matches(['/', '\\']);
-    let is_link = anchor_dir
+) -> Result<ReflinkResult, TargetCloneError> {
+    let from_target = utf8_path(source_dir, "Source")
+        .map_err(|e| TargetCloneError::Stop(CopyStop::from(e)))?
+        .trim_end_matches(['/', '\\']);
+    let is_link = source_dir
         .symlink_metadata()
-        .map_err(|e| format!("Cannot read '{from_target}': {e}"))?
+        .map_err(|e| {
+            TargetCloneError::Stop(CopyStop::from(format!("Cannot read '{from_target}': {e}")))
+        })?
         .file_type()
         .is_symlink();
     if is_link {
-        return Err(CopyStop::from(
+        return Err(TargetCloneError::Stop(CopyStop::from(
             "skipped: the anchor's target is a link to a shared build directory, which a clone would not follow"
                 .to_string(),
-        ));
+        )));
     }
-    let _held = hold_cargo_build_locks(anchor_dir)
-        .map_err(|reason| reason.wrap(|reason| format!("skipped: {reason}")))?;
+    let held = match hold_cargo_build_locks(source_dir) {
+        Ok(held) => held,
+        Err(CargoLockError::WouldBlock(reason)) => {
+            return Err(TargetCloneError::ActiveBuild(
+                reason.wrap(|reason| format!("skipped: {reason}")),
+            ));
+        }
+        Err(CargoLockError::Other(reason)) => {
+            return Err(TargetCloneError::Stop(CopyStop::from(
+                reason.wrap(|reason| format!("skipped: {reason}")),
+            )));
+        }
+    };
+    clone_cargo_target_with_locks(
+        source_dir,
+        source_root,
+        source_dir,
+        worktree_root,
+        worktree_dir,
+        caps,
+        held,
+    )
+    .map_err(TargetCloneError::Stop)
+}
+
+/// Copies `copy_src_dir` via CoW into staging while holding `held_locks`, drops
+/// `held_locks` immediately once the CoW tree copy finishes, then rewrites
+/// recorded build-script paths from `(rewrite_from_root, rewrite_from_target)`
+/// to `(worktree_root, worktree_dir)` before atomic rename into `worktree_dir`.
+fn clone_cargo_target_with_locks(
+    copy_src_dir: &Path,
+    rewrite_from_root: &Path,
+    rewrite_from_target: &Path,
+    worktree_root: &Path,
+    worktree_dir: &Path,
+    caps: CowCaps,
+    held_locks: Vec<fs::File>,
+) -> Result<ReflinkResult, CopyStop> {
+    let from_target = utf8_path(rewrite_from_target, "Source")?.trim_end_matches(['/', '\\']);
+    let to_target = utf8_path(worktree_dir, "Destination")?.trim_end_matches(['/', '\\']);
+    let from_root = utf8_path(rewrite_from_root, "Source")?.trim_end_matches(['/', '\\']);
+    let to_root = utf8_path(worktree_root, "Destination")?.trim_end_matches(['/', '\\']);
+    let copy_src_str = utf8_path(copy_src_dir, "Source")?.trim_end_matches(['/', '\\']);
     let mut pairs = vec![(from_target, to_target), (from_root, to_root)];
+    if copy_src_str != from_target && copy_src_str != from_root {
+        pairs.push((copy_src_str, to_target));
+    }
     pairs.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
-    let rewrite = |staging: &Path| rewrite_build_outputs(staging, &pairs);
+    let held = std::cell::RefCell::new(Some(held_locks));
+    let rewrite = |staging: &Path| {
+        // Release shared reader locks as soon as the CoW tree copy into
+        // staging has completed, before mutating the private staging directory.
+        drop(held.borrow_mut().take());
+        rewrite_build_outputs(staging, &pairs)
+    };
     copy_dir_staged(
-        anchor_dir,
+        copy_src_dir,
         worktree_dir,
         caps,
         CopyRules {
@@ -2304,6 +2538,350 @@ fn clone_cargo_target(
             finish: Some(&rewrite),
         },
     )
+}
+
+/// Relative path under `<git-common-dir>` where clean CoW Cargo `target/`
+/// snapshots live, outside every working tree.
+pub(crate) const TARGET_SNAPSHOTS_REL: &str = "gitpulse/target-snapshots";
+
+/// Returns `<git-common-dir>/gitpulse/target-snapshots` for `repo`, if the
+/// Git common directory can be resolved.
+pub(crate) fn target_snapshots_dir(repo: &Path) -> Option<PathBuf> {
+    crate::engine::git_cli::resolve_git_common_dir(repo)
+        .ok()
+        .map(|common| common.join(TARGET_SNAPSHOTS_REL))
+}
+
+/// Reclaims all clean Cargo target snapshots under `snapshots_dir` if no
+/// reader or refresher currently holds `.snapshot.lock`. Returns the logical
+/// bytes removed.
+pub(crate) fn reclaim_target_snapshots(snapshots_dir: &Path) -> Result<u64, CommandError> {
+    if !snapshots_dir.is_dir() {
+        return Ok(0);
+    }
+    let lock_path = snapshots_dir.join(".snapshot.lock");
+    let _guard = match fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+    {
+        Ok(file) => match file.try_lock() {
+            Ok(()) => file,
+            Err(fs::TryLockError::WouldBlock) => {
+                return Err("Cargo target snapshot is currently in use".into());
+            }
+            Err(fs::TryLockError::Error(e)) => {
+                return Err(format!("Cannot lock '{}': {e}", lock_path.display()).into());
+            }
+        },
+        Err(e) => return Err(format!("Cannot open '{}': {e}", lock_path.display()).into()),
+    };
+    let bytes = estimate_allocated(snapshots_dir, CowCaps::DEFAULT, Some(4096))
+        .map_or(0, |(_, _, logical)| logical);
+    if let Ok(read) = fs::read_dir(snapshots_dir) {
+        for entry in read.flatten() {
+            let path = entry.path();
+            if path == lock_path {
+                continue;
+            }
+            if path
+                .symlink_metadata()
+                .map(|m| m.file_type().is_dir())
+                .unwrap_or(false)
+            {
+                let _ = fs::remove_dir_all(&path);
+            } else {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+    drop(_guard);
+    let _ = fs::remove_file(&lock_path);
+    let _ = fs::remove_dir(snapshots_dir);
+    Ok(bytes)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TargetSnapshotMeta {
+    source_root: String,
+    source_target: String,
+    signature: String,
+    created_at_secs: u64,
+}
+
+fn snapshot_key(dir_name: &str) -> String {
+    dir_name
+        .trim_matches(['/', '\\'])
+        .replace(['/', '\\'], "--")
+}
+
+fn mtime_tag(path: &Path) -> u128 {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos())
+}
+
+/// Lightweight signature of a Cargo `target/` directory's profile mtimes so we
+/// avoid redundant snapshot refreshes when no new build has occurred.
+fn target_freshness_signature(target_dir: &Path) -> Option<String> {
+    let entries = fs::read_dir(target_dir).ok()?;
+    let mut parts = Vec::new();
+    for (index, entry) in entries.enumerate() {
+        if index >= MAX_TARGET_PROFILES {
+            return None;
+        }
+        let Ok(entry) = entry else { continue };
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let mut lock_tags = Vec::with_capacity(CARGO_LOCK_FILES.len());
+        for lock_name in CARGO_LOCK_FILES {
+            lock_tags.push(mtime_tag(&path.join(lock_name)));
+        }
+        parts.push(format!(
+            "{name}:{}:{}:{}:{:?}",
+            mtime_tag(&path),
+            mtime_tag(&path.join("deps")),
+            mtime_tag(&path.join("build")),
+            lock_tags
+        ));
+    }
+    parts.sort();
+    Some(parts.join("|"))
+}
+
+fn open_snapshot_lock(snapshots_dir: &Path) -> Result<fs::File, std::io::Error> {
+    fs::create_dir_all(snapshots_dir)?;
+    fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(snapshots_dir.join(".snapshot.lock"))
+}
+
+/// Best-effort refresh of a single CoW-reflinked clean snapshot under
+/// `<git-common-dir>/gitpulse/target-snapshots/current/<key>/`.
+fn maybe_refresh_target_snapshot(
+    anchor_root: &Path,
+    anchor_dir: &Path,
+    dir_name: &str,
+    caps: CowCaps,
+    free_space: FreeSpace,
+) {
+    let Some(snapshots_dir) = target_snapshots_dir(anchor_root) else {
+        return;
+    };
+    let Some(common_parent) = snapshots_dir.parent() else {
+        return;
+    };
+    if !same_volume(anchor_dir, common_parent) {
+        return;
+    }
+    if let Reading::Value(free) = read_free(free_space, common_parent) {
+        if free < LOW_DISK_FLOOR {
+            return;
+        }
+    }
+    let Some(signature) = target_freshness_signature(anchor_dir) else {
+        return;
+    };
+    let key = snapshot_key(dir_name);
+    let current_root = snapshots_dir.join("current");
+    let current_slot = current_root.join(&key);
+    let meta_path = current_slot.join("meta.json");
+    let data_path = current_slot.join("target");
+    if data_path.is_dir() {
+        if let Ok(raw) = fs::read_to_string(&meta_path) {
+            if let Ok(existing) = serde_json::from_str::<TargetSnapshotMeta>(&raw) {
+                if existing.signature == signature {
+                    return;
+                }
+            }
+        }
+    }
+
+    let Ok(lock_file) = open_snapshot_lock(&snapshots_dir) else {
+        return;
+    };
+    // Only one lane refreshes at a time; concurrent lanes skip without waiting.
+    if lock_file.try_lock().is_err() {
+        return;
+    }
+    mark_macos_backup_excluded(&snapshots_dir);
+
+    // Re-check freshness under the exclusive snapshot lock.
+    if data_path.is_dir() {
+        if let Ok(raw) = fs::read_to_string(&meta_path) {
+            if let Ok(existing) = serde_json::from_str::<TargetSnapshotMeta>(&raw) {
+                if existing.signature == signature {
+                    return;
+                }
+            }
+        }
+    }
+
+    // Hold shared reader locks on the anchor target during the CoW copy so the
+    // snapshot can never capture a torn mid-build tree.
+    let Ok(anchor_locks) = hold_cargo_build_locks(anchor_dir) else {
+        return;
+    };
+    static SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let staging_slot = snapshots_dir.join(format!(".staging-{}-{seq}", std::process::id()));
+    let mut guard = StagingGuard {
+        path: &staging_slot,
+        armed: true,
+    };
+    if fs::create_dir_all(&staging_slot).is_err() {
+        return;
+    }
+    let staging_target = staging_slot.join("target");
+    let cloned = copy_dir_staged(
+        anchor_dir,
+        &staging_target,
+        caps,
+        CopyRules {
+            require_clone: true,
+            finish: None,
+        },
+    );
+    drop(anchor_locks);
+    if cloned.is_err() {
+        return;
+    }
+
+    let (Some(source_root), Some(source_target)) = (anchor_root.to_str(), anchor_dir.to_str())
+    else {
+        return;
+    };
+    let meta = TargetSnapshotMeta {
+        source_root: source_root.trim_end_matches(['/', '\\']).to_string(),
+        source_target: source_target.trim_end_matches(['/', '\\']).to_string(),
+        signature,
+        created_at_secs: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs(),
+    };
+    let Ok(meta_json) = serde_json::to_vec(&meta) else {
+        return;
+    };
+    if fs::write(staging_slot.join("meta.json"), meta_json).is_err() {
+        return;
+    }
+    mark_macos_backup_excluded(&staging_slot);
+
+    if fs::create_dir_all(&current_root).is_err() {
+        return;
+    }
+    mark_macos_backup_excluded(&current_root);
+
+    // Bounded to at most one active generation per target key: swap old out,
+    // move staging in, delete old.
+    let old_slot = snapshots_dir.join(format!(".old-{}-{seq}", std::process::id()));
+    let moved_old = current_slot.exists() && fs::rename(&current_slot, &old_slot).is_ok();
+    if fs::rename(&staging_slot, &current_slot).is_ok() {
+        guard.armed = false;
+        if moved_old {
+            let _ = fs::remove_dir_all(&old_slot);
+        }
+    } else if moved_old {
+        let _ = fs::rename(&old_slot, &current_slot);
+    }
+
+    // Reclaim any leftover `.staging-*` or `.old-*` from prior interrupted runs.
+    if let Ok(entries) = fs::read_dir(&snapshots_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name_s = name.to_string_lossy();
+            if name_s.starts_with(".staging-") || name_s.starts_with(".old-") {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+}
+
+/// Attempts to clone `dir_name` from a clean snapshot under
+/// `<git-common-dir>/gitpulse/target-snapshots/` on the same volume.
+fn try_clone_target_from_snapshot(
+    anchor_root: &Path,
+    worktree_root: &Path,
+    dir_name: &str,
+    worktree_dir: &Path,
+    caps: CowCaps,
+) -> Option<ReflinkResult> {
+    let snapshots_dir = target_snapshots_dir(anchor_root)?;
+    let key = snapshot_key(dir_name);
+    let slot = snapshots_dir.join("current").join(&key);
+    let snapshot_target = slot.join("target");
+    if !snapshot_target
+        .symlink_metadata()
+        .map(|m| m.file_type().is_dir())
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    if !same_volume(&snapshot_target, worktree_root) {
+        return None;
+    }
+    let lock_file = open_snapshot_lock(&snapshots_dir).ok()?;
+    if lock_file.try_lock_shared().is_err() {
+        return None;
+    }
+    let meta: Option<TargetSnapshotMeta> = fs::read_to_string(slot.join("meta.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok());
+    let (rewrite_from_root, rewrite_from_target) = match meta {
+        Some(m) => (PathBuf::from(m.source_root), PathBuf::from(m.source_target)),
+        None => (anchor_root.to_path_buf(), anchor_root.join(dir_name)),
+    };
+    clone_cargo_target_with_locks(
+        &snapshot_target,
+        &rewrite_from_root,
+        &rewrite_from_target,
+        worktree_root,
+        worktree_dir,
+        caps,
+        vec![lock_file],
+    )
+    .ok()
+}
+
+/// Attempts to clone `dir_name` from an idle linked sibling worktree on the
+/// same volume whose Cargo locks permit `try_lock_shared()`.
+fn try_clone_target_from_siblings(
+    siblings: &[PathBuf],
+    worktree_root: &Path,
+    dir_name: &str,
+    worktree_dir: &Path,
+    caps: CowCaps,
+) -> Option<ReflinkResult> {
+    for sibling in siblings {
+        let sibling_target = sibling.join(dir_name);
+        if !sibling_target
+            .symlink_metadata()
+            .map(|m| m.file_type().is_dir())
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        if !same_volume(&sibling_target, worktree_root) {
+            continue;
+        }
+        if let Ok(res) =
+            clone_cargo_target(sibling, worktree_root, &sibling_target, worktree_dir, caps)
+        {
+            return Some(res);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -2978,6 +3556,246 @@ mod tests {
             assert!(worktree
                 .join("target/debug/deps/libserde-1a2b.rlib")
                 .is_file());
+        });
+    }
+
+    /// Multiple lanes provisioning simultaneously from an idle anchor share
+    /// non-blocking reader locks (`try_lock_shared()`) and all clone `target/`
+    /// in parallel with zero `WouldBlock` errors.
+    #[test]
+    fn concurrent_worktree_clones_share_cargo_reader_locks_without_would_block() {
+        let (main, _parent, linked) = crate::test_support::repo_with_worktrees(4);
+        fs::create_dir_all(main.path().join(".git/info")).unwrap();
+        fs::write(main.path().join(".git/info/exclude"), "target/\n").unwrap();
+        let anchor = main.path().canonicalize().unwrap();
+        fs::create_dir_all(anchor.join("target/debug/deps")).unwrap();
+        fs::write(anchor.join("target/debug/deps/libserde-1a2b.rlib"), "rlib").unwrap();
+        for lock_name in CARGO_LOCK_FILES {
+            fs::write(anchor.join("target/debug").join(lock_name), "").unwrap();
+        }
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(linked.len()));
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = linked
+                .iter()
+                .map(|wt| {
+                    let anchor = anchor.clone();
+                    let wt = wt.clone();
+                    let barrier = std::sync::Arc::clone(&barrier);
+                    scope.spawn(move || {
+                        with_emulated_clone(|| {
+                            barrier.wait();
+                            reflink_ignored_caches(&anchor, &wt, &CacheSelection::default())
+                        })
+                    })
+                })
+                .collect();
+            for (idx, handle) in handles.into_iter().enumerate() {
+                let copied = handle
+                    .join()
+                    .expect("worker thread panicked")
+                    .unwrap_or_else(|e| panic!("lane {idx} failed: {}", e.message()));
+                assert!(
+                    copied
+                        .iter()
+                        .any(|r| Path::new(&r.destination).file_name() == Some("target".as_ref())),
+                    "lane {idx} did not clone target: {copied:?}"
+                );
+                assert!(linked[idx]
+                    .join("target/debug/deps/libserde-1a2b.rlib")
+                    .is_file());
+            }
+        });
+    }
+
+    /// Cargo reader lock guards drop immediately after the CoW tree copy into
+    /// staging completes and BEFORE `rewrite_build_outputs` runs, so an
+    /// exclusive lock attempt on the anchor succeeds during path rewriting.
+    #[test]
+    fn cargo_reader_locks_drop_before_rewrite_build_outputs_runs() {
+        with_emulated_clone(|| {
+            let (_main, _parent, anchor, worktree, _script) = anchor_with_cargo_target();
+            let lock_path = anchor.join("target/debug/.cargo-lock");
+            fs::write(&lock_path, "").unwrap();
+
+            let hook_ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let exclusive_ok = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let hook_ran_c = std::sync::Arc::clone(&hook_ran);
+            let exclusive_ok_c = std::sync::Arc::clone(&exclusive_ok);
+            let lock_path_c = lock_path.clone();
+
+            BEFORE_REWRITE_HOOK.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move |_staging| {
+                    hook_ran_c.store(true, Ordering::SeqCst);
+                    let f = File::open(&lock_path_c).unwrap();
+                    if f.try_lock().is_ok() {
+                        exclusive_ok_c.store(true, Ordering::SeqCst);
+                        let _ = f.unlock();
+                    }
+                }));
+            });
+            let _reset = std::mem::DropGuard::new((), |()| {
+                BEFORE_REWRITE_HOOK.with(|hook| {
+                    *hook.borrow_mut() = None;
+                });
+            });
+
+            let report = clone_ignored_caches(&anchor, &worktree, &CacheSelection::default())
+                .expect("synced");
+            assert!(report.failures.is_empty(), "{report:?}");
+            assert_eq!(report.target_source, Some(TargetCacheSource::Anchor));
+            assert!(
+                hook_ran.load(Ordering::SeqCst),
+                "rewrite_build_outputs was never invoked"
+            );
+            assert!(
+                exclusive_ok.load(Ordering::SeqCst),
+                "anchor Cargo lock was still held when rewrite_build_outputs ran"
+            );
+        });
+    }
+
+    /// When the anchor holds an exclusive Cargo build lock and an idle sibling
+    /// worktree holds an unlocked `target/`, the new lane clones from the
+    /// sibling and rewrites build-script paths to the new lane.
+    #[test]
+    fn mid_build_anchor_falls_back_to_idle_sibling_worktree_and_rewrites_paths() {
+        with_emulated_clone(|| {
+            let (main, _parent, linked) = crate::test_support::repo_with_worktrees(2);
+            fs::create_dir_all(main.path().join(".git/info")).unwrap();
+            fs::write(main.path().join(".git/info/exclude"), "target/\n").unwrap();
+            let anchor = main.path().canonicalize().unwrap();
+            let sibling = linked[0].canonicalize().unwrap();
+            let fresh = linked[1].canonicalize().unwrap();
+
+            // Anchor has an active build holding `.cargo-lock`.
+            fs::create_dir_all(anchor.join("target/debug")).unwrap();
+            let anchor_lock = anchor.join("target/debug/.cargo-lock");
+            fs::write(&anchor_lock, "").unwrap();
+            let held = File::open(&anchor_lock).unwrap();
+            held.lock().unwrap();
+
+            // Sibling has an idle, unlocked `target/` with build-script outputs naming sibling.
+            let script: PathBuf = "debug/build/ring-0f3a9c".split('/').collect();
+            let sibling_out = sibling.join("target").join(&script).join("out");
+            fs::create_dir_all(&sibling_out).unwrap();
+            fs::write(sibling_out.join("libring_core.a"), "archive").unwrap();
+            let sibling_out_text = sibling_out.to_str().unwrap();
+            fs::write(
+                sibling.join("target").join(&script).join("output"),
+                format!("cargo:rustc-link-search=native={sibling_out_text}\n"),
+            )
+            .unwrap();
+            fs::write(
+                sibling.join("target").join(&script).join("root-output"),
+                sibling_out_text,
+            )
+            .unwrap();
+            fs::write(sibling.join("target/debug/.cargo-lock"), "").unwrap();
+
+            let report = clone_ignored_caches(&anchor, &fresh, &CacheSelection::default())
+                .expect("synced via sibling");
+            held.unlock().unwrap();
+
+            assert!(report.failures.is_empty(), "{report:?}");
+            assert_eq!(report.target_source, Some(TargetCacheSource::Sibling));
+            assert!(fresh
+                .join("target")
+                .join(&script)
+                .join("out/libring_core.a")
+                .is_file());
+
+            let fresh_target = fresh.join("target");
+            let sibling_target = sibling.join("target");
+            for name in ["output", "root-output"] {
+                let rewritten = fs::read_to_string(fresh_target.join(&script).join(name)).unwrap();
+                assert_eq!(
+                    rewritten.matches(sibling_target.to_str().unwrap()).count(),
+                    0,
+                    "{name} still references sibling: {rewritten}"
+                );
+                assert!(
+                    rewritten.contains(fresh_target.join(&script).join("out").to_str().unwrap()),
+                    "{name} was not rewritten to fresh lane: {rewritten}"
+                );
+            }
+        });
+    }
+
+    /// A warm clone from the anchor refreshes a single clean snapshot under
+    /// `<git-common-dir>/gitpulse/target-snapshots/`. When the anchor later
+    /// runs an active build, a new lane clones from that clean snapshot,
+    /// rewrites paths to the new lane, and storage hygiene can reclaim it.
+    #[test]
+    fn warm_anchor_clone_refreshes_clean_snapshot_and_mid_build_falls_back_to_it() {
+        with_emulated_clone(|| {
+            let (main, _parent, linked) = crate::test_support::repo_with_worktrees(2);
+            fs::create_dir_all(main.path().join(".git/info")).unwrap();
+            fs::write(main.path().join(".git/info/exclude"), "target/\n").unwrap();
+            let anchor = main.path().canonicalize().unwrap();
+            let lane1 = linked[0].canonicalize().unwrap();
+            let lane2 = linked[1].canonicalize().unwrap();
+
+            let script: PathBuf = "debug/build/ring-0f3a9c".split('/').collect();
+            let anchor_out = anchor.join("target").join(&script).join("out");
+            fs::create_dir_all(&anchor_out).unwrap();
+            fs::write(anchor_out.join("libring_core.a"), "archive").unwrap();
+            let anchor_out_text = anchor_out.to_str().unwrap();
+            fs::write(
+                anchor.join("target").join(&script).join("output"),
+                format!("cargo:rustc-link-search=native={anchor_out_text}\n"),
+            )
+            .unwrap();
+            fs::write(
+                anchor.join("target").join(&script).join("root-output"),
+                anchor_out_text,
+            )
+            .unwrap();
+            let anchor_lock = anchor.join("target/debug/.cargo-lock");
+            fs::write(&anchor_lock, "").unwrap();
+
+            // Warm clone from idle anchor creates the clean snapshot.
+            let first = clone_ignored_caches(&anchor, &lane1, &CacheSelection::default())
+                .expect("lane1 synced");
+            assert!(first.failures.is_empty(), "{first:?}");
+            assert_eq!(first.target_source, Some(TargetCacheSource::Anchor));
+
+            let snapshots_dir = target_snapshots_dir(&anchor).expect("snapshots dir");
+            assert!(
+                snapshots_dir.join("current/target/target").is_dir(),
+                "clean snapshot was not created under {}",
+                snapshots_dir.display()
+            );
+
+            // Simulate an active build on the anchor; lane2 should fall back to
+            // the clean snapshot (probed before idle siblings).
+            let held = File::open(&anchor_lock).unwrap();
+            held.lock().unwrap();
+            let second = clone_ignored_caches(&anchor, &lane2, &CacheSelection::default())
+                .expect("lane2 synced from snapshot");
+            held.unlock().unwrap();
+
+            assert!(second.failures.is_empty(), "{second:?}");
+            assert_eq!(second.target_source, Some(TargetCacheSource::Snapshot));
+            let lane2_target = lane2.join("target");
+            let anchor_target = anchor.join("target");
+            for name in ["output", "root-output"] {
+                let rewritten = fs::read_to_string(lane2_target.join(&script).join(name)).unwrap();
+                assert_eq!(
+                    rewritten.matches(anchor_target.to_str().unwrap()).count(),
+                    0,
+                    "{name} still references anchor: {rewritten}"
+                );
+                assert!(
+                    rewritten.contains(lane2_target.join(&script).join("out").to_str().unwrap()),
+                    "{name} was not rewritten to lane2: {rewritten}"
+                );
+            }
+
+            // Reclaim cleans up the snapshot directory completely.
+            let freed = reclaim_target_snapshots(&snapshots_dir).expect("reclaimed");
+            assert!(freed > 0);
+            assert!(!snapshots_dir.exists());
         });
     }
 

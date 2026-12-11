@@ -4589,6 +4589,11 @@ pub struct WorktreeCreated {
     /// was reached. Advice, not a failure: the worktree was made.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clone_budget: Option<String>,
+    /// Where the Cargo `target/` cache came from (anchor, clean snapshot, idle
+    /// sibling, or skipped due to an active build), when a Cargo `target/` was
+    /// considered during cache cloning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_cache_source: Option<crate::engine::cow_clone::TargetCacheSource>,
     /// A `post_create` hook failed, timed out, or was refused.
     pub hook_error: Option<String>,
     /// Hooks were asked for and the repository's file lists some that were not
@@ -4746,6 +4751,7 @@ pub fn add_worktree_configured(
             low_disk: None,
             disk_unknown: false,
             clone_budget: None,
+            target_cache_source: None,
             hook_error: None,
             hook_notice: None,
             devmap: sparse.devmap,
@@ -4834,6 +4840,7 @@ pub fn add_worktree_with_devmap(
         low_disk: None,
         disk_unknown: false,
         clone_budget: None,
+        target_cache_source: None,
         hook_error: None,
         hook_notice: None,
         devmap: DevmapOutcome::NotRequested,
@@ -4920,6 +4927,7 @@ pub fn add_worktree_with_devmap(
                 created.low_disk = report.low_disk;
                 created.disk_unknown = report.disk_unknown;
                 created.clone_budget = report.clone_budget;
+                created.target_cache_source = report.target_source;
             }
             Err(error) => created.cache_error = Some(error.into_message()),
         }

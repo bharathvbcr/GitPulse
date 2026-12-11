@@ -281,6 +281,14 @@ fn provision_with(
     if let Some(cache) = &created.cache_error {
         log::warn!(target: "workbench", "agent worktree {} has no copied build caches: {cache}", provisioned.path);
     }
+    if let Some(source) = created.target_cache_source {
+        log::info!(
+            target: "workbench",
+            "agent worktree {} Cargo target cache source: {}",
+            provisioned.path,
+            source.as_str()
+        );
+    }
     // Like the caches, the index only saves a rebuild: a lane without a seeded
     // store still gets one from DevMap's own hook, and `devmap status` there
     // says it is missing until it lands. So this is logged, never refused.

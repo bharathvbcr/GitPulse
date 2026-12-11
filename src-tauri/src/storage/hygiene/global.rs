@@ -379,6 +379,7 @@ pub struct CleanerCandidate {
 const SCOPE_REPOSITORY: &str = "repository";
 const SCOPE_WORKTREE_CACHE: &str = "worktree-cache";
 const SCOPE_PRUNE_WORKTREE: &str = "prune-worktree";
+const PROVIDER_TARGET_SNAPSHOT: &str = "Cargo target snapshot";
 fn repository_scope() -> String {
     SCOPE_REPOSITORY.into()
 }
@@ -1670,6 +1671,33 @@ impl Cleaner {
                     }
                 }
             }
+            if !over_budget(result) {
+                if let Some(snapshots_dir) = crate::engine::cow_clone::target_snapshots_dir(repo) {
+                    if snapshots_dir
+                        .symlink_metadata()
+                        .map(|m| m.file_type().is_dir())
+                        .unwrap_or(false)
+                    {
+                        let bytes = if measure {
+                            super::tree::snapshot(&snapshots_dir, false, &self.cancel)
+                                .map(|s| s.bytes)
+                                .unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        result.candidates.push(CleanerCandidate {
+                            repo_path: repo_path.into(),
+                            path: snapshots_dir.to_string_lossy().into_owned(),
+                            provider: PROVIDER_TARGET_SNAPSHOT.into(),
+                            bytes,
+                            scope: SCOPE_WORKTREE_CACHE.into(),
+                            private_bytes: None,
+                            branch: None,
+                            evidence: Vec::new(),
+                        });
+                    }
+                }
+            }
         }
         if scopes.prune_worktrees && over_budget(result) {
             result.scopes_complete = false;
@@ -2171,6 +2199,47 @@ impl Cleaner {
                         candidate.evidence.join("; ")
                     );
                     row.bytes_before = freed;
+                    row.bytes_after = Some(0);
+                    return Ok(());
+                }
+                if candidate.scope == SCOPE_WORKTREE_CACHE
+                    && candidate.provider == PROVIDER_TARGET_SNAPSHOT
+                {
+                    let repo = crate::engine::git_cli::validate_repo(&candidate.repo_path)?;
+                    let expected = crate::engine::cow_clone::target_snapshots_dir(&repo)
+                        .ok_or("Cargo target snapshot directory could not be resolved")?;
+                    if Path::new(&candidate.path) != expected {
+                        return Err(
+                            "Target snapshot path does not match repository common dir".into()
+                        );
+                    }
+                    let snap = super::tree::snapshot(&expected, false, &self.cancel)?;
+                    super::tree::require_age(
+                        &snap,
+                        scopes.worktree_idle_days,
+                        std::time::SystemTime::now(),
+                    )?;
+                    self.activity(&expected)?;
+                    let charge = snap.bytes;
+                    if charge > config.max_run_bytes.saturating_sub(attempted) {
+                        return Err("Candidate exceeds the remaining byte budget".into());
+                    }
+                    attempted = attempted.saturating_add(charge);
+                    attempted_targets += 1;
+                    row.status = "running".into();
+                    row.bytes_before = snap.bytes;
+                    run.items.push(row.clone());
+                    if let Err(error) = self.record(run) {
+                        journal_failed = true;
+                        return Err(error);
+                    }
+                    let _mutation_lock = self.lock("mutation.lock")?;
+                    self.still_authorized(config, &run.id)?;
+                    gate(&candidate.repo_path, None, &candidate.path)?;
+                    self.still_authorized(config, &run.id)?;
+                    let freed = crate::engine::cow_clone::reclaim_target_snapshots(&expected)?;
+                    row.status = "completed".into();
+                    row.message = format!("Removed Cargo target snapshot ({freed} bytes).");
                     row.bytes_after = Some(0);
                     return Ok(());
                 }

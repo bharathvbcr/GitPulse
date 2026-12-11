@@ -460,6 +460,32 @@ pub(crate) fn create(input: &HookInput, gate: Gate<'_>, progress: &AtomicI32) ->
     if let Some(cache) = &created.cache_error {
         notes.push(format!("build caches: {cache}"));
     }
+    if let Some(source) = created.target_cache_source {
+        match source {
+            crate::engine::cow_clone::TargetCacheSource::Anchor => {
+                notes.push("build caches: Cargo target cloned from anchor".to_string());
+            }
+            crate::engine::cow_clone::TargetCacheSource::Snapshot => {
+                notes.push(
+                    "build caches: Cargo target cloned from clean snapshot (anchor build in progress)"
+                        .to_string(),
+                );
+            }
+            crate::engine::cow_clone::TargetCacheSource::Sibling => {
+                notes.push(
+                    "build caches: Cargo target cloned from idle sibling worktree (anchor build in progress)"
+                        .to_string(),
+                );
+            }
+            crate::engine::cow_clone::TargetCacheSource::SkippedActiveBuild => {
+                if created.cache_error.is_none() {
+                    notes.push(
+                        "build caches: Cargo target skipped (active build in progress)".to_string(),
+                    );
+                }
+            }
+        }
+    }
     if let Some(low) = &created.low_disk {
         notes.push(format!("build caches: {}", low.message()));
     }

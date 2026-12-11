@@ -400,6 +400,8 @@ export interface WorktreeCreated {
   disk_unknown?: boolean;
   /** A Cargo target was not cloned because the build-cache clone budget was reached; advice. */
   clone_budget?: string;
+  /** Where the Cargo `target/` cache came from during provisioning. */
+  target_cache_source?: TargetCacheSource;
   /** A `post_create` hook failed, timed out, or was refused. */
   hook_error: string | null;
   /** Hooks were asked for but the repository's file was not approved, so none ran. */
@@ -410,6 +412,13 @@ export interface WorktreeCreated {
    */
   devmap?: DevmapOutcome;
 }
+
+/** Where a linked worktree's Cargo `target/` cache came from during provisioning. */
+export type TargetCacheSource =
+  | "anchor"
+  | "snapshot"
+  | "sibling"
+  | "skipped_active_build";
 
 /**
  * What to tell the reader after a worktree operation succeeded with a step
