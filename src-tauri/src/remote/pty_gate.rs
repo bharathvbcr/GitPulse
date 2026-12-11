@@ -35,7 +35,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 use waylode_protocol::canonical::hex_encode;
-use waylode_protocol::crypto::verify_approval_decision;
+use waylode_protocol::crypto::verify_approval_decision_with_step_up;
 use waylode_protocol::wire::{
     ApprovalDecisionKind, DeviceCertificate, SignedApprovalDecision, MAX_PTY_FRAME_BYTES,
 };
@@ -467,7 +467,7 @@ impl PtyInputGate {
         let policy = revocations
             .enforced_policy(now_secs)
             .map_err(|e| PtyGateDenial::ProtocolVerificationFailed(e.to_string()))?;
-        let kind = verify_approval_decision(
+        let verified = verify_approval_decision_with_step_up(
             &req.step_up,
             device_cert,
             revocations.identity_pub_ed25519(),
@@ -479,8 +479,13 @@ impl PtyInputGate {
         )
         .map_err(|e| PtyGateDenial::ProtocolVerificationFailed(e.to_string()))?;
 
-        if kind != ApprovalDecisionKind::AllowOnce {
+        if verified.decision != ApprovalDecisionKind::AllowOnce {
             return Err(PtyGateDenial::StepUpMustAllowOnce);
+        }
+        if verified.version == 2 && !verified.step_up_confirmed {
+            return Err(PtyGateDenial::ProtocolVerificationFailed(
+                "v2 step-up approval requires verified step_up_confirmed=true".into(),
+            ));
         }
 
         // 4. Commit nonce only after P-256 signature succeeds.

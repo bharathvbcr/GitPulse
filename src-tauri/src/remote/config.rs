@@ -577,8 +577,13 @@ pub trait KeychainProbe: Send + Sync {
     fn probe(&self, access_group: &str) -> KeychainStatus;
 }
 
-/// Platform Keychain probe. On macOS checks `SecKeychainGetStatus` in `<1ms`
-/// without triggering any GUI unlock prompt.
+/// Platform Keychain probe.
+///
+/// - On macOS: performs a non-interactive attributes-only `SecItemCopyMatching`
+///   query against the Data Protection Keychain (`kSecUseDataProtectionKeychain`)
+///   scoped to `kSecAttrAccessGroup` without touching the legacy login Keychain.
+/// - On Linux: probes `systemd` read-only root-owned `CREDENTIALS_DIRECTORY`
+///   first, then native Freedesktop Secret Service over D-Bus without prompting.
 #[derive(Debug, Default, Clone)]
 pub struct PlatformKeychainProbe;
 
@@ -590,64 +595,187 @@ impl KeychainProbe for PlatformKeychainProbe {
 
 #[cfg(target_os = "macos")]
 mod macos_keychain_probe {
+    use crate::remote::revocations::{IDENTITY_PUB_ACCOUNT, TRUST_ANCHOR_SERVICE};
     use std::ffi::c_void;
 
-    type SecKeychainRef = *mut c_void;
     type CFTypeRef = *const c_void;
+    type CFStringRef = *const c_void;
+    type CFDictionaryRef = *const c_void;
+    type CFBooleanRef = *const c_void;
+    type CFAllocatorRef = *const c_void;
+    type CFIndex = i64;
     type OSStatus = i32;
 
-    const K_SEC_UNLOCK_STATE_STATUS: u32 = 1;
-    const K_SEC_READ_PERM_STATUS: u32 = 2;
+    const ERR_SEC_SUCCESS: OSStatus = 0;
+    const ERR_SEC_ITEM_NOT_FOUND: OSStatus = -25300;
+    const ERR_SEC_INTERACTION_NOT_ALLOWED: OSStatus = -25308;
+    const ERR_SEC_MISSING_ENTITLEMENT: OSStatus = -34018;
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 
     #[link(name = "Security", kind = "framework")]
     extern "C" {
-        fn SecKeychainCopyDefault(keychain: *mut SecKeychainRef) -> OSStatus;
-        fn SecKeychainGetStatus(keychain: SecKeychainRef, keychain_status: *mut u32) -> OSStatus;
+        static kSecClass: CFStringRef;
+        static kSecClassGenericPassword: CFStringRef;
+        static kSecAttrService: CFStringRef;
+        static kSecAttrAccount: CFStringRef;
+        static kSecAttrAccessGroup: CFStringRef;
+        static kSecUseDataProtectionKeychain: CFStringRef;
+        static kSecUseAuthenticationUI: CFStringRef;
+        static kSecUseAuthenticationUIFail: CFStringRef;
+        static kSecReturnAttributes: CFStringRef;
+        static kSecMatchLimit: CFStringRef;
+        static kSecMatchLimitOne: CFStringRef;
+        fn SecItemCopyMatching(query: CFDictionaryRef, result: *mut CFTypeRef) -> OSStatus;
     }
 
     #[link(name = "CoreFoundation", kind = "framework")]
     extern "C" {
+        static kCFBooleanTrue: CFBooleanRef;
+        static kCFTypeDictionaryKeyCallBacks: c_void;
+        static kCFTypeDictionaryValueCallBacks: c_void;
+        fn CFStringCreateWithBytes(
+            alloc: CFAllocatorRef,
+            bytes: *const u8,
+            num_bytes: CFIndex,
+            encoding: u32,
+            is_external_representation: u8,
+        ) -> CFStringRef;
+        fn CFDictionaryCreate(
+            allocator: CFAllocatorRef,
+            keys: *const CFTypeRef,
+            values: *const CFTypeRef,
+            num_values: CFIndex,
+            key_callbacks: *const c_void,
+            value_callbacks: *const c_void,
+        ) -> CFDictionaryRef;
         fn CFRelease(cf: CFTypeRef);
     }
 
-    pub(super) fn probe(access_group: &str) -> super::KeychainStatus {
-        let mut kc: SecKeychainRef = std::ptr::null_mut();
-        // SAFETY: `kc` is a valid out-pointer; retained by Security.framework on rc == 0.
-        let copy_rc = unsafe { SecKeychainCopyDefault(&mut kc) };
-        if copy_rc != 0 || kc.is_null() {
-            return super::KeychainStatus::Unavailable {
-                reason: format!("no default macOS Keychain available (OSStatus {copy_rc})"),
-            };
+    struct CfGuard(CFTypeRef);
+    impl Drop for CfGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` is a valid owned CoreFoundation object.
+                unsafe { CFRelease(self.0) };
+            }
         }
-        let mut status: u32 = 0;
-        // SAFETY: `kc` is a valid retained SecKeychainRef and `status` is an initialized out-pointer.
-        let status_rc = unsafe { SecKeychainGetStatus(kc, &mut status) };
-        // SAFETY: `kc` was retained by SecKeychainCopyDefault and is non-null.
-        unsafe { CFRelease(kc as CFTypeRef) };
+    }
 
-        if status_rc != 0 {
+    fn cf_string(s: &str) -> Option<CfGuard> {
+        // SAFETY: `s.as_ptr()` is valid UTF-8 for `s.len()` bytes.
+        let ptr = unsafe {
+            CFStringCreateWithBytes(
+                std::ptr::null(),
+                s.as_ptr(),
+                s.len() as CFIndex,
+                K_CF_STRING_ENCODING_UTF8,
+                0,
+            )
+        };
+        if ptr.is_null() {
+            None
+        } else {
+            Some(CfGuard(ptr))
+        }
+    }
+
+    pub(super) fn probe(access_group: &str) -> super::KeychainStatus {
+        let Some(cf_service) = cf_string(TRUST_ANCHOR_SERVICE) else {
             return super::KeychainStatus::Unavailable {
-                reason: format!("macOS Keychain status unreadable (OSStatus {status_rc})"),
+                reason: "CFStringCreateWithBytes returned null for service".into(),
+            };
+        };
+        let Some(cf_account) = cf_string(IDENTITY_PUB_ACCOUNT) else {
+            return super::KeychainStatus::Unavailable {
+                reason: "CFStringCreateWithBytes returned null for account".into(),
+            };
+        };
+        let Some(cf_group) = cf_string(access_group) else {
+            return super::KeychainStatus::Unavailable {
+                reason: "CFStringCreateWithBytes returned null for access_group".into(),
+            };
+        };
+
+        // SAFETY: Security.framework and CoreFoundation extern statics are valid
+        // constant CFTypeRefs for the lifetime of the process.
+        let (keys, values) = unsafe {
+            (
+                [
+                    kSecClass as CFTypeRef,
+                    kSecAttrService as CFTypeRef,
+                    kSecAttrAccount as CFTypeRef,
+                    kSecAttrAccessGroup as CFTypeRef,
+                    kSecUseDataProtectionKeychain as CFTypeRef,
+                    kSecUseAuthenticationUI as CFTypeRef,
+                    kSecReturnAttributes as CFTypeRef,
+                    kSecMatchLimit as CFTypeRef,
+                ],
+                [
+                    kSecClassGenericPassword as CFTypeRef,
+                    cf_service.0,
+                    cf_account.0,
+                    cf_group.0,
+                    kCFBooleanTrue as CFTypeRef,
+                    kSecUseAuthenticationUIFail as CFTypeRef,
+                    kCFBooleanTrue as CFTypeRef,
+                    kSecMatchLimitOne as CFTypeRef,
+                ],
+            )
+        };
+
+        // SAFETY: `keys` and `values` have identical length (8) and remain alive
+        // throughout `CFDictionaryCreate`.
+        let dict_ptr = unsafe {
+            CFDictionaryCreate(
+                std::ptr::null(),
+                keys.as_ptr(),
+                values.as_ptr(),
+                keys.len() as CFIndex,
+                &kCFTypeDictionaryKeyCallBacks as *const c_void,
+                &kCFTypeDictionaryValueCallBacks as *const c_void,
+            )
+        };
+        if dict_ptr.is_null() {
+            return super::KeychainStatus::Unavailable {
+                reason: "CFDictionaryCreate returned null".into(),
             };
         }
-        if (status & K_SEC_UNLOCK_STATE_STATUS) == 0 {
-            return super::KeychainStatus::KeychainLocked {
-                reason: "macOS Keychain is locked; waiting for unlock or Data Protection handoff"
-                    .to_string(),
-            };
-        }
-        if (status & K_SEC_READ_PERM_STATUS) == 0 {
-            return super::KeychainStatus::KeychainLocked {
-                reason: "macOS Keychain is not readable without user unlock".to_string(),
-            };
-        }
-        super::KeychainStatus::Unlocked {
-            access_group: access_group.to_string(),
+        let _dict = CfGuard(dict_ptr);
+
+        let mut out: CFTypeRef = std::ptr::null();
+        // SAFETY: `dict_ptr` is a valid CFDictionaryRef and `out` is a valid out-pointer.
+        let status = unsafe { SecItemCopyMatching(dict_ptr, &mut out) };
+        let _out_guard = CfGuard(out);
+
+        match status {
+            ERR_SEC_SUCCESS => super::KeychainStatus::Unlocked {
+                access_group: access_group.to_string(),
+            },
+            ERR_SEC_INTERACTION_NOT_ALLOWED => super::KeychainStatus::KeychainLocked {
+                reason: format!(
+                    "macOS Data Protection Keychain is locked for access group '{access_group}' (OSStatus {status})"
+                ),
+            },
+            ERR_SEC_ITEM_NOT_FOUND => super::KeychainStatus::Unavailable {
+                reason: format!(
+                    "macOS Data Protection Keychain trust anchor not provisioned in access group '{access_group}' (OSStatus {status})"
+                ),
+            },
+            ERR_SEC_MISSING_ENTITLEMENT => super::KeychainStatus::Unavailable {
+                reason: format!(
+                    "macOS Data Protection Keychain entitlement missing for access group '{access_group}' (OSStatus {status})"
+                ),
+            },
+            other => super::KeychainStatus::Unavailable {
+                reason: format!(
+                    "macOS Data Protection Keychain probe failed for access group '{access_group}' (OSStatus {other})"
+                ),
+            },
         }
     }
 }
 
-/// Non-blocking (<1ms) Keychain probe. Never triggers a GUI prompt or hangs.
+/// Non-blocking Keychain / trust-anchor probe. Never triggers a GUI prompt or hangs.
 pub fn probe_keychain_status(access_group: &str) -> KeychainStatus {
     if access_group.trim().is_empty() {
         return KeychainStatus::Unavailable {
@@ -658,11 +786,15 @@ pub fn probe_keychain_status(access_group: &str) -> KeychainStatus {
     {
         macos_keychain_probe::probe(access_group)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        crate::remote::revocations::linux_trust_anchor::probe(access_group)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = access_group;
         KeychainStatus::Unavailable {
-            reason: "OS Secret Service trust anchor is not provisioned on this platform".into(),
+            reason: "OS trust anchor backend is not provisioned on this platform".into(),
         }
     }
 }

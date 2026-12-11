@@ -98,15 +98,18 @@ pub trait TrustAnchorProvider: Send + Sync {
 ///
 /// - On macOS: queries the Data Protection Keychain (`kSecUseDataProtectionKeychain`)
 ///   scoped to `access_group` via Security.framework `SecItemCopyMatching`,
-///   after a non-blocking `<1ms` lock check (`probe_keychain_status`). Never
+///   after a non-blocking lock check (`probe_keychain_status`). Never
 ///   reads keys from an agent-writable `0600` file and never prompts.
-/// - On Linux / other platforms: fails closed with `trust_anchor_unavailable`
-///   unless backed by an OS Secret Service integration.
+/// - On Linux: reads from (1) `systemd` read-only root-owned credentials in
+///   `CREDENTIALS_DIRECTORY`, or (2) native Freedesktop Secret Service over
+///   D-Bus (`org.freedesktop.secrets`), without spawning external CLI binaries
+///   or prompting. Rejects any regular agent-writable file path.
+/// - On other platforms: fails closed with `trust_anchor_unavailable`.
 #[derive(Debug, Clone)]
 pub struct PlatformTrustAnchor {
     access_group: String,
-    /// Read only by the macOS Keychain lookup; elsewhere the anchor fails closed.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    /// Read by the macOS Keychain and Linux Secret Service lookups; elsewhere the anchor fails closed.
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
     service: String,
 }
 
@@ -136,11 +139,15 @@ impl PlatformTrustAnchor {
         {
             macos_data_protection::read_item_32(&self.access_group, &self.service, account)
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        {
+            linux_trust_anchor::read_item_32(&self.access_group, &self.service, account)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             let _ = account;
             Err(TrustAnchorError::Unavailable(
-                "OS Secret Service trust anchor is not provisioned on this platform".into(),
+                "OS trust anchor backend is not provisioned on this platform".into(),
             ))
         }
     }
@@ -194,6 +201,8 @@ mod macos_data_protection {
         static kSecAttrAccount: CFStringRef;
         static kSecAttrAccessGroup: CFStringRef;
         static kSecUseDataProtectionKeychain: CFStringRef;
+        static kSecUseAuthenticationUI: CFStringRef;
+        static kSecUseAuthenticationUIFail: CFStringRef;
         static kSecReturnData: CFStringRef;
         static kSecMatchLimit: CFStringRef;
         static kSecMatchLimitOne: CFStringRef;
@@ -275,6 +284,7 @@ mod macos_data_protection {
                     kSecAttrAccount as CFTypeRef,
                     kSecAttrAccessGroup as CFTypeRef,
                     kSecUseDataProtectionKeychain as CFTypeRef,
+                    kSecUseAuthenticationUI as CFTypeRef,
                     kSecReturnData as CFTypeRef,
                     kSecMatchLimit as CFTypeRef,
                 ],
@@ -284,13 +294,14 @@ mod macos_data_protection {
                     cf_account.0,
                     cf_group.0,
                     kCFBooleanTrue as CFTypeRef,
+                    kSecUseAuthenticationUIFail as CFTypeRef,
                     kCFBooleanTrue as CFTypeRef,
                     kSecMatchLimitOne as CFTypeRef,
                 ],
             )
         };
 
-        // SAFETY: `keys` and `values` have identical length (7) and remain alive
+        // SAFETY: `keys` and `values` have identical length (8) and remain alive
         // throughout `CFDictionaryCreate`.
         let dict_ptr = unsafe {
             CFDictionaryCreate(
@@ -347,6 +358,488 @@ mod macos_data_protection {
                 "Data Protection Keychain lookup for '{account}' failed (OSStatus {other})"
             ))),
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) mod linux_trust_anchor {
+    use super::{
+        TrustAnchorError, HOST_ED25519_SEED_ACCOUNT, HOST_NOISE_X25519_ACCOUNT,
+        IDENTITY_PUB_ACCOUNT, TRUST_ANCHOR_SERVICE,
+    };
+    use crate::remote::config::KeychainStatus;
+    use std::collections::HashMap;
+    use std::ffi::CString;
+    use std::fs::{File, OpenOptions};
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::path::{Path, PathBuf};
+    use zbus::blocking::{Connection, Proxy};
+    use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+    use zeroize::Zeroizing;
+
+    const CREDENTIALS_DIR_ENV: &str = "CREDENTIALS_DIRECTORY";
+    const SECRET_SERVICE_BUS_NAME: &str = "org.freedesktop.secrets";
+    const SECRET_SERVICE_PATH: &str = "/org/freedesktop/secrets";
+    const SECRET_SERVICE_IFACE: &str = "org.freedesktop.Secret.Service";
+    const SECRET_ITEM_IFACE: &str = "org.freedesktop.Secret.Item";
+    const SECRET_SESSION_IFACE: &str = "org.freedesktop.Secret.Session";
+    const REQUIRED_ACCOUNTS: [&str; 3] = [
+        IDENTITY_PUB_ACCOUNT,
+        HOST_ED25519_SEED_ACCOUNT,
+        HOST_NOISE_X25519_ACCOUNT,
+    ];
+
+    /// Probes Linux trust anchor availability non-interactively in priority order:
+    /// 1. `systemd` read-only root-owned credentials in `CREDENTIALS_DIRECTORY`
+    /// 2. Native Freedesktop Secret Service over D-Bus (`org.freedesktop.secrets`)
+    pub(crate) fn probe(access_group: &str) -> KeychainStatus {
+        let cred_dir = env_credentials_dir();
+        probe_with_policy(access_group, TRUST_ANCHOR_SERVICE, cred_dir.as_deref(), 0)
+    }
+
+    /// Reads a 32-byte trust anchor on Linux in priority order:
+    /// 1. `systemd` read-only root-owned credentials in `CREDENTIALS_DIRECTORY`
+    /// 2. Native Freedesktop Secret Service over D-Bus (`org.freedesktop.secrets`)
+    pub(super) fn read_item_32(
+        access_group: &str,
+        service: &str,
+        account: &str,
+    ) -> Result<Zeroizing<[u8; 32]>, TrustAnchorError> {
+        let cred_dir = env_credentials_dir();
+        read_item_32_with_policy(access_group, service, account, cred_dir.as_deref(), 0)
+    }
+
+    fn env_credentials_dir() -> Option<PathBuf> {
+        let raw = std::env::var_os(CREDENTIALS_DIR_ENV)?;
+        if raw.is_empty() {
+            return None;
+        }
+        Some(PathBuf::from(raw))
+    }
+
+    fn is_valid_account_name(account: &str) -> bool {
+        !account.is_empty()
+            && account != "."
+            && account != ".."
+            && !account.contains('/')
+            && !account.contains('\0')
+            && !account.contains("..")
+    }
+
+    fn is_readonly_filesystem_path(path: &Path) -> bool {
+        let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        // SAFETY: `c_path` is a valid NUL-terminated path and `st` is initialized.
+        let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut st) };
+        rc == 0 && (st.f_flag & libc::ST_RDONLY) != 0
+    }
+
+    fn is_readonly_filesystem_fd(file: &File) -> bool {
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        // SAFETY: `file.as_raw_fd()` is an open fd and `st` is initialized.
+        let rc = unsafe { libc::fstatvfs(file.as_raw_fd(), &mut st) };
+        rc == 0 && (st.f_flag & libc::ST_RDONLY) != 0
+    }
+
+    pub(crate) fn validate_credentials_dir(dir: &Path, required_uid: u32) -> Result<(), String> {
+        if !dir.is_absolute() {
+            return Err(format!(
+                "CREDENTIALS_DIRECTORY '{}' must be an absolute path",
+                dir.display()
+            ));
+        }
+        let meta = std::fs::symlink_metadata(dir)
+            .map_err(|e| format!("CREDENTIALS_DIRECTORY '{}' unavailable: {e}", dir.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "CREDENTIALS_DIRECTORY '{}' must not be a symlink",
+                dir.display()
+            ));
+        }
+        if !meta.is_dir() {
+            return Err(format!(
+                "CREDENTIALS_DIRECTORY '{}' is not a directory",
+                dir.display()
+            ));
+        }
+        if meta.uid() != required_uid {
+            return Err(format!(
+                "CREDENTIALS_DIRECTORY '{}' must be owned by uid {required_uid} (found uid {})",
+                dir.display(),
+                meta.uid()
+            ));
+        }
+        let mode = meta.mode();
+        if (mode & 0o022) != 0 {
+            return Err(format!(
+                "CREDENTIALS_DIRECTORY '{}' must not be group- or world-writable (mode {:04o})",
+                dir.display(),
+                mode & 0o7777
+            ));
+        }
+        if (mode & 0o200) != 0 && !is_readonly_filesystem_path(dir) {
+            return Err(format!(
+                "CREDENTIALS_DIRECTORY '{}' must be read-only (mode {:04o} on writable filesystem)",
+                dir.display(),
+                mode & 0o7777
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn read_systemd_credential_32(
+        dir: &Path,
+        account: &str,
+        required_uid: u32,
+    ) -> Result<Zeroizing<[u8; 32]>, TrustAnchorError> {
+        if !is_valid_account_name(account) {
+            return Err(TrustAnchorError::Unavailable(format!(
+                "invalid credential account name '{account}'"
+            )));
+        }
+        validate_credentials_dir(dir, required_uid).map_err(TrustAnchorError::Unavailable)?;
+
+        let path = dir.join(account);
+        let mut file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&path)
+            .map_err(|e| {
+                TrustAnchorError::Unavailable(format!(
+                    "systemd credential '{account}' unavailable at '{}': {e}",
+                    path.display()
+                ))
+            })?;
+
+        let meta = file.metadata().map_err(|e| {
+            TrustAnchorError::Unavailable(format!(
+                "failed to stat systemd credential '{account}': {e}"
+            ))
+        })?;
+        if !meta.is_file() {
+            return Err(TrustAnchorError::Unavailable(format!(
+                "systemd credential '{account}' is not a regular file"
+            )));
+        }
+        if meta.uid() != required_uid {
+            return Err(TrustAnchorError::Unavailable(format!(
+                "systemd credential '{account}' must be owned by uid {required_uid} (found uid {})",
+                meta.uid()
+            )));
+        }
+        let mode = meta.mode();
+        if (mode & 0o022) != 0 {
+            return Err(TrustAnchorError::Unavailable(format!(
+                "systemd credential '{account}' must not be group- or world-writable (mode {:04o})",
+                mode & 0o7777
+            )));
+        }
+        if (mode & 0o200) != 0 && !is_readonly_filesystem_fd(&file) {
+            return Err(TrustAnchorError::Unavailable(format!(
+                "systemd credential '{account}' must be read-only (rejecting agent-writable mode {:04o})",
+                mode & 0o7777
+            )));
+        }
+
+        let mut buf = Zeroizing::new([0u8; 33]);
+        let mut total = 0usize;
+        while total < buf.len() {
+            match file.read(&mut buf[total..]) {
+                Ok(0) => break,
+                Ok(n) => total += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    return Err(TrustAnchorError::Unavailable(format!(
+                        "failed reading systemd credential '{account}': {e}"
+                    )));
+                }
+            }
+        }
+        if total != 32 {
+            return Err(TrustAnchorError::InvalidKeyMaterial(format!(
+                "systemd credential '{account}' expected 32 bytes, got {total}"
+            )));
+        }
+        let mut key = Zeroizing::new([0u8; 32]);
+        key.copy_from_slice(&buf[..32]);
+        Ok(key)
+    }
+
+    pub(crate) fn probe_with_policy(
+        access_group: &str,
+        service: &str,
+        cred_dir: Option<&Path>,
+        required_uid: u32,
+    ) -> KeychainStatus {
+        let mut cred_error: Option<String> = None;
+        if let Some(dir) = cred_dir {
+            match validate_credentials_dir(dir, required_uid) {
+                Ok(()) => {
+                    let mut all_ok = true;
+                    for account in REQUIRED_ACCOUNTS {
+                        if let Err(err) = read_systemd_credential_32(dir, account, required_uid) {
+                            cred_error = Some(err.to_string());
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                    if all_ok {
+                        return KeychainStatus::Unlocked {
+                            access_group: access_group.to_string(),
+                        };
+                    }
+                }
+                Err(reason) => {
+                    cred_error = Some(reason);
+                }
+            }
+        }
+
+        match probe_secret_service(access_group, service) {
+            KeychainStatus::Unlocked { access_group } => KeychainStatus::Unlocked { access_group },
+            KeychainStatus::KeychainLocked { reason } => KeychainStatus::KeychainLocked { reason },
+            KeychainStatus::Unavailable { reason } => {
+                let combined = match cred_error {
+                    Some(c_err) => format!("{c_err}; {reason}"),
+                    None => reason,
+                };
+                KeychainStatus::Unavailable { reason: combined }
+            }
+        }
+    }
+
+    pub(crate) fn read_item_32_with_policy(
+        access_group: &str,
+        service: &str,
+        account: &str,
+        cred_dir: Option<&Path>,
+        required_uid: u32,
+    ) -> Result<Zeroizing<[u8; 32]>, TrustAnchorError> {
+        let mut cred_error: Option<String> = None;
+        if let Some(dir) = cred_dir {
+            match read_systemd_credential_32(dir, account, required_uid) {
+                Ok(key) => return Ok(key),
+                Err(TrustAnchorError::InvalidKeyMaterial(msg)) => {
+                    return Err(TrustAnchorError::InvalidKeyMaterial(msg));
+                }
+                Err(err) => {
+                    cred_error = Some(err.to_string());
+                }
+            }
+        }
+
+        match read_secret_service_32(access_group, service, account) {
+            Ok(key) => Ok(key),
+            Err(TrustAnchorError::KeychainLocked(reason)) => {
+                Err(TrustAnchorError::KeychainLocked(reason))
+            }
+            Err(TrustAnchorError::InvalidKeyMaterial(reason)) => {
+                Err(TrustAnchorError::InvalidKeyMaterial(reason))
+            }
+            Err(TrustAnchorError::Unavailable(reason)) => {
+                let combined = match cred_error {
+                    Some(c_err) => format!("{c_err}; {reason}"),
+                    None => reason,
+                };
+                Err(TrustAnchorError::Unavailable(combined))
+            }
+        }
+    }
+
+    struct SecretSessionGuard<'a> {
+        conn: &'a Connection,
+        path: OwnedObjectPath,
+    }
+
+    impl Drop for SecretSessionGuard<'_> {
+        fn drop(&mut self) {
+            if let Ok(proxy) = Proxy::new(
+                self.conn,
+                SECRET_SERVICE_BUS_NAME,
+                self.path.as_str(),
+                SECRET_SESSION_IFACE,
+            ) {
+                let _: Result<(), _> = proxy.call("Close", &());
+            }
+        }
+    }
+
+    fn secret_service_running(conn: &Connection) -> Result<bool, String> {
+        let dbus = Proxy::new(
+            conn,
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+        )
+        .map_err(|e| format!("D-Bus proxy error: {e}"))?;
+        dbus.call("NameHasOwner", &(SECRET_SERVICE_BUS_NAME,))
+            .map_err(|e| format!("D-Bus NameHasOwner failed: {e}"))
+    }
+
+    fn search_secret_items(
+        conn: &Connection,
+        access_group: &str,
+        service: &str,
+        account: &str,
+    ) -> Result<(Vec<OwnedObjectPath>, Vec<OwnedObjectPath>), String> {
+        let mut attrs = HashMap::with_capacity(3);
+        attrs.insert("service", service);
+        attrs.insert("account", account);
+        attrs.insert("access_group", access_group);
+
+        let proxy = Proxy::new(
+            conn,
+            SECRET_SERVICE_BUS_NAME,
+            SECRET_SERVICE_PATH,
+            SECRET_SERVICE_IFACE,
+        )
+        .map_err(|e| format!("Secret Service proxy error: {e}"))?;
+        proxy
+            .call("SearchItems", &(attrs,))
+            .map_err(|e| format!("Secret Service SearchItems failed: {e}"))
+    }
+
+    fn probe_secret_service(access_group: &str, service: &str) -> KeychainStatus {
+        let conn = match Connection::session() {
+            Ok(c) => c,
+            Err(e) => {
+                return KeychainStatus::Unavailable {
+                    reason: format!("Linux D-Bus session bus unavailable: {e}"),
+                };
+            }
+        };
+        probe_secret_service_with_conn(&conn, access_group, service)
+    }
+
+    pub(crate) fn probe_secret_service_with_conn(
+        conn: &Connection,
+        access_group: &str,
+        service: &str,
+    ) -> KeychainStatus {
+        match secret_service_running(conn) {
+            Ok(true) => {}
+            Ok(false) => {
+                return KeychainStatus::Unavailable {
+                    reason: "Freedesktop Secret Service (org.freedesktop.secrets) is not running"
+                        .into(),
+                };
+            }
+            Err(e) => return KeychainStatus::Unavailable { reason: e },
+        }
+
+        match search_secret_items(conn, access_group, service, IDENTITY_PUB_ACCOUNT) {
+            Ok((unlocked, _)) if !unlocked.is_empty() => KeychainStatus::Unlocked {
+                access_group: access_group.to_string(),
+            },
+            Ok((_, locked)) if !locked.is_empty() => KeychainStatus::KeychainLocked {
+                reason: format!(
+                    "Freedesktop Secret Service collection is locked for access group '{access_group}'"
+                ),
+            },
+            Ok(_) => KeychainStatus::Unavailable {
+                reason: format!(
+                    "Freedesktop Secret Service trust anchor not provisioned for access group '{access_group}'"
+                ),
+            },
+            Err(e) => KeychainStatus::Unavailable { reason: e },
+        }
+    }
+
+    fn read_secret_service_32(
+        access_group: &str,
+        service: &str,
+        account: &str,
+    ) -> Result<Zeroizing<[u8; 32]>, TrustAnchorError> {
+        let conn = Connection::session().map_err(|e| {
+            TrustAnchorError::Unavailable(format!("Linux D-Bus session bus unavailable: {e}"))
+        })?;
+        read_secret_service_32_with_conn(&conn, access_group, service, account)
+    }
+
+    pub(crate) fn read_secret_service_32_with_conn(
+        conn: &Connection,
+        access_group: &str,
+        service: &str,
+        account: &str,
+    ) -> Result<Zeroizing<[u8; 32]>, TrustAnchorError> {
+        match secret_service_running(conn) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(TrustAnchorError::Unavailable(
+                    "Freedesktop Secret Service (org.freedesktop.secrets) is not running".into(),
+                ));
+            }
+            Err(e) => return Err(TrustAnchorError::Unavailable(e)),
+        }
+
+        let (unlocked, locked) = search_secret_items(conn, access_group, service, account)
+            .map_err(TrustAnchorError::Unavailable)?;
+
+        let item_path = if let Some(path) = unlocked.into_iter().next() {
+            path
+        } else if !locked.is_empty() {
+            return Err(TrustAnchorError::KeychainLocked(format!(
+                "Freedesktop Secret Service item '{account}' is locked for access group '{access_group}'"
+            )));
+        } else {
+            return Err(TrustAnchorError::Unavailable(format!(
+                "Freedesktop Secret Service trust anchor '{account}' not provisioned for access group '{access_group}'"
+            )));
+        };
+
+        let svc_proxy = Proxy::new(
+            conn,
+            SECRET_SERVICE_BUS_NAME,
+            SECRET_SERVICE_PATH,
+            SECRET_SERVICE_IFACE,
+        )
+        .map_err(|e| TrustAnchorError::Unavailable(format!("Secret Service proxy error: {e}")))?;
+
+        let (_output, session_path): (OwnedValue, OwnedObjectPath) = svc_proxy
+            .call("OpenSession", &("plain", Value::from("")))
+            .map_err(|e| {
+                TrustAnchorError::Unavailable(format!("Secret Service OpenSession failed: {e}"))
+            })?;
+        let session_guard = SecretSessionGuard {
+            conn,
+            path: session_path,
+        };
+
+        let item_proxy = Proxy::new(
+            conn,
+            SECRET_SERVICE_BUS_NAME,
+            item_path.as_str(),
+            SECRET_ITEM_IFACE,
+        )
+        .map_err(|e| TrustAnchorError::Unavailable(format!("Secret Item proxy error: {e}")))?;
+
+        let (_sess, _params, raw_secret, _content_type): (
+            OwnedObjectPath,
+            Vec<u8>,
+            Vec<u8>,
+            String,
+        ) = item_proxy
+            .call("GetSecret", &(&session_guard.path,))
+            .map_err(|e| {
+                TrustAnchorError::Unavailable(format!(
+                    "Secret Service GetSecret failed for '{account}': {e}"
+                ))
+            })?;
+        let raw_secret = Zeroizing::new(raw_secret);
+        if raw_secret.len() != 32 {
+            return Err(TrustAnchorError::InvalidKeyMaterial(format!(
+                "Secret Service item '{account}' expected 32 bytes, got {}",
+                raw_secret.len()
+            )));
+        }
+        let mut key = Zeroizing::new([0u8; 32]);
+        key.copy_from_slice(&raw_secret);
+        Ok(key)
     }
 }
 

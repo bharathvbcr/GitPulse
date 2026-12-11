@@ -1285,7 +1285,7 @@ fn manvi_tickets_enforce_single_use_hash_binding_hard_deny_and_enterprise_policy
     );
 
     let make_decision = |cache_requested: bool, step_up: bool, nonce: &str| {
-        let signed = sign_approval_decision_software(
+        let signed = waylode_protocol::crypto::sign_approval_decision_v2_software(
             &mob_p256_secret,
             "mob-iphone-1",
             "host-1",
@@ -1295,6 +1295,7 @@ fn manvi_tickets_enforce_single_use_hash_binding_hard_deny_and_enterprise_policy
             nonce,
             now,
             now + 60,
+            step_up,
         )
         .unwrap();
         ManviMobileDecision {
@@ -1322,6 +1323,44 @@ fn manvi_tickets_enforce_single_use_hash_binding_hard_deny_and_enterprise_policy
         ),
         Err(ManviTicketError::StepUpRequired)
     );
+
+    // A v1 decision with a forged outer `step_up_confirmed: true` MUST be rejected under StepUp.
+    let forged_v1 = ManviMobileDecision {
+        signed: sign_approval_decision_software(
+            &mob_p256_secret,
+            "mob-iphone-1",
+            "host-1",
+            &ticket.ticket_id,
+            &ticket.action_sha256,
+            ApprovalDecisionKind::AllowOnce,
+            "mn-forged-v1",
+            now,
+            now + 60,
+        )
+        .unwrap(),
+        cache_requested: false,
+        step_up_confirmed: true,
+    };
+    assert_eq!(
+        bridge.apply_mobile_decision(&forged_v1, &mob_cert, &rev_cache, now),
+        Err(ManviTicketError::StepUpRequired)
+    );
+
+    // A v2 decision signed with step_up_confirmed=false and forged outer step_up_confirmed=true MUST be rejected.
+    let mut forged_outer = make_decision(false, false, "mn-forged-outer");
+    forged_outer.step_up_confirmed = true;
+    assert_eq!(
+        bridge.apply_mobile_decision(&forged_outer, &mob_cert, &rev_cache, now),
+        Err(ManviTicketError::StepUpRequired)
+    );
+
+    // Tampering signed.step_up_confirmed from false -> true MUST fail P-256 signature verification.
+    let mut tampered_v2 = make_decision(false, false, "mn-tampered-v2");
+    tampered_v2.signed.step_up_confirmed = Some(true);
+    assert!(matches!(
+        bridge.apply_mobile_decision(&tampered_v2, &mob_cert, &rev_cache, now),
+        Err(ManviTicketError::ProtocolVerificationFailed(_))
+    ));
 
     let grant = match bridge
         .apply_mobile_decision(
@@ -1603,6 +1642,7 @@ fn host_remote_wrappers_pass_all_waylode_protocol_kat_vector_files() {
         expires_at: appr_vec["expires_at"].as_i64().unwrap(),
         device_id: appr_vec["device_id"].as_str().unwrap().to_string(),
         sig_p256_der_b64: appr_vec["sig_p256_der_b64"].as_str().unwrap().to_string(),
+        step_up_confirmed: None,
     };
     let rev_policy = cache.enforced_policy(valid_at).unwrap();
     assert!(matches!(rev_policy, RevocationPolicy::Enforced { .. }));
@@ -1890,4 +1930,524 @@ fn approval_state_write_does_not_follow_a_planted_temp_symlink_and_is_private() 
     assert_eq!(mode(&target), 0o600);
     assert_eq!(mode(dir.path()), 0o700);
     assert!(!tmp.exists(), "the temp name is gone after the rename");
+}
+
+#[test]
+fn manvi_allow_policy_accepts_v1_and_v2_while_pty_gate_enforces_v2_step_up_confirmed() {
+    use waylode_protocol::crypto::sign_approval_decision_v2_software;
+
+    let now = now_secs();
+    let (_, _, mob_p256_secret, _, mob_cert, rev_cache) =
+        build_verified_mobile_fixture(now, vec![]);
+
+    // 1. ManviTicketBridge with RemoteApprovalPolicy::Allow accepts both v1 and v2 decisions.
+    let allow_bridge = ManviTicketBridge::new("host-allow", RemoteApprovalPolicy::Allow);
+    let ticket_v1 = allow_bridge
+        .open_ticket(
+            "/repo",
+            "task-v1",
+            "scope.unplanned",
+            "src/v1.rs",
+            "allow v1 mobile client",
+            120,
+            now,
+        )
+        .expect("open v1 ticket");
+    let v1_decision = ManviMobileDecision {
+        signed: sign_approval_decision_software(
+            &mob_p256_secret,
+            "mob-iphone-1",
+            "host-allow",
+            &ticket_v1.ticket_id,
+            &ticket_v1.action_sha256,
+            ApprovalDecisionKind::AllowOnce,
+            "nonce-allow-v1",
+            now,
+            now + 60,
+        )
+        .unwrap(),
+        cache_requested: false,
+        step_up_confirmed: false,
+    };
+    assert!(matches!(
+        allow_bridge.apply_mobile_decision(&v1_decision, &mob_cert, &rev_cache, now),
+        Ok(ManviDecisionOutcome::Granted(_))
+    ));
+
+    let ticket_v2 = allow_bridge
+        .open_ticket(
+            "/repo",
+            "task-v2",
+            "scope.unplanned",
+            "src/v2.rs",
+            "allow v2 mobile client",
+            120,
+            now,
+        )
+        .expect("open v2 ticket");
+    let v2_decision = ManviMobileDecision {
+        signed: sign_approval_decision_v2_software(
+            &mob_p256_secret,
+            "mob-iphone-1",
+            "host-allow",
+            &ticket_v2.ticket_id,
+            &ticket_v2.action_sha256,
+            ApprovalDecisionKind::AllowOnce,
+            "nonce-allow-v2",
+            now,
+            now + 60,
+            false,
+        )
+        .unwrap(),
+        cache_requested: false,
+        step_up_confirmed: false,
+    };
+    assert!(matches!(
+        allow_bridge.apply_mobile_decision(&v2_decision, &mob_cert, &rev_cache, now),
+        Ok(ManviDecisionOutcome::Granted(_))
+    ));
+
+    // 2. PtyInputGate accepts v2 step_up_confirmed=true and rejects v2 step_up_confirmed=false.
+    let gate = PtyInputGate::new("host-pty-v2", true, RemoteApprovalPolicy::StepUp);
+    let consent = gate
+        .grant_desktop_consent("sess-v2", "mob-iphone-1", 120, now)
+        .expect("grant consent");
+    let payload = b"echo ok\n";
+    let payload_b64 = base64::engine::general_purpose::STANDARD.encode(payload);
+    let payload_hash = sha256_hex(payload);
+
+    let req_v2_false = SignedPtyInputRequest {
+        session_id: "sess-v2".into(),
+        consent_token_id: consent.token_id.clone(),
+        payload_b64: payload_b64.clone(),
+        step_up: sign_approval_decision_v2_software(
+            &mob_p256_secret,
+            "mob-iphone-1",
+            "host-pty-v2",
+            &consent.token_id,
+            &payload_hash,
+            ApprovalDecisionKind::AllowOnce,
+            "pty-v2-false",
+            now - 5,
+            now + 30,
+            false,
+        )
+        .unwrap(),
+    };
+    assert!(matches!(
+        gate.authorize_input(&req_v2_false, &mob_cert, &rev_cache, now),
+        Err(PtyGateDenial::ProtocolVerificationFailed(_))
+    ));
+
+    let req_v2_true = SignedPtyInputRequest {
+        session_id: "sess-v2".into(),
+        consent_token_id: consent.token_id.clone(),
+        payload_b64,
+        step_up: sign_approval_decision_v2_software(
+            &mob_p256_secret,
+            "mob-iphone-1",
+            "host-pty-v2",
+            &consent.token_id,
+            &payload_hash,
+            ApprovalDecisionKind::AllowOnce,
+            "pty-v2-true",
+            now - 5,
+            now + 30,
+            true,
+        )
+        .unwrap(),
+    };
+    assert_eq!(
+        gate.authorize_input(&req_v2_true, &mob_cert, &rev_cache, now)
+            .expect("v2 step_up_confirmed=true must pass pty_gate"),
+        payload
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_systemd_credentials_loads_three_keys_and_rejects_writable_or_wrong_owner() {
+    use super::revocations::{
+        linux_trust_anchor, TrustAnchorError, HOST_ED25519_SEED_ACCOUNT, HOST_NOISE_X25519_ACCOUNT,
+        IDENTITY_PUB_ACCOUNT, TRUST_ANCHOR_SERVICE,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    let current_uid = unsafe { libc::geteuid() };
+    let dir = tempfile::tempdir().expect("cred tempdir");
+    let id_key = [0x11u8; 32];
+    let host_ed = [0x22u8; 32];
+    let host_x = [0x33u8; 32];
+
+    std::fs::write(dir.path().join(IDENTITY_PUB_ACCOUNT), id_key).unwrap();
+    std::fs::write(dir.path().join(HOST_ED25519_SEED_ACCOUNT), host_ed).unwrap();
+    std::fs::write(dir.path().join(HOST_NOISE_X25519_ACCOUNT), host_x).unwrap();
+
+    // 1. Agent-writable 0600 files and 0700 dir MUST be rejected even when owner matches.
+    std::fs::set_permissions(
+        dir.path().join(IDENTITY_PUB_ACCOUNT),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(matches!(
+        linux_trust_anchor::read_systemd_credential_32(
+            dir.path(),
+            IDENTITY_PUB_ACCOUNT,
+            current_uid
+        ),
+        Err(TrustAnchorError::Unavailable(_))
+    ));
+
+    // 2. Make dir 0500 (read-only), keep file 0600 (writable) -> STILL rejected!
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+    assert!(matches!(
+        linux_trust_anchor::read_systemd_credential_32(
+            dir.path(),
+            IDENTITY_PUB_ACCOUNT,
+            current_uid
+        ),
+        Err(TrustAnchorError::Unavailable(_))
+    ));
+
+    // 3. Make dir 0500 and all three files 0400 (read-only).
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    for acct in [
+        IDENTITY_PUB_ACCOUNT,
+        HOST_ED25519_SEED_ACCOUNT,
+        HOST_NOISE_X25519_ACCOUNT,
+    ] {
+        std::fs::set_permissions(
+            dir.path().join(acct),
+            std::fs::Permissions::from_mode(0o400),
+        )
+        .unwrap();
+    }
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+
+    // Wrong owner (e.g. production uid=0 when running as non-root) MUST fail closed.
+    if current_uid != 0 {
+        assert!(matches!(
+            linux_trust_anchor::read_systemd_credential_32(dir.path(), IDENTITY_PUB_ACCOUNT, 0),
+            Err(TrustAnchorError::Unavailable(_))
+        ));
+    }
+
+    // Matching owner + read-only dir & files loads all three 32-byte keys cleanly.
+    let status = linux_trust_anchor::probe_with_policy(
+        "com.gitpulse.remote.signing",
+        TRUST_ANCHOR_SERVICE,
+        Some(dir.path()),
+        current_uid,
+    );
+    assert_eq!(
+        status,
+        KeychainStatus::Unlocked {
+            access_group: "com.gitpulse.remote.signing".to_string(),
+        }
+    );
+    assert_eq!(
+        *linux_trust_anchor::read_item_32_with_policy(
+            "com.gitpulse.remote.signing",
+            TRUST_ANCHOR_SERVICE,
+            IDENTITY_PUB_ACCOUNT,
+            Some(dir.path()),
+            current_uid,
+        )
+        .unwrap(),
+        id_key
+    );
+    assert_eq!(
+        *linux_trust_anchor::read_item_32_with_policy(
+            "com.gitpulse.remote.signing",
+            TRUST_ANCHOR_SERVICE,
+            HOST_ED25519_SEED_ACCOUNT,
+            Some(dir.path()),
+            current_uid,
+        )
+        .unwrap(),
+        host_ed
+    );
+    assert_eq!(
+        *linux_trust_anchor::read_item_32_with_policy(
+            "com.gitpulse.remote.signing",
+            TRUST_ANCHOR_SERVICE,
+            HOST_NOISE_X25519_ACCOUNT,
+            Some(dir.path()),
+            current_uid,
+        )
+        .unwrap(),
+        host_x
+    );
+
+    // 4. Symlinked credentials directory MUST be rejected.
+    let link_parent = tempfile::tempdir().unwrap();
+    let link_dir = link_parent.path().join("cred-link");
+    std::os::unix::fs::symlink(dir.path(), &link_dir).unwrap();
+    assert!(matches!(
+        linux_trust_anchor::read_systemd_credential_32(
+            &link_dir,
+            IDENTITY_PUB_ACCOUNT,
+            current_uid
+        ),
+        Err(TrustAnchorError::Unavailable(_))
+    ));
+
+    // 5. Wrong-length read-only credential file MUST fail with InvalidKeyMaterial.
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(
+        dir.path().join(IDENTITY_PUB_ACCOUNT),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    std::fs::write(dir.path().join(IDENTITY_PUB_ACCOUNT), [0x99u8; 16]).unwrap();
+    std::fs::set_permissions(
+        dir.path().join(IDENTITY_PUB_ACCOUNT),
+        std::fs::Permissions::from_mode(0o400),
+    )
+    .unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+    assert!(matches!(
+        linux_trust_anchor::read_item_32_with_policy(
+            "com.gitpulse.remote.signing",
+            TRUST_ANCHOR_SERVICE,
+            IDENTITY_PUB_ACCOUNT,
+            Some(dir.path()),
+            current_uid,
+        ),
+        Err(TrustAnchorError::InvalidKeyMaterial(_))
+    ));
+
+    // Restore write permission so TempDir cleanup succeeds.
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_secret_service_dbus_reads_unlocked_and_reports_locked_and_missing() {
+    use super::revocations::{
+        linux_trust_anchor, TrustAnchorError, HOST_ED25519_SEED_ACCOUNT, HOST_NOISE_X25519_ACCOUNT,
+        IDENTITY_PUB_ACCOUNT, TRUST_ANCHOR_SERVICE,
+    };
+    use std::collections::HashMap;
+    use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
+
+    // Only runs when a session D-Bus daemon is available (e.g., `dbus-run-session`).
+    let Ok(server_conn) = zbus::blocking::Connection::session() else {
+        return;
+    };
+    let Ok(client_conn) = zbus::blocking::Connection::session() else {
+        return;
+    };
+
+    // If a real Secret Service is already running on this session bus, skip mock registration.
+    if server_conn.request_name("org.freedesktop.secrets").is_err() {
+        return;
+    }
+
+    struct MockService;
+    #[zbus::interface(name = "org.freedesktop.Secret.Service")]
+    impl MockService {
+        fn open_session(
+            &self,
+            algorithm: &str,
+            _input: Value<'_>,
+        ) -> zbus::fdo::Result<(OwnedValue, OwnedObjectPath)> {
+            assert_eq!(algorithm, "plain");
+            let empty: OwnedValue = Value::from("").try_to_owned().unwrap();
+            let path: OwnedObjectPath = ObjectPath::try_from("/org/freedesktop/secrets/session/s1")
+                .unwrap()
+                .into();
+            Ok((empty, path))
+        }
+
+        fn search_items(
+            &self,
+            attributes: HashMap<String, String>,
+        ) -> zbus::fdo::Result<(Vec<OwnedObjectPath>, Vec<OwnedObjectPath>)> {
+            let group = attributes
+                .get("access_group")
+                .map(String::as_str)
+                .unwrap_or("");
+            let service = attributes.get("service").map(String::as_str).unwrap_or("");
+            let account = attributes.get("account").map(String::as_str).unwrap_or("");
+            if service != TRUST_ANCHOR_SERVICE {
+                return Ok((vec![], vec![]));
+            }
+            match (group, account) {
+                ("com.gitpulse.test.unlocked", IDENTITY_PUB_ACCOUNT) => Ok((
+                    vec![ObjectPath::try_from("/org/freedesktop/secrets/item/id")
+                        .unwrap()
+                        .into()],
+                    vec![],
+                )),
+                ("com.gitpulse.test.unlocked", HOST_ED25519_SEED_ACCOUNT) => Ok((
+                    vec![ObjectPath::try_from("/org/freedesktop/secrets/item/ed")
+                        .unwrap()
+                        .into()],
+                    vec![],
+                )),
+                ("com.gitpulse.test.unlocked", HOST_NOISE_X25519_ACCOUNT) => Ok((
+                    vec![ObjectPath::try_from("/org/freedesktop/secrets/item/x25519")
+                        .unwrap()
+                        .into()],
+                    vec![],
+                )),
+                ("com.gitpulse.test.locked", _) => Ok((
+                    vec![],
+                    vec![ObjectPath::try_from("/org/freedesktop/secrets/item/locked")
+                        .unwrap()
+                        .into()],
+                )),
+                ("com.gitpulse.test.badlen", IDENTITY_PUB_ACCOUNT) => Ok((
+                    vec![ObjectPath::try_from("/org/freedesktop/secrets/item/badlen")
+                        .unwrap()
+                        .into()],
+                    vec![],
+                )),
+                _ => Ok((vec![], vec![])),
+            }
+        }
+    }
+
+    struct MockSession;
+    #[zbus::interface(name = "org.freedesktop.Secret.Session")]
+    impl MockSession {
+        fn close(&self) {}
+    }
+
+    struct MockItem(Vec<u8>);
+    #[zbus::interface(name = "org.freedesktop.Secret.Item")]
+    impl MockItem {
+        fn get_secret(
+            &self,
+            session: OwnedObjectPath,
+        ) -> (OwnedObjectPath, Vec<u8>, Vec<u8>, String) {
+            (
+                session,
+                vec![],
+                self.0.clone(),
+                "application/octet-stream".into(),
+            )
+        }
+    }
+
+    let obj_server = server_conn.object_server();
+    obj_server
+        .at("/org/freedesktop/secrets", MockService)
+        .unwrap();
+    obj_server
+        .at("/org/freedesktop/secrets/session/s1", MockSession)
+        .unwrap();
+    obj_server
+        .at("/org/freedesktop/secrets/item/id", MockItem(vec![0xAA; 32]))
+        .unwrap();
+    obj_server
+        .at("/org/freedesktop/secrets/item/ed", MockItem(vec![0xBB; 32]))
+        .unwrap();
+    obj_server
+        .at(
+            "/org/freedesktop/secrets/item/x25519",
+            MockItem(vec![0xCC; 32]),
+        )
+        .unwrap();
+    obj_server
+        .at(
+            "/org/freedesktop/secrets/item/badlen",
+            MockItem(vec![0xDD; 16]),
+        )
+        .unwrap();
+
+    // 1. Unlocked group probes Unlocked and returns all three 32-byte keys.
+    assert_eq!(
+        linux_trust_anchor::probe_secret_service_with_conn(
+            &client_conn,
+            "com.gitpulse.test.unlocked",
+            TRUST_ANCHOR_SERVICE,
+        ),
+        KeychainStatus::Unlocked {
+            access_group: "com.gitpulse.test.unlocked".to_string(),
+        }
+    );
+    assert_eq!(
+        *linux_trust_anchor::read_secret_service_32_with_conn(
+            &client_conn,
+            "com.gitpulse.test.unlocked",
+            TRUST_ANCHOR_SERVICE,
+            IDENTITY_PUB_ACCOUNT,
+        )
+        .unwrap(),
+        [0xAA; 32]
+    );
+    assert_eq!(
+        *linux_trust_anchor::read_secret_service_32_with_conn(
+            &client_conn,
+            "com.gitpulse.test.unlocked",
+            TRUST_ANCHOR_SERVICE,
+            HOST_ED25519_SEED_ACCOUNT,
+        )
+        .unwrap(),
+        [0xBB; 32]
+    );
+    assert_eq!(
+        *linux_trust_anchor::read_secret_service_32_with_conn(
+            &client_conn,
+            "com.gitpulse.test.unlocked",
+            TRUST_ANCHOR_SERVICE,
+            HOST_NOISE_X25519_ACCOUNT,
+        )
+        .unwrap(),
+        [0xCC; 32]
+    );
+
+    // 2. Locked collection reports KeychainLocked without prompting.
+    assert!(matches!(
+        linux_trust_anchor::probe_secret_service_with_conn(
+            &client_conn,
+            "com.gitpulse.test.locked",
+            TRUST_ANCHOR_SERVICE,
+        ),
+        KeychainStatus::KeychainLocked { .. }
+    ));
+    assert!(matches!(
+        linux_trust_anchor::read_secret_service_32_with_conn(
+            &client_conn,
+            "com.gitpulse.test.locked",
+            TRUST_ANCHOR_SERVICE,
+            IDENTITY_PUB_ACCOUNT,
+        ),
+        Err(TrustAnchorError::KeychainLocked(_))
+    ));
+
+    // 3. Unprovisioned group reports Unavailable.
+    assert!(matches!(
+        linux_trust_anchor::probe_secret_service_with_conn(
+            &client_conn,
+            "com.gitpulse.test.missing",
+            TRUST_ANCHOR_SERVICE,
+        ),
+        KeychainStatus::Unavailable { .. }
+    ));
+    assert!(matches!(
+        linux_trust_anchor::read_secret_service_32_with_conn(
+            &client_conn,
+            "com.gitpulse.test.missing",
+            TRUST_ANCHOR_SERVICE,
+            IDENTITY_PUB_ACCOUNT,
+        ),
+        Err(TrustAnchorError::Unavailable(_))
+    ));
+
+    // 4. Wrong-length secret fails with InvalidKeyMaterial.
+    assert!(matches!(
+        linux_trust_anchor::read_secret_service_32_with_conn(
+            &client_conn,
+            "com.gitpulse.test.badlen",
+            TRUST_ANCHOR_SERVICE,
+            IDENTITY_PUB_ACCOUNT,
+        ),
+        Err(TrustAnchorError::InvalidKeyMaterial(_))
+    ));
+
+    let _ = server_conn.release_name("org.freedesktop.secrets");
 }
