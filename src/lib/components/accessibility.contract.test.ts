@@ -3,6 +3,7 @@ import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse } from "svelte/compiler";
 import { describe, expect, it } from "vitest";
+import { wallClockBudget } from "../testing/wallClock";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const source = (path: string) => readFileSync(join(here, path), "utf8");
@@ -155,14 +156,35 @@ function hasLabelContent(node: AstNode): boolean {
   return false;
 }
 
-describe("form-control accessible-name contract", () => {
+const FORM_CONTROL_TAG_RE = /<(?:input|select|textarea)\b/i;
+const TOP_LEVEL_SCRIPT_OR_STYLE_RE = /^<(script|style)\b[^>]*>([\s\S]*?)^<\/\1>/gim;
+const FORM_SCAN_TIMEOUT_MS = wallClockBudget(30_000);
+
+function parseTemplateFragment(text: string): { fragment: AstNode } {
+  // Blank out top-level <script> and <style> bodies while preserving byte offsets
+  // and newlines so svelte/compiler only parses template markup (ast.fragment).
+  const stripped = text.replace(TOP_LEVEL_SCRIPT_OR_STYLE_RE, (match, _tag, body: string) => {
+    const openEnd = match.indexOf(">") + 1;
+    const closeStart = match.lastIndexOf("</");
+    return match.slice(0, openEnd) + body.replace(/[^\n]/g, " ") + match.slice(closeStart);
+  });
+  try {
+    return parse(stripped, { modern: true }) as unknown as { fragment: AstNode };
+  } catch {
+    return parse(text, { modern: true }) as unknown as { fragment: AstNode };
+  }
+}
+
+describe("form-control accessible-name contract", { timeout: FORM_SCAN_TIMEOUT_MS }, () => {
   it("gives every visible <input>, <select>, and <textarea> in src/lib/components a programmatic accessible name", () => {
     const violations: string[] = [];
 
     for (const file of listSvelteFiles(here)) {
-      const rel = relative(here, file).replaceAll("\\", "/");
       const text = readFileSync(file, "utf8");
-      const ast = parse(text, { modern: true }) as unknown as { fragment: AstNode };
+      if (!FORM_CONTROL_TAG_RE.test(text)) continue;
+
+      const rel = relative(here, file).replaceAll("\\", "/");
+      const ast = parseTemplateFragment(text);
 
       const labelForTargets = new Set<string>();
       const collectLabels = (node: AstNode) => {
