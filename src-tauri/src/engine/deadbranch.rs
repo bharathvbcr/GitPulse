@@ -847,8 +847,16 @@ fn scan_branches(
             (false, _) => (format!("refs/heads/{}", branch.name), branch.name.clone()),
         };
 
-        // Don't treat remote HEAD pointers as candidate branches or skipped remote branches
-        if short_name == "HEAD" || branch.name.ends_with("/HEAD") {
+        // Don't treat remote HEAD pointers (e.g. origin/HEAD) as candidate or skipped remote branches,
+        // while keeping ordinary branches whose name happens to end in /HEAD (e.g. origin/feature/HEAD).
+        let is_remote_head = branch.is_remote
+            && (short_name == "HEAD"
+                || (branch.remote_name.is_none()
+                    && branch
+                        .name
+                        .split_once('/')
+                        .is_some_and(|(_, rest)| rest == "HEAD")));
+        if short_name == "HEAD" || is_remote_head {
             continue;
         }
 
@@ -988,7 +996,16 @@ fn scan_branches(
         .collect();
 
     let non_standard_refs = if only.is_none() {
-        crate::ops::non_standard_ref_inventory(repo_path).ok()
+        match crate::ops::non_standard_ref_inventory(repo_path) {
+            Ok(inv) => Some(inv),
+            Err(err) => {
+                warnings.push(format!(
+                    "Could not inventory non-standard refs: {}",
+                    err.message()
+                ));
+                None
+            }
+        }
     } else {
         None
     };
@@ -2671,11 +2688,16 @@ mod tests {
     fn scan_total_scanned_excludes_skipped_remotes_and_remote_head_pointers() {
         let (_dir, _bare, repo) = repo_with_remote_branch("origin", "remote-one");
         let head = rev(&repo, "HEAD").unwrap();
-        // Add a second local branch, a second remote branch, and an origin/HEAD symbolic ref.
+        // Add a second local branch, two remote branches (including one ending in /HEAD),
+        // and an origin/HEAD symbolic ref.
         git_in(&repo, &["branch", "local-extra"]);
         git_in(
             &repo,
             &["update-ref", "refs/remotes/origin/remote-two", &head],
+        );
+        git_in(
+            &repo,
+            &["update-ref", "refs/remotes/origin/feature/HEAD", &head],
         );
         git_in(
             &repo,
@@ -2734,8 +2756,15 @@ mod tests {
             full_scan
                 .branches
                 .iter()
-                .all(|b| b.short_name != "HEAD" && !b.name.ends_with("/HEAD")),
+                .all(|b| b.short_name != "HEAD" && b.full_ref != "refs/remotes/origin/HEAD"),
             "remote HEAD pointers must not appear as scanned branches"
+        );
+        assert!(
+            full_scan
+                .branches
+                .iter()
+                .any(|b| b.full_ref == "refs/remotes/origin/feature/HEAD"),
+            "ordinary remote branch ending in /HEAD must still be scanned and counted"
         );
     }
 
