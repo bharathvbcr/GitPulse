@@ -1045,6 +1045,11 @@ export function probeToolsList(bin, args, timeoutMs = DEFAULT_TIMEOUT_MS) {
     }, timeoutMs);
 
     child.on("error", (err) => finish({ error: err.message }));
+    child.stdin.on("error", () => {
+      // A fast-exiting child can close its stdin pipe before our write flushes,
+      // emitting EPIPE. Let `close` or `error` settle the promise with the exit
+      // code and stderr instead of crashing with an unhandled stream error.
+    });
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk) => {
       if (stderr.length < 4096) stderr += chunk;
@@ -1098,7 +1103,11 @@ export function probeToolsList(bin, args, timeoutMs = DEFAULT_TIMEOUT_MS) {
     });
     const initialized = JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" });
     const listReq = JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
-    child.stdin.write(`${init}\n${initialized}\n${listReq}\n`);
+    try {
+      child.stdin.write(`${init}\n${initialized}\n${listReq}\n`);
+    } catch {
+      // Handled via child `close` / `error` events.
+    }
   });
 }
 
@@ -1135,8 +1144,8 @@ export function compareLiveToolsList(waylodeTools, devmapTools) {
     for (const k of ourKeys) {
       if (!(k in upProps)) diffs.push(`${name}: extra property "${k}"`);
     }
-    const ourReq = (Array.isArray(ours?.required) ? ours.required : []).filter((k) => k !== "repo_path").sort().join(",");
-    const upReq = (Array.isArray(up?.required) ? up.required : []).filter((k) => k !== "repo_path").sort().join(",");
+    const ourReq = (Array.isArray(ours?.required) ? ours.required : []).filter((/** @type {string} */ k) => k !== "repo_path").sort().join(",");
+    const upReq = (Array.isArray(up?.required) ? up.required : []).filter((/** @type {string} */ k) => k !== "repo_path").sort().join(",");
     if (ourReq !== upReq) {
       diffs.push(`${name}: required [${ourReq}] != devmap [${upReq}]`);
     }

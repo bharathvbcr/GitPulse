@@ -21,6 +21,7 @@ import {
   manviPin,
   parseArgs,
   pinReading,
+  probeToolsList,
   protocolManifestReading,
   readSchemas,
   rustConstant,
@@ -893,6 +894,12 @@ process.stdin.on("data", (c) => {
       const unvRow = await liveToolsListRow(brokenBin, waylodeOkBin, 5000);
       expect(unvRow.verdict).toBe("unverifiable");
       expect(summarize([unvRow]).ok).toBe(false);
+
+      // Repeated fast-exiting servers must not raise unhandled EPIPE on stdin
+      for (let i = 0; i < 10; i++) {
+        const fastExit = await probeToolsList(brokenBin, [], 5000);
+        expect("error" in fastExit).toBe(true);
+      }
 
       // Direct compareLiveToolsList sanity
       expect(compareLiveToolsList({}, {})).toEqual(["waylode-mcp published no devmap_* tools"]);
