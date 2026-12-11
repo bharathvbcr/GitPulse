@@ -77,16 +77,7 @@ fn parse_launch(input: &str) -> Result<(String, Option<u32>), WorkbenchError> {
 
 /// Parameters sent to `work.runs.managed.prepare`, kept in one function so
 /// `scripts/serve-ops-contract.test.ts` checks them against `ManagedPrepareParams`.
-#[allow(dead_code)]
 pub(crate) fn prepare_params(id: &str, max_continuations: Option<u32>) -> Value {
-    prepare_params_with_env(id, max_continuations, None)
-}
-
-fn prepare_params_with_env(
-    id: &str,
-    max_continuations: Option<u32>,
-    proxy_env: Option<&std::collections::BTreeMap<String, String>>,
-) -> Value {
     let request_id = format!("managed_launch_{id}");
     let expected_revision = terminal_launch::PREPARED_REVISION;
     let mut params = json!({
@@ -96,9 +87,6 @@ fn prepare_params_with_env(
     });
     if let Some(n) = max_continuations.filter(|n| *n > 0) {
         params["max_continuations"] = json!(n);
-    }
-    if let Some(env) = proxy_env.filter(|m| !m.is_empty()) {
-        params["env"] = json!(env);
     }
     params
 }
@@ -273,19 +261,21 @@ fn launch_with(
             WorkbenchError::new("spend_proxy_unavailable", msg),
         )
     })?;
+    // Managed runs inherit the spend proxy environment from the Manvi sidecar
+    // process (`harness::sidecar::serve_command`); `ManagedPrepareParams` does
+    // not accept a per-run `env` override, so release this pre-flight token now
+    // to avoid false zero-traffic warnings.
+    if let Some(token) = proxy_binding.token.as_deref() {
+        crate::insights::spend_proxy::mark_launch_ended(token);
+    }
     // Stable for this attempt across UI reloads. The store forbids repeating a
     // consumed claim; only the owning live Manvi session can recover this call.
     let prepared = match call(
         "work.runs.managed.prepare",
-        prepare_params_with_env(&id, max_continuations, Some(&proxy_binding.env)),
+        prepare_params(&id, max_continuations),
     ) {
         Ok(prepared) => prepared,
-        Err(error) => {
-            if let Some(token) = proxy_binding.token.as_deref() {
-                crate::insights::spend_proxy::mark_launch_ended(token);
-            }
-            return Err(release_unclaimed(state, &id, error));
-        }
+        Err(error) => return Err(release_unclaimed(state, &id, error)),
     };
     let activation = (|| {
         let prepared: Prepared = serde_json::from_value(prepared)
