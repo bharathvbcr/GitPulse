@@ -1343,6 +1343,13 @@ pub fn require_git_safe(repo: &Path) -> Result<(), CommandError> {
     require_identified(repo, true).map(|_| ())
 }
 
+/// Like [`require_git_safe`], returning the [`TrustScope`] that admitted the
+/// repository so Git runners can apply defense-in-depth guards (such as
+/// `GIT_NO_LAZY_FETCH=1`) when admission relied solely on [`TrustScope::Inert`].
+pub(crate) fn require_git_safe_scope(repo: &Path) -> Result<TrustScope, CommandError> {
+    require_identified(repo, true).map(|(_, scope)| scope)
+}
+
 /// The command that trusts `checkout` on a headless host, quoted for a shell and
 /// in backticks, so every message that sends a person there spells it the same.
 pub(crate) fn trust_command(checkout: &Path) -> String {
@@ -1571,7 +1578,10 @@ fn refusal_text(
 /// will be anchored to. Re-reading the path for that would be one more lookup a
 /// rename could redirect, so the single sample that was approved is the one
 /// that gets compared.
-fn require_identified(repo: &Path, inert_enough: bool) -> Result<Identity, CommandError> {
+fn require_identified(
+    repo: &Path,
+    inert_enough: bool,
+) -> Result<(Identity, TrustScope), CommandError> {
     require_identified_with(repo, &|_| inert_enough)
 }
 
@@ -1597,13 +1607,13 @@ fn folder_offer(
 fn require_identified_with(
     repo: &Path,
     inert_enough: &dyn Fn(&Identity) -> bool,
-) -> Result<Identity, CommandError> {
+) -> Result<(Identity, TrustScope), CommandError> {
     let current = identity(repo.to_str().ok_or("Repository path is not UTF-8")?)?;
     let resolution = resolve(&current)?;
     if resolution.scope.runs_code()
         || (resolution.scope == TrustScope::Inert && inert_enough(&current))
     {
-        return Ok(current);
+        return Ok((current, resolution.scope));
     }
     let predates = current.git_dir != current.common_dir && predates_worktree_coverage(&current);
     let parent = folder_offer(HEADLESS, resolution.always_ask, &|| {
@@ -2689,7 +2699,7 @@ pub(crate) fn check_command(cmd: &mut std::process::Command) -> Result<AdmittedC
 fn pin_and_admit(
     cwd: &Path,
     program: Option<&std::ffi::OsStr>,
-) -> Result<crate::fs_entry::PinnedDir, CommandError> {
+) -> Result<(crate::fs_entry::PinnedDir, Option<TrustScope>), CommandError> {
     use std::os::unix::fs::MetadataExt;
     // Canonicalize first. A canonical path holds no symlink by construction,
     // so the no-follow walk below accepts every legitimate location — macOS
@@ -2728,7 +2738,7 @@ fn pin_and_admit(
             .map_err(|error| format!("Cannot identify the pinned repository: {error}"))?;
         let trusted = approved
             .as_ref()
-            .map(|identity| (identity.checkout.device, identity.checkout.inode));
+            .map(|(identity, _)| (identity.checkout.device, identity.checkout.inode));
         if anchored != trusted {
             return Err(
                 "Process directory changed while it was being admitted: the approved repository \
@@ -2737,7 +2747,8 @@ fn pin_and_admit(
             );
         }
     }
-    Ok(pinned)
+    let scope = approved.map(|(_, scope)| scope);
+    Ok((pinned, scope))
 }
 
 /// The programs inert admission covers: Git, and nothing else.
@@ -2798,7 +2809,7 @@ pub(crate) fn require_unsubstitutable_dir(dir: &Path) -> Result<AdmittedCwd, Com
     {
         // No program: a terminal runs whatever the person or an agent types, so
         // it needs a person's approval whatever the repository's own files say.
-        let pinned = pin_and_admit(dir, None)?;
+        let (pinned, _) = pin_and_admit(dir, None)?;
         if let Some(holder) = pinned.shared_holder {
             return Err(format!(
                 "{SHARED_DIRECTORY}: cannot start a session in {} because {} is writable by other \
@@ -2836,7 +2847,13 @@ fn admit_directory(
 ) -> Result<AdmittedCwd, CommandError> {
     use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt;
-    let pinned = pin_and_admit(cwd, Some(cmd.get_program()))?;
+    let (pinned, scope) = pin_and_admit(cwd, Some(cmd.get_program()))?;
+    if scope == Some(TrustScope::Inert) {
+        // Defense in depth: an inert-admitted process has no explicit user
+        // approval, so prevent Git from initiating lazy network fetches even if
+        // a promisor configuration were missed during static inspection.
+        cmd.env("GIT_NO_LAZY_FETCH", "1");
+    }
     if pinned.exclusive {
         // Nobody outside this user can rename a component of this path, so the
         // spawn's own resolution reaches the object just admitted. Re-anchoring

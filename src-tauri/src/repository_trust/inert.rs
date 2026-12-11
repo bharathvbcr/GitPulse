@@ -24,6 +24,9 @@
 //!   simpler than reading it and fails closed;
 //! * `<common>/hooks` is absent, or a real directory of regular files that all
 //!   end in `.sample`;
+//! * `<common>/objects/pack` is absent, or a real directory owned by this user
+//!   containing no symlinks and no `.promisor` pack markers (a partial clone
+//!   can initiate outbound network fetches on read-only Git commands);
 //! * `<common>/modules` does not exist;
 //! * the working tree has no `.gitmodules`, and its index holds no gitlink (an
 //!   embedded repository or submodule) and is in a shape this can read
@@ -59,6 +62,10 @@ const MAX_WORKTREE_ENTRIES: usize = 4096;
 #[cfg(unix)]
 /// How many `<common>/hooks` entries are examined.
 const MAX_HOOK_ENTRIES: usize = 512;
+#[cfg(unix)]
+/// How many `<common>/objects/pack` entries are examined for `.promisor`
+/// markers. More than this fails closed rather than answering about a sample.
+const MAX_PACK_ENTRIES: usize = 4096;
 
 /// Why a repository is not inert. Only ever shown to a person, never matched on.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -202,6 +209,7 @@ pub(crate) fn assess_with(
     }
 
     hooks(common, &owned_and_private)?;
+    promisor_packs(common, &owned_and_private)?;
 
     // The config last: it is the one that needs reading.
     let path = common.join("config");
@@ -270,6 +278,57 @@ fn hooks(
             .map_err(|e| NotInert(format!("cannot inspect hook {name}: {e}")))?;
         if !meta.is_file() || meta.file_type().is_symlink() || !name.ends_with(".sample") {
             return no(format!("hooks/{name} is a hook, not a .sample file"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn promisor_packs(
+    common: &Path,
+    owned_and_private: &dyn Fn(&fs::Metadata, &str) -> Result<(), NotInert>,
+) -> Result<(), NotInert> {
+    promisor_packs_with_limit(common, owned_and_private, MAX_PACK_ENTRIES)
+}
+
+#[cfg(unix)]
+fn promisor_packs_with_limit(
+    common: &Path,
+    owned_and_private: &dyn Fn(&fs::Metadata, &str) -> Result<(), NotInert>,
+    max_entries: usize,
+) -> Result<(), NotInert> {
+    let objects = common.join("objects");
+    match fs::symlink_metadata(&objects) {
+        Ok(meta) if meta.is_dir() => owned_and_private(&meta, "the objects directory")?,
+        Ok(_) => return no("objects is not a plain directory"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return no(format!("cannot inspect objects: {error}")),
+    }
+    let pack = objects.join("pack");
+    match fs::symlink_metadata(&pack) {
+        Ok(meta) if meta.is_dir() => owned_and_private(&meta, "the objects/pack directory")?,
+        Ok(_) => return no("objects/pack is not a plain directory"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return no(format!("cannot inspect objects/pack: {error}")),
+    }
+    let entries =
+        fs::read_dir(&pack).map_err(|e| NotInert(format!("cannot list objects/pack: {e}")))?;
+    for (seen, entry) in entries.enumerate() {
+        if seen >= max_entries {
+            return no("the objects/pack directory has too many entries to examine");
+        }
+        let entry = entry.map_err(|e| NotInert(format!("cannot list objects/pack: {e}")))?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let meta = fs::symlink_metadata(entry.path())
+            .map_err(|e| NotInert(format!("cannot inspect objects/pack/{name}: {e}")))?;
+        if meta.file_type().is_symlink() {
+            return no(format!("objects/pack/{name} is a symlink"));
+        }
+        if name.to_ascii_lowercase().ends_with(".promisor") {
+            return no(format!(
+                "objects/pack/{name} marks a promisor packfile (partial clone)"
+            ));
         }
     }
     Ok(())
@@ -659,8 +718,8 @@ pub(crate) fn allowed(
         )),
         ("remote", Some(_)) => match key.as_str() {
             "url" | "pushurl" => transport(value),
-            "fetch" | "push" | "prune" | "prunetags" | "tagopt" | "mirror" | "promisor"
-            | "partialclonefilter" | "skipdefaultupdate" | "skipfetchall" => Ok(()),
+            "fetch" | "push" | "prune" | "prunetags" | "tagopt" | "mirror"
+            | "skipdefaultupdate" | "skipfetchall" => Ok(()),
             _ => fail(),
         },
         // Git reads a branch's remote as a name or, failing that, as a URL, so
@@ -1218,6 +1277,104 @@ mod tests {
     fn a_remote_named_like_a_url_is_not_inert() {
         assert!(refused("[remote \"ext::sh -c x\"]\n\tfetch = +a:b\n").contains("plain name"));
         assert!(refused("[remote \"-x\"]\n\tfetch = +a:b\n").contains("plain name"));
+    }
+
+    #[test]
+    fn promisor_remote_config_keys_are_not_inert() {
+        for (text, expected) in [
+            (
+                "[remote \"origin\"]\n\turl = https://example.com/a.git\n\tpromisor = true\n",
+                "remote.origin.promisor",
+            ),
+            (
+                "[remote \"origin\"]\n\turl = https://example.com/a.git\n\tPromisor = true\n",
+                "remote.origin.promisor",
+            ),
+            (
+                "[remote \"origin\"]\n\turl = https://example.com/a.git\n\tpromisor\n",
+                "remote.origin.promisor",
+            ),
+            (
+                "[remote \"origin\"]\n\turl = https://example.com/a.git\n\tpromisor = false\n",
+                "remote.origin.promisor",
+            ),
+            (
+                "[remote \"origin\"]\n\turl = https://example.com/a.git\n\tpromisor = banana\n",
+                "remote.origin.promisor",
+            ),
+            (
+                "[remote \"origin\"]\n\turl = https://example.com/a.git\n\tpartialclonefilter = blob:none\n",
+                "remote.origin.partialclonefilter",
+            ),
+            (
+                "[remote \"origin\"]\n\turl = https://example.com/a.git\n\tPartialCloneFilter = tree:0\n",
+                "remote.origin.partialclonefilter",
+            ),
+        ] {
+            let reason = refused(text);
+            assert!(
+                reason.contains(expected),
+                "{text:?} should be refused naming {expected}, was: {reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn promisor_pack_markers_and_unsafe_pack_dirs_are_not_inert() {
+        let repo = repo();
+        let pack = repo.common.join("objects").join("pack");
+        std::fs::create_dir_all(&pack).unwrap();
+
+        // Regular non-promisor pack files remain inert.
+        std::fs::write(pack.join("pack-test.pack"), b"").unwrap();
+        std::fs::write(pack.join("pack-test.idx"), b"").unwrap();
+        assess(&repo.common).expect("regular pack files are inert");
+
+        // A `.promisor` marker makes the repository not inert.
+        let marker = pack.join("pack-test.promisor");
+        std::fs::write(&marker, b"").unwrap();
+        let why = assess(&repo.common).unwrap_err().0;
+        assert!(why.contains("promisor"), "{why}");
+        std::fs::remove_file(&marker).unwrap();
+        assess(&repo.common).expect("removing the .promisor marker restores inertness");
+
+        // Case-insensitive `.PROMISOR` marker is also rejected.
+        let upper = pack.join("pack-test.PROMISOR");
+        std::fs::write(&upper, b"").unwrap();
+        let why = assess(&repo.common).unwrap_err().0;
+        assert!(why.contains("promisor"), "{why}");
+        std::fs::remove_file(&upper).unwrap();
+
+        // A symlink inside `objects/pack` is rejected.
+        let link = pack.join("pack-link.pack");
+        std::os::unix::fs::symlink("/dev/null", &link).unwrap();
+        let why = assess(&repo.common).unwrap_err().0;
+        assert!(why.contains("symlink"), "{why}");
+        std::fs::remove_file(&link).unwrap();
+
+        // Bounded directory iteration fails closed when the limit is exceeded.
+        let why = promisor_packs_with_limit(&repo.common, &|_, _| Ok(()), 1)
+            .unwrap_err()
+            .0;
+        assert!(why.contains("too many entries"), "{why}");
+
+        // Unreadable `objects/pack` fails closed.
+        if me() != 0 {
+            chmod(&pack, 0o000);
+            let why = assess(&repo.common).unwrap_err().0;
+            assert!(why.contains("cannot list objects/pack"), "{why}");
+            chmod(&pack, 0o755);
+        }
+
+        // Missing `objects/pack` directory is allowed as absent.
+        std::fs::remove_dir_all(&pack).unwrap();
+        assess(&repo.common).expect("missing objects/pack is inert");
+
+        // Symlinked `objects/pack` directory is rejected.
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), &pack).unwrap();
+        let why = assess(&repo.common).unwrap_err().0;
+        assert!(why.contains("objects/pack"), "{why}");
     }
 }
 
