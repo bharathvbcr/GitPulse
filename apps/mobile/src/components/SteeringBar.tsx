@@ -18,14 +18,20 @@ function makeRequestId(): string {
  * `Queued (next turn)` + 2h TTL alerts for idle Antigravity sessions.
  */
 export function SteeringBar({ session }: { session: SessionSnapshot }) {
-  const { previewSteering, launchNativeSteeringConfirmSheet } = useControlPlane();
+  const { state, previewSteering, launchNativeSteeringConfirmSheet } = useControlPlane();
   const [draft, setDraft] = useState("");
   const [preview, setPreview] = useState<SteeringPreviewResp | null>(null);
   const [receipt, setReceipt] = useState<SteeringConfirmResp | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
+  const isOffline = state.connectionState !== "connected";
+
   const handlePreview = async () => {
+    if (isOffline) {
+      setError("Offline. Reconnect to the relay before steering this session.");
+      return;
+    }
     const trimmed = draft.trim();
     if (!trimmed) return;
     setBusy(true);
@@ -47,6 +53,10 @@ export function SteeringBar({ session }: { session: SessionSnapshot }) {
 
   const handleConfirm = async () => {
     if (!preview) return;
+    if (isOffline) {
+      setError("Offline. Reconnect to the relay before signing and sending steering.");
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
@@ -92,9 +102,9 @@ export function SteeringBar({ session }: { session: SessionSnapshot }) {
 
       {!preview ? (
         <Pressable
-          style={[styles.primaryBtn, (!draft.trim() || busy) && styles.disabled]}
+          style={[styles.primaryBtn, (!draft.trim() || busy || isOffline) && styles.disabled]}
           onPress={handlePreview}
-          disabled={!draft.trim() || busy}
+          disabled={!draft.trim() || busy || isOffline}
         >
           <Text style={styles.btnText}>
             {busy ? "Checking route..." : "Step 1: Preview Delivery Route"}
@@ -119,13 +129,23 @@ export function SteeringBar({ session }: { session: SessionSnapshot }) {
             <Pressable style={styles.cancelBtn} onPress={() => setPreview(null)} disabled={busy}>
               <Text style={styles.btnText}>Edit</Text>
             </Pressable>
-            <Pressable style={styles.confirmBtn} onPress={handleConfirm} disabled={busy}>
+            <Pressable
+              style={[styles.confirmBtn, (busy || isOffline) && styles.disabled]}
+              onPress={handleConfirm}
+              disabled={busy || isOffline}
+            >
               <Text style={styles.btnText}>
                 {busy ? "Signing..." : "Step 2: Biometric Sign & Send"}
               </Text>
             </Pressable>
           </View>
         </View>
+      )}
+
+      {isOffline && (
+        <Text style={styles.error}>
+          Offline. Reconnect to the relay before sending steering input.
+        </Text>
       )}
 
       {receipt && (

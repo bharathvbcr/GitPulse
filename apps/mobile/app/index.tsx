@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { useRouter } from "expo-router";
 import { CapabilityBadge } from "@/components/CapabilityBadge";
+import { ConnectionStatusBanner } from "@/components/ConnectionStatusBanner";
 import { ProbeGapCard } from "@/components/ProbeGapCard";
 import { SubagentTree } from "@/components/SubagentTree";
 import {
@@ -68,6 +69,9 @@ export default function UnifiedInboxScreen() {
           </Pressable>
         </View>
       </View>
+
+      {/* Stale-state / offline connection banner */}
+      <ConnectionStatusBanner />
 
       {/* Banners (not_applied late decisions, steering_expired, cursor_gap, revoked) */}
       {state.banners.map((banner) => (
