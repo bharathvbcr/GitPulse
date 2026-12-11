@@ -103,8 +103,6 @@ const AUTO_CLEAN_COOLDOWN_MS: u64 = 30 * 60 * 1_000;
 const MIN_SHARED_CACHE_CLEAN_BYTES: u64 = 512 * 1024 * 1024;
 /// Byte cap on one steward-triggered agent scratch cleanup pass.
 const MAX_STEWARD_AGENT_SCRATCH_BYTES: u64 = 64 * 1024 * 1024 * 1024;
-/// Debounce between early `critical_wake` notifications from `HostLoadPulse`.
-const CRITICAL_WAKE_DEBOUNCE: Duration = Duration::from_secs(15);
 /// Background loop sleep quantum (re-reads `interval_secs` dynamically).
 const LOOP_POLL: Duration = Duration::from_secs(15);
 /// Maximum size accepted when reading `steward/active.json`.
@@ -997,15 +995,15 @@ pub(crate) fn notify_pulse_on(rt: &StewardRuntime, pulse: &HostLoadPulse) {
     }
     let critical = is_critical_pulse(pulse);
     if critical {
-        if !guard.critical_throttle_active {
-            let debounced = guard
-                .last_critical_wake
-                .is_some_and(|at| at.elapsed() < CRITICAL_WAKE_DEBOUNCE);
-            if !debounced {
-                guard.last_critical_wake = Some(Instant::now());
-                guard.wake_requested = Some("critical_wake");
-                rt.wake_cv.notify_one();
-            }
+        // Wake at most once per critical episode. Even when `slow_critical` is
+        // disabled (so `critical_throttle_active` stays false), sustained
+        // critical pulses must not re-wake `worker_loop` repeatedly; scheduled
+        // ticks at `interval_secs` govern ongoing monitoring until a
+        // non-critical sample ends the episode and clears `last_critical_wake`.
+        if !guard.critical_throttle_active && guard.last_critical_wake.is_none() {
+            guard.last_critical_wake = Some(Instant::now());
+            guard.wake_requested = Some("critical_wake");
+            rt.wake_cv.notify_one();
         }
     } else {
         // Always clear `last_critical_wake` once a governable non-critical sample
@@ -1829,11 +1827,13 @@ pub(crate) fn merge_cleanup_candidate_repos(
 
 /// A failed steward model call. `credential_rejected` is Manvi's
 /// `E_PROVIDER_AUTH` code from an Anthropic route, read as data, never from
-/// the message text.
+/// the message text. `budget_exceeded` is Manvi's `E_BUDGET_EXCEEDED` code when
+/// a background cloud caller reaches its rate or daily token budget.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ModelCallError {
     pub message: String,
     pub credential_rejected: bool,
+    pub budget_exceeded: bool,
 }
 
 impl From<String> for ModelCallError {
@@ -1841,6 +1841,7 @@ impl From<String> for ModelCallError {
         Self {
             message,
             credential_rejected: false,
+            budget_exceeded: false,
         }
     }
 }
@@ -1858,12 +1859,13 @@ impl std::fmt::Display for ModelCallError {
 }
 
 /// Reads one failed `work.assist.complete` answer. Only an Anthropic route's
-/// `E_PROVIDER_AUTH` marks the key rejected: a local server's refusal is not
-/// about the Claude key.
+/// `E_PROVIDER_AUTH` marks the key rejected: a local server's refusal or a
+/// background `E_BUDGET_EXCEEDED` limit is not about the Claude key.
 fn model_call_error(provider: &str, failure: ManviError) -> ModelCallError {
     ModelCallError {
         credential_rejected: provider == "anthropic"
             && failure.code == crate::ai::MANVI_PROVIDER_AUTH,
+        budget_exceeded: failure.code == crate::ai::MANVI_BUDGET_EXCEEDED,
         message: format!("{}: {}", failure.code, failure.message),
     }
 }
@@ -1893,6 +1895,13 @@ pub(crate) trait StewardDeps {
         user: &str,
         max_tokens: i64,
     ) -> Result<String, ModelCallError>;
+    /// Prechecks whether `repo_root` has at least one live, non-idle coding
+    /// agent peer so idle hosts do not burn Manvi's server budget before
+    /// discovering there is no recipient to message.
+    fn has_active_peers(&self, repo_root: &str) -> bool {
+        let _ = repo_root;
+        true
+    }
     // One call carries the whole directive envelope the bus and mailbox need.
     #[allow(clippy::too_many_arguments)]
     fn deliver_repo_directive(
@@ -1927,6 +1936,41 @@ struct LiveDeps<'a> {
     watched_roots: Vec<String>,
 }
 
+/// Records cloud or local steward `work.assist.complete` token usage to the
+/// repository's spend ledger as a `session.usage` event.
+pub(crate) fn record_steward_assist_usage(
+    repo_path: &str,
+    provider: &str,
+    model: &str,
+    input_tokens: u64,
+    output_tokens: u64,
+) -> Option<i64> {
+    if input_tokens == 0 && output_tokens == 0 {
+        return None;
+    }
+    let detail = json!({
+        "source": "manvi_steward",
+        "provider": provider,
+        "model": model,
+        "caller_class": crate::ai::ASSIST_CALLER_BACKGROUND,
+        "usage": {
+            "input": input_tokens,
+            "output": output_tokens,
+        }
+    });
+    crate::ledger::record(crate::ledger::Draft {
+        repo_path: repo_path.to_string(),
+        actor_kind: Some(crate::ledger::ActorKind::System),
+        actor_id: Some("manvi-steward".to_string()),
+        session_id: Some("manvi-steward".to_string()),
+        action: "session.usage".to_string(),
+        object: Some(crate::ai::OP_ASSIST_COMPLETE.to_string()),
+        outcome: Some(crate::ledger::Outcome::Ok),
+        detail_json: Some(detail.to_string()),
+        ..Default::default()
+    })
+}
+
 impl LiveDeps<'_> {
     fn call_manvi_assist_checked(
         &self,
@@ -1935,6 +1979,7 @@ impl LiveDeps<'_> {
         user: &str,
         max_tokens: i64,
         reject_truncated: bool,
+        ledger_repo: Option<&str>,
     ) -> Result<String, ModelCallError> {
         match self.workbench.assist_served(selection) {
             Ok(true) => {}
@@ -1946,12 +1991,24 @@ impl LiveDeps<'_> {
             }
         }
         let route = self.workbench.assist_route(selection.clone());
-        let reply = (route.complete)(json!({
+        let mut params = json!({
             "system": system,
             "user": user,
             "max_output_tokens": max_tokens,
-        }))
-        .map_err(|failure| model_call_error(route.provider, failure))?;
+        });
+        if self
+            .workbench
+            .assist_supports_caller_class(selection, crate::ai::ASSIST_CALLER_BACKGROUND)
+        {
+            if let Some(obj) = params.as_object_mut() {
+                obj.insert(
+                    "caller_class".to_string(),
+                    serde_json::Value::String(crate::ai::ASSIST_CALLER_BACKGROUND.to_string()),
+                );
+            }
+        }
+        let reply = (route.complete)(params)
+            .map_err(|failure| model_call_error(route.provider, failure))?;
         if reply["ok"] != true {
             return Err("Manvi returned a non-ok completion response".into());
         }
@@ -1962,6 +2019,15 @@ impl LiveDeps<'_> {
                 route.provider
             )
             .into());
+        }
+        let input_tokens = reply["input_tokens"].as_u64().unwrap_or(0);
+        let output_tokens = reply["output_tokens"].as_u64().unwrap_or(0);
+        let model = reply["model"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&route.model);
+        if let Some(repo) = ledger_repo.or_else(|| self.watched_roots.first().map(String::as_str)) {
+            record_steward_assist_usage(repo, provider, model, input_tokens, output_tokens);
         }
         if reject_truncated && reply["truncated"] == true {
             return Err(
@@ -2070,12 +2136,17 @@ impl StewardDeps for LiveDeps<'_> {
         user: &str,
         max_tokens: i64,
     ) -> Result<String, ModelCallError> {
-        let raw = self.call_manvi_assist_checked(selection, system, user, max_tokens, false)?;
+        let raw =
+            self.call_manvi_assist_checked(selection, system, user, max_tokens, false, None)?;
         let text = sanitize_directive(&raw);
         if text.is_empty() {
             return Err("Manvi returned an empty steward directive".into());
         }
         Ok(text)
+    }
+
+    fn has_active_peers(&self, repo_root: &str) -> bool {
+        list_active_peers(repo_root).is_ok_and(|peers| !peers.is_empty())
     }
 
     fn deliver_repo_directive(
@@ -2140,8 +2211,11 @@ impl StewardDeps for LiveDeps<'_> {
             .then_some(req.manvi.typed.as_ref())
             .flatten();
         if let Some(sel) = cloud_selection {
+            let ledger_repo = req
+                .trusted_anchor_repo
+                .or_else(|| req.trusted_cleanable_repos.first().map(String::as_str));
             let eval = cleanup_evaluator(&req.manvi.model, |system, user, max_tokens| {
-                self.call_manvi_assist_checked(sel, system, user, max_tokens, true)
+                self.call_manvi_assist_checked(sel, system, user, max_tokens, true, ledger_repo)
             });
             run_critical_hygiene_pass_impl(
                 req.trusted_cleanable_repos,
@@ -2174,6 +2248,16 @@ impl StewardDeps for LiveDeps<'_> {
     }
 }
 
+fn list_active_peers(repo_root: &str) -> Result<Vec<agent_bus::ReconciledPeer>, String> {
+    let peers = agent_bus::list_reconciled_peers(repo_root).map_err(|e| e.message().to_string())?;
+    Ok(peers
+        .into_iter()
+        .filter(|peer| {
+            peer.liveness == "live" && !matches!(peer.record.turn_state.as_str(), "idle" | "exited")
+        })
+        .collect())
+}
+
 /// Posts a system-steward directive to `<git-common-dir>/gitpulse/lanes/messages.json`
 /// under [`MessageOrigin::SystemSteward`] and deposits matching
 /// [`EnvelopeProvenance::SystemSteward`] envelopes into active Claude/Antigravity
@@ -2190,13 +2274,7 @@ pub(crate) fn deliver_directive_to_repo(
     binding: &str,
     directive: &str,
 ) -> Result<u32, String> {
-    let peers = agent_bus::list_reconciled_peers(repo_root).map_err(|e| e.message().to_string())?;
-    let active_peers: Vec<_> = peers
-        .into_iter()
-        .filter(|peer| {
-            peer.liveness == "live" && !matches!(peer.record.turn_state.as_str(), "idle" | "exited")
-        })
-        .collect();
+    let active_peers = list_active_peers(repo_root)?;
     if active_peers.is_empty() {
         return Ok(0);
     }
@@ -4638,7 +4716,22 @@ pub(crate) fn evaluate_tick_with(
         .snapshot
         .as_ref()
         .and_then(|s| s.host.free_disk.value());
-    let (directive, model_generated) = if manvi.mode == "local" && severe_memory {
+    let any_active_peers = message_targets
+        .iter()
+        .any(|(_, repo_root)| deps.has_active_peers(repo_root));
+    let (directive, model_generated) = if !any_active_peers {
+        (
+            deterministic_directive(
+                tier,
+                binding,
+                disk_remedy,
+                free_disk,
+                throttled_now,
+                reclaimed_bytes,
+            ),
+            false,
+        )
+    } else if manvi.mode == "local" && severe_memory {
         warnings.push(
             "Skipped calling Manvi's local model server during severe memory pressure so model weights do not consume RAM; sent deterministic directive."
                 .into(),
@@ -4660,7 +4753,8 @@ pub(crate) fn evaluate_tick_with(
             deps.manvi_complete(selection, STEWARD_SYSTEM_PROMPT, &digest, MAX_OUTPUT_TOKENS);
         // Only a cloud call says anything about the Claude key: success clears
         // a rejection, Anthropic's refusal of the key sets it, and any other
-        // failure (or a local model's answer) leaves it as it was.
+        // failure (including E_BUDGET_EXCEEDED or a local model's answer)
+        // leaves it as it was.
         if manvi.mode == "cloud" {
             record_cloud_key_answer(
                 &mut crate::supervisor::lock_or_recover(&rt.inner),
@@ -4671,9 +4765,15 @@ pub(crate) fn evaluate_tick_with(
         match answer {
             Ok(text) => (text, true),
             Err(err) => {
-                warnings.push(format!(
-                    "Manvi completion did not produce a directive ({err}); sent deterministic directive."
-                ));
+                if err.budget_exceeded {
+                    warnings.push(format!(
+                        "Manvi background assist budget reached ({err}); sent deterministic directive."
+                    ));
+                } else {
+                    warnings.push(format!(
+                        "Manvi completion did not produce a directive ({err}); sent deterministic directive."
+                    ));
+                }
                 (
                     deterministic_directive(
                         tier,
@@ -4986,6 +5086,13 @@ mod tests {
         ) -> Result<String, ModelCallError> {
             *self.llm_calls.borrow_mut() += 1;
             self.llm_reply.clone()
+        }
+        fn has_active_peers(&self, repo_root: &str) -> bool {
+            self.active_sessions_by_repo
+                .get(repo_root)
+                .copied()
+                .unwrap_or(2)
+                > 0
         }
         fn deliver_repo_directive(
             &self,
@@ -7954,6 +8061,7 @@ Trailing note {done}."#;
             Err(ModelCallError {
                 message: "E_PROVIDER_AUTH: anthropic: 401".into(),
                 credential_rejected: true,
+                budget_exceeded: false,
             })
         });
         assert_eq!(
@@ -8044,6 +8152,7 @@ Trailing note {done}."#;
         deps.llm_reply = Err(ModelCallError {
             message: "E_PROVIDER_AUTH: assist completion unavailable: anthropic: 401".into(),
             credential_rejected: true,
+            budget_exceeded: false,
         });
         deps.now_ms += 1_000;
         let refused = evaluate_tick_with(&rt, "scheduled", None, &deps);
@@ -8155,5 +8264,207 @@ Trailing note {done}."#;
         );
         assert_eq!(out.reclaimed_bytes, 0);
         assert!(backup.exists());
+    }
+
+    #[test]
+    fn budget_exceeded_falls_back_to_deterministic_directive_without_rejecting_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = StewardRuntime::default();
+        let mut deps = base_deps(tmp.path());
+        deps.load = make_load(
+            SensorState::Fresh,
+            Tier::Elevated,
+            Some(Binding::CpuLoad),
+            true,
+        );
+
+        let budget_err = model_call_error(
+            "anthropic",
+            ManviError {
+                code: crate::ai::MANVI_BUDGET_EXCEEDED.to_string(),
+                message: "background assist rate limit reached (20 calls per 1h0m0s)".to_string(),
+            },
+        );
+        assert!(budget_err.budget_exceeded);
+        assert!(
+            !budget_err.credential_rejected,
+            "E_BUDGET_EXCEEDED must never mark the Anthropic credential rejected"
+        );
+
+        deps.llm_reply = Err(budget_err);
+        let tick = evaluate_tick_with(&rt, "scheduled", None, &deps);
+        assert_eq!(tick.outcome, "acted");
+        assert!(!tick.model_generated);
+        assert!(
+            tick.directive.contains("Host load is elevated"),
+            "expected deterministic directive fallback, got: {}",
+            tick.directive
+        );
+        assert!(
+            tick.warnings
+                .iter()
+                .any(|w| w.contains("budget reached") && w.contains("E_BUDGET_EXCEEDED")),
+            "expected budget warning, got: {:?}",
+            tick.warnings
+        );
+        let status = build_status_with_env(&rt, deps.settings(), &cloud_manvi(), None, None);
+        assert_eq!(
+            status.manvi_state, "ready",
+            "E_BUDGET_EXCEEDED must leave manvi_state ready rather than rejected"
+        );
+        assert_eq!(
+            crate::supervisor::lock_or_recover(&rt.inner).credential_rejected,
+            None
+        );
+    }
+
+    #[test]
+    fn notify_pulse_wakes_only_once_per_critical_episode_even_when_slow_critical_is_off() {
+        let rt = StewardRuntime::default();
+        let severe = make_load(SensorState::Fresh, Tier::Severe, Some(Binding::Swap), false);
+        let clear = make_load(SensorState::Fresh, Tier::Clear, None, true);
+        let severe_pulse = crate::sysload::pulse_of(&severe);
+        let clear_pulse = crate::sysload::pulse_of(&clear);
+
+        // First critical pulse wakes the worker.
+        notify_pulse_on(&rt, &severe_pulse);
+        assert_eq!(
+            crate::supervisor::lock_or_recover(&rt.inner).wake_requested,
+            Some("critical_wake")
+        );
+
+        // Worker consumes the wake with `slow_critical == false` (`critical_throttle_active == false`)
+        // and simulates more than 15s elapsing inside the same critical episode.
+        {
+            let mut g = crate::supervisor::lock_or_recover(&rt.inner);
+            g.wake_requested = None;
+            g.critical_throttle_active = false;
+            g.last_critical_wake = Instant::now().checked_sub(Duration::from_secs(60));
+        }
+
+        // Sustained critical pulse during the same episode must NOT re-wake.
+        notify_pulse_on(&rt, &severe_pulse);
+        assert_eq!(
+            crate::supervisor::lock_or_recover(&rt.inner).wake_requested,
+            None,
+            "sustained critical episode must not re-wake every 15s when slow_critical is off"
+        );
+
+        // Non-critical pulse ends the episode and resets `last_critical_wake`.
+        notify_pulse_on(&rt, &clear_pulse);
+        assert!(crate::supervisor::lock_or_recover(&rt.inner)
+            .last_critical_wake
+            .is_none());
+
+        // A new critical episode wakes immediately.
+        notify_pulse_on(&rt, &severe_pulse);
+        assert_eq!(
+            crate::supervisor::lock_or_recover(&rt.inner).wake_requested,
+            Some("critical_wake")
+        );
+    }
+
+    #[test]
+    fn idle_host_precheck_skips_manvi_call_when_no_active_peers_exist() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = StewardRuntime::default();
+        let mut deps = base_deps(tmp.path());
+        deps.load = make_load(
+            SensorState::Fresh,
+            Tier::Elevated,
+            Some(Binding::CpuLoad),
+            true,
+        );
+        deps.active_sessions_by_repo.insert("/trusted/a".into(), 0);
+
+        let tick = evaluate_tick_with(&rt, "scheduled", None, &deps);
+        assert_eq!(tick.outcome, "acted");
+        assert_eq!(
+            *deps.llm_calls.borrow(),
+            0,
+            "steward must skip calling Manvi when no target repository has active peers"
+        );
+        assert!(!tick.model_generated);
+        assert!(tick.directive.contains("Host load is elevated"));
+    }
+
+    #[test]
+    fn caller_class_is_gated_by_hello_capability_discovery() {
+        let old_manvi = crate::harness::protocol::HelloResult {
+            protocol: 1,
+            ops: vec![crate::ai::OP_ASSIST_COMPLETE.to_string()],
+            assist_caller_classes: None,
+            ..Default::default()
+        };
+        assert!(!old_manvi.supports_assist_caller_class(crate::ai::ASSIST_CALLER_BACKGROUND));
+
+        let mut params_old = json!({
+            "system": "s",
+            "user": "u",
+            "max_output_tokens": 64,
+            "caller_class": crate::ai::ASSIST_CALLER_BACKGROUND,
+        });
+        crate::workbench::gate_assist_caller_class(&mut params_old, Some(&old_manvi));
+        assert!(
+            params_old.get("caller_class").is_none(),
+            "older Manvi without assist_caller_classes must not receive caller_class"
+        );
+
+        let new_manvi = crate::harness::protocol::HelloResult {
+            protocol: 1,
+            ops: vec![crate::ai::OP_ASSIST_COMPLETE.to_string()],
+            assist_caller_classes: Some(vec!["interactive".to_string(), "background".to_string()]),
+            ..Default::default()
+        };
+        assert!(new_manvi.supports_assist_caller_class(crate::ai::ASSIST_CALLER_BACKGROUND));
+
+        let mut params_new = json!({
+            "system": "s",
+            "user": "u",
+            "max_output_tokens": 64,
+            "caller_class": crate::ai::ASSIST_CALLER_BACKGROUND,
+        });
+        crate::workbench::gate_assist_caller_class(&mut params_new, Some(&new_manvi));
+        assert_eq!(
+            params_new.get("caller_class").and_then(|v| v.as_str()),
+            Some(crate::ai::ASSIST_CALLER_BACKGROUND)
+        );
+    }
+
+    #[test]
+    fn record_steward_assist_usage_writes_session_usage_ledger_event() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        let status = std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(repo)
+            .status()
+            .expect("git init");
+        assert!(status.success());
+
+        let repo_str = repo.to_string_lossy().to_string();
+        assert_eq!(
+            record_steward_assist_usage(&repo_str, "anthropic", "claude-sonnet-4-6", 0, 0),
+            None,
+            "zero-token replies should not emit empty usage rows"
+        );
+
+        let row_id =
+            record_steward_assist_usage(&repo_str, "anthropic", "claude-sonnet-4-6", 420, 180);
+        assert!(
+            row_id.is_some(),
+            "expected session.usage row to be recorded"
+        );
+
+        let events = crate::ledger::tail(&repo_str, 0, 10).expect("ledger tail");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].action, "session.usage");
+        assert_eq!(events[0].session_id.as_deref(), Some("manvi-steward"));
+        let detail: serde_json::Value =
+            serde_json::from_str(events[0].detail_json.as_deref().unwrap()).unwrap();
+        assert_eq!(detail["usage"]["input"], 420);
+        assert_eq!(detail["usage"]["output"], 180);
+        assert_eq!(detail["model"], "claude-sonnet-4-6");
+        assert_eq!(detail["caller_class"], crate::ai::ASSIST_CALLER_BACKGROUND);
     }
 }

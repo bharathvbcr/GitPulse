@@ -85,6 +85,12 @@ pub struct HelloResult {
     pub withholds_provider_credentials: Option<bool>,
     #[serde(default)]
     pub withheld_provider_env: Option<Vec<String>>,
+    /// Caller classes `work.assist.complete` accepts in `caller_class`
+    /// (e.g. `["interactive", "background"]`). `None` means this Manvi build
+    /// predates `caller_class` and rejects unknown fields on
+    /// `work.assist.complete`, so callers must omit `caller_class`.
+    #[serde(default)]
+    pub assist_caller_classes: Option<Vec<String>>,
 }
 
 /// One op's lane and the deadline Manvi enforces on it.
@@ -116,6 +122,15 @@ pub enum ManagedAdapter {
 }
 
 impl HelloResult {
+    /// Whether this Manvi binary advertised support for sending `caller_class`
+    /// with the given value on `work.assist.complete`. Older binaries omit
+    /// `assist_caller_classes` and reject unknown members on that op.
+    pub fn supports_assist_caller_class(&self, caller_class: &str) -> bool {
+        self.assist_caller_classes
+            .as_ref()
+            .is_some_and(|classes| classes.iter().any(|c| c == caller_class))
+    }
+
     /// Classifies one provider against this handshake. The only place that
     /// decision is made; callers branch on the verdict rather than re-reading
     /// `managed_providers` and inventing a fourth opinion about it.

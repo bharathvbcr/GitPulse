@@ -110,6 +110,14 @@ pub const OLD_MANVI_MESSAGE: &str = "This Manvi does not offer work.assist.compl
 /// from the message.
 pub const MANVI_PROVIDER_AUTH: &str = "E_PROVIDER_AUTH";
 
+/// Manvi's `work.assist.complete` code when a background cloud caller has
+/// reached its sliding-window call limit or daily token budget.
+pub const MANVI_BUDGET_EXCEEDED: &str = "E_BUDGET_EXCEEDED";
+
+/// Caller class sent on background automation calls (such as the host-load
+/// steward) when Manvi advertises `caller_class` support in `hello`.
+pub const ASSIST_CALLER_BACKGROUND: &str = "background";
+
 /// What the user reads when the provider refused the key Manvi sent.
 pub const REJECTED_KEY_MESSAGE: &str = "Anthropic rejected the API key Manvi used: it is wrong, revoked or disabled. Replace the Claude key in Waylode settings, or fix the account in ~/.anthropic-accounts when you use one.";
 
@@ -130,6 +138,8 @@ impl ManviError {
             "Manvi is busy with two other AI requests; try again.".to_string()
         } else if self.code == MANVI_PROVIDER_AUTH {
             REJECTED_KEY_MESSAGE.to_string()
+        } else if self.code == MANVI_BUDGET_EXCEEDED {
+            format!("Manvi background assist budget reached: {}", self.message)
         } else {
             format!("Manvi: {}", self.message)
         }
