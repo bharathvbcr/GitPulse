@@ -4240,12 +4240,13 @@ impl Takeover {
     fn hand_to(
         self,
         output: OutputSink,
-        rows: u16,
-        cols: u16,
+        target_size: Option<(u16, u16)>,
         mode: TakeoverMode,
         stall: Duration,
-    ) -> Result<TerminalSpawned, String> {
-        if mode == TakeoverMode::Forced {
+    ) -> Result<(TerminalSpawned, u16, u16), String> {
+        if mode == TakeoverMode::Forced
+            || (mode == TakeoverMode::Reattach && !self.flow.is_detached())
+        {
             take_from(&self.flow, &self.ring);
         } else if !self.flow.is_detached() {
             // Refused before the ring's lock, which a reader waiting on the
@@ -4285,9 +4286,22 @@ impl Takeover {
             // answer at the program (see `cursor_query`).
             let replayed = cursor_query::without_queries(&replay.bytes);
             let stream_bytes: std::borrow::Cow<'_, [u8]> = if mode == TakeoverMode::Reattach {
-                let mut prefixed = Vec::with_capacity(VT_RIS.len() + replayed.len());
+                // Keep VT_RIS + replay within the fresh OUTPUT_WINDOW credit
+                // budget so a full 512 KiB ring never stalls/sheds its tail.
+                let max_replay = flow::OUTPUT_WINDOW.saturating_sub(VT_RIS.len());
+                let tail = if replayed.len() > max_replay {
+                    let mut start = replayed.len() - max_replay;
+                    while start < replayed.len() && (replayed[start] & 0b1100_0000) == 0b1000_0000 {
+                        start += 1;
+                    }
+                    replay_is_whole = false;
+                    &replayed[start..]
+                } else {
+                    &replayed[..]
+                };
+                let mut prefixed = Vec::with_capacity(VT_RIS.len() + tail.len());
                 prefixed.extend_from_slice(VT_RIS);
-                prefixed.extend_from_slice(&replayed);
+                prefixed.extend_from_slice(tail);
                 std::borrow::Cow::Owned(prefixed)
             } else {
                 replayed
@@ -4310,18 +4324,28 @@ impl Takeover {
                 }
             }
         }
-        let changed_size = repaint(
-            &self.master,
-            &program_label(&self.spawned.shell),
-            rows,
-            cols,
-            Nudge::Attach { replay_is_whole },
-        );
+        let (rows, cols, changed_size) = match target_size {
+            Some((rows, cols)) => {
+                let changed = repaint(
+                    &self.master,
+                    &program_label(&self.spawned.shell),
+                    rows,
+                    cols,
+                    Nudge::Attach { replay_is_whole },
+                );
+                (rows, cols, changed)
+            }
+            None => repaint_at_current_size(
+                &self.master,
+                &program_label(&self.spawned.shell),
+                Nudge::Attach { replay_is_whole },
+            )?,
+        };
         // What the ring holds was drawn at the size the PTY had until now.
         if changed_size {
             self.size_mark.note_resize();
         }
-        Ok(self.spawned)
+        Ok((self.spawned, rows, cols))
     }
 }
 
@@ -4415,13 +4439,14 @@ pub(in crate::terminal) fn engine_attach_session(
         .filter(|s| !s.dead.load(Ordering::Acquire))
         .map(|s| (Takeover::of(s), s.rows.clone(), s.cols.clone()))
         .ok_or_else(|| format!("Terminal session '{session_id}' has ended"))?;
-    let out = takeover.hand_to(
-        output,
-        rows,
-        cols,
-        TakeoverMode::Fresh,
-        engine.output_stall(),
-    );
+    let out = takeover
+        .hand_to(
+            output,
+            Some((rows, cols)),
+            TakeoverMode::Fresh,
+            engine.output_stall(),
+        )
+        .map(|(spawned, _, _)| spawned);
     if out.is_ok() {
         let size = bounded_pty_size(rows, cols);
         entry_rows.store(size.rows, Ordering::Release);
@@ -4431,9 +4456,10 @@ pub(in crate::terminal) fn engine_attach_session(
     out
 }
 
-/// Atomically reads `session_id`'s current PTY size and reattaches an existing
-/// view in `TakeoverMode::Reattach`, emitting `screen_reset` strictly ahead of
-/// RIS + replay bytes.
+/// Atomically reattaches an existing view in `TakeoverMode::Reattach`, emitting
+/// `screen_reset` strictly ahead of RIS + replay bytes, and reading + repainting
+/// the PTY's current size under a single `master` lock acquisition so concurrent
+/// resizes cannot be reverted.
 pub(in crate::terminal) fn engine_reattach_session(
     engine: &Engine,
     session_id: &str,
@@ -4445,29 +4471,13 @@ pub(in crate::terminal) fn engine_reattach_session(
         .filter(|s| !s.dead.load(Ordering::Acquire))
         .map(|s| (Takeover::of(s), s.rows.clone(), s.cols.clone()))
         .ok_or_else(|| format!("Terminal session '{session_id}' has ended"))?;
-    // Read the PTY's current size before acquiring the ring lock inside
-    // `hand_to` so locks are never nested.
-    let size = {
-        let held = lock_within(&takeover.master, MASTER_LOCK_BUDGET)?;
-        held.as_ref()
-            .ok_or_else(|| MASTER_CLOSED.to_string())?
-            .get_size()
-    }
-    .map_err(|e| format!("Failed to read the terminal size: {e}"))?;
-    let spawned = takeover.hand_to(
-        output,
-        size.rows,
-        size.cols,
-        TakeoverMode::Reattach,
-        engine.output_stall(),
-    )?;
-    let bounded = bounded_pty_size(size.rows, size.cols);
+    let (spawned, rows, cols) =
+        takeover.hand_to(output, None, TakeoverMode::Reattach, engine.output_stall())?;
+    let bounded = bounded_pty_size(rows, cols);
     entry_rows.store(bounded.rows, Ordering::Release);
     entry_cols.store(bounded.cols, Ordering::Release);
-    engine
-        .orchestration
-        .resize(session_id, size.rows, size.cols);
-    Ok((spawned, size.rows, size.cols))
+    engine.orchestration.resize(session_id, rows, cols);
+    Ok((spawned, rows, cols))
 }
 
 /// The live tracked task session of `run_id`, which repairs a lost launch
@@ -4511,7 +4521,13 @@ pub(in crate::terminal) fn engine_attach_tracked_session(
     // never be shown or repaid. A fresh window, the ring and a repaint are what
     // a view that starts here needs.
     takeover
-        .hand_to(output, rows, cols, TakeoverMode::Forced, engine.output_stall())
+        .hand_to(
+            output,
+            Some((rows, cols)),
+            TakeoverMode::Forced,
+            engine.output_stall(),
+        )
+        .map(|(spawned, _, _)| spawned)
         .inspect_err(|error| log::warn!(target: "terminal", "a task terminal could not be taken over: {error}"))
         .ok()
 }
@@ -4620,6 +4636,58 @@ fn repaint(master: &SharedMaster, program: &str, rows: u16, cols: u16, why: Nudg
         }
     }
     current != Some((target.rows, target.cols))
+}
+
+/// Reads the PTY's current size and repaints it under a single `master` lock
+/// acquisition so a concurrent `resize_session` cannot be reverted between the
+/// size read and the nudge.
+fn repaint_at_current_size(
+    master: &SharedMaster,
+    program: &str,
+    why: Nudge,
+) -> Result<(u16, u16, bool), String> {
+    let held = lock_within(master, MASTER_LOCK_BUDGET)?;
+    let master = held.as_ref().ok_or_else(|| MASTER_CLOSED.to_string())?;
+    let current = master
+        .get_size()
+        .map_err(|e| format!("Failed to read the terminal size: {e}"))?;
+    let target = bounded_pty_size(current.rows, current.cols);
+    let nudge = bounded_pty_size(
+        current.rows,
+        if target.cols > 1 { target.cols - 1 } else { 2 },
+    );
+    let observed = Some((current.rows, current.cols));
+    if why.is_redundant(observed, target) {
+        log::info!(
+            target: "terminal",
+            "{program} terminal: resize nudge skipped ({}): the replay is the whole output and the size is unchanged ({}x{})",
+            why.cause(),
+            target.cols,
+            target.rows
+        );
+        return Ok((current.rows, current.cols, false));
+    }
+    log::info!(
+        target: "terminal",
+        "{program} terminal: resize nudge ({}) {}x{} -> {}x{} -> {}x{}",
+        why.cause(),
+        current.cols,
+        current.rows,
+        nudge.cols,
+        nudge.rows,
+        target.cols,
+        target.rows
+    );
+    for size in [nudge, target] {
+        if let Err(error) = master.resize(size) {
+            log::warn!(target: "terminal", "could not resize a reattached terminal: {error}");
+        }
+    }
+    Ok((
+        current.rows,
+        current.cols,
+        observed != Some((target.rows, target.cols)),
+    ))
 }
 
 /// Starts a task attempt's agent in its recorded working directory: the

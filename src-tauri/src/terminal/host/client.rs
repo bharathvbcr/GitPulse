@@ -521,15 +521,19 @@ impl Drop for Retrying<'_> {
     }
 }
 
-/// Removes `session` from `reattaching` when the retry thread exits, even by a panic.
+/// Removes `session` from `reattaching` when the retry thread exits, even by a
+/// panic, unless it was already removed atomically via `finish_or_reschedule`.
 struct Reattaching<'a> {
-    set: &'a Mutex<HashSet<String>>,
+    map: &'a Mutex<HashMap<String, bool>>,
     session: String,
+    disarmed: bool,
 }
 
 impl Drop for Reattaching<'_> {
     fn drop(&mut self) {
-        lock(self.set).remove(&self.session);
+        if !self.disarmed {
+            lock(self.map).remove(&self.session);
+        }
     }
 }
 
@@ -542,7 +546,9 @@ struct Inner {
     /// A retry of a failed adoption is waiting or running.
     retrying: AtomicBool,
     /// Sessions currently running a supervised `Request::Reattach` retry loop.
-    reattaching: Mutex<HashSet<String>>,
+    /// The boolean records whether a newer reconnect requested another retry
+    /// cycle while the loop was already active.
+    reattaching: Mutex<HashMap<String, bool>>,
     conn: Mutex<Option<Arc<Connection>>>,
     connecting: Mutex<()>,
     proxies: Mutex<HashMap<String, Proxy>>,
@@ -2017,12 +2023,32 @@ impl Inner {
                 CALL_DEADLINE,
             )
             .and_then(|v| serde_json::from_value(v).map_err(|e| e.to_string()))?;
-        {
+        let (committed, detached_while_in_flight) = {
             let mut proxies = lock(&self.proxies);
-            if let Some(proxy) = proxies.get_mut(session) {
-                proxy.viewed = true;
-                proxy.needs_reattach = false;
+            match proxies.get_mut(session) {
+                Some(proxy) if proxy.needs_reattach && !proxy.viewed => {
+                    proxy.viewed = true;
+                    proxy.needs_reattach = false;
+                    (true, false)
+                }
+                Some(proxy) if !proxy.viewed && !proxy.needs_reattach => (false, true),
+                _ => (false, false),
             }
+        };
+        if !committed {
+            // The view was detached or manually replaced while
+            // `Request::Reattach` was in flight. If it was detached, tell the
+            // host to detach as well so reopening the view later succeeds.
+            if detached_while_in_flight {
+                let _ = conn.call(
+                    Request::Detach {
+                        session: session.to_owned(),
+                    },
+                    &[],
+                    CALL_DEADLINE,
+                );
+            }
+            return Ok(());
         }
         self.orchestration.resize(session, reply.rows, reply.cols);
         if let Some(events) = self.events() {
@@ -2031,8 +2057,24 @@ impl Inner {
         Ok(())
     }
 
+    /// Atomically checks whether a newer reconnect requested another retry
+    /// cycle for `session`. Returns `true` (clearing the flag) if the loop
+    /// should run another cycle; otherwise removes `session` from `reattaching`
+    /// and returns `false`.
+    fn finish_or_reschedule(&self, session: &str) -> bool {
+        let mut active = lock(&self.reattaching);
+        if active.get(session).copied().unwrap_or(false) {
+            active.insert(session.to_owned(), false);
+            return true;
+        }
+        active.remove(session);
+        false
+    }
+
     /// Retries a failed `Request::Reattach` with bounded backoff on a
-    /// supervised thread. At most one retry loop runs per session at a time.
+    /// supervised thread. At most one retry loop runs per session at a time;
+    /// if a newer reconnect fails while a loop is already active, it marks a
+    /// reschedule flag so the active loop runs a fresh cycle before exiting.
     /// If retries exhaust while the view still needs reattach, emits an
     /// actionable failure notice.
     fn schedule_reattach_retry(self: &Arc<Self>, session: &str, initial_error: String) {
@@ -2041,9 +2083,11 @@ impl Inner {
         }
         {
             let mut active = lock(&self.reattaching);
-            if !active.insert(session.to_owned()) {
+            if let Some(reschedule) = active.get_mut(session) {
+                *reschedule = true;
                 return;
             }
+            active.insert(session.to_owned(), false);
         }
         let inner = self.clone();
         let session_id = session.to_owned();
@@ -2051,52 +2095,70 @@ impl Inner {
             "terminal-host-reattach-retry",
             "terminal host reattach retry",
             move || {
-                let _guard = Reattaching {
-                    set: &inner.reattaching,
+                let mut guard = Reattaching {
+                    map: &inner.reattaching,
                     session: session_id.clone(),
+                    disarmed: false,
                 };
                 let mut last_error = initial_error;
-                for delay in REATTACH_RETRY_DELAYS {
-                    if !inner.sleep_unless_leaving(delay) {
-                        return;
-                    }
-                    let still_needed = {
-                        let proxies = lock(&inner.proxies);
-                        proxies
-                            .get(&session_id)
-                            .is_some_and(|p| p.needs_reattach && !p.viewed)
-                    };
-                    if !still_needed {
-                        return;
-                    }
-                    let Some(conn) = inner.current() else {
-                        last_error = LOST.to_owned();
-                        continue;
-                    };
-                    match inner.reattach_once(&conn, &session_id) {
-                        Ok(()) => return,
-                        Err(error) => {
-                            log::warn!(
-                                target: "terminal",
-                                "reattach retry for {session_id} failed: {error}"
-                            );
-                            last_error = error;
+                'retry: loop {
+                    for delay in REATTACH_RETRY_DELAYS {
+                        if !inner.sleep_unless_leaving(delay) {
+                            return;
+                        }
+                        let still_needed = {
+                            let proxies = lock(&inner.proxies);
+                            proxies
+                                .get(&session_id)
+                                .is_some_and(|p| p.needs_reattach && !p.viewed)
+                        };
+                        if !still_needed {
+                            if inner.finish_or_reschedule(&session_id) {
+                                continue 'retry;
+                            }
+                            guard.disarmed = true;
+                            return;
+                        }
+                        let Some(conn) = inner.current() else {
+                            last_error = LOST.to_owned();
+                            continue;
+                        };
+                        match inner.reattach_once(&conn, &session_id) {
+                            Ok(()) => {
+                                if inner.finish_or_reschedule(&session_id) {
+                                    continue 'retry;
+                                }
+                                guard.disarmed = true;
+                                return;
+                            }
+                            Err(error) => {
+                                log::warn!(
+                                    target: "terminal",
+                                    "reattach retry for {session_id} failed: {error}"
+                                );
+                                last_error = error;
+                            }
                         }
                     }
+                    if inner.finish_or_reschedule(&session_id) {
+                        continue 'retry;
+                    }
+                    guard.disarmed = true;
+                    break;
                 }
                 if !inner.leaving.load(Ordering::Acquire) {
-                    let still_needed = {
-                        let proxies = lock(&inner.proxies);
-                        proxies
-                            .get(&session_id)
-                            .is_some_and(|p| p.needs_reattach && !p.viewed)
-                    };
-                    if still_needed {
-                        log::error!(
-                            target: "terminal",
-                            "reattach retries exhausted for {session_id}: {last_error}"
-                        );
-                        if let Some(events) = inner.events() {
+                    if let Some(events) = inner.events() {
+                        let still_needed = {
+                            let proxies = lock(&inner.proxies);
+                            proxies
+                                .get(&session_id)
+                                .is_some_and(|p| p.needs_reattach && !p.viewed)
+                        };
+                        if still_needed {
+                            log::error!(
+                                target: "terminal",
+                                "reattach retries exhausted for {session_id}: {last_error}"
+                            );
                             events.loss(TerminalLossPayload::notice(
                                 &session_id,
                                 REATTACH_FAILED_NOTICE,

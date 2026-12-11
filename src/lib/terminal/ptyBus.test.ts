@@ -729,6 +729,19 @@ describe("ptyBus skipped-output notices", () => {
     expect(a.onError).toHaveBeenCalledWith("Invalid terminal loss event");
     release();
   });
+
+  it("dispatches screen_reset markers with empty message to onReset without erroring", async () => {
+    const transport = fakeTransport();
+    const bus = testBus(transport.listen);
+    const a = { onOutput: vi.fn(), onExit: vi.fn(), onError: vi.fn(), onNotice: vi.fn(), onReset: vi.fn() };
+    const release = bus.subscribe("a", a);
+    await settle();
+    transport.emit("terminal-loss", { id: "a", message: "", kind: "screen_reset" });
+    expect(a.onReset).toHaveBeenCalledTimes(1);
+    expect(a.onNotice).not.toHaveBeenCalled();
+    expect(a.onError).not.toHaveBeenCalled();
+    release();
+  });
 });
 
 describe("ptyBus output channel", () => {
