@@ -1703,6 +1703,22 @@ pub fn preview(repo_path: &str, file_path: &str, content: &str) -> PreviewFileRe
 
 /// Preview many changed files. `cancel` is polled between files.
 ///
+/// Run an in-process range-based breaking-change check over a committed or PR
+/// diff (`since..until`, defaulting `until` to `"HEAD"`).
+///
+/// Unlike [`preview_many`], which is bounded by [`MAX_PREVIEW_FILES`] (16) for
+/// unsaved interactive editor buffers, this delegates directly to
+/// [`crate::codeintel::diff_check_range`] over one `devmap-store` session with
+/// no 16-file cap and honors cooperative cancellation.
+pub fn diff_check_pr_range(
+    repo_path: &str,
+    since: &str,
+    until: Option<&str>,
+    cancel: Option<&devmap_query::Cancel>,
+) -> crate::codeintel::CodeintelDiffCheckReport {
+    crate::codeintel::diff_check_range(repo_path, since, until, cancel)
+}
+
 /// Non-source paths (fixtures, JSON/prose/data, ignored trees) are filtered
 /// *before* the fan-out cap so a staged fixture storm cannot consume the
 /// [`MAX_PREVIEW_FILES`] budget and starve real source. Walks at most

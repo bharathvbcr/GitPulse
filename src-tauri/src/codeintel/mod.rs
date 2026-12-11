@@ -22,6 +22,12 @@ pub use blast::{
     CodeintelBlastModule, CodeintelBlastOwner, CodeintelBlastPayload, CodeintelBlastScope,
     CodeintelBlastSeed, CodeintelBlastTest, CodeintelBlastUnattributed, MAX_BLAST_DEPTH,
 };
+pub mod diff_check;
+pub use diff_check::{
+    diff_check_range, has_committed_devmap_store, is_diff_check_eligible, CodeintelDiffCheckCaller,
+    CodeintelDiffCheckDegraded, CodeintelDiffCheckFinding, CodeintelDiffCheckFindingKind,
+    CodeintelDiffCheckReport, DEFAULT_MIN_CONFIDENCE,
+};
 pub mod suspects;
 pub use suspects::{
     suspects, CodeintelSuspect, CodeintelSuspectScope, CodeintelSuspectsPayload,

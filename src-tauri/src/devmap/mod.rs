@@ -17,9 +17,9 @@ pub mod serve;
 pub mod viz;
 
 pub use cli::{
-    build, doctor, is_build_in_flight, preview, preview_many, preview_path_eligible, refresh,
-    resolve_binary, status as cli_status, BuildOutcome, CliStatus, DevmapLookup, DoctorReport,
-    PreviewFileResult, PreviewOutcome, PREVIEW_DEBOUNCE,
+    build, diff_check_pr_range, doctor, is_build_in_flight, preview, preview_many,
+    preview_path_eligible, refresh, resolve_binary, status as cli_status, BuildOutcome, CliStatus,
+    DevmapLookup, DoctorReport, PreviewFileResult, PreviewOutcome, PREVIEW_DEBOUNCE,
 };
 #[cfg(feature = "gui")]
 pub use diagnostics::set_app_handle as set_build_progress_handle;

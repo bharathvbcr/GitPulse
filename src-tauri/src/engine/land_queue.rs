@@ -34,8 +34,8 @@ use crate::engine::git_cli::{
 use crate::engine::git_writer::{is_full_oid, repo_mutation_lock, GitWriter};
 use crate::engine::merge_tree::{
     active_commit_hooks, already_covered, checkout_holders_for_target, land_verified,
-    verify_in_scratch_with_free_space, CandidateVerifier, HeldReason, IntegrateFailure,
-    ScratchReport,
+    run_devmap_breaking_verifier, verify_in_scratch_with_free_space, CandidateVerifier, HeldReason,
+    IntegrateFailure, ScratchReport,
 };
 use crate::engine::object_quarantine::{
     parse_merge_tree_output, refuse_partial_clone, MergeOutcome, ObjectQuarantine, QuarantineError,
@@ -115,6 +115,15 @@ pub struct LandRequest {
     /// `refs/gitpulse/green/<target_branch>`; the result's `green_ref_note`
     /// names any cold-scratch fallback.
     pub verify_in_scratch: bool,
+    /// When `true`, require the in-process DevMap breaking-change check to pass
+    /// during scratch verification even if no DevMap store is present (fails
+    /// closed). When `false`, the breaking-change check still runs automatically
+    /// during `verify_in_scratch` whenever a committed DevMap store exists.
+    pub require_breaking_check: bool,
+    /// Explicit human approval for breaking changes in this landing request.
+    /// When `false`, candidates with unapproved breaking changes are rejected
+    /// before `refs/heads/<target>` advances.
+    pub breaking_change_approved: bool,
     /// Optional cooperative cancellation token checked while queued/waiting.
     pub cancel: Option<Arc<AtomicBool>>,
 }
@@ -137,6 +146,8 @@ impl LandRequest {
             hot_files: Vec::new(),
             branch_wide_ticket: false,
             verify_in_scratch: false,
+            require_breaking_check: false,
+            breaking_change_approved: false,
             cancel: None,
         }
     }
@@ -777,10 +788,29 @@ impl LandQueueRegistry {
                 .members
                 .iter()
                 .any(|&idx| batch[idx].req.verify_in_scratch);
-            if any_verify {
+            let any_require_breaking = attempt
+                .members
+                .iter()
+                .any(|&idx| batch[idx].req.require_breaking_check);
+            let all_breaking_approved = attempt
+                .members
+                .iter()
+                .all(|&idx| batch[idx].req.breaking_change_approved);
+            if any_verify || any_require_breaking {
                 let mut gate = |args: &[&str]| harness_policy_gate(&repo, args);
-                let mut verifier =
-                    |scratch: &Path, candidate: &str| self.verify_candidate(scratch, candidate);
+                let mut verifier = |scratch: &Path, candidate: &str| {
+                    if any_verify {
+                        self.verify_candidate(scratch, candidate)?;
+                    }
+                    run_devmap_breaking_verifier(
+                        &repo,
+                        &tip,
+                        candidate,
+                        all_breaking_approved,
+                        any_require_breaking,
+                        None,
+                    )
+                };
                 match verify_candidate_in_scratch(&repo, &attempt.cur_tip, &mut verifier, &mut gate)
                 {
                     Ok(report) => {
@@ -1038,10 +1068,21 @@ impl LandQueueRegistry {
 
             let mut verified_tip = None;
             let mut scratch_note = None;
-            if req.verify_in_scratch {
+            if req.verify_in_scratch || req.require_breaking_check {
                 let mut gate = |args: &[&str]| harness_policy_gate(&req.repo, args);
-                let mut verifier =
-                    |scratch: &Path, candidate: &str| self.verify_candidate(scratch, candidate);
+                let mut verifier = |scratch: &Path, candidate: &str| {
+                    if req.verify_in_scratch {
+                        self.verify_candidate(scratch, candidate)?;
+                    }
+                    run_devmap_breaking_verifier(
+                        &req.repo,
+                        &tip,
+                        candidate,
+                        req.breaking_change_approved,
+                        req.require_breaking_check,
+                        None,
+                    )
+                };
                 let report = verify_candidate_in_scratch(
                     &req.repo,
                     &attempt.cur_tip,
@@ -4517,5 +4558,78 @@ mod tests {
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let err = open_tickets_db(&link).expect_err("symlinked db must be refused");
         assert!(err.to_string().contains("symlink"), "{err:?}");
+    }
+
+    #[test]
+    fn verify_in_scratch_rejects_unapproved_breaking_changes_and_permits_when_approved() {
+        let dir = init_repo();
+        let repo = dir.path();
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let api_src = "pub fn stable_api(x: i32) -> i32 { x + 1 }\n";
+        let caller_src = "pub fn use_api() -> i32 { stable_api(1) }\n";
+        std::fs::write(repo.join("src/api.rs"), api_src).unwrap();
+        std::fs::write(repo.join("src/caller.rs"), caller_src).unwrap();
+        git(repo, &["add", "src/api.rs", "src/caller.rs"]);
+        git(repo, &["commit", "-q", "-m", "add api and caller"]);
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+
+        // Seed a committed DevMap store at `base`.
+        drop(crate::codeintel::diff_check::seed_test_devmap_store(
+            repo,
+            &base,
+            &[
+                ("src/api.rs", "stable_api", "src/api.rs::stable_api"),
+                ("src/caller.rs", "use_api", "src/caller.rs::use_api"),
+            ],
+            &[(
+                "src/caller.rs",
+                "src/caller.rs::use_api",
+                "src/api.rs",
+                "src/api.rs::stable_api",
+                0.95,
+            )],
+        ));
+
+        // Create a candidate branch that removes `stable_api`.
+        let oid = make_branch_commit(
+            repo,
+            "breaking-lane",
+            "src/api.rs",
+            "pub fn renamed_api(x: i32) -> i32 { x + 1 }\n",
+            &base,
+        );
+
+        let passing_ci: ScratchVerifier = Arc::new(|_scratch, _candidate| Ok(()));
+        let registry = Arc::new(LandQueueRegistry::with_verifier(
+            LandQueueConfig::default(),
+            passing_ci,
+        ));
+
+        // 1. Unapproved breaking change must be rejected before refs/heads/main moves.
+        let mut req = LandRequest::new(repo, "breaking-lane", "main", &oid);
+        req.verify_in_scratch = true;
+        req.breaking_change_approved = false;
+        let err = registry
+            .submit(req)
+            .expect_err("unapproved breaking change must be rejected");
+        assert!(
+            matches!(err, LandError::Failed { ref message } if message.contains("breaking change")),
+            "expected breaking-change rejection, got {err:?}"
+        );
+        assert_eq!(
+            git(repo, &["rev-parse", "refs/heads/main"]),
+            base,
+            "refs/heads/main must not advance when breaking changes are rejected"
+        );
+
+        // 2. Explicit breaking_change_approved = true permits landing and advances main.
+        let mut approved_req = LandRequest::new(repo, "breaking-lane", "main", &oid);
+        approved_req.verify_in_scratch = true;
+        approved_req.breaking_change_approved = true;
+        let ok = registry
+            .submit(approved_req)
+            .expect("approved breaking change should land");
+        assert_eq!(git(repo, &["rev-parse", "refs/heads/main"]), ok.landed_oid);
+        assert_ne!(ok.landed_oid, base);
     }
 }
