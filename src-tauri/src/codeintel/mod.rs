@@ -6,9 +6,12 @@
 
 use crate::engine::git_cli::validate_repo_git_safe;
 use crate::ipc_error::CommandError;
+use devmap_query::devmap_analyze::{
+    CloneGroup, CloneMember, DeadClusterReport, ExcludedPopulation,
+};
 use devmap_query::{
-    Cancel, NameQueryFilter, Request, ResolutionAvailability, Response, Rung, RungHistogram,
-    ScopeReport, SourceFreshness, StoreQueryEngine,
+    clone_path_scope, parse_clone_kind, Cancel, NameQueryFilter, Request, ResolutionAvailability,
+    Response, Rung, RungHistogram, ScopeReport, SourceFreshness, StoreQueryEngine,
 };
 use devmap_resolve::model::ResolvedEdge;
 use devmap_store::{Store, CURRENT_SCHEMA_VERSION};
@@ -169,6 +172,10 @@ impl From<RungHistogram> for CodeintelRungHistogram {
     }
 }
 
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodeintelResponse<T> {
     /// Whole-tree freshness for the generation behind this answer. Always an
@@ -196,6 +203,18 @@ pub struct CodeintelResponse<T> {
     /// the scoped and whole corpus sizes. Absent when nothing was narrowed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<ScopeReport>,
+    /// Strongly connected dead-symbol clusters nothing outside reaches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dead_clusters: Option<Vec<DeadClusterReport>>,
+    /// Clusters found but not listed because of the producer's cluster cap.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub dead_clusters_truncated: usize,
+    /// Why `dead_clusters` is absent when the pass ran and refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dead_clusters_incomplete: Option<String>,
+    /// Uncalled symbols spared by visibility or recorded exemptions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excluded: Option<ExcludedPopulation>,
 }
 
 impl<T> CodeintelResponse<T> {
@@ -218,6 +237,10 @@ impl<T> CodeintelResponse<T> {
             overlay_note: None,
             rungs: None,
             scope: None,
+            dead_clusters: None,
+            dead_clusters_truncated: 0,
+            dead_clusters_incomplete: None,
+            excluded: None,
         }
     }
 
@@ -234,6 +257,10 @@ impl<T> CodeintelResponse<T> {
             overlay_note: None,
             rungs: None,
             scope: None,
+            dead_clusters: None,
+            dead_clusters_truncated: 0,
+            dead_clusters_incomplete: None,
+            excluded: None,
         }
     }
 }
@@ -545,6 +572,10 @@ fn from_engine<S, T>(response: Response<S>, map: impl Fn(S) -> T) -> CodeintelRe
         rungs,
         source_freshness,
         scope,
+        dead_clusters,
+        dead_clusters_truncated,
+        dead_clusters_incomplete,
+        excluded,
         ..
     } = response;
     let mut out = match resolution {
@@ -562,6 +593,10 @@ fn from_engine<S, T>(response: Response<S>, map: impl Fn(S) -> T) -> CodeintelRe
     out.rungs = rungs.map(CodeintelRungHistogram::from);
     out.source_freshness = source_freshness;
     out.scope = scope;
+    out.dead_clusters = dead_clusters;
+    out.dead_clusters_truncated = dead_clusters_truncated;
+    out.dead_clusters_incomplete = dead_clusters_incomplete;
+    out.excluded = excluded;
     out
 }
 
@@ -3310,11 +3345,8 @@ pub fn explore_with(
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CodeintelCloneGroup {
-    pub size: usize,
-    pub members: Vec<String>,
-}
+pub type CodeintelCloneMember = CloneMember;
+pub type CodeintelCloneGroup = CloneGroup;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodeintelClones {
@@ -3325,32 +3357,57 @@ pub struct CodeintelClones {
     pub unsigned_symbols: usize,
 }
 
-/// Duplicate-code groups with coverage honesty.
-pub fn clones(repo_path: &str, token_budget: Option<u32>) -> CodeintelClones {
-    let (store, stacked) = match open_repo_map_with_stacked(repo_path) {
-        Ok(s) => s,
-        Err(e) => {
-            return CodeintelClones {
-                available: false,
-                reason: Some(e.message().to_string()),
-                groups: CodeintelResponse::unavailable(e.into_message()),
-                signed_symbols: 0,
-                unsigned_symbols: 0,
+impl CodeintelClones {
+    fn unavailable(reason: impl Into<String>) -> Self {
+        let reason = reason.into();
+        Self {
+            available: false,
+            reason: Some(reason.clone()),
+            groups: CodeintelResponse::unavailable(reason),
+            signed_symbols: 0,
+            unsigned_symbols: 0,
+        }
+    }
+}
+
+/// Duplicate-code groups with coverage honesty and optional kind/size/path filters.
+pub fn clones(
+    repo_path: &str,
+    token_budget: Option<u32>,
+    kind: Option<&str>,
+    min_nodes: Option<u32>,
+    path: Option<&str>,
+) -> CodeintelClones {
+    let wanted = match kind {
+        None => None,
+        Some(raw) => match parse_clone_kind(raw) {
+            Some(parsed) => Some(parsed),
+            None => {
+                return CodeintelClones::unavailable(format!(
+                    "clone kind must be 'exact' or 'structural', got '{raw}'"
+                ));
+            }
+        },
+    };
+    if let Some(0) = min_nodes {
+        return CodeintelClones::unavailable("min_nodes must be at least 1");
+    }
+    if let Some(raw_path) = path {
+        if !Path::new(raw_path).is_absolute() {
+            if let Err(message) = clone_path_scope(raw_path, None) {
+                return CodeintelClones::unavailable(message);
             }
         }
+    }
+    let (store, stacked) = match open_repo_map_with_stacked(repo_path) {
+        Ok(s) => s,
+        Err(e) => return CodeintelClones::unavailable(e.into_message()),
     };
     let engine = StoreQueryEngine::new(&store).with_stacked(stacked.as_ref());
     let budget = token_budget.unwrap_or(DEFAULT_CODEINTEL_BUDGET);
-    match engine.clones(budget, None, 0, None) {
+    match engine.clones(budget, wanted, min_nodes.unwrap_or(0), path) {
         Ok(report) => {
-            let groups = from_engine(report.groups, |g| CodeintelCloneGroup {
-                size: g.members.len(),
-                members: g
-                    .members
-                    .into_iter()
-                    .map(|m| format!("{}::{}", m.file_path, m.symbol_name))
-                    .collect(),
-            });
+            let groups = from_engine(report.groups, |g| g);
             CodeintelClones {
                 available: groups.available,
                 reason: groups.reason.clone(),
@@ -3359,13 +3416,7 @@ pub fn clones(repo_path: &str, token_budget: Option<u32>) -> CodeintelClones {
                 unsigned_symbols: report.unsigned_symbols,
             }
         }
-        Err(e) => CodeintelClones {
-            available: false,
-            reason: Some(format!("clones failed: {e}")),
-            groups: CodeintelResponse::unavailable(format!("clones failed: {e}")),
-            signed_symbols: 0,
-            unsigned_symbols: 0,
-        },
+        Err(e) => CodeintelClones::unavailable(format!("clones failed: {e}")),
     }
 }
 
@@ -5982,5 +6033,86 @@ pub(crate) mod tests {
         sync_worktree_overlay(lane.to_str().unwrap()).unwrap();
 
         (sandbox, anchor, lane, c1, c2, devmap)
+    }
+
+    #[test]
+    fn from_engine_preserves_dead_clusters_and_excluded_metadata() {
+        use devmap_query::devmap_analyze::{
+            DeadClusterReport, ExcludedLanguage, ExcludedPopulation,
+        };
+        use std::collections::BTreeMap;
+
+        let mut by_reason = BTreeMap::new();
+        by_reason.insert("exported".to_string(), 4);
+        by_reason.insert("test_file".to_string(), 2);
+
+        let engine_response: Response<String> = Response {
+            items: vec!["orphan".to_string()],
+            total: 1,
+            shown: 1,
+            hidden: 0,
+            truncated: false,
+            tokens_used: 12,
+            resolution: ResolutionAvailability::Available,
+            walk_incomplete: None,
+            rungs: None,
+            source_freshness: SourceFreshness::unverified("test"),
+            dead_clusters: Some(vec![DeadClusterReport {
+                cluster_id: 7,
+                members: vec!["src/dead.rs::a".to_string(), "src/dead.rs::b".to_string()],
+                size: 2,
+                confidence: 0.75,
+                reason: "mutually recursive unreferenced cluster".to_string(),
+            }]),
+            dead_clusters_truncated: 3,
+            dead_clusters_incomplete: Some("oversized component skipped".to_string()),
+            excluded: Some(ExcludedPopulation {
+                not_examined: 4,
+                exempt: 2,
+                languages: vec![ExcludedLanguage {
+                    language: "rust".to_string(),
+                    not_examined: 4,
+                    exempt: 2,
+                    by_reason,
+                }],
+            }),
+            unresolved_namesakes: None,
+            scope: None,
+            note: None,
+        };
+
+        let converted = from_engine(engine_response, |s| s);
+        assert!(converted.available);
+        assert_eq!(converted.dead_clusters_truncated, 3);
+        assert_eq!(
+            converted.dead_clusters_incomplete.as_deref(),
+            Some("oversized component skipped")
+        );
+        let clusters = converted.dead_clusters.as_ref().expect("dead_clusters");
+        assert_eq!(clusters.len(), 1);
+        assert_eq!(clusters[0].cluster_id, 7);
+        assert_eq!(clusters[0].size, 2);
+        let excluded = converted.excluded.as_ref().expect("excluded");
+        assert_eq!(excluded.not_examined, 4);
+        assert_eq!(excluded.exempt, 2);
+        assert_eq!(excluded.languages.len(), 1);
+        assert_eq!(excluded.languages[0].language, "rust");
+
+        let serialized = serde_json::to_value(&converted).unwrap();
+        assert_eq!(serialized["dead_clusters_truncated"], 3);
+        assert_eq!(
+            serialized["dead_clusters_incomplete"],
+            "oversized component skipped"
+        );
+        assert_eq!(serialized["dead_clusters"][0]["cluster_id"], 7);
+        assert_eq!(serialized["excluded"]["not_examined"], 4);
+
+        // Non-dead-symbol responses omit all four fields when absent/zero.
+        let plain = CodeintelResponse::<String>::ok(vec!["x".to_string()], 1, 1, false);
+        let plain_json = serde_json::to_value(&plain).unwrap();
+        assert!(plain_json.get("dead_clusters").is_none());
+        assert!(plain_json.get("dead_clusters_truncated").is_none());
+        assert!(plain_json.get("dead_clusters_incomplete").is_none());
+        assert!(plain_json.get("excluded").is_none());
     }
 }

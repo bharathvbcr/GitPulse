@@ -363,4 +363,65 @@ mod tests {
         assert_eq!(clamp_max_nodes(Some(999_999)), MAX_VIZ_MAX_NODES);
         assert_eq!(clamp_max_nodes(None), DEFAULT_VIZ_MAX_NODES);
     }
+
+    #[test]
+    fn load_code_graph_viz_returns_graph_intel_panels_and_provenance() {
+        let root = scratch("intel");
+        let mut graph = sample_graph();
+        graph["meta"] = json!({
+            "generation_id": 11,
+            "god_nodes": [
+                { "id": "src/a.rs", "path": "src/a.rs", "in_degree": 8, "out_degree": 4, "degree": 12 }
+            ],
+            "circular_imports": [
+                ["src/a.rs", "src/b.rs", "src/a.rs"]
+            ],
+            "hotspots": [
+                { "path": "src/a.rs", "churn": 15, "coupling": 12, "score": 180.0 }
+            ],
+            "devmap_rust": {
+                "god_nodes_computed": true,
+                "god_nodes_shown": 1,
+                "god_nodes_total": 3,
+                "god_nodes_truncated": true,
+                "circular_imports_computed": true,
+                "circular_imports_shown": 1,
+                "circular_imports_total": 1,
+                "circular_imports_truncated": false,
+                "hotspots_computed": true,
+                "hotspots_unavailable_reason": null,
+                "hotspots_shown": 1,
+                "hotspots_total": 2,
+                "hotspots_truncated": true,
+                "hotspots_churn_truncated": true
+            }
+        });
+        write_code_graph(&root, &graph);
+
+        let load = load_code_graph_viz(root.to_str().unwrap(), Some(false), None);
+        assert!(load.available, "{:?}", load.reason);
+        let payload = load.payload.expect("payload");
+        assert_eq!(payload["god_nodes"], graph["meta"]["god_nodes"]);
+        assert_eq!(
+            payload["circular_imports"],
+            graph["meta"]["circular_imports"]
+        );
+        assert_eq!(payload["hotspots"], graph["meta"]["hotspots"]);
+        assert_eq!(payload["meta"]["god_nodes_computed"], json!(true));
+        assert_eq!(payload["meta"]["god_nodes_shown"], json!(1));
+        assert_eq!(payload["meta"]["god_nodes_total"], json!(3));
+        assert_eq!(payload["meta"]["god_nodes_truncated"], json!(true));
+        assert_eq!(payload["meta"]["circular_imports_computed"], json!(true));
+        assert_eq!(payload["meta"]["circular_imports_shown"], json!(1));
+        assert_eq!(payload["meta"]["circular_imports_total"], json!(1));
+        assert_eq!(payload["meta"]["circular_imports_truncated"], json!(false));
+        assert_eq!(payload["meta"]["hotspots_computed"], json!(true));
+        assert_eq!(payload["meta"]["hotspots_unavailable_reason"], Value::Null);
+        assert_eq!(payload["meta"]["hotspots_shown"], json!(1));
+        assert_eq!(payload["meta"]["hotspots_total"], json!(2));
+        assert_eq!(payload["meta"]["hotspots_truncated"], json!(true));
+        assert_eq!(payload["meta"]["hotspots_churn_truncated"], json!(true));
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

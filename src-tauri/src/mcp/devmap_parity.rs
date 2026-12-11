@@ -123,6 +123,25 @@ tool_args! {
 }
 
 tool_args! {
+    pub(super) struct ClonesArgs {
+        repo_path: String = repo_spec(),
+        budget: Option<u32> = budget_spec(),
+        kind: Option<String> = Spec::one_of(
+            "Restrict to one clone kind. Omit for both.",
+            &["exact", "structural"],
+        ),
+        min_nodes: Option<u32> = Spec::int(
+            "Ignore groups whose members are smaller than this AST node count.",
+            1,
+            u64::from(u32::MAX),
+        ),
+        path: Option<String> = path_spec(
+            "Repository-relative file or directory (an absolute path under the indexed root is read as the relative path it denotes): only the groups holding a symbol from it, each with every member listed. Omit for the whole corpus.",
+        ),
+    }
+}
+
+tool_args! {
     pub(super) struct PreviewArgs {
         repo_path: String = repo_spec(),
         file: String = path_spec("Repository-relative path being edited"),
@@ -338,7 +357,7 @@ fn search_output_schema() -> Value {
 }
 
 fn dead_symbols_output_schema() -> Value {
-    envelope_schema(json!({
+    let mut schema = envelope_schema(json!({
         "type": "object",
         "properties": {
             "symbol_name": { "type": "string" },
@@ -348,7 +367,59 @@ fn dead_symbols_output_schema() -> Value {
             "exemption_reason": { "type": ["string", "null"] }
         },
         "required": ["symbol_name", "file_path", "confidence", "is_exempt"]
-    }))
+    }));
+    if let Some(properties) = schema["properties"].as_object_mut() {
+        properties.insert(
+            "dead_clusters".into(),
+            json!({
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "cluster_id": { "type": "integer", "minimum": 0 },
+                        "members": { "type": "array", "items": { "type": "string" } },
+                        "size": { "type": "integer", "minimum": 0 },
+                        "confidence": { "type": "number" },
+                        "reason": { "type": "string" }
+                    },
+                    "required": ["cluster_id", "members", "size", "confidence", "reason"]
+                }
+            }),
+        );
+        properties.insert(
+            "dead_clusters_truncated".into(),
+            json!({ "type": "integer", "minimum": 0 }),
+        );
+        properties.insert(
+            "dead_clusters_incomplete".into(),
+            json!({ "type": "string" }),
+        );
+        properties.insert(
+            "excluded".into(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "not_examined": { "type": "integer", "minimum": 0 },
+                    "exempt": { "type": "integer", "minimum": 0 },
+                    "languages": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "language": { "type": "string" },
+                                "not_examined": { "type": "integer", "minimum": 0 },
+                                "exempt": { "type": "integer", "minimum": 0 },
+                                "by_reason": { "type": "object" }
+                            },
+                            "required": ["language", "not_examined", "exempt", "by_reason"]
+                        }
+                    }
+                },
+                "required": ["not_examined", "exempt", "languages"]
+            }),
+        );
+    }
+    schema
 }
 
 fn clones_output_schema() -> Value {
@@ -357,10 +428,32 @@ fn clones_output_schema() -> Value {
             "groups": envelope_schema(json!({
                 "type": "object",
                 "properties": {
-                    "size": { "type": "integer" },
-                    "members": { "type": "array", "items": { "type": "string" } }
+                    "kind": { "type": "string", "enum": ["Exact", "Structural"] },
+                    "signature": { "type": "integer", "minimum": 0 },
+                    "min_nodes": { "type": "integer", "minimum": 0 },
+                    "members": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "file_path": { "type": "string" },
+                                "symbol_name": { "type": "string" },
+                                "qualified_name": { "type": "string" },
+                                "span_start": { "type": "integer", "minimum": 0 },
+                                "span_end": { "type": "integer", "minimum": 0 }
+                            },
+                            "required": [
+                                "file_path",
+                                "symbol_name",
+                                "qualified_name",
+                                "span_start",
+                                "span_end"
+                            ]
+                        }
+                    },
+                    "members_omitted": { "type": "integer", "minimum": 0 }
                 },
-                "required": ["size", "members"]
+                "required": ["kind", "signature", "min_nodes", "members", "members_omitted"]
             })),
             "signed_symbols": { "type": "integer", "minimum": 0 },
             "unsigned_symbols": { "type": "integer", "minimum": 0 }
@@ -574,8 +667,8 @@ pub fn tool_definitions() -> Vec<Value> {
             "devmap_clones",
             "DevMap clones",
             "Duplicate and structurally similar code groups.",
-            BudgetArgs::properties(),
-            &BudgetArgs::required(),
+            ClonesArgs::properties(),
+            &ClonesArgs::required(),
             clones_output_schema(),
         ),
         tool(
@@ -703,8 +796,14 @@ pub fn handle(name: &str, arguments: &Value) -> Result<Value, CommandError> {
             )))
         }
         "devmap_clones" => {
-            let a: BudgetArgs = parse(name, arguments)?;
-            Ok(json!(crate::codeintel::clones(&a.repo_path, a.budget)))
+            let a: ClonesArgs = parse(name, arguments)?;
+            Ok(json!(crate::codeintel::clones(
+                &a.repo_path,
+                a.budget,
+                a.kind.as_deref(),
+                a.min_nodes,
+                a.path.as_deref(),
+            )))
         }
         "devmap_preview" => {
             let a: PreviewArgs = parse(name, arguments)?;
@@ -1647,5 +1746,138 @@ mod tests {
             "expected delta_caller.rs in ask_evidence files: {out}"
         );
         assert!(out["related_tests"]["available"].is_boolean(), "{out}");
+    }
+
+    #[test]
+    fn clones_args_and_output_schema_declare_filters_and_structured_groups() {
+        let input = ClonesArgs::object_schema();
+        assert_eq!(input["required"], json!(["repo_path"]));
+        assert_eq!(input["additionalProperties"], json!(false));
+        assert_eq!(
+            input["properties"]["kind"]["enum"],
+            json!(["exact", "structural"])
+        );
+        assert_eq!(input["properties"]["min_nodes"]["minimum"], json!(1));
+        assert!(input["properties"]["path"].is_object());
+
+        let dead_schema = dead_symbols_output_schema();
+        let dead_props = dead_schema["properties"].as_object().unwrap();
+        assert!(dead_props.contains_key("dead_clusters"));
+        assert!(dead_props.contains_key("dead_clusters_truncated"));
+        assert!(dead_props.contains_key("dead_clusters_incomplete"));
+        assert!(dead_props.contains_key("excluded"));
+    }
+
+    #[test]
+    fn devmap_clones_forwards_filters_rejects_invalid_paths_and_emits_structured_groups() {
+        let dir = crate::codeintel::tests::repo_with_one_generation();
+        crate::test_support::trust_repo(dir.path());
+        let root = dir.path().to_string_lossy().into_owned();
+        let conn = rusqlite::Connection::open(crate::codeintel::devmap_db_path(&root))
+            .expect("open fixture db");
+        // Exact pair in src/caller.rs (payload 1) + src/callee.rs (payload 2) with 50 nodes,
+        // structural pair in src/island.rs (payload 3) with 20 nodes.
+        conn.execute(
+            "INSERT INTO payload_nodes
+               (payload_id, ord_in_file, name, qualified_name, kind,
+                span_start, span_end, is_exported, body_exact, body_structural, body_nodes)
+             VALUES
+               (1, 10, 'dup_a', 'caller::dup_a', 'Function', 1, 20, 1, 1001, 2001, 50),
+               (2, 10, 'dup_b', 'callee::dup_b', 'Function', 5, 24, 1, 1001, 2001, 50),
+               (3, 10, 'shape_x', 'island::shape_x', 'Function', 1, 10, 1, 3001, 4001, 20),
+               (3, 11, 'shape_y', 'island::shape_y', 'Function', 12, 21, 1, 3002, 4001, 20)",
+            [],
+        )
+        .expect("insert clone payload nodes");
+        conn.close().expect("close fixture db");
+
+        // Unfiltered returns both groups with structured CloneGroup / CloneMember fields matching schema.
+        let all = ask("devmap_clones", json!({ "repo_path": root }));
+        assert_eq!(all["available"], true, "{all}");
+        let violations = super::super::validate::validate(&all, &clones_output_schema());
+        assert!(
+            violations.is_empty(),
+            "schema mismatch: {violations:?}\n{all}"
+        );
+        let groups = all["groups"]["items"].as_array().unwrap();
+        assert_eq!(groups.len(), 2, "{all}");
+
+        // Filter by kind = "exact"
+        let exact = ask(
+            "devmap_clones",
+            json!({ "repo_path": root, "kind": "exact" }),
+        );
+        assert_eq!(exact["available"], true, "{exact}");
+        let exact_groups = exact["groups"]["items"].as_array().unwrap();
+        assert_eq!(exact_groups.len(), 1, "{exact}");
+        assert_eq!(exact_groups[0]["kind"], "Exact");
+        assert_eq!(exact_groups[0]["signature"], 1001);
+        assert_eq!(exact_groups[0]["min_nodes"], 50);
+        assert_eq!(exact_groups[0]["members_omitted"], 0);
+        let members = exact_groups[0]["members"].as_array().unwrap();
+        assert_eq!(members.len(), 2);
+        assert_eq!(members[0]["file_path"], "src/callee.rs");
+        assert_eq!(members[0]["symbol_name"], "dup_b");
+        assert_eq!(members[0]["qualified_name"], "callee::dup_b");
+        assert_eq!(members[0]["span_start"], 5);
+        assert_eq!(members[0]["span_end"], 24);
+        assert_eq!(members[1]["file_path"], "src/caller.rs");
+        assert_eq!(members[1]["symbol_name"], "dup_a");
+        assert_eq!(members[1]["qualified_name"], "caller::dup_a");
+        assert_eq!(members[1]["span_start"], 1);
+        assert_eq!(members[1]["span_end"], 20);
+
+        // Filter by min_nodes = 30 drops the 20-node structural group
+        let big = ask(
+            "devmap_clones",
+            json!({ "repo_path": root, "min_nodes": 30 }),
+        );
+        assert_eq!(big["groups"]["items"].as_array().unwrap().len(), 1, "{big}");
+
+        // Filter by path = "src/island.rs" keeps only the structural group
+        let by_path = ask(
+            "devmap_clones",
+            json!({ "repo_path": root, "path": "src/island.rs" }),
+        );
+        assert_eq!(by_path["available"], true, "{by_path}");
+        let path_groups = by_path["groups"]["items"].as_array().unwrap();
+        assert_eq!(path_groups.len(), 1, "{by_path}");
+        assert_eq!(path_groups[0]["kind"], "Structural");
+
+        // Invalid paths are refused (available: false), never answered as empty available: true
+        for bad_path in ["..", "../escape", ".", "nonexistent/file.rs"] {
+            let refused = ask(
+                "devmap_clones",
+                json!({ "repo_path": root, "path": bad_path }),
+            );
+            assert_eq!(
+                refused["available"], false,
+                "invalid path {bad_path:?} must be refused: {refused}"
+            );
+            assert!(refused["reason"].as_str().is_some_and(|r| !r.is_empty()));
+        }
+
+        // Invalid kind and zero min_nodes are rejected by MCP schema validation
+        // and refused as unavailable (never answered empty) by codeintel::clones.
+        assert!(super::super::validate_arguments(
+            "devmap_clones",
+            &json!({ "repo_path": root, "kind": "fuzzy" })
+        )
+        .is_err());
+        assert!(super::super::validate_arguments(
+            "devmap_clones",
+            &json!({ "repo_path": root, "min_nodes": 0 })
+        )
+        .is_err());
+        let bad_kind = ask(
+            "devmap_clones",
+            json!({ "repo_path": root, "kind": "fuzzy" }),
+        );
+        assert_eq!(bad_kind["available"], false, "{bad_kind}");
+        let zero_nodes = ask(
+            "devmap_clones",
+            json!({ "repo_path": root, "min_nodes": 0 }),
+        );
+        assert_eq!(zero_nodes["available"], false, "{zero_nodes}");
     }
 }

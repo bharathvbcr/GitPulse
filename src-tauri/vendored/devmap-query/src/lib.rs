@@ -50,6 +50,7 @@ pub mod workspace_answer;
 // second path dependency merely to name the Store accepted by
 // `StoreQueryEngine`, or to resolve the canonical store path. These re-export
 // the exact crate instances used here.
+pub use devmap_analyze;
 pub use devmap_extract::paths;
 pub use devmap_store;
 
