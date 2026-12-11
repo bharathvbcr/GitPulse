@@ -17,6 +17,9 @@ export interface VerificationNote {
   task_id: string | null;
   details: string | null;
   tree_oid?: string;
+  scope_mode?: string;
+  affected_tests?: number;
+  seed_count?: number;
 }
 
 /** One agent session episode, attached to the commit it produced. */
@@ -80,6 +83,15 @@ export interface ProvenanceFreshness {
    * whenever this is `false`.
    */
   verified: boolean;
+  /**
+   * Unified verification tier: `"full"`, `"narrowed"`, `"failed"`,
+   * `"unrecognised"`, `"unverified"`, or `"unknown"`.
+   */
+  verification_tier?: string;
+  /** True only for a scope-qualified narrowed pass (`"passed-affected"`). */
+  narrowed_verified?: boolean;
+  /** Decayed confidence for a narrowed pass (`0.5 / (1 + 0.1 d)`), or `null`. */
+  narrowed_confidence?: number | null;
   verification: VerificationNote | null;
   session: SessionEpisodeNote | null;
   /**

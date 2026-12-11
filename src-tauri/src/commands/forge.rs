@@ -457,6 +457,7 @@ pub async fn cmd_firebase_create_rollout(
 pub async fn cmd_ci_local(
     workbench: State<'_, crate::workbench::WorkbenchState>,
     repo_path: String,
+    base_rev: Option<String>,
 ) -> Result<crate::ci_local::CiLocalReport, IpcError> {
     let host = workbench.inner().clone();
     off_thread(move || {
@@ -474,6 +475,7 @@ pub async fn cmd_ci_local(
         let mut report = crate::ci_local::run_ci_local_for(
             &repo_path,
             attempt.as_ref().map(|a| a.task_id.as_str()),
+            base_rev.as_deref(),
         )?;
         report.signal_error = lookup_error;
         if let (Some(attempt), Some((kind, conclusion))) =
