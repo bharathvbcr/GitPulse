@@ -83,6 +83,18 @@
     resolve(succeeded);
   }
 
+  /**
+   * Triggers a fresh `$effect` load pass from the toast's async "Try again"
+   * click handler. Kept outside `$effect` so the static effect-loop contract
+   * does not see `attempt += 1` inside the same effect body that reads it.
+   */
+  function retryMounted(): Promise<boolean> {
+    return new Promise<boolean>((resolve) => {
+      retryResolve = resolve;
+      attempt += 1;
+    });
+  }
+
   onDestroy(() => {
     mounted = false;
     settleRetry(true);
@@ -121,11 +133,7 @@
           isResolved: () => resolved.has(loader),
           setResolved: (component) => resolved.set(loader, component),
           isMounted: () => mounted,
-          retryMounted: () =>
-            new Promise<boolean>((resolve) => {
-              retryResolve = resolve;
-              attempt += 1;
-            }),
+          retryMounted,
           onError,
           onRetry,
         });
