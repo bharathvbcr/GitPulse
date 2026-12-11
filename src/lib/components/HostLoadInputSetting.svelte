@@ -1,4 +1,6 @@
 <script lang="ts">
+  import NumberField from "./NumberField.svelte";
+  import SelectField from "./SelectField.svelte";
   /**
    * One input the governor decides on besides memory pressure (swap, the
    * memory compressor, CPU load, heat, battery, free disk): what it may do,
@@ -110,10 +112,12 @@
     {#if reading}
       <span class="text-textMuted text-micro shrink-0" data-testid={`host-load-input-${input}-now`}>{reading}</span>
     {/if}
-    <select
+    <SelectField
+      ariaLabel={spec.label}
       id={`gp-host-load-${input}`}
-      class="gp-select text-meta" data-size="sm"
-      data-testid={`host-load-input-${input}-mode`}
+      class="text-meta"
+      size="sm"
+      testId={`host-load-input-${input}-mode`}
       disabled={busy || !settings || !settings.enabled}
       value={stored?.mode ?? "off"}
       onchange={(event) => chooseMode(event.currentTarget)}
@@ -121,7 +125,7 @@
       {#each modes as mode (mode)}
         <option value={mode}>{MODE_LABELS[mode]}</option>
       {/each}
-    </select>
+    </SelectField>
   </div>
   <p class="text-textMuted text-micro leading-snug">{spec.description}</p>
   {#if spec.rule && stored && "elevated_at" in stored && stored.mode !== "off"}
@@ -129,14 +133,15 @@
       {#each [["elevated_at", spec.rule.elevatedLabel], ["severe_at", spec.rule.severeLabel]] as const as [which, label] (which)}
         <label class="flex items-center gap-1.5 text-textMuted text-micro">
           <span class={which === "severe_at" && stored.mode !== "refuse" ? "opacity-50" : ""}>{label}</span>
-          <input
-            type="number"
+          <NumberField
+            ariaLabel={label}
             inputmode="decimal"
             min="0"
             max={spec.rule.max}
             step={spec.rule.step}
-            class="gp-field text-meta w-24 text-right" data-size="sm"
-            data-testid={`host-load-input-${input}-${which}`}
+            class="text-meta w-24 text-right"
+            size="sm"
+            testId={`host-load-input-${input}-${which}`}
             disabled={busy || !settings?.enabled || (which === "severe_at" && stored.mode !== "refuse")}
             value={stored[which]}
             onchange={(event) => chooseThreshold(event.currentTarget, which)}

@@ -20,6 +20,7 @@
       window.requestAnimationFrame = (cb) => setTimeout(() => cb(performance.now()), 16);
 
       await import("../src/app.css");
+      const { runAxeLabelAudit } = await import("./a11y");
 
       // Shaped, never blanket null: a null seam crashes component init and the
       // torn-down effects would hide exactly what this page is here to check.
@@ -998,6 +999,8 @@
           check("Terminal has a pill per card", pills().map((b) => b.textContent.trim()).join("|") === "Dock & new tab|Font & scrollback|Input & rendering");
           check("each Terminal card loads into its own row", await until(() => ["terminal-dock", "terminal-type", "terminal-input"].every((id) =>
             [...panel("terminal").querySelectorAll("[data-setting]")].find((el) => el.dataset.setting === id)?.querySelector(".gp-card"))));
+          const termAxe = await runAxeLabelAudit(panel("terminal"));
+          check(`Terminal settings pass axe-core label rules (${termAxe.summary})`, termAxe.ok);
           await typeSearch("voiceover");
           check("a search for one Terminal card shows only that card", !panel("terminal").hidden
             && [...panel("terminal").querySelectorAll("[data-setting]")].filter((el) => !el.hidden).map((el) => el.dataset.setting).join() === "terminal-input");
@@ -1005,6 +1008,8 @@
           tab("profiles").click();
           await wait(400);
           check("Profiles has a pill per card", pills().map((b) => b.textContent.trim()).join("|") === "Workspace presets|Export & import");
+          const profilesAxe = await runAxeLabelAudit(panel("profiles"));
+          check(`Profiles settings pass axe-core label rules (${profilesAxe.summary})`, profilesAxe.ok);
           tab("agents").click();
           await wait(60);
           await wait(1500);

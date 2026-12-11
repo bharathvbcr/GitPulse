@@ -133,7 +133,7 @@ describe("FileTreePanel source contracts", () => {
    * text in the 264px sidebar and wrapped the pill onto a second row.
    */
   it("is the single search field, with one contents toggle inside it", () => {
-    expect(source.match(/<input\b/g)?.length).toBe(1);
+    expect(source.match(/<TextField\b/g)?.length).toBe(1);
     const pillAt = source.indexOf("file-tree-filter-pill");
     const toggleAt = source.indexOf("data-explorer-contents-toggle", pillAt);
     expect(toggleAt).toBeGreaterThan(pillAt);

@@ -21,6 +21,7 @@
 </script>
 
 <script lang="ts">
+  import TextField from "./TextField.svelte";
   /**
    * Offered when a commit was refused because git has no name or email to
    * record it under. Writes `user.name` / `user.email` to this repository or
@@ -78,10 +79,27 @@
   <p class="flex items-center gap-1.5 font-medium text-textPrimary"><UserRound size={12} /> Who should commits be recorded as?</p>
   <p class="text-micro text-textMuted">Git needs a name and an email for every commit. Nothing was committed yet.</p>
   <label class="block"><span class="sr-only">Name</span>
-    <input class="gp-field w-full" placeholder="Your name" autocomplete="name" bind:this={nameEl} bind:value={name} disabled={saving} />
+    <TextField
+      ariaLabel="Name"
+      class="w-full"
+      placeholder="Your name"
+      autocomplete="name"
+      bind:input={nameEl}
+      bind:value={name}
+      disabled={saving}
+    />
   </label>
   <label class="block"><span class="sr-only">Email</span>
-    <input class="gp-field w-full" type="email" placeholder="you@example.org" autocomplete="email" bind:this={emailEl} bind:value={email} disabled={saving} />
+    <TextField
+      ariaLabel="Email"
+      class="w-full"
+      type="email"
+      placeholder="you@example.org"
+      autocomplete="email"
+      bind:input={emailEl}
+      bind:value={email}
+      disabled={saving}
+    />
   </label>
   <fieldset class="flex flex-wrap gap-x-3 gap-y-1" disabled={saving}>
     <legend class="sr-only">Where to save it</legend>

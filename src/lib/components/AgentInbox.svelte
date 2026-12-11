@@ -1,4 +1,7 @@
 <script lang="ts">
+  import SelectField from "./SelectField.svelte";
+  import TextAreaField from "./TextAreaField.svelte";
+  import TextField from "./TextField.svelte";
   /**
    * AgentInbox - Vespin-modeled Agent Coordination & Structured Ask Inbox.
    *
@@ -1132,12 +1135,12 @@
       <!-- Search -->
       <div class="relative">
         <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-textMuted" />
-        <input
+        <TextField
           type="search"
-          class="gp-field w-44 pl-8"
+          class="w-44 pl-8"
           placeholder="Search threads…"
           bind:value={searchQuery}
-          aria-label="Search threads"
+          ariaLabel="Search threads"
         />
       </div>
 
@@ -1332,11 +1335,16 @@
 
           <div class="pt-1 font-medium text-textPrimary">Atomic claim transfer</div>
           <div class="grid grid-cols-2 gap-1.5">
-            <input type="text" class="gp-field" placeholder="From peer" bind:value={transferFromPeer} />
-            <input type="text" class="gp-field" placeholder="To peer" bind:value={transferToPeer} />
+            <TextField ariaLabel="From peer" placeholder="From peer" bind:value={transferFromPeer} />
+            <TextField ariaLabel="To peer" placeholder="To peer" bind:value={transferToPeer} />
           </div>
           <div class="flex gap-1.5">
-            <input type="text" class="gp-field flex-1" placeholder="Files (comma-separated, optional = all)" bind:value={transferFilesText} />
+            <TextField
+              ariaLabel="Files (comma-separated, optional = all)"
+              class="flex-1"
+              placeholder="Files (comma-separated, optional = all)"
+              bind:value={transferFilesText}
+            />
             <button type="button" class="gp-btn" data-size="sm" disabled={busy || !repoPath} onclick={() => void handleClaimTransfer()}>
               Transfer claims
             </button>
@@ -1377,13 +1385,30 @@
             </ul>
           {/if}
           <div class="grid grid-cols-2 gap-1.5">
-            <input type="text" class="gp-field" placeholder="To peer (e.g. codex-1)" bind:value={handoffToPeer} />
-            <input type="text" class="gp-field" placeholder="Handoff title" bind:value={handoffTitle} />
+            <TextField
+              ariaLabel="To peer (e.g. codex-1)"
+              placeholder="To peer (e.g. codex-1)"
+              bind:value={handoffToPeer}
+            />
+            <TextField ariaLabel="Handoff title" placeholder="Handoff title" bind:value={handoffTitle} />
           </div>
-          <input type="text" class="gp-field w-full" placeholder="Summary / context" bind:value={handoffSummary} />
+          <TextField
+            ariaLabel="Summary / context"
+            class="w-full"
+            placeholder="Summary / context"
+            bind:value={handoffSummary}
+          />
           <div class="grid grid-cols-2 gap-1.5">
-            <input type="text" class="gp-field" placeholder="Files (comma-separated)" bind:value={handoffFilesText} />
-            <input type="text" class="gp-field" placeholder="Symbols (comma-separated)" bind:value={handoffSymbolsText} />
+            <TextField
+              ariaLabel="Files (comma-separated)"
+              placeholder="Files (comma-separated)"
+              bind:value={handoffFilesText}
+            />
+            <TextField
+              ariaLabel="Symbols (comma-separated)"
+              placeholder="Symbols (comma-separated)"
+              bind:value={handoffSymbolsText}
+            />
           </div>
           <div class="flex items-center justify-between gap-2">
             <Checkbox
@@ -1409,57 +1434,57 @@
         </button>
       </div>
       <div class="drawer-grid">
-        <select bind:value={newAskType} class="gp-select" aria-label="Ask type">
+        <SelectField bind:value={newAskType} ariaLabel="Ask type">
           <option value="decide">Decide (choices + recommendation)</option>
           <option value="do">Do (action checklist)</option>
           <option value="answer">Answer (direct question)</option>
           <option value="review">Review (branch or target)</option>
-        </select>
-        <input
-          type="text"
+        </SelectField>
+        <TextField
+          ariaLabel="Target agent (optional, e.g. claude-worker-1)"
           placeholder="Target agent (optional, e.g. claude-worker-1)"
           bind:value={newAskToAgent}
-          class="gp-field"
         />
-        <input
-          type="text"
+        <TextField
+          ariaLabel="Branch or review target (optional)"
           placeholder="Branch or review target (optional)"
           bind:value={newAskBranch}
-          class="gp-field"
         />
       </div>
-      <input
-        type="text"
+      <TextField
+        ariaLabel="Question or ask title"
         placeholder="Question or ask title…"
         bind:value={newAskTitle}
-        class="gp-field w-full mt-2"
+        class="w-full mt-2"
       />
       {#if newAskType === "decide"}
-        <textarea
-          rows="2"
+        <TextAreaField
+          ariaLabel="Choices, one per line (at least 2)"
+          rows={2}
           placeholder="Choices, one per line (at least 2)…"
           bind:value={newAskOptionsText}
-          class="gp-field gp-field-multi w-full mt-2"
-        ></textarea>
-        <input
-          type="text"
+          class="w-full mt-2"
+        />
+        <TextField
+          ariaLabel="Recommended choice (optional)"
           placeholder="Recommended choice (optional)…"
           bind:value={newAskRecommendation}
-          class="gp-field w-full mt-2"
+          class="w-full mt-2"
         />
       {:else if newAskType === "do"}
-        <textarea
-          rows="3"
+        <TextAreaField
+          ariaLabel="Checklist steps, one per line"
+          rows={3}
           placeholder="Checklist steps, one per line…"
           bind:value={newAskStepsText}
-          class="gp-field gp-field-multi w-full mt-2"
-        ></textarea>
+          class="w-full mt-2"
+        />
       {/if}
-      <input
-        type="text"
+      <TextField
+        ariaLabel="Summary or context notes (optional)"
         placeholder="Summary or context notes (optional)…"
         bind:value={newAskSummary}
-        class="gp-field w-full mt-2"
+        class="w-full mt-2"
       />
       <div class="drawer-actions">
         <button
@@ -1484,37 +1509,35 @@
         </button>
       </div>
       <div class="drawer-grid">
-        <input
-          type="text"
+        <TextField
+          ariaLabel="Parent task title"
           placeholder="Parent task title…"
           bind:value={breakdownTitle}
-          class="gp-field"
         />
-        <input
-          type="text"
+        <TextField
+          ariaLabel="Assign agent (optional, e.g. agy-worker)"
           placeholder="Assign agent (optional, e.g. agy-worker)"
           bind:value={breakdownAssignee}
-          class="gp-field"
         />
-        <input
-          type="text"
+        <TextField
+          ariaLabel="Branch (optional)"
           placeholder="Branch (optional)"
           bind:value={breakdownBranch}
-          class="gp-field"
         />
       </div>
-      <input
-        type="text"
+      <TextField
+        ariaLabel="Parent description or acceptance context (optional)"
         placeholder="Parent description or acceptance context (optional)…"
         bind:value={breakdownDescription}
-        class="gp-field w-full mt-2"
+        class="w-full mt-2"
       />
-      <textarea
-        rows="3"
+      <TextAreaField
+        ariaLabel="Subtasks, one per line"
+        rows={3}
         placeholder="Subtasks, one per line…"
         bind:value={breakdownSubtasksText}
-        class="gp-field gp-field-multi w-full mt-2"
-      ></textarea>
+        class="w-full mt-2"
+      />
       {#if previewPlan.subtasks.length > 0}
         <div class="plan-preview">
           <span class="text-xs text-textMuted">
@@ -1589,11 +1612,9 @@
         >
           <XCircle class="w-3.5 h-3.5" /> Batch withdraw open asks ({selectedOpenCount})
         </button>
-        <input
-          type="text"
-          class="gp-field"
+        <TextField
           placeholder="Concise resolution note…"
-          aria-label="Batch resolution note"
+          ariaLabel="Batch resolution note"
           bind:value={batchNote}
           disabled={busy}
           onkeydown={(e) => {
@@ -1798,25 +1819,23 @@
           <span class="kickoff-label">
             <Bot class="w-3.5 h-3.5 text-accent" /> Delegate thread:
           </span>
-          <select
-            class="gp-select"
-            aria-label="Kickoff agent provider"
+          <SelectField
+            ariaLabel="Kickoff agent provider"
             bind:value={kickoffProvider}
             disabled={busy}
           >
             {#each KICKOFF_PROVIDERS as provider (provider.id)}
               <option value={provider.id}>{provider.label}</option>
             {/each}
-          </select>
-          <select
-            class="gp-select"
-            aria-label="Kickoff session mode"
+          </SelectField>
+          <SelectField
+            ariaLabel="Kickoff session mode"
             bind:value={kickoffMode}
             disabled={busy}
           >
             <option value="managed">Managed (warm)</option>
             <option value="terminal">Terminal</option>
-          </select>
+          </SelectField>
           <button
             type="button"
             class="gp-btn"
@@ -1849,11 +1868,11 @@
               Explain why this ask is being withdrawn (e.g. resolved independently or obsolete).
             </p>
             <div class="withdraw-inputs">
-              <input
-                type="text"
+              <TextField
+                ariaLabel="Reason for withdrawal"
                 placeholder="Reason for withdrawal…"
                 bind:value={withdrawReason}
-                class="gp-field flex-1"
+                class="flex-1"
               />
               <button
                 type="button"
@@ -1982,13 +2001,14 @@
             <!-- Case 3: ANSWER -->
             {:else if currentAsk.ask_type === "answer"}
               <div class="answer-box">
-                <textarea
-                  rows="3"
+                <TextAreaField
+                  ariaLabel="Type your answer for the agent"
+                  rows={3}
                   placeholder="Type your answer for the agent…"
                   bind:value={textAnswer}
-                  class="gp-field gp-field-multi w-full mb-2"
-                  data-testid="answer-input"
-                ></textarea>
+                  class="w-full mb-2"
+                  testId="answer-input"
+                />
                 <div class="ask-actions">
                   <button
                     type="button"
@@ -2024,11 +2044,11 @@
                 {/if}
 
                 <div class="review-feedback">
-                  <input
-                    type="text"
+                  <TextField
+                    ariaLabel="Optional review notes or requested changes"
                     placeholder="Optional review notes or requested changes…"
                     bind:value={reviewNotes}
-                    class="gp-field w-full mb-2"
+                    class="w-full mb-2"
                   />
                   <div class="ask-actions split">
                     <button
@@ -2129,18 +2149,19 @@
         <!-- Quick Reply Composer -->
         <footer class="reply-composer">
           <div class="composer-inner">
-            <textarea
-              rows="2"
+            <TextAreaField
+              ariaLabel="Send message to thread"
+              rows={2}
               placeholder="Send message to thread…"
               bind:value={replyText}
-              class="gp-field gp-field-multi flex-1"
+              class="flex-1"
               onkeydown={(e) => {
                 if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
                   e.preventDefault();
                   handleSendCustomReply();
                 }
               }}
-            ></textarea>
+            />
             <button
               type="button"
               class="gp-btn"

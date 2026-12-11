@@ -1,4 +1,5 @@
 <script lang="ts">
+  import SelectField from "./SelectField.svelte";
   import { PRIORITY_LABELS, priorityLabel } from "../workbench/taskOrganize";
   import { STATUS_LABELS, type TaskSuggestions } from "../workbench/client";
   import { X } from "@lucide/svelte";
@@ -42,12 +43,17 @@
 <section id="task-suggest" class="suggest gp-card" data-testid="task-suggest" aria-label="Suggested next tasks" aria-busy={loading}>
   <div class="head">
     <h2 class="text-xs font-semibold">Suggested next</h2>
-    <select class="gp-select" aria-label="Suggest tasks at or above this priority" value={String(priority)} onchange={choose} disabled={loading}>
+    <SelectField
+      ariaLabel="Suggest tasks at or above this priority"
+      value={String(priority)}
+      onchange={choose}
+      disabled={loading}
+    >
       <option value="all">Any priority</option>
       {#each PRIORITY_LABELS as label, level (level)}
         <option value={String(level)}>{level === 0 ? `${label} only` : `${label} or above`}</option>
       {/each}
-    </select>
+    </SelectField>
     <button type="button" class="gp-btn" data-size="sm" onclick={onRefresh} disabled={loading}>{loading ? "Asking Manvi…" : "Refresh"}</button>
     <button type="button" class="gp-icon-btn" data-size="sm" aria-label="Close suggestions" onclick={onClose}><X size={14} /></button>
   </div>

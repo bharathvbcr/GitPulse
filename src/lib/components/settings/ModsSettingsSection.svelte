@@ -1,4 +1,5 @@
 <script lang="ts">
+  import TextField from "../TextField.svelte";
   import { onMount } from "svelte";
   import { ShieldAlert, ShieldCheck, RefreshCw, Plus, Trash2, CheckCircle2 } from "@lucide/svelte";
   import { modStore } from "../../mods/modStore";
@@ -111,12 +112,12 @@
     </div>
 
     <div class="flex items-center gap-2">
-      <input
-        type="text"
+      <TextField
+        ariaLabel="Mod source path or URL"
         bind:value={installSource}
         placeholder="Local mod directory, .waylode-mod.json / .wmod path, or https:// repository URL"
-        class="gp-field flex-1 text-xs"
-        data-size="sm"
+        class="flex-1 text-xs"
+        size="sm"
       />
       <button
         type="button"

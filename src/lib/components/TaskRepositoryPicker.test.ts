@@ -45,7 +45,7 @@ describe("TaskRepositoryPicker", () => {
 
   it("filters without hiding a linked repository, and without dirtying the draft", () => {
     expect(source).toContain("offerFilter");
-    expect(source).toContain('aria-label="Filter repositories"');
+    expect(source).toContain('ariaLabel="Filter repositories"');
     expect(source).toContain("row.keptByLink");
     // The filter is this component's own state and reaches nothing but the
     // rows the sheet derives from it.

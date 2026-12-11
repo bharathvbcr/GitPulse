@@ -1960,6 +1960,44 @@ export const RULES = [
       });
     },
   },
+  {
+    id: 20,
+    name: "raw-form-control",
+    summary: "raw <input>, <select>, or <textarea> outside a shared form primitive",
+    svelte: true,
+    ts: false,
+    css: false,
+    run(m, report) {
+      // Base form primitives own the native elements and enforce a compile-time
+      // accessible name (label | ariaLabel). Everything else composes them;
+      // native radio and file inputs stay native.
+      if (/(?:^|\/)(?:Checkbox|Slider|FindField|TextField|SelectField|NumberField|TextAreaField)\.svelte$/.test(m.file)) return;
+      const names = m.tagNames ?? [];
+      for (let el = 0; el < names.length; el++) {
+        const tag = names[el];
+        const at = m.tagStarts?.[el] ?? 0;
+        if (tag === "select") {
+          report(at, "raw <select>: use SelectField (src/lib/components/SelectField.svelte) so every select has a typed accessible name", "<select>");
+        } else if (tag === "textarea") {
+          report(at, "raw <textarea>: use TextAreaField (src/lib/components/TextAreaField.svelte) so every textarea has a typed accessible name", "<textarea>");
+        } else if (tag === "input") {
+          const typeAttr = (m.attrs ?? []).find((a) => a.tag === el && a.name === "type");
+          const rawType = typeAttr ? typeAttr.segs.map((sg) => (sg.type === "text" ? m.src.slice(sg.start, sg.end) : "{}")).join("").trim() : "";
+          const cleanType = rawType.replace(/^["']|["']$/g, "").toLowerCase();
+          if (cleanType === "radio" || cleanType === "file") continue;
+          if (cleanType === "checkbox") {
+            report(at, 'raw <input type="checkbox">: use Checkbox (src/lib/components/Checkbox.svelte)', "<input>");
+          } else if (cleanType === "range") {
+            report(at, 'raw <input type="range">: use Slider (src/lib/components/Slider.svelte)', "<input>");
+          } else if (cleanType === "number") {
+            report(at, 'raw <input type="number">: use NumberField (src/lib/components/NumberField.svelte)', "<input>");
+          } else {
+            report(at, "raw <input>: use TextField (src/lib/components/TextField.svelte) so every input has a typed accessible name", "<input>");
+          }
+        }
+      }
+    },
+  },
 ];
 
 // ---------------------------------------------------------------------------

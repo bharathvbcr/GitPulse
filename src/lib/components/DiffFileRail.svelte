@@ -1,4 +1,5 @@
 <script lang="ts">
+  import TextField from "./TextField.svelte";
   /**
    * The file list that stays beside the diff.
    *
@@ -440,12 +441,12 @@
 
   <div class="flex items-center gap-1 px-2 py-1">
     <Filter size={11} class="shrink-0 text-textMuted" />
-    <input
+    <TextField
       bind:value={query}
-      type="text"
-      class="gp-field min-w-0 flex-1 text-meta!" data-size="sm"
+      class="min-w-0 flex-1 text-meta!"
+      size="sm"
       placeholder="Filter files…"
-      aria-label="Filter files in this diff"
+      ariaLabel="Filter files in this diff"
       onkeydown={(e) => {
         if (e.key === "Escape" && query) {
           e.stopPropagation();

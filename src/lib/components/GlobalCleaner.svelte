@@ -1,4 +1,7 @@
 <script lang="ts">
+  import NumberField from "./NumberField.svelte";
+  import SelectField from "./SelectField.svelte";
+  import TextAreaField from "./TextAreaField.svelte";
   import Checkbox from "./Checkbox.svelte";
   import { invoke } from "../ipc/invoke";
   import { hostPlatform } from "../stores/platformStore";
@@ -137,19 +140,62 @@
     <fieldset disabled={busy} class="space-y-4 border-0 p-0 m-0 min-w-0">
     {#if !cleaner.supported}<p class="gp-notice" data-tone="warn">Cleanup is unavailable on this platform: removal relies on Unix descriptor-relative deletion that has no Windows implementation, so nothing is deleted here. Inventory and policy guidance remain available.</p>{/if}
     <div class="grid gap-3 @2xl:grid-cols-2">
-      <label class="space-y-1">Repository roots · one absolute directory per line<textarea aria-label="Repository roots" class="gp-field-multi block w-full font-mono" rows="3" bind:value={rootsText} oninput={edited} disabled={busy}></textarea></label>
-      <label class="space-y-1">Excluded directories · one absolute directory per line<textarea aria-label="Excluded directories" class="gp-field-multi block w-full font-mono" rows="3" bind:value={exclusionsText} oninput={edited} disabled={busy}></textarea></label>
+      <label class="space-y-1">Repository roots · one absolute directory per line<TextAreaField
+        ariaLabel="Repository roots"
+        class="block w-full font-mono"
+        rows={3}
+        bind:value={rootsText}
+        oninput={edited}
+        disabled={busy}
+      /></label>
+      <label class="space-y-1">Excluded directories · one absolute directory per line<TextAreaField
+        ariaLabel="Excluded directories"
+        class="block w-full font-mono"
+        rows={3}
+        bind:value={exclusionsText}
+        oninput={edited}
+        disabled={busy}
+      /></label>
     </div>
-    <label class="space-y-1 block">Long-lived data to list · one absolute directory per line (listed with its size, never cleaned)<textarea aria-label="Long-lived data directories" class="gp-field-multi block w-full font-mono" rows="2" bind:value={longLivedText} oninput={edited} disabled={busy}></textarea></label>
+    <label class="space-y-1 block">Long-lived data to list · one absolute directory per line (listed with its size, never cleaned)<TextAreaField
+      ariaLabel="Long-lived data directories"
+      class="block w-full font-mono"
+      rows={2}
+      bind:value={longLivedText}
+      oninput={edited}
+      disabled={busy}
+    /></label>
     <button class="gp-btn" data-size="sm" onclick={addRoot} disabled={busy}><FolderPlus size={12} />Add repository root</button>
     <div class="flex flex-wrap gap-4">
-      <label>Sweeps keep output modified within <select aria-label="Global retention" class="gp-select ml-1" bind:value={draft.retention_days} onchange={edited}><option value={7}>7 days</option><option value={14}>14 days</option><option value={30}>30 days</option><option value={90}>90 days</option></select></label>
-      <label>Per-run byte budget <select aria-label="Cleanup byte budget" class="gp-select ml-1" bind:value={draft.max_run_bytes} onchange={edited}><option value={1073741824}>1 GiB</option><option value={10737418240}>10 GiB</option><option value={53687091200}>50 GiB</option><option value={107374182400}>100 GiB</option></select></label>
-      <label>Maximum directories <input aria-label="Maximum cleanup directories" class="gp-field ml-1 w-16" type="number" min="1" max="100" bind:value={draft.max_targets} oninput={edited} /></label>
+      <label>Sweeps keep output modified within <SelectField
+        ariaLabel="Global retention"
+        class="ml-1"
+        bind:value={draft.retention_days}
+        onchange={edited}
+      ><option value={7}>7 days</option><option value={14}>14 days</option><option value={30}>30 days</option><option value={90}>90 days</option></SelectField></label>
+      <label>Per-run byte budget <SelectField
+        ariaLabel="Cleanup byte budget"
+        class="ml-1"
+        bind:value={draft.max_run_bytes}
+        onchange={edited}
+      ><option value={1073741824}>1 GiB</option><option value={10737418240}>10 GiB</option><option value={53687091200}>50 GiB</option><option value={107374182400}>100 GiB</option></SelectField></label>
+      <label>Maximum directories <NumberField
+        ariaLabel="Maximum cleanup directories"
+        class="ml-1 w-16"
+        min="1"
+        max="100"
+        bind:value={draft.max_targets}
+        oninput={edited}
+      /></label>
     </div>
     <div class="gp-card p-3 space-y-2">
       <label class="flex items-center gap-2"><Checkbox ariaLabel="Enable scheduled cleanup" checked={draft.enabled} disabled={!cleaner.supported} onchange={(next) => { if (draft) { draft.enabled = next; edited(); } }} /><Clock size={13} />Automatically remove eligible output on schedule</label>
-      <label>Repeat every <select aria-label="Cleanup interval" class="gp-select mx-1" bind:value={draft.interval_hours} onchange={() => { if (draft) draft.next_run_at = 0; edited(); }}><option value={24}>day</option><option value={168}>week</option><option value={720}>30 days</option></select></label>
+      <label>Repeat every <SelectField
+        ariaLabel="Cleanup interval"
+        class="mx-1"
+        bind:value={draft.interval_hours}
+        onchange={() => { if (draft) draft.next_run_at = 0; edited(); }}
+      ><option value={24}>day</option><option value={168}>week</option><option value={720}>30 days</option></SelectField></label>
       <label class="flex items-center gap-2"><Checkbox ariaLabel="Run cleanup when Waylode is closed" checked={draft.run_when_closed} disabled={!cleaner.background_supported} onchange={(next) => { if (draft) { draft.run_when_closed = next; edited(); } }} />Also run when Waylode is closed</label>
       <p class="text-textMuted">{closedAppSchedulingReason($hostPlatform.os, cleaner.background_supported)} Otherwise, schedules run while Waylode is open, including in the background. A missed run is attempted once after restart or wake. Scheduling is off until you save it here.</p>
       <p class="text-textMuted">Next scheduled run: {cleaner.config.enabled ? new Date(cleaner.config.next_run_at * 1000).toLocaleString() : "Off"}</p>
@@ -165,16 +211,36 @@
       <p class="text-textMuted">Makes uncommitted changes protect only the directory that produced the output, so an unrelated dirty file elsewhere in a monorepo no longer blocks cleaning it. This can make more output eligible for permanent removal.</p>
       <label class="flex items-center gap-2"><Checkbox ariaLabel="Remove stale linked worktrees" checked={scopes.prune_worktrees} onchange={(next) => setScope("prune_worktrees", next)} />Remove stale linked worktrees</label>
       <p class="text-textMuted">Removes the whole worktree directory, source files included, when no process is inside it, it is clean and unlocked, and its commits are merged or idle past the period below. Branches are not deleted. Unpushed work in a clean worktree on its own branch is only protected if that branch is merged or idle.</p>
-      <label>Idle period for these scopes <select aria-label="Worktree idle days" class="gp-select ml-1" value={scopes.worktree_idle_days} onchange={(e) => setScope("worktree_idle_days", Number(e.currentTarget.value))}>{#each withCurrent(IDLE_DAY_CHOICES, scopes.worktree_idle_days) as days}<option value={days}>{days} days</option>{/each}</select></label>
+      <label>Idle period for these scopes <SelectField
+        ariaLabel="Worktree idle days"
+        class="ml-1"
+        value={scopes.worktree_idle_days}
+        onchange={(e) => setScope("worktree_idle_days", Number(e.currentTarget.value))}
+      >{#each withCurrent(IDLE_DAY_CHOICES, scopes.worktree_idle_days) as days}<option value={days}>{days} days</option>{/each}</SelectField></label>
       <label class="flex items-center gap-2"><Checkbox ariaLabel="Remove agent scratch builds" checked={scopes.agent_scratch_builds} onchange={(next) => setScope("agent_scratch_builds", next)} />Remove agent scratch builds</label>
       <p class="text-textMuted">Deletes Cargo build folders that agents leave in the scratchpad of a finished session, in scratch directories inside a repository that git ignores, and Cargo targets directly under a checkout's .claude folder (including the copies a new session worktree is seeded with). A folder qualifies only when Cargo made it, no running Claude session has its id, no process uses it, and nothing in it changed within the period below. The scratchpad and every other file in it stay. Temp directories nobody can account for are listed and never removed. A run applies these rules to what it finds then: folders that newly match since your inspection are included, and folders inside an excluded folder are not. Finished session scratchpads live in the system temp directory, so this scope is not limited to the roots above. Its approval lapses 30 days after your last inspection; a run after that skips it and says so.</p>
-      <label>Period for agent scratch builds <select aria-label="Agent scratch retention days" class="gp-select ml-1" value={scopes.agent_scratch_days} onchange={(e) => setScope("agent_scratch_days", Number(e.currentTarget.value))}>{#each withCurrent(IDLE_DAY_CHOICES, scopes.agent_scratch_days) as days}<option value={days}>{days} days</option>{/each}</select></label>
+      <label>Period for agent scratch builds <SelectField
+        ariaLabel="Agent scratch retention days"
+        class="ml-1"
+        value={scopes.agent_scratch_days}
+        onchange={(e) => setScope("agent_scratch_days", Number(e.currentTarget.value))}
+      >{#each withCurrent(IDLE_DAY_CHOICES, scopes.agent_scratch_days) as days}<option value={days}>{days} days</option>{/each}</SelectField></label>
     </div>
     <div class="gp-card p-3 space-y-2" aria-label="Build-cache clones">
       <strong>Build-cache clones</strong>
-      <label class="block">Worktrees that may hold a cloned Cargo target <select aria-label="Maximum cloned targets" class="gp-select ml-1" value={budget.max_target_clones} onchange={(e) => setBudget("max_target_clones", Number(e.currentTarget.value))}>{#each [...withCurrent(CLONE_CHOICES, budget.max_target_clones).filter(n => n !== 0), 0] as n}<option value={n}>{n === 0 ? "No limit" : n}</option>{/each}</select></label>
+      <label class="block">Worktrees that may hold a cloned Cargo target <SelectField
+        ariaLabel="Maximum cloned targets"
+        class="ml-1"
+        value={budget.max_target_clones}
+        onchange={(e) => setBudget("max_target_clones", Number(e.currentTarget.value))}
+      >{#each [...withCurrent(CLONE_CHOICES, budget.max_target_clones).filter(n => n !== 0), 0] as n}<option value={n}>{n === 0 ? "No limit" : n}</option>{/each}</SelectField></label>
       <p class="text-textMuted">Past this many in one repository, a new worktree is created without a cloned target and says why. A clone shares its blocks with the worktree it was cloned from and costs little disk until it is rebuilt; a worktree without one builds cold, which costs far more, so the default is no limit.</p>
-      <label class="block">Advisory total for linked worktrees' private bytes <select aria-label="Advisory private bytes" class="gp-select ml-1" value={budget.max_private_bytes} onchange={(e) => setBudget("max_private_bytes", Number(e.currentTarget.value))}>{#each withCurrent(PRIVATE_BYTE_CHOICES, budget.max_private_bytes) as bytes}<option value={bytes}>{bytes === 0 ? "No limit" : humanBytes(bytes)}</option>{/each}</select></label>
+      <label class="block">Advisory total for linked worktrees' private bytes <SelectField
+        ariaLabel="Advisory private bytes"
+        class="ml-1"
+        value={budget.max_private_bytes}
+        onchange={(e) => setBudget("max_private_bytes", Number(e.currentTarget.value))}
+      >{#each withCurrent(PRIVATE_BYTE_CHOICES, budget.max_private_bytes) as bytes}<option value={bytes}>{bytes === 0 ? "No limit" : humanBytes(bytes)}</option>{/each}</SelectField></label>
       <p class="text-textMuted">Storage shows a notice when linked worktrees would free more than this. It never deletes anything or blocks creation.</p>
     </div>
     {/if}

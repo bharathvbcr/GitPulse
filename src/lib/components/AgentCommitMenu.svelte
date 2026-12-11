@@ -8,6 +8,7 @@
 </script>
 
 <script lang="ts">
+  import TextField from "./TextField.svelte";
   import { onDestroy, tick } from "svelte";
   import {
     AlertTriangle,
@@ -448,13 +449,13 @@
       <label for={noteId} class="gp-label">
         Note (optional)
       </label>
-      <input
-        bind:this={noteEl}
+      <TextField
+        ariaLabel="e.g. Focus on UI fix, follow conventional commit"
+        bind:input={noteEl}
         id={noteId}
         bind:value={userNote}
-        type="text"
         placeholder="e.g. Focus on UI fix, follow conventional commit…"
-        class="gp-field w-full font-sans"
+        class="w-full font-sans"
       />
     </div>
 

@@ -21,6 +21,8 @@
 </script>
 
 <script lang="ts">
+  import SelectField from "./SelectField.svelte";
+  import TextField from "./TextField.svelte";
   import { untrack } from "svelte";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { invoke } from "../ipc/invoke";
@@ -1850,18 +1852,24 @@
              only square-cornered system widgets in the window, which is most
              of why this pane read as unfinished next to the rest. -->
         <div class="p-1 space-y-1.5 font-sans shrink-0">
-          <input type="search" aria-label="Search coverage files" placeholder="Search files…" bind:value={fileQuery} class="gp-field w-full" />
+          <TextField
+            type="search"
+            ariaLabel="Search coverage files"
+            placeholder="Search files…"
+            bind:value={fileQuery}
+            class="w-full"
+          />
           <div class="flex gap-1">
-            <select aria-label="Filter coverage language" bind:value={languageFilter} class="gp-select flex-1 min-w-0">
+            <SelectField ariaLabel="Filter coverage language" bind:value={languageFilter} class="flex-1 min-w-0">
               <option value="">All languages</option>{#each filterLanguages as language}<option value={language}>{language}</option>{/each}
-            </select>
-            <select aria-label="Filter coverage gaps" bind:value={coverageFilter} class="gp-select flex-1 min-w-0">
+            </SelectField>
+            <SelectField ariaLabel="Filter coverage gaps" bind:value={coverageFilter} class="flex-1 min-w-0">
               <option value="all">All files</option><option value="missed">With missed lines</option><option value="below80">Below 80%</option>
-            </select>
+            </SelectField>
           </div>
-          <select aria-label="Sort coverage files" bind:value={fileSort} class="gp-select w-full">
+          <SelectField ariaLabel="Sort coverage files" bind:value={fileSort} class="w-full">
             <option value="missed">Sort: most missed lines</option><option value="coverage">Sort: lowest coverage</option><option value="path">Sort: file path</option>
-          </select>
+          </SelectField>
           <div class="flex flex-wrap items-center justify-between gap-1 px-1 text-micro text-textMuted">
             <span role="status">Showing {visibleFiles.length} of {report.files.length} scanned files{report.truncated ? " · partial scan" : ""}</span>
             {#if fileQuery || languageFilter || coverageFilter !== "all"}<button type="button" class="gp-btn" data-variant="ghost" data-size="sm" onclick={clearFileFilters}>Clear filters</button>{/if}

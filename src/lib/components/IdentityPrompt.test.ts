@@ -57,7 +57,7 @@ describe("IdentityPrompt initial focus", () => {
     const { body } = render(IdentityPrompt, { props: { onSaved: () => {}, onDismiss: () => {} } });
     expect(body).toContain('placeholder="Your name"');
     expect(body).toContain('placeholder="you@example.org"');
-    expect(source).toContain("bind:this={nameEl}");
-    expect(source).toContain("bind:this={emailEl}");
+    expect(source).toContain("bind:input={nameEl}");
+    expect(source).toContain("bind:input={emailEl}");
   });
 });

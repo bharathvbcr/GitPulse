@@ -92,9 +92,9 @@ describe("the agent handoff has one implementation", () => {
     for (const field of ["model", "advisor"]) {
       expect(form).toContain(`modelOverrideChoices(settings.provider, "${field}")`);
     }
-    expect(form).toMatch(/<select class="gp-select" aria-label="Model"[\s\S]*?\{#each choices as id \(id\)\}/);
-    expect(form).toMatch(/<select class="gp-select" aria-label="Advisor model"[\s\S]*?\{#each choices as id \(id\)\}/);
-    expect(form).toMatch(/\{:else\}\s*<input class="gp-field" aria-label="Model"/);
+    expect(form).toMatch(/<SelectField\b[^>]*ariaLabel="Model"[\s\S]*?\{#each choices as id \(id\)\}/);
+    expect(form).toMatch(/<SelectField\b[^>]*ariaLabel="Advisor model"[\s\S]*?\{#each choices as id \(id\)\}/);
+    expect(form).toMatch(/\{:else\}\s*<TextField\b[^>]*ariaLabel="Model"/);
   });
 
   it("sends the sheet's key and button through one guard that refuses after a preparation", () => {

@@ -71,7 +71,7 @@ describe("TerminalPanel: notices and popovers float over the panes", () => {
       ['data-testid="terminal-session-error"', notices, body],
       ['data-testid="terminal-session-ledger-banner"', notices, body],
       ['aria-label="Find terminal session"', notices, body],
-      ['aria-label="Terminal tab name"', notices, body],
+      ['ariaLabel="Terminal tab name"', notices, body],
     ] as const;
     for (const [marker, from, to] of marked) {
       const at = panel.indexOf(marker);

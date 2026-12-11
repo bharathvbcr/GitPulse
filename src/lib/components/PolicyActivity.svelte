@@ -1,4 +1,6 @@
 <script lang="ts">
+  import SelectField from "./SelectField.svelte";
+  import TextField from "./TextField.svelte";
   import { onDestroy, untrack } from "svelte";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import { harnessStore, verdictLabel } from "../stores/harnessStore";
@@ -371,19 +373,19 @@
         </div>
 
         <form class="flex flex-wrap items-center gap-2" onsubmit={runDryRunSimulation} data-testid="policy-dry-run-form">
-          <input
-            type="text"
-            class="gp-field flex-1 min-w-48 font-mono text-xs"
+          <TextField
+            ariaLabel="Simulate command (e.g. git push --force origin feat)"
+            class="flex-1 min-w-48 font-mono text-xs"
             placeholder="Simulate command (e.g. git push --force origin feat)…"
             bind:value={simCommand}
-            data-testid="policy-dry-run-input"
+            testId="policy-dry-run-input"
           />
-          <input
-            type="text"
-            class="gp-field w-40 font-mono text-xs"
+          <TextField
+            ariaLabel="Working dir (optional)"
+            class="w-40 font-mono text-xs"
             placeholder="Working dir (optional)"
             bind:value={simWorkingDir}
-            data-testid="policy-dry-run-workdir"
+            testId="policy-dry-run-workdir"
           />
           <button
             type="submit"
@@ -694,44 +696,49 @@
 
       <label class="flex flex-col gap-1 text-micro text-textMuted">
         <span>TTL (seconds)</span>
-        <select class="gp-select text-xs" bind:value={grantTtlSecs} data-testid="policy-grant-ttl">
+        <SelectField
+          ariaLabel="TTL (seconds)"
+          class="text-xs"
+          bind:value={grantTtlSecs}
+          testId="policy-grant-ttl"
+        >
           <option value={300}>5 minutes (300s)</option>
           <option value={900}>15 minutes (900s)</option>
           <option value={3600}>1 hour (3600s)</option>
           <option value={86400}>24 hours (86400s)</option>
-        </select>
+        </SelectField>
       </label>
 
       <label class="flex flex-col gap-1 text-micro text-textMuted">
         <span>Path globs (comma-separated)</span>
-        <input
-          type="text"
-          class="gp-field font-mono text-xs"
+        <TextField
+          ariaLabel="Path globs (comma-separated)"
+          class="font-mono text-xs"
           bind:value={grantPathGlobs}
           placeholder={GRANT_GLOBS_EXAMPLE}
-          data-testid="policy-grant-paths"
+          testId="policy-grant-paths"
         />
       </label>
 
       <label class="flex flex-col gap-1 text-micro text-textMuted">
         <span>Argv prefixes (comma-separated)</span>
-        <input
-          type="text"
-          class="gp-field font-mono text-xs"
+        <TextField
+          ariaLabel="Argv prefixes (comma-separated)"
+          class="font-mono text-xs"
           bind:value={grantArgvPrefixes}
           placeholder="git push, cargo test"
-          data-testid="policy-grant-argv"
+          testId="policy-grant-argv"
         />
       </label>
 
       <label class="flex flex-col gap-1 text-micro text-textMuted">
         <span>Reason</span>
-        <input
-          type="text"
-          class="gp-field text-xs"
+        <TextField
+          ariaLabel="Reason"
+          class="text-xs"
           bind:value={grantReason}
           placeholder="Why this scoped capability is granted"
-          data-testid="policy-grant-reason"
+          testId="policy-grant-reason"
         />
       </label>
 

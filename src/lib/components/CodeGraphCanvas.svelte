@@ -7,6 +7,8 @@
 </script>
 
 <script lang="ts">
+  import SelectField from "./SelectField.svelte";
+  import TextField from "./TextField.svelte";
   import { onDestroy, onMount, untrack } from "svelte";
   import { acquireGpu2dContext, syncCanvasBackingStore } from "../canvas/gpuContext";
   import {
@@ -635,8 +637,15 @@
     <div class="map-actions flex flex-wrap items-center gap-2 min-w-0">
       <label class="map-search gp-field flex items-center gap-2 text-textMuted">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="10" cy="10" r="6"/><path d="m15 15 5 5"/></svg>
-        <input class="w-44 min-w-0 bg-transparent outline-hidden text-textPrimary" aria-label="Find a file or symbol" placeholder="Find a file or symbol…" bind:value={query} oninput={filtersChanged}
-          onkeydown={(e) => { if (e.key === "Enter" && matches[0]) focusNode(matches[0].id); }} />
+        <TextField
+          unstyled
+          class="w-44 min-w-0 bg-transparent outline-hidden text-textPrimary"
+          ariaLabel="Find a file or symbol"
+          placeholder="Find a file or symbol…"
+          bind:value={query}
+          oninput={filtersChanged}
+          onkeydown={(e) => { if (e.key === "Enter" && matches[0]) focusNode(matches[0].id); }}
+        />
         {#if query}<button type="button" class="gp-icon-btn -mr-1.5 p-0.5" aria-label="Clear search" onclick={() => query = ""}>×</button>{/if}
       </label>
       <button type="button" class="gp-btn" data-size="sm" data-testid="map-nodes-toggle" class:text-accent={showNodeList} aria-pressed={showNodeList} onclick={() => showNodeList = !showNodeList}>Nodes</button>
@@ -741,10 +750,15 @@
           <button type="button" class="gp-btn node-suspects" onclick={() => openSuspectsFor(selectedNode.id)} title="Which commit since the last known good could have broken {selectedNode.name}, ranked by what the call graph reaches from it">Find suspects for {selectedNode.name}</button>
         {/if}
         <div class="trace-controls">
-          <select class="gp-select min-w-0 flex-1 text-xs" aria-label="Trace direction" bind:value={direction} onchange={() => connectionPage = 0}>
+          <SelectField
+            class="min-w-0 flex-1 text-xs"
+            ariaLabel="Trace direction"
+            bind:value={direction}
+            onchange={() => connectionPage = 0}
+          >
             <option value="both">Both directions</option><option value="outgoing">Depends on</option><option value="incoming">Used by</option>
-          </select>
-          <select class="gp-select min-w-0 flex-1 text-xs" aria-label="Trace depth" bind:value={depth}><option value={1}>1 hop</option><option value={2}>2 hops</option><option value={3}>3 hops</option></select>
+          </SelectField>
+          <SelectField class="min-w-0 flex-1 text-xs" ariaLabel="Trace depth" bind:value={depth}><option value={1}>1 hop</option><option value={2}>2 hops</option><option value={3}>3 hops</option></SelectField>
         </div>
         <p class="trace-summary" role="status">{trace?.ids.size ?? 0} nodes in trace · {visibleConnections.length} of {connectionRows.length} direct relationships match filters/direction</p>
         {#if trace?.truncated}<p class="map-honesty" role="note">Trace limit reached (1,000 nodes or 50,000 edge visits). More nodes may be reachable.</p>{/if}

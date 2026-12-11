@@ -1,4 +1,5 @@
 <script lang="ts">
+  import TextAreaField from "../TextAreaField.svelte";
   import { untrack } from "svelte";
   import { hostPlatform } from "../../stores/platformStore";
   import { shortcutTextLabel } from "../../ui/platformCopy";
@@ -1204,15 +1205,17 @@
     {/if}
     {#if isEditing}
       <!-- Inline Code Editor Mode -->
-      <textarea
-        bind:this={editorTextareaEl}
+      <TextAreaField
+        ariaLabel="File contents editor"
+        unstyled
+        bind:textarea={editorTextareaEl}
         value={editDraft}
         oninput={onEditInput}
         disabled={isSaving}
-        spellcheck="false"
+        spellcheck={false}
         class="flex-1 w-full h-full p-4 bg-background font-mono text-xs text-textPrimary leading-relaxed focus:outline-hidden resize-none border-none {wordWrap ? 'whitespace-pre-wrap' : 'whitespace-pre overflow-x-auto'}"
         style="font-size: {0.75 * (zoomPercent / 100)}rem;"
-      ></textarea>
+      />
     {:else}
       <!-- Read-Only Syntax Highlighted View -->
       <div class="relative flex-1 w-full min-h-0 flex">

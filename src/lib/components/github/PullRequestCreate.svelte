@@ -1,4 +1,6 @@
 <script lang="ts">
+  import TextAreaField from "../TextAreaField.svelte";
+  import TextField from "../TextField.svelte";
   import Checkbox from "../Checkbox.svelte";
   /**
    * Opens a pull request from the current branch with `gh pr create`.
@@ -68,9 +70,27 @@
   {#if !headBranch}
     <div class="text-warn">HEAD is detached. Check out a branch to open a pull request from it.</div>
   {:else}
-    <div class="text-meta text-textMuted font-mono">{headBranch} → <input class="gp-field inline-block w-40 text-meta!" data-size="sm" aria-label="Base branch" bind:value={base} disabled={busy} /></div>
-    <input class="gp-field w-full" placeholder="Title" aria-label="Pull request title" bind:value={title} disabled={busy} />
-    <textarea class="gp-field-multi w-full min-h-20 font-sans" placeholder="Description" aria-label="Pull request description" bind:value={body} disabled={busy}></textarea>
+    <div class="text-meta text-textMuted font-mono">{headBranch} → <TextField
+      class="inline-block w-40 text-meta!"
+      size="sm"
+      ariaLabel="Base branch"
+      bind:value={base}
+      disabled={busy}
+    /></div>
+    <TextField
+      class="w-full"
+      placeholder="Title"
+      ariaLabel="Pull request title"
+      bind:value={title}
+      disabled={busy}
+    />
+    <TextAreaField
+      class="w-full min-h-20 font-sans"
+      placeholder="Description"
+      ariaLabel="Pull request description"
+      bind:value={body}
+      disabled={busy}
+    />
     <div class="flex items-center gap-3">
       <label class="flex items-center gap-1.5 text-meta text-textMuted"><Checkbox ariaLabel="Draft" checked={draft} disabled={busy} onchange={(next) => (draft = next)} /> draft</label>
       <span class="flex-1"></span>

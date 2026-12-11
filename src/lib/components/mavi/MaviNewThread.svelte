@@ -1,4 +1,6 @@
 <script lang="ts">
+  import TextAreaField from "../TextAreaField.svelte";
+  import TextField from "../TextField.svelte";
   /**
    * Starts a thread from a single elevated composer hero sitting on the calm
    * canvas. Inline triggers (`/`, `@`, `&`) complete commands, repository files,
@@ -808,13 +810,14 @@
       onchange={handleFileInputChange}
     />
 
-    <textarea
-      bind:this={promptEl}
+    <TextAreaField
+      unstyled
+      bind:textarea={promptEl}
       bind:value={message}
-      rows="4"
+      rows={4}
       class="mavi-hero-input text-sm text-textPrimary leading-relaxed"
       placeholder="Ask for a change…  / commands · @ files · & agents"
-      aria-label="First message"
+      ariaLabel="First message"
       oninput={() => {
         fit();
         syncCaret();
@@ -825,7 +828,7 @@
       onpaste={handlePaste}
       onblur={() => (triggerSuppressed = true)}
       onkeydown={onKeydown}
-    ></textarea>
+    />
 
     <div class="mavi-hero-bar flex flex-wrap items-center justify-between gap-2 pt-2">
       <div class="flex flex-wrap items-center gap-1.5 min-w-0">
@@ -944,13 +947,13 @@
                 </div>
 
                 <div class="flex items-center gap-1.5">
-                  <input
-                    class="gp-field font-mono flex-1 min-w-0"
-                    data-size="sm"
+                  <TextField
+                    class="font-mono flex-1 min-w-0"
+                    size="sm"
                     bind:value={model}
                     placeholder="Custom model id…"
-                    aria-label="Custom model id"
-                    spellcheck="false"
+                    ariaLabel="Custom model id"
+                    spellcheck={false}
                   />
                   {#if modelOverridden}
                     <button
@@ -1151,13 +1154,14 @@
       <div class="mavi-ssh-fields grid gap-2.5">
         <label class="grid gap-1 min-w-0">
           <span class="gp-label">Host</span>
-          <input
-            class="gp-field w-full"
+          <TextField
+            ariaLabel="Host"
+            class="w-full"
             list="mavi-ssh-hosts"
             bind:value={host}
             placeholder="devbox or me@devbox.lan"
             autocomplete="off"
-            spellcheck="false"
+            spellcheck={false}
           />
           <datalist id="mavi-ssh-hosts">
             {#each hosts as h (h)}<option value={h}></option>{/each}
@@ -1165,7 +1169,13 @@
         </label>
         <label class="grid gap-1 min-w-0">
           <span class="gp-label">Directory on the host</span>
-          <input class="gp-field font-mono w-full" bind:value={dir} placeholder="~/code/app" spellcheck="false" />
+          <TextField
+            ariaLabel="Directory on the host"
+            class="font-mono w-full"
+            bind:value={dir}
+            placeholder="~/code/app"
+            spellcheck={false}
+          />
         </label>
       </div>
       <div class="flex flex-wrap items-center gap-2.5">
@@ -1262,7 +1272,7 @@
     border-color: rgb(var(--c-accent) / 0.65);
     background: rgb(var(--c-accent) / 0.06);
   }
-  .mavi-hero-input {
+  .mavi-hero :global(.mavi-hero-input) {
     display: block;
     width: 100%;
     min-height: 112px;
@@ -1273,7 +1283,7 @@
     padding: 2px 2px 8px;
     -webkit-text-fill-color: rgb(var(--c-text));
   }
-  .mavi-hero-input::placeholder {
+  .mavi-hero :global(.mavi-hero-input::placeholder) {
     color: rgb(var(--c-text-faint));
     -webkit-text-fill-color: rgb(var(--c-text-faint));
   }

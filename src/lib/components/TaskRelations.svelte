@@ -1,4 +1,7 @@
 <script lang="ts">
+  import SelectField from "./SelectField.svelte";
+  import TextAreaField from "./TextAreaField.svelte";
+  import TextField from "./TextField.svelte";
   /**
    * A task's checklist, its links to other tasks, Linear-style child subtask
    * breakdown + multi-agent kickoff, and task-linked Inbox collaboration.
@@ -498,9 +501,9 @@
       </ul>
     {/if}
     <div class="add">
-      <input
-        class="gp-field"
-        data-testid="task-checklist-add"
+      <TextField
+        ariaLabel="Add a checklist item"
+        testId="task-checklist-add"
         data-ephemeral
         bind:value={entry}
         {disabled}
@@ -586,21 +589,21 @@
       </ul>
     {/if}
     <div class="add">
-      <select class="gp-select" aria-label="Link kind" data-ephemeral bind:value={kind} {disabled}>
+      <SelectField ariaLabel="Link kind" data-ephemeral bind:value={kind} {disabled}>
         {#each LINK_KINDS as option (option)}
           <option value={option} disabled={option === "parent" && hasParent}>
             {KIND_LABELS[option]}
           </option>
         {/each}
-      </select>
-      <input
-        class="gp-field"
+      </SelectField>
+      <TextField
+        ariaLabel="Find a task by title"
         type="search"
-        data-testid="task-link-search"
+        testId="task-link-search"
         data-ephemeral
         bind:value={query}
         {disabled}
-        maxlength="512"
+        maxlength={512}
         placeholder="Find a task by title…"
         onkeydown={(e) => {
           if (e.key === "Enter") {
@@ -655,15 +658,15 @@
       {#if childSubtasks.length > 0}
         <div class="kickoff-mode-row">
           <span class="kind">Subtask run mode</span>
-          <select
-            class="gp-select compact-select"
-            aria-label="Subtask kickoff mode"
+          <SelectField
+            class="compact-select"
+            ariaLabel="Subtask kickoff mode"
             bind:value={subtaskKickoffMode}
             disabled={disabled || breakdownBusy}
           >
             <option value="managed">Managed (warm multi-turn)</option>
             <option value="terminal">Terminal worktree</option>
-          </select>
+          </SelectField>
         </div>
         <ul class="subtask-cards" data-testid="task-child-subtasks">
           {#each childSubtasks as sub (sub.id)}
@@ -701,15 +704,15 @@
         </ul>
       {/if}
 
-      <textarea
-        class="gp-field-multi breakdown-area"
-        rows="2"
-        data-testid="task-breakdown-input"
-        aria-label="Break down into subtasks"
+      <TextAreaField
+        class="breakdown-area"
+        rows={2}
+        testId="task-breakdown-input"
+        ariaLabel="Break down into subtasks"
         bind:value={breakdownText}
         disabled={disabled || breakdownBusy}
         placeholder="Paste or enter subtasks, one per line…"
-      ></textarea>
+      />
       <div class="breakdown-actions">
         <button
           type="button"
@@ -762,9 +765,8 @@
               </div>
               {#if repositoryPath.trim()}
                 <div class="add">
-                  <input
-                    class="gp-field"
-                    aria-label="Reply to {thread.thread_key}"
+                  <TextField
+                    ariaLabel="Reply to {thread.thread_key}"
                     value={threadReplyText[thread.thread_key] ?? ""}
                     oninput={(e) => {
                       threadReplyText = {
@@ -800,20 +802,19 @@
 
       {#if task && repositoryPath.trim()}
         <div class="add">
-          <select
-            class="gp-select compact-select"
-            aria-label="Target agent"
+          <SelectField
+            class="compact-select"
+            ariaLabel="Target agent"
             bind:value={askTargetAgent}
             disabled={disabled || breakdownBusy}
           >
             {#each KICKOFF_PROVIDERS as provider (provider.id)}
               <option value={provider.id}>{provider.label}</option>
             {/each}
-          </select>
-          <input
-            class="gp-field"
-            data-testid="task-inbox-ask-input"
-            aria-label="Ask or handoff message"
+          </SelectField>
+          <TextField
+            testId="task-inbox-ask-input"
+            ariaLabel="Ask or handoff message"
             bind:value={askQuestionText}
             disabled={disabled || breakdownBusy}
             placeholder="Ask or coordinate with another agent…"
@@ -854,8 +855,8 @@
   .subtask-row-top{display:flex;align-items:center;gap:6px;min-width:0}
   .subtask-title{flex:1;min-width:0;color:inherit}
   .kickoff-mode-row,.kickoff-pills,.breakdown-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
-  .compact-select{width:auto}
-  .breakdown-area{font-size:var(--text-meta)}
+  .relations :global(.compact-select){width:auto}
+  .relations :global(.breakdown-area){font-size:var(--text-meta)}
   .item-text,.title{overflow-wrap:anywhere;flex:1;min-width:0}
   .done{text-decoration:line-through;color:rgb(var(--c-text-muted))}
   .gone{color:rgb(var(--c-text-muted));font-style:italic}
@@ -864,8 +865,8 @@
      with an ellipsis, instead of pushing the row past the sheet's column. */
   .thread-sender{flex:0 1 auto;min-width:0;max-width:40%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .add{display:flex;gap:6px;align-items:center}
-  .add input{flex:1}
-  .add button,.add select{flex-shrink:0}
+  .add :global(input){flex:1}
+  .add button,.add :global(select){flex-shrink:0}
   .results .pick{cursor:pointer;text-align:left;width:100%}
   .readiness-row{display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding:4px 0}
 </style>

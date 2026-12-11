@@ -1,4 +1,5 @@
 <script lang="ts">
+  import SelectField from "./SelectField.svelte";
   import { onMount, untrack } from "svelte";
   import NativeNotificationSettings from "./NativeNotificationSettings.svelte";
   import SendToAgent from "./SendToAgent.svelte";
@@ -103,7 +104,7 @@
       <strong>Inbox</strong>
     </div>
     <div class="controls">
-      <select class="gp-select" aria-label="Inbox filter" bind:value={filter}><option value="active">Active</option><option value="unread">Unread</option><option value="all">All</option></select>
+      <SelectField ariaLabel="Inbox filter" bind:value={filter}><option value="active">Active</option><option value="unread">Unread</option><option value="all">All</option></SelectField>
       <button type="button" class="gp-btn" onclick={() => load()} disabled={busy}>Refresh</button>
     </div>
   </header>

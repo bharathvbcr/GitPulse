@@ -13,7 +13,9 @@
   import { untrack } from "svelte";
   import { describeError } from "../ui/copy/describeFailure";
   import Checkbox from "./Checkbox.svelte";
+  import SelectField from "./SelectField.svelte";
   import Skeleton from "./Skeleton.svelte";
+  import TextField from "./TextField.svelte";
   import { worktreeSetupNotices, type WorktreeHooksPreview, type WorktreeInfo, type WorktreeRouteInfo } from "../branches/types";
   import { toastStore } from "../stores/toastStore";
   import type { TaskScope, TaskView } from "../tasks/types";
@@ -1017,57 +1019,73 @@
 
   {#if showAddForm}
     <form
-      class="gp-card mx-1 mb-1 p-2.5 space-y-1.5"
+      class="gp-card mx-1 mb-1 p-3 flex flex-col gap-2.5"
       onsubmit={(e) => {
         e.preventDefault();
         void create();
       }}
     >
-      <input
+      <div class="flex items-center justify-between">
+        <span class="text-xs font-semibold text-textPrimary">New worktree</span>
+        <Plus size={14} class="text-accent" aria-hidden="true" />
+      </div>
+      <div class="gp-separator"></div>
+      <TextField
+        label="Worktree path"
+        requirement="required"
+        description="Absolute directory path on disk"
         bind:value={newPath}
         placeholder="/absolute/path for the worktree"
         required
-        class="gp-field w-full font-mono"
+        class="w-full font-mono"
       />
-      <div class="flex gap-1.5">
-        <input
-          bind:value={newBranch}
-          placeholder="new branch (optional)"
-          class="gp-field flex-1 min-w-0 font-mono"
-        />
-        <input
-          bind:value={startPoint}
-          placeholder="start point"
-          class="gp-field flex-1 min-w-0 font-mono"
-        />
-      </div>
+      <TextField
+        label="New branch"
+        requirement="optional"
+        description="Leave blank to attach to an existing branch"
+        bind:value={newBranch}
+        placeholder="new branch (optional)"
+        class="w-full font-mono"
+      />
       <LazyView
         load={loadBranchNameSuggestion}
         name="branch name suggestions"
         props={{ onUse: (name: string) => (newBranch = name) }}
       />
-      <input
+      <TextField
+        label="Start point"
+        requirement="optional"
+        bind:value={startPoint}
+        placeholder="start point"
+        class="w-full font-mono"
+      />
+      <TextField
+        label="Sparse checkout paths"
+        requirement="optional"
         bind:value={sparsePathsInput}
-        placeholder="sparse paths, comma-separated (optional, e.g. src/auth)"
-        aria-label="Sparse checkout paths"
-        class="gp-field w-full font-mono"
+        placeholder="e.g. src/auth, src/lib"
+        class="w-full font-mono"
       />
-      <Checkbox label="Share build caches (reflink / clonefile)" checked={cowCaches} onchange={(next) => (cowCaches = next)} />
-      <Checkbox label="Seed the code map index (copy-on-write clone, then built here)" checked={seedDevmap} onchange={(next) => (seedDevmap = next)} />
-      <Checkbox
-        label="Link to the main code map instead of copying it (Waylode only)"
-        description="Only Waylode reads the link; the code map tool that agents run does not, and builds a full index beside it."
-        checked={zeroCopyDevmap}
-        onchange={(next) => (zeroCopyDevmap = next)}
-      />
-      <Checkbox
-        label="Run repository hooks (.gitpulse/hooks)"
-        checked={runHooks}
-        onchange={(next) => {
-          runHooks = next;
-          readHooksPreview();
-        }}
-      />
+      <div class="gp-separator"></div>
+      <div class="flex flex-col gap-0.5">
+        <span class="text-meta font-medium text-textPrimary mb-0.5">Workspace options</span>
+        <Checkbox label="Share build caches (reflink / clonefile)" checked={cowCaches} onchange={(next) => (cowCaches = next)} />
+        <Checkbox label="Seed the code map index (copy-on-write clone, then built here)" checked={seedDevmap} onchange={(next) => (seedDevmap = next)} />
+        <Checkbox
+          label="Link to the main code map instead of copying it (Waylode only)"
+          description="Only Waylode reads the link; the code map tool that agents run does not, and builds a full index beside it."
+          checked={zeroCopyDevmap}
+          onchange={(next) => (zeroCopyDevmap = next)}
+        />
+        <Checkbox
+          label="Run repository hooks (.gitpulse/hooks)"
+          checked={runHooks}
+          onchange={(next) => {
+            runHooks = next;
+            readHooksPreview();
+          }}
+        />
+      </div>
       {#if runHooks}
         <div class="rounded-xl bg-surface p-1.5 text-micro text-textMuted" data-testid="worktree-hooks-consent">
           {#if hooksError}
@@ -1544,9 +1562,8 @@
                   data-size="sm"
                 >unbind</button>
               {:else if taskView.leases.length > 0}
-                <select
-                  class="gp-select"
-                  aria-label="Bind {wt.name} to a task"
+                <SelectField
+                  ariaLabel="Bind {wt.name} to a task"
                   onchange={(e) => {
                     const id = (e.currentTarget as HTMLSelectElement).value;
                     if (id) void bindTask(wt, id);
@@ -1556,7 +1573,7 @@
                   {#each taskView.leases as l (l.task_id)}
                     <option value={l.task_id}>{l.task_id}</option>
                   {/each}
-                </select>
+                </SelectField>
               {/if}
             </div>
           {:else if taskView?.error || taskStateError}

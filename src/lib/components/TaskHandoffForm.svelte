@@ -1,4 +1,6 @@
 <script lang="ts">
+  import SelectField from "./SelectField.svelte";
+  import TextField from "./TextField.svelte";
   /**
    * The agent-handoff form: which agent, which connection, which checkout,
    * which permission mode — and the launch itself.
@@ -445,22 +447,26 @@
 
   {#if repositoryIds.length > 1}
     <label>Repository
-      <select class="gp-select" bind:value={repositoryId} disabled={locked} onchange={() => { touchedCheckout = false; }}>
+      <SelectField
+        ariaLabel="Repository"
+        bind:value={repositoryId}
+        disabled={locked}
+        onchange={() => { touchedCheckout = false; }}
+      >
         {#each repositoryIds as id (id)}
           <option value={id}>{repositories.find((repo) => repo.id === id)?.name ?? id}</option>
         {/each}
-      </select>
+      </SelectField>
     </label>
   {/if}
 
   <label>Working checkout
     <span class="checkout">
       {#if candidates.length}
-        <select
-          class="gp-select"
+        <SelectField
           value={candidates.some((entry) => entry.path === checkout) ? checkout : "__custom__"}
           disabled={locked}
-          aria-label="Known checkouts"
+          ariaLabel="Known checkouts"
           onchange={(e) => {
             const next = e.currentTarget.value;
             if (next !== "__custom__") { checkout = next; touchedCheckout = true; }
@@ -470,14 +476,13 @@
             <option value={candidate.path}>{candidate.label}{candidate.source === "derived" ? " — repository folder" : ""}</option>
           {/each}
           <option value="__custom__">Another folder…</option>
-        </select>
+        </SelectField>
       {/if}
-      <input
-        class="gp-field"
+      <TextField
         value={checkout}
         disabled={locked}
         placeholder={`Path to the ${repositoryName} checkout`}
-        aria-label="Checkout path"
+        ariaLabel="Checkout path"
         maxlength={MAX_CHECKOUT_LENGTH}
         oninput={(e) => { checkout = e.currentTarget.value; touchedCheckout = true; }}
       />
@@ -508,9 +513,14 @@
   {/if}
 
   <label>Permission mode
-    <select class="gp-select" bind:value={settings.permission} disabled={locked} onchange={() => { acknowledged = false; }}>
+    <SelectField
+      ariaLabel="Permission mode"
+      bind:value={settings.permission}
+      disabled={locked}
+      onchange={() => { acknowledged = false; }}
+    >
       {#each PERMISSION_MODES as mode (mode)}<option value={mode}>{PERMISSION_LABELS[mode].label}</option>{/each}
-    </select>
+    </SelectField>
   </label>
   <p class="meta" data-testid="permission-detail">{PERMISSION_LABELS[settings.permission]?.detail ?? ""}</p>
   {#if overrideFields.length}
@@ -520,29 +530,58 @@
         {#if overrideFields.includes("model")}
           {@const choices = modelOverrideChoices(settings.provider, "model")}
           {#if choices}
-            <select class="gp-select" aria-label="Model" value={modelOverride.model} disabled={locked} onchange={(e) => { modelOverride = { ...modelOverride, model: e.currentTarget.value }; }}>
+            <SelectField
+              ariaLabel="Model"
+              value={modelOverride.model}
+              disabled={locked}
+              onchange={(e) => { modelOverride = { ...modelOverride, model: e.currentTarget.value }; }}
+            >
               <option value="">Saved model</option>
               {#each choices as id (id)}<option value={id}>{id}</option>{/each}
-            </select>
+            </SelectField>
           {:else}
-            <input class="gp-field" aria-label="Model" placeholder="Saved default" maxlength={MAX_MODEL_ID_LEN} value={modelOverride.model} disabled={locked} oninput={(e) => { modelOverride = { ...modelOverride, model: e.currentTarget.value }; }} />
+            <TextField
+              ariaLabel="Model"
+              placeholder="Saved default"
+              maxlength={MAX_MODEL_ID_LEN}
+              value={modelOverride.model}
+              disabled={locked}
+              oninput={(e) => { modelOverride = { ...modelOverride, model: e.currentTarget.value }; }}
+            />
           {/if}
         {/if}
         {#if overrideFields.includes("effort")}
-          <select class="gp-select" aria-label="Effort" value={modelOverride.effort} disabled={locked} onchange={(e) => { modelOverride = { ...modelOverride, effort: e.currentTarget.value }; }}>
+          <SelectField
+            ariaLabel="Effort"
+            value={modelOverride.effort}
+            disabled={locked}
+            onchange={(e) => { modelOverride = { ...modelOverride, effort: e.currentTarget.value }; }}
+          >
             <option value="">Saved effort</option>
             {#each EFFORT_LEVELS as level (level)}<option value={level}>{level}</option>{/each}
-          </select>
+          </SelectField>
         {/if}
         {#if overrideFields.includes("advisor")}
           {@const choices = modelOverrideChoices(settings.provider, "advisor")}
           {#if choices}
-            <select class="gp-select" aria-label="Advisor model" value={modelOverride.advisor} disabled={locked} onchange={(e) => { modelOverride = { ...modelOverride, advisor: e.currentTarget.value }; }}>
+            <SelectField
+              ariaLabel="Advisor model"
+              value={modelOverride.advisor}
+              disabled={locked}
+              onchange={(e) => { modelOverride = { ...modelOverride, advisor: e.currentTarget.value }; }}
+            >
               <option value="">Saved advisor</option>
               {#each choices as id (id)}<option value={id}>{id}</option>{/each}
-            </select>
+            </SelectField>
           {:else}
-            <input class="gp-field" aria-label="Advisor model" placeholder="Saved advisor" maxlength={MAX_MODEL_ID_LEN} value={modelOverride.advisor} disabled={locked} oninput={(e) => { modelOverride = { ...modelOverride, advisor: e.currentTarget.value }; }} />
+            <TextField
+              ariaLabel="Advisor model"
+              placeholder="Saved advisor"
+              maxlength={MAX_MODEL_ID_LEN}
+              value={modelOverride.advisor}
+              disabled={locked}
+              oninput={(e) => { modelOverride = { ...modelOverride, advisor: e.currentTarget.value }; }}
+            />
           {/if}
         {/if}
       </div>
@@ -594,9 +633,9 @@
   .meta{margin:0;font-size:var(--text-meta);color:rgb(var(--c-text-muted));line-height:1.5}
   label{display:flex;flex-direction:column;gap:6px;margin:0}
   .checkout{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
-  .checkout select{flex:1 1 12rem;min-width:0}
-  .checkout input{flex:2 1 14rem;min-width:0}
-  select.gp-select,input.gp-field{width:100%;min-width:0}
+  .checkout :global(select){flex:1 1 12rem;min-width:0}
+  .checkout :global(input){flex:2 1 14rem;min-width:0}
+  .handoff-form :global(select.gp-select),.handoff-form :global(input.gp-field){width:100%;min-width:0}
   .ack{flex-direction:row;align-items:flex-start;gap:7px;font-size:var(--text-meta);color:rgb(var(--c-text-muted))}
   .error{margin:0;font-size:var(--text-meta);color:rgb(var(--c-danger))}
   .warn{margin:0;font-size:var(--text-meta);color:rgb(var(--c-warn))}

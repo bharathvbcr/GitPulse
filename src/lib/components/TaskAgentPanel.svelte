@@ -1,4 +1,5 @@
 <script lang="ts">
+  import TextAreaField from "./TextAreaField.svelte";
   /**
    * The task sheet's Agents pane: the agents working on this task, a way to
    * start another, and the attempts that have ended.
@@ -707,9 +708,19 @@
     {#if run.kind === "managed" && detail?.id === run.id}
       <section aria-label="Managed run details">
         <p>Saved output · revision {detail.revision}</p>
-        <textarea class="gp-field gp-field-multi" readonly rows="7" aria-label="Managed agent output" value={detail.output ?? "No output saved yet."}></textarea>
+        <TextAreaField
+          readonly
+          rows={7}
+          ariaLabel="Managed agent output"
+          value={detail.output ?? "No output saved yet."}
+        />
         {#if detail.output_truncated}<p>Output reached the 128 KiB retention limit.</p>{/if}
-        <details><summary>Effective provider settings</summary><textarea class="gp-field gp-field-multi" readonly rows="7" aria-label="Effective provider settings" value={detail.effective_configuration ?? "Settings are not recorded yet."}></textarea></details>
+        <details><summary>Effective provider settings</summary><TextAreaField
+          readonly
+          rows={7}
+          ariaLabel="Effective provider settings"
+          value={detail.effective_configuration ?? "Settings are not recorded yet."}
+        /></details>
         <div class="actions"><button class="gp-btn" data-size="sm" type="button" onclick={() => inspect(run)} disabled={!free}>Refresh output</button><button class="gp-btn" data-size="sm" type="button" onclick={() => { detail = null; }}>Close details</button></div>
       </section>
     {/if}
@@ -857,5 +868,5 @@
   @keyframes gp-agent-pulse{50%{opacity:.45}}
   .actions{display:flex;flex-wrap:wrap;gap:6px;margin-top:9px}
   .actions :global(svg){display:inline;vertical-align:-2px;margin-right:3px}
-  textarea{min-width:0;width:100%;margin-top:6px}
+  .run :global(textarea){min-width:0;width:100%;margin-top:6px}
 </style>

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import TextAreaField from "../TextAreaField.svelte";
   /**
    * One permission request, answered in place. What the agent wants to run is
    * shown in full before the answer: the command, the URL, or for an edit
@@ -195,13 +196,14 @@
     {#if denying}
       <label class="block mt-3">
         <span class="gp-label">Tell the agent why (optional)</span>
-        <textarea
-          bind:this={denyNoteEl}
-          class="gp-field gp-field-multi w-full mt-1.5"
-          rows="2"
+        <TextAreaField
+          ariaLabel="Tell the agent why (optional)"
+          bind:textarea={denyNoteEl}
+          class="w-full mt-1.5"
+          rows={2}
           bind:value={note}
           placeholder="Not that file; edit the test instead"
-        ></textarea>
+        />
       </label>
     {/if}
 

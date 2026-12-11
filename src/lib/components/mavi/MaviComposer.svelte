@@ -1,4 +1,5 @@
 <script lang="ts">
+  import TextAreaField from "../TextAreaField.svelte";
   /**
    * Writes the next turn. Supports Enter-to-send (Shift+Enter for new line) or
    * Cmd/Ctrl+Enter-to-send (Enter for new line), plus `/`, `@`, and `&`
@@ -618,13 +619,14 @@
           tabindex="-1"
           onchange={handleFileInputChange}
         />
-        <textarea
-          bind:this={field}
+        <TextAreaField
+          unstyled
+          bind:textarea={field}
           bind:value={text}
-          rows="1"
+          rows={1}
           class="mavi-input {textClass} text-textPrimary"
           {placeholder}
-          aria-label="Message to the agent"
+          ariaLabel="Message to the agent"
           {disabled}
           onkeydown={onKeydown}
           onkeyup={syncCaret}
@@ -639,7 +641,7 @@
             fit();
             onDraft?.(text);
           }}
-        ></textarea>
+        />
         <div class="flex items-center gap-1.5 pt-1">
           {#if onChangeMode}
             <MaviModePicker
@@ -751,7 +753,7 @@
   .mavi-composer-disabled {
     opacity: 0.6;
   }
-  .mavi-input {
+  .mavi-composer :global(.mavi-input) {
     display: block;
     width: 100%;
     resize: none;
@@ -762,7 +764,7 @@
     min-height: 2.25em;
     -webkit-text-fill-color: rgb(var(--c-text));
   }
-  .mavi-input::placeholder {
+  .mavi-composer :global(.mavi-input::placeholder) {
     color: rgb(var(--c-text-faint));
     -webkit-text-fill-color: rgb(var(--c-text-faint));
   }

@@ -61,6 +61,7 @@
 </script>
 
 <script lang="ts">
+  import TextField from "./TextField.svelte";
   import { onDestroy, untrack } from "svelte";
   import { crossfade } from "svelte/transition";
   import { beginGeneration } from "../async/guard";
@@ -1194,12 +1195,12 @@
             void runDocsSearch();
           }}
         >
-          <input
+          <TextField
             type="search"
-            class="gp-field flex-1"
+            class="flex-1"
             placeholder="Full-text markdown search…"
             bind:value={docsQuery}
-            aria-label="Search repository markdown"
+            ariaLabel="Search repository markdown"
           />
           <button type="submit" class="gp-btn text-meta px-2 py-1" disabled={docsSearching || !$repoStore.currentPath || !docsQuery.trim()}>
             {docsSearching ? "Searching…" : "Search"}
@@ -1399,11 +1400,11 @@
               {/if}
             </span>
           {/if}
-          <input
+          <TextField
             type="search"
-            class="gp-field w-full"
+            class="w-full"
             placeholder="Filter areas"
-            aria-label="Filter subsystem areas"
+            ariaLabel="Filter subsystem areas"
             bind:value={treeFilter}
           />
         </div>

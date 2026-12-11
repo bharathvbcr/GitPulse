@@ -1,4 +1,5 @@
 <script lang="ts">
+  import TextField from "./TextField.svelte";
   import { openConflicts } from "../ui/workConflicts";
   import { onMount, tick, untrack } from "svelte";
   import { AlertTriangle, ArrowRight, Check, Cloud, GitBranch, GitMerge, Search, X } from "@lucide/svelte";
@@ -155,7 +156,17 @@
       <label for="merge-branch-search" class="sr-only">Search branches to merge</label>
       <div class="flex items-center gap-2 gp-field">
         <Search size={14} class="text-textMuted shrink-0" />
-        <input id="merge-branch-search" bind:this={searchInput} bind:value={query} disabled={busy} placeholder="Search local and remote branches…" class="min-w-0 w-full bg-transparent outline-hidden" onkeydown={(event) => { if (event.key === "ArrowDown") navigateChoices(event); }} />
+        <TextField
+          ariaLabel="Search branches to merge"
+          unstyled
+          id="merge-branch-search"
+          bind:input={searchInput}
+          bind:value={query}
+          disabled={busy}
+          placeholder="Search local and remote branches…"
+          class="min-w-0 w-full bg-transparent outline-hidden"
+          onkeydown={(event) => { if (event.key === "ArrowDown") navigateChoices(event); }}
+        />
         {#if query}<button type="button" class="gp-icon-btn" data-size="sm" aria-label="Clear merge search" disabled={busy} onclick={() => { query = ""; searchInput?.focus(); }}><X size={13} /></button>{/if}
       </div>
       <div class="gp-segmented mt-3" role="group" aria-label="Branch origin">

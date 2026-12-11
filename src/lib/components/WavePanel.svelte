@@ -1,4 +1,5 @@
 <script lang="ts">
+  import NumberField from "./NumberField.svelte";
   import { onDestroy, onMount } from "svelte";
   import Checkbox from "./Checkbox.svelte";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
@@ -112,10 +113,24 @@
   <div class="head">
     <h2>Run in waves <span class="repo" data-testid="wave-repo">{repositoryId ? `in ${nameOf(repositoryId)}` : "(choose a repository)"}</span></h2>
     <label>Tasks per wave
-      <input class="gp-field" type="number" min="1" max={MAX_WAVE_SIZE} bind:value={size} disabled={running || busy} data-testid="wave-size" />
+      <NumberField
+        ariaLabel="Tasks per wave"
+        min="1"
+        max={MAX_WAVE_SIZE}
+        bind:value={size}
+        disabled={running || busy}
+        testId="wave-size"
+      />
     </label>
     <label>Waves
-      <input class="gp-field" type="number" min="1" max={MAX_WAVES} bind:value={waves} disabled={running || busy} data-testid="wave-count" />
+      <NumberField
+        ariaLabel="Waves"
+        min="1"
+        max={MAX_WAVES}
+        bind:value={waves}
+        disabled={running || busy}
+        testId="wave-count"
+      />
     </label>
     <div title="Allow a wave to start from a ranking in which some tasks were not checked for a failed verification. A board whose links were not read is never launched from.">
       <Checkbox label="Allow unchecked ranking" checked={acceptUnchecked} disabled={running || busy} testId="wave-accept-unchecked" onchange={(next) => { acceptUnchecked = next; }} />
@@ -151,7 +166,7 @@
   .head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
   h2{font-size:var(--text-xs);font-weight:600;margin:0;flex:1}
   label{font-size:var(--text-meta);display:flex;align-items:center;gap:6px}
-  input{width:52px}
+  .wave :global(input){width:52px}
   .repo{font-weight:400;color:rgb(var(--c-text-muted))}
   .note{font-size:var(--text-meta);margin:0;color:rgb(var(--c-text-muted))}
   .members{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:4px}

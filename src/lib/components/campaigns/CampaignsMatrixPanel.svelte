@@ -1,4 +1,8 @@
 <script lang="ts">
+  import NumberField from "../NumberField.svelte";
+  import SelectField from "../SelectField.svelte";
+  import TextAreaField from "../TextAreaField.svelte";
+  import TextField from "../TextField.svelte";
   import { onMount } from "svelte";
   import { Award, Copy, Download, GitBranch, Play, Plus, RefreshCw, Trophy, Workflow } from "@lucide/svelte";
   import {
@@ -218,17 +222,16 @@
   {#if tab === "campaigns"}
     <form class="gp-card p-3 bg-background/60 flex flex-col gap-2" onsubmit={handleCreateCampaign}>
       <div class="flex items-center gap-2 flex-wrap">
-        <input
-          type="text"
-          class="gp-field flex-1"
+        <TextField
+          class="flex-1"
           placeholder="Campaign title (e.g. Auth refactor + verifier gate)"
           bind:value={campTitle}
-          aria-label="Campaign title"
-          data-testid="campaign-title-input"
+          ariaLabel="Campaign title"
+          testId="campaign-title-input"
         />
         <label class="text-micro text-textMuted flex items-center gap-1">
           <span>Max parallel</span>
-          <input type="number" min="1" max="8" class="gp-field w-14" bind:value={campMaxParallel} />
+          <NumberField ariaLabel="Max parallel" min="1" max="8" class="w-14" bind:value={campMaxParallel} />
         </label>
         <button type="button" class="gp-btn" data-size="sm" onclick={addDraftNode}>
           <Plus size={11} />
@@ -242,12 +245,12 @@
       <div class="flex flex-wrap gap-2">
         {#each draftNodes as node, idx (node.id)}
           <div class="gp-card px-2 py-1.5 text-micro flex items-center gap-1.5 bg-surface">
-            <input type="text" class="gp-field w-24" bind:value={draftNodes[idx]!.title} aria-label="Node title" />
-            <select class="gp-select" bind:value={draftNodes[idx]!.role} aria-label="Node role">
+            <TextField class="w-24" bind:value={draftNodes[idx]!.title} ariaLabel="Node title" />
+            <SelectField bind:value={draftNodes[idx]!.role} ariaLabel="Node role">
               <option value="author">author</option>
               <option value="verifier">verifier</option>
-            </select>
-            <input type="text" class="gp-field w-20" bind:value={draftNodes[idx]!.launcher} aria-label="Node launcher" />
+            </SelectField>
+            <TextField class="w-20" bind:value={draftNodes[idx]!.launcher} ariaLabel="Node launcher" />
           </div>
         {/each}
       </div>
@@ -327,7 +330,12 @@
   {:else}
     <form class="gp-card p-3 bg-background/60 flex flex-col gap-2" onsubmit={handleStartRace}>
       <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
-        <input type="text" class="gp-field" placeholder="Race title" bind:value={raceTitle} aria-label="Race title" data-testid="race-title-input" />
+        <TextField
+          placeholder="Race title"
+          bind:value={raceTitle}
+          ariaLabel="Race title"
+          testId="race-title-input"
+        />
         <div class="flex items-center justify-end gap-2">
           <button type="button" class="gp-btn" data-size="sm" onclick={addCandidateSpec}>
             <Plus size={11} />
@@ -339,12 +347,18 @@
           </button>
         </div>
       </div>
-      <textarea class="gp-field-multi min-h-16" placeholder="Shared prompt across all candidate worktrees…" bind:value={racePrompt} aria-label="Race prompt" data-testid="race-prompt-input"></textarea>
+      <TextAreaField
+        class="min-h-16"
+        placeholder="Shared prompt across all candidate worktrees…"
+        bind:value={racePrompt}
+        ariaLabel="Race prompt"
+        testId="race-prompt-input"
+      />
       <div class="flex flex-wrap gap-2">
         {#each raceCandidates as _c, idx (`${idx}`)}
           <div class="gp-card px-2 py-1 text-micro flex items-center gap-1.5 bg-surface">
-            <input type="text" class="gp-field w-28" bind:value={raceCandidates[idx]!.label} aria-label="Candidate label" />
-            <input type="text" class="gp-field w-20" bind:value={raceCandidates[idx]!.provider} aria-label="Candidate provider" />
+            <TextField class="w-28" bind:value={raceCandidates[idx]!.label} ariaLabel="Candidate label" />
+            <TextField class="w-20" bind:value={raceCandidates[idx]!.provider} ariaLabel="Candidate provider" />
           </div>
         {/each}
       </div>

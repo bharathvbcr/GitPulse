@@ -19,6 +19,7 @@
 </script>
 
 <script lang="ts">
+  import TextField from "./TextField.svelte";
   import { keyedList } from "../ui/eachKeys";
   import { SvelteSet } from "svelte/reactivity";
   import { untrack } from "svelte";
@@ -1249,11 +1250,11 @@
               </div>
               <label class="relative flex-1 min-w-44">
                 <Search size={12} class="absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted pointer-events-none" />
-                <input
-                  class="gp-field w-full pl-7!"
+                <TextField
+                  class="w-full pl-7!"
                   type="search"
                   placeholder="Filter by number, title or branch"
-                  aria-label="Filter pull requests"
+                  ariaLabel="Filter pull requests"
                   bind:value={prQuery}
                 />
               </label>
@@ -1373,11 +1374,12 @@
             {#if ctx.issues.length > 3}
               <label class="relative w-48">
                 <Search size={12} class="absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted pointer-events-none" />
-                <input
-                  class="gp-field w-full pl-7!" data-size="sm"
+                <TextField
+                  class="w-full pl-7!"
+                  size="sm"
                   type="search"
                   placeholder="Filter issues"
-                  aria-label="Filter issues"
+                  ariaLabel="Filter issues"
                   bind:value={issueQuery}
                 />
               </label>
@@ -1463,11 +1465,11 @@
             <EmptyState icon={Workflow} title="No Actions workflows" compact />
           {:else}
             <div class="flex items-center gap-2 mb-2">
-              <input
-                class="gp-field flex-1 min-w-0"
+              <TextField
+                class="flex-1 min-w-0"
                 placeholder="branch or tag (dispatch ref)"
                 bind:value={dispatchRef}
-                aria-label="Dispatch ref"
+                ariaLabel="Dispatch ref"
               />
             </div>
             <div class={compactWfRows ? "space-y-1" : "space-y-2"}>

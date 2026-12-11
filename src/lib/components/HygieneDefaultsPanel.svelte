@@ -1,4 +1,5 @@
 <script lang="ts">
+  import SelectField from "./SelectField.svelte";
   /**
    * The host-wide half of repository hygiene.
    *
@@ -58,15 +59,14 @@
 
   <label class="flex flex-wrap items-center gap-2 text-textSecondary">
     <Clock size={12} /> Default retention · keep output modified within
-    <select
-      aria-label="Default retention for every repository"
-      class="gp-select"
+    <SelectField
+      ariaLabel="Default retention for every repository"
       value={defaults.retentionDays}
       onchange={(event) =>
         commit({ ...defaults, retentionDays: Number(event.currentTarget.value) })}
     >
       {#each RETENTION_CHOICES as days (days)}<option value={days}>{days} days</option>{/each}
-    </select>
+    </SelectField>
   </label>
 
   <SettingToggle

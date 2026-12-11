@@ -99,7 +99,7 @@ describe("HostLoadInputSetting", () => {
     expect(source).not.toMatch(/\bsetInterval\s*\(/);
   });
 
-  it("draws its mode chooser with gp-select", () => {
-    expect(source).toMatch(/<select[^>]*class="gp-select /s);
+  it("draws its mode chooser with SelectField (which applies gp-select)", () => {
+    expect(source).toMatch(/<SelectField\b/);
   });
 });

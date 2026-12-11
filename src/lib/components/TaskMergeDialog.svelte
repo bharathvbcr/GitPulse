@@ -1,4 +1,5 @@
 <script lang="ts">
+  import TextAreaField from "./TextAreaField.svelte";
   /**
    * The board's Merge: pick the card that stays, say why, and fold the rest
    * into it.
@@ -73,7 +74,15 @@
           {/each}
         </fieldset>
         <label class="reason">Why these are one task
-          <textarea class="gp-field-multi" rows="2" maxlength="2000" bind:value={reason} disabled={busy} placeholder="Recorded in each task's history" data-testid="task-merge-reason"></textarea>
+          <TextAreaField
+            ariaLabel="Why these are one task"
+            rows={2}
+            maxlength={2000}
+            bind:value={reason}
+            disabled={busy}
+            placeholder="Recorded in each task's history"
+            testId="task-merge-reason"
+          />
         </label>
         {#if error}<p class="error" role="alert">{error}</p>{/if}
       {:else}
@@ -108,7 +117,7 @@
   fieldset label{display:flex;gap:8px;align-items:flex-start}
   fieldset span{overflow-wrap:anywhere}
   .reason{display:flex;flex-direction:column;gap:6px;font-weight:600}
-  textarea{font:inherit;font-weight:400;resize:vertical}
+  .reason :global(textarea){font:inherit;font-weight:400;resize:vertical}
   ul{list-style:none;padding:0;margin:0;max-height:260px;overflow:auto;display:flex;flex-direction:column;gap:4px}
   li{padding:8px 0;display:flex;flex-wrap:wrap;gap:4px 12px;justify-content:space-between}
   li span{overflow-wrap:anywhere;flex:1;min-width:160px}

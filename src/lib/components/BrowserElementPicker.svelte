@@ -1,4 +1,5 @@
 <script lang="ts">
+  import TextField from "./TextField.svelte";
   import { onDestroy, onMount, tick } from "svelte";
   import {
     ArrowDown,
@@ -1412,13 +1413,13 @@
       {:else}
         <Search size={12} class="text-textMuted shrink-0" />
       {/if}
-      <input
-        bind:this={searchInputEl}
+      <TextField
+        unstyled
+        bind:input={searchInputEl}
         bind:value={searchQuery}
-        type="text"
         placeholder="Selector, @role, or text…"
-        aria-label="Search elements"
-        data-testid="browser-pick-search-input"
+        ariaLabel="Search elements"
+        testId="browser-pick-search-input"
         class="flex-1 min-w-0 bg-transparent text-meta font-mono text-textPrimary outline-none placeholder:text-textMuted"
         oninput={handleSearchInput}
       />
@@ -1944,14 +1945,13 @@
         {/if}
 
         <div class="flex items-center gap-1.5">
-          <input
+          <TextField
             bind:value={note}
-            type="text"
             placeholder="Add a note for the agent…"
-            aria-label="Note for agent"
-            data-testid="browser-pick-note"
-            class="gp-field flex-1 min-w-0"
-            data-size="sm"
+            ariaLabel="Note for agent"
+            testId="browser-pick-note"
+            class="flex-1 min-w-0"
+            size="sm"
           />
           <button
             type="button"
@@ -2031,14 +2031,13 @@
         {/each}
       </div>
       <div class="flex items-center gap-1.5">
-        <input
+        <TextField
           bind:value={note}
-          type="text"
           placeholder="Add a note for the agent…"
-          aria-label="Note for agent"
-          data-testid="browser-pick-note"
-          class="gp-field flex-1 min-w-0"
-          data-size="sm"
+          ariaLabel="Note for agent"
+          testId="browser-pick-note"
+          class="flex-1 min-w-0"
+          size="sm"
         />
         <button
           type="button"

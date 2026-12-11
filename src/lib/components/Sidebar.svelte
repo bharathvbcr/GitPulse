@@ -48,6 +48,7 @@
 </script>
 
 <script lang="ts">
+  import TextField from "./TextField.svelte";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { LAYERS } from "../ui/layers";
   import { displayName } from "../repos/paths";
@@ -737,13 +738,12 @@
           size={13}
           class="absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted pointer-events-none"
         />
-        <input
+        <TextField
           bind:value={fileFilter}
-          type="text"
           placeholder="Filter files…"
-          aria-label="Filter files"
+          ariaLabel="Filter files"
           title="Filter both change lists by path"
-          class="gp-field w-full pl-8 pr-2 py-1.5"
+          class="w-full pl-8 pr-2 py-1.5"
         />
       </div>
 

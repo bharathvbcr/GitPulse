@@ -1,4 +1,5 @@
 <script lang="ts">
+  import TextField from "./TextField.svelte";
   import { onMount } from "svelte";
   import { sectionShortcutRows, viewShortcutRows } from "../views/viewShortcuts";
   import { featureStore } from "../features/featureStore";
@@ -309,11 +310,12 @@
         <div class="flex items-center gap-2">
           <div class="relative">
             <Search size={13} class="absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted" />
-            <input
-              type="text"
+            <TextField
+              ariaLabel="Search shortcuts"
               bind:value={filterQuery}
               placeholder="Search shortcuts…"
-              class="gp-field pl-7! text-xs! w-44!" data-size="sm"
+              class="pl-7! text-xs! w-44!"
+              size="sm"
             />
           </div>
           <button

@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { BROWSER_HARNESSES, DEFAULT_DEADLINE_SECONDS, HARNESS_DEADLINE_SECONDS, chromeBinary, engineDisplayName, harnessDeadlineSeconds, harnessQuery, nativeRunnerBinary, nativeRunnerEnv, readBrowserVerdict, resolveEngine, verdictRowFloor, waitForProcessClose } from "./browser-regressions.mjs";
+import { AXE_LABEL_RULES, BROWSER_HARNESSES, DEFAULT_DEADLINE_SECONDS, HARNESS_DEADLINE_SECONDS, chromeBinary, engineDisplayName, harnessDeadlineSeconds, harnessQuery, nativeRunnerBinary, nativeRunnerEnv, readBrowserVerdict, resolveEngine, verdictRowFloor, waitForProcessClose } from "./browser-regressions.mjs";
 import { wallClockBudget } from "../src/lib/testing/wallClock";
 
 describe("browser regression gate", () => {
@@ -32,6 +32,14 @@ describe("browser regression gate", () => {
     const native = readFileSync(new URL("./webkit-regressions.swift", import.meta.url), "utf8");
     const paths = [...native.matchAll(/"\/harness\/([^"/]+)\.html"/g)].map(match => match[1]);
     expect(paths.sort()).toEqual([...BROWSER_HARNESSES].sort());
+  });
+
+  it("injects axe-core label audit rules (label, select-name, aria-input-field-name) into every browser harness", () => {
+    expect([...AXE_LABEL_RULES]).toEqual(["label", "select-name", "aria-input-field-name"]);
+    const runner = readFileSync(new URL("./browser-regressions.mjs", import.meta.url), "utf8");
+    expect(runner).toContain("/__gp_axe.js");
+    expect(runner).toContain("node_modules/axe-core/axe.min.js");
+    expect(runner).toContain("window.axe.run");
   });
   it("keeps the cross-platform Rust tao/wry runner aligned with every supported harness", () => {
     const runner = readFileSync(new URL("../src-tauri/examples/webview_regressions.rs", import.meta.url), "utf8");

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import TextField from "./TextField.svelte";
   /**
    * One line in, one saved task out.
    *
@@ -114,18 +115,16 @@
 <div class="quick-add" class:is-compact={compact} data-testid="task-quick-add">
   <div class="field">
     <Plus size={12} class="shrink-0 text-textMuted" />
-    <input
-      bind:this={input}
+    <TextField
+      bind:input={input}
       bind:value={text}
-      class="gp-field"
       data-size={compact ? "sm" : undefined}
-      type="text"
-      aria-label="Quick add task"
-      aria-describedby="quick-add-hint"
+      ariaLabel="Quick add task"
+      ariaDescribedBy="quick-add-hint"
       {placeholder}
-      maxlength="4096"
+      maxlength={4096}
       autocomplete="off"
-      spellcheck="false"
+      spellcheck={false}
       {disabled}
       readonly={busy}
       aria-busy={busy}
@@ -198,8 +197,8 @@
 <style>
   .quick-add{display:flex;flex-direction:column;gap:6px;min-width:0}
   .field{display:flex;align-items:center;gap:6px;min-width:0}
-  .field input{flex:1;min-width:0;font-size:var(--text-xs)}
-  .is-compact .field input{font-size:var(--text-meta)}
+  .field :global(input){flex:1;min-width:0;font-size:var(--text-xs)}
+  .is-compact .field :global(input){font-size:var(--text-meta)}
   .preview{display:flex;flex-direction:column;gap:5px;padding:7px 9px;border-radius:var(--gp-r-md);border:1px solid var(--gp-edge)}
   .tokens{margin:0;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:var(--text-meta);line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere;color:rgb(var(--c-text))}
   .summary{display:flex;flex-wrap:wrap;gap:4px;align-items:center;margin:0}

@@ -47,6 +47,7 @@
 </script>
 
 <script lang="ts">
+  import TextField from "./TextField.svelte";
   import { untrack } from "svelte";
   import { recomputeWhileActive } from "../runtime/recomputeWhileActive";
   import GlobalCleaner from "./GlobalCleaner.svelte";
@@ -797,13 +798,13 @@
       <label class="sr-only" for="gitpulse-fleet-filter">
         Filter repositories by name, path, branch or language
       </label>
-      <input
+      <TextField
+        ariaLabel="Filter repositories by name, path, branch or language"
         id="gitpulse-fleet-filter"
-        type="text"
         bind:value={query}
         placeholder="Filter by name, branch, language…"
-        class="gp-field w-full pl-7! pr-7!"
-        data-testid="fleet-search"
+        class="w-full pl-7! pr-7!"
+        testId="fleet-search"
       />
       {#if query !== ""}
         <button

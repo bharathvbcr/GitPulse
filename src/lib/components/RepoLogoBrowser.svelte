@@ -8,6 +8,7 @@
 </script>
 
 <script lang="ts">
+  import TextField from "./TextField.svelte";
   import { ChevronRight, Folder, ImageOff, Search } from "@lucide/svelte";
   import { untrack } from "svelte";
   import { SvelteMap } from "svelte/reactivity";
@@ -223,14 +224,15 @@
       <label class="relative w-56 max-w-full">
         <span class="sr-only">Search all images</span>
         <Search size={13} class="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted" aria-hidden="true" />
-        <input
-          bind:this={searchEl}
+        <TextField
+          ariaLabel="Search all images"
+          bind:input={searchEl}
           bind:value={query}
           type="search"
-          class="gp-field w-full pl-8"
+          class="w-full pl-8"
           placeholder="Search all images"
           autocomplete="off"
-          spellcheck="false"
+          spellcheck={false}
           data-browse-filter
           onkeydown={onSearchKey}
         />

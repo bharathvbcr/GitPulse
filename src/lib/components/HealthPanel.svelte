@@ -44,6 +44,8 @@
 </script>
 
 <script lang="ts">
+  import SelectField from "./SelectField.svelte";
+  import TextAreaField from "./TextAreaField.svelte";
   import { onDestroy, tick, untrack } from "svelte";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { interfaceStore } from "../stores/interfaceStore";
@@ -1383,12 +1385,22 @@
     >
       <Terminal size={13} class="shrink-0 text-textMuted" />
       <span class="shrink-0 text-textMuted">Agent</span>
-      <select aria-label="Health coding agent" bind:value={agentLauncher} class="gp-select max-w-40" data-width-cap="a single select, sized to its option labels">
+      <SelectField
+        ariaLabel="Health coding agent"
+        bind:value={agentLauncher}
+        class="max-w-40"
+        data-width-cap="a single select, sized to its option labels"
+      >
         {#each PROMPT_LAUNCHERS as kind (kind)}<option value={kind}>{PROVIDER_LABELS[kind]}</option>{/each}
-      </select>
-      <select aria-label="Health agent task" bind:value={agentAction} class="gp-select max-w-44" data-width-cap="a single select, sized to its option labels">
+      </SelectField>
+      <SelectField
+        ariaLabel="Health agent task"
+        bind:value={agentAction}
+        class="max-w-44"
+        data-width-cap="a single select, sized to its option labels"
+      >
         {#each HEALTH_AGENT_ACTIONS as action (action.id)}<option value={action.id}>{action.label}</option>{/each}
-      </select>
+      </SelectField>
       <button
         type="button"
         class="gp-btn"
@@ -1436,13 +1448,13 @@
               Health attaches no snapshot for this task; the prompt tells the agent to measure first.
             {/if}
           </p>
-          <textarea
-            aria-label="Health agent prompt"
+          <TextAreaField
+            ariaLabel="Health agent prompt"
             readonly
             value={agentPrompt}
             spellcheck={false}
-            class="gp-field gp-field-multi h-48 w-full resize-y p-3 font-mono text-meta leading-relaxed"
-          ></textarea>
+            class="h-48 w-full resize-y p-3 font-mono text-meta leading-relaxed"
+          />
         </div>
       {/if}
       {#if agentLaunching}<p role="status" class="w-full text-textMuted">Opening agent terminal…</p>{/if}

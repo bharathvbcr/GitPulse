@@ -1,4 +1,6 @@
 <script lang="ts">
+  import NumberField from "./NumberField.svelte";
+  import TextField from "./TextField.svelte";
   import { untrack } from "svelte";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { toastStore } from "../stores/toastStore";
@@ -439,26 +441,24 @@
           <!-- Search input -->
           <div class="relative flex-1 min-w-44">
             <Search size={13} class="absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted" />
-            <input
-              type="text"
+            <TextField
               bind:value={query}
               placeholder="Filter branches or authors…"
-              aria-label="Filter branches or authors"
-              class="gp-field w-full pl-8"
+              ariaLabel="Filter branches or authors"
+              class="w-full pl-8"
             />
           </div>
 
           <!-- Days Slider / Number -->
           <div class="flex items-center gap-2">
             <span class="text-textMuted">Min age:</span>
-            <input
-              type="number"
+            <NumberField
               min="0"
               max="365"
               bind:value={minDays}
               onchange={() => void runScan()}
-              aria-label="Minimum age in days"
-              class="gp-field w-16 text-center"
+              ariaLabel="Minimum age in days"
+              class="w-16 text-center"
             />
             <span class="text-textMuted">days</span>
           </div>

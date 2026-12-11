@@ -1,4 +1,5 @@
 <script lang="ts">
+  import TextField from "./TextField.svelte";
   import { maviStore } from "../mavi/store.svelte";
   import { showMaviThread } from "../mavi/navigate";
   import { STATUS_LABEL, STATUS_PRIORITY } from "../mavi/threads";
@@ -572,15 +573,14 @@
   </div>
   <div class="relative px-1 pb-1 pt-0.5">
     <Search size={12} class="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-textMuted" aria-hidden="true" />
-    <input
-      {@attach trackSearchInput}
-      type="text"
+    <TextField
+      attach={trackSearchInput}
       role="combobox"
       autocomplete="off"
-      spellcheck="false"
+      spellcheck={false}
       maxlength={TERMINAL_SEARCH_QUERY_LIMIT}
-      data-testid="terminal-pill-search"
-      aria-label="Search terminals, agents, or repositories"
+      testId="terminal-pill-search"
+      ariaLabel="Search terminals, agents, or repositories"
       aria-autocomplete="list"
       aria-expanded={isSearching}
       aria-controls={isSearching ? "terminal-pill-results" : undefined}
@@ -589,8 +589,8 @@
       bind:value={searchQuery}
       oninput={() => { selectedActionId = null; }}
       onkeydown={onSearchKeydown}
-      class="gp-field w-full pl-6! {searchQuery ? 'pr-6!' : ''}"
-      data-size="sm"
+      class="w-full pl-6! {searchQuery ? 'pr-6!' : ''}"
+      size="sm"
     />
     {#if searchQuery}
       <button

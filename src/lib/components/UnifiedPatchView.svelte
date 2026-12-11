@@ -1,4 +1,6 @@
 <script lang="ts">
+  import TextAreaField from "./TextAreaField.svelte";
+  import TextField from "./TextField.svelte";
   import { ChevronDown, ChevronRight, FileDiff, Filter, MessageSquarePlus, Trash2 } from "@lucide/svelte";
   import { splitUnifiedPatch, type UnifiedFileStatus } from "../diff/unifiedPatch";
   import type { AddReviewCommentInput, ReviewComment, ReviewCommentSide } from "../diff/reviewComments";
@@ -188,11 +190,11 @@
     {#if files.length > 4}
       <div class="flex items-center gap-1.5 rounded border border-border/65 bg-background px-2 py-1">
         <Filter size={11} class="shrink-0 text-textMuted" />
-        <input
+        <TextField
+          unstyled
           bind:value={fileFilter}
-          type="text"
           placeholder="Filter files…"
-          aria-label="Filter changed files"
+          ariaLabel="Filter changed files"
           class="flex-1 min-w-0 bg-transparent text-micro text-text outline-none placeholder:text-textMuted"
         />
       </div>
@@ -326,10 +328,10 @@
                           <div class="text-micro font-mono text-textMuted">
                             Comment on {draftAnchor.filePath}:{draftAnchor.lineNumber}
                           </div>
-                          <textarea
-                            class="gp-field-multi w-full min-h-12 text-xs"
+                          <TextAreaField
+                            class="w-full min-h-12 text-xs"
                             placeholder="Write review note for the agent…"
-                            aria-label={`Review note for ${draftAnchor.filePath}:${draftAnchor.lineNumber}`}
+                            ariaLabel={`Review note for ${draftAnchor.filePath}:${draftAnchor.lineNumber}`}
                             bind:value={draftNote}
                             onkeydown={(e) => {
                               if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
@@ -340,7 +342,7 @@
                                 draftAnchor = null;
                               }
                             }}
-                          ></textarea>
+                          />
                           <div class="flex items-center justify-end gap-1.5">
                             <button type="button" class="gp-btn" data-size="sm" data-variant="ghost" onclick={() => (draftAnchor = null)}>Cancel</button>
                             <button type="button" class="gp-btn" data-size="sm" data-variant="primary" disabled={!draftNote.trim()} onclick={submitDraftComment}>Add comment</button>

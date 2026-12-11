@@ -1,4 +1,5 @@
 <script lang="ts">
+  import TextField from "./TextField.svelte";
   /**
    * A browser session: the terminal-dock tab that shows a local dev server's
    * page. The page itself is a native webview laid over this component's
@@ -605,14 +606,15 @@
     <button type="button" class="gp-icon-btn" aria-label="Reload" title="Reload" disabled={!opened && !terminated} onclick={() => step("reload")}>
       {#if loading}<LoaderCircle size={13} class="animate-spin" />{:else}<RotateCw size={13} />{/if}
     </button>
-    <input
-      bind:this={addressInput}
+    <TextField
+      unstyled
+      bind:input={addressInput}
       bind:value={address}
-      aria-label="Address"
+      ariaLabel="Address"
       placeholder="localhost:3000"
-      spellcheck="false"
+      spellcheck={false}
       autocomplete="off"
-      maxlength="2048"
+      maxlength={2048}
       class="flex-1 min-w-0 bg-background border border-border rounded px-2 py-0.5 text-meta font-mono"
       onfocus={() => (editing = true)}
       onblur={() => (editing = false)}

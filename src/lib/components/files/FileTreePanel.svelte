@@ -1,4 +1,6 @@
 <script lang="ts">
+  import SelectField from "../SelectField.svelte";
+  import TextField from "../TextField.svelte";
   import { tick, untrack, type Snippet } from "svelte";
   import { densityStore } from "../../stores/densityStore";
   import { rowHeight } from "../../ui/density";
@@ -1598,18 +1600,18 @@
     <div class="file-tree-filter-pill relative flex items-center gap-1.5 bg-background border border-edge rounded-full pl-2.5 pr-1 py-0.5 focus-within:border-(--field-focus-edge) transition-colors">
       <Search size={12} class="pointer-events-none text-textMuted shrink-0" />
       <div class="relative flex-1 min-w-0">
-        <input
-          bind:this={fieldEl}
-          type="text"
+        <TextField
+          unstyled
+          bind:input={fieldEl}
           value={fieldValue}
           oninput={handleFieldInput}
           onkeydown={handleFieldKeydown}
           onfocus={() => (queryFocused = true)}
           onblur={() => (queryFocused = false)}
           placeholder={fieldLabel}
-          aria-label={fieldLabel}
+          ariaLabel={fieldLabel}
           title={contentMode ? fieldLabel : QUERY_SYNTAX}
-          spellcheck="false"
+          spellcheck={false}
           class="file-tree-filter w-full min-w-0 bg-transparent text-xs text-textPrimary placeholder:text-faint {fieldValue ? 'pr-5' : ''} {contentMode ? 'font-mono' : ''}"
         />
         {#if fieldValue}
@@ -1794,12 +1796,12 @@
       <div id="file-tree-filters" class="space-y-1.5 pt-0.5">
         <label class="flex items-center gap-1.5">
           <span class="text-meta text-textMuted shrink-0">Sort</span>
-          <select bind:value={sortOrder} class="gp-select flex-1">
+          <SelectField ariaLabel="Sort" bind:value={sortOrder} class="flex-1">
             <option value="name-asc">Name, A to Z</option>
             <option value="name-desc">Name, Z to A</option>
             <option value="status">Git status</option>
             <option value="churn">Lines changed</option>
-          </select>
+          </SelectField>
         </label>
 
         {#if availableExts.length > 0}

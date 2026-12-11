@@ -1,4 +1,6 @@
 <script lang="ts">
+  import SelectField from "../SelectField.svelte";
+  import TextField from "../TextField.svelte";
   import { onMount } from "svelte";
   import { Plus, RefreshCw, Save, Terminal, Trash2 } from "@lucide/svelte";
   import {
@@ -171,16 +173,36 @@
   {/if}
 
   <form class="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1" onsubmit={handleAddProfile}>
-    <input type="text" class="gp-field" placeholder="ID slug (e.g. opencode)" bind:value={draftId} aria-label="Launcher ID" data-testid="launcher-id-input" />
-    <input type="text" class="gp-field" placeholder="Label (e.g. OpenCode)" bind:value={draftLabel} aria-label="Launcher label" data-testid="launcher-label-input" />
-    <input type="text" class="gp-field" placeholder="Binary (e.g. opencode)" bind:value={draftBinary} aria-label="Launcher binary" data-testid="launcher-binary-input" />
-    <input type="text" class="gp-field" placeholder="Args (space-separated)" bind:value={draftArgs} aria-label="Launcher args" />
-    <select class="gp-select" bind:value={draftMode} aria-label="Launcher mode">
+    <TextField
+      placeholder="ID slug (e.g. opencode)"
+      bind:value={draftId}
+      ariaLabel="Launcher ID"
+      testId="launcher-id-input"
+    />
+    <TextField
+      placeholder="Label (e.g. OpenCode)"
+      bind:value={draftLabel}
+      ariaLabel="Launcher label"
+      testId="launcher-label-input"
+    />
+    <TextField
+      placeholder="Binary (e.g. opencode)"
+      bind:value={draftBinary}
+      ariaLabel="Launcher binary"
+      testId="launcher-binary-input"
+    />
+    <TextField placeholder="Args (space-separated)" bind:value={draftArgs} ariaLabel="Launcher args" />
+    <SelectField bind:value={draftMode} ariaLabel="Launcher mode">
       <option value="terminal">Terminal PTY</option>
       <option value="acp">ACP stdio JSON-RPC</option>
-    </select>
+    </SelectField>
     <div class="flex items-center gap-2">
-      <input type="text" class="gp-field flex-1" placeholder="Ready regex (optional)" bind:value={draftReadyPattern} aria-label="Ready pattern" />
+      <TextField
+        class="flex-1"
+        placeholder="Ready regex (optional)"
+        bind:value={draftReadyPattern}
+        ariaLabel="Ready pattern"
+      />
       <button type="submit" class="gp-btn" data-size="sm" data-testid="launcher-add-btn">
         <Plus size={11} />
         <span>Add</span>

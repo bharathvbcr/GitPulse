@@ -196,7 +196,7 @@ describe("terminal pill", () => {
       menuSource.indexOf('data-testid="terminal-pill-menu"'),
       menuSource.length,
     );
-    expect(menu).toContain('data-testid="terminal-pill-search"');
+    expect(menu).toContain('testId="terminal-pill-search"');
     expect(menu).toContain('role="combobox"');
     expect(menu).toContain('aria-autocomplete="list"');
     expect(menu).toContain('id="terminal-pill-results"');

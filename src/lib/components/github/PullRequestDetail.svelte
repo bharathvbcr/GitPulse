@@ -1,4 +1,6 @@
 <script lang="ts">
+  import SelectField from "../SelectField.svelte";
+  import TextAreaField from "../TextAreaField.svelte";
   import Checkbox from "../Checkbox.svelte";
   /**
    * One pull request, read with `gh pr view`, and the things a reader does
@@ -402,13 +404,13 @@
 
     {#if open}
       <div class="space-y-1.5">
-        <textarea
-          class="gp-field-multi w-full min-h-16 font-sans"
+        <TextAreaField
+          class="w-full min-h-16 font-sans"
           placeholder="Review comment (required to comment or request changes)"
-          aria-label="Review comment for #{number}"
+          ariaLabel="Review comment for #{number}"
           bind:value={reviewBody}
           disabled={busy || locked}
-        ></textarea>
+        />
         <div class="flex flex-wrap gap-1.5">
           <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} onclick={() => review("approve")}>Approve…</button>
           <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked || !reviewBody.trim()} onclick={() => review("comment")}>Comment…</button>
@@ -418,11 +420,11 @@
       <div class="flex flex-wrap items-center gap-2 pt-3">
         <label class="flex items-center gap-1.5 text-meta text-textMuted">
           Merge as
-          <select class="gp-select" bind:value={mergeMethod} disabled={busy || locked} aria-label="Merge method for #{number}">
+          <SelectField bind:value={mergeMethod} disabled={busy || locked} ariaLabel="Merge method for #{number}">
             <option value="squash">squash</option>
             <option value="merge">merge commit</option>
             <option value="rebase">rebase</option>
-          </select>
+          </SelectField>
         </label>
         <label class="flex items-center gap-1.5 text-meta text-textMuted">
           <Checkbox ariaLabel="Delete branch" checked={deleteBranch} disabled={busy || locked} onchange={(next) => (deleteBranch = next)} />

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import SelectField from "./SelectField.svelte";
   /**
    * What an agent CLI starts with when it is launched from a terminal tab.
    *
@@ -106,10 +107,12 @@
         <label class="text-textPrimary text-meta w-24 shrink-0" for="gp-agent-default-{launcher}">
           {launcherLabel(launcher)}
         </label>
-        <select
+        <SelectField
+          ariaLabel={launcherLabel(launcher)}
           id="gp-agent-default-{launcher}"
-          class="gp-select text-meta flex-1 min-w-0" data-size="sm"
-          data-testid="agent-default-{launcher}"
+          class="text-meta flex-1 min-w-0"
+          size="sm"
+          testId="agent-default-{launcher}"
           disabled={busy}
           value={chosen(launcher)}
           onchange={(event) => void choose(launcher, event.currentTarget.value)}
@@ -118,7 +121,7 @@
           {#each view.modes as mode (mode)}
             <option value={mode}>{PERMISSION_LABELS[mode].label}</option>
           {/each}
-        </select>
+        </SelectField>
       </div>
       {#if chosen(launcher) !== INHERIT}
         <p class="text-textMuted text-micro leading-snug pl-26">

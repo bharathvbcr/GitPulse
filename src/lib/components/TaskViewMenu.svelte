@@ -1,4 +1,5 @@
 <script lang="ts">
+  import NumberField from "./NumberField.svelte";
   /**
    * The Tasks board's "View" popover: density, card order, grouping, which
    * columns are on screen and which chips a card carries.
@@ -164,16 +165,14 @@
       {#each STATUSES as status (status)}
         <label class="limit">
           <span class="flex-1 text-textPrimary">{STATUS_LABELS[status]}</span>
-          <input
-            class="gp-field"
-            data-size="sm"
-            type="number"
+          <NumberField
+            size="sm"
             inputmode="numeric"
             min="1"
             max={MAX_WIP_LIMIT}
             placeholder="None"
             data-task-wip-input={status}
-            aria-label={`Work-in-progress limit for ${STATUS_LABELS[status]}`}
+            ariaLabel={`Work-in-progress limit for ${STATUS_LABELS[status]}`}
             value={limits[status] ?? ""}
             onchange={(e) => {
               const raw = e.currentTarget.value;
@@ -228,6 +227,6 @@
   .view-panel{max-height:min(70vh,36rem);overflow:hidden auto}
   .note{margin:0;padding:0 6px 4px;font-size:var(--text-micro);line-height:1.35;color:rgb(var(--c-text-muted))}
   .limit{display:flex;align-items:center;gap:8px;padding:2px 6px;font-size:var(--text-meta)}
-  .limit input{width:4.5rem;font-size:var(--text-meta)}
+  .limit :global(input){width:4.5rem;font-size:var(--text-meta)}
   .row:disabled:hover{background:transparent}
 </style>

@@ -280,7 +280,7 @@ describe("Sidebar quick actions", () => {
 describe("Sidebar change lists", () => {
   it("filters both lists through one shared case-insensitive input", () => {
     expect(source).toContain('placeholder="Filter files…"');
-    expect(source).toContain('aria-label="Filter files"');
+    expect(source).toContain('ariaLabel="Filter files"');
     expect(source).toContain("path.toLowerCase().includes(query)");
     expect(source).toContain("${filteredStaged.length} of ${stagedFiles.length}");
     expect(source).toContain("${filteredUnstaged.length} of ${unstagedFiles.length}");

@@ -1,4 +1,6 @@
 <script lang="ts">
+  import SelectField from "./SelectField.svelte";
+  import TextField from "./TextField.svelte";
   /**
    * Chooses whether Manvi runs on a local model or on Claude through the
    * Anthropic API, and shows which credential Claude bills: the machine's
@@ -132,9 +134,9 @@
   {#if choice}
     <label class="flex items-center gap-2 text-meta">
       <span class="text-textMuted">Model</span>
-      <select
-        class="gp-select"
-        data-size="sm"
+      <SelectField
+        ariaLabel="Claude model"
+        size="sm"
         value={choice.model}
         disabled={working || !manviReadable}
         onchange={(event) => useClaude((event.currentTarget as HTMLSelectElement).value)}
@@ -142,7 +144,7 @@
         {#each CLAUDE_MODELS as model (model)}
           <option value={model}>{model}</option>
         {/each}
-      </select>
+      </SelectField>
     </label>
     <p class="text-meta text-textMuted">
       Task suggestions and Manvi's own model calls are billed to {account ? "this account" : "this key"}.
@@ -211,10 +213,12 @@
         saveKey();
       }}
     >
-      <input
+      <TextField
+        ariaLabel={keySaved ? "Replace Anthropic API key" : "Anthropic API key"}
         type="password"
+        unstyled
         autocomplete="off"
-        spellcheck="false"
+        spellcheck={false}
         placeholder={keySaved ? "Replace with a new key (sk-ant-…)" : "Anthropic API key (sk-ant-…)"}
         class="flex-1 min-w-0 bg-background border border-border rounded px-1.5 py-0.5"
         bind:value={draft}

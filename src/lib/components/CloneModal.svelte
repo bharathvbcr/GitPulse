@@ -1,4 +1,5 @@
 <script lang="ts">
+  import TextField from "./TextField.svelte";
   import Checkbox from "./Checkbox.svelte";
   import { invoke } from "../ipc/invoke";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
@@ -138,24 +139,24 @@
 
         <div>
           <label for="clone-url" class="block text-textMuted text-meta mb-1.5">Repository URL</label>
-          <input
+          <TextField
+            ariaLabel="Repository URL"
             id="clone-url"
-            type="text"
             bind:value={url}
             placeholder="https://github.com/owner/name.git or git@github.com:…"
-            class="gp-field w-full font-mono"
+            class="w-full font-mono"
           />
         </div>
 
         <div>
           <label for="clone-dest" class="block text-textMuted text-meta mb-1.5">Destination directory</label>
           <div class="flex items-center gap-2">
-            <input
+            <TextField
+              ariaLabel="Destination directory"
               id="clone-dest"
-              type="text"
               bind:value={targetDir}
               placeholder="/path/to/folder"
-              class="gp-field flex-1 min-w-0 font-mono"
+              class="flex-1 min-w-0 font-mono"
             />
             <button
               onclick={pickTargetDir}
@@ -172,11 +173,26 @@
           <div class="mt-2 space-y-2">
             <div>
               <label for="clone-branch" class="block text-textMuted text-meta mb-1">Branch or tag (optional)</label>
-              <input id="clone-branch" type="text" bind:value={branch} disabled={isCloning} placeholder="Remote default" class="gp-field w-full font-mono" />
+              <TextField
+                ariaLabel="Branch or tag (optional)"
+                id="clone-branch"
+                bind:value={branch}
+                disabled={isCloning}
+                placeholder="Remote default"
+                class="w-full font-mono"
+              />
             </div>
             <div>
               <label for="clone-depth" class="block text-textMuted text-meta mb-1">History depth (optional)</label>
-              <input id="clone-depth" type="text" inputmode="numeric" bind:value={depthText} disabled={isCloning} placeholder="Full history" class="gp-field w-full font-mono" />
+              <TextField
+                ariaLabel="History depth (optional)"
+                id="clone-depth"
+                inputmode="numeric"
+                bind:value={depthText}
+                disabled={isCloning}
+                placeholder="Full history"
+                class="w-full font-mono"
+              />
               {#if depth === "invalid"}<p class="mt-1 text-micro text-warn">Enter a whole number from 1 to {MAX_CLONE_DEPTH.toLocaleString()}, or leave empty for full history.</p>
               {:else if depth !== null}<p class="mt-1 text-micro text-textMuted">Shallow clone: only the last {depth} {depth === 1 ? "commit" : "commits"}.</p>{/if}
             </div>

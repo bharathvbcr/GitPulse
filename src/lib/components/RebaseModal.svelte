@@ -1,4 +1,6 @@
 <script lang="ts">
+  import SelectField from "./SelectField.svelte";
+  import TextField from "./TextField.svelte";
   import { untrack } from "svelte";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { guardedDismiss } from "./modalGuard";
@@ -156,11 +158,11 @@
         </h2>
         <div class="flex items-center gap-2">
           <label for="rebase-onto" class="gp-label font-mono">Onto</label>
-          <input
+          <TextField
+            ariaLabel="Onto"
             id="rebase-onto"
-            type="text"
             bind:value={ontoBranch}
-            class="gp-field w-28! font-mono"
+            class="w-28! font-mono"
           />
         </div>
       </div>
@@ -229,24 +231,22 @@
               </button>
             </div>
             <span class="font-mono text-accent w-20 truncate" title={commit.id}>{commit.id.substring(0, 8)}</span>
-            <select
+            <SelectField
               bind:value={commit.action}
               onchange={() => (planDirty = true)}
-              aria-label="Action for {commit.id.substring(0, 8)}"
-              class="gp-select"
+              ariaLabel="Action for {commit.id.substring(0, 8)}"
             >
               <option value="Pick">pick</option>
               <option value="Squash">squash</option>
               <option value="Fixup">fixup</option>
               <option value="Reword">reword</option>
               <option value="Drop">drop</option>
-            </select>
-            <input
-              type="text"
+            </SelectField>
+            <TextField
               bind:value={commit.summary}
               oninput={() => (planDirty = true)}
-              aria-label="Summary for {commit.id.substring(0, 8)}"
-              class="gp-field min-w-0 flex-1"
+              ariaLabel="Summary for {commit.id.substring(0, 8)}"
+              class="min-w-0 flex-1"
             />
           </div>
         {/each}

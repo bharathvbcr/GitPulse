@@ -1,4 +1,5 @@
 <script lang="ts">
+  import TextField from "../TextField.svelte";
   import { computeHotspotRisks } from "../../pulse/metrics";
   import type { HotspotRiskItem, PulseFileChurn } from "../../pulse/types";
   import type { CoverageReport } from "../../coverage/types";
@@ -119,12 +120,11 @@
   <!-- Search and filter row -->
   <div class="flex items-center gap-3">
     <div class="relative flex-1">
-      <input
-        type="text"
+      <TextField
         placeholder="Filter hotspots by file name…"
-        aria-label="Filter hotspots by file name"
+        ariaLabel="Filter hotspots by file name"
         bind:value={searchFilter}
-        class="gp-field w-full"
+        class="w-full"
       />
     </div>
     {#if selectedLevel !== "all" || searchFilter}

@@ -56,7 +56,7 @@ describe("agent models", () => {
     expect(markup).toContain('{@render fieldGrid(row, "models")}');
     expect(markup).toContain('{@render fieldGrid(row, "commit_models")}');
     // One grid for both slots: a second copy of the controls could drift.
-    expect(markup.match(/<input\b/g)?.length).toBe(1);
+    expect(markup.match(/<TextField\b/g)?.length).toBe(1);
     expect(row).toContain("agent-commit-model");
     // "Same as above" only while the commit entry is wholly empty: once any
     // field is set the entry replaces the main one, so the rest are CLI defaults.

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import TextField from "./TextField.svelte";
   /**
    * The archive dock: archived tasks for the current scope, deleted tasks a
    * restore can bring back, and the way back for both.
@@ -248,12 +249,11 @@
       <button type="button" class="gp-seg-btn" data-active={view === "deleted"} aria-pressed={view === "deleted"} data-testid="task-archive-view-deleted" onclick={() => { view = "deleted"; }}>Deleted</button>
     </div>
     <div class="controls">
-      <input
-        class="gp-field"
+      <TextField
         type="search"
-        aria-label={view === "archived" ? "Search archived tasks" : "Search deleted tasks"}
+        ariaLabel={view === "archived" ? "Search archived tasks" : "Search deleted tasks"}
         placeholder={view === "archived" ? "Search archived tasks" : "Search deleted tasks"}
-        maxlength="512"
+        maxlength={512}
         bind:value={query}
       />
       <button type="button" class="gp-btn" onclick={() => load()} disabled={busy || working}>Refresh</button>

@@ -111,6 +111,9 @@
 </script>
 
 <script lang="ts">
+  import SelectField from "./SelectField.svelte";
+  import TextAreaField from "./TextAreaField.svelte";
+  import TextField from "./TextField.svelte";
   import { currentRepoPath, repoStore, type DiffPayload } from "../stores/repoStore";
   import { hostPlatform } from "../stores/platformStore";
   import { platformChord } from "../ui/platformCopy";
@@ -602,20 +605,20 @@
     <div class="mt-2 flex flex-col gap-2">
       <div class="flex flex-wrap items-center gap-1.5">
         {#if proposalRefs.length > 0}
-          <select
-            class="gp-select"
-            data-testid="proposal-ref-select"
+          <SelectField
+            ariaLabel="proposal ref select"
+            testId="proposal-ref-select"
             bind:value={selectedProposalRef}
           >
             {#each proposalRefs as refName (refName)}
               <option value={refName}>{refName}</option>
             {/each}
-          </select>
+          </SelectField>
         {/if}
-        <input
-          type="text"
-          class="gp-field min-w-56 flex-1 font-mono text-meta"
-          data-testid="proposal-ref-input"
+        <TextField
+          ariaLabel="refs/gitpulse/proposals/"
+          class="min-w-56 flex-1 font-mono text-meta"
+          testId="proposal-ref-input"
           bind:value={selectedProposalRef}
           placeholder="refs/gitpulse/proposals/…"
         />
@@ -711,7 +714,7 @@
         {/each}
         {#if recoveryDraft}
           <p>These choices belong to an earlier source or operation. Compare them with the current file before copying a custom replacement.</p>
-          <select class="gp-select" aria-label="Retained source version" bind:value={recoveryVersion}>{#each recoveryVersions as version, index}<option value={index}>Version {index + 1} · {version.snapshot.revision.slice(0, 12)}</option>{/each}</select>
+          <SelectField ariaLabel="Retained source version" bind:value={recoveryVersion}>{#each recoveryVersions as version, index}<option value={index}>Version {index + 1} · {version.snapshot.revision.slice(0, 12)}</option>{/each}</SelectField>
           {#if recoveryText.length > 250_000}<p role="status">Showing 250,000 of {recoveryText.length.toLocaleString()} characters. Copy this version for the complete recovery.</p>{/if}
           <pre class="source-code">{recoveryText.slice(0, 250_000)}</pre>
           <button class="gp-btn" data-variant="ghost" data-size="sm" onclick={() => copyRecovery(recoveryVersions[recoveryVersion])}>Copy recovery version</button>
@@ -738,7 +741,13 @@
     <div class="resolve-workspace">
       <aside class="file-rail gp-float-card" aria-label="Conflicted files">
         <div class="rail-heading"><span>Files to resolve</span><span>{conflictedFiles.length}</span></div>
-        <label class="file-search"><Search size={13} /><input type="search" placeholder="Filter files…" aria-label="Filter conflicted files" bind:value={fileFilter} /></label>
+        <label class="file-search"><Search size={13} /><TextField
+          unstyled
+          type="search"
+          placeholder="Filter files…"
+          ariaLabel="Filter conflicted files"
+          bind:value={fileFilter}
+        /></label>
         <nav class="file-list" aria-label="Choose a conflicted file">
           {#each visibleFiles as file (file.path)}
             {@const saved = retained.find(item => item.file === file.path)}
@@ -757,9 +766,14 @@
       <main class="editor-main">
         <div class="file-toolbar">
           <div class="file-title"><FileCode2 size={15} /><span title={selectedFile ?? ""}>{selectedFile}</span></div>
-          <select class="gp-select mobile-file-select" aria-label="Conflicted file" bind:value={selectedFile} disabled={isSaving}>
+          <SelectField
+            class="mobile-file-select"
+            ariaLabel="Conflicted file"
+            bind:value={selectedFile}
+            disabled={isSaving}
+          >
             {#each conflictedFiles as file (file.path)}<option value={file.path}>{file.path}</option>{/each}
-          </select>
+          </SelectField>
           <button class="gp-btn" data-variant="ghost" data-size="sm" disabled={isSaving || isLoading} onclick={() => retryRevision += 1} title="Re-read and compare the source; retains previous drafts">Refresh source</button>
           <button onclick={saveResolved} disabled={!canSave}
             class="gp-btn shrink-0" data-variant="success" data-size="md" title={hasUnresolved ? "Resolve every block in this file before saving" : "Write the resolved file and stage it"}>
@@ -835,8 +849,15 @@
                     {#if chunk.base_content !== undefined && chunk.base_content !== null}<details class="base-context"><summary>Common ancestor</summary><pre class="source-code">{chunk.base_content || "(Empty ancestor)"}</pre></details>{/if}
                     <details class="custom-resolution" open={typeof chunk.resolution === "object"}>
                       <summary>Custom resolution <span>Write the exact replacement</span></summary>
-                      <div class="custom-body"><textarea class="gp-field-multi" rows={4} maxlength={1024 * 1024} aria-label={`Custom resolution for conflict ${chunk.chunk_index + 1}`} placeholder="Type the exact content this conflict should resolve to…" disabled={isSaving}
-                        value={customText(chunk)} oninput={(event) => onCustomInput(chunk.chunk_index, event.currentTarget.value)}></textarea>
+                      <div class="custom-body"><TextAreaField
+                        rows={4}
+                        maxlength={1024 * 1024}
+                        ariaLabel={`Custom resolution for conflict ${chunk.chunk_index + 1}`}
+                        placeholder="Type the exact content this conflict should resolve to…"
+                        disabled={isSaving}
+                        value={customText(chunk)}
+                        oninput={(event) => onCustomInput(chunk.chunk_index, event.currentTarget.value)}
+                      />
                         <div class="custom-footer"><span>Empty content removes this block. Reset clears your choice.</span><button class="gp-btn" data-variant="ghost" data-size="sm" disabled={isSaving} onclick={() => setChunkResolution(chunk.chunk_index, { Custom: "" })}>Use empty resolution</button></div>
                       </div>
                     </details>
@@ -883,7 +904,7 @@
   .file-rail { width: 210px; flex-shrink: 0; display: flex; flex-direction: column; padding: 16px 10px; }
   .rail-heading { display: flex; justify-content: space-between; padding: 0 6px 12px; font-size: var(--text-meta); font-weight: 600; color: rgb(var(--c-text-muted)); }
   .file-search { display: flex; align-items: center; gap: 7px; margin: 0 3px 12px; padding: 7px 8px; border: 1px solid var(--gp-edge); border-radius: var(--gp-r-full); color: rgb(var(--c-text-muted)); }
-  .file-search input { width: 100%; min-width: 0; background: transparent; outline: none; font-size: var(--text-meta); }
+  .file-search :global(input) { width: 100%; min-width: 0; background: transparent; outline: none; font-size: var(--text-meta); }
   .file-search:focus-within { outline: 2px solid rgb(var(--c-accent)); }
   .file-list { overflow: auto; flex: 1; }
   .file-row { width: 100%; display: flex; align-items: center; gap: 9px; padding: 11px 9px; border-radius: var(--gp-r-sm); margin-bottom: 4px; text-align: left; color: rgb(var(--c-text-muted)); cursor: pointer; transition: background-color var(--gp-dur-instant) var(--gp-ease-effect); }
@@ -901,7 +922,7 @@
   .file-toolbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; padding: 13px 18px; background: rgb(var(--c-surface) / .4); }
   .file-title { display: flex; gap: 8px; align-items: center; min-width: 0; flex: 1; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: var(--text-meta); }
   .file-title span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .mobile-file-select { display: none; }
+  .file-toolbar :global(.mobile-file-select) { display: none; }
   .resolution-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; padding: 10px 18px; font-size: var(--text-meta); }
   .progress-copy { display: flex; gap: 10px; align-items: center; font-variant-numeric: tabular-nums; }
   progress { width: 62px; height: 4px; border: 0; border-radius: var(--gp-r-xs); overflow: hidden; appearance: none; }
@@ -911,7 +932,7 @@
   .all-resolved { color: rgb(var(--c-accent)); }
   .chunk-navigation { display: flex; gap: 4px; align-items: center; }
   .chunk-navigation span { color: rgb(var(--c-text-muted)); font-variant-numeric: tabular-nums; }
-  summary:focus-visible, textarea:focus-visible, pre:focus-visible { outline: 2px solid rgb(var(--c-accent)); outline-offset: 2px; }
+  summary:focus-visible, .custom-body :global(textarea:focus-visible), pre:focus-visible { outline: 2px solid rgb(var(--c-accent)); outline-offset: 2px; }
   .bulk-actions { margin-left: auto; position: relative; }
   summary { cursor: pointer; color: rgb(var(--c-text-muted)); font-size: var(--text-meta); }
   .bulk-actions > summary { padding: 5px 7px; border-radius: var(--gp-r-sm); }
@@ -935,7 +956,7 @@
   .custom-resolution > summary, .base-context > summary { padding: 11px 12px; }
   .custom-resolution summary span { margin-left: 8px; font-size: var(--text-micro); opacity: .8; }
   .custom-body { padding: 0 12px 10px; }
-  textarea { width: 100%; resize: vertical; min-height: 78px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: var(--text-meta); line-height: 1.7; user-select: text; }
+  .custom-body :global(textarea) { width: 100%; resize: vertical; min-height: 78px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: var(--text-meta); line-height: 1.7; user-select: text; }
   .custom-footer { display: flex; justify-content: space-between; flex-wrap: wrap; align-items: center; gap: 6px; color: rgb(var(--c-text-muted)); font-size: var(--text-micro); margin-top: 5px; }
   .unchanged-context { margin: 0 0 14px; }
   .unchanged-context summary { padding: 5px 2px; font-size: var(--text-micro); }
@@ -969,7 +990,7 @@
   @container (max-width: 760px) {
     .file-rail { display: none; }
     .file-title { display: none; }
-    .mobile-file-select { display: block; min-width: 0; flex: 1; max-width: 100%; }
+    .file-toolbar :global(.mobile-file-select) { display: block; min-width: 0; flex: 1; max-width: 100%; }
     .page-heading { padding: 14px; }
     .heading-copy p { display: none; }
     .heading-icon { width: 30px; height: 30px; }

@@ -1,4 +1,6 @@
 <script lang="ts">
+  import SelectField from "./SelectField.svelte";
+  import TextField from "./TextField.svelte";
   import { createFrameScheduler } from "../motion/frameScheduler";
   import { crossfade, fly } from "svelte/transition";
   import { backdropFade, backdropFadeOut, liquidSelection } from "../ui/transitions";
@@ -2877,7 +2879,15 @@
     {#if overlay && !railNarrow}
       <div class="nav-heading gp-label nav-dock">Task scopes<button type="button" class="gp-icon-btn" data-size="sm" aria-label="Dock the task scopes beside the board" title="Dock the task scopes beside the board" onclick={dockRail}><PanelLeft size={12} /></button></div>
     {/if}
-    <label class="nav-search"><Search size={11} aria-hidden="true" /><input class="gp-field" type="search" data-testid="task-nav-search" aria-label="Find a workspace or repository" placeholder="Find" maxlength="200" bind:value={navFilter} onkeydown={(e) => { if (e.key === "Escape" && navFilter) { e.preventDefault(); e.stopPropagation(); navFilter = ""; } }} /></label>
+    <label class="nav-search"><Search size={11} aria-hidden="true" /><TextField
+      type="search"
+      testId="task-nav-search"
+      ariaLabel="Find a workspace or repository"
+      placeholder="Find"
+      maxlength={200}
+      bind:value={navFilter}
+      onkeydown={(e) => { if (e.key === "Escape" && navFilter) { e.preventDefault(); e.stopPropagation(); navFilter = ""; } }}
+    /></label>
     <div class="nav-heading gp-label">Workspaces<span class="heading-actions">{#if importableGroups.length}<button type="button" class="gp-icon-btn" data-size="sm" data-testid="import-tab-groups" title={`Import ${plural(importableGroups.length, "tab group")} as workspaces`} aria-label={`Import ${plural(importableGroups.length, "tab group")} as workspaces`} disabled={importingGroups || busy} onclick={() => void importGroups()}><Import size={12} /></button>{/if}<button type="button" class="gp-icon-btn" data-size="sm" title="New workspace" aria-label="New workspace" onclick={newWorkspace}><Plus size={12} /></button></span></div>
     <div class="nav-row"><button type="button" class="gp-row nav-scope" aria-pressed={scope.kind === "global"} data-active={scope.kind === "global"} class:selected={scope.kind === "global"} onclick={() => chooseScope({ kind: "global" })}>{@render scopeSelection(scope.kind === "global")}<span class="nav-name">All</span></button></div>
     {#each orderedWorkspaces as group, index (group.id)}
@@ -3110,60 +3120,83 @@
     </PageHeader>
     {#if initialized && (showFilters || filtering)}
       <div class="facets" aria-label="Organize tasks">
-        <select class="gp-select" aria-label="Filter by priority" bind:value={facet.priority}>
+        <SelectField ariaLabel="Filter by priority" bind:value={facet.priority}>
           <option value="all">All priorities</option>
           <option value={0}>Urgent</option>
           <option value={1}>High</option>
           <option value={2}>Normal</option>
           <option value={3}>Low</option>
-        </select>
-        <select class="gp-select" aria-label="Filter by type" bind:value={facet.kind}>
+        </SelectField>
+        <SelectField ariaLabel="Filter by type" bind:value={facet.kind}>
           <option value="all">All types</option>
           {#each facetOptions.kinds as kind}<option value={kind}>{kind}</option>{/each}
-        </select>
-        <select class="gp-select" aria-label="Filter by owner" bind:value={facet.owner}>
+        </SelectField>
+        <SelectField ariaLabel="Filter by owner" bind:value={facet.owner}>
           <option value="all">All owners</option>
           <option value="">Unassigned</option>
           {#each facetOptions.owners as owner}<option value={owner}>{owner}</option>{/each}
-        </select>
-        <select class="gp-select" aria-label="Filter by label" bind:value={facet.label}>
+        </SelectField>
+        <SelectField ariaLabel="Filter by label" bind:value={facet.label}>
           <option value="all">All labels</option>
           {#each facetOptions.labels as label}<option value={label}>{label}</option>{/each}
-        </select>
-        <select class="gp-select" aria-label="Filter by severity" bind:value={facet.severity}>
+        </SelectField>
+        <SelectField ariaLabel="Filter by severity" bind:value={facet.severity}>
           <option value="all">Any severity</option>
           <option value="">No severity</option>
           {#each facetOptions.severities as severity}<option value={severity}>{severity}</option>{/each}
-        </select>
-        <select class="gp-select" aria-label="Filter by due date" bind:value={facet.due}>
+        </SelectField>
+        <SelectField ariaLabel="Filter by due date" bind:value={facet.due}>
           <option value="all">Any due date</option>
           <option value="overdue">Overdue</option>
           <option value="soon">Due soon</option>
           <option value="none">No due date</option>
-        </select>
-        <select class="gp-select" aria-label="Filter by status" data-testid="task-filter-status" value={statusControl ?? "several"} disabled={statusControl === null}
+        </SelectField>
+        <SelectField
+          ariaLabel="Filter by status"
+          testId="task-filter-status"
+          value={statusControl ?? "several"}
+          disabled={statusControl === null}
           title={statusControl === null ? "The search holds several statuses or an exclusion; change them there." : undefined}
-          onchange={(event) => { search = setQueryControl(search, "status", event.currentTarget.value ? `status:${event.currentTarget.value}` : ""); }}>
+          onchange={(event) => { search = setQueryControl(search, "status", event.currentTarget.value ? `status:${event.currentTarget.value}` : ""); }}
+        >
           <option value="">Any status</option>
           <option value="open">Not done</option>
           {#each STATUSES as status}<option value={status}>{STATUS_LABELS[status]}</option>{/each}
           {#if statusControl === null}<option value="several" disabled>Several, set in the search</option>{/if}
-        </select>
+        </SelectField>
         <label class="range" title={rangeControl === null ? "The search holds several date ranges; change them there." : "Tasks due on or between these days"}>Due
-          <input class="gp-field" type="date" aria-label="Due on or after" data-testid="task-filter-due-from" value={rangeEnds[0]} max={rangeEnds[1] || undefined} disabled={rangeControl === null}
-            onchange={(event) => setDueRange(event.currentTarget.value, rangeEnds[1])} />
+          <TextField
+            type="date"
+            ariaLabel="Due on or after"
+            testId="task-filter-due-from"
+            value={rangeEnds[0]}
+            max={rangeEnds[1] || undefined}
+            disabled={rangeControl === null}
+            onchange={(event) => setDueRange(event.currentTarget.value, rangeEnds[1])}
+          />
           to
-          <input class="gp-field" type="date" aria-label="Due on or before" data-testid="task-filter-due-to" value={rangeEnds[1]} min={rangeEnds[0] || undefined} disabled={rangeControl === null}
-            onchange={(event) => setDueRange(rangeEnds[0], event.currentTarget.value)} />
+          <TextField
+            type="date"
+            ariaLabel="Due on or before"
+            testId="task-filter-due-to"
+            value={rangeEnds[1]}
+            min={rangeEnds[0] || undefined}
+            disabled={rangeControl === null}
+            onchange={(event) => setDueRange(rangeEnds[0], event.currentTarget.value)}
+          />
         </label>
         <!-- A repository's own board already shows only its tasks, so the
              select is offered there only while a filter carried over from
              another board is still on — never as an invisible constraint. -->
         {#if (scope.kind !== "repository" && facetRepositories.length) || facet.repository !== "all"}
-          <select class="gp-select" aria-label="Filter by repository" data-testid="task-filter-repository" bind:value={facet.repository}>
+          <SelectField
+            ariaLabel="Filter by repository"
+            testId="task-filter-repository"
+            bind:value={facet.repository}
+          >
             <option value="all">All repositories</option>
             {#each facetRepositories as repo (repo.id)}<option value={repo.id}>{repo.name}</option>{/each}
-          </select>
+          </SelectField>
         {/if}
         {#if filtering}<button type="button" class="gp-btn" onclick={() => { facet = emptyFacet(); search = ""; }}>Clear filters</button>{/if}
       </div>
@@ -3705,7 +3738,7 @@
   .facets .range{display:inline-flex;align-items:center;gap:6px;font-size:var(--text-xs)}
   .selection,.undo-strip{margin:8px 14px 0;padding:8px 10px;border-radius:var(--gp-r-md)}
   .undo-strip>span{flex:1;min-width:0;font-size:var(--text-xs)}
-  button,input,select{font-size:var(--text-xs)}
+  button,.board-main :global(input),.board-main :global(select){font-size:var(--text-xs)}
   button:disabled{opacity:.5}
   .hint{font-size:var(--text-meta);color:rgb(var(--c-text-muted));max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   /* The header's tool groups. A group never splits across lines; the
@@ -3728,7 +3761,7 @@
   .search{display:flex;align-items:center;gap:6px;color:rgb(var(--c-text-muted))}
   .match-hint{display:block;margin-top:4px;font-size:var(--text-micro);line-height:1.3;color:rgb(var(--c-text-muted));overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .nav-search{display:flex;align-items:center;gap:5px;margin:0 0 6px;color:rgb(var(--c-text-muted))}
-  .nav-search input{flex:1;min-width:0;font-size:var(--text-meta)}
+  .nav-search :global(input){flex:1;min-width:0;font-size:var(--text-meta)}
   .nav-empty{margin:2px 6px 6px;font-size:var(--text-meta);color:rgb(var(--c-text-muted))}
   .query-bar{display:flex;flex-wrap:wrap;gap:6px 10px;align-items:center;padding:0 14px 8px}
   .quick-filters{display:flex;flex-wrap:wrap;gap:4px}

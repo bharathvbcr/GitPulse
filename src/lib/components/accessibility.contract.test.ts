@@ -65,8 +65,8 @@ describe("segmented-control semantics", () => {
     expect(text).toContain('aria-pressed={mode === "2up"}');
     expect(text).toContain('aria-pressed={mode === "swipe"}');
     expect(text).toContain('aria-pressed={mode === "onion"}');
-    expect(text).toContain('aria-label="Swipe comparison divider"');
-    expect(text).toContain('aria-label="After-image opacity"');
+    expect(text).toContain('ariaLabel="Swipe comparison divider"');
+    expect(text).toContain('ariaLabel="After-image opacity"');
     expect(text).toContain('alt={`Before version of ${filePath}`}');
     expect(text).toContain('alt={`After version of ${filePath}`}');
   });

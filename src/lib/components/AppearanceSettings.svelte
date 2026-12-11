@@ -1,4 +1,5 @@
 <script lang="ts">
+  import TextField from "./TextField.svelte";
   import { Check, RotateCcw } from "@lucide/svelte";
   import { themeStore, type ThemePreference } from "../stores/themeStore";
   import { interfaceStore } from "../stores/interfaceStore";
@@ -266,16 +267,15 @@
 {#snippet fontRow(kind: FontKind, label: string, placeholder: string, ok: boolean | null, chosen: string)}
         <label class="flex items-center gap-2 text-meta">
           <span class="w-24 shrink-0 font-medium text-textPrimary">{label}</span>
-          <input
-            type="text"
-            class="gp-field min-w-0 flex-1"
+          <TextField
+            class="min-w-0 flex-1"
             bind:value={fontDraft[kind]}
             placeholder={placeholder}
-            maxlength="64"
-            spellcheck="false"
+            maxlength={64}
+            spellcheck={false}
             autocomplete="off"
-            aria-label={label}
-            aria-invalid={fontInvalid[kind]}
+            ariaLabel={label}
+            invalid={Boolean(fontInvalid[kind])}
             data-invalid={fontInvalid[kind] ? "" : undefined}
             onchange={(event) => commitFont(kind, event.currentTarget.value)}
           />
@@ -421,25 +421,25 @@
       <div class="flex flex-wrap items-center gap-2">
         <label class="flex items-center gap-2 text-meta text-textMuted">
           <span class="shrink-0">Custom</span>
-          <input
+          <TextField
+            unstyled
             type="color"
             value={pickerValue}
-            aria-label="Custom accent color"
+            ariaLabel="Custom accent color"
             data-accent-picker
             class="size-6 cursor-pointer rounded-full border border-edge bg-transparent p-0"
             oninput={(event) => interfaceStore.setCustomAccent(event.currentTarget.value)}
           />
         </label>
-        <input
-          type="text"
-          class="gp-field w-24"
+        <TextField
+          class="w-24"
           bind:value={hexDraft}
           placeholder="#rrggbb"
-          maxlength="7"
-          spellcheck="false"
+          maxlength={7}
+          spellcheck={false}
           autocomplete="off"
-          aria-label="Custom accent hex"
-          aria-invalid={hexInvalid}
+          ariaLabel="Custom accent hex"
+          invalid={Boolean(hexInvalid)}
           data-invalid={hexInvalid ? "" : undefined}
           data-accent-hex
           onchange={(event) => commitHex(event.currentTarget.value)}

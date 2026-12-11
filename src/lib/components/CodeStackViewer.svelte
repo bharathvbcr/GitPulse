@@ -8,6 +8,7 @@
 </script>
 
 <script lang="ts">
+  import TextField from "./TextField.svelte";
   import type {
     StackHierarchyPayload,
     StackedBranchNode,
@@ -715,10 +716,9 @@
                 </div>
               </div>
               {#if item.action === "create"}
-                <input
-                  type="text"
-                  class="gp-field w-full text-xs"
-                  aria-label="PR title for {item.branch}"
+                <TextField
+                  class="w-full text-xs"
+                  ariaLabel="PR title for {item.branch}"
                   bind:value={stackPrTitles[item.branch]}
                 />
               {:else if item.action === "update_base" && item.existingPr}

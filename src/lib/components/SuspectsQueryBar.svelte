@@ -1,4 +1,6 @@
 <script lang="ts">
+  import NumberField from "./NumberField.svelte";
+  import TextField from "./TextField.svelte";
   /**
    * The Suspects list's question, in the list's own header strip (see
    * `SuspectsList`), so the view bar keeps its single page search field.
@@ -56,39 +58,36 @@
     void suspectsQuery.run(repoPath);
   }}
 >
-  <input
-    bind:this={symptomInput}
-    type="text"
+  <TextField
+    bind:input={symptomInput}
     value={$suspectsQuery.symptom}
     oninput={(e) => suspectsQuery.setInputs({ symptom: e.currentTarget.value })}
     maxlength={MAX_SYMPTOM_LENGTH}
     autocomplete="off"
-    spellcheck="false"
-    aria-label="Symptom symbol"
+    spellcheck={false}
+    ariaLabel="Symptom symbol"
     title="The symbol that is misbehaving: module::function, Class.method, or a file path"
     placeholder="Symptom: module::function, Class.method, or a file path"
-    class="gp-field h-7 min-w-0 flex-1 font-mono text-meta"
+    class="h-7 min-w-0 flex-1 font-mono text-meta"
   />
-  <input
-    type="text"
+  <TextField
     value={$suspectsQuery.since}
     oninput={(e) => suspectsQuery.setInputs({ since: e.currentTarget.value })}
     autocomplete="off"
-    spellcheck="false"
-    aria-label="Last known good"
+    spellcheck={false}
+    ariaLabel="Last known good"
     title="The last ref the symptom was well at. The window runs from here to the indexed commit, not to HEAD."
     placeholder={DEFAULT_SUSPECTS_SINCE}
-    class="gp-field h-7 w-32 shrink-0 font-mono text-meta"
+    class="h-7 w-32 shrink-0 font-mono text-meta"
   />
-  <input
-    type="number"
+  <NumberField
     min="1"
     max={MAX_SUSPECT_CONE_DEPTH}
     value={$suspectsQuery.depth}
     oninput={(e) => suspectsQuery.setInputs({ depth: e.currentTarget.valueAsNumber })}
-    aria-label="Cone depth"
+    ariaLabel="Cone depth"
     title="How many call edges out from the symptom to walk (1–{MAX_SUSPECT_CONE_DEPTH})"
-    class="gp-field h-7 w-14 shrink-0 font-mono text-meta tabular-nums"
+    class="h-7 w-14 shrink-0 font-mono text-meta tabular-nums"
   />
   <button type="submit" class="gp-btn h-7 shrink-0" data-variant="primary" disabled={!canRun}>
     {#if $suspectsQuery.loading}
