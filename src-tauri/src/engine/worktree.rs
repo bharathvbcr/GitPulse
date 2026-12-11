@@ -1029,7 +1029,11 @@ pub fn is_gitpulse_lane(kind: &str) -> bool {
 /// GitPulse's task-worktree container relative to the main checkout, in the
 /// `/`-separated form an `info/exclude` pattern takes. Always
 /// `.<GITPULSE_LANE_KIND>/<WORKTREES_SEGMENT>`; a test holds the two together.
+/// Relative path under the main checkout where Waylode places task worktrees.
 pub const GITPULSE_LANE_DIR: &str = ".gitpulse/worktrees";
+
+/// Relative path under the main checkout where Best-of-N races place candidate worktrees.
+pub const GITPULSE_RACES_DIR: &str = ".gitpulse/races";
 
 /// The task-worktree container under a main checkout, built from the same
 /// segments the layout rule reads, so the place GitPulse creates them and the
@@ -1071,15 +1075,60 @@ impl WorktreeLayout {
 /// Ensures `.gitpulse/worktrees/` is excluded via `$GIT_COMMON_DIR/info/exclude`
 /// anchored at the main checkout so lanes stay out of `git status`.
 pub fn ensure_gitpulse_lane_excluded(repo_or_worktree: &Path) -> Result<(), CommandError> {
+    ensure_gitpulse_subdir_excluded(repo_or_worktree, GITPULSE_LANE_DIR)
+}
+
+/// Ensures a specific Waylode-managed `.gitpulse/<subdir>/` directory is
+/// excluded via `$GIT_COMMON_DIR/info/exclude` anchored at the main checkout
+/// without excluding committed configuration such as `.gitpulse/hooks.toml`.
+fn ensure_gitpulse_subdir_excluded(
+    repo_or_worktree: &Path,
+    rel_dir: &str,
+) -> Result<(), CommandError> {
     let anchor = resolve_main_checkout(repo_or_worktree)?;
-    let outcome =
-        crate::devmap::init::ensure_dir_excluded(&anchor, GITPULSE_LANE_DIR, LANE_EXCLUDE_MARKER);
+    let outcome = crate::devmap::init::ensure_dir_excluded(&anchor, rel_dir, LANE_EXCLUDE_MARKER);
     if !outcome.is_clean() {
         return Err(CommandError::plain(format!(
-            "Waylode could not keep {GITPULSE_LANE_DIR}/ out of git status: {outcome:?}"
+            "Waylode could not keep {rel_dir}/ out of git status: {outcome:?}"
         )));
     }
     Ok(())
+}
+
+/// Returns the `.gitpulse/<subdir>` container if `target_path` places a
+/// worktree inside Waylode's `.gitpulse/worktrees/` or `.gitpulse/races/`
+/// lane containers.
+fn gitpulse_container_dir_for_target(target_path: &str) -> Option<&'static str> {
+    let mut prev_gitpulse = false;
+    for comp in Path::new(target_path).components() {
+        if let std::path::Component::Normal(seg) = comp {
+            if prev_gitpulse {
+                if seg.eq_ignore_ascii_case("worktrees") {
+                    return Some(GITPULSE_LANE_DIR);
+                }
+                if seg.eq_ignore_ascii_case("races") {
+                    return Some(GITPULSE_RACES_DIR);
+                }
+            }
+            prev_gitpulse = seg.eq_ignore_ascii_case(".gitpulse");
+        } else {
+            prev_gitpulse = false;
+        }
+    }
+    None
+}
+
+/// Enforces `info/exclude` protection whenever `target_path` places a worktree
+/// inside `.gitpulse/worktrees/` or `.gitpulse/races/`.
+pub fn ensure_gitpulse_target_excluded(
+    repo_or_worktree: &Path,
+    target_path: &str,
+) -> Result<(), CommandError> {
+    match gitpulse_container_dir_for_target(target_path) {
+        Some(GITPULSE_LANE_DIR) => ensure_gitpulse_lane_excluded(repo_or_worktree),
+        Some(rel_dir) => ensure_gitpulse_subdir_excluded(repo_or_worktree, rel_dir),
+        None => Ok(()),
+    }
 }
 
 /// Refuses a hand-made worktree inside GitPulse's task-worktree container.
@@ -4600,6 +4649,13 @@ pub struct WorktreeCreated {
     /// caller asked for it, and never `provisioned` for a store that is not there.
     #[serde(default)]
     pub devmap: DevmapOutcome,
+    /// When `DevmapMode::Stacked` could not attach a shared base lease and fell
+    /// back to `DevmapMode::Copy` (or skipped fallback under low disk), explains why.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub devmap_fallback: Option<String>,
+    /// Materialized sparse-cone directories when created with `sparse_paths`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sparse_cone: Option<Vec<String>>,
     /// Branch checked out in the created worktree, when known (`fork_worktree_extended`).
     #[serde(default)]
     pub branch: Option<String>,
@@ -4612,6 +4668,125 @@ pub struct WorktreeCreated {
     /// Most recent verified Claude Code session id found for the forked source checkout, if any.
     #[serde(default)]
     pub source_session_id: Option<String>,
+}
+
+/// Canonical request for creating and provisioning a linked worktree through
+/// [`provision_worktree`].
+///
+/// Defaults enforce the cleaner policy clone budget
+/// (`CacheSelection::for_new_worktree()`), [`DevmapMode::Stacked`] with
+/// automatic [`DevmapMode::Copy`] fallback under low-disk protection,
+/// automatic `.gitpulse/` lane exclusion for managed lanes, and approved
+/// `post_create` hooks.
+#[derive(Debug, Clone)]
+pub struct WorktreeProvisionRequest<'a> {
+    pub repo_path: &'a str,
+    pub target_path: &'a str,
+    pub new_branch: Option<&'a str>,
+    pub start_point: Option<&'a str>,
+    pub detach: bool,
+    /// Clone ignored build caches (`target`, `node_modules`, `.turbo`, etc.).
+    pub cow_caches: bool,
+    /// Optional explicit cache selection override (tests or virtualenv opt-in).
+    /// When `None`, [`CacheSelection::for_new_worktree`] reads the cleaner policy.
+    pub cache_selection: Option<crate::engine::cow_clone::CacheSelection>,
+    /// Run approved repository `post_create` hooks.
+    pub run_hooks: bool,
+    /// DevMap provisioning mode (defaults to [`DevmapMode::Stacked`]).
+    pub devmap: DevmapMode,
+    /// Optional repo-relative paths for DevMap-guided `--cone` sparse checkout.
+    pub sparse_paths: Option<&'a [String]>,
+    /// Permit targets inside `.gitpulse/worktrees/` or `.gitpulse/races/` and
+    /// enforce `$GIT_COMMON_DIR/info/exclude` before creating the worktree.
+    pub allow_lane_target: bool,
+}
+
+impl<'a> WorktreeProvisionRequest<'a> {
+    /// Creates a request with policy defaults: CoW caches on (bounded by
+    /// `CacheSelection::for_new_worktree()`), `DevmapMode::Stacked`, and
+    /// approved `post_create` hooks enabled.
+    pub fn new(repo_path: &'a str, target_path: &'a str) -> Self {
+        Self {
+            repo_path,
+            target_path,
+            new_branch: None,
+            start_point: None,
+            detach: false,
+            cow_caches: true,
+            cache_selection: None,
+            run_hooks: true,
+            devmap: DevmapMode::Stacked,
+            sparse_paths: None,
+            allow_lane_target: false,
+        }
+    }
+
+    pub fn with_branch(mut self, new_branch: Option<&'a str>) -> Self {
+        self.new_branch = new_branch;
+        self
+    }
+
+    pub fn with_start_point(mut self, start_point: Option<&'a str>) -> Self {
+        self.start_point = start_point;
+        self
+    }
+
+    pub fn with_detach(mut self, detach: bool) -> Self {
+        self.detach = detach;
+        self
+    }
+
+    pub fn with_cow_caches(mut self, cow_caches: bool) -> Self {
+        self.cow_caches = cow_caches;
+        self
+    }
+
+    pub fn with_cache_selection(
+        mut self,
+        selection: Option<crate::engine::cow_clone::CacheSelection>,
+    ) -> Self {
+        self.cache_selection = selection;
+        self
+    }
+
+    pub fn with_run_hooks(mut self, run_hooks: bool) -> Self {
+        self.run_hooks = run_hooks;
+        self
+    }
+
+    pub fn with_devmap(mut self, devmap: DevmapMode) -> Self {
+        self.devmap = devmap;
+        self
+    }
+
+    pub fn with_sparse_paths(mut self, sparse_paths: Option<&'a [String]>) -> Self {
+        self.sparse_paths = sparse_paths;
+        self
+    }
+
+    pub fn with_allow_lane_target(mut self, allow_lane_target: bool) -> Self {
+        self.allow_lane_target = allow_lane_target;
+        self
+    }
+}
+
+/// Outcome of provisioning build caches and DevMap state on an existing
+/// worktree (`waylode_worktree_isolate` / `waylode-worktree isolate`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorktreeIsolated {
+    pub worktree_path: String,
+    pub caches_cloned: Vec<String>,
+    pub cache_error: Option<String>,
+    #[serde(default)]
+    pub low_disk: Option<crate::sysload::LowDisk>,
+    #[serde(default)]
+    pub disk_unknown: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clone_budget: Option<String>,
+    pub devmap: DevmapOutcome,
+    pub devmap_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub devmap_fallback: Option<String>,
 }
 
 /// Whether, and how, creating a worktree also seeds its DevMap store. Seeding
@@ -4671,92 +4846,175 @@ impl DevmapOutcome {
     }
 }
 
-/// Creates a linked worktree with optional Copy-on-Write cache cloning and,
-/// when `run_hooks` is set, the repository's approved `post_create` hooks.
-pub fn add_worktree_extended(
-    repo_path: &str,
-    target_path: &str,
-    new_branch: Option<&str>,
-    start_point: Option<&str>,
-    detach: bool,
-    cow_caches: bool,
-    run_hooks: bool,
-) -> Result<WorktreeCreated, CommandError> {
-    let selection = crate::engine::cow_clone::CacheSelection::for_new_worktree();
-    add_worktree_cached(
-        repo_path,
-        target_path,
-        new_branch,
-        start_point,
-        detach,
-        cow_caches.then_some(&selection),
-        run_hooks,
-    )
+/// Shared DevMap provisioning helper for [`DevmapMode`], enforcing low-disk
+/// protection and automatic `Stacked` -> `Copy` fallback with explicit
+/// fallback reporting.
+fn provision_devmap_for_mode(
+    anchor: &Path,
+    target: &Path,
+    devmap: DevmapMode,
+    free_space: crate::sysload::FreeSpace,
+) -> (DevmapOutcome, Option<String>, Option<String>, String) {
+    let low_space = matches!(devmap, DevmapMode::Copy | DevmapMode::Stacked)
+        && matches!(
+            crate::engine::cow_clone::read_free(free_space, target),
+            crate::sysload::Reading::Value(left) if left < crate::sysload::LOW_DISK_FLOOR
+        );
+    let label_of =
+        |res: &Result<crate::codeintel::DevmapWorktreeProvision, CommandError>| -> String {
+            match res {
+                Ok(p) if !p.seeded => p.reason.clone().unwrap_or_else(|| "not_seeded".to_string()),
+                Ok(p) if p.zero_copy_base_ref => "zero_copy_base_ref".to_string(),
+                Ok(p) if p.used_online_backup => "online_backup".to_string(),
+                Ok(p) if p.is_cow => "cow_clone".to_string(),
+                Ok(_) => "byte_copy".to_string(),
+                Err(e) => format!("failed: {}", e.message()),
+            }
+        };
+    match devmap {
+        DevmapMode::None => (DevmapOutcome::NotRequested, None, None, "none".to_string()),
+        DevmapMode::Stacked => {
+            let stacked_res = crate::codeintel::provision_worktree_devmap_stacked(anchor, target);
+            let overlay = stacked_res
+                .as_ref()
+                .ok()
+                .and_then(|p| p.overlay_path.clone());
+            let stacked_label = label_of(&stacked_res);
+            let stacked = DevmapOutcome::from_provision(stacked_res);
+            match stacked {
+                outcome @ DevmapOutcome::Provisioned { .. } => {
+                    (outcome, None, overlay, stacked_label)
+                }
+                DevmapOutcome::Skipped { reason } | DevmapOutcome::Failed { error: reason } => {
+                    log::info!(
+                        target: "worktree",
+                        "stacked DevMap lease unavailable for {} ({reason}); falling back to Copy",
+                        target.display()
+                    );
+                    if low_space {
+                        (
+                            DevmapOutcome::Skipped {
+                                reason: "skipped local devmap clone fallback under low disk"
+                                    .to_string(),
+                            },
+                            Some(format!(
+                                "stacked DevMap lease unavailable ({reason}); local Copy fallback skipped under low disk"
+                            )),
+                            None,
+                            "skipped_low_disk".to_string(),
+                        )
+                    } else {
+                        let copy_res = crate::codeintel::provision_worktree_devmap(anchor, target);
+                        let copy_overlay =
+                            copy_res.as_ref().ok().and_then(|p| p.overlay_path.clone());
+                        let copy_label = label_of(&copy_res);
+                        (
+                            DevmapOutcome::from_provision(copy_res),
+                            Some(format!(
+                                "stacked DevMap lease unavailable ({reason}); fell back to Copy"
+                            )),
+                            copy_overlay,
+                            copy_label,
+                        )
+                    }
+                }
+                DevmapOutcome::NotRequested => {
+                    (DevmapOutcome::NotRequested, None, None, "none".to_string())
+                }
+            }
+        }
+        DevmapMode::ZeroCopy => {
+            let res = crate::codeintel::provision_worktree_devmap_zero_copy(anchor, target);
+            let overlay = res.as_ref().ok().and_then(|p| p.overlay_path.clone());
+            let label = label_of(&res);
+            (DevmapOutcome::from_provision(res), None, overlay, label)
+        }
+        DevmapMode::Copy if low_space => (
+            DevmapOutcome::Skipped {
+                reason: "skipped local devmap clone under low disk".to_string(),
+            },
+            None,
+            None,
+            "skipped_low_disk".to_string(),
+        ),
+        DevmapMode::Copy => {
+            let res = crate::codeintel::provision_worktree_devmap(anchor, target);
+            let overlay = res.as_ref().ok().and_then(|p| p.overlay_path.clone());
+            let label = label_of(&res);
+            (DevmapOutcome::from_provision(res), None, overlay, label)
+        }
+    }
 }
 
-/// A git write inside a multi-step worktree setup, handed to the command gate
-/// before it runs. The arguments exclude the program (`git`). A refusal stops
-/// the sequence; the engine never runs a git write nobody judged.
-pub type GitWriteGate<'a> = &'a mut dyn FnMut(&[&str]) -> Result<(), CommandError>;
-
-/// Creates a linked worktree with optional Copy-on-Write cache cloning, its
-/// DevMap state as `devmap` asks (a CoW-cloned store, the zero-copy pointer
-/// `base_store_ref.json`, or none), optional DevMap-guided `--cone` sparse
-/// checkout paths, and approved `post_create` hooks.
-/// `gate` judges every git write of the sparse sequence (the plain add is
-/// judged by the caller before this is called).
-#[allow(clippy::too_many_arguments)]
-pub fn add_worktree_configured(
-    repo_path: &str,
-    target_path: &str,
-    new_branch: Option<&str>,
-    start_point: Option<&str>,
-    detach: bool,
-    cow_caches: bool,
-    run_hooks: bool,
-    devmap: DevmapMode,
-    sparse_paths: Option<&[String]>,
-    gate: GitWriteGate<'_>,
+/// Canonical worktree provisioning pipeline owned by the core engine.
+///
+/// Enforces lane exclusion (`ensure_gitpulse_target_excluded` for managed
+/// `.gitpulse/` lane containers, or `refuse_gitpulse_lane_target` for
+/// hand-supplied targets), git worktree creation (full or sparse-cone),
+/// policy-backed CoW cache cloning (`CacheSelection::for_new_worktree()`),
+/// `DevmapMode::Stacked` with automatic `Copy` fallback, and approved
+/// `post_create` hooks.
+pub fn provision_worktree(
+    req: &WorktreeProvisionRequest<'_>,
+    gate: Option<GitWriteGate<'_>>,
 ) -> Result<WorktreeCreated, CommandError> {
-    // A sparse cone gets DevMap state either way: the pointer when asked for
-    // it, otherwise a local CoW store (see `add_sparse_worktree_zero_copy`).
-    let zero_copy_devmap = matches!(devmap, DevmapMode::ZeroCopy | DevmapMode::Stacked);
-    let cleaned_sparse: Vec<String> = sparse_paths
+    let selection = req
+        .cache_selection
+        .unwrap_or_else(crate::engine::cow_clone::CacheSelection::for_new_worktree);
+
+    let cleaned_sparse: Vec<String> = req
+        .sparse_paths
         .unwrap_or(&[])
         .iter()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
+
     if !cleaned_sparse.is_empty() {
-        let sparse = add_sparse_worktree_zero_copy_optional_branch(
-            repo_path,
-            target_path,
-            new_branch,
-            start_point,
-            detach,
+        let gate = gate.ok_or_else(|| {
+            CommandError::plain(
+                "sparse worktree provisioning requires a command gate for multi-step git writes",
+            )
+        })?;
+        // A sparse cone always seeds DevMap state: Stacked/ZeroCopy keep their
+        // requested mode, while None maps to local Copy as established by
+        // `add_worktree_configured`.
+        let sparse_devmap = match req.devmap {
+            DevmapMode::None => DevmapMode::Copy,
+            other => other,
+        };
+        let sparse = add_sparse_worktree_with_options(
+            req.repo_path,
+            req.target_path,
+            req.new_branch,
+            req.start_point,
+            req.detach,
             &cleaned_sparse,
-            cow_caches,
-            zero_copy_devmap,
-            false,
+            req.cow_caches,
+            &selection,
+            sparse_devmap,
+            req.allow_lane_target,
             gate,
         )?;
         let mut created = WorktreeCreated {
             path: sparse.path,
             cache_error: sparse.cache_error,
-            low_disk: None,
-            disk_unknown: false,
-            clone_budget: None,
+            low_disk: sparse.low_disk,
+            disk_unknown: sparse.disk_unknown,
+            clone_budget: sparse.clone_budget,
             hook_error: None,
             hook_notice: None,
             devmap: sparse.devmap,
+            devmap_fallback: sparse.devmap_fallback,
+            sparse_cone: Some(sparse.materialized_cone_dirs),
             branch: None,
-            head_oid: None,
+            head_oid: Some(sparse.head_sha),
             carried_uncommitted: false,
             source_session_id: None,
         };
-        if run_hooks {
-            let repo = validate_repo(repo_path)?;
-            let branch_name = new_branch.unwrap_or("");
+        if req.run_hooks {
+            let repo = validate_repo(req.repo_path)?;
+            let branch_name = req.new_branch.unwrap_or("");
             match run_repo_hooks(
                 &repo,
                 Path::new(&created.path),
@@ -4775,22 +5033,252 @@ pub fn add_worktree_configured(
         return Ok(created);
     }
 
-    let selection = crate::engine::cow_clone::CacheSelection::for_new_worktree();
-    add_worktree_with_devmap(
-        repo_path,
-        target_path,
-        new_branch,
-        start_point,
-        detach,
-        cow_caches.then_some(&selection),
-        run_hooks,
-        devmap,
-    )
+    if req.allow_lane_target {
+        let repo = validate_repo(req.repo_path)?;
+        ensure_gitpulse_target_excluded(&repo, req.target_path)?;
+    } else {
+        refuse_gitpulse_lane_target(req.target_path)?;
+    }
+
+    let path = add_worktree(
+        req.repo_path,
+        req.target_path,
+        req.new_branch,
+        req.start_point,
+        req.detach,
+    )?;
+    let mut created = WorktreeCreated {
+        path,
+        cache_error: None,
+        low_disk: None,
+        disk_unknown: false,
+        clone_budget: None,
+        hook_error: None,
+        hook_notice: None,
+        devmap: DevmapOutcome::NotRequested,
+        devmap_fallback: None,
+        sparse_cone: None,
+        branch: req.new_branch.map(str::to_string),
+        head_oid: None,
+        carried_uncommitted: false,
+        source_session_id: None,
+    };
+    let target = Path::new(&created.path);
+    let anchor = resolve_worktree_family(req.repo_path, &created.path)
+        .ok()
+        .map(|f| f.anchor)
+        .unwrap_or_else(|| Path::new(req.repo_path).to_path_buf());
+
+    let provision = || {
+        let (outcome, fallback, _, _) =
+            provision_devmap_for_mode(&anchor, target, req.devmap, selection.free_space);
+        (outcome, fallback)
+    };
+
+    if req.cow_caches {
+        let repo = validate_repo(req.repo_path)?;
+        let (cache_outcome, (devmap_outcome, devmap_fallback)) = std::thread::scope(|scope| {
+            // A new thread starts in the process default class; both tasks are
+            // part of the creation that asked for them.
+            let cache_task = scope.spawn(crate::engine::process::carry_admission(|| {
+                clone_ignored_caches(&repo, target, &selection)
+            }));
+            let devmap_task = scope.spawn(crate::engine::process::carry_admission(provision));
+            let devmap_result = devmap_task.join().unwrap_or_else(|_| {
+                (
+                    DevmapOutcome::Failed {
+                        error: "devmap provisioning worker panicked".to_string(),
+                    },
+                    None,
+                )
+            });
+            let cache_outcome = cache_task
+                .join()
+                .unwrap_or_else(|_| Err(CommandError::plain("cache clone worker panicked")));
+            (cache_outcome, devmap_result)
+        });
+        created.devmap = devmap_outcome;
+        created.devmap_fallback = devmap_fallback;
+        match cache_outcome {
+            Ok(report) => {
+                created.cache_error = report.error();
+                created.low_disk = report.low_disk;
+                created.disk_unknown = report.disk_unknown;
+                created.clone_budget = report.clone_budget;
+            }
+            Err(error) => created.cache_error = Some(error.into_message()),
+        }
+    } else {
+        let (devmap_outcome, devmap_fallback) = provision();
+        created.devmap = devmap_outcome;
+        created.devmap_fallback = devmap_fallback;
+        // No caches were asked for, but `.worktreeinclude` is the repository's
+        // own list of local files, which every worktree gets.
+        let repo = validate_repo(req.repo_path)?;
+        let report = crate::engine::cow_clone::copy_worktree_include(&repo, target, &selection);
+        created.cache_error = report.error();
+        created.low_disk = report.low_disk;
+    }
+
+    if req.run_hooks {
+        let repo = validate_repo(req.repo_path)?;
+        let branch_name = req.new_branch.unwrap_or("");
+        match run_repo_hooks(
+            &repo,
+            target,
+            "post_create",
+            &[
+                ("WAYLODE_BRANCH", branch_name),
+                ("WAYLODE_WORKTREE_PATH", &created.path),
+                ("GITPULSE_BRANCH", branch_name),
+                ("GITPULSE_WORKTREE_PATH", &created.path),
+            ],
+        ) {
+            Ok(outcome) => created.hook_notice = outcome.skipped,
+            Err(e) => created.hook_error = Some(e.into_message()),
+        }
+    }
+    Ok(created)
+}
+
+/// Provisions CoW build caches (enforcing `CacheSelection::for_new_worktree()`
+/// by default) and DevMap state (`DevmapMode::Stacked` with automatic `Copy`
+/// fallback, or an explicit override) on an already-created linked worktree.
+pub fn provision_existing_worktree(
+    repo_path: &str,
+    worktree_path: &str,
+    devmap: DevmapMode,
+    selection: Option<crate::engine::cow_clone::CacheSelection>,
+) -> Result<WorktreeIsolated, CommandError> {
+    let family = resolve_worktree_family(repo_path, worktree_path)?;
+    let selection =
+        selection.unwrap_or_else(crate::engine::cow_clone::CacheSelection::for_new_worktree);
+    let anchor = &family.anchor;
+    let target = &family.worktree;
+
+    let (cache_res, (devmap_outcome, devmap_fallback, devmap_mode)) = std::thread::scope(|scope| {
+        let cache_handle = scope.spawn(crate::engine::process::carry_admission(|| {
+            clone_ignored_caches(anchor, target, &selection)
+        }));
+        let devmap_handle = scope.spawn(crate::engine::process::carry_admission(|| {
+            let (outcome, fallback, _, label) =
+                provision_devmap_for_mode(anchor, target, devmap, selection.free_space);
+            (outcome, fallback, label)
+        }));
+        let cr = cache_handle
+            .join()
+            .unwrap_or_else(|_| Err(CommandError::plain("cache clone worker panicked")));
+        let dr = devmap_handle.join().unwrap_or_else(|_| {
+            (
+                DevmapOutcome::Failed {
+                    error: "devmap provision worker panicked".to_string(),
+                },
+                None,
+                "failed: devmap provision worker panicked".to_string(),
+            )
+        });
+        (cr, dr)
+    });
+
+    let (caches_cloned, cache_error, low_disk, disk_unknown, clone_budget) = match cache_res {
+        Ok(report) => {
+            let cloned = report
+                .copied
+                .iter()
+                .filter_map(|r| {
+                    let dst = Path::new(&r.destination);
+                    dst.strip_prefix(target)
+                        .ok()
+                        .and_then(|rel| rel.to_str())
+                        .or_else(|| dst.file_name().and_then(|n| n.to_str()))
+                        .map(str::to_owned)
+                })
+                .collect();
+            (
+                cloned,
+                report.error(),
+                report.low_disk,
+                report.disk_unknown,
+                report.clone_budget,
+            )
+        }
+        Err(e) => (Vec::new(), Some(e.into_message()), None, false, None),
+    };
+
+    Ok(WorktreeIsolated {
+        worktree_path: target.to_string_lossy().into_owned(),
+        caches_cloned,
+        cache_error,
+        low_disk,
+        disk_unknown,
+        clone_budget,
+        devmap: devmap_outcome,
+        devmap_mode,
+        devmap_fallback,
+    })
+}
+
+/// Creates a linked worktree with optional Copy-on-Write cache cloning and,
+/// when `run_hooks` is set, the repository's approved `post_create` hooks.
+pub fn add_worktree_extended(
+    repo_path: &str,
+    target_path: &str,
+    new_branch: Option<&str>,
+    start_point: Option<&str>,
+    detach: bool,
+    cow_caches: bool,
+    run_hooks: bool,
+) -> Result<WorktreeCreated, CommandError> {
+    let req = WorktreeProvisionRequest::new(repo_path, target_path)
+        .with_branch(new_branch)
+        .with_start_point(start_point)
+        .with_detach(detach)
+        .with_cow_caches(cow_caches)
+        .with_run_hooks(run_hooks)
+        .with_devmap(DevmapMode::None)
+        .with_allow_lane_target(true);
+    provision_worktree(&req, None)
+}
+
+/// A git write inside a multi-step worktree setup, handed to the command gate
+/// before it runs. The arguments exclude the program (`git`). A refusal stops
+/// the sequence; the engine never runs a git write nobody judged.
+pub type GitWriteGate<'a> = &'a mut dyn FnMut(&[&str]) -> Result<(), CommandError>;
+
+/// Creates a linked worktree with optional Copy-on-Write cache cloning, its
+/// DevMap state as `devmap` asks (a CoW-cloned store, a stacked shared base
+/// lease with Copy fallback, the zero-copy pointer, or none), optional
+/// DevMap-guided `--cone` sparse checkout paths, and approved `post_create`
+/// hooks. `gate` judges every git write of the sparse sequence (the plain add
+/// is judged by the caller before this is called).
+#[allow(clippy::too_many_arguments)]
+pub fn add_worktree_configured(
+    repo_path: &str,
+    target_path: &str,
+    new_branch: Option<&str>,
+    start_point: Option<&str>,
+    detach: bool,
+    cow_caches: bool,
+    run_hooks: bool,
+    devmap: DevmapMode,
+    sparse_paths: Option<&[String]>,
+    gate: GitWriteGate<'_>,
+) -> Result<WorktreeCreated, CommandError> {
+    let req = WorktreeProvisionRequest::new(repo_path, target_path)
+        .with_branch(new_branch)
+        .with_start_point(start_point)
+        .with_detach(detach)
+        .with_cow_caches(cow_caches)
+        .with_run_hooks(run_hooks)
+        .with_devmap(devmap)
+        .with_sparse_paths(sparse_paths)
+        .with_allow_lane_target(false);
+    provision_worktree(&req, Some(gate))
 }
 
 /// [`add_worktree_extended`] with the cache copy's selection (bounds and
 /// free-space reader) given, or `None` for no caches. It seeds no DevMap store:
-/// use [`add_worktree_with_devmap`] to ask for one.
+/// use [`add_worktree_with_devmap`] or [`provision_worktree`] to ask for one.
 pub fn add_worktree_cached(
     repo_path: &str,
     target_path: &str,
@@ -4827,134 +5315,16 @@ pub fn add_worktree_with_devmap(
     run_hooks: bool,
     devmap: DevmapMode,
 ) -> Result<WorktreeCreated, CommandError> {
-    let path = add_worktree(repo_path, target_path, new_branch, start_point, detach)?;
-    let mut created = WorktreeCreated {
-        path,
-        cache_error: None,
-        low_disk: None,
-        disk_unknown: false,
-        clone_budget: None,
-        hook_error: None,
-        hook_notice: None,
-        devmap: DevmapOutcome::NotRequested,
-        branch: None,
-        head_oid: None,
-        carried_uncommitted: false,
-        source_session_id: None,
-    };
-    let target = Path::new(&created.path);
-    let anchor = resolve_worktree_family(repo_path, &created.path)
-        .ok()
-        .map(|f| f.anchor)
-        .unwrap_or_else(|| Path::new(repo_path).to_path_buf());
-    let free_space = caches.map_or(
-        crate::sysload::free_bytes as crate::sysload::FreeSpace,
-        |s| s.free_space,
-    );
-    let low_space = matches!(devmap, DevmapMode::Copy | DevmapMode::Stacked)
-        && matches!(
-            crate::engine::cow_clone::read_free(free_space, target),
-            crate::sysload::Reading::Value(left) if left < crate::sysload::LOW_DISK_FLOOR
-        );
-    let provision = || match devmap {
-        DevmapMode::None => DevmapOutcome::NotRequested,
-        DevmapMode::Stacked => {
-            let stacked = DevmapOutcome::from_provision(
-                crate::codeintel::provision_worktree_devmap_stacked(&anchor, target),
-            );
-            match stacked {
-                outcome @ DevmapOutcome::Provisioned { .. } => outcome,
-                DevmapOutcome::Skipped { reason } | DevmapOutcome::Failed { error: reason } => {
-                    log::info!(
-                        target: "worktree",
-                        "stacked DevMap lease unavailable for {} ({reason}); falling back to Copy",
-                        target.display()
-                    );
-                    if low_space {
-                        DevmapOutcome::Skipped {
-                            reason: "skipped local devmap clone fallback under low disk"
-                                .to_string(),
-                        }
-                    } else {
-                        DevmapOutcome::from_provision(crate::codeintel::provision_worktree_devmap(
-                            &anchor, target,
-                        ))
-                    }
-                }
-                DevmapOutcome::NotRequested => DevmapOutcome::NotRequested,
-            }
-        }
-        DevmapMode::ZeroCopy => DevmapOutcome::from_provision(
-            crate::codeintel::provision_worktree_devmap_zero_copy(&anchor, target),
-        ),
-        DevmapMode::Copy if low_space => DevmapOutcome::Skipped {
-            reason: "skipped local devmap clone under low disk".to_string(),
-        },
-        DevmapMode::Copy => DevmapOutcome::from_provision(
-            crate::codeintel::provision_worktree_devmap(&anchor, target),
-        ),
-    };
-    if let Some(selection) = caches {
-        let repo = validate_repo(repo_path)?;
-        let (cache_outcome, devmap_outcome) = std::thread::scope(|scope| {
-            // A new thread starts in the process default class; both tasks are
-            // part of the creation that asked for them.
-            let cache_task = scope.spawn(crate::engine::process::carry_admission(|| {
-                clone_ignored_caches(&repo, target, selection)
-            }));
-            let devmap_task = scope.spawn(crate::engine::process::carry_admission(provision));
-            let devmap_outcome = devmap_task
-                .join()
-                .unwrap_or_else(|_| DevmapOutcome::Failed {
-                    error: "devmap provisioning worker panicked".to_string(),
-                });
-            let cache_outcome = cache_task
-                .join()
-                .unwrap_or_else(|_| Err(CommandError::plain("cache clone worker panicked")));
-            (cache_outcome, devmap_outcome)
-        });
-        created.devmap = devmap_outcome;
-        match cache_outcome {
-            Ok(report) => {
-                created.cache_error = report.error();
-                created.low_disk = report.low_disk;
-                created.disk_unknown = report.disk_unknown;
-                created.clone_budget = report.clone_budget;
-            }
-            Err(error) => created.cache_error = Some(error.into_message()),
-        }
-    } else {
-        created.devmap = provision();
-        // No caches were asked for, but `.worktreeinclude` is the repository's
-        // own list of local files, which every worktree gets.
-        let repo = validate_repo(repo_path)?;
-        let report = crate::engine::cow_clone::copy_worktree_include(
-            &repo,
-            target,
-            &crate::engine::cow_clone::CacheSelection::default(),
-        );
-        created.cache_error = report.error();
-        created.low_disk = report.low_disk;
-    }
-    if run_hooks {
-        let repo = validate_repo(repo_path)?;
-        let branch_name = new_branch.unwrap_or("");
-        match run_repo_hooks(
-            &repo,
-            target,
-            "post_create",
-            &[
-                ("WAYLODE_BRANCH", branch_name),
-                ("WAYLODE_WORKTREE_PATH", &created.path),
-                ("GITPULSE_BRANCH", branch_name),
-                ("GITPULSE_WORKTREE_PATH", &created.path),
-            ],
-        ) {
-            Ok(outcome) => created.hook_notice = outcome.skipped,
-            Err(e) => created.hook_error = Some(e.into_message()),
-        }
-    }
-    Ok(created)
+    let req = WorktreeProvisionRequest::new(repo_path, target_path)
+        .with_branch(new_branch)
+        .with_start_point(start_point)
+        .with_detach(detach)
+        .with_cow_caches(caches.is_some())
+        .with_cache_selection(caches.copied())
+        .with_run_hooks(run_hooks)
+        .with_devmap(devmap)
+        .with_allow_lane_target(true);
+    provision_worktree(&req, None)
 }
 
 const MAX_FORK_UNTRACKED_FILES: usize = 2_000;
@@ -5228,18 +5598,15 @@ pub fn fork_worktree_extended(
     let add_args: Vec<&str> = add_argv.iter().skip(1).map(String::as_str).collect();
     gate(&add_args)?;
 
-    let mut created = add_worktree_configured(
-        repo_path,
-        target_path,
-        new_branch,
-        Some(&source_head_oid),
-        detach,
-        cow_caches,
-        run_hooks,
-        devmap,
-        None,
-        gate,
-    )?;
+    let req = WorktreeProvisionRequest::new(repo_path, target_path)
+        .with_branch(new_branch)
+        .with_start_point(Some(&source_head_oid))
+        .with_detach(detach)
+        .with_cow_caches(cow_caches)
+        .with_run_hooks(run_hooks)
+        .with_devmap(devmap)
+        .with_allow_lane_target(true);
+    let mut created = provision_worktree(&req, Some(gate))?;
 
     let fail_with_teardown =
         |reason: CommandError, created_path: &str, gate: GitWriteGate<'_>| -> CommandError {
@@ -9086,11 +9453,20 @@ pub struct SparseWorktreeCreated {
     pub materialized_cone_dirs: Vec<String>,
     pub caches_cloned: Vec<String>,
     pub cache_error: Option<String>,
+    #[serde(default)]
+    pub low_disk: Option<crate::sysload::LowDisk>,
+    #[serde(default)]
+    pub disk_unknown: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clone_budget: Option<String>,
     pub zero_copy_devmap: bool,
     pub overlay_path: Option<String>,
     /// What seeding the DevMap store did (see [`DevmapOutcome`]); `zero_copy_devmap`
     /// is true only when this is `provisioned` with `zero_copy`.
     pub devmap: DevmapOutcome,
+    /// When `DevmapMode::Stacked` fell back to `Copy` (or skipped under low disk), explains why.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub devmap_fallback: Option<String>,
 }
 
 fn normalize_sparse_rel_path(raw: &str) -> Result<String, CommandError> {
@@ -9288,16 +9664,27 @@ fn expand_sparse_cone_with_devmap_at(
     Ok(collapse_redundant_cone_dirs(cone_dirs))
 }
 
+struct ScopedCacheReport {
+    cloned_names: Vec<String>,
+    error: Option<String>,
+    low_disk: Option<crate::sysload::LowDisk>,
+    disk_unknown: bool,
+    clone_budget: Option<String>,
+}
+
 fn clone_scoped_caches_for_cone(
     anchor: &Path,
     worktree: &Path,
     cone_dirs: &[String],
-) -> (Vec<String>, Option<String>) {
-    let selection = crate::engine::cow_clone::CacheSelection::for_new_worktree();
+    selection: &crate::engine::cow_clone::CacheSelection,
+) -> ScopedCacheReport {
     let mut cloned_names = Vec::new();
     let mut errors = Vec::new();
+    let mut low_disk = None;
+    let mut disk_unknown = false;
+    let mut clone_budget = None;
 
-    match clone_ignored_caches(anchor, worktree, &selection) {
+    match clone_ignored_caches(anchor, worktree, selection) {
         Ok(report) => {
             for item in &report.copied {
                 if let Some(name) = Path::new(&item.destination)
@@ -9311,6 +9698,9 @@ fn clone_scoped_caches_for_cone(
             if let Some(err) = report.error() {
                 errors.push(err);
             }
+            low_disk = report.low_disk;
+            disk_unknown = report.disk_unknown;
+            clone_budget = report.clone_budget;
         }
         Err(e) => errors.push(e.into_message()),
     }
@@ -9346,13 +9736,20 @@ fn clone_scoped_caches_for_cone(
     cloned_names.sort();
     cloned_names.dedup();
     let err_out = (!errors.is_empty()).then(|| errors.join("; "));
-    (cloned_names, err_out)
+    ScopedCacheReport {
+        cloned_names,
+        error: err_out,
+        low_disk,
+        disk_unknown,
+        clone_budget,
+    }
 }
 
 /// Creates a zero-copy, DevMap-graph-scoped sparse Git worktree that materializes
 /// ONLY root files plus the requested directories and their transitive DevMap
 /// code dependencies (`--no-checkout` + per-worktree `sparse-checkout --cone`),
-/// paired with a `<512B` zero-copy shared DevMap base pointer (`base_store_ref.json`).
+/// paired with `DevmapMode::Stacked` (immutable `0444` shared base snapshot +
+/// `stack_lease.json` with automatic fallback to `DevmapMode::Copy`).
 pub fn add_sparse_worktree_zero_copy(
     repo_path: &str,
     target_path: &str,
@@ -9362,7 +9759,8 @@ pub fn add_sparse_worktree_zero_copy(
     selective_cache: bool,
     gate: GitWriteGate<'_>,
 ) -> Result<SparseWorktreeCreated, CommandError> {
-    add_sparse_worktree_zero_copy_optional_branch(
+    let selection = crate::engine::cow_clone::CacheSelection::for_new_worktree();
+    add_sparse_worktree_with_options(
         repo_path,
         target_path,
         Some(branch),
@@ -9370,39 +9768,14 @@ pub fn add_sparse_worktree_zero_copy(
         false,
         scope_paths,
         selective_cache,
-        true,
+        &selection,
+        DevmapMode::Stacked,
         false,
         gate,
     )
 }
 
-/// Authorized sparse zero-copy creation inside `<main_checkout>/.gitpulse/worktrees/`,
-/// used only by GitPulse's own managed lane creators after policy admission and
-/// `info/exclude` setup.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn add_sparse_worktree_zero_copy_for_lane(
-    repo_path: &str,
-    target_path: &str,
-    branch: &str,
-    base: Option<&str>,
-    scope_paths: &[String],
-    selective_cache: bool,
-    gate: GitWriteGate<'_>,
-) -> Result<SparseWorktreeCreated, CommandError> {
-    add_sparse_worktree_zero_copy_optional_branch(
-        repo_path,
-        target_path,
-        Some(branch),
-        base,
-        false,
-        scope_paths,
-        selective_cache,
-        true,
-        true,
-        gate,
-    )
-}
-
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn add_sparse_worktree_zero_copy_optional_branch(
     repo_path: &str,
@@ -9416,6 +9789,41 @@ fn add_sparse_worktree_zero_copy_optional_branch(
     allow_lane_target: bool,
     gate: GitWriteGate<'_>,
 ) -> Result<SparseWorktreeCreated, CommandError> {
+    let selection = crate::engine::cow_clone::CacheSelection::for_new_worktree();
+    let devmap = if zero_copy_devmap {
+        DevmapMode::Stacked
+    } else {
+        DevmapMode::Copy
+    };
+    add_sparse_worktree_with_options(
+        repo_path,
+        target_path,
+        new_branch,
+        base,
+        detach,
+        scope_paths,
+        selective_cache,
+        &selection,
+        devmap,
+        allow_lane_target,
+        gate,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_sparse_worktree_with_options(
+    repo_path: &str,
+    target_path: &str,
+    new_branch: Option<&str>,
+    base: Option<&str>,
+    detach: bool,
+    scope_paths: &[String],
+    selective_cache: bool,
+    selection: &crate::engine::cow_clone::CacheSelection,
+    devmap: DevmapMode,
+    allow_lane_target: bool,
+    gate: GitWriteGate<'_>,
+) -> Result<SparseWorktreeCreated, CommandError> {
     let repo = validate_repo(repo_path)?;
     validate_target_path(target_path)?;
     if let Some(branch) = new_branch {
@@ -9425,7 +9833,7 @@ fn add_sparse_worktree_zero_copy_optional_branch(
         validate_oid_or_revision(start)?;
     }
     if allow_lane_target {
-        ensure_gitpulse_lane_excluded(&repo)?;
+        ensure_gitpulse_target_excluded(&repo, target_path)?;
     } else {
         refuse_gitpulse_lane_target(target_path)?;
     }
@@ -9531,56 +9939,45 @@ fn add_sparse_worktree_zero_copy_optional_branch(
         }
     };
 
-    let low_space = !zero_copy_devmap
-        && matches!(
-            crate::engine::cow_clone::read_free(crate::sysload::free_bytes, target),
-            crate::sysload::Reading::Value(left) if left < crate::sysload::LOW_DISK_FLOOR
-        );
-
-    let ((caches_cloned, cache_error), devmap_outcome, overlay_path) =
+    let (cache_report, devmap_outcome, devmap_fallback, overlay_path) =
         std::thread::scope(|scope| {
             // A new thread starts in the process default class; both tasks are
             // part of the creation that asked for them.
             let cache_task = scope.spawn(crate::engine::process::carry_admission(|| {
                 if selective_cache {
-                    clone_scoped_caches_for_cone(&anchor, target, &cone_dirs)
+                    clone_scoped_caches_for_cone(&anchor, target, &cone_dirs, selection)
                 } else {
-                    (Vec::new(), None)
+                    ScopedCacheReport {
+                        cloned_names: Vec::new(),
+                        error: None,
+                        low_disk: None,
+                        disk_unknown: false,
+                        clone_budget: None,
+                    }
                 }
             }));
             let devmap_task = scope.spawn(crate::engine::process::carry_admission(|| {
-                if zero_copy_devmap {
-                    Some(crate::codeintel::provision_worktree_devmap_zero_copy(
-                        &anchor, target,
-                    ))
-                } else if !low_space {
-                    Some(crate::codeintel::provision_worktree_devmap(&anchor, target))
-                } else {
-                    None
-                }
+                let (outcome, fallback, overlay, _) =
+                    provision_devmap_for_mode(&anchor, target, devmap, selection.free_space);
+                (outcome, fallback, overlay)
             }));
-            let c = cache_task
-                .join()
-                .unwrap_or_else(|_| (Vec::new(), Some("selective cache worker panicked".into())));
-            let (outcome, overlay) = match devmap_task.join() {
-                Ok(Some(res)) => {
-                    let overlay = res.as_ref().ok().and_then(|p| p.overlay_path.clone());
-                    (DevmapOutcome::from_provision(res), overlay)
-                }
-                Ok(None) => (
-                    DevmapOutcome::Skipped {
-                        reason: "skipped local devmap clone under low disk".to_string(),
-                    },
-                    None,
-                ),
-                Err(_) => (
+            let c = cache_task.join().unwrap_or_else(|_| ScopedCacheReport {
+                cloned_names: Vec::new(),
+                error: Some("selective cache worker panicked".into()),
+                low_disk: None,
+                disk_unknown: false,
+                clone_budget: None,
+            });
+            let (outcome, fallback, overlay) = devmap_task.join().unwrap_or_else(|_| {
+                (
                     DevmapOutcome::Failed {
                         error: "devmap provisioning worker panicked".to_string(),
                     },
                     None,
-                ),
-            };
-            (c, outcome, overlay)
+                    None,
+                )
+            });
+            (c, outcome, fallback, overlay)
         });
 
     let provisioned_zero_copy = matches!(
@@ -9594,11 +9991,15 @@ fn add_sparse_worktree_zero_copy_optional_branch(
         head_sha,
         requested_paths: normalized_inputs,
         materialized_cone_dirs: cone_dirs,
-        caches_cloned,
-        cache_error,
+        caches_cloned: cache_report.cloned_names,
+        cache_error: cache_report.error,
+        low_disk: cache_report.low_disk,
+        disk_unknown: cache_report.disk_unknown,
+        clone_budget: cache_report.clone_budget,
         zero_copy_devmap: provisioned_zero_copy,
         overlay_path,
         devmap: devmap_outcome,
+        devmap_fallback,
     })
 }
 
@@ -19961,6 +20362,223 @@ mod scan_once_adversarial_tests {
         assert_eq!(
             git_text(src, &["status", "--porcelain"]).unwrap(),
             src_porcelain
+        );
+    }
+
+    #[test]
+    fn provision_worktree_defaults_enforce_lane_exclusions_clone_budget_and_devmap_fallback() {
+        let (dir, src_wt) = super::tests::teardown_fixture(None);
+        let repo = dir.path();
+
+        // Populate both node_modules and target caches in the primary checkout and
+        // mark them gitignored (cow_clone only clones ignored build caches).
+        std::fs::write(repo.join(".gitignore"), "node_modules/\ntarget/\n").unwrap();
+        git_in(repo, &["add", ".gitignore"]);
+        git_in(repo, &["commit", "-m", "ignore caches"]);
+        std::fs::create_dir_all(repo.join("node_modules/pkg")).unwrap();
+        std::fs::write(
+            repo.join("node_modules/pkg/index.js"),
+            "export default 1;\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(repo.join("target/debug")).unwrap();
+        std::fs::write(repo.join("target/debug/marker.bin"), "compiled").unwrap();
+        // Give the existing sibling worktree a `target/` directory so `max_target_clones = 1`
+        // deterministically exercises budget enforcement even on filesystems without FICLONE.
+        std::fs::create_dir_all(src_wt.path().join("target")).unwrap();
+
+        // Also create a repo-level .gitpulse/hooks.toml so we can prove lane
+        // exclusions only ignore .gitpulse/worktrees/ and .gitpulse/races/, not .gitpulse/.
+        std::fs::create_dir_all(repo.join(".gitpulse")).unwrap();
+        std::fs::write(repo.join(".gitpulse/hooks.toml"), "# tracked hooks\n").unwrap();
+        git_in(repo, &["add", ".gitpulse/hooks.toml"]);
+        git_in(repo, &["commit", "-m", "add hooks.toml"]);
+
+        // 1. Default request fields reflect policy defaults.
+        let wt1_path = repo.join(".gitpulse/worktrees/lane-one");
+        let default_req =
+            WorktreeProvisionRequest::new(repo.to_str().unwrap(), wt1_path.to_str().unwrap());
+        assert!(default_req.cow_caches);
+        assert!(default_req.run_hooks);
+        assert_eq!(default_req.devmap, DevmapMode::Stacked);
+        assert!(default_req.cache_selection.is_none());
+
+        // 2. Provision managed lane under .gitpulse/worktrees/ with max_target_clones = 1.
+        // Because `src_wt` already holds the single target/ clone slot, `lane-one` must skip
+        // target/ with a clone_budget advisory while still cloning node_modules/.
+        let budget_selection = crate::engine::cow_clone::CacheSelection {
+            max_target_clones: 1,
+            ..crate::engine::cow_clone::CacheSelection::for_new_worktree()
+        };
+        let req1 =
+            WorktreeProvisionRequest::new(repo.to_str().unwrap(), wt1_path.to_str().unwrap())
+                .with_branch(Some("lane-one"))
+                .with_allow_lane_target(true)
+                .with_cache_selection(Some(budget_selection));
+        let created1 =
+            provision_worktree(&req1, Some(&mut |_| Ok(()))).expect("first lane provisions");
+        crate::test_support::trust_repo(Path::new(&created1.path));
+
+        assert!(
+            Path::new(&created1.path)
+                .join("node_modules/pkg/index.js")
+                .exists(),
+            "lane must clone node_modules even when target budget is exhausted"
+        );
+        assert!(
+            !Path::new(&created1.path)
+                .join("target/debug/marker.bin")
+                .exists(),
+            "lane must skip target/ when max_target_clones=1 is reached"
+        );
+        assert!(
+            created1
+                .clone_budget
+                .as_deref()
+                .is_some_and(|msg| msg.contains("target") && msg.contains("1")),
+            "expected clone_budget advisory mentioning target and cap 1, got: {:?}",
+            created1.clone_budget
+        );
+        assert!(
+            created1.devmap_fallback.is_some(),
+            "Stacked DevMap without a seeded base should record fallback advisory"
+        );
+
+        // 3. Provision managed lane under .gitpulse/races/ with the same policy defaults.
+        let race_wt_path = repo.join(".gitpulse/races/race-42/cand-a");
+        let req2 =
+            WorktreeProvisionRequest::new(repo.to_str().unwrap(), race_wt_path.to_str().unwrap())
+                .with_branch(Some("race-42-cand-a"))
+                .with_allow_lane_target(true)
+                .with_cache_selection(Some(budget_selection));
+        let created2 =
+            provision_worktree(&req2, Some(&mut |_| Ok(()))).expect("race lane provisions");
+        crate::test_support::trust_repo(Path::new(&created2.path));
+
+        assert!(
+            Path::new(&created2.path)
+                .join("node_modules/pkg/index.js")
+                .exists(),
+            "race lane must clone node_modules"
+        );
+        assert!(
+            created2
+                .clone_budget
+                .as_deref()
+                .is_some_and(|msg| msg.contains("target") && msg.contains("1")),
+            "expected clone_budget advisory mentioning target and cap 1, got: {:?}",
+            created2.clone_budget
+        );
+
+        // 4. Verify $GIT_COMMON_DIR/info/exclude covers both .gitpulse/worktrees/ and
+        // .gitpulse/races/, never excludes .gitpulse/ as a whole, and keeps git status clean.
+        let exclude_text =
+            std::fs::read_to_string(repo.join(".git/info/exclude")).expect("read info/exclude");
+        assert!(
+            exclude_text
+                .lines()
+                .any(|l| l.trim() == "/.gitpulse/worktrees/"),
+            "info/exclude must contain /.gitpulse/worktrees/: {exclude_text}"
+        );
+        assert!(
+            exclude_text
+                .lines()
+                .any(|l| l.trim() == "/.gitpulse/races/"),
+            "info/exclude must contain /.gitpulse/races/: {exclude_text}"
+        );
+        assert!(
+            !exclude_text.lines().any(|l| matches!(
+                l.trim(),
+                "/.gitpulse/" | "/.gitpulse" | ".gitpulse/" | ".gitpulse"
+            )),
+            "info/exclude must never ignore all of .gitpulse/: {exclude_text}"
+        );
+        assert_eq!(
+            git_text(repo, &["status", "--porcelain"]).unwrap().trim(),
+            "",
+            "main repo git status must remain clean with managed lanes in .gitpulse/worktrees and .gitpulse/races"
+        );
+    }
+
+    #[test]
+    fn provision_worktree_sparse_cone_uses_stacked_devmap_and_respects_clone_budget() {
+        let (dir, src_wt) = super::tests::teardown_fixture(None);
+        let repo = dir.path();
+
+        std::fs::write(repo.join(".gitignore"), "node_modules/\ntarget/\n").unwrap();
+        std::fs::create_dir_all(repo.join("apps/web")).unwrap();
+        std::fs::write(repo.join("apps/web/main.ts"), "export const web = 1;\n").unwrap();
+        std::fs::create_dir_all(repo.join("apps/api")).unwrap();
+        std::fs::write(repo.join("apps/api/main.ts"), "export const api = 1;\n").unwrap();
+        git_in(repo, &["add", ".gitignore", "apps"]);
+        git_in(repo, &["commit", "-m", "add apps and gitignore"]);
+
+        std::fs::create_dir_all(repo.join("node_modules/shared")).unwrap();
+        std::fs::write(
+            repo.join("node_modules/shared/index.js"),
+            "module.exports = 1;\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(repo.join("target/debug")).unwrap();
+        std::fs::write(repo.join("target/debug/out.bin"), "bin").unwrap();
+        std::fs::create_dir_all(src_wt.path().join("target")).unwrap();
+
+        let cone = vec!["apps/web".to_string()];
+        let wt1_path = repo.join(".gitpulse/worktrees/sparse-1");
+        let budget_selection = crate::engine::cow_clone::CacheSelection {
+            max_target_clones: 1,
+            ..crate::engine::cow_clone::CacheSelection::for_new_worktree()
+        };
+
+        let req1 =
+            WorktreeProvisionRequest::new(repo.to_str().unwrap(), wt1_path.to_str().unwrap())
+                .with_branch(Some("sparse-1"))
+                .with_allow_lane_target(true)
+                .with_sparse_paths(Some(&cone))
+                .with_cache_selection(Some(budget_selection));
+        let created1 =
+            provision_worktree(&req1, Some(&mut |_| Ok(()))).expect("sparse-1 provisions");
+        crate::test_support::trust_repo(Path::new(&created1.path));
+
+        assert_eq!(created1.sparse_cone.as_deref(), Some(cone.as_slice()));
+        assert!(
+            created1.devmap_fallback.is_some(),
+            "sparse-cone Stacked DevMap must fall back instead of failing silently"
+        );
+        assert!(Path::new(&created1.path).join("apps/web/main.ts").exists());
+        assert!(!Path::new(&created1.path).join("apps/api/main.ts").exists());
+        assert!(
+            Path::new(&created1.path)
+                .join("node_modules/shared/index.js")
+                .exists(),
+            "sparse worktree must still clone node_modules"
+        );
+        assert!(
+            created1
+                .clone_budget
+                .as_deref()
+                .is_some_and(|msg| msg.contains("target")),
+            "sparse worktree must surface clone_budget advisory when max_target_clones is reached: {:?}",
+            created1.clone_budget
+        );
+    }
+
+    #[test]
+    fn provision_devmap_stacked_low_disk_skips_copy_fallback_with_advisory() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let low_disk = |_p: &Path| crate::sysload::Reading::Value(1024);
+
+        let (outcome, fallback, overlay, label) =
+            provision_devmap_for_mode(dir.path(), target.path(), DevmapMode::Stacked, low_disk);
+        assert!(matches!(outcome, DevmapOutcome::Skipped { .. }));
+        assert_eq!(label, "skipped_low_disk");
+        assert!(overlay.is_none());
+        assert!(
+            fallback
+                .as_deref()
+                .is_some_and(|msg| msg.contains("low disk")),
+            "expected low-disk fallback advisory, got: {fallback:?}"
         );
     }
 }

@@ -174,7 +174,7 @@ pub(super) fn provision(
         run_id,
         title,
         accepted,
-        &crate::engine::cow_clone::CacheSelection::default(),
+        &crate::engine::cow_clone::CacheSelection::for_new_worktree(),
     )
 }
 
@@ -236,25 +236,20 @@ fn provision_with(
     let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
     crate::harness::guard_command(selected, &refs)
         .map_err(|e| WorkbenchError::new("policy_refused", e))?;
-    // Provision the lane's DevMap store via `DevmapMode::Stacked`, which
-    // publishes an immutable `0444` shared base snapshot + `stack_lease.json`
-    // (`StackedStore::open_if_leased`) without copying `devmap.sqlite`. If the
-    // anchor's store is unready or stacked leasing is unsupported,
-    // `add_worktree_with_devmap` automatically falls back to `DevmapMode::Copy`
-    // (APFS `clonefile` / Linux `FICLONE`, `repo_root` rebound to the lane) so
-    // lanes never fall back to a cold `devmap build`.
-    let created = crate::engine::worktree::add_worktree_with_devmap(
-        selected,
-        &path_text,
-        Some(&branch),
-        None,
-        false,
-        Some(caches),
-        // Approved hooks only: an unapproved file is reported, not run.
-        true,
-        crate::engine::worktree::DevmapMode::Stacked,
-    )
-    .map_err(|e| refused(e.into_message()))?;
+    // Provision the lane through the unified worktree pipeline: excludes
+    // `.gitpulse/worktrees/` via `$GIT_COMMON_DIR/info/exclude`, clones
+    // ignored caches under `caches`, attaches a `DevmapMode::Stacked` lease
+    // with automatic `DevmapMode::Copy` fallback, and runs approved
+    // `post_create` hooks.
+    let req = crate::engine::worktree::WorktreeProvisionRequest::new(selected, &path_text)
+        .with_branch(Some(&branch))
+        .with_cow_caches(true)
+        .with_cache_selection(Some(*caches))
+        .with_run_hooks(true)
+        .with_devmap(crate::engine::worktree::DevmapMode::Stacked)
+        .with_allow_lane_target(true);
+    let created = crate::engine::worktree::provision_worktree(&req, None)
+        .map_err(|e| refused(e.into_message()))?;
     let provisioned = Provisioned {
         source: selected.into(),
         path: path_text,
@@ -280,6 +275,12 @@ fn provision_with(
     let advisory = crate::sysload::Advisory::of(advised);
     if let Some(cache) = &created.cache_error {
         log::warn!(target: "workbench", "agent worktree {} has no copied build caches: {cache}", provisioned.path);
+    }
+    if let Some(budget) = &created.clone_budget {
+        log::info!(target: "workbench", "agent worktree {}: {budget}", provisioned.path);
+    }
+    if let Some(fallback) = &created.devmap_fallback {
+        log::info!(target: "workbench", "agent worktree {}: {fallback}", provisioned.path);
     }
     // Like the caches, the index only saves a rebuild: a lane without a seeded
     // store still gets one from DevMap's own hook, and `devmap status` there

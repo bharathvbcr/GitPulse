@@ -87,9 +87,9 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use super::HookInput;
-use crate::engine::cow_clone::CacheSelection;
 use crate::engine::worktree::{
-    add_worktree_argv, add_worktree_with_devmap, remove_worktree, remove_worktree_argv, DevmapMode,
+    add_worktree_argv, provision_worktree, remove_worktree, remove_worktree_argv, DevmapMode,
+    WorktreeProvisionRequest,
 };
 use crate::engine::GitWriter;
 use crate::harness::PolicyVerdict;
@@ -400,26 +400,20 @@ pub(crate) fn create(input: &HookInput, gate: Gate<'_>, progress: &AtomicI32) ->
     }
 
     mark_write_started(progress);
-    if let Err(error) = crate::engine::worktree::ensure_gitpulse_lane_excluded(&plan.root) {
-        return Finished::failed(notes, format!("GitPulse failure: {}", error.into_message()));
-    }
-    let selection = CacheSelection::for_new_worktree();
-    let created = match add_worktree_with_devmap(
-        &root_text,
-        &target,
-        Some(&plan.branch),
-        plan.base.as_deref(),
-        false,
-        Some(&selection),
+    let req = WorktreeProvisionRequest::new(&root_text, &target)
+        .with_branch(Some(&plan.branch))
+        .with_start_point(plan.base.as_deref())
+        .with_cow_caches(true)
         // Approved hooks only: an unapproved or changed file runs nothing and
         // says so in `hook_notice`.
-        true,
+        .with_run_hooks(true)
         // Zero-copy canonical `StackedStore` lease (`stack_lease.json` +
         // sealed `0444` shared base snapshot) with automatic `DevmapMode::Copy`
         // fallback if stacked provisioning is skipped or unsupported by the
         // anchor (skipped, and said, under low disk).
-        DevmapMode::Stacked,
-    ) {
+        .with_devmap(DevmapMode::Stacked)
+        .with_allow_lane_target(true);
+    let created = match provision_worktree(&req, None) {
         Ok(created) => created,
         Err(error) => {
             if is_ready(&plan.target, &plan.common) {
@@ -462,6 +456,12 @@ pub(crate) fn create(input: &HookInput, gate: Gate<'_>, progress: &AtomicI32) ->
     }
     if let Some(low) = &created.low_disk {
         notes.push(format!("build caches: {}", low.message()));
+    }
+    if let Some(budget) = &created.clone_budget {
+        notes.push(format!("build caches: {budget}"));
+    }
+    if let Some(fallback) = &created.devmap_fallback {
+        notes.push(format!("DevMap: {fallback}"));
     }
     match &created.devmap {
         crate::engine::worktree::DevmapOutcome::Failed { error } => {

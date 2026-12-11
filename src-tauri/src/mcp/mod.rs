@@ -6023,82 +6023,42 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             if let Some(argv) = command_argv.as_deref() {
                 crate::harness::guard_command(&a.repo_path, argv)?;
             }
-            if layout == crate::engine::worktree::WorktreeLayout::Lane {
-                crate::engine::worktree::ensure_gitpulse_lane_excluded(std::path::Path::new(
-                    &a.repo_path,
-                ))
-                .map_err(CommandError::into_message)?;
-            }
-
             let mut gate = |args: &[&str]| -> Result<(), CommandError> {
                 let argv: Vec<&str> = std::iter::once("git").chain(args.iter().copied()).collect();
                 crate::harness::guard_command(&a.repo_path, &argv)
                     .map(|_| ())
                     .map_err(CommandError::plain)
             };
-            let selection = crate::engine::cow_clone::CacheSelection::default();
-            let (worktree_path, devmap, sparse_cone, cache_error, low_disk, hook_error) =
-                if let Some(ref sparse) = a.sparse_paths.filter(|p| !p.is_empty()) {
-                    let created = match layout {
-                        crate::engine::worktree::WorktreeLayout::Lane => {
-                            crate::engine::worktree::add_sparse_worktree_zero_copy_for_lane(
-                                &a.repo_path,
-                                target_str,
-                                &a.branch,
-                                a.base.as_deref(),
-                                sparse,
-                                share_cache,
-                                &mut gate,
-                            )
-                        }
-                        crate::engine::worktree::WorktreeLayout::Sibling => {
-                            crate::engine::worktree::add_sparse_worktree_zero_copy(
-                                &a.repo_path,
-                                target_str,
-                                &a.branch,
-                                a.base.as_deref(),
-                                sparse,
-                                share_cache,
-                                &mut gate,
-                            )
-                        }
-                    }
-                    .map_err(CommandError::into_message)?;
-                    (
-                        created.path,
-                        created.devmap,
-                        Some(created.materialized_cone_dirs),
-                        created.cache_error,
-                        None,
-                        None,
-                    )
-                } else {
-                    // Zero-copy takes no hooks; the default path runs the
-                    // repository's approved `post_create` ones.
-                    let created = crate::engine::worktree::add_worktree_with_devmap(
-                        &a.repo_path,
-                        target_str,
-                        Some(&a.branch),
-                        a.base.as_deref(),
-                        false,
-                        share_cache.then_some(&selection),
-                        !zero_copy,
-                        if zero_copy {
-                            crate::engine::worktree::DevmapMode::ZeroCopy
-                        } else {
-                            crate::engine::worktree::DevmapMode::Copy
-                        },
-                    )
-                    .map_err(CommandError::into_message)?;
-                    (
-                        created.path,
-                        created.devmap,
-                        None,
-                        created.cache_error,
-                        created.low_disk.map(|l| l.message()),
-                        created.hook_error,
-                    )
-                };
+            let devmap_mode = match a.zero_copy {
+                Some(true) => crate::engine::worktree::DevmapMode::ZeroCopy,
+                Some(false) => crate::engine::worktree::DevmapMode::Copy,
+                None => crate::engine::worktree::DevmapMode::Stacked,
+            };
+            let sparse_slice = a.sparse_paths.as_deref().filter(|p| !p.is_empty());
+            // Explicit zero-copy and sparse checkouts skip hooks; the default
+            // stacked path runs the repository's approved `post_create` hooks.
+            let run_hooks = !zero_copy && sparse_slice.is_none();
+            let req =
+                crate::engine::worktree::WorktreeProvisionRequest::new(&a.repo_path, target_str)
+                    .with_branch(Some(&a.branch))
+                    .with_start_point(a.base.as_deref())
+                    .with_cow_caches(share_cache)
+                    .with_run_hooks(run_hooks)
+                    .with_devmap(devmap_mode)
+                    .with_sparse_paths(sparse_slice)
+                    .with_allow_lane_target(
+                        layout == crate::engine::worktree::WorktreeLayout::Lane,
+                    );
+            let created = crate::engine::worktree::provision_worktree(&req, Some(&mut gate))
+                .map_err(CommandError::into_message)?;
+            let worktree_path = created.path;
+            let devmap = created.devmap;
+            let devmap_fallback = created.devmap_fallback;
+            let sparse_cone = created.sparse_cone;
+            let cache_error = created.cache_error;
+            let low_disk = created.low_disk.map(|l| l.message());
+            let clone_budget = created.clone_budget;
+            let hook_error = created.hook_error;
 
             // From here the worktree exists: nothing below returns an error
             // that would hide it. A command that failed is reported in the
@@ -6172,9 +6132,12 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 // What happened, not what was asked for: true only when the
                 // caches were requested, none failed and none were skipped for disk.
                 "cache_shared": share_cache && cache_error.is_none() && low_disk.is_none(),
-                "cache_error": cache_error.or(low_disk),
+                "cache_error": cache_error.or_else(|| low_disk.clone()),
+                "low_disk": low_disk,
+                "clone_budget": clone_budget,
                 "devmap_seeded": devmap_seeded,
                 "devmap_outcome": devmap,
+                "devmap_fallback": devmap_fallback,
                 "zero_copy_devmap": zero_copy_devmap,
                 "sparse_cone": sparse_cone,
                 "hook_error": hook_error,
@@ -6231,27 +6194,26 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 );
                 let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
                 crate::harness::guard_command(&a.repo_path, &argv_refs)?;
-                crate::engine::worktree::ensure_gitpulse_lane_excluded(std::path::Path::new(
-                    &a.repo_path,
-                ))
-                .map_err(CommandError::into_message)?;
-                let selection = crate::engine::cow_clone::CacheSelection::default();
-                let created = crate::engine::worktree::add_worktree_with_devmap(
+                let req = crate::engine::worktree::WorktreeProvisionRequest::new(
                     &a.repo_path,
                     target_str,
-                    Some(&a.branch),
-                    a.base.as_deref(),
-                    false,
-                    Some(&selection),
-                    true,
-                    crate::engine::worktree::DevmapMode::Copy,
                 )
-                .map_err(CommandError::into_message)?;
+                .with_branch(Some(&a.branch))
+                .with_start_point(a.base.as_deref())
+                .with_cow_caches(true)
+                .with_run_hooks(true)
+                .with_devmap(crate::engine::worktree::DevmapMode::Stacked)
+                .with_allow_lane_target(true);
+                let created = crate::engine::worktree::provision_worktree(&req, None)
+                    .map_err(CommandError::into_message)?;
                 let devmap_seeded = matches!(
                     created.devmap,
                     crate::engine::worktree::DevmapOutcome::Provisioned { .. }
                 );
-                if devmap_seeded {
+                if matches!(
+                    created.devmap,
+                    crate::engine::worktree::DevmapOutcome::Provisioned { zero_copy: false }
+                ) {
                     crate::devmap::live::refresh_seeded_worktree(
                         &created.path,
                         crate::devmap::live::SeededRefresh::Background,
@@ -6274,7 +6236,10 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     "created": true,
                     "devmap_seeded": devmap_seeded,
                     "devmap_outcome": created.devmap,
+                    "devmap_fallback": created.devmap_fallback,
                     "cache_error": created.cache_error,
+                    "low_disk": created.low_disk.map(|l| l.message()),
+                    "clone_budget": created.clone_budget,
                     "hook_error": created.hook_error,
                     "problem": (!problems.is_empty()).then(|| problems.join("; "))
                 }));
@@ -6285,11 +6250,12 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             let a: WorktreeIsolateArgs = parse(name, arguments)?;
             crate::repository_trust::require(std::path::Path::new(&a.repo_path))
                 .map_err(CommandError::into_message)?;
-            let family =
-                crate::engine::worktree::resolve_worktree_family(&a.repo_path, &a.worktree_path)
-                    .map_err(CommandError::into_message)?;
             crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
-            let zero_copy = a.zero_copy.unwrap_or(false);
+            let devmap_mode = match a.zero_copy {
+                Some(true) => crate::engine::worktree::DevmapMode::ZeroCopy,
+                Some(false) => crate::engine::worktree::DevmapMode::Copy,
+                None => crate::engine::worktree::DevmapMode::Stacked,
+            };
             let include_virtualenvs = a
                 .cache_directories
                 .as_ref()
@@ -6298,78 +6264,43 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 include_virtualenvs,
                 ..crate::engine::cow_clone::CacheSelection::for_new_worktree()
             };
-            let anchor = &family.anchor;
-            let target = &family.worktree;
-            let (cache_res, devmap_res) = std::thread::scope(|scope| {
-                let cache_handle = scope.spawn(|| {
-                    crate::engine::cow_clone::clone_ignored_caches(anchor, target, &selection)
-                });
-                let devmap_handle = scope.spawn(|| {
-                    if zero_copy {
-                        crate::codeintel::provision_worktree_devmap_zero_copy(anchor, target)
-                    } else {
-                        crate::codeintel::provision_worktree_devmap(anchor, target)
-                    }
-                });
-                let c = cache_handle
-                    .join()
-                    .unwrap_or_else(|_| Err(CommandError::plain("cache clone worker panicked")));
-                let d = devmap_handle.join().unwrap_or_else(|_| {
-                    Err(CommandError::plain("devmap provision worker panicked"))
-                });
-                (c, d)
-            });
-            // A cache copy that failed is reported, not raised: the devmap and
-            // overlay work below already happened and must not be hidden by an Err.
-            let (caches_cloned, cache_error): (Vec<String>, Option<String>) = match cache_res {
-                Ok(report) => (
-                    report
-                        .copied
-                        .iter()
-                        .filter_map(|r| {
-                            std::path::Path::new(&r.destination)
-                                .file_name()?
-                                .to_str()
-                                .map(str::to_owned)
-                        })
-                        .collect(),
-                    report.error(),
-                ),
-                Err(e) => (Vec::new(), Some(e.into_message())),
-            };
-            let (devmap_seeded, devmap_mode, devmap_failed) = match devmap_res {
-                Ok(p) => {
-                    let mode = if !p.seeded {
-                        p.reason.unwrap_or_else(|| "not_seeded".to_string())
-                    } else if p.zero_copy_base_ref {
-                        "zero_copy_base_ref".to_string()
-                    } else if p.used_online_backup {
-                        "online_backup".to_string()
-                    } else if p.is_cow {
-                        "cow_clone".to_string()
-                    } else {
-                        "byte_copy".to_string()
-                    };
-                    (p.seeded, mode, false)
-                }
-                Err(e) => (false, format!("failed: {}", e.message()), true),
-            };
-            if devmap_seeded && !zero_copy {
+            let isolated = crate::engine::worktree::provision_existing_worktree(
+                &a.repo_path,
+                &a.worktree_path,
+                devmap_mode,
+                Some(selection),
+            )
+            .map_err(CommandError::into_message)?;
+            let devmap_seeded = matches!(
+                isolated.devmap,
+                crate::engine::worktree::DevmapOutcome::Provisioned { .. }
+            );
+            let devmap_failed = matches!(
+                isolated.devmap,
+                crate::engine::worktree::DevmapOutcome::Failed { .. }
+            );
+            if matches!(
+                isolated.devmap,
+                crate::engine::worktree::DevmapOutcome::Provisioned { zero_copy: false }
+            ) {
                 crate::devmap::live::refresh_seeded_worktree(
-                    &target.to_string_lossy(),
+                    &isolated.worktree_path,
                     crate::devmap::live::SeededRefresh::Background,
                 );
             }
             // A sync that failed is `null` with its error, never 0: zero means
             // the overlay was read and nothing was dirty.
-            let (overlay_dirty, overlay_error) = overlay_dirty_files(target.to_str());
+            let (overlay_dirty, overlay_error) = overlay_dirty_files(Some(&isolated.worktree_path));
             Ok(json!({
-                "ok": cache_error.is_none() && !devmap_failed && overlay_error.is_none(),
+                "ok": isolated.cache_error.is_none() && !devmap_failed && overlay_error.is_none(),
                 "worktree_path": a.worktree_path,
-                "caches_cloned": caches_cloned,
-                "cache_error": cache_error,
+                "caches_cloned": isolated.caches_cloned,
+                "cache_error": isolated.cache_error,
+                "low_disk": isolated.low_disk.map(|l| l.message()),
+                "clone_budget": isolated.clone_budget,
                 "devmap_seeded": devmap_seeded,
-                "devmap_mode": devmap_mode,
+                "devmap_mode": isolated.devmap_mode,
+                "devmap_fallback": isolated.devmap_fallback,
                 "overlay_dirty_files": overlay_dirty,
                 "overlay_error": overlay_error
             }))
@@ -7043,17 +6974,28 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     );
                     let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
                     crate::harness::guard_command(&a.repo_path, &argv_refs)?;
-                    crate::engine::worktree::ensure_gitpulse_lane_excluded(repo_dir)
-                        .map_err(CommandError::into_message)?;
-                    let created_path = crate::engine::worktree::add_worktree(
+                    let req = crate::engine::worktree::WorktreeProvisionRequest::new(
                         &a.repo_path,
                         target_str,
-                        new_br,
-                        start_pt,
-                        false,
                     )
-                    .map_err(CommandError::into_message)?;
-                    worktree_path = Some(created_path);
+                    .with_branch(new_br)
+                    .with_start_point(start_pt)
+                    .with_cow_caches(true)
+                    .with_run_hooks(true)
+                    .with_devmap(crate::engine::worktree::DevmapMode::Stacked)
+                    .with_allow_lane_target(true);
+                    let created = crate::engine::worktree::provision_worktree(&req, None)
+                        .map_err(CommandError::into_message)?;
+                    if matches!(
+                        created.devmap,
+                        crate::engine::worktree::DevmapOutcome::Provisioned { zero_copy: false }
+                    ) {
+                        crate::devmap::live::refresh_seeded_worktree(
+                            &created.path,
+                            crate::devmap::live::SeededRefresh::Background,
+                        );
+                    }
+                    worktree_path = Some(created.path);
                 }
             }
 

@@ -4050,14 +4050,24 @@ fn spawn_child_internal(
         .map_err(|e| e.into_message())?;
         if !wt_path.exists() {
             let wt_str = wt_path.to_string_lossy().into_owned();
-            crate::engine::worktree::add_worktree(
-                canonical_repo,
-                &wt_str,
-                Some(&branch),
-                None,
-                false,
-            )
-            .map_err(|e| e.into_message())?;
+            let req =
+                crate::engine::worktree::WorktreeProvisionRequest::new(canonical_repo, &wt_str)
+                    .with_branch(Some(&branch))
+                    .with_cow_caches(true)
+                    .with_run_hooks(true)
+                    .with_devmap(crate::engine::worktree::DevmapMode::Stacked)
+                    .with_allow_lane_target(true);
+            let created = crate::engine::worktree::provision_worktree(&req, None)
+                .map_err(|e| e.into_message())?;
+            if matches!(
+                created.devmap,
+                crate::engine::worktree::DevmapOutcome::Provisioned { zero_copy: false }
+            ) {
+                crate::devmap::live::refresh_seeded_worktree(
+                    &created.path,
+                    crate::devmap::live::SeededRefresh::Background,
+                );
+            }
         }
         std::fs::canonicalize(&wt_path).unwrap_or(wt_path)
     } else {

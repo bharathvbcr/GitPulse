@@ -409,6 +409,10 @@ export interface WorktreeCreated {
    * caller asked for it; `failed` carries the error, `skipped` the reason.
    */
   devmap?: DevmapOutcome;
+  /** When `DevmapMode::Stacked` fell back to `Copy` (or skipped under low disk), explains why. */
+  devmap_fallback?: string | null;
+  /** Materialized sparse-cone directories when created with `sparsePaths`. */
+  sparse_cone?: string[] | null;
 }
 
 /**

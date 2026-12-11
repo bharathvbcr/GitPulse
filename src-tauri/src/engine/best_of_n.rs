@@ -11,7 +11,8 @@ use crate::ci_local::{run_ci_local_for, CiLocalReport};
 use crate::engine::git_cli::{git_captured, git_text, validate_repo};
 use crate::engine::git_writer::validate_ref_name;
 use crate::engine::worktree::{
-    add_worktree_extended, merge_and_teardown_worktree, remove_worktree, MergeTeardownResult,
+    merge_and_teardown_worktree, provision_worktree, remove_worktree, DevmapMode, DevmapOutcome,
+    MergeTeardownResult, WorktreeProvisionRequest,
 };
 use crate::ipc_error::{CommandError, IpcError};
 use serde::{Deserialize, Serialize};
@@ -474,16 +475,24 @@ impl BestOfNCoordinator {
             let wt_path = race_dir.join(format!("{cand_id}-{slug}"));
             let wt_str = wt_path.to_string_lossy().into_owned();
 
-            match add_worktree_extended(
-                &repo_canon,
-                &wt_str,
-                Some(&branch),
-                Some(&base_oid),
-                false,
-                false,
-                false,
-            ) {
+            let req = WorktreeProvisionRequest::new(&repo_canon, &wt_str)
+                .with_branch(Some(&branch))
+                .with_start_point(Some(&base_oid))
+                .with_cow_caches(true)
+                .with_run_hooks(true)
+                .with_devmap(DevmapMode::Stacked)
+                .with_allow_lane_target(true);
+            match provision_worktree(&req, None) {
                 Ok(created) => {
+                    if matches!(
+                        created.devmap,
+                        DevmapOutcome::Provisioned { zero_copy: false }
+                    ) {
+                        crate::devmap::live::refresh_seeded_worktree(
+                            &created.path,
+                            crate::devmap::live::SeededRefresh::Background,
+                        );
+                    }
                     let initial_metrics = CandidateMetrics::default();
                     let initial_score = score_candidate(&initial_metrics);
                     candidates.push(CandidateLane {
