@@ -42,8 +42,7 @@ pub const HIDDEN_IDLE_CADENCE_MS: u64 = 10_000;
 pub const HIBERNATED_CADENCE_MS: u64 = 20_000;
 
 /// Explicit four-state lifecycle machine for the unified host-load coordinator.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LifecycleState {
     /// Foreground window (or active work / awake / elevated governor): 2 s
     /// fixed cadence, `SAMPLER_ACTIVITY` held, adaptive exec-probe eligible.
