@@ -516,7 +516,6 @@
     onSendToAgent,
     onRunInNewShell,
     onAgentStatus,
-    onPtyInput,
     initialCommand,
     title,
     userNamed = false,
@@ -603,8 +602,6 @@
     ) => boolean;
     /** Reveals a repository-relative directory (or root when `""`) in the Explorer sidebar. */
     onRevealDirectory?: (dirPath: string) => void;
-    /** Optional broadcast hook fired when the user types into this PTY. */
-    onPtyInput?: (data: string, binary: boolean) => void;
     /** Opens a read-only Markdown/text snippet inside a split `TerminalFilePane` beside this terminal. */
     onOpenSnippetSplit?: (title: string, content: string) => boolean;
     /** Sends a reference or formatted failing-command payload to the active/paired agent session. */
@@ -1536,11 +1533,9 @@
       if (!isTerminalReplyOnly(data)) lastKeystrokeAt = performance.now();
       if (nativeSessionId && sessionActivity.input(nativeSessionId, data)) reportAttentionAnswered(nativeSessionId);
       lifecycle?.write(data);
-      onPtyInput?.(data, false);
     });
     created.onBinary((data) => {
       lifecycle?.write(data, true);
-      onPtyInput?.(data, true);
     });
     // The renderer benches (scripts/tui-redraw-bench.mjs) ask for frame
     // pacing from inside the session. The answer goes back as the terminal's
@@ -2703,7 +2698,7 @@
     return !disposed && !exited;
   }
 
-  /** Writes raw bytes directly to this PTY (used by split broadcast input without re-emitting onData). */
+  /** Writes raw bytes directly to this PTY (used by explicit broadcast control signals and newline submission without re-emitting onData). */
   export function sendRawInput(data: string, binary = false): boolean {
     if (disposed || exited || !lifecycle) return false;
     lifecycle.write(data, binary);
