@@ -179,6 +179,14 @@ fn decide() -> i32 {
         return run_term_cli(&args[1..]);
     }
 
+    if subcommand == "install" {
+        return run_install_cli(&args[1..]);
+    }
+
+    if subcommand == "demo" {
+        return run_demo_cli(&args[1..]);
+    }
+
     if !SUBCOMMANDS.contains(&subcommand.as_str()) {
         log::warn!(target: "hook", "unknown hook subcommand {subcommand:?}; no decision");
         if antigravity_env {
@@ -1287,6 +1295,578 @@ fn run_term_cli(args: &[String]) -> i32 {
     }
 }
 
+const INSTALL_USAGE: &str = "\
+Usage: waylode-hook install [options]
+
+Install or remove Waylode collision-radar hooks (collision-guard, command-gate,
+session-brief) in Claude Code's settings.json without requiring the desktop app
+or a repository checkout.
+
+Options:
+  --scope <user|project>  Target ~/.claude/settings.json (default, honors CLAUDE_CONFIG_DIR)
+                          or ./.claude/settings.json when set to project
+  --dry-run               Print planned hook changes without writing any files
+  --uninstall             Remove only Waylode-managed hook entries, preserving all other hooks
+  --with-mcp              Also symlink binaries into ~/.local/bin and register waylode-mcp
+  -h, --help              Show this help text
+";
+
+const DEMO_USAGE: &str = "\
+Usage: waylode-hook demo [options]
+
+Stage an isolated temporary Git repository with two worktrees, simulate an
+overlapping edit, run collision-guard, print the live warning and analysis
+level, and remove the temporary directory.
+
+Options:
+  -h, --help              Show this help text
+";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InstallScope {
+    User,
+    Project,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InstallOptions {
+    scope: InstallScope,
+    dry_run: bool,
+    uninstall: bool,
+    with_mcp: bool,
+    help: bool,
+}
+
+impl Default for InstallOptions {
+    fn default() -> Self {
+        Self {
+            scope: InstallScope::User,
+            dry_run: false,
+            uninstall: false,
+            with_mcp: false,
+            help: false,
+        }
+    }
+}
+
+fn parse_install_cli(args: &[String]) -> Result<InstallOptions, String> {
+    let mut opts = InstallOptions::default();
+    let mut iter = args.iter();
+    while let Some(raw) = iter.next() {
+        let (flag, inline) = split_flag(raw);
+        match flag {
+            "-h" | "--help" | "help" => {
+                opts.help = true;
+                return Ok(opts);
+            }
+            "--scope" => {
+                let val = next_flag_value(flag, inline, &mut iter)?;
+                opts.scope = match val.as_str() {
+                    "user" => InstallScope::User,
+                    "project" => InstallScope::Project,
+                    other => {
+                        return Err(format!(
+                            "invalid --scope {other:?}; expected \"user\" or \"project\""
+                        ));
+                    }
+                };
+            }
+            "--dry-run" => {
+                if inline.is_some() {
+                    return Err("--dry-run takes no value".into());
+                }
+                opts.dry_run = true;
+            }
+            "--uninstall" => {
+                if inline.is_some() {
+                    return Err("--uninstall takes no value".into());
+                }
+                opts.uninstall = true;
+            }
+            "--with-mcp" => {
+                if inline.is_some() {
+                    return Err("--with-mcp takes no value".into());
+                }
+                opts.with_mcp = true;
+            }
+            _ => {
+                return Err(format!(
+                    "unknown option {raw:?} for `waylode-hook install` (run `waylode-hook install --help`)"
+                ));
+            }
+        }
+    }
+    if opts.uninstall && opts.with_mcp {
+        return Err("cannot combine --uninstall with --with-mcp".into());
+    }
+    Ok(opts)
+}
+
+fn read_existing_settings(path: &std::path::Path) -> Result<(serde_json::Value, bool), String> {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Ok((serde_json::json!({}), true));
+            }
+            let parsed: serde_json::Value = serde_json::from_str(trimmed)
+                .map_err(|e| format!("{} is not valid JSON: {e}", path.display()))?;
+            Ok((parsed, true))
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok((serde_json::json!({}), false)),
+        Err(err) => Err(format!("could not read {}: {err}", path.display())),
+    }
+}
+
+fn execute_install_hooks(
+    opts: &InstallOptions,
+    settings_path: &std::path::Path,
+    binary_path: &std::path::Path,
+) -> Result<String, String> {
+    use waylode_lib::workbench::claude_hook;
+
+    let mut out = String::new();
+    let (existing, existed) = read_existing_settings(settings_path)?;
+
+    if opts.uninstall {
+        if !existed {
+            out.push_str(&format!(
+                "Target: {}\nNo settings file found; nothing to uninstall.\n",
+                settings_path.display()
+            ));
+            return Ok(out);
+        }
+        let (updated, removed) = claude_hook::remove_radar_hooks_from_settings(&existing)?;
+        out.push_str(&format!("Target: {}\n", settings_path.display()));
+        if removed.is_empty() {
+            out.push_str("No Waylode-managed hook entries found.\n");
+            return Ok(out);
+        }
+        for item in &removed {
+            if opts.dry_run {
+                out.push_str(&format!("  [dry-run remove] {item}\n"));
+            } else {
+                out.push_str(&format!("  [removed] {item}\n"));
+            }
+        }
+        if opts.dry_run {
+            out.push_str("Dry run complete; no files were modified.\n");
+        } else {
+            claude_hook::write_settings_atomic(settings_path, &updated)?;
+            out.push_str(&format!(
+                "Removed {} Waylode hook entry(s) from {}.\n",
+                removed.len(),
+                settings_path.display()
+            ));
+        }
+        return Ok(out);
+    }
+
+    let generated = claude_hook::radar_settings_hooks(binary_path)?;
+    let (merged, report) = claude_hook::merge_radar_hooks_into_settings(&existing, &generated)?;
+
+    out.push_str(&format!("Target: {}\n", settings_path.display()));
+    out.push_str(&format!("Binary: {}\n", binary_path.display()));
+
+    for item in &report.added {
+        let tag = if opts.dry_run { "dry-run add" } else { "added" };
+        out.push_str(&format!("  [{tag}] {item}\n"));
+    }
+    for item in &report.updated {
+        let tag = if opts.dry_run {
+            "dry-run update"
+        } else {
+            "updated"
+        };
+        out.push_str(&format!("  [{tag}] {item}\n"));
+    }
+    for item in &report.unchanged {
+        out.push_str(&format!("  [unchanged] {item}\n"));
+    }
+
+    if opts.dry_run {
+        let pretty = serde_json::to_string_pretty(&generated)
+            .map_err(|e| format!("could not format planned hooks: {e}"))?;
+        out.push_str(&format!(
+            "\nPlanned hook entries:\n{pretty}\n\nDry run complete; no files were modified.\n"
+        ));
+    } else if report.changed() || !existed {
+        claude_hook::write_settings_atomic(settings_path, &merged)?;
+        out.push_str(&format!(
+            "Updated {} successfully.\n",
+            settings_path.display()
+        ));
+    } else {
+        out.push_str("Hooks are already up to date; no file changes needed.\n");
+    }
+
+    Ok(out)
+}
+
+fn format_agent_connect_state(
+    state: waylode_lib::agent_connect::ConnectActionState,
+) -> &'static str {
+    use waylode_lib::agent_connect::ConnectActionState;
+    match state {
+        ConnectActionState::Todo => "todo",
+        ConnectActionState::Done => "done",
+        ConnectActionState::Blocked => "blocked",
+    }
+}
+
+fn execute_with_mcp(dry_run: bool) -> (String, bool) {
+    use waylode_lib::agent_connect;
+
+    let mut out = String::from("\nMCP and binary symlinks (--with-mcp):\n");
+    let plan = agent_connect::plan_for_this_app();
+    if !plan.available {
+        out.push_str(&format!("  [unavailable] {}\n", plan.reason));
+        return (out, false);
+    }
+
+    if dry_run {
+        for action in &plan.actions {
+            out.push_str(&format!(
+                "  [dry-run {}] {}: {} ({})\n",
+                format_agent_connect_state(action.state),
+                action.title,
+                action.target,
+                action.detail
+            ));
+        }
+        return (out, true);
+    }
+
+    let outcome = agent_connect::apply_for_this_app();
+    let mut all_ok = true;
+    for res in &outcome.results {
+        let tag = if res.ok { "ok" } else { "failed" };
+        if !res.ok {
+            all_ok = false;
+        }
+        out.push_str(&format!("  [{tag}] {}: {}\n", res.id, res.message));
+    }
+    for action in &outcome.plan.actions {
+        if !outcome.results.iter().any(|r| r.id == action.id) {
+            out.push_str(&format!(
+                "  [{}] {}: {} ({})\n",
+                format_agent_connect_state(action.state),
+                action.title,
+                action.target,
+                action.detail
+            ));
+        }
+    }
+    (out, all_ok)
+}
+
+fn resolve_install_binary_path() -> Result<std::path::PathBuf, String> {
+    if let Some(explicit) =
+        waylode_lib::env_compat::var_os_compat("WAYLODE_HOOK_PATH", "GITPULSE_HOOK_PATH")
+            .filter(|v| !v.is_empty())
+    {
+        return Ok(std::path::PathBuf::from(explicit));
+    }
+    std::env::current_exe()
+        .map_err(|e| format!("could not determine path to waylode-hook executable: {e}"))
+}
+
+fn run_install_cli(args: &[String]) -> i32 {
+    let opts = match parse_install_cli(args) {
+        Ok(opts) => opts,
+        Err(error) => {
+            emit_stderr(format!("waylode-hook install: {error}\n"));
+            return 1;
+        }
+    };
+    if opts.help {
+        emit(INSTALL_USAGE.to_owned());
+        return 0;
+    }
+
+    let settings_path = match waylode_lib::workbench::claude_hook::claude_settings_path(
+        opts.scope == InstallScope::Project,
+        None,
+    ) {
+        Ok(path) => path,
+        Err(error) => {
+            emit_stderr(format!("waylode-hook install: {error}\n"));
+            return 1;
+        }
+    };
+    let binary_path = match resolve_install_binary_path() {
+        Ok(path) => path,
+        Err(error) => {
+            emit_stderr(format!("waylode-hook install: {error}\n"));
+            return 1;
+        }
+    };
+
+    let mut output = match execute_install_hooks(&opts, &settings_path, &binary_path) {
+        Ok(text) => text,
+        Err(error) => {
+            emit_stderr(format!("waylode-hook install: {error}\n"));
+            return 1;
+        }
+    };
+
+    let mut ok = true;
+    if opts.with_mcp {
+        let (mcp_text, mcp_ok) = execute_with_mcp(opts.dry_run);
+        output.push_str(&mcp_text);
+        if !mcp_ok {
+            ok = false;
+        }
+    }
+
+    emit(output);
+    if ok {
+        0
+    } else {
+        1
+    }
+}
+
+/// RAII cleanup guard for the isolated temporary directory used by `demo`.
+struct DemoTempDir {
+    path: std::path::PathBuf,
+}
+
+impl DemoTempDir {
+    fn create() -> Result<Self, String> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static DEMO_SEQ: AtomicU64 = AtomicU64::new(1);
+
+        let seq = DEMO_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "waylode-hook-demo-{}-{nanos}-{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path)
+            .map_err(|e| format!("could not create temporary demo directory: {e}"))?;
+        Ok(Self { path })
+    }
+}
+
+impl Drop for DemoTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn run_demo_git(dir: &std::path::Path, args: &[&str]) -> Result<(), String> {
+    use waylode_lib::procguard::LockedSpawn as _;
+
+    let null_config = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let output = std::process::Command::new("git")
+        .current_dir(dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", null_config)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .args([
+            "-c",
+            "user.name=Waylode Demo",
+            "-c",
+            "user.email=demo@waylode.local",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.autocrlf=false",
+        ])
+        .args(args)
+        .output_locked()
+        .map_err(|e| format!("could not invoke git {}: {e}", args.join(" ")))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        return Err(format!(
+            "git {} failed: {}{}",
+            args.join(" "),
+            stderr.trim(),
+            if stdout.trim().is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", stdout.trim())
+            }
+        ));
+    }
+    Ok(())
+}
+
+struct DemoReport {
+    output: String,
+    #[cfg(test)]
+    temp_dir: std::path::PathBuf,
+}
+
+fn execute_demo() -> Result<DemoReport, String> {
+    use waylode_lib::insights::{
+        classify_incoming, CollisionParty, EntityCollisionKind, IncomingEdit,
+    };
+
+    let guard = DemoTempDir::create()?;
+    let temp_root = guard.path.clone();
+    let wt_a = temp_root.join("worktree-a");
+    let wt_b = temp_root.join("worktree-b");
+    std::fs::create_dir_all(wt_a.join("src"))
+        .map_err(|e| format!("could not create demo worktree-a: {e}"))?;
+
+    run_demo_git(&wt_a, &["init", "-b", "main"])?;
+
+    let initial_source = "\
+pub fn apply_discount(subtotal_cents: i64, percent: i64) -> i64 {
+    let discount = subtotal_cents * percent / 100;
+    subtotal_cents - discount
+}
+";
+    let rel_file = "src/pricing.rs";
+    std::fs::write(wt_a.join(rel_file), initial_source)
+        .map_err(|e| format!("could not write demo file: {e}"))?;
+    run_demo_git(&wt_a, &["add", rel_file])?;
+    run_demo_git(&wt_a, &["commit", "-m", "initial pricing module"])?;
+
+    let wt_b_str = wt_b.to_string_lossy().into_owned();
+    run_demo_git(
+        &wt_a,
+        &["worktree", "add", "-b", "feature/worktree-b", &wt_b_str],
+    )?;
+
+    // Stage a conflicting edit in worktree A.
+    let edited_in_a = "\
+pub fn apply_discount(subtotal_cents: i64, percent: i64) -> i64 {
+    let clamped = percent.clamp(0, 50);
+    let discount = subtotal_cents * clamped / 100;
+    subtotal_cents - discount
+}
+";
+    std::fs::write(wt_a.join(rel_file), edited_in_a)
+        .map_err(|e| format!("could not edit demo file in worktree-a: {e}"))?;
+
+    let incoming = IncomingEdit::Replacing(vec![
+        "    let discount = subtotal_cents * percent / 100;\n".to_owned(),
+    ]);
+
+    let target_in_b = wt_b.join(rel_file);
+    let input = hooks::HookInput {
+        hook_event_name: "PreToolUse".to_owned(),
+        session_id: "waylode-demo".to_owned(),
+        cwd: wt_b_str.clone(),
+        tool_name: "Edit".to_owned(),
+        file_path: target_in_b.to_string_lossy().into_owned(),
+        incoming: Some(incoming.clone()),
+        ..Default::default()
+    };
+
+    let hook_output = hooks::run_collision_guard(&input);
+    let specific = hook_output.hook_specific_output.as_ref().ok_or_else(|| {
+        format!(
+            "collision-guard did not emit a collision decision (system_message: {:?})",
+            hook_output.system_message
+        )
+    })?;
+    let decision = specific
+        .permission_decision
+        .map(|d| format!("{d:?}"))
+        .unwrap_or_else(|| "None".to_owned());
+    let warning = specific
+        .permission_decision_reason
+        .clone()
+        .or_else(|| hook_output.system_message.clone())
+        .unwrap_or_default();
+
+    let verdict = classify_incoming(
+        rel_file,
+        &[CollisionParty {
+            path: wt_a.to_string_lossy().into_owned(),
+            branch: Some("main".to_owned()),
+            agent_kind: String::new(),
+        }],
+        &CollisionParty {
+            path: wt_b_str,
+            branch: Some("feature/worktree-b".to_owned()),
+            agent_kind: String::new(),
+        },
+        &incoming,
+    );
+
+    let analysis_level = match verdict.kind {
+        EntityCollisionKind::FileLevel => {
+            if verdict.reason.is_empty() {
+                "FileLevel fallback (no DevMap index available)".to_owned()
+            } else {
+                format!("FileLevel fallback ({})", verdict.reason)
+            }
+        }
+        EntityCollisionKind::SharedSymbol => {
+            format!("Symbol-level (SharedSymbol: {})", verdict.reason)
+        }
+        EntityCollisionKind::ContendedLine => {
+            format!("Symbol-level (ContendedLine: {})", verdict.reason)
+        }
+        EntityCollisionKind::DisjointSymbols => {
+            format!("Symbol-level (DisjointSymbols: {})", verdict.reason)
+        }
+    };
+
+    // Explicitly drop the temp directory guard before returning so cleanup is
+    // complete and verified before we report success.
+    drop(guard);
+
+    let mut output = String::new();
+    output.push_str("Waylode collision-guard two-worktree demo\n");
+    output.push_str("-----------------------------------------\n");
+    output.push_str(&format!(
+        "Worktree A (main):               modified {rel_file}\n"
+    ));
+    output.push_str(&format!(
+        "Worktree B (feature/worktree-b): incoming Edit on {rel_file}\n\n"
+    ));
+    output.push_str(&format!("Decision:       {decision}\n"));
+    output.push_str(&format!("Analysis level: {analysis_level}\n"));
+    output.push_str(&format!("Warning:\n  {warning}\n\n"));
+    output.push_str("Cleanup:        removed isolated temporary repository and worktrees.\n");
+
+    Ok(DemoReport {
+        output,
+        #[cfg(test)]
+        temp_dir: temp_root,
+    })
+}
+
+fn run_demo_cli(args: &[String]) -> i32 {
+    if let Some(raw) = args.first() {
+        match raw.as_str() {
+            "-h" | "--help" | "help" => {
+                emit(DEMO_USAGE.to_owned());
+                return 0;
+            }
+            _ => {
+                emit_stderr(format!(
+                    "waylode-hook demo: unknown option {raw:?} (run `waylode-hook demo --help`)\n"
+                ));
+                return 1;
+            }
+        }
+    }
+
+    match execute_demo() {
+        Ok(report) => {
+            emit(report.output);
+            0
+        }
+        Err(error) => {
+            emit_stderr(format!("waylode-hook demo: {error}\n"));
+            1
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1681,6 +2261,129 @@ mod tests {
         assert_eq!(
             strip_host_agy_flag(&vec_args(&["peer-inbox"])),
             (false, vec_args(&["peer-inbox"]))
+        );
+    }
+
+    #[test]
+    fn install_cli_parses_flags_and_rejects_conflicts() {
+        let default = parse_install_cli(&[]).expect("default install opts");
+        assert_eq!(default, InstallOptions::default());
+
+        let project_dry = parse_install_cli(&vec_args(&[
+            "--scope",
+            "project",
+            "--dry-run",
+            "--with-mcp",
+        ]))
+        .expect("project dry-run with-mcp");
+        assert_eq!(project_dry.scope, InstallScope::Project);
+        assert!(project_dry.dry_run);
+        assert!(!project_dry.uninstall);
+        assert!(project_dry.with_mcp);
+
+        let uninstall =
+            parse_install_cli(&vec_args(&["--scope=user", "--uninstall"])).expect("user uninstall");
+        assert_eq!(uninstall.scope, InstallScope::User);
+        assert!(uninstall.uninstall);
+
+        let help = parse_install_cli(&vec_args(&["--help"])).expect("help");
+        assert!(help.help);
+
+        assert!(parse_install_cli(&vec_args(&["--uninstall", "--with-mcp"])).is_err());
+        assert!(parse_install_cli(&vec_args(&["--scope", "global"])).is_err());
+        assert!(parse_install_cli(&vec_args(&["--bogus"])).is_err());
+    }
+
+    #[test]
+    fn install_dry_run_idempotent_install_and_uninstall_preserve_user_hooks() {
+        let temp = DemoTempDir::create().expect("temp dir");
+        let settings_path = temp.path.join(".claude").join("settings.json");
+        let binary_path = temp.path.join("waylode-hook");
+
+        // Dry run prints target and entries without creating the file or directory.
+        let dry_opts = InstallOptions {
+            dry_run: true,
+            ..Default::default()
+        };
+        let dry_out =
+            execute_install_hooks(&dry_opts, &settings_path, &binary_path).expect("dry-run");
+        assert!(dry_out.contains(&settings_path.display().to_string()));
+        assert!(dry_out.contains("collision-guard"));
+        assert!(dry_out.contains("command-gate"));
+        assert!(dry_out.contains("session-brief"));
+        assert!(!settings_path.exists(), "dry-run must not write to disk");
+
+        // Seed a user settings.json with unrelated keys and a third-party hook.
+        std::fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
+        let initial = serde_json::json!({
+            "model": "claude-opus-4-6",
+            "hooks": {
+                "PreToolUse": [
+                    {
+                        "matcher": "^Bash$",
+                        "hooks": [
+                            { "type": "command", "command": "custom-audit --check" }
+                        ]
+                    }
+                ]
+            }
+        });
+        std::fs::write(
+            &settings_path,
+            serde_json::to_string_pretty(&initial).unwrap(),
+        )
+        .unwrap();
+
+        // First install writes Waylode hooks while keeping user settings.
+        let install_opts = InstallOptions::default();
+        let first_out =
+            execute_install_hooks(&install_opts, &settings_path, &binary_path).expect("install 1");
+        assert!(first_out.contains("[added]"));
+        let after_first = std::fs::read_to_string(&settings_path).unwrap();
+
+        // Second install is byte-for-byte idempotent.
+        let second_out =
+            execute_install_hooks(&install_opts, &settings_path, &binary_path).expect("install 2");
+        assert!(second_out.contains("[unchanged]"));
+        assert!(!second_out.contains("[added]"));
+        let after_second = std::fs::read_to_string(&settings_path).unwrap();
+        assert_eq!(after_first, after_second);
+
+        // Uninstall removes only Waylode hooks and restores user content intact.
+        let uninstall_opts = InstallOptions {
+            uninstall: true,
+            ..Default::default()
+        };
+        let uninstall_out = execute_install_hooks(&uninstall_opts, &settings_path, &binary_path)
+            .expect("uninstall");
+        assert!(uninstall_out.contains("[removed]"));
+        let after_uninstall: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert_eq!(after_uninstall, initial);
+    }
+
+    #[test]
+    fn demo_stages_two_worktrees_prints_file_level_warning_and_cleans_up() {
+        let report = execute_demo().expect("demo should succeed");
+        assert!(
+            report.output.contains("Decision:"),
+            "expected decision line: {}",
+            report.output
+        );
+        assert!(
+            report.output.contains("FileLevel"),
+            "expected visible FileLevel fallback label: {}",
+            report.output
+        );
+        assert!(
+            report.output.contains("src/pricing.rs"),
+            "expected overlapping file in output: {}",
+            report.output
+        );
+        assert!(
+            !report.temp_dir.exists(),
+            "demo must clean up its temporary directory {}",
+            report.temp_dir.display()
         );
     }
 }

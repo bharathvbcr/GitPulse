@@ -5658,6 +5658,12 @@ pub const IDENTITY_FLAGS: [&str; 2] = ["--version", "-V"];
 /// reading stdin.
 pub const HELP_FLAGS: [&str; 2] = ["--help", "-h"];
 
+/// Human-facing CLI subcommands handled by `waylode-hook` before hook dispatch.
+///
+/// Kept separate from [`SUBCOMMANDS`] and [`BINARY_MODES`]: no agent host sends
+/// these and `dispatch` never routes them.
+pub const CLI_COMMANDS: [&str; 2] = ["install", "demo"];
+
 /// One line on what a subcommand does, for [`usage`]. Empty for a name this
 /// table does not know, which the `every_subcommand_is_described` test turns
 /// into a failure the moment a subcommand is added without one.
@@ -5678,17 +5684,22 @@ fn summary(name: &str) -> &'static str {
         }
         "worktree-remove" => "WorktreeRemove: remove the worktree",
         "lease" => "lease -- <program> [args]: run a build once a build slot is free",
+        "install" => "Install or remove Waylode collision-radar hooks in Claude Code settings",
+        "demo" => "Run a self-contained two-worktree collision-guard verification demo",
         _ => "",
     }
 }
 
-/// What `waylode-hook --help` prints: every subcommand and mode, built from
-/// [`SUBCOMMANDS`] and [`BINARY_MODES`] so the list cannot drift from the
-/// dispatcher. Plain text for a person; a hook host never sends the flag.
+/// What `waylode-hook --help` prints: every subcommand, mode, and human-facing
+/// CLI command, built from [`SUBCOMMANDS`], [`BINARY_MODES`], and
+/// [`CLI_COMMANDS`] so the list cannot drift from the dispatcher. Plain text
+/// for a person; a hook host never sends the flag.
 pub fn usage() -> String {
     let mut text = String::from(
         "waylode-hook: the hook executable agent hosts invoke.\n\n\
          Usage: waylode-hook <subcommand> [args]   (hook JSON on stdin, decision on stdout)\n\
+         \x20      waylode-hook install [--scope user|project] [--dry-run] [--uninstall] [--with-mcp]\n\
+         \x20      waylode-hook demo\n\
          \x20      waylode-hook --version | --help\n\n\
          Subcommands:\n",
     );
@@ -5699,6 +5710,10 @@ pub fn usage() -> String {
         .iter()
         .chain(BINARY_MODES.iter().filter(|_| cfg!(unix)))
     {
+        text.push_str(&format!("  {name:<18} {}\n", summary(name)));
+    }
+    text.push_str("\nSetup and verification commands:\n");
+    for name in CLI_COMMANDS {
         text.push_str(&format!("  {name:<18} {}\n", summary(name)));
     }
     text
@@ -13222,6 +13237,27 @@ done
             "lease is listed only where it works"
         );
         assert!(serde_json::from_str::<serde_json::Value>(text.trim()).is_err());
+    }
+
+    #[test]
+    fn usage_documents_install_and_demo_without_adding_them_to_runtime_subcommands() {
+        let text = usage();
+        for name in CLI_COMMANDS {
+            let line = text
+                .lines()
+                .find(|line| line.trim_start().starts_with(name))
+                .unwrap_or_else(|| panic!("usage omits {name}: {text}"));
+            assert!(!summary(name).is_empty(), "{name} has no description");
+            assert!(line.contains(summary(name)), "{line}");
+            assert!(
+                !SUBCOMMANDS.contains(&name),
+                "{name} must not be added to runtime SUBCOMMANDS"
+            );
+            assert!(
+                !BINARY_MODES.contains(&name),
+                "{name} must not be added to BINARY_MODES"
+            );
+        }
     }
 
     #[test]
