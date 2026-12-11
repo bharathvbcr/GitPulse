@@ -41,7 +41,6 @@ const protocolRs = read("src-tauri", "src", "harness", "protocol.rs");
 const sidecarRs = read("src-tauri", "src", "harness", "sidecar.rs");
 const gateRs = read("src-tauri", "src", "workbench", "verification_gate.rs");
 const proposalsRs = read("src-tauri", "src", "workbench", "intake_proposals.rs");
-const workbenchRs = read("src-tauri", "src", "workbench.rs");
 
 /**
  * Where the Rust literal, comment or char starting at `i` ends, or `i` when
@@ -297,9 +296,6 @@ describe("repository reads are bound to a root the request names", () => {
   // Manvi refuses these with E_BAD_ROOT when the root is missing, so a host
   // that builds one of these requests must send it; the contract pins which.
   it.each([
-    ["DevmapStatusParams", "root"],
-    ["DevmapQueryParams", "root"],
-    ["RefineParams", "repo_root"],
     ["GapScanParams", "repo_root"],
   ])("%s requires %s", (type, field) => {
     expect(contract.types[type].fields?.[field]?.required).toBe(true);
@@ -320,8 +316,11 @@ describe("the ops GitPulse names are served", () => {
     expect(allow, "profile worker allowlist not found").not.toBeNull();
     const ops = [...allow![1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
     expect(ops.filter((op) => !served.has(op))).toEqual([]);
-    expect(ops).toHaveLength(17);
-    expect(ops).toEqual(expect.arrayContaining(["work.verify.task", "work.verify.get", "work.scan.gaps", "work.scan.get", "work.scan.cancel", "work.enhancements.refine", "work.assist.complete", "work.tasks.suggest", "work.tasks.organize", "work.runs.managed.continue"]));
+    expect(ops).toHaveLength(14);
+    expect(ops).toEqual(expect.arrayContaining(["work.verify.task", "work.verify.get", "work.scan.gaps", "work.scan.get", "work.scan.cancel", "work.assist.complete", "work.runs.managed.continue"]));
+    for (const retired of ["work.enhancements.refine", "work.tasks.suggest", "work.tasks.organize"]) {
+      expect(ops).not.toContain(retired);
+    }
   });
 
   it("what GitPulse sends work.verify.task and work.verify.get is declared, and nothing required is missing", () => {
@@ -363,7 +362,7 @@ describe("the ops GitPulse names are served", () => {
     expect(missingRequired(prepKeys, "ManagedPrepareParams")).toEqual([]);
   });
 
-  it("what GitPulse sends work.scan.* and work.enhancements.refine is declared, and the root is always sent", () => {
+  it("what GitPulse sends work.scan.* is declared, and the root is always sent", () => {
     const fnBody = (name: string) => {
       const at = proposalsRs.indexOf(`pub(crate) fn ${name}(`);
       expect(at, `${name} not found`).toBeGreaterThanOrEqual(0);
@@ -376,9 +375,6 @@ describe("the ops GitPulse names are served", () => {
     const ref = paramKeys(fnBody("scan_ref_params"));
     expect(undeclared(ref, "GapScanReadParams")).toEqual([]);
     expect(missingRequired(ref, "GapScanReadParams")).toEqual([]);
-    // refine: id, request_id and expected_revision come from the generation request; the root is added by the host.
-    expect(workbenchRs).toMatch(/params\["repo_root"\] = json!\(root\);\s*return self\.worker_call\("work\.enhancements\.refine"/);
-    expect(declared("RefineParams")).toEqual(expect.arrayContaining(["id", "request_id", "expected_revision", "repo_root"]));
   });
 
   it("what GitPulse sends work.assist.complete is declared, and max_output_tokens is always sent", () => {
