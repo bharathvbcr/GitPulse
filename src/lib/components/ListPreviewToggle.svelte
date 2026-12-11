@@ -21,6 +21,8 @@
     expanded = $bindable(false),
     /** Rows shown collapsed; the app-wide default unless a list has a reason. */
     previewRows = LIST_PREVIEW_ROWS,
+    /** Optional custom label when expanded (defaults to "Show fewer"). */
+    collapseLabel = undefined,
     /** Spacing from the owner's layout (`mt-2` under a rail list); never colour or size. */
     class: className = "",
   }: {
@@ -28,6 +30,7 @@
     noun: string;
     expanded?: boolean;
     previewRows?: number;
+    collapseLabel?: string;
     class?: string;
   } = $props();
 </script>
@@ -41,6 +44,6 @@
     data-list-preview-toggle
     onclick={() => (expanded = !expanded)}
   >
-    {expandLabel(total, expanded, noun)}
+    {expanded && collapseLabel ? collapseLabel : expandLabel(total, expanded, noun)}
   </button>
 {/if}
