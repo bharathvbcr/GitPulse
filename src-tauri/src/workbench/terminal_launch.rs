@@ -2914,8 +2914,10 @@ mod tests {
     #[test]
     fn mavi_preparation_persists_worktree_metadata_and_binds_thread_key() {
         let dir = tempfile::tempdir().unwrap();
-        let root = git_repo(dir.path());
-        let state = host(&dir.path().join("profile.db"));
+        let root = dir.path().join("repo");
+        init(&root);
+        commit(&root);
+        let state = host(&dir.path().join("profile.sqlite"));
         seed(&state, &root);
 
         let mut req = prepare(&root);
