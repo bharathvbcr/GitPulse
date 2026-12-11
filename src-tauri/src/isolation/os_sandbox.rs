@@ -144,8 +144,10 @@ fn collect_effective_deny_write(spec: &IsolationSpawnSpec) -> Vec<PathBuf> {
 /// outside `repo_root` / `allow_write` / temp dirs, explicit `(deny file-write*
 /// file-write-unlink file-link file-clone ...)` over `.git` pointer files, `.git/hooks`,
 /// `.git/config`, `<git-common-dir>`, and `core.hooksPath`, `(deny file-read* ...)` over
-/// protected credential paths, and `(deny network*)` (covering both IP and AF_UNIX
-/// sockets) under `DenyAll`.
+/// protected credential paths, `(deny network-outbound (remote unix-socket))` under
+/// `Open` (allowing only `/private/var/run/mDNSResponder` and `/private/var/run/syslog`),
+/// and `(deny network*)` (covering both IP and AF_UNIX sockets) under `Allowlist` and
+/// `DenyAll`.
 pub fn build_macos_sbpl_profile(spec: &IsolationSpawnSpec) -> Result<String, String> {
     let mut sbpl = String::new();
     sbpl.push_str("(version 1)\n");
@@ -257,7 +259,17 @@ pub fn build_macos_sbpl_profile(spec: &IsolationSpawnSpec) -> Result<String, Str
                 "(allow network-outbound (remote ip \"localhost:{port}\"))\n"
             ));
         }
-        EgressMode::Open => {}
+        EgressMode::Open => {
+            // Deny outbound AF_UNIX socket connections (e.g., `/var/run/docker.sock`,
+            // `ptyd-v*.sock`, `SSH_AUTH_SOCK`) while leaving IP network egress open.
+            // Re-allow the macOS resolver and syslog sockets after the deny rule
+            // (last-match-wins in SBPL) so DNS lookups (`getaddrinfo`) keep working.
+            sbpl.push_str("(deny network-outbound (remote unix-socket))\n");
+            sbpl.push_str("(allow network-outbound\n");
+            sbpl.push_str("  (literal \"/private/var/run/mDNSResponder\")\n");
+            sbpl.push_str("  (literal \"/private/var/run/syslog\")\n");
+            sbpl.push_str(")\n");
+        }
     }
 
     Ok(sbpl)
@@ -664,6 +676,45 @@ mod tests {
         }
     }
 
+    #[test]
+    fn macos_open_egress_denies_outbound_unix_sockets_except_system_resolver_and_syslog() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut spec = sample_spec(
+            tmp.path(),
+            &tmp.path().join(".git"),
+            &tmp.path().join(".ssh"),
+        );
+        spec.owner = SandboxOwner::WaylodeSeatbelt;
+        spec.egress = EgressPolicy::default();
+        assert_eq!(spec.egress.mode, EgressMode::Open);
+
+        let sbpl = build_macos_sbpl_profile(&spec).unwrap();
+        let deny_rule = "(deny network-outbound (remote unix-socket))";
+        let mdns_allow = "(literal \"/private/var/run/mDNSResponder\")";
+        let syslog_allow = "(literal \"/private/var/run/syslog\")";
+
+        let deny_pos = sbpl
+            .find(deny_rule)
+            .unwrap_or_else(|| panic!("Open profile must deny outbound unix sockets:\n{sbpl}"));
+        let mdns_pos = sbpl
+            .find(mdns_allow)
+            .unwrap_or_else(|| panic!("Open profile must allow mDNSResponder:\n{sbpl}"));
+        let syslog_pos = sbpl
+            .find(syslog_allow)
+            .unwrap_or_else(|| panic!("Open profile must allow syslog:\n{sbpl}"));
+
+        // SBPL uses last-match-wins, so the resolver/syslog allow rules must follow the deny.
+        assert!(
+            mdns_pos > deny_pos && syslog_pos > deny_pos,
+            "system socket allow rules must appear after the unix-socket deny rule:\n{sbpl}"
+        );
+        // Open mode must still allow normal IP egress (must not emit `(deny network*)`).
+        assert!(
+            !sbpl.contains("(deny network*)"),
+            "Open profile must not deny all IP networking:\n{sbpl}"
+        );
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn live_macos_seatbelt_blocks_hooks_rename_pointer_overwrite_core_hookspath_and_network() {
@@ -798,6 +849,29 @@ mod tests {
         assert!(
             !out_read.status.success(),
             "read of protected ssh key must be denied by Seatbelt"
+        );
+
+        // Open mode must block outbound `connect(2)` to arbitrary host Unix domain sockets
+        // (e.g., docker.sock, ptyd-v*.sock) while keeping the profile valid.
+        let unix_sock_path = tmp.path().join("host-daemon.sock");
+        let _unix_listener = std::os::unix::net::UnixListener::bind(&unix_sock_path).unwrap();
+        let cmd_open_unix_connect = wrap_command(
+            "/usr/bin/python3",
+            &[
+                "-c".into(),
+                "import socket, sys; s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.connect(sys.argv[1])".into(),
+                unix_sock_path.to_string_lossy().into_owned(),
+            ],
+            &spec,
+        )
+        .unwrap();
+        let out_open_unix_connect = std::process::Command::new(&cmd_open_unix_connect.program)
+            .args(&cmd_open_unix_connect.args)
+            .output_locked()
+            .unwrap();
+        assert!(
+            !out_open_unix_connect.status.success(),
+            "Open mode `(deny network-outbound (remote unix-socket))` must block connect(2) to host Unix sockets"
         );
 
         // Allowlist proxy rule `(deny network*)` + `(allow network-outbound (remote ip "localhost:<PORT>"))`
