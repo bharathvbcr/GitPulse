@@ -329,9 +329,8 @@ pub fn translate_codex_notification(notif: &CodexNotification) -> TranslatedCode
     out
 }
 
-/// Translates a `CodexApprovalRequest` into Mavi's `control_request` (`can_use_tool`)
-/// wire format so `wire::Pending` and the Mavi UI handle it uniformly.
-pub fn translate_codex_approval(req: &CodexApprovalRequest) -> String {
+/// Extracts the normalized Mavi tool name and input payload from a `CodexApprovalRequest`.
+pub(crate) fn codex_approval_tool_and_input(req: &CodexApprovalRequest) -> (&'static str, Value) {
     let tool_name = match req.method.as_str() {
         "item/fileChange/requestApproval" | "applyPatchApproval" => "Edit",
         _ => "Bash",
@@ -353,6 +352,13 @@ pub fn translate_codex_approval(req: &CodexApprovalRequest) -> String {
     if let Some(changes) = parsed_params.get("changes") {
         input["changes"] = changes.clone();
     }
+    (tool_name, input)
+}
+
+/// Translates a `CodexApprovalRequest` into Mavi's `control_request` (`can_use_tool`)
+/// wire format so `wire::Pending` and the Mavi UI handle it uniformly.
+pub fn translate_codex_approval(req: &CodexApprovalRequest) -> String {
+    let (tool_name, input) = codex_approval_tool_and_input(req);
 
     json!({
         "type": "control_request",
@@ -539,12 +545,14 @@ pub(crate) enum BackendControl {
 /// Spawns a background driver thread running a `CodexAppServerClient` session
 /// and feeding translated Mavi `Msg` events back to `Session::process`.
 pub(crate) fn spawn_codex_driver(
+    mavi_thread_id: String,
     config: CodexLaunchConfig,
     model: Option<String>,
     resume_thread_id: Option<String>,
     msg_tx: std::sync::mpsc::Sender<super::session::Msg>,
     mut ctrl_rx: tokio::sync::mpsc::UnboundedReceiver<BackendControl>,
 ) -> Result<(), String> {
+    let repo_cwd = config.cwd.to_string_lossy().into_owned();
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
     crate::supervisor::spawn_one_of_many("mavi-codex", "mavi", move || {
         let Ok(rt) = tokio::runtime::Builder::new_current_thread()
@@ -624,8 +632,55 @@ pub(crate) fn spawn_codex_driver(
 
             let appr_client = Arc::clone(&client);
             let appr_tx = msg_tx.clone();
+            let appr_cwd = repo_cwd.clone();
+            let appr_thread_id = mavi_thread_id.clone();
             let appr_task = tokio::spawn(async move {
                 while let Some(req) = appr_client.next_approval_request().await {
+                    let (tool_name, input) = codex_approval_tool_and_input(&req);
+                    let command = super::gate::extract_command(tool_name, &input);
+                    let verdict = super::gate::evaluate_tool_approval(
+                        &appr_cwd,
+                        &appr_thread_id,
+                        tool_name,
+                        &input,
+                    );
+                    if let super::gate::GateVerdict::Block {
+                        rule,
+                        reason,
+                        verdict_json,
+                    } = verdict
+                    {
+                        let _ = appr_client
+                            .resolve_approval(&req.item_id, ApprovalDecisionKind::Deny)
+                            .await;
+                        super::gate::record_verdict(super::gate::AuditEntry {
+                            repo_path: &appr_cwd,
+                            thread_id: &appr_thread_id,
+                            backend: "codex",
+                            request_id: &req.item_id,
+                            tool_name,
+                            command: command.as_deref(),
+                            verdict: "policy_blocked",
+                            rule: Some(&rule),
+                            reason: Some(&reason),
+                            verdict_json: verdict_json.as_deref(),
+                            by_human: false,
+                        });
+                        let note = super::wire::synthetic(
+                            "mavi_gate_blocked",
+                            json!({
+                                "request_id": req.item_id,
+                                "tool_name": tool_name,
+                                "rule": rule,
+                                "reason": reason,
+                                "backend": "codex",
+                            }),
+                        );
+                        if appr_tx.send(super::session::Msg::Note(note)).is_err() {
+                            return;
+                        }
+                        continue;
+                    }
                     let line = translate_codex_approval(&req);
                     if appr_tx.send(super::session::Msg::Line(line)).is_err() {
                         return;
@@ -704,12 +759,14 @@ pub(crate) fn spawn_codex_driver(
 /// Spawns a background driver thread running an [`AcpClient`] session and
 /// feeding translated Mavi `Msg` events back to `Session::process`.
 pub(crate) fn spawn_acp_driver(
+    mavi_thread_id: String,
     config: AcpLaunchConfig,
     cwd: String,
     model: Option<String>,
     msg_tx: std::sync::mpsc::Sender<super::session::Msg>,
     mut ctrl_rx: tokio::sync::mpsc::UnboundedReceiver<BackendControl>,
 ) -> Result<(), String> {
+    let gate_cwd = cwd.clone();
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
     crate::supervisor::spawn_one_of_many("mavi-acp", "mavi", move || {
         let Ok(rt) = tokio::runtime::Builder::new_current_thread()
@@ -766,9 +823,67 @@ pub(crate) fn spawn_acp_driver(
 
             let ev_client = Arc::clone(&client);
             let ev_tx = msg_tx.clone();
+            let ev_cwd = gate_cwd.clone();
+            let ev_thread_id = mavi_thread_id.clone();
             let ev_task = tokio::spawn(async move {
                 while let Some(ev) = ev_client.next_event().await {
                     let is_closed = matches!(ev, AcpEvent::Closed);
+                    if let AcpEvent::PermissionRequest(ref req) = ev {
+                        let tool_name = match req.params.tool_call.kind.as_deref() {
+                            Some("edit") | Some("delete") | Some("move") => "Edit",
+                            Some("execute") => "Bash",
+                            _ => req.params.tool_call.title.as_deref().unwrap_or("Tool"),
+                        };
+                        let input = json!({
+                            "title": req.params.tool_call.title,
+                            "raw_input": req.params.tool_call.raw_input,
+                            "options": req.params.options,
+                        });
+                        let command = super::gate::extract_command(tool_name, &input);
+                        let verdict = super::gate::evaluate_tool_approval(
+                            &ev_cwd,
+                            &ev_thread_id,
+                            tool_name,
+                            &input,
+                        );
+                        if let super::gate::GateVerdict::Block {
+                            rule,
+                            reason,
+                            verdict_json,
+                        } = verdict
+                        {
+                            let _ = ev_client
+                                .resolve_permission(&req.request_id, AcpPermissionDecision::Deny)
+                                .await;
+                            super::gate::record_verdict(super::gate::AuditEntry {
+                                repo_path: &ev_cwd,
+                                thread_id: &ev_thread_id,
+                                backend: "acp",
+                                request_id: &req.request_id,
+                                tool_name,
+                                command: command.as_deref(),
+                                verdict: "policy_blocked",
+                                rule: Some(&rule),
+                                reason: Some(&reason),
+                                verdict_json: verdict_json.as_deref(),
+                                by_human: false,
+                            });
+                            let note = super::wire::synthetic(
+                                "mavi_gate_blocked",
+                                json!({
+                                    "request_id": req.request_id,
+                                    "tool_name": tool_name,
+                                    "rule": rule,
+                                    "reason": reason,
+                                    "backend": "acp",
+                                }),
+                            );
+                            if ev_tx.send(super::session::Msg::Note(note)).is_err() {
+                                return;
+                            }
+                            continue;
+                        }
+                    }
                     let translated = translate_acp_event(&ev);
                     for line in translated.lines {
                         if ev_tx.send(super::session::Msg::Line(line)).is_err() {

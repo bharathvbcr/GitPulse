@@ -414,7 +414,8 @@ impl Session {
             resumed.clone(),
             ctrl_tx,
         )?;
-        super::codex::spawn_codex_driver(config, model, resumed, msg_tx, ctrl_rx)?;
+        let thread_id = session.id.clone();
+        super::codex::spawn_codex_driver(thread_id, config, model, resumed, msg_tx, ctrl_rx)?;
         Ok(session)
     }
 
@@ -440,7 +441,8 @@ impl Session {
             None,
             ctrl_tx,
         )?;
-        super::codex::spawn_acp_driver(config, cwd, model, msg_tx, ctrl_rx)?;
+        let thread_id = session.id.clone();
+        super::codex::spawn_acp_driver(thread_id, config, cwd, model, msg_tx, ctrl_rx)?;
         Ok(session)
     }
 
@@ -900,6 +902,12 @@ impl Session {
             std::thread::sleep(Duration::from_millis(50));
         }
         let (baseline, baseline_note) = turn_baseline(take_fingerprint(&self.target));
+        capture_local_turn_checkpoint(
+            &self.target,
+            &self.id,
+            crate::engine::turn_checkpoint::TurnEvent::TurnStart,
+            Some(text.trim_end()),
+        );
         let turn = {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
             if matches!(
@@ -955,6 +963,41 @@ impl Session {
         decision: wire::Decision,
         message: Option<&str>,
     ) -> Result<(), String> {
+        let (tool, input) = {
+            let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            core.pending
+                .peek(request_id)
+                .ok_or("That request is no longer waiting for an answer.")?
+        };
+        let gate_cwd = match &self.target {
+            MaviTarget::Local { root } => root.as_str(),
+            MaviTarget::Ssh { dir, .. } => dir.as_str(),
+        };
+        let command = super::gate::extract_command(&tool, &input);
+        let (effective_decision, effective_message, policy_block, verdict_json) =
+            if decision == wire::Decision::Allow {
+                match super::gate::evaluate_tool_approval(gate_cwd, &self.id, &tool, &input) {
+                    super::gate::GateVerdict::Block {
+                        rule,
+                        reason,
+                        verdict_json,
+                    } => {
+                        let msg = format!("Blocked by policy [{rule}]: {reason}");
+                        (
+                            wire::Decision::Deny,
+                            Some(msg),
+                            Some((rule, reason)),
+                            verdict_json,
+                        )
+                    }
+                    super::gate::GateVerdict::Allow { verdict_json, .. } => {
+                        (decision, message.map(str::to_owned), None, verdict_json)
+                    }
+                }
+            } else {
+                (decision, message.map(str::to_owned), None, None)
+            };
+
         let (line, tool, input) = {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
             let (tool, input) = core
@@ -963,7 +1006,13 @@ impl Session {
                 .ok_or("That request is no longer waiting for an answer.")?;
             // Built before the request closes: an answer the host refuses (a
             // question allowed without answers) leaves it open and answerable.
-            let line = wire::Pending::respond(request_id, &tool, &input, decision, message)?;
+            let line = wire::Pending::respond(
+                request_id,
+                &tool,
+                &input,
+                effective_decision,
+                effective_message.as_deref(),
+            )?;
             core.pending.take(request_id);
             if core.pending.len() == 0 && core.phase == MaviPhase::Approval {
                 core.phase = MaviPhase::Working;
@@ -973,7 +1022,7 @@ impl Session {
         let deliver = if self.has_backend_ctrl() {
             self.send_backend(super::codex::BackendControl::Answer {
                 request_id: request_id.to_owned(),
-                decision,
+                decision: effective_decision,
             })
         } else {
             self.write(line)
@@ -987,14 +1036,62 @@ impl Session {
             }
             return Err(e);
         }
-        let decision = match decision {
+        let backend_name = match self.backend {
+            MaviBackend::Claude => match self.target {
+                MaviTarget::Local { .. } => "claude",
+                MaviTarget::Ssh { .. } => "claude-ssh",
+            },
+            MaviBackend::Codex => "codex",
+            MaviBackend::Acp => "acp",
+        };
+        let (verdict_label, by_human, rule, reason) = match &policy_block {
+            Some((rule, reason)) => (
+                "policy_blocked",
+                false,
+                Some(rule.as_str()),
+                Some(reason.as_str()),
+            ),
+            None => match effective_decision {
+                wire::Decision::Allow => ("allow", true, None, None),
+                wire::Decision::Deny => ("deny", true, None, message),
+            },
+        };
+        super::gate::record_verdict(super::gate::AuditEntry {
+            repo_path: gate_cwd,
+            thread_id: &self.id,
+            backend: backend_name,
+            request_id,
+            tool_name: &tool,
+            command: command.as_deref(),
+            verdict: verdict_label,
+            rule,
+            reason,
+            verdict_json: verdict_json.as_deref(),
+            by_human,
+        });
+        let decision_str = match effective_decision {
             wire::Decision::Allow => "allow",
             wire::Decision::Deny => "deny",
         };
-        self.note(
-            "mavi_answered",
-            json!({"request_id": request_id, "decision": decision}),
-        );
+        let mut answered = json!({"request_id": request_id, "decision": decision_str});
+        if let Some((rule, reason)) = &policy_block {
+            answered["blocked"] = json!(true);
+            answered["rule"] = json!(rule);
+            answered["reason"] = json!(reason);
+        }
+        self.note("mavi_answered", answered);
+        if let Some((rule, reason)) = policy_block {
+            self.note(
+                "mavi_gate_blocked",
+                json!({
+                    "request_id": request_id,
+                    "tool_name": tool,
+                    "rule": rule,
+                    "reason": reason,
+                    "backend": backend_name,
+                }),
+            );
+        }
         self.emit_status();
         Ok(())
     }
@@ -1686,9 +1783,73 @@ impl Session {
                     );
                 }
             }
+            capture_local_turn_checkpoint(
+                &target,
+                &me.id,
+                crate::engine::turn_checkpoint::TurnEvent::TurnEnd,
+                Some(&format!("turn {turn}")),
+            );
             me.core.lock().unwrap_or_else(|p| p.into_inner()).finishing = false;
         });
     }
+}
+
+/// Captures an in-process turn checkpoint for local Mavi worktrees across all
+/// platforms when `turn_checkpoints.enabled` is true and the repository is
+/// trusted. Remote SSH targets are intentionally skipped.
+fn capture_local_turn_checkpoint(
+    target: &MaviTarget,
+    session_id: &str,
+    event: crate::engine::turn_checkpoint::TurnEvent,
+    label: Option<&str>,
+) {
+    let MaviTarget::Local { root } = target else {
+        return;
+    };
+    if !crate::tool_config::turn_checkpoint_settings().enabled {
+        return;
+    }
+    if crate::repository_trust::require(std::path::Path::new(root)).is_err() {
+        return;
+    }
+    let cfg = crate::engine::turn_checkpoint::CaptureConfig::production();
+    let result = crate::engine::turn_checkpoint::capture_turn_checkpoint(
+        root,
+        &crate::engine::turn_checkpoint::CaptureRequest {
+            event,
+            session_id: Some(session_id),
+            label,
+        },
+        &cfg,
+    );
+    crate::ledger::record_turn_checkpoint_event(
+        root,
+        Some(session_id),
+        result.event.as_str(),
+        result.outcome.as_str(),
+        result.reason.as_deref(),
+        result.ref_name.as_deref(),
+        result.head.as_deref(),
+        &serde_json::json!({
+            "untracked_found": result.omissions.untracked_found,
+            "untracked_admitted": result.omissions.untracked_admitted,
+            "untracked_omitted": result.omissions.untracked_omitted(),
+            "env_files": result.omissions.env_files,
+            "secret_flagged": result.omissions.secret_flagged,
+            "unreadable_or_special": result.omissions.unreadable_or_special,
+            "too_large": result.omissions.too_large,
+            "nested_repos": result.omissions.nested_repos,
+            "tool_state": result.omissions.tool_state,
+            "wholesale": result.omissions.wholesale,
+            "wholesale_detail": result.omissions.wholesale_detail,
+            "cap_files": result.omissions.cap_files,
+            "cap_bytes": result.omissions.cap_bytes,
+            "found_bytes": result.omissions.found_bytes,
+            "pruned": result.pruned,
+            "prune_error": result.prune_error,
+        }),
+        cfg.now_ms,
+    );
 }
 
 /// What a turn starts from, given the fingerprint read before it: the
@@ -2026,6 +2187,52 @@ read never
         let message = response["message"].as_str().unwrap();
         assert!(message.contains("declined"), "{message}");
         assert!(message.contains("not consent"), "{message}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn safety_gate_blocks_dangerous_bash_even_on_allow() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let root_text = root.to_string_lossy().into_owned();
+        let script = r#"read first
+echo '{"type":"control_request","request_id":"r-danger","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"kill -9 -1"},"tool_use_id":"t-danger"}}'
+read answer
+echo "$answer" > answer.json
+read never
+"#;
+        let mut command = Command::new("sh");
+        command.args(["-c", script]).current_dir(root);
+        let (emit, seen) = collector();
+        let session = Session::spawn(
+            "t-gate".into(),
+            MaviTarget::Local { root: root_text },
+            "ask".into(),
+            None,
+            command,
+            emit,
+            super::super::history::History::default(),
+        )
+        .unwrap();
+        session.send("kill everything").unwrap();
+        wait_for(&seen, |s| {
+            s.iter()
+                .any(|(n, v)| *n == STATUS_EVENT && v["phase"] == "approval")
+        });
+        session
+            .answer("r-danger", wire::Decision::Allow, None)
+            .unwrap();
+        let line = written_answer(&dir);
+        let response = &line["response"]["response"];
+        assert_eq!(
+            response["behavior"], "deny",
+            "mavi::gate must override Allow to Deny for blocked commands"
+        );
+        let lines = lines_of(&seen.lock().unwrap());
+        assert!(
+            lines.iter().any(|l| l["type"] == "mavi_gate_blocked"),
+            "expected mavi_gate_blocked note in transcript: {lines:?}"
+        );
     }
 
     #[test]

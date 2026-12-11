@@ -236,8 +236,14 @@
         // The page pins #app to a 1280 px stage; a 375 px frame must lay out in its own width.
         document.getElementById("app").style.width = "100%";
       }
+      let turnCheckpointsEnabled = false;
       window.__TAURI_INTERNALS__ = {
         invoke: async (cmd, args) => {
+          if (cmd === "cmd_turn_checkpoint_settings") return { enabled: turnCheckpointsEnabled };
+          if (cmd === "cmd_turn_checkpoint_settings_save") {
+            turnCheckpointsEnabled = Boolean(args?.settings?.enabled);
+            return { enabled: turnCheckpointsEnabled };
+          }
           if (cmd === "cmd_agent_defaults") return agentView();
           if (cmd === "cmd_agent_models") {
             window.__gpModelCalls.push({ ...args });

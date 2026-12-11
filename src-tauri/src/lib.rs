@@ -963,6 +963,8 @@ pub fn run() {
             cmd_idle_memory_status,
             cmd_idle_memory_settings,
             cmd_idle_memory_settings_save,
+            cmd_turn_checkpoint_settings,
+            cmd_turn_checkpoint_settings_save,
             cmd_diagnostic_log_tail,
             cmd_diagnostic_persisted_log,
             cmd_diagnostic_log_files,

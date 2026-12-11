@@ -462,4 +462,23 @@ describe("mavi_mode", () => {
     applyLine(state, JSON.stringify({ type: "mavi_mode", at: 4000 }));
     expect(state.items).toHaveLength(countBefore);
   });
+
+  it("renders mavi_gate_blocked as a warning notice with rule and reason", () => {
+    const state = emptyThread();
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "mavi_gate_blocked",
+        request_id: "r-block",
+        rule: "git-force-push",
+        reason: "Force push is blocked by safety policy",
+        command: "git push --force",
+      }),
+    );
+    expect(state.items.at(-1)).toMatchObject({
+      kind: "notice",
+      tone: "warn",
+      text: "Blocked [git-force-push]: Force push is blocked by safety policy",
+    });
+  });
 });

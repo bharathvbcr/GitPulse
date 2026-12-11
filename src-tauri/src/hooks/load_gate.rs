@@ -112,7 +112,7 @@ const MAX_TEXT: usize = 1_500;
 
 /// What the verdict side of the world says, read once per heavy command.
 #[derive(Debug, Clone, PartialEq)]
-pub(super) enum Availability {
+pub(crate) enum Availability {
     /// The app's held verdict, from a snapshot a reader may act on.
     Verdict {
         verdict: PublishedVerdict,
@@ -125,7 +125,7 @@ pub(super) enum Availability {
 
 /// Everything the decision needs from outside the command line.
 #[derive(Debug, Clone)]
-pub(super) struct Gathered {
+pub(crate) struct Gathered {
     pub mode: HostLoadHookMode,
     /// The heavy lane's holder runs this call (`MAC_HEAVY_LABEL`).
     pub exempt: bool,
@@ -157,9 +157,29 @@ pub(super) struct Gathered {
     pub session_root: Option<PathBuf>,
 }
 
+#[cfg(test)]
+impl Gathered {
+    pub(crate) fn calm() -> Self {
+        Self {
+            mode: HostLoadHookMode::Off,
+            exempt: false,
+            availability: Availability::Unavailable(String::new()),
+            state_dir: std::env::temp_dir(),
+            now: SystemTime::now(),
+            disk: DiskFacts::from_settings(None),
+            read_free: |_| Free::Unreadable,
+            lease: LeaseSource::Live,
+            steward_throttle: None,
+            relief: ReliefOutcome::Absent,
+            terminal_session: None,
+            session_root: None,
+        }
+    }
+}
+
 /// Where the facts about the build lease come from.
 #[derive(Debug, Clone)]
-pub(super) enum LeaseSource {
+pub(crate) enum LeaseSource {
     /// Read from the lease directory and the environment, once a leased build
     /// is found.
     Live,
@@ -170,7 +190,7 @@ pub(super) enum LeaseSource {
 
 /// What the hook says about a leased build besides its load.
 #[derive(Debug, Clone, Default)]
-pub(super) struct LeaseFacts {
+pub(crate) struct LeaseFacts {
     /// Leases are on and this platform has them. Off says nothing at all.
     pub on: bool,
     /// Why this session's builds do not go through the wrapper, or `None` when
@@ -300,7 +320,7 @@ fn lease_lines(
 /// the nearest ancestor that exists is read in its place, while an unreadable
 /// one is "could not read" and is never replaced by its ancestor's volume.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Free {
+pub(crate) enum Free {
     Bytes(u64),
     Missing,
     Unreadable,
@@ -308,7 +328,7 @@ pub(super) enum Free {
 
 /// What the disk checks need, read once per heavy command.
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct DiskFacts {
+pub(crate) struct DiskFacts {
     /// Free bytes on the volume the command runs in; `None` when unreadable.
     pub free_bytes: Option<u64>,
     /// The disk rule's severe floor, and what its mode makes of a breach.
@@ -407,7 +427,7 @@ fn is_heavy_lane_exempt() -> bool {
 /// runs inside the heavy lane (`MAC_HEAVY_LABEL`). On a normal host where
 /// `<config>/steward/active.json` does not exist, this is a single `NotFound`
 /// `symlink_metadata` check and opens nothing.
-pub(super) fn live_steward_throttle(
+pub(crate) fn live_steward_throttle(
     cwd: &str,
 ) -> Option<crate::harness::steward::ActiveThrottleRecord> {
     if is_heavy_lane_exempt() {
@@ -417,7 +437,7 @@ pub(super) fn live_steward_throttle(
 }
 
 /// What the real world says. Called only for a command that is in the table.
-pub(super) fn gather_live(cwd: &str) -> Gathered {
+pub(crate) fn gather_live(cwd: &str) -> Gathered {
     let mode = crate::tool_config::host_load_hook_mode();
     let exempt = is_heavy_lane_exempt();
     let steward_throttle = if exempt {
@@ -666,7 +686,7 @@ pub(super) fn judge(input: &HookInput, gather: impl FnOnce() -> Gathered) -> Hoo
 
 /// [`judge`] plus the live Manvi steward critical slowdown lease for commands
 /// outside `heavy_commands` (such as custom scripts or command loops).
-pub(super) fn judge_with_steward(
+pub(crate) fn judge_with_steward(
     input: &HookInput,
     gather: impl FnOnce() -> Gathered,
     unclassified_steward: impl FnOnce() -> Option<crate::harness::steward::ActiveThrottleRecord>,
@@ -1391,7 +1411,7 @@ fn joined(a: Option<String>, b: Option<String>) -> Option<String> {
 /// context. `signal_guard::combine` keeps its first argument's decision whenever
 /// that has one, so an advice-only output must not be passed to it first: this
 /// is why the load answer is computed before the gate and folded in after it.
-pub(super) fn fold(rest: HookOutput, load: HookOutput) -> HookOutput {
+pub(crate) fn fold(rest: HookOutput, load: HookOutput) -> HookOutput {
     if load.is_silent() {
         return rest;
     }
