@@ -705,3 +705,467 @@ fn a_missing_host_binary_fails_closed_instead_of_running_in_process() {
         "failed host launch must record a trouble message"
     );
 }
+
+fn open_fd_count(pid: Option<u32>) -> Option<usize> {
+    #[cfg(target_os = "linux")]
+    {
+        let path = match pid {
+            Some(p) => PathBuf::from(format!("/proc/{p}/fd")),
+            None => PathBuf::from("/proc/self/fd"),
+        };
+        std::fs::read_dir(path).ok().map(|it| it.count())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if pid.is_some() {
+            return None;
+        }
+        std::fs::read_dir("/dev/fd").ok().map(|it| it.count())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Fault-injection test: stop reading on one session's data socket for longer
+/// than `WRITE_DEADLINE` (5 s) and verify that ONLY that session detaches while
+/// a sibling session keeps streaming output and accepting `Request::Write`
+/// keystrokes over the control socket.
+#[test]
+fn wedged_session_data_socket_detaches_only_that_session_while_siblings_keep_working() {
+    use std::os::unix::net::UnixStream;
+    use waylode_lib::terminal::host::proto::{self, Envelope, HostFrame, Request, PROTOCOL};
+    use waylode_lib::terminal::host::server::WRITE_DEADLINE;
+    use waylode_lib::terminal::{Place, SpawnRequest};
+
+    let dir = host_dir();
+    let repo = repo();
+
+    // Start the real `waylode-ptyd` binary via `App`, then disconnect so our
+    // protocol-8 control socket can connect directly and fault-inject one data FD.
+    {
+        let bootstrap = TerminalSessions::with_host(HostConfig {
+            dir: dir.path().to_path_buf(),
+            binary: Some(host_binary()),
+            idle_exit: Some(Duration::from_secs(30)),
+            log_dir: Some(dir.path().join("logs")),
+        });
+        bootstrap.connect_host().unwrap();
+        waylode_lib::teardown::close_terminals(&bootstrap);
+    }
+
+    let sock_path = dir
+        .path()
+        .join(waylode_lib::terminal::host::socket_name(PROTOCOL));
+    let mut ctrl = UnixStream::connect(&sock_path).unwrap();
+    ctrl.set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    ctrl.set_write_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+
+    let mut next_id = 1u64;
+    let mut call =
+        |req: Request, payload: &[u8]| -> (serde_json::Value, Option<std::os::fd::OwnedFd>) {
+            let id = next_id;
+            next_id += 1;
+            proto::write_frame(&mut ctrl, &Envelope { id, request: req }, payload).unwrap();
+            loop {
+                let (hdr, _, fd) = proto::read_frame_with_fd(&ctrl).unwrap().unwrap();
+                let frame: HostFrame = proto::decode(&hdr).unwrap();
+                if let HostFrame::Reply {
+                    id: reply_id,
+                    ok,
+                    error,
+                } = frame
+                {
+                    assert_eq!(reply_id, id);
+                    assert!(error.is_none(), "unexpected host error: {error:?}");
+                    return (ok.unwrap_or(serde_json::Value::Null), fd);
+                }
+            }
+        };
+
+    let (hello, hello_fd) = call(
+        Request::Hello {
+            protocol: PROTOCOL,
+            build: "test".into(),
+        },
+        &[],
+    );
+    assert_eq!(hello["protocol"], PROTOCOL);
+    assert!(hello_fd.is_none());
+
+    let repo_str = repo.path().to_str().unwrap().to_string();
+    // Session A: floods 8 MiB to saturate both the 256 KiB socket buffer and the
+    // 64-frame writer queue while we intentionally never read its data FD.
+    let (wedged_ok, wedged_fd) = call(
+        Request::Spawn {
+            request: SpawnRequest {
+                session_id: "term-1-101".into(),
+                place: Place::Repo {
+                    repo_path: repo_str.clone(),
+                    start_dir: None,
+                },
+                rows: 24,
+                cols: 80,
+                program: Some("/bin/sh".into()),
+                args: Some(vec![
+                    "-c".into(),
+                    "dd if=/dev/zero bs=4096 count=2048 2>/dev/null | tr '\\0' 'A'; read x".into(),
+                ]),
+                env: None,
+                run_id: None,
+                parent_session_id: None,
+                child_launcher: None,
+                child_title: None,
+                token_hash_hex: None,
+                isolation: None,
+            },
+        },
+        &[],
+    );
+    let wedged_id = wedged_ok["spawned"]["id"].as_str().unwrap().to_string();
+    // Keep `_wedged_fd` open and unread so the kernel does not return EPIPE;
+    // the host must hit `WRITE_DEADLINE` (5 s) on this session's data socket.
+    let _wedged_fd = wedged_fd.expect("spawn must pass a data socket FD via SCM_RIGHTS");
+
+    // Session B: healthy sibling whose data socket we drain continuously.
+    let (healthy_ok, healthy_fd) = call(
+        Request::Spawn {
+            request: SpawnRequest {
+                session_id: "term-1-102".into(),
+                place: Place::Repo {
+                    repo_path: repo_str,
+                    start_dir: None,
+                },
+                rows: 24,
+                cols: 80,
+                program: Some("/bin/sh".into()),
+                args: Some(vec![
+                    "-c".into(),
+                    "printf 'SIBLING-READY\\n'; while read line; do printf 'ECHO-%s\\n' \"$line\"; done".into(),
+                ]),
+                env: None,
+                run_id: None,
+                parent_session_id: None,
+                child_launcher: None,
+                child_title: None,
+                token_hash_hex: None,
+                isolation: None,
+            },
+        },
+        &[],
+    );
+    let healthy_id = healthy_ok["spawned"]["id"].as_str().unwrap().to_string();
+    let mut healthy_stream =
+        UnixStream::from(healthy_fd.expect("sibling spawn must pass a data socket FD"));
+    let healthy_text = Arc::new(Mutex::new(String::new()));
+    let reader_text = healthy_text.clone();
+    std::thread::spawn(move || {
+        while let Ok(Some((hdr, payload))) = proto::read_frame(&mut healthy_stream) {
+            if let Ok(HostFrame::Output { .. }) = proto::decode::<HostFrame>(&hdr) {
+                reader_text
+                    .lock()
+                    .unwrap()
+                    .push_str(&String::from_utf8_lossy(&payload));
+            }
+        }
+    });
+
+    assert!(
+        wait_for(Duration::from_secs(10), || {
+            healthy_text.lock().unwrap().contains("SIBLING-READY")
+        }),
+        "sibling never became ready"
+    );
+
+    // Keep sending keystrokes to the healthy sibling throughout the > 5 s
+    // WRITE_DEADLINE window while the wedged session's data socket is completely unread.
+    let deadline_end = Instant::now() + WRITE_DEADLINE + Duration::from_secs(2);
+    let mut seq = 0u32;
+    while Instant::now() < deadline_end {
+        seq += 1;
+        let marker = format!("ping-{seq}");
+        let (_, _) = call(
+            Request::Write {
+                session: healthy_id.clone(),
+            },
+            format!("{marker}\n").as_bytes(),
+        );
+        let expected = format!("ECHO-{marker}");
+        assert!(
+            wait_for(Duration::from_secs(5), || {
+                healthy_text.lock().unwrap().contains(&expected)
+            }),
+            "sibling stopped streaming while wedged tab stalled: {:?}",
+            healthy_text.lock().unwrap()
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
+
+    // Verify ONLY the wedged session detached while the sibling remains attached.
+    let mut wedged_detached = false;
+    let mut healthy_attached = false;
+    let check_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < check_deadline {
+        let (list_ok, _) = call(Request::List, &[]);
+        let items = list_ok.as_array().unwrap();
+        wedged_detached = items
+            .iter()
+            .find(|s| s["id"] == wedged_id)
+            .is_some_and(|s| s["detached"] == true);
+        healthy_attached = items
+            .iter()
+            .find(|s| s["id"] == healthy_id)
+            .is_some_and(|s| s["detached"] == false);
+        if wedged_detached && healthy_attached {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(
+        wedged_detached,
+        "wedged session should have detached after WRITE_DEADLINE"
+    );
+    assert!(
+        healthy_attached,
+        "healthy sibling session must remain attached after wedged session timed out"
+    );
+
+    // Confirm sibling still accepts keystrokes and streams output after the detach.
+    let (_, _) = call(
+        Request::Write {
+            session: healthy_id.clone(),
+        },
+        b"after-detach\n",
+    );
+    assert!(wait_for(Duration::from_secs(5), || {
+        healthy_text.lock().unwrap().contains("ECHO-after-detach")
+    }));
+
+    let (_, _) = call(Request::StopAll, &[]);
+}
+
+/// Latency test: heavy 64 KiB output bursts across multiple visible sessions
+/// must not delay `Request::Write` replies on the control socket.
+#[test]
+fn heavy_output_bursts_on_visible_sessions_do_not_delay_control_write_replies() {
+    let dir = host_dir();
+    let repo = repo();
+    let app = App::new(dir.path());
+    let _stop = Stop(app.state.clone());
+
+    let stop_file = dir.path().join("stop-flood");
+    let flood_script = format!(
+        "while [ ! -e '{}' ]; do dd if=/dev/zero bs=65536 count=8 2>/dev/null | tr '\\0' 'B'; done",
+        stop_file.display()
+    );
+
+    let mut noisy = Vec::new();
+    for _ in 0..3 {
+        noisy.push(app.shell(repo.path(), &flood_script));
+    }
+    let interactive = app.shell(
+        repo.path(),
+        "printf 'INTERACTIVE-READY\\n'; while read line; do printf 'ACK-%s\\n' \"$line\"; done",
+    );
+
+    assert!(wait_for(Duration::from_secs(10), || {
+        app.text(&interactive).contains("INTERACTIVE-READY")
+    }));
+    // Wait until all 3 noisy sessions are actively streaming output.
+    assert!(wait_for(Duration::from_secs(10), || {
+        let out = app.output.lock().unwrap();
+        let noisy_bytes: usize = out
+            .iter()
+            .filter(|(id, _)| noisy.contains(id))
+            .map(|(_, b)| b.len())
+            .sum();
+        noisy_bytes >= 256 * 1024
+    }));
+
+    let mut latencies = Vec::with_capacity(20);
+    for i in 0..20 {
+        let started = Instant::now();
+        write_to_session(&app.state, &interactive, &format!("k{i}\n")).unwrap();
+        latencies.push(started.elapsed());
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    std::fs::write(&stop_file, b"").unwrap();
+    assert!(wait_for(Duration::from_secs(10), || {
+        app.text(&interactive).contains("ACK-k19")
+    }));
+
+    latencies.sort();
+    let median = latencies[latencies.len() / 2];
+    let max = *latencies.last().unwrap();
+    assert!(
+        median < Duration::from_millis(250),
+        "Request::Write median latency too high under output flood: median={median:?}, max={max:?}"
+    );
+    assert!(
+        max < Duration::from_secs(2),
+        "Request::Write max latency too high under output flood: median={median:?}, max={max:?}"
+    );
+
+    for id in noisy {
+        let _ = kill_session(&app.state, &id, KillOrigin::Unspecified);
+    }
+    kill_session(&app.state, &interactive, KillOrigin::Unspecified).unwrap();
+}
+
+/// Leak test: 500 rapid `Attach` + `Detach` cycles produce zero net growth in
+/// open file descriptors in both `waylode-ptyd` and the app process.
+///
+/// Runs the app half in a dedicated child test process so concurrent tests in
+/// the parent runner cannot add noise to `/proc/self/fd`.
+#[test]
+fn five_hundred_attach_detach_cycles_leak_zero_file_descriptors() {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "fd_leak_child_app",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(CHILD_ENV, "1")
+        .output_locked()
+        .expect("failed to launch isolated fd_leak_child_app");
+    assert!(
+        output.status.success(),
+        "fd_leak_child_app failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+#[test]
+#[ignore = "run only as the isolated child process of the FD leak test"]
+fn fd_leak_child_app() {
+    if std::env::var_os(CHILD_ENV).is_none() {
+        return;
+    }
+    let dir = host_dir();
+    let repo = repo();
+    let app = App::new(dir.path());
+    let _stop = Stop(app.state.clone());
+
+    let id = app.shell(repo.path(), "printf 'FD-READY\\n'; read x");
+    assert!(wait_for(Duration::from_secs(10), || {
+        app.text(&id).contains("FD-READY")
+    }));
+    let host_pid = app.state.host_pid().expect("host pid must be known");
+
+    // Warm up a few cycles so lazy thread pools/allocations settle.
+    for _ in 0..5 {
+        assert!(waylode_lib::terminal::detach_session(&app.state, &id).unwrap());
+        attach_session(&app.state, &id, 24, 80, app.sink()).unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(200));
+
+    let baseline_app = open_fd_count(None);
+    let baseline_host = open_fd_count(Some(host_pid));
+
+    for _ in 0..500 {
+        assert!(waylode_lib::terminal::detach_session(&app.state, &id).unwrap());
+        attach_session(&app.state, &id, 24, 80, app.sink()).unwrap();
+    }
+
+    if let Some(base_app) = baseline_app {
+        assert!(
+            wait_for(Duration::from_secs(5), || {
+                open_fd_count(None).is_some_and(|now| now <= base_app)
+            }),
+            "app FD count grew after 500 attach/detach cycles: baseline={base_app}, now={:?}",
+            open_fd_count(None)
+        );
+    }
+    if let Some(base_host) = baseline_host {
+        assert!(
+            wait_for(Duration::from_secs(5), || {
+                open_fd_count(Some(host_pid)).is_some_and(|now| now <= base_host)
+            }),
+            "waylode-ptyd FD count grew after 500 attach/detach cycles: baseline={base_host}, now={:?}",
+            open_fd_count(Some(host_pid))
+        );
+    }
+
+    kill_session(&app.state, &id, KillOrigin::Unspecified).unwrap();
+}
+
+/// Replay ordering test: `Attach` delivers any ring-overflow loss notice and
+/// the full ordered replay on the newly attached data socket before live output
+/// resumes.
+#[test]
+fn attach_replays_loss_notice_and_ordered_output_before_live_output() {
+    let dir = host_dir();
+    let repo = repo();
+    let app = App::new(dir.path());
+    let _stop = Stop(app.state.clone());
+
+    let go_overflow = dir.path().join("go-overflow");
+    let overflow_done = dir.path().join("overflow-done");
+    let go_live = dir.path().join("go-live");
+    let script = format!(
+        "printf 'INIT-READY\\n'; \
+         while [ ! -e '{}' ]; do sleep 0.02; done; \
+         dd if=/dev/zero bs=4096 count=160 2>/dev/null | tr '\\0' 'X'; \
+         printf '\\nORDER-1\\nORDER-2\\nORDER-3\\n'; \
+         : > '{}'; \
+         while [ ! -e '{}' ]; do sleep 0.02; done; \
+         printf 'LIVE-AFTER-REPLAY\\n'; read x",
+        go_overflow.display(),
+        overflow_done.display(),
+        go_live.display(),
+    );
+    let id = app.shell(repo.path(), &script);
+    assert!(wait_for(Duration::from_secs(10), || {
+        app.text(&id).contains("INIT-READY")
+    }));
+
+    assert!(waylode_lib::terminal::detach_session(&app.state, &id).unwrap());
+    app.output.lock().unwrap().clear();
+    app.losses.lock().unwrap().clear();
+
+    std::fs::write(&go_overflow, b"").unwrap();
+    assert!(
+        wait_for(Duration::from_secs(15), || overflow_done.exists()),
+        "detached shell never finished printing overflow"
+    );
+    std::thread::sleep(Duration::from_millis(100));
+
+    attach_session(&app.state, &id, 24, 80, app.sink()).unwrap();
+
+    // Immediately after attach returns, loss notice and ordered replay must be delivered.
+    assert!(
+        !app.losses.lock().unwrap().is_empty(),
+        "expected a terminal-loss notice after ring overflow while detached"
+    );
+    let replayed = app.text(&id);
+    let p1 = replayed.find("ORDER-1").expect("missing ORDER-1");
+    let p2 = replayed.find("ORDER-2").expect("missing ORDER-2");
+    let p3 = replayed.find("ORDER-3").expect("missing ORDER-3");
+    assert!(p1 < p2 && p2 < p3, "replay out of order: {replayed:?}");
+    assert!(
+        !replayed.contains("LIVE-AFTER-REPLAY"),
+        "live output arrived before trigger"
+    );
+
+    // Trigger live output and confirm it arrives strictly after replay.
+    std::fs::write(&go_live, b"").unwrap();
+    assert!(wait_for(Duration::from_secs(10), || {
+        app.text(&id).contains("LIVE-AFTER-REPLAY")
+    }));
+    let full = app.text(&id);
+    assert!(
+        full.find("ORDER-3").unwrap() < full.find("LIVE-AFTER-REPLAY").unwrap(),
+        "live output must follow replay"
+    );
+
+    kill_session(&app.state, &id, KillOrigin::Unspecified).unwrap();
+}

@@ -50,20 +50,38 @@ itself dying. Only moving the masters out of the app can.
 
 ## Protocol
 
-A unix-domain `SOCK_STREAM` socket, one frame at a time in each direction (currently
-`PROTOCOL = 5` in `src-tauri/src/terminal/host/proto.rs`):
+A primary unix-domain `SOCK_STREAM` control socket plus one dedicated unix
+`socketpair` data socket per attached session (currently `PROTOCOL = 8` in
+`src-tauri/src/terminal/host/proto.rs`):
 
 * **Protocol versions:** `3` added `Transcript` ([Saved transcripts](#saved-transcripts));
   `4` added child-orchestration lineage (`Telemetry`, `SetAgentMeta`,
-  `OrchestrationSnapshot`, `TranscriptTail::total_bytes`); **`5`** added the
+  `OrchestrationSnapshot`, `TranscriptTail::total_bytes`); `5` added the
   `screen` notice channel (agent permission dialogs read off rendered terminal
   output via `note_prompt_notice`, alongside hooked `permission_prompt` reports)
   and the prompt fields on `Telemetry`. `ListeningPorts` also scopes agent CLI
   exclusions at `SHELL_PROCESS_NAMES` (`src-tauri/src/terminal/port_probe.rs`)
-  so dev servers started through an agent's shell remain visible. A protocol-4
-  host left running across an update (`compat_v4.rs`) cannot report `screen`
-  prompts, so it is treated as another protocol's host (list/read/stop-only,
-  retired when idle).
+  so dev servers started through an agent's shell remain visible. **`8`** moves
+  per-session output (`output`, `end`, `loss`, and the attach replay boundary
+  `replay_end`) off the shared control socket onto dedicated per-session Unix
+  `socketpair` data sockets passed from `waylode-ptyd` via `SCM_RIGHTS`
+  ancillary data alongside the `spawn`, `attach`, and `attach_tracked` replies.
+  A protocol 4–7 host left running across an update (`legacy.rs` / `compat_v4.rs`)
+  is treated as a legacy protocol host (list/read/stop-only, retired when idle).
+* **Control channel vs. per-session data sockets:** All `Request` frames and
+  `HostFrame::Reply`, `Notice`, `ScanDrops`, and `Exit` stay on the primary
+  control socket. When `waylode-ptyd` handles `spawn`, `attach`, or
+  `attach_tracked`, it creates a dedicated Unix `socketpair`, configures an
+  independent per-session writer queue and `WRITE_DEADLINE` (5 s), and sends
+  the client-side file descriptor via `SCM_RIGHTS` ancillary data with the
+  control reply. In the app (`client.rs`), each session data socket is serviced
+  by its own reader thread holding a direct `Arc<Proxy>` reference so output
+  delivery never acquires the global `proxies` map lock. Heavy output bursts on
+  visible tabs therefore cannot delay `write` replies on the control socket, and
+  a wedged tab that stops reading for `WRITE_DEADLINE` detaches *only* that
+  session instead of disconnecting the entire app. Open data-socket FDs in the
+  host are bounded against `RLIMIT_NOFILE` so attachment fails cleanly before
+  FD exhaustion.
 * A frame is a 4-byte big-endian header length, that many bytes of JSON (the
   typed header, at most 512 KiB — a spawn request carries argv and environment,
   each bounded at 128 KiB by `validate_pty_options`), a 4-byte big-endian
@@ -90,11 +108,13 @@ A unix-domain `SOCK_STREAM` socket, one frame at a time in each direction (curre
   queue is refused at once, and a call dropped before its turn is skipped
   rather than sent. The host queues what arrives on its own lanes for the
   session, so a close waiting out its hangup grace never holds up typing.
-* Host → app events: `output` (raw bytes for a session's current view),
-  `end` (the session's last byte has been sent), `loss` (output a live view
-  will never see), `notice` (an alert the reader's scanner raised, its
-  `event` and `channel` read back against their closed vocabularies),
-  `scan_drops`, and `exit` (the authoritative exit payload).
+* Host → app events: on each session's dedicated data socket: `output` (raw
+  bytes for a session's current view), `end` (the session's last byte has been
+  sent), `loss` (output a live view will never see), and `replay_end` (marks
+  completion of the initial attach replay before live output resumes); on the
+  control socket: `notice` (an alert the reader's scanner raised, its `event`
+  and `channel` read back against their closed vocabularies), `scan_drops`, and
+  `exit` (the authoritative exit payload).
 * `hello` and `retire`, and the reply to each, are the only frames whose
   layout is frozen across versions: `{"id":…,"op":"hello","protocol":N,"build":"…"}`
   answered with `{"protocol":N,"build":"…","pid":…,"sessions":…}`, and
@@ -103,9 +123,11 @@ A unix-domain `SOCK_STREAM` socket, one frame at a time in each direction (curre
 * The app's calls are bounded: a deadline per call (10 s; 30 s for a spawn,
   15 s for a close, 30 s to stop everything), failed by a sweeper when it
   passes, and every call in flight fails at once when the connection drops.
-  The host's writes to the app are bounded too: a write blocked for 5 s
-  (`WRITE_DEADLINE`) means a stopped or wedged app, and its connection is
-  closed — which detaches every view, as the app's death would.
+  The host's writes to the app are bounded too: a control-socket write blocked
+  for 5 s (`WRITE_DEADLINE`) means a stopped or wedged app, and its control
+  connection is closed — which detaches every view, as the app's death would.
+  A per-session data-socket write blocked for 5 s (`WRITE_DEADLINE`) closes and
+  detaches *only* that session, leaving sibling tabs unaffected.
 * One app at a time. A second `hello` while one is connected is refused with
   a reason; the next is welcome once the first's connection ends.
 

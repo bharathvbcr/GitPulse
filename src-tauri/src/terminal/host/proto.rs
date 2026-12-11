@@ -16,6 +16,12 @@ use super::super::{
 };
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::os::fd::{FromRawFd, OwnedFd};
+#[cfg(unix)]
+use std::os::unix::io::{AsRawFd, RawFd};
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
 
 /// What this build speaks. Bumped whenever a frame changes shape or meaning.
 /// 3 added `Request::Transcript`; 4 added child-orchestration lineage,
@@ -25,7 +31,11 @@ use std::io::{self, Read, Write};
 /// so its sessions cannot say "waiting on you": it is another protocol's host.
 /// 6 added `SpawnRequest.isolation` (`Option<IsolationSpawnSpec>`) for runtime
 /// isolation postures (`Native` / `Contained` / `Container`).
-pub const PROTOCOL: u32 = 6;
+/// 8 moves per-session output, end, and loss traffic onto dedicated Unix
+/// `socketpair` data channels passed via `SCM_RIGHTS` ancillary data alongside
+/// `Spawn`, `Attach`, and `AttachTracked` replies, isolating kernel buffers,
+/// write deadlines, and client delivery threads per session.
+pub const PROTOCOL: u32 = 8;
 
 /// Longest JSON header accepted. A spawn request (argv and environment are
 /// bounded at 128 KiB each by `validate_pty_options`) is the largest a caller
@@ -185,6 +195,11 @@ pub enum HostFrame {
     },
     /// `session` will send nothing more; its exit follows.
     End {
+        session: String,
+    },
+    /// Marks the end of the initial attach replay on `session`'s dedicated data
+    /// socket before live output resumes.
+    ReplayEnd {
         session: String,
     },
     Loss {
@@ -356,13 +371,8 @@ pub type Spawned = TerminalSpawned;
 /// What `context` answers.
 pub type Context = TerminalContext;
 
-/// Writes one frame in a single `write_all`, so frames written by different
-/// threads under one lock never interleave.
-pub fn write_frame(
-    out: &mut impl Write,
-    header: &impl Serialize,
-    payload: &[u8],
-) -> io::Result<()> {
+/// Serializes one frame into a contiguous buffer.
+fn encode_frame(header: &impl Serialize, payload: &[u8]) -> io::Result<Vec<u8>> {
     let header = serde_json::to_vec(header).map_err(io::Error::other)?;
     if header.len() > MAX_HEADER_BYTES || payload.len() > MAX_PAYLOAD_BYTES {
         return Err(io::Error::new(
@@ -379,8 +389,255 @@ pub fn write_frame(
     frame.extend_from_slice(&header);
     frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
     frame.extend_from_slice(payload);
+    Ok(frame)
+}
+
+/// Writes one frame in a single `write_all`, so frames written by different
+/// threads under one lock never interleave.
+pub fn write_frame(
+    out: &mut impl Write,
+    header: &impl Serialize,
+    payload: &[u8],
+) -> io::Result<()> {
+    let frame = encode_frame(header, payload)?;
     out.write_all(&frame)?;
     out.flush()
+}
+
+/// Writes one frame to a Unix control socket, optionally attaching one file
+/// descriptor via `SCM_RIGHTS` ancillary data on the first `sendmsg` call so it
+/// aligns cleanly with the frame's leading byte.
+#[cfg(unix)]
+pub fn write_frame_with_fd(
+    mut stream: &UnixStream,
+    header: &impl Serialize,
+    payload: &[u8],
+    fd: Option<RawFd>,
+) -> io::Result<()> {
+    let frame = encode_frame(header, payload)?;
+    let Some(raw_fd) = fd else {
+        stream.write_all(&frame)?;
+        return stream.flush();
+    };
+    let sent = sendmsg_with_fd(stream.as_raw_fd(), &frame, raw_fd)?;
+    if sent < frame.len() {
+        stream.write_all(&frame[sent..])?;
+    }
+    stream.flush()
+}
+
+/// One decoded frame from the Unix control socket: `(header_bytes, payload_bytes, optional_scm_rights_fd)`.
+#[cfg(unix)]
+pub type FrameWithFd = (Vec<u8>, Vec<u8>, Option<OwnedFd>);
+
+/// Reads one frame from a Unix control socket using `recvmsg` on exact frame
+/// segment boundaries (`header_len`, `header`, `payload_len`, `payload`) so
+/// `SCM_RIGHTS` ancillary data is never lost by userspace buffering and never
+/// crosses into an adjacent frame.
+#[cfg(unix)]
+pub fn read_frame_with_fd(stream: &UnixStream) -> io::Result<Option<FrameWithFd>> {
+    let mut received_fd: Option<OwnedFd> = None;
+    let mut length = [0u8; 4];
+    if !recv_exact_or_eof_with_fd(stream.as_raw_fd(), &mut length, &mut received_fd)? {
+        return Ok(None);
+    }
+    let header_len = u32::from_be_bytes(length) as usize;
+    if header_len == 0 || header_len > MAX_HEADER_BYTES {
+        return Err(oversized("header", header_len));
+    }
+    let mut header = vec![0u8; header_len];
+    recv_exact_with_fd(stream.as_raw_fd(), &mut header, &mut received_fd)?;
+    recv_exact_with_fd(stream.as_raw_fd(), &mut length, &mut received_fd)?;
+    let payload_len = u32::from_be_bytes(length) as usize;
+    if payload_len > MAX_PAYLOAD_BYTES {
+        return Err(oversized("payload", payload_len));
+    }
+    let mut payload = vec![0u8; payload_len];
+    if payload_len > 0 {
+        recv_exact_with_fd(stream.as_raw_fd(), &mut payload, &mut received_fd)?;
+    }
+    Ok(Some((header, payload, received_fd)))
+}
+
+#[cfg(unix)]
+#[repr(C)]
+union CmsgBuf {
+    _align: libc::cmsghdr,
+    bytes: [u8; 64],
+}
+
+#[cfg(unix)]
+fn sendmsg_with_fd(sock_fd: RawFd, data: &[u8], attached_fd: RawFd) -> io::Result<usize> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const SEND_FLAGS: libc::c_int = libc::MSG_NOSIGNAL;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    const SEND_FLAGS: libc::c_int = 0;
+
+    let mut iov = libc::iovec {
+        iov_base: data.as_ptr().cast_mut().cast(),
+        iov_len: data.len(),
+    };
+    let mut cmsg_buf = CmsgBuf { bytes: [0u8; 64] };
+    // SAFETY: `CMSG_SPACE` and `CMSG_LEN` are pure size calculations.
+    let cmsg_space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as _) as usize };
+    debug_assert!(cmsg_space <= std::mem::size_of::<CmsgBuf>());
+
+    // SAFETY: `msghdr` is initialized with valid pointers to `iov` and `cmsg_buf`
+    // which both outlive the `sendmsg` call; `cmsg` fits inside `cmsg_buf`.
+    unsafe {
+        let mut msg: libc::msghdr = std::mem::zeroed();
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1 as _;
+        msg.msg_control = cmsg_buf.bytes.as_mut_ptr().cast();
+        msg.msg_controllen = cmsg_space as _;
+
+        let cmsg = libc::CMSG_FIRSTHDR(&msg);
+        if cmsg.is_null() {
+            return Err(io::Error::other(
+                "control message buffer too small for SCM_RIGHTS",
+            ));
+        }
+        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as _) as _;
+        std::ptr::copy_nonoverlapping(
+            std::ptr::addr_of!(attached_fd).cast::<u8>(),
+            libc::CMSG_DATA(cmsg),
+            std::mem::size_of::<RawFd>(),
+        );
+
+        loop {
+            let n = libc::sendmsg(sock_fd, &msg, SEND_FLAGS);
+            if n > 0 {
+                return Ok(n as usize);
+            }
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "sendmsg wrote zero bytes on terminal host control socket",
+                ));
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn recv_exact_or_eof_with_fd(
+    sock_fd: RawFd,
+    buf: &mut [u8],
+    out_fd: &mut Option<OwnedFd>,
+) -> io::Result<bool> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        let n = recv_once_with_fd(sock_fd, &mut buf[filled..], out_fd)?;
+        if n == 0 {
+            return if filled == 0 {
+                Ok(false)
+            } else {
+                Err(io::ErrorKind::UnexpectedEof.into())
+            };
+        }
+        filled += n;
+    }
+    Ok(true)
+}
+
+#[cfg(unix)]
+fn recv_exact_with_fd(
+    sock_fd: RawFd,
+    buf: &mut [u8],
+    out_fd: &mut Option<OwnedFd>,
+) -> io::Result<()> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        let n = recv_once_with_fd(sock_fd, &mut buf[filled..], out_fd)?;
+        if n == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        filled += n;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn recv_once_with_fd(
+    sock_fd: RawFd,
+    buf: &mut [u8],
+    out_fd: &mut Option<OwnedFd>,
+) -> io::Result<usize> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const RECV_FLAGS: libc::c_int = libc::MSG_CMSG_CLOEXEC;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    const RECV_FLAGS: libc::c_int = 0;
+
+    let mut iov = libc::iovec {
+        iov_base: buf.as_mut_ptr().cast(),
+        iov_len: buf.len(),
+    };
+    let mut cmsg_buf = CmsgBuf { bytes: [0u8; 64] };
+
+    // SAFETY: `msghdr` references valid stack buffers (`iov` and `cmsg_buf`)
+    // for the duration of `recvmsg`; received descriptors are immediately
+    // wrapped in `OwnedFd` so none can leak.
+    unsafe {
+        let mut msg: libc::msghdr = std::mem::zeroed();
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1 as _;
+        msg.msg_control = cmsg_buf.bytes.as_mut_ptr().cast();
+        msg.msg_controllen = std::mem::size_of::<CmsgBuf>() as _;
+
+        let n = loop {
+            let n = libc::recvmsg(sock_fd, &mut msg, RECV_FLAGS);
+            if n >= 0 {
+                break n as usize;
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        };
+
+        let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+        while !cmsg.is_null() {
+            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                let header_len = libc::CMSG_LEN(0) as usize;
+                let data_len = ((*cmsg).cmsg_len as usize).saturating_sub(header_len);
+                let count = data_len / std::mem::size_of::<RawFd>();
+                let data_ptr = libc::CMSG_DATA(cmsg);
+                for i in 0..count {
+                    let fd = std::ptr::read_unaligned(
+                        data_ptr
+                            .add(i * std::mem::size_of::<RawFd>())
+                            .cast::<RawFd>(),
+                    );
+                    if fd >= 0 {
+                        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                        {
+                            let _ = libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                        }
+                        let owned = OwnedFd::from_raw_fd(fd);
+                        if out_fd.is_none() {
+                            *out_fd = Some(owned);
+                        }
+                        // Any unexpected extra FD is dropped and closed immediately.
+                    }
+                }
+            }
+            cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+        }
+
+        if (msg.msg_flags & libc::MSG_CTRUNC) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "control message truncated on terminal host control socket",
+            ));
+        }
+        Ok(n)
+    }
 }
 
 /// Reads one frame: its JSON header and its payload. `Ok(None)` is a clean
@@ -520,7 +777,7 @@ mod tests {
     /// named for the protocol.
     #[test]
     fn the_transcript_request_has_a_pinned_shape_and_lives_on_protocol_three() {
-        assert_eq!(PROTOCOL, 6);
+        assert_eq!(PROTOCOL, 8);
         assert_ne!(
             crate::terminal::host::socket_name(PROTOCOL),
             crate::terminal::host::socket_name(3)
@@ -798,5 +1055,95 @@ mod tests {
         .unwrap();
         let back_iso: Envelope = serde_json::from_str(&wire_iso).unwrap();
         assert_eq!(back_iso.request, Request::Spawn { request: req_iso });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn control_frames_align_scm_rights_fds_across_adjacent_frames() {
+        let (tx, rx) = UnixStream::pair().unwrap();
+        let (data_server, data_client) = UnixStream::pair().unwrap();
+        let client_fd: OwnedFd = data_client.into();
+
+        // Frame 1: plain frame without FD.
+        write_frame_with_fd(
+            &tx,
+            &HostFrame::Reply {
+                id: 1,
+                ok: Some(serde_json::json!("plain")),
+                error: None,
+            },
+            b"",
+            None,
+        )
+        .unwrap();
+        // Frame 2: reply carrying an SCM_RIGHTS data socket FD.
+        write_frame_with_fd(
+            &tx,
+            &HostFrame::Reply {
+                id: 2,
+                ok: Some(serde_json::json!("with-fd")),
+                error: None,
+            },
+            b"",
+            Some(client_fd.as_raw_fd()),
+        )
+        .unwrap();
+        drop(client_fd);
+        // Frame 3: another plain frame immediately after.
+        write_frame_with_fd(
+            &tx,
+            &HostFrame::Reply {
+                id: 3,
+                ok: Some(serde_json::json!("after")),
+                error: None,
+            },
+            b"",
+            None,
+        )
+        .unwrap();
+        drop(tx);
+
+        let (h1, _, fd1) = read_frame_with_fd(&rx).unwrap().unwrap();
+        assert!(fd1.is_none(), "frame 1 must not carry an FD");
+        assert!(matches!(
+            decode::<HostFrame>(&h1).unwrap(),
+            HostFrame::Reply { id: 1, .. }
+        ));
+
+        let (h2, _, fd2) = read_frame_with_fd(&rx).unwrap().unwrap();
+        let passed_fd = fd2.expect("frame 2 must carry the data socket FD");
+        assert!(matches!(
+            decode::<HostFrame>(&h2).unwrap(),
+            HostFrame::Reply { id: 2, .. }
+        ));
+
+        // Verify the passed FD is actually connected to `data_server`.
+        let mut data_server = data_server;
+        write_frame(
+            &mut data_server,
+            &HostFrame::Output {
+                session: "term-1".into(),
+            },
+            b"hello-data-socket",
+        )
+        .unwrap();
+        let mut passed_stream = UnixStream::from(passed_fd);
+        let (dh, dp) = read_frame(&mut passed_stream).unwrap().unwrap();
+        assert_eq!(
+            decode::<HostFrame>(&dh).unwrap(),
+            HostFrame::Output {
+                session: "term-1".into()
+            }
+        );
+        assert_eq!(dp, b"hello-data-socket");
+
+        let (h3, _, fd3) = read_frame_with_fd(&rx).unwrap().unwrap();
+        assert!(fd3.is_none(), "frame 3 must not carry an FD");
+        assert!(matches!(
+            decode::<HostFrame>(&h3).unwrap(),
+            HostFrame::Reply { id: 3, .. }
+        ));
+
+        assert!(read_frame_with_fd(&rx).unwrap().is_none(), "clean EOF");
     }
 }
