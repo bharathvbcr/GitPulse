@@ -2406,6 +2406,124 @@ tool_args! {
 }
 
 tool_args! {
+    struct PrSyncRefsArgs {
+        repo_path: String = repo_spec(),
+        remote: Option<String> = Spec::bytes("Optional Git remote name (default: origin)", 1, 128),
+        pr_numbers: Option<Vec<String>> = Spec::bytes_array(
+            "Optional PR numbers to fetch (e.g. [\"42\", \"43\"]); omit to sync all PR head refs",
+            512,
+            32,
+        ),
+        offline: Option<bool> = Spec::flag(
+            "Inspect locally fetched PR refs without contacting the remote (default false)",
+        ),
+    }
+}
+
+tool_args! {
+    struct PrListArgs {
+        repo_path: String = repo_spec(),
+        base_ref: Option<String> = Spec::bytes(
+            "Optional base ref to compute merge-bases against (defaults to origin/HEAD or main)",
+            1,
+            256,
+        ),
+        locked_branches: Option<Vec<String>> = Spec::bytes_array(
+            "Optional additional locked-in branch names that must never be deleted",
+            128,
+            256,
+        ),
+    }
+}
+
+tool_args! {
+    struct PrClusterArgs {
+        repo_path: String = repo_spec(),
+        base_ref: Option<String> = Spec::bytes(
+            "Optional base ref to diff PRs against for canonical git patch-id clustering",
+            1,
+            256,
+        ),
+        locked_branches: Option<Vec<String>> = Spec::bytes_array(
+            "Optional additional locked-in branch names",
+            128,
+            256,
+        ),
+    }
+}
+
+tool_args! {
+    struct PrPlanDryRunArgs {
+        repo_path: String = repo_spec(),
+        base_ref: Option<String> = Spec::bytes(
+            "Optional base ref to simulate merges against (defaults to origin/HEAD or main)",
+            1,
+            256,
+        ),
+        merge_method: Option<String> = Spec::one_of(
+            "Merge strategy (default: squash)",
+            &["squash", "merge", "rebase"],
+        ),
+        delete_branch: Option<bool> = Spec::flag(
+            "Request branch deletion for non-locked merged PRs (default false)",
+        ),
+        locked_branches: Option<Vec<String>> = Spec::bytes_array(
+            "Optional additional locked-in branch names that must never be deleted",
+            128,
+            256,
+        ),
+    }
+}
+
+tool_args! {
+    struct PrExecutePlanArgs {
+        repo_path: String = repo_spec(),
+        plan_hash: String = Spec::bytes(
+            "Verified SHA-256 plan_hash returned by waylode_pr_plan_dry_run",
+            1,
+            128,
+        ),
+        approval_receipt: String = Spec::bytes(
+            "Explicit owner approval receipt or Manvi decision receipt authorizing remote mutations",
+            1,
+            512,
+        ),
+        approved_by: Option<String> = Spec::bytes(
+            "Optional identifier of the approver",
+            1,
+            256,
+        ),
+        base_ref: Option<String> = Spec::bytes(
+            "Optional base ref matching the dry-run plan",
+            1,
+            256,
+        ),
+        merge_method: Option<String> = Spec::one_of(
+            "Merge strategy matching the dry-run plan (default: squash)",
+            &["squash", "merge", "rebase"],
+        ),
+        delete_branch: Option<bool> = Spec::flag(
+            "Request branch deletion for non-locked merged PRs (default false)",
+        ),
+        locked_branches: Option<Vec<String>> = Spec::bytes_array(
+            "Optional additional locked-in branch names that must never be deleted",
+            128,
+            256,
+        ),
+        expected_head_shas: Option<Vec<String>> = Spec::bytes_array(
+            "Optional pinned head SHA assertions formatted as '<pr_number>=<sha>'",
+            512,
+            128,
+        ),
+        rate_limit_delay_ms: Option<u64> = Spec::int(
+            "Delay in milliseconds between remote mutations to respect forge rate limits (default 500)",
+            0,
+            60_000,
+        ),
+    }
+}
+
+tool_args! {
     struct CodeintelImpactArgs {
         repo_path: String = repo_spec(),
         target: String = path_spec("Symbol or file path"),
@@ -4985,6 +5103,110 @@ fn build_tools() -> Vec<Value> {
             false,
         ),
         tool(
+            "waylode_pr_sync_refs",
+            "Sync pull request head refs locally",
+            "Fetch refs/pull/<n>/head into refs/waylode/pr/<n>/head for offline local inspection and clustering (or enumerate existing local PR refs when offline: true).",
+            PrSyncRefsArgs::properties(),
+            &PrSyncRefsArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "repo_path": { "type": "string" },
+                    "remote": { "type": "string" },
+                    "offline": { "type": "boolean" },
+                    "forge": { "type": ["object", "null"] },
+                    "synced_prs": { "type": "array", "items": { "type": "integer", "minimum": 1 } },
+                    "total_local_refs": { "type": "integer", "minimum": 0 },
+                    "warnings": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["ok", "repo_path", "remote", "offline", "synced_prs", "total_local_refs", "warnings"]
+            }),
+        ),
+        tool(
+            "waylode_pr_list",
+            "List locally fetched pull request refs",
+            "Read-only local listing of fetched PR head refs with commit metadata, merge-base, stack parent detection, and locked-in branch status.",
+            PrListArgs::properties(),
+            &PrListArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "repo_path": { "type": "string" },
+                    "base_ref": { "type": "string" },
+                    "total": { "type": "integer", "minimum": 0 },
+                    "prs": { "type": "array" }
+                },
+                "required": ["ok", "repo_path", "base_ref", "total", "prs"]
+            }),
+        ),
+        tool(
+            "waylode_pr_cluster",
+            "Cluster pull requests by canonical git patch-id",
+            "Read-only local deduplication that groups fetched PR refs deterministically using canonical `git patch-id --stable` with zero forge API calls.",
+            PrClusterArgs::properties(),
+            &PrClusterArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "repo_path": { "type": "string" },
+                    "base_ref": { "type": "string" },
+                    "total_prs": { "type": "integer", "minimum": 0 },
+                    "unique_clusters": { "type": "integer", "minimum": 0 },
+                    "duplicate_count": { "type": "integer", "minimum": 0 },
+                    "clusters": { "type": "array" }
+                },
+                "required": ["ok", "repo_path", "base_ref", "total_prs", "unique_clusters", "duplicate_count", "clusters"]
+            }),
+        ),
+        tool(
+            "waylode_pr_plan_dry_run",
+            "Build hash-pinned local PR dry-run plan",
+            "Read-only local dry-run planner that orders stacked PRs topologically, simulates merge conflicts via `git merge-tree --write-tree`, schedules duplicate closures, preserves locked-in branches, and emits a deterministic SHA-256 plan_hash.",
+            PrPlanDryRunArgs::properties(),
+            &PrPlanDryRunArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "repo_path": { "type": "string" },
+                    "base_ref": { "type": "string" },
+                    "base_sha": { "type": "string" },
+                    "merge_method": { "type": "string" },
+                    "plan_hash": { "type": "string" },
+                    "total_prs": { "type": "integer", "minimum": 0 },
+                    "ready_to_merge": { "type": "integer", "minimum": 0 },
+                    "duplicate_closures": { "type": "integer", "minimum": 0 },
+                    "skipped": { "type": "integer", "minimum": 0 },
+                    "actions": { "type": "array" }
+                },
+                "required": ["ok", "repo_path", "base_ref", "base_sha", "merge_method", "plan_hash", "total_prs", "ready_to_merge", "duplicate_closures", "skipped", "actions"]
+            }),
+        ),
+        open_world(destructive_tool(
+            "waylode_pr_execute_plan",
+            "Execute an approval-gated PR merge and closure plan",
+            "Destructive remote PR execution that fails closed unless both an explicit approval_receipt and a plan_hash matching current pinned head SHAs are provided. Never uses --admin or force-pushes, preserves locked-in branches, and spaces remote calls for forge rate limits.",
+            PrExecutePlanArgs::properties(),
+            &PrExecutePlanArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "repo_path": { "type": "string" },
+                    "plan_hash": { "type": "string" },
+                    "approval_receipt": { "type": "string" },
+                    "executed_count": { "type": "integer", "minimum": 0 },
+                    "skipped_count": { "type": "integer", "minimum": 0 },
+                    "actions": { "type": "array" },
+                    "refusal": { "type": ["object", "null"] }
+                },
+                "required": ["ok", "repo_path", "plan_hash", "approval_receipt", "executed_count", "skipped_count", "actions"]
+            }),
+        )),
+        tool(
             "waylode_codeintel_search",
             "Symbol search",
             "Search symbols across indexed code files via in-process devmap",
@@ -7259,6 +7481,11 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         "waylode_stack_restack" => handle_stack_restack(parse(name, arguments)?),
         "waylode_checkpoint_restore" => handle_checkpoint_restore(parse(name, arguments)?),
         "waylode_worktree_commit" => handle_worktree_commit(parse(name, arguments)?),
+        "waylode_pr_sync_refs" => handle_pr_sync_refs(parse(name, arguments)?),
+        "waylode_pr_list" => handle_pr_list(parse(name, arguments)?),
+        "waylode_pr_cluster" => handle_pr_cluster(parse(name, arguments)?),
+        "waylode_pr_plan_dry_run" => handle_pr_plan_dry_run(parse(name, arguments)?),
+        "waylode_pr_execute_plan" => handle_pr_execute_plan(parse(name, arguments)?),
         name if name.starts_with("devmap_") => {
             devmap_parity::handle(name, arguments).map_err(CommandError::into_message)
         }
@@ -8584,6 +8811,112 @@ fn handle_checkpoint_restore(a: CheckpointRestoreArgs) -> Result<Value, String> 
     }))
 }
 
+fn handle_pr_sync_refs(a: PrSyncRefsArgs) -> Result<Value, String> {
+    let mut pr_numbers = Vec::new();
+    if let Some(raw_nums) = a.pr_numbers {
+        for raw in raw_nums {
+            let trimmed = raw.trim().trim_start_matches('#');
+            let parsed = trimmed
+                .parse::<u64>()
+                .map_err(|_| format!("invalid PR number '{raw}'"))?;
+            pr_numbers.push(parsed);
+        }
+    }
+    let res =
+        crate::github::orchestrate::sync_pr_refs(&crate::github::orchestrate::PrSyncRequest {
+            repo_path: a.repo_path,
+            remote: a.remote,
+            pr_numbers,
+            offline: a.offline.unwrap_or(false),
+        })
+        .map_err(CommandError::into_message)?;
+    Ok(json!(res))
+}
+
+fn handle_pr_list(a: PrListArgs) -> Result<Value, String> {
+    let res = crate::github::orchestrate::list_prs(&crate::github::orchestrate::PrListRequest {
+        repo_path: a.repo_path,
+        base_ref: a.base_ref,
+        locked_branches: a.locked_branches.unwrap_or_default(),
+    })
+    .map_err(CommandError::into_message)?;
+    Ok(json!(res))
+}
+
+fn handle_pr_cluster(a: PrClusterArgs) -> Result<Value, String> {
+    let res =
+        crate::github::orchestrate::cluster_prs(&crate::github::orchestrate::PrClusterRequest {
+            repo_path: a.repo_path,
+            base_ref: a.base_ref,
+            locked_branches: a.locked_branches.unwrap_or_default(),
+        })
+        .map_err(CommandError::into_message)?;
+    Ok(json!(res))
+}
+
+fn handle_pr_plan_dry_run(a: PrPlanDryRunArgs) -> Result<Value, String> {
+    let merge_method = match a.merge_method.as_deref() {
+        Some(raw) => crate::github::orchestrate::PrMergeMethod::parse_str(raw)?,
+        None => crate::github::orchestrate::PrMergeMethod::Squash,
+    };
+    let res =
+        crate::github::orchestrate::plan_dry_run(&crate::github::orchestrate::PrPlanRequest {
+            repo_path: a.repo_path,
+            base_ref: a.base_ref,
+            merge_method,
+            delete_branch: a.delete_branch.unwrap_or(false),
+            locked_branches: a.locked_branches.unwrap_or_default(),
+        })
+        .map_err(CommandError::into_message)?;
+    Ok(json!(res))
+}
+
+fn handle_pr_execute_plan(a: PrExecutePlanArgs) -> Result<Value, String> {
+    crate::repository_trust::require(std::path::Path::new(&a.repo_path))
+        .map_err(CommandError::into_message)?;
+    let merge_method = match a.merge_method.as_deref() {
+        Some(raw) => crate::github::orchestrate::PrMergeMethod::parse_str(raw)?,
+        None => crate::github::orchestrate::PrMergeMethod::Squash,
+    };
+    let mut expected_head_shas = std::collections::BTreeMap::new();
+    if let Some(entries) = a.expected_head_shas {
+        for entry in entries {
+            let Some((num_raw, sha_raw)) = entry.split_once('=').or_else(|| entry.split_once(':'))
+            else {
+                return Err(format!(
+                    "invalid expected_head_shas entry '{entry}'; expected '<pr_number>=<sha>'"
+                ));
+            };
+            let pr_num = num_raw
+                .trim()
+                .trim_start_matches('#')
+                .parse::<u64>()
+                .map_err(|_| format!("invalid PR number in '{entry}'"))?;
+            let sha = sha_raw.trim();
+            if sha.is_empty() {
+                return Err(format!("empty head SHA in '{entry}'"));
+            }
+            expected_head_shas.insert(pr_num, sha.to_string());
+        }
+    }
+    let res =
+        crate::github::orchestrate::execute_plan(&crate::github::orchestrate::PrExecuteRequest {
+            repo_path: a.repo_path,
+            plan_hash: a.plan_hash,
+            approval_receipt: a.approval_receipt,
+            approved_by: a.approved_by,
+            base_ref: a.base_ref,
+            merge_method,
+            delete_branch: a.delete_branch.unwrap_or(false),
+            locked_branches: a.locked_branches.unwrap_or_default(),
+            expected_head_shas,
+            rate_limit_delay_ms: a.rate_limit_delay_ms,
+            admin: false,
+        })
+        .map_err(CommandError::into_message)?;
+    Ok(json!(res))
+}
+
 fn handle_worktree_commit(a: WorktreeCommitArgs) -> Result<Value, String> {
     crate::repository_trust::require(std::path::Path::new(&a.repo_path))
         .map_err(CommandError::into_message)?;
@@ -9637,6 +9970,7 @@ mod tests {
                             | "waylode_worktree_merge"
                             | "waylode_worktree_merge_batch"
                             | "waylode_worktree_commit"
+                            | "waylode_pr_execute_plan"
                             | "waylode_worktree_claim"
                             | "waylode_worktree_release"
                             | "waylode_worktree_send_message"
@@ -9683,6 +10017,7 @@ mod tests {
                             | "waylode_worktree_merge_batch"
                             | "waylode_checkpoint_restore"
                             | "waylode_session_teardown"
+                            | "waylode_pr_execute_plan"
                     ),
                     "{name} has the wrong destructiveHint"
                 );
@@ -10696,6 +11031,22 @@ mod tests {
             "waylode_awake_session",
             "no waiting audio devices, throttled browsers, or warnings in headless fixture",
         ),
+        (
+            "waylode_pr_list",
+            "no fetched refs/waylode/pr/* refs on fixture repository; PR list bounds are held by github::orchestrate tests",
+        ),
+        (
+            "waylode_pr_cluster",
+            "no fetched refs/waylode/pr/* refs on fixture repository; clustering bounds are held by github::orchestrate tests",
+        ),
+        (
+            "waylode_pr_plan_dry_run",
+            "no fetched refs/waylode/pr/* refs on fixture repository; dry-run plan bounds are held by github::orchestrate tests",
+        ),
+        (
+            "waylode_pr_execute_plan",
+            "no fetched refs/waylode/pr/* refs or remote forge on fixture repository; execution fail-closed bounds are held by github::orchestrate tests",
+        ),
     ];
 
     fn is_object_only_exempt(name: &str) -> bool {
@@ -11699,6 +12050,15 @@ mod tests {
                 "repo_path": wt_repo,
                 "dry_run": false,
                 "reap_processes": false
+            }),
+            &mut validated,
+        );
+        call_writer(
+            "waylode_pr_execute_plan",
+            json!({
+                "repo_path": wt_repo,
+                "plan_hash": "0000",
+                "approval_receipt": "schema-probe-receipt"
             }),
             &mut validated,
         );
@@ -14426,6 +14786,10 @@ mod tests {
                 "waylode_worktree_commit",
                 json!({ "repo_path": repo, "message": "probe" }),
             ),
+            (
+                "waylode_pr_execute_plan",
+                json!({ "repo_path": repo, "plan_hash": "deadbeef", "approval_receipt": "approved:probe" }),
+            ),
         ];
         // Every tool that is not read-only must be probed here on the inert
         // fixture (or by `task_writes_are_refused_for_an_untrusted_repository`
@@ -15672,6 +16036,11 @@ mod tests {
             ("waylode_stack_restack", StackRestackArgs),
             ("waylode_checkpoint_restore", CheckpointRestoreArgs),
             ("waylode_worktree_commit", WorktreeCommitArgs),
+            ("waylode_pr_sync_refs", PrSyncRefsArgs),
+            ("waylode_pr_list", PrListArgs),
+            ("waylode_pr_cluster", PrClusterArgs),
+            ("waylode_pr_plan_dry_run", PrPlanDryRunArgs),
+            ("waylode_pr_execute_plan", PrExecutePlanArgs),
             ("waylode_codeintel_search", SearchArgs),
             ("waylode_codeintel_impact", CodeintelImpactArgs),
             ("waylode_codeintel_dependencies", CodeintelDependenciesArgs),
@@ -15826,6 +16195,11 @@ mod tests {
                 ("waylode_stack_restack", StackRestackArgs),
                 ("waylode_checkpoint_restore", CheckpointRestoreArgs),
                 ("waylode_worktree_commit", WorktreeCommitArgs),
+                ("waylode_pr_sync_refs", PrSyncRefsArgs),
+                ("waylode_pr_list", PrListArgs),
+                ("waylode_pr_cluster", PrClusterArgs),
+                ("waylode_pr_plan_dry_run", PrPlanDryRunArgs),
+                ("waylode_pr_execute_plan", PrExecutePlanArgs),
                 ("waylode_codeintel_search", SearchArgs),
                 ("waylode_codeintel_impact", CodeintelImpactArgs),
                 ("waylode_codeintel_dependencies", CodeintelDependenciesArgs),

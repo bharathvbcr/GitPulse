@@ -8,6 +8,7 @@ pub mod actions;
 pub mod avatars;
 pub mod ci_watch_playbook;
 pub mod forge;
+pub mod orchestrate;
 pub mod outcome;
 pub mod pr_worktree;
 /// Used by the crash report's commands, which only the app registers.

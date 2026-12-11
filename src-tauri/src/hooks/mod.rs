@@ -80,6 +80,7 @@ pub use notify_input::SESSION_END_HOST_TIMEOUT;
 #[cfg(not(unix))]
 use notify_outcome::send_unsupported as notify_send;
 pub use notify_outcome::{diagnostic, Diagnostic, HookError, SendError};
+pub mod pr_mutation_guard;
 pub mod signal_guard;
 mod split_notice;
 mod turn_checkpoint;
@@ -2689,6 +2690,10 @@ fn command_gate_call_with_steward(
     gather: impl FnOnce() -> load_gate::Gathered,
     unclassified_steward: impl FnOnce() -> Option<crate::harness::steward::ActiveThrottleRecord>,
 ) -> HookOutput {
+    let pr_guard = pr_mutation_guard::run(input);
+    if pr_mutation_guard::refuses(&pr_guard) {
+        return pr_guard;
+    }
     let guard = under_bypass(input, signal_guard::run(input));
     if signal_guard::refuses(&guard) {
         return guard;
