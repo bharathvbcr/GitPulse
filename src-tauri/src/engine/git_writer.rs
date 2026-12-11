@@ -295,6 +295,70 @@ pub enum IndexAction {
     Unstage,
 }
 
+/// Scope of changes to include in [`GitWriter::commit_worktree_atomic`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommitScope {
+    /// Stage and commit only these explicit repository-relative paths.
+    /// When `!amend`, commits with `--only` so unrelated staged work is preserved.
+    Paths(Vec<String>),
+    /// Stage all tracked modifications and non-ignored untracked files (`git add --all`).
+    All,
+    /// Commit whatever is already staged in the worktree index.
+    Staged,
+}
+
+/// Outcome of an atomic, serialized worktree commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeCommitOutcome {
+    pub commit_sha: String,
+    pub staged_paths: Vec<String>,
+    pub output: String,
+}
+
+/// Snapshot of a worktree's Git index file for clean rollback if staging,
+/// secret scanning, or `git commit` fails under `repo_mutation_lock`.
+struct IndexSnapshot {
+    path: PathBuf,
+    bytes: Option<Vec<u8>>,
+}
+
+impl IndexSnapshot {
+    fn capture(repo: &Path) -> Result<Self, CommandError> {
+        let raw = git_text(
+            repo,
+            &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+        )?;
+        let path = PathBuf::from(raw.trim());
+        let bytes = match std::fs::read(&path) {
+            Ok(data) => Some(data),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => {
+                return Err(format!("Failed to snapshot worktree index: {err}").into());
+            }
+        };
+        Ok(Self { path, bytes })
+    }
+
+    fn restore(&self) {
+        match &self.bytes {
+            Some(data) => {
+                let tmp = self.path.with_extension("waylode-rollback.tmp");
+                if std::fs::write(&tmp, data).is_ok() {
+                    if std::fs::rename(&tmp, &self.path).is_err() {
+                        let _ = std::fs::remove_file(&tmp);
+                        let _ = std::fs::write(&self.path, data);
+                    }
+                } else {
+                    let _ = std::fs::write(&self.path, data);
+                }
+            }
+            None => {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct StashSaveOptions {
@@ -1911,6 +1975,119 @@ Unset the local override with `git config --local --unset-all user.name` and \
         git_text(repo, Self::QUICK_COMMIT_ADD_ARGV)?;
         guard_staged_secrets(repo, &[], secrets)?;
         Self::commit_inner(repo, message, false)
+    }
+
+    /// Commit changes inside a worktree atomically under a single repository
+    /// mutation lock (`in_proc` mutex + cross-process `flock`), preventing
+    /// `index.lock` / ref lock contention across concurrent multi-agent
+    /// worktrees and rolling back the worktree index cleanly on any failure.
+    pub fn commit_worktree_atomic(
+        repo_path: &str,
+        message: &str,
+        scope: CommitScope,
+        amend: bool,
+        secrets: SecretPolicy,
+    ) -> Result<WorktreeCommitOutcome, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        if message.trim().is_empty() && !(amend && message.is_empty()) {
+            return Err("Commit message must not be empty".into());
+        }
+        let normalized_scope = match scope {
+            CommitScope::Paths(files) if files.is_empty() => CommitScope::Staged,
+            CommitScope::Paths(files) => CommitScope::Paths(literal_paths(&repo, &files)?),
+            other => other,
+        };
+        Self::require_commit_identity(&repo)?;
+
+        let _repo_lock = repo_mutation_lock(&repo);
+        let _guard = _repo_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        Self::refuse_if_parked(&repo, "commit worktree changes")?;
+        Self::refuse_fixture_identity(&repo, amend)?;
+        let unmerged = git_text(&repo, &["ls-files", "--unmerged"])?;
+        if !unmerged.trim().is_empty() {
+            return Err("Resolve merge conflicts before committing.".into());
+        }
+
+        let snapshot = IndexSnapshot::capture(&repo)?;
+        let commit_result: Result<String, CommandError> = (|| match &normalized_scope {
+            CommitScope::Paths(paths) => {
+                let mut input = Vec::new();
+                for path in paths {
+                    input.extend_from_slice(path.as_bytes());
+                    input.push(0);
+                }
+                git_with_stdin(
+                    &repo,
+                    &["add", "--pathspec-from-file=-", "--pathspec-file-nul"],
+                    &input,
+                )?;
+                guard_staged_secrets(&repo, paths, secrets)?;
+                let mut args = vec!["commit", "--only"];
+                if amend && message.is_empty() {
+                    args.push("--amend");
+                    args.push("--no-edit");
+                } else {
+                    args.push("-m");
+                    args.push(message);
+                    if amend {
+                        args.push("--amend");
+                    }
+                }
+                args.push("--pathspec-from-file=-");
+                args.push("--pathspec-file-nul");
+                git_with_stdin(&repo, &args, &input).map(crate::engine::process::text_from_bytes)
+            }
+            CommitScope::All => {
+                git_text(&repo, Self::QUICK_COMMIT_ADD_ARGV)?;
+                guard_staged_secrets(&repo, &[], secrets)?;
+                Self::commit_inner(&repo, message, amend)
+            }
+            CommitScope::Staged => {
+                guard_staged_secrets(&repo, &[], secrets)?;
+                Self::commit_inner(&repo, message, amend)
+            }
+        })();
+
+        let output = match commit_result {
+            Ok(out) => out,
+            Err(err) => {
+                // Clean rollback: restore the worktree index to its exact pre-call state
+                // before releasing the mutation lock.
+                snapshot.restore();
+                return Err(err);
+            }
+        };
+
+        let commit_sha = git_text(&repo, &["rev-parse", "HEAD"])?.trim().to_string();
+        let staged_paths: Vec<String> = git_text(
+            &repo,
+            &[
+                "diff-tree",
+                "--no-commit-id",
+                "--name-only",
+                "-r",
+                "--root",
+                &commit_sha,
+            ],
+        )
+        .ok()
+        .map(|raw| {
+            raw.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+        Ok(WorktreeCommitOutcome {
+            commit_sha,
+            staged_paths,
+            output,
+        })
     }
 
     /// Commit exactly `files`, preserving unrelated staged and unstaged work,
@@ -13156,6 +13333,191 @@ mod move_path_leftovers {
             "{err:?}"
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), future);
+    }
+
+    fn git_ok(dir: &std::path::Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("git command failed to spawn");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn git_stdout(dir: &std::path::Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("git command failed to spawn");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn commit_worktree_atomic_serializes_concurrent_multi_agent_worktrees_without_lock_contention()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_ok(&repo, &["init", "-b", "main"]);
+        git_ok(&repo, &["config", "user.name", "Waylode Test"]);
+        git_ok(&repo, &["config", "user.email", "test@waylode.dev"]);
+        std::fs::write(repo.join("README.md"), "base\n").unwrap();
+        git_ok(&repo, &["add", "README.md"]);
+        git_ok(&repo, &["commit", "-m", "initial"]);
+        crate::test_support::trust_repo(&repo);
+
+        let mut worktrees = Vec::new();
+        for i in 0..6usize {
+            let wt_path = dir.path().join(format!("wt-{i}"));
+            let branch = format!("agent/lane-{i}");
+            git_ok(
+                &repo,
+                &[
+                    "worktree",
+                    "add",
+                    "-b",
+                    &branch,
+                    wt_path.to_str().unwrap(),
+                    "main",
+                ],
+            );
+            std::fs::write(wt_path.join(format!("lane_{i}.txt")), format!("work {i}\n")).unwrap();
+            worktrees.push((i, wt_path));
+        }
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(worktrees.len()));
+        let mut handles = Vec::new();
+        for (i, wt_path) in worktrees {
+            let barrier = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                let outcome = GitWriter::commit_worktree_atomic(
+                    wt_path.to_str().unwrap(),
+                    &format!("feat: agent lane {i}"),
+                    CommitScope::Paths(vec![format!("lane_{i}.txt")]),
+                    false,
+                    SecretPolicy::Enforce,
+                )
+                .unwrap_or_else(|e| panic!("lane {i} commit failed: {e:?}"));
+                (i, wt_path, outcome)
+            }));
+        }
+
+        for handle in handles {
+            let (i, wt_path, outcome) = handle.join().expect("thread joined");
+            assert_eq!(outcome.commit_sha.len(), 40);
+            assert_eq!(outcome.staged_paths, vec![format!("lane_{i}.txt")]);
+            let status = git_stdout(&wt_path, &["status", "--porcelain"]);
+            assert!(status.trim().is_empty(), "lane {i} left dirty: {status}");
+        }
+    }
+
+    #[test]
+    fn commit_worktree_atomic_isolates_concurrent_disjoint_paths_in_same_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git_ok(repo, &["init", "-b", "main"]);
+        git_ok(repo, &["config", "user.name", "Waylode Test"]);
+        git_ok(repo, &["config", "user.email", "test@waylode.dev"]);
+        std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+        git_ok(repo, &["add", "base.txt"]);
+        git_ok(repo, &["commit", "-m", "initial"]);
+        crate::test_support::trust_repo(repo);
+
+        for i in 0..4usize {
+            std::fs::write(repo.join(format!("file_{i}.txt")), format!("content {i}\n")).unwrap();
+        }
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for i in 0..4usize {
+            let barrier = std::sync::Arc::clone(&barrier);
+            let repo_str = repo.to_str().unwrap().to_string();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                GitWriter::commit_worktree_atomic(
+                    &repo_str,
+                    &format!("feat: file {i}"),
+                    CommitScope::Paths(vec![format!("file_{i}.txt")]),
+                    false,
+                    SecretPolicy::Enforce,
+                )
+                .unwrap_or_else(|e| panic!("file_{i} commit failed: {e:?}"))
+            }));
+        }
+
+        let mut seen_paths = std::collections::BTreeSet::new();
+        for handle in handles {
+            let outcome = handle.join().expect("thread joined");
+            assert_eq!(
+                outcome.staged_paths.len(),
+                1,
+                "each atomic commit must contain only its own path: {:?}",
+                outcome.staged_paths
+            );
+            seen_paths.insert(outcome.staged_paths[0].clone());
+        }
+        assert_eq!(seen_paths.len(), 4);
+    }
+
+    #[test]
+    fn commit_worktree_atomic_rolls_back_index_cleanly_on_secret_or_commit_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git_ok(repo, &["init", "-b", "main"]);
+        git_ok(repo, &["config", "user.name", "Waylode Test"]);
+        git_ok(repo, &["config", "user.email", "test@waylode.dev"]);
+        std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+        git_ok(repo, &["add", "base.txt"]);
+        git_ok(repo, &["commit", "-m", "initial"]);
+        crate::test_support::trust_repo(repo);
+
+        // Pre-stage an unrelated clean file; rollback must preserve this exact staged state.
+        std::fs::write(repo.join("keep_staged.txt"), "safe content\n").unwrap();
+        git_ok(repo, &["add", "keep_staged.txt"]);
+        let head_before = git_stdout(repo, &["rev-parse", "HEAD"]);
+        let cached_before = git_stdout(repo, &["diff", "--cached", "--name-only"]);
+
+        // Write a file containing a high-confidence GitHub PAT so SecretPolicy::Enforce refuses.
+        let fake_secret = format!("token = \"ghp_{}\"\n", "A".repeat(36));
+        std::fs::write(repo.join("secret.txt"), fake_secret).unwrap();
+
+        let err = GitWriter::commit_worktree_atomic(
+            repo.to_str().unwrap(),
+            "feat: should fail secret scan",
+            CommitScope::Paths(vec!["secret.txt".to_string()]),
+            false,
+            SecretPolicy::Enforce,
+        )
+        .expect_err("secret scan must refuse commit");
+        assert!(
+            err.message().to_ascii_lowercase().contains("secret"),
+            "unexpected error: {}",
+            err.message()
+        );
+
+        // HEAD must not move, and the index must be rolled back to its exact pre-call state
+        // (keep_staged.txt still staged, secret.txt NOT staged).
+        let head_after = git_stdout(repo, &["rev-parse", "HEAD"]);
+        let cached_after = git_stdout(repo, &["diff", "--cached", "--name-only"]);
+        assert_eq!(head_before, head_after);
+        assert_eq!(cached_before, cached_after);
+        assert!(
+            !cached_after.contains("secret.txt"),
+            "secret.txt must not remain staged after rollback: {cached_after}"
+        );
     }
 }
 

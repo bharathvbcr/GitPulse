@@ -2755,6 +2755,110 @@
     ],
     "type": "object"
   },
+  "waylode_pr_orchestrate": {
+    "additionalProperties": false,
+    "properties": {
+      "action": {
+        "description": "Action to perform: 'plan' (local-first read-only preview & dry-run merge check), 'create' (push + gh pr create), 'merge' (gh pr merge pinned to head OID), or 'review' (gh pr review)",
+        "enum": [
+          "plan",
+          "create",
+          "merge",
+          "review"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      },
+      "base_branch": {
+        "description": "Target base branch name (defaults to repository default base branch) (at most 256 bytes, UTF-8)",
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      },
+      "body": {
+        "description": "Pull request or review body (at most 16384 characters)",
+        "maxLength": 16384,
+        "type": "string"
+      },
+      "confirm": {
+        "description": "Explicit human/operator confirmation required before executing any remote-mutating or destructive PR action (default false)",
+        "type": "boolean"
+      },
+      "delete_branch": {
+        "description": "Delete head branch on merge (default false; refused for locked-in branches)",
+        "type": "boolean"
+      },
+      "draft": {
+        "description": "Open pull request as draft (default false)",
+        "type": "boolean"
+      },
+      "expected_plan_digest": {
+        "description": "64-char SHA-256 plan_digest returned by a prior 'plan' or approval_required response; required alongside confirm: true to prevent stale execution (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
+      "head_branch": {
+        "description": "Local head branch name (defaults to current checked-out branch) (at most 256 bytes, UTF-8)",
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      },
+      "merge_method": {
+        "description": "Merge method for action 'merge': 'merge', 'squash', or 'rebase' (default 'squash')",
+        "enum": [
+          "merge",
+          "squash",
+          "rebase"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      },
+      "pr_number": {
+        "description": "Pull request number (required for 'merge' and 'review')",
+        "maximum": 10000000,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "push_before_create": {
+        "description": "Include a standard fast-forward git push -u before gh pr create (default true)",
+        "type": "boolean"
+      },
+      "remote": {
+        "description": "Optional Git remote name (defaults to GitHub remote or origin) (at most 128 bytes, UTF-8)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "review_verdict": {
+        "description": "Review verdict for action 'review': 'approve', 'request_changes', or 'comment' (default 'comment')",
+        "enum": [
+          "approve",
+          "request_changes",
+          "comment"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      },
+      "title": {
+        "description": "Pull request title (for action 'plan' or 'create') (at most 256 characters)",
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "action"
+    ],
+    "type": "object"
+  },
   "waylode_provenance": {
     "additionalProperties": false,
     "properties": {
@@ -3871,6 +3975,10 @@
   "waylode_worktree_merge_batch": {
     "additionalProperties": false,
     "properties": {
+      "dry_run": {
+        "description": "Simulate the multi-branch batch merge inside a quarantined ODB (git merge-tree) without migrating objects, moving refs, or touching worktrees (default false)",
+        "type": "boolean"
+      },
       "lanes": {
         "description": "Ordered lanes to coalesce and land through the batched ODB landing queue (1 to 32 lanes)",
         "items": {

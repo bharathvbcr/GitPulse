@@ -231,6 +231,371 @@ impl std::fmt::Display for LandError {
 
 impl std::error::Error for LandError {}
 
+/// Outcome status of a single lane in a dry-run batch-merge simulation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DryRunLaneStatus {
+    WouldLand,
+    AlreadyLanded,
+    RevertedPreviously,
+    Conflict,
+    InvalidArgument,
+    PermissionDenied,
+    HooksRejected,
+    Failed,
+}
+
+impl DryRunLaneStatus {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::WouldLand => "would_land",
+            Self::AlreadyLanded => "already_landed",
+            Self::RevertedPreviously => "reverted_previously",
+            Self::Conflict => "conflict",
+            Self::InvalidArgument => "invalid_argument",
+            Self::PermissionDenied => "permission_denied",
+            Self::HooksRejected => "hooks_rejected",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// Per-lane preview produced by [`simulate_batch`] inside a quarantined ODB.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DryRunLaneOutcome {
+    pub branch: String,
+    pub source_oid: String,
+    pub status: DryRunLaneStatus,
+    pub simulated_oid: Option<String>,
+    pub simulated_tree_oid: Option<String>,
+    pub fast_forward: bool,
+    pub already_landed: bool,
+    pub reverted_by: Option<String>,
+    pub conflict_paths: Vec<String>,
+    pub conflict_total: usize,
+    pub error: Option<String>,
+}
+
+/// Complete local-first preview of a multi-branch batch merge simulated inside
+/// an isolated [`ObjectQuarantine`] without migrating objects or mutating refs.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BatchDryRunReport {
+    pub target_branch: String,
+    pub before_oid: String,
+    pub simulated_after_oid: String,
+    pub would_land_count: usize,
+    pub already_landed_count: usize,
+    pub conflict_count: usize,
+    pub failed_count: usize,
+    /// Always `true` when the quarantine was dropped without packing objects or
+    /// modifying any ref or worktree.
+    pub clean_rollback: bool,
+    pub outcomes: Vec<DryRunLaneOutcome>,
+}
+
+/// Simulate landing `requests` sequentially onto `target_branch` inside an
+/// isolated [`ObjectQuarantine`] using `git merge-tree`.
+///
+/// Conflicting lanes are isolated without advancing the running virtual tip so
+/// subsequent clean lanes are still evaluated against the last clean virtual
+/// tip. On return, the quarantine directory is dropped without migrating any
+/// objects into the main ODB and without touching any ref, index, worktree, or
+/// ledger row (clean rollback).
+pub fn simulate_batch(
+    repo: &Path,
+    target_branch: &str,
+    requests: &[LandRequest],
+) -> Result<BatchDryRunReport, LandError> {
+    refuse_partial_clone(repo).map_err(|e| LandError::PermissionDenied {
+        message: e.into_message(),
+    })?;
+    let before_oid = read_target_tip(repo, target_branch)?;
+    if requests.is_empty() {
+        return Ok(BatchDryRunReport {
+            target_branch: target_branch.to_string(),
+            before_oid: before_oid.clone(),
+            simulated_after_oid: before_oid,
+            would_land_count: 0,
+            already_landed_count: 0,
+            conflict_count: 0,
+            failed_count: 0,
+            clean_rollback: true,
+            outcomes: Vec::new(),
+        });
+    }
+
+    let mut quarantine = QuarantineSession::open(repo, Instant::now() + DEFAULT_TIMEOUT)?;
+    let mut cur = before_oid.clone();
+    let mut landed_as: HashMap<String, String> = HashMap::new();
+    let mut outcomes: Vec<DryRunLaneOutcome> = Vec::with_capacity(requests.len());
+    let mut would_land_count = 0usize;
+    let mut already_landed_count = 0usize;
+    let mut conflict_count = 0usize;
+    let mut failed_count = 0usize;
+    let target_ref = format!("refs/heads/{target_branch}");
+
+    for req in requests {
+        if !is_full_oid(&req.source_oid) {
+            failed_count += 1;
+            outcomes.push(DryRunLaneOutcome {
+                branch: req.branch.clone(),
+                source_oid: req.source_oid.clone(),
+                status: DryRunLaneStatus::InvalidArgument,
+                simulated_oid: None,
+                simulated_tree_oid: None,
+                fast_forward: false,
+                already_landed: false,
+                reverted_by: None,
+                conflict_paths: Vec::new(),
+                conflict_total: 0,
+                error: Some(format!("invalid source commit id {:?}", req.source_oid)),
+            });
+            continue;
+        }
+        if !quarantine.commit_exists(&req.source_oid)? {
+            failed_count += 1;
+            outcomes.push(DryRunLaneOutcome {
+                branch: req.branch.clone(),
+                source_oid: req.source_oid.clone(),
+                status: DryRunLaneStatus::InvalidArgument,
+                simulated_oid: None,
+                simulated_tree_oid: None,
+                fast_forward: false,
+                already_landed: false,
+                reverted_by: None,
+                conflict_paths: Vec::new(),
+                conflict_total: 0,
+                error: Some(format!("source commit {} does not exist", req.source_oid)),
+            });
+            continue;
+        }
+
+        if let Some(prev_tip) = landed_as.get(&req.source_oid) {
+            already_landed_count += 1;
+            outcomes.push(DryRunLaneOutcome {
+                branch: req.branch.clone(),
+                source_oid: req.source_oid.clone(),
+                status: DryRunLaneStatus::AlreadyLanded,
+                simulated_oid: Some(prev_tip.clone()),
+                simulated_tree_oid: quarantine.tree_of(prev_tip).ok(),
+                fast_forward: false,
+                already_landed: true,
+                reverted_by: None,
+                conflict_paths: Vec::new(),
+                conflict_total: 0,
+                error: None,
+            });
+            continue;
+        }
+
+        if let Some(matched) = check_already_landed(repo, &target_ref, &req.source_oid, &before_oid)
+            .map_err(|e| LandError::Failed {
+                message: e.into_message(),
+            })?
+        {
+            if let Some(reverted_by) = matched.reverted_by {
+                failed_count += 1;
+                outcomes.push(DryRunLaneOutcome {
+                    branch: req.branch.clone(),
+                    source_oid: req.source_oid.clone(),
+                    status: DryRunLaneStatus::RevertedPreviously,
+                    simulated_oid: Some(matched.landed_oid.clone()),
+                    simulated_tree_oid: None,
+                    fast_forward: false,
+                    already_landed: true,
+                    reverted_by: Some(reverted_by.clone()),
+                    conflict_paths: Vec::new(),
+                    conflict_total: 0,
+                    error: Some(format!(
+                        "{} already landed on {target_branch} as {}, but that landing was reverted by {}",
+                        req.branch, matched.landed_oid, reverted_by
+                    )),
+                });
+            } else {
+                already_landed_count += 1;
+                outcomes.push(DryRunLaneOutcome {
+                    branch: req.branch.clone(),
+                    source_oid: req.source_oid.clone(),
+                    status: DryRunLaneStatus::AlreadyLanded,
+                    simulated_oid: Some(matched.landed_oid),
+                    simulated_tree_oid: None,
+                    fast_forward: false,
+                    already_landed: true,
+                    reverted_by: None,
+                    conflict_paths: Vec::new(),
+                    conflict_total: 0,
+                    error: None,
+                });
+            }
+            continue;
+        }
+
+        if !req.squash && quarantine.is_ancestor(&req.source_oid, &cur)? {
+            already_landed_count += 1;
+            outcomes.push(DryRunLaneOutcome {
+                branch: req.branch.clone(),
+                source_oid: req.source_oid.clone(),
+                status: DryRunLaneStatus::AlreadyLanded,
+                simulated_oid: Some(req.source_oid.clone()),
+                simulated_tree_oid: quarantine.tree_of(&req.source_oid).ok(),
+                fast_forward: false,
+                already_landed: true,
+                reverted_by: None,
+                conflict_paths: Vec::new(),
+                conflict_total: 0,
+                error: None,
+            });
+            continue;
+        }
+
+        let fast_forward = quarantine.is_ancestor(&cur, &req.source_oid)?;
+        if (req.squash || !fast_forward) && GitWriter::require_commit_identity(repo).is_err() {
+            failed_count += 1;
+            outcomes.push(DryRunLaneOutcome {
+                branch: req.branch.clone(),
+                source_oid: req.source_oid.clone(),
+                status: DryRunLaneStatus::PermissionDenied,
+                simulated_oid: None,
+                simulated_tree_oid: None,
+                fast_forward: false,
+                already_landed: false,
+                reverted_by: None,
+                conflict_paths: Vec::new(),
+                conflict_total: 0,
+                error: Some("Git commit identity (user.name / user.email) is required to simulate non-fast-forward merges".to_string()),
+            });
+            continue;
+        }
+
+        let outcome = match quarantine.merge_tree(&cur, &req.source_oid) {
+            Ok(out) => out,
+            Err(err) => {
+                failed_count += 1;
+                outcomes.push(DryRunLaneOutcome {
+                    branch: req.branch.clone(),
+                    source_oid: req.source_oid.clone(),
+                    status: DryRunLaneStatus::Failed,
+                    simulated_oid: None,
+                    simulated_tree_oid: None,
+                    fast_forward: false,
+                    already_landed: false,
+                    reverted_by: None,
+                    conflict_paths: Vec::new(),
+                    conflict_total: 0,
+                    error: Some(err.to_string()),
+                });
+                continue;
+            }
+        };
+
+        let merged_tree = match outcome {
+            MergeOutcome::Clean { tree } => tree,
+            MergeOutcome::Conflicted {
+                tree: _,
+                paths,
+                paths_total,
+            } => {
+                conflict_count += 1;
+                let message = format!(
+                    "Dry-run merging {} into {target_branch} conflicted in {paths_total} file(s): {}",
+                    req.branch,
+                    paths
+                        .iter()
+                        .take(5)
+                        .map(String::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                outcomes.push(DryRunLaneOutcome {
+                    branch: req.branch.clone(),
+                    source_oid: req.source_oid.clone(),
+                    status: DryRunLaneStatus::Conflict,
+                    simulated_oid: None,
+                    simulated_tree_oid: None,
+                    fast_forward: false,
+                    already_landed: false,
+                    reverted_by: None,
+                    conflict_paths: paths,
+                    conflict_total: paths_total,
+                    error: Some(message),
+                });
+                continue;
+            }
+        };
+
+        let cur_tree = quarantine.tree_of(&cur)?;
+        let next_cur = if !req.squash && fast_forward {
+            req.source_oid.clone()
+        } else if req.squash && merged_tree == cur_tree {
+            already_landed_count += 1;
+            outcomes.push(DryRunLaneOutcome {
+                branch: req.branch.clone(),
+                source_oid: req.source_oid.clone(),
+                status: DryRunLaneStatus::AlreadyLanded,
+                simulated_oid: Some(cur.clone()),
+                simulated_tree_oid: Some(merged_tree),
+                fast_forward: false,
+                already_landed: true,
+                reverted_by: None,
+                conflict_paths: Vec::new(),
+                conflict_total: 0,
+                error: None,
+            });
+            continue;
+        } else {
+            let message = match req
+                .commit_message
+                .as_deref()
+                .filter(|m| !m.trim().is_empty())
+            {
+                Some(custom) => custom.to_string(),
+                None if req.squash => format!("Merge branch '{}' (squashed)", req.branch),
+                None => format!("Merge branch '{}' into {target_branch}", req.branch),
+            };
+            let second = if req.squash {
+                None
+            } else {
+                Some(req.source_oid.as_str())
+            };
+            quarantine.commit_tree(&merged_tree, &cur, second, &message)?
+        };
+
+        cur = next_cur.clone();
+        landed_as.insert(req.source_oid.clone(), next_cur.clone());
+        would_land_count += 1;
+        outcomes.push(DryRunLaneOutcome {
+            branch: req.branch.clone(),
+            source_oid: req.source_oid.clone(),
+            status: DryRunLaneStatus::WouldLand,
+            simulated_oid: Some(next_cur),
+            simulated_tree_oid: Some(merged_tree),
+            fast_forward: !req.squash && fast_forward,
+            already_landed: false,
+            reverted_by: None,
+            conflict_paths: Vec::new(),
+            conflict_total: 0,
+            error: None,
+        });
+    }
+
+    // Explicitly drop the quarantine session without calling `pack_and_migrate()`
+    // so zero simulated objects enter the main ODB.
+    drop(quarantine);
+
+    Ok(BatchDryRunReport {
+        target_branch: target_branch.to_string(),
+        before_oid,
+        simulated_after_oid: cur,
+        would_land_count,
+        already_landed_count,
+        conflict_count,
+        failed_count,
+        clean_rollback: true,
+        outcomes,
+    })
+}
+
 /// Context passed to an optional pre-CAS batch update hook/gate.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct BatchUpdateContext<'a> {
@@ -500,6 +865,17 @@ impl LandQueueRegistry {
         requests: Vec<LandRequest>,
     ) -> Vec<Result<LandOutcome, LandError>> {
         submit_batch_inner(RegistryRef::Static(self), requests)
+    }
+
+    /// Simulates a multi-branch batch merge locally in a quarantined ODB
+    /// without mutating refs, worktrees, or the main object database.
+    pub fn simulate_batch(
+        &self,
+        repo: &Path,
+        target_branch: &str,
+        requests: &[LandRequest],
+    ) -> Result<BatchDryRunReport, LandError> {
+        simulate_batch(repo, target_branch, requests)
     }
 
     pub fn close(&self) {
@@ -4517,5 +4893,114 @@ mod tests {
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let err = open_tickets_db(&link).expect_err("symlinked db must be refused");
         assert!(err.to_string().contains("symlink"), "{err:?}");
+    }
+
+    #[test]
+    fn simulate_batch_detects_second_order_conflict_isolates_clean_lanes_and_rolls_back_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        crate::test_support::git_in(repo, &["init", "-q", "-b", "main", "."]);
+        git(repo, &["config", "user.name", "Waylode Test"]);
+        git(repo, &["config", "user.email", "test@waylode.dev"]);
+        std::fs::write(repo.join("shared.txt"), "line 1\nline 2\n").unwrap();
+        git(repo, &["add", "shared.txt"]);
+        git(repo, &["commit", "-m", "base"]);
+        crate::test_support::trust_repo(repo);
+        let base_oid = git(repo, &["rev-parse", "refs/heads/main"]);
+
+        // Lane 1: modifies shared.txt cleanly against main.
+        git(repo, &["checkout", "-b", "feat/lane-1", "main"]);
+        std::fs::write(repo.join("shared.txt"), "lane 1 change\nline 2\n").unwrap();
+        git(repo, &["add", "shared.txt"]);
+        git(repo, &["commit", "-m", "feat: lane 1"]);
+        let oid_1 = git(repo, &["rev-parse", "HEAD"]);
+
+        // Lane 2: ALSO branches from main and modifies the same line of shared.txt.
+        // Against main alone it merges cleanly, but in a batch after lane-1 it must conflict!
+        git(repo, &["checkout", "-b", "feat/lane-2", "main"]);
+        std::fs::write(
+            repo.join("shared.txt"),
+            "lane 2 conflicting change\nline 2\n",
+        )
+        .unwrap();
+        git(repo, &["add", "shared.txt"]);
+        git(repo, &["commit", "-m", "feat: lane 2"]);
+        let oid_2 = git(repo, &["rev-parse", "HEAD"]);
+
+        // Lane 3: independent file — must still simulate cleanly after lane-2 is isolated.
+        git(repo, &["checkout", "-b", "feat/lane-3", "main"]);
+        std::fs::write(repo.join("independent.txt"), "clean lane 3\n").unwrap();
+        git(repo, &["add", "independent.txt"]);
+        git(repo, &["commit", "-m", "feat: lane 3"]);
+        let oid_3 = git(repo, &["rev-parse", "HEAD"]);
+
+        git(repo, &["checkout", "main"]);
+
+        // Snapshot main ODB object count before simulation.
+        fn count_files(dir: &Path) -> usize {
+            let mut total = 0usize;
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        total += count_files(&path);
+                    } else if path.is_file() {
+                        total += 1;
+                    }
+                }
+            }
+            total
+        }
+        let objects_dir = repo.join(".git").join("objects");
+        let objects_before = count_files(&objects_dir);
+
+        let requests = vec![
+            LandRequest::new(repo, "feat/lane-1", "main", &oid_1),
+            LandRequest::new(repo, "feat/lane-2", "main", &oid_2),
+            LandRequest::new(repo, "feat/lane-3", "main", &oid_3),
+        ];
+
+        let report = simulate_batch(repo, "main", &requests).expect("simulate_batch succeeds");
+        assert!(report.clean_rollback);
+        assert_eq!(report.before_oid, base_oid);
+        assert_ne!(report.simulated_after_oid, base_oid);
+        assert_eq!(report.would_land_count, 2);
+        assert_eq!(report.conflict_count, 1);
+        assert_eq!(report.failed_count, 0);
+        assert_eq!(report.outcomes.len(), 3);
+
+        assert_eq!(report.outcomes[0].status, DryRunLaneStatus::WouldLand);
+        assert!(report.outcomes[0].simulated_oid.is_some());
+
+        assert_eq!(report.outcomes[1].status, DryRunLaneStatus::Conflict);
+        assert!(
+            report.outcomes[1]
+                .conflict_paths
+                .iter()
+                .any(|p| p == "shared.txt"),
+            "expected shared.txt conflict, got {:?}",
+            report.outcomes[1].conflict_paths
+        );
+
+        assert_eq!(report.outcomes[2].status, DryRunLaneStatus::WouldLand);
+        let sim_tip = report.outcomes[2]
+            .simulated_oid
+            .as_deref()
+            .expect("lane 3 simulated oid");
+        assert_eq!(sim_tip, report.simulated_after_oid);
+
+        // Clean rollback verification:
+        // 1. refs/heads/main did NOT move.
+        assert_eq!(git(repo, &["rev-parse", "refs/heads/main"]), base_oid);
+        // 2. Main ODB received ZERO new objects.
+        assert_eq!(count_files(&objects_dir), objects_before);
+        // 3. The simulated merge commit does NOT exist in the main ODB.
+        let exists = git_captured(repo, &["cat-file", "-e", sim_tip])
+            .expect("cat-file ran")
+            .success;
+        assert!(
+            !exists,
+            "simulated commit {sim_tip} must not leak into main ODB after dry-run"
+        );
     }
 }
