@@ -2539,6 +2539,19 @@ fn gate_decision(judged: &ScopedVerdict, what: Judged) -> HookOutput {
     }
 
     if verdict.gate_failed() {
+        if harness::policy_bundles::is_org_policy_enrolled() {
+            return HookOutput {
+                hook_specific_output: Some(decision(
+                    PRE_TOOL_USE,
+                    PermissionDecision::Deny,
+                    format!(
+                        "{}\nOrganization policy enforcement is active; failing closed on this {noun}.",
+                        verdict.gate_failure()
+                    ),
+                )),
+                system_message: None,
+            };
+        }
         return HookOutput::notice(format!(
             "{}\nThis {noun} ran UNGATED.",
             verdict.gate_failure()
@@ -2548,10 +2561,27 @@ fn gate_decision(judged: &ScopedVerdict, what: Judged) -> HookOutput {
     match verdict.status {
         // Reached only when `gate_failed` said "not_installed": no harness on
         // this machine, which is documented, permanent, and still not a pass.
-        PolicyStatus::Unchecked => HookOutput::notice(format!(
-            "No MANVI harness is installed, so GitPulse could not judge this {noun}. \
-             It ran UNGATED."
-        )),
+        // When an organization policy signer is enrolled, fail closed instead
+        // of allowing ungated execution.
+        PolicyStatus::Unchecked => {
+            if harness::policy_bundles::is_org_policy_enrolled() {
+                HookOutput {
+                    hook_specific_output: Some(decision(
+                        PRE_TOOL_USE,
+                        PermissionDecision::Deny,
+                        format!(
+                            "Organization policy enforcement is active, but no MANVI harness is installed to judge this {noun}; failing closed."
+                        ),
+                    )),
+                    system_message: None,
+                }
+            } else {
+                HookOutput::notice(format!(
+                    "No MANVI harness is installed, so GitPulse could not judge this {noun}. \
+                     It ran UNGATED."
+                ))
+            }
+        }
         // A rung fired and allowed with a note. The note is the whole value of
         // the rung; swallowing it would make a warned command look clean.
         PolicyStatus::Warned => HookOutput::notice(format!(

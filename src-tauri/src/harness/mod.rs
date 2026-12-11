@@ -17,6 +17,7 @@ pub mod hosted;
 pub(crate) mod login_keychain;
 pub mod manvi_use;
 pub mod policy;
+pub mod policy_bundles;
 pub mod protocol;
 pub(crate) mod review;
 mod scratch;
@@ -1347,6 +1348,43 @@ fn resolve_existing_prefix_and_tail(path: &Path) -> PathBuf {
     }
 }
 
+fn config_dir_protected_filename(name: &str) -> Option<&'static str> {
+    if name.eq_ignore_ascii_case("policy-bundles.json") {
+        return Some("policy-bundles.json");
+    }
+    if name.eq_ignore_ascii_case("policy-bundle-state.json") {
+        return Some("policy-bundle-state.json");
+    }
+    if name.eq_ignore_ascii_case("tools.json") {
+        return Some("tools.json");
+    }
+    None
+}
+
+fn parts_match_config_dir(parts: &[String], config_dir: &Path) -> Option<&'static str> {
+    let dir_parts = normalize_slash_components(config_dir);
+    if dir_parts.is_empty() || parts.len() != dir_parts.len() + 1 {
+        return None;
+    }
+    let prefix_matches = parts[..dir_parts.len()]
+        .iter()
+        .zip(dir_parts.iter())
+        .all(|(a, b)| {
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            {
+                a.eq_ignore_ascii_case(b)
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            {
+                a == b
+            }
+        });
+    if prefix_matches {
+        return config_dir_protected_filename(&parts[dir_parts.len()]);
+    }
+    None
+}
+
 fn components_match_protected_target(
     parts: &[String],
     repo_relative: bool,
@@ -1396,6 +1434,32 @@ fn components_match_protected_target(
             && win[1].eq_ignore_ascii_case("harness-grants.json")
         {
             return Some(".devcouncil/harness-grants.json");
+        }
+        // Policy bundle & feature config files inside Waylode/GitPulse config dirs
+        // (covers `~/.config/waylode/*`, `~/Library/Application Support/Waylode/*`, etc.).
+        if win[0].eq_ignore_ascii_case("waylode")
+            || win[0].eq_ignore_ascii_case("gitpulse")
+            || win[0].eq_ignore_ascii_case(".waylode")
+            || win[0].eq_ignore_ascii_case(".gitpulse")
+        {
+            if let Some(hit) = config_dir_protected_filename(&win[1]) {
+                return Some(hit);
+            }
+        }
+    }
+    // Active config directory (`effective_config_dir()` and its canonicalized form):
+    // protects `policy-bundles.json`, `policy-bundle-state.json`, and `tools.json`
+    // even when redirected via custom config directories.
+    if !repo_relative {
+        if let Some(cfg_dir) = crate::insights::spend::effective_config_dir() {
+            if let Some(hit) = parts_match_config_dir(parts, &cfg_dir) {
+                return Some(hit);
+            }
+            if let Ok(canon_cfg) = cfg_dir.canonicalize() {
+                if let Some(hit) = parts_match_config_dir(parts, &canon_cfg) {
+                    return Some(hit);
+                }
+            }
         }
     }
     None
@@ -1649,10 +1713,30 @@ pub(crate) fn check_file_in_scope(repo_path: &str, file_path: &str, op: &str) ->
             unscoped: None,
             verdict: check_file(repo_path, file_path, op, Some(&scope)),
         })),
-        HookScope::Unbound => FileScopeCheck::Unbound { unscoped: None },
-        HookScope::Untrusted => FileScopeCheck::Unbound {
-            unscoped: Some(UNSCOPED_UNTRUSTED),
-        },
+        HookScope::Unbound => {
+            if policy_bundles::is_org_policy_enrolled() {
+                FileScopeCheck::Judged(Box::new(ScopedVerdict {
+                    bound: false,
+                    unscoped: None,
+                    verdict: check_file(repo_path, file_path, op, None),
+                }))
+            } else {
+                FileScopeCheck::Unbound { unscoped: None }
+            }
+        }
+        HookScope::Untrusted => {
+            if policy_bundles::is_org_policy_enrolled() {
+                FileScopeCheck::Judged(Box::new(ScopedVerdict {
+                    bound: false,
+                    unscoped: Some(UNSCOPED_UNTRUSTED),
+                    verdict: check_file(repo_path, file_path, op, None),
+                }))
+            } else {
+                FileScopeCheck::Unbound {
+                    unscoped: Some(UNSCOPED_UNTRUSTED),
+                }
+            }
+        }
         HookScope::Unresolved(failure) => FileScopeCheck::Judged(Box::new(ScopedVerdict {
             bound: true,
             unscoped: None,
