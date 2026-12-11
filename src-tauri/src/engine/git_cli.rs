@@ -929,6 +929,21 @@ fn git_command(repo: Option<&Path>, args: &[&str]) -> Command {
     git_command_with_env(repo, args, path_var.as_deref(), home.as_deref())
 }
 
+fn git_command_for_scope(
+    repo: Option<&Path>,
+    args: &[&str],
+    scope: Option<crate::repository_trust::TrustScope>,
+) -> Command {
+    let mut cmd = git_command(repo, args);
+    if scope == Some(crate::repository_trust::TrustScope::Inert) {
+        // Defense in depth: an inert-admitted repository has no explicit user
+        // approval, so never allow Git to initiate lazy network fetches even if
+        // a promisor configuration were missed by static inspection.
+        cmd.env("GIT_NO_LAZY_FETCH", "1");
+    }
+    cmd
+}
+
 fn git_command_with_env(
     repo: Option<&Path>,
     args: &[&str],
@@ -1103,10 +1118,10 @@ pub(crate) fn git_captured_with_stdin_timeout(
     stdin_bytes: &[u8],
     timeout: Duration,
 ) -> Result<BoundedRun, CommandError> {
-    crate::repository_trust::require_git_safe(repo)?;
+    let scope = crate::repository_trust::require_git_safe_scope(repo)?;
     let label = format!("git {}", subcommand(args));
     run_bounded_capped(
-        git_command(Some(repo), args),
+        git_command_for_scope(Some(repo), args, Some(scope)),
         &label,
         timeout,
         Some(stdin_bytes),
@@ -1346,10 +1361,10 @@ fn git_captured_inner(
     stdin_bytes: Option<&[u8]>,
     stdout_cap: usize,
 ) -> Result<BoundedRun, CommandError> {
-    crate::repository_trust::require_git_safe(repo)?;
+    let scope = crate::repository_trust::require_git_safe_scope(repo)?;
     let label = format!("git {}", subcommand(args));
     run_bounded_capped(
-        git_command(Some(repo), args),
+        git_command_for_scope(Some(repo), args, Some(scope)),
         &label,
         DEFAULT_TIMEOUT,
         stdin_bytes,
@@ -1370,9 +1385,9 @@ pub(crate) fn git_observed(
     stdout_cap: usize,
     observer: &mut dyn ProcessObserver,
 ) -> Result<BoundedRun, CommandError> {
-    crate::repository_trust::require_git_safe(repo)?;
+    let scope = crate::repository_trust::require_git_safe_scope(repo)?;
     let label = format!("git {}", subcommand(args));
-    let mut cmd = git_command(Some(repo), args);
+    let mut cmd = git_command_for_scope(Some(repo), args, Some(scope));
     let _keep_deadline_prefix = KeepDeadlinePrefix::enter();
     run_observed(&mut cmd, &label, timeout, None, stdout_cap, observer)
 }
@@ -1444,8 +1459,8 @@ pub(crate) fn git_with_index(
     args: &[&str],
     stdin_bytes: &[u8],
 ) -> Result<Vec<u8>, CommandError> {
-    crate::repository_trust::require_git_safe(repo)?;
-    let mut command = git_command(Some(repo), args);
+    let scope = crate::repository_trust::require_git_safe_scope(repo)?;
+    let mut command = git_command_for_scope(Some(repo), args, Some(scope));
     // Canonical paths carry the Windows verbatim prefix, which Git rejects
     // in GIT_INDEX_FILE. The transaction may create this file, so do not
     // canonicalize it again or require it to exist before read-tree.
@@ -1489,9 +1504,9 @@ pub(crate) fn git_captured_quarantined(
     alternates: &std::ffi::OsStr,
     timeout: Duration,
 ) -> Result<BoundedRun, CommandError> {
-    crate::repository_trust::require_git_safe(repo)?;
+    let scope = crate::repository_trust::require_git_safe_scope(repo)?;
     let label = format!("git {}", subcommand(args));
-    let mut command = git_command(Some(repo), args);
+    let mut command = git_command_for_scope(Some(repo), args, Some(scope));
     command.env("GIT_OBJECT_DIRECTORY", object_dir);
     command.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", alternates);
     run_bounded(command, &label, timeout, None)
@@ -1506,9 +1521,9 @@ pub(crate) fn git_spawn_quarantined_streaming(
     alternates: &std::ffi::OsStr,
     timeout: Duration,
 ) -> Result<super::process::StreamingChild, CommandError> {
-    crate::repository_trust::require_git_safe(repo)?;
+    let scope = crate::repository_trust::require_git_safe_scope(repo)?;
     let label = format!("git {}", subcommand(args));
-    let mut command = git_command(Some(repo), args);
+    let mut command = git_command_for_scope(Some(repo), args, Some(scope));
     command.env("GIT_OBJECT_DIRECTORY", object_dir);
     command.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", alternates);
     super::process::spawn_streaming(&mut command, &label, timeout)
@@ -1882,9 +1897,9 @@ fn git_run_inner(
     stdout_cap: usize,
     shared: bool,
 ) -> Result<(Vec<u8>, Option<Incomplete>), CommandError> {
-    if let Some(repo) = repo {
-        crate::repository_trust::require_git_safe(repo)?;
-    }
+    let scope = repo
+        .map(crate::repository_trust::require_git_safe_scope)
+        .transpose()?;
     let sub = subcommand(args);
     let label = format!("git {}", sub);
     let started = Instant::now();
@@ -1914,7 +1929,7 @@ fn git_run_inner(
         {
             return Err(read_cancel::cancelled());
         }
-        let cmd = git_command(repo, args);
+        let cmd = git_command_for_scope(repo, args, scope);
         let remaining = timeout.saturating_sub(started.elapsed());
         if remaining.is_zero() {
             return Err(format!("{label}{TIMEOUT_MARKER}{}s", timeout.as_secs_f64()).into());
@@ -3505,6 +3520,32 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn inert_scope_pins_git_no_lazy_fetch() {
+        let inert = git_environment_of(&git_command_for_scope(
+            Some(Path::new("/tmp")),
+            &["status"],
+            Some(crate::repository_trust::TrustScope::Inert),
+        ));
+        assert_eq!(
+            inert.get("GIT_NO_LAZY_FETCH").and_then(Option::as_deref),
+            Some("1")
+        );
+
+        let trusted = git_environment_of(&git_command_for_scope(
+            Some(Path::new("/tmp")),
+            &["status"],
+            Some(crate::repository_trust::TrustScope::Repository),
+        ));
+        assert!(
+            trusted
+                .get("GIT_NO_LAZY_FETCH")
+                .and_then(Option::as_deref)
+                .is_none(),
+            "explicitly approved repositories keep normal lazy-fetch behavior unless fenced"
+        );
     }
 
     #[test]

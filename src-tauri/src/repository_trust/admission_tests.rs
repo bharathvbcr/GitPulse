@@ -110,6 +110,34 @@ fn a_repository_that_names_a_program_is_not_inert_and_says_which_key() {
     refused_with_required(require(repo.path()));
 }
 
+#[test]
+fn a_promisor_repository_is_not_inert_and_requires_explicit_approval() {
+    use std::io::Write;
+    let by_config = repo();
+    fs::OpenOptions::new()
+        .append(true)
+        .open(by_config.path().join(".git/config"))
+        .unwrap()
+        .write_all(b"[remote \"origin\"]\n\turl = http://127.0.0.1:9/repo.git\n\tpromisor = true\n")
+        .unwrap();
+    let preview = inspect(&text(by_config.path())).unwrap();
+    assert_eq!(preview.scope, TrustScope::None);
+    assert!(preview
+        .not_inert
+        .unwrap()
+        .contains("remote.origin.promisor"));
+    refused_with_required(require_git_safe(by_config.path()));
+
+    let by_pack = repo();
+    let pack = by_pack.path().join(".git/objects/pack");
+    fs::create_dir_all(&pack).unwrap();
+    fs::write(pack.join("pack-test.promisor"), b"").unwrap();
+    let preview = inspect(&text(by_pack.path())).unwrap();
+    assert_eq!(preview.scope, TrustScope::None);
+    assert!(preview.not_inert.unwrap().contains("promisor"));
+    refused_with_required(require_git_safe(by_pack.path()));
+}
+
 /// A watch only reads, so it takes the Git-read admission: an inert repository
 /// can be watched with no approval, and one that names a program still cannot.
 #[test]
@@ -341,6 +369,12 @@ fn only_git_is_covered_at_the_spawn_seam() {
     let mut allowed = std::process::Command::new(&git);
     allowed.arg("--version").current_dir(repo.path());
     check_command(&mut allowed).expect("an absolute git runs in an inert repository");
+    assert!(
+        allowed
+            .get_envs()
+            .any(|(k, v)| { k == "GIT_NO_LAZY_FETCH" && v == Some(std::ffi::OsStr::new("1")) }),
+        "inert-admitted git commands must pin GIT_NO_LAZY_FETCH=1"
+    );
 
     for program in ["/bin/sh", "/usr/bin/env", "/bin/ls"] {
         let mut other = std::process::Command::new(program);
