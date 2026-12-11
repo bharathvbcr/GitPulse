@@ -15,12 +15,13 @@
     failed: "danger",
     degraded: "warn",
     could_not_run: "unknown",
+    turned_off: "unknown",
   };
   const tone = $derived(TONES[state] ?? "neutral");
 </script>
 
 <div class="verdict" data-testid="verification" data-state={state}>
-  <span class="gp-chip font-semibold {state === 'could_not_run' ? 'border-dashed' : ''}" data-tone={tone} data-testid="verification-chip" data-state={state}>{VERDICT_LABELS[state]}</span>
+  <span class="gp-chip font-semibold {state === 'could_not_run' || state === 'turned_off' ? 'border-dashed' : ''}" data-tone={tone} data-testid="verification-chip" data-state={state}>{VERDICT_LABELS[state]}</span>
   {#if verification.stale && state !== "none"}
     <span class="text-xs text-textMuted" data-testid="verification-stale">for an earlier commit</span>
   {/if}

@@ -8,7 +8,15 @@ vi.mock("../diagnostics/report", async (importOriginal) => ({
 
 const { invoke } = await import("../ipc/invoke");
 const { reportPanelError } = await import("../diagnostics/report");
-const { coverageMetric, locMetric, repoMetrics, storageMetric, totalCodeLines } = await import("./repoMetrics");
+const {
+  applyRepoMetricsScope,
+  coverageMetric,
+  invalidateRepoMetrics,
+  locMetric,
+  repoMetrics,
+  storageMetric,
+  totalCodeLines,
+} = await import("./repoMetrics");
 
 const invokeMock = vi.mocked(invoke);
 const reportMock = vi.mocked(reportPanelError);
@@ -222,5 +230,45 @@ describe("totalCodeLines", () => {
       candidate_files: 1,
     };
     expect(totalCodeLines(report)).toBe(0);
+  });
+});
+
+describe("feature-derived gating of repoMetrics scans", () => {
+  it("suppresses individual Insights metrics when their view or section is disabled and resumes on re-enable", async () => {
+    vi.useFakeTimers();
+    try {
+      invokeMock.mockResolvedValue({ stats: [], truncated: false, scan: { truncated: false } });
+      const activeScope = { activeKey: REPO, retainedKeys: [REPO], visible: true };
+
+      // Turn off view:insights: none of loc, coverage, or storage should run automatically.
+      applyRepoMetricsScope(activeScope, ["view:insights"]);
+      const unsubLoc = locMetric.subscribe(REPO, () => {});
+      const unsubCov = coverageMetric.subscribe(REPO, () => {});
+      const unsubSto = storageMetric.subscribe(REPO, () => {});
+      try {
+        invalidateRepoMetrics(REPO, null, ["view:insights"]);
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(invokeMock).not.toHaveBeenCalled();
+
+        // Turn view:insights back on, but keep storage disabled: loc & coverage run, storage stays quiet.
+        applyRepoMetricsScope(activeScope, ["section:insights:storage"]);
+        await vi.advanceTimersByTimeAsync(10_000);
+        const calledCommands = invokeMock.mock.calls.map(([cmd]) => cmd);
+        expect(calledCommands).toContain("cmd_get_language_stats");
+        expect(calledCommands).toContain("cmd_scan_coverage");
+        expect(calledCommands).not.toContain("cmd_storage_scan");
+
+        // Re-enable storage: storage scan resumes immediately.
+        applyRepoMetricsScope(activeScope, []);
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(invokeMock.mock.calls.map(([cmd]) => cmd)).toContain("cmd_storage_scan");
+      } finally {
+        unsubLoc();
+        unsubCov();
+        unsubSto();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

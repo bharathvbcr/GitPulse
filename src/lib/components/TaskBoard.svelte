@@ -88,6 +88,8 @@
   import TaskMergeDialog from "./TaskMergeDialog.svelte";
   import CardVerdict from "./CardVerdict.svelte";
   import { getBoardVerdicts, sameVerdicts, type CardVerdict as Verdict } from "../workbench/verification";
+  import { featureStore } from "../features/featureStore";
+  import { isFeatureDisabled } from "../features/clamp";
   import { childProgressLabel, getBoardLineage, sameLineage, withLineage, type CardLineage } from "../workbench/lineage";
   import { mergeEligibility } from "../workbench/taskMerge";
   import TaskEditor from "./TaskEditor.svelte";
@@ -1042,6 +1044,19 @@
       else { verdicts = new Map(); verdictError = explainError(cause); }
     }
   }
+  const verificationSweepOff = $derived(isFeatureDisabled("bg:verification-sweep", $featureStore.disabled));
+  let lastVerificationSweepOff: boolean | null = null;
+  $effect(() => {
+    const off = verificationSweepOff;
+    if (lastVerificationSweepOff === null) {
+      lastVerificationSweepOff = off;
+      return;
+    }
+    if (lastVerificationSweepOff === off) return;
+    lastVerificationSweepOff = off;
+    const ids = Object.values(columns).flatMap((col) => (col?.items ?? []).map((card) => card.id));
+    if (ids.length > 0 && !disposed) void loadVerdicts(ids, revision);
+  });
   /**
    * One batched read of each loaded card's parent and subtask progress. A
    * failure is shown, never drawn as "no subtasks": a parent with open

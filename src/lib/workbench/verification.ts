@@ -8,7 +8,7 @@ import { WorkbenchError, request } from "./client";
  * must not read as a failure or as a pass. `degraded` is a verdict that could
  * not be trusted and is never a pass either.
  */
-export const VERDICT_STATES = ["none", "running", "passed", "failed", "degraded", "could_not_run"] as const;
+export const VERDICT_STATES = ["none", "running", "passed", "failed", "degraded", "could_not_run", "turned_off"] as const;
 export type VerdictState = (typeof VERDICT_STATES)[number];
 
 export interface CriterionResult { index: number; text: string; status: string; findings: string[] }
@@ -30,6 +30,7 @@ export const VERDICT_LABELS: Readonly<Record<VerdictState, string>> = Object.fre
   failed: "Failed",
   degraded: "Degraded",
   could_not_run: "Couldn't run",
+  turned_off: "Turned off",
 });
 
 /** What a reader should take from each state, shown beside the chip. */
@@ -40,6 +41,7 @@ export const VERDICT_HINTS: Readonly<Record<VerdictState, string>> = Object.free
   failed: "A check found a defect or an unmet criterion.",
   degraded: "A check couldn't run or couldn't be trusted. This is not a pass.",
   could_not_run: "Verification did not run, so there is no verdict. This is not a failure.",
+  turned_off: "Automatic verification sweep is turned off in Settings → Features. Run Verify manually to judge this task.",
 });
 
 const MAX_CRITERIA = 200, MAX_TEXT = 8192;

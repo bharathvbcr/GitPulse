@@ -258,12 +258,21 @@ fn landed_candidate(record: Option<&Record>, logs: &str) -> bool {
     })
 }
 
+/// The subsystem name Diagnostics lists while automatic verification is off.
+const SUBSYSTEM: &str = "workbench-verification";
+
+/// Diagnostics' reason while the driver is turned off.
+const TURNED_OFF: &str =
+    "turned off in Settings → Features; automatic task verification sweeps are not running";
+
 /// The driver's memory between sweeps.
 #[derive(Default)]
 pub(crate) struct Driver {
     attempts: HashMap<(String, String), Attempt>,
     /// Cards whose landed-commit pass the gate held, and when to ask again.
     landed_held: HashMap<(String, String), Instant>,
+    /// The last Diagnostics health state reported, so unchanged ticks do not re-log.
+    reported: Option<Option<String>>,
 }
 
 /// What a sweep did, for the log line and for tests.
@@ -331,6 +340,46 @@ fn could_not_run_record(item_id: &str, request: &str, target: &Target, why: &str
 }
 
 impl Driver {
+    /// What Diagnostics lists for the verification driver: `"turned off"` when
+    /// disabled, or `None` when enabled.
+    pub(crate) fn health(&self, enabled: bool) -> Option<String> {
+        if enabled {
+            None
+        } else {
+            Some(TURNED_OFF.into())
+        }
+    }
+
+    /// Hands [`Self::health`] to Diagnostics when it changed since the last report.
+    fn report_health(&mut self, enabled: bool) {
+        let health = self.health(enabled);
+        if self.reported.as_ref() == Some(&health) {
+            return;
+        }
+        match &health {
+            Some(reason) => crate::supervisor::note_degraded(SUBSYSTEM, reason),
+            None => crate::supervisor::note_recovered(SUBSYSTEM),
+        }
+        self.reported = Some(health);
+    }
+
+    /// One wake of the driver loop, without the sleep: skips all SQLite sweeps
+    /// when disabled and updates Diagnostics either way.
+    pub(crate) fn tick(
+        &mut self,
+        enabled: bool,
+        store: Option<&Store>,
+        backend: &dyn Backend,
+    ) -> Option<Report> {
+        let report = if enabled {
+            store.map(|open| self.sweep(open, backend))
+        } else {
+            None
+        };
+        self.report_health(enabled);
+        report
+    }
+
     /// One pass over the held cards. Never panics on a bad card: each card's
     /// failure is that card's only.
     pub(crate) fn sweep(&mut self, store: &Store, backend: &dyn Backend) -> Report {
@@ -581,17 +630,45 @@ fn start(
 /// works with the sidecar down.
 ///
 /// `state` is one of `none`, `running`, `passed`, `failed`, `degraded`,
-/// `could_not_run`. `stale` says the verdict was reached for a commit the
-/// worktree has since moved past.
+/// `could_not_run`, `turned_off`. `stale` says the verdict was reached for a
+/// commit the worktree has since moved past.
 pub(crate) fn status(
     store: &Store,
     backend: &dyn Backend,
     id: &str,
 ) -> Result<Value, WorkbenchError> {
+    status_with(
+        store,
+        backend,
+        id,
+        crate::tool_config::verification_sweep_enabled(),
+    )
+}
+
+pub(crate) fn status_with(
+    store: &Store,
+    backend: &dyn Backend,
+    id: &str,
+    auto_verify_enabled: bool,
+) -> Result<Value, WorkbenchError> {
     let record = backend
         .memo()
         .latest(store, id)
         .map_err(|m| WorkbenchError::new("store_error", m))?;
+    if !auto_verify_enabled {
+        if let Some(card) = intake::get_item(store, id)? {
+            if let Some(target) = target_of(&card) {
+                if !record.as_ref().is_some_and(|r| r.head == target.head) {
+                    return Ok(json!({
+                        "ok": true,
+                        "state": "turned_off",
+                        "stale": false,
+                        "record": record,
+                    }));
+                }
+            }
+        }
+    }
     Ok(describe(record, backend, &mut HashMap::new(), true))
 }
 
@@ -600,13 +677,28 @@ pub(crate) fn status(
 pub(crate) const MAX_BATCH: usize = 256;
 
 /// The verdict of many cards in one read, for the board. Only the cards that
-/// have ever been verified are named; the rest are `none` by absence. Any card
+/// have ever been verified (or are held awaiting verification while automatic
+/// sweeps are turned off) are named; the rest are `none` by absence. Any card
 /// whose record cannot be read fails the whole read, so the board says so
 /// rather than drawing the others as if the failure were a clean "none".
 pub(crate) fn status_batch(
     store: &Store,
     backend: &dyn Backend,
     ids: &[String],
+) -> Result<Value, WorkbenchError> {
+    status_batch_with(
+        store,
+        backend,
+        ids,
+        crate::tool_config::verification_sweep_enabled(),
+    )
+}
+
+pub(crate) fn status_batch_with(
+    store: &Store,
+    backend: &dyn Backend,
+    ids: &[String],
+    auto_verify_enabled: bool,
 ) -> Result<Value, WorkbenchError> {
     if ids.len() > MAX_BATCH {
         return Err(WorkbenchError::new(
@@ -621,7 +713,21 @@ pub(crate) fn status_batch(
         .latest_many(store, ids)
         .map_err(|m| WorkbenchError::new("store_error", m))?;
     for id in ids {
-        if let Some(record) = records.remove(id) {
+        let record = records.remove(id);
+        if !auto_verify_enabled {
+            if let Some(card) = intake::get_item(store, id)? {
+                if let Some(target) = target_of(&card) {
+                    if !record.as_ref().is_some_and(|r| r.head == target.head) {
+                        items.insert(
+                            id.clone(),
+                            json!({"ok": true, "state": "turned_off", "stale": false}),
+                        );
+                        continue;
+                    }
+                }
+            }
+        }
+        if let Some(record) = record {
             items.insert(
                 id.clone(),
                 describe(Some(record), backend, &mut heads, false),
@@ -1154,10 +1260,17 @@ pub(crate) fn install(host: WorkbenchState) {
         // board's reads must not queue behind that.
         let mut own: Option<(Store, FileId)> = None;
         while host.check_open().is_ok() {
+            let enabled = crate::tool_config::verification_sweep_enabled();
+            if !enabled {
+                own = None;
+                driver.tick(false, None, &backend);
+                std::thread::sleep(SWEEP_PERIOD);
+                continue;
+            }
             match host.ensure_existing_profile_upgraded() {
                 Ok(true) => {
-                    if let Some(open) = driver_store(host.profile_path().ok(), &mut own) {
-                        let report = driver.sweep(open, &backend);
+                    let open = driver_store(host.profile_path().ok(), &mut own);
+                    if let Some(report) = driver.tick(true, open, &backend) {
                         if report != Report::default() {
                             log::info!(target: "workbench", "verification driver: {report:?}");
                         }
@@ -1165,9 +1278,11 @@ pub(crate) fn install(host: WorkbenchState) {
                 }
                 Ok(false) => {
                     own = None;
+                    driver.tick(true, None, &backend);
                 }
                 Err(error) => {
                     own = None;
+                    driver.tick(true, None, &backend);
                     log::warn!(
                         target: "workbench",
                         "verification driver waiting on profile gate: {}: {}",
@@ -1180,6 +1295,126 @@ pub(crate) fn install(host: WorkbenchState) {
         }
     }) {
         log::warn!(target: "workbench", "verification driver did not start: {error}");
+    }
+}
+
+#[cfg(test)]
+mod gating_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingBackend {
+        starts: AtomicUsize,
+        memo: Memo,
+    }
+
+    impl CountingBackend {
+        fn new() -> Self {
+            Self {
+                starts: AtomicUsize::new(0),
+                memo: Memo::new(),
+            }
+        }
+    }
+
+    impl Backend for CountingBackend {
+        fn start(&self, _params: Value) -> Result<Value, WorkbenchError> {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({"ok": true}))
+        }
+        fn head_of(&self, _worktree: &str) -> Result<String, CommandError> {
+            Ok("a".repeat(40))
+        }
+        fn base_of(&self, _worktree: &str, _head: &str) -> Result<String, CommandError> {
+            Ok("b".repeat(40))
+        }
+        fn now(&self) -> Instant {
+            Instant::now()
+        }
+        fn cancelled(&self) -> bool {
+            false
+        }
+        fn memo(&self) -> &Memo {
+            &self.memo
+        }
+    }
+
+    fn seed_held_card(store: &Store, head: &str) -> String {
+        let repo = query(
+            store,
+            "repositories.put",
+            &json!({
+                "id": "repo-1",
+                "request_id": "put-repo-1",
+                "expected_revision": 0,
+                "name": "r",
+                "identity_key": "local:/tmp/fake-wt",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let repo_id = repo["item"]["id"].as_str().unwrap().to_owned();
+        let logs = format!(
+            "{HELD_MARKER}2026-01-01T00:00:00Z) ---\n{TARGET_PREFIX}{}\n",
+            json!({"worktree": "/tmp/fake-wt", "head": head})
+        );
+        let item = query(
+            store,
+            "items.put",
+            &json!({
+                "id": "task-1",
+                "request_id": "put-task-1",
+                "expected_revision": 0,
+                "repository_ids": [repo_id],
+                "primary_repository_id": repo_id,
+                "title": "Held task",
+                "status": "review",
+                "logs": logs,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        item["item"]["id"].as_str().unwrap().to_owned()
+    }
+
+    #[test]
+    fn disabled_driver_skips_sweeps_reports_turned_off_and_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("wb.sqlite")).unwrap();
+        let head = "a".repeat(40);
+        let id = seed_held_card(&store, &head);
+        let backend = CountingBackend::new();
+        let mut driver = Driver::default();
+
+        // Disabled tick executes zero sweeps and reports "turned off" in Diagnostics.
+        let report = driver.tick(false, Some(&store), &backend);
+        assert!(report.is_none());
+        assert_eq!(backend.starts.load(Ordering::SeqCst), 0);
+        let degraded = crate::supervisor::degraded();
+        let entry = degraded
+            .iter()
+            .find(|d| d.subsystem == SUBSYSTEM)
+            .expect("workbench-verification should report degraded while turned off");
+        assert!(
+            entry.reason.to_ascii_lowercase().contains("turned off"),
+            "unexpected Diagnostics reason: {}",
+            entry.reason
+        );
+
+        // Held review card surfaces explicit "turned_off" state while disabled.
+        let single = status_with(&store, &backend, &id, false).unwrap();
+        assert_eq!(single["state"], "turned_off");
+        let batch = status_batch_with(&store, &backend, std::slice::from_ref(&id), false).unwrap();
+        assert_eq!(batch["items"][&id]["state"], "turned_off");
+
+        // Re-enabling clears Diagnostics even before a profile sweep runs.
+        driver.tick(true, None, &backend);
+        assert!(
+            !crate::supervisor::degraded()
+                .iter()
+                .any(|d| d.subsystem == SUBSYSTEM),
+            "workbench-verification should recover once re-enabled"
+        );
     }
 }
 

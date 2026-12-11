@@ -4,7 +4,7 @@ import { render } from "svelte/server";
 import CardVerdict from "./CardVerdict.svelte";
 import { VERDICT_LABELS, type CardVerdict as Verdict } from "../workbench/verification";
 
-const STATES: Verdict["state"][] = ["running", "passed", "failed", "degraded", "could_not_run"];
+const STATES: Verdict["state"][] = ["running", "passed", "failed", "degraded", "could_not_run", "turned_off"];
 const html = (verdict: Verdict) => render(CardVerdict, { props: { verdict } }).body;
 
 describe("the verdict chip on a board card", () => {
@@ -15,9 +15,13 @@ describe("the verdict chip on a board card", () => {
     expect(out).not.toContain("earlier commit");
   });
 
-  it("keeps all five states visibly distinct", () => {
+  it("keeps all verdict states visibly distinct", () => {
     expect(new Set(STATES.map((state) => VERDICT_LABELS[state])).size).toBe(STATES.length);
     expect(html({ state: "could_not_run", stale: false })).not.toMatch(/>(Passed|Failed)</);
+    const turnedOff = html({ state: "turned_off", stale: false });
+    expect(turnedOff).toContain("Turned off");
+    expect(turnedOff).toContain('data-tone="unknown"');
+    expect(turnedOff).toContain("border-dashed");
   });
 
   it("marks a verdict that is for an earlier commit, for readers and for assistive tech", () => {

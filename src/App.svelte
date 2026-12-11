@@ -6,12 +6,16 @@
   import { invoke } from "./lib/ipc/invoke";
   import { listen } from "@tauri-apps/api/event";
   import { currentRepoPath, repoStore, pathsTrustedForBackground } from "./lib/stores/repoStore";
-  import { repoMetrics } from "./lib/metrics/repoMetrics";
+  import { applyRepoMetricsScope, invalidateRepoMetrics, repoMetrics } from "./lib/metrics/repoMetrics";
   import { liveIndex } from "./lib/codeintel/liveIndex";
   import { autoInit } from "./lib/codeintel/autoInit";
   import type { DevmapBuildProgress } from "./lib/codeintel/types";
   import { onDocsRepoChanged, setDocsVaultRefreshScope } from "./lib/docs/liveVault";
-  import { installBackgroundScope } from "./lib/async/backgroundScope";
+  import {
+    createFileDerivedTargets,
+    EMPTY_BACKGROUND_SCOPE,
+    installBackgroundScope,
+  } from "./lib/async/backgroundScope";
   import { graphStore } from "./lib/stores/graphStore";
   import { themeStore } from "./lib/stores/themeStore";
   import { filterStore } from "./lib/stores/filterStore";
@@ -741,8 +745,9 @@
 
     track(installBackgroundScope({
       subscribe: repoStore.subscribe,
+      subscribeFeatures: featureStore.subscribe,
       target: document,
-      apply: (scope) => {
+      apply: (scope, disabled = []) => {
         const trusted = pathsTrustedForBackground(
           get(repoStore).openTabs,
           scope.activeKey,
@@ -752,10 +757,13 @@
           retainedKeys: trusted.retainedKeys,
           visible: scope.visible,
         };
-        liveIndex.setScope(background);
-        autoInit.setScope(background);
-        setDocsVaultRefreshScope(background);
-        repoMetrics.setScope(background);
+        const codeMapScope = sectionDisabled("code", "map", disabled)
+          ? EMPTY_BACKGROUND_SCOPE
+          : background;
+        liveIndex.setScope(codeMapScope);
+        autoInit.setScope(codeMapScope);
+        setDocsVaultRefreshScope(codeMapScope);
+        applyRepoMetricsScope(background, disabled);
       },
     }));
 
@@ -1362,13 +1370,14 @@
     // Views derived from the checkout's files. Shared by watcher events and by
     // the status poll, which sees the nested edits the non-recursive worktree
     // watch cannot.
-    const fileDerivedTargets = {
-      metrics: (repo: string, touched: RepoChange | null) => repoMetrics.invalidate(repo, touched),
+    const fileDerivedTargets = createFileDerivedTargets({
+      disabledFeatures: () => get(featureStore).disabled,
+      invalidateMetrics: (repo, touched, disabled) => invalidateRepoMetrics(repo, touched, disabled),
       // Live index: gated incremental `devmap build` when the map is stale
       // (or the watcher dirty signal forces it) and no build is in flight.
-      codeIndex: (repo: string) => liveIndex.onRepoChanged(repo),
-      docs: (repo: string) => onDocsRepoChanged(repo),
-    };
+      onCodeIndexChanged: (repo) => liveIndex.onRepoChanged(repo),
+      onDocsChanged: (repo) => onDocsRepoChanged(repo),
+    });
     track(
       repoStore.onPolledChange((repo, polled) => {
         const blocked = get(repoStore).openTabs.some(

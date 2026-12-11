@@ -611,6 +611,7 @@ pub async fn cmd_features_save(
 ) -> Result<crate::tool_config::FeaturesView, IpcError> {
     off_thread(move || {
         crate::tool_config::set_features(disabled).map_err(CommandError::from)?;
+        crate::workbench::external_changes::wake();
         Ok(crate::tool_config::features_view())
     })
     .await

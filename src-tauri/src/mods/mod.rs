@@ -71,4 +71,119 @@ impl ModsState {
             watcher: Mutex::new(None),
         }
     }
+
+    /// Synchronizes `ModWatcher` with the installed mod set: starts watching
+    /// only when at least one mod is installed and safe mode is off, and drops
+    /// the watcher handle when zero mods remain (or safe mode is turned on).
+    pub fn sync_watcher<R: tauri::Runtime>(&self, app: &tauri::AppHandle<R>) {
+        self.sync_watcher_with(|root| watcher::ModWatcher::start(app.clone(), root));
+    }
+
+    pub(crate) fn sync_watcher_with<F>(&self, start: F)
+    where
+        F: FnOnce(&std::path::Path) -> Result<watcher::ModWatcher, String>,
+    {
+        let (has_mods, root) = {
+            let reg = self
+                .registry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (reg.has_installed_mods(), reg.root_dir.clone())
+        };
+        let mut guard = self
+            .watcher
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !has_mods || is_safe_mode() {
+            *guard = None;
+            return;
+        }
+        if guard.is_none() {
+            match start(&root) {
+                Ok(w) => *guard = Some(w),
+                Err(error) => {
+                    log::warn!(target: "mods", "mod watcher did not start: {error}");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod demand_watcher_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn test_state(root: &std::path::Path) -> ModsState {
+        ModsState {
+            registry: Arc::new(Mutex::new(registry::ModRegistry::load(root))),
+            watcher: Mutex::new(None),
+        }
+    }
+
+    fn write_mod(root: &std::path::Path, id: &str) {
+        let dir = root.join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("manifest.json"),
+            format!(
+                r#"{{"schema_version":1,"id":"{id}","name":"Test {id}","version":"1.0.0","kind":"theme"}}"#
+            ),
+        )
+        .unwrap();
+    }
+
+    fn dummy_watcher(root: &std::path::Path) -> Result<watcher::ModWatcher, String> {
+        watcher::ModWatcher::start_headless(root)
+    }
+
+    #[test]
+    fn mod_watcher_is_demand_driven_across_boot_install_and_uninstall() {
+        set_safe_mode(false, None);
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let starts = AtomicUsize::new(0);
+
+        // Boot with zero installed mods: watcher must not start.
+        state.sync_watcher_with(|root| {
+            starts.fetch_add(1, Ordering::SeqCst);
+            dummy_watcher(root)
+        });
+        assert_eq!(starts.load(Ordering::SeqCst), 0);
+        assert!(state.watcher.lock().unwrap().is_none());
+
+        // Install first mod: watcher starts on demand.
+        write_mod(dir.path(), "alpha");
+        state.sync_watcher_with(|root| {
+            starts.fetch_add(1, Ordering::SeqCst);
+            dummy_watcher(root)
+        });
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        assert!(state.watcher.lock().unwrap().is_some());
+
+        // Install second mod: existing watcher stays active without restarting.
+        write_mod(dir.path(), "beta");
+        state.sync_watcher_with(|root| {
+            starts.fetch_add(1, Ordering::SeqCst);
+            dummy_watcher(root)
+        });
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        assert!(state.watcher.lock().unwrap().is_some());
+
+        // Uninstall one mod while another remains: watcher stays active.
+        state.registry.lock().unwrap().remove_mod("alpha").unwrap();
+        state.sync_watcher_with(|root| {
+            starts.fetch_add(1, Ordering::SeqCst);
+            dummy_watcher(root)
+        });
+        assert!(state.watcher.lock().unwrap().is_some());
+
+        // Uninstall final mod: watcher handle is dropped.
+        state.registry.lock().unwrap().remove_mod("beta").unwrap();
+        state.sync_watcher_with(|root| {
+            starts.fetch_add(1, Ordering::SeqCst);
+            dummy_watcher(root)
+        });
+        assert!(state.watcher.lock().unwrap().is_none());
+    }
 }

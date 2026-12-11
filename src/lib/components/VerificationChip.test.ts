@@ -36,6 +36,15 @@ describe("the verdict chip", () => {
     expect(out).not.toContain(">Passed<");
   });
 
+  it("renders turned_off distinctly with dashed unknown styling and manual Verify guidance", () => {
+    const out = html(at("turned_off"));
+    expect(out).toContain('data-state="turned_off"');
+    expect(out).toContain('data-tone="unknown"');
+    expect(out).toContain("border-dashed");
+    expect(out).toContain("Turned off");
+    expect(out).toContain("Verify");
+  });
+
   it("expands to per-criterion results with their findings", () => {
     const out = html(at("failed", { record }));
     expect(out).toContain("<details");

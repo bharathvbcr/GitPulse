@@ -125,6 +125,16 @@ impl ModWatcher {
 
         Ok(Self { _watcher: watcher })
     }
+
+    #[cfg(test)]
+    pub(crate) fn start_headless(root_dir: &Path) -> Result<Self, String> {
+        std::fs::create_dir_all(root_dir).map_err(|e| e.to_string())?;
+        let mut watcher = notify::recommended_watcher(|_| {}).map_err(|e| e.to_string())?;
+        watcher
+            .watch(root_dir, RecursiveMode::Recursive)
+            .map_err(|e| e.to_string())?;
+        Ok(Self { _watcher: watcher })
+    }
 }
 
 #[cfg(test)]

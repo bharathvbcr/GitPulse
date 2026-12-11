@@ -10,8 +10,9 @@
     failed: "danger",
     degraded: "warn",
     could_not_run: "unknown",
+    turned_off: "unknown",
     running: "neutral",
   };
 </script>
 
-<span class="gp-chip w-fit font-semibold {verdict.state === 'could_not_run' ? 'border-dashed' : ''}" data-tone={TONES[verdict.state]} data-testid="card-verdict" data-state={verdict.state} data-stale={verdict.stale || undefined} title={VERDICT_HINTS[verdict.state]}>{VERDICT_LABELS[verdict.state]}{#if verdict.stale}<span class="sr-only"> (for an earlier commit)</span><span aria-hidden="true"> *</span>{/if}</span>
+<span class="gp-chip w-fit font-semibold {verdict.state === 'could_not_run' || verdict.state === 'turned_off' ? 'border-dashed' : ''}" data-tone={TONES[verdict.state]} data-testid="card-verdict" data-state={verdict.state} data-stale={verdict.stale || undefined} title={VERDICT_HINTS[verdict.state]}>{VERDICT_LABELS[verdict.state]}{#if verdict.stale}<span class="sr-only"> (for an earlier commit)</span><span aria-hidden="true"> *</span>{/if}</span>

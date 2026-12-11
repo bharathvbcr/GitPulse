@@ -394,6 +394,35 @@ pub struct InitReport {
 /// cross-repository search and import links anything to read. Passing an empty
 /// set skips the registry without touching it.
 pub fn initialize(repo_path: &str, open_repos: &[String]) -> Result<InitReport, CommandError> {
+    initialize_with_enabled(
+        repo_path,
+        open_repos,
+        crate::tool_config::code_map_enabled(),
+    )
+}
+
+pub(crate) fn initialize_with_enabled(
+    repo_path: &str,
+    open_repos: &[String],
+    enabled: bool,
+) -> Result<InitReport, CommandError> {
+    if !enabled {
+        let reason =
+            "Code Map is turned off in Settings → Features; DevMap initialization is skipped"
+                .to_string();
+        return Ok(InitReport {
+            repo: repo_path.to_string(),
+            state_dir: String::new(),
+            exclude: ExcludeOutcome::NotNeeded {
+                reason: reason.clone(),
+            },
+            workspace_registry: None,
+            workspace_reason: Some(reason),
+            skipped_untrusted: Vec::new(),
+            skipped_unavailable: Vec::new(),
+            devmap_available: false,
+        });
+    }
     let repo = validate_repo(repo_path)?;
     let state_dir = devmap_extract::paths::state_dir(&repo);
     let exclude = ensure_state_dir_excluded(&repo);
@@ -801,5 +830,26 @@ mod tests {
             "{confirmed_reason}"
         );
         assert!(!confirmed_reason.contains("deferred under load"));
+    }
+
+    #[test]
+    fn disabled_code_map_returns_disabled_report_without_spawning_probes() {
+        // Non-existent path proves validate_repo and git probes never ran.
+        let report = initialize_with_enabled("/nonexistent/repo/disabled", &[], false).unwrap();
+        assert!(report.workspace_registry.is_none());
+        assert!(!report.devmap_available);
+        assert!(
+            matches!(report.exclude, ExcludeOutcome::NotNeeded { ref reason } if reason.to_ascii_lowercase().contains("turned off")),
+            "unexpected exclude outcome: {:?}",
+            report.exclude
+        );
+        assert!(
+            report
+                .workspace_reason
+                .as_deref()
+                .is_some_and(|r| r.to_ascii_lowercase().contains("turned off")),
+            "unexpected workspace_reason: {:?}",
+            report.workspace_reason
+        );
     }
 }

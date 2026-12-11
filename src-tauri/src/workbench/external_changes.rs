@@ -38,6 +38,12 @@ use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use tauri::{Emitter, Manager};
 
+/// The subsystem name Diagnostics lists while the external-change poller is off.
+const SUBSYSTEM: &str = "workbench-external-changes";
+
+/// Diagnostics' reason while both task surfaces are turned off.
+const TURNED_OFF: &str = "turned off in Settings → Features; task board live updates are paused";
+
 const VISIBLE_PERIOD: Duration = Duration::from_millis(1_000);
 /// The shortest hidden wait, so a clock that reads wrongly cannot spin the loop.
 const MIN_WAIT: Duration = Duration::from_millis(1);
@@ -205,6 +211,19 @@ pub(crate) fn install(app: &tauri::AppHandle) {
 pub(crate) trait Env {
     /// False once the task host is shutting down.
     fn is_open(&self) -> bool;
+    /// False when both task surfaces (`surface:tasks` and `section:work:tasks`)
+    /// are turned off in Settings → Features.
+    fn is_enabled(&self) -> bool {
+        true
+    }
+    /// Reports whether the watcher is suppressed in Diagnostics.
+    fn note_enabled(&mut self, enabled: bool) {
+        if enabled {
+            crate::supervisor::note_recovered(SUBSYSTEM);
+        } else {
+            crate::supervisor::note_degraded(SUBSYSTEM, TURNED_OFF);
+        }
+    }
     fn now(&self) -> Instant;
     /// Daily retention's own clock, hidden window or not.
     fn retention_tick(&mut self, now: Instant);
@@ -233,6 +252,7 @@ pub(crate) trait Env {
 pub(crate) fn drive(env: &mut impl Env, beacon: &Beacon) {
     let mut last_error: Option<String> = None;
     let mut presence = Presence { verified: None };
+    let mut reported_disabled = false;
     loop {
         // Before the host is asked whether it is open and before the window is
         // looked at, so nothing can slip between: a close that lands after this
@@ -241,6 +261,19 @@ pub(crate) fn drive(env: &mut impl Env, beacon: &Beacon) {
         let seen = beacon.generation();
         if !env.is_open() {
             break;
+        }
+        let enabled = env.is_enabled();
+        if !enabled {
+            if !reported_disabled {
+                env.note_enabled(false);
+                reported_disabled = true;
+            }
+            env.wait(beacon, seen, VERIFY_EVERY);
+            continue;
+        }
+        if reported_disabled {
+            env.note_enabled(true);
+            reported_disabled = false;
         }
         let now = env.now();
         env.retention_tick(now);
@@ -282,6 +315,17 @@ struct Live {
 impl Env for Live {
     fn is_open(&self) -> bool {
         self.host.check_open().is_ok()
+    }
+    fn is_enabled(&self) -> bool {
+        crate::tool_config::external_changes_enabled()
+    }
+    fn note_enabled(&mut self, enabled: bool) {
+        if enabled {
+            crate::supervisor::note_recovered(SUBSYSTEM);
+        } else {
+            self.watcher.connection = None;
+            crate::supervisor::note_degraded(SUBSYSTEM, TURNED_OFF);
+        }
     }
     fn now(&self) -> Instant {
         Instant::now()
@@ -1191,5 +1235,98 @@ mod tests {
             "the show after the burst was slept through"
         );
         looped.stop();
+    }
+
+    #[test]
+    fn disabled_task_surfaces_skip_poll_report_turned_off_and_resume_on_wake() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct GatedEnv {
+            open: Arc<AtomicBool>,
+            enabled: Arc<AtomicBool>,
+            polls: Arc<AtomicUsize>,
+            waits: Arc<AtomicUsize>,
+        }
+
+        impl Env for GatedEnv {
+            fn is_open(&self) -> bool {
+                self.open.load(Ordering::Acquire)
+            }
+            fn is_enabled(&self) -> bool {
+                self.enabled.load(Ordering::Acquire)
+            }
+            fn now(&self) -> Instant {
+                Instant::now()
+            }
+            fn retention_tick(&mut self, _now: Instant) {}
+            fn retention_next_in(&self, _now: Instant) -> Duration {
+                Duration::from_secs(3600)
+            }
+            fn query_window(&self) -> bool {
+                true
+            }
+            fn poll(&mut self) -> Result<bool, String> {
+                self.polls.fetch_add(1, Ordering::SeqCst);
+                Ok(false)
+            }
+            fn announce(&self) -> Result<(), String> {
+                Ok(())
+            }
+            fn wait(&mut self, beacon: &Beacon, seen: u64, timeout: Duration) {
+                self.waits.fetch_add(1, Ordering::SeqCst);
+                beacon.wait(seen, timeout);
+            }
+        }
+
+        let open = Arc::new(AtomicBool::new(true));
+        let enabled = Arc::new(AtomicBool::new(false));
+        let polls = Arc::new(AtomicUsize::new(0));
+        let waits = Arc::new(AtomicUsize::new(0));
+        let beacon = Arc::new(Beacon::new(true));
+
+        let mut env = GatedEnv {
+            open: Arc::clone(&open),
+            enabled: Arc::clone(&enabled),
+            polls: Arc::clone(&polls),
+            waits: Arc::clone(&waits),
+        };
+        let thread_beacon = Arc::clone(&beacon);
+        let handle = std::thread::spawn(move || super::drive(&mut env, &thread_beacon));
+
+        assert!(until(Duration::from_secs(2), || {
+            waits.load(Ordering::SeqCst) >= 1
+        }));
+        assert_eq!(
+            polls.load(Ordering::SeqCst),
+            0,
+            "poll must not run while disabled"
+        );
+        assert!(
+            crate::supervisor::degraded()
+                .iter()
+                .any(|d| d.subsystem == super::SUBSYSTEM
+                    && d.reason.to_ascii_lowercase().contains("turned off")),
+            "Diagnostics must report turned off while suppressed"
+        );
+
+        // Re-enable and wake the beacon (the same wake cmd_features_save triggers).
+        enabled.store(true, Ordering::Release);
+        beacon.wake();
+
+        assert!(
+            until(Duration::from_secs(2), || polls.load(Ordering::SeqCst) >= 1),
+            "poll must resume immediately after wake"
+        );
+        assert!(
+            !crate::supervisor::degraded()
+                .iter()
+                .any(|d| d.subsystem == super::SUBSYSTEM),
+            "Diagnostics must clear turned off after re-enable"
+        );
+
+        open.store(false, Ordering::Release);
+        beacon.wake();
+        handle.join().unwrap();
     }
 }
