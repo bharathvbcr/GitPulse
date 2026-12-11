@@ -14,6 +14,8 @@ export function isModalOccupied(
   doc: Pick<Document, "querySelector"> = document,
   except?: string,
 ): boolean {
-  const selector = except ? `[aria-modal="true"]:not([${except}])` : '[aria-modal="true"]';
+  const selector = except
+    ? `[aria-modal="true"]:not([${except}]), dialog[open]:not([data-non-modal]):not([${except}])`
+    : '[aria-modal="true"], dialog[open]:not([data-non-modal])';
   return doc.querySelector(selector) !== null;
 }

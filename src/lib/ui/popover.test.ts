@@ -574,3 +574,148 @@ describe("popover outside a browser", () => {
     expect(() => handle.destroy()).not.toThrow();
   });
 });
+
+describe("native HTML Popover API integration", () => {
+  function nativePopoverNode(focusables: Array<{ focus: () => void; hasAttribute: () => boolean; getAttribute: () => null }> = []) {
+    const attrs = new Map<string, string>();
+    const classes = new Set<string>();
+    const listeners = new Map<string, Array<(e: Event) => void>>();
+    const style: Record<string, string> = {};
+    let open = false;
+    let showCalls = 0;
+    let hideCalls = 0;
+    const node = {
+      nodeType: 1,
+      offsetWidth: 160,
+      offsetHeight: 90,
+      style,
+      classList: {
+        add: (c: string) => classes.add(c),
+        has: (c: string) => classes.has(c),
+      },
+      hasAttribute: (name: string) => attrs.has(name),
+      getAttribute: (name: string) => attrs.get(name) ?? null,
+      setAttribute: (name: string, value: string) => attrs.set(name, value),
+      contains: (other: unknown) => other === node || focusables.includes(other as never),
+      querySelectorAll: () => focusables,
+      addEventListener: (type: string, fn: (e: Event) => void) => {
+        const list = listeners.get(type) ?? [];
+        list.push(fn);
+        listeners.set(type, list);
+      },
+      removeEventListener: (type: string, fn: (e: Event) => void) => {
+        const list = listeners.get(type) ?? [];
+        listeners.set(type, list.filter((entry) => entry !== fn));
+      },
+      showPopover: () => {
+        open = true;
+        showCalls += 1;
+        for (const fn of listeners.get("toggle") ?? []) {
+          fn({ newState: "open", oldState: "closed" } as unknown as Event);
+        }
+      },
+      hidePopover: () => {
+        if (!open) return;
+        open = false;
+        hideCalls += 1;
+        for (const fn of listeners.get("toggle") ?? []) {
+          fn({ newState: "closed", oldState: "open" } as unknown as Event);
+        }
+      },
+      lightDismiss: () => {
+        open = false;
+        for (const fn of listeners.get("toggle") ?? []) {
+          fn({ newState: "closed", oldState: "open" } as unknown as Event);
+        }
+      },
+      get open() { return open; },
+      get showCalls() { return showCalls; },
+      get hideCalls() { return hideCalls; },
+      classes,
+      attrs,
+    };
+    return node;
+  }
+
+  it("sets popover='auto', calls showPopover() on mount, focuses first control on toggle open, and restores focus to trigger on close", () => {
+    fakeWindow();
+    const doc: { activeElement: unknown; body: Record<string, never>; documentElement: Record<string, never> } = {
+      activeElement: null,
+      body: {},
+      documentElement: {},
+    };
+    const trigger = {
+      nodeType: 1,
+      isConnected: true,
+      contains: (other: unknown) => other === trigger,
+      getBoundingClientRect: () => ({ left: 40, top: 40, right: 120, bottom: 64 }) as DOMRect,
+      focus: vi.fn(() => { doc.activeElement = trigger; }),
+    };
+    doc.activeElement = trigger;
+    vi.stubGlobal("document", doc);
+
+    const firstControl = {
+      nodeType: 1,
+      hasAttribute: () => false,
+      getAttribute: () => null,
+      focus: vi.fn(() => { doc.activeElement = firstControl; }),
+    };
+    const node = nativePopoverNode([firstControl]);
+    const onDismiss = vi.fn();
+
+    const handle = popover(node as unknown as HTMLElement, {
+      anchor: { kind: "element", element: trigger as unknown as HTMLElement, gap: 6 },
+      restoreFocusTo: trigger as unknown as HTMLElement,
+      onDismiss,
+    });
+
+    expect(node.attrs.get("popover")).toBe("auto");
+    expect(node.classes.has("gp-popover")).toBe(true);
+    expect(node.showCalls).toBe(1);
+    expect(firstControl.focus).toHaveBeenCalledTimes(1);
+    expect(doc.activeElement).toBe(firstControl);
+
+    // Simulate browser light-dismiss (e.g., Escape or outside click)
+    node.lightDismiss();
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+    expect(trigger.focus).toHaveBeenCalledTimes(1);
+    expect(doc.activeElement).toBe(trigger);
+
+    handle.destroy();
+  });
+
+  it("calls hidePopover() and restores focus on programmatic destroy", () => {
+    fakeWindow();
+    const doc: { activeElement: unknown; body: Record<string, never>; documentElement: Record<string, never> } = {
+      activeElement: null,
+      body: {},
+      documentElement: {},
+    };
+    const trigger = {
+      nodeType: 1,
+      isConnected: true,
+      contains: () => false,
+      getBoundingClientRect: () => ({ left: 40, top: 40, right: 120, bottom: 64 }) as DOMRect,
+      focus: vi.fn(() => { doc.activeElement = trigger; }),
+    };
+    const firstControl = {
+      nodeType: 1,
+      hasAttribute: () => false,
+      getAttribute: () => null,
+      focus: vi.fn(() => { doc.activeElement = firstControl; }),
+    };
+    doc.activeElement = trigger;
+    vi.stubGlobal("document", doc);
+
+    const node = nativePopoverNode([firstControl]);
+    const handle = popover(node as unknown as HTMLElement, {
+      native: true,
+      restoreFocusTo: trigger as unknown as HTMLElement,
+    });
+    expect(doc.activeElement).toBe(firstControl);
+
+    handle.destroy();
+    expect(node.hideCalls).toBe(1);
+    expect(trigger.focus).toHaveBeenCalledTimes(1);
+  });
+});

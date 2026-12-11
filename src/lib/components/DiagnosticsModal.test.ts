@@ -29,14 +29,15 @@ const source = readFileSync(join(here, "DiagnosticsModal.svelte"), "utf8");
 describe("DiagnosticsModal", () => {
   it("renders nothing while closed", () => {
     const { body } = render(DiagnosticsModal, { props: { isOpen: false } });
-    expect(body).not.toContain('role="dialog"');
+    expect(body).not.toContain("<dialog");
   });
 
   it("keeps crash-only backend evidence reachable when the frontend ring is empty", () => {
     diagnostics.clear();
     const { body } = render(DiagnosticsModal, { props: { isOpen: true } });
 
-    expect(body).toContain('role="dialog"');
+    expect(body).toContain("<dialog");
+    expect(body).toContain('aria-modal="true"');
     expect(body).toContain('aria-label="Filter by severity"');
     expect(body).toContain("No frontend diagnostics recorded");
     expect(body).toContain("Loading backend diagnostics");

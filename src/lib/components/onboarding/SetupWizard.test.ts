@@ -53,17 +53,17 @@ describe("SetupWizard with no repository open", () => {
 });
 
 describe("SetupWizard dialog accessibility", () => {
-  it("traps focus, closes on Escape, and restores focus through the shared action", () => {
-    expect(source).toContain('import { trapFocus } from "../../ui/focusTrap"');
-    expect(source).toMatch(/aria-modal="true"[\s\S]*?use:trapFocus/);
-    expect(source).toContain('event.key !== "Escape"');
-    expect(source).toContain("isImeComposition(event)");
-    expect(source).toContain("onkeydown={onDialogKeydown}");
+  it("opens as a native modal dialog, closes on Escape, and restores focus through nativeDialog", () => {
+    expect(source).toContain('import { nativeDialog } from "../../ui/nativeDialog"');
+    expect(source).toMatch(/aria-modal="true"[\s\S]*?use:nativeDialog/);
+    expect(source).toContain("onDismiss: dismissSetupWizard");
+    expect(source).not.toContain("use:trapFocus");
   });
 
-  it("keeps the dialog role on the card, not the scrim", () => {
-    expect(source).toMatch(/<div\s+class="gp-scrim[^>]*role="presentation"/);
-    expect(source.match(/role="dialog"/g)).toHaveLength(1);
+  it("renders as a single native modal <dialog> without a manual scrim", () => {
+    expect(source.match(/<dialog\b/g)).toHaveLength(1);
+    expect(source).toContain("gp-dialog");
+    expect(source).not.toContain("gp-scrim");
   });
 
   it("cannot Install before the selected tool's ladder has loaded", () => {

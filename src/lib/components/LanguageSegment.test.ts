@@ -51,6 +51,9 @@ describe("LanguageSegment", () => {
     // — the trigger among them, or its own pointerdown would close the panel
     // a beat before its click reopened it — and that Escape closes it.
     expect(source).toContain("use:popover={dismissal}");
+    expect(source).toContain('popover="auto"');
+    expect(source).toContain("gp-popover");
+    expect(source).not.toContain("use:portal");
     expect(source).toContain("[data-language-panel], [data-language-trigger]");
     expect(source).toContain('escape: "bubble"');
     expect(source).toContain("resize: true");

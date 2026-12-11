@@ -117,13 +117,14 @@ function panel(body: string, id: string): string {
 describe("SettingsModal", () => {
   it("renders nothing while closed", () => {
     const { body } = render(SettingsModal, { props: { isOpen: false } });
-    expect(body).not.toContain('role="dialog"');
+    expect(body).not.toContain("<dialog");
   });
 
   it("exposes theme and density as labelled stateful controls", () => {
     const body = open();
 
-    expect(body).toContain('role="dialog"');
+    expect(body).toContain("<dialog");
+    expect(body).toContain('aria-modal="true"');
     expect(body).toContain('aria-label="Theme appearance"');
     expect(body).toContain('aria-label="Density"');
     expect(body).toContain('aria-label="Graph width"');

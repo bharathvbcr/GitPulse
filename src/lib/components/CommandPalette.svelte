@@ -8,8 +8,9 @@
   import { interfaceStore } from "../stores/interfaceStore";
   import { isPromptOpen } from "../stores/modalStore";
   import { sameRepo, isCaseInsensitiveFs, displayName } from "../repos/paths";
-  import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../ui/transitions";
-  import { trapFocus } from "../ui/focusTrap";
+  import { cardScale, cardScaleOut } from "../ui/transitions";
+  import { nativeDialog } from "../ui/nativeDialog";
+  import { isModalOccupied } from "../keyboard/modalOccupied";
   import { LAYERS } from "../ui/layers";
   import { isImeComposition } from "../keyboard/imeGuard";
   import { shellOwnsKey } from "../keyboard/terminalFocus";
@@ -226,7 +227,7 @@
   }
 
   function modalOccupied(): boolean {
-    return isPromptOpen() || Boolean(document.querySelector('[aria-modal="true"]:not([data-command-palette])'));
+    return isPromptOpen() || isModalOccupied(document, "data-command-palette");
   }
 
   function requestOpen() {
@@ -406,12 +407,20 @@
     </div>
   {/if}
 {:else if isOpen}
-  <div role="dialog" aria-modal="true" aria-labelledby="command-palette-title" data-command-palette tabindex="-1"
-    onclick={event => { if (event.target === event.currentTarget) close(); }}
+  <dialog
+    aria-modal="true"
+    aria-labelledby="command-palette-title"
+    data-command-palette
+    tabindex="-1"
+    use:nativeDialog={{
+      onDismiss: close,
+      initialFocus: () => inputEl ?? null,
+      restoreFocus: !handingOff,
+    }}
     onkeydown={event => event.stopPropagation()}
-    in:fade={backdropFade()} out:fade={handingOff ? { duration: 0 } : backdropFadeOut()} class="gp-scrim palette-scrim bg-black/40" style="z-index: {LAYERS.MODAL}">
-    <!-- Immediate teardown restores focus before a follow-on prompt mounts. -->
-    <div use:trapFocus={{ initial: () => inputEl ?? null }} in:scale={cardScale()} out:scale={handingOff ? { duration: 0 } : cardScaleOut()} class="palette-card gp-card bg-surface text-textPrimary border border-edgeStrong shadow-float">
+    class="gp-dialog palette-dialog"
+  >
+    <div class="palette-card gp-card bg-surface text-textPrimary border border-edgeStrong shadow-float">
       <header class="palette-header">
         <div class="palette-heading"><span class="palette-brand"><Search size={14} /> <h2 id="command-palette-title">Command palette</h2></span>
           <span class="palette-repo" title={repoPath ?? "No repository open"}><FolderGit2 size={12} />{repoPath ? displayName(repoPath) : "Workspace"}</span>
@@ -428,11 +437,11 @@
       </header>
       {@render cardBody()}
     </div>
-  </div>
+  </dialog>
 {/if}
 
 <style>
-  .palette-scrim { display:flex; align-items:flex-start; justify-content:center; padding: min(12vh, 100px) 16px 20px; }
+  .palette-dialog { width: min(680px, calc(100vw - 32px)); margin: min(12vh, 100px) auto auto; }
   .palette-card { width: min(680px, 100%); max-height: calc(100dvh - min(12vh, 100px) - 20px); display:flex; flex-direction:column; overflow:hidden; border-radius: var(--gp-r-xl); }
   .palette-header { padding:16px 18px 0; flex-shrink:0; }
   .palette-inline { max-height: min(560px, calc(100dvh - 120px)); }
@@ -479,5 +488,5 @@
   .palette-card :global(.palette-spinner) { animation:palette-spin calc(var(--gp-dur-emphasis) * 2) linear infinite; }
   @keyframes palette-spin { to { transform:rotate(360deg); } }
   @media (prefers-reduced-motion:reduce) { .palette-card :global(.palette-spinner) { animation:none; } }
-  @media (max-width:540px) { .palette-scrim { padding:16px 8px; } .palette-card { max-height:calc(100dvh - 32px); } .palette-category { display:none; } .palette-header { padding:12px 12px 0; } .palette-results { max-height:none; } }
+  @media (max-width:540px) { .palette-card { max-height:calc(100dvh - 32px); } .palette-category { display:none; } .palette-header { padding:12px 12px 0; } .palette-results { max-height:none; } }
 </style>

@@ -6,10 +6,10 @@ import { render } from "svelte/server";
 import Dialog, { closesOnKey, preferredFocus, sheetOffset, sheetSlide } from "./Dialog.svelte";
 import { BACKDROP_IN_MS, BACKDROP_OUT_MS, CARD_IN_MS, CARD_OUT_MS } from "../ui/transitions";
 import { setReduceMotionOverride, type MediaMatch } from "../motion/easing";
-import { LAYERS } from "../ui/layers";
-import { trapFocus } from "../ui/focusTrap";
+import { nativeDialog } from "../ui/nativeDialog";
 
 const source = readFileSync(new URL("./Dialog.svelte", import.meta.url), "utf8");
+const appCss = readFileSync(new URL("../../app.css", import.meta.url), "utf8");
 
 const text = (value: string) => createRawSnippet(() => ({ render: () => `<p>${value}</p>` }));
 
@@ -30,27 +30,27 @@ describe("Dialog markup", () => {
   });
 
   it("renders nothing while closed", () => {
-    expect(dialog({ open: false })).not.toContain("role=\"dialog\"");
+    expect(dialog({ open: false })).not.toContain("<dialog");
   });
 
-  it("is a modal dialog named by its title", () => {
+  it("is a native modal dialog named by its title", () => {
     const html = dialog();
-    expect(html).toContain('role="dialog"');
+    expect(html).toContain("<dialog");
     expect(html).toContain('aria-modal="true"');
     const labelledBy = /aria-labelledby="([^"]+)"/.exec(html)?.[1];
     expect(labelledBy).toBeTruthy();
     // Svelte's server output brackets dynamic text in <!--[0--> comments.
     expect(html).toMatch(new RegExp(`<h2 id="${labelledBy}"[^>]*>(?:<!--[^>]*-->)*Delete branch\\?`));
-    // aria-modal is the marker isModalOccupied() looks for.
+    // aria-modal is the marker isModalOccupied() looks for alongside dialog[open].
     expect(html.match(/aria-modal="true"/g)).toHaveLength(1);
   });
 
-  it("lays the card on a scrim at the modal layer, from LAYERS and not a literal", () => {
+  it("promotes the card via native top-layer <dialog> without a manual scrim or z-index", () => {
     const html = dialog();
-    expect(html).toContain("gp-scrim");
+    expect(html).toContain("gp-dialog");
     expect(html).toContain("gp-card");
-    expect(html).toContain(`z-index: ${LAYERS.MODAL};`);
-    expect(source).toContain("LAYERS.MODAL");
+    expect(html).not.toContain("gp-scrim");
+    expect(source).toContain("use:nativeDialog");
     expect(source).not.toMatch(/z-\[|\bz-\d+\b|z-index:\s*\d/);
   });
 
@@ -68,11 +68,11 @@ describe("Dialog markup", () => {
   });
 
   describe("sizes", () => {
-    it("md is 480 wide and lg is 720, centred in the scrim", () => {
+    it("md is 480 wide and lg is 720, centred in the top layer", () => {
       const md = dialog({ size: "md" });
       expect(md).toContain('data-dialog-size="md"');
       expect(md).toContain("max-w-120");
-      expect(md).toContain("items-center justify-center");
+      expect(md).not.toContain("data-dialog-edge=");
       const lg = dialog({ size: "lg" });
       expect(lg).toContain('data-dialog-size="lg"');
       expect(lg).toContain("max-w-180");
@@ -84,12 +84,11 @@ describe("Dialog markup", () => {
     it("sheet is a full-height panel anchored to the chosen edge", () => {
       const right = dialog({ size: "sheet" });
       expect(right).toContain('data-dialog-size="sheet"');
+      expect(right).toContain('data-dialog-edge="right"');
       expect(right).toContain("h-full");
-      expect(right).toContain("justify-end");
-      expect(right).not.toContain("items-center justify-center");
       expect(right).toContain("var(--gp-r-xl) 0 0 var(--gp-r-xl)");
       const left = dialog({ size: "sheet", edge: "left" });
-      expect(left).toContain("justify-start");
+      expect(left).toContain('data-dialog-edge="left"');
       expect(left).toContain("0 var(--gp-r-xl) var(--gp-r-xl) 0");
     });
 
@@ -128,49 +127,22 @@ describe("Dialog markup", () => {
       expect(source).toMatch(/function close\(\) \{\s*if \(!dismissable\) return;/);
     });
 
-    it("closes on a scrim click only when the press began on the scrim", () => {
-      expect(source).toContain("pressedOnScrim = event.target === event.currentTarget;");
-      expect(source).toContain("const hit = pressedOnScrim && event.target === event.currentTarget;");
+    it("delegates native cancel and backdrop dismissal to nativeDialog and closesOnKey", () => {
+      expect(source).toContain("oncancel={onCancel}");
+      expect(source).toContain('if (closesOnKey({ key: "Escape" }, dismissable))');
+      expect(source).toContain("use:nativeDialog={{");
+      expect(source).toContain("onDismiss: close");
     });
   });
 });
 
 describe("Dialog enter and exit", () => {
-  it("gives the scrim a fade in and a fade out", () => {
-    expect(source).toContain("in:fade={backdropFade()}");
-    expect(source).toContain("out:fade={backdropFadeOut()}");
-  });
-
-  it("gives the centered card a scale in and a scale out", () => {
-    expect(source).toContain("in:scale|global={cardScale()}");
-    expect(source).toContain("out:scale|global={cardScaleOut()}");
-  });
-
-  it("gives the sheet a slide in and a slide out", () => {
-    expect(source).toContain("in:sheetSlide|global={{ edge }}");
-    expect(source).toContain("out:sheetSlide|global={{ edge, outro: true }}");
-  });
-
-  it("plays the card's transitions globally, because it sits in a nested block", () => {
-    // Svelte transitions are local by default: they play only when the block
-    // that directly holds the element is created or destroyed. The card is
-    // inside `{#if sheet}`, inside `{#if open}`, so a local outro would be
-    // skipped when `open` goes false, leaving only the scrim's fade. Found by
-    // listing document.getAnimations() after Escape: the scrim had its 70 ms
-    // outro and the card had none.
-    for (const directive of source.match(/\b(?:in|out):(?:scale|sheetSlide)[^=\s]*=/g) ?? []) {
-      expect(directive, directive).toContain("|global");
-    }
-    expect(source.match(/\b(?:in|out):(?:scale|sheetSlide)\|global=/g)).toHaveLength(4);
-  });
-
-  it("has exactly as many outros as intros, so no surface lacks one", () => {
-    const intros = source.match(/\bin:[a-zA-Z]+(?:\|global)?=/g) ?? [];
-    const outros = source.match(/\bout:[a-zA-Z]+(?:\|global)?=/g) ?? [];
-    expect(intros).toHaveLength(3);
-    expect(outros).toHaveLength(intros.length);
-    const kind = (directive: string) => directive.replace(/^(?:in|out):/, "");
-    expect(outros.map(kind).sort()).toEqual(intros.map(kind).sort());
+  it("delegates top-layer enter and exit transitions to CSS @starting-style and allow-discrete", () => {
+    expect(source).not.toMatch(/\b(?:in|out):/);
+    expect(appCss).toContain("dialog.gp-dialog");
+    expect(appCss).toContain("dialog.gp-dialog::backdrop");
+    expect(appCss).toContain("@starting-style");
+    expect(appCss).toContain("transition-behavior: allow-discrete");
   });
 
   it("carries no literal duration or easing of its own", () => {
@@ -265,45 +237,53 @@ describe("Dialog focus", () => {
     expect(preferredFocus(empty)).toBe(empty);
   });
 
-  it("is wired into the focus trap, with initialFocus taking precedence", () => {
-    expect(source).toContain("use:trapped");
-    expect(source).toMatch(/return trapFocus\(card, \{\s*initial: \(\) => \{\s*const requested = initialFocus \? initialFocus\(\) : null;\s*if \(requested\) return requested;/);
-    expect(source).toContain("preferredFocus(card)");
+  it("is wired into nativeDialog, with initialFocus taking precedence", () => {
+    expect(source).toContain("use:nativeDialog={{");
+    expect(source).toMatch(/function resolveInitialFocus\(dialogEl: HTMLElement\): HTMLElement \{\s*const requested = initialFocus \? initialFocus\(\) : null;\s*if \(requested\) return requested;/);
+    expect(source).toContain("preferredFocus(dialogEl)");
   });
 });
 
 /**
- * The shell's trap, as the Dialog wires it: trapFocus records the opener on
- * mount, cycles Tab inside the card, and hands focus back on destroy. The
- * action has its own suite; this drives it through the same options Dialog
- * passes, against a stand-in document, because the unit environment is Node.
+ * The shell's top-layer lifecycle, as Dialog wires it: nativeDialog calls
+ * showModal(), moves focus to preferredFocus / initialFocus, blocks cancel
+ * when dismissable is false, and restores focus to the opener on destroy.
  */
-describe("Dialog trap behavior through trapFocus", () => {
-  class Fake {
-    attrs = new Map<string, string>();
-    listeners = new Map<string, (e: unknown) => void>();
-    children: Fake[] = [];
+describe("Dialog top-layer behavior through nativeDialog", () => {
+  class FakeDialog {
+    open = false;
+    listeners = new Map<string, Set<(e: unknown) => void>>();
     isConnected = true;
-    constructor(readonly name: string, attrs: Record<string, string> = {}) {
-      for (const [k, v] of Object.entries(attrs)) this.attrs.set(k, v);
+    showModalCalls = 0;
+    closeCalls = 0;
+    constructor(readonly name: string) {}
+    showModal() {
+      this.open = true;
+      this.showModalCalls += 1;
     }
-    getAttribute(n: string) {
-      return this.attrs.get(n) ?? null;
-    }
-    hasAttribute(n: string) {
-      return this.attrs.has(n);
+    close() {
+      this.open = false;
+      this.closeCalls += 1;
     }
     focus() {
       (globalThis as unknown as { document: { activeElement: unknown } }).document.activeElement = this;
     }
     addEventListener(type: string, fn: (e: unknown) => void) {
-      this.listeners.set(type, fn);
+      let set = this.listeners.get(type);
+      if (!set) {
+        set = new Set();
+        this.listeners.set(type, set);
+      }
+      set.add(fn);
     }
-    removeEventListener(type: string) {
-      this.listeners.delete(type);
+    removeEventListener(type: string, fn: (e: unknown) => void) {
+      this.listeners.get(type)?.delete(fn);
     }
     querySelectorAll() {
-      return this.children;
+      return [];
+    }
+    dispatch(type: string, event: Record<string, unknown>) {
+      for (const fn of this.listeners.get(type) ?? []) fn(event);
     }
   }
 
@@ -314,48 +294,68 @@ describe("Dialog trap behavior through trapFocus", () => {
   });
 
   function setup() {
-    g.HTMLElement = Fake;
-    const opener = new Fake("opener");
+    g.HTMLElement = FakeDialog;
+    const opener = new FakeDialog("opener");
     g.document = { activeElement: opener };
-    const field = new Fake("field");
-    const close = new Fake("close");
-    const ok = new Fake("ok");
-    const card = new Fake("card", { tabindex: "-1" });
-    card.children = [close, field, ok];
-    return { opener, field, close, ok, card };
+    const field = new FakeDialog("field");
+    const node = new FakeDialog("dialog");
+    return { opener, field, node };
   }
 
-  const active = () => (g.document as { activeElement: Fake }).activeElement;
+  const active = () => (g.document as { activeElement: FakeDialog }).activeElement;
 
-  it("moves focus inside on open to the element Dialog asks for", () => {
-    const { card, field } = setup();
-    const action = trapFocus(card as unknown as HTMLElement, { initial: () => field as unknown as HTMLElement });
+  it("opens via showModal() and moves focus to the element Dialog asks for", () => {
+    const { node, field } = setup();
+    const action = nativeDialog(node as unknown as HTMLDialogElement, {
+      initialFocus: () => field as unknown as HTMLElement,
+    });
+    expect(node.showModalCalls).toBe(1);
+    expect(node.open).toBe(true);
     expect(active()).toBe(field);
     action.destroy();
   });
 
-  it("wraps Tab at both ends so focus cannot leave the card", () => {
-    const { card, ok, close } = setup();
-    const action = trapFocus(card as unknown as HTMLElement, { initial: () => ok as unknown as HTMLElement });
-    const tab = (shiftKey: boolean) => card.listeners.get("keydown")?.({ key: "Tab", shiftKey, preventDefault() {} });
-    tab(false);
-    expect(active()).toBe(close);
-    tab(true);
-    expect(active()).toBe(ok);
+  it("closes via onDismiss on native cancel only when dismissable", () => {
+    const { node } = setup();
+    let dismissed = 0;
+    const action = nativeDialog(node as unknown as HTMLDialogElement, {
+      dismissable: false,
+      onDismiss: () => {
+        dismissed += 1;
+      },
+    });
+    let prevented = false;
+    node.dispatch("cancel", { preventDefault: () => (prevented = true) });
+    expect(prevented).toBe(true);
+    expect(dismissed).toBe(0);
+
+    action.update({
+      dismissable: true,
+      onDismiss: () => {
+        dismissed += 1;
+      },
+    });
+    node.dispatch("cancel", { preventDefault: () => {} });
+    expect(dismissed).toBe(1);
     action.destroy();
   });
 
-  it("returns focus to the opener when the dialog is destroyed", () => {
-    const { card, field, opener } = setup();
-    const action = trapFocus(card as unknown as HTMLElement, { initial: () => field as unknown as HTMLElement });
+  it("returns focus to the opener and closes the dialog on destroy", () => {
+    const { node, field, opener } = setup();
+    const action = nativeDialog(node as unknown as HTMLDialogElement, {
+      initialFocus: () => field as unknown as HTMLElement,
+    });
     expect(active()).toBe(field);
     action.destroy();
+    expect(node.closeCalls).toBe(1);
     expect(active()).toBe(opener);
   });
 
   it("does not steal focus back to an opener that left the page", () => {
-    const { card, field, opener } = setup();
-    const action = trapFocus(card as unknown as HTMLElement, { initial: () => field as unknown as HTMLElement });
+    const { node, field, opener } = setup();
+    const action = nativeDialog(node as unknown as HTMLDialogElement, {
+      initialFocus: () => field as unknown as HTMLElement,
+    });
     opener.isConnected = false;
     action.destroy();
     expect(active()).toBe(field);

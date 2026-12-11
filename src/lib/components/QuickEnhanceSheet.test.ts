@@ -10,8 +10,9 @@ describe("QuickEnhanceSheet", () => {
     expect(warnings.filter((w) => w.code !== "css-unused-selector")).toEqual([]);
   });
 
-  it("is a single-blur sheet that surfaces hidden details then Manvi", () => {
-    expect(source).toContain("gp-scrim");
+  it("is a single-blur native dialog sheet that surfaces hidden details then Manvi", () => {
+    expect(source).toContain("<dialog");
+    expect(source).toContain("gp-dialog");
     expect(source).toContain("shadow-float");
     expect(source).toContain("hiddenTaskDetails");
     expect(source).toContain("TaskManviAssist");

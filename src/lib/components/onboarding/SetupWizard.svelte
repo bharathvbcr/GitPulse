@@ -54,9 +54,7 @@
   import { hostPlatform } from "../../stores/platformStore";
   import { bundleInstallTip } from "../../ui/platformCopy";
   import { t } from "../../i18n/translate";
-  import { fade, scale } from "svelte/transition";
-  import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../../ui/transitions";
-  import { trapFocus } from "../../ui/focusTrap";
+  import { nativeDialog } from "../../ui/nativeDialog";
   import { isImeComposition } from "../../keyboard/imeGuard";
   import BrandMark from "../BrandMark.svelte";
 
@@ -210,23 +208,16 @@
 {/snippet}
 
 {#if $wizard.open}
-  <div
-    class="gp-scrim fixed inset-0 flex items-center justify-center bg-black/45 p-4"
-    style="z-index: {LAYERS.PROMPT}"
-    role="presentation"
-    in:fade={backdropFade()}
-    out:fade={backdropFadeOut()}
+  <dialog
+    class="gp-dialog w-full max-w-2xl"
+    aria-modal="true"
+    aria-label={t("setup.dialogLabel")}
+    tabindex="-1"
+    onkeydown={onDialogKeydown}
+    use:nativeDialog={{ onDismiss: dismissSetupWizard }}
   >
     <div
-      class="gp-card w-full max-w-2xl max-h-[88vh] flex flex-col rounded-2xl border border-border bg-surface shadow-float overflow-hidden"
-      role="dialog"
-      aria-modal="true"
-      aria-label={t("setup.dialogLabel")}
-      tabindex="-1"
-      onkeydown={onDialogKeydown}
-      use:trapFocus
-      in:scale={cardScale()}
-      out:scale={cardScaleOut()}
+      class="gp-card w-full max-h-[88vh] flex flex-col rounded-2xl border border-border bg-surface shadow-float overflow-hidden"
     >
       <div class="flex items-center justify-between gap-3 bg-surfaceHover/40 px-5 py-3.5">
         <div class="min-w-0">
@@ -928,5 +919,5 @@
         </div>
       {/if}
     </div>
-  </div>
+  </dialog>
 {/if}

@@ -1,9 +1,6 @@
 <script lang="ts">
   import { tick } from "svelte";
-  import { fade, scale } from "svelte/transition";
-  import { backdropFade, backdropFadeOut, cardScale } from "../ui/transitions";
-  import { trapFocus } from "../ui/focusTrap";
-  import { LAYERS } from "../ui/layers";
+  import { nativeDialog } from "../ui/nativeDialog";
   import {
     ALTERNATE_ANSWER,
     cancelPrompt,
@@ -63,25 +60,19 @@
 </script>
 
 {#if pending && options}
-  <div
-    role="dialog"
+  <dialog
     aria-modal="true"
     aria-label={options.title}
     tabindex="-1"
-    onclick={(e) => e.target === e.currentTarget && cancelPrompt()}
+    use:nativeDialog={{ onDismiss: cancelPrompt, autofocus: false }}
     onkeydown={handleKeydown}
-    in:fade={backdropFade()}
-    out:fade={backdropFadeOut()}
-    class="gp-scrim bg-black/40 flex items-center justify-center p-4 select-none gp-gpu"
-    style="z-index: {LAYERS.PROMPT}"
+    class="gp-dialog gp-gpu w-full max-w-md select-none"
   >
     <!-- autofocus:false — the $effect below focuses the input or confirm
-         button by prompt mode; the trap still cycles Tab and restores focus
+         button by prompt mode; native <dialog> traps Tab and restores focus
          on close. -->
     <div
-      use:trapFocus={{ autofocus: false }}
-      in:scale={cardScale()}
-      class="w-full max-w-md gp-card shadow-float rounded-2xl overflow-hidden flex flex-col font-sans text-xs gp-gpu"
+      class="w-full gp-card shadow-float rounded-2xl overflow-hidden flex flex-col font-sans text-xs gp-gpu"
     >
       <div class="p-4 gp-section-edge flex items-center justify-between">
         <span class="text-sm font-semibold text-textPrimary">{options.title}</span>
@@ -129,5 +120,5 @@
         </div>
       </form>
     </div>
-  </div>
+  </dialog>
 {/if}

@@ -1948,7 +1948,8 @@ html.macos :is(.gp-glass, .gp-menu, .gp-card.shadow-float) {
    wash rather than the application behind it. Paying for a filter that cannot
    see anything is the worst of both. Dropping it hands the effect to the
    surface the eye is on and leaves the dim, which is what a scrim is for. */
-html.macos .gp-scrim {
+html.macos .gp-scrim,
+html.macos dialog.gp-dialog::backdrop {
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
   /* The dim stays each dialog's own choice; only the hue is added here. */
@@ -2397,7 +2398,8 @@ html.macos .gp-liquid-tabs .gp-seg-btn:focus-visible {
     background-color: rgb(var(--c-bg));
   }
 
-  html.macos :is(.gp-scrim, .backdrop-blur-sm) {
+  html.macos :is(.gp-scrim, .backdrop-blur-sm),
+  html.macos dialog.gp-dialog::backdrop {
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
     background-image: none;
@@ -2474,7 +2476,8 @@ html.macos[data-transparency="reduced"] .gp-glass.gp-status-bar {
   background-color: rgb(var(--c-bg));
 }
 
-html.macos[data-transparency="reduced"] :is(.gp-scrim, .backdrop-blur-sm) {
+html.macos[data-transparency="reduced"] :is(.gp-scrim, .backdrop-blur-sm),
+html.macos[data-transparency="reduced"] dialog.gp-dialog::backdrop {
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
   background-image: none;
@@ -2651,6 +2654,129 @@ html[data-fullscreen] .gp-traffic-inset {
  * lib/motion/motionPreference.test.ts pins the two lists equal — one trigger
  * can never quietly gain a rule the other lacks.
  */
+/*
+ * Native top-layer modal dialogs (`<dialog class="gp-dialog">`) and HTML
+ * Popover API overlays (`[popover].gp-popover`).
+ *
+ * Enter and exit animations use CSS `@starting-style` and
+ * `transition-behavior: allow-discrete` so elements promoted to the browser's
+ * top layer animate cleanly on both open and close without JavaScript
+ * transitions fighting native `showModal()`/`close()`/`showPopover()`/`hidePopover()`.
+ */
+dialog.gp-dialog {
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  max-width: calc(100vw - 2rem);
+  max-height: calc(100vh - 2rem);
+  margin: auto;
+  overflow: visible;
+  opacity: 0;
+  transform: scale(0.96);
+  transition-property: opacity, transform, overlay, display;
+  transition-duration: var(--gp-dur-instant);
+  transition-timing-function: var(--gp-ease-exit);
+  transition-behavior: allow-discrete;
+}
+
+dialog.gp-dialog[open] {
+  opacity: 1;
+  transform: scale(1);
+  transition-duration: var(--gp-dur-base);
+  transition-timing-function: var(--gp-ease-spatial);
+}
+
+@starting-style {
+  dialog.gp-dialog[open] {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+}
+
+dialog.gp-dialog[data-dialog-size="sheet"] {
+  max-width: 100vw;
+  max-height: 100dvh;
+  height: 100dvh;
+  margin: 0 0 0 auto;
+  transform: translateX(100%);
+}
+
+dialog.gp-dialog[data-dialog-size="sheet"][data-dialog-edge="left"] {
+  margin: 0 auto 0 0;
+  transform: translateX(-100%);
+}
+
+dialog.gp-dialog[data-dialog-size="sheet"][open] {
+  transform: translateX(0);
+}
+
+@starting-style {
+  dialog.gp-dialog[data-dialog-size="sheet"][open] {
+    opacity: 0;
+    transform: translateX(100%);
+  }
+
+  dialog.gp-dialog[data-dialog-size="sheet"][data-dialog-edge="left"][open] {
+    opacity: 0;
+    transform: translateX(-100%);
+  }
+}
+
+dialog.gp-dialog::backdrop {
+  background-color: rgb(var(--c-bg) / 0.55);
+  -webkit-backdrop-filter: blur(4px);
+  backdrop-filter: blur(4px);
+  opacity: 0;
+  transition-property: opacity, overlay, display;
+  transition-duration: var(--gp-dur-instant);
+  transition-timing-function: var(--gp-ease-exit);
+  transition-behavior: allow-discrete;
+}
+
+dialog.gp-dialog[open]::backdrop {
+  opacity: 1;
+  transition-duration: var(--gp-dur-fast);
+  transition-timing-function: var(--gp-ease-effect);
+}
+
+dialog.gp-dialog[data-backdrop-peek="true"]::backdrop {
+  background-color: rgb(var(--c-bg) / 0.08);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+@starting-style {
+  dialog.gp-dialog[open]::backdrop {
+    opacity: 0;
+  }
+}
+
+[popover].gp-popover {
+  margin: 0;
+  inset: auto;
+  opacity: 0;
+  transform: translate3d(0, 6px, 0) scale(0.97);
+  transition-property: opacity, transform, overlay, display;
+  transition-duration: var(--gp-dur-instant);
+  transition-timing-function: var(--gp-ease-exit);
+  transition-behavior: allow-discrete;
+}
+
+[popover].gp-popover:popover-open {
+  opacity: 1;
+  transform: translate3d(0, 0, 0) scale(1);
+  transition-duration: var(--gp-dur-fast);
+  transition-timing-function: var(--gp-ease-effect);
+}
+
+@starting-style {
+  [popover].gp-popover:popover-open {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0) scale(0.97);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   /* Spinners keep their glyph (static, visible) so activity indication
      survives; only the rotation/pulse motion is removed. */
@@ -2658,7 +2784,11 @@ html[data-fullscreen] .gp-traffic-inset {
     animation: none !important;
   }
 
-  html :is(.transition-colors, .transition-all, .transition, [class*="transition-["], .gp-btn, .gp-btn-primary, .gp-btn-danger, .gp-icon-btn, .gp-chip, .gp-row, .gp-menu-item, .gp-seg-btn, .gp-field, .gp-field-multi, .gp-check, .gp-view-flyout-item, .gp-focus-flash, .gp-block-chip__actions, .anchor, .gp-md-copy, .gp-scroll-cue-btn) {
+  html :is(.transition-colors, .transition-all, .transition, [class*="transition-["], .gp-btn, .gp-btn-primary, .gp-btn-danger, .gp-icon-btn, .gp-chip, .gp-row, .gp-menu-item, .gp-seg-btn, .gp-field, .gp-field-multi, .gp-check, .gp-view-flyout-item, .gp-focus-flash, .gp-block-chip__actions, .anchor, .gp-md-copy, .gp-scroll-cue-btn, dialog.gp-dialog, [popover].gp-popover) {
+    transition: none !important;
+  }
+
+  html dialog.gp-dialog::backdrop {
     transition: none !important;
   }
 
@@ -2671,7 +2801,11 @@ html[data-motion="reduced"] :is(.gp-view, .gp-overlay, .gp-pop, .gp-dock-motion,
   animation: none !important;
 }
 
-html[data-motion="reduced"] :is(.transition-colors, .transition-all, .transition, [class*="transition-["], .gp-btn, .gp-btn-primary, .gp-btn-danger, .gp-icon-btn, .gp-chip, .gp-row, .gp-menu-item, .gp-seg-btn, .gp-field, .gp-field-multi, .gp-check, .gp-view-flyout-item, .gp-focus-flash, .gp-block-chip__actions, .anchor, .gp-md-copy, .gp-scroll-cue-btn) {
+html[data-motion="reduced"] :is(.transition-colors, .transition-all, .transition, [class*="transition-["], .gp-btn, .gp-btn-primary, .gp-btn-danger, .gp-icon-btn, .gp-chip, .gp-row, .gp-menu-item, .gp-seg-btn, .gp-field, .gp-field-multi, .gp-check, .gp-view-flyout-item, .gp-focus-flash, .gp-block-chip__actions, .anchor, .gp-md-copy, .gp-scroll-cue-btn, dialog.gp-dialog, [popover].gp-popover) {
+  transition: none !important;
+}
+
+html[data-motion="reduced"] dialog.gp-dialog::backdrop {
   transition: none !important;
 }
 

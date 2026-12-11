@@ -12,7 +12,7 @@
   import { interfaceStore } from "../stores/interfaceStore";
   import { fade, scale } from "svelte/transition";
   import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../ui/transitions";
-  import { trapFocus } from "../ui/focusTrap";
+  import { nativeDialog } from "../ui/nativeDialog";
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
   import { LAYERS } from "../ui/layers";
   import { Keyboard, X, Search, Layers, GitBranch, LayoutGrid, FileDiff, SquareTerminal } from "@lucide/svelte";
@@ -275,24 +275,16 @@
 </script>
 
 {#if isOpen}
-  <div
-    role="dialog"
+  <dialog
     aria-modal="true"
     aria-label="Keyboard shortcuts"
     tabindex="-1"
-    onclick={(e) => e.target === e.currentTarget && close()}
-    onkeydown={(e) => isDialogEscape(e) && close()}
-    in:fade={backdropFade()}
-    out:fade={backdropFadeOut()}
-    class="gp-scrim bg-black/50 flex items-center justify-center p-4 select-none gp-gpu"
-    style="z-index: {LAYERS.MODAL};"
+    use:nativeDialog={{ onDismiss: close }}
+    class="gp-dialog gp-gpu w-full max-w-2xl select-none"
   >
     <!-- Modal Card -->
     <div
-      use:trapFocus
-      in:scale={cardScale()}
-      out:scale={cardScaleOut()}
-      class="w-full max-w-2xl max-h-[85vh] gp-card shadow-float rounded-2xl overflow-hidden flex flex-col gp-gpu bg-surface border border-edgeStrong"
+      class="w-full max-h-[85vh] gp-card shadow-float rounded-2xl overflow-hidden flex flex-col gp-gpu bg-surface border border-edgeStrong"
     >
       <!-- Header -->
       <div class="p-4 gp-section-edge flex items-center justify-between bg-surfaceHover/30">
@@ -433,5 +425,5 @@
         <button type="button" class="gp-btn px-3!" data-size="sm" onclick={close}>Done</button>
       </div>
     </div>
-  </div>
+  </dialog>
 {/if}

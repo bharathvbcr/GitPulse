@@ -1,12 +1,8 @@
 <script lang="ts">
   import { onDestroy, onMount, tick, untrack } from "svelte";
   import { Trash2, X } from "@lucide/svelte";
-  import { portal } from "../dom/portal";
-  import { trapFocus } from "../ui/focusTrap";
+  import { nativeDialog } from "../ui/nativeDialog";
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
-  import { LAYERS } from "../ui/layers";
-  import { fade, scale } from "svelte/transition";
-  import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../ui/transitions";
   import { DEFERRED_DELETE_MS, TaskBatch, type TaskAction } from "../workbench/taskActions";
   import type { TaskCard } from "../workbench/client";
   let { tasks, action, batch: existing, onDefer, onClose, onChanged }: {
@@ -48,8 +44,15 @@
   }
 </script>
 
-<div use:portal class="task-action-backdrop gp-scrim bg-black/50" role="presentation" style="z-index:{LAYERS.PROMPT}" in:fade={backdropFade()} out:fade={backdropFadeOut()}>
-  <div class="task-action-dialog gp-card gp-glass shadow-float" in:scale={cardScale()} out:scale={cardScaleOut()} role="dialog" aria-modal="true" aria-label={deleting ? "Delete tasks" : "Update tasks"} tabindex="-1" onkeydown={key} use:trapFocus={{initial: () => cancelButton}}>
+<dialog
+  class="gp-dialog task-action-shell"
+  aria-modal="true"
+  aria-label={deleting ? "Delete tasks" : "Update tasks"}
+  tabindex="-1"
+  onkeydown={key}
+  use:nativeDialog={{ dismissable: !busy && !uncertain, onDismiss: close, initialFocus: () => cancelButton ?? null }}
+>
+  <div class="task-action-dialog gp-card gp-glass shadow-float">
     <header><h2>{deleting ? `Delete ${rows.length === 1 ? "task" : `${rows.length} tasks`}?` : "Update tasks"}</h2><button type="button" class="gp-icon-btn" data-size="md" aria-label="Close task action" disabled={busy || uncertain} onclick={close}><X size={16} /></button></header>
     <div class="body" data-dialog-body use:scrollEdgeFade>
       {#if !started}<p>{deleting ? deferring ? `Delete these tasks from every linked repository and workspace? Nothing is deleted for ${DEFERRED_DELETE_MS / 1000} seconds, and Undo on the board keeps them. After that, deletion cannot be undone here. History is retained. Running agents continue.` : "Delete these tasks from every linked repository and workspace? History is retained, but deletion cannot be undone here. Running agents continue." : "Apply this change to the selected tasks? Existing descriptions, links and other fields are preserved."}</p>{/if}
@@ -64,10 +67,10 @@
       {:else if !started || uncertain || waiting}<button type="button" class="gp-btn" data-variant={deleting ? "danger" : "primary"} onclick={run}>{#if deleting}<Trash2 size={13} />{/if}{uncertain ? "Try again" : started ? "Continue remaining tasks" : deleting ? `Delete ${rows.length} ${rows.length === 1 ? "task" : "tasks"}` : `Update ${rows.length} ${rows.length === 1 ? "task" : "tasks"}`}</button>{/if}
     </footer>
   </div>
-</div>
+</dialog>
 <style>
-  .task-action-backdrop{position:fixed;inset:0;display:grid;place-items:center;padding:20px;color:rgb(var(--c-text))}
-  .task-action-dialog{width:min(480px,100%);max-height:calc(100dvh - 40px);display:flex;flex-direction:column;border-radius:var(--gp-r-xl);overflow:hidden}
+  .task-action-shell{width:min(480px,calc(100vw - 40px));color:rgb(var(--c-text))}
+  .task-action-dialog{width:100%;max-height:calc(100dvh - 40px);display:flex;flex-direction:column;border-radius:var(--gp-r-xl);overflow:hidden}
   header,footer{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:16px 20px;flex-shrink:0}
   h2{font-size:var(--text-base);font-weight:600;margin:0}
   .body{padding:0 20px;overflow:auto;scroll-padding-block:2rem;font-size:var(--text-xs)}
