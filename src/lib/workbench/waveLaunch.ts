@@ -63,6 +63,8 @@ export interface WaveMember {
   /** The target branch's tip before this member's merge and after it, recorded with `verifying_merge`. A record from before the gate existed has neither. */
   mergeBefore?: string | null;
   mergeAfter?: string | null;
+  /** Highest USD spend observed for this member's run. */
+  costUsd?: number;
 }
 
 export interface WaveRecord {
@@ -86,6 +88,10 @@ export interface WaveRecord {
   acceptUnchecked?: boolean;
   /** The Suggest next panel's priority filter the wave asks with, kept so a restart asks the same. Absent is any priority. */
   maxPriority?: number;
+  /** Optional cumulative USD budget ceiling for this wave. Absent means no wave-level cap. */
+  maxBudgetUsd?: number;
+  /** Cumulative USD spend accrued across all members launched by this wave. */
+  spentUsd?: number;
 }
 
 export interface Candidate { id: string; title: string }
@@ -97,7 +103,7 @@ export interface Candidate { id: string; title: string }
  */
 export interface Suggestion { candidates: Candidate[]; unread: string; unchecked: number }
 export interface VerdictRead { state: string; stale: boolean; head: string | null }
-export interface RunRead { state: string; exitCode: number | null; cwd: string; reason: string }
+export interface RunRead { state: string; exitCode: number | null; cwd: string; reason: string; costUsd?: number }
 /** What a merge did: the line to show, and the target's tip before it and after it (null when git could not say). */
 export interface MergeRead { message: string; beforeOid: string; afterOid: string | null }
 /** A verification of the merged checkout: the range from `base` (a tip before a merge) to `head` (the tip now). */
@@ -332,10 +338,26 @@ function validPriority(value: unknown): value is number {
   return typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 9;
 }
 
+/** Whether a wave budget ceiling is a positive finite USD amount. */
+export function validWaveBudget(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0;
+}
+
+/** Returns a human-readable halt reason when the wave has reached or exceeded its USD budget ceiling. */
+export function waveBudgetExceededReason(record: Pick<WaveRecord, "maxBudgetUsd" | "spentUsd">): string | null {
+  if (!validWaveBudget(record.maxBudgetUsd)) return null;
+  const spent = typeof record.spentUsd === "number" && Number.isFinite(record.spentUsd) && record.spentUsd >= 0 ? record.spentUsd : 0;
+  if (spent >= record.maxBudgetUsd) {
+    return `Wave budget cap reached ($${spent.toFixed(2)} / $${record.maxBudgetUsd.toFixed(2)}); no further task was launched.`;
+  }
+  return null;
+}
+
 /** Starts a new wave and returns at once; `finished` settles when it stops running. */
-export async function startWave(input: { repositoryId: string; n: number; waves: number; acceptUnchecked?: boolean; maxPriority?: number }, deps: WaveDeps): Promise<WaveRunner> {
-  const record: WaveRecord = { v: 1, id: deps.id(), repositoryId: input.repositoryId, n: clampWaveSize(input.n), batchesLeft: clampWaves(input.waves), batch: 0, state: "running", members: [], attempted: [], note: "", seq: 0, acceptUnchecked: input.acceptUnchecked === true };
+export async function startWave(input: { repositoryId: string; n: number; waves: number; acceptUnchecked?: boolean; maxPriority?: number; maxBudgetUsd?: number }, deps: WaveDeps): Promise<WaveRunner> {
+  const record: WaveRecord = { v: 1, id: deps.id(), repositoryId: input.repositoryId, n: clampWaveSize(input.n), batchesLeft: clampWaves(input.waves), batch: 0, state: "running", members: [], attempted: [], note: "", seq: 0, acceptUnchecked: input.acceptUnchecked === true, spentUsd: 0 };
   if (validPriority(input.maxPriority)) record.maxPriority = input.maxPriority;
+  if (validWaveBudget(input.maxBudgetUsd)) record.maxBudgetUsd = input.maxBudgetUsd;
   return drive(record, deps, true);
 }
 
@@ -384,6 +406,11 @@ async function drive(start: WaveRecord, deps: WaveDeps, fresh: boolean): Promise
   const stopTerminal = (state: WaveState, note: string) => settle((m) => m, state, note);
 
   const launchBatch = async (): Promise<boolean> => {
+    const budgetFault = waveBudgetExceededReason(record);
+    if (budgetFault) {
+      await save({ state: "halted", note: budgetFault });
+      return false;
+    }
     // A parked operation or unreadable main checkout is not this wave's to build on;
     // dirty-path disjointness is checked in Rust when each member lands.
     let blocker: string;
@@ -433,9 +460,21 @@ async function drive(start: WaveRecord, deps: WaveDeps, fresh: boolean): Promise
   };
 
   /** Changes one member of a wave that is still running; a verification that settles after the wave ended writes nothing. */
-  const update = async (taskId: string, change: Partial<WaveMember>) => {
+  const update = async (taskId: string, change: Partial<WaveMember>, spentDelta = 0) => {
     if (record.state !== "running") return;
-    await save({ members: record.members.map((m) => (m.taskId === taskId ? { ...m, ...change } : m)) });
+    const nextSpent = (record.spentUsd ?? 0) + (Number.isFinite(spentDelta) && spentDelta > 0 ? spentDelta : 0);
+    await save({
+      ...(spentDelta > 0 || record.spentUsd !== undefined ? { spentUsd: nextSpent } : {}),
+      members: record.members.map((m) => (m.taskId === taskId ? { ...m, ...change } : m)),
+    });
+  };
+
+  /** Computes incremental USD spend for a member from the latest run snapshot without double-counting. */
+  const spendDeltaFor = (m: WaveMember, run: RunRead): { costUsd?: number; delta: number } => {
+    if (typeof run.costUsd !== "number" || !Number.isFinite(run.costUsd) || run.costUsd < 0) return { delta: 0 };
+    const prev = typeof m.costUsd === "number" && Number.isFinite(m.costUsd) && m.costUsd >= 0 ? m.costUsd : 0;
+    const next = Math.max(prev, run.costUsd);
+    return { costUsd: next, delta: next - prev };
   };
 
   const stepMember = async (m: WaveMember) => {
@@ -443,28 +482,41 @@ async function drive(start: WaveRecord, deps: WaveDeps, fresh: boolean): Promise
       // A run recorded before a restart is adopted; only an absent one is prepared (with the same ids).
       let run = await deps.getRun(m.runId, abort.signal);
       if (!run) {
+        const budgetFault = waveBudgetExceededReason(record);
+        if (budgetFault) {
+          await settle(
+            (member) => (member.taskId === m.taskId ? { ...member, phase: "held", detail: `Not launched: ${budgetFault}` } : member),
+            "halted",
+            budgetFault,
+          );
+          return;
+        }
         try { run = await deps.launch(m.taskId, { runId: m.runId, requestId: m.requestId }, abort.signal); }
         catch (cause) {
           // A stop ends the wait, not the run it may have prepared; the member is left to be marked stopped.
           if (cancelled) return;
           await update(m.taskId, { phase: "held", detail: `Not launched: ${message(cause)}` }); return; }
       }
-      await update(m.taskId, { phase: "running", cwd: run.cwd, detail: "" });
+      const spend = spendDeltaFor(m, run);
+      await update(m.taskId, { phase: "running", cwd: run.cwd, detail: "", ...(spend.costUsd !== undefined ? { costUsd: spend.costUsd } : {}) }, spend.delta);
       return;
     }
     if (m.phase === "running") {
       const run = await deps.getRun(m.runId, abort.signal);
       if (!run) { await update(m.taskId, { phase: "held", detail: "The run is no longer in the store." }); return; }
-      if (run.cwd && run.cwd !== m.cwd) { await update(m.taskId, { cwd: run.cwd }); return; }
+      const spend = spendDeltaFor(m, run);
+      const costPatch = spend.costUsd !== undefined ? { costUsd: spend.costUsd } : {};
+      if (run.cwd && run.cwd !== m.cwd) { await update(m.taskId, { cwd: run.cwd, ...costPatch }, spend.delta); return; }
       if (!RUN_ENDED.has(run.state)) {
-        if (deps.now() - m.startedAt > MEMBER_DEADLINE_MS) await update(m.taskId, { phase: "held", detail: "Gave up waiting: the run did not finish in time." });
+        if (deps.now() - m.startedAt > MEMBER_DEADLINE_MS) await update(m.taskId, { phase: "held", detail: "Gave up waiting: the run did not finish in time.", ...costPatch }, spend.delta);
+        else if (spend.delta > 0) await update(m.taskId, costPatch, spend.delta);
         return;
       }
       if (run.state !== "exited" || run.exitCode !== 0) {
-        await update(m.taskId, { phase: "held", detail: `The run ${run.state === "exited" ? `exited with code ${String(run.exitCode)}` : run.state}${run.reason ? `: ${run.reason.slice(0, 200)}` : ""}.` });
+        await update(m.taskId, { phase: "held", detail: `The run ${run.state === "exited" ? `exited with code ${String(run.exitCode)}` : run.state}${run.reason ? `: ${run.reason.slice(0, 200)}` : ""}.`, ...costPatch }, spend.delta);
         return;
       }
-      await update(m.taskId, { phase: "verifying" });
+      await update(m.taskId, { phase: "verifying", ...costPatch }, spend.delta);
     }
   };
 

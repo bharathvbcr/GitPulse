@@ -524,6 +524,7 @@ pub fn translate_acp_event(event: &AcpEvent) -> TranslatedAcpEvent {
 
 /// Control messages sent from synchronous `Session` methods (`send`, `answer`,
 /// `interrupt`, `stop`) to a Codex or ACP async driver task.
+#[derive(Debug)]
 pub(crate) enum BackendControl {
     SendTurn {
         text: String,
@@ -536,13 +537,183 @@ pub(crate) enum BackendControl {
     Stop,
 }
 
+/// Per-turn wall-clock timeout, step limit, and interrupt grace window for
+/// Codex and ACP Mavi drivers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DriverTurnLimits {
+    pub turn_timeout: std::time::Duration,
+    pub max_steps: u32,
+    pub interrupt_grace: std::time::Duration,
+}
+
+impl Default for DriverTurnLimits {
+    fn default() -> Self {
+        Self {
+            turn_timeout: std::time::Duration::from_secs(15 * 60),
+            max_steps: 50,
+            interrupt_grace: std::time::Duration::from_secs(10),
+        }
+    }
+}
+
+#[derive(Default)]
+struct TurnGuardState {
+    turn_seq: u64,
+    active: bool,
+    steps: u32,
+    interrupted: bool,
+    timeout_task: Option<tokio::task::JoinHandle<()>>,
+    grace_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+/// Enforces per-turn wall-clock timeout and step caps for async backend
+/// drivers. When either limit trips, sends `BackendControl::Interrupt`, emits a
+/// synthetic `mavi_stalled` note, and escalates to `BackendControl::Stop` if
+/// the turn does not end within `interrupt_grace`.
+struct TurnLimitGuard {
+    backend: &'static str,
+    limits: DriverTurnLimits,
+    ctrl_tx: tokio::sync::mpsc::UnboundedSender<BackendControl>,
+    msg_tx: std::sync::mpsc::Sender<super::session::Msg>,
+    state: Mutex<TurnGuardState>,
+}
+
+impl TurnLimitGuard {
+    fn new(
+        backend: &'static str,
+        limits: DriverTurnLimits,
+        ctrl_tx: tokio::sync::mpsc::UnboundedSender<BackendControl>,
+        msg_tx: std::sync::mpsc::Sender<super::session::Msg>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            backend,
+            limits,
+            ctrl_tx,
+            msg_tx,
+            state: Mutex::new(TurnGuardState::default()),
+        })
+    }
+
+    fn start_turn(self: &Arc<Self>) {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(h) = st.timeout_task.take() {
+            h.abort();
+        }
+        if let Some(h) = st.grace_task.take() {
+            h.abort();
+        }
+        st.turn_seq = st.turn_seq.wrapping_add(1);
+        st.active = true;
+        st.steps = 0;
+        st.interrupted = false;
+        let seq = st.turn_seq;
+        let timeout = self.limits.turn_timeout;
+        let me = Arc::clone(self);
+        st.timeout_task = Some(tokio::spawn(async move {
+            tokio::time::sleep(timeout).await;
+            me.trigger_limit(
+                seq,
+                "turn_timeout",
+                format!(
+                    "{} turn exceeded wall-clock timeout of {}s.",
+                    me.backend,
+                    timeout.as_secs()
+                ),
+            );
+        }));
+    }
+
+    fn record_step(self: &Arc<Self>) {
+        let maybe_seq = {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if !st.active || st.interrupted {
+                return;
+            }
+            st.steps = st.steps.saturating_add(1);
+            if self.limits.max_steps > 0 && st.steps >= self.limits.max_steps {
+                Some((st.turn_seq, st.steps))
+            } else {
+                None
+            }
+        };
+        if let Some((seq, steps)) = maybe_seq {
+            self.trigger_limit(
+                seq,
+                "step_limit",
+                format!(
+                    "{} turn reached step limit ({steps}/{}).",
+                    self.backend, self.limits.max_steps
+                ),
+            );
+        }
+    }
+
+    fn trigger_limit(self: &Arc<Self>, expected_seq: u64, kind: &str, reason: String) {
+        let grace = {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if !st.active || st.turn_seq != expected_seq || st.interrupted {
+                return;
+            }
+            st.interrupted = true;
+            if let Some(h) = st.timeout_task.take() {
+                h.abort();
+            }
+            let grace = self.limits.interrupt_grace;
+            let me = Arc::clone(self);
+            st.grace_task = Some(tokio::spawn(async move {
+                tokio::time::sleep(grace).await;
+                let should_stop = {
+                    let st = me.state.lock().unwrap_or_else(|p| p.into_inner());
+                    st.active && st.turn_seq == expected_seq
+                };
+                if should_stop {
+                    let _ = me.msg_tx.send(super::session::Msg::Stderr(format!(
+                        "{} turn did not stop within {}ms grace window after interrupt; stopping backend.",
+                        me.backend,
+                        grace.as_millis()
+                    )));
+                    let _ = me.ctrl_tx.send(BackendControl::Stop);
+                }
+            }));
+            grace
+        };
+        let _ = self
+            .msg_tx
+            .send(super::session::Msg::Note(super::wire::synthetic(
+                "mavi_stalled",
+                json!({
+                    "backend": self.backend,
+                    "kind": kind,
+                    "reason": reason,
+                    "grace_ms": grace.as_millis() as u64,
+                }),
+            )));
+        let _ = self.ctrl_tx.send(BackendControl::Interrupt);
+    }
+
+    fn end_turn(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.active = false;
+        st.steps = 0;
+        st.interrupted = false;
+        if let Some(h) = st.timeout_task.take() {
+            h.abort();
+        }
+        if let Some(h) = st.grace_task.take() {
+            h.abort();
+        }
+    }
+}
+
 /// Spawns a background driver thread running a `CodexAppServerClient` session
 /// and feeding translated Mavi `Msg` events back to `Session::process`.
 pub(crate) fn spawn_codex_driver(
     config: CodexLaunchConfig,
     model: Option<String>,
     resume_thread_id: Option<String>,
+    limits: DriverTurnLimits,
     msg_tx: std::sync::mpsc::Sender<super::session::Msg>,
+    ctrl_tx: tokio::sync::mpsc::UnboundedSender<BackendControl>,
     mut ctrl_rx: tokio::sync::mpsc::UnboundedReceiver<BackendControl>,
 ) -> Result<(), String> {
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
@@ -602,17 +773,23 @@ pub(crate) fn spawn_codex_driver(
             ));
 
             let active_turn_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+            let turn_guard = TurnLimitGuard::new("codex", limits, ctrl_tx.clone(), msg_tx.clone());
             let notif_client = Arc::clone(&client);
             let notif_tx = msg_tx.clone();
             let notif_turn = Arc::clone(&active_turn_id);
+            let notif_guard = Arc::clone(&turn_guard);
             let notif_task = tokio::spawn(async move {
                 while let Some(notif) = notif_client.next_notification().await {
                     let translated = translate_codex_notification(&notif);
                     if let Some(tid) = translated.started_turn_id {
                         *notif_turn.lock().unwrap_or_else(|p| p.into_inner()) = Some(tid);
                     }
+                    if notif.method == "item/completed" {
+                        notif_guard.record_step();
+                    }
                     if notif.method == "turn/completed" {
                         *notif_turn.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                        notif_guard.end_turn();
                     }
                     for line in translated.lines {
                         if notif_tx.send(super::session::Msg::Line(line)).is_err() {
@@ -641,6 +818,7 @@ pub(crate) fn spawn_codex_driver(
                             Ok(tid) => {
                                 *active_turn_id.lock().unwrap_or_else(|p| p.into_inner()) =
                                     Some(tid);
+                                turn_guard.start_turn();
                             }
                             Err(err) => {
                                 let _ = msg_tx.send(super::session::Msg::Stderr(err.to_string()));
@@ -686,6 +864,7 @@ pub(crate) fn spawn_codex_driver(
                 }
             }
 
+            turn_guard.end_turn();
             notif_task.abort();
             appr_task.abort();
             client.shutdown().await;
@@ -707,7 +886,9 @@ pub(crate) fn spawn_acp_driver(
     config: AcpLaunchConfig,
     cwd: String,
     model: Option<String>,
+    limits: DriverTurnLimits,
     msg_tx: std::sync::mpsc::Sender<super::session::Msg>,
+    ctrl_tx: tokio::sync::mpsc::UnboundedSender<BackendControl>,
     mut ctrl_rx: tokio::sync::mpsc::UnboundedReceiver<BackendControl>,
 ) -> Result<(), String> {
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
@@ -764,11 +945,22 @@ pub(crate) fn spawn_acp_driver(
                 .to_string(),
             ));
 
+            let turn_guard = TurnLimitGuard::new("acp", limits, ctrl_tx.clone(), msg_tx.clone());
             let ev_client = Arc::clone(&client);
             let ev_tx = msg_tx.clone();
+            let ev_guard = Arc::clone(&turn_guard);
             let ev_task = tokio::spawn(async move {
                 while let Some(ev) = ev_client.next_event().await {
                     let is_closed = matches!(ev, AcpEvent::Closed);
+                    if matches!(
+                        ev,
+                        AcpEvent::SessionUpdate(SessionUpdateNotification {
+                            update: SessionUpdate::ToolCall { .. },
+                            ..
+                        })
+                    ) {
+                        ev_guard.record_step();
+                    }
                     let translated = translate_acp_event(&ev);
                     for line in translated.lines {
                         if ev_tx.send(super::session::Msg::Line(line)).is_err() {
@@ -785,9 +977,11 @@ pub(crate) fn spawn_acp_driver(
             while let Some(cmd) = ctrl_rx.recv().await {
                 match cmd {
                     BackendControl::SendTurn { text } => {
+                        turn_guard.start_turn();
                         let c = Arc::clone(&client);
                         let sid = session_id.clone();
                         let tx = msg_tx.clone();
+                        let guard = Arc::clone(&turn_guard);
                         tokio::spawn(async move {
                             let line = match c.prompt(sid, vec![ContentBlock::text(text)]).await {
                                 Ok(res) => {
@@ -819,6 +1013,7 @@ pub(crate) fn spawn_acp_driver(
                                     .to_string()
                                 }
                             };
+                            guard.end_turn();
                             let _ = tx.send(super::session::Msg::Line(line));
                         });
                     }
@@ -865,6 +1060,7 @@ pub(crate) fn spawn_acp_driver(
                 }
             }
 
+            turn_guard.end_turn();
             ev_task.abort();
             client.shutdown().await;
             let _ = msg_tx.send(super::session::Msg::Exit((
@@ -1100,5 +1296,113 @@ mod tests {
                 request_id: "tc-9".into()
             }
         );
+    }
+
+    #[test]
+    fn turn_limit_guard_interrupts_and_escalates_on_timeout_for_codex_and_acp() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for backend in ["codex", "acp"] {
+            rt.block_on(async {
+                let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::unbounded_channel();
+                let (msg_tx, msg_rx) = std::sync::mpsc::channel();
+                let guard = TurnLimitGuard::new(
+                    backend,
+                    DriverTurnLimits {
+                        turn_timeout: std::time::Duration::from_millis(30),
+                        max_steps: 50,
+                        interrupt_grace: std::time::Duration::from_millis(40),
+                    },
+                    ctrl_tx,
+                    msg_tx,
+                );
+                guard.start_turn();
+
+                let first =
+                    tokio::time::timeout(std::time::Duration::from_millis(300), ctrl_rx.recv())
+                        .await
+                        .expect("expected Interrupt before timeout")
+                        .expect("channel open");
+                assert!(
+                    matches!(first, BackendControl::Interrupt),
+                    "expected Interrupt for {backend}, got {first:?}"
+                );
+
+                // Without calling end_turn(), grace window escalates to Stop.
+                let second =
+                    tokio::time::timeout(std::time::Duration::from_millis(300), ctrl_rx.recv())
+                        .await
+                        .expect("expected Stop escalation after grace window")
+                        .expect("channel open");
+                assert!(
+                    matches!(second, BackendControl::Stop),
+                    "expected Stop for {backend}, got {second:?}"
+                );
+
+                let note = msg_rx.try_recv().expect("expected mavi_stalled note");
+                match note {
+                    super::super::session::Msg::Note(line) => {
+                        let v: Value = serde_json::from_str(&line).unwrap();
+                        assert_eq!(v["type"], "mavi_stalled");
+                        assert_eq!(v["backend"], backend);
+                        assert_eq!(v["kind"], "turn_timeout");
+                    }
+                    _ => panic!("expected Msg::Note"),
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn turn_limit_guard_interrupts_on_step_limit_and_cancels_escalation_when_turn_ends() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for backend in ["codex", "acp"] {
+            rt.block_on(async {
+                let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::unbounded_channel();
+                let (msg_tx, msg_rx) = std::sync::mpsc::channel();
+                let guard = TurnLimitGuard::new(
+                    backend,
+                    DriverTurnLimits {
+                        turn_timeout: std::time::Duration::from_secs(60),
+                        max_steps: 3,
+                        interrupt_grace: std::time::Duration::from_millis(50),
+                    },
+                    ctrl_tx,
+                    msg_tx,
+                );
+                guard.start_turn();
+                guard.record_step();
+                guard.record_step();
+                assert!(ctrl_rx.try_recv().is_err(), "not yet at step limit");
+                guard.record_step();
+
+                let first = ctrl_rx.try_recv().expect("expected Interrupt at step 3");
+                assert!(matches!(first, BackendControl::Interrupt));
+
+                // Ending the turn promptly cancels the grace escalation to Stop.
+                guard.end_turn();
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                assert!(
+                    ctrl_rx.try_recv().is_err(),
+                    "Stop must not fire once turn ended cleanly"
+                );
+
+                let note = msg_rx.try_recv().expect("expected mavi_stalled note");
+                match note {
+                    super::super::session::Msg::Note(line) => {
+                        let v: Value = serde_json::from_str(&line).unwrap();
+                        assert_eq!(v["type"], "mavi_stalled");
+                        assert_eq!(v["backend"], backend);
+                        assert_eq!(v["kind"], "step_limit");
+                    }
+                    _ => panic!("expected Msg::Note"),
+                }
+            });
+        }
     }
 }

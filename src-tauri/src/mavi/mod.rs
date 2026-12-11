@@ -170,6 +170,12 @@ pub struct StartRequest {
     /// Custom BYO ACP launcher profile id in `tools.json` when `backend == Acp`.
     #[serde(default)]
     launcher_id: Option<String>,
+    /// Optional turn ceiling override for Claude Code launches.
+    #[serde(default)]
+    max_turns: Option<u32>,
+    /// Optional dollar ceiling override for Claude Code launches and session watchdog.
+    #[serde(default)]
+    max_budget_usd: Option<f64>,
 }
 
 /// The owner key a local agent orchestrates as, from the page's thread key:
@@ -245,6 +251,12 @@ fn claude_args(request: &StartRequest) -> Result<Vec<String>, String> {
         "--append-system-prompt".to_owned(),
         wire::AGENT_GUIDANCE.to_owned(),
     ];
+    args.extend(
+        crate::workbench::terminal_command::claude_execution_cap_flags(
+            request.max_turns,
+            request.max_budget_usd,
+        )?,
+    );
     // A remote agent never gets the switch that lets a live control request
     // move it into bypass: the mode refusal is Waylode's, this is the agent's
     // own second wall (spec 004 [T-06]).
@@ -510,6 +522,11 @@ fn start(
         crate::workbench::terminal_command::validate_model_id("model", m)?;
     }
 
+    let (_, resolved_budget_usd) =
+        crate::workbench::terminal_command::resolve_claude_execution_caps(
+            request.max_turns,
+            request.max_budget_usd,
+        )?;
     let session = match request.backend {
         MaviBackend::Claude => {
             let args = claude_command_args.expect("claude args built");
@@ -593,6 +610,7 @@ fn start(
             Session::spawn_acp(id.clone(), target, mode, model, cfg, cwd, emit)?
         }
     };
+    session.set_max_budget_usd(Some(resolved_budget_usd));
     let summary = session.summary();
     let mut sessions = state.sessions.lock().unwrap_or_else(|p| p.into_inner());
     sessions.insert(id, session);
@@ -757,6 +775,18 @@ pub async fn cmd_mavi_interrupt(
 ) -> Result<(), IpcError> {
     let state = state.inner().clone();
     off_thread(move || Ok(state.get(&id)?.interrupt()?)).await
+}
+
+/// Clears a watchdog halt (and optionally raises `max_budget_usd`) so the
+/// thread can resume accepting turns.
+#[tauri::command(async)]
+pub async fn cmd_mavi_acknowledge_halt(
+    state: tauri::State<'_, MaviState>,
+    id: String,
+    new_budget_usd: Option<f64>,
+) -> Result<MaviSummary, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || Ok(state.get(&id)?.acknowledge_halt(new_budget_usd)?)).await
 }
 
 /// Changes a running thread's permission mode live over the control stream.
@@ -952,6 +982,8 @@ mod tests {
             thread_key: None,
             backend: MaviBackend::Claude,
             launcher_id: None,
+            max_turns: None,
+            max_budget_usd: None,
         }
     }
 
@@ -1233,5 +1265,51 @@ mod tests {
         assert_eq!(infos[0].size_bytes, Some(5));
         assert_eq!(infos[1].kind, "directory");
         assert_eq!(infos[1].name, "nested");
+    }
+
+    #[test]
+    fn claude_args_injects_default_and_validated_turn_and_budget_caps() {
+        let defaults = claude_args(&request("ask", false)).unwrap();
+        let turns_pos = defaults
+            .iter()
+            .position(|a| a == "--max-turns")
+            .expect("default --max-turns emitted");
+        assert_eq!(defaults[turns_pos + 1], "50");
+        let budget_pos = defaults
+            .iter()
+            .position(|a| a == "--max-budget-usd")
+            .expect("default --max-budget-usd emitted");
+        assert_eq!(defaults[budget_pos + 1], "10.00");
+
+        // Valid custom overrides are applied.
+        let mut custom = request("ask", false);
+        custom.max_turns = Some(20);
+        custom.max_budget_usd = Some(3.5);
+        let args = claude_args(&custom).unwrap();
+        let tp = args.iter().position(|a| a == "--max-turns").unwrap();
+        let bp = args.iter().position(|a| a == "--max-budget-usd").unwrap();
+        assert_eq!(args[tp + 1], "20");
+        assert_eq!(args[bp + 1], "3.50");
+
+        // Invalid turn and budget overrides are rejected.
+        for bad_turns in [Some(0), Some(201)] {
+            let mut r = request("ask", false);
+            r.max_turns = bad_turns;
+            assert!(claude_args(&r).is_err(), "expected error for {bad_turns:?}");
+        }
+        for bad_budget in [
+            Some(0.0),
+            Some(-1.0),
+            Some(100.01),
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+        ] {
+            let mut r = request("ask", false);
+            r.max_budget_usd = bad_budget;
+            assert!(
+                claude_args(&r).is_err(),
+                "expected error for {bad_budget:?}"
+            );
+        }
     }
 }

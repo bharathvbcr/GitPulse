@@ -1284,6 +1284,51 @@ pub(crate) fn interactive_args_with(
     apply_permission_mode(program, permission_mode, acknowledged, with_launch)
 }
 
+/// Safe default turn ceiling for Claude Code launches.
+pub(crate) const DEFAULT_CLAUDE_MAX_TURNS: u32 = 50;
+/// Hard upper bound for user-configured `--max-turns`.
+pub(crate) const MAX_CLAUDE_MAX_TURNS: u32 = 200;
+/// Safe default dollar ceiling for Claude Code launches.
+pub(crate) const DEFAULT_CLAUDE_MAX_BUDGET_USD: f64 = 10.0;
+/// Hard upper bound for user-configured `--max-budget-usd`.
+pub(crate) const MAX_CLAUDE_MAX_BUDGET_USD: f64 = 100.0;
+
+/// Resolves and validates Claude Code turn and budget overrides against hard
+/// upper bounds, returning the validated `(max_turns, max_budget_usd)` pair.
+pub(crate) fn resolve_claude_execution_caps(
+    max_turns: Option<u32>,
+    max_budget_usd: Option<f64>,
+) -> Result<(u32, f64), String> {
+    let turns = max_turns.unwrap_or(DEFAULT_CLAUDE_MAX_TURNS);
+    if turns == 0 || turns > MAX_CLAUDE_MAX_TURNS {
+        return Err(format!(
+            "max_turns must be between 1 and {MAX_CLAUDE_MAX_TURNS} (got {turns})."
+        ));
+    }
+    let budget = max_budget_usd.unwrap_or(DEFAULT_CLAUDE_MAX_BUDGET_USD);
+    if !budget.is_finite() || budget <= 0.0 || budget > MAX_CLAUDE_MAX_BUDGET_USD {
+        return Err(format!(
+            "max_budget_usd must be finite and within (0, {MAX_CLAUDE_MAX_BUDGET_USD:.2}] (got {budget})."
+        ));
+    }
+    Ok((turns, budget))
+}
+
+/// Builds Claude Code `--max-turns` and `--max-budget-usd` flags from optional
+/// overrides, applying safe defaults and validating against hard upper bounds.
+pub(crate) fn claude_execution_cap_flags(
+    max_turns: Option<u32>,
+    max_budget_usd: Option<f64>,
+) -> Result<Vec<String>, String> {
+    let (turns, budget) = resolve_claude_execution_caps(max_turns, max_budget_usd)?;
+    Ok(vec![
+        "--max-turns".to_owned(),
+        turns.to_string(),
+        "--max-budget-usd".to_owned(),
+        format!("{budget:.2}"),
+    ])
+}
+
 /// What a task attempt adds to its provider's argv beyond policy and prompt.
 #[derive(Default)]
 pub(super) struct Extras<'a> {
@@ -1296,6 +1341,10 @@ pub(super) struct Extras<'a> {
     pub brief_dir: Option<&'a Path>,
     /// The user's launch settings: notifications, setting sources, model.
     pub launch: LaunchOptions<'a>,
+    /// Optional turn ceiling override for Claude Code launches.
+    pub max_turns: Option<u32>,
+    /// Optional dollar ceiling override for Claude Code launches.
+    pub max_budget_usd: Option<f64>,
 }
 
 fn error(code: &str, message: impl Into<String>) -> WorkbenchError {
@@ -1786,6 +1835,10 @@ pub(super) fn arguments(
             args.push("--prompt-interactive".into());
         }
         "claude" => {
+            args.extend(
+                claude_execution_cap_flags(extras.max_turns, extras.max_budget_usd)
+                    .map_err(|message| error("invalid_input", message))?,
+            );
             if let Some(id) = extras.run_id.filter(|id| is_canonical_uuid(id)) {
                 if let Ok(flags) = session_id_args("claude", id) {
                     args.extend(flags);
@@ -2360,6 +2413,7 @@ mod tests {
                 run_id: Some(RUN),
                 brief_dir: Some(&brief.dir),
                 launch: opts(true, None),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -2411,6 +2465,7 @@ mod tests {
                     run_id: Some(RUN),
                     brief_dir: Some(&brief.dir),
                     launch: opts(false, None),
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -2502,6 +2557,7 @@ mod tests {
                     run_id: Some(RUN),
                     brief_dir: Some(&brief.dir),
                     launch: opts(true, sources),
+                    ..Default::default()
                 },
             )
             .unwrap()
@@ -3535,6 +3591,7 @@ mod model_tests {
                     model: Some(&choice),
                     hook: None,
                 },
+                ..Default::default()
             },
         )
         .unwrap();
@@ -4302,6 +4359,7 @@ mod hook_launch_tests {
             run_id: Some(AGY_RUN),
             brief_dir: Some(dir.path()),
             launch: LaunchOptions::default(),
+            ..Default::default()
         };
         let argv =
             super::arguments("agy", "edit", false, "/work/repo", &brief_path, &extras).unwrap();
@@ -4490,6 +4548,92 @@ mod hook_launch_tests {
             )
             .unwrap();
             assert!(grok_spec.unwrap().owner.is_waylode_os_sandbox());
+        }
+    }
+
+    #[test]
+    fn claude_arguments_emit_execution_caps_before_separator_and_reject_invalid_values() {
+        let root = tempfile::tempdir().unwrap();
+        let brief = super::BriefFile::under(root.path(), "# Task\n").unwrap();
+
+        let default_args = super::arguments(
+            "claude",
+            "edit",
+            false,
+            "/repo",
+            &brief.path,
+            &super::Extras::default(),
+        )
+        .unwrap();
+        let sep = default_args
+            .iter()
+            .position(|a| a == "--")
+            .expect("claude arguments include -- separator");
+        let perm = default_args
+            .iter()
+            .position(|a| a == "--permission-mode")
+            .expect("permission mode precedes everything");
+        let turns = default_args
+            .iter()
+            .position(|a| a == "--max-turns")
+            .expect("default --max-turns present");
+        let budget = default_args
+            .iter()
+            .position(|a| a == "--max-budget-usd")
+            .expect("default --max-budget-usd present");
+        assert!(perm < turns && turns < sep, "{default_args:?}");
+        assert!(perm < budget && budget < sep, "{default_args:?}");
+        assert_eq!(default_args[turns + 1], "50");
+        assert_eq!(default_args[budget + 1], "10.00");
+
+        let custom_args = super::arguments(
+            "claude",
+            "ask",
+            false,
+            "/repo",
+            &brief.path,
+            &super::Extras {
+                max_turns: Some(15),
+                max_budget_usd: Some(2.75),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let sep = custom_args.iter().position(|a| a == "--").unwrap();
+        let turns = custom_args.iter().position(|a| a == "--max-turns").unwrap();
+        let budget = custom_args
+            .iter()
+            .position(|a| a == "--max-budget-usd")
+            .unwrap();
+        assert!(turns < sep && budget < sep);
+        assert_eq!(custom_args[turns + 1], "15");
+        assert_eq!(custom_args[budget + 1], "2.75");
+
+        for (bad_turns, bad_budget) in [
+            (Some(0), None),
+            (Some(201), None),
+            (None, Some(0.0)),
+            (None, Some(-5.0)),
+            (None, Some(100.5)),
+            (None, Some(f64::NAN)),
+            (None, Some(f64::INFINITY)),
+        ] {
+            let res = super::arguments(
+                "claude",
+                "ask",
+                false,
+                "/repo",
+                &brief.path,
+                &super::Extras {
+                    max_turns: bad_turns,
+                    max_budget_usd: bad_budget,
+                    ..Default::default()
+                },
+            );
+            assert!(
+                res.is_err(),
+                "expected invalid caps ({bad_turns:?}, {bad_budget:?}) to fail"
+            );
         }
     }
 }

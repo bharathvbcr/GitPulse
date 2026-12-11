@@ -1097,3 +1097,51 @@ describe("DAG readiness ordering", () => {
     expect(w.posts).toEqual([{ id: "a", post: { base: "t0", head: "t1" } }]);
   });
 });
+
+describe("wave budget cap", () => {
+  it("tracks cumulative spentUsd across members and halts before launching once maxBudgetUsd is reached", async () => {
+    const w = world({
+      candidates: [[task("a"), task("b")], [task("c")]],
+      scopes: { a: ["src/a.ts"], b: ["src/b.ts"], c: ["src/c.ts"] },
+    });
+    const baseLaunch = w.deps.launch;
+    w.deps.launch = async (taskId, ids, signal) => {
+      const run = await baseLaunch(taskId, ids, signal);
+      const costUsd = taskId === "a" ? 3.5 : 2.0;
+      const priced = { ...run, costUsd };
+      w.runs.set(ids.runId, priced);
+      return priced;
+    };
+
+    const done = await (await startWave({ repositoryId: "r", n: 2, waves: 2, maxBudgetUsd: 3.0 }, w.deps)).finished;
+    expect(done.state).toBe("halted");
+    expect(done.maxBudgetUsd).toBe(3.0);
+    expect(done.spentUsd).toBe(3.5);
+    expect(done.note).toContain("Wave budget cap reached");
+    // Member "a" launched and spent $3.50 >= $3.00, so "b" (and batch 2 "c") must not be launched.
+    expect(w.launched).toEqual(["a"]);
+    expect(done.members.find((m) => m.taskId === "b")?.phase).toBe("held");
+  });
+
+  it("halts before launching a second batch when cumulative spend from batch 1 reaches maxBudgetUsd", async () => {
+    const w = world({
+      candidates: [[task("a")], [task("b")]],
+      scopes: { a: ["src/a.ts"], b: ["src/b.ts"] },
+    });
+    const baseLaunch = w.deps.launch;
+    w.deps.launch = async (taskId, ids, signal) => {
+      const run = await baseLaunch(taskId, ids, signal);
+      const priced = { ...run, costUsd: 5.0 };
+      w.runs.set(ids.runId, priced);
+      return priced;
+    };
+
+    const done = await (await startWave({ repositoryId: "r", n: 1, waves: 2, maxBudgetUsd: 5.0 }, w.deps)).finished;
+    expect(done.state).toBe("halted");
+    expect(done.spentUsd).toBe(5.0);
+    expect(done.note).toContain("Wave budget cap reached");
+    expect(w.launched).toEqual(["a"]);
+    expect(w.merged).toEqual(["a"]);
+  });
+});
+

@@ -276,6 +276,7 @@
     "allow-cmd-manvi-steward-set-repo",
     "allow-cmd-manvi-steward-status",
     "allow-cmd-manvi-use",
+    "allow-cmd-mavi-acknowledge-halt",
     "allow-cmd-mavi-answer",
     "allow-cmd-mavi-close-thread-children",
     "allow-cmd-mavi-conversation-check",

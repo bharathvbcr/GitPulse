@@ -76,6 +76,8 @@ export const maviClient = {
   setMode: (id: string, mode: MaviModeId, acknowledged = false) =>
     invoke<MaviSummary>("cmd_mavi_set_mode", { id, mode, acknowledged }),
   interrupt: (id: string) => invoke<void>("cmd_mavi_interrupt", { id }),
+  acknowledgeHalt: (id: string, newBudgetUsd?: number | null) =>
+    invoke<MaviSummary>("cmd_mavi_acknowledge_halt", { id, newBudgetUsd: newBudgetUsd ?? null }),
   stop: (id: string) => invoke<void>("cmd_mavi_stop", { id }),
   list: () => invoke<MaviSummary[]>("cmd_mavi_list"),
   events: (id: string, after: number) => invoke<MaviReplay>("cmd_mavi_events", { id, after }),

@@ -15,6 +15,11 @@ export type MaviBackend = "claude" | "codex" | "acp";
 export type MaviPhase = "ready" | "idle" | "working" | "approval" | "ended";
 
 /** `Summary` in session.rs: what the host keeps without a replay. */
+export interface MaviHaltInfo {
+  readonly kind: string;
+  readonly reason: string;
+}
+
 export interface MaviSummary {
   readonly id: string;
   readonly backend: MaviBackend;
@@ -35,6 +40,8 @@ export interface MaviSummary {
   readonly exit_ok: boolean;
   /** How the last turn ended: "ok", "failed" or "interrupted"; null before any. */
   readonly last_turn: string | null;
+  /** Set when the host watchdog halted this thread for stall or budget overrun. */
+  readonly halted?: MaviHaltInfo;
 }
 
 export interface MaviEntry {

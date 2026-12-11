@@ -72,6 +72,12 @@ pub const MAX_CHILDREN_PER_PARENT: usize = 8;
 pub const MAX_EXTERNAL_ORCHESTRATED_CHILDREN: usize = 16;
 pub const MAX_ORCHESTRATE_DEPTH: usize = 2;
 pub const MAX_TOTAL_ORCHESTRATED_CHILDREN: usize = 24;
+/// Lifetime ceiling on child terminal spawns per owner (never reset on close).
+pub const MAX_LIFETIME_CHILDREN_PER_OWNER: usize = 32;
+/// Maximum child terminal spawns permitted per owner within [`SPAWN_RATE_WINDOW`].
+pub const MAX_SPAWNS_PER_WINDOW: usize = 12;
+/// Sliding window duration for per-owner child spawn rate limiting.
+pub const SPAWN_RATE_WINDOW: Duration = Duration::from_secs(60);
 /// A child's grid when its caller names none and has no pane of its own.
 const DEFAULT_CHILD_ROWS: u16 = 28;
 const DEFAULT_CHILD_COLS: u16 = 100;
@@ -972,10 +978,59 @@ fn apply_scanner_telemetry(
 }
 
 #[derive(Default)]
+struct OwnerSpawnTracker {
+    lifetime_spawns: usize,
+    recent_spawns: VecDeque<Instant>,
+}
+
+impl OwnerSpawnTracker {
+    fn prune(&mut self, now: Instant, window: Duration) {
+        while let Some(&oldest) = self.recent_spawns.front() {
+            if now.saturating_duration_since(oldest) >= window {
+                self.recent_spawns.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn check_with_limits(
+        &mut self,
+        now: Instant,
+        max_lifetime: usize,
+        max_per_window: usize,
+        window: Duration,
+    ) -> Result<(), String> {
+        if self.lifetime_spawns >= max_lifetime {
+            return Err(format!(
+                "owner reached lifetime child spawn limit ({}/{max_lifetime}); closing children does not reset the lifetime cap",
+                self.lifetime_spawns
+            ));
+        }
+        self.prune(now, window);
+        if self.recent_spawns.len() >= max_per_window {
+            return Err(format!(
+                "owner exceeded child spawn rate limit ({}/{max_per_window} spawns within {}s); wait before spawning another child",
+                self.recent_spawns.len(),
+                window.as_secs()
+            ));
+        }
+        Ok(())
+    }
+
+    fn record(&mut self, now: Instant, window: Duration) {
+        self.prune(now, window);
+        self.lifetime_spawns = self.lifetime_spawns.saturating_add(1);
+        self.recent_spawns.push_back(now);
+    }
+}
+
+#[derive(Default)]
 struct RegistryInner {
     sessions: HashMap<String, OrchestratedRecord>,
     ended_children: VecDeque<String>,
     pool_hashes: HashMap<(String, String), [u8; 32]>,
+    owner_spawns: HashMap<String, OwnerSpawnTracker>,
 }
 
 /// Thread-safe registry of session capability tokens, Option A parent->child
@@ -3870,7 +3925,7 @@ fn spawn_child_internal(
     params: SpawnParams,
 ) -> Result<SpawnResult, String> {
     {
-        let inner = state.orchestration.lock();
+        let mut inner = state.orchestration.lock();
         // A child whose standalone owner process is gone is orphaned, not
         // active: it stays open for the user to close, but it must not keep
         // the next orchestrator out. One probe per distinct owner.
@@ -3955,6 +4010,17 @@ fn spawn_child_internal(
                 ));
             }
         }
+        let owner_key = caller.parent_key().to_owned();
+        inner
+            .owner_spawns
+            .entry(owner_key)
+            .or_default()
+            .check_with_limits(
+                Instant::now(),
+                MAX_LIFETIME_CHILDREN_PER_OWNER,
+                MAX_SPAWNS_PER_WINDOW,
+                SPAWN_RATE_WINDOW,
+            )?;
     }
 
     let launcher = params
@@ -4218,11 +4284,18 @@ fn spawn_child_internal(
     )
     .map_err(|e| e.into_message())?;
 
-    if let Some(permit) = rate_permit {
+    {
         let mut inner = state.orchestration.lock();
-        if let Some(record) = inner.sessions.get_mut(&spawned.id) {
-            if !record.ended {
-                record.rate_permit = Some(permit);
+        inner
+            .owner_spawns
+            .entry(caller.parent_key().to_owned())
+            .or_default()
+            .record(Instant::now(), SPAWN_RATE_WINDOW);
+        if let Some(permit) = rate_permit {
+            if let Some(record) = inner.sessions.get_mut(&spawned.id) {
+                if !record.ended {
+                    record.rate_permit = Some(permit);
+                }
             }
         }
     }
@@ -10348,6 +10421,149 @@ pub(crate) mod tests {
         assert_eq!(
             sandbox_flags, 1,
             "codex must not receive duplicate --sandbox flags: {final_args:?}"
+        );
+    }
+
+    #[test]
+    fn owner_spawn_tracker_enforces_lifetime_cap_and_sliding_window_rate_limit() {
+        let mut tracker = OwnerSpawnTracker::default();
+        let t0 = Instant::now();
+        let window = Duration::from_secs(60);
+
+        // Fill the sliding window up to MAX_SPAWNS_PER_WINDOW.
+        for i in 0..MAX_SPAWNS_PER_WINDOW {
+            let now = t0 + Duration::from_secs(i as u64);
+            tracker
+                .check_with_limits(
+                    now,
+                    MAX_LIFETIME_CHILDREN_PER_OWNER,
+                    MAX_SPAWNS_PER_WINDOW,
+                    window,
+                )
+                .expect("spawn within sliding window");
+            tracker.record(now, window);
+        }
+
+        // Next spawn within the same window must fail closed.
+        let rate_err = tracker
+            .check_with_limits(
+                t0 + Duration::from_secs(MAX_SPAWNS_PER_WINDOW as u64),
+                MAX_LIFETIME_CHILDREN_PER_OWNER,
+                MAX_SPAWNS_PER_WINDOW,
+                window,
+            )
+            .expect_err("exceeding sliding window rate limit must fail");
+        assert!(
+            rate_err.contains("rate limit"),
+            "unexpected rate limit error: {rate_err}"
+        );
+
+        // Advance past the window and continue spawning until lifetime cap is reached.
+        let mut cursor = t0 + Duration::from_secs(65);
+        while tracker.lifetime_spawns < MAX_LIFETIME_CHILDREN_PER_OWNER {
+            tracker
+                .check_with_limits(
+                    cursor,
+                    MAX_LIFETIME_CHILDREN_PER_OWNER,
+                    MAX_SPAWNS_PER_WINDOW,
+                    window,
+                )
+                .expect("spawn after window expiry within lifetime cap");
+            tracker.record(cursor, window);
+            cursor += Duration::from_secs(10);
+        }
+
+        // Even far in the future, lifetime cap never resets.
+        let lifetime_err = tracker
+            .check_with_limits(
+                cursor + Duration::from_secs(3600),
+                MAX_LIFETIME_CHILDREN_PER_OWNER,
+                MAX_SPAWNS_PER_WINDOW,
+                window,
+            )
+            .expect_err("exceeding lifetime cap must fail closed");
+        assert!(
+            lifetime_err.contains("lifetime child spawn limit"),
+            "unexpected lifetime error: {lifetime_err}"
+        );
+    }
+
+    #[test]
+    fn close_and_respawn_cannot_bypass_rate_limit_or_lifetime_cap() {
+        let (_dir, repo) = init_trusted_repo();
+        let state = TerminalSessions::default();
+        let ui = TestUiSink::default();
+        let parent = "term-90099-1";
+        let token = state
+            .orchestration
+            .register_test_parent(parent, Path::new(&repo));
+
+        let spawn_and_close = |title: &str| {
+            let spawned = execute(
+                &state,
+                &ui,
+                OrchestrateCall::Spawn {
+                    repo_path: repo.clone(),
+                    caller_session_id: Some(parent.into()),
+                    caller_token: Some(token.clone()),
+                    external_caller_id: None,
+                    launcher: Some("shell".into()),
+                    cwd: None,
+                    command: None,
+                    prompt: None,
+                    title: Some(title.into()),
+                    split: Some(false),
+                    rows: Some(24),
+                    cols: Some(80),
+                    agent: None,
+                    name: None,
+                    labels: None,
+                    outlive_parent: None,
+                    isolate_worktree: None,
+                    worktree_branch: None,
+                    pool_id: None,
+                },
+            );
+            if let Ok(ref val) = spawned {
+                let child_id = val["child_session_id"].as_str().unwrap().to_string();
+                let _ = execute(
+                    &state,
+                    &ui,
+                    OrchestrateCall::Close {
+                        repo_path: repo.clone(),
+                        caller_session_id: Some(parent.into()),
+                        caller_token: Some(token.clone()),
+                        external_caller_id: None,
+                        child_session_id: child_id,
+                    },
+                );
+            }
+            spawned
+        };
+
+        // Close-and-respawn up to MAX_SPAWNS_PER_WINDOW succeeds, then the next fails on rate limit.
+        for i in 0..MAX_SPAWNS_PER_WINDOW {
+            spawn_and_close(&format!("burst-{i}")).expect("spawn within rate window");
+        }
+        let rate_err = spawn_and_close("burst-overflow")
+            .expect_err("close-and-respawn past sliding window must fail closed");
+        assert!(
+            rate_err.contains("rate limit"),
+            "expected rate limit refusal"
+        );
+
+        // Even if the sliding window is cleared, reaching MAX_LIFETIME_CHILDREN_PER_OWNER fails closed.
+        {
+            let mut inner = state.orchestration.lock();
+            let tracker = inner.owner_spawns.entry(parent.to_owned()).or_default();
+            tracker.recent_spawns.clear();
+            tracker.lifetime_spawns = MAX_LIFETIME_CHILDREN_PER_OWNER;
+        }
+        let lifetime_err = spawn_and_close("lifetime-overflow")
+            .expect_err("spawning past lifetime cap must fail closed");
+        assert!(
+            lifetime_err.contains("lifetime child spawn limit"),
+            "expected lifetime cap refusal"
         );
     }
 }
