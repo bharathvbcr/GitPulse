@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import type { ConfigContext, ExpoConfig } from "expo/config";
 
 export const WAYLODE_IOS_APP_GROUP = "group.com.gitpulse.mobile";
@@ -5,6 +7,31 @@ export const WAYLODE_BUNDLE_ID = "com.gitpulse.mobile";
 export const WAYLODE_NSE_BUNDLE_ID = "com.gitpulse.mobile.NotificationService";
 export const WAYLODE_ANDROID_PACKAGE = "com.gitpulse.mobile";
 export const WAYLODE_CODE_SIGNING_CERT_PATH = "./certificates/code-signing-certificate.pem";
+export const PLACEHOLDER_UPDATES_URL_UUID = "00000000-0000-0000-0000-000000000000";
+
+export interface ValidateMobileAppConfigOptions {
+  /** Treat as a release/CI build where placeholder `updates.url` defaults are forbidden. */
+  release?: boolean;
+  /** Override base directory for resolving relative `codeSigningCertificate` paths (tests). */
+  baseDir?: string;
+}
+
+export function isReleaseBuildEnv(env: NodeJS.ProcessEnv = process.env): boolean {
+  const apsOverride = (env.WAYLODE_APS_ENVIRONMENT ?? env.GITPULSE_APS_ENVIRONMENT)
+    ?.trim()
+    .toLowerCase();
+  if (apsOverride === "development") {
+    return false;
+  }
+  const easProfile = env.EAS_BUILD_PROFILE?.trim().toLowerCase();
+  if (easProfile === "production" || easProfile === "preview") {
+    return true;
+  }
+  if (env.WAYLODE_RELEASE_BUILD === "1" || env.WAYLODE_RELEASE_BUILD === "true") {
+    return true;
+  }
+  return env.NODE_ENV?.trim().toLowerCase() === "production";
+}
 
 export interface WaylodeUpdatesConfig {
   url: string;
@@ -134,7 +161,10 @@ export function buildMobileAppConfig(context: Partial<ConfigContext> = {}): Wayl
 /**
  * Fails closed if mandatory Opus M3/M5 security invariants are missing from app.config.ts.
  */
-export function validateMobileAppConfig(config: Partial<WaylodeMobileConfig>): void {
+export function validateMobileAppConfig(
+  config: Partial<WaylodeMobileConfig>,
+  options: ValidateMobileAppConfigOptions = {},
+): void {
   if (config.newArchEnabled !== true) {
     throw new Error("SECURITY VIOLATION: React Native New Architecture (newArchEnabled: true) is mandatory.");
   }
@@ -151,6 +181,45 @@ export function validateMobileAppConfig(config: Partial<WaylodeMobileConfig>): v
     throw new Error(
       "SECURITY VIOLATION (Opus M3): Private signing keys MUST NEVER be referenced in app.config.ts.",
     );
+  }
+
+  const baseDir = options.baseDir ?? __dirname;
+  const resolvedCertPath = path.isAbsolute(updates.codeSigningCertificate)
+    ? updates.codeSigningCertificate
+    : path.resolve(baseDir, updates.codeSigningCertificate);
+  if (!fs.existsSync(resolvedCertPath)) {
+    throw new Error(
+      `SECURITY VIOLATION (Opus M3): OTA code signing certificate not found at "${updates.codeSigningCertificate}". Provision an offline-generated X.509 certificate before building.`,
+    );
+  }
+  const certPem = fs.readFileSync(resolvedCertPath, "utf8");
+  if (certPem.includes("PRIVATE KEY")) {
+    throw new Error(
+      "SECURITY VIOLATION (Opus M3): OTA code signing certificate file MUST NEVER contain a private key.",
+    );
+  }
+  if (
+    !certPem.includes("-----BEGIN CERTIFICATE-----") ||
+    !certPem.includes("-----END CERTIFICATE-----")
+  ) {
+    throw new Error(
+      `SECURITY VIOLATION (Opus M3): OTA code signing certificate at "${updates.codeSigningCertificate}" is not a valid PEM X.509 certificate.`,
+    );
+  }
+
+  const releaseMode = options.release ?? isReleaseBuildEnv();
+  if (releaseMode) {
+    const updatesUrl = updates.url?.trim() ?? "";
+    if (!updatesUrl || !updatesUrl.startsWith("https://")) {
+      throw new Error(
+        "SECURITY VIOLATION (Opus M3): Release builds require a valid https:// updates.url.",
+      );
+    }
+    if (updatesUrl.includes(PLACEHOLDER_UPDATES_URL_UUID)) {
+      throw new Error(
+        "SECURITY VIOLATION (Opus M3): Release builds MUST NOT use the placeholder zero-UUID updates.url. Set WAYLODE_UPDATES_URL.",
+      );
+    }
   }
 
   if (
