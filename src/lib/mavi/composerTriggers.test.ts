@@ -249,7 +249,24 @@ describe("buildAgentModelOptions & filterAgentModels", () => {
     expect(defaults.map((d) => ({ agent: d.agent, label: d.label, model: d.model }))).toEqual([
       { agent: "claude", label: "Claude Code", model: null },
       { agent: "agy", label: "Antigravity", model: null },
+      { agent: "codex", label: "Codex", model: null },
     ]);
+
+    const withCodexAndAcp = buildAgentModelOptions({
+      codex: [{ id: "o3", label: "OpenAI o3" }],
+      acpLaunchers: [{ id: "gemini-acp", label: "Gemini ACP" }],
+    });
+    expect(withCodexAndAcp.find((o) => o.id === "codex:o3")).toMatchObject({
+      agent: "codex",
+      model: "o3",
+      label: "OpenAI o3",
+    });
+    expect(withCodexAndAcp.find((o) => o.id === "acp:gemini-acp")).toMatchObject({
+      agent: "acp",
+      launcherId: "gemini-acp",
+      label: "Gemini ACP",
+      isAgentDefault: true,
+    });
 
     const claudeIds = options.filter((o) => o.agent === "claude" && !o.isAgentDefault).map((o) => o.model);
     expect(claudeIds).toEqual(["fable", "opus", "sonnet", "haiku", "claude-sonnet-4-5"]);

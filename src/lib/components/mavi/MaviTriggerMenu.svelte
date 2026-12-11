@@ -11,6 +11,7 @@
     FileDiff,
     GitBranch,
     Minimize2,
+    Plug,
     Plus,
     Power,
     RefreshCw,
@@ -204,7 +205,11 @@
               onmouseenter={() => onHoverIndex(i)}
               onclick={() => onSelectAgentModel(opt)}
             >
-              <LauncherIcon kind={opt.agent} size={13} />
+              {#if opt.agent === "acp"}
+                <Plug size={13} class="text-textMuted shrink-0" aria-hidden="true" />
+              {:else}
+                <LauncherIcon kind={opt.agent} size={13} />
+              {/if}
               <span class="text-xs font-medium text-textPrimary shrink-0">{opt.label}</span>
               <span
                 class="gp-chip shrink-0"

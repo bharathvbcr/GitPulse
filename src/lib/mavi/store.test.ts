@@ -24,6 +24,7 @@ const host = vi.hoisted(() => {
     sent: [] as { id: string; text: string; attachments?: readonly MaviAttachmentInput[] }[],
     sendError: null as Error | null,
     modes: new Map<string, string>(),
+    backends: new Map<string, string>(),
     setModes: [] as { id: string; mode: string; acknowledged: boolean }[],
     setModeError: null as Error | null,
   };
@@ -42,17 +43,23 @@ vi.mock("./client", () => ({
   },
   maviClient: {
     list: vi.fn(async () => host.live),
-    start: vi.fn(async (request: { repoPath?: string; host?: string; dir?: string; mode: string; resume?: string }) => {
+    start: vi.fn(async (request: { repoPath?: string; host?: string; dir?: string; mode: string; resume?: string; backend?: string; launcherId?: string }) => {
       host.started.push(request);
       host.nextId += 1;
       const id = `s${host.nextId}`;
       host.modes.set(id, request.mode);
+      host.backends.set(id, request.backend ?? "claude");
       const target = request.repoPath ? { kind: "local", root: request.repoPath } : { kind: "ssh", host: request.host, dir: request.dir };
-      return summary(id, { target, mode: request.mode, conversation_id: request.resume ?? null });
+      return summary(id, {
+        backend: request.backend ?? "claude",
+        target,
+        mode: request.mode,
+        conversation_id: request.resume ?? null,
+      });
     }),
     events: vi.fn(async (id: string) => ({
       entries: host.replays.get(id)?.entries ?? [],
-      summary: summary(id, { mode: host.modes.get(id) ?? "ask" }),
+      summary: summary(id, { mode: host.modes.get(id) ?? "ask", backend: host.backends.get(id) ?? "claude" }),
     })),
     send: vi.fn(async (id: string, text: string, attachments?: readonly MaviAttachmentInput[]) => {
       if (host.sendError) throw host.sendError;
@@ -874,5 +881,55 @@ describe("maviStore panes and shared context", () => {
       ],
     } as unknown as Parameters<typeof buildClientTranscript>[0];
     expect(buildClientTranscript(tl)).toBe("User: [shared context from “Other”] Carry on");
+  });
+
+  it("persists backend and launcherId on create and forwards them on resume", async () => {
+    const store = await freshStore();
+    const codexKey = await store.create({
+      backend: "codex",
+      target: local,
+      mode: "edit",
+      model: "o3",
+      firstMessage: "Run codex",
+    });
+    const acpKey = await store.create({
+      backend: "acp",
+      launcherId: "my-acp",
+      target: { kind: "local", repoPath: "/repo2" },
+      mode: "ask",
+      firstMessage: "Run acp",
+    });
+
+    expect(host.started[0]).toMatchObject({ backend: "codex", repoPath: "/repo", mode: "edit", model: "o3" });
+    expect(host.started[1]).toMatchObject({ backend: "acp", launcherId: "my-acp", repoPath: "/repo2", mode: "ask" });
+
+    const codexRec = store.record(codexKey)!;
+    const acpRec = store.record(acpKey)!;
+    expect(codexRec.backend).toBe("codex");
+    expect(acpRec.backend).toBe("acp");
+    expect(acpRec.launcherId).toBe("my-acp");
+
+    // Simulate the sessions ending with non-UUID conversation IDs and resuming them.
+    host.status!(summary(codexRec.sessionId!, { backend: "codex", phase: "ended", conversation_id: "thr-codex-42" }));
+    host.status!(summary(acpRec.sessionId!, { backend: "acp", phase: "ended", conversation_id: "acp-sess-7" }));
+    expect(store.record(codexKey)!.conversationId).toBe("thr-codex-42");
+    expect(store.record(acpKey)!.conversationId).toBe("acp-sess-7");
+
+    await store.resume(codexKey);
+    await store.resume(acpKey);
+
+    expect(host.started[2]).toMatchObject({
+      backend: "codex",
+      repoPath: "/repo",
+      resume: "thr-codex-42",
+      mode: "edit",
+    });
+    expect(host.started[3]).toMatchObject({
+      backend: "acp",
+      launcherId: "my-acp",
+      repoPath: "/repo2",
+      resume: "acp-sess-7",
+      mode: "ask",
+    });
   });
 });

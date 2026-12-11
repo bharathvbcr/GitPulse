@@ -9,10 +9,31 @@
  * transcript. A resumed thread says so instead of pretending to remember.
  */
 import { isPermissionMode } from "../terminal/agentDefaults";
-import type { MaviPhase, MaviSummary, MaviTarget, ThreadState, ThreadWorkSummary, TimelineItem } from "./types";
+import type { MaviBackend, MaviPhase, MaviSummary, MaviTarget, ThreadState, ThreadWorkSummary, TimelineItem } from "./types";
 
 export const THREADS_STORAGE_KEY = "gitpulse.mavi.threads.v1";
 export const MAX_THREAD_RECORDS = 60;
+
+export function isMaviBackend(value: unknown): value is MaviBackend {
+  return value === "claude" || value === "codex" || value === "acp";
+}
+
+/** Effective backend for a thread record, defaulting legacy records to Claude Code. */
+export function threadBackend(record: Pick<ThreadRecord, "backend">): MaviBackend {
+  return isMaviBackend(record.backend) ? record.backend : "claude";
+}
+
+/** Human-readable backend label for thread headers, rails, and filters. */
+export function backendLabel(backend: MaviBackend | undefined, launcherId?: string | null): string {
+  switch (backend) {
+    case "codex":
+      return "Codex";
+    case "acp":
+      return launcherId?.trim() ? `ACP · ${launcherId.trim()}` : "ACP";
+    default:
+      return "Claude Code";
+  }
+}
 
 export interface ThreadRecord {
   /** Stable across resumes; the host's session id changes on each start. */
@@ -20,6 +41,10 @@ export interface ThreadRecord {
   sessionId: string | null;
   title: string;
   readonly target: MaviTarget;
+  /** Backend agent runtime; older persisted records omit this and default to `"claude"`. */
+  backend?: MaviBackend;
+  /** Custom ACP launcher profile id in `tools.json` when `backend === "acp"`. */
+  launcherId?: string | null;
   mode: string;
   model: string | null;
   conversationId: string | null;
@@ -80,6 +105,16 @@ export function readThreadRecords(storage: StorageLike | null): ThreadRecord[] {
       if (!item || typeof item !== "object") continue;
       const r = item as Record<string, unknown>;
       if (typeof r.key !== "string" || !isTarget(r.target)) continue;
+      const backend: MaviBackend = isMaviBackend(r.backend) ? r.backend : "claude";
+      const rawLauncherId = typeof r.launcherId === "string" ? r.launcherId.trim() : "";
+      const launcherId = backend === "acp" && rawLauncherId.length > 0 && rawLauncherId.length <= 64 ? rawLauncherId : null;
+      const conversationId =
+        typeof r.conversationId === "string" &&
+        (backend === "claude"
+          ? /^[0-9a-f-]{36}$/i.test(r.conversationId)
+          : r.conversationId.trim().length > 0 && r.conversationId.length <= 200 && !/\s/.test(r.conversationId))
+          ? r.conversationId
+          : null;
       const workSummary = parseWorkSummary(r.workSummary);
       out.push({
         key: r.key,
@@ -89,9 +124,11 @@ export function readThreadRecords(storage: StorageLike | null): ThreadRecord[] {
         sessionId: typeof r.sessionId === "string" && r.sessionId.startsWith("mavi-") ? r.sessionId : null,
         title: typeof r.title === "string" ? r.title.slice(0, 200) : "Untitled thread",
         target: r.target,
+        backend,
+        ...(launcherId ? { launcherId } : {}),
         mode: typeof r.mode === "string" && isPermissionMode(r.mode) ? r.mode : "ask",
         model: typeof r.model === "string" ? r.model : null,
-        conversationId: typeof r.conversationId === "string" && /^[0-9a-f-]{36}$/i.test(r.conversationId) ? r.conversationId : null,
+        conversationId,
         createdAt: typeof r.createdAt === "number" ? r.createdAt : 0,
         lastActivityAt: typeof r.lastActivityAt === "number" ? r.lastActivityAt : 0,
         seenAt: typeof r.seenAt === "number" ? r.seenAt : 0,

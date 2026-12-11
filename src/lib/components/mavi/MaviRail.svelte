@@ -8,11 +8,20 @@
    * title) and removed after a confirmation that says what removal ends.
    */
   import { tick } from "svelte";
-  import { Columns2, Plus, Server, Laptop, Trash2, Pencil, Search, X, MessagesSquare } from "@lucide/svelte";
+  import { Columns2, Plus, Server, Laptop, Trash2, Pencil, Search, X, MessagesSquare, Plug } from "@lucide/svelte";
   import { askConfirm } from "../../stores/modalStore";
   import { maviStore } from "../../mavi/store.svelte";
   import { stepRailThreadKey } from "../../mavi/triageJump";
-  import { STATUS_LABEL, STATUS_PRIORITY, statusTone, targetLabel, type ThreadRecord } from "../../mavi/threads";
+  import {
+    STATUS_LABEL,
+    STATUS_PRIORITY,
+    backendLabel,
+    statusTone,
+    targetLabel,
+    threadBackend,
+    type ThreadRecord,
+  } from "../../mavi/threads";
+  import LauncherIcon from "../LauncherIcon.svelte";
   import { formatAge } from "../../storage/format";
   import { createAdaptiveTimer } from "../../runtime/adaptiveTimer";
 
@@ -35,7 +44,8 @@
       const label = targetLabel(record.target);
       if (tokens.length > 0) {
         const statusText = STATUS_LABEL[maviStore.status(record)].toLowerCase();
-        const haystack = `${record.title.toLowerCase()} ${label.toLowerCase()} ${statusText}`;
+        const backendText = backendLabel(threadBackend(record), record.launcherId).toLowerCase();
+        const haystack = `${record.title.toLowerCase()} ${label.toLowerCase()} ${statusText} ${backendText}`;
         if (!tokens.every((token) => haystack.includes(token))) continue;
       }
       const key = `${record.target.kind}:${label}`;
@@ -116,13 +126,16 @@
   async function remove(record: ThreadRecord) {
     const summary = maviStore.summaryOf(record);
     const live = !!summary && summary.phase !== "ended";
+    const backend = threadBackend(record);
+    const backendName = backendLabel(backend, record.launcherId);
     const ok = await askConfirm({
       title: "Remove this thread",
       message:
         `Removes “${record.title}” from Mavi's list` +
         (live ? " and ends its agent" : "") +
-        ". Claude Code keeps the conversation's transcript" +
-        (record.conversationId ? `, so it can still be resumed in a terminal with its id ${record.conversationId}.` : "."),
+        (backend === "claude"
+          ? `. Claude Code keeps the conversation's transcript${record.conversationId ? `, so it can still be resumed in a terminal with its id ${record.conversationId}.` : "."}`
+          : `. (${backendName})`),
       confirmLabel: "Remove",
     });
     if (ok) maviStore.forget(record.key);
@@ -206,6 +219,8 @@
         {#each group.records as record (record.key)}
           {@const status = maviStore.status(record)}
           {@const tone = statusTone(status)}
+          {@const backend = threadBackend(record)}
+          {@const runtimeLabel = backendLabel(backend, record.launcherId)}
           <li
             class="mavi-thread"
             class:mavi-thread-open={maviStore.openKey === record.key}
@@ -251,6 +266,18 @@
                   <span class="block truncate text-xs text-textPrimary">{record.title}</span>
                   <span class="block text-micro" class:text-warn={tone === "warn"} class:text-danger={tone === "danger"} class:text-textMuted={tone !== "warn" && tone !== "danger"}>
                     {STATUS_LABEL[status]}{record.lastActivityAt ? ` · ${age(record.lastActivityAt)}` : ""}
+                  </span>
+                  <span
+                    class="mt-0.5 inline-flex items-center gap-1 text-micro text-textMuted max-w-full"
+                    data-testid="mavi-rail-backend"
+                    title={`Backend: ${runtimeLabel}`}
+                  >
+                    {#if backend === "acp"}
+                      <Plug size={10} class="shrink-0" aria-hidden="true" />
+                    {:else}
+                      <LauncherIcon kind={backend} size={10} />
+                    {/if}
+                    <span class="truncate">{runtimeLabel}</span>
                   </span>
                 </span>
               </button>

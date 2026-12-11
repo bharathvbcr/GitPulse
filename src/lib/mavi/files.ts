@@ -13,7 +13,8 @@ export function changedPaths(root: string, entries: readonly Pick<MaviEntry, "li
   for (const { line } of entries) {
     const edit = line.includes('"tool_use_result"') && line.includes('"filePath"');
     const moved = line.includes('"mavi_turn_files"');
-    if (!edit && !moved) continue;
+    const codexDiff = line.includes('"mavi_codex_diff"');
+    if (!edit && !moved && !codexDiff) continue;
     let value: Record<string, unknown>;
     try {
       value = JSON.parse(line) as Record<string, unknown>;
@@ -29,6 +30,11 @@ export function changedPaths(root: string, entries: readonly Pick<MaviEntry, "li
       for (const m of value.moved) {
         const path = m && typeof m === "object" ? (m as Record<string, unknown>).path : null;
         if (typeof path === "string") paths.push(path);
+      }
+    } else if (value.type === "mavi_codex_diff" && Array.isArray(value.files)) {
+      for (const file of value.files) {
+        if (typeof file !== "string" || !file.trim()) continue;
+        paths.push(relativeTo(file, root) ?? file);
       }
     }
   }

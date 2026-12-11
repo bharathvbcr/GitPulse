@@ -11,9 +11,10 @@ describe("changedPaths", () => {
         line({ type: "user", tool_use_result: { filePath: "/elsewhere/b.ts" } }),
         line({ type: "assistant", message: { content: [] } }),
         line({ type: "mavi_turn_files", turn: 1, moved: [{ path: "package-lock.json", code: " M" }] }),
+        line({ type: "mavi_codex_diff", files: ["src/c.ts", "/r/src/d.ts"] }),
         { line: "not json \"tool_use_result\" \"filePath\"" },
       ]),
-    ).toEqual(["src/a.ts", "package-lock.json"]);
+    ).toEqual(["src/a.ts", "package-lock.json", "src/c.ts", "src/d.ts"]);
   });
 });
 

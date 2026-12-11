@@ -282,9 +282,28 @@ function onStreamEvent(state: ThreadState, line: Json, s: Scratch): void {
       break;
     }
     case "content_block_delta": {
-      const id = stream.blocks.get(num(event.index) ?? -1);
       const delta = obj(event.delta);
-      if (!id || !delta) break;
+      if (!delta) break;
+      const rawIndex = num(event.index);
+      let id = rawIndex !== null ? stream.blocks.get(rawIndex) : undefined;
+      if (!id && !parent && (delta.type === "text_delta" || delta.type === "thinking_delta")) {
+        // Codex and ACP emit `content_block_delta` without `message_start` or
+        // `content_block_start`: open a streaming block implicitly so deltas render.
+        const implicitIndex = rawIndex ?? (delta.type === "thinking_delta" ? -2 : -1);
+        id = stream.blocks.get(implicitIndex);
+        if (!id) {
+          const messageId = stream.messageId ?? `m${uid(state)}`;
+          stream.messageId = messageId;
+          id = `${messageId}:${delta.type === "thinking_delta" ? "h" : "t"}${uid(state)}`;
+          if (delta.type === "text_delta") {
+            push(state, { kind: "assistant", id, turn: state.turn, messageId, text: "", streaming: true, final: false });
+          } else {
+            push(state, { kind: "thinking", id, turn: state.turn, messageId, text: "", streaming: true, final: false });
+          }
+          stream.blocks.set(implicitIndex, id);
+        }
+      }
+      if (!id) break;
       if (delta.type === "text_delta") {
         const item = find(state, "assistant", id);
         if (item && !item.final) item.text += str(delta.text) ?? "";
@@ -431,9 +450,13 @@ function onResult(state: ThreadState, line: Json, s: Scratch): void {
       if (item.status === "running" && !item.background) item.status = "interrupted";
       if (item.approval?.state === "open") item.approval.state = "void";
     } else if (item.kind === "assistant" || item.kind === "thinking") {
-      item.streaming = false;
+      if (item.streaming) {
+        item.streaming = false;
+        if (!item.final && item.text.trim()) item.final = true;
+      }
     }
   }
+  s.streams.clear();
   const end: TurnEndItem = {
     kind: "turn_end",
     id: `end:${state.turn}:${uid(state)}`,
@@ -655,6 +678,125 @@ function onMavi(state: ThreadState, line: Json): void {
     case "mavi_redacted":
       push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone: "info", text: "A line held a credential and was withheld." });
       break;
+    case "mavi_codex_turn_started": {
+      const turnId = str(line.turn_id)?.trim() || null;
+      if (state.turn === 0) state.turn = 1;
+      state.activity = turnId ? `Codex turn ${turnId}` : "Codex turn started";
+      push(state, {
+        kind: "notice",
+        id: `codex-turn:${uid(state)}`,
+        turn: state.turn,
+        tone: "info",
+        text: turnId ? `Codex turn started (${turnId}).` : "Codex turn started.",
+      });
+      break;
+    }
+    case "mavi_codex_diff": {
+      const files = arr(line.files)
+        .filter((f): f is string => typeof f === "string" && f.trim().length > 0)
+        .map((f) => f.trim());
+      const diff = str(line.diff)?.trim() ?? "";
+      if (files.length > 0) {
+        const existing = state.turnFiles[state.turn];
+        const moved = existing ? [...existing.moved] : [];
+        const seen = new Set(moved.map((m) => m.path));
+        for (const path of files) {
+          if (!seen.has(path)) {
+            seen.add(path);
+            moved.push({ path, code: "M" });
+          }
+        }
+        state.turnFiles[state.turn] = {
+          available: true,
+          partial: existing?.partial ?? false,
+          moved,
+          reason: existing?.reason ?? null,
+        };
+        const preview = files.slice(0, 6).join(", ");
+        const suffix = files.length > 6 ? ` (+${files.length - 6} more)` : "";
+        push(state, {
+          kind: "notice",
+          id: `codex-diff:${uid(state)}`,
+          turn: state.turn,
+          tone: "info",
+          text: `Codex updated ${files.length === 1 ? "file" : `${files.length} files`}: ${preview}${suffix}`,
+        });
+      } else if (diff) {
+        push(state, {
+          kind: "notice",
+          id: `codex-diff:${uid(state)}`,
+          turn: state.turn,
+          tone: "info",
+          text: "Codex updated the diff.",
+        });
+      }
+      break;
+    }
+    case "mavi_codex_usage": {
+      const cost = num(line.cost_usd);
+      if (cost !== null && cost >= 0) {
+        state.costUsd = cost;
+      }
+      const usage = obj(line.token_usage);
+      const totalTokens =
+        num(usage?.totalTokens) ??
+        num(usage?.total_tokens) ??
+        (() => {
+          const input = num(usage?.inputTokens) ?? num(usage?.input_tokens);
+          const output = num(usage?.outputTokens) ?? num(usage?.output_tokens);
+          return input !== null && output !== null ? input + output : null;
+        })();
+      const parts: string[] = [];
+      if (cost !== null && cost >= 0) parts.push(`$${cost.toFixed(cost >= 0.01 ? 2 : 4)}`);
+      if (totalTokens !== null && totalTokens > 0) parts.push(`${Math.round(totalTokens).toLocaleString("en-US")} tokens`);
+      if (parts.length > 0) {
+        push(state, {
+          kind: "notice",
+          id: `codex-usage:${uid(state)}`,
+          turn: state.turn,
+          tone: "info",
+          text: `Codex usage: ${parts.join(" · ")}`,
+        });
+      }
+      break;
+    }
+    case "mavi_acp_plan": {
+      const entries = arr(line.entries);
+      const formatted: string[] = [];
+      let activeStep: string | null = null;
+      for (const entry of entries) {
+        if (typeof entry === "string" && entry.trim()) {
+          formatted.push(`• ${entry.trim()}`);
+          continue;
+        }
+        const item = obj(entry);
+        if (!item) continue;
+        const text = str(item.content)?.trim() || str(item.title)?.trim() || str(item.description)?.trim() || "";
+        if (!text) continue;
+        const status = str(item.status)?.trim().toLowerCase() ?? "";
+        const marker =
+          status === "completed" || status === "done"
+            ? "✓"
+            : status === "in_progress" || status === "running"
+              ? "→"
+              : "○";
+        if (!activeStep && (status === "in_progress" || status === "running")) {
+          activeStep = text;
+        }
+        formatted.push(`${marker} ${text}`);
+      }
+      if (activeStep) state.activity = activeStep;
+      if (formatted.length > 0) {
+        push(state, {
+          kind: "notice",
+          id: `acp-plan:${uid(state)}`,
+          turn: state.turn,
+          tone: "info",
+          text: `Plan:\n${formatted.join("\n")}`,
+        });
+      }
+      break;
+    }
     default:
       break;
   }

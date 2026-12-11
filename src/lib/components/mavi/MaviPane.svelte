@@ -30,6 +30,7 @@
     PanelRightOpen,
     Paperclip,
     Play,
+    Plug,
     RotateCcw,
     Server,
     Sparkles,
@@ -55,9 +56,11 @@
   import type { MaviAttachmentDraft } from "../../mavi/types";
   import { openApprovals } from "../../mavi/reduce";
   import { collectChanges, hasAnyChange } from "../../mavi/changes";
-  import { STATUS_LABEL, statusTone, targetLabel } from "../../mavi/threads";
+  import { STATUS_LABEL, backendLabel, statusTone, targetLabel, threadBackend } from "../../mavi/threads";
+  import type { ComposerAgentKind } from "../../mavi/composerTriggers";
   import { maviPrefs } from "../../mavi/prefs.svelte";
   import { LAYERS } from "../../ui/layers";
+  import LauncherIcon from "../LauncherIcon.svelte";
   import MaviTimeline from "./MaviTimeline.svelte";
   import MaviComposer from "./MaviComposer.svelte";
   import MaviChildTabs from "./MaviChildTabs.svelte";
@@ -116,7 +119,7 @@
   let resumeAck = $state(false);
   let resumeError = $state<string | null>(null);
   let resuming = $state(false);
-  let pendingHandoff = $state<{ agent: "claude" | "agy"; model: string | null } | null>(null);
+  let pendingHandoff = $state<{ agent: ComposerAgentKind; model: string | null; launcherId?: string | null } | null>(null);
 
   let paneEl: HTMLElement | undefined = $state();
   let newThreadRef: ReturnType<typeof MaviNewThread> | undefined = $state();
@@ -144,8 +147,9 @@
   // thread from the rail, or a hand-off to another agent.
   let prefill = $state("");
   let preferWorktree = $state(false);
-  let initialAgent = $state<"claude" | "agy" | undefined>(undefined);
+  let initialAgent = $state<ComposerAgentKind | undefined>(undefined);
   let initialModel = $state<string | undefined>(undefined);
+  let initialLauncherId = $state<string | undefined>(undefined);
   let handoffAttachments = $state<readonly MaviAttachmentDraft[] | undefined>(undefined);
   let composeId = $state(0);
 
@@ -156,6 +160,7 @@
     preferWorktree = request.newWorktree;
     initialAgent = undefined;
     initialModel = undefined;
+    initialLauncherId = undefined;
     handoffAttachments = undefined;
     pendingHandoff = null;
     composing = true;
@@ -167,6 +172,7 @@
     preferWorktree = false;
     initialAgent = undefined;
     initialModel = undefined;
+    initialLauncherId = undefined;
     handoffAttachments = undefined;
     pendingHandoff = null;
     composing = true;
@@ -281,8 +287,12 @@
     }
   }
 
-  function handlePickAgentModel(nextAgent: "claude" | "agy", nextModel: string | null) {
-    pendingHandoff = { agent: nextAgent, model: nextModel };
+  function handlePickAgentModel(
+    nextAgent: ComposerAgentKind,
+    nextModel: string | null,
+    nextLauncherId: string | null = null,
+  ) {
+    pendingHandoff = { agent: nextAgent, model: nextModel, launcherId: nextLauncherId };
   }
 
   function confirmHandoff() {
@@ -294,6 +304,7 @@
     preferWorktree = false;
     initialAgent = chosen.agent;
     initialModel = chosen.model ?? "";
+    initialLauncherId = chosen.launcherId ?? undefined;
     handoffAttachments = record ? maviStore.draftAttachments[record.key] : undefined;
     pendingHandoff = null;
     composing = true;
@@ -444,6 +455,8 @@
   }
 
   let record = $derived(threadKey ? maviStore.record(threadKey) : undefined);
+  let backend = $derived(record ? threadBackend(record) : "claude");
+  let runtimeLabel = $derived(record ? backendLabel(backend, record.launcherId) : "Claude Code");
   let summary = $derived(record ? maviStore.summaryOf(record) : null);
   let thread = $derived(record ? maviStore.timelines[record.key] : undefined);
   let root = $derived(record?.target.kind === "local" ? record.target.root : null);
@@ -615,6 +628,19 @@
             {/if}
           </div>
           <div class="mavi-meta flex items-center gap-1.5 text-micro text-textMuted min-w-0 whitespace-nowrap overflow-hidden">
+            <span
+              class="inline-flex items-center gap-1 shrink-0 text-textPrimary"
+              data-testid="mavi-header-backend"
+              title={`Backend: ${runtimeLabel}`}
+            >
+              {#if backend === "acp"}
+                <Plug size={10} class="shrink-0 text-textMuted" aria-hidden="true" />
+              {:else}
+                <LauncherIcon kind={backend} size={10} />
+              {/if}
+              <span>{runtimeLabel}</span>
+            </span>
+            <span aria-hidden="true">·</span>
             {#if record.target.kind === "ssh"}<Server size={10} aria-hidden="true" />{:else}<Laptop size={10} aria-hidden="true" />{/if}
             <span class="truncate font-mono min-w-0" title={record.target.kind === "ssh" ? `${record.target.host}:${record.target.dir}` : record.target.root}>{targetLabel(record.target)}</span>
             {#if thread?.model}<span>· {thread.model}</span>{/if}
@@ -715,7 +741,7 @@
               </div>
               <h1 class="text-base font-semibold text-textPrimary">Work with an agent in a conversation</h1>
               <p class="text-xs text-textMuted mt-1.5 leading-relaxed">
-                Start with Claude Code or Antigravity as a live timeline — file reads, commands, edits, and inline permission requests alongside every changed file.
+                Start with Claude Code, Codex, an ACP launcher, or Antigravity as a live timeline — file reads, commands, edits, and inline permission requests alongside every changed file.
               </p>
             </div>
           {:else}
@@ -728,6 +754,7 @@
               {preferWorktree}
               {initialAgent}
               {initialModel}
+              {initialLauncherId}
               initialAttachments={handoffAttachments}
               dropActive={osDropActive || inAppDropActive}
               {onOpenCustomize}

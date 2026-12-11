@@ -463,3 +463,98 @@ describe("mavi_mode", () => {
     expect(state.items).toHaveLength(countBefore);
   });
 });
+
+describe("Codex and ACP timeline events", () => {
+  it("handles mavi_codex_turn_started, mavi_codex_diff, and mavi_codex_usage", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "Fix build", turn: 1 }));
+
+    applyLine(state, JSON.stringify({ type: "mavi_codex_turn_started", turn_id: "turn-42" }));
+    expect(state.activity).toBe("Codex turn turn-42");
+
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "mavi_codex_diff",
+        files: ["src/a.ts", "src/b.ts"],
+        diff: "diff --git a/src/a.ts b/src/a.ts",
+      }),
+    );
+    expect(state.turnFiles[1]?.moved).toEqual([
+      { path: "src/a.ts", code: "M" },
+      { path: "src/b.ts", code: "M" },
+    ]);
+    expect(state.items.at(-1)).toMatchObject({
+      kind: "notice",
+      tone: "info",
+      text: "Codex updated 2 files: src/a.ts, src/b.ts",
+    });
+
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "mavi_codex_usage",
+        cost_usd: 0.0425,
+        token_usage: { input_tokens: 1200, output_tokens: 300, total_tokens: 1500 },
+      }),
+    );
+    expect(state.costUsd).toBeCloseTo(0.0425, 6);
+    expect(state.items.at(-1)).toMatchObject({
+      kind: "notice",
+      tone: "info",
+    });
+    const usageNotice = state.items.at(-1);
+    expect(usageNotice?.kind === "notice" ? usageNotice.text : "").toContain("1,500 tokens");
+    expect(usageNotice?.kind === "notice" ? usageNotice.text : "").toContain("$0.04");
+  });
+
+  it("renders mavi_acp_plan entries as a readable notice and updates activity", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "Plan refactor", turn: 1 }));
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "mavi_acp_plan",
+        entries: [
+          { content: "Inspect tests", status: "completed" },
+          { content: "Refactor parser", status: "in_progress" },
+          { content: "Run suite", status: "pending" },
+        ],
+      }),
+    );
+    expect(state.activity).toBe("Refactor parser");
+    const notice = state.items.at(-1);
+    expect(notice?.kind).toBe("notice");
+    if (notice?.kind === "notice") {
+      expect(notice.text).toContain("Plan:");
+      expect(notice.text).toContain("✓ Inspect tests");
+      expect(notice.text).toContain("→ Refactor parser");
+      expect(notice.text).toContain("○ Run suite");
+    }
+  });
+
+  it("streams Codex/ACP content_block_delta without content_block_start and finalizes on result", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "Hello", turn: 1 }));
+    applyLine(
+      state,
+      JSON.stringify({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "thinking_delta", thinking: "Step 1" } } }),
+    );
+    applyLine(
+      state,
+      JSON.stringify({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: "Hi " } } }),
+    );
+    applyLine(
+      state,
+      JSON.stringify({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: "there!" } } }),
+    );
+    applyLine(state, JSON.stringify({ type: "result", subtype: "success", is_error: false }));
+
+    const thinking = state.items.find((i) => i.kind === "thinking");
+    const assistant = state.items.find((i) => i.kind === "assistant");
+    expect(thinking?.kind === "thinking" && thinking.text).toBe("Step 1");
+    expect(thinking?.kind === "thinking" && thinking.final).toBe(true);
+    expect(assistant?.kind === "assistant" && assistant.text).toBe("Hi there!");
+    expect(assistant?.kind === "assistant" && assistant.final).toBe(true);
+  });
+});

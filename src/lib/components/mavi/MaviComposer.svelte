@@ -17,6 +17,7 @@
   import { shortcutTextLabel } from "../../ui/platformCopy";
   import { listRepoFiles, peekRepoListing } from "../../files/repoListing";
   import { agentModelCatalogs, loadAgentModels } from "../../terminal/agentModelCatalog";
+  import { listCustomLaunchers, type CustomLauncherProfile } from "../../settings/platformOps";
   import { terminalDropZones } from "../../terminal/dropZoneRegistry";
   import { extractClipboardImageFiles } from "../../mavi/attachments";
   import type { MaviModeId } from "../../mavi/client";
@@ -29,6 +30,7 @@
     filterRepoFiles,
     filterSlashCommands,
     type AgentModelOption,
+    type ComposerAgentKind,
     type SlashCommandItem,
     type TriggerKind,
   } from "../../mavi/composerTriggers";
@@ -91,13 +93,13 @@
     textSize?: "sm" | "md" | "lg";
     repoPath?: string | null;
     touchedFiles?: readonly string[];
-    pendingHandoff?: { agent: "claude" | "agy"; model: string | null } | null;
+    pendingHandoff?: { agent: ComposerAgentKind; model: string | null; launcherId?: string | null } | null;
     onSend: (text: string, attachments?: readonly MaviAttachmentDraft[]) => Promise<void>;
     onStop: () => Promise<void>;
     onUnqueue: (index: number) => void;
     onReviewApproval: () => void;
     onSlashAction?: (actionId: string) => void;
-    onPickAgentModel?: (agent: "claude" | "agy", model: string | null) => void;
+    onPickAgentModel?: (agent: ComposerAgentKind, model: string | null, launcherId?: string | null) => void;
     onConfirmHandoff?: () => void;
     onDismissHandoff?: () => void;
   } = $props();
@@ -142,8 +144,12 @@
 
   let claudeCatalogState = $derived($agentModelCatalogs.claude);
   let agyCatalogState = $derived($agentModelCatalogs.agy);
+  let codexCatalogState = $derived($agentModelCatalogs.codex);
+  let acpLaunchers = $state<CustomLauncherProfile[]>([]);
   let modelsLoading = $derived(
-    claudeCatalogState?.status === "loading" || agyCatalogState?.status === "loading",
+    claudeCatalogState?.status === "loading" ||
+      agyCatalogState?.status === "loading" ||
+      codexCatalogState?.status === "loading",
   );
   let agentModelOptions = $derived.by(() => {
     const claudeModels =
@@ -154,7 +160,11 @@
       agyCatalogState?.status === "ready"
         ? agyCatalogState.catalog.models
         : agyCatalogState?.previous?.models;
-    return buildAgentModelOptions({ claude: claudeModels, agy: agyModels });
+    const codexModels =
+      codexCatalogState?.status === "ready"
+        ? codexCatalogState.catalog.models
+        : codexCatalogState?.previous?.models;
+    return buildAgentModelOptions({ claude: claudeModels, agy: agyModels, codex: codexModels, acpLaunchers });
   });
 
   let slashCommands = $derived(
@@ -219,6 +229,14 @@
       modelsRequested = true;
       void loadAgentModels("claude");
       void loadAgentModels("agy");
+      void loadAgentModels("codex");
+      void listCustomLaunchers()
+        .then((all) => {
+          acpLaunchers = all.filter((p) => p.mode === "acp");
+        })
+        .catch(() => {
+          acpLaunchers = [];
+        });
     }
   });
 
@@ -281,9 +299,10 @@
   function handleSelectAgentModel(opt: AgentModelOption) {
     if (onPickAgentModel) {
       void applyReplacement("");
-      onPickAgentModel(opt.agent, opt.model);
+      onPickAgentModel(opt.agent, opt.model, opt.launcherId ?? null);
     } else {
-      const mention = `&${opt.agent}${opt.model ? `:${opt.model}` : ""} `;
+      const suffix = opt.launcherId ? `:${opt.launcherId}` : opt.model ? `:${opt.model}` : "";
+      const mention = `&${opt.agent}${suffix} `;
       void applyReplacement(mention);
     }
   }
@@ -556,7 +575,15 @@
     {#if pendingHandoff}
       <div class="mavi-handoff gp-notice flex items-center gap-2" data-tone="info">
         <span class="text-xs text-textPrimary min-w-0 flex-1 truncate">
-          {pendingHandoff.agent === "agy" ? "Hand off to Antigravity" : "New Claude Code thread"}{pendingHandoff.model ? ` · ${pendingHandoff.model}` : ""}
+          {#if pendingHandoff.agent === "agy"}
+            Hand off to Antigravity
+          {:else if pendingHandoff.agent === "codex"}
+            New Codex thread
+          {:else if pendingHandoff.agent === "acp"}
+            New ACP thread{pendingHandoff.launcherId ? ` (${pendingHandoff.launcherId})` : ""}
+          {:else}
+            New Claude Code thread
+          {/if}{pendingHandoff.model ? ` · ${pendingHandoff.model}` : ""}
         </span>
         <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => onConfirmHandoff?.()}>Open</button>
         <button

@@ -84,4 +84,15 @@ describe("maviClient", () => {
     offEvents();
     expect(calls.listeners.has(MAVI_EVENT)).toBe(false);
   });
+
+  it("forwards backend and launcherId on cmd_mavi_start for Codex and ACP", async () => {
+    const codexReq = { repoPath: "/r", mode: "ask" as const, backend: "codex" as const, model: "o3" };
+    const acpReq = { repoPath: "/r", mode: "edit" as const, backend: "acp" as const, launcherId: "gemini-acp" };
+    await maviClient.start(codexReq);
+    await maviClient.start(acpReq);
+    expect(calls.invoke).toEqual([
+      ["cmd_mavi_start", { request: codexReq }],
+      ["cmd_mavi_start", { request: acpReq }],
+    ]);
+  });
 });

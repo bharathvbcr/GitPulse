@@ -48,6 +48,8 @@ describe("terminalHolding", () => {
 describe("canContinueInTerminal", () => {
   it("offers the move only for a local thread with a saved conversation that is not already moved", () => {
     expect(canContinueInTerminal(record())).toEqual({ ok: true });
+    expect(canContinueInTerminal(record({ backend: "codex" })).ok).toBe(false);
+    expect(canContinueInTerminal(record({ backend: "acp", launcherId: "my-acp" })).ok).toBe(false);
     expect(canContinueInTerminal(record({ target: { kind: "ssh", host: "h", dir: "~" } })).ok).toBe(false);
     expect(canContinueInTerminal(record({ conversationId: null })).ok).toBe(false);
     expect(canContinueInTerminal(record({ movedToTerminalAt: 1 })).ok).toBe(false);

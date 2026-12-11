@@ -1,5 +1,15 @@
 import { describe, expect, it } from "vitest";
-import { readThreadRecords, statusTone, targetLabel, THREADS_STORAGE_KEY, titleFrom, writeThreadRecords, type ThreadRecord } from "./threads";
+import {
+  backendLabel,
+  readThreadRecords,
+  statusTone,
+  targetLabel,
+  threadBackend,
+  THREADS_STORAGE_KEY,
+  titleFrom,
+  writeThreadRecords,
+  type ThreadRecord,
+} from "./threads";
 
 class MemoryStorage {
   map = new Map<string, string>();
@@ -55,6 +65,7 @@ describe("thread records in storage", () => {
         sessionId: null,
         title: "Untitled thread",
         target: { kind: "ssh", host: "gpu", dir: "~/x" },
+        backend: "claude",
         mode: "ask",
         model: null,
         conversationId: null,
@@ -64,6 +75,56 @@ describe("thread records in storage", () => {
         movedToTerminalAt: null,
       },
     ]);
+  });
+
+  it("persists Codex and ACP backends, launcherId, and non-UUID conversation ids while defaulting legacy records to claude", () => {
+    const storage = new MemoryStorage();
+    storage.setItem(
+      THREADS_STORAGE_KEY,
+      JSON.stringify([
+        {
+          key: "legacy",
+          target: { kind: "local", root: "/r" },
+          mode: "ask",
+          conversationId: UUID,
+          createdAt: 1,
+          lastActivityAt: 1,
+          seenAt: 1,
+        },
+        {
+          key: "codex-1",
+          target: { kind: "local", root: "/r" },
+          backend: "codex",
+          mode: "edit",
+          conversationId: "thr-codex-99",
+          createdAt: 2,
+          lastActivityAt: 2,
+          seenAt: 2,
+        },
+        {
+          key: "acp-1",
+          target: { kind: "local", root: "/r" },
+          backend: "acp",
+          launcherId: "my-acp",
+          mode: "ask",
+          conversationId: "s-1",
+          createdAt: 3,
+          lastActivityAt: 3,
+          seenAt: 3,
+        },
+      ]),
+    );
+    const read = readThreadRecords(storage);
+    expect(read.map((r) => ({ key: r.key, backend: r.backend, launcherId: r.launcherId, conversationId: r.conversationId }))).toEqual([
+      { key: "legacy", backend: "claude", launcherId: undefined, conversationId: UUID },
+      { key: "codex-1", backend: "codex", launcherId: undefined, conversationId: "thr-codex-99" },
+      { key: "acp-1", backend: "acp", launcherId: "my-acp", conversationId: "s-1" },
+    ]);
+    expect(threadBackend(record("x", { backend: undefined }))).toBe("claude");
+    expect(backendLabel("claude")).toBe("Claude Code");
+    expect(backendLabel("codex")).toBe("Codex");
+    expect(backendLabel("acp")).toBe("ACP");
+    expect(backendLabel("acp", "my-acp")).toBe("ACP · my-acp");
   });
 
   it("reads nothing from no storage, an empty key, or text that is not a list", () => {
