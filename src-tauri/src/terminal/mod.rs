@@ -6845,7 +6845,7 @@ pub(in crate::terminal) fn engine_write_pty_bytes_with_origin(
             cvar.notify_all();
         }
     }
-    let write_res = {
+    let write_res: Result<(), String> = {
         #[cfg(unix)]
         {
             input::write(&writer, &dead, data)
@@ -6853,7 +6853,7 @@ pub(in crate::terminal) fn engine_write_pty_bytes_with_origin(
         #[cfg(not(unix))]
         {
             if dead.load(Ordering::Acquire) {
-                Err("Terminal session is closed".into())
+                Err("Terminal session is closed".to_string())
             } else {
                 let mut writer = writer
                     .lock()
