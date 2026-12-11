@@ -135,7 +135,7 @@ impl LandRequest {
             commit_message: None,
             allow_solo_hook_fallback: true,
             hot_files: Vec::new(),
-            branch_wide_ticket: false,
+            branch_wide_ticket: true,
             verify_in_scratch: false,
             cancel: None,
         }
@@ -791,6 +791,20 @@ impl LandQueueRegistry {
                     }
                     Err(failure) => {
                         drop(ticket_guard);
+                        if attempt.members.len() > 1 {
+                            remaining.retain(|idx| !finalized_set.contains(idx));
+                            for idx in remaining.drain(..) {
+                                let solo_res = self.execute_solo_fallback(
+                                    key,
+                                    &batch[idx].req,
+                                    &mut quarantine_runs,
+                                    &mut cas_attempts,
+                                    batch_size,
+                                );
+                                final_outcomes[idx] = Some(solo_res);
+                            }
+                            break;
+                        }
                         let err = map_integrate_failure(failure);
                         let next = split_dependents_on_failure(
                             &remaining,
@@ -2819,18 +2833,15 @@ fn acquire_batch_ticket(
     key: &LaneKey,
     batch: &[Arc<QueueEntry>],
     remaining: &[usize],
-) -> Result<Option<LandTicketGuard>, LandError> {
+) -> Result<LandTicketGuard, LandError> {
     let mut paths = Vec::new();
     let mut branch_wide = false;
     for &idx in remaining {
         let req = &batch[idx].req;
-        if req.branch_wide_ticket {
+        if req.branch_wide_ticket || req.hot_files.is_empty() {
             branch_wide = true;
         }
         paths.extend(req.hot_files.iter().cloned());
-    }
-    if !branch_wide && paths.is_empty() {
-        return Ok(None);
     }
     let store = LandTicketStore::for_repo(repo)?;
     let repo_key = resolve_git_common_dir(repo)
@@ -2840,7 +2851,7 @@ fn acquire_batch_ticket(
         .unwrap_or_else(|| repo.to_path_buf())
         .to_string_lossy()
         .into_owned();
-    let guard = store.acquire_at_key_with(
+    store.acquire_at_key_with(
         &repo_key,
         &key.target_branch,
         &paths,
@@ -2848,29 +2859,25 @@ fn acquire_batch_ticket(
         DEFAULT_TICKET_TTL,
         DEFAULT_TICKET_WAIT_TIMEOUT,
         || remaining.iter().any(|&idx| batch[idx].is_canceled()),
-    )?;
-    Ok(Some(guard))
+    )
 }
 
 fn acquire_single_ticket(
     repo: &Path,
     key: &LaneKey,
     req: &LandRequest,
-) -> Result<Option<LandTicketGuard>, LandError> {
-    if !req.branch_wide_ticket && req.hot_files.is_empty() {
-        return Ok(None);
-    }
+) -> Result<LandTicketGuard, LandError> {
     let store = LandTicketStore::for_repo(repo)?;
-    let guard = store.acquire(
+    let branch_wide = req.branch_wide_ticket || req.hot_files.is_empty();
+    store.acquire(
         repo,
         &key.target_branch,
         &req.hot_files,
-        req.branch_wide_ticket,
+        branch_wide,
         DEFAULT_TICKET_TTL,
         DEFAULT_TICKET_WAIT_TIMEOUT,
         req.cancel.as_deref(),
-    )?;
-    Ok(Some(guard))
+    )
 }
 
 const TICKETS_SCHEMA_VERSION: i64 = 1;
@@ -4517,5 +4524,172 @@ mod tests {
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let err = open_tickets_db(&link).expect_err("symlinked db must be refused");
         assert!(err.to_string().contains("symlink"), "{err:?}");
+    }
+
+    #[test]
+    fn empty_hot_files_acquires_branch_wide_ticket_and_serializes_without_lost_cas() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let oid_a = make_branch_commit(repo, "proc-desktop", "desktop.txt", "desktop\n", &base);
+        let oid_b = make_branch_commit(repo, "proc-mcp", "mcp.txt", "mcp\n", &base);
+
+        // Even if branch_wide_ticket is explicitly false, empty hot_files still
+        // acquires TICKET_BRANCH_WIDE_KEY via acquire_single_ticket and acquire_batch_ticket.
+        let mut req_probe = LandRequest::new(repo, "proc-desktop", "main", &oid_a);
+        assert!(
+            req_probe.branch_wide_ticket,
+            "LandRequest::new must default branch_wide_ticket to true"
+        );
+        req_probe.branch_wide_ticket = false;
+        req_probe.hot_files.clear();
+        let key = LaneKey {
+            repo_common_dir: resolve_git_common_dir(repo).unwrap(),
+            target_branch: "main".to_string(),
+        };
+        let guard = acquire_single_ticket(repo, &key, &req_probe)
+            .expect("empty hot_files must still acquire a ticket");
+        assert!(
+            guard.is_branch_wide(),
+            "empty hot_files must acquire TICKET_BRANCH_WIDE_KEY"
+        );
+        drop(guard);
+
+        // Two separate registries simulate concurrent desktop and MCP processes
+        // sharing the same repository and land_tickets.sqlite.
+        let entered_gate = Arc::new(AtomicBool::new(false));
+        let entered_ref = Arc::clone(&entered_gate);
+        let slow_gate: BatchUpdateGate = Arc::new(move |_ctx| {
+            entered_ref.store(true, Ordering::Release);
+            std::thread::sleep(Duration::from_millis(120));
+            BatchUpdateDecision::Allow
+        });
+        let reg_desktop = Arc::new(LandQueueRegistry::with_batch_gate(
+            LandQueueConfig::default(),
+            slow_gate,
+        ));
+        let reg_mcp = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
+
+        let req_desktop = LandRequest::new(repo, "proc-desktop", "main", &oid_a);
+        let req_mcp = LandRequest::new(repo, "proc-mcp", "main", &oid_b);
+
+        let r1 = Arc::clone(&reg_desktop);
+        let h_desktop = std::thread::spawn(move || r1.submit(req_desktop));
+
+        // Wait until desktop is inside its critical section (holding the branch-wide ticket)
+        // before MCP submits its concurrent land.
+        let wait_start = Instant::now();
+        while !entered_gate.load(Ordering::Acquire) && wait_start.elapsed() < Duration::from_secs(5)
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            entered_gate.load(Ordering::Acquire),
+            "desktop lane should enter publish gate"
+        );
+
+        let mcp_outcome = reg_mcp
+            .submit(req_mcp)
+            .expect("MCP lane must serialize cleanly after desktop");
+        let desktop_outcome = h_desktop
+            .join()
+            .unwrap()
+            .expect("desktop lane must land cleanly");
+
+        assert_eq!(
+            desktop_outcome.telemetry.cas_attempts, 1,
+            "desktop lane must record zero LostCas rebuilds"
+        );
+        assert_eq!(
+            mcp_outcome.telemetry.cas_attempts, 1,
+            "MCP lane must serialize on land_tickets.sqlite with zero LostCas rebuilds"
+        );
+        assert_eq!(git(repo, &["show", "main:desktop.txt"]), "desktop");
+        assert_eq!(git(repo, &["show", "main:mcp.txt"]), "mcp");
+    }
+
+    #[test]
+    fn verify_in_scratch_multi_lane_batch_failure_falls_back_to_solo_and_lands_healthy_lanes() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let oid_a = make_branch_commit(repo, "lane-good-a", "good_a.txt", "a\n", &base);
+        let oid_bad = make_branch_commit(repo, "lane-broken", "broken_ci.txt", "bad\n", &base);
+        let oid_c = make_branch_commit(repo, "lane-good-c", "good_c.txt", "c\n", &base);
+
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let verifier: ScratchVerifier = Arc::new(move |scratch, candidate| {
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+            if scratch.join("broken_ci.txt").exists() {
+                Err(format!(
+                    "CI:local verification failed for candidate {candidate}: unit-tests failed"
+                ))
+            } else {
+                Ok(())
+            }
+        });
+
+        let registry = Arc::new(LandQueueRegistry::with_verifier(
+            LandQueueConfig {
+                window: Duration::from_millis(80),
+                ..LandQueueConfig::default()
+            },
+            verifier,
+        ));
+
+        let mut req_a = LandRequest::new(repo, "lane-good-a", "main", &oid_a);
+        req_a.verify_in_scratch = true;
+        let mut req_bad = LandRequest::new(repo, "lane-broken", "main", &oid_bad);
+        req_bad.verify_in_scratch = true;
+        let mut req_c = LandRequest::new(repo, "lane-good-c", "main", &oid_c);
+        req_c.verify_in_scratch = true;
+
+        let outcomes = registry.submit_batch(vec![req_a, req_bad, req_c]);
+        assert_eq!(outcomes.len(), 3);
+
+        let ok_a = outcomes[0]
+            .as_ref()
+            .expect("healthy lane A must land via solo fallback");
+        assert!(
+            ok_a.telemetry.solo_fallback,
+            "lane A must record solo_fallback telemetry"
+        );
+
+        let err_bad = outcomes[1]
+            .as_ref()
+            .expect_err("broken lane must fail with CI error");
+        match err_bad {
+            LandError::Failed { message } => {
+                assert!(
+                    message.contains("CI:local verification failed")
+                        && message.contains("unit-tests failed"),
+                    "must preserve per-lane ci_local error message, got: {message}"
+                );
+            }
+            other => panic!("expected LandError::Failed for broken lane, got {other:?}"),
+        }
+
+        let ok_c = outcomes[2]
+            .as_ref()
+            .expect("healthy lane C must land via solo fallback");
+        assert!(
+            ok_c.telemetry.solo_fallback,
+            "lane C must record solo_fallback telemetry"
+        );
+
+        // 1 combined batch verification + 3 solo verifications.
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        assert_eq!(git(repo, &["show", "main:good_a.txt"]), "a");
+        assert_eq!(git(repo, &["show", "main:good_c.txt"]), "c");
+        assert!(
+            !repo.join("broken_ci.txt").exists(),
+            "broken lane must not be landed into main"
+        );
+        assert_eq!(
+            git(repo, &["rev-parse", "refs/gitpulse/green/main"]),
+            ok_c.landed_oid,
+            "green ref must advance to the last passing solo lane"
+        );
     }
 }

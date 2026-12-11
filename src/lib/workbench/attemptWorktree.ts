@@ -384,6 +384,7 @@ export interface WorktreeMergeBatchLane {
   squash: boolean | null;
   commit_message: string | null;
   hot_files: string[] | null;
+  branch_wide_ticket?: boolean | null;
   verify_in_scratch: boolean | null;
 }
 
