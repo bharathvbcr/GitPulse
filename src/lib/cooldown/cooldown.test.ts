@@ -17,7 +17,6 @@ function makeEntry(overrides: Partial<CooldownEntry> = {}): CooldownEntry {
     provider: "claude",
     model: "claude-opus-4-6",
     repo_path: "/tmp/repo",
-    branch: "feat/oauth-refresh",
     title: "feat/oauth-refresh",
     permission_mode: "acceptEdits",
     native_session_id: "conv-123",
@@ -29,8 +28,6 @@ function makeEntry(overrides: Partial<CooldownEntry> = {}): CooldownEntry {
     stagger_offset_secs: 0,
     status: "queued",
     fallback_eligible: false,
-    fallback_target: null,
-    last_error: null,
     ...overrides,
   };
 }

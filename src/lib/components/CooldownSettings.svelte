@@ -53,7 +53,7 @@
 
   <SettingToggle
     label="Keep Mac awake while cooldown timers are active"
-    description="Acquires a macOS idle-sleep assertion while queued timers are pending. Releases automatically when the queue empties or battery drops below 20%."
+    description="Prevents idle system sleep while queued timers are pending. Releases automatically when the queue empties or battery drops below 20%."
     checked={policy.sleep_guard_enabled}
     onchange={(checked) => void cooldownStore.updatePolicy({ sleep_guard_enabled: checked })}
   />
@@ -84,7 +84,7 @@
   />
 
   {#if policy.fallback_enabled}
-    <div class="pl-3 border-l border-edge/70 flex flex-col gap-3">
+    <div class="p-3 rounded-lg bg-surfaceHover/30 flex flex-col gap-3">
       <div class="flex items-center justify-between gap-3">
         <div>
           <label for="settings-fallback-target" class="text-meta font-medium text-textPrimary">
@@ -98,7 +98,7 @@
           id="settings-fallback-target"
           value={policy.fallback_target}
           onchange={setTarget}
-          class="h-8 px-2.5 rounded-lg bg-background border border-edge text-meta text-textPrimary"
+          class="gp-select h-8 text-meta"
         >
           <option value="codex">Codex</option>
           <option value="claude-sonnet">Claude Sonnet</option>

@@ -143,7 +143,7 @@ class CooldownStore {
           ...this.snapshot,
           entries: remaining,
           active_count: remaining.length,
-          next_resume_at_ms: remaining[0]?.scheduled_resume_at_ms ?? null,
+          next_resume_at_ms: remaining[0]?.scheduled_resume_at_ms,
           sleep_guard:
             remaining.length === 0
               ? { ...this.snapshot.sleep_guard, active: false, reason: "System sleep allowed (queue empty)" }

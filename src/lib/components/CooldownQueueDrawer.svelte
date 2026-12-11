@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { X, ChevronDown, Moon } from "@lucide/svelte";
+  import { X, Moon } from "@lucide/svelte";
   import { LAYERS } from "../ui/layers";
   import { cooldownStore } from "../cooldown/store.svelte";
   import { formatEntryCountdown, formatProviderLabel } from "../cooldown/client";
@@ -48,7 +48,7 @@
 {#if isOpen}
   <!-- Backdrop scrim -->
   <div
-    class="fixed inset-0 bottom-6 bg-background/55 backdrop-blur-[1px] transition-opacity"
+    class="gp-scrim bg-black/40 bottom-6 transition-opacity"
     style:z-index={LAYERS.MODAL}
     onclick={() => cooldownStore.closeDrawer()}
     aria-hidden="true"
@@ -61,17 +61,17 @@
     role="dialog"
     aria-modal="false"
     aria-label="Cooldown Queue"
-    class="fixed top-0 right-0 bottom-6 w-[420px] max-w-full bg-surface border-l border-edge flex flex-col shadow-float text-textPrimary"
+    class="fixed top-0 right-0 bottom-6 w-[420px] max-w-full bg-surface flex flex-col shadow-float text-textPrimary"
     style:z-index={LAYERS.MODAL + 1}
   >
     <!-- Drawer Header -->
-    <div class="px-4 py-3 border-b border-edge flex items-start justify-between bg-surfaceHover/35 shrink-0">
+    <div class="px-4 py-3 flex items-start justify-between bg-surfaceHover/35 shrink-0">
       <div class="flex flex-col gap-0.5 min-w-0">
         <div class="flex items-center gap-2">
           <h2 class="text-sm font-semibold text-textPrimary tracking-tight">Cooldown Queue</h2>
           <span
             data-testid="cooldown-drawer-count"
-            class="px-1.5 py-0.5 rounded bg-warn/15 border border-warn/45 text-warn font-mono text-micro tabular-nums leading-none"
+            class="px-1.5 py-0.5 rounded bg-warn/15 border border-warn/35 text-warn font-mono text-micro tabular-nums leading-none"
           >
             {activeCount}
           </span>
@@ -96,9 +96,9 @@
     </div>
 
     <!-- Controls Strip (Two compact native rows matching Stitch design) -->
-    <div class="border-b border-edge bg-surfaceHover/20 divide-y divide-edge/60 shrink-0">
+    <div class="bg-surfaceHover/20 flex flex-col gap-1 py-1 shrink-0">
       <!-- Row 1: Keep Mac awake toggle -->
-      <div class="px-4 py-2.5 flex items-center justify-between gap-3">
+      <div class="px-4 py-2 flex items-center justify-between gap-3">
         <div class="flex flex-col min-w-0">
           <div class="flex items-center gap-1.5">
             <Moon size={12} class={sleepGuard.active ? "text-accent shrink-0" : "text-textMuted shrink-0"} />
@@ -118,12 +118,12 @@
           aria-label="Keep Mac awake while queued"
           data-testid="cooldown-sleep-guard-toggle"
           onclick={toggleSleepGuard}
-          class="relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border transition-colors duration-150 focus:outline-none focus:ring-2 focus:ring-accent/50 {policy.sleep_guard_enabled
-            ? 'border-accent/50 bg-accent'
+          class="relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border transition-colors focus:outline-none focus:ring-2 focus:ring-accent/50 {policy.sleep_guard_enabled
+            ? 'border-accent/65 bg-accent'
             : 'border-edge bg-surfaceHover'}"
         >
           <span
-            class="pointer-events-none inline-block h-3.5 w-3.5 transform rounded-full shadow transition duration-150 mt-[2px] {policy.sleep_guard_enabled
+            class="pointer-events-none inline-block h-3.5 w-3.5 transform rounded-full shadow transition-transform mt-[2px] {policy.sleep_guard_enabled
               ? 'translate-x-4 bg-background'
               : 'translate-x-0.5 bg-textMuted'}"
           ></span>
@@ -135,35 +135,31 @@
         <label class="text-meta font-medium text-textPrimary" for="cooldown-fallback-select">
           Fallback if wait &gt; {policy.fallback_threshold_mins}m
         </label>
-        <div class="relative shrink-0">
+        <div class="shrink-0">
           <select
             id="cooldown-fallback-select"
             data-testid="cooldown-fallback-select"
             value={selectedFallback}
             onchange={handleFallbackChange}
-            class="h-7 pl-2.5 pr-7 rounded-lg bg-background border border-edge text-meta text-textPrimary focus:outline-none focus:border-accent appearance-none cursor-pointer"
+            class="gp-select h-7 text-meta cursor-pointer"
           >
             <option value="none">Keep paused</option>
             <option value="codex">Route to Codex</option>
             <option value="claude-sonnet">Route to Sonnet</option>
             <option value="claude-haiku">Route to Haiku</option>
           </select>
-          <ChevronDown
-            size={13}
-            class="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-textMuted"
-          />
         </div>
       </div>
     </div>
 
     {#if cooldownStore.lastError}
-      <div class="px-4 py-2 bg-danger/10 border-b border-danger/30 text-micro text-danger">
+      <div class="px-4 py-2 bg-danger/10 text-micro text-danger">
         {cooldownStore.lastError}
       </div>
     {/if}
 
     <!-- Ordered List of Queued Sessions (Wakeup Stagger Order) -->
-    <div class="flex-1 overflow-y-auto divide-y divide-edge/70">
+    <div class="flex-1 overflow-y-auto flex flex-col gap-1 p-1.5">
       {#if entries.length === 0}
         <div class="px-4 py-10 text-center flex flex-col items-center gap-2">
           <p class="text-meta text-textPrimary font-medium">Fleet queue is clear</p>
@@ -177,7 +173,7 @@
           {@const canSwitchModel = entry.fallback_eligible && policy.fallback_enabled && policy.fallback_target !== "none"}
           <div
             data-testid="cooldown-entry"
-            class="px-4 py-3 hover:bg-surfaceHover/35 transition-colors"
+            class="px-3 py-2.5 rounded-lg hover:bg-surfaceHover/35 transition-colors"
           >
             <div class="flex items-start justify-between gap-2">
               <div class="flex flex-col gap-0.5 min-w-0">
