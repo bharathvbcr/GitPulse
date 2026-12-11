@@ -26,7 +26,6 @@
   import {
     MAX_MAVI_ATTACHMENTS,
     attachmentDraftFromInfo,
-    extractClipboardImageFiles,
     fallbackTitleForAttachments,
     formatAttachmentsForPlainPrompt,
     mergeAttachments,
@@ -34,25 +33,14 @@
     readBrowserFiles,
   } from "../../mavi/attachments";
   import type { MaviAttachmentDraft } from "../../mavi/types";
-  import {
-    applyTriggerReplacement,
-    buildAgentModelOptions,
-    detectTrigger,
-    filterAgentModels,
-    filterRepoFiles,
-    filterSlashCommands,
-    type AgentModelOption,
-    type SlashCommandItem,
-    type TriggerKind,
-  } from "../../mavi/composerTriggers";
+  import type { AgentModelOption, SlashCommandItem, TriggerKind } from "../../mavi/composerTriggers";
+  import { createComposerDropzone, createComposerInput } from "../../mavi/composerInput.svelte";
   import { isTauri } from "../../platform";
-  import { terminalDropZones } from "../../terminal/dropZoneRegistry";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { agentDefaults, agentDefaultsStore, saveAgentDefaults } from "../../stores/agentDefaultsStore";
   import { effectiveMode, modelChoiceOf } from "../../terminal/agentDefaults";
-  import { agentModelCatalogs, loadAgentModels } from "../../terminal/agentModelCatalog";
+  import { loadAgentModels } from "../../terminal/agentModelCatalog";
   import { terminalLaunchRequests } from "../../terminal/launchRequests";
-  import { listRepoFiles } from "../../files/repoListing";
   import { planWorktree, slugFromMessage } from "../../mavi/worktreeStart";
   import { reportFailure } from "../../stores/mutationOutcome";
   import { worktreeSetupNotices } from "../../branches/types";
@@ -156,11 +144,8 @@
   let applyAgyModelAsDefault = $state(true);
   let message = $state(untrack(() => prefill));
   let attachments = $state<MaviAttachmentDraft[]>(untrack(() => [...(initialAttachments ?? [])]));
-  let caret = $state(untrack(() => prefill.length));
   let promptEl: HTMLTextAreaElement | undefined = $state();
   let fileInputEl: HTMLInputElement | undefined = $state();
-  let dragDepth = 0;
-  let localDragOver = $state(false);
 
   // Toolbar popovers (one open at a time)
   type ToolbarPopover = "agent" | "target" | null;
@@ -186,108 +171,39 @@
 
   function togglePopover(kind: Exclude<ToolbarPopover, null>) {
     openPopover = openPopover === kind ? null : kind;
-    if (openPopover === "agent") ensureAgentCatalogs();
+    if (openPopover === "agent") input.ensureAgentCatalogs();
   }
 
-  // Trigger menu state (`/`, `@`, `&`)
-  let triggerSuppressed = $state(false);
-  let selectedIndex = $state(0);
-  let lastTriggerSignature = "";
+  const input = createComposerInput({
+    getText: () => message,
+    setText: (next) => {
+      message = next;
+    },
+    getField: () => promptEl,
+    getRepoPath: () => $currentRepoPath,
+    getSendKey: () => maviPrefs.sendKey,
+    inThread: false,
+    initialCaret: untrack(() => prefill.length),
+    minHeight: 112,
+    onSelectCommand: selectCommand,
+    onSelectFile: selectFile,
+    onSelectAgentModel: selectAgentModel,
+    onSubmit: start,
+  });
 
-  let repoFiles = $state<readonly string[]>([]);
-  let repoFilesLoading = $state(false);
-  let loadedRepoFor = "";
+  const dropzone = createComposerDropzone({
+    onDropPaths: (paths) => attachPaths(paths),
+    onDropFiles: (files) => attachFiles(files),
+  });
 
-  function ensureRepoFiles() {
-    const repo = $currentRepoPath;
-    if (!repo || (loadedRepoFor === repo && repoFiles.length > 0)) return;
-    if (repoFilesLoading && loadedRepoFor === repo) return;
-    loadedRepoFor = repo;
-    repoFilesLoading = true;
-    void listRepoFiles(repo)
-      .then((list) => {
-        if (loadedRepoFor === repo) repoFiles = list;
-      })
-      .catch(() => {
-        if (loadedRepoFor === repo) repoFiles = [];
-      })
-      .finally(() => {
-        if (loadedRepoFor === repo) repoFilesLoading = false;
-      });
-  }
-
-  let requestedCatalogs = false;
-  function ensureAgentCatalogs() {
-    if (requestedCatalogs) return;
-    requestedCatalogs = true;
-    void loadAgentModels("claude").catch(() => {});
-    void loadAgentModels("agy").catch(() => {});
-  }
-
-  let claudeCatalogState = $derived($agentModelCatalogs.claude);
-  let agyCatalogState = $derived($agentModelCatalogs.agy);
-  let claudeCatalogModels = $derived(
-    claudeCatalogState?.status === "ready"
-      ? claudeCatalogState.catalog.models
-      : claudeCatalogState?.previous?.models ?? [],
-  );
-  let agyCatalogModels = $derived(
-    agyCatalogState?.status === "ready"
-      ? agyCatalogState.catalog.models
-      : agyCatalogState?.previous?.models ?? [],
-  );
-  let modelsLoading = $derived(
-    claudeCatalogState?.status === "loading" || agyCatalogState?.status === "loading",
-  );
-  let activeCatalogState = $derived(agent === "claude" ? claudeCatalogState : agyCatalogState);
+  let activeCatalogState = $derived(agent === "claude" ? input.claudeCatalogState : input.agyCatalogState);
   let activeCatalogLoading = $derived(activeCatalogState?.status === "loading");
   let activeCatalogError = $derived(
     activeCatalogState?.status === "failed" ? activeCatalogState.message : null,
   );
 
-  let rawTrigger = $derived(detectTrigger(message, caret));
-  $effect(() => {
-    const sig = rawTrigger ? `${rawTrigger.kind}:${rawTrigger.start}:${rawTrigger.query}` : "";
-    if (sig !== lastTriggerSignature) {
-      lastTriggerSignature = sig;
-      triggerSuppressed = false;
-      selectedIndex = 0;
-    }
-  });
-
-  let activeTrigger = $derived(triggerSuppressed ? null : rawTrigger);
-  $effect(() => {
-    if (!activeTrigger) return;
-    if (activeTrigger.kind === "@") ensureRepoFiles();
-    else if (activeTrigger.kind === "&") ensureAgentCatalogs();
-  });
-
-  let slashCommands = $derived(
-    activeTrigger?.kind === "/" ? filterSlashCommands(activeTrigger.query, { inThread: false, working: false }) : [],
-  );
-  let matchedFiles = $derived(
-    activeTrigger?.kind === "@" ? filterRepoFiles(repoFiles, activeTrigger.query) : [],
-  );
-  let allAgentModels = $derived(
-    buildAgentModelOptions({ claude: claudeCatalogModels, agy: agyCatalogModels }),
-  );
-  let matchedAgentModels = $derived(
-    activeTrigger?.kind === "&" ? filterAgentModels(allAgentModels, activeTrigger.query) : [],
-  );
-
-  let menuCount = $derived(
-    activeTrigger?.kind === "/"
-      ? slashCommands.length
-      : activeTrigger?.kind === "@"
-        ? matchedFiles.length
-        : activeTrigger?.kind === "&"
-          ? matchedAgentModels.length
-          : 0,
-  );
-  let activeMenuIndex = $derived(menuCount > 0 ? Math.min(selectedIndex, menuCount - 1) : 0);
-
   let pickerModelsForActiveAgent = $derived(
-    allAgentModels.filter((opt) => opt.agent === agent && !opt.isAgentDefault),
+    input.agentModelOptions.filter((opt) => opt.agent === agent && !opt.isAgentDefault),
   );
 
   /** A live thread already works in this repository: the host allows one per worktree. */
@@ -315,19 +231,9 @@
   let starting = $state(false);
   let error = $state<string | null>(null);
 
-  function fit() {
-    if (!promptEl) return;
-    promptEl.style.height = "auto";
-    promptEl.style.height = `${Math.max(112, Math.min(promptEl.scrollHeight, 240))}px`;
-  }
-
-  function syncCaret() {
-    caret = promptEl?.selectionStart ?? message.length;
-  }
-
   onMount(() => {
     void maviClient.sshHosts().then((list) => (hosts = list)).catch(() => (hosts = []));
-    if (message) fit();
+    if (message) input.fit();
     if (typeof document !== "undefined" && !document.querySelector("[data-dialog-scrim]")) {
       promptEl?.focus();
     }
@@ -358,41 +264,27 @@
     probe = null;
   });
 
-  async function applyReplacement(replacement: string) {
-    if (!activeTrigger) return;
-    const next = applyTriggerReplacement(message, activeTrigger, replacement);
-    message = next.text;
-    caret = next.caret;
-    triggerSuppressed = false;
-    selectedIndex = 0;
-    await tick();
-    fit();
-    promptEl?.focus();
-    promptEl?.setSelectionRange(next.caret, next.caret);
-  }
-
   async function selectCommand(cmd: SlashCommandItem) {
     if (cmd.id === "clear") {
       message = "";
-      caret = 0;
-      triggerSuppressed = false;
+      input.resetTriggerState();
       await tick();
-      fit();
+      input.fit();
       promptEl?.focus();
       return;
     }
     if (cmd.id === "customize") {
-      await applyReplacement("");
+      await input.applyReplacement("");
       onOpenCustomize?.();
       return;
     }
     if (cmd.id === "attach") {
-      await applyReplacement("");
+      await input.applyReplacement("");
       void pickFiles();
       return;
     }
     if (cmd.id === "worktree") {
-      await applyReplacement("");
+      await input.applyReplacement("");
       if (busyHere) {
         newWorktree = true;
         toastStore.info("Another Mavi thread is working in this repository, so a new worktree is required.");
@@ -402,12 +294,12 @@
       return;
     }
     if (cmd.kind === "prompt") {
-      await applyReplacement(cmd.insertText ?? "");
+      await input.applyReplacement(cmd.insertText ?? "");
     }
   }
 
   async function selectFile(path: string) {
-    await applyReplacement(`@${path} `);
+    await input.applyReplacement(`@${path} `);
   }
 
   async function selectAgentModel(opt: AgentModelOption) {
@@ -418,32 +310,19 @@
       where = "local";
       acknowledged = false;
     }
-    await applyReplacement("");
+    await input.applyReplacement("");
   }
 
   async function insertTrigger(char: TriggerKind) {
     openPopover = null;
-    const pos = promptEl?.selectionStart ?? message.length;
-    const endPos = promptEl?.selectionEnd ?? pos;
-    const prevChar = pos > 0 ? message.charAt(pos - 1) : "";
-    const needsSpace = prevChar !== "" && !/\s/.test(prevChar);
-    const inserted = needsSpace ? ` ${char}` : char;
-    message = `${message.slice(0, pos)}${inserted}${message.slice(endPos)}`;
-    const nextCaret = pos + inserted.length;
-    caret = nextCaret;
-    triggerSuppressed = false;
-    selectedIndex = 0;
-    await tick();
-    fit();
-    promptEl?.focus();
-    promptEl?.setSelectionRange(nextCaret, nextCaret);
+    await input.insertTrigger(char);
   }
 
   async function pickQuickPrompt(prompt: string) {
     message = prompt;
-    caret = prompt.length;
+    input.caret = prompt.length;
     await tick();
-    fit();
+    input.fit();
     promptEl?.focus();
   }
 
@@ -546,77 +425,8 @@
     }
   }
 
-  function handleFileInputChange(event: Event) {
-    const input = event.currentTarget as HTMLInputElement;
-    if (input.files && input.files.length > 0) {
-      void attachFiles(input.files);
-    }
-    input.value = "";
-  }
-
   function removeAttachment(id: string) {
     attachments = attachments.filter((a) => a.id !== id);
-  }
-
-  function hasAcceptedDrag(event: DragEvent): boolean {
-    if (terminalDropZones.currentInAppDrag()) return true;
-    const types = event.dataTransfer?.types;
-    if (!types) return false;
-    return types.includes("application/x-waylode-filepath") || types.includes("Files");
-  }
-
-  function handleDragEnter(event: DragEvent) {
-    if (!hasAcceptedDrag(event)) return;
-    event.preventDefault();
-    dragDepth += 1;
-    localDragOver = true;
-  }
-
-  function handleDragOver(event: DragEvent) {
-    if (!hasAcceptedDrag(event)) return;
-    event.preventDefault();
-    if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
-    localDragOver = true;
-  }
-
-  function resetDrag() {
-    dragDepth = 0;
-    localDragOver = false;
-  }
-
-  function handleDragLeave() {
-    if (!localDragOver && dragDepth === 0) return;
-    dragDepth = Math.max(0, dragDepth - 1);
-    if (dragDepth === 0) localDragOver = false;
-  }
-
-  function handleDrop(event: DragEvent) {
-    const inApp = terminalDropZones.currentInAppDrag();
-    const transferred = event.dataTransfer?.getData("application/x-waylode-filepath")?.trim();
-    const files = event.dataTransfer?.files;
-    const paths = inApp?.paths ?? (transferred ? [transferred] : []);
-    const hasFiles = Boolean(files && files.length > 0);
-    if (paths.length === 0 && !hasFiles) {
-      dragDepth = 0;
-      localDragOver = false;
-      return;
-    }
-    event.preventDefault();
-    dragDepth = 0;
-    localDragOver = false;
-    if (paths.length > 0) {
-      terminalDropZones.endInAppDrag();
-      void attachPaths(paths);
-    } else if (files && files.length > 0) {
-      void attachFiles(files);
-    }
-  }
-
-  function handlePaste(event: ClipboardEvent) {
-    const images = extractClipboardImageFiles(event.clipboardData);
-    if (images.length === 0) return;
-    event.preventDefault();
-    void attachFiles(images);
   }
 
   async function start() {
@@ -643,7 +453,7 @@
         await opened;
         message = "";
         attachments = [];
-        caret = 0;
+        input.caret = 0;
         onCancel?.();
         return;
       }
@@ -702,55 +512,9 @@
     for (const notice of worktreeSetupNotices(outcome.output ?? {}, "create")) toastStore.warning(notice);
     return outcome.output?.path ?? plan.path;
   }
-
-  function onKeydown(event: KeyboardEvent) {
-    if (activeTrigger) {
-      if (event.key === "ArrowDown" && menuCount > 0) {
-        event.preventDefault();
-        selectedIndex = (activeMenuIndex + 1) % menuCount;
-        return;
-      }
-      if (event.key === "ArrowUp" && menuCount > 0) {
-        event.preventDefault();
-        selectedIndex = (activeMenuIndex - 1 + menuCount) % menuCount;
-        return;
-      }
-      if (event.key === "Escape") {
-        event.preventDefault();
-        triggerSuppressed = true;
-        return;
-      }
-      if ((event.key === "Tab" || (event.key === "Enter" && !event.shiftKey)) && menuCount > 0) {
-        event.preventDefault();
-        if (activeTrigger.kind === "/") {
-          const cmd = slashCommands[activeMenuIndex];
-          if (cmd) void selectCommand(cmd);
-        } else if (activeTrigger.kind === "@") {
-          const file = matchedFiles[activeMenuIndex];
-          if (file) void selectFile(file);
-        } else {
-          const opt = matchedAgentModels[activeMenuIndex];
-          if (opt) void selectAgentModel(opt);
-        }
-        return;
-      }
-    }
-
-    // keyCode 229 is the Enter that confirms an IME composition in WebKit.
-    if (event.isComposing || event.keyCode === 229) return;
-    if (maviPrefs.sendKey === "enter") {
-      if (event.key === "Enter" && !event.shiftKey) {
-        event.preventDefault();
-        void start();
-      }
-    } else if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
-      event.preventDefault();
-      void start();
-    }
-  }
 </script>
 
-<svelte:window ondragend={resetDrag} ondrop={resetDrag} onblur={resetDrag} />
+<svelte:window ondragend={dropzone.resetDrag} ondrop={dropzone.resetDrag} onblur={dropzone.resetDrag} />
 
 <form
   class="mavi-start-shell w-full flex flex-col items-center gap-3.5"
@@ -764,29 +528,29 @@
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div
     class="mavi-hero gp-card relative w-full rounded-2xl"
-    class:mavi-hero-drop={dropActive || localDragOver}
-    ondragenter={handleDragEnter}
-    ondragover={handleDragOver}
-    ondragleave={handleDragLeave}
-    ondrop={handleDrop}
+    class:mavi-hero-drop={dropActive || dropzone.localDragOver}
+    ondragenter={dropzone.handleDragEnter}
+    ondragover={dropzone.handleDragOver}
+    ondragleave={dropzone.handleDragLeave}
+    ondrop={dropzone.handleDrop}
   >
     <MaviTriggerMenu
-      trigger={activeTrigger}
+      trigger={input.activeTrigger}
       placement="below"
-      commands={slashCommands}
-      files={matchedFiles}
-      filesLoading={repoFilesLoading}
-      agentModels={matchedAgentModels}
-      {modelsLoading}
-      selectedIndex={activeMenuIndex}
+      commands={input.slashCommands}
+      files={input.matchedFiles}
+      filesLoading={input.filesLoading}
+      agentModels={input.matchedModels}
+      modelsLoading={input.modelsLoading}
+      selectedIndex={input.effectiveSelectedIndex}
       onSelectCommand={(cmd) => void selectCommand(cmd)}
       onSelectFile={(path) => void selectFile(path)}
       onSelectAgentModel={(opt) => void selectAgentModel(opt)}
-      onHoverIndex={(idx) => (selectedIndex = idx)}
-      onClose={() => (triggerSuppressed = true)}
+      onHoverIndex={(idx) => (input.selectedIndex = idx)}
+      onClose={() => input.dismissTrigger()}
     />
 
-    {#if localDragOver && !dropActive}
+    {#if dropzone.localDragOver && !dropActive}
       <div class="mavi-drop-cue text-micro text-accent font-medium mb-2" aria-hidden="true">
         Drop files to attach
       </div>
@@ -805,7 +569,7 @@
       class="hidden"
       aria-hidden="true"
       tabindex="-1"
-      onchange={handleFileInputChange}
+      onchange={dropzone.handleFileInputChange}
     />
 
     <textarea
@@ -816,15 +580,15 @@
       placeholder="Ask for a change…  / commands · @ files · & agents"
       aria-label="First message"
       oninput={() => {
-        fit();
-        syncCaret();
+        input.fit();
+        input.syncCaret();
       }}
-      onclick={syncCaret}
-      onkeyup={syncCaret}
-      onselect={syncCaret}
-      onpaste={handlePaste}
-      onblur={() => (triggerSuppressed = true)}
-      onkeydown={onKeydown}
+      onclick={input.syncCaret}
+      onkeyup={input.syncCaret}
+      onselect={input.syncCaret}
+      onpaste={dropzone.handlePaste}
+      onblur={() => input.dismissTrigger()}
+      onkeydown={input.onKeydown}
     ></textarea>
 
     <div class="mavi-hero-bar flex flex-wrap items-center justify-between gap-2 pt-2">
