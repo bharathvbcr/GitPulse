@@ -956,6 +956,11 @@ impl HostClient {
             .call(
                 Request::Write {
                     session: session.to_owned(),
+                    flags: match origin {
+                        crate::terminal::InputOrigin::Human => 0,
+                        crate::terminal::InputOrigin::Orchestrator
+                        | crate::terminal::InputOrigin::PeerWake => proto::AUTOMATIC_INPUT,
+                    },
                 },
                 bytes,
                 CALL_DEADLINE,
@@ -2166,6 +2171,7 @@ impl Inner {
             if !answering {
                 let request = Request::Write {
                     session: session.to_owned(),
+                    flags: proto::AUTOMATIC_INPUT,
                 };
                 if let Err(error) = conn.send(request, &report, None) {
                     log::warn!(target: "terminal", "a hosted terminal's cursor report was not sent: {error}");

@@ -36,6 +36,33 @@ pub const MAX_HEADER_BYTES: usize = 512 * 1024;
 /// worth of keystrokes (`MAX_PTY_INPUT_BYTES`), whichever is larger.
 pub const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
 
+/// Flag bit on [`Request::Write`] marking automated/orchestrated input rather
+/// than human keystrokes.
+///
+/// Automated writes never steal PTY dimensions (`herdr-core#69`), never clear
+/// attention badges, and are ignored by `DraftGate` human-typing tracking.
+pub const AUTOMATIC_INPUT: u32 = 1 << 0;
+
+/// Connection role in multi-client `waylode-ptyd`.
+///
+/// - [`ClientRole::Controller`]: interactive desktop or primary controller; may
+///   resize PTYs, spawn/kill sessions, and type into them.
+/// - [`ClientRole::Observer`]: concurrent observer (e.g. mobile relay daemon or
+///   read-only CLI watcher); receives live PTY output and lifecycle frames
+///   without stealing PTY dimensions (`herdr-core#69`) or clearing attention
+///   badges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientRole {
+    #[default]
+    Controller,
+    Observer,
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
 /// App → host. Every request gets exactly one reply.
 ///
 /// `Spawn` is large (its request carries the isolation spec), but a request is
@@ -46,10 +73,22 @@ pub const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
 #[serde(tag = "op", rename_all = "snake_case")]
 #[allow(clippy::large_enum_variant)]
 pub enum Request {
-    /// Frozen. Answered with [`Hello`].
+    /// Frozen. Answered with [`Hello`]. Introduces a [`ClientRole::Controller`] peer.
     Hello {
         protocol: u32,
         build: String,
+    },
+    /// Multi-client peer handshake with an explicit [`ClientRole`]. Answered
+    /// with [`Hello`].
+    HelloPeer {
+        protocol: u32,
+        build: String,
+        #[serde(default)]
+        role: ClientRole,
+    },
+    /// Switches the current connection's role (`Controller` <-> `Observer`).
+    SetRole {
+        role: ClientRole,
     },
     /// Frozen. A host with no sessions exits; one with sessions stays and
     /// says how many. Answered with [`Retired`].
@@ -57,9 +96,12 @@ pub enum Request {
     Spawn {
         request: SpawnRequest,
     },
-    /// The payload is the bytes to type.
+    /// The payload is the bytes to type. `flags` carries bitflags such as
+    /// [`AUTOMATIC_INPUT`] and is omitted on the wire when zero.
     Write {
         session: String,
+        #[serde(default, skip_serializing_if = "is_zero_u32")]
+        flags: u32,
     },
     Resize {
         session: String,
@@ -445,6 +487,7 @@ mod tests {
             id: 7,
             request: Request::Write {
                 session: "term-1-a".into(),
+                flags: 0,
             },
         };
         write_frame(&mut wire, &envelope, b"\x1b[A\xff").unwrap();
@@ -465,6 +508,64 @@ mod tests {
         assert_eq!(decode::<Envelope>(&header).unwrap().request, Request::List);
         assert!(payload.is_empty());
         assert!(read_frame(&mut input).unwrap().is_none(), "a clean end");
+    }
+
+    #[test]
+    fn write_flags_and_client_role_round_trip_without_breaking_v4_defaults() {
+        let human = serde_json::to_value(Envelope {
+            id: 3,
+            request: Request::Write {
+                session: "term-1-a".into(),
+                flags: 0,
+            },
+        })
+        .unwrap();
+        assert_eq!(
+            human,
+            serde_json::json!({"id": 3, "op": "write", "session": "term-1-a"})
+        );
+        let auto = serde_json::to_value(Envelope {
+            id: 4,
+            request: Request::Write {
+                session: "term-1-a".into(),
+                flags: AUTOMATIC_INPUT,
+            },
+        })
+        .unwrap();
+        assert_eq!(
+            auto,
+            serde_json::json!({"id": 4, "op": "write", "session": "term-1-a", "flags": AUTOMATIC_INPUT})
+        );
+        let decoded: Envelope = serde_json::from_value(auto).unwrap();
+        assert_eq!(
+            decoded.request,
+            Request::Write {
+                session: "term-1-a".into(),
+                flags: AUTOMATIC_INPUT,
+            }
+        );
+
+        let peer = serde_json::to_value(Envelope {
+            id: 5,
+            request: Request::HelloPeer {
+                protocol: PROTOCOL,
+                build: "1.0.0".into(),
+                role: ClientRole::Observer,
+            },
+        })
+        .unwrap();
+        assert_eq!(
+            peer,
+            serde_json::json!({"id": 5, "op": "hello_peer", "protocol": PROTOCOL, "build": "1.0.0", "role": "observer"})
+        );
+        assert_eq!(
+            serde_json::from_value::<Envelope>(peer).unwrap().request,
+            Request::HelloPeer {
+                protocol: PROTOCOL,
+                build: "1.0.0".into(),
+                role: ClientRole::Observer,
+            }
+        );
     }
 
     /// The two frames another version must still understand.
