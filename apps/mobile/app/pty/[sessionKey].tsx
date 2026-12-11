@@ -4,6 +4,7 @@ import { useLocalSearchParams } from "expo-router";
 import { WebView } from "react-native-webview";
 import { WaylodeCrypto } from "@waylode/crypto";
 import { isPtyInputUnlocked } from "@/client/ControlPlaneClient";
+import { ConnectionStatusBanner } from "@/components/ConnectionStatusBanner";
 import { PtyAccessoryBar } from "@/components/PtyAccessoryBar";
 import { useControlPlane } from "@/state/ControlPlaneContext";
 import { colors, radii, spacing } from "@/theme/tokens";
@@ -75,6 +76,7 @@ export default function PtyDrawerScreen() {
 
   const grant = state.ptyGrants[decodedKey];
   const deviceId = deviceKeys?.device_id ?? "mobile-pending";
+  const isOffline = state.connectionState !== "connected";
 
   const inputUnlocked = isPtyInputUnlocked({
     grant,
@@ -123,6 +125,12 @@ export default function PtyDrawerScreen() {
 
   return (
     <View style={styles.screen}>
+      {isOffline && (
+        <View style={styles.connectionBannerWrap}>
+          <ConnectionStatusBanner />
+        </View>
+      )}
+
       {/* Opus P0-7 Read-Only / Consent Status Banner */}
       <View style={[styles.banner, inputUnlocked ? styles.bannerUnlocked : styles.bannerLocked]}>
         <Text style={styles.bannerTitle}>
@@ -139,7 +147,11 @@ export default function PtyDrawerScreen() {
         </Text>
 
         {grant && remainingSec > 0 && !inputUnlocked && (
-          <Pressable style={styles.unlockBtn} onPress={handleBiometricUnlock}>
+          <Pressable
+            style={[styles.unlockBtn, isOffline && styles.unlockBtnDisabled]}
+            disabled={isOffline}
+            onPress={handleBiometricUnlock}
+          >
             <Text style={styles.unlockBtnText}>Biometric Step-Up to Unlock Input</Text>
           </Pressable>
         )}
@@ -165,11 +177,16 @@ export default function PtyDrawerScreen() {
         allowUniversalAccessFromFileURLs={false}
       />
 
-      {/* Native Accessory Bar — strictly disabled when read-only */}
+      {/* Native Accessory Bar — strictly disabled when read-only or offline */}
       <PtyAccessoryBar
-        enabled={inputUnlocked}
+        enabled={inputUnlocked && !isOffline}
         onSendSequence={(seq) => {
-          sendPtyInput(decodedKey, encodeUtf8ToBase64(seq), biometricAttestedAtMs);
+          setStepUpError(null);
+          try {
+            sendPtyInput(decodedKey, encodeUtf8ToBase64(seq), biometricAttestedAtMs);
+          } catch (err) {
+            setStepUpError(err instanceof Error ? err.message : String(err));
+          }
         }}
       />
     </View>
@@ -178,6 +195,7 @@ export default function PtyDrawerScreen() {
 
 const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: colors.bg },
+  connectionBannerWrap: { paddingHorizontal: spacing.md, paddingTop: spacing.md },
   banner: {
     padding: spacing.md,
     borderBottomWidth: 1,
@@ -193,6 +211,7 @@ const styles = StyleSheet.create({
     borderRadius: radii.sm,
     alignItems: "center",
   },
+  unlockBtnDisabled: { opacity: 0.45 },
   relockBtn: {
     marginTop: spacing.sm,
     backgroundColor: colors.surfaceElevated,

@@ -2,6 +2,7 @@ import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { BlastRadiusCard } from "@/components/BlastRadiusCard";
 import { CapabilityBadge } from "@/components/CapabilityBadge";
+import { ConnectionStatusBanner } from "@/components/ConnectionStatusBanner";
 import { DiffHunkList } from "@/components/DiffHunkList";
 import { SteeringBar } from "@/components/SteeringBar";
 import { SubagentTree } from "@/components/SubagentTree";
@@ -20,6 +21,7 @@ export default function SessionDetailScreen() {
   if (!session) {
     return (
       <View style={styles.emptyWrap}>
+        <ConnectionStatusBanner />
         <Text style={styles.emptyTitle}>Session Not Found</Text>
         <Text style={styles.emptyBody}>Session `{decodedKey}` is no longer active.</Text>
       </View>
@@ -33,6 +35,8 @@ export default function SessionDetailScreen() {
 
   return (
     <ScrollView style={styles.screen} contentContainerStyle={styles.content}>
+      <ConnectionStatusBanner />
+
       <View style={styles.headerCard}>
         <View style={styles.rowBetween}>
           <Text style={styles.repoLabel}>{session.repo_label}</Text>

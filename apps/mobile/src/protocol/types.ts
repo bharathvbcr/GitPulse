@@ -378,7 +378,8 @@ export interface BannerAlert {
     | "steering_expired"
     | "cursor_gap"
     | "revoked"
-    | "pty_locked";
+    | "pty_locked"
+    | "offline";
   readonly title: string;
   readonly message: string;
   readonly created_at_ms: number;

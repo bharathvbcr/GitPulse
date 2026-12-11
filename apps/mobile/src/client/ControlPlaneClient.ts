@@ -24,6 +24,22 @@ import { assertSecureRelayUrl } from "./noiseRelayTransport";
 
 export { RECONNECT_MIN_MS, RECONNECT_MAX_MS };
 export const RELAY_CLOSE_REVOKED_OR_DOWNGRADED = WS_CLOSE_REVOKED;
+export const KEEPALIVE_INTERVAL_MS = 25_000;
+export const KEEPALIVE_TIMEOUT_MS = 10_000;
+
+export class NotConnectedError extends Error {
+  readonly code = "NOT_CONNECTED" as const;
+  readonly connectionState: ConnectionState;
+
+  constructor(connectionState: ConnectionState, action?: string) {
+    const actionLabel = action ? ` (${action})` : "";
+    super(
+      `Relay is ${connectionState}${actionLabel}. Reconnect before sending remote actions.`,
+    );
+    this.name = "NotConnectedError";
+    this.connectionState = connectionState;
+  }
+}
 
 export type ConnectionState =
   | "disconnected"
@@ -36,6 +52,7 @@ export interface ControlPlaneState {
   readonly connectionState: ConnectionState;
   readonly hostEpoch: number;
   readonly lastSeq: number;
+  readonly lastSyncedAtMs: number | null;
   readonly resyncing: boolean;
   readonly sessions: readonly SessionSnapshot[];
   readonly openTickets: readonly ApprovalTicket[];
@@ -76,6 +93,8 @@ export interface ControlPlaneClientOptions {
   readonly random?: () => number;
   readonly scheduleTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
   readonly clearTimer?: (id: ReturnType<typeof setTimeout>) => void;
+  readonly keepaliveIntervalMs?: number;
+  readonly keepaliveTimeoutMs?: number;
 }
 
 /**
@@ -131,6 +150,7 @@ export class ControlPlaneClient {
     connectionState: "disconnected",
     hostEpoch: 0,
     lastSeq: 0,
+    lastSyncedAtMs: null,
     resyncing: false,
     sessions: [],
     openTickets: [],
@@ -145,6 +165,8 @@ export class ControlPlaneClient {
   private ptyOutputListeners = new Set<(sessionKey: string, chunkB64: string) => void>();
   private reconnectAttempt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private keepalivePingTimer: ReturnType<typeof setTimeout> | null = null;
+  private keepaliveTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
   private closedByUser = false;
   private bannerCounter = 0;
 
@@ -152,6 +174,8 @@ export class ControlPlaneClient {
   private readonly random: () => number;
   private readonly scheduleTimer: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
   private readonly clearTimer: (id: ReturnType<typeof setTimeout>) => void;
+  private readonly keepaliveIntervalMs: number;
+  private readonly keepaliveTimeoutMs: number;
 
   constructor(private readonly options: ControlPlaneClientOptions) {
     assertSecureRelayUrl(options.relayWsBaseUrl);
@@ -168,6 +192,8 @@ export class ControlPlaneClient {
     this.random = options.random ?? (() => Math.random());
     this.scheduleTimer = options.scheduleTimer ?? ((fn, ms) => setTimeout(fn, ms));
     this.clearTimer = options.clearTimer ?? ((id) => clearTimeout(id));
+    this.keepaliveIntervalMs = options.keepaliveIntervalMs ?? KEEPALIVE_INTERVAL_MS;
+    this.keepaliveTimeoutMs = options.keepaliveTimeoutMs ?? KEEPALIVE_TIMEOUT_MS;
   }
 
   getState(): ControlPlaneState {
@@ -195,6 +221,16 @@ export class ControlPlaneClient {
     assertSecureRelayUrl(this.options.relayWsBaseUrl);
     this.closedByUser = false;
     this.clearReconnectTimer();
+    this.clearKeepaliveTimers();
+    if (this.tunnel) {
+      const prev = this.tunnel;
+      this.tunnel = null;
+      prev.onopen = null;
+      prev.onmessage = null;
+      prev.onclose = null;
+      prev.onerror = null;
+      prev.close(1000, "reconnect");
+    }
 
     const parsed = assertSecureRelayUrl(this.options.relayWsBaseUrl);
     const basePath = parsed.pathname && parsed.pathname !== "/" ? parsed.pathname : "/v1/tunnel/ws";
@@ -207,18 +243,24 @@ export class ControlPlaneClient {
     this.tunnel = socket;
 
     socket.onopen = () => {
+      if (this.tunnel !== socket) return;
       this.reconnectAttempt = 0;
       this.setState({ connectionState: "connected" });
+      this.scheduleKeepalivePing();
       // Opus R6: Host is source of truth; request full inbox_snapshot on connect/reconnect.
       this.requestInboxSnapshot();
     };
 
     socket.onmessage = (event) => {
+      if (this.tunnel !== socket) return;
+      this.noteInboundActivity();
       this.handleRawMessage(event.data);
     };
 
     socket.onclose = (event) => {
+      if (this.tunnel !== socket) return;
       this.tunnel = null;
+      this.clearKeepaliveTimers();
       if (event.code === RELAY_CLOSE_REVOKED_OR_DOWNGRADED) {
         this.handleRevocationOrDowngrade(
           event.reason || "Device revoked or remote_control entitlement downgraded (close 4003).",
@@ -239,14 +281,31 @@ export class ControlPlaneClient {
   disconnect(): void {
     this.closedByUser = true;
     this.clearReconnectTimer();
-    this.tunnel?.close(1000, "client_disconnect");
+    this.clearKeepaliveTimers();
+    const active = this.tunnel;
     this.tunnel = null;
+    if (active) {
+      active.onopen = null;
+      active.onmessage = null;
+      active.onclose = null;
+      active.onerror = null;
+      active.close(1000, "client_disconnect");
+    }
     if (this.state.connectionState !== "revoked") {
       this.setState({ connectionState: "disconnected", resyncing: false });
     }
   }
 
   requestInboxSnapshot(): void {
+    if (!this.tunnel || this.state.connectionState !== "connected") {
+      if (this.state.resyncing) {
+        this.setState({ resyncing: false });
+      }
+      if (this.state.connectionState === "disconnected") {
+        this.connect();
+      }
+      return;
+    }
     this.setState({ resyncing: true });
     this.sendControlFrame({
       type: "snapshot_resync_req",
@@ -334,6 +393,7 @@ export class ControlPlaneClient {
         "SECURITY VIOLATION (Opus #23 P1): SteeringConfirmReq fields do not match SignedSteeringConfirm envelope.",
       );
     }
+    this.assertConnected("steering_confirm_req");
     if (this.options.transport.confirmSteering) {
       return this.options.transport.confirmSteering(req);
     }
@@ -393,6 +453,7 @@ export class ControlPlaneClient {
   }
 
   async revokeDevice(deviceId: string): Promise<void> {
+    this.assertConnected("device_revoke_req");
     if (this.options.transport.revokeDevice) {
       await this.options.transport.revokeDevice(deviceId);
     } else {
@@ -421,6 +482,7 @@ export class ControlPlaneClient {
         this.setState({
           hostEpoch: event.host_epoch,
           lastSeq: event.seq,
+          lastSyncedAtMs: this.now(),
           resyncing: false,
           sessions: [...event.sessions],
           openTickets: [...event.open_tickets],
@@ -448,6 +510,7 @@ export class ControlPlaneClient {
         this.setState({
           hostEpoch: event.host_epoch,
           lastSeq: Math.max(this.state.lastSeq, event.seq),
+          lastSyncedAtMs: this.now(),
           sessions: nextSessions,
         });
         break;
@@ -460,6 +523,7 @@ export class ControlPlaneClient {
         this.setState({
           hostEpoch: event.host_epoch,
           lastSeq: Math.max(this.state.lastSeq, event.seq),
+          lastSyncedAtMs: this.now(),
           openTickets: [event.ticket, ...filtered],
         });
         break;
@@ -470,6 +534,7 @@ export class ControlPlaneClient {
         this.setState({
           hostEpoch: event.host_epoch ?? this.state.hostEpoch,
           lastSeq: event.seq !== undefined ? Math.max(this.state.lastSeq, event.seq) : this.state.lastSeq,
+          lastSyncedAtMs: this.now(),
           openTickets: remaining,
         });
         if (event.outcome === "not_applied") {
@@ -490,6 +555,7 @@ export class ControlPlaneClient {
         this.setState({
           hostEpoch: event.host_epoch,
           lastSeq: Math.max(this.state.lastSeq, event.seq),
+          lastSyncedAtMs: this.now(),
         });
         this.pushBanner({
           severity: "warning",
@@ -505,6 +571,7 @@ export class ControlPlaneClient {
         this.setState({
           hostEpoch: event.host_epoch,
           lastSeq: Math.max(this.state.lastSeq, event.seq),
+          lastSyncedAtMs: this.now(),
           ptyGrants: {
             ...this.state.ptyGrants,
             [event.grant.session_key]: event.grant,
@@ -519,6 +586,7 @@ export class ControlPlaneClient {
         this.setState({
           hostEpoch: event.host_epoch,
           lastSeq: Math.max(this.state.lastSeq, event.seq),
+          lastSyncedAtMs: this.now(),
           ptyGrants: nextGrants,
         });
         this.pushBanner({
@@ -562,6 +630,7 @@ export class ControlPlaneClient {
           );
         } else {
           this.setState({
+            lastSyncedAtMs: this.now(),
             pairedDevices: this.state.pairedDevices.map((d) =>
               revokedSet.has(d.device_id) ? { ...d, revoked: true } : d,
             ),
@@ -570,12 +639,30 @@ export class ControlPlaneClient {
         break;
       }
 
+      case "ping": {
+        this.noteInboundActivity();
+        if (this.tunnel && this.state.connectionState === "connected") {
+          try {
+            this.tunnel.sendEncryptedEvent({
+              type: "pong",
+              ts_ms: event.ts_ms,
+            });
+          } catch {
+            this.handleKeepaliveFailure("pong_send_failed");
+          }
+        }
+        break;
+      }
+
+      case "pong": {
+        this.noteInboundActivity();
+        break;
+      }
+
       case "approval_decide":
       case "steering_preview_resp":
       case "steering_confirm_resp":
       case "snapshot_resync_req":
-      case "ping":
-      case "pong":
         break;
     }
   }
@@ -595,8 +682,16 @@ export class ControlPlaneClient {
   private handleRevocationOrDowngrade(reason: string): void {
     this.closedByUser = true;
     this.clearReconnectTimer();
-    this.tunnel?.close(1000, "revoked");
+    this.clearKeepaliveTimers();
+    const active = this.tunnel;
     this.tunnel = null;
+    if (active) {
+      active.onopen = null;
+      active.onmessage = null;
+      active.onclose = null;
+      active.onerror = null;
+      active.close(1000, "revoked");
+    }
     this.setState({
       connectionState: "revoked",
       resyncing: false,
@@ -611,11 +706,102 @@ export class ControlPlaneClient {
     });
   }
 
+  private assertConnected(action?: string): void {
+    if (!this.tunnel || this.state.connectionState !== "connected") {
+      this.pushBanner({
+        severity: "warning",
+        kind: "offline",
+        title: "Action Blocked — Relay Offline",
+        message: `Cannot send ${action ?? "remote action"} while relay is ${this.state.connectionState}. Reconnect and try again.`,
+      });
+      throw new NotConnectedError(this.state.connectionState, action);
+    }
+  }
+
   private sendControlFrame(payload: Record<string, unknown>): void {
-    if (!this.tunnel) {
+    const action = typeof payload.type === "string" ? payload.type : undefined;
+    this.assertConnected(action);
+    this.tunnel!.sendEncryptedEvent(payload);
+  }
+
+  private noteInboundActivity(): void {
+    if (this.state.connectionState !== "connected" || !this.tunnel) {
       return;
     }
-    this.tunnel.sendEncryptedEvent(payload);
+    this.clearKeepaliveTimeoutTimer();
+    this.scheduleKeepalivePing();
+  }
+
+  private scheduleKeepalivePing(): void {
+    this.clearKeepalivePingTimer();
+    if (this.state.connectionState !== "connected" || !this.tunnel) {
+      return;
+    }
+    this.keepalivePingTimer = this.scheduleTimer(() => {
+      this.keepalivePingTimer = null;
+      if (this.state.connectionState !== "connected" || !this.tunnel) {
+        return;
+      }
+      try {
+        this.tunnel.sendEncryptedEvent({
+          type: "ping",
+          ts_ms: this.now(),
+        });
+      } catch {
+        this.handleKeepaliveFailure("keepalive_send_failed");
+        return;
+      }
+      this.armKeepaliveTimeout();
+    }, this.keepaliveIntervalMs);
+  }
+
+  private armKeepaliveTimeout(): void {
+    this.clearKeepaliveTimeoutTimer();
+    this.keepaliveTimeoutTimer = this.scheduleTimer(() => {
+      this.keepaliveTimeoutTimer = null;
+      this.handleKeepaliveFailure("keepalive_timeout");
+    }, this.keepaliveTimeoutMs);
+  }
+
+  private handleKeepaliveFailure(reason: string): void {
+    if (this.state.connectionState !== "connected" || !this.tunnel) {
+      return;
+    }
+    this.clearKeepaliveTimers();
+    const staleSocket = this.tunnel;
+    this.tunnel = null;
+    staleSocket.onopen = null;
+    staleSocket.onmessage = null;
+    staleSocket.onclose = null;
+    staleSocket.onerror = null;
+    try {
+      staleSocket.close(4000, reason);
+    } catch {
+      // Ignore close errors on already-broken sockets
+    }
+    this.setState({ connectionState: "disconnected", resyncing: false });
+    if (!this.closedByUser) {
+      this.scheduleReconnect();
+    }
+  }
+
+  private clearKeepalivePingTimer(): void {
+    if (this.keepalivePingTimer !== null) {
+      this.clearTimer(this.keepalivePingTimer);
+      this.keepalivePingTimer = null;
+    }
+  }
+
+  private clearKeepaliveTimeoutTimer(): void {
+    if (this.keepaliveTimeoutTimer !== null) {
+      this.clearTimer(this.keepaliveTimeoutTimer);
+      this.keepaliveTimeoutTimer = null;
+    }
+  }
+
+  private clearKeepaliveTimers(): void {
+    this.clearKeepalivePingTimer();
+    this.clearKeepaliveTimeoutTimer();
   }
 
   private scheduleReconnect(): void {

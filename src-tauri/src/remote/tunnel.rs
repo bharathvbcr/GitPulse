@@ -405,6 +405,46 @@ impl HostNoiseManager {
         revoked
     }
 
+    /// Encrypts a [`ControlPlaneEvent`] into a `GPTF` v1 [`OuterFrame`] for
+    /// a single active paired mobile session.
+    pub fn seal_event_for_peer(
+        &mut self,
+        peer_id: &str,
+        class: FrameClass,
+        ttl_sec: u32,
+        event: &ControlPlaneEvent,
+    ) -> Result<Option<OuterFrame>, ProtocolError> {
+        let stream_id = self.stream_id();
+        let Some(session) = self.sessions.get_mut(peer_id) else {
+            return Ok(None);
+        };
+        let plaintext =
+            serde_json::to_vec(event).map_err(|e| ProtocolError::Json(e.to_string()))?;
+        let wire_ct = session.encrypt(&plaintext)?;
+        let max_wire = match class {
+            FrameClass::Pty => MAX_PTY_FRAME_BYTES,
+            FrameClass::Control | FrameClass::Approval => MAX_CONTROL_FRAME_BYTES,
+        };
+        if wire_ct.len() > max_wire {
+            return Err(ProtocolError::TooLarge(format!(
+                "encrypted frame {} bytes exceeds {max_wire}",
+                wire_ct.len()
+            )));
+        }
+        let seq = session.send_seq();
+        Ok(Some(OuterFrame {
+            v: GPTF_VERSION,
+            frame_id: format!("{stream_id}:{seq}"),
+            stream_id,
+            seq,
+            from_device: self.host_device_id.clone(),
+            to_devices: vec![peer_id.to_string()],
+            ttl_sec,
+            class,
+            ciphertext_b64: base64::engine::general_purpose::STANDARD.encode(&wire_ct),
+        }))
+    }
+
     /// Encrypts a [`ControlPlaneEvent`] into `GPTF` v1 [`OuterFrame`]s for
     /// every active paired mobile session using `TunnelSession::encrypt`.
     pub fn broadcast_event(
@@ -895,6 +935,30 @@ pub async fn run_host_tunnel_once(
                                         mgr.open_from_mobile(&outer, &rev)
                                     };
                                     if let Ok(event) = opened {
+                                        if let ControlPlaneEvent::Ping { ts_ms } = event {
+                                            let pong_frame = {
+                                                let mut mgr = noise_mgr.lock().unwrap_or_else(
+                                                    std::sync::PoisonError::into_inner,
+                                                );
+                                                mgr.seal_event_for_peer(
+                                                    &outer.from_device,
+                                                    FrameClass::Control,
+                                                    30,
+                                                    &ControlPlaneEvent::Pong { ts_ms },
+                                                )
+                                            };
+                                            if let Ok(Some(frame)) = pong_frame {
+                                                if let Ok(text) = serde_json::to_string(&frame) {
+                                                    if let Err(e) =
+                                                        ws_sink.send(Message::Text(text.into())).await
+                                                    {
+                                                        return TunnelSessionEnd::TransportError(
+                                                            format!("send pong: {e}"),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
                                         if matches!(event, ControlPlaneEvent::SnapshotResyncReq { .. }) {
                                             snapshot_seq += 1;
                                             let _ = emit_inbox_snapshot(

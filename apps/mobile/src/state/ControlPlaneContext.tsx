@@ -7,6 +7,7 @@ import {
 } from "@waylode/crypto";
 import {
   ControlPlaneClient,
+  type ConnectionState,
   type ControlPlaneState,
 } from "../client/ControlPlaneClient";
 import {
@@ -29,6 +30,144 @@ import {
   assertNoLockScreenApproveActions,
   NOTIFICATION_CATEGORIES,
 } from "../../plugins/with-nse";
+
+export const DEFAULT_BACKGROUND_SUSPEND_GRACE_MS = 5_000;
+
+export interface NetworkFailoverState {
+  readonly isConnected: boolean;
+  readonly interfaceType?: string | null;
+}
+
+export function normalizeNetworkInterfaceType(raw?: string | null): string | null {
+  if (!raw) return null;
+  const normalized = raw.trim().toLowerCase();
+  if (!normalized || normalized === "none" || normalized === "unknown") {
+    return null;
+  }
+  return normalized;
+}
+
+export function handleNetworkChangeFailover(params: {
+  previous: NetworkFailoverState;
+  next: NetworkFailoverState;
+  hasPairedHost: boolean;
+  currentConnection: ConnectionState;
+  isBackgrounded?: boolean;
+  client: Pick<ControlPlaneClient, "connect" | "disconnect" | "requestInboxSnapshot">;
+}): NetworkFailoverState {
+  const { previous, next, hasPairedHost, currentConnection, client } = params;
+  const isBackgrounded = params.isBackgrounded ?? false;
+  const prevIface = normalizeNetworkInterfaceType(previous.interfaceType);
+  const nextIface = normalizeNetworkInterfaceType(next.interfaceType);
+  const normalizedNext: NetworkFailoverState = {
+    isConnected: next.isConnected,
+    interfaceType: nextIface,
+  };
+
+  if (!next.isConnected) {
+    if (currentConnection !== "revoked" && currentConnection !== "disconnected") {
+      client.disconnect();
+    }
+    return normalizedNext;
+  }
+
+  if (isBackgrounded || !hasPairedHost || currentConnection === "revoked") {
+    return normalizedNext;
+  }
+
+  const ifaceChanged = Boolean(prevIface) && Boolean(nextIface) && prevIface !== nextIface;
+  const duplicateReport = previous.isConnected === next.isConnected && prevIface === nextIface;
+
+  if (!previous.isConnected || ifaceChanged || currentConnection === "disconnected") {
+    if (
+      ifaceChanged &&
+      (currentConnection === "connected" ||
+        currentConnection === "connecting" ||
+        currentConnection === "handshaking")
+    ) {
+      client.disconnect();
+    }
+    client.connect();
+  } else if (currentConnection === "connected" && !duplicateReport) {
+    client.requestInboxSnapshot();
+  }
+
+  return normalizedNext;
+}
+
+export interface AppStateLifecycleController {
+  handleAppStateChange: (nextState: string) => void;
+  dispose: () => void;
+}
+
+export function createAppStateLifecycleHandler(params: {
+  client: Pick<ControlPlaneClient, "getState" | "connect" | "disconnect" | "requestInboxSnapshot">;
+  hasPairedHost: () => boolean;
+  graceMs?: number;
+  now?: () => number;
+  scheduleTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  clearTimer?: (id: ReturnType<typeof setTimeout>) => void;
+}): AppStateLifecycleController {
+  const graceMs = params.graceMs ?? DEFAULT_BACKGROUND_SUSPEND_GRACE_MS;
+  const now = params.now ?? (() => Date.now());
+  const scheduleTimer = params.scheduleTimer ?? ((fn, ms) => setTimeout(fn, ms));
+  const clearTimer = params.clearTimer ?? ((id) => clearTimeout(id));
+  let backgroundPauseTimer: ReturnType<typeof setTimeout> | null = null;
+  let backgroundedAtMs: number | null = null;
+  let wasBackgroundPaused = false;
+
+  const clearPendingTimer = () => {
+    if (backgroundPauseTimer !== null) {
+      clearTimer(backgroundPauseTimer);
+      backgroundPauseTimer = null;
+    }
+  };
+
+  return {
+    handleAppStateChange(nextState: string) {
+      if (nextState === "background") {
+        if (backgroundedAtMs === null) {
+          backgroundedAtMs = now();
+        }
+        clearPendingTimer();
+        backgroundPauseTimer = scheduleTimer(() => {
+          backgroundPauseTimer = null;
+          wasBackgroundPaused = true;
+          if (params.client.getState().connectionState !== "revoked") {
+            params.client.disconnect();
+          }
+        }, graceMs);
+      } else if (nextState === "active") {
+        clearPendingTimer();
+        const elapsedBgMs = backgroundedAtMs !== null ? now() - backgroundedAtMs : 0;
+        backgroundedAtMs = null;
+
+        const currentConn = params.client.getState().connectionState;
+        if (currentConn === "revoked" || !params.hasPairedHost()) {
+          wasBackgroundPaused = false;
+          return;
+        }
+
+        const exceededGrace = wasBackgroundPaused || elapsedBgMs >= graceMs;
+        wasBackgroundPaused = false;
+
+        if (exceededGrace) {
+          if (currentConn !== "disconnected") {
+            params.client.disconnect();
+          }
+          params.client.connect();
+        } else if (currentConn === "disconnected") {
+          params.client.connect();
+        } else if (currentConn === "connected") {
+          params.client.requestInboxSnapshot();
+        }
+      }
+    },
+    dispose() {
+      clearPendingTimer();
+    },
+  };
+}
 
 export interface ControlPlaneContextValue {
   readonly state: ControlPlaneState;
@@ -55,6 +194,7 @@ export interface ControlPlaneContextValue {
   readonly revokeDevice: (deviceId: string) => Promise<void>;
   readonly dismissBanner: (bannerId: string) => void;
   readonly resyncNow: () => void;
+  readonly reconnectNow: () => void;
 }
 
 const ControlPlaneContext = createContext<ControlPlaneContextValue | null>(null);
@@ -74,6 +214,7 @@ export function ControlPlaneProvider({
   const deviceIdRef = useRef("mobile-pending");
   const pairedHostRef = useRef<PairedRelayHost | null>(pairedHost);
   const hostEpochRef = useRef(0);
+  const appStateRef = useRef<string>("active");
 
   pairedHostRef.current = pairedHost;
 
@@ -106,7 +247,151 @@ export function ControlPlaneProvider({
       hostEpochRef.current = next.hostEpoch;
       setState(next);
     });
-    return unsub;
+    return () => {
+      unsub();
+      client.disconnect();
+    };
+  }, [client]);
+
+  // Background battery discipline (5s grace suspend) + foreground reconnect & resync
+  useEffect(() => {
+    let removeListener: (() => void) | undefined;
+    const lifecycle = createAppStateLifecycleHandler({
+      client,
+      hasPairedHost: () => Boolean(pairedHostRef.current),
+      graceMs: DEFAULT_BACKGROUND_SUSPEND_GRACE_MS,
+    });
+
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const rn = require("react-native") as {
+        AppState?: {
+          currentState?: string;
+          addEventListener: (
+            event: "change",
+            cb: (nextState: string) => void,
+          ) => { remove: () => void };
+        };
+      };
+      if (typeof rn.AppState?.currentState === "string") {
+        appStateRef.current = rn.AppState.currentState;
+      }
+      const sub = rn.AppState?.addEventListener("change", (nextState: string) => {
+        appStateRef.current = nextState;
+        lifecycle.handleAppStateChange(nextState);
+      });
+      removeListener = () => sub?.remove();
+    } catch {
+      // AppState unavailable in Node/Vitest environment
+    }
+
+    return () => {
+      lifecycle.dispose();
+      removeListener?.();
+    };
+  }, [client]);
+
+  // Network reachability failover (Wi-Fi <-> cellular) via expo-network, optional NetInfo fallback, and online/offline fallback
+  useEffect(() => {
+    let disposed = false;
+    let hasListenerEvent = false;
+    let nativeNetworkSubscribed = false;
+    let netState: NetworkFailoverState = { isConnected: true, interfaceType: null };
+    const cleanups: Array<() => void> = [];
+    const dispatchFailover = (next: NetworkFailoverState) => {
+      if (disposed) return;
+      hasListenerEvent = true;
+      netState = handleNetworkChangeFailover({
+        previous: netState,
+        next,
+        hasPairedHost: Boolean(pairedHostRef.current),
+        currentConnection: client.getState().connectionState,
+        isBackgrounded: appStateRef.current === "background",
+        client,
+      });
+    };
+
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const expoNetwork = require("expo-network") as {
+        getNetworkStateAsync?: () => Promise<{
+          isConnected?: boolean | null;
+          type?: string | null;
+        }>;
+        addNetworkStateListener?: (
+          cb: (state: { isConnected?: boolean | null; type?: string | null }) => void,
+        ) => { remove: () => void };
+      };
+      if (typeof expoNetwork.getNetworkStateAsync === "function") {
+        void expoNetwork
+          .getNetworkStateAsync()
+          .then((initial) => {
+            if (disposed || hasListenerEvent || !initial) return;
+            netState = {
+              isConnected: Boolean(initial.isConnected),
+              interfaceType: normalizeNetworkInterfaceType(initial.type ? String(initial.type) : null),
+            };
+          })
+          .catch(() => {});
+      }
+      if (typeof expoNetwork.addNetworkStateListener === "function") {
+        const sub = expoNetwork.addNetworkStateListener((s) =>
+          dispatchFailover({
+            isConnected: Boolean(s.isConnected),
+            interfaceType: s.type ? String(s.type) : null,
+          }),
+        );
+        nativeNetworkSubscribed = true;
+        cleanups.push(() => sub.remove());
+      }
+    } catch {
+      // expo-network unavailable in Node/Vitest environment
+    }
+
+    if (!nativeNetworkSubscribed) {
+      try {
+        // Optional NetInfo fallback if expo-network listener is unavailable
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        const netInfo = require("@react-native-community/netinfo") as {
+          addEventListener?: (
+            cb: (state: { isConnected?: boolean | null; type?: string | null }) => void,
+          ) => () => void;
+        };
+        if (typeof netInfo.addEventListener === "function") {
+          cleanups.push(
+            netInfo.addEventListener((s) =>
+              dispatchFailover({
+                isConnected: Boolean(s.isConnected),
+                interfaceType: s.type ?? null,
+              }),
+            ),
+          );
+          nativeNetworkSubscribed = true;
+        }
+      } catch {
+        // Optional native NetInfo unavailable
+      }
+    }
+
+    const g = globalThis as unknown as {
+      addEventListener?: (type: string, listener: () => void) => void;
+      removeEventListener?: (type: string, listener: () => void) => void;
+    };
+    if (typeof g.addEventListener === "function") {
+      const onOnline = () => dispatchFailover({ isConnected: true, interfaceType: "online" });
+      const onOffline = () => dispatchFailover({ isConnected: false, interfaceType: "none" });
+      g.addEventListener("online", onOnline);
+      g.addEventListener("offline", onOffline);
+      cleanups.push(() => {
+        g.removeEventListener?.("online", onOnline);
+        g.removeEventListener?.("offline", onOffline);
+      });
+    }
+
+    return () => {
+      disposed = true;
+      for (const cleanup of cleanups) cleanup();
+    };
   }, [client]);
 
   // Initialize hardware P-256 + Keychain/Keystore identity public keys (NEVER private bytes)
@@ -172,9 +457,13 @@ export function ControlPlaneProvider({
           input_sha256: inputSha256,
           decision,
           expires_at: expiresAt,
-        }).then((signed) => {
-          client.submitApprovalDecision(signed);
-        });
+        })
+          .then((signed) => {
+            client.submitApprovalDecision(signed);
+          })
+          .catch(() => {
+            // Offline NotConnectedError already posts an offline alert banner; never queue/replay signatures.
+          });
       });
       subRemove = () => subscription?.remove();
     } catch {
@@ -247,6 +536,15 @@ export function ControlPlaneProvider({
       revokeDevice: (deviceId) => client.revokeDevice(deviceId),
       dismissBanner: (bannerId) => client.dismissBanner(bannerId),
       resyncNow: () => client.requestInboxSnapshot(),
+      reconnectNow: () => {
+        const conn = client.getState().connectionState;
+        if (conn === "revoked") return;
+        if (conn === "connected") {
+          client.requestInboxSnapshot();
+        } else {
+          client.connect();
+        }
+      },
     }),
     [state, deviceKeys, client],
   );

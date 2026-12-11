@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import type { NativeApprovalSheetOutcome } from "@waylode/crypto";
+import { ConnectionStatusBanner } from "@/components/ConnectionStatusBanner";
 import { useControlPlane } from "@/state/ControlPlaneContext";
 import { colors, radii, spacing } from "@/theme/tokens";
 
@@ -20,13 +21,16 @@ export default function ApprovalTicketScreen() {
   const router = useRouter();
   const { state, launchNativeApprovalSheet } = useControlPlane();
   const [outcome, setOutcome] = useState<NativeApprovalSheetOutcome | null>(null);
+  const [dispatchError, setDispatchError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
+  const isOffline = state.connectionState !== "connected";
   const ticket = state.openTickets.find((t) => t.ticket_id === ticketId);
 
   if (!ticket) {
     return (
       <View style={styles.emptyWrap}>
+        <ConnectionStatusBanner />
         <Text style={styles.emptyTitle}>Ticket No Longer Pending</Text>
         <Text style={styles.emptyBody}>
           This approval request was already resolved locally on desktop, cancelled (user returned
@@ -40,10 +44,19 @@ export default function ApprovalTicketScreen() {
   }
 
   const handleOpenNativeSheet = async () => {
+    if (isOffline) {
+      setDispatchError("Offline. Reconnect to the relay before signing.");
+      return;
+    }
     setBusy(true);
+    setDispatchError(null);
+    setOutcome(null);
     try {
       const result = await launchNativeApprovalSheet(ticket);
       setOutcome(result);
+    } catch (err) {
+      setOutcome(null);
+      setDispatchError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
     }
@@ -53,6 +66,8 @@ export default function ApprovalTicketScreen() {
 
   return (
     <ScrollView style={styles.screen} contentContainerStyle={styles.content}>
+      <ConnectionStatusBanner />
+
       <View style={styles.card}>
         <Text style={styles.kicker}>
           {ticket.harness.toUpperCase()} • {ticket.channel}
@@ -82,8 +97,8 @@ export default function ApprovalTicketScreen() {
         </View>
 
         <Pressable
-          style={[styles.launchBtn, busy && styles.disabled]}
-          disabled={busy}
+          style={[styles.launchBtn, (busy || isOffline) && styles.disabled]}
+          disabled={busy || isOffline}
           onPress={handleOpenNativeSheet}
         >
           <Text style={styles.btnText}>
@@ -93,10 +108,23 @@ export default function ApprovalTicketScreen() {
           </Text>
         </Pressable>
 
-        {outcome && (
+        {isOffline && (
+          <Text style={styles.offlineHint}>
+            Offline. Reconnect to the relay before signing.
+          </Text>
+        )}
+
+        {dispatchError && (
+          <View style={styles.outcomeBox}>
+            <Text style={styles.outcomeTitle}>Dispatch Blocked</Text>
+            <Text style={styles.errorText}>{dispatchError}</Text>
+          </View>
+        )}
+
+        {outcome && !dispatchError && (
           <View style={styles.outcomeBox}>
             <Text style={styles.outcomeTitle}>Outcome: {outcome.status.toUpperCase()}</Text>
-            {outcome.signed_decision && (
+            {outcome.signed_decision && !isOffline && (
               <Text style={styles.outcomeText}>
                 Signed `{outcome.signed_decision.decision}` with hardware P-256 key and
                 dispatched to host `{outcome.signed_decision.host_id}`.
@@ -172,6 +200,12 @@ const styles = StyleSheet.create({
   },
   disabled: { opacity: 0.5 },
   btnText: { color: colors.text, fontWeight: "800", fontSize: 15 },
+  offlineHint: {
+    color: colors.danger,
+    fontSize: 12,
+    textAlign: "center",
+    marginTop: spacing.sm,
+  },
   outcomeBox: {
     marginTop: spacing.md,
     backgroundColor: colors.surfaceElevated,
