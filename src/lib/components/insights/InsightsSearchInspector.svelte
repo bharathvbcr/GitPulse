@@ -21,6 +21,7 @@
     type McpInspectorStats,
     type TranscriptFtsHit,
   } from "../../insights/searchInspector";
+  import { createAdaptiveTimer } from "../../runtime/adaptiveTimer";
   import { currentRepoPath } from "../../stores/repoStore";
   import { formatError } from "../../ui/formatError";
 
@@ -58,15 +59,15 @@
   });
 
   // Poll snapshot + aggregate stats every 2s while on the MCP tab in Live mode.
-  // Automatically clears the interval when paused, switched to FTS, or unmounted.
+  // Uses createAdaptiveTimer so polling pauses while the window is hidden and
+  // disposes automatically when paused, switched to FTS, or unmounted.
   $effect(() => {
     if (tab !== "mcp" || !livePolling) return;
-    const timer = setInterval(() => {
+    return createAdaptiveTimer(() => {
       if (!mcpLoading) {
         void refreshInspector({ silent: true });
       }
     }, 2000);
-    return () => clearInterval(timer);
   });
 
   onMount(() => {
