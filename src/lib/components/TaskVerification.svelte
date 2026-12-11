@@ -8,6 +8,8 @@
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import { explainError } from "../workbench/client";
   import { getVerification, runVerification, type Verification } from "../workbench/verification";
+  import { featureStore } from "../features/featureStore";
+  import { isFeatureDisabled } from "../features/clamp";
   import { askConfirm } from "../stores/modalStore";
   import { describeFailure } from "../ui/copy/describeFailure";
   import {
@@ -89,9 +91,11 @@
       if (targetRepo === repositoryPath && targetTask === taskId) error = failure("post", "the verify result", e);
     } finally { posting = false; }
   }
+  const verificationSweepOff = $derived(isFeatureDisabled("bg:verification-sweep", $featureStore.disabled));
   $effect(() => {
     const id = taskId;
     void revision;
+    void verificationSweepOff;
     if (id !== activeTask) {
       activeTask = id;
       verification = null;

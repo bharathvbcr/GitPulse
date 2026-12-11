@@ -745,22 +745,24 @@ fn skip_deferred_outcome(facts: LiveRefreshFacts, reason: String) -> LiveRefresh
     }
 }
 
-/// A watcher tick refused because the person turned live refresh off.
-fn skip_disabled_outcome() -> LiveRefreshOutcome {
+/// A refresh refused because Code Map or live refresh is turned off.
+fn skip_disabled_outcome(reason: &str) -> LiveRefreshOutcome {
     LiveRefreshOutcome {
         decision: LiveRefreshDecision::SkipDisabled,
         facts: UNEXAMINED.into(),
         build: None,
-        reason: Some(
-            "live index refresh is turned off in Settings → Features; refresh the map to rebuild"
-                .into(),
-        ),
+        reason: Some(reason.into()),
         cooldown_remaining_ms: None,
         artifacts_restored: false,
         index_too_slow: false,
         probe_pending: false,
     }
 }
+
+const CODE_MAP_DISABLED_REASON: &str =
+    "Code Map is turned off in Settings → Features; index refresh is disabled";
+const LIVE_REFRESH_DISABLED_REASON: &str =
+    "live index refresh is turned off in Settings → Features; refresh the map to rebuild";
 
 /// What a build that could not be started means for the decision that wanted
 /// it. Only the gate's own predicate classifies a deferral, so this cannot
@@ -1172,9 +1174,10 @@ pub fn maybe_refresh(repo_path: &str, repo_changed: bool) -> LiveRefreshOutcome 
 /// status probe is bounded the same way: it runs on its own thread and the call
 /// waits at most [`PROBE_GRACE`] for it (see "Off the IPC path").
 pub fn start_refresh(repo_path: &str, repo_changed: bool) -> LiveRefreshOutcome {
-    start_refresh_if(
+    start_refresh_with_features(
         repo_path,
         repo_changed,
+        crate::tool_config::code_map_enabled(),
         crate::tool_config::feature_enabled(LIVE_REFRESH_FEATURE),
     )
 }
@@ -1182,16 +1185,28 @@ pub fn start_refresh(repo_path: &str, repo_changed: bool) -> LiveRefreshOutcome 
 /// The feature id Settings → Features turns watcher-driven refresh off by.
 const LIVE_REFRESH_FEATURE: &str = "bg:devmap-live-refresh";
 
-/// [`start_refresh`] with the feature's state given, so a test states it.
-/// Only a watcher tick (`repo_changed`) is refused when it is off: activation
-/// and worktree seeding pass `false` and still build a stale index.
+/// [`start_refresh`] with the `bg:devmap-live-refresh` state given (assuming
+/// Code Map itself is enabled), so existing tests state it directly.
+#[cfg_attr(not(test), allow(dead_code))]
 fn start_refresh_if(repo_path: &str, repo_changed: bool, enabled: bool) -> LiveRefreshOutcome {
+    start_refresh_with_features(repo_path, repo_changed, true, enabled)
+}
+
+/// [`start_refresh`] with both Code Map (`view:code` + `section:code:map`) and
+/// watcher-driven refresh (`bg:devmap-live-refresh`) states given explicitly.
+fn start_refresh_with_features(
+    repo_path: &str,
+    repo_changed: bool,
+    code_map_enabled: bool,
+    edits_refresh: bool,
+) -> LiveRefreshOutcome {
     live_refresh_gated(
         repo_path,
         repo_changed,
         Instant::now(),
         LiveBuildRun::Detached,
-        enabled,
+        code_map_enabled,
+        edits_refresh,
     )
 }
 
@@ -1444,20 +1459,24 @@ pub(crate) fn live_refresh(
     now: Instant,
     run: LiveBuildRun,
 ) -> LiveRefreshOutcome {
-    live_refresh_gated(repo_path, repo_changed, now, run, true)
+    live_refresh_gated(repo_path, repo_changed, now, run, true, true)
 }
 
-/// [`live_refresh`] with watcher-driven refresh (`bg:devmap-live-refresh`)
-/// on or off. Off refuses only a watcher tick, and only after the two answers
-/// that do not start anything: a finished build is still handed back, and a
-/// running one still answers `skip_building`. Refusing first would strand the
-/// outcome of a build that was running when the switch flipped, and end the
-/// frontend's wait for it with a plain "skipped".
+/// [`live_refresh`] with Code Map (`view:code` + `section:code:map`) and
+/// watcher-driven refresh (`bg:devmap-live-refresh`) on or off.
+///
+/// When Code Map is off, both activation (`repo_changed == false`) and watcher
+/// ticks (`repo_changed == true`) return `skip_disabled`. When Code Map is on
+/// and only `bg:devmap-live-refresh` is off, only watcher ticks return
+/// `skip_disabled`, keeping manual/activation builds available. Both checks run
+/// after collecting a finished build or reporting `skip_building` so a build in
+/// flight when the toggle flipped is never stranded.
 fn live_refresh_gated(
     repo_path: &str,
     repo_changed: bool,
     now: Instant,
     run: LiveBuildRun,
+    code_map_enabled: bool,
     edits_refresh: bool,
 ) -> LiveRefreshOutcome {
     // A build an earlier ask started has finished: its outcome is the answer,
@@ -1503,8 +1522,11 @@ fn live_refresh_gated(
             probe_pending: false,
         };
     }
+    if !code_map_enabled {
+        return skip_disabled_outcome(CODE_MAP_DISABLED_REASON);
+    }
     if repo_changed && !edits_refresh {
-        return skip_disabled_outcome();
+        return skip_disabled_outcome(LIVE_REFRESH_DISABLED_REASON);
     }
 
     let wait = live_wait(repo_path, now);
@@ -2035,6 +2057,28 @@ mod tests {
             serde_json::to_value(LiveRefreshDecision::SkipDisabled).unwrap(),
             "skip_disabled"
         );
+    }
+
+    #[test]
+    fn disabled_code_map_refuses_both_activation_and_watcher_ticks_without_probing() {
+        let path = "/gitpulse-test/code-map-disabled";
+        for repo_changed in [false, true] {
+            let outcome = start_refresh_with_features(path, repo_changed, false, true);
+            assert_eq!(
+                outcome.decision,
+                LiveRefreshDecision::SkipDisabled,
+                "repo_changed={repo_changed}"
+            );
+            assert!(!outcome.decision.should_refresh());
+            assert!(
+                outcome
+                    .reason
+                    .as_deref()
+                    .is_some_and(|r| r.to_ascii_lowercase().contains("turned off")),
+                "{:?}",
+                outcome.reason
+            );
+        }
     }
 
     /// Turning live refresh off while a build runs neither strands the build

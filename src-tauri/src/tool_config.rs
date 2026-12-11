@@ -1479,7 +1479,11 @@ where
 
 /// Background work the person can turn off from Settings → Features, by id.
 /// Mirrored by the frontend's background catalog (a parity test pins both).
-pub const KNOWN_BACKGROUND_FEATURES: &[&str] = &["bg:ci-watch", "bg:devmap-live-refresh"];
+pub const KNOWN_BACKGROUND_FEATURES: &[&str] = &[
+    "bg:ci-watch",
+    "bg:devmap-live-refresh",
+    "bg:verification-sweep",
+];
 
 /// Whole surfaces the person can turn off (`surface:<name>`): the planes
 /// beside the repository views. Mirrored by the frontend's catalog (a parity
@@ -4060,13 +4064,83 @@ pub fn features_view() -> FeaturesView {
     }
 }
 
+/// Evaluates `predicate` against the stored disabled-feature list, failing
+/// open when `tools.json` or its `features` block cannot be read.
+fn with_disabled_features(predicate: impl FnOnce(&[String]) -> bool) -> bool {
+    load().map_or(true, |cfg| {
+        cfg.features.unreadable || predicate(&cfg.features.disabled)
+    })
+}
+
+/// True when `id` is enabled given `disabled`. Pinned ids can never be turned
+/// off, so they always evaluate as enabled.
+pub(crate) fn is_feature_enabled_in(disabled: &[String], id: &str) -> bool {
+    PINNED_FEATURES.contains(&id) || !disabled.iter().any(|off| off == id)
+}
+
 /// Whether the feature `id` is enabled. Fails open: an unreadable block or
 /// file enables everything, because turning a feature off is an opt-in that an
 /// unreadable setting must not impose.
 pub fn feature_enabled(id: &str) -> bool {
-    load().map_or(true, |cfg| {
-        cfg.features.unreadable || !cfg.features.disabled.iter().any(|off| off == id)
-    })
+    with_disabled_features(|disabled| is_feature_enabled_in(disabled, id))
+}
+
+/// True when at least one Tasks surface (`surface:tasks` or `section:work:tasks`)
+/// is enabled in `disabled`.
+pub(crate) fn tasks_surface_enabled_in(disabled: &[String]) -> bool {
+    is_feature_enabled_in(disabled, "surface:tasks")
+        || is_feature_enabled_in(disabled, "section:work:tasks")
+}
+
+/// Whether any Tasks door (`surface:tasks` or `section:work:tasks`) is enabled.
+/// Used to gate task-board background workers.
+pub fn tasks_surface_enabled() -> bool {
+    with_disabled_features(tasks_surface_enabled_in)
+}
+
+/// True when automatic verification sweeps should run: `bg:verification-sweep`
+/// must be enabled and at least one Tasks door must be open.
+pub(crate) fn verification_sweep_enabled_in(disabled: &[String]) -> bool {
+    is_feature_enabled_in(disabled, "bg:verification-sweep") && tasks_surface_enabled_in(disabled)
+}
+
+/// Whether the `workbench-verification` background driver should sweep held
+/// review cards.
+pub fn verification_sweep_enabled() -> bool {
+    with_disabled_features(verification_sweep_enabled_in)
+}
+
+/// True when the `workbench-external-changes` SQLite/WAL poller should run.
+pub(crate) fn external_changes_enabled_in(disabled: &[String]) -> bool {
+    tasks_surface_enabled_in(disabled)
+}
+
+/// Whether the `workbench-external-changes` background poller should run.
+pub fn external_changes_enabled() -> bool {
+    with_disabled_features(external_changes_enabled_in)
+}
+
+/// True when Code Map is enabled (`view:code` and `section:code:map` are both on).
+pub(crate) fn code_map_enabled_in(disabled: &[String]) -> bool {
+    is_feature_enabled_in(disabled, "view:code")
+        && is_feature_enabled_in(disabled, "section:code:map")
+}
+
+/// Whether Code Map features (initialization, activation refresh, and live
+/// refresh) are enabled.
+pub fn code_map_enabled() -> bool {
+    with_disabled_features(code_map_enabled_in)
+}
+
+/// True when watcher-driven Code Map live refresh should run: Code Map itself
+/// and `bg:devmap-live-refresh` must both be enabled.
+pub(crate) fn devmap_live_refresh_enabled_in(disabled: &[String]) -> bool {
+    code_map_enabled_in(disabled) && is_feature_enabled_in(disabled, "bg:devmap-live-refresh")
+}
+
+/// Whether watcher-driven DevMap live refresh is enabled.
+pub fn devmap_live_refresh_enabled() -> bool {
+    with_disabled_features(devmap_live_refresh_enabled_in)
 }
 
 /// Replaces the disabled list. Refused while the block is unreadable and when
@@ -4888,9 +4962,74 @@ mod tests {
             assert!(view.disabled.is_empty() && !view.unreadable && view.error.is_none());
             assert_eq!(
                 view.known_background,
-                ["bg:ci-watch", "bg:devmap-live-refresh"]
+                [
+                    "bg:ci-watch",
+                    "bg:devmap-live-refresh",
+                    "bg:verification-sweep",
+                ]
             );
         });
+    }
+
+    #[test]
+    fn worker_feature_derivation_respects_owning_views_surfaces_and_bg_flags() {
+        let s = |ids: &[&str]| ids.iter().map(|id| (*id).to_string()).collect::<Vec<_>>();
+
+        // Default empty list enables all optional workers.
+        assert!(tasks_surface_enabled_in(&[]));
+        assert!(verification_sweep_enabled_in(&[]));
+        assert!(external_changes_enabled_in(&[]));
+        assert!(code_map_enabled_in(&[]));
+        assert!(devmap_live_refresh_enabled_in(&[]));
+
+        // Tasks workers stay on if only one task door is disabled.
+        assert!(tasks_surface_enabled_in(&s(&["surface:tasks"])));
+        assert!(verification_sweep_enabled_in(&s(&["surface:tasks"])));
+        assert!(external_changes_enabled_in(&s(&["section:work:tasks"])));
+
+        // Both task doors disabled suppresses both task workers.
+        let both_tasks_off = s(&["surface:tasks", "section:work:tasks"]);
+        assert!(!tasks_surface_enabled_in(&both_tasks_off));
+        assert!(!verification_sweep_enabled_in(&both_tasks_off));
+        assert!(!external_changes_enabled_in(&both_tasks_off));
+
+        // Disabling bg:verification-sweep alone suppresses verification sweeps
+        // while keeping external changes active.
+        assert!(!verification_sweep_enabled_in(&s(&[
+            "bg:verification-sweep"
+        ])));
+        assert!(external_changes_enabled_in(&s(&["bg:verification-sweep"])));
+
+        // Code Map requires both view:code and section:code:map.
+        assert!(!code_map_enabled_in(&s(&["view:code"])));
+        assert!(!devmap_live_refresh_enabled_in(&s(&["view:code"])));
+        assert!(!code_map_enabled_in(&s(&["section:code:map"])));
+        assert!(!devmap_live_refresh_enabled_in(&s(&["section:code:map"])));
+
+        // Disabling bg:devmap-live-refresh alone leaves code_map_enabled true.
+        assert!(code_map_enabled_in(&s(&["bg:devmap-live-refresh"])));
+        assert!(!devmap_live_refresh_enabled_in(&s(&[
+            "bg:devmap-live-refresh"
+        ])));
+
+        // Visual-only hides and pinned ids never disable workers.
+        let hides_and_pinned = s(&[
+            "hide:terminal",
+            "hide:manvi",
+            "hide:host-load",
+            "view:work",
+            "section:work:overview",
+        ]);
+        assert!(tasks_surface_enabled_in(&hides_and_pinned));
+        assert!(verification_sweep_enabled_in(&hides_and_pinned));
+        assert!(external_changes_enabled_in(&hides_and_pinned));
+        assert!(code_map_enabled_in(&hides_and_pinned));
+        assert!(devmap_live_refresh_enabled_in(&hides_and_pinned));
+        assert!(is_feature_enabled_in(&hides_and_pinned, "view:work"));
+        assert!(is_feature_enabled_in(
+            &hides_and_pinned,
+            "section:work:overview"
+        ));
     }
 
     #[test]

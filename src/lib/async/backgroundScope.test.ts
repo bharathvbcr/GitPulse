@@ -1,7 +1,12 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { writable } from "svelte/store";
 import { resetForegroundFocus } from "../runtime/foreground";
-import { installBackgroundScope } from "./backgroundScope";
+import {
+  createFileDerivedTargets,
+  EMPTY_BACKGROUND_SCOPE,
+  installBackgroundScope,
+} from "./backgroundScope";
+import { sectionDisabled } from "../features/clamp";
 import { createPacedQueue, type BackgroundScope } from "./pacedQueue";
 
 class Visibility extends EventTarget {
@@ -83,4 +88,86 @@ it("keeps queues paused when the window blurs while visibility stays visible", (
   dispose();
   frame.dispatchEvent(new Event("blur"));
   expect(apply).toHaveBeenLastCalledWith({ activeKey: null, retainedKeys: [], visible: false });
+});
+
+it("reacts to featureStore toggles, passing empty scope when Code Map is disabled and resuming immediately on re-enable", () => {
+  const workspace = writable({ currentPath: "/repo", openTabs: [{ path: "/repo" }] });
+  const features = writable<{ disabled: readonly string[] }>({ disabled: [] });
+  const target = new Visibility();
+  const liveIndexScopes: BackgroundScope[] = [];
+  const autoInitScopes: BackgroundScope[] = [];
+  const docsScopes: BackgroundScope[] = [];
+
+  const dispose = installBackgroundScope({
+    subscribe: workspace.subscribe,
+    subscribeFeatures: features.subscribe,
+    target,
+    apply: (scope, disabled = []) => {
+      const codeMapScope = sectionDisabled("code", "map", disabled) ? EMPTY_BACKGROUND_SCOPE : scope;
+      liveIndexScopes.push(codeMapScope);
+      autoInitScopes.push(codeMapScope);
+      docsScopes.push(codeMapScope);
+    },
+  });
+
+  expect(liveIndexScopes.at(-1)).toEqual({ activeKey: "/repo", retainedKeys: ["/repo"], visible: true });
+
+  // Turning off view:code immediately suppresses liveIndex, autoInit, and docsVault.
+  features.set({ disabled: ["view:code"] });
+  expect(liveIndexScopes.at(-1)).toEqual(EMPTY_BACKGROUND_SCOPE);
+  expect(autoInitScopes.at(-1)).toEqual(EMPTY_BACKGROUND_SCOPE);
+  expect(docsScopes.at(-1)).toEqual(EMPTY_BACKGROUND_SCOPE);
+
+  // Turning off section:code:map alone also suppresses them.
+  features.set({ disabled: ["section:code:map"] });
+  expect(liveIndexScopes.at(-1)).toEqual(EMPTY_BACKGROUND_SCOPE);
+
+  // Re-enabling immediately restores the active repository scope.
+  features.set({ disabled: [] });
+  expect(liveIndexScopes.at(-1)).toEqual({ activeKey: "/repo", retainedKeys: ["/repo"], visible: true });
+  expect(autoInitScopes.at(-1)).toEqual({ activeKey: "/repo", retainedKeys: ["/repo"], visible: true });
+  expect(docsScopes.at(-1)).toEqual({ activeKey: "/repo", retainedKeys: ["/repo"], visible: true });
+
+  dispose();
+});
+
+it("fileDerivedTargets suppresses codeIndex and docs when Code Map or bg:devmap-live-refresh is off and resumes on re-enable", () => {
+  let disabled: readonly string[] = [];
+  const invalidateMetrics = vi.fn();
+  const onCodeIndexChanged = vi.fn();
+  const onDocsChanged = vi.fn();
+  const targets = createFileDerivedTargets({
+    disabledFeatures: () => disabled,
+    invalidateMetrics,
+    onCodeIndexChanged,
+    onDocsChanged,
+  });
+
+  disabled = ["view:code"];
+  targets.codeIndex("/repo");
+  targets.docs("/repo");
+  expect(onCodeIndexChanged).not.toHaveBeenCalled();
+  expect(onDocsChanged).not.toHaveBeenCalled();
+
+  disabled = ["section:code:map"];
+  targets.codeIndex("/repo");
+  targets.docs("/repo");
+  expect(onCodeIndexChanged).not.toHaveBeenCalled();
+  expect(onDocsChanged).not.toHaveBeenCalled();
+
+  // bg:devmap-live-refresh stops codeIndex only; docs still follows Code Map.
+  disabled = ["bg:devmap-live-refresh"];
+  targets.codeIndex("/repo");
+  targets.docs("/repo");
+  expect(onCodeIndexChanged).not.toHaveBeenCalled();
+  expect(onDocsChanged).toHaveBeenCalledTimes(1);
+
+  // Re-enabling resumes both immediately.
+  disabled = [];
+  targets.codeIndex("/repo");
+  targets.docs("/repo");
+  targets.metrics("/repo", null);
+  expect(onCodeIndexChanged).toHaveBeenCalledExactlyOnceWith("/repo");
+  expect(onDocsChanged).toHaveBeenCalledTimes(2);
+  expect(invalidateMetrics).toHaveBeenCalledExactlyOnceWith("/repo", null, []);
 });

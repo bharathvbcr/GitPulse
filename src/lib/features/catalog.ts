@@ -42,6 +42,12 @@ export const BACKGROUND_FEATURES: readonly BackgroundFeature[] = [
     summary:
       "Rebuilds the code map when files change. Manual builds and worktree seeding still run.",
   },
+  {
+    id: "bg:verification-sweep",
+    label: "Automatic verification sweep",
+    summary:
+      "Automatically verifies held review tasks and settles them. Manual Verify on a card still runs.",
+  },
 ];
 
 /**

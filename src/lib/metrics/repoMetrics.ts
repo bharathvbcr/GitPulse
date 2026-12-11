@@ -38,8 +38,12 @@
  */
 
 import { invoke } from "../ipc/invoke";
+import { EMPTY_BACKGROUND_SCOPE } from "../async/backgroundScope";
+import type { BackgroundScope } from "../async/pacedQueue";
 import type { CoverageReport } from "../coverage/types";
+import { sectionDisabled } from "../features/clamp";
 import { isMarkdownOrNote, type LanguageStatsReport } from "../language/barStats";
+import type { RepoChange } from "../repos/events";
 import type { StorageReport } from "../storage/types";
 import { formatDisplayFailure, reportPanelError } from "../diagnostics/report";
 import { INTERNAL_ERROR_COPY } from "../ui/formatError";
@@ -161,6 +165,41 @@ export const repoMetrics = createMetricRegistry();
 repoMetrics.register(locMetric as never);
 repoMetrics.register(coverageMetric as never);
 repoMetrics.register(storageMetric as never);
+
+const INSIGHTS_METRIC_SECTIONS = [
+  [locMetric, "pulse"],
+  [coverageMetric, "coverage"],
+  [storageMetric, "storage"],
+] as const;
+
+/**
+ * Applies the active repository scope to each metric whose owning Insights
+ * view and section are enabled, and passes an empty scope to disabled ones.
+ */
+export function applyRepoMetricsScope(
+  scope: BackgroundScope | null,
+  disabled: readonly string[],
+): void {
+  for (const [metric, section] of INSIGHTS_METRIC_SECTIONS) {
+    metric.setScope(sectionDisabled("insights", section, disabled) ? EMPTY_BACKGROUND_SCOPE : scope);
+  }
+}
+
+/**
+ * Routes a repository change event only to metrics whose owning Insights view
+ * and section are currently enabled.
+ */
+export function invalidateRepoMetrics(
+  repoPath: string,
+  change: RepoChange | null,
+  disabled: readonly string[],
+): void {
+  for (const [metric, section] of INSIGHTS_METRIC_SECTIONS) {
+    if (!sectionDisabled("insights", section, disabled)) {
+      metric.invalidate(repoPath, change);
+    }
+  }
+}
 
 /**
  * Total lines of code in a report, or null when there is nothing measured.
