@@ -72,9 +72,51 @@ describe("ReflogViewer interaction contract", () => {
     expect(source).toContain('invoke<Guarded<OpUndoOutcome>>("cmd_undo_op_snapshot"');
     expect(source).toContain("expected_refs: snap.refs.map((r) => ({");
     expect(source).toContain("expected_oid: r.current_oid");
+    expect(source).toContain("expected_created_refs: (reviewPreview?.refs_to_delete ?? []).map((r) => ({");
     expect(source).toContain("confirm_dirty: confirmDirty");
     expect(source).toContain("<Checkbox");
     expect(source).toContain("checked={confirmDirty}");
-    expect(source).toContain('onclick={confirmUndo}');
+    expect(source).toContain("onclick={confirmUndo}");
+  });
+
+  it("renders the unified two-column ReversibilityReviewPanel with deletion list and omission warnings", async () => {
+    const reviewPanel = readFileSync(
+      new URL("./ReversibilityReviewPanel.svelte", import.meta.url),
+      "utf8",
+    );
+    expect(source).toContain("previewWorktreeSnapshot(repo, snap.op_ref)");
+    expect(source).toContain("<ReversibilityReviewPanel");
+    expect(source).toContain("Reversibility review · Snapshot #${reviewingOp.seq} (v${version})");
+    expect(source).toContain("v2 snapshot");
+    expect(source).toContain("undoSuccess = formatOpUndoSummary(outcome);");
+
+    // Two-column layout: Reference impact + Worktree and snapshot impact
+    expect(reviewPanel).toContain("grid grid-cols-1 lg:grid-cols-2");
+    expect(reviewPanel).toContain("Reference impact");
+    expect(reviewPanel).toContain("Refs to restore");
+    expect(reviewPanel).toContain("Branches and tags to delete");
+    expect(reviewPanel).toContain("will delete");
+    expect(reviewPanel).toContain("Worktree and snapshot impact");
+    expect(reviewPanel).toContain("Staged index:");
+    expect(reviewPanel).toContain("Working tree:");
+    expect(reviewPanel).toContain("Untracked files:");
+    expect(reviewPanel).toContain("Partial snapshot omissions");
+    expect(reviewPanel).toContain("remain untouched on disk");
+
+    const { formatOpUndoSummary } = await import("../ops/model");
+    expect(
+      formatOpUndoSummary({
+        seq: 14,
+        op_ref: "refs/gitpulse/ops/14",
+        restored_refs: 2,
+        deleted_refs: 2,
+        head_before: "aaaa1111",
+        head_after: "bbbb2222",
+        worktree_restored: true,
+        safety_snapshot_ref: "refs/gitpulse/ops/15",
+      }),
+    ).toBe(
+      "Restored 2 references, deleted 2 post-snapshot refs, restored worktree and staged index from snapshot #14. Safety snapshot saved at refs/gitpulse/ops/15.",
+    );
   });
 });

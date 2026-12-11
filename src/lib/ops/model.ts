@@ -1,5 +1,6 @@
 import { invoke } from "../ipc/invoke";
 import type { PolicyVerdict } from "../stores/harnessStore";
+import type { Omissions } from "../diff/turnCheckpoints";
 
 export interface BranchCleanupCandidate {
   name: string;
@@ -219,6 +220,11 @@ export interface OpSnapshotSummary {
   head_oid: string | null;
   stash_oid: string | null;
   refs: OpRefEntry[];
+  version?: number;
+  index_tree?: string | null;
+  worktree_tree?: string | null;
+  untracked_tree?: string | null;
+  omissions?: Omissions;
 }
 
 export interface OpSnapshotList {
@@ -235,6 +241,7 @@ export interface OpUndoExpectation {
 export interface OpUndoPlan {
   seq: number;
   expected_refs: OpUndoExpectation[];
+  expected_created_refs?: OpUndoExpectation[];
   confirm_dirty: boolean;
 }
 
@@ -242,8 +249,69 @@ export interface OpUndoOutcome {
   seq: number;
   op_ref: string;
   restored_refs: number;
+  deleted_refs?: number;
   head_before: string | null;
   head_after: string | null;
+  safety_snapshot_ref?: string | null;
+  worktree_restored?: boolean;
+  omissions?: Omissions;
+}
+
+export interface SnapshotRefChange {
+  refname: string;
+  from_oid: string | null;
+  to_oid: string | null;
+  status: "unchanged" | "moved" | "restore_deleted" | "will_delete" | string;
+}
+
+export interface WorktreeSnapshotPreview {
+  target_ref: string;
+  kind: "op_snapshot" | "turn_checkpoint" | string;
+  version: number;
+  seq: number | null;
+  label: string;
+  head_ref: string | null;
+  head_oid: string | null;
+  refs_to_restore: SnapshotRefChange[];
+  refs_to_delete: SnapshotRefChange[];
+  staged_files_changed: number;
+  worktree_files_changed: number;
+  untracked_preserved: number;
+  untracked_quarantined: number;
+  untracked_restored: number;
+  has_dirty_worktree: boolean;
+  omissions: Omissions;
+  omitted_samples: string[];
+}
+
+export async function previewWorktreeSnapshot(
+  repoPath: string,
+  targetRef: string,
+  worktreePath: string | null = null,
+): Promise<WorktreeSnapshotPreview> {
+  return invoke<WorktreeSnapshotPreview>("cmd_preview_worktree_snapshot", {
+    repoPath,
+    targetRef,
+    worktreePath,
+  });
+}
+
+export function formatOpUndoSummary(outcome: OpUndoOutcome): string {
+  const parts: string[] = [
+    `Restored ${outcome.restored_refs} ${outcome.restored_refs === 1 ? "reference" : "references"}`,
+  ];
+  const deleted = outcome.deleted_refs ?? 0;
+  if (deleted > 0) {
+    parts.push(`deleted ${deleted} post-snapshot ${deleted === 1 ? "ref" : "refs"}`);
+  }
+  if (outcome.worktree_restored) {
+    parts.push("restored worktree and staged index");
+  }
+  const base = `${parts.join(", ")} from snapshot #${outcome.seq}.`;
+  if (outcome.safety_snapshot_ref) {
+    return `${base} Safety snapshot saved at ${outcome.safety_snapshot_ref}.`;
+  }
+  return base;
 }
 
 export interface NonStandardRefSample {

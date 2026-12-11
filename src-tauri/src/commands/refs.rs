@@ -296,6 +296,22 @@ pub async fn cmd_list_op_snapshots(
 }
 
 #[tauri::command(async)]
+pub async fn cmd_preview_worktree_snapshot(
+    repo_path: String,
+    worktree_path: Option<String>,
+    target_ref: String,
+) -> Result<crate::engine::worktree_snapshot::WorktreeSnapshotPreview, IpcError> {
+    off_thread(move || {
+        crate::engine::worktree_snapshot::preview_worktree_snapshot(
+            &repo_path,
+            worktree_path.as_deref(),
+            &target_ref,
+        )
+    })
+    .await
+}
+
+#[tauri::command(async)]
 pub async fn cmd_undo_op_snapshot(
     repo_path: String,
     plan: crate::engine::OpUndoPlan,

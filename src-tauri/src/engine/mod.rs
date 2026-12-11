@@ -39,6 +39,7 @@ pub mod worktree;
 mod worktree_family_adversarial_tests;
 mod worktree_family_disk;
 pub mod worktree_hooks;
+pub mod worktree_snapshot;
 
 pub use agent_bus::{
     list_lanes, post_message, read_messages, register_or_update_lane,
@@ -82,4 +83,9 @@ pub use worktree::{
     expand_sparse_cone_with_devmap, fork_worktree_extended, merge_and_teardown_worktree,
     merge_teardown_argv, MergeTeardownError, MergeTeardownResult, SparseWorktreeCreated,
     WorktreeDiffStat, WorktreeDivergence, WorktreeInfo,
+};
+pub use worktree_snapshot::{
+    apply_worktree_snapshot, capture_worktree_snapshot, preview_worktree_snapshot,
+    ApplySnapshotOutcome, CapturedWorktreeSnapshot, SnapshotRefChange, WorktreeCaptureError,
+    WorktreeSnapshotPreview, WorktreeSnapshotTrees, WORKTREE_SNAPSHOT_VERSION,
 };
