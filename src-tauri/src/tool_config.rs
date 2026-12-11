@@ -8111,40 +8111,40 @@ mod model_setting_tests {
 
         let mut user_cfg = ToolConfig::default();
         user_cfg.devmap.binary = Some("/usr/local/bin/user-devmap".into());
-        user_cfg.agent_defaults.max_live_runs = Some(8);
-        user_cfg.agent_defaults.allow_agent_shell_reads = Some(true);
+        user_cfg.agent_launch.max_live_runs = Some(8);
+        user_cfg.agent_launch.allow_agent_shell_reads = Some(true);
         let body = serde_json::to_string_pretty(&user_cfg).unwrap();
         fs::write(&path, body).unwrap();
 
-        let policy = crate::managed_policy::parse_json_policy(
-            r#"{
+        let policy = crate::managed_policy::parse_json_bytes(
+            br#"{
                 "tools": {
-                    "agent_defaults": {
+                    "agent_launch": {
                         "max_live_runs": 2,
                         "allow_agent_shell_reads": false
                     }
                 }
             }"#,
-            "test-mdm",
+            Some("test-mdm".into()),
         )
         .expect("parse managed policy");
 
         let merged = load_with_policy(&path, &policy).expect("merge managed policy");
-        assert_eq!(merged.agent_defaults.max_live_runs, Some(2));
-        assert_eq!(merged.agent_defaults.allow_agent_shell_reads, Some(false));
+        assert_eq!(merged.agent_launch.max_live_runs, Some(2));
+        assert_eq!(merged.agent_launch.allow_agent_shell_reads, Some(false));
         assert_eq!(
             merged.devmap.binary.as_deref(),
             Some("/usr/local/bin/user-devmap")
         );
 
         let mut edited = user_cfg.clone();
-        edited.agent_defaults.max_live_runs = Some(16);
+        edited.agent_launch.max_live_runs = Some(16);
         edited.devmap.binary = Some("/opt/homebrew/bin/devmap".into());
 
         let sanitized =
             strip_locked_user_edits(&user_cfg, &edited, &policy).expect("strip locked edits");
         assert_eq!(
-            sanitized.agent_defaults.max_live_runs,
+            sanitized.agent_launch.max_live_runs,
             Some(8),
             "locked field edit must be ignored and previous user value preserved"
         );
