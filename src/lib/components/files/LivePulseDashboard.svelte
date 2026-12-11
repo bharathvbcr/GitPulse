@@ -32,9 +32,12 @@
     statusBadgeLabel,
     statusLiveKey,
     summarizeStatuses,
+    uniqueRowKeys,
   } from "../../files/fileStatus";
   import { formatPathParts } from "../../files/formatPath";
+  import { LIST_PREVIEW_ROWS, previewSlice } from "../../ui/previewList";
   import LanguageLogo from "../LanguageLogo.svelte";
+  import ListPreviewToggle from "../ListPreviewToggle.svelte";
   import Skeleton from "../Skeleton.svelte";
 
   let {
@@ -126,6 +129,15 @@
   let activeFileStatus = $derived.by(() => {
     if (!selectedFile) return null;
     return statuses.find((s) => s.path === selectedFile) || null;
+  });
+
+  let showAllChanges = $state(false);
+  let visibleStatuses = $derived(previewSlice(statuses, showAllChanges, LIST_PREVIEW_ROWS));
+  let visibleStatusKeys = $derived(uniqueRowKeys(visibleStatuses.map((s) => s.path)));
+
+  $effect(() => {
+    void $currentRepoPath;
+    untrack(() => (showAllChanges = false));
   });
 
   async function handleRefresh() {
@@ -392,7 +404,7 @@
         </div>
       {:else}
         <div class="space-y-1.5 pr-0.5">
-          {#each statuses as s}
+          {#each visibleStatuses as s, i (visibleStatusKeys[i])}
             {@const isSelected = selectedFile === s.path}
             {@const kind = classifyFileChange(s)}
             <div
@@ -469,6 +481,7 @@
             </div>
           {/each}
         </div>
+        <ListPreviewToggle total={statuses.length} noun="changes" bind:expanded={showAllChanges} class="mt-2" />
       {/if}
     </div>
 

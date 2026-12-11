@@ -36,6 +36,7 @@ const CONVERTED: readonly { file: string; slices: boolean }[] = [
   { file: "components/pulse/PulseKnowledgeMap.svelte", slices: true },
   { file: "components/FleetPulse.svelte", slices: true },
   { file: "components/CoverageViewer.svelte", slices: true },
+  { file: "components/files/LivePulseDashboard.svelte", slices: true },
 ];
 
 describe("list preview contract", () => {
