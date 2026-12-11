@@ -5776,7 +5776,7 @@
             <button
               type="button"
               role="tab"
-              aria-selected={isGroupActive}
+              aria-selected="false"
               tabindex="-1"
               id={`terminal-pair-badge-${segment.group.id}`}
               data-testid="terminal-tab-group-badge"

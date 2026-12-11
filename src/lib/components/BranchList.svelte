@@ -1475,7 +1475,7 @@
     scrollCue
     class="flex-1 min-h-0"
     viewportClass="flex-1 min-h-0 h-full"
-    scrollerClass="select-none will-change-scroll {scrollerAir}"
+    scrollerClass="select-none will-change-scroll overflow-y-auto {scrollerAir}"
     itemMeta={(row, index) => ({
       id: branchTreeItemId(row),
       level:

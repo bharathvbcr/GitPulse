@@ -399,7 +399,8 @@
       const fileFilter = () => $('input[aria-label="Filter files"]');
       const bodyScroller = () => fileFilter()?.closest(".overflow-y-auto");
       const branchFilter = () => $('input[placeholder="Filter branches…"]');
-      const chip = (label) => $$("button", branchList()).find((b) => text(b).startsWith(label));
+      const branchSection = () => branchList()?.closest(".gp-sidebar-branches") ?? branchList();
+      const chip = (label) => $$("button", branchSection()).find((b) => text(b).startsWith(label));
       const createInput = () => $('input[placeholder="feat/name"]');
       const worktreeAdd = () => $('button[aria-label="Create worktree"]');
       const worktreePath = () => $('input[placeholder="/absolute/path for the worktree"]');
