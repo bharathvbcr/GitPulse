@@ -3882,6 +3882,10 @@
               "minLength": 1,
               "type": "string"
             },
+            "branch_wide_ticket": {
+              "description": "Acquire a branch-wide cross-process FIFO ticket in land_tickets.sqlite before landing (default true; empty hot_files also acquires the branch-wide ticket)",
+              "type": "boolean"
+            },
             "commit_message": {
               "description": "Optional commit message when squash is true (at most 4096 characters)",
               "maxLength": 4096,
@@ -3908,7 +3912,7 @@
               "type": "boolean"
             },
             "verify_in_scratch": {
-              "description": "Check the candidate out in a pooled scratch worktree and run the repository's CI steps against it before advancing target_branch. A failing check, or one with no steps to run, refuses the landing; a passing one records it as verified and advances refs/gitpulse/green. The check can take as long as the repository's gate (default false)",
+              "description": "Check the candidate out in a pooled scratch worktree and run the repository's CI steps against it before advancing target_branch. A failing check, or one with no steps to run, refuses the landing; a passing one records it as verified and advances refs/gitpulse/green. The check can take as long as the repository's gate (default true)",
               "type": "boolean"
             },
             "worktree_path": {

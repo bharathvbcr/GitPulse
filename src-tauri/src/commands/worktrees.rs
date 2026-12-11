@@ -482,6 +482,8 @@ pub struct WorktreeMergeBatchLane {
     pub squash: Option<bool>,
     pub commit_message: Option<String>,
     pub hot_files: Option<Vec<String>>,
+    #[serde(default)]
+    pub branch_wide_ticket: Option<bool>,
     pub verify_in_scratch: Option<bool>,
 }
 
@@ -747,7 +749,8 @@ pub(crate) fn worktree_merge_batch_guarded(
         req.squash = squash;
         req.commit_message = lane.commit_message.clone();
         req.hot_files = lane.hot_files.clone().unwrap_or_default();
-        req.verify_in_scratch = lane.verify_in_scratch.unwrap_or(false);
+        req.branch_wide_ticket = lane.branch_wide_ticket.unwrap_or(true);
+        req.verify_in_scratch = lane.verify_in_scratch.unwrap_or(true);
         queued_indices.push(idx);
         requests.push(req);
     }
@@ -1983,7 +1986,8 @@ mod tests {
                     squash: Some(true),
                     commit_message: None,
                     hot_files: None,
-                    verify_in_scratch: None,
+                    branch_wide_ticket: None,
+                    verify_in_scratch: Some(false),
                 },
                 WorktreeMergeBatchLane {
                     worktree_path: None,
@@ -1992,7 +1996,8 @@ mod tests {
                     squash: Some(true),
                     commit_message: None,
                     hot_files: None,
-                    verify_in_scratch: None,
+                    branch_wide_ticket: None,
+                    verify_in_scratch: Some(false),
                 },
                 WorktreeMergeBatchLane {
                     worktree_path: None,
@@ -2001,7 +2006,8 @@ mod tests {
                     squash: Some(true),
                     commit_message: None,
                     hot_files: None,
-                    verify_in_scratch: None,
+                    branch_wide_ticket: None,
+                    verify_in_scratch: Some(false),
                 },
             ],
             false,
@@ -2075,7 +2081,8 @@ mod tests {
             squash: Some(true),
             commit_message: None,
             hot_files: None,
-            verify_in_scratch: None,
+            branch_wide_ticket: None,
+            verify_in_scratch: Some(false),
         };
 
         // First land succeeds without removing the branch.
@@ -2128,6 +2135,73 @@ mod tests {
             )
             .is_ok(),
             "branch lane/reverted must still exist"
+        );
+    }
+
+    #[test]
+    fn worktree_merge_batch_guarded_defaults_verify_in_scratch_to_true() {
+        let dir = tempfile::tempdir().expect("temp repo");
+        let repo = dir.path();
+        crate::test_support::git_in(repo, &["init", "-b", "main", "."]);
+        crate::test_support::git_in(repo, &["config", "user.name", "Tester"]);
+        crate::test_support::git_in(repo, &["config", "user.email", "test@example.com"]);
+        std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "base.txt"]);
+        crate::test_support::git_in(repo, &["commit", "-m", "init"]);
+        let base_oid = crate::engine::git_cli::git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        crate::test_support::git_in(
+            repo,
+            &["checkout", "-q", "-b", "lane/unverified", &base_oid],
+        );
+        std::fs::write(repo.join("feat.txt"), "feature\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "feat.txt"]);
+        crate::test_support::git_in(repo, &["commit", "-q", "-m", "add feat"]);
+        let source_oid = crate::engine::git_cli::git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        crate::test_support::git_in(repo, &["checkout", "-q", "main"]);
+        crate::test_support::trust_repo(repo);
+
+        // Deserializing a payload that omits `branch_wide_ticket` must succeed.
+        let lane: WorktreeMergeBatchLane = serde_json::from_value(serde_json::json!({
+            "worktree_path": null,
+            "branch": "lane/unverified",
+            "source_oid": source_oid,
+            "squash": true,
+            "commit_message": null,
+            "hot_files": null,
+            "verify_in_scratch": null
+        }))
+        .expect("deserialize WorktreeMergeBatchLane without branch_wide_ticket");
+        assert_eq!(lane.branch_wide_ticket, None);
+
+        let workbench = crate::workbench::WorkbenchState::default();
+        let res = worktree_merge_batch_guarded(
+            &workbench,
+            repo.to_str().unwrap(),
+            Some("main"),
+            std::slice::from_ref(&lane),
+            false,
+            &|r, argv| crate::harness::guard_command(r, argv),
+        )
+        .expect("worktree_merge_batch_guarded");
+        assert_eq!(res.outcomes.len(), 1);
+        assert!(
+            !res.outcomes[0].ok,
+            "verify_in_scratch defaults to true and must fail closed without CI manifests: {:?}",
+            res.outcomes[0]
+        );
+        assert_eq!(
+            crate::engine::git_cli::git_text(repo, &["rev-parse", "refs/heads/main"])
+                .unwrap()
+                .trim(),
+            base_oid,
+            "target branch must not advance when default scratch verification fails closed"
         );
     }
 }
