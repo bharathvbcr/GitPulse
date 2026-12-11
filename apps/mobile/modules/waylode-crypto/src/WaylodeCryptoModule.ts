@@ -1,5 +1,6 @@
 import {
   assertNoRawKeyMaterial,
+  assertValidSignedAgentLifecycle,
   assertValidSignedApprovalDecision,
   assertValidSignedSteeringConfirm,
   type ApprovalDecisionKind,
@@ -9,6 +10,8 @@ import {
   type DevicePublicKeys,
   type NativeApprovalSheetOutcome,
   type NativeApprovalSheetRequest,
+  type NativeLifecycleSheetOutcome,
+  type NativeLifecycleSheetRequest,
   type NativeWaylodeCryptoBinding,
   type NativeSteeringSheetOutcome,
   type NativeSteeringSheetRequest,
@@ -212,6 +215,46 @@ export const WaylodeCrypto = {
       if (outcome.computed_text_sha256 && sc.text_sha256 !== outcome.computed_text_sha256) {
         throw new Error(
           "SECURITY VIOLATION (Opus #23 P1): SignedSteeringConfirm text_sha256 does not match computed hash.",
+        );
+      }
+    }
+    return outcome;
+  },
+
+  /**
+   * Presents the native biometric confirmation sheet for standalone agent lifecycle
+   * controls (`interrupt`, `stop`, `resume`), signing `gitpulse-lifecycle/v1\n` +
+   * canonical JSON with the hardware P-256 key.
+   */
+  async presentLifecycleConfirmSheet(
+    request: NativeLifecycleSheetRequest,
+  ): Promise<NativeLifecycleSheetOutcome> {
+    const binding = resolveNativeBinding();
+    if (typeof binding.presentLifecycleConfirmSheet !== "function") {
+      return {
+        status: "error",
+        error_message:
+          "Native hardware P-256 lifecycle signing sheet is unavailable in this build.",
+      };
+    }
+    const outcome = await binding.presentLifecycleConfirmSheet(request);
+    assertNoRawKeyMaterial(outcome, "presentLifecycleConfirmSheet");
+    if (outcome.status === "signed") {
+      if (!outcome.signed_lifecycle) {
+        throw new Error(
+          "Native lifecycle sheet returned status='signed' without signed_lifecycle.",
+        );
+      }
+      assertValidSignedAgentLifecycle(outcome.signed_lifecycle);
+      const sl = outcome.signed_lifecycle;
+      if (
+        sl.host_id !== request.host_id ||
+        sl.session_key !== request.session_key ||
+        sl.request_id !== request.request_id ||
+        sl.action !== request.action
+      ) {
+        throw new Error(
+          "SECURITY VIOLATION: SignedAgentLifecycle metadata does not match requested lifecycle envelope.",
         );
       }
     }

@@ -83,7 +83,7 @@ function DiffLineRow({ line }: { line: AnnotatedDiffLine }) {
 
 const styles = StyleSheet.create({
   container: {
-    height: 360,
+    flex: 1,
     backgroundColor: colors.bg,
     borderRadius: radii.md,
     borderWidth: 1,
