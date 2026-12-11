@@ -25,11 +25,12 @@ pub(crate) const MAX_PREVIEW_FILE_BYTES: usize = 2 * 1024 * 1024;
 /// Content (and paths) of a whole `preview_many` request.
 pub(crate) const MAX_PREVIEW_TOTAL_BYTES: usize = MAX_CONTENT_BYTES;
 
-/// Entries in a `preview_many` request. The client sends at most
-/// [`crate::devmap::cli::MAX_PREVIEW_FILES`]; the backend previews that many and
-/// reports the rest as omitted, so a generous multiple is accepted before the
-/// request is refused as a whole.
-pub(crate) const MAX_PREVIEW_ENTRIES: usize = 16 * crate::devmap::cli::MAX_PREVIEW_FILES;
+/// Entries in a `preview_many` request. Bounded chunks walk
+/// [`crate::devmap::cli::MAX_PREVIEW_FILES`] files at a time; paginated
+/// full-PR diagnostics may process up to
+/// [`crate::devmap::cli::MAX_PREVIEW_PAGINATED_FILES`] entries in one request
+/// before the IPC boundary refuses the batch.
+pub(crate) const MAX_PREVIEW_ENTRIES: usize = crate::devmap::cli::MAX_PREVIEW_PAGINATED_FILES;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PayloadError {

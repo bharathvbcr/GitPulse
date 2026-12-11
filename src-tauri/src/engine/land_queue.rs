@@ -109,12 +109,17 @@ pub struct LandRequest {
     /// When `true`, acquire a branch-wide FIFO ticket (`\x00branch_wide`).
     pub branch_wide_ticket: bool,
     /// When `true`, check the landed candidate out in pooled scratch before CAS
-    /// and run the scratch verifier against it (`run_ci_local_verifier` by
-    /// default), failing closed: a candidate the verifier rejects, or a repo
-    /// with no CI steps to run, does not land. A passing candidate advances
+    /// and run the scratch verifier against it (`run_ci_local_verifier` +
+    /// local `devcouncil pr-gate --format json` when installed), failing closed:
+    /// a candidate the verifier rejects, or a repo with no CI steps to run,
+    /// does not land. A passing candidate advances
     /// `refs/gitpulse/green/<target_branch>`; the result's `green_ref_note`
     /// names any cold-scratch fallback.
     pub verify_in_scratch: bool,
+    /// When `true`, explicitly require local `devcouncil pr-gate --format json`
+    /// to pass (exit 0) in scratch before CAS, rejecting exit codes 1 and 2
+    /// even if `devcouncil` is absent.
+    pub verify_pr_gate: bool,
     /// Optional cooperative cancellation token checked while queued/waiting.
     pub cancel: Option<Arc<AtomicBool>>,
 }
@@ -137,6 +142,7 @@ impl LandRequest {
             hot_files: Vec::new(),
             branch_wide_ticket: false,
             verify_in_scratch: false,
+            verify_pr_gate: false,
             cancel: None,
         }
     }
@@ -289,7 +295,16 @@ pub(crate) fn run_ci_local_verifier(scratch: &Path, candidate: &str) -> Result<(
             "CI:local verification failed for candidate {candidate}: {detail}"
         ));
     }
+    if crate::devmap::pr_gate::resolve_devcouncil_binary(scratch).is_ok() {
+        crate::devmap::pr_gate::verify_candidate_with_pr_gate(scratch, candidate)?;
+    }
     Ok(())
+}
+
+/// Runs `devcouncil pr-gate --format json` in scratch and fails closed on
+/// exit code 1, exit code 2, or missing external binary.
+pub(crate) fn run_pr_gate_verifier(scratch: &Path, candidate: &str) -> Result<(), String> {
+    crate::devmap::pr_gate::verify_candidate_with_pr_gate(scratch, candidate)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -465,12 +480,22 @@ impl LandQueueRegistry {
         }
     }
 
-    fn verify_candidate(&self, scratch: &Path, candidate: &str) -> Result<(), String> {
+    fn verify_candidate(
+        &self,
+        scratch: &Path,
+        candidate: &str,
+        require_ci: bool,
+        require_pr_gate: bool,
+    ) -> Result<(), String> {
         if let Some(ref verifier) = self.scratch_verifier {
-            verifier(scratch, candidate)
-        } else {
-            run_ci_local_verifier(scratch, candidate)
+            verifier(scratch, candidate)?;
+        } else if require_ci {
+            run_ci_local_verifier(scratch, candidate)?;
         }
+        if require_pr_gate {
+            run_pr_gate_verifier(scratch, candidate)?;
+        }
+        Ok(())
     }
 
     /// Submits `req` to the lane for `(repo_common_dir, target_branch)` and
@@ -773,14 +798,19 @@ impl LandQueueRegistry {
             // verifier passed is a verified tip. Any cold fallback is reported.
             let mut verified_tip: Option<String> = None;
             let mut scratch_note: Option<String> = None;
-            let any_verify = attempt
+            let any_verify_ci = attempt
                 .members
                 .iter()
                 .any(|&idx| batch[idx].req.verify_in_scratch);
-            if any_verify {
+            let any_verify_pr_gate = attempt
+                .members
+                .iter()
+                .any(|&idx| batch[idx].req.verify_pr_gate);
+            if any_verify_ci || any_verify_pr_gate {
                 let mut gate = |args: &[&str]| harness_policy_gate(&repo, args);
-                let mut verifier =
-                    |scratch: &Path, candidate: &str| self.verify_candidate(scratch, candidate);
+                let mut verifier = |scratch: &Path, candidate: &str| {
+                    self.verify_candidate(scratch, candidate, any_verify_ci, any_verify_pr_gate)
+                };
                 match verify_candidate_in_scratch(&repo, &attempt.cur_tip, &mut verifier, &mut gate)
                 {
                     Ok(report) => {
@@ -1038,10 +1068,16 @@ impl LandQueueRegistry {
 
             let mut verified_tip = None;
             let mut scratch_note = None;
-            if req.verify_in_scratch {
+            if req.verify_in_scratch || req.verify_pr_gate {
                 let mut gate = |args: &[&str]| harness_policy_gate(&req.repo, args);
-                let mut verifier =
-                    |scratch: &Path, candidate: &str| self.verify_candidate(scratch, candidate);
+                let mut verifier = |scratch: &Path, candidate: &str| {
+                    self.verify_candidate(
+                        scratch,
+                        candidate,
+                        req.verify_in_scratch,
+                        req.verify_pr_gate,
+                    )
+                };
                 let report = verify_candidate_in_scratch(
                     &req.repo,
                     &attempt.cur_tip,
@@ -4517,5 +4553,99 @@ mod tests {
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let err = open_tickets_db(&link).expect_err("symlinked db must be refused");
         assert!(err.to_string().contains("symlink"), "{err:?}");
+    }
+
+    #[cfg(unix)]
+    fn write_fake_devcouncil_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_pr_gate_rejects_exit_1_and_exit_2_and_lands_on_exit_0() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let bin_dir = tempfile::tempdir().unwrap();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let oid = make_branch_commit(repo, "feat-pr-gate", "api.rs", "pub fn v2() {}\n", &base);
+
+        // Exit code 1 (blocking breaking-change finding) -> reject candidate.
+        let fail_bin = write_fake_devcouncil_script(
+            bin_dir.path(),
+            "devcouncil-exit1",
+            r#"printf '{"schema":"devcouncil.pr_gate/v1","outcome":"failure","exit_code":1,"findings":[{"gap_type":"breaking_symbol_removed","blocking":true,"path":"api.rs","message":"Exported symbol removed"}],"degraded":[]}\n'; exit 1"#,
+        );
+        {
+            let _guard = crate::devmap::pr_gate::bind_test_devcouncil_binary(
+                fail_bin.to_string_lossy().to_string(),
+            );
+            let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
+            let mut req = LandRequest::new(repo, "feat-pr-gate", "main", &oid);
+            req.verify_pr_gate = true;
+            let err = registry
+                .submit(req)
+                .expect_err("pr-gate exit 1 must reject candidate commit");
+            assert!(
+                matches!(err, LandError::Failed { .. }),
+                "expected Failed on exit 1, got {err:?}"
+            );
+            assert!(
+                err.to_string().contains("breaking_symbol_removed"),
+                "expected breaking gap type in error, got: {err}"
+            );
+            assert_eq!(git(repo, &["rev-parse", "refs/heads/main"]), base);
+        }
+
+        // Exit code 2 (degraded/error) -> fail closed and reject candidate.
+        let degraded_bin = write_fake_devcouncil_script(
+            bin_dir.path(),
+            "devcouncil-exit2",
+            r#"printf '{"schema":"devcouncil.pr_gate/v1","outcome":"error","exit_code":2,"findings":[],"degraded":[{"code":"preview_timeout","message":"preview timed out"}]}\n'; exit 2"#,
+        );
+        {
+            let _guard = crate::devmap::pr_gate::bind_test_devcouncil_binary(
+                degraded_bin.to_string_lossy().to_string(),
+            );
+            let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
+            let mut req = LandRequest::new(repo, "feat-pr-gate", "main", &oid);
+            req.verify_pr_gate = true;
+            let err = registry
+                .submit(req)
+                .expect_err("pr-gate exit 2 must fail closed and reject candidate commit");
+            assert!(
+                matches!(err, LandError::Failed { .. }),
+                "expected Failed on exit 2, got {err:?}"
+            );
+            assert_eq!(git(repo, &["rev-parse", "refs/heads/main"]), base);
+        }
+
+        // Exit code 0 (success) -> land candidate and advance green ref.
+        let pass_bin = write_fake_devcouncil_script(
+            bin_dir.path(),
+            "devcouncil-exit0",
+            r#"printf '{"schema":"devcouncil.pr_gate/v1","outcome":"success","exit_code":0,"findings":[],"degraded":[]}\n'; exit 0"#,
+        );
+        {
+            let _guard = crate::devmap::pr_gate::bind_test_devcouncil_binary(
+                pass_bin.to_string_lossy().to_string(),
+            );
+            let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
+            let mut req = LandRequest::new(repo, "feat-pr-gate", "main", &oid);
+            req.verify_pr_gate = true;
+            let ok = registry
+                .submit(req)
+                .expect("pr-gate exit 0 must allow candidate commit to land");
+            assert_eq!(git(repo, &["rev-parse", "refs/heads/main"]), ok.landed_oid);
+            assert_eq!(
+                git(repo, &["rev-parse", "refs/gitpulse/green/main"]),
+                ok.landed_oid
+            );
+        }
     }
 }

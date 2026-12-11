@@ -88,6 +88,10 @@ pub struct PrWorktreeOpened {
     /// opened: this is what the person is told so a stale `pr/N` is never
     /// mistaken for the pull request's current head.
     pub update_error: Option<String>,
+    /// Optional local `devcouncil pr-gate --format json` verdict when
+    /// breaking-change checks have been evaluated on this PR worktree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_gate: Option<crate::devmap::pr_gate::PrGateVerdict>,
 }
 
 /// `gh pr view` fields this opener reads. The list is the wire contract.
@@ -648,7 +652,35 @@ fn opened_from(
             .unwrap_or_default(),
         created,
         update_error: None,
+        pr_gate: None,
     }
+}
+
+/// Runs `devcouncil pr-gate --format json` locally inside an opened pull request
+/// worktree against `base_ref` (resolved to a 40-char SHA via `git rev-parse`)
+/// and `head_oid`. Returns a fail-closed [`crate::devmap::pr_gate::PrGateVerdict`].
+pub fn verify_pull_request_worktree(
+    worktree_path: &Path,
+    base_ref: &str,
+    head_oid: &str,
+) -> crate::devmap::pr_gate::PrGateVerdict {
+    let base_sha = match git_text(worktree_path, &["rev-parse", "--verify", base_ref]) {
+        Ok(out) => out.trim().to_string(),
+        Err(err) => {
+            return crate::devmap::pr_gate::PrGateVerdict {
+                exit_code: 2,
+                passed: false,
+                blocked: false,
+                degraded: true,
+                report: None,
+                summary: format!(
+                    "could not resolve PR base ref {base_ref:?} for pr-gate: {}",
+                    err.message()
+                ),
+            };
+        }
+    };
+    crate::devmap::pr_gate::run_pr_gate(worktree_path, &base_sha, Some(head_oid))
 }
 
 fn head_oid(

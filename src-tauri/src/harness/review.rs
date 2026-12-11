@@ -14,7 +14,7 @@
 //! shows which ranges were landed without one.
 
 use crate::ipc_error::CommandError;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
@@ -197,6 +197,77 @@ pub(crate) const RULE_UNREVIEWED: &str = "review.unreviewed";
 pub(crate) const RULE_STALE: &str = "review.stale";
 pub(crate) const RULE_REFUSED: &str = "review.refused";
 pub(crate) const RULE_UNAVAILABLE: &str = "review.unavailable";
+pub(crate) const RULE_PR_GATE_BLOCKED: &str = "review.pr_gate_blocked";
+
+/// Runs local `devcouncil pr-gate --format json` against an attempt branch
+/// when an external `devcouncil` binary is available. Returns `None` when
+/// `devcouncil` is not installed (so repositories without `devcouncil` keep
+/// their existing review-gate behavior).
+pub(crate) fn check_attempt_pr_gate(
+    repo: &Path,
+    attempt_branch: &str,
+    attempt_tip: &str,
+) -> Option<crate::devmap::pr_gate::PrGateVerdict> {
+    let worktree =
+        find_worktree_for_branch(repo, attempt_branch).unwrap_or_else(|| repo.to_path_buf());
+    if crate::devmap::pr_gate::resolve_devcouncil_binary(&worktree).is_err() {
+        return None;
+    }
+    let merge_base = git_cli::git_text(repo, &["merge-base", "HEAD", attempt_tip])
+        .ok()
+        .map(|s| s.trim().to_string())?;
+    Some(crate::devmap::pr_gate::run_pr_gate(
+        &worktree,
+        &merge_base,
+        Some(attempt_tip),
+    ))
+}
+
+fn find_worktree_for_branch(repo: &Path, branch: &str) -> Option<PathBuf> {
+    let want_ref = format!("refs/heads/{branch}");
+    let out = git_cli::git_text(repo, &["worktree", "list", "--porcelain"]).ok()?;
+    let mut current_path: Option<PathBuf> = None;
+    for line in out.lines() {
+        if let Some(path) = line.strip_prefix("worktree ") {
+            current_path = Some(PathBuf::from(path.trim()));
+        } else if let Some(b) = line.strip_prefix("branch ") {
+            if b.trim() == want_ref {
+                return current_path;
+            }
+        } else if line.trim().is_empty() {
+            current_path = None;
+        }
+    }
+    None
+}
+
+fn format_pr_gate_suffix(verdict: Option<&crate::devmap::pr_gate::PrGateVerdict>) -> String {
+    let Some(v) = verdict else {
+        return String::new();
+    };
+    if v.passed {
+        return String::new();
+    }
+    let breaking = v.breaking_findings();
+    if !breaking.is_empty() {
+        let items: Vec<String> = breaking
+            .iter()
+            .take(5)
+            .map(|f| match &f.path {
+                Some(p) if !p.is_empty() => format!("{} ({p}): {}", f.gap_type, f.message),
+                _ => format!("{}: {}", f.gap_type, f.message),
+            })
+            .collect();
+        return format!(
+            " DevCouncil pr-gate breaking findings: {}. Explicit human approval is required before overriding.",
+            items.join("; ")
+        );
+    }
+    format!(
+        " DevCouncil pr-gate failed (exit {}): {}. Explicit human approval is required before overriding.",
+        v.exit_code, v.summary
+    )
+}
 
 /// The review gate: `Ok` when the command lands no agent attempt, the gate is
 /// off for this repository, or every attempt landed has a decision that
@@ -244,6 +315,9 @@ pub(crate) fn gate(repo_path: &str, argv: &[&str]) -> Result<(), Box<super::Poli
     let state = crate::workbench::review::store();
     for attempt in landed {
         let short = &attempt.tip[..attempt.tip.len().min(12)];
+        let pr_gate_verdict = check_attempt_pr_gate(repo, &attempt.branch, &attempt.tip);
+        let pr_gate_failed = pr_gate_verdict.as_ref().is_some_and(|v| !v.passed);
+        let pr_gate_suffix = format_pr_gate_suffix(pr_gate_verdict.as_ref());
         let run = crate::workbench::review::attempt_run(&state, &attempt.branch).map_err(|e| {
             refuse(
                 RULE_UNAVAILABLE,
@@ -254,11 +328,16 @@ pub(crate) fn gate(repo_path: &str, argv: &[&str]) -> Result<(), Box<super::Poli
             )
         })?;
         let Some(run) = run else {
+            let rule = if pr_gate_failed {
+                RULE_PR_GATE_BLOCKED
+            } else {
+                RULE_UNREVIEWED
+            };
             return Err(refuse(
-                RULE_UNREVIEWED,
+                rule,
                 format!(
                     "{} is an agent attempt branch with no task run recorded, so there is nothing a \
-                     review could be attached to. Turn the review gate off for this repository to land it.",
+                     review could be attached to. Turn the review gate off for this repository to land it.{pr_gate_suffix}",
                     attempt.branch
                 ),
             ));
@@ -267,7 +346,7 @@ pub(crate) fn gate(repo_path: &str, argv: &[&str]) -> Result<(), Box<super::Poli
             return Err(refuse(
                 RULE_UNREVIEWED,
                 format!(
-                    "the attempt on {} is still {}; its commits can be reviewed once it has ended.",
+                    "the attempt on {} is still {}; its commits can be reviewed once it has ended.{pr_gate_suffix}",
                     attempt.branch,
                     run["state"].as_str().unwrap_or("active")
                 ),
@@ -290,35 +369,53 @@ pub(crate) fn gate(repo_path: &str, argv: &[&str]) -> Result<(), Box<super::Poli
         match review {
             ReviewStatus::Approved { .. } | ReviewStatus::Overridden { .. } => {}
             ReviewStatus::Unreviewed => {
+                let rule = if pr_gate_failed {
+                    RULE_PR_GATE_BLOCKED
+                } else {
+                    RULE_UNREVIEWED
+                };
                 return Err(refuse(
-                    RULE_UNREVIEWED,
+                    rule,
                     format!(
                         "nobody has reviewed {}@{short}. Review the attempt's changes from its task \
-                         (approve, request changes or deny), or record a merge without review there, saying why.",
+                         (approve, request changes or deny), or record a merge without review there, saying why.{pr_gate_suffix}",
                         attempt.branch
                     ),
-                ))
+                ));
             }
             ReviewStatus::Stale { reviewed_head } => {
+                let rule = if pr_gate_failed {
+                    RULE_PR_GATE_BLOCKED
+                } else {
+                    RULE_STALE
+                };
                 return Err(refuse(
-                    RULE_STALE,
+                    rule,
                     format!(
-                        "{} was approved at {}, and has moved to {short} since. Review the new commits.",
+                        "{} was approved at {}, and has moved to {short} since. Review the new commits.{pr_gate_suffix}",
                         attempt.branch,
                         &reviewed_head[..reviewed_head.len().min(12)]
                     ),
-                ))
+                ));
             }
             ReviewStatus::ChangesRequested { note } => {
                 return Err(refuse(
                     RULE_REFUSED,
-                    format!("changes were requested on {}@{short}.{}", attempt.branch, with_note(note)),
+                    format!(
+                        "changes were requested on {}@{short}.{}{pr_gate_suffix}",
+                        attempt.branch,
+                        with_note(note)
+                    ),
                 ))
             }
             ReviewStatus::Denied { note } => {
                 return Err(refuse(
                     RULE_REFUSED,
-                    format!("{}@{short} was denied in review.{}", attempt.branch, with_note(note)),
+                    format!(
+                        "{}@{short} was denied in review.{}{pr_gate_suffix}",
+                        attempt.branch,
+                        with_note(note)
+                    ),
                 ))
             }
         }
@@ -472,5 +569,69 @@ mod tests {
         assert_eq!(payload["files_changed"], 1);
         assert_eq!(payload["head_oid"], tip.as_str());
         assert_eq!(payload["diff_digest"].as_str().unwrap().len(), 64);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pr_gate_breaking_findings_are_surfaced_and_block_unreviewed_merge() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, tip) = repo_with_attempt();
+        let bin_dir = tempfile::tempdir().unwrap();
+        let fake = bin_dir.path().join("devcouncil");
+        std::fs::write(
+            &fake,
+            concat!(
+                "#!/bin/sh\n",
+                "printf '{\"schema\":\"devcouncil.pr_gate/v1\",\"outcome\":\"failure\",\"exit_code\":1,\"findings\":[",
+                "{\"gap_type\":\"breaking_signature_changed\",\"blocking\":true,",
+                "\"path\":\"src/lib.rs\",\"message\":\"Exported signature changed with broken callers\"}",
+                "],\"degraded\":[]}\\n'\n",
+                "exit 1\n",
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fake).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake, perms).unwrap();
+
+        let _guard =
+            crate::devmap::pr_gate::bind_test_devcouncil_binary(fake.to_string_lossy().to_string());
+
+        let verdict = check_attempt_pr_gate(dir.path(), "gitpulse/fix-1234abcd", &tip)
+            .expect("pr-gate verdict should be returned when external devcouncil is bound");
+        assert!(!verdict.passed);
+        assert_eq!(verdict.exit_code, 1);
+        let breaking = verdict.breaking_findings();
+        assert_eq!(breaking.len(), 1);
+        assert_eq!(breaking[0].gap_type, "breaking_signature_changed");
+
+        let suffix = format_pr_gate_suffix(Some(&verdict));
+        assert!(suffix.contains("breaking_signature_changed"), "{suffix}");
+        assert!(suffix.contains("src/lib.rs"), "{suffix}");
+        assert!(suffix.contains("Explicit human approval"), "{suffix}");
+
+        // Verify gate() refuses unreviewed merge of the attempt branch with RULE_PR_GATE_BLOCKED
+        // and includes the breaking finding details in the refusal reason.
+        let cdir = common_dir(dir.path()).unwrap();
+        crate::tool_config::set_review_gate(Some(&cdir), Some(true)).unwrap();
+        let repo_str = dir.path().to_string_lossy().to_string();
+        let refused = gate(
+            &repo_str,
+            &["git", "merge", "--no-edit", "gitpulse/fix-1234abcd"],
+        );
+        let _ = crate::tool_config::set_review_gate(Some(&cdir), None);
+        let refused = refused.expect_err("unreviewed merge with failing pr-gate must be refused");
+        assert_eq!(refused.rule, RULE_PR_GATE_BLOCKED);
+        assert!(
+            refused.reason.contains("breaking_signature_changed"),
+            "refusal reason must surface breaking finding: {}",
+            refused.reason
+        );
+        assert!(
+            refused.reason.contains("Explicit human approval"),
+            "refusal reason must require explicit human approval: {}",
+            refused.reason
+        );
     }
 }
