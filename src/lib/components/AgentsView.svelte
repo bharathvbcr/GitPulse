@@ -51,6 +51,7 @@
   import LauncherIcon from "./LauncherIcon.svelte";
   import PageHeader from "./PageHeader.svelte";
   import RepoLogo from "./RepoLogo.svelte";
+  import StatusNoticeList from "./StatusNoticeList.svelte";
   import { formatAge } from "../storage/format";
   import { tick, untrack } from "svelte";
   import { repoStore } from "../stores/repoStore";
@@ -1070,17 +1071,22 @@
             <span>{scanning ? "Reading…" : "Try again"}</span>
           </button>
         </div>
-        <ul class="flex flex-col gap-1.5 px-3 pb-2.5 pl-[33px] max-h-56 overflow-y-auto">
-          {#each noteGroups as group (group.key)}
-            <li class="text-meta text-textSecondary min-w-0" role="status" data-gap-kind={group.kind}>
-              <span class="font-medium text-textPrimary">{gapGroupTitle(group)}.</span> {group.reason}
-              {#if group.labels.length > 1}
-                <!-- Every name, wrapped: the card scrolls, so none is dropped. -->
-                <span class="mt-0.5 block text-textMuted" data-gap-names>{group.labels.join(", ")}</span>
-              {/if}
-            </li>
-          {/each}
-        </ul>
+        <StatusNoticeList
+          items={noteGroups}
+          key={(group) => group.key}
+          class="w-full"
+          listClass="flex flex-col gap-1.5 px-3 pb-2.5 pl-[33px] max-h-56 overflow-y-auto"
+          itemClass="text-meta text-textSecondary min-w-0"
+          itemAttrs={(group) => ({ "data-gap-kind": group.kind })}
+        >
+          {#snippet item(group)}
+            <span class="font-medium text-textPrimary">{gapGroupTitle(group)}.</span> {group.reason}
+            {#if group.labels.length > 1}
+              <!-- Every name, wrapped: the card scrolls, so none is dropped. -->
+              <span class="mt-0.5 block text-textMuted" data-gap-names>{group.labels.join(", ")}</span>
+            {/if}
+          {/snippet}
+        </StatusNoticeList>
       </section>
     {/if}
 

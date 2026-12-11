@@ -1,10 +1,24 @@
-import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { readdirSync, readFileSync } from "node:fs";
+import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 const here = dirname(fileURLToPath(import.meta.url));
+const srcRoot = join(here, "..", "..");
 const source = (path: string) => readFileSync(join(here, path), "utf8");
+
+function collectSvelteFiles(dir: string): string[] {
+  const files: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const fullPath = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      files.push(...collectSvelteFiles(fullPath));
+    } else if (entry.isFile() && entry.name.endsWith(".svelte")) {
+      files.push(fullPath);
+    }
+  }
+  return files;
+}
 
 describe("modal accessible-name contract", () => {
   it.each([
@@ -69,5 +83,25 @@ describe("segmented-control semantics", () => {
     expect(text).toContain('aria-label="After-image opacity"');
     expect(text).toContain('alt={`Before version of ${filePath}`}');
     expect(text).toContain('alt={`After version of ${filePath}`}');
+  });
+});
+
+describe("list semantics contract", () => {
+  it('forbids role="status" or role="alert" on <ul>, <ol>, or <li> elements', () => {
+    const listTagPattern = /<(ul|ol|li)\b(?:[^>"'{}]|"[^"]*"|'[^']*'|\{[^}]*\})*>/gis;
+    const liveRolePattern = /\brole\s*=\s*(?:["'](?:status|alert)["']|\{\s*["'](?:status|alert)["']\s*\})/i;
+    const violations: string[] = [];
+
+    for (const file of collectSvelteFiles(srcRoot)) {
+      const text = readFileSync(file, "utf8");
+      for (const match of text.matchAll(listTagPattern)) {
+        if (liveRolePattern.test(match[0])) {
+          const line = text.slice(0, match.index ?? 0).split("\n").length;
+          violations.push(`${relative(srcRoot, file)}:${line}: ${match[0].replace(/\s+/g, " ")}`);
+        }
+      }
+    }
+
+    expect(violations).toEqual([]);
   });
 });
