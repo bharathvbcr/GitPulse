@@ -19,6 +19,7 @@ export interface EffectiveStewardPolicy {
   slow_critical: boolean;
   clean_critical: boolean;
   clean_retention_days: number;
+  allow_cloud_llm: boolean;
   overridden: boolean;
 }
 
@@ -29,6 +30,7 @@ export interface ManviStewardSettings {
   slow_critical: boolean;
   clean_critical: boolean;
   clean_retention_days: number;
+  allow_cloud_llm: boolean;
   repositories: Record<string, RepoStewardOverride>;
 }
 

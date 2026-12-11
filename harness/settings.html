@@ -349,7 +349,7 @@
           if (cmd === "cmd_manvi_steward_status" || cmd === "cmd_manvi_steward_save" || cmd === "cmd_manvi_steward_set_repo" || cmd === "cmd_manvi_steward_run_now") {
             if (!window.__gpSteward) {
               window.__gpSteward = {
-                settings: { enabled: true, interval_secs: 180, message_agents: true, slow_critical: true, clean_critical: true, clean_retention_days: 3, repositories: {} },
+                settings: { enabled: true, interval_secs: 180, message_agents: true, slow_critical: true, clean_critical: true, clean_retention_days: 3, allow_cloud_llm: false, repositories: {} },
                 runs: 0,
               };
             }
@@ -376,6 +376,7 @@
                 slow_critical: ov?.slow_critical ?? s.slow_critical,
                 clean_critical: ov?.clean_critical ?? s.clean_critical,
                 clean_retention_days: s.clean_retention_days,
+                allow_cloud_llm: s.allow_cloud_llm ?? false,
                 overridden: Boolean(ov),
               },
               repo_common_dir: common,

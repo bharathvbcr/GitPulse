@@ -103,8 +103,6 @@ const AUTO_CLEAN_COOLDOWN_MS: u64 = 30 * 60 * 1_000;
 const MIN_SHARED_CACHE_CLEAN_BYTES: u64 = 512 * 1024 * 1024;
 /// Byte cap on one steward-triggered agent scratch cleanup pass.
 const MAX_STEWARD_AGENT_SCRATCH_BYTES: u64 = 64 * 1024 * 1024 * 1024;
-/// Debounce between early `critical_wake` notifications from `HostLoadPulse`.
-const CRITICAL_WAKE_DEBOUNCE: Duration = Duration::from_secs(15);
 /// Background loop sleep quantum (re-reads `interval_secs` dynamically).
 const LOOP_POLL: Duration = Duration::from_secs(15);
 /// Maximum size accepted when reading `steward/active.json`.
@@ -997,15 +995,14 @@ pub(crate) fn notify_pulse_on(rt: &StewardRuntime, pulse: &HostLoadPulse) {
     }
     let critical = is_critical_pulse(pulse);
     if critical {
-        if !guard.critical_throttle_active {
-            let debounced = guard
-                .last_critical_wake
-                .is_some_and(|at| at.elapsed() < CRITICAL_WAKE_DEBOUNCE);
-            if !debounced {
-                guard.last_critical_wake = Some(Instant::now());
-                guard.wake_requested = Some("critical_wake");
-                rt.wake_cv.notify_one();
-            }
+        // Wake at most once per sustained critical episode so `slow_critical == false`
+        // (where `critical_throttle_active` stays false) never loops `critical_wake`
+        // every 15s. `last_critical_wake` is cleared as soon as a non-critical pulse
+        // arrives (or a cold probe defers), so the next episode wakes immediately.
+        if !guard.critical_throttle_active && guard.last_critical_wake.is_none() {
+            guard.last_critical_wake = Some(Instant::now());
+            guard.wake_requested = Some("critical_wake");
+            rt.wake_cv.notify_one();
         }
     } else {
         // Always clear `last_critical_wake` once a governable non-critical sample
@@ -1766,6 +1763,7 @@ pub(crate) struct CriticalCleanRequest<'a> {
     pub trusted_cleanable_repos: &'a [String],
     pub trusted_anchor_repo: Option<&'a str>,
     pub clean_shared_caches: bool,
+    pub allow_cloud_llm: bool,
     pub retention_days: u32,
     pub disk_critical: bool,
     pub load: &'a HostLoadStatus,
@@ -1868,6 +1866,57 @@ fn model_call_error(provider: &str, failure: ManviError) -> ModelCallError {
     }
 }
 
+/// Completion result from Manvi's `work.assist.complete`, preserving token
+/// counts so cloud steward calls are accounted for in the spend ledger.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AssistCompletion {
+    pub text: String,
+    pub model: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+}
+
+fn json_nonneg_u64(val: &serde_json::Value) -> u64 {
+    val.as_u64()
+        .or_else(|| val.as_i64().and_then(|n| u64::try_from(n).ok()))
+        .unwrap_or(0)
+}
+
+/// Records token usage from a cloud Manvi steward completion as a
+/// `session.usage` ledger event so spend summaries and circuit breakers
+/// account for background steward API usage.
+pub(crate) fn record_steward_cloud_usage(
+    repo_path: &str,
+    model: &str,
+    input_tokens: u64,
+    output_tokens: u64,
+) -> Option<i64> {
+    if input_tokens == 0 && output_tokens == 0 {
+        return None;
+    }
+    crate::ledger::record(crate::ledger::Draft {
+        repo_path: repo_path.to_string(),
+        action: "session.usage".into(),
+        actor_kind: Some(crate::ledger::ActorKind::Agent),
+        actor_id: Some("manvi".into()),
+        session_id: Some("manvi-steward".into()),
+        outcome: Some(crate::ledger::Outcome::Ok),
+        detail_json: Some(
+            json!({
+                "model": model,
+                "usage": {
+                    "input": input_tokens,
+                    "output": output_tokens,
+                    "cache_read": 0,
+                    "cache_creation": 0
+                }
+            })
+            .to_string(),
+        ),
+        ..Default::default()
+    })
+}
+
 pub(crate) trait StewardDeps {
     fn now_ms(&self) -> u64;
     fn config_dir(&self) -> Option<PathBuf>;
@@ -1886,13 +1935,14 @@ pub(crate) trait StewardDeps {
     }
     fn repo_trusted(&self, repo_root: &str) -> bool;
     fn repo_common_dir(&self, path: &str) -> Option<String>;
+    fn has_active_peers(&self, repo_root: &str) -> bool;
     fn manvi_complete(
         &self,
         selection: &ModelSelection,
         system: &str,
         user: &str,
         max_tokens: i64,
-    ) -> Result<String, ModelCallError>;
+    ) -> Result<AssistCompletion, ModelCallError>;
     // One call carries the whole directive envelope the bus and mailbox need.
     #[allow(clippy::too_many_arguments)]
     fn deliver_repo_directive(
@@ -1935,7 +1985,7 @@ impl LiveDeps<'_> {
         user: &str,
         max_tokens: i64,
         reject_truncated: bool,
-    ) -> Result<String, ModelCallError> {
+    ) -> Result<AssistCompletion, ModelCallError> {
         match self.workbench.assist_served(selection) {
             Ok(true) => {}
             Ok(false) => return Err(crate::ai::OLD_MANVI_MESSAGE.into()),
@@ -1968,7 +2018,18 @@ impl LiveDeps<'_> {
                 "Manvi completion hit max_output_tokens before finishing structured output".into(),
             );
         }
-        Ok(reply["text"].as_str().unwrap_or_default().to_string())
+        let model = reply["model"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(route.model.as_str())
+            .to_string();
+        Ok(AssistCompletion {
+            text: reply["text"].as_str().unwrap_or_default().to_string(),
+            model,
+            input_tokens: json_nonneg_u64(&reply["input_tokens"]),
+            output_tokens: json_nonneg_u64(&reply["output_tokens"]),
+        })
     }
 }
 
@@ -2063,19 +2124,32 @@ impl StewardDeps for LiveDeps<'_> {
         canonical_common_dir(path)
     }
 
+    fn has_active_peers(&self, repo_root: &str) -> bool {
+        agent_bus::list_reconciled_peers(repo_root)
+            .map(|peers| {
+                peers.iter().any(|peer| {
+                    peer.liveness == "live"
+                        && !matches!(peer.record.turn_state.as_str(), "idle" | "exited")
+                })
+            })
+            .unwrap_or(false)
+    }
+
     fn manvi_complete(
         &self,
         selection: &ModelSelection,
         system: &str,
         user: &str,
         max_tokens: i64,
-    ) -> Result<String, ModelCallError> {
-        let raw = self.call_manvi_assist_checked(selection, system, user, max_tokens, false)?;
-        let text = sanitize_directive(&raw);
+    ) -> Result<AssistCompletion, ModelCallError> {
+        let mut completion =
+            self.call_manvi_assist_checked(selection, system, user, max_tokens, false)?;
+        let text = sanitize_directive(&completion.text);
         if text.is_empty() {
             return Err("Manvi returned an empty steward directive".into());
         }
-        Ok(text)
+        completion.text = text;
+        Ok(completion)
     }
 
     fn deliver_repo_directive(
@@ -2136,12 +2210,25 @@ impl StewardDeps for LiveDeps<'_> {
             }
             Ok(())
         };
-        let cloud_selection = (req.manvi.mode == "cloud")
+        let cloud_selection = (req.allow_cloud_llm && req.manvi.mode == "cloud")
             .then_some(req.manvi.typed.as_ref())
             .flatten();
         if let Some(sel) = cloud_selection {
+            let usage_repo = req
+                .trusted_anchor_repo
+                .or_else(|| req.trusted_cleanable_repos.first().map(String::as_str));
             let eval = cleanup_evaluator(&req.manvi.model, |system, user, max_tokens| {
-                self.call_manvi_assist_checked(sel, system, user, max_tokens, true)
+                let completion =
+                    self.call_manvi_assist_checked(sel, system, user, max_tokens, true)?;
+                if let Some(repo) = usage_repo {
+                    record_steward_cloud_usage(
+                        repo,
+                        &completion.model,
+                        completion.input_tokens,
+                        completion.output_tokens,
+                    );
+                }
+                Ok(completion.text)
             });
             run_critical_hygiene_pass_impl(
                 req.trusted_cleanable_repos,
@@ -4601,6 +4688,7 @@ pub(crate) fn evaluate_tick_with(
                 trusted_cleanable_repos: &clean_repos,
                 trusted_anchor_repo: trusted_anchor,
                 clean_shared_caches,
+                allow_cloud_llm: settings.allow_cloud_llm,
                 retention_days: settings.clean_retention_days,
                 disk_critical: storage_critical,
                 load: &load,
@@ -4638,11 +4726,34 @@ pub(crate) fn evaluate_tick_with(
         .snapshot
         .as_ref()
         .and_then(|s| s.host.free_disk.value());
+    let eligible_active_repos: Vec<&str> = if manvi.mode == "cloud" && settings.allow_cloud_llm {
+        message_targets
+            .values()
+            .map(String::as_str)
+            .filter(|repo_root| deps.has_active_peers(repo_root))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let (directive, model_generated) = if manvi.mode == "local" && severe_memory {
         warnings.push(
             "Skipped calling Manvi's local model server during severe memory pressure so model weights do not consume RAM; sent deterministic directive."
                 .into(),
         );
+        (
+            deterministic_directive(
+                tier,
+                binding,
+                disk_remedy,
+                free_disk,
+                throttled_now,
+                reclaimed_bytes,
+            ),
+            false,
+        )
+    } else if manvi.mode == "cloud"
+        && (!settings.allow_cloud_llm || eligible_active_repos.is_empty())
+    {
         (
             deterministic_directive(
                 tier,
@@ -4662,14 +4773,36 @@ pub(crate) fn evaluate_tick_with(
         // a rejection, Anthropic's refusal of the key sets it, and any other
         // failure (or a local model's answer) leaves it as it was.
         if manvi.mode == "cloud" {
+            let key_answer = match &answer {
+                Ok(_) => Some(false),
+                Err(failure) if failure.credential_rejected => Some(true),
+                Err(_) => None,
+            };
             record_cloud_key_answer(
                 &mut crate::supervisor::lock_or_recover(&rt.inner),
                 &manvi.model,
-                key_answer_of_call(&answer),
+                key_answer,
             );
         }
         match answer {
-            Ok(text) => (text, true),
+            Ok(completion) => {
+                if manvi.mode == "cloud" {
+                    if let Some(usage_repo) = eligible_active_repos.first().copied() {
+                        let model = if completion.model.is_empty() {
+                            manvi.model.as_str()
+                        } else {
+                            completion.model.as_str()
+                        };
+                        record_steward_cloud_usage(
+                            usage_repo,
+                            model,
+                            completion.input_tokens,
+                            completion.output_tokens,
+                        );
+                    }
+                }
+                (completion.text, true)
+            }
             Err(err) => {
                 warnings.push(format!(
                     "Manvi completion did not produce a directive ({err}); sent deterministic directive."
@@ -4810,6 +4943,7 @@ mod tests {
         trusted: BTreeSet<String>,
         common_dirs: HashMap<String, String>,
         llm_reply: Result<String, ModelCallError>,
+        llm_tokens: (u64, u64),
         llm_calls: RefCell<usize>,
         active_sessions_by_repo: HashMap<String, u32>,
         delivered: RefCell<Vec<(String, String)>>,
@@ -4820,6 +4954,7 @@ mod tests {
         already_background: RefCell<BTreeSet<i32>>,
         clean_result: CleanPassOutcome,
         clean_calls: RefCell<Vec<CleanCall>>,
+        clean_allow_cloud: RefCell<Vec<bool>>,
     }
 
     /// Runs during the throttle scan, to change settings mid-tick.
@@ -4977,15 +5112,32 @@ mod tests {
         fn repo_common_dir(&self, path: &str) -> Option<String> {
             self.common_dirs.get(path).cloned()
         }
+        fn has_active_peers(&self, repo_root: &str) -> bool {
+            self.active_sessions_by_repo
+                .get(repo_root)
+                .copied()
+                .unwrap_or(2)
+                > 0
+        }
         fn manvi_complete(
             &self,
-            _selection: &ModelSelection,
+            selection: &ModelSelection,
             _system: &str,
             _user: &str,
             _max_tokens: i64,
-        ) -> Result<String, ModelCallError> {
+        ) -> Result<AssistCompletion, ModelCallError> {
             *self.llm_calls.borrow_mut() += 1;
-            self.llm_reply.clone()
+            let model = match selection {
+                ModelSelection::Claude { model } | ModelSelection::Local { model, .. } => {
+                    model.clone()
+                }
+            };
+            self.llm_reply.clone().map(|text| AssistCompletion {
+                text,
+                model,
+                input_tokens: self.llm_tokens.0,
+                output_tokens: self.llm_tokens.1,
+            })
         }
         fn deliver_repo_directive(
             &self,
@@ -5041,6 +5193,9 @@ mod tests {
                 req.trusted_anchor_repo.map(str::to_owned),
                 req.clean_shared_caches,
             ));
+            self.clean_allow_cloud
+                .borrow_mut()
+                .push(req.allow_cloud_llm);
             self.clean_result.clone()
         }
     }
@@ -5049,11 +5204,12 @@ mod tests {
         FakeDeps {
             now_ms: 1_800_000_000_000,
             config_dir: dir.to_path_buf(),
-            // A person who switched cleaning and slowing on: the cases these
-            // tests exercise. `out_of_the_box_...` covers the defaults.
+            // A person who switched cleaning, slowing, and cloud LLM on: the cases
+            // these tests exercise. `out_of_the_box_...` covers the defaults.
             settings: RefCell::new(ManviStewardSettings {
                 slow_critical: true,
                 clean_critical: true,
+                allow_cloud_llm: true,
                 ..ManviStewardSettings::default()
             }),
             env_var: None,
@@ -5066,6 +5222,7 @@ mod tests {
             trusted: BTreeSet::from(["/trusted/a".to_string()]),
             common_dirs: HashMap::from([("/trusted/a".to_string(), "/trusted/a/.git".to_string())]),
             llm_reply: Ok("CPU load is elevated. Cap cargo builds to 2 jobs.".into()),
+            llm_tokens: (0, 0),
             llm_calls: RefCell::new(0),
             active_sessions_by_repo: HashMap::new(),
             delivered: RefCell::new(Vec::new()),
@@ -5075,6 +5232,7 @@ mod tests {
             already_background: RefCell::new(BTreeSet::new()),
             clean_result: CleanPassOutcome::default(),
             clean_calls: RefCell::new(Vec::new()),
+            clean_allow_cloud: RefCell::new(Vec::new()),
         }
     }
 
@@ -7880,10 +8038,169 @@ Trailing note {done}."#;
         deps.candidates = vec![agent_worker(4100)];
         let rec = evaluate_tick_with(&rt, "critical_wake", None, &deps);
         assert_eq!(rec.outcome, "acted");
+        assert!(
+            !rec.model_generated,
+            "default cloud mode uses deterministic directive"
+        );
+        assert_eq!(
+            *deps.llm_calls.borrow(),
+            0,
+            "default settings make zero cloud LLM calls"
+        );
         assert!(!deps.delivered.borrow().is_empty(), "agents are messaged");
         assert!(deps.clean_calls.borrow().is_empty(), "nothing is deleted");
         assert!(deps.throttle_ops.borrow().is_empty(), "nothing is slowed");
         assert!(!tmp.path().join(STEWARD_SUBDIR).join(ACTIVE_FILE).exists());
+    }
+
+    #[test]
+    fn default_cloud_mode_uses_deterministic_directives_and_static_cleanup_while_local_still_runs()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = StewardRuntime::default();
+        let mut deps = base_deps(tmp.path());
+        *deps.settings.borrow_mut() = ManviStewardSettings {
+            clean_critical: true,
+            ..ManviStewardSettings::default()
+        };
+        deps.load = make_load(
+            SensorState::Fresh,
+            Tier::Severe,
+            Some(Binding::LowDisk),
+            false,
+        );
+        deps.disk_remedy = true;
+
+        // Default (`allow_cloud_llm == false`) in cloud mode: zero LLM calls,
+        // deterministic directive delivered, and cleanup runs with `allow_cloud_llm == false`.
+        let rec = evaluate_tick_with(&rt, "scheduled", None, &deps);
+        assert_eq!(rec.outcome, "acted");
+        assert!(!rec.model_generated);
+        assert_eq!(*deps.llm_calls.borrow(), 0);
+        assert_eq!(rec.messaged_repositories, 1);
+        assert_eq!(*deps.clean_allow_cloud.borrow(), vec![false]);
+
+        // Cooldown is still respected on immediate repeat at the same tier/binding.
+        deps.now_ms += 10_000;
+        let repeat = evaluate_tick_with(&rt, "scheduled", None, &deps);
+        assert_eq!(repeat.messaged_repositories, 0);
+        assert_eq!(*deps.llm_calls.borrow(), 0);
+
+        // Local loopback mode remains enabled when `allow_cloud_llm == false` and `!severe_memory`.
+        deps.manvi = ManviProbe::Answered(Box::new(local_manvi()));
+        deps.load = make_load(
+            SensorState::Fresh,
+            Tier::Elevated,
+            Some(Binding::CpuLoad),
+            true,
+        );
+        deps.disk_remedy = false;
+        deps.now_ms += 200_000;
+        let local_rec = evaluate_tick_with(&rt, "scheduled", None, &deps);
+        assert_eq!(local_rec.outcome, "acted");
+        assert!(local_rec.model_generated);
+        assert_eq!(*deps.llm_calls.borrow(), 1);
+    }
+
+    #[test]
+    fn notify_pulse_on_wakes_once_per_sustained_critical_episode_when_slow_critical_is_off() {
+        let rt = StewardRuntime::default();
+        let severe = make_load(SensorState::Fresh, Tier::Severe, Some(Binding::Swap), false);
+        let clear = make_load(SensorState::Fresh, Tier::Clear, None, true);
+        let severe_pulse = crate::sysload::pulse_of(&severe);
+        let clear_pulse = crate::sysload::pulse_of(&clear);
+
+        // First critical pulse wakes the worker.
+        notify_pulse_on(&rt, &severe_pulse);
+        assert_eq!(
+            crate::supervisor::lock_or_recover(&rt.inner).wake_requested,
+            Some("critical_wake")
+        );
+
+        // Worker consumes the wakeup with `slow_critical == false` (`critical_throttle_active == false`).
+        // Simulate more than 15 seconds elapsing while still in the same critical episode.
+        {
+            let mut g = crate::supervisor::lock_or_recover(&rt.inner);
+            g.wake_requested = None;
+            g.critical_throttle_active = false;
+            g.last_critical_wake = Instant::now().checked_sub(Duration::from_secs(60));
+        }
+        notify_pulse_on(&rt, &severe_pulse);
+        assert_eq!(
+            crate::supervisor::lock_or_recover(&rt.inner).wake_requested,
+            None,
+            "sustained critical episode must not re-wake every 15s"
+        );
+
+        // Recovery clears the episode; a subsequent critical episode wakes once again.
+        notify_pulse_on(&rt, &clear_pulse);
+        notify_pulse_on(&rt, &severe_pulse);
+        assert_eq!(
+            crate::supervisor::lock_or_recover(&rt.inner).wake_requested,
+            Some("critical_wake")
+        );
+    }
+
+    #[test]
+    fn opt_in_cloud_requires_active_peers_and_records_session_usage_in_spend_summary() {
+        let cfg_dir = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        crate::test_support::git_in(repo.path(), &["init", "-q"]);
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let common_dir = canonical_common_dir(&repo_str).unwrap();
+
+        let rt = StewardRuntime::default();
+        let mut deps = base_deps(cfg_dir.path());
+        *deps.settings.borrow_mut() = ManviStewardSettings {
+            allow_cloud_llm: true,
+            ..ManviStewardSettings::default()
+        };
+        deps.repos = vec![repo_str.clone()];
+        deps.trusted = BTreeSet::from([repo_str.clone()]);
+        deps.common_dirs = HashMap::from([(repo_str.clone(), common_dir)]);
+        deps.load = make_load(
+            SensorState::Fresh,
+            Tier::Elevated,
+            Some(Binding::CpuLoad),
+            true,
+        );
+        deps.llm_tokens = (1_200, 180);
+
+        // No active peers -> zero cloud calls even with `allow_cloud_llm: true`.
+        deps.active_sessions_by_repo.insert(repo_str.clone(), 0);
+        let idle_rec = evaluate_tick_with(&rt, "scheduled", None, &deps);
+        assert_eq!(idle_rec.outcome, "acted");
+        assert!(!idle_rec.model_generated);
+        assert_eq!(*deps.llm_calls.borrow(), 0);
+
+        // Active peer present -> cloud call executes and records `session.usage` in the ledger.
+        deps.active_sessions_by_repo.insert(repo_str.clone(), 1);
+        deps.now_ms += 10_000;
+        let active_rec = evaluate_tick_with(&rt, "scheduled", None, &deps);
+        assert_eq!(active_rec.outcome, "acted");
+        assert!(active_rec.model_generated);
+        assert_eq!(*deps.llm_calls.borrow(), 1);
+
+        let summary = crate::insights::spend::spend_summary_in_dir(
+            &repo_str,
+            Some(cfg_dir.path()),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(summary.total_input_tokens, 1_200);
+        assert_eq!(summary.total_output_tokens, 180);
+        assert!(summary.today_cost_nano_usd > 0);
+        assert!(summary
+            .sessions
+            .iter()
+            .any(|row| row.session_id == "manvi-steward" && row.agent_kind == "manvi"));
     }
 
     #[test]

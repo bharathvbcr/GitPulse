@@ -16,6 +16,7 @@ export const DEFAULT_MANVI_STEWARD_SETTINGS: ManviStewardSettings = {
   slow_critical: false,
   clean_critical: false,
   clean_retention_days: 3,
+  allow_cloud_llm: false,
   repositories: {},
 };
 
@@ -39,6 +40,7 @@ export function resolveEffectiveStewardPolicy(
     slow_critical: ov?.slow_critical ?? settings.slow_critical,
     clean_critical: ov?.clean_critical ?? settings.clean_critical,
     clean_retention_days: settings.clean_retention_days,
+    allow_cloud_llm: settings.allow_cloud_llm,
     overridden,
   };
 }
