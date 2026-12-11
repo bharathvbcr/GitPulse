@@ -108,9 +108,11 @@ export function createOnboardingCoordinator(deps?: Partial<OnboardingCoordinator
     async resetAllOnboarding() {
       // Reset the tour first so its completion subscriber cannot immediately
       // re-dismiss `coach-palette` when coach marks are cleared next.
-      tour.reset();
-      resetCoachMarks();
+      if (!tour.reset()) {
+        throw new Error("Couldn't reset the guided walkthrough progress.");
+      }
       await resetToolState();
+      resetCoachMarks();
     },
     destroy() {
       unsubscribeTour();

@@ -9,6 +9,7 @@
   import { onMount, type ComponentProps } from "svelte";
   import type ProductTour from "./ProductTour.svelte";
   import { productTour } from "../../tools/productTour";
+  import { onboardingCoordinator } from "../../tools/onboardingCoordinator";
   import LazyView from "../LazyView.svelte";
   import { loadProductTour } from "../lazyLoaders";
 
@@ -37,6 +38,6 @@
   });
 </script>
 
-{#if $tour.open}
+{#if $tour.open && !$onboardingCoordinator.setupWizardOpen}
   <LazyView load={loadProductTour} name="the product tour" {props} />
 {/if}

@@ -245,9 +245,14 @@
 
   /** Tells the reader the click did something; cleared when Settings closes. */
   let tipsStatus = $state("");
-  function resetTips() {
-    void onboardingCoordinator.resetAllOnboarding().catch(() => {});
-    tipsStatus = "Tips restored";
+  async function resetTips() {
+    tipsStatus = "";
+    try {
+      await onboardingCoordinator.resetAllOnboarding();
+      tipsStatus = "Tips restored";
+    } catch {
+      tipsStatus = "Couldn't reset onboarding";
+    }
   }
   $effect(() => {
     if (!isOpen) tipsStatus = "";

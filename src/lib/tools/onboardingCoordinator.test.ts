@@ -157,4 +157,41 @@ describe("onboardingCoordinator", () => {
 
     ctx.coordinator.destroy();
   });
+
+  it("stops and rejects resetAllOnboarding when tour.reset() returns false", async () => {
+    const ctx = createTestCoordinator();
+    const brokenTour = {
+      subscribe: ctx.tour.subscribe,
+      reset: () => false,
+    };
+    const coordinator = createOnboardingCoordinator({
+      tour: brokenTour,
+      wizard: ctx.wizard,
+      firstRunCard: ctx.firstRunCard,
+      interfacePrefs: ctx.interfacePrefs,
+      dismissCoachMark: ctx.dismissCoachMark,
+      resetCoachMarks: ctx.resetCoachMarks,
+      dismissToolFirstRun: ctx.dismissToolFirstRun,
+      resetToolOnboarding: ctx.resetToolOnboarding,
+    });
+
+    await expect(coordinator.resetAllOnboarding()).rejects.toThrow(
+      "Couldn't reset the guided walkthrough progress.",
+    );
+    expect(ctx.resetToolOnboarding).not.toHaveBeenCalled();
+    expect(ctx.resetCoachMarks).not.toHaveBeenCalled();
+
+    coordinator.destroy();
+    ctx.coordinator.destroy();
+  });
+
+  it("propagates tool-config reset failures without clearing coach marks", async () => {
+    const ctx = createTestCoordinator();
+    ctx.resetToolOnboarding.mockRejectedValueOnce(new Error("tools.json locked"));
+
+    await expect(ctx.coordinator.resetAllOnboarding()).rejects.toThrow("tools.json locked");
+    expect(ctx.resetCoachMarks).not.toHaveBeenCalled();
+
+    ctx.coordinator.destroy();
+  });
 });
