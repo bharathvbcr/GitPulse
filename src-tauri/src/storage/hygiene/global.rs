@@ -1673,13 +1673,18 @@ impl Cleaner {
             }
             if !over_budget(result) {
                 if let Some(snapshots_dir) = crate::engine::cow_clone::target_snapshots_dir(repo) {
+                    let current_dir = snapshots_dir.join("current");
                     if snapshots_dir
                         .symlink_metadata()
                         .map(|m| m.file_type().is_dir())
                         .unwrap_or(false)
+                        && current_dir
+                            .symlink_metadata()
+                            .map(|m| m.file_type().is_dir())
+                            .unwrap_or(false)
                     {
                         let bytes = if measure {
-                            super::tree::snapshot(&snapshots_dir, false, &self.cancel)
+                            super::tree::snapshot(&current_dir, false, &self.cancel)
                                 .map(|s| s.bytes)
                                 .unwrap_or(0)
                         } else {
@@ -2237,7 +2242,28 @@ impl Cleaner {
                     self.still_authorized(config, &run.id)?;
                     gate(&candidate.repo_path, None, &candidate.path)?;
                     self.still_authorized(config, &run.id)?;
-                    let freed = crate::engine::cow_clone::reclaim_target_snapshots(&expected)?;
+                    let freed = crate::engine::cow_clone::reclaim_target_snapshots_with_check(
+                        &expected,
+                        |dir| {
+                            let target = dir.join("current");
+                            let check_dir = if target
+                                .symlink_metadata()
+                                .map(|m| m.file_type().is_dir())
+                                .unwrap_or(false)
+                            {
+                                target
+                            } else {
+                                dir.to_path_buf()
+                            };
+                            let fresh = super::tree::snapshot(&check_dir, false, &self.cancel)?;
+                            super::tree::require_age(
+                                &fresh,
+                                scopes.worktree_idle_days,
+                                std::time::SystemTime::now(),
+                            )?;
+                            self.activity(dir)
+                        },
+                    )?;
                     row.status = "completed".into();
                     row.message = format!("Removed Cargo target snapshot ({freed} bytes).");
                     row.bytes_after = Some(0);

@@ -2191,18 +2191,23 @@ pub fn clone_ignored_caches(
         if !anchor_dir.is_dir() || worktree_dir.symlink_metadata().is_ok() {
             continue;
         }
+        let mut _budget_guard = None;
         if *is_cargo_target && selection.max_target_clones > 0 {
             let siblings = siblings.get_or_insert_with(|| other_worktrees(anchor, worktree));
-            let holding = siblings
-                .iter()
-                .filter(|sibling| sibling.join(dir_name).is_dir())
-                .count();
-            if holding >= selection.max_target_clones as usize {
-                report.clone_budget = Some(format!(
-                    "'{dir_name}' was not cloned: {holding} other worktree(s) already hold one and the build-cache clone budget is {}. A build here starts cold. Change it in Settings → Repo hygiene → Build-cache clones.",
-                    selection.max_target_clones
-                ));
-                continue;
+            match TargetBudgetGuard::try_acquire(
+                anchor,
+                dir_name,
+                siblings,
+                selection.max_target_clones as usize,
+            ) {
+                Ok(guard) => _budget_guard = Some(guard),
+                Err(holding) => {
+                    report.clone_budget = Some(format!(
+                        "'{dir_name}' was not cloned: {holding} other worktree(s) already hold one and the build-cache clone budget is {}. A build here starts cold. Change it in Settings → Repo hygiene → Build-cache clones.",
+                        selection.max_target_clones
+                    ));
+                    continue;
+                }
             }
         }
         match ignored_in(worktree, dir_name) {
@@ -2540,6 +2545,59 @@ fn clone_cargo_target_with_locks(
     )
 }
 
+/// Tracks in-flight Cargo `target/` clones per `(anchor, dir_name)` so
+/// concurrent worktree provisions using shared reader locks cannot exceed
+/// `selection.max_target_clones`.
+struct TargetBudgetGuard {
+    key: (PathBuf, String),
+}
+
+impl TargetBudgetGuard {
+    fn map() -> &'static Mutex<std::collections::HashMap<(PathBuf, String), usize>> {
+        static INFLIGHT: std::sync::LazyLock<
+            Mutex<std::collections::HashMap<(PathBuf, String), usize>>,
+        > = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+        &INFLIGHT
+    }
+
+    fn try_acquire(
+        anchor: &Path,
+        dir_name: &str,
+        siblings: &[PathBuf],
+        limit: usize,
+    ) -> Result<Self, usize> {
+        let key = (
+            fs::canonicalize(anchor).unwrap_or_else(|_| anchor.to_path_buf()),
+            dir_name.to_string(),
+        );
+        let mut guard = Self::map().lock().unwrap_or_else(|e| e.into_inner());
+        let holding = siblings
+            .iter()
+            .filter(|sibling| sibling.join(dir_name).is_dir())
+            .count();
+        let inflight = guard.get(&key).copied().unwrap_or(0);
+        let total = holding.saturating_add(inflight);
+        if total >= limit {
+            return Err(total);
+        }
+        *guard.entry(key.clone()).or_insert(0) += 1;
+        Ok(Self { key })
+    }
+}
+
+impl Drop for TargetBudgetGuard {
+    fn drop(&mut self) {
+        let mut guard = Self::map().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = guard.get_mut(&self.key) {
+            if *count <= 1 {
+                guard.remove(&self.key);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
 /// Relative path under `<git-common-dir>` where clean CoW Cargo `target/`
 /// snapshots live, outside every working tree.
 pub(crate) const TARGET_SNAPSHOTS_REL: &str = "gitpulse/target-snapshots";
@@ -2552,14 +2610,73 @@ pub(crate) fn target_snapshots_dir(repo: &Path) -> Option<PathBuf> {
         .map(|common| common.join(TARGET_SNAPSHOTS_REL))
 }
 
+fn is_real_dir(path: &Path) -> bool {
+    path.symlink_metadata()
+        .map(|m| m.file_type().is_dir())
+        .unwrap_or(false)
+}
+
+fn is_symlink_or_non_dir(path: &Path) -> Result<bool, std::io::Error> {
+    match path.symlink_metadata() {
+        Ok(m) => Ok(!m.file_type().is_dir()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// Reclaims all clean Cargo target snapshots under `snapshots_dir` if no
 /// reader or refresher currently holds `.snapshot.lock`. Returns the logical
 /// bytes removed.
+#[allow(dead_code)]
 pub(crate) fn reclaim_target_snapshots(snapshots_dir: &Path) -> Result<u64, CommandError> {
-    if !snapshots_dir.is_dir() {
-        return Ok(0);
+    reclaim_target_snapshots_with_check(snapshots_dir, |_| Ok(()))
+}
+
+/// Reclaims all clean Cargo target snapshots under `snapshots_dir` after
+/// acquiring the exclusive `.snapshot.lock` and running `check_under_lock`
+/// (e.g. a retention-age recheck). Keeps `.snapshot.lock` at its stable path
+/// so concurrent readers/refreshers never lose mutual exclusion.
+pub(crate) fn reclaim_target_snapshots_with_check<F>(
+    snapshots_dir: &Path,
+    check_under_lock: F,
+) -> Result<u64, CommandError>
+where
+    F: FnOnce(&Path) -> Result<(), CommandError>,
+{
+    match snapshots_dir.symlink_metadata() {
+        Ok(meta) => {
+            if !meta.file_type().is_dir() {
+                return Err(format!(
+                    "Refusing to reclaim non-directory or symlinked snapshot path '{}'",
+                    snapshots_dir.display()
+                )
+                .into());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => {
+            return Err(format!("Cannot inspect '{}': {e}", snapshots_dir.display()).into());
+        }
+    }
+    if let Some(parent) = snapshots_dir.parent() {
+        if !is_real_dir(parent) {
+            return Err(format!(
+                "Refusing to reclaim snapshot directory under symlinked parent '{}'",
+                parent.display()
+            )
+            .into());
+        }
     }
     let lock_path = snapshots_dir.join(".snapshot.lock");
+    if let Ok(meta) = lock_path.symlink_metadata() {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "Refusing to open symlinked snapshot lock '{}'",
+                lock_path.display()
+            )
+            .into());
+        }
+    }
     let _guard = match fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -2578,28 +2695,31 @@ pub(crate) fn reclaim_target_snapshots(snapshots_dir: &Path) -> Result<u64, Comm
         },
         Err(e) => return Err(format!("Cannot open '{}': {e}", lock_path.display()).into()),
     };
+    check_under_lock(snapshots_dir)?;
     let bytes = estimate_allocated(snapshots_dir, CowCaps::DEFAULT, Some(4096))
         .map_or(0, |(_, _, logical)| logical);
-    if let Ok(read) = fs::read_dir(snapshots_dir) {
-        for entry in read.flatten() {
-            let path = entry.path();
-            if path == lock_path {
-                continue;
-            }
-            if path
-                .symlink_metadata()
-                .map(|m| m.file_type().is_dir())
-                .unwrap_or(false)
-            {
-                let _ = fs::remove_dir_all(&path);
-            } else {
-                let _ = fs::remove_file(&path);
+    let read = fs::read_dir(snapshots_dir)
+        .map_err(|e| format!("Cannot read '{}': {e}", snapshots_dir.display()))?;
+    for entry in read {
+        let entry = entry.map_err(|e| format!("Cannot list '{}': {e}", snapshots_dir.display()))?;
+        let path = entry.path();
+        if path == lock_path {
+            continue;
+        }
+        let ft = entry
+            .file_type()
+            .map_err(|e| format!("Cannot inspect '{}': {e}", path.display()))?;
+        let remove_res = if ft.is_dir() {
+            fs::remove_dir_all(&path)
+        } else {
+            fs::remove_file(&path)
+        };
+        if let Err(e) = remove_res {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return Err(format!("Cannot remove '{}': {e}", path.display()).into());
             }
         }
     }
-    drop(_guard);
-    let _ = fs::remove_file(&lock_path);
-    let _ = fs::remove_dir(snapshots_dir);
     Ok(bytes)
 }
 
@@ -2611,10 +2731,27 @@ struct TargetSnapshotMeta {
     created_at_secs: u64,
 }
 
+/// Injective, filesystem-safe encoding of a relative Cargo target path so
+/// distinct nested targets (e.g. `a/b/target` vs `a--b/target`) never collide.
 fn snapshot_key(dir_name: &str) -> String {
-    dir_name
-        .trim_matches(['/', '\\'])
-        .replace(['/', '\\'], "--")
+    let normalized = dir_name.trim_matches(['/', '\\']).replace('\\', "/");
+    let mut out = String::with_capacity(normalized.len());
+    for byte in normalized.bytes() {
+        match byte {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'.' => out.push(byte as char),
+            b'_' => out.push_str("__"),
+            b'/' => out.push_str("_s"),
+            other => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "_x{other:02x}");
+            }
+        }
+    }
+    if out.is_empty() {
+        "target".to_string()
+    } else {
+        out
+    }
 }
 
 fn mtime_tag(path: &Path) -> u128 {
@@ -2625,8 +2762,38 @@ fn mtime_tag(path: &Path) -> u128 {
         .map_or(0, |d| d.as_nanos())
 }
 
-/// Lightweight signature of a Cargo `target/` directory's profile mtimes so we
-/// avoid redundant snapshot refreshes when no new build has occurred.
+/// Samples direct entries of `dir` (bounded to 256 entries) and returns
+/// `(count, max_mtime_nanos, total_len)` so in-place file overwrites change
+/// the signature even when the parent directory mtime does not.
+fn sample_dir_freshness(dir: &Path) -> (usize, u128, u64) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return (0, 0, 0);
+    };
+    let mut count = 0usize;
+    let mut max_mtime = 0u128;
+    let mut total_len = 0u64;
+    for entry in entries.take(256).flatten() {
+        count += 1;
+        if let Ok(meta) = entry.metadata() {
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos());
+            if mtime > max_mtime {
+                max_mtime = mtime;
+            }
+            if meta.is_file() {
+                total_len = total_len.saturating_add(meta.len());
+            }
+        }
+    }
+    (count, max_mtime, total_len)
+}
+
+/// Lightweight signature of a Cargo `target/` directory's profile mtimes and
+/// sampled build/fingerprint entries so we avoid redundant snapshot refreshes
+/// while still detecting in-place rebuilds.
 fn target_freshness_signature(target_dir: &Path) -> Option<String> {
     let entries = fs::read_dir(target_dir).ok()?;
     let mut parts = Vec::new();
@@ -2644,8 +2811,12 @@ fn target_freshness_signature(target_dir: &Path) -> Option<String> {
         for lock_name in CARGO_LOCK_FILES {
             lock_tags.push(mtime_tag(&path.join(lock_name)));
         }
+        let profile_sample = sample_dir_freshness(&path);
+        let deps_sample = sample_dir_freshness(&path.join("deps"));
+        let build_sample = sample_dir_freshness(&path.join("build"));
+        let fp_sample = sample_dir_freshness(&path.join(".fingerprint"));
         parts.push(format!(
-            "{name}:{}:{}:{}:{:?}",
+            "{name}:{}:{}:{}:{:?}:{profile_sample:?}:{deps_sample:?}:{build_sample:?}:{fp_sample:?}",
             mtime_tag(&path),
             mtime_tag(&path.join("deps")),
             mtime_tag(&path.join("build")),
@@ -2657,13 +2828,24 @@ fn target_freshness_signature(target_dir: &Path) -> Option<String> {
 }
 
 fn open_snapshot_lock(snapshots_dir: &Path) -> Result<fs::File, std::io::Error> {
+    if is_symlink_or_non_dir(snapshots_dir)? {
+        return Err(std::io::Error::other(
+            "snapshot directory must not be a symlink",
+        ));
+    }
     fs::create_dir_all(snapshots_dir)?;
+    let lock_path = snapshots_dir.join(".snapshot.lock");
+    if let Ok(meta) = lock_path.symlink_metadata() {
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::other("snapshot lock must not be a symlink"));
+        }
+    }
     fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
-        .open(snapshots_dir.join(".snapshot.lock"))
+        .open(lock_path)
 }
 
 /// Best-effort refresh of a single CoW-reflinked clean snapshot under
@@ -2681,6 +2863,11 @@ fn maybe_refresh_target_snapshot(
     let Some(common_parent) = snapshots_dir.parent() else {
         return;
     };
+    if is_symlink_or_non_dir(common_parent).unwrap_or(true)
+        || is_symlink_or_non_dir(&snapshots_dir).unwrap_or(true)
+    {
+        return;
+    }
     if !same_volume(anchor_dir, common_parent) {
         return;
     }
@@ -2695,9 +2882,14 @@ fn maybe_refresh_target_snapshot(
     let key = snapshot_key(dir_name);
     let current_root = snapshots_dir.join("current");
     let current_slot = current_root.join(&key);
+    if is_symlink_or_non_dir(&current_root).unwrap_or(true)
+        || is_symlink_or_non_dir(&current_slot).unwrap_or(true)
+    {
+        return;
+    }
     let meta_path = current_slot.join("meta.json");
     let data_path = current_slot.join("target");
-    if data_path.is_dir() {
+    if is_real_dir(&data_path) {
         if let Ok(raw) = fs::read_to_string(&meta_path) {
             if let Ok(existing) = serde_json::from_str::<TargetSnapshotMeta>(&raw) {
                 if existing.signature == signature {
@@ -2717,7 +2909,7 @@ fn maybe_refresh_target_snapshot(
     mark_macos_backup_excluded(&snapshots_dir);
 
     // Re-check freshness under the exclusive snapshot lock.
-    if data_path.is_dir() {
+    if is_real_dir(&data_path) {
         if let Ok(raw) = fs::read_to_string(&meta_path) {
             if let Ok(existing) = serde_json::from_str::<TargetSnapshotMeta>(&raw) {
                 if existing.signature == signature {
@@ -2818,17 +3010,23 @@ fn try_clone_target_from_snapshot(
     caps: CowCaps,
 ) -> Option<ReflinkResult> {
     let snapshots_dir = target_snapshots_dir(anchor_root)?;
+    let current_root = snapshots_dir.join("current");
     let key = snapshot_key(dir_name);
-    let slot = snapshots_dir.join("current").join(&key);
+    let slot = current_root.join(&key);
     let snapshot_target = slot.join("target");
-    if !snapshot_target
-        .symlink_metadata()
-        .map(|m| m.file_type().is_dir())
-        .unwrap_or(false)
+    if !is_real_dir(&snapshots_dir)
+        || !is_real_dir(&current_root)
+        || !is_real_dir(&slot)
+        || !is_real_dir(&snapshot_target)
     {
         return None;
     }
-    if !same_volume(&snapshot_target, worktree_root) {
+    let canon_snapshots = fs::canonicalize(&snapshots_dir).ok()?;
+    let canon_target = fs::canonicalize(&snapshot_target).ok()?;
+    if !canon_target.starts_with(&canon_snapshots) {
+        return None;
+    }
+    if !same_volume(&canon_target, worktree_root) {
         return None;
     }
     let lock_file = open_snapshot_lock(&snapshots_dir).ok()?;
@@ -2843,7 +3041,7 @@ fn try_clone_target_from_snapshot(
         None => (anchor_root.to_path_buf(), anchor_root.join(dir_name)),
     };
     clone_cargo_target_with_locks(
-        &snapshot_target,
+        &canon_target,
         &rewrite_from_root,
         &rewrite_from_target,
         worktree_root,
@@ -3792,10 +3990,12 @@ mod tests {
                 );
             }
 
-            // Reclaim cleans up the snapshot directory completely.
+            // Reclaim cleans up the snapshot payload while preserving the
+            // stable `.snapshot.lock` coordination file.
             let freed = reclaim_target_snapshots(&snapshots_dir).expect("reclaimed");
             assert!(freed > 0);
-            assert!(!snapshots_dir.exists());
+            assert!(!snapshots_dir.join("current").exists());
+            assert_ne!(snapshot_key("a/b/target"), snapshot_key("a--b/target"));
         });
     }
 

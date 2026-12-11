@@ -4751,7 +4751,7 @@ pub fn add_worktree_configured(
             low_disk: None,
             disk_unknown: false,
             clone_budget: None,
-            target_cache_source: None,
+            target_cache_source: sparse.target_cache_source,
             hook_error: None,
             hook_notice: None,
             devmap: sparse.devmap,
@@ -9094,6 +9094,8 @@ pub struct SparseWorktreeCreated {
     pub materialized_cone_dirs: Vec<String>,
     pub caches_cloned: Vec<String>,
     pub cache_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_cache_source: Option<crate::engine::cow_clone::TargetCacheSource>,
     pub zero_copy_devmap: bool,
     pub overlay_path: Option<String>,
     /// What seeding the DevMap store did (see [`DevmapOutcome`]); `zero_copy_devmap`
@@ -9300,13 +9302,19 @@ fn clone_scoped_caches_for_cone(
     anchor: &Path,
     worktree: &Path,
     cone_dirs: &[String],
-) -> (Vec<String>, Option<String>) {
+) -> (
+    Vec<String>,
+    Option<String>,
+    Option<crate::engine::cow_clone::TargetCacheSource>,
+) {
     let selection = crate::engine::cow_clone::CacheSelection::for_new_worktree();
     let mut cloned_names = Vec::new();
     let mut errors = Vec::new();
+    let mut target_source = None;
 
     match clone_ignored_caches(anchor, worktree, &selection) {
         Ok(report) => {
+            target_source = report.target_source;
             for item in &report.copied {
                 if let Some(name) = Path::new(&item.destination)
                     .strip_prefix(worktree)
@@ -9354,7 +9362,7 @@ fn clone_scoped_caches_for_cone(
     cloned_names.sort();
     cloned_names.dedup();
     let err_out = (!errors.is_empty()).then(|| errors.join("; "));
-    (cloned_names, err_out)
+    (cloned_names, err_out, target_source)
 }
 
 /// Creates a zero-copy, DevMap-graph-scoped sparse Git worktree that materializes
@@ -9545,7 +9553,7 @@ fn add_sparse_worktree_zero_copy_optional_branch(
             crate::sysload::Reading::Value(left) if left < crate::sysload::LOW_DISK_FLOOR
         );
 
-    let ((caches_cloned, cache_error), devmap_outcome, overlay_path) =
+    let ((caches_cloned, cache_error, target_cache_source), devmap_outcome, overlay_path) =
         std::thread::scope(|scope| {
             // A new thread starts in the process default class; both tasks are
             // part of the creation that asked for them.
@@ -9553,7 +9561,7 @@ fn add_sparse_worktree_zero_copy_optional_branch(
                 if selective_cache {
                     clone_scoped_caches_for_cone(&anchor, target, &cone_dirs)
                 } else {
-                    (Vec::new(), None)
+                    (Vec::new(), None, None)
                 }
             }));
             let devmap_task = scope.spawn(crate::engine::process::carry_admission(|| {
@@ -9567,9 +9575,13 @@ fn add_sparse_worktree_zero_copy_optional_branch(
                     None
                 }
             }));
-            let c = cache_task
-                .join()
-                .unwrap_or_else(|_| (Vec::new(), Some("selective cache worker panicked".into())));
+            let c = cache_task.join().unwrap_or_else(|_| {
+                (
+                    Vec::new(),
+                    Some("selective cache worker panicked".into()),
+                    None,
+                )
+            });
             let (outcome, overlay) = match devmap_task.join() {
                 Ok(Some(res)) => {
                     let overlay = res.as_ref().ok().and_then(|p| p.overlay_path.clone());
@@ -9604,6 +9616,7 @@ fn add_sparse_worktree_zero_copy_optional_branch(
         materialized_cone_dirs: cone_dirs,
         caches_cloned,
         cache_error,
+        target_cache_source,
         zero_copy_devmap: provisioned_zero_copy,
         overlay_path,
         devmap: devmap_outcome,

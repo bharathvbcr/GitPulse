@@ -3448,6 +3448,7 @@ fn build_tools() -> Vec<Value> {
                     "sparse_cone": { "type": ["array", "null"], "items": { "type": "string" } },
                     "command_output": { "type": ["string", "null"] },
                     "cache_error": { "type": ["string", "null"], "description": "Why the build caches were not (all) shared: a copy that failed, or one skipped for want of disk. Null when none was asked for or all were copied" },
+                    "target_cache_source": { "type": ["string", "null"], "enum": ["anchor", "snapshot", "sibling", "skipped_active_build", null], "description": "Where Cargo target/ came from: anchor, clean snapshot, idle sibling, or skipped_active_build; null when no Cargo target/ was considered" },
                     "devmap_outcome": { "type": "object", "description": "What seeding the DevMap store did: `status` is `provisioned` (with `zero_copy`), `skipped` (with `reason`) or `failed` (with `error`)" },
                     "hook_error": { "type": ["string", "null"] },
                     "command_exit_code": { "type": ["integer", "null"], "description": "Exit status of `execute_command`; null when none was given or it did not run to an exit" },
@@ -6041,68 +6042,77 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     .map_err(CommandError::plain)
             };
             let selection = crate::engine::cow_clone::CacheSelection::default();
-            let (worktree_path, devmap, sparse_cone, cache_error, low_disk, hook_error) =
-                if let Some(ref sparse) = a.sparse_paths.filter(|p| !p.is_empty()) {
-                    let created = match layout {
-                        crate::engine::worktree::WorktreeLayout::Lane => {
-                            crate::engine::worktree::add_sparse_worktree_zero_copy_for_lane(
-                                &a.repo_path,
-                                target_str,
-                                &a.branch,
-                                a.base.as_deref(),
-                                sparse,
-                                share_cache,
-                                &mut gate,
-                            )
-                        }
-                        crate::engine::worktree::WorktreeLayout::Sibling => {
-                            crate::engine::worktree::add_sparse_worktree_zero_copy(
-                                &a.repo_path,
-                                target_str,
-                                &a.branch,
-                                a.base.as_deref(),
-                                sparse,
-                                share_cache,
-                                &mut gate,
-                            )
-                        }
+            let (
+                worktree_path,
+                devmap,
+                sparse_cone,
+                cache_error,
+                target_cache_source,
+                low_disk,
+                hook_error,
+            ) = if let Some(ref sparse) = a.sparse_paths.filter(|p| !p.is_empty()) {
+                let created = match layout {
+                    crate::engine::worktree::WorktreeLayout::Lane => {
+                        crate::engine::worktree::add_sparse_worktree_zero_copy_for_lane(
+                            &a.repo_path,
+                            target_str,
+                            &a.branch,
+                            a.base.as_deref(),
+                            sparse,
+                            share_cache,
+                            &mut gate,
+                        )
                     }
-                    .map_err(CommandError::into_message)?;
-                    (
-                        created.path,
-                        created.devmap,
-                        Some(created.materialized_cone_dirs),
-                        created.cache_error,
-                        None,
-                        None,
-                    )
-                } else {
-                    // Zero-copy takes no hooks; the default path runs the
-                    // repository's approved `post_create` ones.
-                    let created = crate::engine::worktree::add_worktree_with_devmap(
-                        &a.repo_path,
-                        target_str,
-                        Some(&a.branch),
-                        a.base.as_deref(),
-                        false,
-                        share_cache.then_some(&selection),
-                        !zero_copy,
-                        if zero_copy {
-                            crate::engine::worktree::DevmapMode::ZeroCopy
-                        } else {
-                            crate::engine::worktree::DevmapMode::Copy
-                        },
-                    )
-                    .map_err(CommandError::into_message)?;
-                    (
-                        created.path,
-                        created.devmap,
-                        None,
-                        created.cache_error,
-                        created.low_disk.map(|l| l.message()),
-                        created.hook_error,
-                    )
-                };
+                    crate::engine::worktree::WorktreeLayout::Sibling => {
+                        crate::engine::worktree::add_sparse_worktree_zero_copy(
+                            &a.repo_path,
+                            target_str,
+                            &a.branch,
+                            a.base.as_deref(),
+                            sparse,
+                            share_cache,
+                            &mut gate,
+                        )
+                    }
+                }
+                .map_err(CommandError::into_message)?;
+                (
+                    created.path,
+                    created.devmap,
+                    Some(created.materialized_cone_dirs),
+                    created.cache_error,
+                    created.target_cache_source,
+                    None,
+                    None,
+                )
+            } else {
+                // Zero-copy takes no hooks; the default path runs the
+                // repository's approved `post_create` ones.
+                let created = crate::engine::worktree::add_worktree_with_devmap(
+                    &a.repo_path,
+                    target_str,
+                    Some(&a.branch),
+                    a.base.as_deref(),
+                    false,
+                    share_cache.then_some(&selection),
+                    !zero_copy,
+                    if zero_copy {
+                        crate::engine::worktree::DevmapMode::ZeroCopy
+                    } else {
+                        crate::engine::worktree::DevmapMode::Copy
+                    },
+                )
+                .map_err(CommandError::into_message)?;
+                (
+                    created.path,
+                    created.devmap,
+                    None,
+                    created.cache_error,
+                    created.target_cache_source,
+                    created.low_disk.map(|l| l.message()),
+                    created.hook_error,
+                )
+            };
 
             // From here the worktree exists: nothing below returns an error
             // that would hide it. A command that failed is reported in the
@@ -6177,6 +6187,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 // caches were requested, none failed and none were skipped for disk.
                 "cache_shared": share_cache && cache_error.is_none() && low_disk.is_none(),
                 "cache_error": cache_error.or(low_disk),
+                "target_cache_source": target_cache_source,
                 "devmap_seeded": devmap_seeded,
                 "devmap_outcome": devmap,
                 "zero_copy_devmap": zero_copy_devmap,
