@@ -1446,3 +1446,183 @@ fn restore_turn_checkpoint_works_for_linked_worktree_without_detaching_head() {
         "refs/heads/other"
     );
 }
+
+#[test]
+fn undo_clean_worktree_checkpoint_restore_resets_index_and_working_tree_to_head() {
+    let dir = init();
+    let root = dir.path();
+
+    let rig = rig(5_000_000);
+    let captured = take(&dir, &rig.cfg);
+    assert_eq!(captured.outcome, CaptureOutcome::Captured, "{captured:?}");
+    let checkpoint_ref = captured.ref_name.unwrap();
+
+    // Advance HEAD cleanly so the worktree is clean when restore runs.
+    std::fs::write(root.join("tracked.txt"), "advanced-head\n").unwrap();
+    git_ok(root, &["add", "tracked.txt"]);
+    git_ok(root, &["commit", "-q", "-m", "advance tracked"]);
+    let head_oid = git_ok(root, &["rev-parse", "HEAD"]);
+    assert!(git_ok(root, &["status", "--porcelain"]).is_empty());
+
+    let restored = restore_turn_checkpoint(root, root, &checkpoint_ref, false).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join("tracked.txt")).unwrap(),
+        "base\n"
+    );
+    assert_eq!(git_ok(root, &["rev-parse", "HEAD"]), head_oid);
+
+    // Undo the clean-worktree restore with confirm_dirty = true even though HEAD did not move
+    // and no pre-restore stash was recorded.
+    let repo_str = path_of(&dir);
+    let mut plan =
+        crate::engine::git_writer::GitWriter::prepare_op_undo(&repo_str, restored.op_snapshot_seq)
+            .expect("prepare_op_undo");
+    plan.confirm_dirty = true;
+    let outcome = crate::engine::git_writer::GitWriter::undo_op_snapshot_with_gate(
+        &repo_str,
+        &plan,
+        &mut |_| Ok(()),
+    )
+    .expect("undo clean-worktree checkpoint restore");
+
+    assert!(outcome.worktree_reset, "expected worktree_reset == true");
+    assert_eq!(outcome.head_after.as_deref(), Some(head_oid.as_str()));
+    assert_eq!(
+        std::fs::read_to_string(root.join("tracked.txt")).unwrap(),
+        "advanced-head\n"
+    );
+    assert!(
+        git_ok(root, &["status", "--porcelain"]).is_empty(),
+        "working tree and index must be clean after undo"
+    );
+}
+
+#[test]
+fn forced_restore_over_colliding_untracked_file_backs_up_and_undo_restores_it() {
+    let dir = init();
+    let root = dir.path();
+
+    // Capture a checkpoint that includes an admitted untracked file `collide.txt`.
+    std::fs::write(root.join("collide.txt"), "checkpoint-version\n").unwrap();
+    let rig = rig(6_000_000);
+    let captured = take(&dir, &rig.cfg);
+    assert_eq!(captured.outcome, CaptureOutcome::Captured, "{captured:?}");
+    let checkpoint_ref = captured.ref_name.unwrap();
+
+    // Replace `collide.txt` locally with new untracked content (never committed to HEAD).
+    std::fs::write(root.join("collide.txt"), "local-untracked-important\n").unwrap();
+    assert!(
+        git_ok(root, &["stash", "list"]).is_empty(),
+        "refs/stash must start empty"
+    );
+
+    // Forced restore overwrites `collide.txt` with checkpoint content, backing up the
+    // colliding untracked file in the pre-restore op snapshot without touching refs/stash.
+    let restored = restore_turn_checkpoint(root, root, &checkpoint_ref, true).unwrap();
+    assert!(restored.forced);
+    assert_eq!(
+        std::fs::read_to_string(root.join("collide.txt")).unwrap(),
+        "checkpoint-version\n"
+    );
+    assert!(
+        git_ok(root, &["stash", "list"]).is_empty(),
+        "pre-restore op snapshot must not touch refs/stash"
+    );
+
+    let repo_str = path_of(&dir);
+    let snapshots = crate::engine::git_writer::GitWriter::list_op_snapshots(&repo_str, 10).unwrap();
+    let pre_restore_snap = snapshots
+        .entries
+        .iter()
+        .find(|s| s.seq == restored.op_snapshot_seq)
+        .expect("pre-restore snapshot must exist");
+    assert!(
+        pre_restore_snap.stash_oid.is_some(),
+        "pre-restore snapshot must capture colliding untracked file in a stash commit"
+    );
+
+    // Undoing the snapshot restores the original colliding untracked file.
+    let mut plan =
+        crate::engine::git_writer::GitWriter::prepare_op_undo(&repo_str, restored.op_snapshot_seq)
+            .expect("prepare_op_undo");
+    plan.confirm_dirty = true;
+    let outcome = crate::engine::git_writer::GitWriter::undo_op_snapshot_with_gate(
+        &repo_str,
+        &plan,
+        &mut |_| Ok(()),
+    )
+    .expect("undo must restore original colliding untracked file");
+    assert!(outcome.worktree_reset);
+    assert_eq!(
+        std::fs::read_to_string(root.join("collide.txt")).unwrap(),
+        "local-untracked-important\n"
+    );
+    assert!(
+        git_ok(root, &["stash", "list"]).is_empty(),
+        "refs/stash must remain untouched after undo"
+    );
+}
+
+#[test]
+fn restore_turn_checkpoint_leaves_changes_unstaged_and_reports_omissions_and_preserved_untracked() {
+    let dir = init();
+    let root = dir.path();
+
+    // Create a partial checkpoint: `.env` is excluded by policy, `admitted.txt` is admitted,
+    // and `tracked.txt` has a modification.
+    std::fs::write(root.join(".env"), "API_KEY=secret\n").unwrap();
+    std::fs::write(root.join("admitted.txt"), "admitted-v1\n").unwrap();
+    std::fs::write(root.join("tracked.txt"), "checkpoint-tracked\n").unwrap();
+
+    let rig = rig(7_000_000);
+    let captured = take(&dir, &rig.cfg);
+    assert_eq!(captured.outcome, CaptureOutcome::Captured, "{captured:?}");
+    assert!(captured.omissions.is_partial());
+    assert_eq!(captured.omissions.env_files, 1);
+    let checkpoint_ref = captured.ref_name.unwrap();
+
+    // Move working tree to a different state and add a post-checkpoint untracked file.
+    std::fs::write(root.join("tracked.txt"), "later-edit\n").unwrap();
+    std::fs::write(root.join("post_checkpoint.txt"), "keep-me\n").unwrap();
+
+    let restored = restore_turn_checkpoint(root, root, &checkpoint_ref, true).unwrap();
+
+    // Index must be reset to HEAD so restored edits and admitted untracked files stay unstaged.
+    assert!(
+        git_ok(root, &["diff", "--cached", "--name-only"]).is_empty(),
+        "restored files must not remain staged in .git/index"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("tracked.txt")).unwrap(),
+        "checkpoint-tracked\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("admitted.txt")).unwrap(),
+        "admitted-v1\n"
+    );
+    // Partial checkpoint metadata must be returned.
+    assert!(
+        restored.is_partial,
+        "partial checkpoint must set is_partial"
+    );
+    assert_eq!(restored.omissions.env_files, 1);
+    // Post-checkpoint untracked files must be preserved on disk and reported.
+    assert_eq!(
+        std::fs::read_to_string(root.join("post_checkpoint.txt")).unwrap(),
+        "keep-me\n"
+    );
+    assert!(
+        restored
+            .preserved_untracked_paths
+            .contains(&"post_checkpoint.txt".to_string()),
+        "expected post_checkpoint.txt in preserved_untracked_paths: {:?}",
+        restored.preserved_untracked_paths
+    );
+    assert!(
+        !restored
+            .preserved_untracked_paths
+            .contains(&"admitted.txt".to_string()),
+        "checkpoint-admitted untracked file must not be reported as leftover post-checkpoint path: {:?}",
+        restored.preserved_untracked_paths
+    );
+}

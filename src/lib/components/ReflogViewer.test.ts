@@ -77,4 +77,21 @@ describe("ReflogViewer interaction contract", () => {
     expect(source).toContain("checked={confirmDirty}");
     expect(source).toContain('onclick={confirmUndo}');
   });
+
+  it("displays post-snapshot created_refs under a deletion warning and reports worktree reset status", () => {
+    expect(source).toContain("reviewingOp.created_refs.length > 0");
+    expect(source).toContain("Branches and tags to delete (created after snapshot)");
+    expect(source).toContain("{#each reviewingOp.created_refs as createdEntry (createdEntry.refname)}");
+    expect(source).toContain('data-tone="danger">will delete</span>');
+    expect(source).toContain("to delete");
+    expect(source).toContain("created_refs: snap.created_refs.map((r) => ({");
+    expect(source).toContain(
+      "Confirm dirty working tree overwrite (resets index and working tree even if HEAD stays unchanged)",
+    );
+
+    const confirmUndoBody = functionBody(source, "confirmUndo");
+    expect(confirmUndoBody).toContain("outcome.deleted_refs > 0");
+    expect(confirmUndoBody).toContain("outcome.worktree_reset");
+    expect(confirmUndoBody).toContain("and reset the index and working tree to HEAD");
+  });
 });

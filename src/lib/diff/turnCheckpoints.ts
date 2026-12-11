@@ -65,6 +65,9 @@ export interface TurnCheckpointRestore {
   op_snapshot_ref: string;
   op_snapshot_seq: number;
   forced: boolean;
+  omissions: Omissions;
+  is_partial: boolean;
+  preserved_untracked_paths: string[];
 }
 
 export async function listTurnCheckpoints(

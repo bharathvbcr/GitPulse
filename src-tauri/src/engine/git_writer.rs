@@ -5306,6 +5306,7 @@ pub struct OpSnapshotSummary {
     pub head_oid: Option<String>,
     pub stash_oid: Option<String>,
     pub refs: Vec<OpRefEntry>,
+    pub created_refs: Vec<OpRefEntry>,
 }
 
 /// Bounded list of agent operation snapshots, newest first.
@@ -5328,6 +5329,8 @@ pub struct OpUndoExpectation {
 pub struct OpUndoPlan {
     pub seq: u64,
     pub expected_refs: Vec<OpUndoExpectation>,
+    #[serde(default)]
+    pub created_refs: Vec<OpUndoExpectation>,
     pub confirm_dirty: bool,
 }
 
@@ -5337,6 +5340,8 @@ pub struct OpUndoOutcome {
     pub seq: u64,
     pub op_ref: String,
     pub restored_refs: usize,
+    pub deleted_refs: usize,
+    pub worktree_reset: bool,
     pub head_before: Option<String>,
     pub head_after: Option<String>,
 }
@@ -5372,6 +5377,153 @@ pub(crate) fn absent_oid_for_len(oid_len: usize) -> &'static str {
     } else {
         "0000000000000000000000000000000000000000"
     }
+}
+
+/// Identifies live local branches and tags created after a snapshot was taken,
+/// never including protected/external namespaces (`refs/gitpulse/*`, `refs/remotes/*`).
+fn post_snapshot_created_refs<'a>(
+    recorded_set: &HashSet<&str>,
+    live_map: &'a HashMap<String, String>,
+) -> Vec<(&'a str, &'a str)> {
+    let mut created_refs: Vec<(&str, &str)> = live_map
+        .iter()
+        .filter(|(refname, _)| {
+            !recorded_set.contains(refname.as_str())
+                && (refname.starts_with("refs/heads/") || refname.starts_with("refs/tags/"))
+                && !refname.starts_with(RESERVED_GITPULSE_REF_PREFIX)
+                && !refname.starts_with("refs/remotes/")
+        })
+        .map(|(refname, oid)| (refname.as_str(), oid.as_str()))
+        .collect();
+    created_refs.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    created_refs
+}
+
+struct StashUntrackedBackup {
+    dir: PathBuf,
+    moved: Vec<(String, PathBuf)>,
+}
+
+impl Drop for StashUntrackedBackup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl StashUntrackedBackup {
+    fn create_dir() -> Result<PathBuf, CommandError> {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let pid = std::process::id();
+        let base = std::env::temp_dir();
+        for _ in 0..32 {
+            let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = base.join(format!("waylode-undo-backup-{pid}-{n}"));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Ok(dir),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(format!(
+                        "Failed to create temporary backup dir for stash apply: {e}"
+                    )
+                    .into());
+                }
+            }
+        }
+        Err("Failed to allocate temporary backup dir for stash apply".into())
+    }
+
+    fn restore(self, repo: &Path) {
+        for (rel_path, backup_path) in self.moved.iter().rev() {
+            let dest = repo.join(rel_path);
+            if let Some(parent) = dest.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if std::fs::rename(backup_path, &dest).is_err()
+                && std::fs::copy(backup_path, &dest).is_ok()
+            {
+                let _ = std::fs::remove_file(backup_path);
+            }
+        }
+    }
+}
+
+/// If `stash_oid` is a three-parent stash (`<stash_oid>^3` exists), temporarily
+/// moves aside any currently untracked worktree files whose paths match entries
+/// in `<stash_oid>^3` so `git stash apply --index` can restore the backed-up
+/// untracked files without a false collision. Returns `None` for two-parent
+/// stashes or when no paths collide.
+fn stash_untracked_collision_backup(
+    repo: &Path,
+    stash_oid: &str,
+) -> Result<Option<StashUntrackedBackup>, CommandError> {
+    let parent3_ref = format!("{stash_oid}^3");
+    let has_parent3 = git_captured(repo, &["rev-parse", "--verify", "-q", &parent3_ref])?;
+    if !has_parent3.success {
+        return Ok(None);
+    }
+
+    let tree_ls = git_captured(repo, &["ls-tree", "-r", "-z", "--name-only", &parent3_ref])?;
+    if !tree_ls.success {
+        return Ok(None);
+    }
+    let stash_untracked: HashSet<String> = tree_ls
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| std::str::from_utf8(s).ok())
+        .map(String::from)
+        .collect();
+    if stash_untracked.is_empty() {
+        return Ok(None);
+    }
+
+    let wt_ls = git_captured(repo, &["ls-files", "--others", "--exclude-standard", "-z"])?;
+    if !wt_ls.success {
+        return Ok(None);
+    }
+    let colliding: Vec<String> = wt_ls
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| std::str::from_utf8(s).ok())
+        .filter(|path| {
+            stash_untracked.contains(*path)
+                && !path.starts_with('/')
+                && !Path::new(path)
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+        })
+        .map(String::from)
+        .collect();
+    if colliding.is_empty() {
+        return Ok(None);
+    }
+
+    let backup_dir = StashUntrackedBackup::create_dir()?;
+    let mut backup = StashUntrackedBackup {
+        dir: backup_dir,
+        moved: Vec::with_capacity(colliding.len()),
+    };
+    for (idx, rel_path) in colliding.into_iter().enumerate() {
+        let src = repo.join(&rel_path);
+        if !src.exists() {
+            continue;
+        }
+        let dst = backup.dir.join(format!("item-{idx}"));
+        if std::fs::rename(&src, &dst).is_err() {
+            std::fs::copy(&src, &dst).map_err(|e| {
+                format!("Failed to back up colliding untracked file {rel_path}: {e}")
+            })?;
+            std::fs::remove_file(&src)
+                .map_err(|e| format!("Failed to clear colliding untracked file {rel_path}: {e}"))?;
+        }
+        backup.moved.push((rel_path, dst));
+    }
+
+    if backup.moved.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(backup))
 }
 
 fn repo_absent_oid(
@@ -6262,7 +6414,7 @@ impl GitWriter {
         let head_ref = read_head_symbolic_ref(&repo)?;
         let head_oid = read_head_oid(&repo)?;
         let live_refs = read_heads_and_tags(&repo)?;
-        let stash_oid = crate::engine::stash::stash_create_in(&repo)?;
+        let stash_oid = crate::engine::stash::stash_create_with_untracked_in(&repo)?;
         let tree_oid = resolve_snapshot_tree_oid(&repo, head_oid.as_deref())?;
         let absent_oid = repo_absent_oid(&repo, head_oid.as_deref(), &live_refs)?;
 
@@ -6459,6 +6611,7 @@ impl GitWriter {
             head_oid,
             stash_oid,
             refs,
+            created_refs: Vec::new(),
         })
     }
 
@@ -6497,6 +6650,16 @@ impl GitWriter {
             let Ok(payload) = read_op_payload(&repo, seq, &op_ref, &snapshot_oid) else {
                 continue;
             };
+            let recorded_set: HashSet<&str> =
+                payload.refs.iter().map(|r| r.refname.as_str()).collect();
+            let created_refs = post_snapshot_created_refs(&recorded_set, &live_map)
+                .into_iter()
+                .map(|(refname, oid)| OpRefEntry {
+                    refname: refname.to_string(),
+                    oid: oid.to_string(),
+                    current_oid: Some(oid.to_string()),
+                })
+                .collect();
             let refs = payload
                 .refs
                 .into_iter()
@@ -6519,6 +6682,7 @@ impl GitWriter {
                 head_oid: payload.head_oid,
                 stash_oid: payload.stash_oid,
                 refs,
+                created_refs,
             });
         }
         let total = parsed.len();
@@ -6545,6 +6709,14 @@ impl GitWriter {
             .into_iter()
             .map(|r| (r.refname, r.oid))
             .collect();
+        let recorded_set: HashSet<&str> = payload.refs.iter().map(|r| r.refname.as_str()).collect();
+        let created_refs = post_snapshot_created_refs(&recorded_set, &live_refs)
+            .into_iter()
+            .map(|(refname, oid)| OpUndoExpectation {
+                refname: refname.to_string(),
+                expected_oid: Some(oid.to_string()),
+            })
+            .collect();
         let expected_refs = payload
             .refs
             .into_iter()
@@ -6556,6 +6728,7 @@ impl GitWriter {
         Ok(OpUndoPlan {
             seq,
             expected_refs,
+            created_refs,
             confirm_dirty: false,
         })
     }
@@ -6630,10 +6803,57 @@ impl GitWriter {
             }
         }
 
+        let recorded_set: HashSet<&str> = payload.refs.iter().map(|r| r.refname.as_str()).collect();
+        let created_refs = post_snapshot_created_refs(&recorded_set, &live_map);
+        for &(created_ref, created_oid) in &created_refs {
+            validate_agent_ref_name(created_ref)?;
+            validate_oid(created_oid)?;
+        }
+
+        let mut expected_created_map: HashMap<&str, Option<&str>> =
+            HashMap::with_capacity(plan.created_refs.len());
+        for exp in &plan.created_refs {
+            validate_agent_ref_name(&exp.refname)?;
+            if let Some(oid) = &exp.expected_oid {
+                validate_oid(oid)?;
+            }
+            if recorded_set.contains(exp.refname.as_str()) {
+                return Err(format!(
+                    "Undo plan lists recorded ref {} in created_refs",
+                    exp.refname
+                )
+                .into());
+            }
+            if expected_created_map
+                .insert(exp.refname.as_str(), exp.expected_oid.as_deref())
+                .is_some()
+            {
+                return Err(format!(
+                    "Undo plan contains duplicate created_refs expectation for {}",
+                    exp.refname
+                )
+                .into());
+            }
+        }
+
         let mut moved_refs = Vec::new();
         for exp in &plan.expected_refs {
             let live_oid = live_map.get(&exp.refname).map(String::as_str);
             if live_oid != exp.expected_oid.as_deref() {
+                moved_refs.push(exp.refname.clone());
+            }
+        }
+        for &(created_ref, live_oid) in &created_refs {
+            match expected_created_map.get(created_ref) {
+                Some(Some(expected_oid)) if *expected_oid == live_oid => {}
+                _ => moved_refs.push(created_ref.to_string()),
+            }
+        }
+        for exp in &plan.created_refs {
+            let live_oid = live_map.get(&exp.refname).map(String::as_str);
+            if live_oid != exp.expected_oid.as_deref()
+                && !moved_refs.iter().any(|r| r == &exp.refname)
+            {
                 moved_refs.push(exp.refname.clone());
             }
         }
@@ -6669,25 +6889,6 @@ impl GitWriter {
                 .into());
             }
             gate(&["git", "stash", "apply", "--index", stash_oid])?;
-        }
-
-        // Identify branches/tags created after the snapshot (never touching
-        // protected/external namespaces like `refs/gitpulse/*` or `refs/remotes/*`).
-        let recorded_set: HashSet<&str> = payload.refs.iter().map(|r| r.refname.as_str()).collect();
-        let mut created_refs: Vec<(&str, &str)> = live_map
-            .iter()
-            .filter(|(refname, _)| {
-                !recorded_set.contains(refname.as_str())
-                    && (refname.starts_with("refs/heads/") || refname.starts_with("refs/tags/"))
-                    && !refname.starts_with(RESERVED_GITPULSE_REF_PREFIX)
-                    && !refname.starts_with("refs/remotes/")
-            })
-            .map(|(refname, oid)| (refname.as_str(), oid.as_str()))
-            .collect();
-        created_refs.sort_unstable_by(|a, b| a.0.cmp(b.0));
-        for &(created_ref, created_oid) in &created_refs {
-            validate_agent_ref_name(created_ref)?;
-            validate_oid(created_oid)?;
         }
 
         if !payload.refs.is_empty() || !created_refs.is_empty() {
@@ -6743,21 +6944,33 @@ impl GitWriter {
         }
 
         let head_after = read_head_oid(&repo)?;
-        if (head_before != head_after
-            || head_target_changed
-            || (plan.confirm_dirty && payload.stash_oid.is_some()))
-            && head_after.is_some()
-        {
+        let worktree_reset =
+            (head_before != head_after || head_target_changed || plan.confirm_dirty)
+                && head_after.is_some();
+        if worktree_reset {
             git_text(&repo, &["read-tree", "--reset", "-u", "HEAD"])?;
         }
 
         if let Some(ref stash_oid) = payload.stash_oid {
+            // When `confirm_dirty` is set and the pre-op stash captured untracked
+            // files (`stash^3`), temporarily move aside any colliding untracked
+            // paths listed in `stash^3` so `git stash apply --index` can restore
+            // the backed-up untracked files cleanly. If `stash apply` fails, the
+            // moved-aside files are restored fail-closed.
+            let staged_backup = if plan.confirm_dirty {
+                stash_untracked_collision_backup(&repo, stash_oid)?
+            } else {
+                None
+            };
             let apply = git_captured(&repo, &["stash", "apply", "--index", stash_oid])?;
             if !apply.success {
                 // Clear any half-applied conflict markers/unmerged entries without
                 // dropping `stash_oid` (which remains pinned under `op_ref`).
                 if head_after.is_some() {
                     let _ = git_text(&repo, &["read-tree", "--reset", "-u", "HEAD"]);
+                }
+                if let Some(backup) = staged_backup {
+                    backup.restore(&repo);
                 }
                 let stderr = String::from_utf8_lossy(&apply.stderr).trim().to_string();
                 let stdout = String::from_utf8_lossy(&apply.stdout).trim().to_string();
@@ -6770,7 +6983,8 @@ impl GitWriter {
             }
         }
 
-        let restored_refs = payload.refs.len() + created_refs.len();
+        let restored_refs = payload.refs.len();
+        let deleted_refs = created_refs.len();
 
         crate::ledger::record_op_undo_event(
             repo_path,
@@ -6778,7 +6992,7 @@ impl GitWriter {
             &op_ref,
             head_before.as_deref(),
             head_after.as_deref(),
-            restored_refs,
+            restored_refs + deleted_refs,
             crate::ledger::ids::now_millis(),
         );
 
@@ -6786,6 +7000,8 @@ impl GitWriter {
             seq: plan.seq,
             op_ref,
             restored_refs,
+            deleted_refs,
+            worktree_reset,
             head_before,
             head_after,
         })
@@ -12225,6 +12441,86 @@ mod bound_to_checked_state {
         // HEAD symbolic ref restored to main.
         let head_sym = git_text(p, &["symbolic-ref", "-q", "HEAD"]).unwrap();
         assert_eq!(head_sym.trim(), "refs/heads/main");
+        assert_eq!(outcome.deleted_refs, 2);
+        assert_eq!(outcome.restored_refs, 2);
+    }
+
+    #[test]
+    fn list_op_snapshots_populates_created_refs_and_cas_rejects_unreviewed_or_moved_created_refs() {
+        let dir = repo_on("main");
+        let p = dir.path();
+        git_in(p, &["config", "user.name", "Ada"]);
+        git_in(p, &["config", "user.email", "ada@gitpulse.dev"]);
+        git_in(p, &["config", "commit.gpgsign", "false"]);
+        crate::test_support::trust_repo(p);
+
+        std::fs::write(p.join("base.txt"), "base\n").unwrap();
+        git_in(p, &["add", "--", "base.txt"]);
+        git_in(p, &["commit", "-q", "-m", "base"]);
+        let main_before = rev(p, "refs/heads/main");
+
+        let repo_canon = p.canonicalize().unwrap();
+        let repo_str = repo_canon.to_str().unwrap();
+
+        let snap = GitWriter::record_op_snapshot(
+            repo_str,
+            "git checkout -b exp",
+            None,
+            None,
+            &OpAsk::default(),
+        )
+        .expect("record snapshot");
+        assert!(snap.created_refs.is_empty());
+
+        // Create a post-snapshot branch and tag.
+        git_in(p, &["checkout", "-q", "-b", "exp"]);
+        std::fs::write(p.join("exp.txt"), "v1\n").unwrap();
+        git_in(p, &["add", "--", "exp.txt"]);
+        git_in(p, &["commit", "-q", "-m", "exp v1"]);
+        let exp_v1 = rev(p, "refs/heads/exp");
+        git_in(p, &["tag", "v0.9.0", &exp_v1]);
+
+        let listed = GitWriter::list_op_snapshots(repo_str, 10).expect("list_op_snapshots");
+        let summary = &listed.entries[0];
+        let created_names: Vec<&str> = summary
+            .created_refs
+            .iter()
+            .map(|r| r.refname.as_str())
+            .collect();
+        assert_eq!(created_names, vec!["refs/heads/exp", "refs/tags/v0.9.0"]);
+
+        // Review undo while `exp` is at v1, then create a new post-snapshot branch after review.
+        let plan_before_new_ref = GitWriter::prepare_op_undo(repo_str, snap.seq).unwrap();
+        git_in(p, &["branch", "late-branch", &main_before]);
+        let appear_err =
+            GitWriter::undo_op_snapshot_with_gate(repo_str, &plan_before_new_ref, &mut |_| Ok(()))
+                .expect_err("unreviewed post-snapshot ref must be rejected by CAS");
+        assert!(
+            appear_err.message().contains("refs/heads/late-branch"),
+            "CAS error must name newly appeared ref: {}",
+            appear_err.message()
+        );
+
+        // Re-prepare after late-branch exists, then move `exp` to v2 after review.
+        let plan_before_move = GitWriter::prepare_op_undo(repo_str, snap.seq).unwrap();
+        std::fs::write(p.join("exp.txt"), "v2\n").unwrap();
+        git_in(p, &["add", "--", "exp.txt"]);
+        git_in(p, &["commit", "-q", "-m", "exp v2"]);
+        let move_err =
+            GitWriter::undo_op_snapshot_with_gate(repo_str, &plan_before_move, &mut |_| Ok(()))
+                .expect_err("moved post-snapshot ref must be rejected by CAS");
+        assert!(
+            move_err.message().contains("refs/heads/exp"),
+            "CAS error must name moved post-snapshot ref: {}",
+            move_err.message()
+        );
+
+        // Fresh plan succeeds and deletes all three post-snapshot refs.
+        let fresh_plan = GitWriter::prepare_op_undo(repo_str, snap.seq).unwrap();
+        let outcome = GitWriter::undo_op_snapshot_with_gate(repo_str, &fresh_plan, &mut |_| Ok(()))
+            .expect("fresh plan must succeed");
+        assert_eq!(outcome.deleted_refs, 3);
+        assert_eq!(outcome.restored_refs, 1);
     }
 
     #[test]

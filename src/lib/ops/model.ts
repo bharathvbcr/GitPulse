@@ -219,6 +219,7 @@ export interface OpSnapshotSummary {
   head_oid: string | null;
   stash_oid: string | null;
   refs: OpRefEntry[];
+  created_refs: OpRefEntry[];
 }
 
 export interface OpSnapshotList {
@@ -235,6 +236,7 @@ export interface OpUndoExpectation {
 export interface OpUndoPlan {
   seq: number;
   expected_refs: OpUndoExpectation[];
+  created_refs: OpUndoExpectation[];
   confirm_dirty: boolean;
 }
 
@@ -242,6 +244,8 @@ export interface OpUndoOutcome {
   seq: number;
   op_ref: string;
   restored_refs: number;
+  deleted_refs: number;
+  worktree_reset: boolean;
   head_before: string | null;
   head_after: string | null;
 }

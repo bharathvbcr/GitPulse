@@ -77,7 +77,8 @@
         snap.op_ref.toLowerCase().includes(q) ||
         `#${snap.seq}`.includes(q) ||
         (snap.head_ref?.toLowerCase().includes(q) ?? false) ||
-        snap.refs.some((r) => r.refname.toLowerCase().includes(q)),
+        snap.refs.some((r) => r.refname.toLowerCase().includes(q)) ||
+        snap.created_refs.some((r) => r.refname.toLowerCase().includes(q)),
     );
   });
   let selectedCommitId = $derived($graphStore.selectedCommit?.id ?? null);
@@ -172,6 +173,10 @@
         refname: r.refname,
         expected_oid: r.current_oid,
       })),
+      created_refs: snap.created_refs.map((r) => ({
+        refname: r.refname,
+        expected_oid: r.current_oid ?? r.oid,
+      })),
       confirm_dirty: confirmDirty,
     };
     try {
@@ -181,7 +186,14 @@
       });
       if ($repoStore.currentPath !== repo) return;
       const outcome = result.output;
-      undoSuccess = `Restored ${plural(outcome.restored_refs, "reference", "references")} from snapshot #${outcome.seq}.`;
+      const deletedPart =
+        outcome.deleted_refs > 0
+          ? `, deleted ${plural(outcome.deleted_refs, "post-snapshot reference", "post-snapshot references")}`
+          : "";
+      const resetPart = outcome.worktree_reset
+        ? " and reset the index and working tree to HEAD"
+        : "";
+      undoSuccess = `Restored ${plural(outcome.restored_refs, "reference", "references")}${deletedPart} from snapshot #${outcome.seq}${resetPart}.`;
       reviewingOp = null;
       confirmDirty = false;
       await Promise.all([loadOps(), load(), repoStore.refresh(repo)]);
@@ -423,22 +435,22 @@
         </div>
       {/if}
       {#if reviewingOp}
-        <div class="gp-card mx-3 mt-2 p-3 flex flex-col gap-2 shrink-0" role="region" aria-label={`Review undo for snapshot #${reviewingOp.seq}`}>
+        <div class="gp-card mx-3 mt-2 p-3 flex flex-col gap-2.5 shrink-0" role="region" aria-label={`Review undo for snapshot #${reviewingOp.seq}`}>
           <div class="flex items-start gap-2">
-            <div class="min-w-0 flex-1">
-              <div class="text-textPrimary font-medium truncate">
-                Review undo · Snapshot #{reviewingOp.seq}
-                <span class="ml-1 font-mono text-textMuted">{reviewingOp.op_ref}</span>
+            <div class="min-w-0 flex-1 flex flex-col gap-0.5">
+              <div class="flex items-center gap-1.5 flex-wrap">
+                <span class="text-textPrimary font-semibold">Review undo · Snapshot #{reviewingOp.seq}</span>
+                <span class="gp-chip font-mono" data-tone="neutral">{reviewingOp.op_ref}</span>
+                <span class="font-mono text-meta text-textMuted truncate">{reviewingOp.command}</span>
               </div>
-              <div class="text-textMuted font-mono truncate">{reviewingOp.command}</div>
               {#if reviewingOp.stash_oid}
-                <div class="text-meta text-textMuted mt-0.5">
-                  Pre-op worktree stash preserved at <span class="font-mono">{shortHash(reviewingOp.stash_oid, 8)}</span>
+                <div class="text-meta text-textMuted">
+                  Pre-op worktree stash preserved at <span class="font-mono text-textPrimary">{shortHash(reviewingOp.stash_oid, 8)}</span>
                 </div>
               {/if}
             </div>
             <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={cancelReviewUndo} disabled={undoing}>Cancel</button>
-            <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={confirmUndo} disabled={undoing}>
+            <button type="button" class="gp-btn shrink-0" data-variant="danger" data-size="sm" onclick={confirmUndo} disabled={undoing}>
               {undoing ? "Restoring…" : "Confirm undo"}
             </button>
           </div>
@@ -448,20 +460,39 @@
               <span class="min-w-0 flex-1 break-words">{undoError}</span>
             </div>
           {/if}
-          {#if reviewingOp.refs.length === 0}
-            <div class="text-meta text-textMuted">No branch or tag references were recorded in this snapshot.</div>
-          {:else}
-            <div class="max-h-36 overflow-auto flex flex-col gap-1">
-              {#each reviewingOp.refs as refEntry (refEntry.refname)}
-                {@const status = diffRefStatus(refEntry)}
-                <div class="flex items-center gap-2 text-meta font-mono">
-                  <span class="min-w-0 flex-1 truncate text-textPrimary">{refEntry.refname}</span>
-                  <span class="shrink-0 text-textMuted">{refEntry.current_oid ? shortHash(refEntry.current_oid, 8) : "deleted"}</span>
-                  <span class="shrink-0 text-textMuted">→</span>
-                  <span class="shrink-0 text-textPrimary">{shortHash(refEntry.oid, 8)}</span>
-                  <span class="gp-chip font-sans shrink-0" data-tone={status === "unchanged" ? "neutral" : "warn"}>{status}</span>
-                </div>
-              {/each}
+          <div class="rounded-lg border border-edgeSoft bg-surface/60 p-2.5 flex flex-col gap-1.5">
+            <div class="text-meta font-medium text-textMuted">Refs to restore</div>
+            {#if reviewingOp.refs.length === 0}
+              <div class="text-meta text-textMuted">No branch or tag references were recorded in this snapshot.</div>
+            {:else}
+              <div class="max-h-36 overflow-auto flex flex-col gap-1">
+                {#each reviewingOp.refs as refEntry (refEntry.refname)}
+                  {@const status = diffRefStatus(refEntry)}
+                  <div class="flex items-center gap-2 py-0.5 text-meta font-mono">
+                    <span class="min-w-0 flex-1 truncate text-textPrimary">{refEntry.refname}</span>
+                    <span class="shrink-0 text-textMuted">{refEntry.current_oid ? shortHash(refEntry.current_oid, 8) : "deleted"}</span>
+                    <span class="shrink-0 text-textMuted">→</span>
+                    <span class="shrink-0 {status === 'unchanged' ? 'text-textMuted' : 'text-warn'}">{shortHash(refEntry.oid, 8)}</span>
+                    <span class="gp-chip font-sans shrink-0" data-tone={status === "unchanged" ? "neutral" : "warn"}>{status}</span>
+                  </div>
+                {/each}
+              </div>
+            {/if}
+          </div>
+          {#if reviewingOp.created_refs.length > 0}
+            <div class="rounded-lg border border-danger/35 bg-danger/10 p-2.5 flex flex-col gap-1.5" role="region" aria-label="Branches and tags to delete">
+              <div class="text-meta font-medium text-danger">Branches and tags to delete (created after snapshot)</div>
+              <div class="max-h-36 overflow-auto flex flex-col gap-1">
+                {#each reviewingOp.created_refs as createdEntry (createdEntry.refname)}
+                  <div class="flex items-center gap-2 py-0.5 text-meta font-mono">
+                    <span class="min-w-0 flex-1 truncate text-textPrimary">{createdEntry.refname}</span>
+                    <span class="shrink-0 text-danger">{shortHash(createdEntry.current_oid ?? createdEntry.oid, 8)}</span>
+                    <span class="shrink-0 text-danger">→</span>
+                    <span class="shrink-0 text-danger">delete</span>
+                    <span class="gp-chip font-sans shrink-0" data-tone="danger">will delete</span>
+                  </div>
+                {/each}
+              </div>
             </div>
           {/if}
           <Checkbox
@@ -470,7 +501,7 @@
             onchange={(next) => {
               confirmDirty = next;
             }}
-            label="Confirm dirty working tree overwrite if checked-out HEAD moves"
+            label="Confirm dirty working tree overwrite (resets index and working tree even if HEAD stays unchanged)"
           />
         </div>
       {/if}
@@ -524,7 +555,7 @@
                   </td>
                   <td class="px-3 py-1.5 font-mono text-textPrimary truncate max-w-md">{snap.command}</td>
                   <td class="px-3 py-1.5 text-textMuted whitespace-nowrap">
-                    {changed > 0 ? `${plural(changed, "changed", "changed")} / ${snap.refs.length}` : `${snap.refs.length} matching`}
+                    {changed > 0 ? `${plural(changed, "changed", "changed")} / ${snap.refs.length}` : `${snap.refs.length} matching`}{#if snap.created_refs.length > 0}{` · ${snap.created_refs.length} to delete`}{/if}
                   </td>
                   <td class="px-3 py-1.5 text-textMuted whitespace-nowrap">{formatDate(snap.created_at)}</td>
                   <td class="px-3 py-1.5 whitespace-nowrap rounded-r-lg">

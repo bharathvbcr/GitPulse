@@ -334,6 +334,209 @@ pub fn stash_create_in(repo: &Path) -> Result<Option<String>, CommandError> {
     Ok(Some(oid.to_string()))
 }
 
+struct OpStashTempDir(std::path::PathBuf);
+
+impl OpStashTempDir {
+    fn create() -> Result<Self, CommandError> {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let pid = std::process::id();
+        let base = std::env::temp_dir();
+        for _ in 0..32 {
+            let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = base.join(format!("waylode-op-stash-{pid}-{n}"));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Ok(Self(dir)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(format!("Failed to create temp index dir for op stash: {e}").into())
+                }
+            }
+        }
+        Err("Failed to allocate unique temp index dir for op stash".into())
+    }
+}
+
+impl Drop for OpStashTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn is_op_stash_tool_state_path(path: &str) -> bool {
+    path == ".devcouncil"
+        || path.starts_with(".devcouncil/")
+        || path == ".devmap"
+        || path.starts_with(".devmap/")
+}
+
+/// Records an anonymous stash commit like [`stash_create_in`] that also
+/// captures untracked non-ignored user files in a standard three-parent stash
+/// commit (`^1 = HEAD`, `^2 = index`, `^3 = untracked`) without touching
+/// `refs/stash`, `.git/index`, or `.git/config`.
+///
+/// Returns `Ok(None)` when `HEAD` is unborn or when there are neither tracked
+/// modifications nor untracked user files.
+pub(crate) fn stash_create_with_untracked_in(repo: &Path) -> Result<Option<String>, CommandError> {
+    let head_check =
+        crate::engine::git_cli::git_captured(repo, &["rev-parse", "--verify", "-q", "HEAD"])?;
+    if !head_check.success {
+        return Ok(None);
+    }
+    let head_oid = String::from_utf8_lossy(&head_check.stdout)
+        .trim()
+        .to_string();
+    validate_oid(&head_oid)?;
+
+    let base_stash = stash_create_in(repo)?;
+
+    let ls = crate::engine::git_cli::git_captured(
+        repo,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+    )?;
+    if !ls.success {
+        return Err(format!(
+            "Failed to list untracked files for op snapshot: {}",
+            String::from_utf8_lossy(&ls.stderr).trim()
+        )
+        .into());
+    }
+
+    let untracked_paths: Vec<&str> = ls
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|slice| !slice.is_empty())
+        .filter_map(|slice| std::str::from_utf8(slice).ok())
+        .filter(|path| !path.ends_with('/') && !is_op_stash_tool_state_path(path))
+        .collect();
+
+    if untracked_paths.is_empty() {
+        return Ok(base_stash);
+    }
+
+    let tmp_dir = OpStashTempDir::create()?;
+    let tmp_index = tmp_dir.0.join("index");
+
+    let mut nul_paths = Vec::new();
+    for path in &untracked_paths {
+        nul_paths.extend_from_slice(path.as_bytes());
+        nul_paths.push(0);
+    }
+    crate::engine::git_cli::git_with_index(
+        repo,
+        &tmp_index,
+        &["update-index", "--add", "-z", "--stdin"],
+        &nul_paths,
+    )?;
+    let untracked_tree_bytes =
+        crate::engine::git_cli::git_with_index(repo, &tmp_index, &["write-tree"], b"")?;
+    let untracked_tree = String::from_utf8_lossy(&untracked_tree_bytes)
+        .trim()
+        .to_string();
+    validate_oid(&untracked_tree)?;
+
+    let untracked_commit_run = crate::engine::git_cli::git_captured_with_stdin(
+        repo,
+        &[
+            "-c",
+            "user.name=GitPulse",
+            "-c",
+            "user.email=gitpulse@local",
+            "-c",
+            "commit.gpgsign=false",
+            "commit-tree",
+            &untracked_tree,
+        ],
+        b"untracked files on gitpulse-op-snapshot\n",
+    )?;
+    if !untracked_commit_run.success {
+        return Err(format!(
+            "Failed to create untracked stash commit: {}",
+            String::from_utf8_lossy(&untracked_commit_run.stderr).trim()
+        )
+        .into());
+    }
+    let untracked_commit = String::from_utf8_lossy(&untracked_commit_run.stdout)
+        .trim()
+        .to_string();
+    validate_oid(&untracked_commit)?;
+
+    let (worktree_tree, index_commit) = if let Some(ref stash) = base_stash {
+        let wt_tree = git_text(repo, &["rev-parse", &format!("{stash}^{{tree}}")])?
+            .trim()
+            .to_string();
+        let idx_commit = git_text(repo, &["rev-parse", &format!("{stash}^2")])?
+            .trim()
+            .to_string();
+        validate_oid(&wt_tree)?;
+        validate_oid(&idx_commit)?;
+        (wt_tree, idx_commit)
+    } else {
+        let idx_tree = git_text(repo, &["write-tree"])?.trim().to_string();
+        validate_oid(&idx_tree)?;
+        let idx_commit_run = crate::engine::git_cli::git_captured_with_stdin(
+            repo,
+            &[
+                "-c",
+                "user.name=GitPulse",
+                "-c",
+                "user.email=gitpulse@local",
+                "-c",
+                "commit.gpgsign=false",
+                "commit-tree",
+                &idx_tree,
+                "-p",
+                &head_oid,
+            ],
+            b"index on gitpulse-op-snapshot\n",
+        )?;
+        if !idx_commit_run.success {
+            return Err(format!(
+                "Failed to create index stash commit: {}",
+                String::from_utf8_lossy(&idx_commit_run.stderr).trim()
+            )
+            .into());
+        }
+        let idx_commit = String::from_utf8_lossy(&idx_commit_run.stdout)
+            .trim()
+            .to_string();
+        validate_oid(&idx_commit)?;
+        (idx_tree, idx_commit)
+    };
+
+    let stash_run = crate::engine::git_cli::git_captured_with_stdin(
+        repo,
+        &[
+            "-c",
+            "user.name=GitPulse",
+            "-c",
+            "user.email=gitpulse@local",
+            "-c",
+            "commit.gpgsign=false",
+            "commit-tree",
+            &worktree_tree,
+            "-p",
+            &head_oid,
+            "-p",
+            &index_commit,
+            "-p",
+            &untracked_commit,
+        ],
+        b"gitpulse-op-snapshot\n",
+    )?;
+    if !stash_run.success {
+        return Err(format!(
+            "Failed to create three-parent op stash commit: {}",
+            String::from_utf8_lossy(&stash_run.stderr).trim()
+        )
+        .into());
+    }
+    let oid = String::from_utf8_lossy(&stash_run.stdout)
+        .trim()
+        .to_string();
+    validate_oid(&oid)?;
+    Ok(Some(oid))
+}
+
 fn list_in(repo: &Path) -> Result<StashList, CommandError> {
     let (raw, incomplete) = crate::engine::ref_cache::git_text_capped(
         repo,
