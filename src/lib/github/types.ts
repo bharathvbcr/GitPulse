@@ -235,6 +235,39 @@ export interface PullRequestDiff {
   total_bytes: number;
 }
 
+export type PullRequestDiffSource = "local_git" | "gh_fallback";
+
+export interface PullRequestDiffFile {
+  path: string;
+  old_path?: string;
+  status: string;
+  additions: number | null;
+  deletions: number | null;
+  binary: boolean;
+}
+
+export interface PullRequestDiffFileList {
+  number: number;
+  source: PullRequestDiffSource;
+  base_ref: string | null;
+  head_ref: string | null;
+  total_files: number;
+  offset: number;
+  limit: number;
+  has_more: boolean;
+  files: PullRequestDiffFile[];
+}
+
+export interface PullRequestFileDiff {
+  number: number;
+  path: string;
+  source: PullRequestDiffSource;
+  patch: string;
+  truncated: boolean;
+  total_bytes: number;
+  binary: boolean;
+}
+
 export type PrReviewVerdict = "approve" | "request_changes" | "comment";
 export type PrMergeMethod = "merge" | "squash" | "rebase";
 
