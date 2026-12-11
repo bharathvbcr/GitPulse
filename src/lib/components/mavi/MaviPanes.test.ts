@@ -31,7 +31,6 @@ function record(key: string, title: string): ThreadRecord {
 function live(id: string): MaviSummary {
   return {
     id,
-    backend: "claude",
     target: { kind: "local", root: "/repo" },
     mode: "ask",
     model: null,

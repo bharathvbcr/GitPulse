@@ -288,8 +288,8 @@ CI runs no sshd.
 
 ## Not yet
 
-Codex (`codex app-server`), image attachments, restoring files to a turn,
-and a remote daemon that keeps the agent alive across disconnects.
+Codex (`codex app-server`) and ACP backends, image attachments, restoring files
+to a turn, and a remote daemon that keeps the agent alive across disconnects.
 
 ## Design sources
 
