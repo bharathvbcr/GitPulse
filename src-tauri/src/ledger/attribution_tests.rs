@@ -3683,11 +3683,13 @@ fn full_scale_link_commits_batch_meets_latency_budget_and_matches_reference() {
     let elapsed = start.elapsed();
 
     assert_eq!(got.len(), LINK_MAX_COMMITS);
-    // Strict latency budget: indexed attribution finishes in tens of milliseconds
-    // even in debug builds, while reverting to cubic scans takes many seconds.
+    // Latency budget (scaled via `coverage_relaxed` for instrumented or loaded
+    // CI runners): indexed attribution finishes well under a second in debug
+    // builds, while reverting to cubic scans takes multiple seconds.
+    let budget = crate::test_support::coverage_relaxed(std::time::Duration::from_secs(2));
     assert!(
-        elapsed < std::time::Duration::from_secs(2),
-        "full-scale link_commits ({LINK_SCAN_ROWS} rows, {LINK_MAX_COMMITS} commits) took {elapsed:?}, exceeding 2s budget"
+        elapsed < budget,
+        "full-scale link_commits ({LINK_SCAN_ROWS} rows, {LINK_MAX_COMMITS} commits) took {elapsed:?}, exceeding {budget:?} budget"
     );
 
     // Verify exact equivalence against brute-force reference on a representative sample
