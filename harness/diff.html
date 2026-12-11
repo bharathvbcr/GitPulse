@@ -100,6 +100,7 @@ const stagingCalls=[];
 fixtures.cmd_get_file_diff=async a=>{calls.push(a);if(delayMs)await new Promise(r=>setTimeout(r,delayMs));return answer;};
 fixtures.cmd_stage_selective_patch=a=>{stagingCalls.push({kind:"stage",...a});return {policy:null,output:""};};
 fixtures.cmd_unstage_selective_patch=a=>{stagingCalls.push({kind:"unstage",...a});return {policy:null,output:""};};
+fixtures.cmd_discard_selective_patch=a=>{stagingCalls.push({kind:"discard",...a});return {policy:null,output:""};};
 // Impact answers are per target so a check can hold one back; blobs are per path.
 const impactAnswers={}, cancels=[], blobCalls=[];
 const unavailableImpact={source_freshness:{fresh:null,reason:"fixture"},available:false,reason:"Not indexed in fixture",items:[],shown:0,total:0,truncated:false};

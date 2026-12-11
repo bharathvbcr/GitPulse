@@ -86,6 +86,42 @@ function extractSourceHeaders(lines: AnnotatedDiffLine[]): SourceHeaders {
 }
 
 /**
+ * Returns false when the diff represents a whole-file creation (`--- /dev/null`
+ * or `-0,0` hunks only) or whole-file deletion (`+++ /dev/null` or `+0,0` hunks
+ * only), where applying a partial reverse patch against `/dev/null` headers is
+ * unsupported and whole-file discard is the fallback.
+ */
+export function canPartialDiscard(lines: AnnotatedDiffLine[]): boolean {
+  const headers = extractSourceHeaders(lines);
+  if (headers.oldPath === "/dev/null" || headers.newPath === "/dev/null") {
+    return false;
+  }
+  const hunks: Array<{ oldStart: number; oldLines: number; newStart: number; newLines: number; hasAdd: boolean; hasDel: boolean }> = [];
+  let current: (typeof hunks)[number] | null = null;
+  for (const line of lines) {
+    if (line.type === "hdr" && line.content.startsWith("@@")) {
+      const nums = parseHunkHeaderNumbers(line.content);
+      current = {
+        oldStart: nums.old_start,
+        oldLines: nums.old_lines,
+        newStart: nums.new_start,
+        newLines: nums.new_lines,
+        hasAdd: false,
+        hasDel: false,
+      };
+      hunks.push(current);
+    } else if (current) {
+      if (line.type === "add") current.hasAdd = true;
+      else if (line.type === "del") current.hasDel = true;
+    }
+  }
+  if (hunks.length === 0) return true;
+  const createsFile = hunks.every((h) => h.oldStart === 0 && h.oldLines === 0 && !h.hasDel);
+  const deletesFile = hunks.every((h) => h.newStart === 0 && h.newLines === 0 && !h.hasAdd);
+  return !createsFile && !deletesFile;
+}
+
+/**
  * Builds a `FilePatch` targeting specific line indices.
  *
  * Paths come from the diff's own ---/+++ headers when present (falling back

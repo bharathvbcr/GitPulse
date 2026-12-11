@@ -2650,6 +2650,27 @@ describe("repoStore diff selection", () => {
     expect(calls).toEqual(["stage", "unstage"]);
   });
 
+  it("discardSelectivePatch invokes cmd_discard_selective_patch with the patch and target", async () => {
+    const received: Array<{ repoPath: unknown; filePatch: unknown }> = [];
+    const patch = {
+      old_path: "a.ts",
+      new_path: "a.ts",
+      hunks: [],
+    };
+    const invoke = makeInvoke({
+      cmd_discard_selective_patch: async (_cmd, args) => {
+        received.push({ repoPath: args?.repoPath, filePatch: args?.filePatch });
+        return { policy: null, output: undefined } as never;
+      },
+    });
+    const { store } = makeStore(invoke);
+    await store.openRepo("/r/patch");
+    const target = store.captureTarget();
+    const outcome = await store.discardSelectivePatch(patch, target);
+    expect(outcome.ok).toBe(true);
+    expect(received).toEqual([{ repoPath: "/r/patch", filePatch: patch }]);
+  });
+
   it.each([false, true])("bulk staging stays on its originating repository (staged=%s)", async (is_staged) => {
     const first = deferred<unknown>();
     const paths: string[] = [];
@@ -4854,6 +4875,7 @@ describe("repoStore mutation targets", () => {
       };
     const invoke = makeInvoke({
       cmd_discard_changes: track("cmd_discard_changes"),
+      cmd_discard_selective_patch: track("cmd_discard_selective_patch"),
       cmd_reset: track("cmd_reset"),
       cmd_delete_branch: track("cmd_delete_branch"),
       cmd_create_branch: track("cmd_create_branch"),
@@ -4925,6 +4947,11 @@ describe("repoStore mutation targets", () => {
   type Mutating = ReturnType<typeof makeStore>["store"];
   it.each([
     ["discardChanges", (s: Mutating, t: never) => s.discardChanges("f", t), "cmd_discard_changes"],
+    [
+      "discardSelectivePatch",
+      (s: Mutating, t: never) => s.discardSelectivePatch({ old_path: "f", new_path: "f", hunks: [] }, t),
+      "cmd_discard_selective_patch",
+    ],
     ["resetTo", (s: Mutating, t: never) => s.resetTo("keep", "abc", t), "cmd_reset"],
     ["deleteBranch", (s: Mutating, t: never) => s.deleteBranch("x", false, t), "cmd_delete_branch"],
     ["renameBranch", (s: Mutating, t: never) => s.renameBranch("x", "y", t), "cmd_rename_branch"],

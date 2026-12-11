@@ -3,6 +3,7 @@ import { parseUnifiedDiff } from "./wordDiff";
 import {
   buildFilePatchForHunk,
   buildFilePatchFromLines,
+  canPartialDiscard,
   parseHunkHeaderNumbers,
   serializeSelectivePatch,
 } from "./patchBuilder";
@@ -333,5 +334,14 @@ describe("serializeSelectivePatch (wire-format twin)", () => {
     expect(reverse).toBe(
       ["--- a/u.txt", "+++ b/u.txt", "@@ -1,2 +1,1 @@", " base", "-added by me"].join("\n") + "\n"
     );
+  });
+
+  it("canPartialDiscard allows modified files and disables untracked or deleted /dev/null diffs", () => {
+    const modified = parseUnifiedDiff("--- a/a.ts\n+++ b/a.ts\n@@ -1,2 +1,2 @@\n-old\n+new\n keep\n");
+    const untracked = parseUnifiedDiff("--- /dev/null\n+++ b/new.ts\n@@ -0,0 +1,2 @@\n+hello\n+world\n");
+    const deleted = parseUnifiedDiff("--- a/gone.ts\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-bye\n-world\n");
+    expect(canPartialDiscard(modified)).toBe(true);
+    expect(canPartialDiscard(untracked)).toBe(false);
+    expect(canPartialDiscard(deleted)).toBe(false);
   });
 });

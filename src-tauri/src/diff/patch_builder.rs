@@ -851,4 +851,78 @@ mod tests {
         let blob = git_in(p, &["show", ":ctx.txt"], None).stdout;
         assert_eq!(blob, b"ONE\ntwo\nthree");
     }
+
+    #[test]
+    fn reverse_patch_applies_to_worktree_for_partial_add_del_crlf_and_no_newline() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let p = dir.path();
+        git_in(p, &["init", "-q", "-b", "main"], None);
+        git_in(p, &["config", "core.autocrlf", "false"], None);
+
+        // Partial addition discard + partial deletion restoration in the same hunk:
+        // base: "keep\nremoved_a\nremoved_b\ntail\n"
+        // worktree: "keep\nadded_a\nadded_b\ntail\n"
+        // Discard added_a and restore removed_b; leave added_b and keep removed_a deleted.
+        std::fs::write(p.join("mix.txt"), "keep\nadded_a\nadded_b\ntail\n").unwrap();
+        let fp = FilePatch {
+            old_path: "mix.txt".to_string(),
+            new_path: "mix.txt".to_string(),
+            hunks: vec![UnifiedDiffHunk {
+                old_start: 1,
+                old_lines: 4,
+                new_start: 1,
+                new_lines: 4,
+                header: String::new(),
+                lines: vec![
+                    line(DiffLineType::Context, "keep", false),
+                    line(DiffLineType::Deletion, "removed_a", false),
+                    line(DiffLineType::Deletion, "removed_b", true),
+                    line(DiffLineType::Addition, "added_a", true),
+                    line(DiffLineType::Addition, "added_b", false),
+                    line(DiffLineType::Context, "tail", false),
+                ],
+            }],
+        };
+        let patch = PatchBuilder::build_selective_patch(&fp, false);
+        let apply = ["apply", "--unidiff-zero", "--recount", "-"];
+        let out = git_in(p, &apply, Some(&patch));
+        assert!(
+            out.status.success(),
+            "worktree reverse patch failed:\n{patch}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(p.join("mix.txt")).unwrap(),
+            "keep\nremoved_b\nadded_b\ntail\n"
+        );
+
+        // CRLF + missing trailing newline on final line.
+        std::fs::write(p.join("crlf.txt"), b"one\r\nadded\r\nlast").unwrap();
+        let mut last_ctx = line(DiffLineType::Context, "last", false);
+        last_ctx.no_newline = true;
+        let crlf_fp = FilePatch {
+            old_path: "crlf.txt".to_string(),
+            new_path: "crlf.txt".to_string(),
+            hunks: vec![UnifiedDiffHunk {
+                old_start: 1,
+                old_lines: 2,
+                new_start: 1,
+                new_lines: 3,
+                header: String::new(),
+                lines: vec![
+                    line(DiffLineType::Context, "one\r", false),
+                    line(DiffLineType::Addition, "added\r", true),
+                    last_ctx,
+                ],
+            }],
+        };
+        let crlf_patch = PatchBuilder::build_selective_patch(&crlf_fp, false);
+        let out = git_in(p, &apply, Some(&crlf_patch));
+        assert!(
+            out.status.success(),
+            "CRLF/no-newline worktree patch failed:\n{crlf_patch}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(std::fs::read(p.join("crlf.txt")).unwrap(), b"one\r\nlast");
+    }
 }

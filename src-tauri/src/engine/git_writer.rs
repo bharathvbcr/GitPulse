@@ -2204,6 +2204,14 @@ Unset the local override with `git config --local --unset-all user.name` and \
         ]
     }
 
+    /// Git's argv for `apply --unidiff-zero --recount -`: the line
+    /// selective working-tree discard judges and
+    /// [`Self::apply_patch_to_worktree`] runs. It takes no input, so there is
+    /// nothing to validate.
+    pub fn apply_patch_to_worktree_argv() -> Vec<&'static str> {
+        vec!["git", "apply", "--unidiff-zero", "--recount", "-"]
+    }
+
     /// Git's argv for creating a tag (annotated when `message` is given),
     /// validated like [`Self::create_branch_argv`].
     pub fn create_tag_argv(
@@ -2705,6 +2713,23 @@ Unset the local override with `git config --local --unset-all user.name` and \
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let argv = Self::apply_patch_to_index_argv();
+        git_with_stdin(&repo, &argv[1..], patch_content.as_bytes())?;
+        Ok(())
+    }
+
+    /// Applies a reverse unified-diff patch directly to the working tree under
+    /// `repo_mutation_lock`. Callers must validate the patch, gate both file
+    /// and command policies, and record an undo snapshot before invoking this.
+    pub fn apply_patch_to_worktree(
+        repo_path: &str,
+        patch_content: &str,
+    ) -> Result<(), CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let _repo_lock = repo_mutation_lock(&repo);
+        let _guard = _repo_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let argv = Self::apply_patch_to_worktree_argv();
         git_with_stdin(&repo, &argv[1..], patch_content.as_bytes())?;
         Ok(())
     }
@@ -13156,6 +13181,81 @@ mod move_path_leftovers {
             "{err:?}"
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), future);
+    }
+
+    #[test]
+    fn apply_patch_to_worktree_discards_partial_addition_and_restores_deletion() {
+        let dir = repo();
+        let root = dir.path();
+        git_text(root, &["config", "core.autocrlf", "false"]).unwrap();
+
+        std::fs::write(root.join("notes.txt"), "alpha\nbeta\ngamma\n").unwrap();
+        git_text(root, &["add", "notes.txt"]).unwrap();
+        git_text(root, &["commit", "-m", "feat: seed"]).unwrap();
+
+        // Modify working tree: delete beta, add delta & epsilon.
+        std::fs::write(root.join("notes.txt"), "alpha\ndelta\nepsilon\ngamma\n").unwrap();
+
+        let fp = crate::diff::FilePatch {
+            old_path: "notes.txt".into(),
+            new_path: "notes.txt".into(),
+            hunks: vec![crate::diff::UnifiedDiffHunk {
+                old_start: 1,
+                old_lines: 3,
+                new_start: 1,
+                new_lines: 4,
+                header: String::new(),
+                lines: vec![
+                    crate::diff::UnifiedDiffLine {
+                        line_type: crate::diff::DiffLineType::Context,
+                        old_line_no: Some(1),
+                        new_line_no: Some(1),
+                        content: "alpha".into(),
+                        is_selected: false,
+                        no_newline: false,
+                    },
+                    crate::diff::UnifiedDiffLine {
+                        line_type: crate::diff::DiffLineType::Deletion,
+                        old_line_no: Some(2),
+                        new_line_no: None,
+                        content: "beta".into(),
+                        is_selected: true,
+                        no_newline: false,
+                    },
+                    crate::diff::UnifiedDiffLine {
+                        line_type: crate::diff::DiffLineType::Addition,
+                        old_line_no: None,
+                        new_line_no: Some(2),
+                        content: "delta".into(),
+                        is_selected: true,
+                        no_newline: false,
+                    },
+                    crate::diff::UnifiedDiffLine {
+                        line_type: crate::diff::DiffLineType::Addition,
+                        old_line_no: None,
+                        new_line_no: Some(3),
+                        content: "epsilon".into(),
+                        is_selected: false,
+                        no_newline: false,
+                    },
+                    crate::diff::UnifiedDiffLine {
+                        line_type: crate::diff::DiffLineType::Context,
+                        old_line_no: Some(3),
+                        new_line_no: Some(4),
+                        content: "gamma".into(),
+                        is_selected: false,
+                        no_newline: false,
+                    },
+                ],
+            }],
+        };
+
+        let reverse = crate::diff::PatchBuilder::build_selective_patch(&fp, false);
+        GitWriter::apply_patch_to_worktree(root.to_str().unwrap(), &reverse).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("notes.txt")).unwrap(),
+            "alpha\nbeta\nepsilon\ngamma\n"
+        );
     }
 }
 
