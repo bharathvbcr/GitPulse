@@ -9,14 +9,19 @@ import { readCliSchema } from "./check-vendor-schema.mjs";
 import {
   SCHEMAS,
   SERVE_CONTRACT,
+  compareLiveToolsList,
   contractRow,
   devmapReading,
+  gitpulseStatusFields,
   gitpulseToolNames,
+  gitpulseToolSchemas,
   jarvisPin,
   judge,
+  liveToolsListRow,
   manviPin,
   parseArgs,
   pinReading,
+  probeToolsList,
   protocolManifestReading,
   readSchemas,
   rustConstant,
@@ -25,7 +30,11 @@ import {
   summarize,
   toolNamesRow,
   toolNamesRowAt,
+  toolSchemasRow,
+  toolSchemasRowAt,
+  upstreamStatusFields,
   upstreamToolNames,
+  upstreamToolSchemas,
 } from "./check-schema-parity.mjs";
 
 const owner = { store: 27, dcStore: 9, workbench: 13, extract: 94, lease: 2 };
@@ -604,6 +613,296 @@ process.stdin.on("data", (c) => {
       const row = judge(owner, reading);
       expect(row.verdict).toBe("stale");
       expect(row.detail).toContain("devmap-extract 91, DevCouncil writes 94");
+    },
+  );
+});
+
+describe("toolSchemasRow and liveToolsListRow", () => {
+  const UPSTREAM_MCP_SAMPLE = `
+const TOOLS: &[(&str, &str)] = &[
+    ("devmap_status", "status"),
+    ("devmap_search", "search"),
+    ("devmap_trace", "trace"),
+    ("devmap_preview", "preview"),
+];
+fn describe(cmd: &str) -> (&'static str, Value) {
+    let (description, schema) = match cmd {
+        "status" => ("status", json!({"type": "object", "properties": {}, "additionalProperties": false})),
+        "search" => ("search", json!({
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "maxLength": 4096},
+                "budget": budget_prop(2000),
+                "semantic": {"type": "boolean", "default": false}
+            },
+            "required": ["query"],
+            "additionalProperties": false
+        })),
+        "trace" => ("trace", json!({
+            "type": "object",
+            "properties": {
+                "from": {"type": "string", "maxLength": 4096},
+                "to": {"type": "string", "maxLength": 4096},
+                "budget": budget_prop(2000),
+                "depth": depth_prop(3),
+                "min_rung": rung_prop()
+            },
+            "required": ["from"],
+            "additionalProperties": false
+        })),
+        "preview" => ("preview", json!({
+            "type": "object",
+            "properties": {
+                "file": {"type": "string", "maxLength": 4096},
+                "content": {"type": "string"},
+                "budget": budget_prop(2000),
+                "min_confidence": confidence_prop_defaulting(devmap_query::PREVIEW_CALLER_MIN_CONFIDENCE)
+            },
+            "required": ["file", "content"],
+            "additionalProperties": false
+        })),
+        _ => unreachable!(),
+    };
+    (description, schema)
+}
+`;
+
+  const UPSTREAM_PROTOCOL_SAMPLE = `
+match cmd {
+    IpcCommand::Status => {
+        let status = store.status("daemon")?;
+        Ok(json!({
+            "generation_id": status.latest_generation,
+            "pending_count": status.pending_count,
+            "node_count": status.node_count,
+            "edge_count": status.edge_count,
+            "is_fresh": true,
+            "source_freshness": status.source_freshness,
+            "analyzer_freshness": status.analyzer_freshness,
+            "degraded_reason": null,
+            "head_sha": status.head_sha,
+            "delta": null,
+            "quarantined_count": 0,
+            "coverage_gaps": null,
+            "edge_resolution_source": null,
+            "edge_confidence_mismatches": null,
+            "resolution_rate": null,
+        }))
+    }
+}
+`;
+
+  it("parses real devmap_parity.rs and codeintel/mod.rs cleanly", () => {
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+    const paritySrc = readFileSync(path.join(repoRoot, "src-tauri", "src", "mcp", "devmap_parity.rs"), "utf8");
+    const codeintelSrc = readFileSync(path.join(repoRoot, "src-tauri", "src", "codeintel", "mod.rs"), "utf8");
+    const tools = gitpulseToolSchemas(paritySrc);
+    const statusFields = gitpulseStatusFields(codeintelSrc);
+    expect(tools).not.toBeNull();
+    expect(Object.keys(tools ?? {})).toHaveLength(12);
+    expect(tools?.devmap_search?.properties).toContain("semantic");
+    expect(tools?.devmap_impact?.properties).toContain("layers");
+    expect(tools?.devmap_impact?.properties).not.toContain("min_confidence");
+    expect(tools?.devmap_trace?.required).toEqual(["from"]);
+    expect(tools?.devmap_preview?.constraints?.min_confidence?.default).toBe(0.5);
+    expect(tools?.devmap_dead_symbols?.constraints?.budget?.max).toBe(100_000);
+    expect(statusFields).not.toBeNull();
+    expect(statusFields).toEqual(expect.arrayContaining([
+      "generation_id",
+      "pending_count",
+      "node_count",
+      "edge_count",
+      "is_fresh",
+      "source_freshness",
+      "analyzer_freshness",
+      "degraded_reason",
+      "head_sha",
+      "delta",
+      "quarantined_count",
+      "coverage_gaps",
+      "edge_resolution_source",
+      "edge_confidence_mismatches",
+      "resolution_rate",
+    ]));
+  });
+
+  it("catches property removal, extra property, required mismatch, bound/default drift, and missing status field as stale", () => {
+    const upTools = upstreamToolSchemas(UPSTREAM_MCP_SAMPLE)!;
+    const upStatus = upstreamStatusFields(UPSTREAM_PROTOCOL_SAMPLE)!;
+    const matchingOurs = {
+      tools: structuredClone(upTools),
+      statusFields: [...upStatus, "available", "db_path", "reason"],
+    };
+    expect(toolSchemasRow(matchingOurs, { tools: upTools, statusFields: upStatus }).verdict).toBe("match");
+
+    // 1. Property removal
+    const removed = structuredClone(matchingOurs);
+    removed.tools.devmap_search.properties = removed.tools.devmap_search.properties.filter((p) => p !== "semantic");
+    const removedRow = toolSchemasRow(removed, { tools: upTools, statusFields: upStatus });
+    expect(removedRow.verdict).toBe("stale");
+    expect(removedRow.detail).toContain('devmap_search: missing property "semantic"');
+    expect(summarize([removedRow]).ok).toBe(false);
+
+    // 2. Extra property
+    const extra = structuredClone(matchingOurs);
+    extra.tools.devmap_trace.properties.push("min_confidence");
+    const extraRow = toolSchemasRow(extra, { tools: upTools, statusFields: upStatus });
+    expect(extraRow.verdict).toBe("stale");
+    expect(extraRow.detail).toContain('devmap_trace: extra property "min_confidence"');
+
+    // 3. Required mismatch
+    const reqDrift = structuredClone(matchingOurs);
+    reqDrift.tools.devmap_trace.required = ["from", "to"];
+    const reqRow = toolSchemasRow(reqDrift, { tools: upTools, statusFields: upStatus });
+    expect(reqRow.verdict).toBe("stale");
+    expect(reqRow.detail).toContain("devmap_trace: required [from,to] != upstream [from]");
+
+    // 4. Budget bound drift (200_000 vs 100_000)
+    const boundDrift = structuredClone(matchingOurs);
+    boundDrift.tools.devmap_search.constraints.budget.max = 200_000;
+    const boundRow = toolSchemasRow(boundDrift, { tools: upTools, statusFields: upStatus });
+    expect(boundRow.verdict).toBe("stale");
+    expect(boundRow.detail).toContain("devmap_search.budget maximum 200000 != upstream 100000");
+
+    // 5. Default drift (0 vs 0.5 on preview.min_confidence)
+    const defDrift = structuredClone(matchingOurs);
+    defDrift.tools.devmap_preview.constraints.min_confidence.default = 0;
+    const defRow = toolSchemasRow(defDrift, { tools: upTools, statusFields: upStatus });
+    expect(defRow.verdict).toBe("stale");
+    expect(defRow.detail).toContain("devmap_preview.min_confidence default 0 != upstream 0.5");
+
+    // 6. Missing status field
+    const statusDrift = structuredClone(matchingOurs);
+    statusDrift.statusFields = statusDrift.statusFields.filter((f) => f !== "resolution_rate");
+    const statusRow = toolSchemasRow(statusDrift, { tools: upTools, statusFields: upStatus });
+    expect(statusRow.verdict).toBe("stale");
+    expect(statusRow.detail).toContain("resolution_rate");
+  });
+
+  it("reports unverifiable when vendored rev is missing or upstream git show fails", () => {
+    const revNull = toolSchemasRowAt("/nowhere", null);
+    expect(revNull.verdict).toBe("unverifiable");
+    expect(summarize([revNull]).ok).toBe(false);
+
+    const failRun = ((..._a: unknown[]) => ({ status: 128, stdout: "", stderr: "fatal: bad object" }) as never) as never;
+    const failed = toolSchemasRowAt("/nowhere", "a".repeat(40), failRun);
+    expect(failed.verdict).toBe("unverifiable");
+    expect(failed.detail).toContain("bad object");
+  });
+
+  it("reports absent (never match) in liveToolsListRow when either binary is missing", async () => {
+    const bothMissing = await liveToolsListRow(null, null, 2000);
+    expect(bothMissing.verdict).toBe("absent");
+    const devmapMissing = await liveToolsListRow("/does/not/exist/devmap", "/does/not/exist/waylode-mcp", 2000);
+    expect(devmapMissing.verdict).toBe("absent");
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "compares live tools/list responses and catches drift or server failure",
+    async () => {
+      const makeFakeMcp = (name: string, tools: unknown[]) => {
+        const dir = mkdtempSync(path.join(tmpdir(), `waylode-live-${name}-`));
+        tempDirs.push(dir);
+        const bin = path.join(dir, name);
+        writeFileSync(
+          bin,
+          `#!/usr/bin/env node
+let buf = "";
+process.stdin.on("data", (c) => {
+  buf += c;
+  let nl;
+  while ((nl = buf.indexOf("\\n")) >= 0) {
+    const req = JSON.parse(buf.slice(0, nl));
+    buf = buf.slice(nl + 1);
+    if (req.id === 1) {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { protocolVersion: "2024-11-05", serverInfo: { name: "${name}", version: "1.0.0" } } }) + "\\n");
+    } else if (req.id === 2) {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: 2, result: { tools: ${JSON.stringify(tools)} } }) + "\\n");
+    }
+  }
+});
+`,
+        );
+        chmodSync(bin, 0o755);
+        return bin;
+      };
+
+      const devmapTools = [
+        {
+          name: "devmap_search",
+          inputSchema: {
+            type: "object",
+            properties: {
+              query: { type: "string", maxLength: 4096 },
+              budget: { type: "integer", minimum: 1, maximum: 100000, default: 2000 },
+              semantic: { type: "boolean", default: false },
+            },
+            required: ["query"],
+          },
+        },
+      ];
+      const waylodeMatching = [
+        {
+          name: "devmap_search",
+          inputSchema: {
+            type: "object",
+            properties: {
+              repo_path: { type: "string" },
+              query: { type: "string", maxLength: 4096 },
+              budget: { type: "integer", minimum: 1, maximum: 100000, default: 2000 },
+              semantic: { type: "boolean", default: false },
+            },
+            required: ["repo_path", "query"],
+          },
+        },
+      ];
+      const waylodeDrifted = [
+        {
+          name: "devmap_search",
+          inputSchema: {
+            type: "object",
+            properties: {
+              repo_path: { type: "string" },
+              query: { type: "string", maxLength: 4096 },
+              budget: { type: "integer", minimum: 1, maximum: 200000, default: 2000 },
+            },
+            required: ["repo_path", "query"],
+          },
+        },
+      ];
+
+      const devmapBin = makeFakeMcp("devmap", devmapTools);
+      const waylodeOkBin = makeFakeMcp("waylode-mcp", waylodeMatching);
+      const waylodeBadBin = makeFakeMcp("waylode-mcp-bad", waylodeDrifted);
+
+      const okRow = await liveToolsListRow(devmapBin, waylodeOkBin, 5000);
+      expect(okRow.verdict).toBe("match");
+      expect(okRow.detail).toContain("1 shared devmap_* tools match");
+
+      const staleRow = await liveToolsListRow(devmapBin, waylodeBadBin, 5000);
+      expect(staleRow.verdict).toBe("stale");
+      expect(staleRow.detail).toContain('devmap_search: missing property "semantic"');
+      expect(staleRow.detail).toContain("devmap_search.budget: maximum 200000 != devmap 100000");
+      expect(summarize([staleRow]).ok).toBe(false);
+
+      // Broken server -> unverifiable (never match)
+      const brokenDir = mkdtempSync(path.join(tmpdir(), "waylode-live-broken-"));
+      tempDirs.push(brokenDir);
+      const brokenBin = path.join(brokenDir, "broken");
+      writeFileSync(brokenBin, "#!/bin/sh\necho boom >&2\nexit 1\n");
+      chmodSync(brokenBin, 0o755);
+      const unvRow = await liveToolsListRow(brokenBin, waylodeOkBin, 5000);
+      expect(unvRow.verdict).toBe("unverifiable");
+      expect(summarize([unvRow]).ok).toBe(false);
+
+      // Repeated fast-exiting servers must not raise unhandled EPIPE on stdin
+      for (let i = 0; i < 10; i++) {
+        const fastExit = await probeToolsList(brokenBin, [], 5000);
+        expect("error" in fastExit).toBe(true);
+      }
+
+      // Direct compareLiveToolsList sanity
+      expect(compareLiveToolsList({}, {})).toEqual(["waylode-mcp published no devmap_* tools"]);
     },
   );
 });
