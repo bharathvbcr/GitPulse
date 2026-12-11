@@ -1615,7 +1615,7 @@ fn split_dependents_on_failure(
 /// Checks the candidate out in scratch and runs `verifier` against it. A
 /// failing verifier is an error (nothing lands); the report says whether the
 /// verifier ran and passed, and carries any cold fallback.
-fn verify_candidate_in_scratch(
+pub(crate) fn verify_candidate_in_scratch(
     repo: &Path,
     candidate: &str,
     verifier: &mut CandidateVerifier<'_>,
@@ -1636,7 +1636,7 @@ fn verify_candidate_in_scratch(
 /// that came back `Ok` is one the verifier passed: a candidate the verifier
 /// rejects, or that it cannot check (no CI steps to run), is an error and does
 /// not land, so there is no checked-out-but-unverified landing to describe.
-fn scratch_report_note(report: ScratchReport) -> Option<String> {
+pub(crate) fn scratch_report_note(report: ScratchReport) -> Option<String> {
     report
         .fallback
         .map(crate::engine::merge_tree::ScratchFallback::note)

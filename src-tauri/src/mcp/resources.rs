@@ -324,6 +324,7 @@ fn server_document(name: &str) -> Result<Value, ReadError> {
                                 | "waylode_land_proposals"
                                 | "waylode_stack_restack"
                                 | "waylode_checkpoint_restore"
+                                | "waylode_pr_open_worktree"
                         )
                     })
             }),
@@ -1070,7 +1071,15 @@ mod tests {
                 "waylode_stack_restack",
                 "waylode_checkpoint_restore",
                 "waylode_worktree_commit",
-                "waylode_awake_session"
+                "waylode_awake_session",
+                "waylode_pr_create",
+                "waylode_pr_review",
+                "waylode_pr_edit_base",
+                "waylode_pr_merge",
+                "waylode_pr_open_worktree",
+                "waylode_ci_trigger",
+                "waylode_ci_rerun",
+                "waylode_ci_cancel"
             ])
         );
         assert_eq!(

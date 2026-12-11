@@ -2281,28 +2281,48 @@ tool_args! {
     }
 }
 
-const LAND_PROPOSAL_ACTIONS: &[&str] = &["list", "read", "decide", "drop"];
+const LAND_PROPOSAL_ACTIONS: &[&str] = &[
+    "list", "read", "decide", "resolve", "verify", "land", "drop",
+];
 const LAND_PROPOSAL_ORIGINS: &[&str] = &["human", "model", "cache"];
+const PROPOSAL_RESOLUTION_CHOICES: &[&str] = &["accept_proposal", "ours", "theirs"];
+const PR_REVIEW_VERDICTS: &[&str] = &["approve", "request_changes", "comment"];
+const PR_MERGE_METHODS: &[&str] = &["merge", "squash", "rebase"];
+
+tool_args! {
+    struct ProposalFileResolutionArg {
+        file_path: String = Spec::bytes("Repo-relative conflicted file path", 1, 1024),
+        choice: String = Spec::one_of(
+            "Resolution choice: 'accept_proposal', 'ours', or 'theirs'",
+            PROPOSAL_RESOLUTION_CHOICES,
+        ),
+        revision: Option<String> = Spec::bytes(
+            "Optional optimistic-concurrency revision hash for this conflicted file",
+            1,
+            128,
+        ),
+    }
+}
 
 tool_args! {
     struct LandProposalsArgs {
         repo_path: String = repo_spec(),
         action: String = Spec::one_of(
-            "Action to perform: 'list' proposals, 'read' a proposal package, 'decide' auto-land eligibility, or 'drop' a proposal ref via CAS",
+            "Action to perform: 'list' proposals, 'read' a proposal package, 'decide' auto-land eligibility, 'resolve' into an ODB tree OID, 'verify' a candidate tree in scratch, 'land' a verified tree via CAS update-ref and drop the proposal, or 'drop' a proposal ref via CAS",
             LAND_PROPOSAL_ACTIONS,
         ),
         branch: Option<String> = Spec::bytes(
-            "Optional branch filter (for list) or branch name (with source_oid for read/drop)",
+            "Optional branch filter (for list) or branch name (with source_oid for read/decide/resolve/verify/land/drop)",
             1,
             256,
         ),
         source_oid: Option<String> = Spec::bytes(
-            "40-character commit OID for read/drop when ref_name is omitted",
+            "40-character commit OID for read/decide/resolve/verify/land/drop when ref_name is omitted",
             1,
             64,
         ),
         ref_name: Option<String> = Spec::bytes(
-            "Exact proposal ref (refs/gitpulse/proposals/<hash16>/<oid>) for read/drop",
+            "Exact proposal ref (refs/gitpulse/proposals/<hash16>/<oid>) for read/decide/resolve/verify/land/drop",
             1,
             256,
         ),
@@ -2310,24 +2330,53 @@ tool_args! {
             "Include UTF-8 file contents (bounded) when action is 'read' (default false)",
         ),
         candidate_tree_oid: Option<String> = Spec::bytes(
-            "Candidate merged tree OID (40-char lowercase hex) for action 'decide'",
+            "Candidate merged tree OID (40-char lowercase hex) for actions 'decide', 'verify', or 'land'",
             1,
             64,
         ),
         verified_tree_oid: Option<String> = Spec::bytes(
-            "Verified tree OID (40-char lowercase hex) for action 'decide'",
+            "Verified tree OID (40-char lowercase hex) for actions 'decide' or 'land'",
             1,
             64,
         ),
         origin: Option<String> = Spec::one_of(
-            "Resolution origin for action 'decide': 'human', 'model', or 'cache'",
+            "Resolution origin for actions 'decide' or 'land': 'human', 'model', or 'cache'",
             LAND_PROPOSAL_ORIGINS,
         ),
         held: Option<bool> = Spec::flag(
-            "Whether any conflicted file has a hold/disagreement for action 'decide' (default false)",
+            "Whether any conflicted file has a hold/disagreement for actions 'decide' or 'land' (default false)",
         ),
         policy_allows_auto_land: Option<bool> = Spec::flag(
-            "Whether repository policy permits auto-landing without explicit verification for action 'decide' (default false)",
+            "Whether repository policy permits auto-landing without explicit verification for actions 'decide' or 'land' (default false)",
+        ),
+        expected_proposal_commit_oid: Option<String> = Spec::bytes(
+            "Optional expected proposal commit OID for optimistic concurrency on action 'resolve'",
+            1,
+            64,
+        ),
+        target_tip_oid: Option<String> = Spec::bytes(
+            "Optional target branch tip OID override for actions 'decide', 'resolve', 'verify', or 'land'",
+            1,
+            64,
+        ),
+        target_branch: Option<String> = Spec::bytes(
+            "Target branch name to advance for action 'land' (defaults to repository default base branch)",
+            1,
+            256,
+        ),
+        resolutions: Option<Vec<ProposalFileResolutionArg>> = Spec::ObjArray {
+            desc: "Optional per-file resolution choices for action 'resolve' (defaults to 'accept_proposal' for every conflicted file when omitted)",
+            min_items: 1,
+            max_items: 512,
+            item: ProposalFileResolutionArg::object_schema,
+        },
+        commit_message: Option<String> = Spec::chars(
+            "Optional commit message for action 'land'",
+            1,
+            4096,
+        ),
+        squash: Option<bool> = Spec::flag(
+            "Create a single-parent squash commit instead of a 2-parent merge commit for action 'land' (default false)",
         ),
     }
 }
@@ -2353,6 +2402,105 @@ tool_args! {
             1,
             256,
         ),
+        sync_remote: Option<bool> = Spec::flag(
+            "After local restack succeeds, run policy-gated git push --force-with-lease and retarget any open GitHub PR base via gh pr edit --base (default false; local-only and offline-safe)",
+        ),
+        pr_number: Option<u64> = Spec::int(
+            "Optional GitHub pull request number to retarget when sync_remote is true (auto-detected from open PRs for branch when omitted)",
+            1,
+            MAX_REVISION,
+        ),
+    }
+}
+
+tool_args! {
+    struct PrNumberArgs {
+        repo_path: String = repo_spec(),
+        number: u64 = Spec::int("Pull request number", 1, MAX_REVISION),
+    }
+}
+
+tool_args! {
+    struct PrCreateArgs {
+        repo_path: String = repo_spec(),
+        title: String = Spec::chars("Pull request title", 1, 512),
+        body: Option<String> = Spec::chars("Optional pull request body (Markdown)", 0, 65_536),
+        base: String = Spec::bytes("Base branch name for the pull request", 1, 256),
+        head: Option<String> = Spec::bytes(
+            "Optional head branch name (defaults to current checked-out branch)",
+            1,
+            256,
+        ),
+        draft: Option<bool> = Spec::flag("Create pull request as a draft (default false)"),
+    }
+}
+
+tool_args! {
+    struct PrReviewArgs {
+        repo_path: String = repo_spec(),
+        number: u64 = Spec::int("Pull request number", 1, MAX_REVISION),
+        verdict: String = Spec::one_of(
+            "Review verdict: 'approve', 'request_changes', or 'comment'",
+            PR_REVIEW_VERDICTS,
+        ),
+        body: Option<String> = Spec::chars(
+            "Review comment body (required for 'request_changes' and 'comment')",
+            0,
+            65_536,
+        ),
+    }
+}
+
+tool_args! {
+    struct PrEditBaseArgs {
+        repo_path: String = repo_spec(),
+        number: u64 = Spec::int("Pull request number", 1, MAX_REVISION),
+        base: String = Spec::bytes("New base branch name for the pull request", 1, 256),
+    }
+}
+
+tool_args! {
+    struct PrMergeArgs {
+        repo_path: String = repo_spec(),
+        number: u64 = Spec::int("Pull request number", 1, MAX_REVISION),
+        method: String = Spec::one_of(
+            "Merge method: 'merge', 'squash', or 'rebase'",
+            PR_MERGE_METHODS,
+        ),
+        head_oid: String = Spec::bytes(
+            "Exact 40- or 64-char head commit OID the pull request was reviewed at (--match-head-commit)",
+            1,
+            64,
+        ),
+        delete_branch: Option<bool> = Spec::flag("Delete remote branch after merge (default false)"),
+    }
+}
+
+tool_args! {
+    struct PrOpenWorktreeArgs {
+        repo_path: String = repo_spec(),
+        number: u64 = Spec::int("Pull request number to check out in a linked worktree", 1, MAX_REVISION),
+        cow_caches: Option<bool> = Spec::flag("Copy-on-write clone build caches into the new worktree (default true)"),
+        run_hooks: Option<bool> = Spec::flag("Run post-create worktree hooks (default false)"),
+    }
+}
+
+tool_args! {
+    struct CiTriggerArgs {
+        repo_path: String = repo_spec(),
+        workflow: String = Spec::bytes(
+            "Workflow file path or name (e.g. '.github/workflows/ci.yml')",
+            1,
+            200,
+        ),
+        git_ref: String = Spec::bytes("Branch or tag ref to dispatch the workflow on", 1, 256),
+    }
+}
+
+tool_args! {
+    struct CiRunIdArgs {
+        repo_path: String = repo_spec(),
+        run_id: u64 = Spec::int("GitHub Actions workflow run ID", 1, MAX_REVISION),
     }
 }
 
@@ -4868,11 +5016,15 @@ fn build_tools() -> Vec<Value> {
                                 "branch_deleted": { "type": "boolean" },
                                 "backup_ref": { "type": ["string", "null"] },
                                 "conflict_paths": { "type": "array", "items": { "type": "string" } },
+                                "proposal_ref": { "type": ["string", "null"] },
+                                "would_refuse": { "type": ["string", "null"] },
+                                "green_ref_note": { "type": ["string", "null"] },
                                 "error": { "type": ["string", "null"] }
                             },
                             "required": [
                                 "branch", "status", "already_landed",
-                                "worktree_removed", "branch_deleted", "conflict_paths"
+                                "worktree_removed", "branch_deleted", "conflict_paths",
+                                "proposal_ref", "would_refuse", "green_ref_note"
                             ]
                         }
                     }
@@ -4885,21 +5037,33 @@ fn build_tools() -> Vec<Value> {
         ),
         mutating_tool(
             "waylode_land_proposals",
-            "Inspect, evaluate, or drop ODB conflict resolution proposals",
-            "Manage ODB conflict resolution proposals under refs/gitpulse/proposals/: action 'list' lists proposals, 'read' inspects a proposal package (optionally including bounded UTF-8 blobs), 'decide' evaluates the fail-safe decide_land verification gate, and 'drop' atomically deletes a proposal ref via CAS (policy-gated)",
+            "Inspect, resolve, verify, land, or drop ODB conflict resolution proposals",
+            "Manage ODB conflict resolution proposals under refs/gitpulse/proposals/: action 'list' lists proposals, 'read' inspects a proposal package (optionally including bounded UTF-8 blobs), 'decide' evaluates the fail-safe decide_land verification gate over real conflict keys, 'resolve' builds a resolved ODB tree OID via build_resolved_proposal_tree, 'verify' verifies a candidate tree OID in scratch via verify_candidate_in_scratch, 'land' enforces decide_land, advances target_branch via CAS git update-ref, and drops the proposal ref, and 'drop' atomically deletes a proposal ref via CAS (policy-gated)",
             LandProposalsArgs::properties(),
             &LandProposalsArgs::required(),
             json!({
                 "type": "object",
                 "properties": {
                     "ok": { "type": "boolean" },
-                    "action": { "type": "string", "enum": ["list", "read", "decide", "drop"] },
+                    "action": { "type": "string", "enum": ["list", "read", "decide", "resolve", "verify", "land", "drop"] },
                     "repo_path": { "type": "string" },
                     "proposals": { "type": "array" },
                     "total": { "type": "integer", "minimum": 0 },
                     "malformed_refs": { "type": "integer", "minimum": 0 },
                     "proposal": { "type": ["object", "null"] },
                     "decision": { "type": ["object", "null"] },
+                    "conflict_keys": { "type": ["array", "null"] },
+                    "resolved": { "type": ["object", "null"] },
+                    "verified": { "type": ["boolean", "null"] },
+                    "candidate_tree_oid": { "type": ["string", "null"] },
+                    "verified_tree_oid": { "type": ["string", "null"] },
+                    "candidate_commit_oid": { "type": ["string", "null"] },
+                    "scratch_note": { "type": ["string", "null"] },
+                    "landed": { "type": ["boolean", "null"] },
+                    "target_branch": { "type": ["string", "null"] },
+                    "before_oid": { "type": ["string", "null"] },
+                    "landed_oid": { "type": ["string", "null"] },
+                    "tree_oid": { "type": ["string", "null"] },
                     "dropped": { "type": ["boolean", "null"] }
                 },
                 "required": ["ok", "action", "repo_path"]
@@ -4928,7 +5092,7 @@ fn build_tools() -> Vec<Value> {
         mutating_tool(
             "waylode_stack_restack",
             "Restack a stacked branch onto its updated parent",
-            "Policy-gated branch restack under the repository mutation lock: computes the fork point (or uses explicit fork_point), checks harness::guard_command, and replays the branch onto `onto` via GitWriter::execute_restack",
+            "Policy-gated branch restack under the repository mutation lock: computes the fork point (or uses explicit fork_point), checks harness::guard_command, and replays the branch onto `onto` via GitWriter::execute_restack. When sync_remote is true (default false), also runs policy-gated git push --force-with-lease and retargets any open GitHub PR base via PrAction::EditBase",
             StackRestackArgs::properties(),
             &StackRestackArgs::required(),
             json!({
@@ -4939,7 +5103,12 @@ fn build_tools() -> Vec<Value> {
                     "branch": { "type": "string" },
                     "onto": { "type": "string" },
                     "upstream": { "type": "string" },
-                    "output": { "type": "string" }
+                    "output": { "type": "string" },
+                    "synced_remote": { "type": "boolean" },
+                    "push_output": { "type": ["string", "null"] },
+                    "pr_retargeted": { "type": "boolean" },
+                    "pr_number": { "type": ["integer", "null"] },
+                    "pr_base_output": { "type": ["string", "null"] }
                 },
                 "required": ["ok", "repo_path", "branch", "onto", "upstream", "output"]
             }),
@@ -5176,6 +5345,245 @@ fn build_tools() -> Vec<Value> {
             awake_snapshot_output_schema(),
             false,
         ),
+        tool(
+            "waylode_pr_list",
+            "List GitHub pull requests and repository forge context",
+            "Read-only GitHub context via gh CLI (pull requests, workflow runs, issues, releases, and remote metadata) for a trusted repository.",
+            RepoArgs::properties(),
+            &RepoArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "available": { "type": "boolean" },
+                    "cli_present": { "type": "boolean" },
+                    "host": { "type": "string" },
+                    "owner": { "type": "string" },
+                    "repo": { "type": "string" },
+                    "html_url": { "type": "string" },
+                    "pull_requests": { "type": "array" },
+                    "prs_truncated": { "type": "boolean" },
+                    "prs_error": { "type": ["string", "null"] },
+                    "workflow_runs": { "type": "array" },
+                    "runs_truncated": { "type": "boolean" },
+                    "runs_error": { "type": ["string", "null"] },
+                    "error": { "type": ["string", "null"] }
+                },
+                "required": ["ok", "available", "cli_present", "pull_requests", "workflow_runs"]
+            }),
+        ),
+        tool(
+            "waylode_pr_view",
+            "Inspect a GitHub pull request in detail",
+            "Read-only detailed view of a single GitHub pull request via gh pr view (body, head/base refs, head OID, mergeability, review decision, and CI rollup) for a trusted repository.",
+            PrNumberArgs::properties(),
+            &PrNumberArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "pull_request": { "type": "object" }
+                },
+                "required": ["ok", "pull_request"]
+            }),
+        ),
+        tool(
+            "waylode_pr_diff",
+            "Fetch bounded unified diff for a GitHub pull request",
+            "Read-only unified diff for a single GitHub pull request via gh pr diff --color=never (bounded to 512 KiB on UTF-8 line boundaries) for a trusted repository.",
+            PrNumberArgs::properties(),
+            &PrNumberArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "number": { "type": "integer", "minimum": 1 },
+                    "patch": { "type": "string" },
+                    "truncated": { "type": "boolean" },
+                    "total_bytes": { "type": "integer", "minimum": 0 }
+                },
+                "required": ["ok", "number", "patch", "truncated", "total_bytes"]
+            }),
+        ),
+        mutating_tool(
+            "waylode_pr_create",
+            "Create a GitHub pull request",
+            "Policy-gated GitHub pull request creation via gh pr create (validated title/body/refs, harness::guard_command on exact argv, executed via run_pr_action) for a trusted repository.",
+            PrCreateArgs::properties(),
+            &PrCreateArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "output": { "type": "string" }
+                },
+                "required": ["ok", "output"]
+            }),
+            false,
+        ),
+        mutating_tool(
+            "waylode_pr_review",
+            "Submit a review on a GitHub pull request",
+            "Policy-gated GitHub pull request review via gh pr review (--approve, --request-changes, or --comment; harness::guard_command on exact argv, executed via run_pr_action) for a trusted repository.",
+            PrReviewArgs::properties(),
+            &PrReviewArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "number": { "type": "integer", "minimum": 1 },
+                    "verdict": { "type": "string" },
+                    "output": { "type": "string" }
+                },
+                "required": ["ok", "number", "verdict", "output"]
+            }),
+            false,
+        ),
+        mutating_tool(
+            "waylode_pr_edit_base",
+            "Retarget a GitHub pull request's base branch",
+            "Policy-gated GitHub pull request base retargeting via gh pr edit <number> --base <branch> (PrAction::EditBase, harness::guard_command on exact argv, executed via run_pr_action) for a trusted repository.",
+            PrEditBaseArgs::properties(),
+            &PrEditBaseArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "number": { "type": "integer", "minimum": 1 },
+                    "base": { "type": "string" },
+                    "output": { "type": "string" }
+                },
+                "required": ["ok", "number", "base", "output"]
+            }),
+            false,
+        ),
+        destructive_tool(
+            "waylode_pr_merge",
+            "Merge a GitHub pull request with head-commit pinning",
+            "Policy-gated GitHub pull request merge via gh pr merge --match-head-commit <head_oid> (harness::guard_command on exact argv, executed via run_pr_action) for a trusted repository.",
+            PrMergeArgs::properties(),
+            &PrMergeArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "number": { "type": "integer", "minimum": 1 },
+                    "method": { "type": "string" },
+                    "head_oid": { "type": "string" },
+                    "output": { "type": "string" }
+                },
+                "required": ["ok", "number", "method", "head_oid", "output"]
+            }),
+        ),
+        mutating_tool(
+            "waylode_pr_open_worktree",
+            "Check out a GitHub pull request in a linked worktree",
+            "Policy-gated checkout of a GitHub pull request into a dedicated linked worktree (pr/<number>) without switching the main checkout; every git and gh command is judged by harness::guard_command before execution.",
+            PrOpenWorktreeArgs::properties(),
+            &PrOpenWorktreeArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "worktree": { "type": "object" }
+                },
+                "required": ["ok", "worktree"]
+            }),
+            false,
+        ),
+        tool(
+            "waylode_ci_workflows",
+            "List GitHub Actions workflows for the repository",
+            "Read-only listing of GitHub Actions workflows via gh workflow list for a trusted repository.",
+            RepoArgs::properties(),
+            &RepoArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "available": { "type": "boolean" },
+                    "cli_present": { "type": "boolean" },
+                    "workflows": { "type": "array" },
+                    "truncated": { "type": "boolean" },
+                    "error": { "type": ["string", "null"] }
+                },
+                "required": ["ok", "available", "cli_present", "workflows", "truncated"]
+            }),
+        ),
+        tool(
+            "waylode_ci_runs",
+            "List recent GitHub Actions workflow runs",
+            "Read-only listing of recent GitHub Actions workflow runs via gh run list for a trusted repository.",
+            RepoArgs::properties(),
+            &RepoArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "available": { "type": "boolean" },
+                    "checked": { "type": "boolean" },
+                    "cli_present": { "type": "boolean" },
+                    "owner": { "type": "string" },
+                    "repo": { "type": "string" },
+                    "runs": { "type": "array" },
+                    "truncated": { "type": "boolean" },
+                    "error": { "type": ["string", "null"] }
+                },
+                "required": ["ok", "available", "checked", "cli_present", "runs", "truncated"]
+            }),
+        ),
+        mutating_tool(
+            "waylode_ci_trigger",
+            "Dispatch a GitHub Actions workflow",
+            "Policy-gated GitHub Actions workflow dispatch via gh workflow run <workflow> --ref <git_ref> (harness::guard_command on exact argv) for a trusted repository.",
+            CiTriggerArgs::properties(),
+            &CiTriggerArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "workflow": { "type": "string" },
+                    "git_ref": { "type": "string" },
+                    "output": { "type": "string" }
+                },
+                "required": ["ok", "workflow", "git_ref", "output"]
+            }),
+            false,
+        ),
+        mutating_tool(
+            "waylode_ci_rerun",
+            "Re-run a GitHub Actions workflow run",
+            "Policy-gated GitHub Actions workflow re-run via gh run rerun <run_id> (harness::guard_command on exact argv) for a trusted repository.",
+            CiRunIdArgs::properties(),
+            &CiRunIdArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "run_id": { "type": "integer", "minimum": 1 },
+                    "output": { "type": "string" }
+                },
+                "required": ["ok", "run_id", "output"]
+            }),
+            false,
+        ),
+        mutating_tool(
+            "waylode_ci_cancel",
+            "Cancel an in-flight GitHub Actions workflow run",
+            "Policy-gated GitHub Actions workflow cancellation via gh run cancel <run_id> (harness::guard_command on exact argv) for a trusted repository.",
+            CiRunIdArgs::properties(),
+            &CiRunIdArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "run_id": { "type": "integer", "minimum": 1 },
+                    "output": { "type": "string" }
+                },
+                "required": ["ok", "run_id", "output"]
+            }),
+            false,
+        ),
     ];
     tools.extend(devmap_parity::tool_definitions());
     tools
@@ -5200,7 +5608,7 @@ fn discover_result(modern: bool) -> Value {
             json!({
                 "supportedVersions": [PROTOCOL_VERSION],
                 "capabilities": capabilities(),
-                "instructions": "Waylode control plane (86 canonical tools by default: 74 waylode_* + 12 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_codeintel_*, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
+                "instructions": "Waylode control plane (99 canonical tools by default: 87 waylode_* + 12 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_pr_list, waylode_pr_view, waylode_pr_diff, waylode_ci_workflows, waylode_ci_runs, waylode_codeintel_*, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), GitHub PRs & Actions (waylode_pr_create, waylode_pr_review, waylode_pr_edit_base, waylode_pr_merge, waylode_pr_open_worktree, waylode_ci_trigger, waylode_ci_rerun, waylode_ci_cancel), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, waylode_stack_restack, waylode_pr_*, and waylode_ci_*; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
             }),
         ),
         DISCOVER_TTL_MS,
@@ -7259,6 +7667,19 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         "waylode_stack_restack" => handle_stack_restack(parse(name, arguments)?),
         "waylode_checkpoint_restore" => handle_checkpoint_restore(parse(name, arguments)?),
         "waylode_worktree_commit" => handle_worktree_commit(parse(name, arguments)?),
+        "waylode_pr_list" => handle_pr_list(parse(name, arguments)?),
+        "waylode_pr_view" => handle_pr_view(parse(name, arguments)?),
+        "waylode_pr_diff" => handle_pr_diff(parse(name, arguments)?),
+        "waylode_pr_create" => handle_pr_create(parse(name, arguments)?),
+        "waylode_pr_review" => handle_pr_review(parse(name, arguments)?),
+        "waylode_pr_edit_base" => handle_pr_edit_base(parse(name, arguments)?),
+        "waylode_pr_merge" => handle_pr_merge(parse(name, arguments)?),
+        "waylode_pr_open_worktree" => handle_pr_open_worktree(parse(name, arguments)?),
+        "waylode_ci_workflows" => handle_ci_workflows(parse(name, arguments)?),
+        "waylode_ci_runs" => handle_ci_runs(parse(name, arguments)?),
+        "waylode_ci_trigger" => handle_ci_trigger(parse(name, arguments)?),
+        "waylode_ci_rerun" => handle_ci_rerun(parse(name, arguments)?),
+        "waylode_ci_cancel" => handle_ci_cancel(parse(name, arguments)?),
         name if name.starts_with("devmap_") => {
             devmap_parity::handle(name, arguments).map_err(CommandError::into_message)
         }
@@ -7906,7 +8327,7 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
     let remove_worktrees = a.remove_worktrees.unwrap_or(false);
 
     let mut outcomes: Vec<Option<Value>> = vec![None; a.lanes.len()];
-    let mut queued_indices: Vec<usize> = Vec::new();
+    let mut queued_indices: Vec<(usize, String)> = Vec::new();
     let mut requests: Vec<crate::engine::land_queue::LandRequest> = Vec::new();
 
     for (idx, lane) in a.lanes.iter().enumerate() {
@@ -7923,6 +8344,9 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                 "branch_deleted": false,
                 "backup_ref": Value::Null,
                 "conflict_paths": [],
+                "proposal_ref": Value::Null,
+                "would_refuse": Value::Null,
+                "green_ref_note": Value::Null,
                 "error": format!("Invalid branch name {:?}", lane.branch),
             }));
             continue;
@@ -7939,6 +8363,9 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                 "branch_deleted": false,
                 "backup_ref": Value::Null,
                 "conflict_paths": [],
+                "proposal_ref": Value::Null,
+                "would_refuse": Value::Null,
+                "green_ref_note": Value::Null,
                 "error": format!("Cannot merge branch {branch:?} into itself"),
             }));
             continue;
@@ -7961,6 +8388,9 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                     "branch_deleted": false,
                     "backup_ref": Value::Null,
                     "conflict_paths": [],
+                    "proposal_ref": Value::Null,
+                    "would_refuse": Value::Null,
+                    "green_ref_note": Value::Null,
                     "error": format!("Branch {branch:?} could not be resolved: {}", err.message()),
                 }));
                 continue;
@@ -7984,6 +8414,9 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                     "branch_deleted": false,
                     "backup_ref": Value::Null,
                     "conflict_paths": [],
+                    "proposal_ref": Value::Null,
+                    "would_refuse": Value::Null,
+                    "green_ref_note": Value::Null,
                     "error": format!(
                         "Branch {branch} moved from {} to {} before landing",
                         &expected[..expected.len().min(12)],
@@ -8003,14 +8436,14 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
         req.commit_message = lane.commit_message.clone();
         req.hot_files = lane.hot_files.clone().unwrap_or_default();
         req.verify_in_scratch = lane.verify_in_scratch.unwrap_or(false);
-        queued_indices.push(idx);
+        queued_indices.push((idx, resolved_oid));
         requests.push(req);
     }
 
     if !requests.is_empty() {
         let queue_outcomes =
             crate::engine::land_queue::global_land_queue().submit_batch_static(requests);
-        for (idx, res) in queued_indices.into_iter().zip(queue_outcomes) {
+        for ((idx, resolved_oid), res) in queued_indices.into_iter().zip(queue_outcomes) {
             let lane = &a.lanes[idx];
             let branch = lane.branch.trim();
             outcomes[idx] = Some(match res {
@@ -8025,6 +8458,9 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                     "branch_deleted": false,
                     "backup_ref": Value::Null,
                     "conflict_paths": [],
+                    "proposal_ref": Value::Null,
+                    "would_refuse": landed.would_refuse,
+                    "green_ref_note": landed.green_ref_note,
                     "error": format!(
                         "{branch} already landed on {} as {}, but that landing was reverted by {}; worktree and branch were kept.",
                         landed.target_branch,
@@ -8147,14 +8583,22 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                         "branch_deleted": branch_deleted,
                         "backup_ref": backup_ref,
                         "conflict_paths": [],
+                        "proposal_ref": Value::Null,
+                        "would_refuse": landed.would_refuse,
+                        "green_ref_note": landed.green_ref_note,
                         "error": note,
                     })
                 }
                 Err(crate::engine::land_queue::LandError::Conflict { message, paths, .. }) => {
+                    let proposal_ref =
+                        crate::engine::land_proposals::read_proposal(&repo, &target, &resolved_oid)
+                            .ok()
+                            .flatten()
+                            .map(|pkg| pkg.summary.ref_name);
                     json!({
                         "branch": branch,
                         "status": "conflict",
-                        "source_oid": lane.source_oid,
+                        "source_oid": resolved_oid,
                         "landed_oid": Value::Null,
                         "already_landed": false,
                         "reverted_by": Value::Null,
@@ -8162,6 +8606,9 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                         "branch_deleted": false,
                         "backup_ref": Value::Null,
                         "conflict_paths": paths,
+                        "proposal_ref": proposal_ref,
+                        "would_refuse": Value::Null,
+                        "green_ref_note": Value::Null,
                         "error": message,
                     })
                 }
@@ -8187,7 +8634,7 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                     json!({
                         "branch": branch,
                         "status": status,
-                        "source_oid": lane.source_oid,
+                        "source_oid": resolved_oid,
                         "landed_oid": Value::Null,
                         "already_landed": false,
                         "reverted_by": Value::Null,
@@ -8195,6 +8642,9 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                         "branch_deleted": false,
                         "backup_ref": Value::Null,
                         "conflict_paths": [],
+                        "proposal_ref": Value::Null,
+                        "would_refuse": Value::Null,
+                        "green_ref_note": Value::Null,
                         "error": err.to_string(),
                     })
                 }
@@ -8225,6 +8675,45 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
     }))
 }
 
+fn resolve_proposal_ref_arg(a: &LandProposalsArgs, action: &str) -> Result<String, String> {
+    use crate::engine::land_proposals as lp;
+    if let Some(ref ref_name) = a.ref_name {
+        lp::validate_proposal_ref(ref_name).map_err(CommandError::into_message)?;
+        Ok(ref_name.clone())
+    } else {
+        let branch = a.branch.as_deref().ok_or_else(|| {
+            format!("action '{action}' requires ref_name or both branch and source_oid")
+        })?;
+        let oid = a.source_oid.as_deref().ok_or_else(|| {
+            format!("action '{action}' requires ref_name or both branch and source_oid")
+        })?;
+        lp::proposal_ref_name(branch, oid).map_err(CommandError::into_message)
+    }
+}
+
+fn build_land_verdicts(
+    keys: Vec<crate::engine::land_proposals::ConflictFileKey>,
+    origin: &str,
+    held: bool,
+) -> crate::engine::land_proposals::LandAnswer {
+    use crate::engine::land_proposals as lp;
+    let files = keys
+        .into_iter()
+        .map(|key| {
+            if held {
+                let mut v = lp::FileResolutionVerdict::proposed_by_model(key, None, None);
+                v.hold_reason = Some("held for manual review".to_string());
+                v
+            } else if matches!(origin, "human" | "cache") {
+                lp::FileResolutionVerdict::resolved_by_rule(key, None, None)
+            } else {
+                lp::FileResolutionVerdict::proposed_by_model(key, None, None)
+            }
+        })
+        .collect();
+    lp::LandAnswer { files }
+}
+
 fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
     use crate::engine::land_proposals as lp;
     crate::repository_trust::require(std::path::Path::new(&a.repo_path))
@@ -8246,19 +8735,9 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
             }))
         }
         "read" => {
-            let pkg = if let Some(ref ref_name) = a.ref_name {
-                lp::read_proposal_by_ref(&repo, ref_name).map_err(CommandError::into_message)?
-            } else {
-                let branch = a
-                    .branch
-                    .as_deref()
-                    .ok_or("action 'read' requires ref_name or both branch and source_oid")?;
-                let oid = a
-                    .source_oid
-                    .as_deref()
-                    .ok_or("action 'read' requires ref_name or both branch and source_oid")?;
-                lp::read_proposal(&repo, branch, oid).map_err(CommandError::into_message)?
-            };
+            let exact_ref = resolve_proposal_ref_arg(&a, "read")?;
+            let pkg =
+                lp::read_proposal_by_ref(&repo, &exact_ref).map_err(CommandError::into_message)?;
             let include_blobs = a.include_blobs.unwrap_or(false);
             let proposal_json = pkg.map(|p| {
                 let files: Vec<Value> = p
@@ -8299,27 +8778,44 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
                 .as_deref()
                 .ok_or("action 'decide' requires candidate_tree_oid")?;
             let origin = a.origin.as_deref().unwrap_or("model");
-            let dummy_key = lp::ConflictFileKey::new(
-                "proposal",
-                "0".repeat(40),
-                "0".repeat(40),
-                "0".repeat(40),
-                "100644",
-                "100644",
-                "100644",
-            );
-            let verdict = if a.held.unwrap_or(false) {
-                let mut v = lp::FileResolutionVerdict::proposed_by_model(dummy_key, None, None);
-                v.hold_reason = Some("held for manual review".to_string());
-                v
-            } else if matches!(origin, "human" | "cache") {
-                lp::FileResolutionVerdict::resolved_by_rule(dummy_key, None, None)
+            let held = a.held.unwrap_or(false);
+
+            let has_proposal_ref =
+                a.ref_name.is_some() || (a.branch.is_some() && a.source_oid.is_some());
+            let conflict_keys = if has_proposal_ref {
+                let exact_ref = resolve_proposal_ref_arg(&a, "decide")?;
+                let pkg = lp::read_proposal_by_ref(&repo, &exact_ref)
+                    .map_err(CommandError::into_message)?
+                    .ok_or_else(|| format!("proposal ref {exact_ref} does not exist"))?;
+                let tip_oid = a.target_tip_oid.as_deref().unwrap_or(&pkg.summary.tip_oid);
+                lp::extract_conflict_keys(&repo, tip_oid, &pkg.summary.source_commit_oid)
+                    .map_err(CommandError::into_message)?
             } else {
-                lp::FileResolutionVerdict::proposed_by_model(dummy_key, None, None)
+                vec![lp::ConflictFileKey::new(
+                    "<candidate>",
+                    candidate,
+                    candidate,
+                    candidate,
+                    "040000",
+                    "040000",
+                    "040000",
+                )]
             };
-            let answer = lp::LandAnswer {
-                files: vec![verdict],
+
+            let keys_for_answer = if conflict_keys.is_empty() {
+                vec![lp::ConflictFileKey::new(
+                    "<candidate>",
+                    candidate,
+                    candidate,
+                    candidate,
+                    "040000",
+                    "040000",
+                    "040000",
+                )]
+            } else {
+                conflict_keys.clone()
             };
+            let answer = build_land_verdicts(keys_for_answer, origin, held);
             let decision = lp::decide_land(&lp::LandDecisionInput {
                 answer: Some(&answer),
                 candidate_tree_oid: candidate,
@@ -8330,6 +8826,7 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
                 "ok": true,
                 "action": "decide",
                 "repo_path": a.repo_path,
+                "conflict_keys": conflict_keys,
                 "decision": {
                     "allowed": decision.allowed,
                     "proposes": decision.proposes,
@@ -8337,21 +8834,332 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
                 }
             }))
         }
-        "drop" => {
-            let exact_ref = if let Some(ref ref_name) = a.ref_name {
-                lp::validate_proposal_ref(ref_name).map_err(CommandError::into_message)?;
-                ref_name.clone()
-            } else {
-                let branch = a
-                    .branch
-                    .as_deref()
-                    .ok_or("action 'drop' requires ref_name or both branch and source_oid")?;
-                let oid = a
-                    .source_oid
-                    .as_deref()
-                    .ok_or("action 'drop' requires ref_name or both branch and source_oid")?;
-                lp::proposal_ref_name(branch, oid).map_err(CommandError::into_message)?
+        "resolve" => {
+            use crate::diff::conflict_session::{
+                build_resolved_proposal_tree, BuildProposalTreeRequest, ConflictFileChoice,
+                ProposalFileResolution, ProposalResolutionChoice,
             };
+            let exact_ref = resolve_proposal_ref_arg(&a, "resolve")?;
+            let resolutions = if let Some(ref items) = a.resolutions {
+                items
+                    .iter()
+                    .map(|item| {
+                        let choice = match item.choice.as_str() {
+                            "accept_proposal" => ProposalResolutionChoice::AcceptProposal,
+                            "ours" => {
+                                ProposalResolutionChoice::SessionChoice(ConflictFileChoice::Ours)
+                            }
+                            "theirs" => {
+                                ProposalResolutionChoice::SessionChoice(ConflictFileChoice::Theirs)
+                            }
+                            other => {
+                                return Err(format!(
+                                    "unsupported proposal resolution choice {other:?}"
+                                ))
+                            }
+                        };
+                        Ok(ProposalFileResolution {
+                            file_path: item.file_path.clone(),
+                            revision: item.revision.clone(),
+                            choice,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, String>>()?
+            } else {
+                let pkg = lp::read_proposal_by_ref(&repo, &exact_ref)
+                    .map_err(CommandError::into_message)?
+                    .ok_or_else(|| format!("proposal ref {exact_ref} does not exist"))?;
+                let tip_oid = a.target_tip_oid.as_deref().unwrap_or(&pkg.summary.tip_oid);
+                let keys =
+                    lp::extract_conflict_keys(&repo, tip_oid, &pkg.summary.source_commit_oid)
+                        .map_err(CommandError::into_message)?;
+                keys.into_iter()
+                    .map(|key| ProposalFileResolution {
+                        file_path: key.path,
+                        revision: None,
+                        choice: ProposalResolutionChoice::AcceptProposal,
+                    })
+                    .collect()
+            };
+
+            let resolved = build_resolved_proposal_tree(
+                &a.repo_path,
+                &BuildProposalTreeRequest {
+                    proposal_ref: exact_ref,
+                    expected_proposal_commit_oid: a.expected_proposal_commit_oid.clone(),
+                    target_tip_oid: a.target_tip_oid.clone(),
+                    resolutions,
+                },
+            )
+            .map_err(CommandError::into_message)?;
+
+            Ok(json!({
+                "ok": true,
+                "action": "resolve",
+                "repo_path": a.repo_path,
+                "resolved": resolved,
+            }))
+        }
+        "verify" => {
+            let candidate_tree_oid = a
+                .candidate_tree_oid
+                .as_deref()
+                .ok_or("action 'verify' requires candidate_tree_oid")?;
+            if !lp::is_full_lowercase_oid(candidate_tree_oid) {
+                return Err(format!(
+                    "Invalid candidate_tree_oid {candidate_tree_oid:?}: expected full lowercase hex OID"
+                ));
+            }
+            let obj_type =
+                crate::engine::git_cli::git_text(&repo, &["cat-file", "-t", candidate_tree_oid])
+                    .map_err(CommandError::into_message)?;
+            if obj_type.trim() != "tree" {
+                return Err(format!(
+                    "candidate_tree_oid {candidate_tree_oid} is a {}, expected tree",
+                    obj_type.trim()
+                ));
+            }
+
+            let mut commit_args: Vec<String> =
+                vec!["commit-tree".to_string(), candidate_tree_oid.to_string()];
+            let has_proposal_ref =
+                a.ref_name.is_some() || (a.branch.is_some() && a.source_oid.is_some());
+            if has_proposal_ref {
+                let exact_ref = resolve_proposal_ref_arg(&a, "verify")?;
+                let pkg = lp::read_proposal_by_ref(&repo, &exact_ref)
+                    .map_err(CommandError::into_message)?
+                    .ok_or_else(|| format!("proposal ref {exact_ref} does not exist"))?;
+                let tip_oid = a.target_tip_oid.as_deref().unwrap_or(&pkg.summary.tip_oid);
+                if !lp::is_full_lowercase_oid(tip_oid) {
+                    return Err(format!("Invalid target_tip_oid {tip_oid:?}"));
+                }
+                commit_args.extend(["-p".to_string(), tip_oid.to_string()]);
+                if !a.squash.unwrap_or(false) {
+                    commit_args.extend(["-p".to_string(), pkg.summary.source_commit_oid]);
+                }
+            }
+            commit_args.extend([
+                "-m".to_string(),
+                "waylode: verify resolved proposal tree".to_string(),
+            ]);
+
+            let commit_refs: Vec<&str> = commit_args.iter().map(String::as_str).collect();
+            let candidate_commit_oid = crate::engine::git_cli::git_text(&repo, &commit_refs)
+                .map_err(CommandError::into_message)?
+                .trim()
+                .to_string();
+            if !lp::is_full_lowercase_oid(&candidate_commit_oid) {
+                return Err(format!(
+                    "git commit-tree returned invalid commit OID {candidate_commit_oid:?}"
+                ));
+            }
+
+            let repo_path_str = a.repo_path.clone();
+            let mut gate = |args: &[&str]| -> Result<(), CommandError> {
+                let argv: Vec<&str> = std::iter::once("git").chain(args.iter().copied()).collect();
+                crate::harness::guard_command(&repo_path_str, &argv)
+                    .map(|_| ())
+                    .map_err(CommandError::plain)
+            };
+            let mut verifier = |scratch: &std::path::Path, candidate: &str| {
+                crate::engine::land_queue::run_ci_local_verifier(scratch, candidate)
+            };
+            let report = crate::engine::land_queue::verify_candidate_in_scratch(
+                &repo,
+                &candidate_commit_oid,
+                &mut verifier,
+                &mut gate,
+            )
+            .map_err(|failure| format!("scratch verification failed: {failure:?}"))?;
+            if !report.verified {
+                return Err("scratch verification did not confirm the candidate tree".to_string());
+            }
+            let scratch_note = crate::engine::land_queue::scratch_report_note(report);
+            Ok(json!({
+                "ok": true,
+                "action": "verify",
+                "repo_path": a.repo_path,
+                "verified": true,
+                "candidate_tree_oid": candidate_tree_oid,
+                "verified_tree_oid": candidate_tree_oid,
+                "candidate_commit_oid": candidate_commit_oid,
+                "scratch_note": scratch_note,
+            }))
+        }
+        "land" => {
+            let exact_ref = resolve_proposal_ref_arg(&a, "land")?;
+            let candidate_tree_oid = a
+                .candidate_tree_oid
+                .as_deref()
+                .ok_or("action 'land' requires candidate_tree_oid")?;
+            if !lp::is_full_lowercase_oid(candidate_tree_oid) {
+                return Err(format!(
+                    "Invalid candidate_tree_oid {candidate_tree_oid:?}: expected full lowercase hex OID"
+                ));
+            }
+
+            let pkg = lp::read_proposal_by_ref(&repo, &exact_ref)
+                .map_err(CommandError::into_message)?
+                .ok_or_else(|| format!("proposal ref {exact_ref} does not exist"))?;
+
+            let target_branch = match a
+                .target_branch
+                .as_deref()
+                .or(a.branch.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(name) => {
+                    crate::engine::git_writer::validate_ref_name(name)
+                        .map_err(CommandError::into_message)?;
+                    name.to_string()
+                }
+                None => crate::engine::git_reader::compute_default_base(&repo)
+                    .checked()
+                    .ok()
+                    .and_then(|d| d.base.map(|(n, _)| n))
+                    .unwrap_or_else(|| "main".to_string()),
+            };
+            let target_hash =
+                lp::branch_proposal_hash(&target_branch).map_err(CommandError::into_message)?;
+            if target_hash != pkg.summary.branch_hash {
+                return Err(format!(
+                    "Proposal {exact_ref} belongs to branch hash {}, not target_branch {target_branch:?} (hash {target_hash})",
+                    pkg.summary.branch_hash
+                ));
+            }
+
+            let target_ref = format!("refs/heads/{target_branch}");
+            let current_tip = crate::engine::git_cli::git_text(
+                &repo,
+                &["rev-parse", "--verify", &format!("{target_ref}^{{commit}}")],
+            )
+            .map_err(CommandError::into_message)?
+            .trim()
+            .to_string();
+            let expected_tip = a.target_tip_oid.as_deref().unwrap_or(&pkg.summary.tip_oid);
+            if current_tip != expected_tip {
+                return Err(format!(
+                    "Target branch {target_branch} moved from {expected_tip} to {current_tip}; resolve and verify against the new tip before landing"
+                ));
+            }
+
+            let conflict_keys =
+                lp::extract_conflict_keys(&repo, &current_tip, &pkg.summary.source_commit_oid)
+                    .map_err(CommandError::into_message)?;
+            let origin = a.origin.as_deref().unwrap_or("model");
+            let held = a.held.unwrap_or(false);
+            let keys_for_answer = if conflict_keys.is_empty() {
+                vec![lp::ConflictFileKey::new(
+                    "<candidate>",
+                    candidate_tree_oid,
+                    candidate_tree_oid,
+                    candidate_tree_oid,
+                    "040000",
+                    "040000",
+                    "040000",
+                )]
+            } else {
+                conflict_keys.clone()
+            };
+            let answer = build_land_verdicts(keys_for_answer, origin, held);
+            let decision = lp::decide_land(&lp::LandDecisionInput {
+                answer: Some(&answer),
+                candidate_tree_oid,
+                verified_tree_oid: a.verified_tree_oid.as_deref(),
+                verify_required: !a.policy_allows_auto_land.unwrap_or(false),
+            });
+            if !decision.allowed {
+                return Err(format!(
+                    "land refused by decide_land: {}",
+                    decision
+                        .reason_message()
+                        .unwrap_or_else(|| "not allowed".to_string())
+                ));
+            }
+
+            let obj_type =
+                crate::engine::git_cli::git_text(&repo, &["cat-file", "-t", candidate_tree_oid])
+                    .map_err(CommandError::into_message)?;
+            if obj_type.trim() != "tree" {
+                return Err(format!(
+                    "candidate_tree_oid {candidate_tree_oid} is a {}, expected tree",
+                    obj_type.trim()
+                ));
+            }
+
+            let short_src =
+                &pkg.summary.source_commit_oid[..pkg.summary.source_commit_oid.len().min(12)];
+            let message = a
+                .commit_message
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    format!(
+                        "Merge conflict resolution for {} ({short_src})",
+                        pkg.summary.requested_by
+                    )
+                });
+
+            let mut commit_args: Vec<String> = vec![
+                "commit-tree".to_string(),
+                candidate_tree_oid.to_string(),
+                "-p".to_string(),
+                current_tip.clone(),
+            ];
+            if !a.squash.unwrap_or(false) {
+                commit_args.extend(["-p".to_string(), pkg.summary.source_commit_oid.clone()]);
+            }
+            commit_args.extend(["-m".to_string(), message]);
+            let commit_refs: Vec<&str> = commit_args.iter().map(String::as_str).collect();
+            let landed_oid = crate::engine::git_cli::git_text(&repo, &commit_refs)
+                .map_err(CommandError::into_message)?
+                .trim()
+                .to_string();
+            if !lp::is_full_lowercase_oid(&landed_oid) {
+                return Err(format!(
+                    "git commit-tree returned invalid commit OID {landed_oid:?}"
+                ));
+            }
+
+            let update_argv = [
+                "git",
+                "update-ref",
+                "--no-deref",
+                &target_ref,
+                &landed_oid,
+                &current_tip,
+            ];
+            crate::harness::guard_command(&a.repo_path, &update_argv)?;
+            crate::engine::git_cli::git_text(&repo, &update_argv[1..])
+                .map_err(CommandError::into_message)?;
+
+            crate::harness::guard_command(&a.repo_path, &["git", "update-ref", "-d", &exact_ref])?;
+            let dropped =
+                lp::drop_proposal_by_ref(&repo, &exact_ref).map_err(CommandError::into_message)?;
+
+            Ok(json!({
+                "ok": true,
+                "action": "land",
+                "repo_path": a.repo_path,
+                "landed": true,
+                "target_branch": target_branch,
+                "before_oid": current_tip,
+                "landed_oid": landed_oid,
+                "tree_oid": candidate_tree_oid,
+                "dropped": dropped,
+                "conflict_keys": conflict_keys,
+                "decision": {
+                    "allowed": decision.allowed,
+                    "proposes": decision.proposes,
+                    "reason": decision.reason_message(),
+                },
+            }))
+        }
+        "drop" => {
+            let exact_ref = resolve_proposal_ref_arg(&a, "drop")?;
             crate::harness::guard_command(&a.repo_path, &["git", "update-ref", "-d", &exact_ref])?;
             let dropped =
                 lp::drop_proposal_by_ref(&repo, &exact_ref).map_err(CommandError::into_message)?;
@@ -8480,6 +9288,66 @@ fn handle_stack_restack(a: StackRestackArgs) -> Result<Value, String> {
     crate::harness::guard_command(&a.repo_path, &planned)?;
     let output = crate::engine::GitWriter::execute_restack(&repo, &a.branch, &a.onto, &upstream)
         .map_err(CommandError::into_message)?;
+    drop(_guard);
+
+    let sync_remote = a.sync_remote.unwrap_or(false);
+    let mut push_output: Option<String> = None;
+    let mut pr_retargeted = false;
+    let mut pr_number: Option<u64> = a.pr_number;
+    let mut pr_base_output: Option<String> = None;
+
+    if sync_remote {
+        let push_args =
+            crate::engine::GitWriter::plan_push(&a.repo_path, None, Some(&a.branch), true)
+                .map_err(CommandError::into_message)?;
+        let push_argv: Vec<&str> = std::iter::once("git")
+            .chain(push_args.iter().map(String::as_str))
+            .collect();
+        crate::harness::guard_command(&a.repo_path, &push_argv)?;
+        let pushed = crate::engine::GitWriter::push_planned(&a.repo_path, &push_args)
+            .map_err(CommandError::into_message)?;
+        push_output = Some(pushed);
+
+        let remote = crate::github::discover_github_remote(&a.repo_path)
+            .map_err(CommandError::into_message)?;
+        match remote {
+            Some(gh_remote) => {
+                let target_pr = match pr_number {
+                    Some(num) => Some(num),
+                    None => {
+                        let ctx = crate::github::load_github_context(&a.repo_path);
+                        ctx.pull_requests
+                            .iter()
+                            .find(|pr| {
+                                pr.head_ref == a.branch && pr.state.eq_ignore_ascii_case("OPEN")
+                            })
+                            .filter(|pr| pr.base_ref != a.onto)
+                            .map(|pr| pr.number)
+                    }
+                };
+                if let Some(num) = target_pr {
+                    let action = crate::github::PrAction::EditBase {
+                        number: num,
+                        base: a.onto.clone(),
+                    };
+                    let argv = crate::github::pr_action_argv(&gh_remote, &action, None)
+                        .map_err(CommandError::into_message)?;
+                    let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+                    crate::harness::guard_command(&a.repo_path, &refs)?;
+                    let edited = crate::github::run_pr_action(&a.repo_path, &argv)
+                        .map_err(CommandError::into_message)?;
+                    pr_number = Some(num);
+                    pr_retargeted = true;
+                    pr_base_output = Some(edited);
+                }
+            }
+            None => {
+                if pr_number.is_some() {
+                    return Err("Cannot retarget PR base: no GitHub remote configured".to_string());
+                }
+            }
+        }
+    }
 
     Ok(json!({
         "ok": true,
@@ -8487,6 +9355,283 @@ fn handle_stack_restack(a: StackRestackArgs) -> Result<Value, String> {
         "branch": a.branch,
         "onto": a.onto,
         "upstream": upstream,
+        "output": output,
+        "synced_remote": sync_remote,
+        "push_output": push_output,
+        "pr_retargeted": pr_retargeted,
+        "pr_number": pr_number,
+        "pr_base_output": pr_base_output,
+    }))
+}
+
+fn handle_pr_list(a: RepoArgs) -> Result<Value, String> {
+    crate::repository_trust::require(std::path::Path::new(&a.repo_path))
+        .map_err(CommandError::into_message)?;
+    let ctx = crate::github::load_github_context(&a.repo_path);
+    Ok(json!({
+        "ok": ctx.available && ctx.error.is_none(),
+        "available": ctx.available,
+        "cli_present": ctx.cli_present,
+        "host": ctx.host,
+        "owner": ctx.owner,
+        "repo": ctx.repo,
+        "html_url": ctx.html_url,
+        "pull_requests": ctx.pull_requests,
+        "prs_truncated": ctx.prs_truncated,
+        "prs_error": ctx.prs_error,
+        "workflow_runs": ctx.workflow_runs,
+        "runs_truncated": ctx.runs_truncated,
+        "runs_error": ctx.runs_error,
+        "error": ctx.error,
+    }))
+}
+
+fn handle_pr_view(a: PrNumberArgs) -> Result<Value, String> {
+    crate::repository_trust::require(std::path::Path::new(&a.repo_path))
+        .map_err(CommandError::into_message)?;
+    let detail = crate::github::view_pull_request(&a.repo_path, a.number)
+        .map_err(CommandError::into_message)?;
+    Ok(json!({
+        "ok": true,
+        "pull_request": detail,
+    }))
+}
+
+fn handle_pr_diff(a: PrNumberArgs) -> Result<Value, String> {
+    crate::repository_trust::require(std::path::Path::new(&a.repo_path))
+        .map_err(CommandError::into_message)?;
+    let diff = crate::github::fetch_pull_request_diff(&a.repo_path, a.number)
+        .map_err(CommandError::into_message)?;
+    Ok(json!({
+        "ok": true,
+        "number": diff.number,
+        "patch": diff.patch,
+        "truncated": diff.truncated,
+        "total_bytes": diff.total_bytes,
+    }))
+}
+
+fn handle_pr_create(a: PrCreateArgs) -> Result<Value, String> {
+    crate::repository_trust::require(std::path::Path::new(&a.repo_path))
+        .map_err(CommandError::into_message)?;
+    let remote = crate::github::discover_github_remote(&a.repo_path)
+        .map_err(CommandError::into_message)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    let head = match a.head {
+        Some(h) => Some(h),
+        None => crate::engine::GitReader::current_branch(&a.repo_path)
+            .map_err(CommandError::into_message)?,
+    };
+    let action = crate::github::PrAction::Create {
+        title: a.title,
+        body: a.body.unwrap_or_default(),
+        base: a.base,
+        draft: a.draft.unwrap_or(false),
+    };
+    let argv = crate::github::pr_action_argv(&remote, &action, head.as_deref())
+        .map_err(CommandError::into_message)?;
+    let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+    crate::harness::guard_command(&a.repo_path, &refs)?;
+    let output =
+        crate::github::run_pr_action(&a.repo_path, &argv).map_err(CommandError::into_message)?;
+    Ok(json!({
+        "ok": true,
+        "output": output,
+    }))
+}
+
+fn handle_pr_review(a: PrReviewArgs) -> Result<Value, String> {
+    crate::repository_trust::require(std::path::Path::new(&a.repo_path))
+        .map_err(CommandError::into_message)?;
+    let remote = crate::github::discover_github_remote(&a.repo_path)
+        .map_err(CommandError::into_message)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    let verdict = match a.verdict.as_str() {
+        "approve" => crate::github::PrReviewVerdict::Approve,
+        "request_changes" => crate::github::PrReviewVerdict::RequestChanges,
+        "comment" => crate::github::PrReviewVerdict::Comment,
+        other => return Err(format!("unsupported PR review verdict {other:?}")),
+    };
+    let action = crate::github::PrAction::Review {
+        number: a.number,
+        verdict,
+        body: a.body.unwrap_or_default(),
+    };
+    let argv = crate::github::pr_action_argv(&remote, &action, None)
+        .map_err(CommandError::into_message)?;
+    let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+    crate::harness::guard_command(&a.repo_path, &refs)?;
+    let output =
+        crate::github::run_pr_action(&a.repo_path, &argv).map_err(CommandError::into_message)?;
+    Ok(json!({
+        "ok": true,
+        "number": a.number,
+        "verdict": a.verdict,
+        "output": output,
+    }))
+}
+
+fn handle_pr_edit_base(a: PrEditBaseArgs) -> Result<Value, String> {
+    crate::repository_trust::require(std::path::Path::new(&a.repo_path))
+        .map_err(CommandError::into_message)?;
+    let remote = crate::github::discover_github_remote(&a.repo_path)
+        .map_err(CommandError::into_message)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    let action = crate::github::PrAction::EditBase {
+        number: a.number,
+        base: a.base.clone(),
+    };
+    let argv = crate::github::pr_action_argv(&remote, &action, None)
+        .map_err(CommandError::into_message)?;
+    let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+    crate::harness::guard_command(&a.repo_path, &refs)?;
+    let output =
+        crate::github::run_pr_action(&a.repo_path, &argv).map_err(CommandError::into_message)?;
+    Ok(json!({
+        "ok": true,
+        "number": a.number,
+        "base": a.base,
+        "output": output,
+    }))
+}
+
+fn handle_pr_merge(a: PrMergeArgs) -> Result<Value, String> {
+    crate::repository_trust::require(std::path::Path::new(&a.repo_path))
+        .map_err(CommandError::into_message)?;
+    let remote = crate::github::discover_github_remote(&a.repo_path)
+        .map_err(CommandError::into_message)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    let method = match a.method.as_str() {
+        "merge" => crate::github::PrMergeMethod::Merge,
+        "squash" => crate::github::PrMergeMethod::Squash,
+        "rebase" => crate::github::PrMergeMethod::Rebase,
+        other => return Err(format!("unsupported PR merge method {other:?}")),
+    };
+    let action = crate::github::PrAction::Merge {
+        number: a.number,
+        method,
+        delete_branch: a.delete_branch.unwrap_or(false),
+        head_oid: a.head_oid.clone(),
+    };
+    let argv = crate::github::pr_action_argv(&remote, &action, None)
+        .map_err(CommandError::into_message)?;
+    let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+    crate::harness::guard_command(&a.repo_path, &refs)?;
+    let output =
+        crate::github::run_pr_action(&a.repo_path, &argv).map_err(CommandError::into_message)?;
+    Ok(json!({
+        "ok": true,
+        "number": a.number,
+        "method": a.method,
+        "head_oid": a.head_oid,
+        "output": output,
+    }))
+}
+
+fn handle_pr_open_worktree(a: PrOpenWorktreeArgs) -> Result<Value, String> {
+    crate::repository_trust::require(std::path::Path::new(&a.repo_path))
+        .map_err(CommandError::into_message)?;
+    let gate = |repo: &str, argv: &[&str]| -> Result<(), String> {
+        crate::harness::guard_command(repo, argv).map(|_| ())
+    };
+    let opened = crate::github::pr_worktree::open_pull_request_worktree(
+        &a.repo_path,
+        a.number,
+        a.cow_caches.unwrap_or(true),
+        a.run_hooks.unwrap_or(false),
+        &gate,
+    )
+    .map_err(|err| CommandError::from(err).into_message())?;
+    Ok(json!({
+        "ok": true,
+        "worktree": opened,
+    }))
+}
+
+fn handle_ci_workflows(a: RepoArgs) -> Result<Value, String> {
+    crate::repository_trust::require(std::path::Path::new(&a.repo_path))
+        .map_err(CommandError::into_message)?;
+    let report = crate::github::actions::load_workflows_report(&a.repo_path);
+    Ok(json!({
+        "ok": report.available && report.error.is_none(),
+        "available": report.available,
+        "cli_present": report.cli_present,
+        "workflows": report.workflows,
+        "truncated": report.truncated,
+        "error": report.error,
+    }))
+}
+
+fn handle_ci_runs(a: RepoArgs) -> Result<Value, String> {
+    crate::repository_trust::require(std::path::Path::new(&a.repo_path))
+        .map_err(CommandError::into_message)?;
+    let report = crate::github::load_workflow_runs_report(&a.repo_path);
+    Ok(json!({
+        "ok": report.available && report.checked && report.error.is_none(),
+        "available": report.available,
+        "checked": report.checked,
+        "cli_present": report.cli_present,
+        "owner": report.owner,
+        "repo": report.repo,
+        "runs": report.runs,
+        "truncated": report.truncated,
+        "error": report.error,
+    }))
+}
+
+fn handle_ci_trigger(a: CiTriggerArgs) -> Result<Value, String> {
+    crate::repository_trust::require(std::path::Path::new(&a.repo_path))
+        .map_err(CommandError::into_message)?;
+    let remote = crate::github::discover_github_remote(&a.repo_path)
+        .map_err(CommandError::into_message)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    let argv = crate::github::actions::trigger_workflow_argv(&remote, &a.workflow, &a.git_ref)
+        .map_err(CommandError::into_message)?;
+    let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+    crate::harness::guard_command(&a.repo_path, &refs)?;
+    let output =
+        crate::github::actions::trigger_workflow(&a.repo_path, &remote, &a.workflow, &a.git_ref)
+            .map_err(CommandError::into_message)?;
+    Ok(json!({
+        "ok": true,
+        "workflow": a.workflow,
+        "git_ref": a.git_ref,
+        "output": output,
+    }))
+}
+
+fn handle_ci_rerun(a: CiRunIdArgs) -> Result<Value, String> {
+    crate::repository_trust::require(std::path::Path::new(&a.repo_path))
+        .map_err(CommandError::into_message)?;
+    let remote = crate::github::discover_github_remote(&a.repo_path)
+        .map_err(CommandError::into_message)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    let argv = crate::github::actions::rerun_run_argv(&remote, a.run_id)?;
+    let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+    crate::harness::guard_command(&a.repo_path, &refs)?;
+    let output = crate::github::actions::rerun_workflow_run(&a.repo_path, &remote, a.run_id)
+        .map_err(CommandError::into_message)?;
+    Ok(json!({
+        "ok": true,
+        "run_id": a.run_id,
+        "output": output,
+    }))
+}
+
+fn handle_ci_cancel(a: CiRunIdArgs) -> Result<Value, String> {
+    crate::repository_trust::require(std::path::Path::new(&a.repo_path))
+        .map_err(CommandError::into_message)?;
+    let remote = crate::github::discover_github_remote(&a.repo_path)
+        .map_err(CommandError::into_message)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    let argv = crate::github::actions::cancel_run_argv(&remote, a.run_id)?;
+    let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+    crate::harness::guard_command(&a.repo_path, &refs)?;
+    let output = crate::github::actions::cancel_workflow_run(&a.repo_path, &remote, a.run_id)
+        .map_err(CommandError::into_message)?;
+    Ok(json!({
+        "ok": true,
+        "run_id": a.run_id,
         "output": output,
     }))
 }
@@ -9665,6 +10810,14 @@ mod tests {
                             | "waylode_agent_wait"
                             | "waylode_claim_transfer"
                             | "waylode_awake_session"
+                            | "waylode_pr_create"
+                            | "waylode_pr_review"
+                            | "waylode_pr_edit_base"
+                            | "waylode_pr_merge"
+                            | "waylode_pr_open_worktree"
+                            | "waylode_ci_trigger"
+                            | "waylode_ci_rerun"
+                            | "waylode_ci_cancel"
                     ),
                     "unexpected mutating tool {name}"
                 );
@@ -9683,6 +10836,7 @@ mod tests {
                             | "waylode_worktree_merge_batch"
                             | "waylode_checkpoint_restore"
                             | "waylode_session_teardown"
+                            | "waylode_pr_merge"
                     ),
                     "{name} has the wrong destructiveHint"
                 );
@@ -10549,6 +11703,25 @@ mod tests {
         ("waylode_landed", "one landing record, no list"),
         ("devmap_status", "one status envelope, no list"),
         ("devmap_preview", "one preview verdict, no list"),
+        ("waylode_pr_view", "one pull request record, no list"),
+        ("waylode_pr_diff", "one pull request diff payload, no list"),
+        ("waylode_pr_create", "one PR creation receipt, no list"),
+        ("waylode_pr_review", "one PR review receipt, no list"),
+        ("waylode_pr_edit_base", "one PR base-edit receipt, no list"),
+        ("waylode_pr_merge", "one PR merge receipt, no list"),
+        (
+            "waylode_pr_open_worktree",
+            "one PR worktree receipt, no list",
+        ),
+        (
+            "waylode_ci_trigger",
+            "one CI workflow trigger receipt, no list",
+        ),
+        ("waylode_ci_rerun", "one CI workflow rerun receipt, no list"),
+        (
+            "waylode_ci_cancel",
+            "one CI workflow cancel receipt, no list",
+        ),
     ];
 
     /// Tools whose payload exists only where the desktop mailbox carries
@@ -10640,6 +11813,18 @@ mod tests {
         (
             "waylode_land_proposals",
             "no fixture repository holds a conflict resolution proposal; bounds are held by land_proposals engine tests",
+        ),
+        (
+            "waylode_pr_list",
+            "fixture repositories have no GitHub remote or authenticated gh session",
+        ),
+        (
+            "waylode_ci_workflows",
+            "fixture repositories have no GitHub remote or authenticated gh session",
+        ),
+        (
+            "waylode_ci_runs",
+            "fixture repositories have no GitHub remote or authenticated gh session",
         ),
         (
             "waylode_checkpoint_restore",
@@ -11865,6 +13050,66 @@ mod tests {
             );
         }
 
+        // Tools that require a configured GitHub remote + `gh` CLI cannot produce
+        // a live payload on local offline fixtures; verify each accepts valid
+        // arguments and fails specifically for want of a GitHub remote / `gh`.
+        let github_remote_only: [(&str, Value); 10] = [
+            (
+                "waylode_pr_view",
+                json!({ "repo_path": wt_repo, "number": 1 }),
+            ),
+            (
+                "waylode_pr_diff",
+                json!({ "repo_path": wt_repo, "number": 1 }),
+            ),
+            (
+                "waylode_pr_create",
+                json!({ "repo_path": wt_repo, "title": "probe", "base": "main" }),
+            ),
+            (
+                "waylode_pr_review",
+                json!({ "repo_path": wt_repo, "number": 1, "verdict": "approve" }),
+            ),
+            (
+                "waylode_pr_edit_base",
+                json!({ "repo_path": wt_repo, "number": 1, "base": "main" }),
+            ),
+            (
+                "waylode_pr_merge",
+                json!({
+                    "repo_path": wt_repo,
+                    "number": 1,
+                    "method": "squash",
+                    "head_oid": "a".repeat(40),
+                }),
+            ),
+            (
+                "waylode_pr_open_worktree",
+                json!({ "repo_path": wt_repo, "number": 1 }),
+            ),
+            (
+                "waylode_ci_trigger",
+                json!({ "repo_path": wt_repo, "workflow": "ci.yml", "git_ref": "main" }),
+            ),
+            (
+                "waylode_ci_rerun",
+                json!({ "repo_path": wt_repo, "run_id": 1 }),
+            ),
+            (
+                "waylode_ci_cancel",
+                json!({ "repo_path": wt_repo, "run_id": 1 }),
+            ),
+        ];
+        for (name, arguments) in &github_remote_only {
+            let answer = handle_tool_call(name, arguments);
+            assert!(
+                answer
+                    .as_ref()
+                    .is_err_and(|e| !e.starts_with("invalid arguments for")),
+                "{name} must accept valid arguments and refuse for want of a GitHub remote, got {answer:?}"
+            );
+        }
+
         // Every advertised tool is validated or explicitly exempt. A tool whose
         // every call errored was never checked, and says why.
         for tool in tools() {
@@ -11873,6 +13118,9 @@ mod tests {
                 continue;
             }
             if !cfg!(target_os = "macos") && macos_only.iter().any(|(only, _)| *only == name) {
+                continue;
+            }
+            if github_remote_only.iter().any(|(gh, _)| *gh == name) {
                 continue;
             }
             assert!(
@@ -14426,6 +15674,38 @@ mod tests {
                 "waylode_worktree_commit",
                 json!({ "repo_path": repo, "message": "probe" }),
             ),
+            (
+                "waylode_pr_create",
+                json!({ "repo_path": repo, "title": "probe", "base": "main" }),
+            ),
+            (
+                "waylode_pr_review",
+                json!({ "repo_path": repo, "number": 1, "verdict": "approve" }),
+            ),
+            (
+                "waylode_pr_edit_base",
+                json!({ "repo_path": repo, "number": 1, "base": "main" }),
+            ),
+            (
+                "waylode_pr_merge",
+                json!({ "repo_path": repo, "number": 1, "method": "squash", "head_oid": "a".repeat(40) }),
+            ),
+            (
+                "waylode_pr_open_worktree",
+                json!({ "repo_path": repo, "number": 1 }),
+            ),
+            (
+                "waylode_ci_trigger",
+                json!({ "repo_path": repo, "workflow": ".github/workflows/ci.yml", "git_ref": "main" }),
+            ),
+            (
+                "waylode_ci_rerun",
+                json!({ "repo_path": repo, "run_id": 1 }),
+            ),
+            (
+                "waylode_ci_cancel",
+                json!({ "repo_path": repo, "run_id": 1 }),
+            ),
         ];
         // Every tool that is not read-only must be probed here on the inert
         // fixture (or by `task_writes_are_refused_for_an_untrusted_repository`
@@ -15173,22 +16453,27 @@ mod tests {
         }
     }
 
-    fn set_at(root: &mut Value, path: &[Seg], value: Value) {
+    fn set_at(root: &mut Value, schema: &Value, path: &[Seg], value: Value) {
         let mut at = root;
+        let mut cur_schema = schema;
         for seg in path {
-            at = match seg {
-                Seg::Key(key) => &mut at[key.as_str()],
+            match seg {
+                Seg::Key(key) => {
+                    at = &mut at[key.as_str()];
+                    cur_schema = &cur_schema["properties"][key.as_str()];
+                }
                 Seg::First => {
                     if at.is_null() {
                         *at = json!([]);
                     }
                     let items = at.as_array_mut().expect("an array");
                     if items.is_empty() {
-                        items.push(Value::Null);
+                        items.push(sample(&cur_schema["items"]));
                     }
-                    &mut items[0]
+                    at = &mut items[0];
+                    cur_schema = &cur_schema["items"];
                 }
-            };
+            }
         }
         *at = value;
     }
@@ -15235,7 +16520,7 @@ mod tests {
                 let attempt = |text: String| {
                     let mut arguments = sample(&schema);
                     arguments["repo_path"] = json!("/no/such/repo");
-                    set_at(&mut arguments, &field.path, json!(text));
+                    set_at(&mut arguments, &schema, &field.path, json!(text));
                     handle_tool_call(&field.tool, &arguments)
                 };
                 let max = field.max as usize;
@@ -15683,6 +16968,19 @@ mod tests {
             ("waylode_landed", LandedArgs),
             ("waylode_awake_status", AwakeStatusArgs),
             ("waylode_awake_session", AwakeSessionArgs),
+            ("waylode_pr_list", RepoArgs),
+            ("waylode_pr_view", PrNumberArgs),
+            ("waylode_pr_diff", PrNumberArgs),
+            ("waylode_pr_create", PrCreateArgs),
+            ("waylode_pr_review", PrReviewArgs),
+            ("waylode_pr_edit_base", PrEditBaseArgs),
+            ("waylode_pr_merge", PrMergeArgs),
+            ("waylode_pr_open_worktree", PrOpenWorktreeArgs),
+            ("waylode_ci_workflows", RepoArgs),
+            ("waylode_ci_runs", RepoArgs),
+            ("waylode_ci_trigger", CiTriggerArgs),
+            ("waylode_ci_rerun", CiRunIdArgs),
+            ("waylode_ci_cancel", CiRunIdArgs),
             ("devmap_status", RepoArgs),
             ("devmap_search", dm::SearchArgs),
             ("devmap_dependencies", dm::DependenciesArgs),
@@ -15837,6 +17135,19 @@ mod tests {
                 ("waylode_landed", LandedArgs),
                 ("waylode_awake_status", AwakeStatusArgs),
                 ("waylode_awake_session", AwakeSessionArgs),
+                ("waylode_pr_list", RepoArgs),
+                ("waylode_pr_view", PrNumberArgs),
+                ("waylode_pr_diff", PrNumberArgs),
+                ("waylode_pr_create", PrCreateArgs),
+                ("waylode_pr_review", PrReviewArgs),
+                ("waylode_pr_edit_base", PrEditBaseArgs),
+                ("waylode_pr_merge", PrMergeArgs),
+                ("waylode_pr_open_worktree", PrOpenWorktreeArgs),
+                ("waylode_ci_workflows", RepoArgs),
+                ("waylode_ci_runs", RepoArgs),
+                ("waylode_ci_trigger", CiTriggerArgs),
+                ("waylode_ci_rerun", CiRunIdArgs),
+                ("waylode_ci_cancel", CiRunIdArgs),
                 ("devmap_status", RepoArgs),
                 ("devmap_search", dm::SearchArgs),
                 ("devmap_dependencies", dm::DependenciesArgs),
@@ -18403,6 +19714,424 @@ mod deferral_retry_tests {
         )
         .expect("decide held");
         assert_eq!(held["decision"]["allowed"], false, "{held}");
+    }
+
+    #[test]
+    fn merge_batch_emits_proposal_ref_would_refuse_and_green_ref_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let repo_path = repo.to_str().unwrap();
+
+        let git = |args: &[&str]| crate::test_support::git_in(repo, args);
+        let git_out = |args: &[&str]| {
+            crate::engine::git_cli::git_text(repo, args)
+                .expect("git_text")
+                .trim()
+                .to_string()
+        };
+
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.com"]);
+        std::fs::write(repo.join("shared.txt"), "base\n").unwrap();
+        std::fs::write(repo.join("clean.txt"), "initial\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "base"]);
+
+        // Clean lane: touches only clean.txt.
+        git(&["checkout", "-b", "feat/clean"]);
+        std::fs::write(repo.join("clean.txt"), "clean update\n").unwrap();
+        git(&["add", "clean.txt"]);
+        git(&["commit", "-m", "clean change"]);
+
+        // Conflicting lane: modifies shared.txt from base.
+        git(&["checkout", "main"]);
+        git(&["checkout", "-b", "feat/conflict"]);
+        std::fs::write(repo.join("shared.txt"), "lane version\n").unwrap();
+        git(&["add", "shared.txt"]);
+        git(&["commit", "-m", "lane shared change"]);
+
+        // Advance main on shared.txt so feat/conflict conflicts with main.
+        git(&["checkout", "main"]);
+        std::fs::write(repo.join("shared.txt"), "main version\n").unwrap();
+        git(&["add", "shared.txt"]);
+        git(&["commit", "-m", "main shared change"]);
+
+        let batch = handle_tool_call(
+            "waylode_worktree_merge_batch",
+            &json!({
+                "repo_path": repo_path,
+                "target_branch": "main",
+                "lanes": [
+                    { "branch": "feat/clean" },
+                    { "branch": "feat/conflict" }
+                ]
+            }),
+        )
+        .expect("merge_batch");
+
+        let outcomes = batch["outcomes"].as_array().expect("outcomes array");
+        assert_eq!(outcomes.len(), 2, "{batch}");
+
+        let clean_lane = outcomes
+            .iter()
+            .find(|o| o["branch"] == "feat/clean")
+            .expect("clean lane outcome");
+        assert_eq!(clean_lane["status"], "landed", "{clean_lane}");
+        assert!(clean_lane["proposal_ref"].is_null(), "{clean_lane}");
+        assert!(
+            clean_lane["would_refuse"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("not_verified")),
+            "unverified landing must report would_refuse: {clean_lane}"
+        );
+        assert!(
+            clean_lane.get("green_ref_note").is_some(),
+            "outcome must include green_ref_note key: {clean_lane}"
+        );
+
+        let conflict_lane = outcomes
+            .iter()
+            .find(|o| o["branch"] == "feat/conflict")
+            .expect("conflict lane outcome");
+        assert_eq!(conflict_lane["status"], "conflict", "{conflict_lane}");
+        let proposal_ref = conflict_lane["proposal_ref"]
+            .as_str()
+            .expect("conflicted lane must expose proposal_ref");
+        assert!(
+            proposal_ref.starts_with("refs/gitpulse/proposals/"),
+            "unexpected proposal_ref: {proposal_ref}"
+        );
+        let ref_oid = git_out(&["rev-parse", "--verify", proposal_ref]);
+        assert_eq!(ref_oid.len(), 40);
+    }
+
+    #[test]
+    fn land_proposals_resolve_decide_verify_and_land_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let repo_path = repo.to_str().unwrap();
+
+        let git = |args: &[&str]| crate::test_support::git_in(repo, args);
+        let git_out = |args: &[&str]| {
+            crate::engine::git_cli::git_text(repo, args)
+                .expect("git_text")
+                .trim()
+                .to_string()
+        };
+
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.com"]);
+        std::fs::create_dir_all(repo.join(".waylode")).unwrap();
+        std::fs::write(
+            repo.join(".waylode/ci.toml"),
+            "replace_auto = true\n\n[[steps]]\nname = \"Smoke\"\ncommand = \"bun --version\"\n",
+        )
+        .unwrap();
+        std::fs::write(repo.join("shared.txt"), "base\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "base"]);
+
+        git(&["checkout", "-b", "feat/conflict"]);
+        std::fs::write(repo.join("shared.txt"), "theirs\n").unwrap();
+        git(&["add", "shared.txt"]);
+        git(&["commit", "-m", "theirs"]);
+
+        git(&["checkout", "main"]);
+        std::fs::write(repo.join("shared.txt"), "ours\n").unwrap();
+        git(&["add", "shared.txt"]);
+        git(&["commit", "-m", "ours"]);
+
+        // Produce a real conflict proposal via merge_batch.
+        let batch = handle_tool_call(
+            "waylode_worktree_merge_batch",
+            &json!({
+                "repo_path": repo_path,
+                "target_branch": "main",
+                "lanes": [{ "branch": "feat/conflict" }]
+            }),
+        )
+        .expect("merge_batch");
+        let proposal_ref = batch["outcomes"][0]["proposal_ref"]
+            .as_str()
+            .expect("proposal_ref")
+            .to_string();
+
+        // 1. list
+        let listed = handle_tool_call(
+            "waylode_land_proposals",
+            &json!({ "repo_path": repo_path, "action": "list" }),
+        )
+        .expect("list");
+        assert!(
+            listed["proposals"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["ref_name"] == proposal_ref),
+            "{listed}"
+        );
+
+        // 2. read
+        let read = handle_tool_call(
+            "waylode_land_proposals",
+            &json!({
+                "repo_path": repo_path,
+                "action": "read",
+                "ref_name": proposal_ref,
+                "include_blobs": true,
+            }),
+        )
+        .expect("read");
+        assert_eq!(read["ok"], true, "{read}");
+        assert!(read["proposal"].is_object(), "{read}");
+
+        // 3. resolve -> real ODB tree OID and real conflict keys
+        let resolved = handle_tool_call(
+            "waylode_land_proposals",
+            &json!({
+                "repo_path": repo_path,
+                "action": "resolve",
+                "ref_name": proposal_ref,
+                "resolutions": [{
+                    "file_path": "shared.txt",
+                    "choice": "theirs"
+                }]
+            }),
+        )
+        .expect("resolve");
+        let candidate_tree_oid = resolved["resolved"]["tree_oid"]
+            .as_str()
+            .expect("resolved.tree_oid")
+            .to_string();
+        assert_eq!(candidate_tree_oid.len(), 40, "{resolved}");
+        assert_eq!(git_out(&["cat-file", "-t", &candidate_tree_oid]), "tree");
+        let conflict_keys = resolved["resolved"]["keys"]
+            .as_array()
+            .expect("resolved.keys");
+        assert_eq!(conflict_keys.len(), 1, "{resolved}");
+        assert_eq!(conflict_keys[0]["path"], "shared.txt", "{resolved}");
+
+        // 4. decide with real proposal ref: unverified model resolution refused
+        let unverified = handle_tool_call(
+            "waylode_land_proposals",
+            &json!({
+                "repo_path": repo_path,
+                "action": "decide",
+                "ref_name": proposal_ref,
+                "candidate_tree_oid": candidate_tree_oid,
+                "origin": "model",
+            }),
+        )
+        .expect("decide unverified");
+        assert_eq!(unverified["decision"]["allowed"], false, "{unverified}");
+        assert_eq!(
+            unverified["conflict_keys"].as_array().map(Vec::len),
+            Some(1),
+            "{unverified}"
+        );
+
+        // 5. land without verification fails closed for model origin
+        let unverified_land = handle_tool_call(
+            "waylode_land_proposals",
+            &json!({
+                "repo_path": repo_path,
+                "action": "land",
+                "ref_name": proposal_ref,
+                "target_branch": "main",
+                "candidate_tree_oid": candidate_tree_oid,
+                "origin": "model",
+            }),
+        );
+        assert!(
+            unverified_land.is_err(),
+            "model land without verification must be refused: {unverified_land:?}"
+        );
+
+        // 6. verify in scratch -> returns verified_tree_oid == candidate_tree_oid
+        let verified = handle_tool_call(
+            "waylode_land_proposals",
+            &json!({
+                "repo_path": repo_path,
+                "action": "verify",
+                "ref_name": proposal_ref,
+                "candidate_tree_oid": candidate_tree_oid,
+            }),
+        )
+        .expect("verify");
+        assert_eq!(verified["verified"], true, "{verified}");
+        assert_eq!(
+            verified["verified_tree_oid"], candidate_tree_oid,
+            "{verified}"
+        );
+
+        // 7. land with verified_tree_oid -> advances main via CAS and drops proposal ref
+        let landed = handle_tool_call(
+            "waylode_land_proposals",
+            &json!({
+                "repo_path": repo_path,
+                "action": "land",
+                "ref_name": proposal_ref,
+                "target_branch": "main",
+                "candidate_tree_oid": candidate_tree_oid,
+                "verified_tree_oid": candidate_tree_oid,
+                "origin": "model",
+            }),
+        )
+        .expect("land");
+        assert_eq!(landed["ok"], true, "{landed}");
+        assert_eq!(landed["landed"], true, "{landed}");
+        assert_eq!(landed["dropped"], true, "{landed}");
+        let landed_oid = landed["landed_oid"].as_str().expect("landed_oid");
+        assert_eq!(git_out(&["rev-parse", "refs/heads/main"]), landed_oid);
+        assert_eq!(
+            git_out(&["show", &format!("{landed_oid}:shared.txt")]),
+            "theirs"
+        );
+        // Proposal ref was dropped.
+        assert!(
+            crate::engine::git_cli::git_text(repo, &["rev-parse", "--verify", &proposal_ref])
+                .is_err(),
+            "proposal ref must be dropped"
+        );
+    }
+
+    #[test]
+    fn stack_restack_defaults_offline_and_sync_remote_pushes_to_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let bare = dir.path().join("origin.git");
+        let repo = dir.path().join("work");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let git_in = |cwd: &std::path::Path, args: &[&str]| crate::test_support::git_in(cwd, args);
+        let git_out = |cwd: &std::path::Path, args: &[&str]| {
+            crate::engine::git_cli::git_text(cwd, args)
+                .expect("git_text")
+                .trim()
+                .to_string()
+        };
+
+        git_in(&bare, &["init", "--bare", "-b", "main"]);
+        git_in(&repo, &["init", "-b", "main"]);
+        git_in(&repo, &["config", "user.name", "Test"]);
+        git_in(&repo, &["config", "user.email", "test@example.com"]);
+        git_in(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+
+        std::fs::write(repo.join("base.txt"), "v1\n").unwrap();
+        git_in(&repo, &["add", "."]);
+        git_in(&repo, &["commit", "-m", "base v1"]);
+        git_in(&repo, &["push", "-u", "origin", "main"]);
+
+        // Create child branch and push it to origin.
+        git_in(&repo, &["checkout", "-b", "feat/child"]);
+        std::fs::write(repo.join("child.txt"), "child\n").unwrap();
+        git_in(&repo, &["add", "."]);
+        git_in(&repo, &["commit", "-m", "child commit"]);
+        git_in(&repo, &["push", "-u", "origin", "feat/child"]);
+        let original_remote_oid = git_out(&bare, &["rev-parse", "refs/heads/feat/child"]);
+
+        // Advance main locally.
+        git_in(&repo, &["checkout", "main"]);
+        std::fs::write(repo.join("base.txt"), "v2\n").unwrap();
+        git_in(&repo, &["add", "."]);
+        git_in(&repo, &["commit", "-m", "base v2"]);
+
+        // Default restack (sync_remote omitted -> false): must stay offline.
+        let offline = handle_tool_call(
+            "waylode_stack_restack",
+            &json!({
+                "repo_path": repo.to_str().unwrap(),
+                "branch": "feat/child",
+                "onto": "main",
+            }),
+        )
+        .expect("offline restack");
+        assert_eq!(offline["synced_remote"], false, "{offline}");
+        assert!(offline["push_output"].is_null(), "{offline}");
+        assert_eq!(
+            git_out(&bare, &["rev-parse", "refs/heads/feat/child"]),
+            original_remote_oid,
+            "default restack must not push to remote"
+        );
+
+        // Advance main again and restack with sync_remote: true.
+        git_in(&repo, &["checkout", "main"]);
+        std::fs::write(repo.join("base.txt"), "v3\n").unwrap();
+        git_in(&repo, &["add", "."]);
+        git_in(&repo, &["commit", "-m", "base v3"]);
+
+        let synced = handle_tool_call(
+            "waylode_stack_restack",
+            &json!({
+                "repo_path": repo.to_str().unwrap(),
+                "branch": "feat/child",
+                "onto": "main",
+                "sync_remote": true,
+            }),
+        )
+        .expect("sync_remote restack");
+        assert_eq!(synced["synced_remote"], true, "{synced}");
+        assert!(synced["push_output"].is_string(), "{synced}");
+        let local_child_oid = git_out(&repo, &["rev-parse", "refs/heads/feat/child"]);
+        let remote_child_oid = git_out(&bare, &["rev-parse", "refs/heads/feat/child"]);
+        assert_eq!(
+            remote_child_oid, local_child_oid,
+            "sync_remote: true must push restacked branch to origin"
+        );
+    }
+
+    #[test]
+    fn pr_and_ci_tools_are_advertised_and_validate_arguments() {
+        let advertised: std::collections::BTreeSet<String> = tools()
+            .into_iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect();
+        for name in [
+            "waylode_pr_list",
+            "waylode_pr_view",
+            "waylode_pr_diff",
+            "waylode_pr_create",
+            "waylode_pr_review",
+            "waylode_pr_edit_base",
+            "waylode_pr_merge",
+            "waylode_pr_open_worktree",
+            "waylode_ci_workflows",
+            "waylode_ci_runs",
+            "waylode_ci_trigger",
+            "waylode_ci_rerun",
+            "waylode_ci_cancel",
+        ] {
+            assert!(advertised.contains(name), "missing advertised tool {name}");
+        }
+
+        // Argument validation rejects malformed inputs before touching git/gh.
+        let bad_verdict = handle_tool_call(
+            "waylode_pr_review",
+            &json!({ "repo_path": "/tmp", "number": 1, "verdict": "lgtm" }),
+        )
+        .unwrap_err();
+        assert!(bad_verdict.contains("invalid arguments"), "{bad_verdict}");
+
+        let bad_method = handle_tool_call(
+            "waylode_pr_merge",
+            &json!({
+                "repo_path": "/tmp",
+                "number": 1,
+                "method": "fast_forward",
+                "head_oid": "a".repeat(40),
+            }),
+        )
+        .unwrap_err();
+        assert!(bad_method.contains("invalid arguments"), "{bad_method}");
+
+        let bad_base = handle_tool_call(
+            "waylode_pr_edit_base",
+            &json!({ "repo_path": "/tmp", "number": 1, "base": "" }),
+        )
+        .unwrap_err();
+        assert!(bad_base.contains("invalid arguments"), "{bad_base}");
     }
 }
 
