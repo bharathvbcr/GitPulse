@@ -108,11 +108,21 @@ export function ControlPlaneProvider({
 
   const [state, setState] = useState<ControlPlaneState>(() => client.getState());
   const [dismissedWarningKey, setDismissedWarningKey] = useState<string | null>(null);
+  const [clockNowMs, setClockNowMs] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    const id = setInterval(() => {
+      setClockNowMs(Date.now());
+    }, 60_000);
+    return () => clearInterval(id);
+  }, []);
 
   const rawCertExpiryWarning = useMemo(
     () =>
-      state.connectionState === "cert_expired" ? null : buildCertExpiryWarning(pairedHost),
-    [pairedHost, state.connectionState],
+      state.connectionState === "cert_expired"
+        ? null
+        : buildCertExpiryWarning(pairedHost, clockNowMs),
+    [pairedHost, state.connectionState, clockNowMs],
   );
 
   const activeWarningKey = rawCertExpiryWarning

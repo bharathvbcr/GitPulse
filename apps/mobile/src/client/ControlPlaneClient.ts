@@ -212,6 +212,9 @@ export class ControlPlaneClient {
     this.tunnel = socket;
 
     socket.onopen = () => {
+      if (this.tunnel !== socket) {
+        return;
+      }
       this.reconnectAttempt = 0;
       const nextBanners = this.state.banners.filter((b) => b.kind !== "cert_expired");
       this.setState({
@@ -223,10 +226,16 @@ export class ControlPlaneClient {
     };
 
     socket.onmessage = (event) => {
+      if (this.tunnel !== socket) {
+        return;
+      }
       this.handleRawMessage(event.data);
     };
 
     socket.onclose = (event) => {
+      if (this.tunnel !== socket) {
+        return;
+      }
       this.tunnel = null;
       if (event.code === RELAY_CLOSE_REVOKED_OR_DOWNGRADED) {
         this.handleRevocationOrDowngrade(
@@ -352,6 +361,17 @@ export class ControlPlaneClient {
     }
     if (this.options.transport.confirmSteering) {
       return this.options.transport.confirmSteering(req);
+    }
+    if (this.state.connectionState === "cert_expired" || !this.tunnel) {
+      return {
+        request_id: req.request_id,
+        session_key: req.session_key,
+        status: "rejected",
+        reason:
+          this.state.connectionState === "cert_expired"
+            ? "Certificate expired. Re-pair host to restore remote control."
+            : "Not connected to relay tunnel.",
+      };
     }
     this.sendControlFrame({
       type: "steering_confirm_req",
@@ -624,7 +644,7 @@ export class ControlPlaneClient {
       kind: "cert_expired",
       title: "Device Certificate Expired",
       message:
-        "This phone's 30-day certificate expired. Automatic reconnect has been paused to save battery. Scan a fresh QR code on your desktop to restore remote control.",
+        "A 30-day pairing certificate expired. Automatic reconnect has been paused to save battery. Scan a fresh QR code on your desktop to restore remote control.",
     });
   }
 

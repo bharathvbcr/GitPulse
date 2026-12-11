@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import { CameraView, useCameraPermissions } from "expo-camera";
 import { deriveDeviceCertExpiryBadge } from "@/client/certExpiry";
@@ -17,6 +17,14 @@ export default function PairAndDevicesScreen() {
   const [pendingPair, setPendingPair] = useState<PairingQrPayload | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [clockNowMs, setClockNowMs] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    const id = setInterval(() => {
+      setClockNowMs(Date.now());
+    }, 60_000);
+    return () => clearInterval(id);
+  }, []);
 
   const handleParsedQr = (raw: string) => {
     setError(null);
@@ -135,7 +143,7 @@ export default function PairAndDevicesScreen() {
           <Text style={styles.hint}>No paired devices synced yet.</Text>
         ) : (
           state.pairedDevices.map((device) => {
-            const expiryBadge = deriveDeviceCertExpiryBadge(device.expires_at);
+            const expiryBadge = deriveDeviceCertExpiryBadge(device.expires_at, clockNowMs);
             return (
               <View key={device.device_id} style={styles.deviceRow}>
                 <View style={styles.deviceInfo}>

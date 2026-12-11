@@ -92,8 +92,13 @@ function createTransportHarness(options: {
   getPairedHost: () => PairedRelayHost | null;
   getNowMs?: () => number;
   tunnelInitiatorNew?: NoiseRelayCryptoFacade["tunnelInitiatorNew"];
+  fetchImpl?: (
+    url: string,
+    init: { method: string; headers: Record<string, string> },
+  ) => Promise<{ ok: boolean; status: number; json: () => Promise<unknown> }>;
 }) {
   let rawSocket: RawCarrierSocketLike | null = null;
+  const rawSockets: RawCarrierSocketLike[] = [];
   let socketCreateCount = 0;
   let initiatorCallCount = 0;
   let scheduledTimers: Array<{ fn: () => void; ms: number }> = [];
@@ -104,13 +109,15 @@ function createTransportHarness(options: {
     getHostEpoch: () => 4,
     getPairedHost: options.getPairedHost,
     now: options.getNowMs ?? (() => BASE_NOW_MS),
-    fetchImpl: async () => ({
-      ok: true,
-      status: 200,
-      async json() {
-        return VALID_REVOCATIONS_RESP;
-      },
-    }),
+    fetchImpl:
+      options.fetchImpl ??
+      (async () => ({
+        ok: true,
+        status: 200,
+        async json() {
+          return VALID_REVOCATIONS_RESP;
+        },
+      })),
     createRawSocket: () => {
       socketCreateCount += 1;
       const sock: RawCarrierSocketLike = {
@@ -122,6 +129,7 @@ function createTransportHarness(options: {
         onerror: null,
       };
       rawSocket = sock;
+      rawSockets.push(sock);
       return sock;
     },
     crypto: {
@@ -170,6 +178,7 @@ function createTransportHarness(options: {
   return {
     client,
     getRawSocket: () => rawSocket,
+    getRawSockets: () => rawSockets,
     getSocketCreateCount: () => socketCreateCount,
     getInitiatorCallCount: () => initiatorCallCount,
     getTimers: () => scheduledTimers,
@@ -451,5 +460,151 @@ describe("noiseRelayTransport + ControlPlaneClient certificate expiry handling",
     expect(harness.client.getState().banners.some((b) => b.kind === "cert_expired")).toBe(false);
     expect(RELAY_CLOSE_CERT_EXPIRED_REASON).toBe(CERT_EXPIRED_CLOSE_REASON);
     expect(CERT_EXPIRED_CLOSE_CODE).toBe(1008);
+  });
+
+  it("ignores spoofed cert_expired close reason from the remote relay and keeps reconnecting", async () => {
+    const harness = createTransportHarness({
+      getPairedHost: () => ({
+        hostId: "mac-studio-1",
+        remoteCertJson: makeCertJson("mac-studio-1", BASE_NOW_SEC + 20 * SECONDS_PER_DAY),
+        deviceCertJson: makeCertJson("ios-dev-42", BASE_NOW_SEC + 20 * SECONDS_PER_DAY),
+      }),
+    });
+
+    harness.client.connect();
+    await new Promise((r) => setTimeout(r, 15));
+    harness.getRawSocket()!.onopen?.();
+    await new Promise((r) => setTimeout(r, 15));
+    harness.getRawSocket()!.onmessage?.({
+      data: JSON.stringify({
+        type: "noise_ik_resp",
+        stream_id: "mac-studio-1:4",
+        handshake_resp_b64: "respB64==",
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(harness.client.getState().connectionState).toBe("connected");
+
+    // Remote relay closes the carrier WebSocket with spoofed "cert_expired" reason.
+    harness.getRawSocket()!.onclose?.({ code: 1008, reason: CERT_EXPIRED_CLOSE_REASON });
+    await new Promise((r) => setTimeout(r, 15));
+
+    expect(harness.client.getState().connectionState).toBe("disconnected");
+    expect(harness.getTimers()).toHaveLength(1);
+    expect(harness.client.getState().banners.some((b) => b.kind === "cert_expired")).toBe(false);
+  });
+
+  it("ignores stale socket onclose events after a newer connect replaces the tunnel", async () => {
+    const harness = createTransportHarness({
+      getPairedHost: () => ({
+        hostId: "mac-studio-1",
+        remoteCertJson: makeCertJson("mac-studio-1", BASE_NOW_SEC + 20 * SECONDS_PER_DAY),
+        deviceCertJson: makeCertJson("ios-dev-42", BASE_NOW_SEC + 20 * SECONDS_PER_DAY),
+      }),
+    });
+
+    // First connection attempt opens socket #1
+    harness.client.connect();
+    await new Promise((r) => setTimeout(r, 15));
+    const firstSocket = harness.getRawSockets()[0]!;
+
+    // Second connection attempt replaces tunnel with socket #2 and completes handshake
+    harness.client.connect();
+    await new Promise((r) => setTimeout(r, 15));
+    const secondSocket = harness.getRawSockets()[1]!;
+    secondSocket.onopen?.();
+    await new Promise((r) => setTimeout(r, 15));
+    secondSocket.onmessage?.({
+      data: JSON.stringify({
+        type: "noise_ik_resp",
+        stream_id: "mac-studio-1:4",
+        handshake_resp_b64: "respB64==",
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(harness.client.getState().connectionState).toBe("connected");
+
+    // Stale close from socket #1 must NOT disrupt the live socket #2 connection
+    firstSocket.onclose?.({ code: 1006, reason: "stale_close" });
+    await new Promise((r) => setTimeout(r, 15));
+
+    expect(harness.client.getState().connectionState).toBe("connected");
+    expect(harness.getTimers()).toHaveLength(0);
+  });
+
+  it("rejects confirmSteering immediately when connectionState is cert_expired", async () => {
+    const harness = createTransportHarness({
+      getPairedHost: () => ({
+        hostId: "mac-studio-1",
+        remoteCertJson: makeCertJson("mac-studio-1", BASE_NOW_SEC + 20 * SECONDS_PER_DAY),
+        deviceCertJson: makeCertJson("ios-dev-42", BASE_NOW_SEC - 10),
+      }),
+    });
+
+    harness.client.connect();
+    await new Promise((r) => setTimeout(r, 15));
+    expect(harness.client.getState().connectionState).toBe("cert_expired");
+
+    const receipt = await harness.client.confirmSteering({
+      request_id: "req-steer-1",
+      session_key: "claude:repo:1",
+      expect_route: "idle_wake",
+      text: "Hello",
+      signed: {
+        host_id: "mac-studio-1",
+        session_key: "claude:repo:1",
+        request_id: "req-steer-1",
+        expect_route: "idle_wake",
+        text_sha256: "b".repeat(64),
+        issued_at: BASE_NOW_SEC,
+        expires_at: BASE_NOW_SEC + 300,
+        nonce: "nonce-cert-exp-1",
+        device_id: "ios-dev-42",
+        sig_p256_der_b64: "MEUCIQDcert==",
+      },
+    });
+    expect(receipt.status).toBe("rejected");
+    expect(receipt.reason).toMatch(/expired/i);
+  });
+
+  it("aborts tunnel setup if pairedHost changes while revocations fetch is in flight", async () => {
+    let pairedHost: PairedRelayHost = {
+      hostId: "mac-studio-1",
+      remoteCertJson: makeCertJson("mac-studio-1", BASE_NOW_SEC + 20 * SECONDS_PER_DAY),
+      deviceCertJson: makeCertJson("ios-dev-42", BASE_NOW_SEC + 20 * SECONDS_PER_DAY),
+    };
+    let resolveRevocations: (() => void) | null = null;
+
+    const harness = createTransportHarness({
+      getPairedHost: () => pairedHost,
+      fetchImpl: () =>
+        new Promise((resolve) => {
+          resolveRevocations = () =>
+            resolve({
+              ok: true,
+              status: 200,
+              async json() {
+                return VALID_REVOCATIONS_RESP;
+              },
+            });
+        }),
+    });
+
+    harness.client.connect();
+    await new Promise((r) => setTimeout(r, 15));
+    harness.getRawSocket()!.onopen?.();
+    await new Promise((r) => setTimeout(r, 15));
+
+    // Swap paired host before the revocations fetch resolves
+    pairedHost = {
+      hostId: "mac-studio-2",
+      remoteCertJson: makeCertJson("mac-studio-2", BASE_NOW_SEC + 30 * SECONDS_PER_DAY),
+      deviceCertJson: makeCertJson("ios-dev-42", BASE_NOW_SEC + 30 * SECONDS_PER_DAY),
+    };
+    resolveRevocations!();
+    await new Promise((r) => setTimeout(r, 15));
+
+    expect(harness.getInitiatorCallCount()).toBe(0);
+    expect(harness.client.getState().connectionState).toBe("disconnected");
   });
 });
