@@ -376,7 +376,7 @@ fn real_repository_filtered_graphs_stay_connected() {
     ];
     let mut ran = 0;
     for query in &queries {
-        let filter = CommitFilter::parse(query);
+        let filter = CommitFilter::parse(query).expect("valid smoke query");
         let keep: Vec<bool> = commits.iter().map(|c| filter.matches_commit(c)).collect();
         let kept = keep.iter().filter(|k| **k).count();
         if kept == 0 || kept == commits.len() {
@@ -548,7 +548,7 @@ fn real_repository_mainline_is_one_straight_rail() {
         let payload = assemble_commit_graph(
             window,
             n,
-            &CommitFilter::parse(&query),
+            &CommitFilter::parse(&query).expect("valid smoke query"),
             refs.clone(),
             default_branch.as_deref(),
             head.clone(),

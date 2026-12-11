@@ -1,13 +1,17 @@
 <script lang="ts">
   import { untrack } from "svelte";
-  import type { BlameLine } from "../files/types";
+  import type { BlameLine, BlameOptions } from "../files/types";
   import { densityStore } from "../stores/densityStore";
   import { rowHeight } from "../ui/density";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { invoke } from "../ipc/invoke";
-  import { Bug, CornerLeftUp, FileCode, Search, Undo2, X } from "@lucide/svelte";
+  import { Bug, CornerLeftUp, FileCode, Search, SlidersHorizontal, Undo2, X } from "@lucide/svelte";
   import { openSuspectsFor } from "../codeintel/openSuspects";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
+  import { portal } from "../dom/portal";
+  import { popover, popoverExit, restoreFocusTo } from "../ui/popover";
+  import { LAYERS } from "../ui/layers";
+  import Checkbox from "./Checkbox.svelte";
   import { coverageHitClass } from "../coverage/format";
   import { buildHitMap, fetchFileCoverage, hitBadgeClass } from "../coverage/fileCoverage";
   import { plural, shortHash } from "../format";
@@ -91,13 +95,76 @@
   let inflight: AsyncGuard | null = null;
   const contentRevisions = repoStore.contentRevisions;
   /**
-   * One blame request: a path, and the revision it is read at — `null` for
-   * the working tree. The path differs from the selected file once a step
-   * crosses a rename, which is why it travels with the revision.
+   * One blame request: a path, the revision it is read at (`null` for the
+   * working tree), and the active blame options.
    */
-  type BlameTarget = { repo: string; path: string; revision: string | null };
+  type BlameTarget = {
+    repo: string;
+    path: string;
+    revision: string | null;
+    options: BlameOptions;
+  };
   let running: BlameTarget | null = null;
   let queued: BlameTarget | null = null;
+  let ignoreWhitespace = $state(false);
+  let detectMoves = $state(false);
+  let detectCopies = $state(false);
+  let useIgnoreRevsFile = $state(false);
+  let optionsOpen = $state(false);
+  let optionsToggleEl: HTMLButtonElement | undefined = $state();
+
+  const DEFAULT_IGNORE_REVS_FILE = ".git-blame-ignore-revs";
+
+  function currentBlameOptions(): BlameOptions {
+    return {
+      ignore_whitespace: ignoreWhitespace,
+      detect_moves: detectMoves,
+      detect_copies: detectCopies,
+      ...(useIgnoreRevsFile ? { ignore_revs_file: DEFAULT_IGNORE_REVS_FILE } : {}),
+    };
+  }
+
+  function optionsKey(opts: BlameOptions): string {
+    return `${opts.ignore_whitespace ? 1 : 0}:${opts.detect_moves ? 1 : 0}:${opts.detect_copies ? 1 : 0}:${opts.ignore_revs_file ?? ""}`;
+  }
+
+  function hasActiveBlameOptions(opts: BlameOptions): boolean {
+    return (
+      opts.ignore_whitespace ||
+      opts.detect_moves ||
+      opts.detect_copies ||
+      Boolean(opts.ignore_revs_file)
+    );
+  }
+
+  const activeOptionsCount = $derived(
+    (ignoreWhitespace ? 1 : 0) +
+      (detectMoves ? 1 : 0) +
+      (detectCopies ? 1 : 0) +
+      (useIgnoreRevsFile ? 1 : 0),
+  );
+
+  const optionsDismissal = $derived({
+    anchor: { kind: "element" as const, element: optionsToggleEl, gap: 4, align: "end" as const },
+    inset: 8,
+    revision: `${activeOptionsCount}`,
+    dismiss: { inside: "[data-blame-options]", escape: "bubble" as const, resize: true },
+    onDismiss: (reason: string) => closeOptions(reason === "escape"),
+  });
+
+  function closeOptions(restoreFocus: boolean) {
+    if (!optionsOpen) return;
+    optionsOpen = false;
+    if (restoreFocus) restoreFocusTo(optionsToggleEl);
+  }
+
+  function reloadWithCurrentOptions() {
+    const repo = $repoStore.currentPath;
+    const path = $repoStore.selectedFilePath;
+    if (!repo || !path) return;
+    const at = atRevision;
+    void loadBlameFor(repo, at?.path ?? path, at?.revision ?? null);
+  }
   /**
    * The steps taken back through history from the selected file, newest
    * last. Empty means the working tree is shown. Owned per selection: picking
@@ -112,13 +179,25 @@
   let requestCount = 0;
   let loadedSubject: string | null = null;
 
-  async function loadBlameFor(repo: string, path: string, revision: string | null = null) {
+  async function loadBlameFor(
+    repo: string,
+    path: string,
+    revision: string | null = null,
+    explicitOptions?: BlameOptions,
+  ) {
     if (!repo || !path) return;
-    const subject = `${repo}\u0000${path}\u0000${revision ?? ""}`;
+    const options = explicitOptions ?? currentBlameOptions();
+    const optKey = optionsKey(options);
+    const subject = `${repo}\u0000${path}\u0000${revision ?? ""}\u0000${optKey}`;
     if (running) {
       // One IPC pair at a time, plus the latest requested refresh. Content
       // storms cannot cancel/restart the same slow request indefinitely.
-      if (running.repo !== repo || running.path !== path || running.revision !== revision) {
+      if (
+        running.repo !== repo ||
+        running.path !== path ||
+        running.revision !== revision ||
+        optionsKey(running.options) !== optKey
+      ) {
         inflight?.cancel();
         if (loadedSubject !== subject) {
           blameLines = [];
@@ -129,7 +208,7 @@
           coverageFailed = false;
         }
       }
-      queued = { repo, path, revision };
+      queued = { repo, path, revision, options };
       if (loadedSubject !== subject || blameLines.length === 0) {
         isLoading = true;
       }
@@ -137,7 +216,7 @@
       coverageFailed = false;
       return;
     }
-    running = { repo, path, revision };
+    running = { repo, path, revision, options };
     detailScope.update(repo, "blame", { blame: ++requestCount });
     inflight?.cancel();
     const guard = createAsyncGuard();
@@ -150,12 +229,16 @@
     // old lines linger until the guard applies, so clear eagerly.
     coverageFailed = false;
     try {
+      const blameArgs: Record<string, unknown> = {
+        repoPath: repo,
+        filePath: path,
+        revision,
+      };
+      if (hasActiveBlameOptions(options)) {
+        blameArgs.options = options;
+      }
       const [next, coverage] = await Promise.all([
-        invoke<BlameLine[]>("cmd_get_file_blame", {
-          repoPath: repo,
-          filePath: path,
-          revision,
-        }),
+        invoke<BlameLine[]>("cmd_get_file_blame", blameArgs),
         // Coverage describes the working tree; a historical blame has none,
         // and that is not a failed lookup.
         revision !== null
@@ -204,7 +287,7 @@
       running = null;
       const next = queued;
       queued = null;
-      if (next && !disposed) void loadBlameFor(next.repo, next.path, next.revision);
+      if (next && !disposed) void loadBlameFor(next.repo, next.path, next.revision, next.options);
     }
   }
 
@@ -316,7 +399,7 @@
         loadedSubject = null;
         return;
       }
-      const subject = `${repo}\u0000${selected}\u0000`;
+      const subject = `${repo}\u0000${selected}\u0000\u0000${optionsKey(currentBlameOptions())}`;
       if (loadedSubject !== subject) {
         blameLines = [];
         selection = null;
@@ -620,6 +703,81 @@
          down to nothing. -->
     <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-meta text-textMuted min-w-0 max-w-full">
       {#if filePath}
+        <div class="relative shrink-0" data-blame-options>
+          <button
+            type="button"
+            bind:this={optionsToggleEl}
+            data-blame-options-toggle
+            aria-expanded={optionsOpen}
+            aria-haspopup="true"
+            onclick={() => (optionsOpen = !optionsOpen)}
+            class="gp-btn font-sans flex items-center gap-1 {optionsOpen || activeOptionsCount > 0 ? 'text-accent bg-accent/15 border-accent!' : 'text-textMuted'}"
+            data-size="sm"
+            title="Blame settings: ignore whitespace (-w), detect moves (-M), detect copies (-C), ignore revs file"
+          >
+            <SlidersHorizontal size={11} />
+            <span>Settings{activeOptionsCount > 0 ? ` (${activeOptionsCount})` : ""}</span>
+          </button>
+          {#if optionsOpen}
+            <div
+              use:portal={"body"}
+              use:popover={optionsDismissal}
+              out:popoverExit
+              data-blame-options
+              data-blame-options-menu
+              class="fixed gp-menu gp-pop p-2.5 w-64 flex flex-col gap-2 font-sans text-xs"
+              style="z-index: {LAYERS.MENU}"
+              role="group"
+              aria-label="Blame settings"
+            >
+              <p class="gp-label m-0">Blame settings</p>
+              <label class="flex items-center gap-2 text-textPrimary cursor-pointer">
+                <Checkbox
+                  ariaLabel="Ignore whitespace (-w)"
+                  checked={ignoreWhitespace}
+                  onchange={(next) => {
+                    ignoreWhitespace = next;
+                    reloadWithCurrentOptions();
+                  }}
+                />
+                <span>Ignore whitespace <span class="font-mono text-textMuted">-w</span></span>
+              </label>
+              <label class="flex items-center gap-2 text-textPrimary cursor-pointer">
+                <Checkbox
+                  ariaLabel="Detect moves (-M)"
+                  checked={detectMoves}
+                  onchange={(next) => {
+                    detectMoves = next;
+                    reloadWithCurrentOptions();
+                  }}
+                />
+                <span>Detect moves <span class="font-mono text-textMuted">-M</span></span>
+              </label>
+              <label class="flex items-center gap-2 text-textPrimary cursor-pointer">
+                <Checkbox
+                  ariaLabel="Detect copies (-C)"
+                  checked={detectCopies}
+                  onchange={(next) => {
+                    detectCopies = next;
+                    reloadWithCurrentOptions();
+                  }}
+                />
+                <span>Detect copies <span class="font-mono text-textMuted">-C</span></span>
+              </label>
+              <label class="flex items-center gap-2 text-textPrimary cursor-pointer">
+                <Checkbox
+                  ariaLabel="Use .git-blame-ignore-revs"
+                  checked={useIgnoreRevsFile}
+                  onchange={(next) => {
+                    useIgnoreRevsFile = next;
+                    reloadWithCurrentOptions();
+                  }}
+                />
+                <span class="truncate">Use <span class="font-mono text-textMuted">.git-blame-ignore-revs</span></span>
+              </label>
+            </div>
+          {/if}
+        </div>
         <div class="flex min-w-0 shrink items-center gap-1">
           <FindField
             bind:this={blameFindFieldRef}

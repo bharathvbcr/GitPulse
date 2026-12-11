@@ -248,9 +248,13 @@ fn a_wrapped_read_shed_under_memory_pressure_still_reaches_the_frontend_as_a_def
     let dir = repo_with_tracked_and_untracked();
     let root = dir.path().to_string_lossy().to_string();
     let _pressed = crate::sysload::inject_governor(GovernorInput::test_pressure(Level::Critical));
-    let error =
-        tauri::async_runtime::block_on(cmd_get_file_blame(root, "README.md".to_string(), None))
-            .expect_err("the read is shed");
+    let error = tauri::async_runtime::block_on(cmd_get_file_blame(
+        root,
+        "README.md".to_string(),
+        None,
+        None,
+    ))
+    .expect_err("the read is shed");
     assert_eq!(
         error.kind,
         crate::ipc_error::IpcErrorKind::DeferredUnderLoad,

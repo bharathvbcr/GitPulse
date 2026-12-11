@@ -22,6 +22,14 @@ export interface BlameLine {
   previous_path?: string;
 }
 
+/** Optional noise-reduction and movement-detection flags for `cmd_get_file_blame`. */
+export interface BlameOptions {
+  ignore_whitespace: boolean;
+  detect_moves: boolean;
+  detect_copies: boolean;
+  ignore_revs_file?: string;
+}
+
 /** What a file-tree delete removed (Rust `git_writer::DeleteOutcome`). */
 export interface DeleteOutcome {
   path: string;

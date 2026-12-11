@@ -85,6 +85,15 @@ describe("normalizeGraphQuery", () => {
     expect(normalizeGraphQuery("")).toBe("");
     expect(normalizeGraphQuery("   ")).toBe("");
   });
+
+  it("preserves whitespace inside double-quoted values", () => {
+    expect(normalizeGraphQuery('  follow:true   path:"src/my  file.ts"  ')).toBe(
+      'follow:true path:"src/my  file.ts"',
+    );
+    expect(normalizeGraphQuery('pickaxe:"foo   bar"   author:"Jane Doe"')).toBe(
+      'pickaxe:"foo   bar" author:"Jane Doe"',
+    );
+  });
 });
 
 /**

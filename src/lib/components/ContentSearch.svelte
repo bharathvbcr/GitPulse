@@ -32,14 +32,15 @@
    * comes back states what it covers — a capped, cut, timed-out or cancelled
    * answer says "partial" and why, never just a count.
    */
-  import { Search, X } from "@lucide/svelte";
+  import { History, Search, X } from "@lucide/svelte";
   import { untrack } from "svelte";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
+  import { filterStore } from "../stores/filterStore";
   import { invoke } from "../ipc/invoke";
   import { formatError } from "../ui/formatError";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { cancelCodeintelQuery, newCodeintelCancelToken } from "../codeintel/client";
-  import { describeSearchReport, groupByFile } from "../search/contentSearch";
+  import { buildHistorySearchQuery, describeSearchReport, groupByFile } from "../search/contentSearch";
   import { requestReveal } from "../files/revealRequests";
   import { setEditorLens } from "../files/explorerLens";
   import {
@@ -173,6 +174,15 @@
     if (token) void cancelCodeintelQuery(token).catch(() => false);
   }
 
+  function searchInCommitHistory() {
+    const query = buildHistorySearchQuery(pattern, !fixedStrings);
+    if (!query) return;
+    filterStore.selectBranch(null);
+    filterStore.setSearch(query);
+    repoStore.setHistoryList("commits");
+    repoStore.setActiveTab("history", "graph");
+  }
+
   /**
    * Opens a file, and a match's own line when one is named. The request is
    * recorded before the selection so it is already waiting when the viewer
@@ -249,9 +259,23 @@
         <button type="submit" class="gp-btn shrink-0 px-2.5! text-meta!" data-size="sm" disabled={!pattern}>Search</button>
       {/if}
     </div>
-    <div class="flex flex-wrap items-center gap-x-3 gap-y-1 px-0.5">
-      <label class="flex items-center gap-1 text-meta text-textMuted"><Checkbox ariaLabel="Regex" checked={!fixedStrings} onchange={(next) => (fixedStrings = !next)} /> regex</label>
-      <label class="flex items-center gap-1 text-meta text-textMuted"><Checkbox ariaLabel="Match case" checked={!ignoreCase} onchange={(next) => (ignoreCase = !next)} /> match case</label>
+    <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 px-0.5">
+      <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
+        <label class="flex items-center gap-1 text-meta text-textMuted"><Checkbox ariaLabel="Regex" checked={!fixedStrings} onchange={(next) => (fixedStrings = !next)} /> regex</label>
+        <label class="flex items-center gap-1 text-meta text-textMuted"><Checkbox ariaLabel="Match case" checked={!ignoreCase} onchange={(next) => (ignoreCase = !next)} /> match case</label>
+      </div>
+      {#if pattern.trim()}
+        <button
+          type="button"
+          data-search-history-action
+          class="flex items-center gap-1 text-meta text-accent hover:underline shrink-0"
+          title="Search commit diffs in History using {fixedStrings ? 'pickaxe:' : 'diff:'}"
+          onclick={searchInCommitHistory}
+        >
+          <History size={11} />
+          <span>Search history</span>
+        </button>
+      {/if}
     </div>
   </form>
 
@@ -283,7 +307,20 @@
     {:else if !report}
       <EmptyState icon={Search} title="Search this repository" hint="Searches tracked and untracked files (never ignored ones), or a revision's tree." />
     {:else if report.matches.length === 0}
-      <EmptyState icon={Search} title={report.truncated ? "No matches before the search stopped" : "No matches"} hint={describeSearchReport(report)} />
+      <EmptyState
+        icon={Search}
+        title={report.truncated ? "No matches before the search stopped" : "No matches"}
+        hint={describeSearchReport(report)}
+        action={pattern.trim()
+          ? {
+              label: "Search in commit history",
+              icon: History,
+              variant: "secondary",
+              onClick: searchInCommitHistory,
+              title: `Search commit diffs in History using ${fixedStrings ? "pickaxe:" : "diff:"}`,
+            }
+          : undefined}
+      />
     {:else}
       {#each groups as group (group.path)}
         <section class="mb-2">

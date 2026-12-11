@@ -234,7 +234,22 @@ pub fn assemble_commit_graph(
     // The tip whose ref labels the rail once the filter has moved the
     // anchor down the chain; None when nothing on the chain survived.
     let mut label_tip: Option<String> = None;
-    if !filter.is_empty() {
+    if filter.is_linear_walk() {
+        // Git cannot combine `--follow` or `-L` reliably with multi-ref
+        // `--topo-order --parents` graphs, so render a clean linear chain
+        // without parent-rewritten merge lanes.
+        if !filter.is_empty() {
+            raw_commits.retain(|c| filter.matches_commit(c));
+        }
+        let ids: Vec<String> = raw_commits.iter().map(|c| c.id.clone()).collect();
+        for (idx, commit) in raw_commits.iter_mut().enumerate() {
+            commit.parent_ids = ids.get(idx + 1).cloned().into_iter().collect();
+        }
+        hint = MainlineHint {
+            branch_tips: ids.first().cloned().into_iter().collect(),
+            fallback_tip: None,
+        };
+    } else if !filter.is_empty() {
         let keep: Vec<bool> = raw_commits
             .iter()
             .map(|c| filter.matches_commit(c))
@@ -555,11 +570,17 @@ pub(super) fn commit_graph_page(
         // lane solver drew the result as disconnected stubs; git's own
         // path-limited log rewrites those parents to the nearest surviving
         // ancestors and keeps the history connected.
-        let filter = query
-            .as_deref()
-            .map(CommitFilter::parse)
-            .unwrap_or_default();
-        let path_filter = filter.path.clone();
+        let filter = match query.as_deref() {
+            Some(q) => CommitFilter::parse(q).map_err(CommandError::from)?,
+            None => CommitFilter::default(),
+        };
+        let walk_options = crate::engine::HistoryWalkOptions {
+            path: filter.path.clone(),
+            pickaxe: filter.pickaxe.clone(),
+            diff_regex: filter.diff_regex.clone(),
+            follow: filter.follow,
+            lines: filter.lines,
+        };
         // History is the long pole; HEAD and ref decorations are independent of
         // it, so they run concurrently instead of serializing three walks behind
         // one another on a large repository.
@@ -608,12 +629,12 @@ pub(super) fn commit_graph_page(
             #[cfg(test)]
             let _carried = injected.clone().map(crate::sysload::inject_governor);
             let _cancellable = crate::engine::process::read_cancel::enter(walk_cancel.as_ref());
-            GitReader::read_commit_history_paged(
+            GitReader::read_commit_history_filtered(
                 &repo_path,
                 skip.unwrap_or(0),
                 fetch_limit,
                 revision.as_deref(),
-                path_filter.as_deref(),
+                &walk_options,
                 ref_scope,
             )
         };

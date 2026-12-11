@@ -5,21 +5,13 @@ import { formatError } from "../ui/formatError";
  * The commits that changed one file, newest first: the read behind Live
  * pulse's "Recent file history" and the open file's History menu.
  *
- * It is the commit graph limited to the file (`path:` in the graph query),
- * walked from HEAD. Without a revision the graph walks HEAD plus every branch,
- * remote branch and tag (`graph/ref_scope.rs`), which listed commits from
- * branches that were never merged here as this file's past: on this
- * repository, README.md's "newest change" was a commit only on origin/main.
- * The backend hands the path to `git log` as a literal pathspec, so `[`, `*`
- * and `?` in a file name match only themselves. Two limits are stated rather
- * than hidden:
- *
- *  - The query grammar splits on whitespace and has no quoting, so a path
- *    containing whitespace cannot be expressed. Its second half would become a
- *    message-text search and the answer would be wrong, so such a path reads
- *    as `unsupported`, not as a history with no commits.
- *  - History is not followed across renames (`git log` without `--follow`):
- *    it ends at the commit that gave the file its current name.
+ * It is the commit graph limited to the file (`follow:true path:` in the graph
+ * query), walked from HEAD. Without a revision the graph walks HEAD plus every
+ * branch, remote branch and tag (`graph/ref_scope.rs`), which listed commits
+ * from branches that were never merged here as this file's past. The backend
+ * hands the path to `git log --follow` as a literal pathspec, so `[`, `*` and
+ * `?` in a file name match only themselves, spaces are preserved via double
+ * quotes, and history follows renames.
  *
  * A failed read is `error`, never an empty list: "no commits touch this file"
  * and "the history could not be read" must not look the same.
@@ -41,15 +33,26 @@ export type FileHistory =
 export const FILE_HISTORY_REVISION = "HEAD";
 
 /** Most commits one read will ask for. */
-export const MAX_FILE_HISTORY = 50;
+export const MAX_FILE_HISTORY = 200;
 
-export const WHITESPACE_PATH_REASON =
-  "History can't be listed for a path that contains spaces yet.";
+export const EMPTY_PATH_REASON = "No file path selected.";
 
-/** The graph query for `path`'s history, or null when the grammar cannot express it. */
+/**
+ * Formats a value for a `CommitFilter` operator (`path:`, `pickaxe:`, `diff:`).
+ * Wraps the value in double quotes when it contains whitespace or quotes,
+ * escaping backslashes and embedded double quotes so the backend tokenizer
+ * reconstructs the original string verbatim.
+ */
+export function quoteFilterValue(value: string): string {
+  if (!/[\s"]/.test(value)) return value;
+  const escaped = value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+  return `"${escaped}"`;
+}
+
+/** The graph query for `path`'s rename-following history, or null when empty. */
 export function fileHistoryQuery(path: string): string | null {
-  if (!path || /\s/.test(path)) return null;
-  return `path:${path}`;
+  if (!path) return null;
+  return `follow:true path:${quoteFilterValue(path)}`;
 }
 
 type Invoke = <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
@@ -66,7 +69,7 @@ export async function loadFileHistory(
   limit: number,
 ): Promise<FileHistory> {
   const query = fileHistoryQuery(path);
-  if (query === null) return { status: "unsupported", reason: WHITESPACE_PATH_REASON };
+  if (query === null) return { status: "unsupported", reason: EMPTY_PATH_REASON };
   const cap = Math.max(1, Math.min(MAX_FILE_HISTORY, Math.trunc(limit) || 1));
   try {
     const graph = await invoke<CommitGraphPayload>("cmd_get_commit_graph", {
