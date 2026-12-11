@@ -2039,6 +2039,56 @@ pub fn changed_paths_only(
     Ok((paths, truncated))
 }
 
+/// Whether `sibling_head` introduced committed changes to `path` since its
+/// merge-base with `here_head`.
+///
+/// Uses `git diff --name-only --no-renames <here_head>...<sibling_head> -- <path>`,
+/// which compares `merge-base(here_head, sibling_head)` to `sibling_head`. A
+/// sibling strictly behind `here_head` produces an empty diff (it did not
+/// modify `path`), and an unrelated/orphan history with no merge-base returns
+/// `Ok(false)` rather than failing the scan.
+pub fn committed_path_changed(
+    worktree_path: &str,
+    here_head: &str,
+    sibling_head: &str,
+    path: &str,
+    deadline: Option<&ScanDeadline>,
+) -> Result<bool, CommandError> {
+    let repo = validate_repo_git_safe(worktree_path)?;
+    if !repo.is_dir() {
+        return Err(format!("worktree path is not a directory: {}", repo.display()).into());
+    }
+    let magic = if volume_ignores_case(&repo) {
+        ":(literal,icase)"
+    } else {
+        ":(literal)"
+    };
+    let range = format!("{here_head}...{sibling_head}");
+    let spec = format!("{magic}{path}");
+    let args = [
+        "-c",
+        "core.quotepath=off",
+        "diff",
+        "--name-only",
+        "--no-renames",
+        range.as_str(),
+        "--",
+        spec.as_str(),
+    ];
+    let output = match deadline {
+        None => git_text(&repo, &args),
+        Some(deadline) if deadline.expired() => Err(DEADLINE_PASSED.to_string().into()),
+        Some(deadline) => {
+            git_text_with_timeout(&repo, &args, deadline.remaining().max(STATUS_GRACE))
+        }
+    };
+    match output {
+        Ok(text) => Ok(!text.trim().is_empty()),
+        Err(error) if error.message().contains("no merge base") => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 /// The changed paths of one status read, cut at [`MAX_CHANGED_PATHS`], and
 /// whether anything was cut. Stops parsing at the cap, so a worktree that
 /// dirtied a hundred thousand files costs 257 strings, not a hundred thousand.
