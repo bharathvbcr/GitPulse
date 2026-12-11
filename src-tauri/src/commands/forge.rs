@@ -20,6 +20,8 @@ pub async fn cmd_github_context(repo_path: String) -> GitHubContext {
             html_url: String::new(),
             pull_requests: Vec::new(),
             prs_truncated: false,
+            prs_total_count: None,
+            prs_sync_complete: false,
             prs_error: None,
             workflow_runs: Vec::new(),
             runs_error: None,
@@ -491,6 +493,65 @@ pub async fn cmd_ci_local(
             }
         }
         Ok::<_, CommandError>(report)
+    })
+    .await
+}
+
+fn resolve_backlog_forge_repo(
+    repo_path: Option<&str>,
+    repo: Option<crate::github::forge::ForgeRepoRef>,
+) -> Result<crate::github::forge::ForgeRepoRef, CommandError> {
+    if let Some(explicit) = repo {
+        return Ok(explicit);
+    }
+    let path = repo_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| CommandError::from("Repository path or forge reference is required"))?;
+    crate::github::forge::discover_forge_remote(path)?
+        .ok_or_else(|| CommandError::from("No supported Git forge remote configured"))
+}
+
+/// Queries the local SQLite PR backlog index (offset, limit, facet, and text search)
+/// without issuing any live forge API requests.
+#[tauri::command(async)]
+pub async fn cmd_forge_pr_backlog_query(
+    repo_path: Option<String>,
+    repo: Option<crate::github::forge::ForgeRepoRef>,
+    query: crate::github::forge::backlog_cache::PrBacklogQuery,
+) -> Result<crate::github::forge::backlog_cache::PrBacklogPage, IpcError> {
+    off_thread(move || {
+        let forge_repo = resolve_backlog_forge_repo(repo_path.as_deref(), repo)?;
+        let store = crate::github::forge::backlog_cache::PrBacklogStore::open_default()?;
+        store.query_prs(&forge_repo, &query)
+    })
+    .await
+}
+
+/// Triggers a budgeted, read-only background PR backlog sync pass for the repository.
+#[tauri::command(async)]
+pub async fn cmd_forge_pr_backlog_sync(
+    repo_path: Option<String>,
+    repo: Option<crate::github::forge::ForgeRepoRef>,
+    force_full: bool,
+) -> Result<crate::github::forge::backlog_cache::PrBacklogSyncStatus, IpcError> {
+    off_thread(move || {
+        let forge_repo = resolve_backlog_forge_repo(repo_path.as_deref(), repo)?;
+        crate::github::forge::backlog_sync::trigger_background_sync(forge_repo, force_full)
+    })
+    .await
+}
+
+/// Inspects the current persisted local PR backlog sync status and quota budget.
+#[tauri::command(async)]
+pub async fn cmd_forge_pr_backlog_status(
+    repo_path: Option<String>,
+    repo: Option<crate::github::forge::ForgeRepoRef>,
+) -> Result<crate::github::forge::backlog_cache::PrBacklogSyncStatus, IpcError> {
+    off_thread(move || {
+        let forge_repo = resolve_backlog_forge_repo(repo_path.as_deref(), repo)?;
+        let store = crate::github::forge::backlog_cache::PrBacklogStore::open_default()?;
+        Ok(store.load_checkpoint(&forge_repo)?.status)
     })
     .await
 }

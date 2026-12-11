@@ -32,6 +32,7 @@
     FolderGit2,
     GitPullRequest,
     ExternalLink,
+    Database,
     Play,
     GitBranch,
     Tag,
@@ -113,7 +114,16 @@
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import type { GitHubRunsReport } from "../github/types";
   import LazyMount from "./LazyMount.svelte";
-  import { discoverForgeRemote, forgeKindLabel, type ForgeRepoRef } from "../forge/client";
+  import {
+    discoverForgeRemote,
+    forgeKindLabel,
+    getPrBacklogStatus,
+    queryPrBacklog,
+    triggerPrBacklogSync,
+    type ForgeRepoRef,
+    type PrBacklogPage,
+    type PrBacklogSyncStatus,
+  } from "../forge/client";
 
   const loadForgeImportModal = () => import("./forge/ForgeImportModal.svelte");
   let forgeModalOpen = $state(false);
@@ -240,8 +250,49 @@
   /** Collapses the CI:local report without discarding it. */
   let ciReportOpen = $state(true);
 
-  const prCounts = $derived(prFacetCounts(ctx?.pull_requests ?? []));
-  const visiblePrs = $derived(filterPullRequests(ctx?.pull_requests ?? [], prFacet, prQuery));
+  const PR_PREVIEW_LIMIT = 50;
+  let backlogPage = $state<PrBacklogPage | null>(null);
+  let backlogSync = $state<PrBacklogSyncStatus | null>(null);
+  let backlogExpandedAll = $state(false);
+  let backlogSyncing = $state(false);
+  let backlogAutoTriggeredFor: string | null = null;
+
+  const usingBacklog = $derived(backlogPage !== null && backlogPage.total_cached > 0);
+  const backlogTotalCount = $derived(
+    backlogPage?.total_remote ??
+      (backlogPage && backlogPage.total_cached > 0 ? backlogPage.total_cached : null) ??
+      ctx?.prs_total_count ??
+      ctx?.pull_requests.length ??
+      0,
+  );
+  const prCounts = $derived(
+    usingBacklog && backlogPage
+      ? {
+          all: backlogPage.facet_counts.all,
+          awaitingReview: backlogPage.facet_counts.awaiting_review,
+          failing: backlogPage.facet_counts.failing,
+          drafts: backlogPage.facet_counts.drafts,
+        }
+      : prFacetCounts(ctx?.pull_requests ?? []),
+  );
+  const visiblePrs = $derived(
+    usingBacklog && backlogPage
+      ? backlogPage.items
+      : filterPullRequests(ctx?.pull_requests ?? [], prFacet, prQuery),
+  );
+  const matchingPrCount = $derived(
+    usingBacklog && backlogPage ? backlogPage.matching_count : visiblePrs.length,
+  );
+  const displayedPrs = $derived(
+    usingBacklog
+      ? visiblePrs
+      : backlogExpandedAll
+        ? visiblePrs
+        : visiblePrs.slice(0, PR_PREVIEW_LIMIT),
+  );
+  const showPrExpandBar = $derived(
+    matchingPrCount > PR_PREVIEW_LIMIT || (backlogExpandedAll && matchingPrCount > 0),
+  );
   const visibleIssues = $derived(filterIssues(ctx?.issues ?? [], issueQuery));
   /**
    * The canonical run list for everything on screen.
@@ -295,7 +346,7 @@
   const compactRunRows = $derived(useCompactRows(previewedRuns.length));
   /** True when a filter is on and has hidden every row that was fetched. */
   const prsNarrowedToNothing = $derived(
-    (ctx?.pull_requests.length ?? 0) > 0 && visiblePrs.length === 0,
+    backlogTotalCount > 0 && displayedPrs.length === 0 && prFilterOn,
   );
   const issuesNarrowedToNothing = $derived(
     (ctx?.issues.length ?? 0) > 0 && visibleIssues.length === 0,
@@ -428,6 +479,148 @@
     prFacet = "all";
     prQuery = "";
   }
+
+  function formatResumeCountdown(resumeAtEpoch: number | null, nowMs: number): string {
+    if (resumeAtEpoch === null) return "resumes shortly";
+    const remainingSec = Math.max(0, Math.ceil(resumeAtEpoch - nowMs / 1000));
+    if (remainingSec <= 0) return "ready to resume";
+    if (remainingSec < 60) return `resumes in ${remainingSec}s`;
+    const mins = Math.ceil(remainingSec / 60);
+    if (mins < 60) return `resumes in ${mins}m`;
+    const hours = Math.floor(mins / 60);
+    const remMins = mins % 60;
+    return remMins > 0 ? `resumes in ${hours}h ${remMins}m` : `resumes in ${hours}h`;
+  }
+
+  function formatBacklogSyncSummary(sync: PrBacklogSyncStatus, nowMs: number): string {
+    const total = sync.total_count ?? sync.synced_count;
+    if (sync.status === "paused_quota") {
+      return `Sync paused (low quota) · ${sync.synced_count} of ${total} synced · ${formatResumeCountdown(sync.resume_at_epoch, nowMs)}`;
+    }
+    if (sync.status === "syncing") {
+      return total > 0
+        ? `Syncing ${sync.synced_count} of ${total} open PRs locally…`
+        : "Syncing open PRs locally…";
+    }
+    if (sync.status === "error") {
+      return sync.last_error
+        ? `Local cache sync error: ${sync.last_error}`
+        : "Local cache sync encountered an error";
+    }
+    if (sync.complete && sync.synced_count > 0) {
+      const ago = relativeAge(sync.last_synced_at, nowMs);
+      return ago
+        ? `Synced ${sync.synced_count} open PRs locally · ${ago}`
+        : `Synced ${sync.synced_count} open PRs locally`;
+    }
+    if (sync.synced_count > 0) {
+      return total > sync.synced_count
+        ? `Cached ${sync.synced_count} of ${total} open PRs locally`
+        : `Cached ${sync.synced_count} open PRs locally`;
+    }
+    return "Local PR cache ready";
+  }
+
+  async function refreshBacklogPage(
+    repo: string,
+    facet: PrFacet,
+    search: string,
+    expanded: boolean,
+  ) {
+    const limit = expanded ? Math.max(backlogTotalCount, 1_000) : PR_PREVIEW_LIMIT;
+    try {
+      const page = await queryPrBacklog({
+        repoPath: repo,
+        query: { offset: 0, limit, facet, search },
+      });
+      if ($repoStore.currentPath !== repo) return;
+      backlogPage = page;
+      backlogSync = page.sync;
+    } catch {
+      if ($repoStore.currentPath !== repo) return;
+      backlogPage = null;
+    }
+  }
+
+  async function handleSyncBacklogNow(forceFull = false) {
+    const repo = $repoStore.currentPath;
+    if (!repo || backlogSyncing) return;
+    backlogSyncing = true;
+    try {
+      const status = await triggerPrBacklogSync({ repoPath: repo, forceFull });
+      if ($repoStore.currentPath !== repo) return;
+      backlogSync = status;
+      await refreshBacklogPage(repo, prFacet, prQuery, backlogExpandedAll);
+    } catch {
+      // Non-fatal: keep existing cached rows on screen.
+    } finally {
+      backlogSyncing = false;
+    }
+  }
+
+  // Re-query the local SQLite PR index whenever repository, facet, search, or expansion changes.
+  $effect(() => {
+    const repo = $currentRepoPath;
+    const facet = prFacet;
+    const search = prQuery;
+    const expanded = backlogExpandedAll;
+    if (!repo) {
+      backlogPage = null;
+      backlogSync = null;
+      return;
+    }
+    void refreshBacklogPage(repo, facet, search, expanded);
+  });
+
+  // Reset expansion state on repository switch.
+  $effect(() => {
+    const _repo = $currentRepoPath;
+    backlogExpandedAll = false;
+    backlogAutoTriggeredFor = null;
+  });
+
+  async function pollBacklogStatus(repo: string) {
+    try {
+      const st = await getPrBacklogStatus({ repoPath: repo });
+      if ($repoStore.currentPath !== repo) return;
+      backlogSync = st;
+      await refreshBacklogPage(repo, prFacet, prQuery, backlogExpandedAll);
+    } catch {
+      // Non-fatal: keep existing cached rows on screen.
+    }
+  }
+
+  async function autoTriggerBacklogSync(repo: string) {
+    try {
+      const st = await triggerPrBacklogSync({ repoPath: repo, forceFull: false });
+      if ($repoStore.currentPath !== repo) return;
+      backlogSync = st;
+    } catch {
+      // Non-fatal: keep existing cached rows on screen.
+    }
+  }
+
+  // Poll sync progress while background sync is active.
+  $effect(() => {
+    const repo = $currentRepoPath;
+    const active = backlogSync?.status === "syncing";
+    if (!repo || !active) return;
+    return createAdaptiveTimer(() => {
+      void pollBacklogStatus(repo);
+    }, 2_000);
+  });
+
+  // Kick off one background sync automatically when a truncated repository has not finished syncing.
+  $effect(() => {
+    const repo = $currentRepoPath;
+    if (!repo || !ctx?.prs_truncated) return;
+    if (backlogAutoTriggeredFor === repo) return;
+    if (backlogSync && (backlogSync.complete || backlogSync.status === "syncing" || backlogSync.status === "paused_quota")) {
+      return;
+    }
+    backlogAutoTriggeredFor = repo;
+    void autoTriggerBacklogSync(repo);
+  });
 
   function emptyContext(error: string): GitHubContext {
     return {
@@ -1171,11 +1364,20 @@
       <div class="@4xl:col-span-2 space-y-5 min-w-0">
         <section>
           <div class="flex items-center justify-between gap-3 mb-2">
-            <h3 class="gp-label">Open pull requests</h3>
+            <div class="flex items-center gap-2">
+              <h3 class="gp-label">Open pull requests</h3>
+              {#if backlogTotalCount > 0}
+                <span
+                  class="gp-chip font-mono tabular-nums"
+                  data-tone="neutral"
+                  data-testid="pr-total-badge"
+                >{backlogTotalCount}</span>
+              {/if}
+            </div>
             <div class="flex items-center gap-2">
               {#if prFilterOn}
-                <span class="text-meta text-textMuted font-mono">
-                  {visiblePrs.length} of {ctx.pull_requests.length}
+                <span class="text-meta text-textMuted font-mono tabular-nums">
+                  {matchingPrCount} of {backlogTotalCount}
                 </span>
               {/if}
               <button
@@ -1187,6 +1389,42 @@
               ><Plus size={12} /> New pull request</button>
             </div>
           </div>
+          {#if backlogSync && (backlogSync.synced_count > 0 || backlogSync.status !== "idle" || ctx.prs_truncated)}
+            <div
+              class="gp-card mb-2 px-3 py-2 flex flex-wrap items-center justify-between gap-2"
+              data-testid="pr-backlog-sync-strip"
+            >
+              <div class="flex items-center gap-2 min-w-0 text-meta">
+                <Database
+                  size={13}
+                  class={backlogSync.status === "paused_quota"
+                    ? "text-warn shrink-0"
+                    : backlogSync.status === "error"
+                      ? "text-danger shrink-0"
+                      : "text-ok shrink-0"}
+                />
+                <span
+                  class={backlogSync.status === "paused_quota"
+                    ? "text-warn truncate"
+                    : "text-textMuted truncate"}
+                >{formatBacklogSyncSummary(backlogSync, clockTick)}</span>
+                {#if backlogSync.quota_remaining !== null && backlogSync.quota_limit !== null}
+                  <span class="text-textMuted/50 hidden sm:inline">|</span>
+                  <span class="font-mono text-micro text-textMuted tabular-nums hidden sm:inline">
+                    Budget: {backlogSync.quota_remaining.toLocaleString()} / {backlogSync.quota_limit.toLocaleString()}
+                  </span>
+                {/if}
+              </div>
+              <button
+                type="button"
+                class="gp-btn"
+                data-size="sm"
+                disabled={backlogSyncing || backlogSync.status === "syncing"}
+                onclick={() => void handleSyncBacklogNow(false)}
+                data-testid="pr-sync-now-btn"
+              >{backlogSyncing || backlogSync.status === "syncing" ? "Syncing…" : "Sync now"}</button>
+            </div>
+          {/if}
           {#if creatingPr && $repoStore.currentPath}
             <PullRequestCreate
               repoPath={$repoStore.currentPath}
@@ -1252,7 +1490,7 @@
                 <input
                   class="gp-field w-full pl-7!"
                   type="search"
-                  placeholder="Filter by number, title or branch"
+                  placeholder={backlogTotalCount > 0 ? `Filter all ${backlogTotalCount} pull requests locally` : "Filter by number, title or branch"}
                   aria-label="Filter pull requests"
                   bind:value={prQuery}
                 />
@@ -1270,13 +1508,13 @@
               <EmptyState
                 icon={Search}
                 title="No pull request matches this filter"
-                hint="{ctx.pull_requests.length} open pull requests are loaded."
+                hint="{backlogTotalCount} open pull requests are loaded."
                 compact
                 action={{ label: "Clear filter", onClick: clearPrFilter }}
               />
             {:else}
               <div class="space-y-2">
-                {#each visiblePrs as pr (pr.number)}
+                {#each displayedPrs as pr (pr.number)}
                   <div class="gp-card p-3.5 transition-colors hover:border-accent/35">
                   <div class="flex items-start justify-between gap-3">
                     <div class="min-w-0">
@@ -1361,7 +1599,26 @@
                 {/each}
               </div>
             {/if}
-            {#if ctx.prs_truncated}
+            {#if showPrExpandBar}
+              <div
+                class="mt-2 gp-card px-3.5 py-2 flex items-center justify-between gap-2"
+                data-testid="pr-expand-bar"
+              >
+                <span class="text-meta text-textMuted font-mono tabular-nums">
+                  Showing {displayedPrs.length} of {matchingPrCount} cached PRs
+                </span>
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-size="sm"
+                  onclick={() => (backlogExpandedAll = !backlogExpandedAll)}
+                  data-testid="pr-show-all-btn"
+                >
+                  {backlogExpandedAll ? `Collapse to ${PR_PREVIEW_LIMIT}` : `Show all ${matchingPrCount}`}
+                </button>
+              </div>
+            {/if}
+            {#if ctx.prs_truncated && !backlogSync?.complete}
               <div class="mt-2 text-warn text-meta">Showing {ctx.pull_requests.length} pull requests; more open PRs exist. This is not complete coverage.</div>
             {/if}
           {/if}

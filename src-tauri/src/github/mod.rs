@@ -144,6 +144,12 @@ pub struct GitHubContext {
     /// True when more open pull requests exist than the display cap kept.
     #[serde(default)]
     pub prs_truncated: bool,
+    /// Exact total open pull request count reported by the forge or local backlog cache.
+    #[serde(default)]
+    pub prs_total_count: Option<u64>,
+    /// True when the local PR backlog cache has completed a full reconciliation pass.
+    #[serde(default)]
+    pub prs_sync_complete: bool,
     /// Set when the `gh pr list` listing could not run or be parsed, while the
     /// rest of the context is still usable. An empty `pull_requests` with this
     /// set is "could not check", not "no open pull requests".
@@ -1739,6 +1745,22 @@ pub(crate) fn gh_graphql_args(remote: &GitHubRepoRef, query: &str) -> Vec<String
     args
 }
 
+/// Runs one read-only `gh api graphql` call pinned to this remote's host,
+/// optionally binding `$cursor` for paginated queries.
+pub(crate) fn capture_gh_graphql_page(
+    remote: &GitHubRepoRef,
+    query: &str,
+    cursor: Option<&str>,
+    timeout: Duration,
+) -> Result<CapturedOutput, CommandError> {
+    let mut args = gh_graphql_args(remote, query);
+    if let Some(c) = cursor.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("-f".to_string());
+        args.push(format!("cursor={c}"));
+    }
+    capture_gh_args(&args, timeout)
+}
+
 /// Runs one read-only `gh api graphql` call pinned to this remote's host.
 fn capture_gh_graphql(
     remote: &GitHubRepoRef,
@@ -1855,6 +1877,14 @@ fn is_rate_limit_message(message: &str) -> bool {
     text.contains("rate limit exceeded")
         || text.contains("secondary rate limit")
         || text.contains("abuse detection")
+}
+
+pub(crate) fn rate_limit_wait_secs_pub(text: &str, now_epoch: u64) -> Option<u64> {
+    rate_limit_wait_secs(text, now_epoch)
+}
+
+pub(crate) fn gh_api_error_message_pub(output: &CapturedOutput) -> String {
+    gh_api_error_message(output)
 }
 
 /// Seconds to wait before retrying, when the failure text carries one:
@@ -3181,6 +3211,8 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
                 html_url: String::new(),
                 pull_requests: Vec::new(),
                 prs_truncated: false,
+                prs_total_count: None,
+                prs_sync_complete: false,
                 prs_error: None,
                 issues: Vec::new(),
                 issues_truncated: false,
@@ -3205,6 +3237,8 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
                 html_url: String::new(),
                 pull_requests: Vec::new(),
                 prs_truncated: false,
+                prs_total_count: None,
+                prs_sync_complete: false,
                 prs_error: None,
                 issues: Vec::new(),
                 issues_truncated: false,
@@ -3231,6 +3265,8 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
             html_url: remote.html_url(),
             pull_requests: Vec::new(),
             prs_truncated: false,
+            prs_total_count: None,
+            prs_sync_complete: false,
             prs_error: None,
             issues: Vec::new(),
             issues_truncated: false,
@@ -3279,13 +3315,33 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
         )
     });
 
-    assemble_github_context(
-        remote,
+    let mut ctx = assemble_github_context(
+        remote.clone(),
         (issues, issues_truncated, issues_error),
         (releases, releases_truncated, releases_error),
         pr_outcome,
         run_outcome,
-    )
+    );
+
+    // Enrich PR total count and completeness from the local SQLite backlog cache when present.
+    let forge_ref = forge::ForgeRepoRef {
+        kind: forge::ForgeKind::GitHub,
+        host: remote.host.clone(),
+        owner: remote.owner.clone(),
+        name: remote.name.clone(),
+        full_path: remote.slug(),
+    };
+    if let Ok(store) = forge::backlog_cache::PrBacklogStore::open_default() {
+        if let Ok(cp) = store.load_checkpoint(&forge_ref) {
+            if let Some(total) = cp.status.total_count {
+                ctx.prs_total_count = Some(total);
+            } else if cp.status.synced_count > 0 {
+                ctx.prs_total_count = Some(cp.status.synced_count);
+            }
+            ctx.prs_sync_complete = cp.status.complete;
+        }
+    }
+    ctx
 }
 
 type ListingOutcome<T> = Result<(Vec<T>, bool), CommandError>;
@@ -3362,6 +3418,13 @@ fn assemble_github_context(
         (true, None)
     };
 
+    let prs_total_count = if pr_error.is_none() && !prs_truncated {
+        Some(pull_requests.len() as u64)
+    } else {
+        None
+    };
+    let prs_sync_complete = pr_error.is_none() && !prs_truncated;
+
     GitHubContext {
         available,
         cli_present: true,
@@ -3371,6 +3434,8 @@ fn assemble_github_context(
         html_url,
         pull_requests,
         prs_truncated,
+        prs_total_count,
+        prs_sync_complete,
         prs_error: pr_error.map(CommandError::into_message),
         issues,
         issues_truncated,

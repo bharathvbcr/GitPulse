@@ -256,6 +256,10 @@ export interface GitHubContext extends GitHubContextBase {
   pull_requests: PullRequestInfo[];
   /** True when more open PRs exist than the display cap kept. */
   prs_truncated?: boolean;
+  /** Exact total open pull request count reported by the forge or local backlog cache. */
+  prs_total_count?: number | null;
+  /** True when the local PR backlog cache has completed a full reconciliation pass. */
+  prs_sync_complete?: boolean;
   /** Set when the pull-request listing could not run or be parsed. */
   prs_error?: string | null;
   issues: IssueInfo[];

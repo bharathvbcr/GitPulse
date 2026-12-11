@@ -10,9 +10,11 @@
     importTasksToWorkbench,
     loadForgeContext,
     postForgeNote,
+    triggerPrBacklogSync,
     type ForgeKind,
     type ForgeNoteReceipt,
     type ForgeRepoRef,
+    type PrBacklogSyncStatus,
     type WorkbenchImportedTask,
   } from "../../forge/client";
   import type { GitHubContext } from "../../github/types";
@@ -51,6 +53,7 @@
   let manualHost = $state("gitlab.com");
   let manualFullPath = $state("");
   let forgeContext = $state<GitHubContext | null>(null);
+  let forgeSyncStatus = $state<PrBacklogSyncStatus | null>(null);
   let selectedPrNumber = $state<number | null>(null);
   let noteBody = $state("");
   let lastReceipt = $state<ForgeNoteReceipt | null>(null);
@@ -126,7 +129,26 @@
     try {
       forgeContext = await loadForgeContext(ref);
       selectedPrNumber = forgeContext.pull_requests[0]?.number ?? null;
-      notice = `Loaded ${forgeContext.pull_requests.length} ${forgePrNoun(ref.kind)}(s) and ${forgeContext.workflow_runs.length} pipeline(s) from ${forgeKindLabel(ref.kind)}.`;
+      const totalLabel =
+        forgeContext.prs_total_count && forgeContext.prs_total_count > forgeContext.pull_requests.length
+          ? `${forgeContext.pull_requests.length} of ${forgeContext.prs_total_count}`
+          : `${forgeContext.pull_requests.length}`;
+      notice = `Loaded ${totalLabel} ${forgePrNoun(ref.kind)}(s) and ${forgeContext.workflow_runs.length} pipeline(s) from ${forgeKindLabel(ref.kind)}.`;
+    } catch (err) {
+      error = formatError(err);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function handleSyncForgeBacklog() {
+    const ref = currentForgeRef();
+    if (!ref) return;
+    busy = true;
+    error = null;
+    try {
+      forgeSyncStatus = await triggerPrBacklogSync({ repo: ref, forceFull: false });
+      notice = `Background backlog sync ${forgeSyncStatus.status} for ${ref.full_path} (${forgeSyncStatus.synced_count} cached).`;
     } catch (err) {
       error = formatError(err);
     } finally {
@@ -313,9 +335,39 @@
 
           {#if forgeContext}
             <div class="flex flex-col gap-3" data-testid="forge-context-view">
-              <div class="text-meta text-textMuted">
-                {forgeContext.owner}/{forgeContext.repo} · {forgeContext.pull_requests.length} open · {forgeContext.issues.length} issue(s) · {forgeContext.workflow_runs.length} pipeline(s)
+              <div class="flex flex-wrap items-center justify-between gap-2 text-meta text-textMuted">
+                <span>
+                  {forgeContext.owner}/{forgeContext.repo} ·
+                  {#if forgeContext.prs_total_count && forgeContext.prs_total_count > forgeContext.pull_requests.length}
+                    {forgeContext.pull_requests.length} of {forgeContext.prs_total_count} open
+                  {:else}
+                    {forgeContext.pull_requests.length} open
+                  {/if}
+                  · {forgeContext.issues.length} issue(s) · {forgeContext.workflow_runs.length} pipeline(s)
+                </span>
+                {#if forgeContext.prs_sync_complete}
+                  <span class="gp-chip" data-tone="ok">Synced locally</span>
+                {:else if forgeContext.prs_truncated}
+                  <span class="gp-chip" data-tone="warn">Truncated preview</span>
+                {/if}
               </div>
+
+              {#if forgeContext.prs_truncated && !forgeContext.prs_sync_complete}
+                <div class="gp-notice text-meta flex items-center justify-between gap-2" data-tone="warn" role="status" data-testid="forge-truncated-notice">
+                  <span>
+                    Showing {forgeContext.pull_requests.length}{forgeContext.prs_total_count ? ` of ${forgeContext.prs_total_count}` : ""} open {forgePrNoun(manualKind).toLowerCase()}s; more exist on {forgeKindLabel(manualKind)}.
+                  </span>
+                  <button
+                    type="button"
+                    class="gp-btn shrink-0"
+                    data-size="sm"
+                    disabled={busy}
+                    onclick={() => void handleSyncForgeBacklog()}
+                  >
+                    Sync backlog
+                  </button>
+                </div>
+              {/if}
 
               {#if forgeContext.pull_requests.length > 0}
                 <ul class="flex flex-col gap-1.5">

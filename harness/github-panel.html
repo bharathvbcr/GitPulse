@@ -152,6 +152,8 @@
       let actionOutput = "";
       /** "ok" or "throw": whether the task catalog can be read. */
       let tasksMode = "ok";
+      /** Optional local PR backlog cache fixture override. */
+      let backlogFixture = null;
       /** Tasks the fixture workbench holds, per repository id. */
       const taskStore = [];
       const repoId = (path) => `repo-${path.split("/").pop()}`;
@@ -165,6 +167,70 @@
         cmd_forge_discover: (a) => {
           const c = contexts[a.repoPath];
           return c ? { kind: "git_hub", host: c.host, owner: c.owner, name: c.repo, full_path: `${c.owner}/${c.repo}` } : null;
+        },
+        cmd_forge_pr_backlog_query: (a) => {
+          if (backlogFixture) return backlogFixture.query(a.query ?? {});
+          const c = contexts[a.repoPath];
+          const sync = {
+            forge_kind: "git_hub",
+            host: c?.host ?? "github.com",
+            full_path: c ? `${c.owner}/${c.repo}` : "acme/app",
+            status: "idle",
+            synced_count: 0,
+            total_count: null,
+            complete: false,
+            last_synced_at: null,
+            resume_at_epoch: null,
+            quota_remaining: null,
+            quota_limit: null,
+            last_error: null,
+          };
+          return {
+            items: [],
+            total_cached: 0,
+            total_remote: null,
+            matching_count: 0,
+            offset: a.query?.offset ?? 0,
+            limit: a.query?.limit ?? 50,
+            facet_counts: { all: 0, awaiting_review: 0, failing: 0, ready: 0, drafts: 0 },
+            sync,
+          };
+        },
+        cmd_forge_pr_backlog_sync: (a) => {
+          if (backlogFixture) return backlogFixture.status();
+          const c = contexts[a.repoPath];
+          return {
+            forge_kind: "git_hub",
+            host: c?.host ?? "github.com",
+            full_path: c ? `${c.owner}/${c.repo}` : "acme/app",
+            status: "idle",
+            synced_count: 0,
+            total_count: null,
+            complete: false,
+            last_synced_at: null,
+            resume_at_epoch: null,
+            quota_remaining: null,
+            quota_limit: null,
+            last_error: null,
+          };
+        },
+        cmd_forge_pr_backlog_status: (a) => {
+          if (backlogFixture) return backlogFixture.status();
+          const c = contexts[a.repoPath];
+          return {
+            forge_kind: "git_hub",
+            host: c?.host ?? "github.com",
+            full_path: c ? `${c.owner}/${c.repo}` : "acme/app",
+            status: "idle",
+            synced_count: 0,
+            total_count: null,
+            complete: false,
+            last_synced_at: null,
+            resume_at_epoch: null,
+            quota_remaining: null,
+            quota_limit: null,
+            last_error: null,
+          };
         },
         cmd_get_status: () => [],
         cmd_list_tags: () => ({ tags: [], truncated: false }),
@@ -882,6 +948,88 @@
           await input($('input[aria-label="Release tag"]', releases()), "v3.0.2");
           check("a typed release message survives a tag edit, even one starting with Release", () =>
             $('input[aria-label="Release message"]', releases())?.value === "Release notes: login hotfix");
+
+          // ---- Local PR backlog cache (533 open PRs, 50-row preview + expand) ----------------
+          const backlogPrs = Array.from({ length: 533 }, (_, i) => {
+            const num = 1000 - i;
+            return pr(num, {
+              title: i === 0 ? "feat(forge): local SQLite PR backlog cache with budgeted sync"
+                : i === 1 ? "fix(rate-limit): respect Retry-After backoff on 429"
+                : i === 2 ? "chore(ui): compact 50-row PR backlog preview"
+                : `PR #${num} backlog item`,
+              head_ref: `feat/backlog-${num}`,
+              ci_status: i % 15 === 1 ? "failure" : "success",
+              is_draft: i % 11 === 2,
+              review_decision: i % 7 === 0 ? "" : "APPROVED",
+              first_review_at: i % 7 === 0 ? "" : iso(120),
+            });
+          });
+          const backlogStatus = {
+            forge_kind: "git_hub",
+            host: "github.com",
+            full_path: "acme/app",
+            status: "synced",
+            synced_count: 533,
+            total_count: 533,
+            complete: true,
+            last_synced_at: new Date(Date.now() - 120_000).toISOString(),
+            resume_at_epoch: null,
+            quota_remaining: 4910,
+            quota_limit: 5000,
+            last_error: null,
+          };
+          backlogFixture = {
+            status: () => backlogStatus,
+            query: (q) => {
+              const search = (q.search ?? "").trim().toLowerCase();
+              const facet = q.facet ?? "all";
+              const filtered = backlogPrs.filter((item) => {
+                if (facet === "failing" && item.ci_status !== "failure") return false;
+                if (facet === "drafts" && !item.is_draft) return false;
+                if (facet === "awaiting_review" && (item.is_draft || item.review_decision === "APPROVED")) return false;
+                if (facet === "ready" && (item.is_draft || item.ci_status !== "success" || item.review_decision !== "APPROVED")) return false;
+                if (search && !`${item.number} ${item.title} ${item.head_ref}`.toLowerCase().includes(search)) return false;
+                return true;
+              });
+              const offset = q.offset ?? 0;
+              const limit = q.limit ?? 50;
+              const items = filtered.slice(offset, offset + limit);
+              return {
+                items,
+                total_cached: backlogPrs.length,
+                total_remote: backlogPrs.length,
+                matching_count: filtered.length,
+                offset,
+                limit,
+                facet_counts: {
+                  all: backlogPrs.length,
+                  awaiting_review: backlogPrs.filter((p) => !p.is_draft && p.review_decision !== "APPROVED").length,
+                  failing: backlogPrs.filter((p) => p.ci_status === "failure").length,
+                  ready: backlogPrs.filter((p) => !p.is_draft && p.ci_status === "success" && p.review_decision === "APPROVED").length,
+                  drafts: backlogPrs.filter((p) => p.is_draft).length,
+                },
+                sync: backlogStatus,
+              };
+            },
+          };
+          await activate(B);
+          await activate(A);
+          await until(() => text().includes("Synced 533 open PRs locally"));
+          await settle();
+          check("local PR backlog strip shows synced count and quota budget", () =>
+            text().includes("Synced 533 open PRs locally") && text().includes("4,910 / 5,000"));
+          check("local PR backlog previews 50 rows with Show all 533 expander", () =>
+            prCards() === 50 && !!button("Show all 533"));
+          button("Show all 533").click();
+          await until(() => prCards() === 533);
+          await settle();
+          check("Show all 533 expands the full local backlog and offers Collapse to 50", () =>
+            prCards() === 533 && !!button("Collapse to 50"));
+          button("Collapse to 50").click();
+          await until(() => prCards() === 50);
+          await settle();
+          check("Collapse to 50 returns to the 50-row preview", () => prCards() === 50);
+          backlogFixture = null;
 
           check("no window.open anywhere", () => windowOpens.length === 0);
           check("every IPC call had a fixture", () => unexpected.length === 0);

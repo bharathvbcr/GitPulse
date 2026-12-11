@@ -10,11 +10,14 @@ import {
   discoverForgeRemote,
   forgeKindLabel,
   forgePrNoun,
+  getPrBacklogStatus,
   importJiraIssues,
   importLinearIssues,
   importTasksToWorkbench,
   loadForgeContext,
   postForgeNote,
+  queryPrBacklog,
+  triggerPrBacklogSync,
   type ForgeRepoRef,
   type WorkbenchImportedTask,
 } from "./client";
@@ -113,5 +116,65 @@ describe("forge/client — all 5 Wave-2 multi-forge & tracker IPCs", () => {
     const res = await importTasksToWorkbench([imported], "repo-1", putTaskFn, () => "req-1");
     expect(res.imported).toHaveLength(1);
     expect(res.failed).toEqual([]);
+  });
+
+  it("invokes PR backlog query, sync, and status with exact Rust arg names", async () => {
+    const repo: ForgeRepoRef = {
+      kind: "git_hub",
+      host: "github.com",
+      owner: "acme",
+      name: "app",
+      full_path: "acme/app",
+    };
+
+    const sync = {
+      forge_kind: "git_hub" as const,
+      host: "github.com",
+      full_path: "acme/app",
+      status: "synced",
+      synced_count: 533,
+      total_count: 533,
+      complete: true,
+      last_synced_at: "2026-12-11T08:00:00Z",
+      resume_at_epoch: null,
+      quota_remaining: 4910,
+      quota_limit: 5000,
+      last_error: null,
+    };
+    const page = {
+      items: [],
+      total_cached: 533,
+      total_remote: 533,
+      matching_count: 533,
+      offset: 0,
+      limit: 50,
+      facet_counts: { all: 533, awaiting_review: 18, failing: 4, ready: 500, drafts: 12 },
+      sync,
+    };
+
+    invokeMock.mockResolvedValueOnce(page);
+    expect(
+      await queryPrBacklog({ repo, query: { offset: 0, limit: 50, facet: "failing", search: "auth" } }),
+    ).toEqual(page);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_pr_backlog_query", {
+      repoPath: null,
+      repo,
+      query: { offset: 0, limit: 50, facet: "failing", search: "auth" },
+    });
+
+    invokeMock.mockResolvedValueOnce(sync);
+    expect(await triggerPrBacklogSync({ repo, forceFull: true })).toEqual(sync);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_pr_backlog_sync", {
+      repoPath: null,
+      repo,
+      forceFull: true,
+    });
+
+    invokeMock.mockResolvedValueOnce(sync);
+    expect(await getPrBacklogStatus({ repo })).toEqual(sync);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_pr_backlog_status", {
+      repoPath: null,
+      repo,
+    });
   });
 });
