@@ -3849,9 +3849,8 @@ pub fn add_worktree(
     let target_path = plain_path_text(target_path);
     let target_path = target_path.as_str();
 
-    #[cfg(target_os = "macos")]
     if let Some(created_path) =
-        try_add_worktree_cow_macos(&repo, target_path, new_branch, start_point, detach)?
+        try_add_worktree_cow(&repo, target_path, new_branch, start_point, detach)?
     {
         propagate_claude_account_marker(&repo, Path::new(&created_path));
         return Ok(created_path);
@@ -3963,16 +3962,15 @@ fn propagate_claude_account_marker(source_repo: &Path, new_worktree: &Path) {
     }
 }
 
-#[cfg(target_os = "macos")]
-fn parse_ls_files_stage0(raw: &[u8]) -> Vec<(String, String, String)> {
+/// Returns `None` if any non-empty record is not valid UTF-8, so callers can
+/// fall back to git instead of silently omitting a non-UTF-8 tracked file.
+fn parse_ls_files_stage0(raw: &[u8]) -> Option<Vec<(String, String, String)>> {
     let mut entries = Vec::new();
     for rec in raw.split(|&b| b == 0) {
         if rec.is_empty() {
             continue;
         }
-        let Ok(rec_str) = std::str::from_utf8(rec) else {
-            continue;
-        };
+        let rec_str = std::str::from_utf8(rec).ok()?;
         let Some((meta, rel_path)) = rec_str.split_once('\t') else {
             continue;
         };
@@ -3985,10 +3983,9 @@ fn parse_ls_files_stage0(raw: &[u8]) -> Vec<(String, String, String)> {
             entries.push((mode.to_string(), oid.to_string(), rel_path.to_string()));
         }
     }
-    entries
+    Some(entries)
 }
 
-#[cfg(target_os = "macos")]
 fn parse_porcelain_dirty_paths_z(raw: &[u8]) -> std::collections::HashSet<String> {
     let mut dirty = std::collections::HashSet::new();
     let fields: Vec<&[u8]> = raw.split(|&b| b == 0).collect();
@@ -4017,26 +4014,7 @@ fn parse_porcelain_dirty_paths_z(raw: &[u8]) -> std::collections::HashSet<String
     dirty
 }
 
-#[cfg(target_os = "macos")]
-fn try_apfs_clone_regular_file(src: &Path, dst: &Path) -> bool {
-    let (Some(src_s), Some(dst_s)) = (src.to_str(), dst.to_str()) else {
-        return false;
-    };
-    let (Ok(src_c), Ok(dst_c)) = (std::ffi::CString::new(src_s), std::ffi::CString::new(dst_s))
-    else {
-        return false;
-    };
-    // SAFETY: `src_c` and `dst_c` are valid NUL-terminated C strings.
-    if unsafe { libc::clonefile(src_c.as_ptr(), dst_c.as_ptr(), 0) } == 0 {
-        true
-    } else {
-        let _ = std::fs::remove_file(dst);
-        false
-    }
-}
-
 /// The attributes that decide whether checkout writes the blob's bytes.
-#[cfg(target_os = "macos")]
 const CONVERSION_ATTRS: [&str; 6] = [
     "text",
     "eol",
@@ -4048,7 +4026,6 @@ const CONVERSION_ATTRS: [&str; 6] = [
 
 /// One path's value for each of [`CONVERSION_ATTRS`], as `git check-attr`
 /// prints them: `set`, `unset`, `unspecified` or a string.
-#[cfg(target_os = "macos")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ConversionAttrs {
     text: String,
@@ -4059,7 +4036,6 @@ struct ConversionAttrs {
     ident: String,
 }
 
-#[cfg(target_os = "macos")]
 impl ConversionAttrs {
     /// Whether `git checkout` may write bytes other than the blob's for this
     /// path (`git help attributes`: `text`/`eol` with `core.autocrlf` and
@@ -4067,10 +4043,10 @@ impl ConversionAttrs {
     /// legacy `crlf`). Answers "yes" for any value it cannot place, so a new
     /// attribute value costs a checkout and never a wrong clone.
     ///
-    /// `default_crlf` is true when `core.autocrlf` or `core.eol` could make
-    /// the default line ending CRLF, or are set to something unrecognised.
-    /// Only macOS runs this, where the native line ending is LF; output that
-    /// is LF (or no conversion) writes the blob's bytes unchanged.
+    /// `default_crlf` is true when `core.autocrlf` or `core.eol` (including
+    /// Windows' native CRLF default) could make the default line ending CRLF,
+    /// or are set to something unrecognised. Output that is LF (or no
+    /// conversion) writes the blob's bytes unchanged.
     fn converted_on_checkout(&self, default_crlf: bool) -> bool {
         let inert = |value: &str| matches!(value, "unspecified" | "unset");
         if self.crlf != "unspecified"
@@ -4092,9 +4068,23 @@ impl ConversionAttrs {
     }
 }
 
-/// `core.autocrlf` / `core.eol` that could make checkout write CRLF. Only an
-/// unset key, `false`/`input` and `lf`/`native` rule it out.
-#[cfg(target_os = "macos")]
+/// Pure decision helper for [`default_eol_may_be_crlf`]: returns true when
+/// `core.autocrlf` or `core.eol` could make checkout write CRLF. On Windows
+/// (`native_is_crlf = true`), an unset or `native` `core.eol` may produce CRLF.
+fn config_eol_may_be_crlf(autocrlf: Option<&str>, eol: Option<&str>, native_is_crlf: bool) -> bool {
+    let autocrlf_crlf =
+        autocrlf.is_some_and(|v| !matches!(v, "false" | "no" | "off" | "0" | "input"));
+    let eol_crlf = match eol {
+        Some("lf") => false,
+        Some("native") | None => native_is_crlf,
+        Some(_) => true,
+    };
+    autocrlf_crlf || eol_crlf
+}
+
+/// `core.autocrlf` / `core.eol` that could make checkout write CRLF. On Unix,
+/// unset / `false` / `input` with unset / `lf` / `native` rule it out; on
+/// Windows, unset or `native` `core.eol` is treated as potentially CRLF.
 fn default_eol_may_be_crlf(repo: &Path) -> Result<bool, CommandError> {
     let read = |key: &str| -> Result<Option<String>, CommandError> {
         let out = crate::engine::git_cli::git_captured(repo, &["config", "--get", key])?;
@@ -4108,16 +4098,18 @@ fn default_eol_may_be_crlf(repo: &Path) -> Result<bool, CommandError> {
             code => Err(format!("git config --get {key} exited {code}").into()),
         }
     };
-    let autocrlf_crlf = read("core.autocrlf")?
-        .is_some_and(|v| !matches!(v.as_str(), "false" | "no" | "off" | "0" | "input"));
-    let eol_crlf = read("core.eol")?.is_some_and(|v| !matches!(v.as_str(), "lf" | "native"));
-    Ok(autocrlf_crlf || eol_crlf)
+    let autocrlf = read("core.autocrlf")?;
+    let eol = read("core.eol")?;
+    Ok(config_eol_may_be_crlf(
+        autocrlf.as_deref(),
+        eol.as_deref(),
+        cfg!(windows),
+    ))
 }
 
 /// Parses `git check-attr -z` output (`path NUL attr NUL value NUL`, repeated)
 /// into one [`ConversionAttrs`] per path. A path that does not come back with
 /// every attribute is an error, never a path with nothing to convert.
-#[cfg(target_os = "macos")]
 fn parse_conversion_attrs(raw: &[u8]) -> Result<HashMap<String, ConversionAttrs>, CommandError> {
     let mut fields = raw.split(|&b| b == 0).collect::<Vec<_>>();
     if fields.last().is_some_and(|last| last.is_empty()) {
@@ -4169,7 +4161,6 @@ fn parse_conversion_attrs(raw: &[u8]) -> Result<HashMap<String, ConversionAttrs>
 /// bytes, judged against the attributes of the new worktree's own index (what
 /// checkout reads) and the repository's end-of-line configuration. These are
 /// left to `git checkout-index`; everything else may be cloned.
-#[cfg(target_os = "macos")]
 fn paths_converted_on_checkout(
     target: &Path,
     paths: &[&str],
@@ -4209,7 +4200,6 @@ fn paths_converted_on_checkout(
 /// file without the execute bit included. Git older than the subcommand exits
 /// 129 (usage), and it predates config-defined hooks too, so there the hook
 /// file is the whole answer ([`post_checkout_hook_file_is_executable`]).
-#[cfg(target_os = "macos")]
 fn post_checkout_hook_runs(repo: &Path) -> Option<bool> {
     let listed = crate::engine::git_cli::git_captured(repo, &["hook", "list", "post-checkout"])
         .ok()
@@ -4221,7 +4211,6 @@ fn post_checkout_hook_runs(repo: &Path) -> Option<bool> {
 /// status (`None` when git could not be run) and, for a git without the
 /// subcommand, the hook-file check. Any other status is git failing, which is
 /// not an answer.
-#[cfg(target_os = "macos")]
 fn post_checkout_hook_decision(
     list_status: Option<i32>,
     hook_file: impl FnOnce() -> Option<bool>,
@@ -4236,11 +4225,9 @@ fn post_checkout_hook_decision(
 
 /// The file `git rev-parse --git-path hooks/post-checkout` names (which
 /// honours `core.hooksPath` and a linked worktree's shared hooks directory), if
-/// it is a regular file with an execute bit.
-#[cfg(target_os = "macos")]
+/// it is a regular file with an execute bit on Unix, or any regular file on
+/// Windows.
 fn post_checkout_hook_file_is_executable(repo: &Path) -> Option<bool> {
-    use std::os::unix::fs::PermissionsExt;
-
     let out = crate::engine::git_cli::git_captured(
         repo,
         &["rev-parse", "--git-path", "hooks/post-checkout"],
@@ -4250,9 +4237,19 @@ fn post_checkout_hook_file_is_executable(repo: &Path) -> Option<bool> {
         return None;
     }
     let printed = String::from_utf8(out.stdout).ok()?;
-    let hook = repo.join(printed.trim_end_matches('\n'));
+    let hook = repo.join(printed.trim_end_matches(['\r', '\n']));
     match std::fs::metadata(&hook) {
-        Ok(meta) => Some(meta.is_file() && meta.permissions().mode() & 0o111 != 0),
+        Ok(meta) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                Some(meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+            }
+            #[cfg(not(unix))]
+            {
+                Some(meta.is_file())
+            }
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
         Err(_) => None,
     }
@@ -4263,7 +4260,6 @@ fn post_checkout_hook_file_is_executable(repo: &Path) -> Option<bool> {
 /// unquotes a line that starts with `"` (C-style), so `"x"` opens `x`; and it
 /// drops a CR before the newline, so `y\r` opens `y`. Such a path cannot be
 /// verified by hashing, and is therefore never cloned.
-#[cfg(target_os = "macos")]
 fn named_exactly_by_stdin_paths(rel: &str) -> bool {
     !rel.is_empty() && !rel.starts_with('"') && !rel.contains(['\n', '\r'])
 }
@@ -4272,7 +4268,6 @@ fn named_exactly_by_stdin_paths(rel: &str) -> bool {
 /// index blob. `cloned` is `(path, blob oid)` pairs. A path
 /// [`named_exactly_by_stdin_paths`] says cannot be named is reported as not
 /// matching, never hashed: the hash would be of some other file.
-#[cfg(target_os = "macos")]
 fn clones_that_are_not_their_blob(
     target: &Path,
     cloned: &[(String, String)],
@@ -4319,9 +4314,77 @@ fn clones_that_are_not_their_blob(
     Ok(wrong)
 }
 
-/// Zero-copy APFS tracked source materialization (`F15` / `P3.2`):
-/// creates the linked worktree with `--no-checkout`, `clonefile(2)`s clean tracked
-/// regular files whose `(mode, blob_oid)` matches `HEAD`, materializes only dirty,
+/// Returns whether an index path is strictly a relative path composed only of
+/// normal components without Windows backslash separators, preventing path
+/// traversal or drive-prefix escapes when joining onto `repo` or `target`.
+fn is_safe_cow_rel_path(rel: &str) -> bool {
+    if rel.is_empty() || rel.contains('\\') || rel.starts_with('/') {
+        return false;
+    }
+    if rel
+        .split('/')
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return false;
+    }
+    Path::new(rel)
+        .components()
+        .all(|comp| matches!(comp, std::path::Component::Normal(_)))
+}
+
+/// Clean regular donor entries and the upfront CoW probe candidate.
+struct DonorCleanProbe {
+    clean_entries: HashMap<String, (String, String)>,
+    probe_src: Option<(PathBuf, bool)>,
+}
+
+/// Selects a clean regular file from `donor_entries` for the upfront CoW probe,
+/// preferring a non-empty file so Windows ReFS does not short-circuit on the
+/// zero-byte fast path. Also populates `clean_entries` with clean `100644`/`100755`
+/// entries.
+fn collect_donor_clean_and_probe(
+    repo: &Path,
+    donor_entries: Vec<(String, String, String)>,
+    dirty_paths: &std::collections::HashSet<String>,
+) -> DonorCleanProbe {
+    let mut clean_entries: HashMap<String, (String, String)> =
+        HashMap::with_capacity(donor_entries.len());
+    let mut probe_src: Option<(PathBuf, bool)> = None;
+    let mut probe_is_non_empty = false;
+    for (mode, oid, rel) in donor_entries {
+        if dirty_paths.contains(&rel)
+            || !matches!(mode.as_str(), "100644" | "100755")
+            || !is_safe_cow_rel_path(&rel)
+        {
+            continue;
+        }
+        if !probe_is_non_empty {
+            let cand = repo.join(&rel);
+            if let Ok(meta) = std::fs::metadata(&cand) {
+                if meta.is_file() {
+                    let executable = mode == "100755";
+                    if meta.len() > 0 {
+                        probe_src = Some((cand, executable));
+                        probe_is_non_empty = true;
+                    } else if probe_src.is_none() {
+                        probe_src = Some((cand, executable));
+                    }
+                }
+            }
+        }
+        clean_entries.insert(rel, (mode, oid));
+    }
+    DonorCleanProbe {
+        clean_entries,
+        probe_src,
+    }
+}
+
+/// Zero-copy Copy-on-Write tracked source materialization (`F15` / `P3.2`):
+/// creates the linked worktree with `--no-checkout`, clones clean tracked
+/// regular files whose `(mode, blob_oid)` matches `HEAD` using the platform CoW
+/// backend (`clonefile(2)` on macOS APFS, `FICLONE` on Linux btrfs/XFS/bcachefs,
+/// `FSCTL_DUPLICATE_EXTENTS_TO_FILE` on Windows ReFS), materializes only dirty,
 /// diverged, or symlink entries via `git checkout-index`, refreshes the index stat
 /// cache, and verifies zero working-tree drift via `git diff-files`.
 ///
@@ -4331,24 +4394,14 @@ fn clones_that_are_not_their_blob(
 /// blob unchanged ([`ConversionAttrs::converted_on_checkout`]), and every clone
 /// is then hashed against its blob ([`clones_that_are_not_their_blob`]). The
 /// rest, and any clone that fails the hash, go through `git checkout-index`.
-#[cfg(target_os = "macos")]
-fn try_add_worktree_cow_macos(
+fn try_add_worktree_cow(
     repo: &Path,
     target_path: &str,
     new_branch: Option<&str>,
     start_point: Option<&str>,
     detach: bool,
 ) -> Result<Option<String>, CommandError> {
-    use std::os::unix::fs::MetadataExt;
-
     if !repo.join(".git").exists() || (new_branch.is_none() && !detach) {
-        return Ok(None);
-    }
-    // `git worktree add --no-checkout` does not run `post-checkout`; the plain
-    // `git worktree add` does. A repository that has the hook (Git LFS installs
-    // one) must keep getting it run, and running it from here would be
-    // GitPulse executing repository code on its own, so it takes the plain path.
-    if post_checkout_hook_runs(repo) != Some(false) {
         return Ok(None);
     }
     let target = Path::new(target_path);
@@ -4364,11 +4417,17 @@ fn try_add_worktree_cow_macos(
         };
         ancestor = p;
     }
-    let (Ok(repo_meta), Ok(anc_meta)) = (std::fs::metadata(repo), std::fs::metadata(ancestor))
-    else {
+    if !crate::engine::cow_clone::paths_on_same_volume(repo, ancestor) {
+        return Ok(None);
+    }
+    let Some(cloner) = crate::engine::cow_clone::CowFileCloner::probe(ancestor) else {
         return Ok(None);
     };
-    if repo_meta.dev() != anc_meta.dev() {
+    // `git worktree add --no-checkout` does not run `post-checkout`; the plain
+    // `git worktree add` does. A repository that has the hook (Git LFS installs
+    // one) must keep getting it run, and running it from here would be
+    // GitPulse executing repository code on its own, so it takes the plain path.
+    if post_checkout_hook_runs(repo) != Some(false) {
         return Ok(None);
     }
 
@@ -4378,7 +4437,9 @@ fn try_add_worktree_cow_macos(
     if ls_donor.status_code != 0 {
         return Ok(None);
     }
-    let donor_entries = parse_ls_files_stage0(&ls_donor.stdout);
+    let Some(donor_entries) = parse_ls_files_stage0(&ls_donor.stdout) else {
+        return Ok(None);
+    };
     if donor_entries.is_empty() {
         return Ok(None);
     }
@@ -4400,32 +4461,21 @@ fn try_add_worktree_cow_macos(
     }
     let dirty_paths = parse_porcelain_dirty_paths_z(&status_donor.stdout);
 
-    let mut donor_clean: HashMap<String, (String, String)> =
-        HashMap::with_capacity(donor_entries.len());
-    let mut probe_src: Option<PathBuf> = None;
-    for (mode, oid, rel) in donor_entries {
-        if dirty_paths.contains(&rel) || !matches!(mode.as_str(), "100644" | "100755") {
-            continue;
-        }
-        if probe_src.is_none() {
-            let cand = repo.join(&rel);
-            if cand.is_file() {
-                probe_src = Some(cand);
-            }
-        }
-        donor_clean.insert(rel, (mode, oid));
-    }
-    let Some(probe_file) = probe_src else {
+    let DonorCleanProbe {
+        clean_entries: donor_clean,
+        probe_src,
+    } = collect_donor_clean_and_probe(repo, donor_entries, &dirty_paths);
+    let Some((probe_file, probe_executable)) = probe_src else {
         return Ok(None);
     };
 
-    // Probe APFS `clonefile(2)` once in `ancestor` before running any git write.
+    // Probe CoW cloning once in `ancestor` before running any git write.
     let probe_dst = ancestor.join(format!(
         ".gp-cow-probe-{}-{}",
         std::process::id(),
         donor_clean.len()
     ));
-    if !try_apfs_clone_regular_file(&probe_file, &probe_dst) {
+    if !cloner.clone_file(&probe_file, &probe_dst, probe_executable) {
         return Ok(None);
     }
     let _ = std::fs::remove_file(&probe_dst);
@@ -4449,7 +4499,11 @@ fn try_add_worktree_cow_macos(
         if ls_target.status_code != 0 {
             return Err("git ls-files failed in new worktree".to_string().into());
         }
-        let target_entries = parse_ls_files_stage0(&ls_target.stdout);
+        let Some(target_entries) = parse_ls_files_stage0(&ls_target.stdout) else {
+            return Err("git ls-files returned non-UTF-8 path in new worktree"
+                .to_string()
+                .into());
+        };
 
         let mut created_dirs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
         created_dirs.insert(target.to_path_buf());
@@ -4461,6 +4515,7 @@ fn try_add_worktree_cow_macos(
             .iter()
             .filter(|(mode, oid, rel)| {
                 matches!(mode.as_str(), "100644" | "100755")
+                    && is_safe_cow_rel_path(rel)
                     && named_exactly_by_stdin_paths(rel)
                     && donor_clean
                         .get(rel)
@@ -4473,6 +4528,7 @@ fn try_add_worktree_cow_macos(
 
         for (mode, oid, rel) in target_entries {
             let can_clone = matches!(mode.as_str(), "100644" | "100755")
+                && is_safe_cow_rel_path(&rel)
                 && named_exactly_by_stdin_paths(&rel)
                 && !converted.contains(&rel)
                 && donor_clean
@@ -4492,7 +4548,8 @@ fn try_add_worktree_cow_macos(
                 }
             }
             let src = repo.join(&rel);
-            if try_apfs_clone_regular_file(&src, &dst) {
+            let executable = mode == "100755";
+            if cloner.clone_file(&src, &dst, executable) {
                 cloned.push((rel, oid));
             } else {
                 need_checkout.push(rel);
@@ -4526,14 +4583,20 @@ fn try_add_worktree_cow_macos(
             crate::engine::git_cli::git_captured(target, &["diff-files", "--name-only", "-z"])?;
         if drifted.status_code == 0 && !drifted.stdout.is_empty() {
             let mut heal_paths = Vec::new();
+            let mut has_non_utf8 = false;
             for raw in drifted.stdout.split(|&b| b == 0) {
                 if !raw.is_empty() {
                     if let Ok(rel) = std::str::from_utf8(raw) {
                         heal_paths.push(rel.to_string());
+                    } else {
+                        has_non_utf8 = true;
+                        break;
                     }
                 }
             }
-            if !heal_paths.is_empty() {
+            if has_non_utf8 {
+                git_text(target, &["checkout", "-f", "-q", "HEAD"])?;
+            } else if !heal_paths.is_empty() {
                 for chunk in heal_paths.chunks(128) {
                     let mut args = Vec::with_capacity(4 + chunk.len());
                     args.extend_from_slice(&["checkout-index", "-f", "-q", "--"]);
@@ -4553,13 +4616,24 @@ fn try_add_worktree_cow_macos(
 
     if materialize.is_err() {
         // Self-heal in place via full checkout so a partial CoW materialization never fails worktree creation.
-        git_text(target, &["checkout", "-f", "-q", "HEAD"])?;
+        if let Err(err) = git_text(target, &["checkout", "-f", "-q", "HEAD"]) {
+            // Best-effort cleanup of the registered worktree and newly created branch
+            // so a subsequent retry is not blocked by a half-created worktree.
+            let _ = crate::engine::git_cli::git_captured(
+                repo,
+                &["worktree", "remove", "--force", target_path],
+            );
+            if let Some(branch) = new_branch {
+                let _ = crate::engine::git_cli::git_captured(repo, &["branch", "-D", branch]);
+            }
+            return Err(err);
+        }
     }
 
     Ok(Some(target_path.to_string()))
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 #[path = "worktree_cow_tests.rs"]
 mod cow_attribute_tests;
 
