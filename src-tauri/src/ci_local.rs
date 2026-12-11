@@ -856,7 +856,9 @@ pub fn seed_paths_from_statuses(statuses: &[crate::engine::git_reader::FileStatu
 }
 
 /// Parses `git diff --name-status -z <range> --` output into changed-file seed
-/// paths, including both old and new paths for renames and copies.
+/// paths, including both old and new paths for renames (and copies when
+/// detected by git). Git always emits `/` as the path separator, so literal
+/// backslashes in paths are preserved verbatim.
 pub(crate) fn seed_paths_from_diff_name_status_z(raw: &[u8]) -> Vec<String> {
     let mut fields = raw.split(|&b| b == 0);
     let mut seeds = Vec::new();
@@ -869,7 +871,7 @@ pub(crate) fn seed_paths_from_diff_name_status_z(raw: &[u8]) -> Vec<String> {
         let Some(first_path) = fields.next() else {
             break;
         };
-        let first = String::from_utf8_lossy(first_path).replace('\\', "/");
+        let first = String::from_utf8_lossy(first_path).into_owned();
         if !first.is_empty() {
             seeds.push(first);
         }
@@ -877,7 +879,7 @@ pub(crate) fn seed_paths_from_diff_name_status_z(raw: &[u8]) -> Vec<String> {
             let Some(second_path) = fields.next() else {
                 break;
             };
-            let second = String::from_utf8_lossy(second_path).replace('\\', "/");
+            let second = String::from_utf8_lossy(second_path).into_owned();
             if !second.is_empty() {
                 seeds.push(second);
             }
@@ -888,9 +890,15 @@ pub(crate) fn seed_paths_from_diff_name_status_z(raw: &[u8]) -> Vec<String> {
     seeds
 }
 
-/// Validates a base revision or explicit commit range (`base..candidate`) and
-/// returns the range argument to pass to `git diff`.
-fn resolve_commit_range(base_rev: &str) -> Result<String, String> {
+/// Validates a base revision or explicit commit range (`base..candidate` /
+/// `base...candidate`), pins single-base ranges to `tested_head`, and verifies
+/// that an explicit range's right endpoint resolves to `tested_head` so tests
+/// are never narrowed using a different commit than the checkout under test.
+fn resolve_commit_range(
+    repo: &Path,
+    base_rev: &str,
+    tested_head: Option<&str>,
+) -> Result<String, String> {
     let trimmed = base_rev.trim();
     if trimmed.is_empty() {
         return Err("empty base revision".to_string());
@@ -898,27 +906,59 @@ fn resolve_commit_range(base_rev: &str) -> Result<String, String> {
     if trimmed.starts_with('-') || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(format!("invalid base revision {trimmed:?}"));
     }
-    if let Some((left, right)) = trimmed
-        .split_once("...")
-        .or_else(|| trimmed.split_once(".."))
-    {
+    let head = tested_head
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| "could not resolve HEAD for commit-range seeding".to_string())?;
+    let parsed = if let Some((left, right)) = trimmed.split_once("...") {
+        Some((left, "...", right))
+    } else {
+        trimmed
+            .split_once("..")
+            .map(|(left, right)| (left, "..", right))
+    };
+    if let Some((left, sep, right)) = parsed {
         if left.is_empty() || right.is_empty() || left.starts_with('-') || right.starts_with('-') {
             return Err(format!("invalid commit range {trimmed:?}"));
         }
-        Ok(trimmed.to_string())
+        let resolved_right = git_text(
+            repo,
+            &[
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                &format!("{right}^{{commit}}"),
+            ],
+        )
+        .map_err(|e| {
+            format!(
+                "could not resolve commit range endpoint {right:?}: {}",
+                e.message()
+            )
+        })?
+        .trim()
+        .to_string();
+        if resolved_right != head {
+            return Err(format!(
+                "commit range endpoint {right:?} ({resolved_right}) does not match checkout HEAD ({head})"
+            ));
+        }
+        Ok(format!("{left}{sep}{head}"))
     } else {
-        Ok(format!("{trimmed}..HEAD"))
+        Ok(format!("{trimmed}..{head}"))
     }
 }
 
 /// Collects affected-test seed paths from uncommitted working tree status and,
-/// when `base_rev` is supplied, from the committed diff in `base_rev..HEAD`
-/// (or an explicit `base..candidate` range). Fails closed (`Err`) if either
-/// status or diff cannot be read cleanly.
-pub(crate) fn resolve_seed_paths(
+/// when `base_rev` is supplied, from the committed diff in `base_rev..tested_head`
+/// (or an explicit `base..candidate` range whose right endpoint matches
+/// `tested_head`). Fails closed (`Err`) if either status or diff cannot be read
+/// cleanly or if a supplied `base_rev` is blank/invalid.
+pub(crate) fn resolve_seed_paths_for_head(
     repo: &Path,
     repo_path: &str,
     base_rev: Option<&str>,
+    tested_head: Option<&str>,
 ) -> Result<Vec<String>, String> {
     let statuses = crate::engine::git_reader::GitReader::get_status(repo_path).map_err(|e| {
         format!(
@@ -928,17 +968,27 @@ pub(crate) fn resolve_seed_paths(
     })?;
     let mut seeds = seed_paths_from_statuses(&statuses);
 
-    if let Some(raw_base) = base_rev.map(str::trim).filter(|s| !s.is_empty()) {
-        let range = resolve_commit_range(raw_base)
+    if let Some(raw_base) = base_rev {
+        let range = resolve_commit_range(repo, raw_base, tested_head)
             .map_err(|why| format!("could not read git diff to seed affected tests: {why}"))?;
-        let run = git_captured(repo, &["diff", "--name-status", "-z", &range, "--"])
-            .and_then(|out| out.require_complete("git diff"))
-            .map_err(|e| {
-                format!(
-                    "could not read git diff for {range} to seed affected tests: {}",
-                    e.message()
-                )
-            })?;
+        let run = git_captured(
+            repo,
+            &[
+                "diff",
+                "--name-status",
+                "-z",
+                "--ignore-submodules=none",
+                &range,
+                "--",
+            ],
+        )
+        .and_then(|out| out.require_complete("git diff"))
+        .map_err(|e| {
+            format!(
+                "could not read git diff for {range} to seed affected tests: {}",
+                e.message()
+            )
+        })?;
         if !run.success {
             let stderr = String::from_utf8_lossy(&run.stderr).trim().to_string();
             let detail = if stderr.is_empty() {
@@ -956,6 +1006,18 @@ pub(crate) fn resolve_seed_paths(
     }
 
     Ok(seeds)
+}
+
+#[cfg(test)]
+pub(crate) fn resolve_seed_paths(
+    repo: &Path,
+    repo_path: &str,
+    base_rev: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let head = git_text(repo, &["rev-parse", "HEAD"])
+        .ok()
+        .map(|s| s.trim().to_string());
+    resolve_seed_paths_for_head(repo, repo_path, base_rev, head.as_deref())
 }
 
 /// Ecosystem a test **file** path belongs to, for runner filtering.
@@ -1774,7 +1836,12 @@ pub fn run_ci_local_for(
     let use_nextest =
         ci_cfg.as_ref().and_then(|c| c.nextest).unwrap_or(true) && nextest_installed();
     let started = Instant::now();
-    let seeds = match resolve_seed_paths(&repo, repo_path, base_rev) {
+    // Capture the checkout tree before resolving seeds so committed-diff
+    // seeding and final verification note recording are pinned to the same
+    // commit: if another process moves HEAD mid-run, recording refuses the note.
+    let tested = TestedTree::capture(&repo);
+    let tested_head = tested.as_ref().ok().map(|t| t.head.as_str());
+    let seeds = match resolve_seed_paths_for_head(&repo, repo_path, base_rev, tested_head) {
         Ok(seeds) => seeds,
         Err(reason) => {
             // Not knowing the changed-file set is the same class of failure as
@@ -1792,7 +1859,7 @@ pub fn run_ci_local_for(
                 steps,
                 test_scope: CiTestScope::full_suite(reason, Vec::new()),
             };
-            return Ok(finish_run(&repo, plan, started, attempt_task));
+            return Ok(finish_run(&repo, plan, started, tested, attempt_task));
         }
     };
     let mut plan = plan_ci_with_affected(&repo, &seeds);
@@ -1803,18 +1870,16 @@ pub fn run_ci_local_for(
         );
     }
     apply_nextest_if_installed(&mut plan.steps, use_nextest);
-    Ok(finish_run(&repo, plan, started, attempt_task))
+    Ok(finish_run(&repo, plan, started, tested, attempt_task))
 }
 
 fn finish_run(
     repo: &Path,
     plan: CiPlan,
     started: Instant,
+    tested: Result<TestedTree, CommandError>,
     attempt_task: Option<&str>,
 ) -> CiLocalReport {
-    // The tree the steps are about to test, read before they run: the note
-    // below attests to this commit, not to whatever HEAD is minutes later.
-    let tested = TestedTree::capture(repo);
     let test_scope = plan.test_scope.clone();
     let results = run_plan(plan.steps, |step| {
         let step_started = Instant::now();
@@ -3269,6 +3334,8 @@ mod verification_note_tests {
         let root = dir.path();
         let repo_str = root.to_str().unwrap();
 
+        assert!(resolve_seed_paths(root, repo_str, Some("")).is_err());
+        assert!(resolve_seed_paths(root, repo_str, Some("   ")).is_err());
         assert!(resolve_seed_paths(root, repo_str, Some("--stat")).is_err());
         assert!(resolve_seed_paths(root, repo_str, Some("deadbeef".repeat(5).as_str())).is_err());
         assert!(resolve_seed_paths(root, repo_str, Some("..HEAD")).is_err());
@@ -3283,6 +3350,31 @@ mod verification_note_tests {
         let plan = plan_ci_with_affected(root, &seeds);
         assert_eq!(plan.test_scope.mode, "full_suite");
         assert!(plan.test_scope.fail_closed);
+
+        // An explicit commit range whose right endpoint does not match HEAD
+        // must fail closed rather than selecting tests for an unrelated commit.
+        std::fs::write(root.join("second.txt"), "2\n").unwrap();
+        let out = std::process::Command::new("git")
+            .args(["add", "second.txt"])
+            .current_dir(root)
+            .output_locked()
+            .unwrap();
+        assert!(out.status.success());
+        let out = std::process::Command::new("git")
+            .args(["commit", "-m", "second"])
+            .current_dir(root)
+            .output_locked()
+            .unwrap();
+        assert!(out.status.success());
+        let unrelated_range = format!("{head}..{head}");
+        assert!(resolve_seed_paths(root, repo_str, Some(&unrelated_range)).is_err());
+
+        // Literal backslashes in git diff -z paths must be preserved verbatim.
+        let raw = b"M\0src\\literal.ts\0R100\0old\\a.ts\0new\\b.ts\0";
+        assert_eq!(
+            seed_paths_from_diff_name_status_z(raw),
+            vec!["new\\b.ts", "old\\a.ts", "src\\literal.ts"]
+        );
     }
 
     /// A cleanliness check that could not run must not be read as "clean".

@@ -453,6 +453,11 @@ pub async fn cmd_firebase_create_rollout(
 /// the attempt's task, and the result is reported to that task as a `ci_local`
 /// signal (see `workbench::ci_watch`). Failing to find the attempt is not a
 /// failure of the run, so it is reported in `signal_error`, never swallowed.
+///
+/// `base_rev` is optional: existing interactive UI callers omit it to preserve
+/// status-only seeding (falling back to the full suite on clean checkouts),
+/// while callers with a known base revision or commit range can supply it to
+/// seed affected tests from committed changes as well.
 #[tauri::command(async)]
 pub async fn cmd_ci_local(
     workbench: State<'_, crate::workbench::WorkbenchState>,
