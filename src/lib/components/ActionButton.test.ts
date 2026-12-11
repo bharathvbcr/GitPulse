@@ -4,6 +4,7 @@ import type { ComponentProps } from "svelte";
 import { compile } from "svelte/compiler";
 import { render } from "svelte/server";
 import ActionButton from "./ActionButton.svelte";
+import { stripMarkupComments, stripMarkupTags } from "../dom/markupText";
 import { accessibleOptionProps } from "../ui/a11y";
 
 const source = readFileSync(new URL("./ActionButton.svelte", import.meta.url), "utf8");
@@ -15,24 +16,19 @@ function buttonTag(html: string): string {
   return tag;
 }
 
-/** Strips Svelte SSR hydration comments from rendered HTML. */
-function stripComments(html: string): string {
-  return html.replace(/<!--[\s\S]*?-->/g, "");
-}
-
 /**
  * Computes the simplified AccName of a rendered `<button>`:
  * `aria-label` when present, otherwise normalized text content inside `<button>`.
  */
 function accessibleName(html: string): string {
-  const tag = buttonTag(html);
+  const clean = stripMarkupComments(html);
+  const tag = buttonTag(clean);
   const ariaLabel = /\baria-label="([^"]*)"/.exec(tag)?.[1];
   if (ariaLabel !== undefined) return ariaLabel.replace(/\s+/g, " ").trim();
-  const inner = stripComments(html)
-    .replace(/^[\s\S]*?<button\b[^>]*>/, "")
-    .replace(/<\/button>[\s\S]*$/, "")
-    .replace(/<[^>]+>/g, "");
-  return inner.replace(/\s+/g, " ").trim();
+  const contentStart = clean.indexOf(tag) + tag.length;
+  const closeStart = clean.indexOf("</button>", contentStart);
+  const rawInner = closeStart === -1 ? clean.slice(contentStart) : clean.slice(contentStart, closeStart);
+  return stripMarkupTags(rawInner).replace(/\s+/g, " ").trim();
 }
 
 describe("ActionButton", () => {
@@ -83,7 +79,7 @@ describe("ActionButton", () => {
         },
       }).body;
       expect(buttonTag(html)).not.toContain("aria-label=");
-      expect(stripComments(html)).toContain('<span class="sr-only sm:not-sr-only">Turns</span>');
+      expect(stripMarkupComments(html)).toContain('<span class="sr-only sm:not-sr-only">Turns</span>');
       expect(html).not.toContain("hidden sm:inline");
       expect(accessibleName(html)).toBe("Turns checkpoints");
     });
@@ -132,7 +128,7 @@ describe("ActionButton", () => {
       expect(buttonTag(counted)).toContain('class="metric attention"');
       expect(buttonTag(counted)).not.toContain("gp-btn");
       expect(buttonTag(counted)).not.toContain("aria-label=");
-      expect(stripComments(counted)).toContain('<span class="metric-label">Conflicts</span>');
+      expect(stripMarkupComments(counted)).toContain('<span class="metric-label">Conflicts</span>');
       expect(counted).toContain("<strong>2</strong>");
       expect(accessibleName(counted)).toBe("Conflicts 2");
 
