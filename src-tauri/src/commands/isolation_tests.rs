@@ -162,6 +162,13 @@ fn set_policy_in_dir_persists_upgrades_and_guards_every_weakening() {
                 ..tighter.clone()
             },
         ),
+        (
+            "enable allow_unsandboxed_child_shells",
+            IsolationPolicy {
+                allow_unsandboxed_child_shells: true,
+                ..tighter.clone()
+            },
+        ),
     ];
 
     for (label, candidate) in &weakening_cases {

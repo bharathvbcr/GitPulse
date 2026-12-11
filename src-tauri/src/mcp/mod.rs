@@ -1214,6 +1214,14 @@ tool_args! {
             1,
             crate::terminal::orchestrate::MAX_READ_LINES as u64,
         ),
+        isolate_worktree: Option<bool> = Spec::flag(
+            "Provision an isolated git worktree lane when spawning a new shell so parallel sessions do not collide in the same checkout (default false)",
+        ),
+        worktree_branch: Option<String> = Spec::bytes(
+            "Optional branch name for isolate_worktree when spawning a new shell (implies isolate_worktree: true)",
+            1,
+            120,
+        ),
         caller_session_id: Option<String> = Spec::bytes(
             "Optional parent session id override; defaults to GITPULSE_TERMINAL_SESSION or standalone caller when omitted",
             1,
@@ -6631,6 +6639,8 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 split: a.split,
                 title: a.title,
                 max_lines: a.max_lines,
+                isolate_worktree: a.isolate_worktree,
+                worktree_branch: a.worktree_branch,
             })
         }
         "waylode_terminal_open_file" => {

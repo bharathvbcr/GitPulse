@@ -5162,7 +5162,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
     // shell.
     let is_default_shell = requested.is_none();
     let shell = requested.unwrap_or_else(default_shell);
-    let inner_pty = build_pty_command(
+    let mut inner_pty = build_pty_command(
         &shell,
         is_default_shell,
         args.as_deref(),
@@ -5171,6 +5171,18 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
         &PtyEnv::from_process(),
     );
     let resolved = inner_pty.resolved;
+    let is_container = isolation.as_ref().is_some_and(|spec| {
+        !spec.owner.is_waylode_os_sandbox()
+            && spec.posture == crate::isolation::policy::IsolationPosture::Container
+    });
+    if !is_container {
+        shell_integration::apply_to_default_shell(
+            &mut inner_pty.cmd,
+            &resolved,
+            is_default_shell,
+            args.as_ref().is_some_and(|a| !a.is_empty()),
+        );
+    }
     let isolation_posture = isolation
         .as_ref()
         .map_or(crate::isolation::policy::IsolationPosture::Native, |spec| {
@@ -5204,16 +5216,48 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                 os_sandbox_proxy = Some(Arc::new(ProxyThreadGuard::new(proxy.shutdown)));
             }
             effective_isolation = Some(effective_spec.effective());
-            prepare_os_sandbox_pty_command(
+            // Forward the shell-integrated inner argv (e.g. bash `--rcfile ... -i` or
+            // login flag) into the OS sandbox wrapper instead of running
+            // `shell_integration::apply_to_default_shell` on the wrapped `bwrap` /
+            // `sandbox-exec` command (which would truncate the wrapper's argv).
+            let inner_args: Vec<String> = inner_pty
+                .cmd
+                .get_argv()
+                .iter()
+                .skip(1)
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            let mut wrapped_cmd = prepare_os_sandbox_pty_command(
                 &resolved,
-                is_default_shell,
-                args.as_deref(),
+                false,
+                Some(&inner_args),
                 env.as_ref(),
                 &start,
                 &effective_spec,
                 proxy_url_override.as_deref(),
             )
-            .map_err(CommandError::plain)?
+            .map_err(CommandError::plain)?;
+            for key in [
+                "ZDOTDIR",
+                "XDG_DATA_DIRS",
+                shell_integration::USER_ZDOTDIR_ENV,
+                shell_integration::LEGACY_USER_ZDOTDIR_ENV,
+                shell_integration::ZSH_SHIM_DIR_ENV,
+                shell_integration::LEGACY_ZSH_SHIM_DIR_ENV,
+                shell_integration::BASH_INTEGRATION_PATH_ENV,
+                shell_integration::LEGACY_BASH_INTEGRATION_PATH_ENV,
+            ] {
+                if let Some(val) = inner_pty.cmd.get_env(key) {
+                    wrapped_cmd.env(key, val);
+                } else if matches!(
+                    key,
+                    shell_integration::USER_ZDOTDIR_ENV
+                        | shell_integration::LEGACY_USER_ZDOTDIR_ENV
+                ) {
+                    wrapped_cmd.env_remove(key);
+                }
+            }
+            wrapped_cmd
         } else if spec.posture == crate::isolation::policy::IsolationPosture::Container {
             let audit = crate::isolation::devcontainer::audit_devcontainer_in_repo(&repo, true)
                 .map_err(CommandError::plain)?;
@@ -5375,14 +5419,6 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
     } else {
         inner_pty.cmd
     };
-    if container_lane.is_none() {
-        shell_integration::apply_to_default_shell(
-            &mut cmd,
-            &resolved,
-            is_default_shell,
-            args.as_ref().is_some_and(|a| !a.is_empty()),
-        );
-    }
     if cfg!(windows) {
         if let Some(refusal) = batch_reparse_refusal(&resolved, args.as_deref().unwrap_or_default())
         {

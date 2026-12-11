@@ -3073,6 +3073,10 @@
         "minLength": 1,
         "type": "string"
       },
+      "isolate_worktree": {
+        "description": "Provision an isolated git worktree lane when spawning a new shell so parallel sessions do not collide in the same checkout (default false)",
+        "type": "boolean"
+      },
       "keep_open": {
         "description": "Keep the shell session open after execution (default true; pass false to run in an ephemeral shell and close on completion)",
         "type": "boolean"
@@ -3107,6 +3111,12 @@
       },
       "title": {
         "description": "Optional tab or split-pane title when spawning a new shell (at most 120 bytes, UTF-8)",
+        "maxLength": 120,
+        "minLength": 1,
+        "type": "string"
+      },
+      "worktree_branch": {
+        "description": "Optional branch name for isolate_worktree when spawning a new shell (implies isolate_worktree: true) (at most 120 bytes, UTF-8)",
         "maxLength": 120,
         "minLength": 1,
         "type": "string"

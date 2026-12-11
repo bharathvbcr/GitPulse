@@ -129,6 +129,7 @@ pub(crate) fn describe_policy_weakenings(
         writable_roots,
         allow_devcontainer,
         break_glass_devcontainer,
+        allow_unsandboxed_child_shells,
     } = next;
     let EgressPolicy {
         mode,
@@ -215,6 +216,9 @@ pub(crate) fn describe_policy_weakenings(
     }
     if !current.break_glass_devcontainer && *break_glass_devcontainer {
         reasons.push("enabled break_glass_devcontainer".to_owned());
+    }
+    if !current.allow_unsandboxed_child_shells && *allow_unsandboxed_child_shells {
+        reasons.push("allow unsandboxed orchestrated child shells".to_owned());
     }
     for (name, was, now) in [
         ("memory_mib", current.limits.memory_mib, *memory_mib),

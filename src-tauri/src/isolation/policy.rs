@@ -339,6 +339,11 @@ pub struct IsolationPolicy {
     pub allow_devcontainer: bool,
     #[serde(default, alias = "allow_break_glass_devcontainer")]
     pub break_glass_devcontainer: bool,
+    /// Local workspace override permitting orchestrated child shells to run unsandboxed
+    /// when `posture` is `Native`. Omitted on the wire when `false` so `v1.schema.json`
+    /// `additionalProperties: false` holds for standard policy documents.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_unsandboxed_child_shells: bool,
 }
 
 /// Effective isolation state resolved for a running or planned session.
@@ -648,6 +653,20 @@ pub fn enforce_posture_floor(
             message: "enterprise floor forbids break_glass_devcontainer overrides".into(),
         });
         effective.break_glass_devcontainer = false;
+    }
+
+    if floor.min_posture.rank() >= IsolationPosture::Contained.rank()
+        && effective.allow_unsandboxed_child_shells
+    {
+        violations.push(FloorViolation {
+            field: "allow_unsandboxed_child_shells".into(),
+            rule: "enterprise.allow_unsandboxed_child_shells_forbidden".into(),
+            message: format!(
+                "enterprise floor minimum '{}' forbids unsandboxed child shell overrides",
+                floor.min_posture.as_str()
+            ),
+        });
+        effective.allow_unsandboxed_child_shells = false;
     }
 
     (effective, violations)
@@ -1624,5 +1643,41 @@ mod tests {
 
         bundle.floor.min_posture = IsolationPosture::Native;
         assert!(bundle.verify(&vk, 1_500).is_err());
+    }
+
+    #[test]
+    fn default_policy_keeps_native_posture_and_omits_unsandboxed_child_shell_override() {
+        assert_eq!(IsolationPosture::default(), IsolationPosture::Native);
+        let default_policy = IsolationPolicy::default();
+        assert!(!default_policy.allow_unsandboxed_child_shells);
+        let serialized = serde_json::to_value(&default_policy).unwrap();
+        assert!(
+            serialized.get("allow_unsandboxed_child_shells").is_none(),
+            "false allow_unsandboxed_child_shells must be omitted to preserve v1.schema.json additionalProperties: false: {serialized}"
+        );
+
+        let opt_in = IsolationPolicy {
+            allow_unsandboxed_child_shells: true,
+            ..Default::default()
+        };
+        let roundtrip: IsolationPolicy =
+            serde_json::from_value(serde_json::to_value(&opt_in).unwrap()).unwrap();
+        assert!(roundtrip.allow_unsandboxed_child_shells);
+
+        let floor = EnterprisePostureFloor {
+            min_posture: IsolationPosture::Contained,
+            mandatory_deny_read: Vec::new(),
+            allowed_domains_cap: Vec::new(),
+            allow_break_glass_devcontainer: false,
+        };
+        let (enforced, violations) = enforce_posture_floor(&opt_in, &floor);
+        assert_eq!(enforced.posture, IsolationPosture::Contained);
+        assert!(!enforced.allow_unsandboxed_child_shells);
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.rule == "enterprise.allow_unsandboxed_child_shells_forbidden"),
+            "violations={violations:?}"
+        );
     }
 }
