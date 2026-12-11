@@ -443,6 +443,10 @@ pub fn validate_breaker_config(cfg: &SpendBreakerConfig) -> Result<(), String> {
     Ok(())
 }
 
+pub fn load_breaker_config() -> SpendBreakerConfig {
+    load_breaker_config_in_dir(effective_config_dir().as_deref())
+}
+
 pub fn load_breaker_config_in_dir(config_dir: Option<&Path>) -> SpendBreakerConfig {
     let Some(dir) = config_dir else {
         return SpendBreakerConfig::default();
@@ -604,10 +608,15 @@ fn parse_usage_detail(detail_json: Option<&str>) -> Option<(TokenUsage, Option<S
 }
 
 /// Evaluates solo daily/session runaway circuit breakers (100% local & free in Primary).
+///
+/// Session-cap trips apply only to the matching `active_session_id` so that a
+/// historical tripped session from earlier in the month never locks out new
+/// sessions in the same repository.
 pub fn evaluate_breakers(
     breakers: &SpendBreakerConfig,
     today_cost_usd: f64,
     sessions: &[SessionSpendRow],
+    active_session_id: Option<&str>,
 ) -> SpendBreakerStatus {
     if !breakers.enabled {
         return SpendBreakerStatus {
@@ -621,16 +630,15 @@ pub fn evaluate_breakers(
     let daily_tripped = breakers
         .daily_cap_usd
         .is_some_and(|cap| cap > 0.0 && today_cost_usd >= cap);
-    let tripped_sessions: Vec<String> = breakers
-        .session_cap_usd
-        .map(|cap| {
-            sessions
-                .iter()
-                .filter(|s| cap > 0.0 && s.cost_usd >= cap)
-                .map(|s| s.session_id.clone())
-                .collect()
-        })
-        .unwrap_or_default();
+    let active_sid = active_session_id.map(str::trim).filter(|s| !s.is_empty());
+    let tripped_sessions: Vec<String> = match (breakers.session_cap_usd, active_sid) {
+        (Some(cap), Some(target_sid)) if cap > 0.0 => sessions
+            .iter()
+            .filter(|s| s.session_id == target_sid && s.cost_usd >= cap)
+            .map(|s| s.session_id.clone())
+            .collect(),
+        _ => Vec::new(),
+    };
     let tripped = daily_tripped || !tripped_sessions.is_empty();
     let reason = if daily_tripped {
         Some(format!(
@@ -640,8 +648,8 @@ pub fn evaluate_breakers(
         ))
     } else if !tripped_sessions.is_empty() {
         Some(format!(
-            "{} session(s) reached the ${:.2} per-session runaway cap.",
-            tripped_sessions.len(),
+            "Session {} reached the ${:.2} per-session runaway cap.",
+            tripped_sessions[0],
             breakers.session_cap_usd.unwrap_or(0.0)
         ))
     } else {
@@ -665,7 +673,17 @@ pub fn spend_summary_in_dir(
     today_override: Option<&str>,
     period_override: Option<&str>,
 ) -> Result<SpendSummary, CommandError> {
-    let resolved = crate::engine::git_cli::validate_repo(repo_path)?;
+    spend_summary_in_dir_for_session(repo_path, config_dir, today_override, period_override, None)
+}
+
+fn spend_summary_in_dir_for_session(
+    repo_path: &str,
+    config_dir: Option<&Path>,
+    today_override: Option<&str>,
+    period_override: Option<&str>,
+    active_session_id: Option<&str>,
+) -> Result<SpendSummary, CommandError> {
+    let resolved = crate::engine::git_cli::validate_repo_git_safe(repo_path)?;
     let repo_str = resolved.to_string_lossy().into_owned();
     let (default_today, default_period) = utc_today_and_period();
     let today_prefix = today_override.unwrap_or(&default_today);
@@ -737,28 +755,28 @@ pub fn spend_summary_in_dir(
             total_cache_read = total_cache_read.saturating_add(usage.cache_read);
             total_cache_creation = total_cache_creation.saturating_add(usage.cache_creation);
 
-            let sid = ev
+            if let Some(sid) = ev
                 .session_id
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or("unknown")
-                .to_string();
-            let entry = by_session.entry(sid).or_default();
-            if entry.agent_kind.is_empty() {
-                entry.agent_kind = agent_kind;
+            {
+                let entry = by_session.entry(sid.to_string()).or_default();
+                if entry.agent_kind.is_empty() {
+                    entry.agent_kind = agent_kind;
+                }
+                if entry.model.is_empty() {
+                    entry.model = model_opt.unwrap_or_else(|| pricing.model_id.clone());
+                }
+                entry.usage.input = entry.usage.input.saturating_add(usage.input);
+                entry.usage.output = entry.usage.output.saturating_add(usage.output);
+                entry.usage.cache_read = entry.usage.cache_read.saturating_add(usage.cache_read);
+                entry.usage.cache_creation = entry
+                    .usage
+                    .cache_creation
+                    .saturating_add(usage.cache_creation);
+                entry.cost_nano = entry.cost_nano.saturating_add(nano);
             }
-            if entry.model.is_empty() {
-                entry.model = model_opt.unwrap_or_else(|| pricing.model_id.clone());
-            }
-            entry.usage.input = entry.usage.input.saturating_add(usage.input);
-            entry.usage.output = entry.usage.output.saturating_add(usage.output);
-            entry.usage.cache_read = entry.usage.cache_read.saturating_add(usage.cache_read);
-            entry.usage.cache_creation = entry
-                .usage
-                .cache_creation
-                .saturating_add(usage.cache_creation);
-            entry.cost_nano = entry.cost_nano.saturating_add(nano);
         }
         if last_id <= after_id || (!page.more && !page.byte_capped) {
             break;
@@ -797,7 +815,7 @@ pub fn spend_summary_in_dir(
     });
 
     let today_cost_usd = nano_to_usd(today_nano);
-    let breaker_status = evaluate_breakers(&breakers, today_cost_usd, &sessions);
+    let breaker_status = evaluate_breakers(&breakers, today_cost_usd, &sessions, active_session_id);
 
     Ok(SpendSummary {
         repo_path: repo_str,
@@ -835,19 +853,29 @@ fn resolve_git_root_from_path(raw: &str) -> Option<String> {
     None
 }
 
-/// Fail-closed PreToolUse circuit-breaker gate.
-pub fn hook_refusal_in_dir(
-    cwd: &str,
+fn hook_refusal_for_repo_root(
+    repo_root: &str,
     session_id: &str,
+    breakers: &SpendBreakerConfig,
     config_dir: Option<&Path>,
 ) -> Option<String> {
-    let repo_root = resolve_git_root_from_path(cwd)?;
-    let breakers = load_breaker_config_in_dir(config_dir);
-    if !breakers.enabled {
-        return None;
-    }
-    let Ok(summary) = spend_summary_in_dir(&repo_root, config_dir, None, None) else {
-        return None;
+    let summary = match spend_summary_in_dir_for_session(
+        repo_root,
+        config_dir,
+        None,
+        None,
+        Some(session_id),
+    ) {
+        Ok(summary) => summary,
+        Err(err) => {
+            if err.contains(crate::repository_trust::REQUIRED) {
+                return None;
+            }
+            return Some(format!(
+                "spend_breaker_tripped: Could not verify local AI spend ledger ({}). Raise or disable the solo spend circuit breaker in Settings to resume.",
+                err.message()
+            ));
+        }
     };
     if summary.breaker_status.daily_tripped {
         let detail = summary
@@ -867,11 +895,29 @@ pub fn hook_refusal_in_dir(
             .any(|s| s == sid)
     {
         return Some(format!(
-            "spend_breaker_tripped: Session {sid} reached the ${:.2} per-session AI spend circuit breaker cap.",
+            "spend_breaker_tripped: Session {sid} reached the ${:.2} per-session AI spend circuit breaker cap. Raise or disable the solo spend circuit breaker in Settings to resume.",
             breakers.session_cap_usd.unwrap_or(0.0)
         ));
     }
     None
+}
+
+/// Fail-closed PreToolUse circuit-breaker gate for repository paths.
+///
+/// Outside a Git repository there is no per-repository `.devcouncil/ledger.sqlite`
+/// to evaluate, so non-repository paths return `None`. Inside a repository, ledger
+/// read failures fail closed when breakers are enabled.
+pub fn hook_refusal_in_dir(
+    cwd: &str,
+    session_id: &str,
+    config_dir: Option<&Path>,
+) -> Option<String> {
+    let breakers = load_breaker_config_in_dir(config_dir);
+    if !breakers.enabled {
+        return None;
+    }
+    let repo_root = resolve_git_root_from_path(cwd)?;
+    hook_refusal_for_repo_root(&repo_root, session_id, &breakers, config_dir)
 }
 
 /// Checks `cwd` first, then falls back to `file_path`.
@@ -881,20 +927,45 @@ pub fn hook_refusal_for_target_in_dir(
     session_id: &str,
     config_dir: Option<&Path>,
 ) -> Option<String> {
-    hook_refusal_in_dir(cwd, session_id, config_dir).or_else(|| {
+    let breakers = load_breaker_config_in_dir(config_dir);
+    if !breakers.enabled {
+        return None;
+    }
+    let cwd_root = resolve_git_root_from_path(cwd);
+    let file_root = {
         let raw = file_path.trim();
         if raw.is_empty() {
-            return None;
-        }
-        let target = Path::new(raw);
-        let candidate = if target.is_absolute() || cwd.trim().is_empty() {
-            target.to_path_buf()
+            None
         } else {
-            Path::new(cwd.trim()).join(target)
-        };
-        let candidate_str = candidate.to_string_lossy();
-        hook_refusal_in_dir(&candidate_str, session_id, config_dir)
-    })
+            let target = Path::new(raw);
+            let candidate = if target.is_absolute() || cwd.trim().is_empty() {
+                target.to_path_buf()
+            } else {
+                Path::new(cwd.trim()).join(target)
+            };
+            resolve_git_root_from_path(&candidate.to_string_lossy())
+        }
+    };
+    match (cwd_root, file_root) {
+        (Some(c_root), Some(f_root)) => {
+            if let Some(refusal) =
+                hook_refusal_for_repo_root(&c_root, session_id, &breakers, config_dir)
+            {
+                return Some(refusal);
+            }
+            if f_root != c_root {
+                return hook_refusal_for_repo_root(&f_root, session_id, &breakers, config_dir);
+            }
+            None
+        }
+        (Some(c_root), None) => {
+            hook_refusal_for_repo_root(&c_root, session_id, &breakers, config_dir)
+        }
+        (None, Some(f_root)) => {
+            hook_refusal_for_repo_root(&f_root, session_id, &breakers, config_dir)
+        }
+        (None, None) => None,
+    }
 }
 
 /// Production hook entry point reading `effective_config_dir()`.
@@ -1060,10 +1131,17 @@ mod tests {
         assert!(summary.breaker_status.armed);
         assert!(summary.breaker_status.tripped);
         assert!(summary.breaker_status.daily_tripped);
-        assert_eq!(
-            summary.breaker_status.tripped_sessions,
-            vec!["sess-runaway"]
+        assert!(
+            summary.breaker_status.tripped_sessions.is_empty(),
+            "repository-wide summary without active session_id must not report a month-wide session trip"
         );
+        let session_status = evaluate_breakers(
+            &summary.breakers,
+            summary.today_cost_usd,
+            &summary.sessions,
+            Some("sess-runaway"),
+        );
+        assert_eq!(session_status.tripped_sessions, vec!["sess-runaway"]);
 
         let refusal = hook_refusal_in_dir(&repo_str, "sess-runaway", Some(dir.path()))
             .expect("tripped spend breaker must refuse PreToolUse hook");
@@ -1093,6 +1171,158 @@ mod tests {
             file_refusal.contains("spend_breaker_tripped"),
             "{file_refusal}"
         );
+    }
+
+    #[test]
+    fn hook_refusal_fails_closed_on_ledger_read_error_and_allows_non_git_paths() {
+        let cfg_dir = tempfile::tempdir().unwrap();
+        save_breaker_config_in_dir(
+            cfg_dir.path(),
+            &SpendBreakerConfig {
+                enabled: true,
+                daily_cap_usd: Some(25.0),
+                session_cap_usd: Some(5.0),
+            },
+        )
+        .unwrap();
+
+        // Outside any git repository there is no per-repo spend ledger.
+        let non_git = tempfile::tempdir().unwrap();
+        let non_git_str = non_git.path().to_string_lossy().into_owned();
+        assert!(
+            hook_refusal_in_dir(&non_git_str, "sess-1", Some(cfg_dir.path())).is_none(),
+            "non-git directory has no repository ledger and must not be blocked"
+        );
+
+        // Corrupt ledger while armed must fail closed rather than returning None.
+        let repo = tempfile::tempdir().unwrap();
+        crate::test_support::git_in(repo.path(), &["init", "-q"]);
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let ledger_dir = repo.path().join(".devcouncil");
+        std::fs::create_dir_all(&ledger_dir).unwrap();
+        std::fs::write(ledger_dir.join("ledger.sqlite"), b"not-a-valid-sqlite-db").unwrap();
+
+        let ledger_refusal = hook_refusal_in_dir(&repo_str, "sess-1", Some(cfg_dir.path()))
+            .expect("armed breaker must fail closed on ledger read failure");
+        assert!(
+            ledger_refusal.contains("spend_breaker_tripped"),
+            "{ledger_refusal}"
+        );
+
+        // Disabling the breaker allows both paths cleanly.
+        save_breaker_config_in_dir(
+            cfg_dir.path(),
+            &SpendBreakerConfig {
+                enabled: false,
+                daily_cap_usd: Some(25.0),
+                session_cap_usd: Some(5.0),
+            },
+        )
+        .unwrap();
+        assert!(hook_refusal_in_dir(&non_git_str, "sess-1", Some(cfg_dir.path())).is_none());
+        assert!(hook_refusal_in_dir(&repo_str, "sess-1", Some(cfg_dir.path())).is_none());
+    }
+
+    #[test]
+    fn session_cap_is_scoped_to_active_session_and_never_collapses_empty_ids_into_unknown() {
+        let cfg_dir = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        crate::test_support::git_in(repo.path(), &["init", "-q"]);
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        // High daily cap ($100), tight session cap ($0.50).
+        save_breaker_config_in_dir(
+            cfg_dir.path(),
+            &SpendBreakerConfig {
+                enabled: true,
+                daily_cap_usd: Some(100.0),
+                session_cap_usd: Some(0.5),
+            },
+        )
+        .unwrap();
+
+        let (today, period) = utc_today_and_period();
+        // Old session that tripped the $0.50 session cap ($1.35).
+        append(Draft {
+            repo_path: repo_str.clone(),
+            action: "session.usage".into(),
+            actor_kind: Some(ActorKind::Agent),
+            actor_id: Some("claude".into()),
+            session_id: Some("sess-old-tripped".into()),
+            outcome: Some(Outcome::Ok),
+            detail_json: Some(
+                serde_json::json!({
+                    "model": "claude-sonnet-4-6",
+                    "usage": { "input": 200_000, "output": 50_000, "cache_read": 0, "cache_creation": 0 }
+                })
+                .to_string(),
+            ),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Two events with empty/missing session_id that together exceed $0.50:
+        // must NOT be collapsed into an "unknown" session bucket.
+        for sid in [None, Some("   ".to_string())] {
+            append(Draft {
+                repo_path: repo_str.clone(),
+                action: "session.usage".into(),
+                actor_kind: Some(ActorKind::Agent),
+                actor_id: Some("claude".into()),
+                session_id: sid,
+                outcome: Some(Outcome::Ok),
+                detail_json: Some(
+                    serde_json::json!({
+                        "model": "claude-sonnet-4-6",
+                        "usage": { "input": 100_000, "output": 20_000, "cache_read": 0, "cache_creation": 0 }
+                    })
+                    .to_string(),
+                ),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+
+        let summary =
+            spend_summary_in_dir(&repo_str, Some(cfg_dir.path()), Some(&today), Some(&period))
+                .unwrap();
+        assert!(
+            !summary.sessions.iter().any(|s| s.session_id == "unknown"),
+            "empty session_id events must never collapse into 'unknown': {:?}",
+            summary.sessions
+        );
+        assert!(
+            !summary.breaker_status.tripped,
+            "old tripped session must not keep month-wide breaker tripped when daily cap is not met"
+        );
+
+        // The tripped session itself IS blocked.
+        let old_refusal = hook_refusal_in_dir(&repo_str, "sess-old-tripped", Some(cfg_dir.path()))
+            .expect("matching tripped session must be refused");
+        assert!(
+            old_refusal.contains("spend_breaker_tripped"),
+            "{old_refusal}"
+        );
+
+        // A freshly launched session is NOT blocked by the old session.
+        assert!(
+            hook_refusal_in_dir(&repo_str, "sess-fresh-today", Some(cfg_dir.path())).is_none(),
+            "old tripped session must not block a newly launched session"
+        );
+        // Empty session_id is also not falsely blocked by "unknown".
+        assert!(hook_refusal_in_dir(&repo_str, "", Some(cfg_dir.path())).is_none());
     }
 
     #[test]

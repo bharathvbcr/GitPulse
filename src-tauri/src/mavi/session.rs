@@ -189,6 +189,25 @@ struct Core {
     /// started itself (a background task reporting back), which never pass
     /// through `Working`. The notifier counts them (`super::alerts::step`).
     turn_ends: u64,
+    /// Set when `core.cost_usd` meets or exceeds the armed per-session spend cap.
+    spend_cap_tripped: Option<String>,
+}
+
+fn session_spend_cap_refusal(
+    cost_usd: f64,
+    breakers: &crate::insights::spend::SpendBreakerConfig,
+) -> Option<String> {
+    if !breakers.enabled {
+        return None;
+    }
+    let cap = breakers.session_cap_usd?;
+    if cap > 0.0 && cost_usd >= cap {
+        Some(format!(
+            "spend_breaker_tripped: Session spend (${cost_usd:.2}) reached the ${cap:.2} per-session AI spend circuit breaker cap. Raise or disable the solo spend circuit breaker in Settings to resume."
+        ))
+    } else {
+        None
+    }
 }
 
 /// Builds a fresh `Command` to re-establish a dropped SSH session, passing the
@@ -356,6 +375,7 @@ impl Session {
                 reconnecting: false,
                 last_turn: None,
                 turn_ends: 0,
+                spend_cap_tripped: None,
             }),
             alert: Mutex::new(super::alerts::Tracker::default()),
             emit,
@@ -497,6 +517,7 @@ impl Session {
                 reconnecting: false,
                 last_turn: None,
                 turn_ends: 0,
+                spend_cap_tripped: None,
             }),
             alert: Mutex::new(super::alerts::Tracker::default()),
             emit,
@@ -889,6 +910,10 @@ impl Session {
                     if core.reconnecting {
                         return Err("Reconnecting SSH session; try again in a moment.".into());
                     }
+                    let breakers = crate::insights::spend::load_breaker_config();
+                    if let Some(reason) = session_spend_cap_refusal(core.cost_usd, &breakers) {
+                        return Err(reason);
+                    }
                 }
             }
             // The last turn's closing fingerprint first, so this turn's edits
@@ -908,6 +933,12 @@ impl Session {
             ) {
                 return Err("The thread changed state; try again.".into());
             }
+            let breakers = crate::insights::spend::load_breaker_config();
+            if let Some(reason) = session_spend_cap_refusal(core.cost_usd, &breakers) {
+                core.spend_cap_tripped = Some(reason.clone());
+                return Err(reason);
+            }
+            core.spend_cap_tripped = None;
             core.turns += 1;
             core.phase = MaviPhase::Working;
             core.baseline = baseline;
@@ -1468,6 +1499,11 @@ impl Session {
                     .and_then(Value::as_f64)
                 {
                     core.cost_usd = cost;
+                }
+                let breakers = crate::insights::spend::load_breaker_config();
+                core.spend_cap_tripped = session_spend_cap_refusal(core.cost_usd, &breakers);
+                if let Some(ref reason) = core.spend_cap_tripped {
+                    log::warn!(target: "mavi", "session {}: {reason}", self.id);
                 }
                 dirty = true;
             }
@@ -3320,6 +3356,90 @@ done
                 })
         });
         assert!(has_turn_files);
+
+        session.stop();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || { session.summary().phase == MaviPhase::Ended }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn blocks_follow_up_turns_when_session_cost_reaches_cap() {
+        use crate::insights::spend::{save_breaker_config_in_dir, SpendBreakerConfig};
+        use std::os::unix::fs::PermissionsExt;
+
+        let serial = crate::harness::sidecar::test_serial();
+        let cfg_dir = tempfile::tempdir().unwrap();
+        let cfg_file = cfg_dir.path().join("tools.json");
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &cfg_file);
+
+        save_breaker_config_in_dir(
+            cfg_dir.path(),
+            &SpendBreakerConfig {
+                enabled: true,
+                daily_cap_usd: Some(25.0),
+                session_cap_usd: Some(0.50),
+            },
+        )
+        .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("mock-claude.sh");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+while IFS= read -r _line; do
+  printf '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.75}\n'
+done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (emit, _seen) = collector();
+        let session = Session::spawn(
+            "mavi-spend-cap-test".into(),
+            MaviTarget::Local {
+                root: dir.path().to_string_lossy().into_owned(),
+            },
+            "ask".into(),
+            None,
+            Command::new(&script),
+            emit,
+            super::super::history::History::default(),
+        )
+        .unwrap();
+
+        // Turn 1 succeeds and reports $0.75 >= $0.50 cap.
+        session.send("first turn").unwrap();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || {
+                let s = session.summary();
+                s.phase == MaviPhase::Idle && s.cost_usd >= 0.75
+            }
+        ));
+
+        // Follow-up turn must be blocked by spend_breaker_tripped.
+        let err = session
+            .send("second turn")
+            .expect_err("follow-up turn must be blocked once core.cost_usd >= session_cap_usd");
+        assert!(err.contains("spend_breaker_tripped"), "{err}");
+
+        // Raising the session cap in Settings allows follow-up turns again.
+        save_breaker_config_in_dir(
+            cfg_dir.path(),
+            &SpendBreakerConfig {
+                enabled: true,
+                daily_cap_usd: Some(25.0),
+                session_cap_usd: Some(2.0),
+            },
+        )
+        .unwrap();
+        session.send("third turn after cap raise").unwrap();
 
         session.stop();
         assert!(crate::test_support::wait_until(

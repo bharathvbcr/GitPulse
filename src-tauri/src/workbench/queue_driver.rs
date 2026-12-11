@@ -233,6 +233,9 @@ pub(super) fn enqueue_host(
             lookup_repository_identity(store, repository_id, &mut repo_cache)
         })?;
         let observed = resolve_verified_checkout(repo_path, repository_id, &expected_identity)?;
+        if let Some(reason) = crate::insights::spend::hook_refusal(repo_path, "") {
+            return Err(WorkbenchError::new("spend_breaker_tripped", reason));
+        }
         let base_oid = observed
             .head_oid
             .as_deref()
@@ -1068,5 +1071,72 @@ mod tests {
         let shared_cd = record_queue_rate_limit(shared_provider, Some(Duration::from_millis(10)));
         assert!(shared_cd >= Duration::from_millis(1));
         record_queue_success(shared_provider);
+    }
+
+    #[test]
+    fn enqueue_host_fails_with_spend_breaker_tripped_when_daily_cap_exceeded() {
+        let serial = crate::harness::sidecar::test_serial();
+        let cfg_dir = tempfile::tempdir().unwrap();
+        let _cfg = crate::test_support::env::bind_env(&serial).set(
+            "WAYLODE_TOOL_CONFIG",
+            cfg_dir.path().join("tool-config.json"),
+        );
+        crate::insights::spend::save_breaker_config_in_dir(
+            cfg_dir.path(),
+            &crate::insights::spend::SpendBreakerConfig {
+                enabled: true,
+                daily_cap_usd: Some(0.5),
+                session_cap_usd: None,
+            },
+        )
+        .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo_a = dir.path().join("repo-spend");
+        git_init(&repo_a);
+        git_commit(&repo_a, "a.txt");
+        let repo_canonical = repo_a
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        crate::ledger::append(crate::ledger::Draft {
+            repo_path: repo_canonical,
+            action: "session.usage".into(),
+            actor_kind: Some(crate::ledger::ActorKind::Agent),
+            actor_id: Some("claude".into()),
+            session_id: Some("prior-q".into()),
+            outcome: Some(crate::ledger::Outcome::Ok),
+            detail_json: Some(
+                json!({
+                    "model": "claude-sonnet-4-6",
+                    "usage": { "input": 200_000, "output": 50_000, "cache_read": 0, "cache_creation": 0 }
+                })
+                .to_string(),
+            ),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let state = host_state(&dir.path().join("profile.sqlite"));
+        register_repo(&state, "repo-spend", &repo_a);
+        let err = state
+            .request(
+                "queue.enqueue_host",
+                &json!({
+                    "id": "q-spend",
+                    "request_id": "req-spend",
+                    "expected_revision": 0,
+                    "title": "Blocked by spend breaker",
+                    "members": [{
+                        "member_id": "m-spend",
+                        "repository_id": "repo-spend",
+                        "repo_path": repo_a,
+                    }]
+                })
+                .to_string(),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "spend_breaker_tripped");
     }
 }
