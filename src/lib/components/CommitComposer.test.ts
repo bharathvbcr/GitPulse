@@ -68,8 +68,10 @@ describe("CommitComposer", () => {
   // as a quick commit; Include unstaged names "Commit all" and counts both;
   // a conflict disables Commit and the chord sends nothing.
   it("passes the amend choice through the staged-only commit", () => {
-    // The fixture never amends.
-    expect(source).toContain("repoStore.commit(message, isAmending, allowSecrets)");
+    // The fixture never amends. Snapshot `isAmending` before the async task
+    // lookup so toggling Amend mid-flight cannot flip the commit mode.
+    expect(source).toContain("const amending = isAmending;");
+    expect(source).toContain("repoStore.commit(message, amending, allowSecrets)");
   });
 
   it("lets only the secret-scan refusal's own button commit past the scan", () => {
