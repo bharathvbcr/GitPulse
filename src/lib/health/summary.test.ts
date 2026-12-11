@@ -786,6 +786,235 @@ describe("summarizeHealth — runtime telemetry facets (terminal-incidents and h
       "host-load",
       "warn",
     ],
+    [
+      "non-resumable interrupted terminal session exists",
+      {
+        ...calmRuntime(),
+        terminalIncidents: {
+          ...calmRuntime().terminalIncidents,
+          ledgerOffers: [sampleOffer({ resumable: false, launcher: "shell", native_id: null })],
+        },
+      },
+      "terminal-incidents",
+      "warn",
+    ],
+    [
+      "session recovery reported an error",
+      {
+        ...calmRuntime(),
+        terminalIncidents: {
+          ...calmRuntime().terminalIncidents,
+          recoveryErrorCount: 1,
+        },
+      },
+      "terminal-incidents",
+      "warn",
+    ],
+    [
+      "session ledger read failed",
+      {
+        ...calmRuntime(),
+        terminalIncidents: {
+          ...calmRuntime().terminalIncidents,
+          ledgerError: "corrupt store",
+        },
+      },
+      "terminal-incidents",
+      "unknown",
+    ],
+    [
+      "terminal incidents have not loaded yet",
+      {
+        ...calmRuntime(),
+        terminalIncidents: {
+          ...calmRuntime().terminalIncidents,
+          loaded: false,
+        },
+      },
+      "terminal-incidents",
+      "unknown",
+    ],
+    [
+      "stale memory protection still has paused builds",
+      {
+        ...calmRuntime(),
+        hostLoad: {
+          ...calmRuntime().hostLoad,
+          relief: {
+            state: "stale",
+            status: sampleReliefStatus(),
+            age_ms: 120_000,
+            cause: "age",
+          },
+        },
+      },
+      "host-load",
+      "critical",
+    ],
+    [
+      "memory protection tried to act and failed",
+      {
+        ...calmRuntime(),
+        hostLoad: {
+          ...calmRuntime().hostLoad,
+          relief: {
+            state: "fresh",
+            status: sampleReliefStatus({
+              frozen: [],
+              failures: [{ at_ms: 1_000_000, pid: 11, what: "EPERM" }],
+            }),
+          },
+        },
+      },
+      "host-load",
+      "critical",
+    ],
+    [
+      "memory protection has slowed processes, ending trees, and pause cap hits",
+      {
+        ...calmRuntime(),
+        hostLoad: {
+          ...calmRuntime().hostLoad,
+          relief: {
+            state: "fresh",
+            status: sampleReliefStatus({
+              frozen: [],
+              slowed: 2,
+              ending: [samplePausedTree()],
+              cap_hits: 1,
+            }),
+          },
+        },
+      },
+      "host-load",
+      "warn",
+    ],
+    [
+      "memory protection is engaged in advise mode",
+      {
+        ...calmRuntime(),
+        hostLoad: {
+          ...calmRuntime().hostLoad,
+          relief: {
+            state: "fresh",
+            status: sampleReliefStatus({
+              mode: "advise",
+              frozen: [],
+              would_slow: 2,
+            }),
+          },
+        },
+      },
+      "host-load",
+      "warn",
+    ],
+    [
+      "host load read failed with loadError",
+      {
+        ...calmRuntime(),
+        hostLoad: {
+          ...calmRuntime().hostLoad,
+          loadError: "ipc error",
+        },
+      },
+      "host-load",
+      "unknown",
+    ],
+    [
+      "kernel memory pressure is critical and disk fill is severe",
+      {
+        ...calmRuntime(),
+        hostLoad: {
+          ...calmRuntime().hostLoad,
+          status: {
+            ...calmHostStatus(),
+            sensor: { ...calmHostStatus().sensor, level: "critical" },
+            governor: {
+              ...calmHostStatus().governor,
+              verdict: { ...calmHostStatus().governor.verdict, tier: "severe" },
+              disk_fill: { tier: "severe" } as never,
+            },
+          },
+        },
+      },
+      "host-load",
+      "critical",
+    ],
+    [
+      "host load has warning memory, elevated load, disk fill, thrash, memguard, and orphans",
+      {
+        ...calmRuntime(),
+        hostLoad: {
+          ...calmRuntime().hostLoad,
+          status: {
+            ...calmHostStatus(),
+            sensor: { ...calmHostStatus().sensor, level: "warn" },
+            governor: {
+              ...calmHostStatus().governor,
+              verdict: { ...calmHostStatus().governor.verdict, tier: "elevated" },
+              disk_fill: { tier: "elevated" } as never,
+            },
+            snapshot: { compressor_thrash: true } as never,
+            procs: {
+              ok: false,
+              error: "ps failed",
+              memguard: { warn: true, warnings: ["rss spike"] },
+              orphans: [{ pid: 99, command: "cargo" }],
+            } as never,
+          },
+        },
+      },
+      "host-load",
+      "warn",
+    ],
+    [
+      "host load sensor is stale or unavailable",
+      {
+        ...calmRuntime(),
+        hostLoad: {
+          ...calmRuntime().hostLoad,
+          status: {
+            ...calmHostStatus(),
+            sensor: { ...calmHostStatus().sensor, state: "stale_old", reason: "no tick" },
+          },
+        },
+      },
+      "host-load",
+      "unknown",
+    ],
+    [
+      "host load governor reports sensor_unavailable",
+      {
+        ...calmRuntime(),
+        hostLoad: {
+          ...calmRuntime().hostLoad,
+          status: {
+            ...calmHostStatus(),
+            governor: {
+              ...calmHostStatus().governor,
+              verdict: { ...calmHostStatus().governor.verdict, reason: "sensor_unavailable" },
+            },
+          },
+        },
+      },
+      "host-load",
+      "unknown",
+    ],
+    [
+      "host load sensor carries a warning reason",
+      {
+        ...calmRuntime(),
+        hostLoad: {
+          ...calmRuntime().hostLoad,
+          status: {
+            ...calmHostStatus(),
+            sensor: { ...calmHostStatus().sensor, reason: "partial metrics" },
+          },
+        },
+      },
+      "host-load",
+      "unknown",
+    ],
   ])("blocks clearClaimable when %s", (_label, override, facetId, expectedTone) => {
     const summary = summarizeHealth(cleanInput(override));
     expect(summary.clearClaimable).toBe(false);

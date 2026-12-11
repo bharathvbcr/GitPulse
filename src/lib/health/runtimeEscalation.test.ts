@@ -1,7 +1,7 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { render } from "svelte/server";
 import RuntimeEscalationBanner from "../components/health/RuntimeEscalationBanner.svelte";
-import { buildRuntimeEscalation } from "./runtimeEscalation";
+import { buildRuntimeEscalation, jumpToHealthSection } from "./runtimeEscalation";
 import { summarizeHealth, type HealthSummaryInput } from "./summary";
 import { resetHostReliefActionForTests, type ReliefOutcome } from "./hostRelief";
 import { resetTerminalIncidentsForTests, setTerminalIncidentsForTest } from "./terminalIncidents";
@@ -278,5 +278,302 @@ describe("RuntimeEscalationBanner", () => {
     });
     expect(body).toContain('data-testid="runtime-escalation-error"');
     expect(body).toContain("Couldn't reopen 1 session.");
+  });
+
+  it("covers all host-load headline variants (stale paused, steward throttle, unreadable, stale, governor, critical memory, orphans, fallback)", () => {
+    const stalePaused: ReliefOutcome = {
+      state: "stale",
+      status: {
+        ...(pausedRelief() as Extract<ReliefOutcome, { state: "fresh" }>).status,
+        frozen: [
+          (pausedRelief() as Extract<ReliefOutcome, { state: "fresh" }>).status.frozen[0],
+          { ...(pausedRelief() as Extract<ReliefOutcome, { state: "fresh" }>).status.frozen[0], pid: 4243 },
+        ],
+      },
+      age_ms: 90_000,
+      cause: "age",
+    };
+    const buildModel = (overrides: Partial<HealthSummaryInput>) => {
+      const input = cleanInput(overrides);
+      return buildRuntimeEscalation({
+        summary: summarizeHealth(input),
+        incidents: input.terminalIncidents?.incidents ?? [],
+        ledgerOffers: input.terminalIncidents?.ledgerOffers ?? [],
+        hostLoad: input.hostLoad?.status ?? null,
+        relief: input.hostLoad?.relief ?? null,
+        steward: input.hostLoad?.steward ?? null,
+      });
+    };
+
+    expect(buildModel({ hostLoad: { status: hostLoadStatusFixture(), relief: stalePaused, steward: null } }))
+      .toMatchObject({
+        headline: "Memory protection paused 2 builds (supervisor stale)",
+        affectedLabel: "2 paused",
+        primaryAction: "resume-all",
+      });
+
+    expect(
+      buildModel({
+        hostLoad: {
+          status: hostLoadStatusFixture(),
+          relief: { state: "absent" },
+          steward: { critical_throttle_active: true, throttled_count: 1 } as never,
+        },
+      }),
+    ).toMatchObject({
+      headline: "Manvi steward throttled 1 agent worker",
+      affectedLabel: "1 throttled",
+    });
+
+    expect(
+      buildModel({
+        hostLoad: {
+          status: hostLoadStatusFixture(),
+          relief: { state: "absent" },
+          steward: { critical_throttle_active: true, throttled_count: 0 } as never,
+        },
+      }),
+    ).toMatchObject({
+      headline: "Manvi steward critical slowdown active",
+      affectedLabel: null,
+    });
+
+    expect(
+      buildModel({
+        hostLoad: {
+          status: hostLoadStatusFixture(),
+          relief: { state: "unreadable", reason: "bad json" },
+          steward: null,
+        },
+      }),
+    ).toMatchObject({
+      headline: "Memory protection status couldn't be read",
+      affectedLabel: "unverified",
+      primaryAction: "resume-all",
+    });
+
+    expect(
+      buildModel({
+        hostLoad: {
+          status: hostLoadStatusFixture(),
+          relief: {
+            state: "stale",
+            status: { ...(pausedRelief() as Extract<ReliefOutcome, { state: "fresh" }>).status, frozen: [], rung: "none" },
+            age_ms: 90_000,
+            cause: "age",
+          },
+          steward: null,
+        },
+      }),
+    ).toMatchObject({
+      headline: "Memory protection status is stale",
+      affectedLabel: "unverified",
+    });
+
+    const refusedHost = hostLoadStatusFixture();
+    refusedHost.governor.verdict.admit = false;
+    refusedHost.governor.verdict.binding = "memory_pressure";
+    expect(buildModel({ hostLoad: { status: refusedHost, relief: { state: "absent" }, steward: null } }))
+      .toMatchObject({
+        headline: "Host load governor is refusing new runs",
+        affectedLabel: "memory pressure",
+      });
+
+    const criticalMemHost = hostLoadStatusFixture();
+    criticalMemHost.sensor.level = "critical";
+    expect(buildModel({ hostLoad: { status: criticalMemHost, relief: { state: "absent" }, steward: null } }))
+      .toMatchObject({
+        headline: "Kernel memory pressure is critical",
+        affectedLabel: "critical",
+      });
+
+    const orphanHost = hostLoadStatusFixture();
+    orphanHost.procs = {
+      ok: true,
+      error: null,
+      memguard: { warn: false, warnings: [] },
+      orphans: [{ pid: 99, command: "rustc" }],
+    } as never;
+    expect(buildModel({ hostLoad: { status: orphanHost, relief: { state: "absent" }, steward: null } }))
+      .toMatchObject({
+        headline: "1 orphaned CPU-busy process in worktrees",
+        affectedLabel: "1 orphan",
+      });
+
+    const samplerHost = hostLoadStatusFixture();
+    samplerHost.problems = ["ring gap"];
+    expect(buildModel({ hostLoad: { status: samplerHost, relief: { state: "absent" }, steward: null } }))
+      .toMatchObject({
+        headline: "Host load: sampler issue",
+        affectedLabel: null,
+      });
+  });
+
+  it("covers terminal headline variants, dual-facet tie-breaking, and fallback recovery actions", () => {
+    const buildModel = (overrides: Partial<HealthSummaryInput>) => {
+      const input = cleanInput(overrides);
+      return buildRuntimeEscalation({
+        summary: summarizeHealth(input),
+        incidents: input.terminalIncidents?.incidents ?? [],
+        ledgerOffers: input.terminalIncidents?.ledgerOffers ?? [],
+        hostLoad: input.hostLoad?.status ?? null,
+        relief: input.hostLoad?.relief ?? null,
+        steward: input.hostLoad?.steward ?? null,
+      });
+    };
+
+    // Killed incident with no reopenable offers.
+    expect(
+      buildModel({
+        terminalIncidents: {
+          incidents: [sampleIncident({ session_ids: ["t1"] })],
+          ledgerOffers: [],
+          loaded: true,
+        },
+      }),
+    ).toMatchObject({
+      headline: "1 terminal session killed outside Waylode",
+      affectedLabel: "1 incident",
+      primaryAction: null,
+    });
+
+    // Reopenable offer without incidents.
+    expect(
+      buildModel({
+        terminalIncidents: {
+          incidents: [],
+          ledgerOffers: [sampleOffer()],
+          loaded: true,
+        },
+      }),
+    ).toMatchObject({
+      headline: "1 interrupted agent session ready to reopen",
+      affectedLabel: "1 reopenable",
+      primaryAction: "reopen-all",
+    });
+
+    // Corrupt unreadable ledger row only.
+    expect(
+      buildModel({
+        terminalIncidents: {
+          incidents: [],
+          ledgerOffers: [sampleOffer({ end_state: "unreadable", resumable: false, native_id: null })],
+          loaded: true,
+        },
+      }),
+    ).toMatchObject({
+      headline: "1 corrupt session ledger entry",
+      affectedLabel: "1 unreadable",
+    });
+
+    // Fallback terminal headline (load error).
+    expect(
+      buildModel({
+        terminalIncidents: {
+          incidents: [],
+          ledgerOffers: [],
+          loadError: "IPC down",
+          loaded: true,
+        },
+      }),
+    ).toMatchObject({
+      headline: "Terminal incidents: unavailable",
+      affectedLabel: null,
+    });
+
+    // Dual-facet: host critical outranks terminal warn, and falls back to reopen-all when host has no Resume all.
+    expect(
+      buildModel({
+        hostLoad: {
+          status: hostLoadStatusFixture(),
+          relief: { state: "absent" },
+          steward: { critical_throttle_active: true, throttled_count: 2 } as never,
+        },
+        terminalIncidents: {
+          incidents: [],
+          ledgerOffers: [sampleOffer()],
+          loaded: true,
+        },
+      }),
+    ).toMatchObject({
+      targetSection: "host-load",
+      secondaryLabel: "Terminal incidents: 1 to reopen",
+      primaryAction: "reopen-all",
+    });
+
+    // Dual-facet: terminal critical outranks host unknown, and falls back to resume-all when relief is unreadable.
+    expect(
+      buildModel({
+        hostLoad: {
+          status: hostLoadStatusFixture(),
+          relief: { state: "unreadable", reason: "corrupt" },
+          steward: null,
+        },
+        terminalIncidents: {
+          incidents: [sampleIncident({ session_ids: ["t1"] })],
+          ledgerOffers: [],
+          loaded: true,
+        },
+      }),
+    ).toMatchObject({
+      targetSection: "terminal-incidents",
+      secondaryLabel: "Host load: relief unreadable",
+      primaryAction: "resume-all",
+    });
+
+    // Dual-facet equal rank: prefers host-load when canResumeAll, otherwise terminal-incidents.
+    expect(
+      buildModel({
+        hostLoad: { status: hostLoadStatusFixture(), relief: pausedRelief(), steward: null },
+        terminalIncidents: {
+          incidents: [sampleIncident()],
+          ledgerOffers: [],
+          loaded: true,
+        },
+      }),
+    ).toMatchObject({
+      targetSection: "host-load",
+      primaryAction: "resume-all",
+    });
+
+    expect(
+      buildModel({
+        hostLoad: {
+          status: hostLoadStatusFixture(),
+          relief: { state: "absent" },
+          steward: { critical_throttle_active: true, throttled_count: 2 } as never,
+        },
+        terminalIncidents: {
+          incidents: [sampleIncident()],
+          ledgerOffers: [],
+          loaded: true,
+        },
+      }),
+    ).toMatchObject({
+      targetSection: "terminal-incidents",
+      secondaryLabel: "Host load: 2 throttled",
+    });
+  });
+
+  it("jumpToHealthSection scrolls and focuses the target element when present", () => {
+    const scrollIntoView = vi.fn();
+    const focus = vi.fn();
+    const originalDoc = globalThis.document;
+    try {
+      (globalThis as unknown as { document: { getElementById: (id: string) => unknown } }).document = {
+        getElementById: vi.fn((id: string) =>
+          id === "health-section-host-load" ? { scrollIntoView, focus } : null,
+        ),
+      };
+      jumpToHealthSection("host-load");
+      expect(scrollIntoView).toHaveBeenCalledWith({ behavior: "smooth", block: "start" });
+      expect(focus).toHaveBeenCalledWith({ preventScroll: true });
+
+      // Missing target is a safe no-op.
+      jumpToHealthSection("nonexistent");
+      expect(scrollIntoView).toHaveBeenCalledTimes(1);
+    } finally {
+      (globalThis as unknown as { document: Document }).document = originalDoc;
+    }
   });
 });
