@@ -255,6 +255,7 @@ pub fn run() {
     // Only the app keeps branch churn on disk; agent servers, hooks and test
     // processes, which never reach `run()`, keep it in memory.
     engine::churn_store::persist_in_this_process();
+    engine::pr_patch_index::persist_in_this_process();
     // The app alone owns the saved Claude API key: the headless binaries and
     // test processes never reach `run()`, so `Keychain::system()` refuses them.
     harness::claude_key::declare_key_owner();
@@ -833,6 +834,8 @@ pub fn run() {
             cmd_github_pr_view,
             cmd_github_pr_diff,
             cmd_github_pr_action,
+            cmd_pr_mirror_sync,
+            cmd_pr_patch_clusters,
             cmd_github_workflows,
             cmd_firebase_status,
             cmd_firebase_backends,

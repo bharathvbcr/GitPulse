@@ -1282,6 +1282,8 @@ fn main() {
     // And from the per-user spawn budget every GitPulse process shares, before
     // any spawn builds the gate.
     waylode_lib::engine::process::run_process_with_shared_spawn_budget();
+    // Enable persistent SQLite WAL PR patch-ID cache reads/updates in waylode-mcp.
+    waylode_lib::engine::pr_patch_index::persist_in_this_process();
     // Both switches above only set a flag. Everything below logs, spawns or
     // arms a handler, and none of it applies to printing a usage line.
     let command = answer_command_line();

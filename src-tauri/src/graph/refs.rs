@@ -125,12 +125,20 @@ pub const HIDDEN_REF_SCAN_CAP: usize = 5_000;
 pub fn probe_hidden_history(repo_path: &str) -> Result<HiddenHistory, CommandError> {
     let repo = validate_repo(repo_path)?;
     let max_count = format!("--max-count={}", HIDDEN_PROBE_CAP);
-    let mut args: Vec<&str> = vec!["rev-list", max_count.as_str(), "--all", "--not"];
+    let mut args: Vec<&str> = vec![
+        "rev-list",
+        max_count.as_str(),
+        "--exclude=refs/waylode/pr/*",
+        "--all",
+        "--not",
+    ];
     args.extend_from_slice(ref_scope::history_rev_args(RefScope::Named));
     // Both reads are functions of the whole ref store (`--all` includes every
-    // worktree's HEAD), so an edit that moves no ref costs neither.
+    // worktree's HEAD), except `refs/waylode/pr/` which is excluded above and
+    // skipped during stamping so large PR mirrors never trip `MAX_STAMP_ENTRIES`.
     let all_refs: &[&str] = &[crate::engine::ref_cache::ALL_REFS];
-    let stdout = crate::engine::ref_cache::git_text(&repo, all_refs, &args)?;
+    let excluded: &[&str] = &["refs/waylode/pr"];
+    let stdout = crate::engine::ref_cache::git_text_excluding(&repo, all_refs, excluded, &args)?;
     let commits = stdout
         .lines()
         .filter(|line| !line.trim().is_empty())
@@ -140,9 +148,10 @@ pub fn probe_hidden_history(repo_path: &str) -> Result<HiddenHistory, CommandErr
     }
 
     let count_arg = format!("--count={}", HIDDEN_REF_SCAN_CAP);
-    let listed = crate::engine::ref_cache::git_text(
+    let listed = crate::engine::ref_cache::git_text_excluding(
         &repo,
         all_refs,
+        excluded,
         &[
             "for-each-ref",
             "--format=%(refname)",
@@ -153,7 +162,11 @@ pub fn probe_hidden_history(repo_path: &str) -> Result<HiddenHistory, CommandErr
     Ok(HiddenHistory {
         commits,
         capped: commits >= HIDDEN_PROBE_CAP,
-        namespaces: ref_scope::hidden_ref_namespaces(listed.lines()),
+        namespaces: ref_scope::hidden_ref_namespaces(
+            listed
+                .lines()
+                .filter(|line| !ref_scope::is_pr_mirror_ref(line.trim())),
+        ),
     })
 }
 

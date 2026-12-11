@@ -2755,6 +2755,37 @@
     ],
     "type": "object"
   },
+  "waylode_pr_clusters": {
+    "additionalProperties": false,
+    "properties": {
+      "base_ref": {
+        "description": "Optional base branch or commit to compute merge-bases against (defaults to remote HEAD / main / master / HEAD) (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "cache_only": {
+        "description": "When true, read only existing cached rows from pr_patch_index.v1.sqlite without computing new patch-ids",
+        "type": "boolean"
+      },
+      "remote": {
+        "description": "Optional Git remote name whose mirrored refs/waylode/pr/<remote>/* refs should be clustered (at most 128 characters)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
+    ],
+    "type": "object"
+  },
   "waylode_provenance": {
     "additionalProperties": false,
     "properties": {

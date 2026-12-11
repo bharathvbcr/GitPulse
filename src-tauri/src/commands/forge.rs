@@ -494,3 +494,52 @@ pub async fn cmd_ci_local(
     })
     .await
 }
+
+/// Explicitly mirrors pull/merge request heads from a configured GitHub or
+/// GitLab remote into `refs/waylode/pr/<remote>/*` using a bounded `git fetch`
+/// (`--no-tags --no-write-fetch-head`), serialized under `repo_mutation_lock`.
+#[tauri::command(async)]
+pub async fn cmd_pr_mirror_sync(
+    repo_path: String,
+    remote: Option<String>,
+    forge_kind: Option<crate::github::forge::ForgeKind>,
+) -> Result<Guarded<crate::engine::PrRefSyncReport>, IpcError> {
+    off_thread(move || {
+        let (resolved_remote, resolved_forge) = crate::engine::pr_patch_index::resolve_sync_target(
+            &repo_path,
+            remote.as_deref(),
+            forge_kind,
+        )?;
+        let argv_owned =
+            crate::engine::pr_patch_index::pr_ref_sync_argv(&resolved_remote, resolved_forge)?;
+        let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
+        let policy = guard(&repo_path, &refs)?;
+        let output = crate::engine::pr_patch_index::sync_pr_refs(
+            &repo_path,
+            Some(&resolved_remote),
+            Some(resolved_forge),
+        )?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
+/// Computes or reads cached canonical `patch-id` clusters and a deterministic
+/// dry-run deduplication plan for mirrored pull request refs offline.
+#[tauri::command(async)]
+pub async fn cmd_pr_patch_clusters(
+    repo_path: String,
+    remote: Option<String>,
+    base_ref: Option<String>,
+    refresh_index: Option<bool>,
+) -> Result<crate::engine::PrClusterReport, IpcError> {
+    off_thread(move || {
+        crate::engine::pr_patch_index::cluster_mirrored_prs(
+            &repo_path,
+            remote.as_deref(),
+            base_ref.as_deref(),
+            refresh_index.unwrap_or(true),
+        )
+    })
+    .await
+}
