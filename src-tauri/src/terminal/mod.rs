@@ -262,12 +262,56 @@ fn output_payload_names_the_reserved_length() {
     assert_eq!(OUTPUT_CHUNK_BYTES, 65536);
 }
 
-/// Output a live session's view will never see. The process keeps running;
-/// the view says what was lost. Emitted as `terminal-loss`.
+/// `TerminalLossPayload::kind` value signaling that the host is about to replay
+/// a full screen reset (`\x1bc` RIS) into an existing view so the frontend can
+/// clear its screen state while preserving command marks and scroll state.
+pub const SCREEN_RESET_KIND: &str = "screen_reset";
+
+/// Output a live session's view will never see, or a screen-reset marker ahead
+/// of a host-driven replay. The process keeps running; the view says what was
+/// lost. Emitted as `terminal-loss`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalLossPayload {
     pub id: String,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+}
+
+impl TerminalLossPayload {
+    /// An informational loss/redraw notice (`kind: None`).
+    pub fn notice(id: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            message: message.into(),
+            kind: None,
+        }
+    }
+
+    /// Signals a host-driven screen reset (`kind: Some("screen_reset")`)
+    /// emitted strictly before RIS (`\x1bc`) replay bytes.
+    pub fn screen_reset(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            message: String::new(),
+            kind: Some(SCREEN_RESET_KIND.to_owned()),
+        }
+    }
+
+    pub fn is_screen_reset(&self) -> bool {
+        self.kind.as_deref() == Some(SCREEN_RESET_KIND)
+    }
+
+    /// Validates a payload received across the host boundary: only `None` and
+    /// `Some(SCREEN_RESET_KIND)` are accepted.
+    pub fn checked(self) -> Result<Self, String> {
+        match self.kind.as_deref() {
+            None | Some(SCREEN_RESET_KIND) => Ok(self),
+            Some(other) => Err(format!(
+                "the terminal host sent an unknown terminal-loss kind {other:?}"
+            )),
+        }
+    }
 }
 
 /// What a view is told when it fell behind and output was dropped for it.
@@ -4160,6 +4204,22 @@ struct Takeover {
     size_mark: Arc<ring::SizeMark>,
 }
 
+/// Full terminal reset (RIS) prepended to replay bytes during host-driven
+/// reattach so an existing view redraws cleanly without duplicating prior output.
+const VT_RIS: &[u8] = b"\x1bc";
+
+/// How a view is taking over a session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TakeoverMode {
+    /// A brand-new view attaching to a detached session (no prior xterm marks).
+    Fresh,
+    /// A tracked task view taking over even if another view still holds it.
+    Forced,
+    /// An existing view reattaching after a host socket disconnect: emits
+    /// `screen_reset` strictly ahead of RIS (`\x1bc`) + replay bytes.
+    Reattach,
+}
+
 impl Takeover {
     fn of(session: &SessionEntry) -> Self {
         Self {
@@ -4176,16 +4236,16 @@ impl Takeover {
     /// Hands the session to `output` at `rows`×`cols`: the ring's newest bytes
     /// first, on the new view's fresh window, then everything the program
     /// prints from here on, then a resize nudge so a full-screen program also
-    /// redraws itself. `forced` takes it from a view that still holds it.
+    /// redraws itself.
     fn hand_to(
         self,
         output: OutputSink,
         rows: u16,
         cols: u16,
-        forced: bool,
+        mode: TakeoverMode,
         stall: Duration,
     ) -> Result<TerminalSpawned, String> {
-        if forced {
+        if mode == TakeoverMode::Forced {
             take_from(&self.flow, &self.ring);
         } else if !self.flow.is_detached() {
             // Refused before the ring's lock, which a reader waiting on the
@@ -4208,10 +4268,14 @@ impl Takeover {
             self.output.replace(output);
             let replay = ring.attached();
             if replay.lost_while_detached > 0 {
-                self.events.loss(TerminalLossPayload {
-                    id: self.spawned.id.clone(),
-                    message: ring::lost_notice(replay.lost_while_detached),
-                });
+                self.events.loss(TerminalLossPayload::notice(
+                    &self.spawned.id,
+                    ring::lost_notice(replay.lost_while_detached),
+                ));
+            }
+            if mode == TakeoverMode::Reattach {
+                self.events
+                    .loss(TerminalLossPayload::screen_reset(&self.spawned.id));
             }
             let sink = self.output.current();
             replay_is_whole = replay.complete && self.size_mark.all_drawn_at_current_size();
@@ -4220,7 +4284,15 @@ impl Takeover {
             // reader, and a view answering a replayed one would type a second
             // answer at the program (see `cursor_query`).
             let replayed = cursor_query::without_queries(&replay.bytes);
-            for chunk in replayed.chunks(OUTPUT_CHUNK_BYTES) {
+            let stream_bytes: std::borrow::Cow<'_, [u8]> = if mode == TakeoverMode::Reattach {
+                let mut prefixed = Vec::with_capacity(VT_RIS.len() + replayed.len());
+                prefixed.extend_from_slice(VT_RIS);
+                prefixed.extend_from_slice(&replayed);
+                std::borrow::Cow::Owned(prefixed)
+            } else {
+                replayed
+            };
+            for chunk in stream_bytes.chunks(OUTPUT_CHUNK_BYTES) {
                 // The ring is one window, and the window is fresh, so this
                 // never waits; anything but Deliver means the view went away.
                 match self.flow.reserve(chunk.len(), stall) {
@@ -4343,7 +4415,13 @@ pub(in crate::terminal) fn engine_attach_session(
         .filter(|s| !s.dead.load(Ordering::Acquire))
         .map(|s| (Takeover::of(s), s.rows.clone(), s.cols.clone()))
         .ok_or_else(|| format!("Terminal session '{session_id}' has ended"))?;
-    let out = takeover.hand_to(output, rows, cols, false, engine.output_stall());
+    let out = takeover.hand_to(
+        output,
+        rows,
+        cols,
+        TakeoverMode::Fresh,
+        engine.output_stall(),
+    );
     if out.is_ok() {
         let size = bounded_pty_size(rows, cols);
         entry_rows.store(size.rows, Ordering::Release);
@@ -4351,6 +4429,45 @@ pub(in crate::terminal) fn engine_attach_session(
         engine.orchestration.resize(session_id, rows, cols);
     }
     out
+}
+
+/// Atomically reads `session_id`'s current PTY size and reattaches an existing
+/// view in `TakeoverMode::Reattach`, emitting `screen_reset` strictly ahead of
+/// RIS + replay bytes.
+pub(in crate::terminal) fn engine_reattach_session(
+    engine: &Engine,
+    session_id: &str,
+    output: OutputSink,
+) -> Result<(TerminalSpawned, u16, u16), String> {
+    let (takeover, entry_rows, entry_cols) = engine
+        .lock_sessions()
+        .get(session_id)
+        .filter(|s| !s.dead.load(Ordering::Acquire))
+        .map(|s| (Takeover::of(s), s.rows.clone(), s.cols.clone()))
+        .ok_or_else(|| format!("Terminal session '{session_id}' has ended"))?;
+    // Read the PTY's current size before acquiring the ring lock inside
+    // `hand_to` so locks are never nested.
+    let size = {
+        let held = lock_within(&takeover.master, MASTER_LOCK_BUDGET)?;
+        held.as_ref()
+            .ok_or_else(|| MASTER_CLOSED.to_string())?
+            .get_size()
+    }
+    .map_err(|e| format!("Failed to read the terminal size: {e}"))?;
+    let spawned = takeover.hand_to(
+        output,
+        size.rows,
+        size.cols,
+        TakeoverMode::Reattach,
+        engine.output_stall(),
+    )?;
+    let bounded = bounded_pty_size(size.rows, size.cols);
+    entry_rows.store(bounded.rows, Ordering::Release);
+    entry_cols.store(bounded.cols, Ordering::Release);
+    engine
+        .orchestration
+        .resize(session_id, size.rows, size.cols);
+    Ok((spawned, size.rows, size.cols))
 }
 
 /// The live tracked task session of `run_id`, which repairs a lost launch
@@ -4394,7 +4511,7 @@ pub(in crate::terminal) fn engine_attach_tracked_session(
     // never be shown or repaid. A fresh window, the ring and a repaint are what
     // a view that starts here needs.
     takeover
-        .hand_to(output, rows, cols, true, engine.output_stall())
+        .hand_to(output, rows, cols, TakeoverMode::Forced, engine.output_stall())
         .inspect_err(|error| log::warn!(target: "terminal", "a task terminal could not be taken over: {error}"))
         .ok()
 }
@@ -5761,10 +5878,10 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                                     "{program_for_log} terminal: view did not acknowledge output for {}ms; skipping output until it catches up (process left running)",
                                     stall.as_millis()
                                 );
-                                thread_events.loss(TerminalLossPayload {
-                                    id: sid_for_thread.clone(),
-                                    message: SHED_NOTICE.into(),
-                                });
+                                thread_events.loss(TerminalLossPayload::notice(
+                                    &sid_for_thread,
+                                    SHED_NOTICE,
+                                ));
                             }
                             return requests;
                         }
@@ -5799,10 +5916,10 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                                 log::warn!(target: "terminal", "{program_for_log} terminal: failed to send output to its view, skipping output: {error}");
                             }
                             if output_flow.shed(n) {
-                                thread_events.loss(TerminalLossPayload {
-                                    id: sid_for_thread.clone(),
-                                    message: SHED_NOTICE.into(),
-                                });
+                                thread_events.loss(TerminalLossPayload::notice(
+                                    &sid_for_thread,
+                                    SHED_NOTICE,
+                                ));
                             }
                             if to_view {
                                 answer_wait.withdraw(data)
@@ -5817,10 +5934,8 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                 if let Err(error) = delivery {
                     if hidden.load(Ordering::Relaxed) {
                         if output_flow.shed(n) {
-                            thread_events.loss(TerminalLossPayload {
-                                id: sid_for_thread.clone(),
-                                message: SHED_NOTICE.into(),
-                            });
+                            thread_events
+                                .loss(TerminalLossPayload::notice(&sid_for_thread, SHED_NOTICE));
                         }
                     } else if !dead_flag.swap(true, Ordering::SeqCst) {
                         *failure = Some(error);
@@ -7165,7 +7280,8 @@ pub(in crate::terminal) mod engine {
         engine_detach_session as detach_session, engine_hold_master as hold_master,
         engine_kill_session as kill_session, engine_list_sessions as list_sessions,
         engine_pty_size as pty_size, engine_reader_wakeups as reader_wakeups,
-        engine_resize_session as resize_session, engine_session_context as session_context,
+        engine_reattach_session as reattach_session, engine_resize_session as resize_session,
+        engine_session_context as session_context,
         engine_session_listening_ports as session_listening_ports,
         engine_set_background_sessions as set_background_sessions,
         engine_shutdown_sessions as shutdown_sessions, MasterHold,
@@ -8568,6 +8684,8 @@ mod tests {
     mod hidden_stall;
     #[cfg(unix)]
     mod nudge;
+    #[cfg(unix)]
+    mod screen_copy;
     #[cfg(unix)]
     mod wake;
 

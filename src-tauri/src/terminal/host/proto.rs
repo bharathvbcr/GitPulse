@@ -25,7 +25,9 @@ use std::io::{self, Read, Write};
 /// so its sessions cannot say "waiting on you": it is another protocol's host.
 /// 6 added `SpawnRequest.isolation` (`Option<IsolationSpawnSpec>`) for runtime
 /// isolation postures (`Native` / `Contained` / `Container`).
-pub const PROTOCOL: u32 = 6;
+/// 7 added `Request::Reattach` (`ReattachReply`) and `TerminalLossPayload::kind`
+/// (`screen_reset`) for atomic, ordered host-driven reconnects.
+pub const PROTOCOL: u32 = 7;
 
 /// Longest JSON header accepted. A spawn request (argv and environment are
 /// bounded at 128 KiB each by `validate_pty_options`) is the largest a caller
@@ -80,6 +82,11 @@ pub enum Request {
         session: String,
         rows: u16,
         cols: u16,
+    },
+    /// Atomically reads the session's current PTY size on the host, emits
+    /// `screen_reset` ahead of RIS + replay bytes, and returns [`ReattachReply`].
+    Reattach {
+        session: String,
     },
     AttachTracked {
         run_id: String,
@@ -349,6 +356,16 @@ pub struct SpawnReply {
     pub process_error: Option<String>,
 }
 
+/// Answer to [`Request::Reattach`]: the session metadata plus the PTY's
+/// authoritative dimensions read atomically on the host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReattachReply {
+    pub spawned: TerminalSpawned,
+    pub rows: u16,
+    pub cols: u16,
+}
+
 /// A session the host holds, as `list` reports it.
 pub type Listing = TerminalListing;
 /// What `attach` and `spawn` answer.
@@ -520,7 +537,7 @@ mod tests {
     /// named for the protocol.
     #[test]
     fn the_transcript_request_has_a_pinned_shape_and_lives_on_protocol_three() {
-        assert_eq!(PROTOCOL, 6);
+        assert_eq!(PROTOCOL, 7);
         assert_ne!(
             crate::terminal::host::socket_name(PROTOCOL),
             crate::terminal::host::socket_name(3)
@@ -798,5 +815,50 @@ mod tests {
         .unwrap();
         let back_iso: Envelope = serde_json::from_str(&wire_iso).unwrap();
         assert_eq!(back_iso.request, Request::Spawn { request: req_iso });
+    }
+
+    #[test]
+    fn reattach_request_reply_and_screen_reset_loss_round_trip() {
+        let env = Envelope {
+            id: 42,
+            request: Request::Reattach {
+                session: "term-1-a".into(),
+            },
+        };
+        let wire = serde_json::to_value(&env).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({"id": 42, "op": "reattach", "session": "term-1-a"})
+        );
+        let back: Envelope = serde_json::from_value(wire).unwrap();
+        assert_eq!(back, env);
+
+        let reply = ReattachReply {
+            spawned: TerminalSpawned {
+                id: "term-1-a".into(),
+                shell: "/bin/sh".into(),
+                cwd: "/tmp".into(),
+                isolation: None,
+            },
+            rows: 30,
+            cols: 120,
+        };
+        let reply_json = serde_json::to_value(&reply).unwrap();
+        let reply_back: ReattachReply = serde_json::from_value(reply_json).unwrap();
+        assert_eq!(reply_back, reply);
+
+        let reset_frame = HostFrame::Loss {
+            loss: TerminalLossPayload::screen_reset("term-1-a"),
+        };
+        let reset_json = serde_json::to_value(&reset_frame).unwrap();
+        assert_eq!(
+            reset_json,
+            serde_json::json!({
+                "kind": "loss",
+                "loss": { "id": "term-1-a", "message": "", "kind": "screen_reset" }
+            })
+        );
+        let reset_back: HostFrame = serde_json::from_value(reset_json).unwrap();
+        assert_eq!(reset_back, reset_frame);
     }
 }

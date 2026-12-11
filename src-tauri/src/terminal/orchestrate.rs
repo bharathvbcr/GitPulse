@@ -1366,6 +1366,27 @@ impl OrchestrationRegistry {
         }
     }
 
+    /// Resets the headless `vt100` parser at its current recorded size when a
+    /// `screen_reset` marker arrives ahead of reattach replay bytes.
+    pub(crate) fn reset_parser_at_current_size(&self, session_id: &str) {
+        let mut inner = self.lock();
+        if let Some(record) = inner.sessions.get_mut(session_id) {
+            if record.parser.is_some() {
+                record.parser = Some(vt100::Parser::new(
+                    nz_u16(record.rows),
+                    nz_u16(record.cols),
+                    PARSER_SCROLLBACK_ROWS,
+                ));
+                if record.blocks.is_some() {
+                    record.blocks = Some(CommandBlockRecorder::default());
+                }
+                record.observed_bytes = 0;
+                self.feed.reset(session_id);
+                self.changed.notify_all();
+            }
+        }
+    }
+
     /// Restores parent/child lineage, RAM-only caller capability token digests,
     /// and OSC telemetry from `gitpulse-ptyd` across app restarts or socket
     /// reconnects.

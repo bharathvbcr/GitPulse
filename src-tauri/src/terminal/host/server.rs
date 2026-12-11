@@ -483,6 +483,15 @@ impl Host {
                 cols,
                 self.sink(),
             )?),
+            Request::Reattach { session } => {
+                let (spawned, rows, cols) =
+                    engine::reattach_session(&self.engine, &session, self.sink())?;
+                json(proto::ReattachReply {
+                    spawned,
+                    rows,
+                    cols,
+                })
+            }
             Request::AttachTracked { run_id, rows, cols } => json(engine::attach_tracked_session(
                 &self.engine,
                 &run_id,
@@ -690,7 +699,9 @@ fn operation_label(request: &Request) -> &'static str {
         Request::Spawn { .. } => "host_spawn",
         Request::Kill { .. } => "host_kill",
         Request::StopAll => "host_stop_all",
-        Request::Attach { .. } | Request::AttachTracked { .. } => "host_attach",
+        Request::Attach { .. } | Request::Reattach { .. } | Request::AttachTracked { .. } => {
+            "host_attach"
+        }
         Request::Context { .. } => "host_context",
         Request::Foreground { .. } => "host_foreground",
         Request::Transcript { .. } => "host_transcript",
