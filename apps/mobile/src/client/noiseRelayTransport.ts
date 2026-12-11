@@ -68,13 +68,44 @@ export class RelayHttpError extends Error {
   }
 }
 
+export interface RelayMdmPolicy {
+  readonly relay_only_mode?: boolean;
+  readonly allowed_relay_origins?: readonly string[];
+}
+
+let activeRelayMdmPolicy: RelayMdmPolicy | null = null;
+
+export function setActiveRelayMdmPolicy(policy: RelayMdmPolicy | null): void {
+  activeRelayMdmPolicy = policy;
+}
+
+export function getActiveRelayMdmPolicy(): RelayMdmPolicy | null {
+  return activeRelayMdmPolicy;
+}
+
+/**
+ * Normalizes a relay URL (`https://` or `wss://`) into a canonical lowercase origin
+ * (`https://host[:port]`) for MDM `allowed_relay_origins` comparison.
+ */
+export function normalizeRelayOrigin(rawUrl: string): string {
+  const parsed = new URL(rawUrl.trim());
+  const proto = parsed.protocol.toLowerCase();
+  const canonicalProto = proto === "wss:" || proto === "https:" ? "https:" : proto;
+  return `${canonicalProto}//${parsed.host.toLowerCase()}`;
+}
+
 /**
  * Enforces fail-closed relay transport security:
  * - Non-loopback endpoints MUST use `https://` or `wss://`.
  * - Cleartext `http://` / `ws://` is permitted ONLY for strict loopback hosts
- *   (`127.0.0.1`, `localhost`, `[::1]`).
+ *   (`127.0.0.1`, `localhost`, `[::1]`) when NOT in MDM `relay_only_mode`.
+ * - When MDM specifies `allowed_relay_origins`, the relay origin MUST match one
+ *   of the allowlisted corporate relay origins.
  */
-export function assertSecureRelayUrl(rawUrl: string): URL {
+export function assertSecureRelayUrl(
+  rawUrl: string,
+  mdmPolicy: RelayMdmPolicy | null | undefined = activeRelayMdmPolicy,
+): URL {
   const trimmed = rawUrl.trim();
   if (!trimmed) {
     throw new Error("SECURITY VIOLATION: Relay URL must be non-empty.");
@@ -92,11 +123,38 @@ export function assertSecureRelayUrl(rawUrl: string): URL {
   }
 
   const proto = parsed.protocol.toLowerCase();
+  const relayOnlyMode = Boolean(mdmPolicy?.relay_only_mode);
+  const allowedOrigins = (mdmPolicy?.allowed_relay_origins ?? [])
+    .map((o) => o.trim())
+    .filter((o) => o.length > 0);
+
   if (proto === "https:" || proto === "wss:") {
+    if (allowedOrigins.length > 0) {
+      const candidateOrigin = normalizeRelayOrigin(trimmed);
+      const allowedSet = new Set(
+        allowedOrigins.map((origin) => {
+          try {
+            return normalizeRelayOrigin(origin);
+          } catch {
+            return origin.replace(/\/+$/, "").toLowerCase();
+          }
+        }),
+      );
+      if (!allowedSet.has(candidateOrigin)) {
+        throw new Error(
+          `SECURITY VIOLATION (MDM): Relay origin "${candidateOrigin}" is not in MDM allowed_relay_origins.`,
+        );
+      }
+    }
     return parsed;
   }
 
   if (proto === "http:" || proto === "ws:") {
+    if (relayOnlyMode || allowedOrigins.length > 0) {
+      throw new Error(
+        `SECURITY VIOLATION (MDM): Cleartext ${proto} relay URL is forbidden under MDM relay-only policy.`,
+      );
+    }
     const hostname = parsed.hostname.toLowerCase();
     if (LOOPBACK_HOSTS.has(hostname)) {
       return parsed;
