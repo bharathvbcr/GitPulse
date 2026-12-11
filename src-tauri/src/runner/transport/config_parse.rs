@@ -25,18 +25,30 @@ const MAX_TOTAL_BYTES: u64 = 2 * 1024 * 1024;
 /// Maximum total files opened across a config parse (guards glob explosions).
 const MAX_INCLUDE_FILES: usize = 64;
 
+/// Directives parsed for one concrete `Host` alias, used by the runner host
+/// discovery drawer to prefill a new runner (first value wins, as in OpenSSH).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SshHostEntry {
+    pub(crate) alias: String,
+    pub(crate) hostname: Option<String>,
+    pub(crate) user: Option<String>,
+    pub(crate) port: Option<u16>,
+    pub(crate) proxy_jump: Option<String>,
+}
+
 /// Complete result of parsing an SSH config file and its `Include` tree.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-struct ParsedSshConfig {
+pub(crate) struct ParsedSshConfig {
     /// Concrete, validated, deduplicated host aliases in discovery order.
-    hosts: Vec<String>,
+    pub(crate) hosts: Vec<String>,
+    /// Per-host parsed directives, in the same order as `hosts`.
+    pub(crate) entries: Vec<SshHostEntry>,
     /// Number of files successfully opened and parsed.
     files_read: usize,
     /// Cumulative bytes read across all opened files.
     bytes_read: u64,
     /// True if any cap (hosts, depth, file count, or bytes) truncated traversal.
-    #[cfg(test)]
-    truncated: bool,
+    pub(crate) truncated: bool,
     /// Number of `Include` cycles detected and skipped.
     #[cfg(test)]
     skipped_cycles: usize,
@@ -64,7 +76,7 @@ pub(crate) fn list_user_ssh_hosts(home_dir: Option<&Path>) -> Vec<String> {
 
 /// Parses `root_config` and recursively follows OpenSSH `Include` directives
 /// with cycle, depth, file-count, and byte-size caps.
-fn parse_config_file(root_config: &Path, home_dir: Option<&Path>) -> ParsedSshConfig {
+pub(crate) fn parse_config_file(root_config: &Path, home_dir: Option<&Path>) -> ParsedSshConfig {
     let base_ssh_dir = root_config
         .parent()
         .map(Path::to_path_buf)
@@ -96,24 +108,15 @@ struct ParseState {
 impl ParseState {
     fn visit_file(&mut self, path: &Path, depth: usize) {
         if depth > MAX_INCLUDE_DEPTH {
-            #[cfg(test)]
-            {
-                self.result.truncated = true;
-            }
+            self.result.truncated = true;
             return;
         }
         if self.result.files_read >= MAX_INCLUDE_FILES || self.result.hosts.len() >= MAX_HOSTS {
-            #[cfg(test)]
-            {
-                self.result.truncated = true;
-            }
+            self.result.truncated = true;
             return;
         }
         if self.result.bytes_read >= MAX_TOTAL_BYTES {
-            #[cfg(test)]
-            {
-                self.result.truncated = true;
-            }
+            self.result.truncated = true;
             return;
         }
         let Ok(canonical) = std::fs::canonicalize(path) else {
@@ -135,10 +138,7 @@ impl ParseState {
         let remaining_total = MAX_TOTAL_BYTES.saturating_sub(self.result.bytes_read);
         let read_cap = MAX_CONFIG_FILE_BYTES.min(remaining_total);
         if read_cap == 0 {
-            #[cfg(test)]
-            {
-                self.result.truncated = true;
-            }
+            self.result.truncated = true;
             return;
         }
         let mut buf = Vec::new();
@@ -148,10 +148,7 @@ impl ParseState {
         }
         if (buf.len() as u64) > read_cap {
             buf.truncate(read_cap as usize);
-            #[cfg(test)]
-            {
-                self.result.truncated = true;
-            }
+            self.result.truncated = true;
         }
         let text = String::from_utf8_lossy(&buf).into_owned();
         self.result.files_read += 1;
@@ -164,6 +161,10 @@ impl ParseState {
     }
 
     fn parse_text(&mut self, text: &str, depth: usize) {
+        // Entries the directives below a `Host` line apply to; cleared by the
+        // next `Host` or `Match` block.
+        let mut active_entry_indices: Vec<usize> = Vec::new();
+
         for line in text.lines() {
             let Some((key, rest)) = split_directive(line) else {
                 continue;
@@ -177,32 +178,61 @@ impl ParseState {
                             || self.result.files_read >= MAX_INCLUDE_FILES
                             || self.result.bytes_read >= MAX_TOTAL_BYTES
                         {
-                            #[cfg(test)]
-                            {
-                                self.result.truncated = true;
-                            }
+                            self.result.truncated = true;
                             return;
                         }
                     }
                 }
                 continue;
             }
+            if key.eq_ignore_ascii_case("match") {
+                active_entry_indices.clear();
+                continue;
+            }
             if key.eq_ignore_ascii_case("host") {
+                active_entry_indices.clear();
                 for alias in tokenize_values(rest) {
                     if alias.contains(['*', '?', '!']) || !valid_ssh_destination(&alias) {
                         continue;
                     }
-                    if self.result.hosts.iter().any(|h| h == &alias) {
+                    if let Some(pos) = self.result.entries.iter().position(|e| e.alias == alias) {
+                        active_entry_indices.push(pos);
                         continue;
                     }
                     if self.result.hosts.len() >= MAX_HOSTS {
-                        #[cfg(test)]
-                        {
-                            self.result.truncated = true;
-                        }
+                        self.result.truncated = true;
                         return;
                     }
-                    self.result.hosts.push(alias);
+                    self.result.hosts.push(alias.clone());
+                    active_entry_indices.push(self.result.entries.len());
+                    self.result.entries.push(SshHostEntry {
+                        alias,
+                        hostname: None,
+                        user: None,
+                        port: None,
+                        proxy_jump: None,
+                    });
+                }
+                continue;
+            }
+            if active_entry_indices.is_empty() {
+                continue;
+            }
+            let Some(val) = tokenize_values(rest).into_iter().next() else {
+                continue;
+            };
+            for &idx in &active_entry_indices {
+                let entry = &mut self.result.entries[idx];
+                if key.eq_ignore_ascii_case("hostname") && entry.hostname.is_none() {
+                    entry.hostname = Some(val.clone());
+                } else if key.eq_ignore_ascii_case("user") && entry.user.is_none() {
+                    entry.user = Some(val.clone());
+                } else if key.eq_ignore_ascii_case("port") && entry.port.is_none() {
+                    if let Ok(p) = val.parse::<u16>() {
+                        entry.port = Some(p);
+                    }
+                } else if key.eq_ignore_ascii_case("proxyjump") && entry.proxy_jump.is_none() {
+                    entry.proxy_jump = Some(val.clone());
                 }
             }
         }
@@ -378,6 +408,22 @@ mod tests {
         assert_eq!(parsed.files_read, 4);
         assert_eq!(parsed.skipped_cycles, 0);
         assert!(!parsed.truncated);
+
+        let primary = parsed
+            .entries
+            .iter()
+            .find(|e| e.alias == "primary")
+            .unwrap();
+        assert_eq!(primary.hostname.as_deref(), Some("10.0.0.1"));
+        assert_eq!(primary.user.as_deref(), Some("dev"));
+        assert_eq!(primary.port, Some(2222));
+
+        let ts = parsed
+            .entries
+            .iter()
+            .find(|e| e.alias == "ts-mini")
+            .unwrap();
+        assert_eq!(ts.proxy_jump.as_deref(), Some("bastion"));
 
         // `list_user_ssh_hosts` delegates cleanly.
         assert_eq!(list_user_ssh_hosts(Some(home.path())), parsed.hosts);
