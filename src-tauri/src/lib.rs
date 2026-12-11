@@ -376,6 +376,7 @@ pub fn run() {
             // opens the migrated `terminal-sessions.v1.jsonl` rather than
             // caching an empty ledger from before migration.
             app.manage(crate::terminal::TerminalSessions::from_settings());
+            app.manage(commands::PatchSessionStore::default());
             // This launch owns the app now: read how the last one ended, then
             // mark this one as running (cleared by `teardown::run`).
             logging::crash::begin_session();
@@ -746,6 +747,12 @@ pub fn run() {
             cmd_conflict_snapshot,
             cmd_save_conflict,
             cmd_save_export,
+            cmd_export_commit_patch,
+            cmd_export_diff_patch,
+            cmd_pick_patch_file,
+            cmd_check_patch_session,
+            cmd_apply_patch_session,
+            cmd_discard_patch_session,
             cmd_preview_conflict,
             cmd_load_conflict_proposal,
             cmd_build_resolved_proposal_tree,

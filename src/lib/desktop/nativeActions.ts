@@ -91,6 +91,10 @@ export interface NativeMenuHandlers {
   stashPop: () => void;
   rebase: () => void;
   quickCommit: () => void;
+  exportCommitPatch: () => void;
+  exportDiffPatch: () => void;
+  applyPatch: () => void;
+  applyMailbox: () => void;
   palette: () => void;
   focusFilter: () => void;
   openRecent: (path: string) => void;
@@ -136,6 +140,18 @@ export function dispatchNativeMenu(
       return true;
     case "rename-branch":
       handlers.renameBranch();
+      return true;
+    case "export-commit-patch":
+      handlers.exportCommitPatch();
+      return true;
+    case "export-diff-patch":
+      handlers.exportDiffPatch();
+      return true;
+    case "apply-patch":
+      handlers.applyPatch();
+      return true;
+    case "apply-mailbox":
+      handlers.applyMailbox();
       return true;
     case "operation-continue":
       handlers.operationContinue();

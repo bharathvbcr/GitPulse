@@ -21,8 +21,10 @@
     Bug,
     GitBranchPlus,
     RotateCcw,
+    FileDown,
   } from "@lucide/svelte";
   import { createBranchAt, resetKeepTo } from "../branches/commitActions";
+  import { exportCommitPatch, suggestedCommitPatchName } from "../patches/patchActions";
   import { historySelectionLabel, labelFor } from "../views/historyList";
   import {
     suspectsQuery,
@@ -505,6 +507,22 @@
           aria-label="Reset the current branch to this commit"
         >
           <RotateCcw size={13} /> Reset
+        </button>
+        <button
+          type="button"
+          class="flex items-center gap-1 rounded px-1 py-0.5 text-textMuted hover:bg-surfaceHover hover:text-textPrimary"
+          onclick={() => {
+            if (!$currentRepoPath) return;
+            void exportCommitPatch(
+              $currentRepoPath,
+              selectedCommit.id,
+              suggestedCommitPatchName(selectedCommit.id, selectedCommit.summary),
+            );
+          }}
+          title="Export this commit as a git format-patch .patch file"
+          aria-label="Export as patch"
+        >
+          <FileDown size={13} /> Export as patch
         </button>
         <button
           type="button"

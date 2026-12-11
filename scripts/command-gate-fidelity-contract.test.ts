@@ -87,6 +87,7 @@ const DERIVED_ARGV = Object.freeze({
   cmd_move_path: "GitWriter::move_path hands the gate its MovePlan (the git mv argv, or the untracked delete and write) before executing it, so the judged lines are the lines that run",
   cmd_docs_rename: "docs::rename_doc hands the gate the same MovePlan GitWriter::move_path does, through guard_move, plus every path it will rewrite, each judged with guard_file, before it touches the filesystem",
   cmd_delete_path: "GitWriter::delete_path hands the gate every planned git rm / git clean argv before the first runs",
+  cmd_apply_patch_session: "GitWriter::apply_external_patch_argv builds the line the gate judges and apply_external_patch runs; commands/parity_tests.rs asserts judged == spawned",
 });
 
 function production(source: string): string {

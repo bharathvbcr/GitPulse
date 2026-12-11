@@ -70,7 +70,8 @@ pub use git_reader::{
 };
 pub use git_writer::{
     GitWriter, OpRefEntry, OpSnapshotList, OpSnapshotSummary, OpUndoExpectation, OpUndoOutcome,
-    OpUndoPlan, RebaseActionKind, RebaseStep, ResetMode,
+    OpUndoPlan, PatchApplyMode, PatchApplyOutcome, PatchDryRunReport, RebaseActionKind, RebaseStep,
+    ResetMode,
 };
 pub use provenance::{ProvenanceFreshness, SessionEpisodeNote, VerificationNote};
 pub use remotes::{RemoteChange, RemoteInfo, RemoteList};

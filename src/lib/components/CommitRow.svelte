@@ -22,8 +22,10 @@
     Undo2,
     Hash,
     RotateCcw,
+    FileDown,
   } from "@lucide/svelte";
   import { copyText } from "../desktop/clipboard";
+  import { exportCommitPatch, suggestedCommitPatchName } from "../patches/patchActions";
   import { toastStore } from "../stores/toastStore";
   import { reportFailure } from "../stores/mutationOutcome";
   import { repoStore } from "../stores/repoStore";
@@ -463,6 +465,19 @@
     >
       <Copy size={12} class="text-textMuted" />
       <span>Copy message</span>
+    </button>
+    <button
+      role="menuitem"
+      class="gp-menu-item"
+      onclick={() => {
+        closeMenu();
+        const repoPath = $repoStore.currentPath;
+        if (!repoPath) return;
+        void exportCommitPatch(repoPath, row.id, suggestedCommitPatchName(row.id, row.summary));
+      }}
+    >
+      <FileDown size={12} class="text-textMuted" />
+      <span>Export as patch…</span>
     </button>
     <div class="gp-menu-sep" role="separator"></div>
     <button

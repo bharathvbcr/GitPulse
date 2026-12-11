@@ -2204,6 +2204,29 @@ Unset the local override with `git config --local --unset-all user.name` and \
         ]
     }
 
+    /// Git's argv for applying an external `.patch`, `.diff`, or `.mbox` file
+    /// from stdin, shared between the harness command gate (`guard`) and
+    /// [`Self::apply_external_patch`] so the judged line is always the run line.
+    pub fn apply_external_patch_argv(mode: PatchApplyMode, three_way: bool) -> Vec<&'static str> {
+        match mode {
+            PatchApplyMode::WorkingTree => {
+                if three_way {
+                    vec!["git", "apply", "--3way", "-"]
+                } else {
+                    vec!["git", "apply", "-"]
+                }
+            }
+            PatchApplyMode::Index => {
+                if three_way {
+                    vec!["git", "apply", "--cached", "--3way", "-"]
+                } else {
+                    vec!["git", "apply", "--cached", "-"]
+                }
+            }
+            PatchApplyMode::Mailbox => vec!["git", "am", "--3way"],
+        }
+    }
+
     /// Git's argv for creating a tag (annotated when `message` is given),
     /// validated like [`Self::create_branch_argv`].
     pub fn create_tag_argv(
@@ -2707,6 +2730,117 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let argv = Self::apply_patch_to_index_argv();
         git_with_stdin(&repo, &argv[1..], patch_content.as_bytes())?;
         Ok(())
+    }
+
+    /// Non-mutating dry-run check of an external patch or mailbox file.
+    ///
+    /// Runs `git apply --numstat -` to compute bounded file/line counts even
+    /// when a patch would conflict, followed by `git apply --check --stat`
+    /// (with `--cached` for [`PatchApplyMode::Index`]) to detect conflicts or
+    /// format errors before anything mutates the repository.
+    pub fn check_patch(
+        repo_path: &str,
+        patch_bytes: &[u8],
+        mode: PatchApplyMode,
+    ) -> Result<PatchDryRunReport, CommandError> {
+        if patch_bytes.is_empty() {
+            return Err("The selected patch file is empty.".into());
+        }
+        let repo = validate_repo(repo_path)?;
+        let numstat = git_captured_with_stdin(&repo, &["apply", "--numstat", "-"], patch_bytes)?;
+        let (files_changed, additions, deletions) = if numstat.success {
+            parse_patch_numstat(&numstat.stdout)
+        } else {
+            (0, 0, 0)
+        };
+        let check_args: &[&str] = match mode {
+            PatchApplyMode::Index => &["apply", "--check", "--cached", "--stat", "-"],
+            PatchApplyMode::WorkingTree | PatchApplyMode::Mailbox => {
+                &["apply", "--check", "--stat", "-"]
+            }
+        };
+        let check = git_captured_with_stdin(&repo, check_args, patch_bytes)?;
+        let mut warnings = if check.success {
+            Vec::new()
+        } else {
+            bounded_patch_warnings(&check.stderr)
+        };
+        if !numstat.success && warnings.is_empty() {
+            warnings = bounded_patch_warnings(&numstat.stderr);
+        }
+        if check.success && files_changed == 0 {
+            warnings.push("No file changes were detected in this patch.".to_string());
+        }
+        Ok(PatchDryRunReport {
+            files_changed,
+            additions,
+            deletions,
+            clean: check.success && files_changed > 0,
+            warnings,
+        })
+    }
+
+    /// Applies an external `.patch`, `.diff`, or `.mbox` payload under the
+    /// repository mutation lock using the exact argv from
+    /// [`Self::apply_external_patch_argv`].
+    ///
+    /// For [`PatchApplyMode::Mailbox`] (`git am --3way`), a conflict that
+    /// leaves the repository in [`crate::engine::OperationKind::ApplyMailbox`]
+    /// returns `Ok(PatchApplyOutcome { applied: false, conflicted: true, .. })`
+    /// so the frontend refreshes operation state and opens the recovery banner.
+    pub fn apply_external_patch(
+        repo_path: &str,
+        patch_bytes: &[u8],
+        mode: PatchApplyMode,
+        three_way: bool,
+    ) -> Result<PatchApplyOutcome, CommandError> {
+        if patch_bytes.is_empty() {
+            return Err("The selected patch file is empty.".into());
+        }
+        let repo = validate_repo(repo_path)?;
+        let _repo_lock = repo_mutation_lock(&repo);
+        let _guard = _repo_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let argv = Self::apply_external_patch_argv(mode, three_way);
+        let run = git_captured_with_stdin(&repo, &argv[1..], patch_bytes)?;
+        if run.success {
+            let stdout = String::from_utf8_lossy(&run.stdout).trim().to_string();
+            let summary = if !stdout.is_empty() {
+                stdout.lines().take(3).collect::<Vec<_>>().join(" · ")
+            } else {
+                match mode {
+                    PatchApplyMode::WorkingTree => "Applied patch to the working tree.".into(),
+                    PatchApplyMode::Index => "Applied patch to the index.".into(),
+                    PatchApplyMode::Mailbox => "Applied mailbox series as commits.".into(),
+                }
+            };
+            return Ok(PatchApplyOutcome {
+                applied: true,
+                conflicted: false,
+                summary,
+            });
+        }
+        if mode == PatchApplyMode::Mailbox
+            && matches!(
+                crate::engine::repo_op::detect_kind(&repo),
+                Ok(Some(crate::engine::OperationKind::ApplyMailbox))
+            )
+        {
+            return Ok(PatchApplyOutcome {
+                applied: false,
+                conflicted: true,
+                summary:
+                    "Patch application paused with conflicts. Resolve, skip, or abort from the recovery banner."
+                        .into(),
+            });
+        }
+        let detail = bounded_patch_warnings(&run.stderr).join(" ");
+        if detail.is_empty() {
+            Err("Patch could not be applied.".into())
+        } else {
+            Err(detail.into())
+        }
     }
 
     pub fn execute_rebase_sequence(
@@ -13179,3 +13313,85 @@ mod commit_graph_write_tests;
 #[cfg(test)]
 #[path = "git_writer_commit_graph_adv_tests.rs"]
 mod commit_graph_adv_tests;
+
+#[cfg(test)]
+#[path = "git_writer_patch_tests.rs"]
+mod patch_tests;
+
+/// Where an external patch or mailbox file should be applied.
+///
+/// Mirrored by `PatchApplyMode` in `src/lib/patches/patchActions.ts`
+/// (pinned by `scripts/enum-variant-contract.test.ts`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PatchApplyMode {
+    WorkingTree,
+    Index,
+    Mailbox,
+}
+
+/// Bounded summary produced by [`GitWriter::check_patch`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatchDryRunReport {
+    pub files_changed: usize,
+    pub additions: usize,
+    pub deletions: usize,
+    pub clean: bool,
+    pub warnings: Vec<String>,
+}
+
+/// Result of [`GitWriter::apply_external_patch`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatchApplyOutcome {
+    pub applied: bool,
+    pub conflicted: bool,
+    pub summary: String,
+}
+
+fn parse_patch_numstat(stdout: &[u8]) -> (usize, usize, usize) {
+    let text = String::from_utf8_lossy(stdout);
+    let mut files = 0usize;
+    let mut additions = 0usize;
+    let mut deletions = 0usize;
+    for line in text.lines() {
+        let mut parts = line.splitn(3, '\t');
+        let Some(add_raw) = parts.next() else {
+            continue;
+        };
+        let Some(del_raw) = parts.next() else {
+            continue;
+        };
+        let Some(path) = parts.next() else {
+            continue;
+        };
+        if path.is_empty() {
+            continue;
+        }
+        files += 1;
+        if let Ok(n) = add_raw.trim().parse::<usize>() {
+            additions = additions.saturating_add(n);
+        }
+        if let Ok(n) = del_raw.trim().parse::<usize>() {
+            deletions = deletions.saturating_add(n);
+        }
+    }
+    (files, additions, deletions)
+}
+
+fn bounded_patch_warnings(stderr: &[u8]) -> Vec<String> {
+    const MAX_WARNING_LINES: usize = 8;
+    const MAX_WARNING_CHARS: usize = 220;
+    let text = String::from_utf8_lossy(stderr);
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .take(MAX_WARNING_LINES)
+        .map(|line| {
+            let mut clipped: String = line.chars().take(MAX_WARNING_CHARS).collect();
+            if line.chars().count() > MAX_WARNING_CHARS {
+                clipped.push('…');
+            }
+            clipped
+        })
+        .collect()
+}

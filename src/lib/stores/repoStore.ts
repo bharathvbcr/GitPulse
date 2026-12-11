@@ -1235,6 +1235,24 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       runMutating(`operation-${action}`, action, (path) =>
         invokeFn("cmd_repo_operation_action", { repoPath: path, action }),
       ),
+    applyPatchSession: async (
+      sessionToken: string,
+      mode: "working_tree" | "index" | "mailbox",
+      threeWay: boolean,
+      target?: MutationTarget | null,
+    ) =>
+      runMutating<{ applied: boolean; conflicted: boolean; summary: string }>(
+        mode === "mailbox" ? "apply-mailbox" : "apply-patch",
+        mode,
+        (path) =>
+          invokeFn("cmd_apply_patch_session", {
+            repoPath: path,
+            sessionToken,
+            mode,
+            threeWay,
+          }),
+        { target },
+      ),
     rebaseInteractive: (ontoCommit: string, steps: RebaseStep[]) =>
       runMutating("rebase", ontoCommit, (path) =>
         invokeFn("cmd_rebase_interactive", { repoPath: path, ontoCommit, steps }),

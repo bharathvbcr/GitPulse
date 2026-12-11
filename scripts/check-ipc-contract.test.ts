@@ -414,8 +414,11 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // cmd_workspace_import_preview. 416 + 49 = 465.
     // 473 with the crash dialog's eight commands: pending, resolve, preflight,
     // post, comment, bundle, and the two safe-mode ones.
+    // 479 with the six direct patch export/apply commands: cmd_export_commit_patch,
+    // cmd_export_diff_patch, cmd_pick_patch_file, cmd_check_patch_session,
+    // cmd_apply_patch_session, and cmd_discard_patch_session.
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(473);
+    expect(found.size).toBe(479);
     for (const isoCmd of [
       "cmd_isolation_probe_backends",
       "cmd_isolation_audit_devcontainer",

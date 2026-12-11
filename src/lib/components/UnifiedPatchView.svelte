@@ -1,7 +1,8 @@
 <script lang="ts">
-  import { ChevronDown, ChevronRight, FileDiff, Filter, MessageSquarePlus, Trash2 } from "@lucide/svelte";
+  import { ChevronDown, ChevronRight, FileDiff, FileDown, Filter, MessageSquarePlus, Trash2 } from "@lucide/svelte";
   import { splitUnifiedPatch, type UnifiedFileStatus } from "../diff/unifiedPatch";
   import type { AddReviewCommentInput, ReviewComment, ReviewCommentSide } from "../diff/reviewComments";
+  import { exportUnifiedPatchText } from "../patches/patchActions";
 
   interface Props {
     patch: string;
@@ -10,6 +11,8 @@
     totalBytes?: number;
     emptyMessage?: string;
     defaultExpandLimit?: number;
+    exportFileName?: string;
+    onExportPatch?: () => void | Promise<void>;
     comments?: readonly ReviewComment[];
     onAddComment?: (input: Omit<AddReviewCommentInput, "scopeKey">) => void;
     onRemoveComment?: (id: string) => void;
@@ -22,6 +25,8 @@
     totalBytes,
     emptyMessage = "No textual changes in this diff.",
     defaultExpandLimit = 6,
+    exportFileName = "changes.patch",
+    onExportPatch,
     comments = [],
     onAddComment,
     onRemoveComment,
@@ -173,16 +178,31 @@
         <span class="mx-0.5">/</span>
         <span class="text-danger">−{totals.deletions}</span>
       </span>
-      {#if files.length > 1}
-        <span class="flex items-center gap-1">
+      <span class="flex items-center gap-1">
+        <button
+          type="button"
+          class="gp-btn inline-flex items-center gap-1"
+          data-size="sm"
+          onclick={() => {
+            if (onExportPatch) {
+              void onExportPatch();
+            } else {
+              void exportUnifiedPatchText(patch, exportFileName);
+            }
+          }}
+        >
+          <FileDown size={11} />
+          Export as patch
+        </button>
+        {#if files.length > 1}
           <button type="button" class="gp-btn" data-size="sm" onclick={() => setAllExpanded(true)}>
             Expand all
           </button>
           <button type="button" class="gp-btn" data-size="sm" onclick={() => setAllExpanded(false)}>
             Collapse all
           </button>
-        </span>
-      {/if}
+        {/if}
+      </span>
     </div>
 
     {#if files.length > 4}
