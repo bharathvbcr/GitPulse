@@ -77,8 +77,9 @@ pub async fn cmd_add_worktree(
 }
 
 /// The DevMap state a new worktree is asked for. The zero-copy pointer, when
-/// asked for, wins; otherwise `seed_devmap` asks for a CoW-cloned store; a
-/// caller that names neither gets none, as before either field existed.
+/// asked for, wins; otherwise `seed_devmap` asks for a stacked store (with
+/// automatic CoW-copy fallback); a caller that names neither gets none, as
+/// before either field existed.
 fn devmap_mode(
     zero_copy_devmap: Option<bool>,
     seed_devmap: Option<bool>,
@@ -87,7 +88,7 @@ fn devmap_mode(
     if zero_copy_devmap.unwrap_or(false) {
         DevmapMode::ZeroCopy
     } else if seed_devmap.unwrap_or(false) {
-        DevmapMode::Copy
+        DevmapMode::Stacked
     } else {
         DevmapMode::None
     }
@@ -938,7 +939,7 @@ pub async fn cmd_worktree_cow_sync(
         crate::engine::cow_clone::reflink_ignored_caches(
             &repo,
             &family.worktree,
-            &crate::engine::cow_clone::CacheSelection::default(),
+            &crate::engine::cow_clone::CacheSelection::for_new_worktree(),
         )
     })
     .await
@@ -1779,10 +1780,14 @@ mod tests {
 
         assert_eq!(
             devmap_mode(None, Some(true)),
-            crate::engine::worktree::DevmapMode::Copy
+            crate::engine::worktree::DevmapMode::Stacked
         );
         assert_eq!(
             devmap_mode(Some(true), Some(true)),
+            crate::engine::worktree::DevmapMode::ZeroCopy
+        );
+        assert_eq!(
+            devmap_mode(Some(true), None),
             crate::engine::worktree::DevmapMode::ZeroCopy
         );
         assert_eq!(
@@ -1790,6 +1795,8 @@ mod tests {
             crate::engine::worktree::DevmapMode::None
         );
 
+        // `repo_with_one_generation` has a synthetic generation id so `DevmapMode::Stacked`
+        // automatically falls back to `Copy`, clones `devmap.sqlite`, and refreshes in background.
         let target = sandbox.path().join("wt-seeded");
         let created = add_worktree_guarded(
             repo_dir.to_str().expect("repo"),

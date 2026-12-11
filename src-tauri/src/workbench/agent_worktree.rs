@@ -174,7 +174,7 @@ pub(super) fn provision(
         run_id,
         title,
         accepted,
-        &crate::engine::cow_clone::CacheSelection::default(),
+        &crate::engine::cow_clone::CacheSelection::for_new_worktree(),
     )
 }
 

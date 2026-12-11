@@ -8,10 +8,12 @@
 //! every losing candidate worktree and branch.
 
 use crate::ci_local::{run_ci_local_for, CiLocalReport};
+use crate::engine::cow_clone::CacheSelection;
 use crate::engine::git_cli::{git_captured, git_text, validate_repo};
 use crate::engine::git_writer::validate_ref_name;
 use crate::engine::worktree::{
-    add_worktree_extended, merge_and_teardown_worktree, remove_worktree, MergeTeardownResult,
+    add_worktree_with_devmap, ensure_gitpulse_lane_excluded, merge_and_teardown_worktree,
+    remove_worktree, DevmapMode, MergeTeardownResult,
 };
 use crate::ipc_error::{CommandError, IpcError};
 use serde::{Deserialize, Serialize};
@@ -464,7 +466,9 @@ impl BestOfNCoordinator {
                 race_dir.display()
             ))
         })?;
+        ensure_gitpulse_lane_excluded(&repo)?;
 
+        let selection = CacheSelection::for_new_worktree();
         let mut candidates = Vec::with_capacity(specs.len());
         for (idx, spec) in specs.iter().enumerate() {
             let cand_id = format!("cand-{}", idx + 1);
@@ -474,14 +478,15 @@ impl BestOfNCoordinator {
             let wt_path = race_dir.join(format!("{cand_id}-{slug}"));
             let wt_str = wt_path.to_string_lossy().into_owned();
 
-            match add_worktree_extended(
+            match add_worktree_with_devmap(
                 &repo_canon,
                 &wt_str,
                 Some(&branch),
                 Some(&base_oid),
                 false,
+                Some(&selection),
                 false,
-                false,
+                DevmapMode::Stacked,
             ) {
                 Ok(created) => {
                     let initial_metrics = CandidateMetrics::default();
@@ -1311,5 +1316,59 @@ mod tests {
         assert!(coordinator
             .create_race(&root.to_string_lossy(), "Title", "Prompt", &dup, None)
             .is_err());
+    }
+
+    #[test]
+    fn create_race_clones_ignored_caches_and_excludes_gitpulse_lanes() {
+        let (_dir, root) = init_repo();
+        std::fs::write(root.join(".gitignore"), "node_modules/\n").unwrap();
+        git(&root, &["add", ".gitignore"]);
+        git(&root, &["commit", "-m", "ignore node_modules"]);
+        std::fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+        std::fs::write(
+            root.join("node_modules/pkg/index.js"),
+            "module.exports = 42;\n",
+        )
+        .unwrap();
+
+        let coordinator = BestOfNCoordinator::new();
+        let specs = [
+            BestOfNCandidateSpec {
+                label: "Alpha".into(),
+                provider: "claude".into(),
+                model: None,
+            },
+            BestOfNCandidateSpec {
+                label: "Beta".into(),
+                provider: "codex".into(),
+                model: None,
+            },
+        ];
+        let race = coordinator
+            .create_race(
+                &root.to_string_lossy(),
+                "Cache race",
+                "Check CoW caches",
+                &specs,
+                None,
+            )
+            .expect("create_race");
+
+        // `.gitpulse/worktrees/` is excluded in `$GIT_COMMON_DIR/info/exclude`.
+        let exclude = std::fs::read_to_string(root.join(".git/info/exclude")).unwrap_or_default();
+        assert!(
+            exclude.contains(".gitpulse/worktrees/"),
+            "expected gitpulse lane exclude, got:\n{exclude}"
+        );
+
+        // Each candidate worktree received the ignored `node_modules` cache.
+        for cand in &race.candidates {
+            let copied = Path::new(&cand.worktree_path).join("node_modules/pkg/index.js");
+            assert!(
+                copied.is_file(),
+                "expected CoW-cloned cache at {}",
+                copied.display()
+            );
+        }
     }
 }

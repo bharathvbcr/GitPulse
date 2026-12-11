@@ -4931,7 +4931,7 @@ pub fn add_worktree_with_devmap(
         let report = crate::engine::cow_clone::copy_worktree_include(
             &repo,
             target,
-            &crate::engine::cow_clone::CacheSelection::default(),
+            &crate::engine::cow_clone::CacheSelection::for_new_worktree(),
         );
         created.cache_error = report.error();
         created.low_disk = report.low_disk;
