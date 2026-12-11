@@ -261,18 +261,15 @@ pub(crate) type BatchUpdateGate =
 
 pub(crate) type ScratchVerifier = Arc<dyn Fn(&Path, &str) -> Result<(), String> + Send + Sync>;
 
-/// Default production scratch verifier backed by `ci_local::run_ci_local`.
-/// Fails closed if `ci_local` returns an error (including missing CI manifests),
-/// executes zero steps, or reports any failed step.
-pub(crate) fn run_ci_local_verifier(scratch: &Path, candidate: &str) -> Result<(), String> {
-    let scratch_str = scratch
-        .to_str()
-        .ok_or_else(|| "scratch checkout path is not valid UTF-8".to_string())?;
-    let report = crate::ci_local::run_ci_local(scratch_str).map_err(|e| e.into_message())?;
-    if report.steps.is_empty()
-        || report.failed > 0
-        || crate::ci_local::run_verdict(&report) == "failed"
-    {
+/// Evaluates a `CiLocalReport` against the merge gate policy, explicitly
+/// checking both verdict and test scope so a narrowed pass is only accepted
+/// when its scope metadata is valid and non-empty.
+pub(crate) fn evaluate_ci_local_report(
+    candidate: &str,
+    report: &crate::ci_local::CiLocalReport,
+) -> Result<(), String> {
+    let verdict = crate::ci_local::run_verdict(report);
+    if report.steps.is_empty() || report.failed > 0 || verdict == "failed" {
         let detail = report
             .steps
             .iter()
@@ -289,7 +286,57 @@ pub(crate) fn run_ci_local_verifier(scratch: &Path, candidate: &str) -> Result<(
             "CI:local verification failed for candidate {candidate}: {detail}"
         ));
     }
-    Ok(())
+
+    match verdict {
+        "passed" => {
+            if report.test_scope.is_narrowed() {
+                return Err(format!(
+                    "CI:local verification failed for candidate {candidate}: \
+                     inconsistent full-pass verdict with narrowed test scope"
+                ));
+            }
+            Ok(())
+        }
+        "passed-affected" => {
+            if !report.test_scope.is_narrowed()
+                || report.test_scope.fail_closed
+                || report.test_scope.test_files.is_empty()
+                || report.test_scope.seeds.is_empty()
+            {
+                return Err(format!(
+                    "CI:local verification failed for candidate {candidate}: \
+                     narrowed verdict lacks a valid affected-test scope"
+                ));
+            }
+            Ok(())
+        }
+        other => Err(format!(
+            "CI:local verification failed for candidate {candidate}: \
+             unrecognised verdict {other:?}"
+        )),
+    }
+}
+
+/// Default production scratch verifier backed by `ci_local::run_ci_local_for`.
+/// Seeds affected tests from `base_rev..candidate` when `base_rev` is provided
+/// and fails closed if `ci_local` returns an error (including missing CI
+/// manifests), executes zero steps, reports any failed step, or returns an
+/// inconsistent narrowed scope.
+pub(crate) fn run_ci_local_verifier(
+    scratch: &Path,
+    candidate: &str,
+    base_rev: Option<&str>,
+) -> Result<(), String> {
+    let scratch_str = scratch
+        .to_str()
+        .ok_or_else(|| "scratch checkout path is not valid UTF-8".to_string())?;
+    let range = base_rev
+        .map(str::trim)
+        .filter(|base| !base.is_empty())
+        .map(|base| format!("{base}..{candidate}"));
+    let report = crate::ci_local::run_ci_local_for(scratch_str, None, range.as_deref())
+        .map_err(|e| e.into_message())?;
+    evaluate_ci_local_report(candidate, &report)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -465,11 +512,16 @@ impl LandQueueRegistry {
         }
     }
 
-    fn verify_candidate(&self, scratch: &Path, candidate: &str) -> Result<(), String> {
+    fn verify_candidate(
+        &self,
+        scratch: &Path,
+        candidate: &str,
+        base_rev: Option<&str>,
+    ) -> Result<(), String> {
         if let Some(ref verifier) = self.scratch_verifier {
             verifier(scratch, candidate)
         } else {
-            run_ci_local_verifier(scratch, candidate)
+            run_ci_local_verifier(scratch, candidate, base_rev)
         }
     }
 
@@ -779,8 +831,9 @@ impl LandQueueRegistry {
                 .any(|&idx| batch[idx].req.verify_in_scratch);
             if any_verify {
                 let mut gate = |args: &[&str]| harness_policy_gate(&repo, args);
-                let mut verifier =
-                    |scratch: &Path, candidate: &str| self.verify_candidate(scratch, candidate);
+                let mut verifier = |scratch: &Path, candidate: &str| {
+                    self.verify_candidate(scratch, candidate, Some(&tip))
+                };
                 match verify_candidate_in_scratch(&repo, &attempt.cur_tip, &mut verifier, &mut gate)
                 {
                     Ok(report) => {
@@ -1040,8 +1093,9 @@ impl LandQueueRegistry {
             let mut scratch_note = None;
             if req.verify_in_scratch {
                 let mut gate = |args: &[&str]| harness_policy_gate(&req.repo, args);
-                let mut verifier =
-                    |scratch: &Path, candidate: &str| self.verify_candidate(scratch, candidate);
+                let mut verifier = |scratch: &Path, candidate: &str| {
+                    self.verify_candidate(scratch, candidate, Some(&tip))
+                };
                 let report = verify_candidate_in_scratch(
                     &req.repo,
                     &attempt.cur_tip,
@@ -4517,5 +4571,83 @@ mod tests {
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let err = open_tickets_db(&link).expect_err("symlinked db must be refused");
         assert!(err.to_string().contains("symlink"), "{err:?}");
+    }
+
+    #[test]
+    fn evaluate_ci_local_report_checks_test_scope_explicitly() {
+        use crate::ci_local::{CiLocalReport, CiStepResult, CiTestScope};
+
+        let passing_step = CiStepResult {
+            name: "Frontend unit tests (1 affected)".into(),
+            command: "npm test -- src/a.test.ts".into(),
+            status: "passed".into(),
+            detail: String::new(),
+            duration_ms: 120,
+        };
+
+        // 1. Full-suite pass is accepted.
+        let full = CiLocalReport {
+            steps: vec![passing_step.clone()],
+            passed: 1,
+            failed: 0,
+            skipped: 0,
+            total_duration_ms: 120,
+            recorded_commit: "a".repeat(40),
+            not_recorded_reason: String::new(),
+            signal_error: String::new(),
+            test_scope: CiTestScope::default(),
+        };
+        assert!(evaluate_ci_local_report("cand-1", &full).is_ok());
+
+        // 2. Valid narrowed pass with non-empty seeds and test_files is accepted.
+        let narrowed = CiLocalReport {
+            test_scope: CiTestScope {
+                mode: "affected".into(),
+                reason: "running 1 test file(s)".into(),
+                seeds: vec!["src/a.ts".into()],
+                test_files: vec!["src/a.test.ts".into()],
+                fail_closed: false,
+            },
+            ..full.clone()
+        };
+        assert!(evaluate_ci_local_report("cand-2", &narrowed).is_ok());
+
+        // 3. Malformed narrowed pass (empty test_files or empty seeds) is rejected.
+        let empty_tests = CiLocalReport {
+            test_scope: CiTestScope {
+                mode: "affected".into(),
+                reason: "bad".into(),
+                seeds: vec!["src/a.ts".into()],
+                test_files: Vec::new(),
+                fail_closed: false,
+            },
+            ..full.clone()
+        };
+        assert!(evaluate_ci_local_report("cand-3", &empty_tests).is_err());
+
+        let empty_seeds = CiLocalReport {
+            test_scope: CiTestScope {
+                mode: "affected".into(),
+                reason: "bad".into(),
+                seeds: Vec::new(),
+                test_files: vec!["src/a.test.ts".into()],
+                fail_closed: false,
+            },
+            ..full.clone()
+        };
+        assert!(evaluate_ci_local_report("cand-4", &empty_seeds).is_err());
+
+        // 4. Failed step is rejected.
+        let failed = CiLocalReport {
+            steps: vec![CiStepResult {
+                status: "failed".into(),
+                detail: "boom".into(),
+                ..passing_step
+            }],
+            passed: 0,
+            failed: 1,
+            ..full
+        };
+        assert!(evaluate_ci_local_report("cand-5", &failed).is_err());
     }
 }

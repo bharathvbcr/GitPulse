@@ -8889,8 +8889,18 @@ pub(crate) fn merge_worktree_pipeline_verified(
             .filter(|e| lane_identity(Path::new(&e.path)) != anchor_id)
             .map(|e| e.path.clone());
 
-        let mut policy_verifier = |scratch: &Path, candidate: &str| {
-            crate::engine::land_queue::run_ci_local_verifier(scratch, candidate)
+        let target_ref_for_verify = format!("refs/heads/{target}");
+        let target_tip_for_verify =
+            git_text(&anchor, &["rev-parse", "--verify", &target_ref_for_verify])
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+        let mut policy_verifier = move |scratch: &Path, candidate: &str| {
+            crate::engine::land_queue::run_ci_local_verifier(
+                scratch,
+                candidate,
+                target_tip_for_verify.as_deref(),
+            )
         };
         let effective_verify = match verify {
             Some(v) => Some(v),

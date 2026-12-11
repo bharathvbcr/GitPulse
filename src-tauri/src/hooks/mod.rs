@@ -16706,6 +16706,9 @@ done
                 task_id: None,
                 details: Some("cargo_test=passed".into()),
                 tree_oid: None,
+                scope_mode: None,
+                affected_tests: None,
+                seed_count: None,
             },
         )
         .unwrap();

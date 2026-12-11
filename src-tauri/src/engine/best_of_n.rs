@@ -121,16 +121,27 @@ pub struct CiVerdictSummary {
     pub passed: usize,
     pub failed: usize,
     pub skipped: usize,
+    /// True only for a full-suite pass (`verdict == "passed"`).
     pub all_passed: bool,
+    /// True when the run passed only affected tests (`verdict == "passed-affected"`).
+    #[serde(default)]
+    pub narrowed: bool,
+    /// Explicit verdict string (`"passed"`, `"passed-affected"`, or `"failed"`).
+    #[serde(default)]
+    pub verdict: String,
     pub duration_ms: u64,
     pub summary: String,
 }
 
 impl CiVerdictSummary {
     pub fn from_report(report: &CiLocalReport) -> Self {
-        let all_passed = report.failed == 0 && report.passed > 0;
+        let verdict = crate::ci_local::run_verdict(report);
+        let all_passed = verdict == "passed";
+        let narrowed = verdict == "passed-affected";
         let summary = if all_passed {
-            format!("{} passed (0 failed)", report.passed)
+            format!("{} passed (0 failed, full suite)", report.passed)
+        } else if narrowed {
+            format!("{} passed (affected tests only, 0 failed)", report.passed)
         } else if report.failed > 0 {
             format!("{} failed, {} passed", report.failed, report.passed)
         } else {
@@ -141,9 +152,17 @@ impl CiVerdictSummary {
             failed: report.failed,
             skipped: report.skipped,
             all_passed,
+            narrowed,
+            verdict: verdict.to_string(),
             duration_ms: report.total_duration_ms,
             summary,
         }
+    }
+
+    /// True when the candidate passed either the full suite or a valid narrowed
+    /// affected-test run with zero failures.
+    pub fn passed_any_scope(&self) -> bool {
+        self.all_passed || (self.narrowed && self.failed == 0 && self.passed > 0)
     }
 }
 
@@ -182,16 +201,20 @@ pub struct CandidateScore {
 /// duration, and USD cost.
 ///
 /// Tiering:
-/// - `ci.all_passed == true`: base +1000.0 (always outranks failed/unverified)
+/// - `ci.all_passed == true` (full suite): base +1000.0 (outranks narrowed/unverified/failed)
+/// - `ci.narrowed == true && ci.failed == 0 && ci.passed > 0` (affected tests only): base +800.0
 /// - `ci == None` (unverified): base +200.0
-/// - `ci.all_passed == false`: base +0.0 minus 100.0 per failed step
+/// - failed: base +0.0 minus 100.0 per failed step
 /// - Tie-breakers (bounded penalties so they never overturn CI status):
 ///   - diff churn penalty: `min(diff.total_churn() as f64 * 0.05, 100.0)`
 ///   - cost penalty: `min(cost_usd * 20.0, 50.0)`
 ///   - duration penalty: `min((duration_ms as f64 / 60_000.0) * 2.0, 25.0)`
 pub fn score_candidate(metrics: &CandidateMetrics) -> CandidateScore {
     let (base, ci_passed, verdict_label) = match &metrics.ci {
-        Some(ci) if ci.all_passed => (1000.0, Some(true), "ci_passed"),
+        Some(ci) if ci.all_passed && !ci.narrowed => (1000.0, Some(true), "ci_passed"),
+        Some(ci) if ci.narrowed && ci.failed == 0 && ci.passed > 0 => {
+            (800.0, Some(true), "ci_passed_affected")
+        }
         Some(ci) => (-(ci.failed as f64 * 100.0), Some(false), "ci_failed"),
         None => (200.0, None, "ci_pending"),
     };
@@ -660,7 +683,8 @@ impl BestOfNCoordinator {
             (cand.worktree_path.clone(), prompt, cand.base_oid.clone())
         };
 
-        let report = run_ci_local_for(&wt_path, Some(&prompt))?;
+        let base_rev = (!base_oid.trim().is_empty()).then_some(base_oid.as_str());
+        let report = run_ci_local_for(&wt_path, Some(&prompt), base_rev)?;
         let diff =
             compute_worktree_diff_metrics(Path::new(&wt_path), &base_oid).unwrap_or_default();
         self.record_candidate_verification(race_id, candidate_id, &report, Some(diff))
@@ -696,7 +720,7 @@ impl BestOfNCoordinator {
         if cand.metrics.duration_ms == 0 {
             cand.metrics.duration_ms = report.total_duration_ms;
         }
-        cand.status = if ci.all_passed {
+        cand.status = if ci.passed_any_scope() {
             CandidateStatus::Completed
         } else {
             CandidateStatus::Failed
@@ -1311,5 +1335,69 @@ mod tests {
         assert!(coordinator
             .create_race(&root.to_string_lossy(), "Title", "Prompt", &dup, None)
             .is_err());
+    }
+
+    #[test]
+    fn narrowed_ci_verdict_is_distinguished_from_full_suite_pass_in_summary_and_scoring() {
+        let full_report = ci_report(4, 0, 5_000);
+        let mut narrowed_report = ci_report(2, 0, 2_000);
+        narrowed_report.test_scope = CiTestScope {
+            mode: "affected".into(),
+            reason: "running 2 test file(s)".into(),
+            seeds: vec!["src/lib.rs".into()],
+            test_files: vec!["src/lib_test.rs".into(), "src/other_test.rs".into()],
+            fail_closed: false,
+        };
+
+        let full_summary = CiVerdictSummary::from_report(&full_report);
+        assert!(full_summary.all_passed);
+        assert!(!full_summary.narrowed);
+        assert_eq!(full_summary.verdict, "passed");
+        assert!(full_summary.summary.contains("full suite"));
+
+        let narrowed_summary = CiVerdictSummary::from_report(&narrowed_report);
+        assert!(!narrowed_summary.all_passed);
+        assert!(narrowed_summary.narrowed);
+        assert!(narrowed_summary.passed_any_scope());
+        assert_eq!(narrowed_summary.verdict, "passed-affected");
+        assert!(narrowed_summary.summary.contains("affected tests only"));
+
+        let full_score = score_candidate(&CandidateMetrics {
+            ci: Some(full_summary),
+            diff: DiffMetrics {
+                files_changed: 10,
+                insertions: 500,
+                deletions: 500,
+            },
+            duration_ms: 600_000,
+            cost_usd: 5.0,
+        });
+        let narrowed_score = score_candidate(&CandidateMetrics {
+            ci: Some(narrowed_summary),
+            diff: DiffMetrics {
+                files_changed: 1,
+                insertions: 1,
+                deletions: 0,
+            },
+            duration_ms: 1_000,
+            cost_usd: 0.01,
+        });
+        let unverified_score = score_candidate(&CandidateMetrics {
+            ci: None,
+            diff: DiffMetrics::default(),
+            duration_ms: 0,
+            cost_usd: 0.0,
+        });
+        let failed_score = score_candidate(&CandidateMetrics {
+            ci: Some(CiVerdictSummary::from_report(&ci_report(1, 1, 1_000))),
+            diff: DiffMetrics::default(),
+            duration_ms: 0,
+            cost_usd: 0.0,
+        });
+
+        assert!(full_score.composite_score > narrowed_score.composite_score);
+        assert!(narrowed_score.composite_score > unverified_score.composite_score);
+        assert!(unverified_score.composite_score > failed_score.composite_score);
+        assert!(narrowed_score.rationale.starts_with("ci_passed_affected;"));
     }
 }

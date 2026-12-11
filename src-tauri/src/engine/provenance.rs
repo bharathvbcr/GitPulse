@@ -60,6 +60,12 @@ pub struct VerificationNote {
     pub details: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree_oid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub affected_tests: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed_count: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -132,6 +138,21 @@ pub struct ProvenanceFreshness {
     /// This used to be true for any note, so a commit whose check failed was
     /// reported over MCP as `verified: true`.
     pub verified: bool,
+    /// Explicit verification tier distinguishing full-suite passes (`"full"`),
+    /// scope-qualified narrowed passes (`"narrowed"`), recorded failures
+    /// (`"failed"`), unrecognised verdicts (`"unrecognised"`), unverified
+    /// commits (`"unverified"`), and unreadable provenance (`"unknown"`).
+    #[serde(default)]
+    pub verification_tier: String,
+    /// True only when a verification note records a scope-qualified narrowed
+    /// pass (e.g. `"passed-affected"`). Always false when `verified` is true.
+    #[serde(default)]
+    pub narrowed_verified: bool,
+    /// Decayed confidence for a narrowed verification (`0.5 / (1 + 0.1 d)`),
+    /// strictly capped below full-suite confidence and `None` unless
+    /// `narrowed_verified` is true and distance was measured.
+    #[serde(default)]
+    pub narrowed_confidence: Option<f32>,
     pub verification: Option<VerificationNote>,
     pub session: Option<SessionEpisodeNote>,
     /// Why `session` is what it is: `recorded_note`, `inferred_from_command`,
@@ -509,6 +530,9 @@ impl ProvenanceFreshness {
             unmeasured_reason: reason,
             notes_readable: false,
             verified: false,
+            verification_tier: "unknown".to_string(),
+            narrowed_verified: false,
+            narrowed_confidence: None,
             verification: None,
             session: None,
             session_basis: String::new(),
@@ -537,6 +561,7 @@ impl ProvenanceFreshness {
     fn unmeasured(commit_sha: impl Into<String>, reason: impl Into<String>) -> Self {
         Self {
             notes_readable: true,
+            verification_tier: "unverified".to_string(),
             ..Self::unexamined(commit_sha, reason)
         }
     }
@@ -549,6 +574,14 @@ impl ProvenanceFreshness {
 /// `PASS_VERDICTS`, which classifies the same notes for the badge.
 pub(crate) const PASS_VERDICTS: &[&str] = &["passed", "pass", "ok", "green", "success"];
 
+/// Verdicts read as a pass of the affected tests only. Kept outside both
+/// `PASS_VERDICTS` and `FAIL_VERDICTS`, matching `badge.ts`'s
+/// `NARROWED_VERDICTS`.
+pub(crate) const NARROWED_VERDICTS: &[&str] = &["passed-affected"];
+
+/// Verdicts read as a recorded failure, matching `badge.ts`'s `FAIL_VERDICTS`.
+pub(crate) const FAIL_VERDICTS: &[&str] = &["failed", "fail", "error", "red", "failure", "blocked"];
+
 impl VerificationNote {
     /// Whether this note records a pass of the whole suite, compared the way
     /// the badge compares it (trimmed, lower-cased). A failure, a narrowed
@@ -557,6 +590,34 @@ impl VerificationNote {
     pub fn passed_in_full(&self) -> bool {
         let verdict = self.verdict.trim().to_lowercase();
         PASS_VERDICTS.contains(&verdict.as_str())
+    }
+
+    /// Whether this note records a scope-qualified narrowed pass (affected
+    /// tests only). Always disjoint from [`Self::passed_in_full`] and
+    /// [`Self::failed`].
+    pub fn passed_narrowed(&self) -> bool {
+        let verdict = self.verdict.trim().to_lowercase();
+        NARROWED_VERDICTS.contains(&verdict.as_str())
+    }
+
+    /// Whether this note records a failure.
+    pub fn failed(&self) -> bool {
+        let verdict = self.verdict.trim().to_lowercase();
+        FAIL_VERDICTS.contains(&verdict.as_str())
+    }
+
+    /// Unified verification tier for this note: `"full"`, `"narrowed"`,
+    /// `"failed"`, or `"unrecognised"`.
+    pub fn verification_tier(&self) -> &'static str {
+        if self.failed() {
+            "failed"
+        } else if self.passed_narrowed() {
+            "narrowed"
+        } else if self.passed_in_full() {
+            "full"
+        } else {
+            "unrecognised"
+        }
     }
 }
 
@@ -575,10 +636,38 @@ fn decayed_confidence(
     distance.map(|d| 1.0 / (1.0 + 0.1 * d as f32))
 }
 
+/// The confidence a narrowed (`"passed-affected"`) verification keeps at
+/// `distance`: `0.5 / (1 + 0.1 d)`, strictly capped below full-suite
+/// confidence, and `None` unless the note recorded a narrowed pass.
+fn decayed_narrowed_confidence(
+    verification: Option<&VerificationNote>,
+    distance: Option<u32>,
+) -> Option<f32> {
+    if !passed_narrowed_verification(verification) {
+        return None;
+    }
+    distance.map(|d| 0.5 / (1.0 + 0.1 * d as f32))
+}
+
 /// Whether `verification` is a recorded pass of the whole suite: the one
 /// owner of `ProvenanceFreshness::verified`.
 fn passed_verification(verification: Option<&VerificationNote>) -> bool {
     verification.is_some_and(VerificationNote::passed_in_full)
+}
+
+/// Whether `verification` is a recorded narrowed pass (`"passed-affected"`):
+/// the one owner of `ProvenanceFreshness::narrowed_verified`.
+fn passed_narrowed_verification(verification: Option<&VerificationNote>) -> bool {
+    verification.is_some_and(VerificationNote::passed_narrowed)
+}
+
+/// Unified verification tier for a provenance row.
+fn verification_tier_for(notes_readable: bool, verification: Option<&VerificationNote>) -> String {
+    match verification {
+        Some(note) => note.verification_tier().to_string(),
+        None if notes_readable => "unverified".to_string(),
+        None => "unknown".to_string(),
+    }
 }
 
 /// Computes provenance freshness and confidence decay against a base branch.
@@ -654,6 +743,9 @@ mod tests {
             task_id: None,
             details: None,
             tree_oid: None,
+            scope_mode: None,
+            affected_tests: None,
+            seed_count: None,
         };
         for evil in [
             format!("--file={}", payload_file.display()),
@@ -694,6 +786,9 @@ mod tests {
             task_id: Some("task-1".into()),
             details: Some("All tests green".into()),
             tree_oid: None,
+            scope_mode: None,
+            affected_tests: None,
+            seed_count: None,
         };
 
         write_verification_note(path, &sha, &note).expect("write note");
@@ -807,6 +902,9 @@ mod freshness_honesty_tests {
                 task_id: None,
                 details: None,
                 tree_oid: None,
+                scope_mode: None,
+                affected_tests: None,
+                seed_count: None,
             },
         )
         .expect("note");
@@ -845,6 +943,9 @@ mod freshness_honesty_tests {
             task_id: Some("TASK-1".into()),
             details: Some("6 steps".into()),
             tree_oid: None,
+            scope_mode: None,
+            affected_tests: None,
+            seed_count: None,
         };
         write_verification_note(repo, &sha, &note).expect("write");
         assert_eq!(read_verification_note(repo, &sha).unwrap(), Some(note));
@@ -2701,6 +2802,12 @@ fn measured_rows(
                     confidence: decayed_confidence(verification.as_ref(), distance),
                     is_fresh: distance == Some(0),
                     verified: passed_verification(verification.as_ref()),
+                    verification_tier: verification_tier_for(false, verification.as_ref()),
+                    narrowed_verified: passed_narrowed_verification(verification.as_ref()),
+                    narrowed_confidence: decayed_narrowed_confidence(
+                        verification.as_ref(),
+                        distance,
+                    ),
                     verification,
                     session,
                     ..ProvenanceFreshness::unexamined(sha, reason.into_message())
@@ -2716,6 +2823,9 @@ fn measured_rows(
                 unmeasured_reason,
                 notes_readable: true,
                 verified: passed_verification(verification.as_ref()),
+                verification_tier: verification_tier_for(true, verification.as_ref()),
+                narrowed_verified: passed_narrowed_verification(verification.as_ref()),
+                narrowed_confidence: decayed_narrowed_confidence(verification.as_ref(), distance),
                 verification,
                 session: session.unwrap_or(None),
                 commit_sha: sha,
@@ -2890,6 +3000,9 @@ mod batch_tests {
                     task_id: Some("TASK-1".into()),
                     details: None,
                     tree_oid: None,
+                    scope_mode: None,
+                    affected_tests: None,
+                    seed_count: None,
                 },
             )
             .expect("write note");
@@ -2997,6 +3110,68 @@ mod batch_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn narrowed_verification_tier_distinguishes_passed_affected_with_decayed_confidence() {
+        let repo = Repo::new(4);
+        let tip_sha = repo.rev("HEAD");
+        let behind_sha = repo.rev("HEAD~2");
+        let full_sha = repo.rev("HEAD~1");
+        let unverified_sha = repo.rev("HEAD~3");
+
+        let narrowed_note = VerificationNote {
+            verdict: "passed-affected".into(),
+            verified_at: 1_788_000_000,
+            checked_by: "ci.local".into(),
+            task_id: Some("TASK-9".into()),
+            details: Some("Frontend unit tests (2 affected)=passed".into()),
+            tree_oid: None,
+            scope_mode: Some("affected".into()),
+            affected_tests: Some(2),
+            seed_count: Some(3),
+        };
+        write_verification_note(repo.as_str(), &tip_sha, &narrowed_note).expect("write tip");
+        write_verification_note(repo.as_str(), &behind_sha, &narrowed_note).expect("write behind");
+        repo.verify("HEAD~1", "passed");
+
+        let tip = compute_freshness(repo.as_str(), &tip_sha, Some("main"));
+        assert!(!tip.verified, "narrowed pass must not set verified=true");
+        assert!(
+            tip.confidence.is_none(),
+            "narrowed pass must keep full-suite confidence=None"
+        );
+        assert_eq!(tip.verification_tier, "narrowed");
+        assert!(tip.narrowed_verified);
+        assert_eq!(tip.narrowed_confidence, Some(0.5));
+        let note = tip.verification.expect("note");
+        assert_eq!(note.scope_mode.as_deref(), Some("affected"));
+        assert_eq!(note.affected_tests, Some(2));
+        assert_eq!(note.seed_count, Some(3));
+
+        let behind = compute_freshness(repo.as_str(), &behind_sha, Some("main"));
+        assert_eq!(behind.verification_tier, "narrowed");
+        assert!(behind.narrowed_verified);
+        let nc = behind
+            .narrowed_confidence
+            .expect("decayed narrowed confidence");
+        assert!(
+            nc > 0.0 && nc < 0.5,
+            "narrowed confidence must decay with distance, got {nc}"
+        );
+
+        let full = compute_freshness(repo.as_str(), &full_sha, Some("main"));
+        assert!(full.verified);
+        assert_eq!(full.verification_tier, "full");
+        assert!(!full.narrowed_verified);
+        assert!(full.narrowed_confidence.is_none());
+        assert!(full.confidence.unwrap() > nc);
+
+        let unverified = compute_freshness(repo.as_str(), &unverified_sha, Some("main"));
+        assert!(!unverified.verified);
+        assert!(!unverified.narrowed_verified);
+        assert_eq!(unverified.verification_tier, "unverified");
+        assert!(unverified.narrowed_confidence.is_none());
     }
 
     /// The batch is a faster path to the same answer, not a different answer.
@@ -4157,6 +4332,9 @@ mod green_ref_tests {
             task_id: None,
             details: None,
             tree_oid: None,
+            scope_mode: None,
+            affected_tests: None,
+            seed_count: None,
         };
         let encoded = serde_json::to_string(&without_tree).unwrap();
         assert!(!encoded.contains("tree_oid"), "{encoded}");

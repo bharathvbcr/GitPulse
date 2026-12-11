@@ -419,6 +419,9 @@ fn over_mcp_only_a_full_pass_is_verified_and_a_narrowed_pass_is_told_apart() {
         task_id: None,
         details: None,
         tree_oid: None,
+        scope_mode: None,
+        affected_tests: None,
+        seed_count: None,
     };
     let cases = [
         (passed.clone(), true),
