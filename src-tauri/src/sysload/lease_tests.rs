@@ -240,11 +240,23 @@ fn the_links_are_made_repaired_by_rename_and_refused_without_a_hook_to_point_at(
     crate::test_support::fake_lease_hook(&hook);
     ensure_links(config, &hook).unwrap();
     let cargo = bin_dir(config).join("cargo");
-    assert_eq!(std::fs::read_link(&cargo).unwrap(), hook);
-    assert_eq!(
-        std::fs::read_link(bin_dir(config).join("go")).unwrap(),
-        hook
-    );
+    for name in LINKED_PROGRAMS {
+        assert_eq!(
+            std::fs::read_link(bin_dir(config).join(name)).unwrap(),
+            hook,
+            "missing or wrong symlink for {name}"
+        );
+    }
+    #[cfg(target_os = "macos")]
+    {
+        assert_eq!(LINKED_PROGRAMS.len(), 10);
+        assert!(LINKED_PROGRAMS.contains(&"xcodebuild"));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        assert_eq!(LINKED_PROGRAMS.len(), 9);
+        assert!(!LINKED_PROGRAMS.contains(&"xcodebuild"));
+    }
     // A link to an older install, and a plain file where a link belongs.
     std::fs::remove_file(&cargo).unwrap();
     std::os::unix::fs::symlink("/old/gitpulse-hook", &cargo).unwrap();
@@ -252,10 +264,19 @@ fn the_links_are_made_repaired_by_rename_and_refused_without_a_hook_to_point_at(
     std::fs::remove_file(&go).unwrap();
     std::fs::write(&go, "not a link").unwrap();
     ensure_links(config, &hook).unwrap();
-    assert_eq!(std::fs::read_link(&cargo).unwrap(), hook);
-    assert_eq!(std::fs::read_link(&go).unwrap(), hook);
+    for name in LINKED_PROGRAMS {
+        assert_eq!(
+            std::fs::read_link(bin_dir(config).join(name)).unwrap(),
+            hook,
+            "repaired symlink for {name}"
+        );
+    }
     let leftovers = std::fs::read_dir(bin_dir(config)).unwrap().count();
-    assert_eq!(leftovers, 2, "no temporary link is left behind");
+    assert_eq!(
+        leftovers,
+        LINKED_PROGRAMS.len(),
+        "no temporary link is left behind"
+    );
 }
 
 #[cfg(unix)]
@@ -601,12 +622,17 @@ fn a_hook_that_is_not_a_lease_wrapper_is_never_linked_and_takes_its_stale_links_
     std::fs::remove_file(&other).unwrap();
     std::fs::copy(&stale, &other).unwrap();
     let refused = ensure_links(&config, &stale).unwrap_err();
-    assert!(
-        refused.contains("removed the cargo and go link(s)"),
-        "{refused}"
-    );
-    assert!(cargo.symlink_metadata().is_err());
-    assert!(bin_dir(&config).join("go").symlink_metadata().is_err());
+    assert!(refused.contains("removed the "), "{refused}");
+    for name in LINKED_PROGRAMS {
+        assert!(
+            refused.contains(name),
+            "expected {name} in refusal message: {refused}"
+        );
+        assert!(
+            bin_dir(&config).join(name).symlink_metadata().is_err(),
+            "{name} stale link should have been removed"
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -671,13 +697,13 @@ fn a_hook_that_cannot_be_asked_makes_and_takes_away_no_link() {
         "a working link is not replaced by one that could not be checked: {first}"
     );
     // Links whose own target could not be asked are not taken away either.
-    for name in ["cargo", "go"] {
+    for name in LINKED_PROGRAMS {
         let link = bin_dir(&config).join(name);
         std::fs::remove_file(&link).unwrap();
         std::os::unix::fs::symlink(&silent, &link).unwrap();
     }
     let second = ensure_links(&config, &silent).unwrap_err();
-    for name in ["cargo", "go"] {
+    for name in LINKED_PROGRAMS {
         assert_eq!(
             std::fs::read_link(bin_dir(&config).join(name)).ok(),
             Some(silent.clone()),
@@ -689,4 +715,93 @@ fn a_hook_that_cannot_be_asked_makes_and_takes_away_no_link() {
     // Health and routing still say the links are not verified.
     let problem = links_problem(&bin_dir(&config), None).unwrap();
     assert!(problem.contains("not verified"), "{problem}");
+}
+
+#[test]
+fn resolve_hook_binary_prefers_waylode_hook_and_falls_back_to_gitpulse_hook() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    // Neither exists: defaults to waylode-hook.
+    assert_eq!(resolve_hook_binary_in(dir), dir.join("waylode-hook"));
+    // Only legacy gitpulse-hook exists: falls back to it.
+    let legacy = dir.join("gitpulse-hook");
+    std::fs::write(&legacy, b"").unwrap();
+    assert_eq!(resolve_hook_binary_in(dir), legacy);
+    // Both exist: prefers waylode-hook.
+    let primary = dir.join("waylode-hook");
+    std::fs::write(&primary, b"").unwrap();
+    assert_eq!(resolve_hook_binary_in(dir), primary);
+}
+
+#[test]
+fn unsupported_status_reports_platform_capability_without_link_errors() {
+    let settings = crate::tool_config::HostLoadLeases::default();
+    let load = Load::Unknown("unsupported".into());
+    let out = unsupported_status(&settings, &load);
+    assert!(!out.supported);
+    assert_eq!(out.error, None);
+    assert_eq!(out.links_missing, None);
+    assert_eq!(out.misses, None);
+    assert_eq!(out.misses_error, None);
+    assert_eq!(out.unleased_running, None);
+    assert_eq!(out.unleased_error, None);
+}
+
+#[cfg(unix)]
+#[test]
+fn status_with_waylode_hook_reports_links_missing_none() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("config");
+    let hook = temp.path().join("waylode-hook");
+    crate::test_support::fake_lease_hook(&hook);
+    ensure_links(&config, &hook).unwrap();
+    let settings = crate::tool_config::HostLoadLeases::default();
+    let load = Load::Unknown("test".into());
+    let out = status_with_hook(
+        Some(&config),
+        Some(&resolve_hook_binary_in(temp.path())),
+        &settings,
+        &load,
+        Ok((0, false)),
+        false,
+    );
+    assert!(out.supported);
+    assert_eq!(out.links_missing, None);
+    assert_eq!(out.error, None);
+}
+
+#[cfg(unix)]
+#[test]
+fn build_is_leased_tracks_all_ten_classified_tools_including_full_paths() {
+    let s = |args: &[&str]| args.iter().map(|a| (*a).to_string()).collect::<Vec<_>>();
+    let leased_cases: &[(&str, &[&str])] = &[
+        ("/Users/dev/.cargo/bin/cargo", &["build"]),
+        ("/usr/local/go/bin/go", &["test", "./..."]),
+        ("/opt/homebrew/bin/bun", &["test"]),
+        ("/usr/local/bin/npm", &["run", "build"]),
+        ("/opt/homebrew/bin/pnpm", &["typecheck"]),
+        ("/repo/node_modules/.bin/vitest", &["run"]),
+        ("/repo/node_modules/.bin/tsc", &["--noEmit"]),
+        ("/usr/local/bin/pytest", &["tests/"]),
+        ("/opt/homebrew/bin/cmake", &["--build", "build"]),
+        ("/usr/bin/xcodebuild", &["-scheme", "App", "build"]),
+    ];
+    for &(prog, args) in leased_cases {
+        assert!(
+            crate::hooks::build_is_leased(prog, &s(args)),
+            "expected {prog} {args:?} to be classified as leased"
+        );
+    }
+    let ignored_cases: &[(&str, &[&str])] = &[
+        ("/opt/homebrew/bin/bun", &["run", "dev"]),
+        ("/usr/local/bin/npm", &["--version"]),
+        ("/usr/local/bin/pytest", &["--collect-only"]),
+        ("/usr/bin/xcodebuild", &["-version"]),
+    ];
+    for &(prog, args) in ignored_cases {
+        assert!(
+            !crate::hooks::build_is_leased(prog, &s(args)),
+            "expected {prog} {args:?} NOT to be classified as leased"
+        );
+    }
 }

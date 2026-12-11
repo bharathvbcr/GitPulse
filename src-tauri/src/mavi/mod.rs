@@ -308,7 +308,7 @@ fn resolve(program: &str) -> Result<(String, Option<std::ffi::OsString>), String
     Ok((resolved, path))
 }
 
-fn command_for(program: &str, path: Option<std::ffi::OsString>) -> Command {
+fn command_for_base(program: &str, path: Option<std::ffi::OsString>) -> Command {
     let mut command = Command::new(program);
     if let Some(path) = path {
         command.env("PATH", path);
@@ -336,11 +336,18 @@ fn command_for(program: &str, path: Option<std::ffi::OsString>) -> Command {
     command
 }
 
-/// The command that runs a remote agent: [`command_for`], then the
-/// environment cleared to what ssh needs ([`ssh::confine_env`]), last, so no
-/// variable set or kept before it reaches the host through `SendEnv`.
+fn command_for(program: &str, path: Option<std::ffi::OsString>) -> Command {
+    let mut command = command_for_base(program, path);
+    crate::sysload::lease::apply_agent_launch_env(&mut command);
+    command
+}
+
+/// The command that runs a remote agent: [`command_for_base`] (without local
+/// `lease-bin` entries), then the environment cleared to what ssh needs
+/// ([`ssh::confine_env`]), last, so no variable set or kept before it reaches
+/// the host through `SendEnv`.
 fn ssh_command(program: &str, path: Option<std::ffi::OsString>) -> Command {
-    let mut command = command_for(program, path);
+    let mut command = command_for_base(program, path);
     ssh::confine_env(&mut command);
     command
 }
@@ -1091,6 +1098,54 @@ mod tests {
             .iter()
             .any(|(name, value)| *name == "PATH"
                 && value.map(|v| v == "/usr/bin:/bin") == Some(true)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_mavi_command_injects_lease_bin_while_ssh_command_omits_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let serial = crate::test_support::env::env_serial();
+        let _home = crate::test_support::env::bind_env(&serial).set("HOME", temp.path());
+        let _xdg = crate::test_support::env::bind_env(&serial).remove("XDG_CONFIG_HOME");
+        let config = crate::tool_config::default_config_dir().unwrap();
+        let hook = temp.path().join("waylode-hook");
+        crate::test_support::fake_lease_hook(&hook);
+        crate::sysload::lease::ensure_links(&config, &hook).unwrap();
+        let expected_bin = crate::sysload::lease::bin_dir(&config);
+
+        let local = command_for("claude", Some("/usr/bin:/bin".into()));
+        let local_path = local
+            .get_envs()
+            .find(|(k, _)| *k == std::ffi::OsStr::new("PATH"))
+            .and_then(|(_, v)| v)
+            .expect("local Mavi command must set PATH");
+        assert_eq!(
+            std::env::split_paths(local_path).next().unwrap(),
+            expected_bin,
+            "local Mavi session must prepend lease-bin to PATH"
+        );
+        assert!(local
+            .get_envs()
+            .any(|(k, v)| k == crate::hooks::lease_env::BIN_ENV
+                && v == Some(expected_bin.as_os_str())));
+
+        let remote = ssh_command("ssh", Some("/usr/bin:/bin".into()));
+        let remote_path = remote
+            .get_envs()
+            .find(|(k, _)| *k == std::ffi::OsStr::new("PATH"))
+            .and_then(|(_, v)| v)
+            .expect("ssh command must set PATH");
+        assert!(
+            std::env::split_paths(remote_path).all(|p| p != expected_bin),
+            "remote ssh command must not include local lease-bin on PATH"
+        );
+        assert!(
+            !remote
+                .get_envs()
+                .any(|(k, _)| k == crate::hooks::lease_env::BIN_ENV
+                    || k == crate::hooks::lease_env::LEGACY_BIN_ENV),
+            "remote ssh command must not carry local lease env markers"
+        );
     }
 
     #[test]

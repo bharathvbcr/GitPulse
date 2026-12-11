@@ -30,6 +30,7 @@ const record = (over: Partial<LeaseRecord> = {}): LeaseRecord => ({
 });
 
 const status = (over: Partial<LeaseStatus> = {}): LeaseStatus => ({
+  supported: true,
   on: true,
   configured: 4,
   capacity: { configured: 4, slots: 4, refuses: false, tier: "clear", note: null },
@@ -72,7 +73,21 @@ describe("lease wording", () => {
     expect(missesLine(status({ misses: 3, misses_truncated: true }))).toContain("At least 3 builds");
     expect(unleasedLine(status({ unleased_running: null, unleased_error: "the process table couldn't be read" }))).toContain("couldn't be counted");
     expect(unleasedLine(status({ unleased_running: 0 }))).toContain("Every running heavy build holds a slot");
-    expect(unleasedLine(status({ unleased_running: 3 }))).toContain("3 cargo or go builds running hold no slot");
+    expect(unleasedLine(status({ unleased_running: 1 }))).toContain("1 heavy build running holds no slot");
+    expect(unleasedLine(status({ unleased_running: 3 }))).toContain("3 heavy builds running hold no slot");
+  });
+
+  it("reports Windows unsupported platform capability clearly", () => {
+    const win = status({
+      supported: false,
+      error: null,
+      links_missing: null,
+      misses: null,
+      unleased_running: null,
+    });
+    expect(capacityLine(win)).toBe("Build slot leases are not yet available on Windows.");
+    expect(missesLine(win)).toContain("not yet available on Windows");
+    expect(unleasedLine(win)).toContain("not yet available on Windows");
   });
 
   it("shows a lock with no record as an unknown holder, and ages a holder and a waiter", () => {

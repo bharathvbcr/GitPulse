@@ -65,11 +65,11 @@ pub mod lease_wrapper;
 pub mod permission_bridge;
 
 /// Whether `program args` is a build that takes a build slot: the one reading
-/// of the heavy table (`heavy_commands::leased`) the lease wrapper acts on and
-/// Health counts unleased builds by.
+/// (`lease_wrapper::is_leased_command`) the lease wrapper acts on and Health
+/// counts unleased builds by.
 #[cfg(unix)]
 pub(crate) fn build_is_leased(program: &str, args: &[String]) -> bool {
-    heavy_commands::leased(program, args)
+    lease_wrapper::is_leased_command(program, args)
 }
 mod load_gate;
 pub(crate) mod notify_drops;

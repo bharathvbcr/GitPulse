@@ -9,6 +9,9 @@ import type { IdleReport, IdleSession, LeaseHolder, LeaseStatus, LeaseWaiter } f
 
 /** "3 of 4 slots free" style line: how many may run now, and why that many. */
 export function capacityLine(status: LeaseStatus): string {
+  if (status.supported === false) {
+    return "Build slot leases are not yet available on Windows.";
+  }
   if (!status.on) return "Build leases are switched off in Settings: every build runs at once.";
   const { capacity } = status;
   const base =
@@ -58,6 +61,9 @@ export function waiterCells(waiter: LeaseWaiter, position: number, nowNs: number
 
 /** Builds that ran unleased lately, or why that couldn't be counted. */
 export function missesLine(status: LeaseStatus): string {
+  if (status.supported === false) {
+    return "Build lease miss tracking is not yet available on Windows.";
+  }
   if (status.misses === null) {
     return `Builds that ran without a lease couldn't be counted: ${status.misses_error ?? "unknown"}.`;
   }
@@ -72,13 +78,16 @@ export function missesLine(status: LeaseStatus): string {
 
 /** Heavy builds running that hold no slot, or why that couldn't be counted. */
 export function unleasedLine(status: LeaseStatus): string {
+  if (status.supported === false) {
+    return "Unleased build detection is not yet available on Windows.";
+  }
   if (status.unleased_running === null) {
     return `Running builds that hold no slot couldn't be counted: ${status.unleased_error ?? "unknown"}.`;
   }
   const n = status.unleased_running;
   return n === 0
     ? "Every running heavy build holds a slot."
-    : `${n} cargo or go build${n === 1 ? "" : "s"} running hold${n === 1 ? "s" : ""} no slot: ${n === 1 ? "it" : "they"} never went through the lease wrapper.`;
+    : `${n} heavy build${n === 1 ? "" : "s"} running hold${n === 1 ? "s" : ""} no slot: ${n === 1 ? "it" : "they"} never went through the lease wrapper.`;
 }
 
 /** What one session's activity says, in a sentence. */

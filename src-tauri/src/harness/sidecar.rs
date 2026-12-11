@@ -1943,6 +1943,7 @@ fn sidecar_command(
             command.env("PATH", child_path);
         }
     }
+    crate::sysload::lease::apply_agent_launch_env(&mut command);
     // Always pin or clear model env. An ambient shell `MANVI_*` would otherwise
     // leak into a GUI-launched child and contradict the Local model servers card.
     match selection {
@@ -4534,6 +4535,36 @@ done
                 fallback.display()
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sidecar_command_injects_lease_bin_on_unix() {
+        let temp = tempfile::tempdir().unwrap();
+        let serial = crate::test_support::env::env_serial();
+        let _home = crate::test_support::env::bind_env(&serial).set("HOME", temp.path());
+        let _xdg = crate::test_support::env::bind_env(&serial).remove("XDG_CONFIG_HOME");
+        let config_dir = crate::tool_config::default_config_dir().unwrap();
+        let hook = temp.path().join("waylode-hook");
+        crate::test_support::fake_lease_hook(&hook);
+        crate::sysload::lease::ensure_links(&config_dir, &hook).unwrap();
+        let expected_bin = crate::sysload::lease::bin_dir(&config_dir);
+
+        let cmd = sidecar_command("manvi", temp.path(), None, None);
+        let path = cmd
+            .get_envs()
+            .find(|(key, _)| *key == std::ffi::OsStr::new("PATH"))
+            .and_then(|(_, value)| value)
+            .expect("sidecar must set PATH");
+        assert_eq!(
+            std::env::split_paths(path).next().unwrap(),
+            expected_bin,
+            "Manvi sidecar must prepend lease-bin to PATH"
+        );
+        assert!(cmd
+            .get_envs()
+            .any(|(k, v)| k == crate::hooks::lease_env::BIN_ENV
+                && v == Some(expected_bin.as_os_str())));
     }
 
     /// The workbench is opened through the `dcstore` GitPulse verified, not
