@@ -52,8 +52,9 @@
     planPathAttachments,
     readBrowserFiles,
   } from "../../mavi/attachments";
-  import type { MaviAttachmentDraft } from "../../mavi/types";
+  import type { MaviAttachmentDraft, MaviBackend } from "../../mavi/types";
   import { openApprovals } from "../../mavi/reduce";
+  import { fallbackTargetsFor, resolveThreadRateLimit } from "../../mavi/providerQuotas";
   import { collectChanges, hasAnyChange } from "../../mavi/changes";
   import { STATUS_LABEL, statusTone, targetLabel } from "../../mavi/threads";
   import { maviPrefs } from "../../mavi/prefs.svelte";
@@ -66,6 +67,7 @@
   import MaviModePicker from "./MaviModePicker.svelte";
   import MaviShareContext from "./MaviShareContext.svelte";
   import MaviSharedContextBar from "./MaviSharedContextBar.svelte";
+  import MaviRateLimitCard from "./MaviRateLimitCard.svelte";
   import Checkbox from "../Checkbox.svelte";
 
   let {
@@ -297,6 +299,52 @@
     handoffAttachments = record ? maviStore.draftAttachments[record.key] : undefined;
     pendingHandoff = null;
     composing = true;
+  }
+
+  let activeRateLimit = $derived.by(() => {
+    if (!record) return null;
+    const backend: MaviBackend = summary?.backend ?? "claude";
+    return resolveThreadRateLimit(
+      record.key,
+      backend,
+      thread?.rateLimit ?? null,
+      maviStore.providerQuotas,
+      Date.now(),
+    );
+  });
+
+  let fallbackTargets = $derived.by(() => {
+    if (!record) return [];
+    const backend: MaviBackend = (activeRateLimit?.provider as MaviBackend | undefined) ?? summary?.backend ?? "claude";
+    return fallbackTargetsFor(maviStore.providerQuotas, backend, record.target.kind === "ssh");
+  });
+
+  async function handleRateLimitAutoResume(enabled: boolean) {
+    if (!record) return;
+    try {
+      await maviStore.toggleThreadAutoResume(record.key, enabled);
+    } catch (e) {
+      toastStore.warning(`Couldn't update auto-resume: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+
+  async function handleRateLimitRetryNow() {
+    if (!record || !activeRateLimit) return;
+    try {
+      await maviStore.retryRateLimitedNow(record.key, activeRateLimit.provider);
+    } catch (e) {
+      toastStore.warning(`Couldn't retry now: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+
+  async function handleRateLimitFallback(targetBackend: MaviBackend, targetModel: string | null) {
+    if (!record) return;
+    try {
+      await maviStore.triggerFallbackHandoff(record.key, targetBackend, targetModel);
+      toastStore.info(`Switched worktree to ${targetBackend}${targetModel ? ` (${targetModel})` : ""}.`);
+    } catch (e) {
+      toastStore.warning(`Couldn't switch provider: ${e instanceof Error ? e.message : String(e)}`);
+    }
   }
 
   function mergeDraftAttachments(key: string, incoming: readonly MaviAttachmentDraft[], preSkipped = 0) {
@@ -773,6 +821,20 @@
         <MaviProgress {thread} />
       {/if}
       <MaviChildTabs threadKey={record.key} onAsk={(text) => maviStore.send(record.key, text)} />
+      {#if activeRateLimit}
+        <div class="px-4 pb-2 shrink-0">
+          <div class="mavi-lane">
+            <MaviRateLimitCard
+              rateLimit={activeRateLimit}
+              targets={fallbackTargets}
+              busy={Boolean(maviStore.handingOff[record.key])}
+              onToggleAutoResume={handleRateLimitAutoResume}
+              onRetryNow={handleRateLimitRetryNow}
+              onSwitchFallback={handleRateLimitFallback}
+            />
+          </div>
+        </div>
+      {/if}
       {#if running}
         <MaviSharedContextBar threadKey={record.key} />
         {#key record.key}

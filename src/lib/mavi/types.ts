@@ -259,6 +259,14 @@ export interface TurnFiles {
   readonly reason: string | null;
 }
 
+export interface ThreadRateLimitState {
+  readonly provider: string;
+  readonly resetAtMs: number | null;
+  readonly retryAfterMs: number | null;
+  readonly message: string | null;
+  readonly observedAtMs: number;
+}
+
 export interface ThreadState {
   items: TimelineItem[];
   /** The newest turn number seen. */
@@ -280,7 +288,98 @@ export interface ThreadState {
   stderr: string[];
   ended: string | null;
   lastSeq: number;
+  /** Active rate-limit state for this thread's current provider, if hit. */
+  rateLimit?: ThreadRateLimitState | null;
 }
+
+export interface FallbackTarget {
+  readonly backend: MaviBackend;
+  readonly model: string | null;
+  readonly label: string;
+}
+
+export interface FallbackPolicy {
+  readonly primaryBackend: string;
+  readonly autoFallbackEnabled: boolean;
+  readonly targets: readonly FallbackTarget[];
+}
+
+export type ResumeJobStatus = "scheduled" | "paused" | "running" | "completed" | "cancelled" | "exhausted";
+
+export interface ResumeJob {
+  readonly jobId: string;
+  readonly threadKey: string;
+  readonly sessionId: string | null;
+  readonly provider: string;
+  readonly model: string | null;
+  readonly worktreeRoot: string | null;
+  readonly resumeAtMs: number;
+  readonly attempt: number;
+  readonly maxAttempts: number;
+  readonly autoResume: boolean;
+  readonly paused: boolean;
+  readonly status: ResumeJobStatus;
+  readonly lastError: string | null;
+  readonly createdAtMs: number;
+  readonly updatedAtMs: number;
+}
+
+export interface ProviderQuotaSnapshot {
+  readonly provider: string;
+  readonly label: string;
+  readonly inFlight: number;
+  readonly maxConcurrent: number;
+  readonly consecutive429s: number;
+  readonly cooldownUntilMs: number | null;
+  readonly backoffRemainingMs: number;
+  readonly queuedCount: number;
+  readonly paused: boolean;
+  readonly lastError: string | null;
+  readonly autoFallbackEnabled: boolean;
+}
+
+export interface ProviderQuotasSnapshot {
+  readonly nowMs: number;
+  readonly globalPaused: boolean;
+  readonly degradedInMemory: boolean;
+  readonly providers: readonly ProviderQuotaSnapshot[];
+  readonly jobs: readonly ResumeJob[];
+  readonly policies: readonly FallbackPolicy[];
+}
+
+export interface FallbackHandoffRequest {
+  readonly sessionId?: string | null;
+  readonly threadKey?: string | null;
+  readonly repoPath?: string | null;
+  readonly host?: string | null;
+  readonly dir?: string | null;
+  readonly sourceMode: string;
+  readonly targetBackend: MaviBackend;
+  readonly targetModel?: string | null;
+  readonly launcherId?: string | null;
+  readonly handoffPrompt?: string | null;
+  readonly isAutomatic?: boolean;
+}
+
+export type SchedulerControlRequest =
+  | { readonly action: "pause_all"; readonly paused: boolean }
+  | { readonly action: "pause_provider"; readonly provider: string; readonly paused: boolean }
+  | { readonly action: "set_provider_cap"; readonly provider: string; readonly maxConcurrent: number }
+  | { readonly action: "set_auto_fallback"; readonly primaryBackend: string; readonly enabled: boolean }
+  | {
+      readonly action: "schedule_resume";
+      readonly threadKey: string;
+      readonly sessionId?: string | null;
+      readonly provider: string;
+      readonly model?: string | null;
+      readonly worktreeRoot?: string | null;
+      readonly resumeAtMs: number;
+      readonly autoResume?: boolean;
+      readonly lastError?: string | null;
+    }
+  | { readonly action: "toggle_thread_auto_resume"; readonly threadKey: string; readonly autoResume: boolean }
+  | { readonly action: "retry_now"; readonly threadKey: string; readonly provider: string }
+  | { readonly action: "cancel_resume"; readonly threadKey: string };
 
 export type MaviSummaryEngine = "claude" | "ai";
 

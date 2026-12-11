@@ -106,6 +106,7 @@ const UNCHECKED = new Map<string, { reason: string; orphanCommand?: string }>([
   ["PeerInboxPending", { reason: "the TS PeerInboxPending in src/lib/terminal/peerInbox.ts is the camelCase result of parsePeerInboxPending, which reads each snake_case key (wakes, auto_wake) and drops any wake that names no message, pinned by peerInbox.test.ts and the Rust desktop::peer_wake tests. A CONTRACTS row would report the renaming as drift." }],
   ["PreflightReport", { reason: "mirrored in src/lib/tools/externalTools.ts — pending CONTRACTS row" }],
   ["PreviewOutcome", { reason: "devmap preview batch; pending CONTRACTS row" }],
+  ["ProviderQuotasSnapshot", { reason: "camelCase wire struct (`rename_all`), which the struct checker refuses by design; mirrored in src/lib/mavi/types.ts and verified by providerQuotas.test.ts and src-tauri/tests/provider_scheduler.rs" }],
   ["ReliefOutcome", { reason: "internally tagged enum (`state`) the struct checker does not model; mirrored as ReliefOutcome in src/lib/health/hostRelief.ts and held to its variants by enum-variant-contract.test.ts, read by hostRelief.test.ts and the Rust wire-name test the_wire_names_are_the_contract" }],
   ["RepoMapLoad", { reason: "repo map panel load; pending CONTRACTS row" }],
   ["SearchHit", { reason: "MarkDev / vault search hit; pending CONTRACTS row" }],

@@ -51,6 +51,7 @@ export function emptyThread(): ThreadState {
     stderr: [],
     ended: null,
     lastSeq: 0,
+    rateLimit: null,
   };
 }
 
@@ -446,6 +447,9 @@ function onResult(state: ThreadState, line: Json, s: Scratch): void {
     summary: s.summary,
     history: line.mavi_history === true,
   };
+  if (end.ok) {
+    state.rateLimit = null;
+  }
   s.summary = null;
   state.activity = null;
   push(state, end);
@@ -655,6 +659,21 @@ function onMavi(state: ThreadState, line: Json): void {
     case "mavi_redacted":
       push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone: "info", text: "A line held a credential and was withheld." });
       break;
+    case "mavi_rate_limit": {
+      const now = state.lineAt ?? Date.now();
+      const provider = str(line.provider) ?? "claude";
+      const retryAfterMs = num(line.retry_after_ms);
+      const resetAtMs = num(line.reset_at_ms) ?? (retryAfterMs !== null ? now + retryAfterMs : null);
+      const message = str(line.message);
+      state.rateLimit = {
+        provider,
+        resetAtMs,
+        retryAfterMs,
+        message,
+        observedAtMs: now,
+      };
+      break;
+    }
     default:
       break;
   }
@@ -701,8 +720,31 @@ export function applyLine(state: ThreadState, line: string, seq = 0, at: number 
     case "system":
       return onSystem(state, json, s);
     case "rate_limit_event": {
-      const status = str(obj(json.rate_limit_info)?.status);
+      const info = obj(json.rate_limit_info);
+      const status = str(info?.status);
       if (status && status !== "allowed" && status !== "allowed_warning") {
+        const now = state.lineAt ?? Date.now();
+        const rawRetryMs = num(info?.retry_after_ms) ?? num(info?.retryAfterMs);
+        const rawRetrySec = num(info?.retry_after) ?? num(info?.retryAfter);
+        const retryAfterMs = rawRetryMs ?? (rawRetrySec !== null ? rawRetrySec * 1000 : null);
+        const rawReset = num(info?.resetsAt) ?? num(info?.resets_at) ?? num(info?.reset_at_ms);
+        const resetAtMs =
+          rawReset !== null
+            ? rawReset < 10_000_000_000
+              ? rawReset * 1000
+              : rawReset
+            : retryAfterMs !== null
+              ? now + retryAfterMs
+              : null;
+        const provider = str(json.backend) ?? "claude";
+        const message = str(info?.message) ?? str(json.message);
+        state.rateLimit = {
+          provider,
+          resetAtMs,
+          retryAfterMs,
+          message,
+          observedAtMs: now,
+        };
         push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone: "warn", text: "The agent hit a usage limit." });
       }
       return;

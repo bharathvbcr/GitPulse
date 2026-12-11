@@ -19,6 +19,7 @@
     type MaviSendKey,
     type MaviTextSize,
   } from "../../mavi/prefs.svelte";
+  import { maviStore } from "../../mavi/store.svelte";
   import Toggle from "../Toggle.svelte";
 
   const uid = $props.id();
@@ -264,7 +265,19 @@
               checked={maviPrefs.summarizeOnEnd}
               onchange={(next) => (maviPrefs.summarizeOnEnd = next)}
             />
+            <Toggle
+              label="Auto-fallback across providers"
+              checked={maviPrefs.autoFallback}
+              onchange={(next) => {
+                maviPrefs.autoFallback = next;
+                void maviStore.setProviderAutoFallback("claude", next);
+                void maviStore.setProviderAutoFallback("codex", next);
+              }}
+            />
           </div>
+          <p class="text-micro text-textMuted px-1 leading-snug">
+            Off by default. Enabling automatic fallback lets Mavi switch between Anthropic and OpenAI when a provider hits a usage limit, without ever escalating permissions into Bypass mode.
+          </p>
         </div>
       </div>
     </div>

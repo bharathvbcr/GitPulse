@@ -100,7 +100,6 @@ impl std::fmt::Display for RateLimitWait {
 
 impl std::error::Error for RateLimitWait {}
 
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ProviderRateSnapshot {
     pub provider: String,
@@ -434,7 +433,45 @@ impl RateGovernor {
             .and_then(|until| (until > now).then(|| until.saturating_duration_since(now)))
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Hydrates an active cooldown window (for example loaded from persistent
+    /// storage across an app restart) into the in-memory governor state.
+    pub fn hydrate_cooldown(&self, provider: &str, remaining: Duration, consecutive_429s: u32) {
+        let key = Self::canonical_provider(provider);
+        let now = Instant::now();
+        let mut guard = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let entry = guard.providers.entry(key).or_default();
+        entry.consecutive_429s = entry.consecutive_429s.max(consecutive_429s);
+        if !remaining.is_zero() {
+            let new_until = now + remaining;
+            entry.blocked_until = Some(match entry.blocked_until {
+                Some(existing) if existing > new_until => existing,
+                _ => new_until,
+            });
+        }
+        drop(guard);
+        self.inner.changed.notify_all();
+    }
+
+    /// Clears any active cooldown window for `provider` (used when the user
+    /// triggers an explicit manual retry).
+    pub fn clear_cooldown(&self, provider: &str) {
+        let key = Self::canonical_provider(provider);
+        let mut guard = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = guard.providers.get_mut(&key) {
+            entry.blocked_until = None;
+        }
+        drop(guard);
+        self.inner.changed.notify_all();
+    }
+
     pub fn snapshot(&self, provider: &str) -> ProviderRateSnapshot {
         let key = Self::canonical_provider(provider);
         let now = Instant::now();
@@ -469,11 +506,15 @@ impl RateGovernor {
     pub fn detect_rate_limit_signal(text: &str) -> Option<Duration> {
         let lower = text.to_ascii_lowercase();
         let is_429 = lower.contains("429 too many requests")
+            || lower.contains("too many requests")
             || lower.contains("http 429")
             || lower.contains("status 429")
             || lower.contains("status: 429")
             || lower.contains("rate_limit_error")
-            || lower.contains("rate limit exceeded");
+            || lower.contains("rate limit exceeded")
+            || lower.contains("usage limit reached")
+            || lower.contains("hit your usage limit")
+            || lower.contains("quota exceeded");
         if !is_429 {
             return None;
         }

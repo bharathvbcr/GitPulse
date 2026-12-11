@@ -348,7 +348,15 @@ pub fn run() {
         .manage(mavi::MaviState::default())
         .manage(mods::ModsState::load_default())
         .setup(|app| {
-            use tauri::Manager as _;
+            use tauri::{Emitter as _, Manager as _};
+            {
+                let handle = app.handle().clone();
+                workbench::provider_scheduler::ProviderScheduler::shared().set_emitter(
+                    std::sync::Arc::new(move |snapshot| {
+                        let _ = handle.emit(mavi::PROVIDER_QUOTAS_EVENT, snapshot);
+                    }),
+                );
+            }
             // On Windows/Linux, `tauri_plugin_single_instance` establishes
             // single-instance ownership before `setup` runs. Migrate legacy
             // profile data here (gated on the shipped bundle identifier) before
@@ -686,6 +694,9 @@ pub fn run() {
             mavi::cmd_mavi_ssh_probe,
             mavi::cmd_mavi_conversation_check,
             mavi::cmd_mavi_summarize,
+            mavi::cmd_mavi_provider_quotas,
+            mavi::cmd_mavi_fallback_handoff,
+            mavi::cmd_mavi_scheduler_control,
             workbench::cmd_workbench_request,
             workbench::cmd_workbench_register_repository,
             workbench::cmd_workbench_relink_repository,

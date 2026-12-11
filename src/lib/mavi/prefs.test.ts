@@ -89,6 +89,7 @@ describe("mavi prefs clamping and parsing", () => {
       summarizeOnEnd: true,
       summaryEngine: "ai",
       summaryModel: "claude-haiku-5-5",
+      autoFallback: false,
     });
 
     expect(
@@ -191,6 +192,7 @@ describe("mavi prefs storage round-trip", () => {
       summarizeOnEnd: true,
       summaryEngine: "ai",
       summaryModel: "sonnet",
+      autoFallback: false,
     });
 
     const writesBefore = storage.writes;
@@ -247,6 +249,7 @@ describe("mavi prefs storage round-trip", () => {
       summarizeOnEnd: false,
       summaryEngine: "claude",
       summaryModel: "claude-haiku-5-5",
+      autoFallback: false,
     });
   });
 

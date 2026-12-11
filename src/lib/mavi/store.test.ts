@@ -40,8 +40,26 @@ vi.mock("./client", () => ({
     host.status = handler as (summary: unknown) => void;
     return () => {};
   },
+  onMaviProviderQuotas: async () => () => {},
   maviClient: {
     list: vi.fn(async () => host.live),
+    providerQuotas: vi.fn(async () => ({
+      nowMs: 1,
+      globalPaused: false,
+      degradedInMemory: false,
+      providers: [],
+      jobs: [],
+      policies: [],
+    })),
+    fallbackHandoff: vi.fn(async () => summary("s-fallback")),
+    schedulerControl: vi.fn(async () => ({
+      nowMs: 1,
+      globalPaused: false,
+      degradedInMemory: false,
+      providers: [],
+      jobs: [],
+      policies: [],
+    })),
     start: vi.fn(async (request: { repoPath?: string; host?: string; dir?: string; mode: string; resume?: string }) => {
       host.started.push(request);
       host.nextId += 1;

@@ -87,6 +87,12 @@ pub(crate) enum Signal {
     StatusPermissionMode(String),
     /// The agent's `system/init`, carrying its conversation id.
     Init { session_id: String },
+    /// The provider reported a rate limit or usage window cap.
+    RateLimited {
+        retry_after_ms: Option<u64>,
+        reset_at_ms: Option<u64>,
+        message: Option<String>,
+    },
     /// Nothing for the host to do.
     None,
 }
@@ -113,7 +119,81 @@ pub(crate) fn classify(line: &str) -> (Signal, Option<Value>) {
         .and_then(Value::as_str)
         .unwrap_or_default();
     let signal = match kind {
-        "result" => Signal::TurnEnded,
+        "result" => {
+            let is_error = value
+                .get("is_error")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let err_text = value
+                .get("result")
+                .or_else(|| value.get("error"))
+                .and_then(Value::as_str);
+            if is_error {
+                if let Some(text) = err_text {
+                    if let Some(hint) =
+                        crate::workbench::rate_governor::RateGovernor::detect_rate_limit_signal(
+                            text,
+                        )
+                    {
+                        let retry_after_ms = (!hint.is_zero())
+                            .then(|| u64::try_from(hint.as_millis()).unwrap_or(u64::MAX));
+                        return (
+                            Signal::RateLimited {
+                                retry_after_ms,
+                                reset_at_ms: None,
+                                message: sanitize_control_error(text),
+                            },
+                            Some(value),
+                        );
+                    }
+                }
+            }
+            Signal::TurnEnded
+        }
+        "rate_limit_event" => {
+            let info = value.get("rate_limit_info").unwrap_or(&value);
+            let status = info
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("rejected");
+            if status == "allowed" || status == "allowed_warning" {
+                Signal::None
+            } else {
+                let retry_after_ms = info
+                    .get("retry_after_ms")
+                    .or_else(|| info.get("retryAfterMs"))
+                    .and_then(Value::as_u64)
+                    .or_else(|| {
+                        info.get("retry_after")
+                            .or_else(|| info.get("retryAfter"))
+                            .and_then(Value::as_u64)
+                            .map(|s| s.saturating_mul(1000))
+                    });
+                let reset_at_ms = info
+                    .get("resetsAt")
+                    .or_else(|| info.get("resets_at"))
+                    .or_else(|| info.get("reset_at_ms"))
+                    .and_then(Value::as_u64)
+                    .map(|raw| {
+                        // Unix seconds vs Unix ms heuristic.
+                        if raw < 10_000_000_000 {
+                            raw.saturating_mul(1000)
+                        } else {
+                            raw
+                        }
+                    });
+                let message = info
+                    .get("message")
+                    .or_else(|| value.get("message"))
+                    .and_then(Value::as_str)
+                    .and_then(sanitize_control_error);
+                Signal::RateLimited {
+                    retry_after_ms,
+                    reset_at_ms,
+                    message,
+                }
+            }
+        }
         "control_request"
             if value.pointer("/request/subtype").and_then(Value::as_str)
                 == Some("can_use_tool") =>

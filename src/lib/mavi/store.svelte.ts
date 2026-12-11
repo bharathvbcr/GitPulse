@@ -21,7 +21,15 @@ import {
   type SharedContextKind,
 } from "./sharedContext";
 import { childTabs, closeThreadChildren } from "./childTabs.svelte";
-import { maviClient, onMaviEvents, onMaviStatus, type MaviModeId, type StartRequest } from "./client";
+import {
+  maviClient,
+  onMaviEvents,
+  onMaviProviderQuotas,
+  onMaviStatus,
+  type MaviModeId,
+  type StartRequest,
+} from "./client";
+import { buildFallbackHandoffPrompt } from "./providerQuotas";
 import {
   readThreadRecords,
   threadStatus,
@@ -32,10 +40,12 @@ import {
 } from "./threads";
 import type {
   MaviAttachmentDraft,
+  MaviBackend,
   MaviEntry,
   MaviSummary,
   MaviSummaryEngine,
   MaviTarget,
+  ProviderQuotasSnapshot,
   SummarizeRequest,
   ThreadState,
   ThreadWorkSummary,
@@ -225,6 +235,10 @@ class MaviStore {
   errors = $state<Record<string, string>>({});
   summarizing = $state<Record<string, boolean>>({});
   summaryErrors = $state<Record<string, string>>({});
+  /** Unified cross-provider quota snapshot (cooldowns, queued resume jobs, caps, fallback policies). */
+  providerQuotas = $state<ProviderQuotasSnapshot | null>(null);
+  /** Keys currently switching to a fallback provider. */
+  handingOff = $state<Record<string, boolean>>({});
   #started = false;
   #buffer = new Map<string, MaviEntry[]>();
   #loading = new Set<string>();
@@ -258,8 +272,12 @@ class MaviStore {
       }
       await onMaviEvents((id, entries) => this.#onEntries(id, entries));
       await onMaviStatus((summary) => this.#onSummary(summary));
+      await onMaviProviderQuotas((snapshot) => {
+        this.providerQuotas = snapshot;
+      });
       this.#started = true;
     }
+    void this.refreshProviderQuotas();
     // When the host cannot be asked, sessions are left as they were: calling
     // them "not running" would invite a second agent on a live conversation.
     const live = await maviClient.list();
@@ -1091,6 +1109,150 @@ class MaviStore {
       for (const path of summary.touched) out.push({ path, key: record.key, title: record.title, working });
     }
     return out;
+  }
+
+  /** Refreshes the persisted cross-provider quota snapshot from the Rust scheduler. */
+  async refreshProviderQuotas(): Promise<ProviderQuotasSnapshot | null> {
+    try {
+      const snap = await maviClient.providerQuotas();
+      this.providerQuotas = snap;
+      return snap;
+    } catch {
+      return this.providerQuotas;
+    }
+  }
+
+  async pauseAllAutoResume(paused: boolean): Promise<void> {
+    this.providerQuotas = await maviClient.schedulerControl({ action: "pause_all", paused });
+  }
+
+  async pauseProviderAutoResume(provider: string, paused: boolean): Promise<void> {
+    this.providerQuotas = await maviClient.schedulerControl({ action: "pause_provider", provider, paused });
+  }
+
+  async setProviderCap(provider: string, maxConcurrent: number): Promise<void> {
+    this.providerQuotas = await maviClient.schedulerControl({
+      action: "set_provider_cap",
+      provider,
+      maxConcurrent,
+    });
+  }
+
+  async setProviderAutoFallback(primaryBackend: string, enabled: boolean): Promise<void> {
+    this.providerQuotas = await maviClient.schedulerControl({
+      action: "set_auto_fallback",
+      primaryBackend,
+      enabled,
+    });
+  }
+
+  async toggleThreadAutoResume(key: string, autoResume: boolean): Promise<void> {
+    const record = this.record(key);
+    if (!record) return;
+    const timeline = this.timelines[key];
+    const existingJob = this.providerQuotas?.jobs.find((j) => j.threadKey === key);
+    if (existingJob) {
+      this.providerQuotas = await maviClient.schedulerControl({
+        action: "toggle_thread_auto_resume",
+        threadKey: key,
+        autoResume,
+      });
+      return;
+    }
+    const provider = timeline?.rateLimit?.provider ?? this.summaryOf(record)?.backend ?? "claude";
+    const resumeAtMs = timeline?.rateLimit?.resetAtMs ?? Date.now() + 60_000;
+    this.providerQuotas = await maviClient.schedulerControl({
+      action: "schedule_resume",
+      threadKey: key,
+      sessionId: record.sessionId,
+      provider,
+      model: record.model,
+      worktreeRoot: record.target.kind === "local" ? record.target.root : null,
+      resumeAtMs,
+      autoResume,
+      lastError: timeline?.rateLimit?.message ?? null,
+    });
+  }
+
+  async retryRateLimitedNow(key: string, provider: string): Promise<void> {
+    const record = this.record(key);
+    this.providerQuotas = await maviClient.schedulerControl({
+      action: "retry_now",
+      threadKey: key,
+      provider,
+    });
+    const timeline = this.timelines[key];
+    if (timeline) {
+      timeline.rateLimit = null;
+    }
+    if (record?.sessionId && this.summaryOf(record)?.phase !== "ended") {
+      const draft = (this.drafts[key] ?? "").trim();
+      const prompt = draft || "Please continue from where you stopped before the usage limit.";
+      if (draft) {
+        this.drafts[key] = "";
+      }
+      await this.send(key, prompt);
+    }
+  }
+
+  /**
+   * Stops the rate-limited process cleanly, summarizes conversation context
+   * via `buildClientTranscript`, and hands off the worktree to the selected
+   * fallback backend/model.
+   */
+  async triggerFallbackHandoff(
+    key: string,
+    targetBackend: MaviBackend,
+    targetModel: string | null,
+    options: { isAutomatic?: boolean } = {},
+  ): Promise<MaviSummary> {
+    const record = this.record(key);
+    if (!record) throw new Error("Thread not found.");
+    this.handingOff[key] = true;
+    delete this.errors[key];
+    try {
+      const timeline = this.timelines[key] ?? null;
+      const fromProvider = timeline?.rateLimit?.provider ?? this.summaryOf(record)?.backend ?? "claude";
+      const transcript = buildClientTranscript(timeline);
+      const draft = (this.drafts[key] ?? "").trim();
+      const handoffPrompt = buildFallbackHandoffPrompt({
+        fromProvider,
+        title: record.title,
+        transcript,
+        draft: draft || undefined,
+      });
+
+      const summary = await maviClient.fallbackHandoff({
+        sessionId: record.sessionId,
+        threadKey: record.key,
+        repoPath: record.target.kind === "local" ? record.target.root : null,
+        host: record.target.kind === "ssh" ? record.target.host : null,
+        dir: record.target.kind === "ssh" ? record.target.dir : null,
+        sourceMode: record.mode,
+        targetBackend,
+        targetModel,
+        handoffPrompt,
+        isAutomatic: options.isAutomatic === true,
+      });
+
+      record.sessionId = summary.id;
+      record.mode = summary.mode;
+      record.model = summary.model;
+      record.lastActivityAt = Date.now();
+      this.summaries[summary.id] = summary;
+      if (timeline) {
+        continueInNewSession(timeline);
+        timeline.rateLimit = null;
+      }
+      if (draft) {
+        this.drafts[key] = "";
+      }
+      this.#persist();
+      void this.refreshProviderQuotas();
+      return summary;
+    } finally {
+      this.handingOff[key] = false;
+    }
   }
 }
 
