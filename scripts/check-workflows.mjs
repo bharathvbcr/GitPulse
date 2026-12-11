@@ -389,6 +389,7 @@ export function workflowPolicyFindings(dir) {
       ...installActionsWithoutTool(text).map(
         (index) => `${name}: taiki-e/install-action #${index + 1} names no tool, so it installs nothing`,
       ),
+      ...concurrencyPolicyFindings(text).map((problem) => `${name}: ${problem}`),
     ];
   });
 }
@@ -819,6 +820,144 @@ function conditionText(/** @type {YamlNode} */ node) {
   const wrapped = /^\$\{\{\s*(.*?)\s*\}\}$/.exec(text);
   if (wrapped && !wrapped[1].includes("${{") && !wrapped[1].includes("}}")) text = wrapped[1];
   return text.includes("${{") || text.includes("}}") ? null : text;
+}
+
+const PR_EVENT_GUARD = /^(?:github\.event_name\s*==\s*'pull_request'|'pull_request'\s*==\s*github\.event_name)$/;
+const PR_ISOLATED_GROUP_EXPR =
+  /^(?:github\.event_name\s*==\s*'pull_request'|'pull_request'\s*==\s*github\.event_name)\s*&&\s*github\.[A-Za-z0-9_.]+\s*\|\|\s*github\.run_id$/;
+
+/**
+ * Summarizes the trigger events a workflow's `on:` block declares.
+ * A `push` trigger with `tags` and neither `branches` nor `branches-ignore` is
+ * a tag-only release trigger rather than a branch push trigger.
+ *
+ * @param {YamlNode | undefined} onNode
+ * @returns {{ hasPullRequest: boolean, hasBranchPush: boolean }}
+ */
+function workflowTriggers(onNode) {
+  if (!onNode) return { hasPullRequest: false, hasBranchPush: false };
+  if (isMap(onNode)) {
+    const hasPullRequest = onNode.has("pull_request");
+    let hasBranchPush = false;
+    if (onNode.has("push")) {
+      const push = onNode.get("push");
+      const tagOnly = isMap(push) && push.has("tags") && !push.has("branches") && !push.has("branches-ignore");
+      hasBranchPush = !tagOnly;
+    }
+    return { hasPullRequest, hasBranchPush };
+  }
+  /** @type {string[]} */
+  let events = [];
+  if (Array.isArray(onNode)) {
+    events = onNode.flatMap((item) => (!Array.isArray(item) && !isMap(item) && item.kind === "scalar" ? [item.value.trim()] : []));
+  } else if (onNode.kind === "scalar") {
+    events = [onNode.value.trim()];
+  } else if (onNode.kind === "flow" && onNode.items) {
+    events = onNode.items.map((item) => item.trim());
+  }
+  return {
+    hasPullRequest: events.includes("pull_request"),
+    hasBranchPush: events.includes("push"),
+  };
+}
+
+/**
+ * True when a `concurrency.group` expression isolates every non-PR run in its
+ * own group via `github.run_id`, preventing both mid-run cancellation and
+ * pending-queue eviction across back-to-back branch pushes or scheduled runs.
+ *
+ * @param {string} group
+ * @returns {boolean}
+ */
+function isolatesNonPrRuns(group) {
+  const expressions = [...group.matchAll(/\$\{\{([\s\S]*?)\}\}/g)].map((match) =>
+    match[1].replace(/\s+/g, " ").trim(),
+  );
+  return expressions.some((expr) => expr === "github.run_id" || PR_ISOLATED_GROUP_EXPR.test(expr));
+}
+
+/**
+ * True when a `concurrency.cancel-in-progress` node never cancels non-PR runs:
+ * omitted, literal `false`, or gated strictly on `github.event_name == 'pull_request'`.
+ *
+ * @param {YamlNode | undefined} node
+ * @returns {boolean}
+ */
+function cancelOnlyPullRequests(node) {
+  if (node === undefined || isLiteralFalse(node)) return true;
+  const text = conditionText(node);
+  return text !== null && PR_EVENT_GUARD.test(text);
+}
+
+/**
+ * Concurrency policy findings for one workflow YAML document:
+ * - Every `pull_request` workflow must define a top-level `concurrency` block
+ *   with a non-empty `group` so superseded PR runs are cancelled rather than
+ *   queued in duplicate.
+ * - Every branch `push` workflow that defines top-level `concurrency` must
+ *   isolate non-PR runs with `github.run_id` and must not cancel non-PR runs,
+ *   so rapid merge bursts neither cancel active runs nor evict pending ones.
+ *
+ * @param {string} yaml
+ * @returns {string[]}
+ */
+export function concurrencyPolicyFindings(yaml) {
+  /** @type {YamlNode} */
+  let root;
+  try {
+    root = parseWorkflowYaml(yaml);
+  } catch (error) {
+    if (!(error instanceof YamlError)) throw error;
+    return [`cannot be parsed (${error.message}); concurrency policy could not be checked`];
+  }
+  if (!isMap(root)) return ["top-level workflow document is not a mapping; concurrency policy could not be checked"];
+
+  const { hasPullRequest, hasBranchPush } = workflowTriggers(root.get("on"));
+  const concurrency = root.get("concurrency");
+
+  if (concurrency === undefined) {
+    return hasPullRequest
+      ? ["triggers on pull_request without a top-level concurrency block"]
+      : [];
+  }
+
+  /** @type {string | null} */
+  let group = null;
+  /** @type {YamlNode | undefined} */
+  let cancelInProgress;
+  if (isMap(concurrency)) {
+    const groupNode = concurrency.get("group");
+    if (groupNode !== undefined && !Array.isArray(groupNode) && !isMap(groupNode) && groupNode.kind === "scalar") {
+      group = groupNode.value.trim();
+    }
+    cancelInProgress = concurrency.get("cancel-in-progress");
+  } else if (!Array.isArray(concurrency) && concurrency.kind === "scalar") {
+    group = concurrency.value.trim();
+  }
+
+  /** @type {string[]} */
+  const findings = [];
+  if (group === null || group === "") {
+    if (hasPullRequest || hasBranchPush) {
+      findings.push("top-level concurrency block must define a non-empty group");
+    }
+    return findings;
+  }
+
+  if (hasBranchPush) {
+    if (!isolatesNonPrRuns(group)) {
+      findings.push(
+        `branch push workflow concurrency group \`${group}\` must isolate non-PR runs with \`github.run_id\` to prevent queue eviction`,
+      );
+    }
+    if (!cancelOnlyPullRequests(cancelInProgress)) {
+      findings.push(
+        "branch push workflow concurrency `cancel-in-progress` must be `false` or gated on `github.event_name == 'pull_request'`",
+      );
+    }
+  }
+
+  return findings;
 }
 
 /**
