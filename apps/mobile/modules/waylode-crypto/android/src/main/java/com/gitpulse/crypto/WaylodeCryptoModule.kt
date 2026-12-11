@@ -260,6 +260,19 @@ class WaylodeCryptoModule : Module() {
             }
         }
 
+        AsyncFunction("verifyRevocationList") { revocationsJson: String, minRevocationVersion: Long, nowSec: Long ->
+            require(revocationsJson.isNotEmpty() && minRevocationVersion >= 0L) {
+                "Malformed verifyRevocationList params"
+            }
+            val identityPub = WaylodeRustBridge.loadPinnedAccountIdentityPub(reactContext)
+            WaylodeRustBridge.nativeVerifyRevocationList(
+                revocationsJson = revocationsJson,
+                identityPubEd25519 = identityPub,
+                minRevocationVersion = minRevocationVersion,
+                nowSec = nowSec,
+            )
+        }
+
         AsyncFunction("verifyApprovalDecision") { params: Map<String, Any?> ->
             val identityPub = WaylodeRustBridge.loadPinnedAccountIdentityPub(reactContext)
             WaylodeRustBridge.nativeVerifyApprovalDecision(

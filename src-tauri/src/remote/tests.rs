@@ -418,6 +418,63 @@ fn trust_anchor_reports_locked_keychain_without_hanging() {
     let locked = InMemoryTrustAnchor::locked("screen is locked");
     assert!(locked.keychain_status().is_locked());
     assert!(RevocationCache::from_trust_anchor(&locked, Duration::from_secs(60)).is_err());
+    assert!(locked.read_min_revocation_version().is_err());
+    assert!(locked.write_min_revocation_version(1).is_err());
+}
+
+#[test]
+fn revocation_cache_persists_floor_in_keychain_and_rejects_rollback_after_restart() {
+    let now = now_secs();
+    let identity_seed = [0x77u8; 32];
+    let identity_pub = ed25519_public_from_secret(&identity_seed);
+    let anchor = Arc::new(InMemoryTrustAnchor::unlocked(
+        identity_pub,
+        [0x11u8; 32],
+        [0x22u8; 32],
+    ));
+
+    // Initial run: ingest version 7, which persists floor = 7 to Keychain.
+    let mut cache_before_restart = RevocationCache::from_shared_trust_anchor(
+        Arc::clone(&anchor) as Arc<dyn TrustAnchorProvider>,
+        Duration::from_secs(600),
+    )
+    .unwrap();
+    assert_eq!(cache_before_restart.current_version(), 0);
+
+    let v7 = issue_revocation_list(
+        &identity_seed,
+        7,
+        now - 10,
+        now + 3600,
+        vec!["dev-1".into()],
+    )
+    .unwrap();
+    cache_before_restart.update(v7, now).unwrap();
+    assert_eq!(cache_before_restart.current_version(), 7);
+    assert_eq!(anchor.read_min_revocation_version().unwrap(), 7);
+
+    // Simulated daemon restart: new RevocationCache hydrates floor = 7 from Keychain.
+    let mut cache_after_restart = RevocationCache::from_shared_trust_anchor(
+        Arc::clone(&anchor) as Arc<dyn TrustAnchorProvider>,
+        Duration::from_secs(600),
+    )
+    .unwrap();
+    assert_eq!(cache_after_restart.current_version(), 7);
+
+    // Lower version (v6) MUST be rejected even on the very first update after restart!
+    let v6 = issue_revocation_list(&identity_seed, 6, now - 5, now + 3600, vec![]).unwrap();
+    assert_eq!(
+        cache_after_restart.update(v6, now),
+        Err(ProtocolError::RevocationRollback { got: 6, min: 7 })
+    );
+    assert_eq!(cache_after_restart.current_version(), 7);
+
+    // Equal or higher version (v8) succeeds and advances persisted floor to 8.
+    let v8 = issue_revocation_list(&identity_seed, 8, now - 5, now + 3600, vec!["dev-1".into()])
+        .unwrap();
+    cache_after_restart.update(v8, now).unwrap();
+    assert_eq!(cache_after_restart.current_version(), 8);
+    assert_eq!(anchor.read_min_revocation_version().unwrap(), 8);
 }
 
 // ---------------------------------------------------------------------------

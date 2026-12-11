@@ -53,6 +53,7 @@ pub use waylode_protocol::wire::{
 use waylode_protocol::ProtocolError;
 
 use crate::agent_mailbox::{process_human_issuance_ledger, HumanIssuanceLedger};
+use crate::remote::revocations::{TrustAnchorError, TrustAnchorProvider};
 
 /// Socket file name inside Waylode's config directory (`0600` in `0700`).
 pub const SOCKET_NAME: &str = "approval-broker.sock";
@@ -244,6 +245,7 @@ struct TrustAnchorInner {
     certs: HashMap<String, DeviceCertificate>,
     revocation_list: Option<SignedRevocationList>,
     min_revocation_version: u64,
+    floor_provider: Option<Arc<dyn TrustAnchorProvider>>,
 }
 
 impl TrustAnchorInner {
@@ -267,6 +269,53 @@ impl TrustAnchorInner {
 impl TrustedApprovalKeyStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates a [`TrustedApprovalKeyStore`] hydrated from an OS Keychain-backed
+    /// [`TrustAnchorProvider`]. Loads the pinned Account `IdentityKey` and the
+    /// persisted monotonic `min_revocation_version` floor so restarts never reset
+    /// the floor to zero.
+    pub fn from_trust_anchor(
+        provider: Arc<dyn TrustAnchorProvider>,
+    ) -> Result<Self, TrustAnchorError> {
+        let identity_pub = provider.pinned_identity_key_ed25519()?;
+        let min_revocation_version = provider.read_min_revocation_version()?;
+        Ok(Self {
+            inner: Mutex::new(TrustAnchorInner {
+                identity_pub_ed25519: Some(identity_pub),
+                certs: HashMap::new(),
+                revocation_list: None,
+                min_revocation_version,
+                floor_provider: Some(provider),
+            }),
+        })
+    }
+
+    /// Attaches an OS Keychain-backed [`TrustAnchorProvider`] to an existing store,
+    /// hydrating the pinned Account `IdentityKey` and raising `min_revocation_version`
+    /// to at least the persisted Keychain floor.
+    pub fn attach_trust_anchor(
+        &self,
+        provider: Arc<dyn TrustAnchorProvider>,
+    ) -> Result<(), TrustAnchorError> {
+        let identity_pub = provider.pinned_identity_key_ed25519()?;
+        let persisted_floor = provider.read_min_revocation_version()?;
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.identity_pub_ed25519 = Some(identity_pub);
+        guard.min_revocation_version = guard.min_revocation_version.max(persisted_floor);
+        guard.floor_provider = Some(provider);
+        Ok(())
+    }
+
+    pub fn min_revocation_version(&self) -> u64 {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.min_revocation_version
     }
 
     /// Configures the Account `IdentityKey` Ed25519 public key in broker memory.
@@ -314,6 +363,17 @@ impl TrustedApprovalKeyStore {
             .ok_or(BrokerError::TrustAnchorUnconfigured)?;
         verify_revocation_list(&list, &identity_pub, guard.min_revocation_version, now_sec)
             .map_err(|e| map_protocol_error(e, "revocation-list"))?;
+        if let Some(provider) = &guard.floor_provider {
+            if list.version > guard.min_revocation_version {
+                provider
+                    .write_min_revocation_version(list.version)
+                    .map_err(|e| {
+                        BrokerError::RevocationListMissingOrStale(format!(
+                            "failed to persist revocation floor to Keychain: {e}"
+                        ))
+                    })?;
+            }
+        }
         guard.min_revocation_version = list.version;
         for revoked_id in &list.revoked_device_ids {
             guard.certs.remove(revoked_id);
@@ -2498,5 +2558,68 @@ mod tests {
             }
         );
         assert!(broker.pending_tickets().is_empty());
+    }
+
+    #[test]
+    fn trusted_approval_key_store_persists_floor_in_keychain_and_rejects_rollback_after_restart() {
+        use crate::remote::revocations::InMemoryTrustAnchor;
+        use waylode_protocol::crypto::{ed25519_public_from_secret, issue_revocation_list};
+
+        let now = 1_700_000_000i64;
+        let identity_pub = ed25519_public_from_secret(&TEST_IDENTITY_SEED);
+        let anchor = Arc::new(InMemoryTrustAnchor::unlocked(
+            identity_pub,
+            [0x31u8; 32],
+            [0x32u8; 32],
+        ));
+
+        // Initial run: install version 5 -> persisted to Keychain.
+        let store_before = TrustedApprovalKeyStore::from_trust_anchor(
+            Arc::clone(&anchor) as Arc<dyn TrustAnchorProvider>
+        )
+        .unwrap();
+        assert_eq!(store_before.min_revocation_version(), 0);
+
+        let v5 = issue_revocation_list(
+            &TEST_IDENTITY_SEED,
+            5,
+            now - 30,
+            now + 3600,
+            vec!["revoked-mob".into()],
+        )
+        .unwrap();
+        store_before.install_revocation_list(v5, now).unwrap();
+        assert_eq!(store_before.min_revocation_version(), 5);
+        assert_eq!(anchor.read_min_revocation_version().unwrap(), 5);
+
+        // Simulated restart: fresh TrustedApprovalKeyStore hydrates floor = 5 from Keychain.
+        let store_after = TrustedApprovalKeyStore::from_trust_anchor(
+            Arc::clone(&anchor) as Arc<dyn TrustAnchorProvider>
+        )
+        .unwrap();
+        assert_eq!(store_after.min_revocation_version(), 5);
+
+        // Lower version (v4) MUST be rejected after restart!
+        let v4 = issue_revocation_list(&TEST_IDENTITY_SEED, 4, now - 10, now + 3600, Vec::new())
+            .unwrap();
+        assert!(matches!(
+            store_after.install_revocation_list(v4, now),
+            Err(BrokerError::DeviceRevoked(msg)) if msg.contains("rollback")
+        ));
+        assert_eq!(store_after.min_revocation_version(), 5);
+
+        // Higher version (v6) succeeds and advances persisted Keychain floor to 6.
+        let v6 = issue_revocation_list(&TEST_IDENTITY_SEED, 6, now - 10, now + 3600, Vec::new())
+            .unwrap();
+        store_after.install_revocation_list(v6, now).unwrap();
+        assert_eq!(store_after.min_revocation_version(), 6);
+        assert_eq!(anchor.read_min_revocation_version().unwrap(), 6);
+
+        // Locked Keychain fails closed on hydration.
+        let locked = Arc::new(InMemoryTrustAnchor::locked("locked"));
+        assert!(
+            TrustedApprovalKeyStore::from_trust_anchor(locked as Arc<dyn TrustAnchorProvider>)
+                .is_err()
+        );
     }
 }

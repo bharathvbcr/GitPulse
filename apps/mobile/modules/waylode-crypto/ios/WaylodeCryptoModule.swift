@@ -238,6 +238,21 @@ public final class WaylodeCryptoModule: Module {
             ]
         }
 
+        AsyncFunction("verifyRevocationList") { (revocationsJson: String, minRevocationVersion: Int, nowSec: Int64) throws in
+            guard !revocationsJson.isEmpty, minRevocationVersion >= 0 else {
+                throw NSError(domain: "WaylodeCrypto", code: 1009, userInfo: [
+                    NSLocalizedDescriptionKey: "Malformed verifyRevocationList params",
+                ])
+            }
+            let identityPub = try self.loadSharedKeychainSecret(account: Self.pinnedAccountIdentityPubAccount)
+            try WaylodeRustBridge.shared.verifyRevocationList(
+                revocationsJson: revocationsJson,
+                identityPubEd25519: identityPub,
+                minRevocationVersion: UInt64(minRevocationVersion),
+                nowSec: nowSec
+            )
+        }
+
         AsyncFunction("verifyApprovalDecision") { (params: [String: Any]) throws -> String in
             guard
                 let decisionJson = params["decision_json"] as? String,

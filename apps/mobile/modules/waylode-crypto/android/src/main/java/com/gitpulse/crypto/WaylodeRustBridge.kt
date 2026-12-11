@@ -66,6 +66,13 @@ object WaylodeRustBridge {
         expiresAt: Long,
     ): ByteArray
 
+    external fun nativeVerifyRevocationList(
+        revocationsJson: String,
+        identityPubEd25519: ByteArray,
+        minRevocationVersion: Long,
+        nowSec: Long,
+    )
+
     external fun nativeVerifyApprovalDecision(
         decisionJson: String,
         certJson: String,

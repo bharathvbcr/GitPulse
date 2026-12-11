@@ -7,6 +7,10 @@ import type {
   ControlPlaneTransport,
   EncryptedTunnelSocket,
 } from "./ControlPlaneClient";
+import {
+  defaultRevocationFloorStore,
+  type RevocationFloorStore,
+} from "../state/revocationFloorStore";
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
 
@@ -21,6 +25,7 @@ export interface RawCarrierSocketLike {
 
 export interface PairedRelayHost {
   readonly hostId: string;
+  readonly accountId?: string;
   readonly hostLabel?: string;
   readonly relayUrl?: string;
   readonly remoteCertJson: string;
@@ -54,6 +59,8 @@ export interface NoiseRelayTransportOptions {
   readonly fetchImpl?: RelayFetchImpl;
   readonly crypto?: NoiseRelayCryptoFacade;
   readonly now?: () => number;
+  readonly revocationFloorStore?: RevocationFloorStore;
+  readonly getAccountKey?: () => string;
 }
 
 export class RelayHttpError extends Error {
@@ -472,17 +479,28 @@ export function createNoiseRelayTransport(
               );
             }
 
+            const floorStore = options.revocationFloorStore ?? defaultRevocationFloorStore;
+            const accountKey =
+              options.getAccountKey?.() ?? activeHost.accountId ?? activeHost.hostId;
+            const minRevocationVersion = await floorStore.getFloor(accountKey);
+            if (revocations.version < minRevocationVersion) {
+              throw new Error(
+                `Fail-closed: Relay revocation list rollback detected (got v${revocations.version}, min v${minRevocationVersion}).`,
+              );
+            }
+
             const hostEpoch = options.getHostEpoch();
             const streamId = `${activeHost.hostId}:${hostEpoch}`;
             const init = await crypto.tunnelInitiatorNew({
               remote_cert_json: activeHost.remoteCertJson,
               revocations_json: JSON.stringify(revocations),
-              min_revocation_version: revocations.version,
+              min_revocation_version: minRevocationVersion,
               now_sec: Math.floor(now() / 1000),
               stream_id: streamId,
               host_epoch: hostEpoch,
             });
             assertNoRawKeyMaterial(init, "tunnelInitiatorNew");
+            await floorStore.advanceFloor(revocations.version, accountKey);
 
             tunnelSessionId = init.session_id;
             activeStreamId = streamId;
