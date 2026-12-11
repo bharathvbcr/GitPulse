@@ -991,10 +991,7 @@ pub fn refusal(tool: &str, violations: &[Violation]) -> String {
         ));
     }
     if message.len() > MAX_REFUSAL_BYTES {
-        let mut end = MAX_REFUSAL_BYTES - '\u{2026}'.len_utf8();
-        while !message.is_char_boundary(end) {
-            end -= 1;
-        }
+        let end = message.floor_char_boundary(MAX_REFUSAL_BYTES - '\u{2026}'.len_utf8());
         message.truncate(end);
         message.push('\u{2026}');
     }

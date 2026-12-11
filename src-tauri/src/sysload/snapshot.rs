@@ -470,10 +470,7 @@ fn get_u64(buf: &[u8], at: usize) -> u64 {
 
 /// Writes `text` NUL-padded into a fixed field, cut at a character boundary.
 fn put_text(buf: &mut [u8], at: usize, len: usize, text: &str) {
-    let mut end = text.len().min(len - 1);
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = text.floor_char_boundary(len - 1);
     buf[at..at + len].fill(0);
     buf[at..at + end].copy_from_slice(&text.as_bytes()[..end]);
 }

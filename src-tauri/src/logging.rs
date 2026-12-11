@@ -1478,10 +1478,7 @@ fn bound_utf8(value: &str, max_bytes: usize) -> String {
     let body = max_bytes - LOG_TRUNCATION_MARKER.len();
     let head_end = value.floor_char_boundary(body * 35 / 100);
     let tail_budget = body - head_end;
-    let mut tail_start = value.len().saturating_sub(tail_budget);
-    while tail_start < value.len() && !value.is_char_boundary(tail_start) {
-        tail_start += 1;
-    }
+    let tail_start = value.ceil_char_boundary(value.len().saturating_sub(tail_budget));
     format!(
         "{}{}{}",
         &value[..head_end],

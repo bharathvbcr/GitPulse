@@ -435,10 +435,7 @@ pub fn extract_framed_log_snippet(raw_log: &str, max_bytes: usize) -> FramedCiLo
     let bounded_body = if body.len() > max_bytes {
         truncated = true;
         // Keep the tail (most recent failure output) within max_bytes on a char boundary.
-        let mut start = body.len() - max_bytes;
-        while start < body.len() && !body.is_char_boundary(start) {
-            start += 1;
-        }
+        let start = body.ceil_char_boundary(body.len() - max_bytes);
         format!("... [truncated {} bytes]\n{}", start, &body[start..])
     } else {
         body

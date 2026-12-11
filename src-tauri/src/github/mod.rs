@@ -2880,10 +2880,7 @@ fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
     let clean_body = sanitize_gh_body(&pr.body);
     let body_truncated = clean_body.len() > PR_BODY_DISPLAY_BYTES;
     let body = if body_truncated {
-        let mut cut = PR_BODY_DISPLAY_BYTES;
-        while !clean_body.is_char_boundary(cut) {
-            cut -= 1;
-        }
+        let cut = clean_body.floor_char_boundary(PR_BODY_DISPLAY_BYTES);
         clean_body[..cut].to_string()
     } else {
         clean_body
@@ -2959,10 +2956,7 @@ pub fn parse_pr_diff(number: u64, raw: &str) -> PullRequestDiff {
             total_bytes,
         };
     }
-    let mut end = MAX_PR_DIFF_BYTES;
-    while end > 0 && !raw.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = raw.floor_char_boundary(MAX_PR_DIFF_BYTES);
     let line_cut = raw[..end].rfind('\n').filter(|pos| *pos > 0).unwrap_or(end);
     PullRequestDiff {
         number,

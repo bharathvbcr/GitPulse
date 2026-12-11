@@ -164,10 +164,7 @@ fn bounded(mut text: String) -> String {
     if text.len() <= SPLIT_NOTICE_MAX_BYTES {
         return text;
     }
-    let mut cut = SPLIT_NOTICE_MAX_BYTES - '…'.len_utf8();
-    while !text.is_char_boundary(cut) {
-        cut -= 1;
-    }
+    let cut = text.floor_char_boundary(SPLIT_NOTICE_MAX_BYTES - '…'.len_utf8());
     text.truncate(cut);
     text.push('…');
     text

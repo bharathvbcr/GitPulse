@@ -6985,10 +6985,7 @@ fn clip(text: &str, bytes: usize) -> &str {
     if text.len() <= bytes {
         return text;
     }
-    let mut end = bytes;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = text.floor_char_boundary(bytes);
     &text[..end]
 }
 
@@ -7483,10 +7480,7 @@ fn truncate_marked(mut text: String, limit: usize) -> String {
     if text.len() <= limit {
         return text;
     }
-    let mut cut = limit.saturating_sub(MARKER.len());
-    while cut > 0 && !text.is_char_boundary(cut) {
-        cut -= 1;
-    }
+    let cut = text.floor_char_boundary(limit.saturating_sub(MARKER.len()));
     text.truncate(cut);
     text.push_str(MARKER);
     text

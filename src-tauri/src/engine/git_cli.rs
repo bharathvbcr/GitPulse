@@ -2060,14 +2060,8 @@ fn clamp_failure_message(diagnosis: &str, sub: &str) -> String {
     }
     let head_budget = MAX_FAILURE_MESSAGE_BYTES * FAILURE_HEAD_SHARE_PERCENT / 100;
     let tail_budget = MAX_FAILURE_MESSAGE_BYTES - head_budget;
-    let mut head_end = head_budget;
-    while !diagnosis.is_char_boundary(head_end) {
-        head_end -= 1;
-    }
-    let mut tail_start = diagnosis.len() - tail_budget;
-    while !diagnosis.is_char_boundary(tail_start) {
-        tail_start += 1;
-    }
+    let head_end = diagnosis.floor_char_boundary(head_budget);
+    let tail_start = diagnosis.ceil_char_boundary(diagnosis.len() - tail_budget);
     format!(
         "{}\n… {} bytes elided (git {sub} output truncated) …\n{}",
         &diagnosis[..head_end],

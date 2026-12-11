@@ -160,10 +160,7 @@ fn cap(text: &str) -> &str {
     if text.len() <= MAX_RENDER_BYTES {
         return text;
     }
-    let mut end = MAX_RENDER_BYTES;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = text.floor_char_boundary(MAX_RENDER_BYTES);
     let end = text[..end].rfind('\n').map_or(end, |newline| newline + 1);
     &text[..end]
 }

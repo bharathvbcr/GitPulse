@@ -85,10 +85,7 @@ fn clip(text: &str) -> String {
     if text.len() <= MAX_COMMIT_TEXT_BYTES {
         return text.to_string();
     }
-    let mut end = MAX_COMMIT_TEXT_BYTES;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = text.floor_char_boundary(MAX_COMMIT_TEXT_BYTES);
     format!("{}…", &text[..end])
 }
 

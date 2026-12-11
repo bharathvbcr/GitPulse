@@ -65,11 +65,7 @@ pub fn budget_diff(diff: &str, max_bytes: usize) -> BudgetedDiff {
     // A single file larger than the whole budget leaves nothing: keep a head
     // of it rather than sending an empty diff.
     if kept.is_empty() {
-        let budget = max_bytes.saturating_sub(1);
-        let mut cut = budget.min(diff.len());
-        while cut > 0 && !diff.is_char_boundary(cut) {
-            cut -= 1;
-        }
+        let cut = diff.floor_char_boundary(max_bytes.saturating_sub(1));
         kept.push_str(&diff[..cut]);
         files_kept = files_seen.min(1);
     }
@@ -134,10 +130,7 @@ pub fn budget_text(text: &str, max_bytes: usize) -> BudgetedDiff {
     // A single line longer than the whole budget still yields a head rather
     // than an empty context.
     if kept.is_empty() {
-        let mut cut = max_bytes.min(text.len());
-        while cut > 0 && !text.is_char_boundary(cut) {
-            cut -= 1;
-        }
+        let cut = text.floor_char_boundary(max_bytes);
         kept.push_str(&text[..cut]);
     }
     let used_bytes = kept.len();
