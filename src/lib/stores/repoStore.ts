@@ -26,17 +26,32 @@ import { sessionsByRepo, terminalSessions } from "../terminal/sessionRegistry";
 import { requestRepositoryTrust } from "../repos/repositoryTrust";
 import {
   displayName,
+  identityKey,
   isCaseInsensitiveFs,
   sameRepo,
   type PathIdentityOptions,
 } from "../repos/paths";
 import {
+  STORAGE_KEY_WORKSPACE,
   browserStorage,
+  coalescePersistedWorkspace,
+  loadPersistedWorkspace,
   savePersistedWorkspace,
   workspaceToPersisted,
+  type PersistedWorkspace,
+  type StorageLike,
   type ViewTab,
 } from "../repos/persist";
-import { emptyWorkspace, MAX_OPEN_TABS, type WorkspaceTabs } from "../repos/tabModel";
+import {
+  emptyWorkspace,
+  MAX_OPEN_TABS,
+  restoreGroupColors,
+  type TabRecord,
+  type WorkspaceTabs,
+} from "../repos/tabModel";
+import { sanitizeHistoryList } from "../views/historyList";
+import { isPopoutWindow } from "../windowing/popout";
+import { windowSyncBridge } from "../windowing/syncBridge";
 import * as workspaceSync from "../codeintel/workspaceSync";
 import { autoInit } from "../codeintel/autoInit";
 import { liveIndex } from "../codeintel/liveIndex";
@@ -143,7 +158,7 @@ import type {
   InternalState,
   RepoStoreDeps,
 } from "../repos/storeTypes";
-import { createProjectionCache, emptyProjected, project } from "../repos/projection";
+import { createProjectionCache, createSession, emptyProjected, project } from "../repos/projection";
 
 export type {
   MutationOutcome,
@@ -191,6 +206,8 @@ const PERSIST_DEBOUNCE_MS = 300;
 export function createRepoStore(deps: RepoStoreDeps = {}) {
   const invokeFn = deps.invoke ?? (invoke as InvokeFn);
   const storage = deps.storage === undefined ? browserStorage() : deps.storage;
+  const isPopout = deps.isPopout ?? isPopoutWindow();
+  const syncBridge = deps.syncBridge === undefined ? windowSyncBridge : deps.syncBridge;
   const options: PathIdentityOptions = {
     caseInsensitive: deps.caseInsensitive ?? isCaseInsensitiveFs(),
   };
@@ -258,6 +275,81 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
   let workspaceEpoch = 0;
   let droppedPaths: string[] = [];
   let persistSuspended = 0;
+  let pendingPopoutForward = false;
+  let suppressPopoutForward = false;
+
+  /**
+   * Reconciles a persisted workspace snapshot into in-memory tabs and sessions,
+   * preserving already-hydrated session state for tabs that remain open.
+   */
+  function applyPersistedWorkspaceSnapshot(persisted: PersistedWorkspace) {
+    const existingById = new Map<string, RepoSession>();
+    for (const session of Object.values(internal.sessions)) {
+      const id = identityKey(session.path, options);
+      if (id) existingById.set(id, session);
+    }
+
+    const nextTabs: TabRecord[] = [];
+    const nextSessions: Record<string, RepoSession> = {};
+    const seen = new Set<string>();
+
+    for (const tab of persisted.tabs) {
+      const id = identityKey(tab.path, options);
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      nextTabs.push({
+        id,
+        path: tab.path,
+        pinned: tab.pinned,
+        group: tab.group ?? null,
+        ...(tab.color ? { color: tab.color } : {}),
+      });
+      const prior = internal.sessions[id] ?? existingById.get(id);
+      if (prior) {
+        nextSessions[id] = {
+          ...prior,
+          id,
+          path: tab.path,
+          pinned: tab.pinned,
+          activeTab: tab.viewTab,
+          viewSections: { ...(tab.viewSections ?? {}) },
+          historyList: sanitizeHistoryList(tab.historyList),
+          terminalOpen: tab.terminalOpen ?? false,
+          searchQuery: tab.searchQuery,
+          selectedBranch: tab.selectedBranch,
+        };
+      } else {
+        nextSessions[id] = createSession(
+          { id, path: tab.path, pinned: tab.pinned },
+          {
+            activeTab: tab.viewTab,
+            viewSections: tab.viewSections,
+            historyList: sanitizeHistoryList(tab.historyList),
+            terminalOpen: tab.terminalOpen,
+            searchQuery: tab.searchQuery,
+            selectedBranch: tab.selectedBranch,
+          },
+        );
+      }
+    }
+
+    const activeTab = persisted.activePath
+      ? nextTabs.find((tab) => sameRepo(tab.path, persisted.activePath ?? "", options))
+      : undefined;
+    const activeId = activeTab?.id ?? nextTabs[0]?.id ?? null;
+    const nextWorkspace = restoreGroupColors(
+      {
+        tabs: nextTabs,
+        activeId,
+        recents: [...persisted.recents],
+        lastClosed: [...persisted.lastClosed],
+        collapsedGroups: [...(persisted.collapsedGroups ?? [])],
+      },
+      persisted.groupColors,
+    );
+    internal = { ...internal, workspace: nextWorkspace, sessions: nextSessions };
+    workspaceEpoch = persisted.epoch ?? workspaceEpoch;
+  }
 
   let publishHeld = 0;
   let publishOwed = false;
@@ -335,10 +427,26 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     if (droppedPaths.length > MAX_OPEN_TABS * 2) {
       droppedPaths = droppedPaths.slice(-MAX_OPEN_TABS * 2);
     }
+    if (isPopout && !suppressPopoutForward) {
+      pendingPopoutForward = true;
+    }
+  }
+
+  function forwardPopoutEdit() {
+    if (!isPopout || !pendingPopoutForward || suppressPopoutForward || persistSuspended > 0) return;
+    pendingPopoutForward = false;
+    const data = workspaceToPersisted(internal.workspace, internal.sessions, workspaceEpoch);
+    const closed = droppedPaths.slice();
+    droppedPaths = [];
+    syncBridge?.post({ type: "workspace:edit", workspace: data, droppedPaths: closed });
   }
 
   function persist() {
     if (persistSuspended > 0) return;
+    if (isPopout) {
+      forwardPopoutEdit();
+      return;
+    }
     if (persistTimer !== null || typeof setTimeout === "undefined") return;
     persistTimer = setTimeout(() => flushPersist(), PERSIST_DEBOUNCE_MS);
   }
@@ -349,6 +457,10 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       persistTimer = null;
     }
     if (persistSuspended > 0) return;
+    if (isPopout) {
+      forwardPopoutEdit();
+      return;
+    }
     const data = workspaceToPersisted(internal.workspace, internal.sessions, workspaceEpoch);
     const recents = internal.workspace.recents.slice(0, MENU_RECENT_CAP);
     const payload = JSON.stringify({ data, recents, dropped: droppedPaths });
@@ -607,6 +719,50 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
   // For the life of the store, not only while the poll runs. `pagehide` is
   // fired at window; this binds through the shared flush registry.
   flushOnPageHide(() => flushPersist(true));
+
+  if (isPopout && typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("storage", (event) => {
+      if (event.key !== STORAGE_KEY_WORKSPACE) return;
+      const eventStorage: StorageLike | null =
+        event.newValue !== null
+          ? {
+              getItem: (key) =>
+                key === STORAGE_KEY_WORKSPACE ? event.newValue : (storage?.getItem(key) ?? null),
+              setItem: () => {},
+              removeItem: () => {},
+            }
+          : storage;
+      const persisted = loadPersistedWorkspace(eventStorage, options);
+      suppressPopoutForward = true;
+      try {
+        applyPersistedWorkspaceSnapshot(persisted);
+        publish();
+      } finally {
+        suppressPopoutForward = false;
+      }
+    });
+  }
+
+  if (!isPopout && syncBridge) {
+    syncBridge.subscribe((message) => {
+      if (message.type !== "workspace:edit") return;
+      const existing = workspaceToPersisted(internal.workspace, internal.sessions, workspaceEpoch);
+      const nextEpoch = Math.max(workspaceEpoch, message.workspace.epoch ?? 0) + 1;
+      const merged = coalescePersistedWorkspace(
+        existing,
+        { ...message.workspace, epoch: nextEpoch },
+        options,
+        message.droppedPaths,
+      );
+      workspaceEpoch = merged.epoch ?? nextEpoch;
+      for (const path of message.droppedPaths) {
+        if (path && !droppedPaths.includes(path)) droppedPaths.push(path);
+      }
+      applyPersistedWorkspaceSnapshot(merged);
+      publish();
+      flushPersist(true);
+    });
+  }
 
   const tabActions = createTabActions({
     invoke: invokeFn,

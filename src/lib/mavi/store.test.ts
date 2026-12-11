@@ -875,4 +875,62 @@ describe("maviStore panes and shared context", () => {
     } as unknown as Parameters<typeof buildClientTranscript>[0];
     expect(buildClientTranscript(tl)).toBe("User: [shared context from “Other”] Carry on");
   });
+
+  it("syncs thread records, panes, and unsent drafts on cross-window storage events without writing back", async () => {
+    const origWindow = globalThis.window;
+    const listeners = new Map<string, Set<(event: unknown) => void>>();
+    const fakeWindow = {
+      addEventListener: (type: string, cb: (event: unknown) => void) => {
+        const set = listeners.get(type) ?? new Set();
+        set.add(cb);
+        listeners.set(type, set);
+      },
+      removeEventListener: (type: string, cb: (event: unknown) => void) => {
+        listeners.get(type)?.delete(cb);
+      },
+    };
+    Object.defineProperty(globalThis, "window", { value: fakeWindow, configurable: true });
+
+    try {
+      const store = await freshStore();
+      const setItemSpy = vi.spyOn(globalThis.localStorage, "setItem");
+      setItemSpy.mockClear();
+
+      const dispatchStorage = (key: string, newValue: string | null) => {
+        for (const cb of [...(listeners.get("storage") ?? [])]) {
+          cb({ key, newValue });
+        }
+      };
+
+      const incomingThreads = [
+        {
+          key: "thread-remote-1",
+          sessionId: null,
+          title: "Remote thread",
+          target: { kind: "local", root: "/repos/demo" },
+          mode: "ask",
+          model: null,
+          conversationId: null,
+          createdAt: 100,
+          lastActivityAt: 200,
+          seenAt: 150,
+          movedToTerminalAt: null,
+        },
+      ];
+
+      dispatchStorage("gitpulse.mavi.threads.v1", JSON.stringify(incomingThreads));
+      expect(store.records.map((r) => r.key)).toEqual(["thread-remote-1"]);
+
+      dispatchStorage("gitpulse.mavi.panes", JSON.stringify({ keys: ["thread-remote-1", null], focused: 0 }));
+      expect(store.panes.map((p) => p.key)).toEqual(["thread-remote-1", null]);
+      expect(store.focusedPane.key).toBe("thread-remote-1");
+
+      dispatchStorage("gitpulse.mavi.unsent", JSON.stringify({ "thread-remote-1": "draft from other window" }));
+      expect(store.drafts["thread-remote-1"]).toBe("draft from other window");
+
+      expect(setItemSpy).not.toHaveBeenCalled();
+    } finally {
+      Object.defineProperty(globalThis, "window", { value: origWindow, configurable: true });
+    }
+  });
 });

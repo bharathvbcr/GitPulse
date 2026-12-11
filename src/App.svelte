@@ -241,9 +241,9 @@
   import "./lib/diff/conflictSession";
   import { flushPendingWrites } from "./lib/async/deferredWrite";
   import { isSettingsSectionId, type SettingsSectionId } from "./lib/ui/settingsSections";
+  import { isPopoutWindow } from "./lib/windowing/popout";
 
-  const isPopoutMode =
-    typeof window !== "undefined" && /[?&]popout=(diff|terminal)\b/.test(window.location.search);
+  const isPopoutMode = isPopoutWindow();
 
   let isRebaseModalOpen = $state(false);
   let isCloneModalOpen = $state(false);

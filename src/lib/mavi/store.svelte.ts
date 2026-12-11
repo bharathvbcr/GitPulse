@@ -23,6 +23,7 @@ import {
 import { childTabs, closeThreadChildren } from "./childTabs.svelte";
 import { maviClient, onMaviEvents, onMaviStatus, type MaviModeId, type StartRequest } from "./client";
 import {
+  THREADS_STORAGE_KEY,
   readThreadRecords,
   threadStatus,
   titleFrom,
@@ -256,6 +257,9 @@ class MaviStore {
       for (const [key, text] of Object.entries(readUnsent(storage()))) {
         if (known.has(key) && !this.drafts[key]) this.drafts[key] = text;
       }
+      if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+        window.addEventListener("storage", this.#onStorage);
+      }
       await onMaviEvents((id, entries) => this.#onEntries(id, entries));
       await onMaviStatus((summary) => this.#onSummary(summary));
       this.#started = true;
@@ -275,6 +279,53 @@ class MaviStore {
       if (record) void this.#ensureLoaded(record);
     }
   }
+
+  /** Applies cross-window Mavi storage updates in memory without writing back to localStorage. */
+  #onStorage = (event: StorageEvent): void => {
+    if (
+      event.key !== THREADS_STORAGE_KEY &&
+      event.key !== PANES_KEY &&
+      event.key !== UNSENT_KEY
+    ) {
+      return;
+    }
+    const eventStorage = {
+      getItem: (key: string) => (key === event.key ? event.newValue : storage()?.getItem(key) ?? null),
+      setItem: () => {},
+    } as unknown as Storage;
+
+    if (event.key === THREADS_STORAGE_KEY) {
+      this.records = readThreadRecords(eventStorage);
+      return;
+    }
+
+    if (event.key === PANES_KEY) {
+      const known = new Set(this.records.map((r) => r.key));
+      const layout = readPanes(eventStorage, known);
+      if (layout) {
+        this.panes = layout.keys.map((key, index) => ({
+          id: this.panes[index]?.id ?? newPaneId(),
+          key,
+        }));
+        this.focusedPaneId = this.panes[layout.focused]!.id;
+      } else if (event.newValue === null) {
+        const id = this.panes[0]?.id ?? newPaneId();
+        this.panes = [{ id, key: null }];
+        this.focusedPaneId = id;
+      }
+      return;
+    }
+
+    if (event.key === UNSENT_KEY) {
+      const known = new Set(this.records.map((r) => r.key));
+      const incoming = readUnsent(eventStorage);
+      const nextDrafts: Record<string, string> = {};
+      for (const [key, text] of Object.entries(incoming)) {
+        if (known.size === 0 || known.has(key)) nextDrafts[key] = text;
+      }
+      this.drafts = nextDrafts;
+    }
+  };
 
   recordFor(sessionId: string): ThreadRecord | undefined {
     return this.records.find((r) => r.sessionId === sessionId);

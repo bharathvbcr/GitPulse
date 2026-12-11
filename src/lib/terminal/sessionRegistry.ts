@@ -4,9 +4,39 @@ import { identityKey, isCaseInsensitiveFs, type PathIdentityOptions } from "../r
 import { cleanTabName, type LauncherKind } from "./tabs";
 import type { KillOrigin } from "./killOrigin";
 import type { EffectiveIsolation } from "../isolation/types";
+import { windowSyncBridge, type WindowSyncBridge } from "../windowing/syncBridge";
+
+/**
+ * Serializable terminal session metadata synchronized across windows over
+ * `BroadcastChannel`. Intentionally omits raw PTY byte streams and local
+ * lifecycle callbacks (`close`, `confirmClose`, `reveal`).
+ */
+export interface RemoteTerminalSessionData {
+  key: string;
+  repoPath: string;
+  checkout?: string;
+  family?: string;
+  label: string;
+  launcher?: LauncherKind;
+  status: string;
+  sessionId?: string;
+  title?: string;
+  parentSessionId?: string;
+  childAlias?: string;
+  isActive?: boolean;
+  splitSlot?: number | null;
+  attention?: string | null;
+  isolation?: EffectiveIsolation;
+  taskRunId?: string;
+  continuesRunId?: string;
+}
 
 export interface TerminalSessionRecord {
   key: string;
+  /** Owning window ID for remote sessions synced from another webview. */
+  windowId?: string;
+  /** True for read-only entries mirrored from another window via BroadcastChannel. */
+  readOnly?: boolean;
   /** The repository tab whose panel holds this session: Go to, close and counts. */
   repoPath: string;
   /**
@@ -220,17 +250,142 @@ export class SessionCapacityError extends Error {
   }
 }
 
-/** Capacity belongs to the app, including starts and closes still in flight. */
-export function createSessionRegistry() {
+function toRemoteSessionData(record: TerminalSessionRecord): RemoteTerminalSessionData {
+  return {
+    key: record.key,
+    repoPath: record.repoPath,
+    ...(record.checkout !== undefined ? { checkout: record.checkout } : {}),
+    ...(record.family !== undefined ? { family: record.family } : {}),
+    label: record.label,
+    ...(record.launcher !== undefined ? { launcher: record.launcher } : {}),
+    status: record.status,
+    ...(record.sessionId !== undefined ? { sessionId: record.sessionId } : {}),
+    ...(record.title !== undefined ? { title: record.title } : {}),
+    ...(record.parentSessionId !== undefined ? { parentSessionId: record.parentSessionId } : {}),
+    ...(record.childAlias !== undefined ? { childAlias: record.childAlias } : {}),
+    ...(record.isActive !== undefined ? { isActive: record.isActive } : {}),
+    ...(record.splitSlot !== undefined ? { splitSlot: record.splitSlot } : {}),
+    ...(record.attention !== undefined ? { attention: record.attention } : {}),
+    ...(record.isolation !== undefined ? { isolation: record.isolation } : {}),
+    ...(record.taskRunId !== undefined ? { taskRunId: record.taskRunId } : {}),
+    ...(record.continuesRunId !== undefined ? { continuesRunId: record.continuesRunId } : {}),
+  };
+}
+
+function toReadOnlyRemoteRecord(
+  windowId: string,
+  data: RemoteTerminalSessionData,
+): TerminalSessionRecord {
+  return {
+    ...data,
+    key: `${windowId}:${data.key}`,
+    windowId,
+    readOnly: true,
+    close: async () => {},
+  };
+}
+
+/** Capacity belongs to the app, including starts, closes, and remote windows. */
+export function createSessionRegistry(syncBridge: WindowSyncBridge | null = null) {
   const records = new Map<string, TerminalSessionRecord>();
+  const remoteRecords = new Map<string, Map<string, TerminalSessionRecord>>();
   const store = writable<TerminalSessionRecord[]>([]);
-  const publish = () => store.set([...records.values()]);
+
+  function combinedRecords(): TerminalSessionRecord[] {
+    const local = [...records.values()];
+    if (remoteRecords.size === 0) return local;
+    const localNativeIds = new Set(
+      local.map((record) => record.sessionId).filter((id): id is string => Boolean(id)),
+    );
+    const out = [...local];
+    for (const windowMap of remoteRecords.values()) {
+      for (const remote of windowMap.values()) {
+        if (remote.sessionId && localNativeIds.has(remote.sessionId)) continue;
+        out.push(remote);
+      }
+    }
+    return out;
+  }
+
+  function totalSessionCount(): number {
+    return combinedRecords().length;
+  }
+
+  const publish = () => store.set(combinedRecords());
+
+  function localSnapshot(): RemoteTerminalSessionData[] {
+    return [...records.values()].map(toRemoteSessionData);
+  }
+
+  function applyRemoteSnapshot(
+    windowId: string,
+    sessions: readonly RemoteTerminalSessionData[],
+  ): void {
+    if (!windowId) return;
+    if (sessions.length === 0) {
+      if (remoteRecords.delete(windowId)) publish();
+      return;
+    }
+    const next = new Map<string, TerminalSessionRecord>();
+    for (const session of sessions) {
+      if (!session?.key || !session.repoPath) continue;
+      next.set(session.key, toReadOnlyRemoteRecord(windowId, session));
+    }
+    if (next.size === 0) {
+      if (remoteRecords.delete(windowId)) publish();
+      return;
+    }
+    remoteRecords.set(windowId, next);
+    publish();
+  }
+
+  function upsertRemoteSession(windowId: string, session: RemoteTerminalSessionData): void {
+    if (!windowId || !session?.key || !session.repoPath) return;
+    const windowMap = remoteRecords.get(windowId) ?? new Map<string, TerminalSessionRecord>();
+    windowMap.set(session.key, toReadOnlyRemoteRecord(windowId, session));
+    remoteRecords.set(windowId, windowMap);
+    publish();
+  }
+
+  function removeRemoteSession(windowId: string, key: string): void {
+    const windowMap = remoteRecords.get(windowId);
+    if (!windowMap || !windowMap.delete(key)) return;
+    if (windowMap.size === 0) remoteRecords.delete(windowId);
+    publish();
+  }
+
+  function clearRemoteWindow(windowId: string): void {
+    if (!remoteRecords.delete(windowId)) return;
+    publish();
+  }
+
+  if (syncBridge) {
+    syncBridge.subscribe((message) => {
+      if (message.type === "terminal:snapshot") {
+        applyRemoteSnapshot(message.senderId, message.sessions);
+      } else if (message.type === "terminal:upsert") {
+        upsertRemoteSession(message.senderId, message.session);
+      } else if (message.type === "terminal:remove") {
+        removeRemoteSession(message.senderId, message.key);
+      }
+    });
+    syncBridge.onPeerHello(() => {
+      const snapshot = localSnapshot();
+      if (snapshot.length > 0) {
+        syncBridge.post({ type: "terminal:snapshot", sessions: snapshot });
+      }
+    });
+    syncBridge.onPeerGone((peerId) => {
+      clearRemoteWindow(peerId);
+    });
+  }
+
   return {
     subscribe: store.subscribe,
     reserve(record: TerminalSessionRecord) {
       if (records.has(record.key)) throw new Error("This terminal already owns a session slot");
       const limit = currentSessionLimit();
-      if (records.size >= limit) throw new SessionCapacityError(limit);
+      if (totalSessionCount() >= limit) throw new SessionCapacityError(limit);
       return admit(record);
     },
     /**
@@ -245,10 +400,16 @@ export function createSessionRegistry() {
       if (records.has(record.key)) throw new Error("This terminal already owns a session slot");
       return admit(record);
     },
+    localSnapshot,
+    applyRemoteSnapshot,
+    upsertRemoteSession,
+    removeRemoteSession,
+    clearRemoteWindow,
   };
   function admit(record: TerminalSessionRecord) {
     records.set(record.key, record);
     publish();
+    syncBridge?.post({ type: "terminal:upsert", session: toRemoteSessionData(record) });
     let released = false;
     return {
       current(): TerminalSessionRecord | undefined {
@@ -258,8 +419,10 @@ export function createSessionRegistry() {
         if (released) return;
         const current = records.get(record.key) ?? record;
         if (current.status === status) return;
-        records.set(record.key, { ...current, status });
+        const next = { ...current, status };
+        records.set(record.key, next);
         publish();
+        syncBridge?.post({ type: "terminal:upsert", session: toRemoteSessionData(next) });
       },
       retitle(title: string | undefined) {
         if (released) return;
@@ -267,8 +430,10 @@ export function createSessionRegistry() {
         const normalized = cleaned || undefined;
         const current = records.get(record.key) ?? record;
         if (current.title === normalized) return;
-        records.set(record.key, { ...current, title: normalized });
+        const next = { ...current, title: normalized };
+        records.set(record.key, next);
         publish();
+        syncBridge?.post({ type: "terminal:upsert", session: toRemoteSessionData(next) });
       },
       setPlacement(placement: {
         isActive?: boolean;
@@ -287,13 +452,15 @@ export function createSessionRegistry() {
         ) {
           return;
         }
-        records.set(record.key, {
+        const next = {
           ...current,
           isActive: nextActive,
           splitSlot: nextSplitSlot,
           attention: nextAttention,
-        });
+        };
+        records.set(record.key, next);
         publish();
+        syncBridge?.post({ type: "terminal:upsert", session: toRemoteSessionData(next) });
       },
       /**
        * Records the isolation the spawn reported. A restart is a new process,
@@ -304,8 +471,10 @@ export function createSessionRegistry() {
         const current = records.get(record.key) ?? record;
         if ((current.isolation ?? null) === isolation) return;
         const { isolation: _previous, ...rest } = current;
-        records.set(record.key, isolation ? { ...rest, isolation } : rest);
+        const next = isolation ? { ...rest, isolation } : rest;
+        records.set(record.key, next);
         publish();
+        syncBridge?.post({ type: "terminal:upsert", session: toRemoteSessionData(next) });
       },
       /**
        * Records the backend id once the PTY has one.
@@ -323,16 +492,22 @@ export function createSessionRegistry() {
         const current = records.get(record.key) ?? record;
         if (current.sessionId === sessionId) return;
         for (const [key, other] of records) {
-          if (key !== record.key && other.sessionId === sessionId) records.delete(key);
+          if (key !== record.key && other.sessionId === sessionId) {
+            records.delete(key);
+            syncBridge?.post({ type: "terminal:remove", key });
+          }
         }
-        records.set(record.key, { ...current, sessionId });
+        const next = { ...current, sessionId };
+        records.set(record.key, next);
         publish();
+        syncBridge?.post({ type: "terminal:upsert", session: toRemoteSessionData(next) });
       },
       release() {
         if (released) return;
         released = true;
         records.delete(record.key);
         publish();
+        syncBridge?.post({ type: "terminal:remove", key: record.key });
       },
       /**
        * Gives this slot to another record, in one step: no capacity check,
@@ -345,9 +520,12 @@ export function createSessionRegistry() {
         if (next.key !== record.key && records.has(next.key)) throw new Error("This terminal already owns a session slot");
         released = true;
         records.delete(record.key);
+        if (next.key !== record.key) {
+          syncBridge?.post({ type: "terminal:remove", key: record.key });
+        }
         return admit(next);
       },
     };
   }
 }
-export const terminalSessions = createSessionRegistry();
+export const terminalSessions = createSessionRegistry(windowSyncBridge);

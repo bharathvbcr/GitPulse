@@ -27,6 +27,12 @@ export function parsePopoutQuery(search: string): PopoutTarget | null {
   return { kind: rawKind, repoPath };
 }
 
+/** True when the current (or provided) query string is a detached popout window. */
+export function isPopoutWindow(search?: string): boolean {
+  const query = search ?? (typeof window !== "undefined" ? (window.location?.search ?? "") : "");
+  return parsePopoutQuery(query) !== null;
+}
+
 export function buildPopoutUrl(kind: PopoutKind, repoPath: string | null, baseHref?: string): string {
   const origin =
     baseHref ??

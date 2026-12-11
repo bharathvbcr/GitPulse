@@ -502,15 +502,27 @@ export function sanitizeUserKeysConfig(raw: unknown): UserKeysConfig {
   };
 }
 
-function loadPersistedState(): { keys: UserKeysConfig; preset: KeymapPresetId; leaderKey: string } {
+function parsePersistedState(raw: string | null): {
+  keys: UserKeysConfig;
+  preset: KeymapPresetId;
+  leaderKey: string;
+} {
   try {
-    const raw = globalThis.localStorage?.getItem(STORAGE_KEY);
     if (!raw) return { keys: cloneDefaultKeys(), preset: "default", leaderKey: "Ctrl+Space" };
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     const preset: KeymapPresetId = parsed.preset === "vim-triage" ? "vim-triage" : "default";
     const leaderKey = typeof parsed.leaderKey === "string" ? parsed.leaderKey.trim() : "Ctrl+Space";
     const keys = parsed.keys ? sanitizeUserKeysConfig(parsed.keys) : cloneDefaultKeys(preset);
     return { keys, preset, leaderKey };
+  } catch {
+    return { keys: cloneDefaultKeys(), preset: "default", leaderKey: "Ctrl+Space" };
+  }
+}
+
+function loadPersistedState(): { keys: UserKeysConfig; preset: KeymapPresetId; leaderKey: string } {
+  try {
+    const raw = globalThis.localStorage?.getItem(STORAGE_KEY) ?? null;
+    return parsePersistedState(raw);
   } catch {
     return { keys: cloneDefaultKeys(), preset: "default", leaderKey: "Ctrl+Space" };
   }
@@ -533,7 +545,7 @@ function persistState(state: KeymapState): void {
 
 const LEADER_TIMEOUT_MS = 2500;
 
-function createKeymapStore() {
+export function createKeymapStore() {
   const initial = loadPersistedState();
   let state: KeymapState = {
     keys: initial.keys,
@@ -550,6 +562,23 @@ function createKeymapStore() {
     state = next;
     if (save) persistState(next);
     set(next);
+  }
+
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("storage", (event) => {
+      if (event.key !== STORAGE_KEY) return;
+      const next = parsePersistedState(event.newValue);
+      publish(
+        {
+          ...state,
+          keys: next.keys,
+          preset: next.preset,
+          leaderKey: next.leaderKey,
+          revision: state.revision + 1,
+        },
+        false,
+      );
+    });
   }
 
   function clearLeaderTimer() {
