@@ -19,8 +19,11 @@
 //! implied by calling the feature "semantic".
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::cancel::{Cancel, QueryCancelled};
+
+static SEMANTIC_INDEX_BUILDS: AtomicUsize = AtomicUsize::new(0);
 
 /// Split an identifier into lowercase terms on camelCase and non-alphanumerics.
 ///
@@ -101,6 +104,7 @@ impl SemanticIndex {
     /// been answered with a timeout must be able to stop it here rather than
     /// pay for it to finish on a blocking-pool thread nobody is reading.
     pub fn build(texts: &[String], cancel: &Cancel) -> Result<Self, QueryCancelled> {
+        SEMANTIC_INDEX_BUILDS.fetch_add(1, Ordering::Relaxed);
         let mut tokenized: Vec<Vec<String>> = Vec::with_capacity(texts.len());
         for (index, text) in texts.iter().enumerate() {
             cancel.check_every(index)?;
@@ -138,6 +142,13 @@ impl SemanticIndex {
         }
 
         Ok(Self { documents, idf })
+    }
+
+    /// Total number of [`SemanticIndex::build`] invocations in this process,
+    /// used by regression tests to verify cache hits perform zero rebuilds.
+    #[doc(hidden)]
+    pub fn build_count() -> usize {
+        SEMANTIC_INDEX_BUILDS.load(Ordering::Relaxed)
     }
 
     fn unit_vector(terms: &[String], idf: &HashMap<String, f32>) -> HashMap<String, f32> {

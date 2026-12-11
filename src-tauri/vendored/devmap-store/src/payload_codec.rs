@@ -282,3 +282,153 @@ pub(crate) fn entry_wiring_of_document(json: &str, what: &str) -> rusqlite::Resu
         .map_err(|error| refusal(format!("stored extraction for {what} is invalid: {error}")))?;
     entry_wiring_json(&parsed.wiring)
 }
+
+/// Minimal projection of a stored [`devmap_extract::model::Extraction`] that
+/// deserializes only `symbols[].qualified_name` and `symbols[].docstring`,
+/// skipping calls, imports, references, scopes, literals, and wiring.
+#[derive(serde::Deserialize)]
+struct ExtractionDocstrings {
+    symbols: Vec<SymbolDocstring>,
+}
+
+#[derive(serde::Deserialize)]
+struct SymbolDocstring {
+    qualified_name: String,
+    #[serde(default)]
+    docstring: Option<String>,
+}
+
+/// Extract non-empty trimmed docstrings keyed by `qualified_name` from a
+/// stored extraction JSON document, matching
+/// `devmap_query::ask::docstring_by_qualified_name` without allocating the
+/// rest of the `Extraction` AST.
+pub fn extend_docstrings_from_document(
+    json: &str,
+    what: &str,
+    out: &mut std::collections::HashMap<String, String>,
+) -> rusqlite::Result<()> {
+    let parsed: ExtractionDocstrings = serde_json::from_str(json)
+        .map_err(|error| refusal(format!("stored extraction for {what} is invalid: {error}")))?;
+    for symbol in parsed.symbols {
+        if let Some(raw) = symbol.docstring {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let value = if trimmed.len() == raw.len() {
+                    raw
+                } else {
+                    trimmed.to_string()
+                };
+                out.insert(symbol.qualified_name, value);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod docstring_projection_tests {
+    use std::collections::HashMap;
+
+    use devmap_extract::model::{ExtractedSymbol, Extraction, Span, SymbolKind};
+
+    use super::extend_docstrings_from_document;
+
+    fn reference_docstrings(extractions: &[Extraction]) -> HashMap<String, String> {
+        let mut map = HashMap::new();
+        for extraction in extractions {
+            for symbol in &extraction.symbols {
+                if let Some(doc) = symbol
+                    .docstring
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                {
+                    map.insert(symbol.qualified_name.clone(), doc.to_string());
+                }
+            }
+        }
+        map
+    }
+
+    fn make_symbol(name: &str, docstring: Option<&str>) -> ExtractedSymbol {
+        ExtractedSymbol {
+            name: name.to_string(),
+            qualified_name: format!("src/demo.py::{name}"),
+            kind: SymbolKind::Function,
+            span: Span {
+                start_byte: 0,
+                end_byte: 10,
+            },
+            is_exported: true,
+            docstring: docstring.map(str::to_string),
+            signature: Some(format!("def {name}():")),
+            parent_symbol: None,
+            body_signature: None,
+            declaration_hash: None,
+            return_type: None,
+        }
+    }
+
+    #[test]
+    fn minimal_projection_matches_full_extraction_including_blank_docstrings() {
+        let mut extraction: Extraction = serde_json::from_value(serde_json::json!({
+            "file_path": "src/demo.py",
+            "language": "python",
+            "content_hash": 42,
+            "parse_outcome": "Clean",
+            "symbols": [],
+            "imports": [
+                {
+                    "raw_import": "from os import path",
+                    "module_specifier": "os",
+                    "imported_names": ["path"],
+                    "local_names": ["path"],
+                    "span": { "start_byte": 0, "end_byte": 19 }
+                }
+            ],
+            "calls": [
+                {
+                    "caller_symbol": "src/demo.py::clean_doc",
+                    "callee_name": "padded_doc",
+                    "span": { "start_byte": 20, "end_byte": 32 }
+                }
+            ]
+        }))
+        .expect("build base extraction");
+        extraction.symbols = vec![
+            make_symbol("clean_doc", Some("Exact docstring")),
+            make_symbol("padded_doc", Some("  \n  Trimmed docstring \t ")),
+            make_symbol("empty_doc", Some("")),
+            make_symbol("whitespace_doc", Some("   \n\t  ")),
+            make_symbol("no_doc", None),
+        ];
+
+        let json = serde_json::to_string(&extraction).expect("serialize extraction");
+        let mut projected = HashMap::new();
+        extend_docstrings_from_document(&json, "src/demo.py", &mut projected)
+            .expect("projection succeeds");
+
+        let expected = reference_docstrings(&[extraction]);
+        assert_eq!(projected, expected);
+        assert_eq!(projected.len(), 2);
+        assert_eq!(
+            projected.get("src/demo.py::clean_doc").map(String::as_str),
+            Some("Exact docstring")
+        );
+        assert_eq!(
+            projected.get("src/demo.py::padded_doc").map(String::as_str),
+            Some("Trimmed docstring")
+        );
+    }
+
+    #[test]
+    fn minimal_projection_refuses_invalid_json() {
+        let mut out = HashMap::new();
+        let err = extend_docstrings_from_document("{not valid json", "broken.py", &mut out)
+            .expect_err("invalid JSON must fail");
+        assert!(
+            err.to_string().contains("broken.py"),
+            "refusal should name file path, got: {err}"
+        );
+    }
+}
