@@ -112,6 +112,11 @@ pub struct AgentDefaults {
     /// (`include_repo_shells: true`). Off by default (`false`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_agent_shell_reads: Option<bool>,
+    /// Whether plain dock agent launches isolate themselves in a fresh sibling
+    /// Git worktree by default. Off by default (`false`) so opt-in users keep
+    /// shell, file, and browser tabs in the active checkout unless toggled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_agent_worktree: Option<bool>,
     /// Which model each agent CLI starts with, keyed by launcher name — for a
     /// plain agent tab and a task terminal attempt alike. Absent means the
     /// CLI's own choice (its settings files, its environment, its default),
@@ -224,6 +229,12 @@ impl AgentDefaults {
     /// user-opened shell tabs inside the same trusted repository.
     pub fn allows_agent_shell_reads(&self) -> bool {
         self.allow_agent_shell_reads.unwrap_or(false)
+    }
+
+    /// Whether plain dock agent launches default to starting in a fresh
+    /// sibling Git worktree.
+    pub fn defaults_to_agent_worktree(&self) -> bool {
+        self.default_agent_worktree.unwrap_or(false)
     }
 
     /// The terminal session limit to apply: the stored one, or the default.
@@ -368,6 +379,8 @@ pub struct StoredAgentLaunch {
     pub keep_terminals_running: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allow_agent_shell_reads: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_agent_worktree: Option<bool>,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub models: std::collections::BTreeMap<String, ModelChoice>,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -455,6 +468,7 @@ impl<'de> Deserialize<'de> for StoredAgentLaunch {
             max_terminal_sessions: field(&fields, "max_terminal_sessions"),
             keep_terminals_running: field(&fields, "keep_terminals_running"),
             allow_agent_shell_reads: field(&fields, "allow_agent_shell_reads"),
+            default_agent_worktree: field(&fields, "default_agent_worktree"),
             models: lenient_models("models", fields.get("models")),
             commit_models: lenient_models("commit_models", fields.get("commit_models")),
         })
@@ -3869,6 +3883,7 @@ pub fn agent_defaults() -> AgentDefaults {
         max_terminal_sessions: cfg.agent_launch.max_terminal_sessions,
         keep_terminals_running: cfg.agent_launch.keep_terminals_running,
         allow_agent_shell_reads: cfg.agent_launch.allow_agent_shell_reads,
+        default_agent_worktree: cfg.agent_launch.default_agent_worktree,
         models: cfg.agent_launch.models,
         commit_models: cfg.agent_launch.commit_models,
     };
@@ -3940,6 +3955,7 @@ pub fn set_agent_defaults(next: AgentDefaults) -> Result<(), String> {
             max_terminal_sessions: next.max_terminal_sessions,
             keep_terminals_running: next.keep_terminals_running,
             allow_agent_shell_reads: next.allow_agent_shell_reads,
+            default_agent_worktree: next.default_agent_worktree,
             models: next
                 .models
                 .into_iter()
@@ -6184,6 +6200,30 @@ mod tests {
             corrupt["agent_launch"]["max_terminal_sessions"] = serde_json::json!(24);
             fs::write(path, corrupt.to_string()).unwrap();
             assert!(!agent_defaults().allows_agent_shell_reads());
+            assert_eq!(agent_defaults().terminal_sessions(), 24);
+        });
+    }
+
+    #[test]
+    fn default_agent_worktree_defaults_off_persists_and_degrades_safely() {
+        with_temp_config(|path| {
+            assert!(!agent_defaults().defaults_to_agent_worktree());
+            let on = AgentDefaults {
+                default_agent_worktree: Some(true),
+                ..AgentDefaults::default()
+            };
+            set_agent_defaults(on.clone()).unwrap();
+            assert_eq!(agent_defaults(), on);
+            assert!(agent_defaults().defaults_to_agent_worktree());
+            let written: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+            assert_eq!(written["agent_launch"]["default_agent_worktree"], true);
+
+            let mut corrupt = written;
+            corrupt["agent_launch"]["default_agent_worktree"] = serde_json::json!("yes");
+            corrupt["agent_launch"]["max_terminal_sessions"] = serde_json::json!(24);
+            fs::write(path, corrupt.to_string()).unwrap();
+            assert!(!agent_defaults().defaults_to_agent_worktree());
             assert_eq!(agent_defaults().terminal_sessions(), 24);
         });
     }

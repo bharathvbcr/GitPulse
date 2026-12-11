@@ -12,8 +12,8 @@
   import { closeWithConfirmation, sessionByNativeId, terminalSessions, type TerminalSessionRecord } from "../terminal/sessionRegistry";
   import { terminalSessionLimit } from "../terminal/sessionLimit";
   import type { ResizeCause } from "../terminal/resizeLog";
-  import { loadAgentDefaults } from "../stores/agentDefaultsStore";
-  import type { PermissionMode } from "../terminal/agentDefaults";
+  import { agentDefaultsStore, loadAgentDefaults } from "../stores/agentDefaultsStore";
+  import { defaultsToAgentWorktree, type PermissionMode } from "../terminal/agentDefaults";
   import type { FocusOutcome } from "../terminal/sessionFocus";
   import { claimedFileOpen, claimedReference, isPromptLauncher, terminalLaunchRequests } from "../terminal/launchRequests";
   import {
@@ -288,6 +288,7 @@
     stripTitleSpinner,
     terminalTabChord,
     terminalTabDestination,
+    type AgentLauncherKind,
     type SessionKind,
     type LauncherKind,
     type TabKind,
@@ -1953,8 +1954,14 @@
     setSection("shell");
     void tick().then(() => revealTab(id));
   }
-  function launchAgent(kind: SessionKind) {
-    const created = newTab(kind);
+  async function launchAgent(kind: SessionKind) {
+    let created: string | null = null;
+    if (shouldLaunchInWorktree(kind)) {
+      const launched = await launchAgentInWorktree(kind);
+      created = launched?.tabId ?? null;
+    } else {
+      created = newTab(kind);
+    }
     if (!created) return;
     setSection("shell");
     void tick().then(() => revealTab(created));
@@ -2478,6 +2485,113 @@
   }
 
   let creatingWorktreePreset = $state(false);
+  let dockWorktreeOverride = $state<boolean | null>(null);
+  const defaultWorktreeSetting = $derived(defaultsToAgentWorktree($agentDefaultsStore.defaults));
+  let syncedDefaultWorktree = defaultsToAgentWorktree(get(agentDefaultsStore).defaults);
+  $effect(() => {
+    const nextDefault = defaultWorktreeSetting;
+    untrack(() => {
+      if (nextDefault !== syncedDefaultWorktree) {
+        syncedDefaultWorktree = nextDefault;
+        dockWorktreeOverride = null;
+      }
+    });
+  });
+  const dockWorktreeEnabled = $derived(dockWorktreeOverride ?? defaultWorktreeSetting);
+  const worktreeToggleAvailable = $derived(
+    Boolean(repoPath && onCreateAgentWorktree && isHandoffCapableLauncher(nextLauncher)),
+  );
+
+  function shouldLaunchInWorktree(kind: TabKind): kind is AgentLauncherKind {
+    return Boolean(
+      repoPath && onCreateAgentWorktree && dockWorktreeEnabled && isHandoffCapableLauncher(kind),
+    );
+  }
+
+  function generateAutoWorktreeSlug(agentKind: AgentLauncherKind): string {
+    const suffix =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID().slice(0, 4)
+        : Math.random().toString(36).slice(2, 6).padEnd(4, "0");
+    return sanitizeWorktreeSlug(`${agentKind}-${suffix}`) ?? `${agentKind}-wt`;
+  }
+
+  /**
+   * Provisions a sibling Git worktree (`<repo>.wt-<slug>` on branch `wt/<slug>`)
+   * and opens an agent tab bound to that checkout without silently falling back
+   * to the active checkout on failure.
+   */
+  async function launchAgentInWorktree(
+    agentKind: AgentLauncherKind,
+    options: { slug?: string; extraTabSlots?: number } = {},
+  ): Promise<{ tabId: string; checkoutPath: string; slug: string } | null> {
+    const baseRepo = repoPath;
+    if (!baseRepo || !onCreateAgentWorktree || creatingWorktreePreset) return null;
+    const extraTabSlots = options.extraTabSlots ?? 0;
+    if (
+      !canCreateKind(agentKind) ||
+      tabState.tabs.length + 1 + extraTabSlots > MAX_STRIP_TABS ||
+      $terminalSessions.length + 1 > $terminalSessionLimit
+    ) {
+      sessionError = capacityTitleFor(agentKind);
+      return null;
+    }
+    const slug = sanitizeWorktreeSlug(options.slug ?? generateAutoWorktreeSlug(agentKind));
+    if (!slug) return null;
+
+    const trimmedRepo = baseRepo.replace(/[\\/]+$/, "");
+    const sep = trimmedRepo.includes("\\") ? "\\" : "/";
+    const lastSep = Math.max(trimmedRepo.lastIndexOf("/"), trimmedRepo.lastIndexOf("\\"));
+    if (lastSep <= 0) {
+      sessionError = "Couldn't resolve the parent directory for the sibling worktree.";
+      return null;
+    }
+    const parentDir = trimmedRepo.slice(0, lastSep);
+    const repoBase = trimmedRepo.slice(lastSep + 1);
+    const targetPath = `${parentDir}${sep}${repoBase}.wt-${slug}`;
+    const newBranch = `wt/${slug}`;
+
+    creatingWorktreePreset = true;
+    try {
+      const outcome = await onCreateAgentWorktree(targetPath, newBranch);
+      if (!outcome.ok) {
+        const message = outcome.error
+          ? `Couldn't create the isolated worktree: ${outcome.error}`
+          : "Couldn't create the isolated worktree.";
+        if (visible && repoPath && sameRepo(repoPath, baseRepo, pathOpts)) {
+          sessionError = message;
+        } else {
+          toastStore.error(message);
+        }
+        return null;
+      }
+      if (!repoPath || !sameRepo(repoPath, baseRepo, pathOpts)) return null;
+
+      const checkoutPath = outcome.path;
+      showShell();
+      const openedAgent = openCheckoutTab(tabState, agentKind, {
+        checkout: checkoutPath,
+        name: `${launcherLabel(agentKind)} · ${slug}`,
+      });
+      if (!openedAgent.id) {
+        sessionError = capacityTitleFor(agentKind);
+        return null;
+      }
+      focusTabStrip = false;
+      tabState = openedAgent.state;
+      return { tabId: openedAgent.id, checkoutPath, slug };
+    } catch (err) {
+      const message = `Couldn't create the isolated worktree: ${describeError(err, "terminal")}`;
+      if (visible && repoPath && sameRepo(repoPath, baseRepo, pathOpts)) {
+        sessionError = message;
+      } else {
+        toastStore.error(message);
+      }
+      return null;
+    } finally {
+      creatingWorktreePreset = false;
+    }
+  }
 
   /**
    * "Continue in Mavi": the conversation moves to a Mavi thread, which shows
@@ -2530,68 +2644,29 @@
     const slug = sanitizeWorktreeSlug(rawSlug);
     if (!slug || !repoPath || !sameRepo(repoPath, baseRepo, pathOpts)) return;
 
-    const trimmedRepo = baseRepo.replace(/[\\/]+$/, "");
-    const sep = trimmedRepo.includes("\\") ? "\\" : "/";
-    const lastSep = Math.max(trimmedRepo.lastIndexOf("/"), trimmedRepo.lastIndexOf("\\"));
-    if (lastSep <= 0) {
-      sessionError = "Couldn't resolve the parent directory for the sibling worktree.";
-      return;
-    }
-    const parentDir = trimmedRepo.slice(0, lastSep);
-    const repoBase = trimmedRepo.slice(lastSep + 1);
-    const targetPath = `${parentDir}${sep}${repoBase}.wt-${slug}`;
-    const newBranch = `wt/${slug}`;
+    const launched = await launchAgentInWorktree(agentKind, { slug, extraTabSlots: 1 });
+    if (!launched) return;
 
-    creatingWorktreePreset = true;
-    try {
-      const outcome = await onCreateAgentWorktree(targetPath, newBranch);
-      if (!outcome.ok) {
-        if (outcome.error) {
-          if (visible && repoPath && sameRepo(repoPath, baseRepo, pathOpts)) {
-            sessionError = `Couldn't create the isolated worktree: ${outcome.error}`;
-          } else {
-            toastStore.error(`Couldn't create the isolated worktree: ${outcome.error}`);
-          }
-        }
-        return;
-      }
-      if (!repoPath || !sameRepo(repoPath, baseRepo, pathOpts)) return;
-
-      const checkoutPath = outcome.path;
-      showShell();
-      const openedAgent = openCheckoutTab(tabState, agentKind, {
-        checkout: checkoutPath,
-        name: `${launcherLabel(agentKind)} · ${slug}`,
-      });
-      if (!openedAgent.id) {
-        sessionError = capacityTitleFor(agentKind);
-        return;
-      }
-      const openedFile = openFileTab(openedAgent.state, {
-        checkout: checkoutPath,
-        reuseExisting: false,
-        focus: false,
-      });
-      focusTabStrip = false;
-      zoomedPaneId = null;
-      startFollowing(openedFile.id && openedFile.id !== openedAgent.id ? openedFile.id : null);
-      const focusedAgent = activateTab(openedFile.state, openedAgent.id);
-      if (openedFile.id && openedFile.id !== openedAgent.id) {
-        const tree = splitPane(null, openedAgent.id, openedFile.id, "row", "after", 0.5);
-        applyGroupsAndCoLocate(
-          upsertSplitGroup(splitGroups, tree, {
-            name: `${launcherLabel(agentKind)} · ${slug}`,
-            activePaneId: openedAgent.id,
-          }),
-          focusedAgent,
-        );
-      } else {
-        tabState = focusedAgent;
-      }
-    } catch (err) {
-      sessionError = `Couldn't create the isolated worktree: ${describeError(err, "terminal")}`;
-    } finally {
-      creatingWorktreePreset = false;
+    const openedFile = openFileTab(tabState, {
+      checkout: launched.checkoutPath,
+      reuseExisting: false,
+      focus: false,
+    });
+    focusTabStrip = false;
+    zoomedPaneId = null;
+    startFollowing(openedFile.id && openedFile.id !== launched.tabId ? openedFile.id : null);
+    const focusedAgent = activateTab(openedFile.state, launched.tabId);
+    if (openedFile.id && openedFile.id !== launched.tabId) {
+      const tree = splitPane(null, launched.tabId, openedFile.id, "row", "after", 0.5);
+      applyGroupsAndCoLocate(
+        upsertSplitGroup(splitGroups, tree, {
+          name: `${launcherLabel(agentKind)} · ${launched.slug}`,
+          activePaneId: launched.tabId,
+        }),
+        focusedAgent,
+      );
+    } else {
+      tabState = focusedAgent;
     }
   }
 
@@ -2883,6 +2958,10 @@
       if (!opened.id) return false;
       tabState = opened.state;
       return true;
+    }
+    if (shouldLaunchInWorktree(launcher)) {
+      const launched = await launchAgentInWorktree(launcher);
+      return launched !== null;
     }
     const fromId = tabState.activeId;
     // An unreadable context offers no directory, so the tab starts at the root.
@@ -6262,6 +6341,25 @@
         >
           <Bookmark size={13} />
         </button>
+        <button
+          type="button"
+          class="gp-btn px-1.5! py-0.5! text-micro! flex items-center gap-1 shrink-0 {dockWorktreeEnabled && worktreeToggleAvailable ? 'bg-accent/15 border-accent/65 text-accent font-semibold' : 'text-textMuted'}"
+          data-size="sm"
+          data-testid="terminal-worktree-toggle"
+          aria-pressed={dockWorktreeEnabled && worktreeToggleAvailable}
+          disabled={!worktreeToggleAvailable || creatingWorktreePreset}
+          title={!onCreateAgentWorktree
+            ? "Worktree isolation is unavailable for this repository"
+            : !isHandoffCapableLauncher(nextLauncher)
+              ? "Select an agent launcher to isolate new dock sessions in a Git worktree"
+              : dockWorktreeEnabled
+                ? "Worktree isolation ON — new dock agent sessions open in a fresh sibling Git worktree. Click to turn off."
+                : "Isolate new dock agent sessions in a fresh sibling Git worktree"}
+          onclick={() => (dockWorktreeOverride = !dockWorktreeEnabled)}
+        >
+          <GitBranch size={12} class="shrink-0" />
+          <span>Worktree</span>
+        </button>
         <div class="relative shrink-0" data-terminal-launcher>
           <button
             bind:this={launcherTriggerEl}
@@ -6283,7 +6381,7 @@
           type="button"
           class="gp-icon-btn"
           data-terminal-new
-          disabled={!repoPath || !canCreateKind(nextLauncher)}
+          disabled={!repoPath || !canCreateKind(nextLauncher) || (shouldLaunchInWorktree(nextLauncher) && creatingWorktreePreset)}
           onclick={() => void openBeside(nextLauncher)}
           oncontextmenu={(event) => {
             if (!repoPath || !activeId) return;
@@ -7812,9 +7910,15 @@
                 data-size="sm"
                 data-testid={`terminal-empty-launch-${launcher.kind}`}
                 data-terminal-new-browser={launcher.kind === "browser" ? "" : undefined}
-                disabled={!canCreateKind(launcher.kind)}
+                disabled={!canCreateKind(launcher.kind) || (shouldLaunchInWorktree(launcher.kind) && creatingWorktreePreset)}
                 title={capacityTitleFor(launcher.kind)}
-                onclick={() => newTab(launcher.kind)}
+                onclick={() => {
+                  if (shouldLaunchInWorktree(launcher.kind)) {
+                    void launchAgentInWorktree(launcher.kind);
+                  } else {
+                    newTab(launcher.kind);
+                  }
+                }}
               >
                 <LauncherIcon kind={launcher.kind} size={12} /> {launcher.label}
               </button>
