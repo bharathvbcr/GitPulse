@@ -20,10 +20,10 @@
   import { toastStore } from "../stores/toastStore";
   import { reportPanelError } from "../diagnostics/report";
   import { LAYERS } from "../ui/layers";
+  import { forgeKindLabel } from "../forge/client";
   import Checkbox from "./Checkbox.svelte";
   import Skeleton from "./Skeleton.svelte";
   import type {
-    ForgeKind,
     StackSyncExecutionResult,
     StackSyncMode,
     StackSyncPhase,
@@ -99,12 +99,6 @@
   const hasInterruptedJournal = $derived(
     Boolean(plan?.has_existing_journal && plan.existing_journal) || pausedForSecretScan,
   );
-
-  function forgeLabel(kind: ForgeKind): string {
-    if (kind === "gitlab") return "GitLab";
-    if (kind === "bitbucket") return "Bitbucket";
-    return "GitHub";
-  }
 
   function stepTone(status: StackSyncStepStatus): "ok" | "warn" | "danger" | "accent" | "neutral" {
     switch (status) {
@@ -342,13 +336,13 @@
 
 {#if open}
   <div
-    class="fixed inset-0 flex justify-end"
+    class="gp-scrim bg-black/40 flex justify-end gp-gpu"
     style="z-index: {LAYERS.MODAL}"
     data-testid="stack-sync-inspector-backdrop"
   >
     <button
       type="button"
-      class="flex-1 bg-background/60 cursor-default"
+      class="flex-1 cursor-default"
       aria-label="Close Stack Sync Inspector"
       onclick={() => !syncing && onClose()}
     ></button>
@@ -367,7 +361,7 @@
             <h2 class="text-sm font-semibold text-textPrimary truncate">Stack Sync Inspector</h2>
             {#if plan}
               <span class="gp-chip font-mono" data-tone="accent" data-testid="stack-sync-forge-badge">
-                {forgeLabel(plan.forge_kind)}
+                {forgeKindLabel(plan.forge_kind)}
               </span>
             {/if}
           </div>

@@ -39,15 +39,7 @@ export interface StackHierarchyPayload {
   walk_incomplete: boolean;
 }
 
-export type ForgeKind = "github" | "gitlab" | "bitbucket";
-
-export interface ForgeRepoRef {
-  kind: ForgeKind;
-  host: string;
-  owner: string;
-  name: string;
-  full_path: string;
-}
+import type { ForgeKind, ForgeRepoRef } from "../forge/client";
 
 export type StackSyncMode = "submit" | "post_merge";
 
@@ -126,12 +118,12 @@ export interface StackSyncJournalSummary {
 }
 
 export interface StackSyncPlanOptions {
-  mode?: StackSyncMode;
+  mode?: StackSyncMode | null;
   target_branch?: string | null;
-  draft?: boolean;
-  push_branches?: boolean;
-  delete_merged_branches?: boolean;
-  titles?: Record<string, string>;
+  draft?: boolean | null;
+  push_branches?: boolean | null;
+  delete_merged_branches?: boolean | null;
+  titles?: Record<string, string> | null;
 }
 
 export interface StackSyncPlan {
