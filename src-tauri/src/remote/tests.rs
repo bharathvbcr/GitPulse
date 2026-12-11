@@ -1891,3 +1891,511 @@ fn approval_state_write_does_not_follow_a_planted_temp_symlink_and_is_private() 
     assert_eq!(mode(dir.path()), 0o700);
     assert!(!tmp.exists(), "the temp name is gone after the rename");
 }
+
+#[test]
+fn primary_relay_defaults_match_waylode_with_legacy_fallbacks_and_no_native_tls() {
+    use super::config::{
+        DEFAULT_CLOUD_RELAY_URL, DEFAULT_KEYCHAIN_ACCESS_GROUP, LEGACY_CLOUD_RELAY_URL,
+        LEGACY_KEYCHAIN_ACCESS_GROUP,
+    };
+    assert_eq!(DEFAULT_CLOUD_RELAY_URL, "wss://relay.waylode.dev");
+    assert_eq!(LEGACY_CLOUD_RELAY_URL, "wss://relay.gitpulse.dev");
+    assert_eq!(DEFAULT_KEYCHAIN_ACCESS_GROUP, "dev.vbcr.waylode.shared");
+    assert_eq!(LEGACY_KEYCHAIN_ACCESS_GROUP, "com.gitpulse.desktop.shared");
+
+    // Legacy wss://relay.gitpulse.dev remains accepted for Pro tier backwards compatibility.
+    let legacy_pro = RemoteControlConfig {
+        tier: Tier::Pro,
+        remote_control_enabled: true,
+        relay_url: Some(LEGACY_CLOUD_RELAY_URL.to_string()),
+        ..RemoteControlConfig::default()
+    };
+    let eff = evaluate_relay_gate(&legacy_pro, None, now_secs())
+        .expect("legacy relay URL remains accepted for backwards compatibility");
+    assert_eq!(eff.relay_url, LEGACY_CLOUD_RELAY_URL);
+
+    // Primary Cargo.toml must never add native-tls or OpenSSL.
+    let cargo_toml = include_str!("../../Cargo.toml");
+    assert!(
+        !cargo_toml.contains("native-tls ="),
+        "GitPulse Cargo.toml must not depend on native-tls"
+    );
+    assert!(
+        !cargo_toml.contains("\"native-tls\""),
+        "GitPulse Cargo.toml must not enable reqwest native-tls"
+    );
+}
+
+#[test]
+fn relay_tls_fails_closed_on_malformed_ca_or_client_key_without_leaking_secrets() {
+    use super::transport::{relay_tls_client_config_with_options, RelayTlsOptions};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    let bad_ca = dir.path().join("bad-ca.pem");
+    std::fs::write(
+        &bad_ca,
+        "-----BEGIN CERTIFICATE-----\nNOT_BASE64!!!\n-----END CERTIFICATE-----\n",
+    )
+    .unwrap();
+    let err = relay_tls_client_config_with_options(&RelayTlsOptions {
+        custom_ca_pem_path: Some(bad_ca),
+        ..Default::default()
+    })
+    .expect_err("malformed custom CA must fail closed");
+    assert!(err.contains("custom CA"), "{err}");
+
+    let sentinel = "SUPER_SECRET_PRIVATE_KEY_MATERIAL_DO_NOT_LOG";
+    let bad_key = dir.path().join("client.key");
+    std::fs::write(
+        &bad_key,
+        format!("-----BEGIN PRIVATE KEY-----\n{sentinel}\n-----END PRIVATE KEY-----\n"),
+    )
+    .unwrap();
+    let out = std::process::Command::new("openssl")
+        .args([
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            dir.path().join("tmp.key").to_str().unwrap(),
+            "-out",
+            dir.path().join("tmp.crt").to_str().unwrap(),
+            "-days",
+            "1",
+            "-subj",
+            "/CN=test-client",
+        ])
+        .output()
+        .expect("run openssl");
+    assert!(out.status.success());
+    let err = relay_tls_client_config_with_options(&RelayTlsOptions {
+        client_cert_pem_path: Some(dir.path().join("tmp.crt")),
+        client_key_pem_path: Some(bad_key),
+        ..Default::default()
+    })
+    .expect_err("malformed client private key must fail closed");
+    assert!(
+        !err.contains(sentinel),
+        "error leaked private key material: {err}"
+    );
+}
+
+#[test]
+fn mdm_policy_overrides_remote_config_and_org_pubkey_in_primary() {
+    use super::mdm::{
+        load_pinned_org_key, set_test_managed_relay_policy, ManagedRelayPolicy,
+        WAYLODE_ORG_PUBKEY_HEX_ENV,
+    };
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mdm_sk = ed25519_dalek::SigningKey::from_bytes(&[0x44u8; 32]);
+    let mdm_vk = mdm_sk.verifying_key();
+    let mdm_hex = waylode_protocol::canonical::hex_encode(mdm_vk.as_bytes());
+    let env_sk = ed25519_dalek::SigningKey::from_bytes(&[0x55u8; 32]);
+    let env_hex = waylode_protocol::canonical::hex_encode(env_sk.verifying_key().as_bytes());
+
+    let serial = crate::test_support::env::env_serial();
+    let _env =
+        crate::test_support::env::bind_env(&serial).set(WAYLODE_ORG_PUBKEY_HEX_ENV, &env_hex);
+    let _mdm = set_test_managed_relay_policy(Ok(Some(ManagedRelayPolicy {
+        relay_url: Some("https://byoc.corp.internal".to_string()),
+        org_pubkey_hex: Some(mdm_hex),
+        ..ManagedRelayPolicy::default()
+    })));
+
+    let effective_vk = load_pinned_org_key(dir.path()).expect("MDM pinned org key");
+    assert_eq!(effective_vk.as_bytes(), mdm_vk.as_bytes());
+
+    let cfg = RemoteControlConfig {
+        tier: Tier::Pro,
+        remote_control_enabled: true,
+        relay_url: Some(DEFAULT_CLOUD_RELAY_URL.to_string()),
+        ..RemoteControlConfig::default()
+    };
+    let eff = evaluate_relay_gate(&cfg, Some(&effective_vk), now_secs()).expect("MDM pinned gate");
+    assert_eq!(eff.relay_url, "wss://byoc.corp.internal");
+}
+
+#[test]
+fn tunnel_completes_custom_ca_mtls_through_http_connect_proxy() {
+    use super::mdm::{set_test_managed_relay_policy, ManagedRelayPolicy};
+    use super::transport::{connect_tcp_via_http_proxy_for_url, resolve_proxy_for_url};
+    use base64::Engine as _;
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().expect("pki tempdir");
+    let run_openssl = |args: &[&str]| {
+        let out = std::process::Command::new("openssl")
+            .args(args)
+            .output()
+            .expect("spawn openssl");
+        assert!(out.status.success(), "openssl failed: {:?}", args);
+    };
+    let ca_key = dir.path().join("ca.key");
+    let ca_crt = dir.path().join("ca.crt");
+    let srv_key = dir.path().join("server.key");
+    let srv_csr = dir.path().join("server.csr");
+    let srv_crt = dir.path().join("server.crt");
+    let srv_ext = dir.path().join("server.ext");
+    let cli_key = dir.path().join("client.key");
+    let cli_csr = dir.path().join("client.csr");
+    let cli_crt = dir.path().join("client.crt");
+    let cli_ext = dir.path().join("client.ext");
+    std::fs::write(
+        &srv_ext,
+        "subjectAltName=DNS:byoc-relay.test\nextendedKeyUsage=serverAuth\n",
+    )
+    .unwrap();
+    std::fs::write(&cli_ext, "extendedKeyUsage=clientAuth\n").unwrap();
+
+    run_openssl(&[
+        "req",
+        "-x509",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-keyout",
+        ca_key.to_str().unwrap(),
+        "-out",
+        ca_crt.to_str().unwrap(),
+        "-days",
+        "1",
+        "-subj",
+        "/CN=Waylode Test CA",
+    ]);
+    run_openssl(&[
+        "req",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-keyout",
+        srv_key.to_str().unwrap(),
+        "-out",
+        srv_csr.to_str().unwrap(),
+        "-subj",
+        "/CN=byoc-relay.test",
+    ]);
+    run_openssl(&[
+        "x509",
+        "-req",
+        "-in",
+        srv_csr.to_str().unwrap(),
+        "-CA",
+        ca_crt.to_str().unwrap(),
+        "-CAkey",
+        ca_key.to_str().unwrap(),
+        "-CAcreateserial",
+        "-out",
+        srv_crt.to_str().unwrap(),
+        "-days",
+        "1",
+        "-extfile",
+        srv_ext.to_str().unwrap(),
+    ]);
+    run_openssl(&[
+        "req",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-keyout",
+        cli_key.to_str().unwrap(),
+        "-out",
+        cli_csr.to_str().unwrap(),
+        "-subj",
+        "/CN=waylode-client",
+    ]);
+    run_openssl(&[
+        "x509",
+        "-req",
+        "-in",
+        cli_csr.to_str().unwrap(),
+        "-CA",
+        ca_crt.to_str().unwrap(),
+        "-CAkey",
+        ca_key.to_str().unwrap(),
+        "-CAcreateserial",
+        "-out",
+        cli_crt.to_str().unwrap(),
+        "-days",
+        "1",
+        "-extfile",
+        cli_ext.to_str().unwrap(),
+    ]);
+
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut ca_roots = rustls::RootCertStore::empty();
+    for cert in CertificateDer::pem_file_iter(&ca_crt).unwrap() {
+        ca_roots.add(cert.unwrap()).unwrap();
+    }
+    let client_verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(ca_roots),
+        provider.clone(),
+    )
+    .build()
+    .unwrap();
+    let srv_certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(&srv_crt)
+        .unwrap()
+        .map(|c| c.unwrap())
+        .collect();
+    let srv_priv = PrivateKeyDer::from_pem_file(&srv_key).unwrap();
+    let server_tls = Arc::new(
+        rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_client_cert_verifier(client_verifier)
+            .with_single_cert(srv_certs, srv_priv)
+            .unwrap(),
+    );
+
+    let mtls_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mtls_addr = mtls_listener.local_addr().unwrap();
+    let mtls_hits = Arc::new(AtomicUsize::new(0));
+    let srv_hits = mtls_hits.clone();
+    let srv_thread = std::thread::spawn(move || {
+        if let Ok((tcp, _)) = mtls_listener.accept() {
+            let tls = server_tls;
+            let hits = srv_hits;
+            let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+            let Ok(conn) = rustls::ServerConnection::new(tls) else {
+                return;
+            };
+            let mut stream = rustls::StreamOwned::new(conn, tcp);
+            let mut req_buf = [0u8; 4096];
+            let Ok(n) = stream.read(&mut req_buf) else {
+                return;
+            };
+            if n == 0 || stream.conn.peer_certificates().is_none_or(|c| c.is_empty()) {
+                return;
+            }
+            hits.fetch_add(1, Ordering::SeqCst);
+            let req_str = String::from_utf8_lossy(&req_buf[..n]);
+            let ws_key = req_str
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("sec-websocket-key")
+                        .then(|| v.trim().to_string())
+                })
+                .unwrap_or_default();
+            let mut msg = ws_key.into_bytes();
+            msg.extend_from_slice(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+            let bit_len = (msg.len() as u64) * 8;
+            msg.push(0x80);
+            while (msg.len() % 64) != 56 {
+                msg.push(0);
+            }
+            msg.extend_from_slice(&bit_len.to_be_bytes());
+            let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+            for chunk in msg.chunks_exact(64) {
+                let mut w = [0u32; 80];
+                for i in 0..16 {
+                    w[i] = u32::from_be_bytes([
+                        chunk[4 * i],
+                        chunk[4 * i + 1],
+                        chunk[4 * i + 2],
+                        chunk[4 * i + 3],
+                    ]);
+                }
+                for i in 16..80 {
+                    w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+                }
+                let [mut a, mut b, mut c, mut d, mut e] = h;
+                for (i, &wi) in w.iter().enumerate() {
+                    let (f, k) = match i {
+                        0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32),
+                        20..=39 => (b ^ c ^ d, 0x6ED9EBA1u32),
+                        40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32),
+                        _ => (b ^ c ^ d, 0xCA62C1D6u32),
+                    };
+                    let temp = a
+                        .rotate_left(5)
+                        .wrapping_add(f)
+                        .wrapping_add(e)
+                        .wrapping_add(k)
+                        .wrapping_add(wi);
+                    e = d;
+                    d = c;
+                    c = b.rotate_left(30);
+                    b = a;
+                    a = temp;
+                }
+                h[0] = h[0].wrapping_add(a);
+                h[1] = h[1].wrapping_add(b);
+                h[2] = h[2].wrapping_add(c);
+                h[3] = h[3].wrapping_add(d);
+                h[4] = h[4].wrapping_add(e);
+            }
+            let mut digest = [0u8; 20];
+            for (i, word) in h.iter().enumerate() {
+                digest[4 * i..4 * i + 4].copy_from_slice(&word.to_be_bytes());
+            }
+            let accept = base64::engine::general_purpose::STANDARD.encode(digest);
+            let resp = format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n");
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+            let mut drain = [0u8; 64];
+            let _ = stream.read(&mut drain);
+        }
+    });
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let proxy_hits = Arc::new(AtomicUsize::new(0));
+    let p_hits = proxy_hits.clone();
+    let proxy_thread = std::thread::spawn(move || {
+        if let Ok((mut client, _)) = proxy_listener.accept() {
+            let hits = p_hits;
+            let mut reader = BufReader::new(client.try_clone().unwrap());
+            let mut first_line = String::new();
+            if reader.read_line(&mut first_line).is_err()
+                || !first_line.starts_with("CONNECT byoc-relay.test:8443 ")
+            {
+                let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n");
+                return;
+            }
+            loop {
+                let mut hdr = String::new();
+                if reader.read_line(&mut hdr).is_err() || hdr == "\r\n" || hdr.is_empty() {
+                    break;
+                }
+            }
+            let Ok(mut upstream) = std::net::TcpStream::connect(mtls_addr) else {
+                return;
+            };
+            hits.fetch_add(1, Ordering::SeqCst);
+            let _ = client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n");
+            let _ = client.flush();
+            let mut c2u_in = client.try_clone().unwrap();
+            let mut c2u_out = upstream.try_clone().unwrap();
+            let t1 = std::thread::spawn(move || {
+                let _ = std::io::copy(&mut c2u_in, &mut c2u_out);
+                let _ = c2u_out.shutdown(std::net::Shutdown::Write);
+            });
+            let _ = std::io::copy(&mut upstream, &mut client);
+            let _ = client.shutdown(std::net::Shutdown::Write);
+            let _ = t1.join();
+        }
+    });
+
+    let _mdm = set_test_managed_relay_policy(Ok(Some(ManagedRelayPolicy {
+        relay_url: Some("wss://byoc-relay.test:8443".to_string()),
+        custom_ca_pem_path: Some(ca_crt),
+        client_cert_pem_path: Some(cli_crt),
+        client_key_pem_path: Some(cli_key),
+        https_proxy: Some(format!("http://{proxy_addr}")),
+        ..ManagedRelayPolicy::default()
+    })));
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let ws_url = "wss://byoc-relay.test:8443/v1/tunnel/ws?role=host";
+        let proxy_url = resolve_proxy_for_url(ws_url)
+            .unwrap()
+            .expect("proxy configured");
+        let tcp = connect_tcp_via_http_proxy_for_url(&proxy_url, ws_url, Duration::from_secs(5))
+            .await
+            .unwrap();
+        let tls_cfg = super::tunnel::relay_tls_client_config().unwrap();
+        let connector = tokio_tungstenite::Connector::Rustls(tls_cfg);
+        let (_ws, resp) =
+            tokio_tungstenite::client_async_tls_with_config(ws_url, tcp, None, Some(connector))
+                .await
+                .expect("tunnel.rs mTLS handshake through HTTP CONNECT proxy");
+        assert_eq!(resp.status().as_u16(), 101);
+    });
+
+    let _ = srv_thread.join();
+    let _ = proxy_thread.join();
+    assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(mtls_hits.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn mdm_policy_rejects_unknown_fields_and_untrusted_plist_credentials_and_trust_roots() {
+    use super::config::{DEFAULT_KEYCHAIN_ACCESS_GROUP, LEGACY_KEYCHAIN_ACCESS_GROUP};
+    use super::mdm::{
+        load_managed_relay_policy_from_dir_with_check,
+        load_managed_relay_policy_from_plist_with_check, load_pinned_org_key_with_policy_and_check,
+        MANAGED_RELAY_POLICY_FILE, ORG_TRUST_ROOT_FILE,
+    };
+
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // 1. Misspelled / unknown JSON fields must fail closed.
+    std::fs::write(
+        dir.path().join(MANAGED_RELAY_POLICY_FILE),
+        r#"{"realy_url": "https://byoc.corp.internal"}"#,
+    )
+    .unwrap();
+    let err = load_managed_relay_policy_from_dir_with_check(dir.path(), false, |_| Ok(true))
+        .expect_err("unknown field in managed relay policy must fail closed");
+    assert!(err.contains("malformed managed relay policy"), "{err}");
+
+    // 2. Managed Preferences plist must enforce ownership checks on referenced PEM credentials.
+    let ca_file = dir.path().join("corp-ca.pem");
+    std::fs::write(&ca_file, "dummy").unwrap();
+    let plist_path = dir.path().join("dev.vbcr.waylode.plist");
+    std::fs::write(
+        &plist_path,
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>RelayUrl</key><string>https://byoc.corp.internal</string>
+  <key>CustomCaPemPath</key><string>{}</string>
+</dict></plist>"#,
+            ca_file.display()
+        ),
+    )
+    .unwrap();
+    let ca_clone = ca_file.clone();
+    let err = load_managed_relay_policy_from_plist_with_check(&plist_path, true, |p| {
+        Ok(p != ca_clone.as_path())
+    })
+    .expect_err("plist referencing non-admin-owned CA file must fail closed");
+    assert!(
+        err.contains("is not root-owned/non-writable"),
+        "unexpected error: {err}"
+    );
+    let ok = load_managed_relay_policy_from_plist_with_check(&plist_path, true, |_| Ok(true))
+        .expect("plist with admin-owned CA file succeeds")
+        .expect("policy present");
+    assert_eq!(ok.custom_ca_pem_path.as_deref(), Some(ca_file.as_path()));
+
+    // 3. Fallback org_trust_root.pub must fail closed when not admin-owned/non-writable.
+    let sk = ed25519_dalek::SigningKey::from_bytes(&[0x77u8; 32]);
+    let vk = sk.verifying_key();
+    let hex_key = waylode_protocol::canonical::hex_encode(vk.as_bytes());
+    let trust_root = dir.path().join(ORG_TRUST_ROOT_FILE);
+    std::fs::write(&trust_root, &hex_key).unwrap();
+    assert!(
+        load_pinned_org_key_with_policy_and_check(dir.path(), None, |_| Ok(false)).is_none(),
+        "user-writable org_trust_root.pub must be rejected fail-closed"
+    );
+    let loaded = load_pinned_org_key_with_policy_and_check(dir.path(), None, |_| Ok(true))
+        .expect("admin-owned org_trust_root.pub should be accepted");
+    assert_eq!(loaded.as_bytes(), vk.as_bytes());
+
+    // 4. PlatformTrustAnchor includes legacy GitPulse access group as read fallback for default group.
+    let default_anchor = PlatformTrustAnchor::new(DEFAULT_KEYCHAIN_ACCESS_GROUP);
+    assert_eq!(
+        default_anchor.access_groups_for_read(),
+        vec![DEFAULT_KEYCHAIN_ACCESS_GROUP, LEGACY_KEYCHAIN_ACCESS_GROUP]
+    );
+    let custom_anchor = PlatformTrustAnchor::new("com.example.custom");
+    assert_eq!(
+        custom_anchor.access_groups_for_read(),
+        vec!["com.example.custom"]
+    );
+}
