@@ -214,6 +214,16 @@ pub struct CoverageFamilyStatus {
     pub tool_detail: String,
     /// Honest bound for the UI so a multi-minute generate is not a hang.
     pub duration_hint: String,
+    /// Execution mode for `suggested_commands`: `"all"` when every command is
+    /// required (e.g. multi-workspace Rust, multi-module Go, or sequential
+    /// C/C++ configure/build/test/gcovr steps) or `"first_success"` when
+    /// commands are alternative runners.
+    #[serde(default = "default_command_mode")]
+    pub command_mode: String,
+}
+
+fn default_command_mode() -> String {
+    "first_success".to_string()
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -571,6 +581,7 @@ impl CoverageScanner {
                 &families,
                 &detected.cargo_dirs,
                 &detected.jvm_dirs,
+                &detected.dotnet_dirs,
                 &mut c,
             ) {
                 // A probed directory dropped an artifact-shaped entry beyond
@@ -1826,6 +1837,78 @@ fn interpreter_has_pytest(repo: &Path, python_rel: &str) -> bool {
     interpreter_has_console_script(repo, python_rel, "pytest")
 }
 
+/// True when the virtualenv's `site-packages` contains `pytest_cov` (package
+/// directory or distribution metadata), decided purely from the filesystem
+/// without spawning the virtualenv interpreter.
+fn interpreter_has_pytest_cov(repo: &Path, python_rel: &str) -> bool {
+    // Strip `<bin_dir>/<python>` to obtain `<venv_dir>`.
+    let Some((bin_dir, _)) = python_rel.rsplit_once('/') else {
+        return false;
+    };
+    let Some((venv_dir, _)) = bin_dir.rsplit_once('/') else {
+        return false;
+    };
+    if venv_dir.is_empty() {
+        return false;
+    }
+
+    let mut site_packages_dirs: Vec<String> = vec![
+        format!("{venv_dir}/Lib/site-packages"),
+        format!("{venv_dir}/lib/site-packages"),
+    ];
+    for lib_name in ["lib", "lib64"] {
+        let lib_rel = format!("{venv_dir}/{lib_name}");
+        let Ok(lib_path) = sandbox_join(repo, &lib_rel) else {
+            continue;
+        };
+        let Ok(entries) = std::fs::read_dir(&lib_path) else {
+            continue;
+        };
+        for entry in entries.filter_map(|e| e.ok()).take(MAX_DIR_ENTRIES) {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let lower = name.to_ascii_lowercase();
+            if lower.starts_with("python") || lower.starts_with("pypy") {
+                site_packages_dirs.push(format!("{lib_rel}/{name}/site-packages"));
+            }
+        }
+    }
+
+    const MAX_SITE_PACKAGES_ENTRIES: usize = 4096;
+    for sp_rel in site_packages_dirs {
+        let Ok(sp_path) = sandbox_join(repo, &sp_rel) else {
+            continue;
+        };
+        if !sp_path.is_dir() {
+            continue;
+        }
+        // Fast O(1) check for the package directory before scanning metadata.
+        if sp_path.join("pytest_cov").exists() {
+            return true;
+        }
+        let Ok(entries) = std::fs::read_dir(&sp_path) else {
+            continue;
+        };
+        for entry in entries
+            .filter_map(|e| e.ok())
+            .take(MAX_SITE_PACKAGES_ENTRIES)
+        {
+            let name = entry.file_name();
+            let lower = name.to_string_lossy().to_ascii_lowercase();
+            let is_metadata = lower.ends_with(".dist-info") || lower.ends_with(".egg-info");
+            if lower == "pytest_cov"
+                || (is_metadata
+                    && (lower.starts_with("pytest_cov-") || lower.starts_with("pytest-cov-")))
+                || lower.starts_with("__editable__.pytest_cov-")
+                || lower.starts_with("__editable__.pytest-cov-")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// True when `pip install <tool>` has already run for this interpreter.
 ///
 /// Generalized from the pytest probe so the C/C++ planner asks the same
@@ -1932,22 +2015,36 @@ fn go_coverage_commands(repo: &Path, go_mod_dirs: &[String], go_work_at_root: bo
     commands
 }
 
-fn jvm_coverage_commands(repo: &Path, mvn_ready: bool) -> Vec<String> {
+fn jvm_coverage_commands_for_platform(
+    repo: &Path,
+    mvn_ready: bool,
+    is_windows: bool,
+) -> Vec<String> {
     let mut commands = Vec::new();
     if manifest_is_file(repo, "gradlew") || manifest_is_file(repo, "gradlew.bat") {
-        commands.push("./gradlew test jacocoTestReport".into());
+        let gradlew = if is_windows {
+            ".\\gradlew"
+        } else {
+            "./gradlew"
+        };
+        commands.push(format!("{gradlew} test jacocoTestReport"));
     }
     if manifest_is_file(repo, "pom.xml") {
         // A checked-in Maven wrapper is the project's own Maven. Requiring a
         // system `mvn` made GitPulse report "mvn is not installed" for repos
         // that ship `mvnw` precisely so nobody needs one.
         if manifest_is_file(repo, "mvnw") || manifest_is_file(repo, "mvnw.cmd") {
-            commands.push("./mvnw verify".into());
+            let mvnw = if is_windows { ".\\mvnw" } else { "./mvnw" };
+            commands.push(format!("{mvnw} verify"));
         } else if mvn_ready {
             commands.push("mvn verify".into());
         }
     }
     commands
+}
+
+fn jvm_coverage_commands(repo: &Path, mvn_ready: bool) -> Vec<String> {
+    jvm_coverage_commands_for_platform(repo, mvn_ready, cfg!(windows))
 }
 
 const TOOL_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
@@ -2077,6 +2174,7 @@ struct LanguageCoveragePlan {
     tool_ready: bool,
     tool_detail: String,
     duration_hint: String,
+    command_mode: &'static str,
 }
 
 impl LanguageCoveragePlan {
@@ -2092,7 +2190,13 @@ impl LanguageCoveragePlan {
             tool_ready: true,
             tool_detail: String::new(),
             duration_hint,
+            command_mode: "first_success",
         }
+    }
+
+    fn with_command_mode(mut self, command_mode: &'static str) -> Self {
+        self.command_mode = command_mode;
+        self
     }
 
     /// No generate command: the UI shows `tool_detail` and does not offer a
@@ -2104,6 +2208,7 @@ impl LanguageCoveragePlan {
             tool_ready: false,
             tool_detail: detail.to_string(),
             duration_hint: String::new(),
+            command_mode: "first_success",
         }
     }
 }
@@ -2123,7 +2228,8 @@ fn rust_coverage_plan(
         return LanguageCoveragePlan::ready(
             generate,
             "Generating Rust coverage can take several minutes.",
-        );
+        )
+        .with_command_mode("all");
     }
     LanguageCoveragePlan {
         generate,
@@ -2136,6 +2242,7 @@ fn rust_coverage_plan(
         duration_hint:
             "Installing cargo-llvm-cov and generating Rust coverage can take several minutes."
                 .into(),
+        command_mode: "all",
     }
 }
 
@@ -2190,6 +2297,7 @@ fn javascript_coverage_plan(repo: &Path, npm_ready: bool) -> LanguageCoveragePla
             duration_hint:
                 "Installing the coverage provider and running the suite usually takes a minute or two."
                     .into(),
+            command_mode: "first_success",
         };
     }
     LanguageCoveragePlan::unavailable(&javascript_unready_detail(repo))
@@ -2229,12 +2337,24 @@ fn python_coverage_plan(repo: &Path, has_python_tests: bool) -> LanguageCoverage
     }
     if let Some(python) = venv {
         let generate = vec![pytest_generate_command(Some(python))];
-        if interpreter_has_pytest(repo, python) {
+        let has_pytest = interpreter_has_pytest(repo, python);
+        let has_pytest_cov = has_pytest && interpreter_has_pytest_cov(repo, python);
+        if has_pytest_cov {
             return LanguageCoveragePlan::ready(
                 generate,
                 "Python coverage can take a few minutes.",
             );
         }
+        let tool_detail = if has_pytest {
+            format!("pytest-cov is not installed in the project virtualenv ({python}).")
+        } else {
+            format!("pytest is not installed in the project virtualenv ({python}).")
+        };
+        let duration_hint = if has_pytest {
+            "Installing pytest-cov and generating Python coverage can take a few minutes."
+        } else {
+            "Installing pytest and generating Python coverage can take a few minutes."
+        };
         return LanguageCoveragePlan {
             generate,
             setup: vec![format!(
@@ -2242,9 +2362,9 @@ fn python_coverage_plan(repo: &Path, has_python_tests: bool) -> LanguageCoverage
                 pytest_install_arguments()
             )],
             tool_ready: false,
-            tool_detail: format!("pytest is not installed in the project virtualenv ({python})."),
-            duration_hint:
-                "Installing pytest and generating Python coverage can take a few minutes.".into(),
+            tool_detail,
+            duration_hint: duration_hint.into(),
+            command_mode: "first_success",
         };
     }
 
@@ -2278,6 +2398,7 @@ fn python_coverage_plan(repo: &Path, has_python_tests: bool) -> LanguageCoverage
         duration_hint:
             "Creating the virtualenv, installing pytest and generating coverage can take a few minutes."
                 .into(),
+        command_mode: "first_success",
     }
 }
 
@@ -2311,6 +2432,7 @@ fn go_coverage_plan(
         ));
     }
     LanguageCoveragePlan::ready(generate, "Go coverage can take a few minutes.")
+        .with_command_mode("all")
 }
 
 fn jvm_coverage_plan(repo: &Path, mvn_ready: bool) -> LanguageCoveragePlan {
@@ -2473,7 +2595,8 @@ fn native_coverage_plan(repo: &Path, cmake_ready: bool, gcovr: GcovrRoute) -> La
         return LanguageCoveragePlan::ready(
             generate,
             "Configuring, building and testing an instrumented C/C++ tree can take several minutes.",
-        );
+        )
+        .with_command_mode("all");
     }
     LanguageCoveragePlan {
         generate,
@@ -2485,6 +2608,7 @@ fn native_coverage_plan(repo: &Path, cmake_ready: bool, gcovr: GcovrRoute) -> La
         duration_hint:
             "Installing gcovr and running an instrumented C/C++ build can take several minutes."
                 .into(),
+        command_mode: "all",
     }
 }
 
@@ -2504,9 +2628,8 @@ fn swift_coverage_plan(
             "Install the Swift toolchain, then rescan.",
         ));
     }
-    LanguageCoveragePlan::ready(
-        generate,
-        "Swift test coverage usually finishes in a few minutes.",
+    LanguageCoveragePlan::unavailable(
+        "Waylode cannot parse Swift's LLVM JSON coverage output directly. Run `swift test --enable-code-coverage`, export `lcov.info` (e.g. via `llvm-cov export --format=lcov`) or `cobertura.xml`, then rescan.",
     )
 }
 
@@ -2574,6 +2697,7 @@ fn php_coverage_plan(repo: &Path, php_ready: bool) -> LanguageCoveragePlan {
             tool_detail: "PHP dependencies are not installed (no vendor/bin/phpunit).".into(),
             duration_hint: "Installing dependencies and running the suite can take a few minutes."
                 .into(),
+            command_mode: "first_success",
         };
     }
     LanguageCoveragePlan::ready(
@@ -2609,6 +2733,7 @@ fn ruby_coverage_plan(repo: &Path) -> LanguageCoveragePlan {
             tool_ready: false,
             tool_detail: "Ruby dependencies are not installed (no Gemfile.lock).".into(),
             duration_hint: "Installing gems and running the suite can take a few minutes.".into(),
+            command_mode: "first_success",
         };
     }
     LanguageCoveragePlan::ready(
@@ -2628,9 +2753,8 @@ fn dart_coverage_plan(repo: &Path, has_pubspec: bool, dart_ready: bool) -> Langu
             "Install the Dart SDK, then rescan.",
         ));
     }
-    LanguageCoveragePlan::ready(
-        vec!["dart test --coverage=coverage".into()],
-        "Dart test coverage usually finishes in about a minute.",
+    LanguageCoveragePlan::unavailable(
+        "Waylode cannot parse Dart's VM JSON coverage output directly. Run `dart test --coverage=coverage`, export `coverage/lcov.info` (e.g. via `format_coverage --lcov`) or `cobertura.xml`, then rescan.",
     )
 }
 
@@ -2650,6 +2774,7 @@ fn apply_language_plan(status: &mut CoverageFamilyStatus, plan: LanguageCoverage
     status.tool_ready = plan.tool_ready;
     status.tool_detail = plan.tool_detail;
     status.duration_hint = plan.duration_hint;
+    status.command_mode = plan.command_mode.to_string();
     if status.suggested_commands.is_empty() {
         status.tool_ready = false;
         if status.tool_detail.is_empty() {
@@ -2802,6 +2927,9 @@ struct FamilyScan {
     /// Non-root directories holding a Maven or Gradle build file: the modules
     /// whose own `target/site/jacoco` or `build/reports/jacoco` is probed.
     jvm_dirs: Vec<String>,
+    /// Directories holding a `.csproj`, `.fsproj`, `.vbproj`, or `.sln` file:
+    /// probed for `TestResults/<guid>/coverage.cobertura.xml`.
+    dotnet_dirs: Vec<String>,
     go_work_at_root: bool,
     package_swift_dirs: Vec<String>,
     has_python_tests: bool,
@@ -2834,6 +2962,7 @@ fn detect_families(repo: &Path) -> Result<FamilyScan, CommandError> {
     let mut cargo_dirs: Vec<String> = Vec::new();
     let mut go_mod_dirs: Vec<String> = Vec::new();
     let mut jvm_dirs: Vec<String> = Vec::new();
+    let mut dotnet_dirs: Vec<String> = Vec::new();
     let mut go_work_at_root = false;
     let mut package_swift_dirs: Vec<String> = Vec::new();
     let mut has_python_tests = false;
@@ -2891,6 +3020,14 @@ fn detect_families(repo: &Path) -> Result<FamilyScan, CommandError> {
                 || lower.ends_with(".sln")
             {
                 has_dotnet_proj = true;
+                let dir = rel_parent_dir(&rel);
+                if !coverage_third_party_dir(&dir) && !dotnet_dirs.contains(&dir) {
+                    if dotnet_dirs.len() >= MAX_DOTNET_PROJECTS {
+                        listing_partial = true;
+                    } else {
+                        dotnet_dirs.push(dir);
+                    }
+                }
             }
         }
         if is_python_test_path(&rel) {
@@ -2928,6 +3065,7 @@ fn detect_families(repo: &Path) -> Result<FamilyScan, CommandError> {
                 tool_ready: true,
                 tool_detail: String::new(),
                 duration_hint: String::new(),
+                command_mode: default_command_mode(),
             }
         });
         let label = if family == "rust" { "Rust" } else { info.name };
@@ -2943,12 +3081,14 @@ fn detect_families(repo: &Path) -> Result<FamilyScan, CommandError> {
     cargo_dirs.sort();
     go_mod_dirs.sort();
     jvm_dirs.sort();
+    dotnet_dirs.sort();
     package_swift_dirs.sort();
     Ok(FamilyScan {
         families,
         cargo_dirs,
         go_mod_dirs,
         jvm_dirs,
+        dotnet_dirs,
         go_work_at_root,
         package_swift_dirs,
         has_python_tests,
@@ -3035,6 +3175,10 @@ fn collect_candidates(
 /// stats; hitting it marks the scan capped.
 const MAX_JVM_MODULES: usize = 128;
 
+/// Cap on .NET project/solution directories probed for `TestResults/<guid>`
+/// reports. Mirrors [`MAX_JVM_MODULES`] so large solutions stay bounded.
+const MAX_DOTNET_PROJECTS: usize = 128;
+
 /// Report locations relative to a non-root Maven or Gradle module directory.
 fn nested_jvm_specs() -> &'static [(&'static str, CoverageFormat)] {
     &[
@@ -3104,6 +3248,7 @@ fn extend_directory_candidates(
     families: &BTreeMap<String, CoverageFamilyStatus>,
     cargo_dirs: &[String],
     jvm_dirs: &[String],
+    dotnet_dirs: &[String],
     out: &mut Vec<Candidate>,
 ) -> bool {
     let mut seen: BTreeSet<String> = out.iter().map(|c| c.rel.clone()).collect();
@@ -3165,7 +3310,48 @@ fn extend_directory_candidates(
             }
         }
     }
-    was_truncated
+    let mut dotnet_truncated = false;
+    if families.contains_key("dotnet") {
+        // `dotnet test --collect:"XPlat Code Coverage"` writes reports into
+        // `<project>/TestResults/<guid>/coverage.cobertura.xml` (or root
+        // `TestResults/<guid>/...`). Probe strictly one subdirectory level
+        // deep under each `TestResults`, bounded by `MAX_DIR_ENTRIES`.
+        let mut test_results_dirs: Vec<String> = Vec::with_capacity(dotnet_dirs.len() + 1);
+        test_results_dirs.push("TestResults".to_string());
+        for dir in dotnet_dirs {
+            if !dir.is_empty() {
+                let candidate_dir = format!("{dir}/TestResults");
+                if !test_results_dirs.contains(&candidate_dir) {
+                    test_results_dirs.push(candidate_dir);
+                }
+            }
+        }
+        for tr_dir in test_results_dirs {
+            if tr_dir != "TestResults" {
+                scan_dir(&tr_dir, "dotnet", &mut seen, out);
+            }
+            let Ok(joined) = sandbox_join(repo, &tr_dir) else {
+                continue;
+            };
+            let Ok(entries) = std::fs::read_dir(&joined) else {
+                continue;
+            };
+            for (idx, entry) in entries.filter_map(|e| e.ok()).enumerate() {
+                if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                    continue;
+                }
+                if idx >= MAX_DIR_ENTRIES {
+                    dotnet_truncated = true;
+                    break;
+                }
+                let sub_name = entry.file_name();
+                let sub_name = sub_name.to_string_lossy();
+                scan_dir(&format!("{tr_dir}/{sub_name}"), "dotnet", &mut seen, out);
+            }
+        }
+    }
+    drop(scan_dir);
+    was_truncated || dotnet_truncated
 }
 
 fn format_from_filename(name: &str) -> Option<CoverageFormat> {
@@ -4926,6 +5112,7 @@ mod tests {
                 tool_ready: true,
                 tool_detail: String::new(),
                 duration_hint: String::new(),
+                command_mode: default_command_mode(),
             },
         );
         let cands = collect_candidates(&families, &[], &[], &[]);
@@ -4951,6 +5138,7 @@ mod tests {
                 tool_ready: true,
                 tool_detail: String::new(),
                 duration_hint: String::new(),
+                command_mode: default_command_mode(),
             },
         );
         let cands = collect_candidates(&families, &[], &[], &[]);
@@ -5832,7 +6020,12 @@ src/main.go:4.1,4.8 1 0
 
         // `false` = no system maven, the case that used to be a dead end.
         let plan = jvm_coverage_plan(repo.path(), false);
-        assert_eq!(plan.generate, vec!["./mvnw verify".to_string()]);
+        let expected = if cfg!(windows) {
+            ".\\mvnw verify"
+        } else {
+            "./mvnw verify"
+        };
+        assert_eq!(plan.generate, vec![expected.to_string()]);
         assert!(plan.tool_ready);
     }
 
@@ -6032,18 +6225,21 @@ src/main.go:4.1,4.8 1 0
     fn swift_plan_requires_package_manifest() {
         let plan = swift_coverage_plan(Path::new("."), &[], true);
         assert!(plan.generate.is_empty());
+        assert!(!plan.tool_ready);
         assert!(plan.tool_detail.contains("Package.swift"));
-        let ready = swift_coverage_plan(Path::new("."), &[String::new()], true);
-        assert_eq!(
-            ready.generate,
-            vec!["swift test --enable-code-coverage".to_string()]
+
+        // Even when Package.swift and swift are present, Swift's LLVM JSON
+        // output is not parsed directly so the plan stays unavailable with
+        // manual LCOV/Cobertura export instructions.
+        let gated = swift_coverage_plan(Path::new("."), &[String::new()], true);
+        assert!(!gated.tool_ready);
+        assert!(gated.generate.is_empty());
+        assert!(
+            gated.tool_detail.contains("lcov.info") && gated.tool_detail.contains("cobertura.xml"),
+            "expected manual export instructions, got: {}",
+            gated.tool_detail
         );
-        assert!(ready.tool_ready);
-        let nested = swift_coverage_plan(Path::new("."), &["ios".to_string()], true);
-        assert_eq!(
-            nested.generate,
-            vec!["swift test --package-path ios --enable-code-coverage".to_string()]
-        );
+
         let vendored = swift_coverage_plan(
             Path::new("."),
             &["src-tauri/framework/tauri/mobile/ios-api".to_string()],
@@ -6054,6 +6250,7 @@ src/main.go:4.1,4.8 1 0
             "vendored Package.swift must not plan swift test: {:?}",
             vendored.generate
         );
+        assert!(vendored.tool_detail.contains("Package.swift"));
     }
 
     #[test]
@@ -6702,10 +6899,12 @@ src/main.go:4.1,4.8 1 0
             .iter()
             .find(|f| f.family == "jvm")
             .expect("jvm");
-        assert_eq!(
-            jvm.suggested_commands,
-            vec!["./gradlew test jacocoTestReport".to_string()]
-        );
+        let expected = if cfg!(windows) {
+            ".\\gradlew test jacocoTestReport"
+        } else {
+            "./gradlew test jacocoTestReport"
+        };
+        assert_eq!(jvm.suggested_commands, vec![expected.to_string()]);
     }
 
     /// Vitest's json-summary output is totals-only (no line records). Parsing
@@ -8920,6 +9119,251 @@ mod mapping_tests {
             report.limit_notices.is_empty(),
             "{:?}",
             report.limit_notices
+        );
+    }
+
+    #[test]
+    fn dotnet_discovers_and_parses_nested_guid_cobertura_reports() {
+        let repo = git_repo();
+        write(
+            repo.path(),
+            "MyApp.sln",
+            "Microsoft Visual Studio Solution File\n",
+        );
+        write(
+            repo.path(),
+            "tests/MyApp.Tests/MyApp.Tests.csproj",
+            "<Project Sdk=\"Microsoft.NET.Sdk\"></Project>\n",
+        );
+        write(
+            repo.path(),
+            "src/MyApp/Program.cs",
+            "class Program {\n  static void Main() {}\n}\n",
+        );
+        let cobertura = r#"<?xml version="1.0" encoding="utf-8"?>
+<coverage line-rate="1.0" branch-rate="1.0" version="1.9">
+  <packages>
+    <package name="MyApp">
+      <classes>
+        <class name="Program" filename="src/MyApp/Program.cs">
+          <lines>
+            <line number="1" hits="1" />
+            <line number="2" hits="1" />
+          </lines>
+        </class>
+      </classes>
+    </package>
+  </packages>
+</coverage>
+"#;
+        write(
+            repo.path(),
+            "tests/MyApp.Tests/TestResults/3f2504e0-4f89-11d3-9a0c-0305e82c3301/coverage.cobertura.xml",
+            cobertura,
+        );
+
+        let report = CoverageScanner::scan(repo.path().to_str().unwrap()).expect("scan");
+        let dotnet = report
+            .families
+            .iter()
+            .find(|f| f.family == "dotnet")
+            .expect("dotnet family");
+        assert!(
+            dotnet.found,
+            "nested TestResults/<guid>/coverage.cobertura.xml must be discovered"
+        );
+        assert!(report.artifacts.iter().any(|a| {
+            !a.skipped
+                && a.family == "dotnet"
+                && a.path == "tests/MyApp.Tests/TestResults/3f2504e0-4f89-11d3-9a0c-0305e82c3301/coverage.cobertura.xml"
+        }));
+        assert_eq!(report.overall.lines_found, 2);
+        assert_eq!(report.overall.lines_hit, 2);
+    }
+
+    #[test]
+    fn dotnet_test_results_discovery_enforces_depth_and_dir_entry_cap() {
+        let repo = git_repo();
+        write(
+            repo.path(),
+            "App.Tests/App.Tests.csproj",
+            "<Project Sdk=\"Microsoft.NET.Sdk\"></Project>\n",
+        );
+        write(repo.path(), "src/Program.cs", "class Program {}\n");
+        // Depth 3 must NOT be discovered (only TestResults/<guid>/file).
+        write(
+            repo.path(),
+            "App.Tests/TestResults/guid-1/too-deep/coverage.cobertura.xml",
+            "<coverage><packages><package><classes><class filename=\"src/Program.cs\"><lines><line number=\"1\" hits=\"1\"/></lines></class></classes></package></packages></coverage>",
+        );
+        let report = CoverageScanner::scan(repo.path().to_str().unwrap()).expect("scan");
+        let dotnet = report
+            .families
+            .iter()
+            .find(|f| f.family == "dotnet")
+            .expect("dotnet family");
+        assert!(!dotnet.found, "depth-3 artifacts must not be traversed");
+
+        // Exceeding MAX_DIR_ENTRIES subdirectories under TestResults flags truncated.
+        for i in 0..=MAX_DIR_ENTRIES {
+            std::fs::create_dir_all(
+                repo.path()
+                    .join(format!("App.Tests/TestResults/guid-{i:03}")),
+            )
+            .unwrap();
+        }
+        let capped = CoverageScanner::scan(repo.path().to_str().unwrap()).expect("scan");
+        assert!(
+            capped.truncated,
+            "exceeding MAX_DIR_ENTRIES guid directories must mark scan truncated"
+        );
+    }
+
+    #[test]
+    fn python_venv_without_pytest_cov_reports_unready_and_plans_setup() {
+        use crate::procguard::LockedSpawn;
+        let repo = git_repo();
+        write(repo.path(), "app/main.py", "print(1)\n");
+        let built = std::process::Command::new("python3")
+            .args(["-m", "venv", ".venv"])
+            .current_dir(repo.path())
+            .status_locked();
+        match built {
+            Ok(status) if status.success() => {}
+            _ => return,
+        }
+        let rel = managed_venv_python();
+        let Some((bin_dir, _)) = rel.rsplit_once('/') else {
+            return;
+        };
+        // Simulate pytest installed WITHOUT pytest-cov.
+        write(repo.path(), &format!("{bin_dir}/pytest"), "#!/bin/sh\n");
+        assert!(interpreter_has_pytest(repo.path(), rel));
+        assert!(!interpreter_has_pytest_cov(repo.path(), rel));
+
+        let plan = python_coverage_plan(repo.path(), true);
+        assert!(
+            !plan.tool_ready,
+            "venv with pytest but no pytest-cov must not claim tool_ready"
+        );
+        assert_eq!(
+            plan.setup,
+            vec![format!("{rel} -m pip install pytest pytest-cov")]
+        );
+        assert!(
+            plan.tool_detail.contains("pytest-cov"),
+            "expected pytest-cov detail, got: {}",
+            plan.tool_detail
+        );
+
+        // Once pytest_cov metadata exists in site-packages, readiness flips to true.
+        let sp = if cfg!(windows) {
+            ".venv/Lib/site-packages/pytest_cov-5.0.0.dist-info/METADATA"
+        } else {
+            ".venv/lib/python3.12/site-packages/pytest_cov-5.0.0.dist-info/METADATA"
+        };
+        write(repo.path(), sp, "Name: pytest-cov\nVersion: 5.0.0\n");
+        assert!(interpreter_has_pytest_cov(repo.path(), rel));
+        let ready = python_coverage_plan(repo.path(), true);
+        assert!(
+            ready.tool_ready,
+            "venv with pytest and pytest-cov must be ready"
+        );
+        assert!(ready.setup.is_empty());
+    }
+
+    #[test]
+    fn windows_jvm_commands_emit_backslash_wrappers_accepted_by_gate() {
+        let repo = git_repo();
+        write(repo.path(), "gradlew.bat", "@echo off\r\n");
+        write(repo.path(), "pom.xml", "<project></project>\n");
+        write(repo.path(), "mvnw.cmd", "@echo off\r\n");
+
+        let win_cmds = jvm_coverage_commands_for_platform(repo.path(), false, true);
+        assert_eq!(
+            win_cmds,
+            vec![
+                ".\\gradlew test jacocoTestReport".to_string(),
+                ".\\mvnw verify".to_string(),
+            ]
+        );
+        for cmd in &win_cmds {
+            let argv: Vec<String> = cmd.split_whitespace().map(String::from).collect();
+            crate::terminal::validate_manvi_action(
+                &argv,
+                crate::terminal::ManviActionKind::CoverageGenerator,
+            )
+            .unwrap_or_else(|err| panic!("Windows JVM command {cmd:?} rejected by gate: {err}"));
+        }
+
+        let unix_cmds = jvm_coverage_commands_for_platform(repo.path(), false, false);
+        assert_eq!(
+            unix_cmds,
+            vec![
+                "./gradlew test jacocoTestReport".to_string(),
+                "./mvnw verify".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn swift_and_dart_plans_gate_honestly_with_export_instructions() {
+        let repo = git_repo();
+        write(repo.path(), "Package.swift", "// swift-tools-version:5.9\n");
+        write(repo.path(), "pubspec.yaml", "name: demo\n");
+
+        let swift = swift_coverage_plan(repo.path(), &[String::new()], true);
+        assert!(!swift.tool_ready);
+        assert!(swift.generate.is_empty());
+        assert!(swift.setup.is_empty());
+        assert!(swift.tool_detail.contains("lcov.info"));
+        assert!(swift.tool_detail.contains("cobertura.xml"));
+
+        let dart = dart_coverage_plan(repo.path(), true, true);
+        assert!(!dart.tool_ready);
+        assert!(dart.generate.is_empty());
+        assert!(dart.setup.is_empty());
+        assert!(dart.tool_detail.contains("lcov.info"));
+        assert!(dart.tool_detail.contains("cobertura.xml"));
+    }
+
+    #[test]
+    fn command_mode_is_all_for_rust_go_native_and_first_success_for_others() {
+        let repo = git_repo();
+        write(repo.path(), "Cargo.toml", "[package]\nname = \"a\"\n");
+        write(repo.path(), "go.mod", "module example.com/a\n");
+        write(repo.path(), "CMakeLists.txt", "project(a)\n");
+        write(
+            repo.path(),
+            "package.json",
+            r#"{"scripts":{"coverage":"vitest"}}"#,
+        );
+        write(repo.path(), "pom.xml", "<project></project>\n");
+        write(repo.path(), "mvnw", "#!/bin/sh\n");
+
+        assert_eq!(
+            rust_coverage_plan(repo.path(), &[String::new()], true).command_mode,
+            "all"
+        );
+        assert_eq!(
+            rust_coverage_plan(repo.path(), &[String::new()], false).command_mode,
+            "all"
+        );
+        assert_eq!(
+            go_coverage_plan(repo.path(), &[String::new()], false, true).command_mode,
+            "all"
+        );
+        assert_eq!(
+            native_coverage_plan(repo.path(), true, GcovrRoute::OnPath).command_mode,
+            "all"
+        );
+        assert_eq!(
+            javascript_coverage_plan(repo.path(), true).command_mode,
+            "first_success"
+        );
+        assert_eq!(
+            jvm_coverage_plan(repo.path(), false).command_mode,
+            "first_success"
         );
     }
 }

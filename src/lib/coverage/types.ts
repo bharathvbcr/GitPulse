@@ -16,6 +16,8 @@ export interface CoverageFamilyStatus {
   tool_ready: boolean;
   tool_detail: string;
   duration_hint: string;
+  /** Execution mode for `suggested_commands`. Absent on older cached reports. */
+  command_mode?: "all" | "first_success";
 }
 
 export interface CoverageArtifact {
