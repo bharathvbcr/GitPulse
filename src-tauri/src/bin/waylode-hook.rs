@@ -1128,6 +1128,9 @@ fn parse_term_cli_with(
                 caller_token,
                 external_caller_id,
                 child_session_id,
+                allow_repo_session: None,
+                force_busy: None,
+                dry_run: None,
             }
         }
         "adopt-pool" => {
@@ -1190,6 +1193,7 @@ fn call_repo_path(call: &waylode_lib::terminal::orchestrate::OrchestrateCall) ->
         | OrchestrateCall::Read { repo_path, .. }
         | OrchestrateCall::Send { repo_path, .. }
         | OrchestrateCall::Close { repo_path, .. }
+        | OrchestrateCall::TeardownIdle { repo_path, .. }
         | OrchestrateCall::AdoptPool { repo_path, .. } => repo_path,
     }
 }
@@ -1606,6 +1610,9 @@ mod tests {
                 caller_token: Some(SAMPLE_TOKEN.into()),
                 external_caller_id: None,
                 child_session_id: "term-100-2".into(),
+                allow_repo_session: None,
+                force_busy: None,
+                dry_run: None,
             })
         );
     }
