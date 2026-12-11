@@ -427,6 +427,8 @@ fn cli_create_seeds_the_worktree_store_and_builds_it_in_place() {
             "agent/seeded",
             "--target",
             wt.to_str().unwrap(),
+            "--devmap-mode",
+            "copy",
         ],
     );
     assert_eq!(created["devmap_seeded"], true, "{created}");
@@ -531,6 +533,8 @@ fn cli_create_builds_the_seeded_store_even_when_the_git_spawn_budget_is_spent() 
             "agent/spent-budget",
             "--target",
             wt.to_str().unwrap(),
+            "--devmap-mode",
+            "copy",
             "--json",
         ],
     );
@@ -554,6 +558,8 @@ fn cli_switch_create_builds_the_seeded_store_even_when_the_git_spawn_budget_is_s
             "--branch",
             "agent/spent-switch",
             "--create",
+            "--devmap-mode",
+            "copy",
             "--json",
         ],
     );
@@ -588,6 +594,8 @@ fn cli_isolate_builds_the_seeded_store_even_when_the_git_spawn_budget_is_spent()
             anchor.to_str().unwrap(),
             "--worktree",
             wt.to_str().unwrap(),
+            "--devmap-mode",
+            "copy",
             "--json",
         ],
     );
@@ -638,6 +646,8 @@ fn cli_create_reports_a_failed_seeded_refresh_and_exits_three() {
             "agent/failed-refresh",
             "--target",
             wt.to_str().unwrap(),
+            "--devmap-mode",
+            "copy",
             "--json",
         ],
     );
@@ -1453,4 +1463,131 @@ fn cli_campaign_init_audit_and_tamper_conviction_e2e() {
             .contains("refs/gitpulse/campaign/state"),
         "expected ODB rollback refusal, got: {rollback_payload}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_create_switch_and_isolate_default_to_stacked_and_fallback_to_copy() {
+    let (home, workspace, anchor) = spent_budget_fixture();
+    let anchor_str = anchor.to_str().unwrap();
+
+    // 1. Default `create` selects Stacked (`stack_lease.json`, `zero_copy_devmap: true`).
+    let wt_create = workspace.path().join("wt-default-stacked");
+    let created = run_cli_json_ok(
+        home.path(),
+        &[
+            "create",
+            "--repo",
+            anchor_str,
+            "--branch",
+            "agent/default-stacked-create",
+            "--target",
+            wt_create.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(created["devmap_seeded"], true, "{created}");
+    assert_eq!(created["zero_copy_devmap"], true, "{created}");
+    let wt_create_canon = wt_create.canonicalize().unwrap();
+    assert!(devmap_query::paths::stack_lease_path(&wt_create_canon).is_file());
+
+    // 2. Default `switch --create` selects Stacked (`stack_lease.json`).
+    let switched = run_cli_json_ok(
+        home.path(),
+        &[
+            "switch",
+            "--repo",
+            anchor_str,
+            "--branch",
+            "agent/default-stacked-switch",
+            "--create",
+        ],
+    );
+    assert_eq!(switched["created"], true, "{switched}");
+    assert_eq!(switched["devmap_seeded"], true, "{switched}");
+    let wt_switch = Path::new(switched["worktree_path"].as_str().unwrap())
+        .canonicalize()
+        .unwrap();
+    assert!(devmap_query::paths::stack_lease_path(&wt_switch).is_file());
+
+    // 3. Default `isolate` selects Stacked (`zero_copy_base_ref`, `stack_lease.json`).
+    let wt_iso = workspace.path().join("wt-default-stacked-isolate");
+    git(
+        &anchor,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "agent/default-stacked-isolate",
+            wt_iso.to_str().unwrap(),
+        ],
+    );
+    let isolated = run_cli_json_ok(
+        home.path(),
+        &[
+            "isolate",
+            "--repo",
+            anchor_str,
+            "--worktree",
+            wt_iso.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(isolated["devmap_seeded"], true, "{isolated}");
+    assert_eq!(isolated["devmap_mode"], "zero_copy_base_ref", "{isolated}");
+    let wt_iso_canon = wt_iso.canonicalize().unwrap();
+    assert!(devmap_query::paths::stack_lease_path(&wt_iso_canon).is_file());
+
+    // 4. Dirtying the anchor refuses stacked leasing; `create` and `isolate` must
+    //    automatically fall back to Copy and seed a local `devmap.sqlite`.
+    fs::write(anchor.join("dirty_untracked.rs"), "pub fn dirty() {}\n").unwrap();
+
+    let wt_fb_create = workspace.path().join("wt-fallback-create");
+    let fb_created = run_cli_json_ok(
+        home.path(),
+        &[
+            "create",
+            "--repo",
+            anchor_str,
+            "--branch",
+            "agent/fallback-create",
+            "--target",
+            wt_fb_create.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(fb_created["devmap_seeded"], true, "{fb_created}");
+    assert_eq!(fb_created["zero_copy_devmap"], false, "{fb_created}");
+    let wt_fb_create_canon = wt_fb_create.canonicalize().unwrap();
+    assert!(devmap_query::paths::store_path(&wt_fb_create_canon).is_file());
+    assert!(!devmap_query::paths::stack_lease_path(&wt_fb_create_canon).exists());
+
+    let wt_fb_iso = workspace.path().join("wt-fallback-isolate");
+    git(
+        &anchor,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "agent/fallback-isolate",
+            wt_fb_iso.to_str().unwrap(),
+        ],
+    );
+    let fb_isolated = run_cli_json_ok(
+        home.path(),
+        &[
+            "isolate",
+            "--repo",
+            anchor_str,
+            "--worktree",
+            wt_fb_iso.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(fb_isolated["devmap_seeded"], true, "{fb_isolated}");
+    assert_ne!(
+        fb_isolated["devmap_mode"], "zero_copy_base_ref",
+        "{fb_isolated}"
+    );
+    let wt_fb_iso_canon = wt_fb_iso.canonicalize().unwrap();
+    assert!(devmap_query::paths::store_path(&wt_fb_iso_canon).is_file());
+    assert!(!devmap_query::paths::stack_lease_path(&wt_fb_iso_canon).exists());
 }

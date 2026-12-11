@@ -725,7 +725,7 @@ fn prepare_pooled_worktree(
 
     let selection = CacheSelection {
         free_space,
-        ..CacheSelection::default()
+        ..CacheSelection::for_new_worktree()
     };
     match clone_ignored_caches(repo, checkout_dir, &selection) {
         Ok(report) => {

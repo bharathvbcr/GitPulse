@@ -4050,12 +4050,20 @@ fn spawn_child_internal(
         .map_err(|e| e.into_message())?;
         if !wt_path.exists() {
             let wt_str = wt_path.to_string_lossy().into_owned();
-            crate::engine::worktree::add_worktree(
+            crate::engine::worktree::ensure_gitpulse_lane_excluded(std::path::Path::new(
+                canonical_repo,
+            ))
+            .map_err(|e| e.into_message())?;
+            let selection = crate::engine::cow_clone::CacheSelection::for_new_worktree();
+            crate::engine::worktree::add_worktree_with_devmap(
                 canonical_repo,
                 &wt_str,
                 Some(&branch),
                 None,
                 false,
+                Some(&selection),
+                false,
+                crate::engine::worktree::DevmapMode::Stacked,
             )
             .map_err(|e| e.into_message())?;
         }
