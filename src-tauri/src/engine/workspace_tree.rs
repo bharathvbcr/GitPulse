@@ -6,6 +6,7 @@
 //! `name-desc`, `status`, `churn`), collapse state, and `available_exts` all
 //! execute natively in Rust; the frontend fetches only the visible viewport slice.
 
+use crate::procguard::LockedSpawn;
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::path::{Component, Path};
@@ -695,7 +696,7 @@ fn load_git_repo_arena(
         ],
     );
     let mut child = cmd
-        .spawn()
+        .spawn_locked()
         .map_err(|e| CommandError::from(format!("Failed to spawn git ls-files: {e}")))?;
 
     let stdout = child
@@ -963,13 +964,13 @@ fn materialize_rows(
                     continue;
                 }
             }
-            if effective_scope != FileStatusScope::All {
-                if !status_matches_scope(
+            if effective_scope != FileStatusScope::All
+                && !status_matches_scope(
                     status_map.get(node.path.as_str()).copied(),
                     effective_scope,
-                ) {
-                    continue;
-                }
+                )
+            {
+                continue;
             }
             if !matches_parsed_query(&node.path, &parsed) {
                 continue;

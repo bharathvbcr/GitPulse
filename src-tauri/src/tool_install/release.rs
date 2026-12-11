@@ -11,6 +11,7 @@
 use super::{ExternalTool, PUBLIC_DEVMAP_REPO, PUBLIC_MANVI_REPO};
 use crate::engine::process;
 use crate::ipc_error::CommandError;
+use crate::procguard::LockedSpawn;
 use serde::{Deserialize, Serialize};
 use std::fs;
 #[cfg(test)]
@@ -598,7 +599,7 @@ where
         .args(curl_download_args(url, part))
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_locked()
         .map_err(|e| format!("spawn curl: {e}"))?;
 
     let started = Instant::now();

@@ -201,6 +201,7 @@ impl KeychainOrgPolicyKeyStore {
         }
         #[cfg(target_os = "linux")]
         {
+            use crate::procguard::LockedSpawn;
             let output = std::process::Command::new("secret-tool")
                 .args([
                     "lookup",
@@ -209,7 +210,7 @@ impl KeychainOrgPolicyKeyStore {
                     "account",
                     account,
                 ])
-                .output();
+                .output_locked();
             match output {
                 Ok(out) if out.status.success() => {
                     let s = String::from_utf8(out.stdout).map_err(|_| {
@@ -248,6 +249,7 @@ impl KeychainOrgPolicyKeyStore {
         }
         #[cfg(target_os = "linux")]
         {
+            use crate::procguard::LockedSpawn;
             use std::io::Write;
             use std::process::Stdio;
             let mut child = std::process::Command::new("secret-tool")
@@ -263,7 +265,7 @@ impl KeychainOrgPolicyKeyStore {
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
-                .spawn()
+                .spawn_locked()
                 .map_err(|e| format!("Could not invoke secret-tool store: {e}"))?;
             if let Some(mut stdin) = child.stdin.take() {
                 stdin
@@ -297,6 +299,7 @@ impl KeychainOrgPolicyKeyStore {
         }
         #[cfg(target_os = "linux")]
         {
+            use crate::procguard::LockedSpawn;
             let _ = std::process::Command::new("secret-tool")
                 .args([
                     "clear",
@@ -305,7 +308,7 @@ impl KeychainOrgPolicyKeyStore {
                     "account",
                     account,
                 ])
-                .output();
+                .output_locked();
             Ok(())
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]

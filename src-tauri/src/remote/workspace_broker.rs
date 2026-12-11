@@ -14,6 +14,7 @@
 //!   resumable [`FrameClass::Workspace`] chunks obeying `MAX_TUNNEL_PLAINTEXT_BYTES`.
 
 use crate::engine::git_writer::{GitWriter, SecretPolicy, StashSaveOptions};
+use crate::procguard::LockedSpawn;
 use crate::remote::pty_gate::{BoundedNonceSet, MAX_USED_NONCES};
 use crate::remote::revocations::RevocationCache;
 use crate::remote::tunnel::{now_unix_ms, now_unix_secs};
@@ -100,7 +101,7 @@ impl LocalHostWorkspaceExecutor {
         let output = Command::new("git")
             .current_dir(worktree_path)
             .args(args)
-            .output()
+            .output_locked()
             .map_err(|e| format!("failed to spawn git {:?}: {e}", args))?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
