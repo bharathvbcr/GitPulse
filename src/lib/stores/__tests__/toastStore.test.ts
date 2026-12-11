@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { get } from "svelte/store";
 import { toastStore } from "../toastStore";
+import { diagnostics } from "../../diagnostics/diagnostics";
 
 describe("toastStore", () => {
   beforeEach(() => {
@@ -156,5 +157,55 @@ describe("countdowns pause while the user is on the stack", () => {
     toastStore.restart(id);
     vi.advanceTimersByTime(10_000);
     expect(get(toastStore)).toHaveLength(0);
+  });
+});
+
+describe("mounted ToastContainer tracking and diagnostics fallback", () => {
+  beforeEach(() => {
+    toastStore.clear();
+    diagnostics.clear();
+  });
+
+  afterEach(() => {
+    toastStore.clear();
+    diagnostics.clear();
+  });
+
+  it("records a diagnostic warning when an error toast is emitted with zero mounted renderers", () => {
+    expect(toastStore.mountedRendererCount()).toBe(0);
+    toastStore.error("Detached diff copy failed");
+
+    const entries = get(diagnostics);
+    expect(
+      entries.some(
+        (e) =>
+          e.severity === "warning" &&
+          e.source === "toast:unmounted" &&
+          e.message.includes("Detached diff copy failed"),
+      ),
+    ).toBe(true);
+  });
+
+  it("does not record an unmounted-toast warning for non-error toasts or when a renderer is mounted", () => {
+    toastStore.info("Copied patch");
+    expect(get(diagnostics).filter((e) => e.source === "toast:unmounted")).toHaveLength(0);
+
+    const unregister = toastStore.registerRenderer();
+    try {
+      expect(toastStore.mountedRendererCount()).toBe(1);
+      toastStore.error("Visible error");
+      expect(get(diagnostics).filter((e) => e.source === "toast:unmounted")).toHaveLength(0);
+    } finally {
+      unregister();
+      unregister(); // idempotent
+    }
+
+    expect(toastStore.mountedRendererCount()).toBe(0);
+    toastStore.error("After boundary crash");
+    expect(
+      get(diagnostics).some(
+        (e) => e.source === "toast:unmounted" && e.message.includes("After boundary crash"),
+      ),
+    ).toBe(true);
   });
 });

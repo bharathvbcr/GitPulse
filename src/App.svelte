@@ -66,8 +66,7 @@
   import { featureStore } from "./lib/features/featureStore";
   import { elementHidden, featureReason, sectionDisabled, surfaceDisabled, viewDisabled } from "./lib/features/clamp";
   import { VIEW_PANE_ID } from "./lib/views/viewRegistry";
-  import Tooltip from "./lib/components/Tooltip.svelte";
-  import ToastContainer from "./lib/components/ToastContainer.svelte";
+  import WindowOverlayHost from "./lib/components/WindowOverlayHost.svelte";
   import NativeNotificationBridge from "./lib/components/NativeNotificationBridge.svelte";
   import SessionNotificationBridge from "./lib/components/SessionNotificationBridge.svelte";
   import MaviBridge from "./lib/components/mavi/MaviBridge.svelte";
@@ -175,7 +174,6 @@
   const loadSetupWizard = () => import("./lib/components/onboarding/SetupWizard.svelte");
   import RepoTabBar from "./lib/components/RepoTabBar.svelte";
   import ViewBar from "./lib/components/ViewBar.svelte";
-  import PromptModal from "./lib/components/PromptModal.svelte";
   import {
     FolderOpen,
     Download,
@@ -1863,8 +1861,6 @@
   {/if}
   </svelte:boundary>
 
-  <!-- Global Toast Notification Queue -->
-  <ToastContainer />
   <LazyMount load={loadInterruptedAgentsNotice} name="The interrupted-agents notice" />
   {#if !isPopoutMode}
     <LazyMount load={loadCrashReportDialog} name="The crash report dialog" />
@@ -2147,13 +2143,7 @@
       <LazyMount load={loadBranchCleanupModal} name="Branch cleanup" props={{ isOpen: isBranchCleanupOpen, onClose: () => (isBranchCleanupOpen = false) }} />
     {/if}
     <LeaderHud />
-    <Tooltip />
   </svelte:boundary>
-  <div data-waylode-protected="true" class="contents">
-    <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("prompt", error)}>
-      <PromptModal />
-    </svelte:boundary>
-  </div>
   <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("diagnostics", error)}>
     {#if diagnosticsMounted}
       <LazyMount load={loadDiagnosticsModal} name="Diagnostics" props={{ isOpen: isDiagnosticsOpen, onClose: () => (isDiagnosticsOpen = false), onReportIssue: () => openHelpPage("issues/new/choose") }} />
@@ -2163,4 +2153,10 @@
   {:else}
     <LazyView load={loadPopoutShell} name="Detached Window" />
   {/if}
+  <WindowOverlayHost
+    windowMode={isPopoutMode ? "popout" : "main"}
+    failed={paneFailed}
+    onPromptCrash={(error) => paneCrashes.report("prompt", error)}
+    onOverlayCrash={(error) => paneCrashes.report("overlays", error)}
+  />
 </div>

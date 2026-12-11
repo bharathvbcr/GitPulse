@@ -1,5 +1,6 @@
 import { get, writable } from "svelte/store";
 import { isDeferredUnderLoad } from "../async/deferral";
+import { diagnostics } from "../diagnostics/diagnostics";
 import { severityFromToastKind, type NotificationSeverity } from "../notifications/routing";
 
 export type ToastKind = "success" | "info" | "warning" | "error";
@@ -63,6 +64,25 @@ function createToastStore() {
   const timers = new Map<string, ReturnType<typeof setTimeout>>();
   /** Ids whose countdown is frozen while the user is on the stack. */
   const paused = new Set<string>();
+  /** Active mounted ToastContainer instances in this webview document. */
+  const renderers = new Set<symbol>();
+
+  /**
+   * Registers a mounted `ToastContainer` renderer and returns an idempotent
+   * unregister callback. When zero renderers are mounted, error toasts are
+   * mirrored to diagnostics so critical failures are never lost silently.
+   */
+  function registerRenderer(): () => void {
+    const token = Symbol("toast-renderer");
+    renderers.add(token);
+    return () => {
+      renderers.delete(token);
+    };
+  }
+
+  function mountedRendererCount(): number {
+    return renderers.size;
+  }
 
   function dismiss(id: string) {
     const timer = timers.get(id);
@@ -82,6 +102,12 @@ function createToastStore() {
     const requested = opts.kind ?? "info";
     const kind: ToastKind =
       requested === "error" && isDeferredUnderLoad(opts.message) ? "warning" : requested;
+    if (kind === "error" && renderers.size === 0) {
+      diagnostics.warn(
+        "toast:unmounted",
+        `Error toast emitted with no mounted ToastContainer: ${opts.message}`,
+      );
+    }
     const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const duration =
       opts.duration ?? (opts.action ? ACTION_DURATION_MS : DEFAULT_DURATIONS[kind]);
@@ -188,6 +214,8 @@ function createToastStore() {
     clear,
     pauseAll,
     resumeAll,
+    registerRenderer,
+    mountedRendererCount,
     action: (message: string, actionLabel: string, onClick: ToastAction["onClick"], duration?: number) =>
       add({ kind: "info", message, action: { label: actionLabel, onClick }, duration }),
     success: (message: string, action?: ToastAction, duration?: number) =>

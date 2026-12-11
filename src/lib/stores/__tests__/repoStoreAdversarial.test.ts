@@ -1,8 +1,18 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { get, writable } from "svelte/store";
 import { createRepoStore, type InvokeFn } from "../repoStore";
 import { memoryStorage } from "../../repos/persist";
-import { cancelPrompt, completePrompt, isPromptOpen, askText, promptError, promptState } from "../modalStore";
+import { cancelPrompt, completePrompt, isPromptOpen, askText, promptError, promptState, registerPromptHost } from "../modalStore";
+
+let unregisterHost: (() => void) | null = null;
+beforeEach(() => {
+  unregisterHost = registerPromptHost();
+});
+afterEach(() => {
+  cancelPrompt();
+  unregisterHost?.();
+  unregisterHost = null;
+});
 import type { FilterState } from "../filterStore";
 import { gitActionCount } from "../../desktop/exitGuard";
 import { INTERNAL_ERROR_COPY } from "../../ui/copy/describeFailure";

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onMount } from "svelte";
   import { toastStore, type ToastItem, type ToastKind } from "../stores/toastStore";
   import { notificationRoutingStore, SEVERITY_LABELS } from "../notifications/routing";
   import { BellOff, CheckCircle2, Info, AlertTriangle, AlertCircle, X } from "@lucide/svelte";
@@ -6,7 +7,12 @@
   import { LAYERS } from "../ui/layers";
   import { motionExitMs, motionMs } from "../motion/tokens";
   import { focusStayedInside, notificationPile } from "../ui/notificationPile";
+  import type { WindowOverlayMode } from "../ui/windowOverlayHost";
   import Logo from "./Logo.svelte";
+
+  let { windowMode = "main" }: { windowMode?: WindowOverlayMode } = $props();
+
+  onMount(() => toastStore.registerRenderer());
 
   const KIND_CONFIG: Record<
     ToastKind,
@@ -107,10 +113,13 @@
   at runtime is unreliable.
 -->
 <div
-  class="fixed bottom-4 right-4 flex flex-col gap-2 max-w-sm w-full pointer-events-none select-none"
+  class="fixed flex flex-col gap-2 w-full pointer-events-none select-none {windowMode === 'popout'
+    ? 'bottom-3 right-3 max-w-xs'
+    : 'bottom-4 right-4 max-w-sm'}"
   style="z-index: {LAYERS.MODAL};"
   role="region"
   aria-label="Notifications"
+  data-window-mode={windowMode}
 >
   <div class="sr-only" role="alert" aria-live="assertive" aria-atomic="false">
     {#each $toastStore.filter((t) => t.kind === "error") as toast (toast.id)}
@@ -124,20 +133,22 @@
   </div>
 
   {#if toasts.length > 0}
-    <div class="pointer-events-auto flex items-center justify-end">
-      <button
-        type="button"
-        class={dndButtonClass($notificationRoutingStore.focusDnd)}
-        data-size="sm"
-        aria-pressed={$notificationRoutingStore.focusDnd}
-        data-testid="toast-dnd-toggle"
-        title="Toggle Focus / Do Not Disturb mode for agent notifications"
-        onclick={() => notificationRoutingStore.toggleFocusDnd()}
-      >
-        <BellOff size={11} />
-        <span>{$notificationRoutingStore.focusDnd ? "Focus DND on" : "Focus / DND"}</span>
-      </button>
-    </div>
+    {#if windowMode === "main"}
+      <div class="pointer-events-auto flex items-center justify-end">
+        <button
+          type="button"
+          class={dndButtonClass($notificationRoutingStore.focusDnd)}
+          data-size="sm"
+          aria-pressed={$notificationRoutingStore.focusDnd}
+          data-testid="toast-dnd-toggle"
+          title="Toggle Focus / Do Not Disturb mode for agent notifications"
+          onclick={() => notificationRoutingStore.toggleFocusDnd()}
+        >
+          <BellOff size={11} />
+          <span>{$notificationRoutingStore.focusDnd ? "Focus DND on" : "Focus / DND"}</span>
+        </button>
+      </div>
+    {/if}
     <!-- Newest toast in front. Lips above it are only edges. Hover or focus
          opens every toast so dismiss and actions stay reachable, and freezes
          the countdown while the pointer or focus is here. The container is
