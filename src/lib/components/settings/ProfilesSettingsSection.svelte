@@ -1,14 +1,14 @@
 <script lang="ts">
-  import { Download, Upload, Check } from "@lucide/svelte";
+  import { Check, Copy, Download, Upload } from "@lucide/svelte";
   import { interfaceStore } from "../../stores/interfaceStore";
   import { featureStore } from "../../features/featureStore";
+  import { WORKSPACE_PRESETS } from "../../settings/profiles";
   import {
-    WORKSPACE_PRESETS,
-    buildSavedProfile,
-    exportProfileDocument,
-    validateProfileImport,
-  } from "../../settings/profiles";
+    exportWorkspaceBundle,
+    importUnifiedWorkspaceJson,
+  } from "../../settings/configPortability";
   import { exportToolsConfig, importToolsConfig } from "../../mods/modStore";
+  import { copyText } from "../../desktop/clipboard";
 
   /**
    * Which card to draw. Settings stamps each card as its own catalog row (one
@@ -18,6 +18,8 @@
 
   let profileName = $state("My Workspace");
   let exportedJson = $state("");
+  let exportedFilename = $state("waylode-workspace.json");
+  let exportCopied = $state(false);
   let importJson = $state("");
   let statusMsg = $state<string | null>(null);
   let errorMsg = $state<string | null>(null);
@@ -42,38 +44,46 @@
     statusMsg = `Applied "${preset.name}" preset.`;
   }
 
-  function exportProfile() {
-    const doc = exportProfileDocument($interfaceStore, profileName, $featureStore.disabled);
-    exportedJson = JSON.stringify(doc, null, 2);
-    statusMsg = "Exported allow-listed waylode-profile/1 JSON below.";
+  function buildWorkspaceJson(): string {
+    const doc = exportWorkspaceBundle(profileName, $featureStore.disabled);
+    return JSON.stringify(doc, null, 2);
+  }
+
+  function exportWorkspace() {
+    exportedJson = buildWorkspaceJson();
+    exportedFilename = "waylode-workspace.json";
+    statusMsg =
+      "Exported unified waylode-profile/1 workspace JSON (UI profile, keybindings, editor, notifications, and terminal recipes).";
     errorMsg = null;
   }
 
-  async function importProfile() {
+  async function handleCopyJson() {
     errorMsg = null;
-    statusMsg = null;
-    try {
-      const parsed = JSON.parse(importJson);
-      const res = validateProfileImport(parsed);
-      if (!res.ok) {
-        errorMsg = res.errors.join("; ");
-        return;
-      }
-      if (res.disabledFeatures !== null && !(await featureStore.save(res.disabledFeatures))) {
-        errorMsg = `"${res.name}" was not imported: ${featureFailure()}`;
-        return;
-      }
-      interfaceStore.applySettingsPatch(res.patch);
-      interfaceStore.saveProfile(
-        buildSavedProfile($interfaceStore, `import-${Date.now()}`, res.name, $featureStore.disabled),
-      );
-      statusMsg =
-        res.skippedFields.length > 0
-          ? `Imported "${res.name}" (skipped ${res.skippedFields.join(", ")}).`
-          : `Imported "${res.name}".`;
-    } catch (e) {
-      errorMsg = e instanceof Error ? e.message : String(e);
+    const payload = exportedJson || buildWorkspaceJson();
+    if (!exportedJson) {
+      exportedJson = payload;
+      exportedFilename = "waylode-workspace.json";
     }
+    if (await copyText(payload)) {
+      exportCopied = true;
+      setTimeout(() => (exportCopied = false), 1800);
+    }
+  }
+
+  function handleDownloadJson() {
+    errorMsg = null;
+    const payload = exportedJson || buildWorkspaceJson();
+    if (!exportedJson) {
+      exportedJson = payload;
+      exportedFilename = "waylode-workspace.json";
+    }
+    const blob = new Blob([payload], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = exportedFilename;
+    a.click();
+    URL.revokeObjectURL(url);
   }
 
   async function handleExportTools() {
@@ -81,6 +91,7 @@
     try {
       const doc = await exportToolsConfig();
       exportedJson = JSON.stringify(doc, null, 2);
+      exportedFilename = "waylode-tools.json";
       statusMsg =
         "Exported portable tools.json settings. Secrets and protection modes are not included.";
     } catch (e) {
@@ -88,21 +99,35 @@
     }
   }
 
-  async function handleImportTools() {
+  async function handleUnifiedImport() {
     errorMsg = null;
-    try {
-      const parsed = JSON.parse(importJson) as Record<string, unknown>;
-      await importToolsConfig(parsed);
-      statusMsg = "Imported portable tools.json settings. Protection modes are never imported.";
-    } catch (e) {
-      errorMsg = e instanceof Error ? e.message : String(e);
+    statusMsg = null;
+    const result = await importUnifiedWorkspaceJson(importJson, {
+      saveDisabledFeatures: (ids) => featureStore.save(ids),
+      getFeatureError: () => $featureStore.error,
+      getCurrentDisabledFeatures: () => $featureStore.disabled,
+      importTools: (payload) => importToolsConfig(payload),
+    });
+    if (result.ok) {
+      statusMsg = result.message;
+    } else {
+      errorMsg = result.error;
     }
+  }
+
+  async function handleImportFile(event: Event) {
+    const input = event.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    if (!file) return;
+    importJson = await file.text();
+    await handleUnifiedImport();
+    input.value = "";
   }
 </script>
 
 {#snippet feedback()}
-  {#if statusMsg}<div class="text-micro text-ok">{statusMsg}</div>{/if}
-  {#if errorMsg}<div class="text-micro text-danger">{errorMsg}</div>{/if}
+  {#if statusMsg}<div class="text-micro text-ok" role="status" data-testid="workspace-import-status">{statusMsg}</div>{/if}
+  {#if errorMsg}<div class="text-micro text-danger" role="alert" data-testid="workspace-import-error">{errorMsg}</div>{/if}
 {/snippet}
 
 {#if part === "presets"}
@@ -130,7 +155,13 @@
   </section>
 {:else}
   <section class="gp-card p-4 flex flex-col gap-3">
-    <h3 class="gp-label">Portable Profile Export &amp; Import</h3>
+    <div>
+      <h3 class="gp-label">Portable Workspace Export &amp; Import</h3>
+      <p class="text-micro text-textMuted mt-0.5">
+        Export or import your UI profile, keybindings, editor preference, notification routing, and terminal split recipes
+        as one JSON file, or export/import portable tools.json.
+      </p>
+    </div>
     <div class="flex flex-wrap items-center gap-2">
       <input
         type="text"
@@ -139,11 +170,43 @@
         class="gp-field text-xs w-44"
         data-size="sm"
       />
-      <button type="button" class="gp-btn" data-size="sm" onclick={exportProfile}>
+      <button
+        type="button"
+        class="gp-btn"
+        data-size="sm"
+        data-testid="workspace-export-generate"
+        onclick={exportWorkspace}
+      >
         <Download size={12} />
-        <span>Export UI Profile</span>
+        <span>Export Workspace</span>
       </button>
-      <button type="button" class="gp-btn" data-size="sm" onclick={() => void handleExportTools()}>
+      <button
+        type="button"
+        class="gp-btn"
+        data-size="sm"
+        data-testid="workspace-export-copy"
+        onclick={() => void handleCopyJson()}
+      >
+        {#if exportCopied}<Check size={12} class="text-ok" />{:else}<Copy size={12} />{/if}
+        <span>{exportCopied ? "Copied JSON" : "Copy JSON"}</span>
+      </button>
+      <button
+        type="button"
+        class="gp-btn"
+        data-size="sm"
+        data-testid="workspace-export-download"
+        onclick={handleDownloadJson}
+      >
+        <Download size={12} />
+        <span>Export file</span>
+      </button>
+      <button
+        type="button"
+        class="gp-btn"
+        data-size="sm"
+        data-testid="tools-export-generate"
+        onclick={() => void handleExportTools()}
+      >
         <Download size={12} />
         <span>Export tools.json</span>
       </button>
@@ -154,37 +217,40 @@
         readonly
         value={exportedJson}
         rows={6}
-        class="w-full rounded-lg border border-edge bg-background/60 p-2 font-mono text-micro text-textPrimary"
+        class="gp-field-multi w-full font-mono text-micro"
       ></textarea>
     {/if}
 
     <textarea
       bind:value={importJson}
       rows={4}
-      placeholder="Paste waylode-profile/1 or waylode-tools-export/1 JSON to import…"
-      class="w-full rounded-lg border border-edge bg-background/60 p-2 font-mono text-micro text-textPrimary"
+      placeholder="Paste waylode-profile/1, legacy Waylode config, or waylode-tools-export/1 JSON to import…"
+      class="gp-field-multi w-full font-mono text-micro"
+      data-testid="workspace-import-textarea"
     ></textarea>
-    <div class="flex items-center gap-2">
+    <div class="flex flex-wrap items-center gap-2">
       <button
         type="button"
         class="gp-btn"
+        data-variant="primary"
         data-size="sm"
         disabled={!importJson.trim()}
-        onclick={() => void importProfile()}
+        data-testid="workspace-import-apply"
+        onclick={() => void handleUnifiedImport()}
       >
         <Upload size={12} />
-        <span>Import UI Profile</span>
+        <span>Import JSON</span>
       </button>
-      <button
-        type="button"
-        class="gp-btn"
-        data-size="sm"
-        disabled={!importJson.trim()}
-        onclick={() => void handleImportTools()}
-      >
-        <Upload size={12} />
-        <span>Import tools.json</span>
-      </button>
+      <label class="gp-btn cursor-pointer" data-size="sm">
+        <span>Load .json file…</span>
+        <input
+          type="file"
+          accept="application/json,.json"
+          class="sr-only"
+          data-testid="workspace-import-file"
+          onchange={(e) => void handleImportFile(e)}
+        />
+      </label>
     </div>
     {@render feedback()}
   </section>

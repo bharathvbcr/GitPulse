@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import LeaderHud from "./LeaderHud.svelte";
 import KeybindingsSettings from "./KeybindingsSettings.svelte";
+import ProfilesSettingsSection from "./settings/ProfilesSettingsSection.svelte";
 import ViewBar from "./ViewBar.svelte";
 import { keymapStore } from "../stores/keymapStore";
 import { focusModeStore } from "../stores/focusModeStore";
@@ -23,15 +24,27 @@ describe("LeaderHud, KeybindingsSettings, and Focus Mode", () => {
     keymapStore.exitLeader();
   });
 
-  it("renders KeybindingsSettings editor and config export/import controls", () => {
+  it("renders KeybindingsSettings in editor mode without duplicate export/import controls", () => {
     const { body } = render(KeybindingsSettings, {
-      props: { mode: "all" },
+      props: { mode: "editor" },
     });
     expect(body).toContain("Keybindings &amp; Leader HUD");
     expect(body).toContain("Vim Triage");
-    expect(body).toContain("Dotfiles Config Export / Import");
-    expect(body).toContain('data-testid="config-export-copy"');
-    expect(body).toContain('data-testid="config-import-apply"');
+    expect(body).not.toContain("Dotfiles Config Export / Import");
+    expect(body).not.toContain('data-testid="config-export-copy"');
+  });
+
+  it("renders unified workspace export and import controls in ProfilesSettingsSection", () => {
+    const { body } = render(ProfilesSettingsSection, {
+      props: { part: "portable" },
+    });
+    expect(body).toContain("Portable Workspace Export &amp; Import");
+    expect(body).toContain('data-testid="workspace-export-generate"');
+    expect(body).toContain('data-testid="workspace-export-copy"');
+    expect(body).toContain('data-testid="workspace-export-download"');
+    expect(body).toContain('data-testid="tools-export-generate"');
+    expect(body).toContain('data-testid="workspace-import-apply"');
+    expect(body).toContain('data-testid="workspace-import-file"');
   });
 
   it("renders Agent Focus toggle in ViewBar and wires LeaderHud + focusModeStore in App", () => {

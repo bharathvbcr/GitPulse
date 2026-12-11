@@ -13,6 +13,14 @@ import {
   splitRecipesStore,
   type SavedSplitRecipe,
 } from "../terminal/splitRecipes";
+import {
+  PROFILE_SCHEMA_ID,
+  TOOLS_EXPORT_SCHEMA_ID,
+  buildSavedProfile,
+  exportProfileDocument,
+  validateProfileImport,
+  type ProfileDocument,
+} from "./profiles";
 
 export const WAYLODE_CONFIG_VERSION = 1;
 
@@ -187,5 +195,202 @@ export function importWaylodeConfig(input: string | unknown): ConfigImportSummar
     appliedEditor: hasEditor,
     appliedNotifications: hasNotifications,
     appliedRecipesCount,
+  };
+}
+
+export interface UnifiedWorkspaceBundle extends ProfileDocument {
+  readonly config: PortableWaylodeConfig;
+}
+
+export type PortableImportFormat = "profile" | "legacy-config" | "tools" | "unknown";
+
+export interface UnifiedImportDeps {
+  saveDisabledFeatures: (ids: readonly string[]) => Promise<boolean>;
+  getFeatureError?: () => string | null;
+  getCurrentDisabledFeatures: () => readonly string[];
+  importTools: (payload: Record<string, unknown>) => Promise<unknown>;
+}
+
+export type UnifiedImportResult =
+  | {
+      readonly ok: true;
+      readonly kind: "profile";
+      readonly name: string;
+      readonly skippedFields: readonly string[];
+      readonly configSummary: ConfigImportSummary | null;
+      readonly message: string;
+    }
+  | {
+      readonly ok: true;
+      readonly kind: "legacy-config";
+      readonly configSummary: ConfigImportSummary;
+      readonly message: string;
+    }
+  | {
+      readonly ok: true;
+      readonly kind: "tools";
+      readonly message: string;
+    }
+  | {
+      readonly ok: false;
+      readonly error: string;
+    };
+
+/** Captures a unified workspace JSON bundle combining UI profile settings and portable dotfiles config. */
+export function exportWorkspaceBundle(
+  name: string,
+  disabledFeatures: readonly string[] = [],
+): UnifiedWorkspaceBundle {
+  return {
+    ...exportProfileDocument(get(interfaceStore), name, disabledFeatures),
+    config: exportWaylodeConfig(),
+  };
+}
+
+/** Detects which supported Waylode export schema a parsed JSON payload represents. */
+export function detectImportFormat(raw: unknown): PortableImportFormat {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return "unknown";
+  const obj = raw as Record<string, unknown>;
+  if (obj.schema === PROFILE_SCHEMA_ID) return "profile";
+  if (obj.schema === TOOLS_EXPORT_SCHEMA_ID) return "tools";
+  if (
+    obj.schema === undefined &&
+    ("keybindings" in obj ||
+      "editor" in obj ||
+      "notifications" in obj ||
+      "terminalRecipes" in obj ||
+      typeof obj.version === "number")
+  ) {
+    return "legacy-config";
+  }
+  return "unknown";
+}
+
+function summarizeConfigImport(summary: ConfigImportSummary): string[] {
+  const parts: string[] = [];
+  if (summary.appliedKeybindings) parts.push("keybindings");
+  if (summary.appliedEditor) parts.push("editor");
+  if (summary.appliedNotifications) parts.push("notifications");
+  if (summary.appliedRecipesCount > 0) {
+    parts.push(`${summary.appliedRecipesCount} terminal recipe(s)`);
+  }
+  return parts;
+}
+
+/**
+ * Auto-detects and imports a unified `waylode-profile/1` bundle, a legacy
+ * UI-only `waylode-profile/1` file, a legacy `PortableWaylodeConfig` file,
+ * or a `waylode-tools-export/1` file.
+ *
+ * When importing a profile with `disabledFeatures`, persists feature toggles
+ * first and aborts without mutating `interfaceStore`, `keymapStore`,
+ * `notificationRoutingStore`, or `splitRecipesStore` if persistence fails.
+ */
+export async function importUnifiedWorkspaceJson(
+  input: string | unknown,
+  deps: UnifiedImportDeps,
+): Promise<UnifiedImportResult> {
+  let raw: unknown = input;
+  if (typeof input === "string") {
+    try {
+      raw = JSON.parse(input);
+    } catch {
+      return { ok: false, error: "Config JSON is not valid JSON." };
+    }
+  }
+
+  const format = detectImportFormat(raw);
+  if (format === "unknown") {
+    if (raw && typeof raw === "object" && !Array.isArray(raw) && typeof (raw as Record<string, unknown>).schema === "string") {
+      return {
+        ok: false,
+        error: `Unsupported schema "${(raw as Record<string, unknown>).schema}".`,
+      };
+    }
+    return {
+      ok: false,
+      error: `Unrecognized JSON format. Expected "${PROFILE_SCHEMA_ID}", legacy Waylode config JSON, or "${TOOLS_EXPORT_SCHEMA_ID}".`,
+    };
+  }
+
+  const obj = raw as Record<string, unknown>;
+
+  if (format === "tools") {
+    try {
+      await deps.importTools(obj);
+      return {
+        ok: true,
+        kind: "tools",
+        message: "Imported portable tools.json settings. Protection modes are never imported.",
+      };
+    } catch (e) {
+      return { ok: false, error: e instanceof Error ? e.message : String(e) };
+    }
+  }
+
+  if (format === "legacy-config") {
+    try {
+      const configSummary = importWaylodeConfig(obj);
+      const parts = summarizeConfigImport(configSummary);
+      return {
+        ok: true,
+        kind: "legacy-config",
+        configSummary,
+        message:
+          parts.length > 0
+            ? `Imported ${parts.join(", ")}.`
+            : "Config imported (no recognized sections).",
+      };
+    } catch (e) {
+      return { ok: false, error: e instanceof Error ? e.message : String(e) };
+    }
+  }
+
+  // format === "profile" (unified workspace bundle or legacy waylode-profile/1)
+  const res = validateProfileImport(obj);
+  if (!res.ok) {
+    return { ok: false, error: res.errors.join("; ") };
+  }
+
+  const hasEmbeddedConfig = obj.config !== undefined;
+  if (hasEmbeddedConfig) {
+    try {
+      parseWaylodeConfig(obj.config);
+    } catch (e) {
+      return { ok: false, error: e instanceof Error ? e.message : String(e) };
+    }
+  }
+
+  if (res.disabledFeatures !== null) {
+    const saved = await deps.saveDisabledFeatures(res.disabledFeatures);
+    if (!saved) {
+      const reason = deps.getFeatureError?.() ?? "Feature settings couldn't be saved.";
+      return { ok: false, error: `"${res.name}" was not imported: ${reason}` };
+    }
+  }
+
+  interfaceStore.applySettingsPatch(res.patch);
+  const configSummary = hasEmbeddedConfig ? importWaylodeConfig(obj.config) : null;
+  interfaceStore.saveProfile(
+    buildSavedProfile(
+      get(interfaceStore),
+      `import-${Date.now()}`,
+      res.name,
+      deps.getCurrentDisabledFeatures(),
+    ),
+  );
+
+  const configParts = configSummary ? summarizeConfigImport(configSummary) : [];
+  const details: string[] = [];
+  if (configParts.length > 0) details.push(`with ${configParts.join(", ")}`);
+  if (res.skippedFields.length > 0) details.push(`skipped ${res.skippedFields.join(", ")}`);
+  const suffix = details.length > 0 ? ` (${details.join("; ")})` : "";
+  return {
+    ok: true,
+    kind: "profile",
+    name: res.name,
+    skippedFields: res.skippedFields,
+    configSummary,
+    message: `Imported "${res.name}"${suffix}.`,
   };
 }

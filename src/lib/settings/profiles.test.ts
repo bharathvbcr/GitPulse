@@ -220,4 +220,18 @@ describe("an imported keymap is judged on the real host", () => {
       expect(res.patch.keymapOverrides, os).toEqual({});
     }
   });
+
+  it("remains backward-compatible when a waylode-profile/1 document carries a unified config block", () => {
+    const res = validateProfileImport({
+      schema: PROFILE_SCHEMA_ID,
+      name: "Unified",
+      exportedAt: 1_700_000_000_000,
+      settings: { sidebarSide: "right", zenMode: true },
+      config: { version: 1, keybindings: { preset: "vim-triage" } },
+    });
+    expect(res.ok).toBe(true);
+    expect(res.patch.sidebarSide).toBe("right");
+    expect(res.patch.zenMode).toBe(true);
+    expect(res.skippedFields).toEqual([]);
+  });
 });

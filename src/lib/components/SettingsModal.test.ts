@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import SettingsModal from "./SettingsModal.svelte";
+import TerminalSettingsSection from "./settings/TerminalSettingsSection.svelte";
 import { SETTINGS_SECTIONS } from "../ui/settingsSections";
 import { SETTINGS_CATALOG, matchSettings } from "../ui/settingsCatalog";
 import { SETTINGS_GROUPS } from "../ui/settingsGroups";
@@ -875,9 +876,10 @@ describe("SettingsModal group pills and rail tooltips", () => {
     const start = body.indexOf('data-settings-groups="appearance"');
     expect(start).toBeGreaterThan(-1);
     const nav = body.slice(start, body.indexOf("</nav>", start));
-    for (const label of ["Theme and wallpaper", "Type", "Density", "Terminal", "Interface"]) {
+    for (const label of ["Theme and wallpaper", "Type", "Density", "Interface"]) {
       expect(nav, label).toContain(asRendered(label));
     }
+    expect(nav).not.toContain(">Terminal<");
     expect(nav).toContain(asRendered("Type\n• Text size\n• Interface font\n• Code font"));
     // Outside the scroller, so it stays in view while the page scrolls.
     expect(start).toBeLessThan(body.indexOf("data-dialog-body"));
@@ -904,6 +906,46 @@ describe("SettingsModal group pills and rail tooltips", () => {
     }
     expect(SETTINGS_GROUPS.filter((group) => group.section === "terminal")).toHaveLength(3);
     expect(SETTINGS_GROUPS.filter((group) => group.section === "profiles")).toHaveLength(2);
+    expect(SETTINGS_GROUPS.filter((group) => group.section === "keybindings")).toHaveLength(1);
+    expect(SETTINGS_GROUPS.filter((group) => group.section === "appearance").map((g) => g.label)).not.toContain("Terminal");
+  });
+
+  it("returns single canonical search hits for terminal and export queries", () => {
+    expect(matchSettings("voiceover").settings).toEqual(["terminal-input"]);
+    expect(matchSettings("webgl").sections).not.toContain("appearance");
+    expect(matchSettings("dictation").settings).toEqual(["terminal-input"]);
+    expect(matchSettings("scrollback ram").settings).toEqual(["terminal-type"]);
+    expect(matchSettings("dotfiles").settings).toEqual(["profiles-portable"]);
+    expect(matchSettings("recipes").settings).toEqual(["profiles-portable"]);
+  });
+
+  it("renders TerminalSettingsSection input controls as switches and gates Option as Meta to macOS", () => {
+    resetHostPlatformForTests({
+      os: "macos",
+      dock_hiding: true,
+      browser_sessions: true,
+      native_material: true,
+      liquid_glass: false,
+      high_refresh: false,
+    });
+    const macBody = render(TerminalSettingsSection, { props: { part: "input" } }).body;
+    expect(macBody).toContain('role="switch"');
+    expect(macBody).toContain("Option as Meta in terminals");
+    expect(macBody).toContain("Prompt box under agent terminals");
+
+    resetHostPlatformForTests({
+      os: "linux",
+      dock_hiding: false,
+      browser_sessions: false,
+      native_material: false,
+      liquid_glass: false,
+      high_refresh: false,
+    });
+    const linuxBody = render(TerminalSettingsSection, { props: { part: "input" } }).body;
+    expect(linuxBody).toContain('role="switch"');
+    expect(linuxBody).not.toContain("Option as Meta in terminals");
+    expect(linuxBody).toContain("GPU terminal rendering");
+    resetHostPlatformForTests();
   });
 
   it("lists a page's groups and settings in its rail tab's tooltip", () => {
