@@ -31,7 +31,7 @@ use serde_json::{json, Value};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const NO_BOARD_MSG: &str = "GitPulse has no task board on this machine yet: nothing has been filed";
+const NO_BOARD_MSG: &str = "Waylode has no task board on this machine yet: nothing has been filed";
 
 /// Outcome of handling a single RPC request.
 pub(crate) struct DispatchOutcome {
@@ -635,7 +635,7 @@ fn handle_workbench_add_task(
             Ok(result)
         })
         .map_err(RpcError::internal)?
-        .ok_or_else(|| RpcError::internal("the GitPulse task profile could not be created"))
+        .ok_or_else(|| RpcError::internal("the Waylode task profile could not be created"))
 }
 
 fn handle_workbench_import_tasks(
@@ -654,7 +654,7 @@ fn handle_workbench_import_tasks(
                 .map_err(workbench_err_msg)
         })
         .map_err(RpcError::internal)?
-        .ok_or_else(|| RpcError::internal("the GitPulse task profile could not be created"))
+        .ok_or_else(|| RpcError::internal("the Waylode task profile could not be created"))
 }
 
 fn handle_workbench_list_tasks(
@@ -684,7 +684,7 @@ fn handle_workbench_list_tasks(
         None => Ok(json!({
             "ok": true, "repository": null, "returned": 0, "total": 0, "has_more": false,
             "next_cursor": null, "tasks": [],
-            "note": "GitPulse has no task board on this machine yet: nothing has been filed. That is not the same as a board whose tasks are all done.",
+            "note": "Waylode has no task board on this machine yet: nothing has been filed. That is not the same as a board whose tasks are all done.",
         })),
     }
 }
