@@ -460,6 +460,28 @@ fn curl_download_args(url: &str, dest: &Path) -> Vec<String> {
     args
 }
 
+/// `curl -sI -L` arguments for the best-effort `Content-Length` probe that sizes
+/// a download's progress bar. The download itself runs through curl, so this
+/// probe shares its HTTPS-only, redirect-capped and time-bounded confinement.
+/// Release availability probes do not use curl: see
+/// [`http_head_ok_with_timeout`].
+fn curl_head_args_with_timeout(url: &str, timeout: Duration) -> Vec<String> {
+    let max_secs = timeout.as_secs().max(1);
+    let connect_secs = max_secs.min(MAX_CURL_CONNECT_SECS);
+    let mut args: Vec<String> = ["-q", "-sI", "-L"].map(String::from).into();
+    args.extend(CURL_HTTPS_ONLY.map(String::from));
+    args.extend([
+        "--max-redirs".to_string(),
+        MAX_CURL_REDIRS.to_string(),
+        "--connect-timeout".to_string(),
+        connect_secs.to_string(),
+        "--max-time".to_string(),
+        max_secs.to_string(),
+        url.to_string(),
+    ]);
+    args
+}
+
 /// Parse the final `Content-Length` header from `curl -sI -L` output, if present.
 fn head_content_length(stdout: &[u8]) -> Option<u64> {
     let text = String::from_utf8_lossy(stdout);
