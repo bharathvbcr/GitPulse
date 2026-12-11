@@ -101,7 +101,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   {
     section: "agents",
     label: "Sessions and limits",
-    settings: ["agent-live-runs", "terminal-sessions", "keep-terminals", "agent-shell-reads"],
+    settings: ["agent-live-runs", "terminal-sessions", "keep-terminals", "agent-shell-reads", "dock-worktree-default"],
   },
   { section: "agents", label: "Notifications", settings: ["session-alerts", "bell-asks"] },
   { section: "agents", label: "Settings files and models", settings: ["agent-setting-sources", "agent-models"] },

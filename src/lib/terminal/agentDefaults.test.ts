@@ -22,7 +22,9 @@ import {
   sanitizeAgentDefaults,
   settingSources,
   allowsAgentShellReads,
+  dockWorktreeDefault,
   withAllowAgentShellReads,
+  withDockWorktreeDefault,
   withKeepTerminalsRunning,
   type AgentDefaults,
 } from "./agentDefaults";
@@ -269,6 +271,36 @@ describe("keep_terminals_running (managed runs)", () => {
       expect("allow_agent_shell_reads" in sanitized).toBe(false);
       expect(allowsAgentShellReads(sanitized)).toBe(false);
     }
+  });
+
+  it("defaults dock_worktree_default to on, stores on as absence, and drops corrupt values alone", () => {
+    expect(dockWorktreeDefault({ permission: {} })).toBe(true);
+    expect(dockWorktreeDefault({ permission: {}, dock_worktree_default: true })).toBe(true);
+    expect(dockWorktreeDefault({ permission: {}, dock_worktree_default: false })).toBe(false);
+
+    const optedOut = withDockWorktreeDefault({ permission: { claude: "edit" } }, false);
+    expect(optedOut).toEqual({ permission: { claude: "edit" }, dock_worktree_default: false });
+    expect(dockWorktreeDefault(optedOut)).toBe(false);
+
+    const restored = withDockWorktreeDefault(optedOut, true);
+    expect(restored).toEqual({ permission: { claude: "edit" } });
+    expect("dock_worktree_default" in restored).toBe(false);
+    expect(dockWorktreeDefault(restored)).toBe(true);
+
+    for (const bad of ["no", "false", 1, 0, null, {}, []]) {
+      const sanitized = sanitizeAgentDefaults({
+        permission: { claude: "edit" },
+        max_live_runs: 12,
+        dock_worktree_default: bad,
+      });
+      expect(sanitized).toEqual({ permission: { claude: "edit" }, max_live_runs: 12 });
+      expect("dock_worktree_default" in sanitized).toBe(false);
+      expect(dockWorktreeDefault(sanitized)).toBe(true);
+    }
+    expect(sanitizeAgentDefaults({ permission: {}, dock_worktree_default: false })).toEqual({
+      permission: {},
+      dock_worktree_default: false,
+    });
   });
 });
 

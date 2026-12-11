@@ -112,6 +112,12 @@ pub struct AgentDefaults {
     /// (`include_repo_shells: true`). Off by default (`false`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_agent_shell_reads: Option<bool>,
+    /// Whether dock agent launches automatically isolate each session in a
+    /// sibling Git worktree (`<repo>.wt-<slug>` on branch `wt/<slug>`).
+    /// Absent means on (`true`); `false` opts out to the shared checkout with
+    /// a busy-checkout confirmation prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dock_worktree_default: Option<bool>,
     /// Which model each agent CLI starts with, keyed by launcher name — for a
     /// plain agent tab and a task terminal attempt alike. Absent means the
     /// CLI's own choice (its settings files, its environment, its default),
@@ -224,6 +230,12 @@ impl AgentDefaults {
     /// user-opened shell tabs inside the same trusted repository.
     pub fn allows_agent_shell_reads(&self) -> bool {
         self.allow_agent_shell_reads.unwrap_or(false)
+    }
+
+    /// Whether dock agent launches isolate in sibling Git worktrees by default.
+    /// Absent means on (`true`); only an explicit `false` opts out.
+    pub fn dock_worktree_default(&self) -> bool {
+        self.dock_worktree_default.unwrap_or(true)
     }
 
     /// The terminal session limit to apply: the stored one, or the default.
@@ -368,6 +380,8 @@ pub struct StoredAgentLaunch {
     pub keep_terminals_running: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allow_agent_shell_reads: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dock_worktree_default: Option<bool>,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub models: std::collections::BTreeMap<String, ModelChoice>,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -455,6 +469,7 @@ impl<'de> Deserialize<'de> for StoredAgentLaunch {
             max_terminal_sessions: field(&fields, "max_terminal_sessions"),
             keep_terminals_running: field(&fields, "keep_terminals_running"),
             allow_agent_shell_reads: field(&fields, "allow_agent_shell_reads"),
+            dock_worktree_default: field(&fields, "dock_worktree_default"),
             models: lenient_models("models", fields.get("models")),
             commit_models: lenient_models("commit_models", fields.get("commit_models")),
         })
@@ -3869,6 +3884,7 @@ pub fn agent_defaults() -> AgentDefaults {
         max_terminal_sessions: cfg.agent_launch.max_terminal_sessions,
         keep_terminals_running: cfg.agent_launch.keep_terminals_running,
         allow_agent_shell_reads: cfg.agent_launch.allow_agent_shell_reads,
+        dock_worktree_default: cfg.agent_launch.dock_worktree_default,
         models: cfg.agent_launch.models,
         commit_models: cfg.agent_launch.commit_models,
     };
@@ -3940,6 +3956,7 @@ pub fn set_agent_defaults(next: AgentDefaults) -> Result<(), String> {
             max_terminal_sessions: next.max_terminal_sessions,
             keep_terminals_running: next.keep_terminals_running,
             allow_agent_shell_reads: next.allow_agent_shell_reads,
+            dock_worktree_default: next.dock_worktree_default,
             models: next
                 .models
                 .into_iter()
@@ -6185,6 +6202,30 @@ mod tests {
             fs::write(path, corrupt.to_string()).unwrap();
             assert!(!agent_defaults().allows_agent_shell_reads());
             assert_eq!(agent_defaults().terminal_sessions(), 24);
+        });
+    }
+
+    #[test]
+    fn dock_worktree_default_defaults_on_persists_and_degrades_safely() {
+        with_temp_config(|path| {
+            assert!(agent_defaults().dock_worktree_default());
+            let off = AgentDefaults {
+                dock_worktree_default: Some(false),
+                ..AgentDefaults::default()
+            };
+            set_agent_defaults(off.clone()).unwrap();
+            assert_eq!(agent_defaults(), off);
+            assert!(!agent_defaults().dock_worktree_default());
+            let written: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+            assert_eq!(written["agent_launch"]["dock_worktree_default"], false);
+
+            let mut corrupt = written;
+            corrupt["agent_launch"]["dock_worktree_default"] = serde_json::json!("no");
+            corrupt["agent_launch"]["max_terminal_sessions"] = serde_json::json!(28);
+            fs::write(path, corrupt.to_string()).unwrap();
+            assert!(agent_defaults().dock_worktree_default());
+            assert_eq!(agent_defaults().terminal_sessions(), 28);
         });
     }
 
