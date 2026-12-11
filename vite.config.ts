@@ -240,6 +240,11 @@ export default defineConfig({
     rolldownOptions: {
       input: { main: "index.html", status: "status.html" },
       output: {
+        // Merging small `entriesAware` subgroups (`entriesAwareMergeThreshold`)
+        // can introduce cross-chunk import cycles between shared `$initial`
+        // chunks; `strictExecutionOrder` wraps module bodies so exports always
+        // initialize in source order instead of throwing a startup TypeError.
+        strictExecutionOrder: true,
         codeSplitting: gitpulseCodeSplitting,
       },
     },

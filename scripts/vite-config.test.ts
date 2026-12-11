@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import {
+import viteConfig, {
   gitpulseBundleBudget,
   gitpulseCodeSplitting,
   gitpulseCodeSplittingGroup,
@@ -62,6 +62,15 @@ describe("gitpulseCodeSplittingGroup", () => {
     for (const group of gitpulseCodeSplitting.groups) {
       expect(group.test("/repo/node_modules/@lucide/svelte/dist/icons/bug.js")).toBe(false);
     }
+  });
+
+  it("enables strictExecutionOrder so entriesAware subgroup merging cannot break module init order", () => {
+    const output = (
+      viteConfig as {
+        build?: { rolldownOptions?: { output?: { strictExecutionOrder?: boolean } } };
+      }
+    ).build?.rolldownOptions?.output;
+    expect(output?.strictExecutionOrder).toBe(true);
   });
 });
 
