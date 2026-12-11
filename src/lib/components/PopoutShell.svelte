@@ -2,7 +2,15 @@
   import { onMount } from "svelte";
   import Logo from "./Logo.svelte";
   import LazyView, { type ViewLoader } from "./LazyView.svelte";
+  import PromptModal from "./PromptModal.svelte";
+  import ToastContainer from "./ToastContainer.svelte";
+  import Tooltip from "./Tooltip.svelte";
+  import { diagnostics, formatDiagnosticFailure } from "../diagnostics/diagnostics";
+  import { createPaneCrashReporter } from "../diagnostics/paneCrash";
   import { repoStore } from "../stores/repoStore";
+  import { INTERNAL_ERROR_COPY } from "../ui/copy/describeFailure";
+  import { isProgrammingError } from "../ui/formatError";
+  import { LAYERS } from "../ui/layers";
   import { parsePopoutQuery } from "../windowing/popout";
 
   const loadDiffViewer: ViewLoader = () => import("./DiffViewer.svelte");
@@ -12,6 +20,13 @@
     typeof window !== "undefined" ? parsePopoutQuery(window.location.search) : null,
   );
 
+  const paneCrashes = createPaneCrashReporter(diagnostics, () => ({
+    view: target?.kind ?? "popout",
+    section: "popout",
+    repo: target?.repoPath ?? $repoStore.currentPath,
+    file: null,
+  }));
+
   onMount(() => {
     const repoPath = target?.repoPath;
     if (repoPath && $repoStore.currentPath !== repoPath) {
@@ -19,6 +34,18 @@
     }
   });
 </script>
+
+{#snippet overlayFailed(error: unknown, reset: () => void)}
+  <!-- Minimal crash isolation so an overlay error cannot take down the detached window. -->
+  <div
+    class="fixed bottom-4 left-4 gp-card p-3 flex items-center gap-2 text-xs text-textMuted shadow-float"
+    style="z-index: {LAYERS.MODAL};"
+    title={isProgrammingError(error) ? INTERNAL_ERROR_COPY : formatDiagnosticFailure(error)}
+  >
+    <span>Couldn't render overlay.</span>
+    <button type="button" class="gp-btn" onclick={() => reset()}>Reset</button>
+  </div>
+{/snippet}
 
 {#if target}
   <div
@@ -54,4 +81,14 @@
       />
     {/if}
   </main>
+
+  <ToastContainer showDndToggle={false} />
+  <svelte:boundary failed={overlayFailed} onerror={(error) => paneCrashes.report("popout-overlays", error)}>
+    <Tooltip />
+  </svelte:boundary>
+  <div data-waylode-protected="true" class="contents">
+    <svelte:boundary failed={overlayFailed} onerror={(error) => paneCrashes.report("popout-prompt", error)}>
+      <PromptModal />
+    </svelte:boundary>
+  </div>
 {/if}

@@ -8,6 +8,13 @@
   import { focusStayedInside, notificationPile } from "../ui/notificationPile";
   import Logo from "./Logo.svelte";
 
+  interface Props {
+    /** Hide the agent Focus / Do Not Disturb toggle in compact detached windows. */
+    showDndToggle?: boolean;
+  }
+
+  let { showDndToggle = true }: Props = $props();
+
   const KIND_CONFIG: Record<
     ToastKind,
     { icon: typeof CheckCircle2; border: string; text: string; iconColor: string }
@@ -124,20 +131,22 @@
   </div>
 
   {#if toasts.length > 0}
-    <div class="pointer-events-auto flex items-center justify-end">
-      <button
-        type="button"
-        class={dndButtonClass($notificationRoutingStore.focusDnd)}
-        data-size="sm"
-        aria-pressed={$notificationRoutingStore.focusDnd}
-        data-testid="toast-dnd-toggle"
-        title="Toggle Focus / Do Not Disturb mode for agent notifications"
-        onclick={() => notificationRoutingStore.toggleFocusDnd()}
-      >
-        <BellOff size={11} />
-        <span>{$notificationRoutingStore.focusDnd ? "Focus DND on" : "Focus / DND"}</span>
-      </button>
-    </div>
+    {#if showDndToggle}
+      <div class="pointer-events-auto flex items-center justify-end">
+        <button
+          type="button"
+          class={dndButtonClass($notificationRoutingStore.focusDnd)}
+          data-size="sm"
+          aria-pressed={$notificationRoutingStore.focusDnd}
+          data-testid="toast-dnd-toggle"
+          title="Toggle Focus / Do Not Disturb mode for agent notifications"
+          onclick={() => notificationRoutingStore.toggleFocusDnd()}
+        >
+          <BellOff size={11} />
+          <span>{$notificationRoutingStore.focusDnd ? "Focus DND on" : "Focus / DND"}</span>
+        </button>
+      </div>
+    {/if}
     <!-- Newest toast in front. Lips above it are only edges. Hover or focus
          opens every toast so dismiss and actions stay reachable, and freezes
          the countdown while the pointer or focus is here. The container is

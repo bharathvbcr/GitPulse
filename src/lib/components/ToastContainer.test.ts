@@ -64,6 +64,24 @@ describe("ToastContainer", () => {
     expect(pile).toMatch(/id="wl-[a-z0-9]+-badge"/);
     expect(pile).toMatch(/<div[^>]*aria-hidden="true"[^>]*>[\s\S]*?<svg[^>]*aria-label="Waylode"/);
   });
+
+  it("shows the Focus / DND toggle by default when toasts are active", () => {
+    toastStore.info("Layout saved");
+    const { body } = render(ToastContainer);
+    expect(body).toContain('data-testid="toast-dnd-toggle"');
+    expect(body).toContain("Focus / DND");
+  });
+
+  it("hides the Focus / DND toggle when showDndToggle is false while keeping toasts and actions", () => {
+    toastStore.success("Copied patch to clipboard", { label: "Undo", onClick: () => {} });
+    const { body } = render(ToastContainer, { props: { showDndToggle: false } });
+    expect(body).not.toContain('data-testid="toast-dnd-toggle"');
+    expect(body).not.toContain("Focus / DND");
+    expect(body).toContain('role="region"');
+    expect(body).toContain("Copied patch to clipboard");
+    expect(body).toContain("Undo");
+    expect(body).toContain('aria-label="Dismiss: Copied patch to clipboard"');
+  });
 });
 
 describe("the live region exists before the content lands in it", () => {
