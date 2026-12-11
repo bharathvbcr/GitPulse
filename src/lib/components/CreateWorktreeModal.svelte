@@ -10,6 +10,7 @@
 </script>
 
 <script lang="ts">
+  import { untrack } from "svelte";
   import { fade, scale } from "svelte/transition";
   import Checkbox from "./Checkbox.svelte";
   import LazyView from "./LazyView.svelte";
@@ -102,17 +103,22 @@
     },
   );
 
-  // Keep the sibling-path preview synced with branch and parent folder until
-  // the user edits the destination path directly.
+  // Seed the default sibling parent folder when opening for a repository,
+  // reading `parentDir` untracked so the effect never self-invalidates or
+  // snaps back if the user clears the input to type a custom path.
   $effect(() => {
     if (!isOpen) return;
     const repo = $currentRepoPath;
-    if (!parentDir && repo) {
+    if (repo && !untrack(() => parentDir)) {
       parentDir = defaultWorktreeParentDir(repo);
     }
-    if (!pathManuallyEdited) {
-      newPath = suggestWorktreePath(repo, newBranch, parentDir);
-    }
+  });
+
+  // Keep the sibling-path preview synced with branch and parent folder until
+  // the user edits the destination path directly.
+  $effect(() => {
+    if (!isOpen || pathManuallyEdited) return;
+    newPath = suggestWorktreePath($currentRepoPath, newBranch, parentDir);
   });
 
   function showFailure(outcome: MutationOutcome, what: string, epoch: number) {
