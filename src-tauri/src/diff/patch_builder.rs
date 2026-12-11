@@ -216,6 +216,89 @@ impl PatchBuilder {
 
         patch_buffer
     }
+
+    /// Builds a unified diff patch that reverse-applies ONLY the selected lines
+    /// directly to the working tree via `git apply --unidiff-zero --recount -`.
+    ///
+    /// Unlike [`Self::build_selective_patch`], this skips hunks with no selected
+    /// changes (so multi-hunk payloads with a single target hunk never fail on
+    /// sibling hunks), swaps `/dev/null` headers for whole-file create/delete
+    /// reversal, and anchors hunk headers at `new_start` (the line number in the
+    /// current working tree).
+    pub fn build_reverse_worktree_patch(file_patch: &FilePatch) -> String {
+        let mut patch_buffer = String::new();
+
+        let (src_path, dst_path) = if file_patch.old_path == "/dev/null" {
+            (file_patch.new_path.as_str(), "/dev/null")
+        } else if file_patch.new_path == "/dev/null" {
+            ("/dev/null", file_patch.old_path.as_str())
+        } else {
+            (file_patch.new_path.as_str(), file_patch.old_path.as_str())
+        };
+
+        patch_buffer.push_str(&unified_path_header("---", "a", src_path));
+        patch_buffer.push_str(&unified_path_header("+++", "b", dst_path));
+
+        for hunk in &file_patch.hunks {
+            let has_selected = hunk.lines.iter().any(|l| {
+                l.is_selected
+                    && matches!(l.line_type, DiffLineType::Addition | DiffLineType::Deletion)
+            });
+            if !has_selected {
+                continue;
+            }
+
+            let mut rows: Vec<(char, &UnifiedDiffLine)> = Vec::new();
+            let mut old_count = 0;
+            let mut new_count = 0;
+
+            for line in &hunk.lines {
+                match line.line_type {
+                    DiffLineType::Context => {
+                        rows.push((' ', line));
+                        old_count += 1;
+                        new_count += 1;
+                    }
+                    DiffLineType::Addition => {
+                        if line.is_selected {
+                            rows.push(('-', line));
+                            old_count += 1;
+                        } else {
+                            rows.push((' ', line));
+                            old_count += 1;
+                            new_count += 1;
+                        }
+                    }
+                    DiffLineType::Deletion => {
+                        if line.is_selected {
+                            rows.push(('+', line));
+                            new_count += 1;
+                        }
+                    }
+                }
+            }
+
+            if !rows.is_empty() {
+                let start_old = if src_path == "/dev/null" {
+                    0
+                } else {
+                    hunk.new_start
+                };
+                let start_new = if dst_path == "/dev/null" {
+                    0
+                } else {
+                    hunk.old_start
+                };
+                patch_buffer.push_str(&format!(
+                    "@@ -{},{} +{},{} @@\n",
+                    start_old, old_count, start_new, new_count
+                ));
+                render_rows(&rows, &mut patch_buffer);
+            }
+        }
+
+        patch_buffer
+    }
 }
 
 const NO_NEWLINE_MARKER: &str = "\\ No newline at end of file";
@@ -850,5 +933,76 @@ mod tests {
         );
         let blob = git_in(p, &["show", ":ctx.txt"], None).stdout;
         assert_eq!(blob, b"ONE\ntwo\nthree");
+    }
+
+    #[test]
+    fn reverse_worktree_patch_reverts_only_selected_hunk_in_real_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        assert!(git_in(p, &["init", "-b", "main"], None).status.success());
+        assert!(git_in(p, &["config", "user.email", "t@example.com"], None)
+            .status
+            .success());
+        assert!(git_in(p, &["config", "user.name", "Test"], None)
+            .status
+            .success());
+
+        let base = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n";
+        std::fs::write(p.join("multi.txt"), base).unwrap();
+        assert!(git_in(p, &["add", "multi.txt"], None).status.success());
+        assert!(git_in(p, &["commit", "-m", "base"], None).status.success());
+
+        // Working tree modifies both hunk 1 (adds 2 lines near top) and hunk 2 (replaces l9).
+        let modified = "l1\naddedA\naddedB\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nL9_CHANGED\nl10\n";
+        std::fs::write(p.join("multi.txt"), modified).unwrap();
+
+        // Build FilePatch with hunk 1 unselected and hunk 2 selected.
+        let fp = FilePatch {
+            old_path: "multi.txt".into(),
+            new_path: "multi.txt".into(),
+            hunks: vec![
+                UnifiedDiffHunk {
+                    old_start: 1,
+                    old_lines: 2,
+                    new_start: 1,
+                    new_lines: 4,
+                    header: "@@ -1,2 +1,4 @@".into(),
+                    lines: vec![
+                        line(DiffLineType::Context, "l1", false),
+                        line(DiffLineType::Addition, "addedA", false),
+                        line(DiffLineType::Addition, "addedB", false),
+                        line(DiffLineType::Context, "l2", false),
+                    ],
+                },
+                UnifiedDiffHunk {
+                    old_start: 8,
+                    old_lines: 3,
+                    new_start: 10,
+                    new_lines: 3,
+                    header: "@@ -8,3 +10,3 @@".into(),
+                    lines: vec![
+                        line(DiffLineType::Context, "l8", false),
+                        line(DiffLineType::Deletion, "l9", true),
+                        line(DiffLineType::Addition, "L9_CHANGED", true),
+                        line(DiffLineType::Context, "l10", false),
+                    ],
+                },
+            ],
+        };
+
+        PatchBuilder::validate_file_patch(&fp).expect("valid patch");
+        let patch = PatchBuilder::build_reverse_worktree_patch(&fp);
+        let apply = ["apply", "--unidiff-zero", "--recount", "-"];
+        let out = git_in(p, &apply, Some(&patch));
+        assert!(
+            out.status.success(),
+            "reverse apply failed: {}\npatch:\n{patch}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let after = std::fs::read_to_string(p.join("multi.txt")).unwrap();
+        assert_eq!(
+            after,
+            "l1\naddedA\naddedB\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n"
+        );
     }
 }

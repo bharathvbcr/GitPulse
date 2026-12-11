@@ -1,5 +1,6 @@
 import type { AnnotatedDiffLine } from "./wordDiff";
 import { parseHeaderPath, stripSidePrefix } from "./gitPaths";
+import type { MaviHunk } from "../mavi/types";
 
 export type DiffLineType = "Context" | "Addition" | "Deletion";
 
@@ -228,6 +229,87 @@ export function buildFilePatchForHunk(
   }
 
   return buildFilePatchFromLines(lines, filePath, selectedIndices);
+}
+
+/**
+ * Converts a single `MaviHunk` (from an applied agent edit or `parsePatch`)
+ * into a `FilePatch` with every addition/deletion line selected, ready for
+ * `cmd_discard_selective_patch`.
+ */
+export function buildFilePatchFromMaviHunk(
+  filePath: string,
+  hunk: MaviHunk
+): FilePatch | null {
+  if (!filePath || !hunk || hunk.lines.length === 0) return null;
+  let oldNo = hunk.oldStart;
+  let newNo = hunk.newStart;
+  const lines: UnifiedDiffLine[] = [];
+  let hasSelected = false;
+
+  for (const raw of hunk.lines) {
+    if (raw.startsWith("\\ No newline at end of file")) {
+      const prev = lines[lines.length - 1];
+      if (prev) prev.no_newline = true;
+      continue;
+    }
+    const prefix = raw[0];
+    const content = raw.length > 0 ? raw.slice(1) : "";
+    if (prefix === "+") {
+      lines.push({
+        line_type: "Addition",
+        new_line_no: newNo,
+        content,
+        is_selected: true,
+      });
+      newNo += 1;
+      hasSelected = true;
+    } else if (prefix === "-") {
+      lines.push({
+        line_type: "Deletion",
+        old_line_no: oldNo,
+        content,
+        is_selected: true,
+      });
+      oldNo += 1;
+      hasSelected = true;
+    } else {
+      lines.push({
+        line_type: "Context",
+        old_line_no: oldNo,
+        new_line_no: newNo,
+        content: prefix === " " ? content : raw,
+        is_selected: false,
+      });
+      oldNo += 1;
+      newNo += 1;
+    }
+  }
+
+  if (!hasSelected) return null;
+
+  const createsFile =
+    hunk.oldStart === 0 &&
+    hunk.oldLines === 0 &&
+    lines.every((l) => l.line_type !== "Deletion");
+  const deletesFile =
+    hunk.newStart === 0 &&
+    hunk.newLines === 0 &&
+    lines.every((l) => l.line_type !== "Addition");
+
+  return {
+    old_path: createsFile ? "/dev/null" : filePath,
+    new_path: deletesFile ? "/dev/null" : filePath,
+    hunks: [
+      {
+        old_start: hunk.oldStart,
+        old_lines: hunk.oldLines,
+        new_start: hunk.newStart,
+        new_lines: hunk.newLines,
+        header: `@@ -${hunk.oldStart},${hunk.oldLines} +${hunk.newStart},${hunk.newLines} @@`,
+        lines,
+      },
+    ],
+  };
 }
 
 /**

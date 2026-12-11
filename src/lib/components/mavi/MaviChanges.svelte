@@ -12,12 +12,25 @@
    * shell or editor change was the agent's.
    */
   import { untrack } from "svelte";
-  import { FileCode2, FilePlus2, FileMinus2, ShieldQuestion, Ban, TriangleAlert, LoaderCircle, ExternalLink, GitCompareArrows, Pencil, PanelRightClose } from "@lucide/svelte";
+  import { FileCode2, FilePlus2, FileMinus2, ShieldQuestion, Ban, TriangleAlert, LoaderCircle, ExternalLink, GitCompareArrows, Pencil, PanelRightClose, RotateCcw, Copy, Trash2 } from "@lucide/svelte";
   import { changedTurns, collectChanges, describeCode, parsePatch, type ChangeScope, type FileChange } from "../../mavi/changes";
   import { maviClient } from "../../mavi/client";
+  import { maviStore } from "../../mavi/store.svelte";
   import type { MaviHunk, ThreadState } from "../../mavi/types";
-  import MaviHunks from "./MaviHunks.svelte";
+  import InteractiveDiffHunks from "../InteractiveDiffHunks.svelte";
+  import ReviewCommentsDrawer from "../ReviewCommentsDrawer.svelte";
+  import {
+    formatReviewCommentsForAgent,
+    reviewCommentsStore,
+    type AddReviewCommentInput,
+    type ReviewComment,
+  } from "../../diff/reviewComments";
+  import { buildFilePatchFromMaviHunk } from "../../diff/patchBuilder";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
+  import { askConfirm } from "../../stores/modalStore";
+  import { reportFailure } from "../../stores/mutationOutcome";
+  import { toastStore } from "../../stores/toastStore";
+  import { copyText } from "../../desktop/clipboard";
   import { requestReveal } from "../../files/revealRequests";
   import { openInPreferredEditor, reportEditorFailure } from "../../desktop/openInEditor";
 
@@ -25,6 +38,7 @@
     thread,
     root,
     sessionId,
+    threadKey = null,
     focus = $bindable(null),
     turn = $bindable(null),
     onHide,
@@ -32,6 +46,8 @@
     thread: ThreadState;
     root: string | null;
     sessionId: string | null;
+    /** Active Mavi thread key used to scope review comments and dispatch feedback. */
+    threadKey?: string | null;
     /** The file expanded; set from a chip in the timeline. */
     focus?: string | null;
     /** The turn shown; null follows the newest turn that changed anything. */
@@ -102,6 +118,139 @@
   }
 
   let canOpen = $derived(Boolean(root));
+  let effectiveThreadKey = $derived(threadKey ?? sessionId ?? "default");
+  let reviewScopeKey = $derived(`mavi:${effectiveThreadKey}`);
+  let reviewComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
+  let reviewCommentsByFile = $derived.by(() => {
+    const counts = new Map<string, number>();
+    for (const comment of reviewComments) {
+      counts.set(comment.filePath, (counts.get(comment.filePath) ?? 0) + 1);
+    }
+    return counts;
+  });
+  let commentsDrawerOpen = $state(true);
+  let sendingReviewComments = $state(false);
+  let revertingKey = $state<string | null>(null);
+  let discardingPath = $state<string | null>(null);
+
+  function addFileComment(input: Omit<AddReviewCommentInput, "scopeKey">): void {
+    reviewCommentsStore.add({
+      scopeKey: reviewScopeKey,
+      ...input,
+    });
+    commentsDrawerOpen = true;
+  }
+
+  function updateFileComment(id: string, note: string): void {
+    reviewCommentsStore.update(reviewScopeKey, id, note);
+  }
+
+  function removeFileComment(id: string): void {
+    reviewCommentsStore.remove(reviewScopeKey, id);
+  }
+
+  function invalidateFetchedPath(path: string): void {
+    const prefix = `${sessionId ?? ""}:${path}:`;
+    let changed = false;
+    const next = { ...fetched };
+    for (const key of Object.keys(next)) {
+      if (key.startsWith(prefix)) {
+        delete next[key];
+        changed = true;
+      }
+    }
+    if (changed) fetched = next;
+  }
+
+  async function revertHunk(change: FileChange, hunk: MaviHunk, hunkIndex: number): Promise<void> {
+    if (!root || revertingKey !== null) return;
+    const filePatch = buildFilePatchFromMaviHunk(change.path, hunk);
+    if (!filePatch) {
+      toastStore.error("This hunk has no changes to revert.");
+      return;
+    }
+    const opKey = `${change.path}:${hunkIndex}`;
+    revertingKey = opKey;
+    try {
+      if (!(await ensureChangeRepoOpen())) return;
+      const target = repoStore.captureTarget();
+      const outcome = await repoStore.discardSelectivePatch(filePatch, target);
+      if (!outcome.ok) {
+        reportFailure(outcome, "Couldn't revert the hunk");
+        return;
+      }
+      invalidateFetchedPath(change.path);
+      if (!change.attributed && focus === change.path) {
+        void loadPatch(change);
+      }
+      toastStore.success(`Reverted hunk in ${change.path}`);
+    } finally {
+      revertingKey = null;
+    }
+  }
+
+  async function copyHunk(hunk: MaviHunk): Promise<void> {
+    const text = hunk.lines
+      .filter((raw) => !raw.startsWith("\\ No newline at end of file"))
+      .map((raw) => (raw.length > 0 ? raw.slice(1) : ""))
+      .join("\n");
+    const copied = await copyText(text);
+    if (copied) toastStore.success("Copied hunk to clipboard");
+    else toastStore.error("Couldn't reach the clipboard");
+  }
+
+  async function discardFile(change: FileChange): Promise<void> {
+    if (!root || discardingPath !== null) return;
+    discardingPath = change.path;
+    try {
+      if (!(await ensureChangeRepoOpen())) return;
+      const target = repoStore.captureTarget();
+      const confirmed = await askConfirm({
+        title: "Discard changes",
+        message: `Discard all uncommitted changes to ${change.path}? This cannot be undone.`,
+        confirmLabel: "Discard file",
+      });
+      if (!confirmed) return;
+      const outcome = await repoStore.discardChanges(change.path, target);
+      if (!outcome.ok) {
+        reportFailure(outcome, "Couldn't discard the file");
+        return;
+      }
+      invalidateFetchedPath(change.path);
+      if (!change.attributed && focus === change.path) {
+        void loadPatch(change);
+      }
+      toastStore.success(`Discarded changes to ${change.path}`);
+    } finally {
+      discardingPath = null;
+    }
+  }
+
+  async function dispatchReviewComments(comments: readonly ReviewComment[]): Promise<void> {
+    if (comments.length === 0 || sendingReviewComments) return;
+    const text = formatReviewCommentsForAgent(comments, {
+      label: wholeThread ? "Mavi thread changes" : `Mavi turn ${shownTurn}`,
+    });
+    if (!text) return;
+    sendingReviewComments = true;
+    try {
+      await maviStore.send(effectiveThreadKey, text);
+      reviewCommentsStore.clearScope(reviewScopeKey);
+      toastStore.success(
+        `Sent ${comments.length} review comment${comments.length === 1 ? "" : "s"} to thread.`,
+      );
+    } catch (err) {
+      toastStore.error(
+        err instanceof Error ? err.message : `Couldn't send review comments: ${String(err)}`,
+      );
+    } finally {
+      sendingReviewComments = false;
+    }
+  }
+
+  function jumpToComment(comment: ReviewComment): void {
+    focus = comment.filePath;
+  }
 
   function firstChangedLine(change: FileChange): number | undefined {
     const editHunk = change.edits.flatMap((e) => (e.fromInput ? [] : e.hunks))[0];
@@ -231,6 +380,14 @@
             {#if STATE_LABEL[change.latestState]}
               <span class="text-micro shrink-0" class:text-warn={change.latestState === "proposed"} class:text-textMuted={change.latestState !== "proposed"}>{STATE_LABEL[change.latestState]}</span>
             {/if}
+            {#if reviewCommentsByFile.get(change.path)}
+              <span
+                class="gp-chip shrink-0"
+                data-kind="count"
+                data-tone="accent"
+                title="{reviewCommentsByFile.get(change.path)} pending review comment(s)"
+              >{reviewCommentsByFile.get(change.path)}</span>
+            {/if}
             {#if change.attributed}
               {#if change.added || change.removed}
                 <span class="text-meta tabular-nums shrink-0">{#if change.added}<span class="text-ok">+{change.added}</span>{/if} {#if change.removed}<span class="text-danger">−{change.removed}</span>{/if}</span>
@@ -240,16 +397,54 @@
             {/if}
           </button>
           {#if open}
+            {@const fileComments = reviewComments.filter((c) => c.filePath === change.path)}
             <div class="mavi-file-body">
               {#if change.attributed}
                 {#each change.edits as edit (edit.toolId)}
+                  {@const isReadOnlyEdit = edit.fromInput || edit.state !== "applied"}
                   <div class="text-micro text-textMuted mb-1.5 mt-2.5 flex items-center gap-1.5">
                     <span class="font-medium text-textPrimary">{edit.toolName}</span>
                     {#if wholeThread}<span>· turn {edit.turn}</span>{/if}
                     <span>· {edit.state === "proposed" ? "proposed, waiting for you" : edit.state === "applying" ? "being applied" : edit.state === "not_applied" ? "not applied" : edit.state}</span>
                   </div>
                   {#if edit.hunks.length}
-                    <MaviHunks hunks={edit.hunks} numbered={!edit.fromInput} maxLines={400} />
+                    <InteractiveDiffHunks
+                      hunks={edit.hunks}
+                      filePath={change.path}
+                      numbered={!edit.fromInput}
+                      readOnly={isReadOnlyEdit}
+                      maxLines={400}
+                      comments={fileComments}
+                      onAddComment={isReadOnlyEdit ? undefined : addFileComment}
+                      onUpdateComment={isReadOnlyEdit ? undefined : updateFileComment}
+                      onRemoveComment={isReadOnlyEdit ? undefined : removeFileComment}
+                    >
+                      {#snippet hunkActions(hunk, hunkIndex)}
+                        {#if canOpen}
+                          <button
+                            type="button"
+                            class="gp-btn"
+                            data-variant="ghost"
+                            data-size="sm"
+                            disabled={revertingKey !== null}
+                            data-testid="mavi-revert-hunk"
+                            onclick={() => void revertHunk(change, hunk, hunkIndex)}
+                          >
+                            <RotateCcw size={11} aria-hidden="true" /> Revert hunk
+                          </button>
+                        {/if}
+                        <button
+                          type="button"
+                          class="gp-btn"
+                          data-variant="ghost"
+                          data-size="sm"
+                          data-testid="mavi-copy-hunk"
+                          onclick={() => void copyHunk(hunk)}
+                        >
+                          <Copy size={11} aria-hidden="true" /> Copy hunk
+                        </button>
+                      {/snippet}
+                    </InteractiveDiffHunks>
                   {:else}
                     <p class="text-meta text-textMuted">No line changes were reported for this call.</p>
                   {/if}
@@ -266,42 +461,91 @@
                 {:else if patch.hunks.length === 0}
                   <p class="text-meta text-textMuted">{change.code?.trim() ? "No textual difference against HEAD." : "The file matches HEAD again."}</p>
                 {:else}
-                  <MaviHunks hunks={patch.hunks} maxLines={400} />
+                  <InteractiveDiffHunks
+                    hunks={patch.hunks}
+                    filePath={change.path}
+                    maxLines={400}
+                    comments={fileComments}
+                    onAddComment={addFileComment}
+                    onUpdateComment={updateFileComment}
+                    onRemoveComment={removeFileComment}
+                  >
+                    {#snippet hunkActions(hunk, hunkIndex)}
+                      {#if canOpen}
+                        <button
+                          type="button"
+                          class="gp-btn"
+                          data-variant="ghost"
+                          data-size="sm"
+                          disabled={revertingKey !== null}
+                          data-testid="mavi-revert-hunk"
+                          onclick={() => void revertHunk(change, hunk, hunkIndex)}
+                        >
+                          <RotateCcw size={11} aria-hidden="true" /> Revert hunk
+                        </button>
+                      {/if}
+                      <button
+                        type="button"
+                        class="gp-btn"
+                        data-variant="ghost"
+                        data-size="sm"
+                        data-testid="mavi-copy-hunk"
+                        onclick={() => void copyHunk(hunk)}
+                      >
+                        <Copy size={11} aria-hidden="true" /> Copy hunk
+                      </button>
+                    {/snippet}
+                  </InteractiveDiffHunks>
                   {#if patch.truncated}<p class="text-micro text-textMuted mt-1.5">The patch was cut at 256 KiB.</p>{/if}
                 {/if}
               {/if}
               {#if canOpen}
-                <div class="mt-2.5 flex flex-wrap items-center gap-1.5">
-                  <button
-                    type="button"
-                    class="gp-btn"
-                    data-variant="ghost"
-                    data-size="sm"
-                    data-testid="mavi-change-open-explorer"
-                    onclick={() => void openInExplorer(change)}
-                  >
-                    <ExternalLink size={11} aria-hidden="true" /> Open in Explorer
-                  </button>
-                  <button
-                    type="button"
-                    class="gp-btn"
-                    data-variant="ghost"
-                    data-size="sm"
-                    data-testid="mavi-change-open-diff"
-                    onclick={() => void openInDiff(change)}
-                  >
-                    <GitCompareArrows size={11} aria-hidden="true" /> Open in Diff
-                  </button>
-                  <button
-                    type="button"
-                    class="gp-btn"
-                    data-variant="ghost"
-                    data-size="sm"
-                    data-testid="mavi-change-open-editor"
-                    onclick={() => void openChangeInEditor(change)}
-                  >
-                    <Pencil size={11} aria-hidden="true" /> Open in editor
-                  </button>
+                <div class="mt-2.5 flex flex-wrap items-center justify-between gap-1.5">
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-variant="ghost"
+                      data-size="sm"
+                      data-testid="mavi-change-open-explorer"
+                      onclick={() => void openInExplorer(change)}
+                    >
+                      <ExternalLink size={11} aria-hidden="true" /> Open in Explorer
+                    </button>
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-variant="ghost"
+                      data-size="sm"
+                      data-testid="mavi-change-open-diff"
+                      onclick={() => void openInDiff(change)}
+                    >
+                      <GitCompareArrows size={11} aria-hidden="true" /> Open in Diff
+                    </button>
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-variant="ghost"
+                      data-size="sm"
+                      data-testid="mavi-change-open-editor"
+                      onclick={() => void openChangeInEditor(change)}
+                    >
+                      <Pencil size={11} aria-hidden="true" /> Open in editor
+                    </button>
+                  </div>
+                  {#if change.latestState !== "proposed"}
+                    <button
+                      type="button"
+                      class="gp-btn text-danger hover:text-danger"
+                      data-variant="ghost"
+                      data-size="sm"
+                      disabled={discardingPath === change.path}
+                      data-testid="mavi-change-discard-file"
+                      onclick={() => void discardFile(change)}
+                    >
+                      <Trash2 size={11} aria-hidden="true" /> Discard file
+                    </button>
+                  {/if}
                 </div>
               {/if}
             </div>
@@ -310,6 +554,20 @@
       {/each}
     </ul>
   </div>
+
+  <ReviewCommentsDrawer
+    scopeKey={reviewScopeKey}
+    bind:open={commentsDrawerOpen}
+    collapsible={true}
+    title="Review comments"
+    dispatchLabel={(count) => `Send ${count} comment${count === 1 ? "" : "s"} to thread`}
+    dispatching={sendingReviewComments}
+    dispatchDisabled={!sessionId}
+    dispatchTitle={!sessionId ? "Resume this thread before sending comments" : undefined}
+    onDispatch={dispatchReviewComments}
+    onSelectComment={jumpToComment}
+    testId="mavi-review-comments-drawer"
+  />
 </aside>
 
 <style>

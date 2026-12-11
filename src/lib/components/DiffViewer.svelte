@@ -281,10 +281,12 @@
     Palette,
     PanelLeftOpen,
     PictureInPicture2,
+    RotateCcw,
     Send,
-    Trash2,
     WrapText,
   } from "@lucide/svelte";
+  import InteractiveDiffHunks from "./InteractiveDiffHunks.svelte";
+  import ReviewCommentsDrawer from "./ReviewCommentsDrawer.svelte";
   import { openPopoutWindow } from "../windowing/popout";
   import LazyMount from "./LazyMount.svelte";
   import FindField from "./FindField.svelte";
@@ -2045,6 +2047,9 @@
     reportFailure(outcome, isStaged ? "Couldn't unstage the file" : "Couldn't stage the file");
   }
 
+  let revertingHunk = $state(false);
+  let revertBlocked = $derived(stagingBlocked || revertingHunk);
+
   async function stageHunk(hunkIndex: number) {
     if (stagingBlocked || !$repoStore.selectedFilePath) return;
     const patch = buildFilePatchForHunk(lines, $repoStore.selectedFilePath, hunkIndex);
@@ -2052,6 +2057,24 @@
     const outcome = await repoStore.stageSelectivePatch(patch, !isStaged);
     if (!outcome.ok) return;
     selectedLines = new Set();
+  }
+
+  async function revertHunk(hunkIndex: number) {
+    if (revertBlocked || isStaged || !$repoStore.selectedFilePath) return;
+    const patch = buildFilePatchForHunk(lines, $repoStore.selectedFilePath, hunkIndex);
+    if (!patch) return;
+    revertingHunk = true;
+    try {
+      const outcome = await repoStore.discardSelectivePatch(patch);
+      if (!outcome.ok) {
+        reportFailure(outcome, "Couldn't revert the hunk");
+        return;
+      }
+      selectedLines = new Set();
+      toastStore.success("Reverted hunk");
+    } finally {
+      revertingHunk = false;
+    }
   }
 
   /**
@@ -3003,22 +3026,121 @@
             <EmptyState icon={FileCode} title={emptyCopy.title} hint={emptyCopy.hint} action={emptyAction} />
           </div>
         {:else if viewMode === "unified"}
-          <VirtualList
-            items={lines}
+          <InteractiveDiffHunks
+            {lines}
             rowHeight={ROW_HEIGHT}
             virtualize={!wrapping}
             overscan={OVERSCAN}
             contentWidth={!wrapping}
             bind:scrollTop={unifiedScroll}
-            class="flex-1 min-h-0 font-mono"
+            {wrapping}
+            {gutterDigits}
+            selectable={isWorkingTreeFile}
+            selectionDisabled={whitespaceView}
+            selectionDisabledTitle={stagingBlockedReason}
+            {selectedLines}
+            onToggleLine={toggleLine}
+            {onLinePointerDown}
+            {onLinePointerEnter}
+            {onLinePointerUp}
+            {lineCommentCount}
+            onOpenCommentForLine={openCommentForLine}
+            prepareRow={unifiedRow}
+            listClass="flex-1 min-h-0 font-mono"
           >
-            {#snippet row(_, index)}
-              {@const line = unifiedRow(index)}
-              {#if line}
-                {@render unifiedLine(line, index)}
+            {#snippet codeLine(line, index)}
+              {@render code(line, index)}
+            {/snippet}
+            {#snippet fileHeader(line, index)}
+              {@const section = sectionAt(outline, index)}
+              {#if section?.path}
+                <LanguageLogo filePath={section.path} size={12} class="shrink-0" />
+                <span class="truncate font-semibold text-textPrimary">{section.path}</span>
+                {#if section.oldPath}
+                  <span class="shrink-0 text-micro text-textMuted">← {section.oldPath}</span>
+                {/if}
+                <span class="ml-auto flex shrink-0 items-center gap-2">
+                  <label class="flex cursor-pointer items-center gap-1 font-sans text-micro text-textMuted hover:text-textPrimary" data-testid="diff-file-viewed-toggle">
+                    <Checkbox
+                      checked={viewedFiles.has(section.path)}
+                      onchange={(next) => setFileViewed(section.path, next)}
+                      ariaLabel={`Mark ${section.path} as viewed`}
+                    />
+                    <span>Viewed</span>
+                  </label>
+                  <span class="font-mono text-micro tabular-nums text-textMuted">
+                    {churnSummary(section.additions, section.deletions)}
+                  </span>
+                </span>
+              {:else}
+                <span class="truncate font-mono text-textMuted">{line.content}</span>
               {/if}
             {/snippet}
-          </VirtualList>
+            {#snippet hunkHeader(line, index)}
+              {@const hunkMeta = expandedDiff.hunkMetaByHeaderLine.get(line)}
+              <span class="truncate font-mono">{line.content}</span>
+              {#if canExpandContext && hunkMeta}
+                {#if hunkMeta.canExpandAbove > 0}
+                  <button
+                    type="button"
+                    onclick={() => void expandHunkContext(hunkMeta, "above")}
+                    disabled={expandingHunkKey === hunkMeta.key}
+                    data-testid="diff-expand-above"
+                    aria-label="Expand context above hunk"
+                    title={`Expand ${Math.min(CONTEXT_EXPAND_STEP, hunkMeta.canExpandAbove)} context lines above`}
+                    class="gp-btn shrink-0 px-1.5! font-sans text-micro"
+                    data-size="sm"
+                    data-variant="ghost"
+                  >
+                    ↑ +{Math.min(CONTEXT_EXPAND_STEP, hunkMeta.canExpandAbove)}
+                  </button>
+                {/if}
+                {#if hunkMeta.canExpandBelow}
+                  <button
+                    type="button"
+                    onclick={() => void expandHunkContext(hunkMeta, "below")}
+                    disabled={expandingHunkKey === hunkMeta.key}
+                    data-testid="diff-expand-below"
+                    aria-label="Expand context below hunk"
+                    title="Expand context lines below"
+                    class="gp-btn shrink-0 px-1.5! font-sans text-micro"
+                    data-size="sm"
+                    data-variant="ghost"
+                  >
+                    ↓ +{hunkMeta.canExpandBelowCount !== null ? Math.min(CONTEXT_EXPAND_STEP, hunkMeta.canExpandBelowCount) : CONTEXT_EXPAND_STEP}
+                  </button>
+                {/if}
+              {/if}
+              {#if isWorkingTreeFile}
+                <span class="ml-auto flex shrink-0 items-center gap-1 font-sans">
+                  {#if !isStaged}
+                    <button
+                      type="button"
+                      onclick={() => void revertHunk(index)}
+                      disabled={revertBlocked}
+                      title={stagingBlockedReason || "Revert this hunk in the working tree"}
+                      data-testid="diff-revert-hunk"
+                      class="gp-btn shrink-0 px-2! font-sans text-micro"
+                      data-size="sm"
+                      data-variant="ghost"
+                    >
+                      <RotateCcw size={11} aria-hidden="true" />
+                      <span>Revert hunk</span>
+                    </button>
+                  {/if}
+                  <button
+                    onclick={() => stageHunk(index)}
+                    disabled={stagingBlocked}
+                    title={stagingBlockedReason}
+                    class="gp-btn shrink-0 px-2! font-sans text-micro" data-size="sm"
+                    data-variant="ghost"
+                  >
+                    {isStaged ? "Unstage hunk" : "Stage hunk"}
+                  </button>
+                </span>
+              {/if}
+            {/snippet}
+          </InteractiveDiffHunks>
         {:else}
           <VirtualList
             items={splitRows}
@@ -3137,72 +3259,30 @@
   {/if}
 
   <!-- Review comments drawer across files -->
-  {#if commentsDrawerOpen && reviewComments.length > 0}
-    <div
-      class="shrink-0 max-h-52 overflow-y-auto bg-surface/85 px-3 py-2 font-sans text-xs space-y-1.5"
-      data-testid="diff-review-comments-drawer"
-    >
-      <div class="flex flex-wrap items-center justify-between gap-2">
-        <span class="font-semibold text-textPrimary">
-          Anchored review comments ({reviewComments.length})
-        </span>
-        <div class="flex items-center gap-1.5">
-          <button
-            type="button"
-            class="gp-btn"
-            data-variant="primary"
-            data-size="sm"
-            disabled={sendingReviewComments}
-            onclick={() => void sendReviewComments("terminal")}
-          >
-            <Send size={12} />
-            <span>Send {reviewComments.length} review comment{reviewComments.length === 1 ? "" : "s"} to agent</span>
-          </button>
-          <button
-            type="button"
-            class="gp-btn"
-            data-size="sm"
-            disabled={sendingReviewComments}
-            data-testid="diff-send-review-comments-mavi"
-            onclick={() => void sendReviewComments("mavi")}
-          >
-            Send to Mavi
-          </button>
-          <button
-            type="button"
-            class="gp-btn"
-            data-variant="ghost"
-            data-size="sm"
-            onclick={() => {
-              reviewCommentsStore.clearScope(reviewScopeKey);
-              commentsDrawerOpen = false;
-            }}
-          >
-            Clear all
-          </button>
-        </div>
-      </div>
-      {#each reviewComments as comment (comment.id)}
-        <div class="flex items-start justify-between gap-2 rounded-lg border border-edge bg-background px-2.5 py-1.5">
-          <div class="min-w-0 flex-1">
-            <div class="font-mono text-micro text-accent">
-              {comment.filePath}:{comment.startLine}{comment.endLine > comment.startLine ? `-${comment.endLine}` : ""}
-            </div>
-            <p class="mt-0.5 text-meta text-textPrimary whitespace-pre-wrap break-words">{comment.note}</p>
-          </div>
-          <button
-            type="button"
-            class="gp-icon-btn text-textMuted hover:text-danger shrink-0"
-            data-size="sm"
-            aria-label={`Remove comment on ${comment.filePath}:${comment.startLine}`}
-            onclick={() => reviewCommentsStore.remove(reviewScopeKey, comment.id)}
-          >
-            <Trash2 size={11} />
-          </button>
-        </div>
-      {/each}
-    </div>
-  {/if}
+  <ReviewCommentsDrawer
+    scopeKey={reviewScopeKey}
+    bind:open={commentsDrawerOpen}
+    collapsible={false}
+    title="Anchored review comments"
+    dispatchLabel={(count) => `Send ${count} review comment${count === 1 ? "" : "s"} to agent`}
+    dispatching={sendingReviewComments}
+    onDispatch={() => sendReviewComments("terminal")}
+    onClear={() => (commentsDrawerOpen = false)}
+    testId="diff-review-comments-drawer"
+  >
+    {#snippet extraActions()}
+      <button
+        type="button"
+        class="gp-btn"
+        data-size="sm"
+        disabled={sendingReviewComments}
+        data-testid="diff-send-review-comments-mavi"
+        onclick={() => void sendReviewComments("mavi")}
+      >
+        Send to Mavi
+      </button>
+    {/snippet}
+  </ReviewCommentsDrawer>
 
   <!-- Selection bar: only the action that applies to this side of the index. -->
   {#if selectedLines.size > 0 && (isWorkingTreeFile || !showingImage)}
@@ -3294,180 +3374,6 @@
         : "Select line for patch staging"}
     aria-label={selectedLines.has(index) ? "Deselect line" : "Select line for patch staging"}
   ></button>
-{/snippet}
-
-{#snippet unifiedLine(line: AnnotatedDiffLine, index: number)}
-  {@const selected = selectedLines.has(index)}
-  {@const tint =
-    line.type === "add"
-      ? "bg-ok/15"
-      : line.type === "del"
-        ? "bg-danger/15"
-        : line.type === "hdr" || line.type === "meta"
-          ? "bg-surfaceHover/70"
-          : line.type === "binary"
-            ? "bg-warn/10"
-            : ""}
-  <div
-    class="group/diffrow flex w-full {wrapping ? 'items-start' : 'items-center'} {tint} {selected
-      ? 'ring-1 ring-inset ring-accent/60'
-      : ''} {line.type === 'add' ? 'hover:bg-ok/25' : line.type === 'del' ? 'hover:bg-danger/25' : 'hover:bg-surfaceHover/40'}"
-    style={wrapping ? `min-height: ${ROW_HEIGHT}px` : `height: ${ROW_HEIGHT}px`}
-    role="presentation"
-    onpointerdown={(e) => onLinePointerDown(index, e)}
-    onpointerenter={() => onLinePointerEnter(index)}
-    onpointerup={onLinePointerUp}
-  >
-    <!-- The gutter is pinned, so scrolling a long line sideways does not take
-         the line numbers with it. The outer span is opaque and the tint rides
-         on top of it: a sticky layer with a 12%-alpha background lets the code
-         scroll visibly underneath the numbers. -->
-    <span class="sticky left-0 flex shrink-0 self-stretch bg-background" style="z-index: {LAYERS.STICKY}">
-      <span class="flex select-none items-center gap-1 self-stretch px-2 {tint}">
-        {#if isWorkingTreeFile}
-          {#if line.type === "add" || line.type === "del"}
-            {@render stageBox(index)}
-          {:else}
-            <span class="w-3.5 shrink-0"></span>
-          {/if}
-        {/if}
-        {#if line.type === "add" || line.type === "del" || line.type === "ctx"}
-          {@const rowComments = lineCommentCount(index)}
-          <button
-            type="button"
-            onclick={(e) => {
-              e.stopPropagation();
-              openCommentForLine(index);
-            }}
-            onpointerdown={(e) => e.stopPropagation()}
-            class="flex h-3.5 min-w-3.5 shrink-0 items-center justify-center rounded px-0.5 text-micro {rowComments > 0
-              ? 'bg-accent/20 text-accent opacity-100'
-              : 'opacity-0 group-hover/diffrow:opacity-100 focus:opacity-100 text-accent hover:bg-accent/15'}"
-            data-testid="diff-line-comment-btn"
-            aria-label="Add review comment on line"
-            title={rowComments > 0 ? `${rowComments} anchored comment(s) — click to add another` : "Add review comment on this line"}
-          >
-            {#if rowComments > 0}
-              <span class="font-mono text-micro leading-none">{rowComments}</span>
-            {:else}
-              <MessageSquarePlus size={10} />
-            {/if}
-          </button>
-        {/if}
-        <span
-          class="shrink-0 text-right text-micro tabular-nums text-faint"
-          style="width: {gutterDigits}ch">{line.oldNo ?? ""}</span
-        >
-        <span
-          class="shrink-0 text-right text-micro tabular-nums text-faint"
-          style="width: {gutterDigits}ch">{line.newNo ?? ""}</span
-        >
-        <span
-          class="w-2 shrink-0 text-center font-semibold {line.type === 'add'
-            ? 'text-ok'
-            : line.type === 'del'
-              ? 'text-danger'
-              : 'text-transparent'}"
-          >{line.type === "add" ? "+" : line.type === "del" ? "-" : " "}</span
-        >
-      </span>
-    </span>
-
-    {#if line.type === "hdr" && line.content.startsWith("@@")}
-      {@const hunkMeta = expandedDiff.hunkMetaByHeaderLine.get(line)}
-      <span class="flex min-w-0 flex-1 items-center gap-2 pr-3 text-meta text-textMuted">
-        <span class="truncate font-mono">{line.content}</span>
-        {#if canExpandContext && hunkMeta}
-          {#if hunkMeta.canExpandAbove > 0}
-            <button
-              type="button"
-              onclick={() => void expandHunkContext(hunkMeta, "above")}
-              disabled={expandingHunkKey === hunkMeta.key}
-              data-testid="diff-expand-above"
-              aria-label="Expand context above hunk"
-              title={`Expand ${Math.min(CONTEXT_EXPAND_STEP, hunkMeta.canExpandAbove)} context lines above`}
-              class="gp-btn shrink-0 px-1.5! font-sans text-micro"
-              data-size="sm"
-              data-variant="ghost"
-            >
-              ↑ +{Math.min(CONTEXT_EXPAND_STEP, hunkMeta.canExpandAbove)}
-            </button>
-          {/if}
-          {#if hunkMeta.canExpandBelow}
-            <button
-              type="button"
-              onclick={() => void expandHunkContext(hunkMeta, "below")}
-              disabled={expandingHunkKey === hunkMeta.key}
-              data-testid="diff-expand-below"
-              aria-label="Expand context below hunk"
-              title="Expand context lines below"
-              class="gp-btn shrink-0 px-1.5! font-sans text-micro"
-              data-size="sm"
-              data-variant="ghost"
-            >
-              ↓ +{hunkMeta.canExpandBelowCount !== null ? Math.min(CONTEXT_EXPAND_STEP, hunkMeta.canExpandBelowCount) : CONTEXT_EXPAND_STEP}
-            </button>
-          {/if}
-        {/if}
-        {#if isWorkingTreeFile}
-          <button
-            onclick={() => stageHunk(index)}
-            disabled={stagingBlocked}
-            title={stagingBlockedReason}
-            class="gp-btn ml-auto shrink-0 px-2! font-sans text-micro" data-size="sm"
-            data-variant="ghost"
-          >
-            {isStaged ? "Unstage hunk" : "Stage hunk"}
-          </button>
-        {/if}
-      </span>
-    {:else if line.type === "meta" && line.content.startsWith("diff --git ")}
-      {@const section = sectionAt(outline, index)}
-      <span class="flex min-w-0 flex-1 items-center gap-2 pr-3 font-sans text-meta">
-        {#if section?.path}
-          <LanguageLogo filePath={section.path} size={12} class="shrink-0" />
-          <span class="truncate font-semibold text-textPrimary">{section.path}</span>
-          {#if section.oldPath}
-            <span class="shrink-0 text-micro text-textMuted">← {section.oldPath}</span>
-          {/if}
-          <span class="ml-auto flex shrink-0 items-center gap-2">
-            <label class="flex cursor-pointer items-center gap-1 font-sans text-micro text-textMuted hover:text-textPrimary" data-testid="diff-file-viewed-toggle">
-              <Checkbox
-                checked={viewedFiles.has(section.path)}
-                onchange={(next) => setFileViewed(section.path, next)}
-                ariaLabel={`Mark ${section.path} as viewed`}
-              />
-              <span>Viewed</span>
-            </label>
-            <span class="font-mono text-micro tabular-nums text-textMuted">
-              {churnSummary(section.additions, section.deletions)}
-            </span>
-          </span>
-        {:else}
-          <span class="truncate font-mono text-textMuted">{line.content}</span>
-        {/if}
-      </span>
-    {:else if line.type === "meta"}
-      <span class="min-w-0 pr-3 text-micro italic text-faint whitespace-pre">{line.content}</span>
-    {:else if line.type === "binary"}
-      <span class="flex min-w-0 items-center gap-2 pr-3 text-meta text-warn">
-        <span class="shrink-0 rounded-sm bg-warn/20 px-1 font-sans">Binary</span>
-        <span class="whitespace-pre">{line.content}</span>
-      </span>
-    {:else if line.type === "hdr"}
-      <span class="min-w-0 pr-3 text-meta text-textMuted whitespace-pre">{line.content}</span>
-    {:else}
-      <span
-        class="min-w-0 pr-3 {line.type === 'add'
-          ? 'text-textPrimary'
-          : line.type === 'del'
-            ? 'text-textPrimary'
-            : 'text-textPrimary/80'}"
-      >
-        {@render code(line, index)}
-      </span>
-    {/if}
-  </div>
 {/snippet}
 
 {#snippet splitSide(
@@ -3621,15 +3527,32 @@
           {/if}
         {/if}
         {#if isWorkingTreeFile}
-          <button
-            onclick={() => stageHunk(row.index)}
-            disabled={stagingBlocked}
-            title={stagingBlockedReason}
-            class="gp-btn ml-auto shrink-0 px-2! font-sans text-micro" data-size="sm"
-            data-variant="ghost"
-          >
-            {isStaged ? "Unstage hunk" : "Stage hunk"}
-          </button>
+          <span class="ml-auto flex shrink-0 items-center gap-1 font-sans">
+            {#if !isStaged}
+              <button
+                type="button"
+                onclick={() => void revertHunk(row.index)}
+                disabled={revertBlocked}
+                title={stagingBlockedReason || "Revert this hunk in the working tree"}
+                data-testid="diff-revert-hunk"
+                class="gp-btn shrink-0 px-2! font-sans text-micro"
+                data-size="sm"
+                data-variant="ghost"
+              >
+                <RotateCcw size={11} aria-hidden="true" />
+                <span>Revert hunk</span>
+              </button>
+            {/if}
+            <button
+              onclick={() => stageHunk(row.index)}
+              disabled={stagingBlocked}
+              title={stagingBlockedReason}
+              class="gp-btn shrink-0 px-2! font-sans text-micro" data-size="sm"
+              data-variant="ghost"
+            >
+              {isStaged ? "Unstage hunk" : "Stage hunk"}
+            </button>
+          </span>
         {/if}
       {:else if row.line.type === "binary"}
         <span class="shrink-0 rounded-sm bg-warn/20 px-1 font-sans text-micro">Binary</span>

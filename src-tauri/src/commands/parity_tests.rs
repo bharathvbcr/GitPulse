@@ -572,3 +572,48 @@ fn the_commit_graph_write_runs_the_previewed_and_judged_line() {
     let again = tauri::async_runtime::block_on(cmd_commit_graph_write(repo, preview.argv));
     assert!(again.is_err(), "a fresh graph offers no second write");
 }
+
+/// `cmd_discard_selective_patch` passes through `guard_file`, reverse-applies
+/// only the selected hunk to the working tree, refuses cleanly when blocked,
+/// and surfaces an error if the hunk no longer matches the file on disk.
+#[cfg(unix)]
+#[test]
+fn discard_selective_patch_respects_guard_file_and_reverts_only_selected_hunk() {
+    // 1. Denied by guard_file -> working tree stays untouched and no git apply spawns.
+    let fx = Fixture::new(DENY);
+    std::fs::write(fx.path().join("app.txt"), "one\ntwo\n").unwrap();
+    let (result, seen) = fx.observe(cmd_discard_selective_patch(
+        fx.repo.clone(),
+        one_line_patch(),
+    ));
+    assert_blocked(result);
+    seen.assert_nothing_mutated("denied discard selective patch");
+    assert_eq!(
+        std::fs::read_to_string(fx.path().join("app.txt")).unwrap(),
+        "one\ntwo\n"
+    );
+    drop(fx);
+
+    // 2. Allowed -> reverse-applies the selected hunk only, then rejects a stale re-apply.
+    let fx = Fixture::new(ALLOW);
+    std::fs::write(fx.path().join("app.txt"), "one\ntwo\n").unwrap();
+    let (result, _seen) = fx.observe(cmd_discard_selective_patch(
+        fx.repo.clone(),
+        one_line_patch(),
+    ));
+    result.expect("discard selective patch should succeed");
+    assert_eq!(
+        std::fs::read_to_string(fx.path().join("app.txt")).unwrap(),
+        "one\n"
+    );
+
+    // 3. Re-applying the same reverse hunk fails cleanly with an error.
+    let stale = tauri::async_runtime::block_on(cmd_discard_selective_patch(
+        fx.repo.clone(),
+        one_line_patch(),
+    ));
+    assert!(
+        stale.is_err(),
+        "reverting an already-reverted hunk must return an error"
+    );
+}
