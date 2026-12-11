@@ -17,6 +17,10 @@ import { repoStore } from "./lib/stores/repoStore";
 import { configureReadCancellation, configureSharedReads } from "./lib/ipc/invoke";
 import { cancelRead, CANCELLABLE_READ_COMMANDS, SHARED_READ_COMMANDS } from "./lib/ipc/sharedReads";
 import { registerBootListenersPromise } from "./lib/runtime/idleShedderWiring";
+import { parsePopoutQuery } from "./lib/windowing/popout";
+
+const popoutTarget = parsePopoutQuery(window.location.search);
+const isPopoutMode = popoutTarget !== null;
 
 applyPlatformClass();
 
@@ -69,39 +73,43 @@ import.meta.hot?.dispose(() => {
 // Late samples name the visible surface; a repository view also names its tab.
 const stopResponsivenessDiagnostics = installResponsivenessDiagnostics(diagnostics, {
   view: () => {
+    if (popoutTarget) return `popout/${popoutTarget.kind}`;
     const surface = get(interfaceStore).globalSurface;
     return surface === "repository" ? `repository/${get(repoStore).activeTab}` : surface;
   },
 });
 import.meta.hot?.dispose(stopResponsivenessDiagnostics);
 // Times each switch of surface, repository or view; the startup destination
-// is the launch, not a navigation.
-const navigation = installNavigationDiagnostics(diagnostics);
-let destination: string | null = null;
-let surface = get(interfaceStore).globalSurface;
-let repo = get(repoStore);
-const followDestination = () => {
-  const key = surface === "repository" ? `repository\n${repo.currentPath ?? ""}\n${repo.activeTab}` : surface;
-  if (key === destination) return;
-  const first = destination === null;
-  destination = key;
-  if (!first) navigation.navigate(key, surface === "repository" ? `repository/${repo.activeTab}` : surface);
-};
-const stopNavigationSurface = interfaceStore.subscribe((state) => { surface = state.globalSurface; followDestination(); });
-const stopNavigationRepo = repoStore.subscribe((state) => { repo = state; followDestination(); });
-import.meta.hot?.dispose(() => {
-  stopNavigationSurface();
-  stopNavigationRepo();
-  navigation.stop();
-});
+// is the launch, not a navigation. Detached popouts do not host main surfaces.
+if (!isPopoutMode) {
+  const navigation = installNavigationDiagnostics(diagnostics);
+  let destination: string | null = null;
+  let surface = get(interfaceStore).globalSurface;
+  let repo = get(repoStore);
+  const followDestination = () => {
+    const key = surface === "repository" ? `repository\n${repo.currentPath ?? ""}\n${repo.activeTab}` : surface;
+    if (key === destination) return;
+    const first = destination === null;
+    destination = key;
+    if (!first) navigation.navigate(key, surface === "repository" ? `repository/${repo.activeTab}` : surface);
+  };
+  const stopNavigationSurface = interfaceStore.subscribe((state) => { surface = state.globalSurface; followDestination(); });
+  const stopNavigationRepo = repoStore.subscribe((state) => { repo = state; followDestination(); });
+  import.meta.hot?.dispose(() => {
+    stopNavigationSurface();
+    stopNavigationRepo();
+    navigation.stop();
+  });
+}
 
 const app = mount(App, {
   target: document.getElementById("app")!,
 });
 
 // Browser sessions an agent asks for (`gitpulse_browser_open`), heard from the
-// start so a request does not wait for a dock to be opened first.
-if (isTauri()) {
+// start so a request does not wait for a dock to be opened first. Main window
+// only: detached popouts do not host the browser dock or agent spawn lifecycle.
+if (isTauri() && !isPopoutMode) {
   const stopBrowseRequests = installBrowseRequests().catch((error: unknown) => {
     console.warn("[browser] agent browser session requests are not being heard:", error);
     return null;
