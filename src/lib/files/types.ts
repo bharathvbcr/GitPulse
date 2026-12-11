@@ -8,7 +8,7 @@
  * had before it was moved out of its components.
  */
 
-/** One line of `git blame --line-porcelain` output. */
+/** One line of `git blame --porcelain` output. */
 export interface BlameLine {
   line_no: number;
   commit_id: string;
@@ -20,6 +20,16 @@ export interface BlameLine {
   previous_commit?: string;
   /** The file's path in `previous_commit` (differs across a rename). */
   previous_path?: string;
+  /** True when `--ignore-revs-file` skipped the original commit for this line. */
+  ignored?: boolean;
+}
+
+/** Shared noise-filter and movement-detection flags for `cmd_get_file_blame`. */
+export interface BlameOptions {
+  ignore_whitespace?: boolean;
+  detect_moved?: boolean;
+  detect_copied?: boolean;
+  ignore_revs_file?: string | null;
 }
 
 /** What a file-tree delete removed (Rust `git_writer::DeleteOutcome`). */

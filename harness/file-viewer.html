@@ -85,6 +85,25 @@ mockIPC((cmd, args) => {
       graphReads.push(args);
       if (historyFails) throw new Error("git log failed (fixture)");
       return { rows: String(args.query ?? "").startsWith("path:") ? fileCommits : [], head_id: null, refs: [], has_more: String(args.query ?? "").startsWith("path:") };
+    case "cmd_investigate_file_history":
+      graphReads.push(args);
+      if (historyFails) throw new Error("git log failed (fixture)");
+      return {
+        entries: fileCommits.map(c => ({
+          id: c.id,
+          short_id: c.id.slice(0, 7),
+          author_name: c.author_name,
+          author_email: "ada@example.invalid",
+          timestamp: c.timestamp,
+          summary: c.summary,
+          path: args.filePath,
+          status: "M",
+        })),
+        has_more: true,
+        truncated: false,
+        truncated_reason: null,
+        revision: "HEAD",
+      };
     case "cmd_get_commit_file_diff":
       fileDiffReads.push(args);
       return { text: `diff --git a/${args.filePath} b/${args.filePath}\n--- a/${args.filePath}\n+++ b/${args.filePath}\n@@ -1 +1 @@\n-one\n+two\n`, truncated: false, truncation_reason: null };

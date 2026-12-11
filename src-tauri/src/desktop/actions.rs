@@ -122,6 +122,7 @@ pub const SECTION_MENUS: &[SectionMenu] = &[
         entries: &[
             ("section:history:graph", "Graph"),
             ("section:history:diff", "Diff"),
+            ("section:history:investigate", "Investigate"),
         ],
     },
     SectionMenu {
@@ -398,10 +399,11 @@ mod tests {
         // Explorer (15), at 15 when Reflog folded into History › Graph (14),
         // at 14 when Work's Resolve folded into Policy (13), at 13 when
         // Policy's cards moved to Overview, Remote and Settings (12), and at
-        // 12 when History's Suspects folded into Graph as a list (11); the
-        // parity contract is what proves the number is the right one rather
-        // than just the current one.
-        assert_eq!(entries.len(), 11);
+        // 12 when History's Suspects folded into Graph as a list (11), and
+        // back to 12 when History gained Investigate; the parity contract is
+        // what proves the number is the right one rather than just the current
+        // one.
+        assert_eq!(entries.len(), 12);
         let unique: std::collections::HashSet<_> = entries.iter().map(|(id, _)| id).collect();
         assert_eq!(unique.len(), entries.len());
         for (id, _) in entries {

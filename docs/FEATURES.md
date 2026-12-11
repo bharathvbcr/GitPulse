@@ -7,9 +7,9 @@ code on `main` today, with one exception: the Land Queue's batch UI and MCP tool
 desktop command and CLI are on `main`). Some features were added after `v0.2.0-beta.1` (which installed as `GitPulse.app` with `gitpulse-*` binaries); those are marked "on `main`, not in beta.1". `v0.2.0-beta.2` was cut from `main` after them, but this page has not been rechecked feature by feature against that tag. For controls, prerequisites and limits of each view, see the
 [view reference](VIEW_REFERENCE.md). Waylode is hand-tested on macOS. beta.1 was macOS only; beta.2 also publishes Windows and Linux installers that CI builds and tests but nobody has hand-tested, so some features below may behave differently or be missing there.
 
-On `main` Waylode has 5 views (4 in beta.1, which has no Mavi) and 11 sections at HEAD: **Work** (Overview, Remote, Tasks), **Mavi** (on `main`, not in beta.1: a single pane of agent conversations and their changes), **Code** (Explorer, Map),
-**History** (Graph, Diff) and **Insights** (Pulse, Coverage, Health, Storage). Fleet, the Agents plane and
-the terminal dock sit beside them. The native layer exposes 473 commands to the frontend (at HEAD).
+On `main` Waylode has 5 views (4 in beta.1, which has no Mavi) and 12 sections at HEAD: **Work** (Overview, Remote, Tasks), **Mavi** (on `main`, not in beta.1: a single pane of agent conversations and their changes), **Code** (Explorer, Map),
+**History** (Graph, Diff, Investigate) and **Insights** (Pulse, Coverage, Health, Storage). Fleet, the Agents plane and
+the terminal dock sit beside them. The native layer exposes 476 commands to the frontend (at HEAD).
 
 Contents: [1. One workspace](#1-one-workspace-for-every-project) · [2. Agent control plane](#2-agent-control-plane) ·
 [3. Agent guards](#3-agent-guards-with-manvi) · [4. Code intelligence](#4-devcouncil-and-devmap-code-intelligence-whale-sonic) ·

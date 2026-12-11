@@ -14,6 +14,7 @@ pub mod git_reader;
 pub mod git_writer;
 pub mod gix_status;
 pub mod handoff;
+pub mod investigation;
 pub mod land_proposals;
 pub mod land_queue;
 pub mod merge_tree;
@@ -71,6 +72,11 @@ pub use git_reader::{
 pub use git_writer::{
     GitWriter, OpRefEntry, OpSnapshotList, OpSnapshotSummary, OpUndoExpectation, OpUndoOutcome,
     OpUndoPlan, RebaseActionKind, RebaseStep, ResetMode,
+};
+pub use investigation::{
+    BlameOptions, FileHistoryEntry, FileHistoryOptions, FileHistoryReport, InvestigationEngine,
+    LineHistoryEntry, LineHistoryOptions, LineHistoryReport, PickaxeFileChange, PickaxeHit,
+    PickaxeMode, PickaxeOptions, PickaxeReport,
 };
 pub use provenance::{ProvenanceFreshness, SessionEpisodeNote, VerificationNote};
 pub use remotes::{RemoteChange, RemoteInfo, RemoteList};
