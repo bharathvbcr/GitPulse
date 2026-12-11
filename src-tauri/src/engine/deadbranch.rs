@@ -2483,8 +2483,16 @@ mod tests {
 
         let spawned = || crate::engine::process::spawn_log::spawns_in(&repo);
         let before = spawned().len();
+        let before_wt_gix = crate::engine::worktree::worktree_list_reads::in_dir(&repo).len();
         let result = clean_branches(repo.to_str().unwrap(), &names, false, true);
         let used: Vec<Vec<String>> = spawned()[before..].to_vec();
+        let gix_worktree_lists = crate::engine::worktree::worktree_list_reads::in_dir(&repo)
+            .into_iter()
+            .skip(before_wt_gix)
+            .filter(|backend| {
+                *backend == crate::engine::worktree::worktree_list_reads::ReadBackend::Gix
+            })
+            .count();
         let result = result.unwrap();
         assert_eq!(result.deleted.len(), BRANCHES, "{result:?}");
 
@@ -2492,23 +2500,22 @@ mod tests {
         let tail = |a: &Vec<String>, end: &[&str]| {
             a.iter().rev().zip(end.iter().rev()).all(|(x, y)| x == y) && a.len() >= end.len()
         };
-        // Two listings, both `-z` now that every reader of the worktree list
-        // goes through `worktree::read_worktree_entries`: the clean's own,
-        // behind its labels and its refusal, and the ledger authenticating the
-        // worktree family for its rows. Still one each, whatever the number of
-        // branches.
+        // Two listings, both answered in-process via `gix` (zero CLI spawns)
+        // now that `worktree::read_worktree_entries` uses `gix_pool`: the
+        // clean's own, behind its labels and its refusal, and the ledger
+        // authenticating the worktree family for its rows. Still one each,
+        // whatever the number of branches.
         let worktree_lists = count(&|a| tail(a, &["worktree", "list", "--porcelain", "-z"]));
         let any_worktree = count(&|a| a.iter().any(|x| x == "worktree"));
         let default_lookups = count(&|a| a.iter().any(|x| x == "refs/remotes/origin/HEAD"));
         let merge_trees = count(&|a| a.iter().any(|x| x == "merge-tree"));
         let deletes = count(&|a| a.iter().any(|x| x == "-D" || x == "-d"));
-        assert_eq!(worktree_lists, 2, "worktree listings: {used:#?}");
-        assert_eq!(any_worktree, 2, "no other worktree listing: {used:#?}");
-        // Two, whatever the number of branches: the branch list's own
-        // (cached) resolution for its labels, and the one fresh read that
-        // protects the default branch from the delete. Previously one,
-        // shared through the memo; the protection no longer trusts it.
-        assert_eq!(default_lookups, 2, "default-branch lookups: {used:#?}");
+        assert_eq!(worktree_lists, 0, "worktree CLI spawns: {used:#?}");
+        assert_eq!(any_worktree, 0, "no other worktree CLI spawn: {used:#?}");
+        assert_eq!(gix_worktree_lists, 2, "in-process worktree listings");
+        // Default-branch symbolic-ref lookups (`refs/remotes/origin/HEAD`) are
+        // now resolved in-process via `gix_pool`, so zero CLI spawns.
+        assert_eq!(default_lookups, 0, "default-branch CLI spawns: {used:#?}");
         assert_eq!(merge_trees, 1, "single merge-tree stream: {used:#?}");
         assert_eq!(deletes, BRANCHES);
         // 16 plus the two `git config` reads that tell a partial clone once

@@ -797,7 +797,148 @@ pub(crate) struct ParsedWorktree {
     pub(crate) is_prunable: bool,
 }
 
-/// Every worktree of `repo`, from `git worktree list --porcelain -z`.
+/// Normalizes a worktree path to match `git worktree list --porcelain -z`:
+/// canonicalized when the path exists on disk, without trailing slash (except
+/// filesystem root), and forward slashes on Windows.
+fn normalize_worktree_path(path: &Path) -> Option<String> {
+    let resolved = if path.exists() {
+        crate::engine::process::canonicalize_plain(path).unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    };
+    let text = resolved.to_str()?;
+    #[cfg(windows)]
+    let text = text.replace('\\', "/");
+    #[cfg(not(windows))]
+    let text = text.to_string();
+    let trimmed = if text.len() > 1 {
+        text.trim_end_matches('/').to_string()
+    } else {
+        text
+    };
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+/// Extracts `(head_oid, branch_short_name, is_detached)` from a `gix`
+/// repository's `HEAD`, matching `git worktree list --porcelain -z` for born,
+/// unborn (null OID + branch name), and detached states.
+fn gix_worktree_head(repo: &gix::Repository) -> Option<(String, Option<String>, bool)> {
+    let head = repo.head().ok()?;
+    if head.is_detached() {
+        let id = head.into_peeled_id().ok()?;
+        return Some((id.to_hex().to_string(), None, true));
+    }
+    let full_name = std::str::from_utf8(head.referent_name()?.as_bstr().as_ref()).ok()?;
+    let branch = full_name.trim_prefix("refs/heads/").to_string();
+    if head.is_unborn() {
+        let null_oid = gix::ObjectId::null(repo.object_hash()).to_hex().to_string();
+        return Some((null_oid, Some(branch), false));
+    }
+    let id = head.into_peeled_id().ok()?;
+    Some((id.to_hex().to_string(), Some(branch), false))
+}
+
+/// Attempts to enumerate main and linked worktrees in-process via
+/// [`crate::engine::gix_pool`].
+///
+/// Returns `Ok(Some(entries))` on success, `Ok(None)` on any unsupported layout
+/// or `gix` error (signalling fallback to `git worktree list --porcelain -z`),
+/// and `Err` on trust or host-load admission refusal.
+fn read_worktree_entries_gix(repo: &Path) -> Result<Option<Vec<ParsedWorktree>>, CommandError> {
+    let Some(gix_repo) = crate::engine::gix_pool::open(repo, "git worktree")? else {
+        return Ok(None);
+    };
+
+    let Ok(main_repo) = gix_repo.main_repo() else {
+        return Ok(None);
+    };
+    let main_entry = if main_repo.is_bare() {
+        let Some(path) = normalize_worktree_path(main_repo.git_dir()) else {
+            return Ok(None);
+        };
+        ParsedWorktree {
+            path,
+            is_bare: true,
+            ..ParsedWorktree::default()
+        }
+    } else {
+        let Some(workdir) = main_repo.workdir() else {
+            return Ok(None);
+        };
+        let Some(path) = normalize_worktree_path(workdir) else {
+            return Ok(None);
+        };
+        let Some((head, branch, is_detached)) = gix_worktree_head(&main_repo) else {
+            return Ok(None);
+        };
+        ParsedWorktree {
+            path,
+            head,
+            branch,
+            is_bare: false,
+            is_detached,
+            is_locked: false,
+            is_prunable: false,
+        }
+    };
+
+    // Guard against malformed `.git/worktrees/<entry>` directories that lack a
+    // `gitdir` file: `gix::Repository::worktrees()` skips them, whereas `git`
+    // reports them as prunable. Fall back to `git_cli` if any such entry exists.
+    let worktrees_dir = gix_repo.common_dir().join("worktrees");
+    match std::fs::read_dir(&worktrees_dir) {
+        Ok(dir_entries) => {
+            for entry in dir_entries {
+                let Ok(entry) = entry else {
+                    return Ok(None);
+                };
+                if !entry.path().join("gitdir").is_file() {
+                    return Ok(None);
+                }
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Ok(None),
+    }
+
+    let Ok(proxies) = gix_repo.worktrees() else {
+        return Ok(None);
+    };
+
+    let mut entries = Vec::with_capacity(1 + proxies.len());
+    entries.push(main_entry);
+
+    for proxy in proxies {
+        let Ok(base) = proxy.base() else {
+            return Ok(None);
+        };
+        let Some(path) = normalize_worktree_path(&base) else {
+            return Ok(None);
+        };
+        let is_locked = proxy.is_locked();
+        let is_prunable = proxy.is_prunable();
+        let Ok(linked_repo) = proxy.into_repo_with_possibly_inaccessible_worktree() else {
+            return Ok(None);
+        };
+        let Some((head, branch, is_detached)) = gix_worktree_head(&linked_repo) else {
+            return Ok(None);
+        };
+        entries.push(ParsedWorktree {
+            path,
+            head,
+            branch,
+            is_bare: false,
+            is_detached,
+            is_locked,
+            is_prunable,
+        });
+    }
+
+    Ok(Some(entries))
+}
+
+/// Every worktree of `repo`, resolved in-process via `gix` with fallback to
+/// `git worktree list --porcelain -z`.
 ///
 /// The one reader of the worktree list: the listing, the checked-out-branch
 /// guards, the branch-cleanup plan and the agent-worktree reuse check all ask
@@ -805,6 +946,27 @@ pub(crate) struct ParsedWorktree {
 /// second read as an unknown line, or as a bogus entry), and a trailing space
 /// was trimmed into a different directory.
 pub(crate) fn read_worktree_entries(repo: &Path) -> Result<Vec<ParsedWorktree>, CommandError> {
+    if let Some(entries) = read_worktree_entries_gix(repo)? {
+        #[cfg(test)]
+        worktree_list_reads::record(repo, worktree_list_reads::ReadBackend::Gix);
+        return Ok(entries);
+    }
+    #[cfg(test)]
+    worktree_list_reads::record(repo, worktree_list_reads::ReadBackend::GitCli);
+    read_worktree_entries_cli(repo)
+}
+
+#[cfg(test)]
+pub(crate) fn read_worktree_entries_cli(repo: &Path) -> Result<Vec<ParsedWorktree>, CommandError> {
+    read_worktree_entries_cli_inner(repo)
+}
+
+#[cfg(not(test))]
+fn read_worktree_entries_cli(repo: &Path) -> Result<Vec<ParsedWorktree>, CommandError> {
+    read_worktree_entries_cli_inner(repo)
+}
+
+fn read_worktree_entries_cli_inner(repo: &Path) -> Result<Vec<ParsedWorktree>, CommandError> {
     let run =
         crate::engine::git_cli::git_captured(repo, &["worktree", "list", "--porcelain", "-z"])
             .and_then(|run| run.require_complete("Worktree listing"))?;
@@ -1860,6 +2022,41 @@ pub(crate) mod status_reads {
             .get(&key(dir))
             .copied()
             .unwrap_or(0)
+    }
+}
+
+/// Test seam: records each worktree listing executed by [`read_worktree_entries`]
+/// along with its backend (`Gix` vs `GitCli`), keyed by canonical checkout path.
+#[cfg(test)]
+pub(crate) mod worktree_list_reads {
+    use crate::engine::process::canonicalize_plain;
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, OnceLock, PoisonError};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum ReadBackend {
+        Gix,
+        GitCli,
+    }
+
+    fn log() -> &'static Mutex<HashMap<PathBuf, Vec<ReadBackend>>> {
+        static LOG: OnceLock<Mutex<HashMap<PathBuf, Vec<ReadBackend>>>> = OnceLock::new();
+        LOG.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn key(dir: &Path) -> PathBuf {
+        canonicalize_plain(dir).unwrap_or_else(|_| dir.to_path_buf())
+    }
+
+    pub(super) fn record(dir: &Path, backend: ReadBackend) {
+        let mut guard = log().lock().unwrap_or_else(PoisonError::into_inner);
+        guard.entry(key(dir)).or_default().push(backend);
+    }
+
+    pub(crate) fn in_dir(dir: &Path) -> Vec<ReadBackend> {
+        let guard = log().lock().unwrap_or_else(PoisonError::into_inner);
+        guard.get(&key(dir)).cloned().unwrap_or_default()
     }
 }
 

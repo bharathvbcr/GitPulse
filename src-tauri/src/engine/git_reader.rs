@@ -938,6 +938,9 @@ impl GitReader {
 
     pub fn head_id(repo_path: &str) -> Result<String, CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
+        if let Some(oid) = head_id_in_process(&repo)? {
+            return Ok(oid);
+        }
         Ok(process::with_spawn_source("git_reader.head_id", || {
             ref_cache::git_text(&repo, &["refs/heads"], &["rev-parse", "HEAD"])
         })?
@@ -3433,6 +3436,25 @@ pub(crate) fn head_is_unborn(repo: &Path, error: &str) -> bool {
 /// has never had a commit. A present ref is not absent, so a damaged one is
 /// never reported as unborn. A probe that cannot answer is not "absent".
 fn head_ref_is_absent(repo: &Path) -> bool {
+    match crate::engine::gix_pool::open(repo, "git symbolic-ref") {
+        // Trust or admission refusal: a probe that cannot answer is not "absent".
+        Err(_) => return false,
+        Ok(Some(gix_repo)) => {
+            if let Ok(Some(head_ref)) = gix_repo.try_find_reference("HEAD") {
+                match head_ref.target() {
+                    gix::refs::TargetRef::Object(_) => return false,
+                    gix::refs::TargetRef::Symbolic(_) => {
+                        if let Ok(head) = gix_repo.head() {
+                            return head.is_unborn();
+                        }
+                        // Fall through to git_cli on error (e.g. a leftover
+                        // directory at the ref path or a damaged ref file).
+                    }
+                }
+            }
+        }
+        Ok(None) => {}
+    }
     let Ok(target) = git_text(repo, &["symbolic-ref", "-q", "HEAD"]) else {
         return false;
     };
@@ -4643,6 +4665,59 @@ fn pick_default_branch(local_names: &[String], remote_head: Option<&str>, remote
 const TAG_LIST_FORMAT: &str =
     "%(refname:short)%00%(objectname)%00%(contents:subject)%00%(*objectname)";
 
+/// Peels `HEAD` to its object id in-process via [`crate::engine::gix_pool`].
+///
+/// Returns `Ok(Some(oid))` when `HEAD` resolves in-process, `Ok(None)` when the
+/// caller should fall back to `git_cli` (unborn `HEAD`, reftable, or damaged
+/// ref storage, preserving Git's exact error message), and `Err` when trust or
+/// host-load admission refuses the read.
+pub(crate) fn head_id_in_process(repo: &Path) -> Result<Option<String>, CommandError> {
+    let Some(gix_repo) = crate::engine::gix_pool::open(repo, "git rev-parse")? else {
+        return Ok(None);
+    };
+    match gix_repo.head_id() {
+        Ok(id) => Ok(Some(id.to_hex().to_string())),
+        Err(_) => Ok(None),
+    }
+}
+
+/// Attempts [`symbolic_ref_target`] in-process via [`crate::engine::gix_pool`].
+///
+/// Returns `Ok(Some(answer))` when `gix` answered conclusively, `Ok(None)` when
+/// the caller should fall back to `git_cli` (reftable, open error, non-UTF-8
+/// target, or unreadable/missing `HEAD`), and `Err` on trust or admission
+/// refusal.
+fn symbolic_ref_target_gix(
+    repo: &Path,
+    refname: &str,
+) -> Result<Option<Option<String>>, CommandError> {
+    let Some(gix_repo) = crate::engine::gix_pool::open(repo, "git symbolic-ref")? else {
+        return Ok(None);
+    };
+    let Ok(full_name) = <&gix::refs::FullNameRef>::try_from(refname) else {
+        return Ok(None);
+    };
+    let result = match gix_repo.try_find_reference(full_name) {
+        Ok(Some(reference)) => match reference.target() {
+            gix::refs::TargetRef::Symbolic(target) => {
+                let Ok(target_str) = std::str::from_utf8(target.as_bstr().as_ref()) else {
+                    return Ok(None);
+                };
+                let target_str = target_str.trim();
+                Ok(Some(
+                    (!target_str.is_empty()).then(|| target_str.to_string()),
+                ))
+            }
+            gix::refs::TargetRef::Object(_) => Ok(Some(None)),
+        },
+        Ok(None) if refname != "HEAD" => Ok(Some(None)),
+        // Missing HEAD or any ref-store error falls back to git_cli so corrupt
+        // or unreadable refs are never misclassified as "not a symbolic ref".
+        Ok(None) | Err(_) => Ok(None),
+    };
+    result
+}
+
 /// Where the symbolic ref `refname` points, as the full ref name.
 ///
 /// `--quiet` makes exit 1 git's answer "this is not a symbolic ref" (a
@@ -4654,6 +4729,9 @@ pub(crate) fn symbolic_ref_target(
     repo: &Path,
     refname: &str,
 ) -> Result<Option<String>, CommandError> {
+    if let Some(answer) = symbolic_ref_target_gix(repo, refname)? {
+        return Ok(answer);
+    }
     let run = git_cli::git_captured(repo, &["symbolic-ref", "--quiet", refname])?;
     match run.status_code {
         0 => {
@@ -4693,15 +4771,14 @@ pub(crate) fn head_branch_name(repo: &Path) -> Result<Option<String>, CommandErr
         .transpose()
 }
 
-/// [`head_branch_name`] answered through the ref cache, for the readers that
-/// ask on every refresh. The cached read cannot tell a detached HEAD (exit 1,
-/// an answer) from a refusal, so a failed cached read is asked again, uncached,
-/// and that one decides.
+/// [`head_branch_name`] for the readers that ask on every refresh.
+///
+/// Resolved in-process through [`symbolic_ref_target`] and the warm
+/// [`crate::engine::gix_pool`], avoiding `git symbolic-ref` spawns in both idle
+/// and active refreshes while preserving the exact distinction between a
+/// detached `HEAD` (`Ok(None)`) and a read/trust/admission refusal (`Err`).
 pub(crate) fn head_branch_cached(repo: &Path) -> Result<Option<String>, CommandError> {
-    match ref_cache::git_text(repo, &["refs/heads"], &["symbolic-ref", "--quiet", "HEAD"]) {
-        Ok(target) => branch_of_head_target(target.trim()).map(Some),
-        Err(_) => head_branch_name(repo),
-    }
+    head_branch_name(repo)
 }
 
 fn branch_of_head_target(target: &str) -> Result<String, CommandError> {

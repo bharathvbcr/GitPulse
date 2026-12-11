@@ -281,11 +281,19 @@ fn a_slow_default_branch_lookup_does_not_spend_the_transcripts_share() {
 /// worktree added in between is seen by the next one.
 #[test]
 fn the_repository_address_asks_git_once_and_again_after_a_worktree_is_added() {
+    use crate::engine::worktree::worktree_list_reads::{self, ReadBackend};
     let _serial = serial();
     let (main, parent, _linked) = repo_with_worktrees(3);
     let anchor = plain(main.path());
     let dirs = [std::path::PathBuf::from(&anchor)];
-    let listings = || git_count(&dirs, &["worktree", "list"]);
+    let listings = || {
+        let cli = git_count(&dirs, &["worktree", "list"]);
+        let gix = worktree_list_reads::in_dir(std::path::Path::new(&anchor))
+            .into_iter()
+            .filter(|backend| *backend == ReadBackend::Gix)
+            .count();
+        cli + gix
+    };
 
     let before = listings();
     ledger::bindings::repository_address(&anchor).expect("first address");

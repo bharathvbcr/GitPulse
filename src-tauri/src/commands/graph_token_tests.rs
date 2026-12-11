@@ -288,12 +288,16 @@ fn a_stale_token_is_turned_away_before_the_probes_and_does_the_work_of_no_token(
             "a stale token spawns exactly what no token spawns"
         );
         for (side, asks) in [("stale token", stale_asks), ("no token", none_asks)] {
-            for (what, asks) in [("HEAD's branch", asks[0]), ("the configuration", asks[1])] {
-                assert!(
-                    (1..=2).contains(&asks),
-                    "{side}: {what} is asked by two threads, so one or two children, not {asks}"
-                );
-            }
+            assert_eq!(
+                asks[0], 0,
+                "{side}: HEAD's branch now resolves in-process via gix_pool, not {} git children",
+                asks[0]
+            );
+            assert!(
+                (1..=2).contains(&asks[1]),
+                "{side}: the configuration is asked by two threads, so one or two children, not {}",
+                asks[1]
+            );
         }
     });
 }
