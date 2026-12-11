@@ -85,6 +85,8 @@
     onCompare,
     onExitCompare,
     onPickWorkingTree,
+    filtered = false,
+    onClearFilter,
   }: {
     /** Solved graph rows, newest first, exactly as the Graph view drew them. */
     rows: VisualCommitRow[];
@@ -121,6 +123,10 @@
     onCompare: (base: string, target: string) => void;
     onExitCompare: () => void;
     onPickWorkingTree: () => void;
+    /** Whether an active commit filter produced the empty commit list. */
+    filtered?: boolean;
+    /** Resets the active commit filter from the compact filtered empty state. */
+    onClearFilter?: () => void;
   } = $props();
 
   const ROW = HISTORY_ROW_HEIGHT;
@@ -527,7 +533,17 @@
   {/if}
 
   {#if rows.length === 0}
-    <p class="px-2.5 py-3 text-meta text-textMuted">No commits loaded yet.</p>
+    {#if filtered}
+      <div class="px-2.5 py-3 text-meta text-textMuted" data-empty-filtered>
+        <p class="font-medium text-textPrimary">No commits match the filters</p>
+        <p class="mt-0.5 text-micro text-textMuted">Clear the search or the branch filter to see the full history.</p>
+        {#if onClearFilter}
+          <button type="button" class="gp-btn mt-2" data-size="sm" onclick={onClearFilter}>Clear filters</button>
+        {/if}
+      </div>
+    {:else}
+      <p class="px-2.5 py-3 text-meta text-textMuted">No commits loaded yet.</p>
+    {/if}
   {/if}
 
   <div class="relative min-h-0 flex-1" class:hidden={rows.length === 0}>

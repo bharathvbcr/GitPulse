@@ -377,6 +377,34 @@ describe("DiffHistoryGraph", () => {
     expect(scoped).toContain('id="sidebar-graph-a1b2c3d4e5f6"');
     expect(scoped).not.toContain('id="diff-history-');
   });
+
+  it("shows a compact Clear filters button when filtered to zero commits and onClearFilter is provided", () => {
+    const unfiltered = render(DiffHistoryGraph, { props: historyProps({ rows: [] }) }).body;
+    expect(unfiltered).toContain("No commits loaded yet.");
+    expect(unfiltered).not.toContain("Clear filters");
+
+    const filteredWithAction = render(DiffHistoryGraph, {
+      props: historyProps({ rows: [], filtered: true, onClearFilter: () => {} }),
+    }).body;
+    expect(filteredWithAction).toContain("No commits match the filters");
+    expect(filteredWithAction).toContain("Clear the search or the branch filter to see the full history.");
+    expect(filteredWithAction).toContain("Clear filters");
+    expect(filteredWithAction).toContain('class="gp-btn mt-2"');
+
+    const filteredWithoutAction = render(DiffHistoryGraph, {
+      props: historyProps({ rows: [], filtered: true }),
+    }).body;
+    expect(filteredWithoutAction).toContain("No commits match the filters");
+    expect(filteredWithoutAction).not.toContain("Clear filters");
+  });
+
+  it("stays prop-driven while CommitGraphRail wires filterStore.clear()", () => {
+    const graphSource = readFileSync(new URL("./DiffHistoryGraph.svelte", import.meta.url), "utf8");
+    const railSource = readFileSync(new URL("./CommitGraphRail.svelte", import.meta.url), "utf8");
+    expect(graphSource).not.toContain("filterStore");
+    expect(railSource).toContain("filtered={filteredEmpty}");
+    expect(railSource).toContain("onClearFilter={() => filterStore.clear()}");
+  });
 });
 
 describe("DiffFileRail resize handle", () => {

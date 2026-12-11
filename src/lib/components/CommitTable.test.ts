@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import CommitTable from "./CommitTable.svelte";
+import { filterStore } from "../stores/filterStore";
 
 const source = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "CommitTable.svelte"),
@@ -231,5 +232,21 @@ describe("CommitTable single current commit", () => {
     expect(effect).toContain("graphStore.selectCommit(row)");
     expect(effect).toContain("repoStore.selectCommitDiff(plan.loadDiffId)");
     expect(effect).not.toContain("$repoStore");
+  });
+});
+
+describe("CommitTable filtered empty state", () => {
+  it("renders a clickable Clear filters action inside a pointer-events-auto wrapper while keeping the overlay non-blocking", () => {
+    filterStore.setSearch("nonexistent-commit-query");
+    try {
+      const { body } = render(CommitTable);
+      expect(body).toContain("No commits match the filters");
+      expect(body).toContain("Clear filters");
+      expect(body).toContain("pointer-events-none");
+      expect(body).toContain("pointer-events-auto");
+    } finally {
+      filterStore.clear();
+    }
+    expect(source).toContain('action={{ label: "Clear filters", onClick: () => filterStore.clear() }}');
   });
 });

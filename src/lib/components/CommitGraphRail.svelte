@@ -58,6 +58,11 @@
   const closeTargets = $derived(buildCloseTargets(rows));
   const authorCounts = $derived(countCommitsByAuthor(rows));
   const hasMore = $derived($graphStore.hasMore && nextLoadLimit($graphStore.maxCommits) !== null);
+  const filteredEmpty = $derived(
+    ($filterStore.searchQuery.trim() !== "" || $filterStore.selectedBranch !== null) &&
+      !$graphStore.isLoading &&
+      !$graphStore.error,
+  );
   let loadingMore = $state(false);
   let loadError = $state<string | null>(null);
 
@@ -151,4 +156,6 @@
   {onCompare}
   {onExitCompare}
   {onPickWorkingTree}
+  filtered={filteredEmpty}
+  onClearFilter={() => filterStore.clear()}
 />
