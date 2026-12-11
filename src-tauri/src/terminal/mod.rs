@@ -5142,6 +5142,16 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
     }
     validate_pty_options(program.as_deref(), args.as_deref(), env.as_ref())?;
     let (repo, start) = place.resolve()?;
+    let enforced_isolation = crate::isolation::effective::effective_isolation_policy_with_floor()
+        .map_err(CommandError::plain)?;
+    crate::isolation::effective::validate_spawn_isolation_against_policy(
+        isolation.as_ref(),
+        &enforced_isolation,
+        Some(&repo),
+        program.as_deref(),
+        args.as_deref(),
+    )
+    .map_err(CommandError::plain)?;
     if engine.lock_sessions().contains_key(&session_id) {
         return Err(format!("Terminal session '{session_id}' already exists").into());
     }

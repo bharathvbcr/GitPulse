@@ -69,6 +69,31 @@ pub fn normalize_provider_name(program: Option<&str>) -> String {
         .to_ascii_lowercase()
 }
 
+/// Returns whether a provider-owned [`SandboxOwner`] matches the requested `program`.
+///
+/// Prevents a direct RPC caller from spoofing `ProviderCodex` / `ProviderClaude` /
+/// `ProviderAgy` to run an arbitrary host binary unsandboxed under `Contained` posture.
+pub(crate) fn owner_matches_program(owner: SandboxOwner, program: Option<&str>) -> bool {
+    let norm = normalize_provider_name(program);
+    match owner {
+        SandboxOwner::ProviderCodex => {
+            norm == "codex"
+                || (cfg!(windows)
+                    && matches!(
+                        norm.as_str(),
+                        "codex.exe" | "codex.cmd" | "codex.bat" | "codex.ps1"
+                    ))
+        }
+        SandboxOwner::ProviderClaude => is_claude_provider(&norm, cfg!(windows)),
+        SandboxOwner::ProviderAgy => {
+            norm == "agy"
+                || (cfg!(windows)
+                    && matches!(norm.as_str(), "agy.exe" | "agy.cmd" | "agy.bat" | "agy.ps1"))
+        }
+        _ => true,
+    }
+}
+
 fn collect_deny_read(policy: &IsolationPolicy, home_dir: Option<&Path>) -> Vec<String> {
     let mut deny_read = Vec::new();
     if let Some(home) = home_dir {
