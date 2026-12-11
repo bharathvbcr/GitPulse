@@ -155,6 +155,8 @@ pub struct ProvisionBudgetView {
     pub monthly_cap_cents: u64,
     pub current_spend_cents: u64,
     pub remaining_cents: u64,
+    /// Active UTC billing month (`YYYY-MM`).
+    pub period_ym: String,
     pub vms: Vec<CloudVmView>,
 }
 
@@ -172,6 +174,8 @@ pub struct TeardownOutcome {
 pub struct TickReport {
     pub stopped: usize,
     pub pending: usize,
+    pub torn_down: usize,
+    pub budget_warnings: Vec<String>,
     pub unusable: Option<String>,
 }
 

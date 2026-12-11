@@ -294,6 +294,11 @@
       lastBringBack = review;
       notice = `Brought back ${review.files_total} file(s) to quarantine ref ${review.quarantine_ref}${review.files_truncated ? " (the list shown is partial)" : ""}.`;
       sessions = await listRunnerSessions($currentRepoPath);
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(
+          new CustomEvent("waylode:spend-updated", { detail: { repoPath: $currentRepoPath } }),
+        );
+      }
     } catch (err) {
       error = formatError(err);
     } finally {
@@ -696,14 +701,17 @@
       {#if budget}
         <div class="gp-card p-3 flex flex-col gap-1.5 bg-background/60" data-testid="cloud-budget-card">
           <div class="flex items-center justify-between text-meta">
-            <span class="font-medium text-textPrimary">Committed hourly estimates / cap</span>
-            <span class="font-mono text-textMuted">
+            <span class="font-medium text-textPrimary">
+              Accrued monthly spend
+              <span class="font-mono text-textMuted" data-testid="cloud-budget-period">({budget.period_ym})</span>
+            </span>
+            <span class="font-mono text-textMuted" data-testid="cloud-budget-totals">
               {formatCentsUsd(budget.current_spend_cents)} / {budget.cap_set ? formatCentsUsd(budget.monthly_cap_cents) : "not set"}
               ({formatCentsUsd(budget.remaining_cents)} remaining)
             </span>
           </div>
           <div class="text-micro text-textMuted" data-testid="cloud-budget-honesty">
-            A sum of one-hour estimates, one added per VM provisioned, from Waylode's price table or the value you typed. It is not AWS billing and does not grow while a VM runs.
+            Host-accrued runtime from Waylode's hourly rate table (or your estimate) while VMs run and on teardown; resets automatically each UTC month. Not live AWS billing.
           </div>
           {#if cloudConfig}
             <div class="text-micro text-textMuted">
@@ -778,8 +786,8 @@
                     {vm.label} <span class="text-micro font-mono text-textMuted">({vm.resource_id})</span>
                     {#if vm.ungated}<UngatedChip />{/if}
                   </div>
-                  <div class="text-micro text-textMuted">
-                    {vm.region ?? "?"} · {vm.size ?? "?"} · {vm.hourly_cost_usd}/hr · {vm.live_sessions} live · {vm.not_brought_back} unquarantined
+                  <div class="text-micro text-textMuted" data-testid="cloud-vm-meta">
+                    {vm.region ?? "?"} · {vm.size ?? "?"} · {vm.hourly_cost_usd} · {vm.live_sessions} live · {vm.not_brought_back} unquarantined
                   </div>
                 </div>
                 <div class="flex items-center gap-1 shrink-0">

@@ -49,6 +49,15 @@
     untrack(() => {
       void refreshSpend(repo);
     });
+    if (typeof window === "undefined") return;
+    const onSpendUpdated = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ repoPath?: string | null }>).detail;
+      if (!detail?.repoPath || detail.repoPath === repo) {
+        void refreshSpend(repo);
+      }
+    };
+    window.addEventListener("waylode:spend-updated", onSpendUpdated);
+    return () => window.removeEventListener("waylode:spend-updated", onSpendUpdated);
   });
 
   const maviSummaries = $derived(

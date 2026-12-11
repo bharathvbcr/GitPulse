@@ -93,6 +93,85 @@ pub struct BudgetCapConfig {
     pub current_spend_cents: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hard_stop: Option<bool>,
+    /// Active UTC billing month (`YYYY-MM`). When the UTC calendar month changes,
+    /// `current_spend_cents` resets to zero and `period_ym` advances.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub period_ym: Option<String>,
+}
+
+const MS_PER_HOUR: u128 = 3_600_000;
+
+/// Returns the UTC `YYYY-MM` period for a Unix millisecond timestamp.
+pub fn utc_period_ym(now_ms: i64) -> String {
+    let ms = u64::try_from(now_ms).unwrap_or(0);
+    let iso = crate::ledger::ids::iso8601_utc(ms);
+    iso.get(0..7).unwrap_or("1970-01").to_string()
+}
+
+/// Returns the Unix millisecond timestamp for the start of a `YYYY-MM` UTC month.
+pub fn month_start_ms(period_ym: &str) -> Option<i64> {
+    let iso = format!("{period_ym}-01T00:00:00Z");
+    crate::ledger::ids::parse_event_time(&iso).and_then(|ms| i64::try_from(ms).ok())
+}
+
+/// Normalizes `budget` for `current_ym` (`YYYY-MM`).
+///
+/// - If `budget.period_ym` is `Some(prev)` and `prev != current_ym`, resets
+///   `current_spend_cents` to `0`, updates `period_ym` to `Some(current_ym)`,
+///   and returns `true`.
+/// - If `budget.period_ym` is `None` (legacy `runners.json`), adopts
+///   `Some(current_ym)` without discarding existing spend and returns `true`.
+/// - Otherwise returns `false`.
+pub fn normalize_budget_period(budget: &mut BudgetCapConfig, current_ym: &str) -> bool {
+    match budget.period_ym.as_deref() {
+        Some(prev) if prev == current_ym => false,
+        Some(_) => {
+            budget.current_spend_cents = 0;
+            budget.period_ym = Some(current_ym.to_string());
+            true
+        }
+        None => {
+            budget.period_ym = Some(current_ym.to_string());
+            true
+        }
+    }
+}
+
+/// Computes accrued VM runtime in cents between `start_ms` and `now_ms` at
+/// `hourly_cost_cents`.
+///
+/// Returns `(accrued_cents, next_last_accrued_at)`:
+/// - When `round_up == false` (periodic tick): accrues only whole cents and
+///   advances `next_last_accrued_at` by the exact milliseconds consumed by
+///   those whole cents so sub-cent intervals accumulate without drift.
+/// - When `round_up == true` (finalization on teardown): rounds up any
+///   positive remaining elapsed time so short-lived VMs are never undercounted,
+///   and advances `next_last_accrued_at` to `now_ms`.
+pub fn accrue_runtime_cents(
+    start_ms: i64,
+    now_ms: i64,
+    hourly_cost_cents: u64,
+    round_up: bool,
+) -> (u64, i64) {
+    if hourly_cost_cents == 0 || now_ms <= start_ms {
+        return (0, start_ms.max(now_ms));
+    }
+    let elapsed_ms = u128::from((now_ms - start_ms) as u64);
+    let numerator = elapsed_ms.saturating_mul(u128::from(hourly_cost_cents));
+    if round_up {
+        let cents = numerator.div_ceil(MS_PER_HOUR);
+        let cents_u64 = u64::try_from(cents).unwrap_or(u64::MAX);
+        return (cents_u64, now_ms);
+    }
+    let whole_cents = numerator / MS_PER_HOUR;
+    if whole_cents == 0 {
+        return (0, start_ms);
+    }
+    let consumed_ms = (whole_cents.saturating_mul(MS_PER_HOUR)) / u128::from(hourly_cost_cents);
+    let consumed_i64 = i64::try_from(consumed_ms).unwrap_or(now_ms - start_ms);
+    let next_at = start_ms.saturating_add(consumed_i64).min(now_ms);
+    let cents_u64 = u64::try_from(whole_cents).unwrap_or(u64::MAX);
+    (cents_u64, next_at)
 }
 
 /// Request to provision a Cloud VM via a configured [`Provisioner`].
@@ -711,6 +790,7 @@ mod tests {
             monthly_cap_cents: 0,
             current_spend_cents: 0,
             hard_stop: Some(true),
+            period_ym: Some("2026-11".into()),
         };
         assert!(validate_budget_before_provision(Some(&zero_cap), 50).is_err());
 
@@ -718,6 +798,7 @@ mod tests {
             monthly_cap_cents: 100,
             current_spend_cents: 80,
             hard_stop: Some(true),
+            period_ym: Some("2026-11".into()),
         };
         assert!(validate_budget_before_provision(Some(&tight_cap), 20).is_ok());
         let over = validate_budget_before_provision(Some(&tight_cap), 21).unwrap_err();
@@ -951,5 +1032,170 @@ mod tests {
             save_cloud_vms_config_in_dir(dir.path(), &valid).unwrap();
             assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep-me");
         }
+    }
+
+    #[test]
+    fn runtime_accrual_handles_subcent_ticks_and_teardown_finalization() {
+        // 9 cents/hr ($0.09/hr) over 30s ticks: 1 cent takes 400,000 ms (6m40s).
+        let (c1, next1) = accrue_runtime_cents(0, 30_000, 9, false);
+        assert_eq!((c1, next1), (0, 0), "sub-cent tick preserves start anchor");
+
+        let (c2, next2) = accrue_runtime_cents(next1, 450_000, 9, false);
+        assert_eq!(c2, 1);
+        assert_eq!(next2, 400_000, "50s remainder carried forward");
+
+        // Reaching 1 full hour from next2 accrues the remaining 8 cents exactly.
+        let (c3, next3) = accrue_runtime_cents(next2, 3_600_000, 9, false);
+        assert_eq!(c3, 8);
+        assert_eq!(next3, 3_600_000);
+        assert_eq!(c1 + c2 + c3, 9);
+
+        // Finalization on teardown rounds up any positive partial cent.
+        let (final_c, final_at) = accrue_runtime_cents(3_600_000, 3_660_000, 9, true);
+        assert_eq!(final_c, 1);
+        assert_eq!(final_at, 3_660_000);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_accrual_month_rollover_teardown_and_hard_stop_work_end_to_end() {
+        use crate::runner::registry::{self, Session, SessionState};
+        use crate::runner::service::{Deps, RunnerService};
+        use crate::runner::ssh::SshEnv;
+        use std::sync::atomic::{AtomicI64, Ordering};
+        use std::sync::Arc;
+
+        // 2026-11-30T22:00:00Z
+        let t0 = crate::ledger::ids::parse_event_time("2026-11-30T22:00:00Z").unwrap() as i64;
+        let clock_val = Arc::new(AtomicI64::new(t0));
+        let clock_ref = clock_val.clone();
+
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("runners.json");
+        let provisioner = Arc::new(MockProvisioner {
+            pinned_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexample".into(),
+            teardown_fail: std::sync::Mutex::new(None),
+        });
+
+        let svc = RunnerService::new(Deps {
+            state_path: Some(state_path.clone()),
+            ssh: SshEnv {
+                ssh: std::path::PathBuf::from("/usr/bin/false"),
+                config_file: None,
+                known_hosts_file: None,
+                control_dir: None,
+            },
+            multiplexing_note: None,
+            confirm: Arc::new(|_, _| true),
+            clock: Arc::new(move || clock_ref.load(Ordering::SeqCst)),
+            max_bundle_bytes: 1024 * 1024,
+            provisioner: Some(provisioner),
+            tokens: Arc::new(crate::runner::mac_signin::NoTokens),
+        });
+
+        let budget = svc.set_provision_budget(200).unwrap();
+        assert_eq!(budget.period_ym, "2026-11");
+        assert_eq!(budget.current_spend_cents, 0);
+
+        // Provision a 100 c/hr VM: launch does NOT double-count 1 hour upfront.
+        let req = ProvisionRequest {
+            alias: "accrual-vm-1".into(),
+            label: "Accrual Box".into(),
+            kind: "ephemeral_cloud".into(),
+            size: "small".into(),
+            region: "us-east".into(),
+            idle_destroy_after_s: 3600,
+            estimated_hourly_cents: 100,
+        };
+        let vm = svc.provision_vm(req.clone()).unwrap();
+        assert_eq!(
+            svc.provision_budget_status().unwrap().current_spend_cents,
+            0
+        );
+
+        // Tick 1: +30 minutes -> 50 cents accrued.
+        clock_val.store(t0 + 1_800_000, Ordering::SeqCst);
+        let r1 = svc.tick_once();
+        assert_eq!(r1.torn_down, 0);
+        assert_eq!(
+            svc.provision_budget_status().unwrap().current_spend_cents,
+            50
+        );
+
+        // Tick 2: +30 minutes -> 100 cents accrued total (no double-counting).
+        clock_val.store(t0 + 3_600_000, Ordering::SeqCst);
+        let r2 = svc.tick_once();
+        assert_eq!(r2.torn_down, 0);
+        assert_eq!(
+            svc.provision_budget_status().unwrap().current_spend_cents,
+            100
+        );
+
+        // Teardown after +15 more minutes finalizes the remaining 25 cents -> 125 cents.
+        clock_val.store(t0 + 4_500_000, Ordering::SeqCst);
+        svc.teardown_vm(&vm.id, true).unwrap();
+        let after_teardown = svc.provision_budget_status().unwrap();
+        assert_eq!(after_teardown.current_spend_cents, 125);
+        assert!(after_teardown.vms.is_empty());
+
+        // Advance into the next UTC month (2026-12-01T00:00:00Z): read resets to 0.
+        let dec1 = crate::ledger::ids::parse_event_time("2026-12-01T00:00:00Z").unwrap() as i64;
+        clock_val.store(dec1, Ordering::SeqCst);
+        let rolled = svc.provision_budget_status().unwrap();
+        assert_eq!(rolled.period_ym, "2026-12");
+        assert_eq!(rolled.current_spend_cents, 0);
+        // Config save also persists the reset cleanly.
+        let saved_budget = svc.set_provision_budget(100).unwrap();
+        assert_eq!(saved_budget.period_ym, "2026-12");
+        assert_eq!(saved_budget.current_spend_cents, 0);
+
+        // Hard-stop test: provision two 50 c/hr VMs under a 100 c cap.
+        // Mark VM A as holding an unreturned worktree; leave VM B idle.
+        let mut req_a = req.clone();
+        req_a.alias = "vm-busy".into();
+        req_a.label = "Busy VM".into();
+        req_a.estimated_hourly_cents = 50;
+        let vm_a = svc.provision_vm(req_a).unwrap();
+
+        let mut req_b = req;
+        req_b.alias = "vm-idle".into();
+        req_b.label = "Idle VM".into();
+        req_b.estimated_hourly_cents = 50;
+        let _vm_b = svc.provision_vm(req_b).unwrap();
+
+        let mut file = registry::load(Some(&state_path)).unwrap();
+        let busy = file.runners.iter_mut().find(|r| r.id == vm_a.id).unwrap();
+        busy.sessions.push(Session {
+            id: "fedcba9876543210".into(),
+            repo_path: "/tmp/repo".into(),
+            repo_key: "a".repeat(40),
+            head: "b".repeat(40),
+            launcher: "claude".into(),
+            mode: Some("ask".into()),
+            created_at: dec1,
+            state: SessionState::Ended,
+            brought_back_tree: None,
+            run_id: None,
+            active_since: None,
+            missed: 0,
+            last_missed_at: None,
+        });
+        registry::save(Some(&state_path), &file).unwrap();
+
+        // Advance 1 hour: both VMs accrue 50 c each -> 100 c == cap -> hard_stop trips!
+        clock_val.store(dec1 + 3_600_000, Ordering::SeqCst);
+        let tick = svc.tick_once();
+        assert_eq!(tick.torn_down, 1, "idle VM must be torn down automatically");
+        assert_eq!(
+            tick.budget_warnings.len(),
+            1,
+            "busy VM with unreturned worktree must emit warning instead of teardown"
+        );
+        assert!(tick.budget_warnings[0].contains("Busy VM"));
+
+        let final_status = svc.provision_budget_status().unwrap();
+        assert_eq!(final_status.current_spend_cents, 100);
+        assert_eq!(final_status.vms.len(), 1);
+        assert_eq!(final_status.vms[0].id, vm_a.id);
     }
 }

@@ -446,6 +446,10 @@ pub struct TickReport {
     pub stopped: usize,
     /// Sessions whose stop is still pending because the runner was unreachable.
     pub pending: usize,
+    /// Idle provisioned Cloud VMs automatically torn down by `hard_stop`.
+    pub torn_down: usize,
+    /// Warnings emitted when `hard_stop` tripped on VMs holding live sessions or unreturned worktrees.
+    pub budget_warnings: Vec<String>,
     /// Why the tick could not read `runners.json` and so looked at no session.
     /// `None` when it could. A tick with this set is a check that did not run,
     /// not a check that found nothing to do.
@@ -663,7 +667,56 @@ impl RunnerService {
     // ------------------------------------------------------------ registry
 
     fn load(&self) -> Result<RunnersFile, RunnerRefusal> {
-        registry::load(self.deps().state_path.as_deref()).map_err(state_error)
+        let mut file = registry::load(self.deps().state_path.as_deref()).map_err(state_error)?;
+        self.normalize_budget_period(&mut file);
+        Ok(file)
+    }
+
+    fn current_period_ym(&self) -> String {
+        provision::utc_period_ym(self.now_ms())
+    }
+
+    fn normalize_budget_period(&self, file: &mut RunnersFile) -> bool {
+        let current_ym = self.current_period_ym();
+        let Some(budget) = file.provision_budget.as_mut() else {
+            return false;
+        };
+        provision::normalize_budget_period(budget, &current_ym)
+    }
+
+    /// Accrues elapsed runtime for one provisioned runner into `budget`.
+    /// Returns `true` if either `current_spend_cents` or `last_accrued_at` changed.
+    fn accrue_runner_runtime(
+        runner: &mut Runner,
+        budget: &mut provision::BudgetCapConfig,
+        now_ms: i64,
+        month_start: Option<i64>,
+        round_up: bool,
+    ) -> bool {
+        if runner.origin != Origin::Provisioned {
+            return false;
+        }
+        let Some(rec) = runner.provisioner.as_mut() else {
+            return false;
+        };
+        let hourly = rec.hourly_cost_cents.unwrap_or(0);
+        let raw_start = rec.last_accrued_at.unwrap_or(rec.created_at);
+        let start_ms = match month_start {
+            Some(ms) if raw_start < ms => ms,
+            _ => raw_start,
+        };
+        let (accrued, next_at) =
+            provision::accrue_runtime_cents(start_ms, now_ms, hourly, round_up);
+        let mut changed = false;
+        if accrued > 0 {
+            budget.current_spend_cents = budget.current_spend_cents.saturating_add(accrued);
+            changed = true;
+        }
+        if rec.last_accrued_at != Some(next_at) {
+            rec.last_accrued_at = Some(next_at);
+            changed = true;
+        }
+        changed
     }
 
     /// Load, change, save, under the service lock. Never held across ssh.
@@ -1274,12 +1327,15 @@ impl RunnerService {
         format!("${:.2}/hr", (cents as f64) / 100.0)
     }
 
-    fn budget_view(file: &RunnersFile) -> ProvisionBudgetView {
+    fn budget_view(&self, file: &RunnersFile) -> ProvisionBudgetView {
         let cap = file.provision_budget.as_ref();
         let monthly_cap_cents = cap.map_or(0, |c| c.monthly_cap_cents);
         let current_spend_cents = cap.map_or(0, |c| c.current_spend_cents);
         let remaining_cents = monthly_cap_cents.saturating_sub(current_spend_cents);
         let cap_set = monthly_cap_cents > 0;
+        let period_ym = cap
+            .and_then(|c| c.period_ym.clone())
+            .unwrap_or_else(|| self.current_period_ym());
         let vms = file
             .runners
             .iter()
@@ -1310,6 +1366,7 @@ impl RunnerService {
             monthly_cap_cents,
             current_spend_cents,
             remaining_cents,
+            period_ym,
             vms,
         }
     }
@@ -1318,7 +1375,7 @@ impl RunnerService {
     pub fn provision_budget_status(&self) -> Result<ProvisionBudgetView, RunnerError> {
         self.gate_cloud_vms()?;
         let file = self.load()?;
-        Ok(Self::budget_view(&file))
+        Ok(self.budget_view(&file))
     }
 
     fn cloud_vms_config_dir(&self) -> Result<PathBuf, RunnerError> {
@@ -1359,15 +1416,16 @@ impl RunnerService {
         let saved = provision::save_cloud_vms_config_in_dir(&dir, &input)
             .map_err(|msg| refuse(Code::InvalidConfig, msg))?;
         let cap = saved.monthly_budget_cap_cents;
+        let current_ym = self.current_period_ym();
         self.update(|file| {
-            let current_spend_cents = file
-                .provision_budget
-                .as_ref()
-                .map_or(0, |b| b.current_spend_cents);
+            let existing = file.provision_budget.as_ref();
+            let current_spend_cents = existing.map_or(0, |b| b.current_spend_cents);
+            let hard_stop = existing.and_then(|b| b.hard_stop).or(Some(true));
             file.provision_budget = Some(provision::BudgetCapConfig {
                 monthly_cap_cents: cap,
                 current_spend_cents,
-                hard_stop: Some(true),
+                hard_stop,
+                period_ym: Some(current_ym),
             });
             Ok(())
         })?;
@@ -1387,17 +1445,18 @@ impl RunnerService {
             )
             .into());
         }
+        let current_ym = self.current_period_ym();
         let view = self.update(|file| {
-            let current_spend_cents = file
-                .provision_budget
-                .as_ref()
-                .map_or(0, |b| b.current_spend_cents);
+            let existing = file.provision_budget.as_ref();
+            let current_spend_cents = existing.map_or(0, |b| b.current_spend_cents);
+            let hard_stop = existing.and_then(|b| b.hard_stop).or(Some(true));
             file.provision_budget = Some(provision::BudgetCapConfig {
                 monthly_cap_cents,
                 current_spend_cents,
-                hard_stop: Some(true),
+                hard_stop,
+                period_ym: Some(current_ym),
             });
-            Ok(Self::budget_view(file))
+            Ok(self.budget_view(file))
         })?;
         Ok(view)
     }
@@ -1440,9 +1499,15 @@ impl RunnerService {
                 )
                 .into());
             }
+            let active_hourly_cents: u64 = file
+                .runners
+                .iter()
+                .filter(|r| r.origin == Origin::Provisioned)
+                .filter_map(|r| r.provisioner.as_ref()?.hourly_cost_cents)
+                .fold(0u64, u64::saturating_add);
             if let Err(msg) = provision::validate_budget_before_provision(
                 file.provision_budget.as_ref(),
-                hourly_cents,
+                active_hourly_cents.saturating_add(hourly_cents),
             ) {
                 let code = if file
                     .provision_budget
@@ -1515,6 +1580,7 @@ impl RunnerService {
                 hourly_cost_cents: Some(outcome.hourly_cost_cents),
                 region: Some(req.region.trim().to_string()),
                 size: Some(req.size.trim().to_string()),
+                last_accrued_at: Some(now),
             }),
             last_probe: None,
             tools: None,
@@ -1537,9 +1603,15 @@ impl RunnerService {
                     "There are too many runners; remove or teardown one first.",
                 ));
             }
+            let active_hourly_cents: u64 = file
+                .runners
+                .iter()
+                .filter(|r| r.origin == Origin::Provisioned)
+                .filter_map(|r| r.provisioner.as_ref()?.hourly_cost_cents)
+                .fold(0u64, u64::saturating_add);
             if let Err(msg) = provision::validate_budget_before_provision(
                 file.provision_budget.as_ref(),
-                outcome.hourly_cost_cents,
+                active_hourly_cents.saturating_add(outcome.hourly_cost_cents),
             ) {
                 let code = if file
                     .provision_budget
@@ -1553,9 +1625,8 @@ impl RunnerService {
                 return Err(refuse(code, msg));
             }
             if let Some(budget) = file.provision_budget.as_mut() {
-                budget.current_spend_cents = budget
-                    .current_spend_cents
-                    .saturating_add(outcome.hourly_cost_cents);
+                let current_ym = provision::utc_period_ym(now);
+                provision::normalize_budget_period(budget, &current_ym);
             }
             file.runners.push(runner);
             Ok(())
@@ -1626,10 +1697,17 @@ impl RunnerService {
             }
         };
 
+        let now = self.now_ms();
+        let current_ym = provision::utc_period_ym(now);
+        let month_start = provision::month_start_ms(&current_ym);
         let (known_hosts_to_clean, ssh_config_to_clean) = self.update(|file| {
             let Some(pos) = file.runners.iter().position(|r| r.id == runner_id) else {
                 return Err(refuse(Code::UnknownRunner, "No runner has that id."));
             };
+            if let Some(budget) = file.provision_budget.as_mut() {
+                provision::normalize_budget_period(budget, &current_ym);
+                Self::accrue_runner_runtime(&mut file.runners[pos], budget, now, month_start, true);
+            }
             let removed = file.runners.remove(pos);
             Ok((removed.ssh.known_hosts_file, removed.ssh.config_file))
         })?;
@@ -2935,6 +3013,13 @@ impl RunnerService {
         }
         self.gate(false)?;
         launch::validate_launcher(request.launcher)?;
+        let config_dir = self.cloud_vms_config_dir().ok();
+        let breakers = crate::insights::spend::load_breaker_config_in_dir(config_dir.as_deref());
+        let session_cap_usd = if breakers.enabled {
+            breakers.session_cap_usd
+        } else {
+            None
+        };
         let defaults = crate::tool_config::agent_defaults();
         let flags = launch::agent_flags(
             request.launcher,
@@ -2942,6 +3027,7 @@ impl RunnerService {
             request.acknowledged,
             Path::new(request.repo_path),
             defaults.model_for(request.launcher),
+            session_cap_usd,
         )?;
         let prompt = request.prompt.map(str::trim).filter(|p| !p.is_empty());
         if let Some(prompt) = prompt {
@@ -2954,6 +3040,21 @@ impl RunnerService {
             }
         }
         let repo = validate_repo(request.repo_path)?;
+        if breakers.enabled {
+            if let Ok(summary) = crate::insights::spend::spend_summary_in_dir(
+                &repo.to_string_lossy(),
+                config_dir.as_deref(),
+                None,
+                None,
+            ) {
+                if summary.breaker_status.daily_tripped {
+                    let msg = summary.breaker_status.reason.unwrap_or_else(|| {
+                        "Daily AI spend cap reached; remote session launch refused.".to_string()
+                    });
+                    return Err(refuse(Code::BudgetExceeded, msg).into());
+                }
+            }
+        }
         let file = self.load()?;
         let runner = Self::runner_in(&file, request.runner_id)?.clone();
         let tools = Self::ready_tools(&runner, request.launcher)?;
@@ -3713,13 +3814,18 @@ impl RunnerService {
         })
     }
 
-    /// One pass of the kill-switch tick: stops every live session whose laptop
-    /// repository is paused by a team kill switch, and retries stops that could
-    /// not reach their runner. It acts only while the laptop is awake, GitPulse
-    /// is running and the runner is reachable.
+    /// One pass of the background tick: accrues provisioned Cloud VM runtime,
+    /// resets monthly spend on UTC month rollover, enforces `hard_stop` for
+    /// idle provisioned VMs, stops live sessions paused by a kill switch, and
+    /// retries stops that could not reach their runner.
     pub fn tick_once(&self) -> TickReport {
         let mut report = TickReport::default();
-        let file = match self.load() {
+        let now = self.now_ms();
+        let current_ym = provision::utc_period_ym(now);
+        let month_start = provision::month_start_ms(&current_ym);
+
+        let raw_file = match registry::load(self.deps().state_path.as_deref()).map_err(state_error)
+        {
             Ok(file) => file,
             Err(error) => {
                 // A tick that could not read the registry has not looked at any
@@ -3737,8 +3843,94 @@ impl RunnerService {
             }
         };
         self.set_tick_problem(None);
-        let now = self.now_ms();
+
+        let needs_budget_sync = raw_file.provision_budget.as_ref().is_some_and(|b| {
+            b.period_ym.as_deref() != Some(current_ym.as_str())
+                || raw_file
+                    .runners
+                    .iter()
+                    .any(|r| r.origin == Origin::Provisioned)
+        });
+        let file = if needs_budget_sync {
+            match self.update(|file| {
+                if let Some(budget) = file.provision_budget.as_mut() {
+                    provision::normalize_budget_period(budget, &current_ym);
+                    for runner in &mut file.runners {
+                        Self::accrue_runner_runtime(runner, budget, now, month_start, false);
+                    }
+                }
+                Ok(file.clone())
+            }) {
+                Ok(updated) => updated,
+                Err(error) => {
+                    log::warn!(
+                        target: "runner",
+                        "could not persist Cloud VM runtime accrual: {}",
+                        error.message
+                    );
+                    let mut fallback = raw_file;
+                    self.normalize_budget_period(&mut fallback);
+                    fallback
+                }
+            }
+        } else {
+            raw_file
+        };
+
+        // Enforce `hard_stop` when accrued monthly Cloud VM spend reaches or
+        // exceeds the configured cap. Idle VMs are torn down automatically; VMs
+        // with live sessions or unreturned worktrees are never silently destroyed.
+        let hard_stop_tripped = file.provision_budget.as_ref().is_some_and(|b| {
+            b.hard_stop.unwrap_or(false)
+                && b.monthly_cap_cents > 0
+                && b.current_spend_cents >= b.monthly_cap_cents
+        });
+        let mut torn_down_ids = BTreeSet::new();
+        if hard_stop_tripped {
+            for runner in file
+                .runners
+                .iter()
+                .filter(|r| r.origin == Origin::Provisioned)
+            {
+                let activity = Self::activity_of(runner);
+                if activity.live_sessions == 0 && activity.not_brought_back == 0 {
+                    match self.teardown_vm(&runner.id, true) {
+                        Ok(_) => {
+                            report.torn_down += 1;
+                            torn_down_ids.insert(runner.id.clone());
+                            log::warn!(
+                                target: "runner",
+                                "monthly Cloud VM budget cap reached; automatically tore down idle VM '{}'",
+                                plain(&runner.label, 80)
+                            );
+                        }
+                        Err(error) => {
+                            let warning = format!(
+                                "Monthly Cloud VM budget cap reached, but automatic teardown of idle VM '{}' failed: {}",
+                                plain(&runner.label, 80),
+                                error.message()
+                            );
+                            log::warn!(target: "runner", "{warning}");
+                            report.budget_warnings.push(warning);
+                        }
+                    }
+                } else {
+                    let warning = format!(
+                        "Monthly Cloud VM budget cap reached, but VM '{}' was kept because it has {} live session(s) and {} unreturned worktree(s). Bring work back or tear it down manually.",
+                        plain(&runner.label, 80),
+                        activity.live_sessions,
+                        activity.not_brought_back
+                    );
+                    log::warn!(target: "runner", "{warning}");
+                    report.budget_warnings.push(warning);
+                }
+            }
+        }
+
         for runner in &file.runners {
+            if torn_down_ids.contains(&runner.id) {
+                continue;
+            }
             let Some(tools) = &runner.tools else {
                 continue;
             };
@@ -3932,6 +4124,9 @@ impl RunnerService {
         )?;
         let review = local_bundle::import_into_quarantine(&session.repo_path, &bundle)?;
 
+        // Best-effort bounded remote transcript usage sync into the local spend ledger.
+        self.sync_remote_usage(&env, &runner, &session, &repo);
+
         let (runner_id, sid, tree) = (runner.id.clone(), session.id.clone(), tree.clone());
         self.update(|file| {
             if let Some(runner) = file.runners.iter_mut().find(|r| r.id == runner_id) {
@@ -3942,6 +4137,82 @@ impl RunnerService {
             Ok(())
         })?;
         Ok(review)
+    }
+
+    /// Collects bounded per-model token usage metadata from remote Claude or Codex
+    /// session logs and appends incremental `session.usage` events into the local
+    /// repository ledger so `LiveSpendHud` and solo spend breakers reflect remote runs.
+    fn sync_remote_usage(&self, env: &SshEnv, runner: &Runner, session: &Session, repo: &Path) {
+        let output = match self.run_script(
+            env,
+            &runner.alias,
+            "Collecting session usage",
+            COLLECT_USAGE,
+            &[&session.launcher, &session.id],
+            KILL_TIMEOUT,
+        ) {
+            Ok(out) => out,
+            Err(error) => {
+                log::debug!(
+                    target: "runner",
+                    "remote usage collection skipped on {}: {}",
+                    runner.alias,
+                    error.message
+                );
+                return;
+            }
+        };
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let rows = parse_remote_usage_lines(&stdout);
+        if rows.is_empty() {
+            return;
+        }
+        let repo_str = repo.to_string_lossy().into_owned();
+        let ledger_sid = format!("runner:{}", session.id);
+        let already = existing_remote_usage(&repo_str, &ledger_sid);
+        for (model, usage) in rows {
+            let prev = already.get(&model).copied().unwrap_or_default();
+            let delta = crate::insights::spend::TokenUsage {
+                input: usage.input.saturating_sub(prev.input),
+                output: usage.output.saturating_sub(prev.output),
+                cache_read: usage.cache_read.saturating_sub(prev.cache_read),
+                cache_creation: usage.cache_creation.saturating_sub(prev.cache_creation),
+            };
+            if delta.input == 0
+                && delta.output == 0
+                && delta.cache_read == 0
+                && delta.cache_creation == 0
+            {
+                continue;
+            }
+            let detail = serde_json::json!({
+                "model": model,
+                "runner": runner.alias,
+                "usage": {
+                    "input": delta.input,
+                    "output": delta.output,
+                    "cache_read": delta.cache_read,
+                    "cache_creation": delta.cache_creation,
+                }
+            })
+            .to_string();
+            if let Err(err) = crate::ledger::append(crate::ledger::Draft {
+                repo_path: repo_str.clone(),
+                actor_kind: Some(crate::ledger::ActorKind::Agent),
+                actor_id: Some(session.launcher.clone()),
+                session_id: Some(ledger_sid.clone()),
+                action: "session.usage".to_string(),
+                object: Some(format!("runner/{}", runner.alias)),
+                outcome: Some(crate::ledger::Outcome::Ok),
+                detail_json: Some(detail),
+                ..Default::default()
+            }) {
+                log::warn!(
+                    target: "runner",
+                    "could not record remote usage into local ledger: {err}"
+                );
+            }
+        }
     }
 
     /// Removes a session's files from the runner. Refused while it runs; asks
@@ -4033,18 +4304,32 @@ impl RunnerService {
     }
 }
 
-/// Starts the kill-switch tick on a supervised thread: a panicking tick is
+/// Starts the background tick on a supervised thread: a panicking tick is
 /// recorded as a degraded subsystem and the loop carries on. While no session is
-/// tracked it reads one small file and nothing else (not even the service is
-/// built, so no socket directory is made).
+/// tracked, no provisioned Cloud VM exists, and no monthly rollover is pending,
+/// it reads one small file and nothing else (not even the service is built, so
+/// no socket directory is made).
 pub fn start_tick() -> std::io::Result<std::thread::JoinHandle<()>> {
     crate::supervisor::spawn_loop("gitpulse-runner-killswitch", TICK_INTERVAL, || {
         let path = registry::default_path();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(0));
+        let current_ym = provision::utc_period_ym(now_ms);
         let busy = match registry::load(path.as_deref()) {
-            Ok(file) => !file
-                .runners
-                .iter()
-                .all(|r| r.sessions.iter().all(|s| s.state == SessionState::Ended)),
+            Ok(file) => {
+                let has_active_session = !file
+                    .runners
+                    .iter()
+                    .all(|r| r.sessions.iter().all(|s| s.state == SessionState::Ended));
+                let has_provisioned = file.runners.iter().any(|r| r.origin == Origin::Provisioned);
+                let budget_rollover = file.provision_budget.as_ref().is_some_and(|b| {
+                    b.period_ym
+                        .as_deref()
+                        .is_some_and(|ym| ym != current_ym.as_str())
+                });
+                has_active_session || has_provisioned || budget_rollover
+            }
             // An unreadable file is not an idle one: the sessions it holds
             // cannot be named, so they cannot be stopped. The tick runs on the
             // service, which records and logs that.
@@ -4075,7 +4360,113 @@ const ENSURE_MIRROR: &str = include_str!("scripts/ensure_mirror.v1.sh");
 const PREPARE: &str = include_str!("scripts/prepare.v1.sh");
 const FOLDER_IDENTITY: &str = include_str!("scripts/folder_identity.v1.sh");
 const COLLECT: &str = include_str!("scripts/collect.v1.sh");
+const COLLECT_USAGE: &str = include_str!("scripts/collect_usage.v1.sh");
 const CLEANUP: &str = include_str!("scripts/cleanup.v1.sh");
+
+/// Parses sanitized `usage=<model> <input> <output> <cache_read> <cache_creation>`
+/// lines returned by `collect_usage.v1.sh`.
+pub(crate) fn parse_remote_usage_lines(
+    stdout: &str,
+) -> BTreeMap<String, crate::insights::spend::TokenUsage> {
+    let mut out: BTreeMap<String, crate::insights::spend::TokenUsage> = BTreeMap::new();
+    for line in stdout.lines().take(64) {
+        let Some(rest) = line.strip_prefix("usage=") else {
+            continue;
+        };
+        let mut parts = rest.split_whitespace();
+        let (Some(raw_model), Some(inp), Some(out_tok), Some(cr), Some(cc)) = (
+            parts.next(),
+            parts.next().and_then(|s| s.parse::<u64>().ok()),
+            parts.next().and_then(|s| s.parse::<u64>().ok()),
+            parts.next().and_then(|s| s.parse::<u64>().ok()),
+            parts.next().and_then(|s| s.parse::<u64>().ok()),
+        ) else {
+            continue;
+        };
+        if parts.next().is_some() {
+            continue;
+        }
+        let model: String = raw_model
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-'))
+            .take(64)
+            .collect();
+        if model.is_empty() || (inp == 0 && out_tok == 0 && cr == 0 && cc == 0) {
+            continue;
+        }
+        let entry = out.entry(model).or_default();
+        entry.input = entry.input.saturating_add(inp);
+        entry.output = entry.output.saturating_add(out_tok);
+        entry.cache_read = entry.cache_read.saturating_add(cr);
+        entry.cache_creation = entry.cache_creation.saturating_add(cc);
+    }
+    out
+}
+
+fn existing_remote_usage(
+    repo_path: &str,
+    ledger_sid: &str,
+) -> BTreeMap<String, crate::insights::spend::TokenUsage> {
+    let mut totals: BTreeMap<String, crate::insights::spend::TokenUsage> = BTreeMap::new();
+    let mut after_id: i64 = 0;
+    for _ in 0..50 {
+        let query = crate::ledger::EventQuery {
+            after: after_id,
+            limit: 1000,
+            descending: false,
+            action: Some("session.usage".to_string()),
+            ..Default::default()
+        };
+        let Ok(Some(page)) = crate::ledger::query_readonly_page(repo_path, &query, 2 * 1024 * 1024)
+        else {
+            break;
+        };
+        if page.events.is_empty() {
+            break;
+        }
+        let mut last_id = after_id;
+        for ev in &page.events {
+            if ev.id > last_id {
+                last_id = ev.id;
+            }
+            if ev.session_id.as_deref() != Some(ledger_sid) {
+                continue;
+            }
+            let Some(raw) = ev.detail_json.as_deref() else {
+                continue;
+            };
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+                continue;
+            };
+            let Some(model) = val.get("model").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let Some(u) = val.get("usage") else {
+                continue;
+            };
+            let entry = totals.entry(model.to_string()).or_default();
+            entry.input = entry
+                .input
+                .saturating_add(u.get("input").and_then(|v| v.as_u64()).unwrap_or(0));
+            entry.output = entry
+                .output
+                .saturating_add(u.get("output").and_then(|v| v.as_u64()).unwrap_or(0));
+            entry.cache_read = entry
+                .cache_read
+                .saturating_add(u.get("cache_read").and_then(|v| v.as_u64()).unwrap_or(0));
+            entry.cache_creation = entry.cache_creation.saturating_add(
+                u.get("cache_creation")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0),
+            );
+        }
+        if last_id <= after_id || (!page.more && !page.byte_capped) {
+            break;
+        }
+        after_id = last_id;
+    }
+    totals
+}
 
 /// The refusal for a reconnect to a session that is not running any more.
 fn ended_session() -> RunnerError {

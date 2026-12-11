@@ -720,7 +720,11 @@ impl Provisioner for CloudProvisioner {
         // The cap the service checked, passed on so the helper can refuse
         // without it. A missing one is a refusal here, not a zero.
         let file = registry::load(Some(self.state_path.as_path())).map_err(|e| e.0)?;
-        let budget = if let Some(b) = file
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(0));
+        let current_ym = super::provision::utc_period_ym(now_ms);
+        let mut budget = if let Some(b) = file
             .provision_budget
             .as_ref()
             .filter(|b| b.monthly_cap_cents > 0)
@@ -735,12 +739,17 @@ impl Provisioner for CloudProvisioner {
                     .as_ref()
                     .map_or(0, |b| b.current_spend_cents),
                 hard_stop: Some(true),
+                period_ym: file
+                    .provision_budget
+                    .as_ref()
+                    .and_then(|b| b.period_ym.clone()),
             }
         } else {
             return Err(
                 "Set an explicit monthly budget cap before provisioning a Cloud VM.".to_string(),
             );
         };
+        super::provision::normalize_budget_period(&mut budget, &current_ym);
 
         let mut params = json!({
             "alias": req.alias,

@@ -134,6 +134,7 @@ export interface ProvisionBudgetView {
   monthly_cap_cents: number;
   current_spend_cents: number;
   remaining_cents: number;
+  period_ym: string;
   vms: CloudVmView[];
 }
 

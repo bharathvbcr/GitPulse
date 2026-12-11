@@ -87,13 +87,15 @@ pub fn refuse_mode(permission_mode: Option<&str>) -> Result<(), RunnerRefusal> {
 }
 
 /// The agent's flags for a remote session: policy flags first, then the
-/// person's model default, all before the prompt.
+/// person's model default, then any agent-native session spend cap, all before
+/// the prompt.
 pub fn agent_flags(
     launcher: &str,
     permission_mode: Option<&str>,
     acknowledged: bool,
     repo: &Path,
     model: Option<&ModelChoice>,
+    session_cap_usd: Option<f64>,
 ) -> Result<Vec<String>, RunnerRefusal> {
     validate_launcher(launcher)?;
     refuse_mode(permission_mode)?;
@@ -103,7 +105,7 @@ pub fn agent_flags(
         model,
         hook: None,
     };
-    let flags = interactive_args(
+    let mut flags = interactive_args(
         Some(launcher),
         permission_mode,
         acknowledged,
@@ -114,8 +116,17 @@ pub fn agent_flags(
         false,
         None,
     )
-    .map_err(|message| refusal(Code::InvalidConfig, message))?;
-    Ok(flags.unwrap_or_default())
+    .map_err(|message| refusal(Code::InvalidConfig, message))?
+    .unwrap_or_default();
+    if let Some(cap) = session_cap_usd.filter(|v| v.is_finite() && *v > 0.0) {
+        // Claude Code advertises `--max-budget-usd` natively. Codex CLI has no
+        // equivalent USD cap flag, so we never pass an invented option to it.
+        if launcher == "claude" {
+            flags.push("--max-budget-usd".to_string());
+            flags.push(format!("{cap:.2}"));
+        }
+    }
+    Ok(flags)
 }
 
 /// How long `start.sh` waits for the Mac's sign-in before it gives up. Longer
@@ -353,13 +364,31 @@ mod tests {
     #[test]
     fn remote_flags_are_policy_flags_before_the_separator() {
         let repo = Path::new("/Users/a/repo");
-        let flags = agent_flags("claude", Some("edit"), false, repo, None).unwrap();
+        let flags = agent_flags("claude", Some("edit"), false, repo, None, None).unwrap();
         assert_eq!(flags, ["--permission-mode", "acceptEdits"]);
+        let capped = agent_flags("claude", Some("edit"), false, repo, None, Some(5.0)).unwrap();
+        assert_eq!(
+            capped,
+            [
+                "--permission-mode",
+                "acceptEdits",
+                "--max-budget-usd",
+                "5.00"
+            ]
+        );
         let model = ModelChoice {
             model: Some("opus".into()),
             ..ModelChoice::default()
         };
-        let flags = agent_flags("claude", Some("inspect"), false, repo, Some(&model)).unwrap();
+        let flags = agent_flags(
+            "claude",
+            Some("inspect"),
+            false,
+            repo,
+            Some(&model),
+            Some(2.5),
+        )
+        .unwrap();
         assert_eq!(
             &flags[..2],
             ["--permission-mode", "plan"],
@@ -367,6 +396,10 @@ mod tests {
         );
         assert!(
             flags.windows(2).any(|w| w == ["--model", "opus"]),
+            "{flags:?}"
+        );
+        assert!(
+            flags.windows(2).any(|w| w == ["--max-budget-usd", "2.50"]),
             "{flags:?}"
         );
         let script = start_script(&tools(), SID, "claude", &flags, true, SignIn::Host).unwrap();
@@ -390,8 +423,8 @@ mod tests {
         // No prompt, no separator.
         let bare = start_script(&tools(), SID, "claude", &flags, false, SignIn::Host).unwrap();
         assert!(!bare.contains(" -- "), "{bare}");
-        // codex goes through the same table.
-        let codex = agent_flags("codex", Some("ask"), false, repo, None).unwrap();
+        // codex goes through the same table without invented budget flags.
+        let codex = agent_flags("codex", Some("ask"), false, repo, None, Some(5.0)).unwrap();
         assert_eq!(
             codex,
             ["--sandbox", "read-only", "--ask-for-approval", "on-request"]
@@ -406,7 +439,8 @@ mod tests {
                 // However the acknowledgement is spelled: refusing is not a
                 // matter of whether the person agreed.
                 for ack in [false, true] {
-                    let error = agent_flags(launcher, Some(mode), ack, repo, None).unwrap_err();
+                    let error =
+                        agent_flags(launcher, Some(mode), ack, repo, None, None).unwrap_err();
                     assert_eq!(
                         error.code,
                         Code::ModeNotAllowedRemotely,
@@ -416,7 +450,7 @@ mod tests {
             }
             for mode in ["inspect", "ask", "edit"] {
                 assert!(
-                    agent_flags(launcher, Some(mode), false, repo, None).is_ok(),
+                    agent_flags(launcher, Some(mode), false, repo, None, None).is_ok(),
                     "{launcher} {mode}"
                 );
             }
@@ -426,8 +460,8 @@ mod tests {
     #[test]
     fn no_laptop_hook_path_reaches_the_runner() {
         let repo = Path::new("/Users/a/repo");
-        let mut flags = agent_flags("claude", Some("edit"), false, repo, None).unwrap();
-        flags.extend(agent_flags("codex", Some("edit"), false, repo, None).unwrap());
+        let mut flags = agent_flags("claude", Some("edit"), false, repo, None, None).unwrap();
+        flags.extend(agent_flags("codex", Some("edit"), false, repo, None, None).unwrap());
         let script = start_script(&tools(), SID, "claude", &flags, true, SignIn::Host).unwrap();
         for forbidden in [
             "gitpulse-hook",
@@ -654,7 +688,7 @@ mod tests {
         for launcher in LAUNCHERS {
             for mode in ["bypass", "preapproved", "auto_review"] {
                 for acknowledged in [false, true] {
-                    let error = agent_flags(launcher, Some(mode), acknowledged, repo, None)
+                    let error = agent_flags(launcher, Some(mode), acknowledged, repo, None, None)
                         .expect_err("a mode that approves without asking must be refused");
                     assert_eq!(
                         error.code,
@@ -665,7 +699,7 @@ mod tests {
             }
             for mode in ["inspect", "ask", "edit"] {
                 assert!(
-                    agent_flags(launcher, Some(mode), false, repo, None).is_ok(),
+                    agent_flags(launcher, Some(mode), false, repo, None, None).is_ok(),
                     "{launcher} {mode}"
                 );
             }

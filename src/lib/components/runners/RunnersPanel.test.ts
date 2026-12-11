@@ -46,4 +46,13 @@ describe("RunnersPanel", () => {
     expect(source).toContain("parseHourlyEstimateCents(vmHourlyCents)");
     expect(source).not.toContain("vmHourlyCents.trim()");
   });
+
+  it("renders a single /hr suffix, shows accrued monthly spend and period_ym, and notifies LiveSpendHud after bring_back", () => {
+    expect(source).toContain("{vm.hourly_cost_usd}");
+    expect(source).not.toContain("{vm.hourly_cost_usd}/hr");
+    expect(source).toContain("Accrued monthly spend");
+    expect(source).toContain("budget.period_ym");
+    expect(source).toContain('data-testid="cloud-budget-period"');
+    expect(source).toContain("waylode:spend-updated");
+  });
 });

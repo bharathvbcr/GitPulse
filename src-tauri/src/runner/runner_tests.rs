@@ -625,7 +625,14 @@ fn move_work_start_bring_back_lands_in_quarantine() {
     let words: Vec<&str> = argv.lines().collect();
     assert_eq!(
         words,
-        ["--permission-mode", "acceptEdits", "--", "Please add tests"]
+        [
+            "--permission-mode",
+            "acceptEdits",
+            "--max-budget-usd",
+            "5.00",
+            "--",
+            "Please add tests"
+        ]
     );
     let cwd = std::fs::read_to_string(w.home("mini").join("claude.cwd")).unwrap();
     assert!(cwd.trim().ends_with(&format!("worktrees/{sid}")), "{cwd}");
@@ -3479,6 +3486,7 @@ fn remove_refuses_provisioned_cloud_vm_without_teardown() {
                 hourly_cost_cents: Some(12),
                 region: Some("us-east".into()),
                 size: Some("small".into()),
+                last_accrued_at: Some(NOW_MS),
             }),
             last_probe: None,
             tools: None,
@@ -5194,4 +5202,191 @@ fn turning_the_switch_off_forgets_the_account() {
     w.start(repo.path(), &runner, &tabs).unwrap();
     assert!(tabs.finish());
     assert_eq!(token_check(&w), token_proof(FAKE_TOKEN));
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_start_refuses_when_daily_spend_breaker_is_tripped() {
+    let w = World::new();
+    let runner = w.service.add("mini", Some("Mac mini"), None).unwrap();
+    let repo = laptop();
+    crate::test_support::trust_repo(repo.path());
+    let repo_str = repo
+        .path()
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    // Configure a tight $0.50 daily cap in the runner's config directory.
+    crate::insights::spend::save_breaker_config_in_dir(
+        &w.root(),
+        &crate::insights::spend::SpendBreakerConfig {
+            enabled: true,
+            daily_cap_usd: Some(0.50),
+            session_cap_usd: Some(2.0),
+        },
+    )
+    .unwrap();
+
+    // Record $1.35 of local spend today -> daily breaker trips.
+    crate::ledger::append(crate::ledger::Draft {
+        repo_path: repo_str.clone(),
+        action: "session.usage".into(),
+        actor_kind: Some(crate::ledger::ActorKind::Agent),
+        actor_id: Some("claude".into()),
+        session_id: Some("prior-sess".into()),
+        outcome: Some(crate::ledger::Outcome::Ok),
+        detail_json: Some(
+            serde_json::json!({
+                "model": "claude-sonnet-4-6",
+                "usage": {
+                    "input": 200_000,
+                    "output": 50_000,
+                    "cache_read": 0,
+                    "cache_creation": 0
+                }
+            })
+            .to_string(),
+        ),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let log_before = w.log().len();
+    let tabs = RunningTabs::new();
+    let err = w
+        .service
+        .start(
+            StartRequest {
+                runner_id: &runner.id,
+                repo_path: &repo_str,
+                launcher: "claude",
+                permission_mode: Some("edit"),
+                acknowledged: false,
+                prompt: Some("Should not start"),
+                attempt: None,
+                signin_account: None,
+            },
+            &tabs,
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), Some(Code::BudgetExceeded));
+    assert_eq!(
+        w.log().len(),
+        log_before,
+        "daily breaker refusal must happen before any ssh call"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn bring_back_syncs_remote_claude_usage_into_local_ledger_idempotently() {
+    let w = World::new();
+    let runner = w.service.add("mini", Some("Mac mini"), None).unwrap();
+    let repo = laptop();
+    crate::test_support::trust_repo(repo.path());
+    let repo_str = repo
+        .path()
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    let tabs = RunningTabs::new();
+    let started = w
+        .service
+        .start(
+            StartRequest {
+                runner_id: &runner.id,
+                repo_path: &repo_str,
+                launcher: "claude",
+                permission_mode: Some("edit"),
+                acknowledged: false,
+                prompt: Some("Write feature"),
+                attempt: None,
+                signin_account: None,
+            },
+            &tabs,
+        )
+        .unwrap();
+    let sid = started.session.id.clone();
+    let wt = w
+        .home("mini")
+        .join(format!(".waylode-runner/worktrees/{sid}"));
+    std::fs::write(wt.join("remote-work.txt"), "hello from remote\n").unwrap();
+
+    // Plant a remote Claude JSONL transcript with duplicate streaming message id
+    // and raw prompt content that must never be leaked into the local ledger.
+    let proj_dir = w
+        .home("mini")
+        .join(format!(".claude/projects/worktrees-{sid}"));
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let line1 = serde_json::json!({
+        "cwd": wt.to_string_lossy(),
+        "prompt": "TOP_SECRET_PROMPT_NEVER_LEAK",
+        "message": {
+            "id": "msg_01",
+            "model": "claude-sonnet-4-6",
+            "usage": {
+                "input_tokens": 1000,
+                "output_tokens": 200,
+                "cache_read_input_tokens": 500,
+                "cache_creation_input_tokens": 100
+            }
+        }
+    });
+    let line2_final = serde_json::json!({
+        "cwd": wt.to_string_lossy(),
+        "message": {
+            "id": "msg_01",
+            "model": "claude-sonnet-4-6",
+            "usage": {
+                "input_tokens": 1000,
+                "output_tokens": 450,
+                "cache_read_input_tokens": 500,
+                "cache_creation_input_tokens": 100
+            }
+        }
+    });
+    std::fs::write(
+        proj_dir.join("transcript.jsonl"),
+        format!("{line1}\n{line2_final}\n"),
+    )
+    .unwrap();
+
+    w.service.bring_back(&sid).expect("first bring_back");
+    let summary1 =
+        crate::insights::spend::spend_summary_in_dir(&repo_str, Some(&w.root()), None, None)
+            .unwrap();
+    assert_eq!(summary1.total_input_tokens, 1000);
+    assert_eq!(summary1.total_output_tokens, 450);
+    assert_eq!(summary1.total_cache_read_tokens, 500);
+    assert_eq!(summary1.total_cache_creation_tokens, 100);
+    assert!(summary1.today_cost_nano_usd > 0);
+
+    // Verify no raw prompt leaked into any ledger event.
+    let page = crate::ledger::query_readonly_page(
+        &repo_str,
+        &crate::ledger::EventQuery {
+            limit: 100,
+            action: Some("session.usage".into()),
+            ..Default::default()
+        },
+        1024 * 1024,
+    )
+    .unwrap()
+    .unwrap();
+    for ev in &page.events {
+        let detail = ev.detail_json.as_deref().unwrap_or("");
+        assert!(!detail.contains("TOP_SECRET_PROMPT_NEVER_LEAK"), "{detail}");
+    }
+
+    // Second bring_back must not double-count already-synced usage.
+    w.service.bring_back(&sid).expect("second bring_back");
+    let summary2 =
+        crate::insights::spend::spend_summary_in_dir(&repo_str, Some(&w.root()), None, None)
+            .unwrap();
+    assert_eq!(summary2.total_input_tokens, 1000);
+    assert_eq!(summary2.total_output_tokens, 450);
 }

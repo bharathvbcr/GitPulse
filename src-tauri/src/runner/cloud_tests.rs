@@ -92,6 +92,7 @@ impl Fx {
                     monthly_cap_cents,
                     current_spend_cents: spent,
                     hard_stop: Some(true),
+                    period_ym: None,
                 }),
             },
         )
@@ -626,7 +627,8 @@ fn provision_and_teardown_through_the_service() {
     let record = file.runners[0].provisioner.clone().unwrap();
     assert_eq!(record.kind, KIND);
     assert_eq!(record.resource_id, format!("us-east-1/{INSTANCE}"));
-    assert_eq!(file.provision_budget.unwrap().current_spend_cents, 12);
+    assert_eq!(record.last_accrued_at, Some(1_700_000_000_000));
+    assert_eq!(file.provision_budget.unwrap().current_spend_cents, 10);
     assert_eq!(svc.teardown_vm(&vm.id, true).unwrap().result, "destroyed");
     let sent = fx.requests();
     assert_eq!(sent.last().unwrap()["op"], "teardown");
