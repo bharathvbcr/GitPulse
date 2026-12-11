@@ -100,6 +100,29 @@ pub(crate) fn fallback_note() -> String {
 /// commit, and may reject it before the target ref moves.
 pub(crate) type CandidateVerifier<'a> = dyn FnMut(&Path, &str) -> Result<(), String> + 'a;
 
+/// Build a [`CandidateVerifier`] that evaluates breaking changes for
+/// `base_sha..candidate` in-process using the shared `dc-breaking-check` crate.
+///
+/// Blocking breaks reject the candidate before `refs/heads/<target>` moves
+/// unless `human_override_approved` is explicitly `true`. Schema drift always
+/// fails closed.
+pub(crate) fn breaking_change_verifier(
+    repo: PathBuf,
+    base_sha: String,
+    human_override_approved: bool,
+) -> Box<CandidateVerifier<'static>> {
+    Box::new(move |_scratch: &Path, candidate: &str| {
+        let repo_str = repo.to_string_lossy();
+        crate::codeintel::breaking::enforce_breaking_gate(
+            &repo_str,
+            &base_sha,
+            candidate,
+            human_override_approved,
+        )
+        .map(|_| ())
+    })
+}
+
 /// Why a checkout that has the target branch checked out cannot be moved with
 /// it. Typed, so the wave can hold the task instead of halting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

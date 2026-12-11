@@ -90,6 +90,38 @@ pub struct PrWorktreeOpened {
     pub update_error: Option<String>,
 }
 
+/// Evaluate breaking changes for a pull request worktree (`base_ref..head_oid`)
+/// in-process using the shared `dc-breaking-check` crate without spawning
+/// `devmap` subprocesses.
+pub fn check_pr_worktree_breaking(
+    repo: &Path,
+    base_ref: &str,
+    head_oid: &str,
+) -> crate::codeintel::BreakingCheckSummary {
+    let repo_str = repo.to_string_lossy();
+    let report =
+        crate::codeintel::breaking::check_breaking_range(&repo_str, base_ref, head_oid, None);
+    crate::codeintel::BreakingCheckSummary::from(&report)
+}
+
+/// Enforce the breaking-change gate for a pull request worktree action (such as
+/// landing or remote PR updates). Blocking breaks require explicit
+/// `human_override_approved = true`; schema drift always fails closed.
+pub fn verify_pr_worktree_breaking(
+    repo: &Path,
+    base_ref: &str,
+    head_oid: &str,
+    human_override_approved: bool,
+) -> Result<crate::codeintel::BreakingCheckSummary, String> {
+    let repo_str = repo.to_string_lossy();
+    crate::codeintel::breaking::enforce_breaking_gate(
+        &repo_str,
+        base_ref,
+        head_oid,
+        human_override_approved,
+    )
+}
+
 /// `gh pr view` fields this opener reads. The list is the wire contract.
 #[derive(Debug, Deserialize)]
 struct GhPrWorktreeView {

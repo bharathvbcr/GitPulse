@@ -1787,6 +1787,51 @@
     ],
     "type": "object"
   },
+  "waylode_codeintel_breaking_check": {
+    "additionalProperties": false,
+    "properties": {
+      "base": {
+        "description": "Base git revision or commit SHA for breaking-change diff (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "head": {
+        "description": "Head git revision or commit SHA for breaking-change diff (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "max_depth": {
+        "description": "Maximum transitive caller depth (default 3, max 8)",
+        "maximum": 8,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "min_confidence": {
+        "description": "Minimum edge confidence in [0,1] (default 0.7)",
+        "maximum": 1.0,
+        "minimum": 0.0,
+        "type": "number"
+      },
+      "no_cache": {
+        "description": "Bypass generation-keyed SQLite breaking-change caches when true",
+        "type": "boolean"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "base",
+      "head"
+    ],
+    "type": "object"
+  },
   "waylode_codeintel_dead_symbols": {
     "additionalProperties": false,
     "properties": {

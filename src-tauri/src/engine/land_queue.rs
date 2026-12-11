@@ -115,6 +115,14 @@ pub struct LandRequest {
     /// `refs/gitpulse/green/<target_branch>`; the result's `green_ref_note`
     /// names any cold-scratch fallback.
     pub verify_in_scratch: bool,
+    /// When `true`, run the in-process `dc-breaking-check` engine against
+    /// `target_tip..candidate_tip` before CAS, blocking merges with breaking
+    /// changes unless [`Self::breaking_override_approved`] is explicitly set.
+    pub check_breaking_changes: bool,
+    /// Explicit human approval acknowledging blocking breaking changes for this
+    /// landing request. Ignored on schema-drifted stores (which always fail
+    /// closed).
+    pub breaking_override_approved: bool,
     /// Optional cooperative cancellation token checked while queued/waiting.
     pub cancel: Option<Arc<AtomicBool>>,
 }
@@ -137,6 +145,8 @@ impl LandRequest {
             hot_files: Vec::new(),
             branch_wide_ticket: false,
             verify_in_scratch: false,
+            check_breaking_changes: false,
+            breaking_override_approved: false,
             cancel: None,
         }
     }
@@ -768,6 +778,49 @@ impl LandQueueRegistry {
             }
             drop(attempt.quarantine);
 
+            // In-process breaking-change gate before scratch verification & CAS:
+            // runs `dc-breaking-check` with generation-keyed caching and
+            // enforces explicit human override on blocking breaks.
+            let any_breaking = attempt
+                .members
+                .iter()
+                .any(|&idx| batch[idx].req.check_breaking_changes);
+            if any_breaking {
+                let all_override_approved = attempt
+                    .members
+                    .iter()
+                    .filter(|&&idx| batch[idx].req.check_breaking_changes)
+                    .all(|&idx| batch[idx].req.breaking_override_approved);
+                let repo_str = repo.to_string_lossy();
+                if let Err(message) = crate::codeintel::breaking::enforce_breaking_gate(
+                    &repo_str,
+                    &tip,
+                    &attempt.cur_tip,
+                    all_override_approved,
+                ) {
+                    drop(ticket_guard);
+                    let err = map_integrate_failure(IntegrateFailure::CandidateFailed {
+                        message,
+                        candidate: attempt.cur_tip.clone(),
+                    });
+                    let next = split_dependents_on_failure(
+                        &remaining,
+                        &attempt.members,
+                        &attempt.steps,
+                        &finalized_set,
+                        &batch,
+                        &tip,
+                        err,
+                        quarantine_runs,
+                        cas_attempts,
+                        batch_size,
+                        &mut final_outcomes,
+                    );
+                    remaining = next;
+                    continue;
+                }
+            }
+
             // verify_in_scratch runs the scratch verifier (CI:local by default)
             // against the candidate and fails closed; only a candidate the
             // verifier passed is a verified tip. Any cold fallback is reported.
@@ -1035,6 +1088,21 @@ impl LandQueueRegistry {
 
             attempt.quarantine.pack_and_migrate()?;
             drop(attempt.quarantine);
+
+            if req.check_breaking_changes {
+                let repo_str = req.repo.to_string_lossy();
+                if let Err(message) = crate::codeintel::breaking::enforce_breaking_gate(
+                    &repo_str,
+                    &tip,
+                    &attempt.cur_tip,
+                    req.breaking_override_approved,
+                ) {
+                    return Err(map_integrate_failure(IntegrateFailure::CandidateFailed {
+                        message,
+                        candidate: attempt.cur_tip.clone(),
+                    }));
+                }
+            }
 
             let mut verified_tip = None;
             let mut scratch_note = None;

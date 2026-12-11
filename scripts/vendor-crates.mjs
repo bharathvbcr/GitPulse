@@ -260,6 +260,9 @@ export function sources(env = process.env, from = REPO) {
         // and how a symptom name resolves.
         "dc-regress",
         "dc-regress-store",
+        // Shared generation-cached breaking-change engine unifying preview,
+        // transitive caller impact, and API route contract checks.
+        "dc-breaking-check",
         "dc-store",
         "devmap-analyze",
         "devmap-extract",
