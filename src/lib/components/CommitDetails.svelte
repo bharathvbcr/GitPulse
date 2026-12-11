@@ -50,6 +50,11 @@
   import type { SelectedCommitDetails as CommitDetailsPayload } from "../stores/graphStore";
   import FreshnessBadge from "./FreshnessBadge.svelte";
   import type { ProvenanceFreshness } from "../provenance/types";
+  import {
+    formatGreenWatermark,
+    greenRefsStore,
+    greenWatermarkDetail,
+  } from "../provenance/greenRefs";
   import { interfaceStore } from "../stores/interfaceStore";
   import { observeResize } from "../dom/observeResize";
   import {
@@ -387,6 +392,26 @@
       });
   });
 
+  $effect(() => {
+    const repo = $currentRepoPath;
+    greenRefsStore.forRepo(repo);
+    if (repo) void greenRefsStore.load(repo);
+  });
+
+  let commitGreenRefs = $derived.by(() => {
+    const id = currentCommitId;
+    if (!id) return [];
+    const seen = new Set<string>();
+    const matches = [];
+    for (const ref of Object.values($greenRefsStore.byBranch)) {
+      if ((ref.verified_oid === id || ref.branch_tip_oid === id) && !seen.has(ref.full_ref)) {
+        seen.add(ref.full_ref);
+        matches.push(ref);
+      }
+    }
+    return matches;
+  });
+
   // The label comes from the separate one-commit verification the store runs
   // after the details land: the details themselves carry no verdict, so
   // `signature_check` is `undefined` while that runs and `null` if it failed.
@@ -485,6 +510,16 @@
           {sig.text}
         </span>
         <FreshnessBadge freshness={provenance} />
+        {#each commitGreenRefs as greenRef (greenRef.full_ref)}
+          <span
+            class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-ok/10 border border-ok/35 text-ok font-mono text-micro shrink-0 whitespace-nowrap"
+            title={greenWatermarkDetail(greenRef)}
+            data-testid="commit-green-watermark"
+          >
+            <span class="w-1.5 h-1.5 rounded-full bg-ok shrink-0" aria-hidden="true"></span>
+            {greenRef.branch}: {formatGreenWatermark(greenRef)}
+          </span>
+        {/each}
         <!-- What can be done to this commit, whichever list selected it. HEAD
              moves used to carry these on every row; they are the same two
              actions as the graph's row menu, from one owner. -->

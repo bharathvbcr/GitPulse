@@ -39,6 +39,7 @@
     GitFork,
     Globe,
     RefreshCw,
+    ChevronDown,
     ChevronLeft,
     ChevronRight,
     Layers,
@@ -54,6 +55,8 @@
   import { isSurfaceShortcutEligible } from "../ui/shortcutGuards";
   import { KEYMAP_ACTION_EVENT, keymapStore } from "../stores/keymapStore";
   import LazyView from "./LazyView.svelte";
+  import LazyMount from "./LazyMount.svelte";
+  import { loadLandedCommitsSection } from "./lazyLoaders";
   import { agentKind, agentKindLabel, agentSessionSlug, isAgentWorktree, isGitPulseLane } from "../work/agentWorktree";
   import { isCaseInsensitiveFs, sameRepo } from "../repos/paths";
   import { trustExtended } from "../repos/trustExtension";
@@ -174,6 +177,8 @@
   let batchBusy = $state(false);
   let batchConfirm = $state(false);
   let batchResult = $state<WorktreeMergeBatchResult | null>(null);
+  let showLandedCommits = $state(false);
+  let landedRefreshToken = $state(0);
   let inflight: AsyncGuard | null = null;
 
   const dirtyQueue = $derived(dirtyReviewQueue(worktrees));
@@ -899,7 +904,10 @@
         lanes,
         removeWorktrees: batchRemoveWorktrees,
       });
-      if (tabScope.isCurrent(epoch)) batchResult = res;
+      if (tabScope.isCurrent(epoch)) {
+        batchResult = res;
+        landedRefreshToken += 1;
+      }
       const landedCount = res.outcomes.filter((o) => o.ok).length;
       const failedCount = res.outcomes.length - landedCount;
       for (const outcome of res.outcomes) {
@@ -1193,11 +1201,22 @@
       {#if batchResult}
         <div class="space-y-0.5 mt-1 pt-1" data-testid="worktrees-land-queue-result">
           {#each batchResult.outcomes as out (out.branch)}
-            <div class="flex items-center justify-between gap-1 font-mono">
-              <span class="truncate">{out.branch}</span>
-              <span class={out.ok ? "text-ok" : "text-danger"}>
-                {out.ok ? (out.already_landed ? "already landed" : "landed") : out.error_code ?? "held"}
-              </span>
+            <div class="flex flex-col gap-0.5">
+              <div class="flex items-center justify-between gap-1 font-mono">
+                <span class="truncate">{out.branch}</span>
+                <span class={out.ok ? "text-ok" : "text-danger"}>
+                  {out.ok ? (out.already_landed ? "already landed" : "landed") : out.error_code ?? "held"}
+                </span>
+              </div>
+              {#if out.green_ref_note}
+                <p
+                  class="text-micro text-warn pl-1 leading-snug"
+                  role="status"
+                  data-testid="worktrees-green-ref-note"
+                >
+                  {out.green_ref_note}
+                </p>
+              {/if}
             </div>
           {/each}
         </div>
@@ -1572,6 +1591,37 @@
           {/if}
         </div>
       {/each}
+    </div>
+  {/if}
+
+  {#if $currentRepoPath}
+    <div class="mt-2 pt-2 px-1" data-testid="worktrees-landed-commits-section">
+      <button
+        type="button"
+        class="w-full flex items-center justify-between gap-1.5 py-1 text-left text-micro font-medium text-textMuted hover:text-textPrimary transition-colors"
+        aria-expanded={showLandedCommits}
+        data-testid="worktrees-landed-commits-toggle"
+        onclick={() => { showLandedCommits = !showLandedCommits; }}
+      >
+        <span class="inline-flex items-center gap-1">
+          {#if showLandedCommits}
+            <ChevronDown size={12} />
+          {:else}
+            <ChevronRight size={12} />
+          {/if}
+          <span>Landed commits</span>
+        </span>
+      </button>
+      {#if showLandedCommits}
+        <LazyMount
+          name="landed commits"
+          load={loadLandedCommitsSection}
+          props={{
+            repoPath: $currentRepoPath,
+            refreshToken: landedRefreshToken,
+          }}
+        />
+      {/if}
     </div>
   {/if}
 </div>

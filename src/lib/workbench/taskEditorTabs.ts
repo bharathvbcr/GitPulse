@@ -25,7 +25,7 @@
  * renders with no tab strip at all.
  */
 
-export type TaskEditorTab = "task" | "agent";
+export type TaskEditorTab = "task" | "agent" | "history";
 
 export interface TaskEditorTabDescriptor {
   id: TaskEditorTab;
@@ -37,10 +37,12 @@ export interface TaskEditorTabDescriptor {
 export const TASK_TAB_HINT_DRAFT = "What the work is, how it is scheduled, and the model's help with it.";
 export const TASK_TAB_HINT_SAVED = "What the work is and how it is scheduled.";
 export const AGENT_TAB_HINT = "Start coding agents on this saved revision, and follow the ones working on it.";
+export const HISTORY_TAB_HINT = "Compare saved revisions of this task and restore an older one into the draft.";
 
 const ALL_SAVED: readonly TaskEditorTabDescriptor[] = Object.freeze([
   { id: "task", label: "Task", hint: TASK_TAB_HINT_SAVED },
   { id: "agent", label: "Agents", hint: AGENT_TAB_HINT },
+  { id: "history", label: "History", hint: HISTORY_TAB_HINT },
 ]);
 
 const DRAFT_TAB: readonly TaskEditorTabDescriptor[] = Object.freeze([
@@ -102,6 +104,7 @@ export function resolveEditorTab(current: unknown, saved: boolean): TaskEditorTa
 export function editorTabHint(tab: TaskEditorTab, saved: boolean = true): string {
   if (tab === "task") return saved ? TASK_TAB_HINT_SAVED : TASK_TAB_HINT_DRAFT;
   if (tab === "agent") return AGENT_TAB_HINT;
+  if (tab === "history") return HISTORY_TAB_HINT;
   return "";
 }
 

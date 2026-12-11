@@ -13,8 +13,8 @@
  *   (c) a shared field whose normalized wire type or backend-required
  *       presence no longer agrees.
  *
- * SCOPE: see CONTRACTS below for exactly what is checked — 178 contracts over
- * 460 structs, spanning both wire surfaces: command returns and event payloads.
+ * SCOPE: see CONTRACTS below for exactly what is checked — 179 contracts over
+ * 462 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -361,7 +361,8 @@ export const CONTRACTS = Object.freeze([
   // and is serialized as-is. Listing it here is what stops a field rename
   // from looking like a verified bool on the TypeScript side.
   { label: "codeintel-freshness", rustPath: path.join(REPO_ROOT, "src-tauri", "vendored", "devmap-query", "src", "model.rs"), tsPath: ts("codeintel", "types.ts"), structs: ["SourceFreshness"] },
-  { label: "provenance", rustPath: rust("engine", "provenance.rs"), tsPath: ts("provenance", "types.ts"), structs: ["VerificationNote", "SessionEpisodeNote", "ProvenanceFreshness"] },
+  { label: "provenance", rustPath: rust("engine", "provenance.rs"), tsPath: ts("provenance", "types.ts"), structs: ["VerificationNote", "SessionEpisodeNote", "ProvenanceFreshness", "GreenRefStatus"] },
+  { label: "land-identities", rustPath: rust("ledger", "land_identity.rs"), tsPath: ts("provenance", "types.ts"), structs: ["LandIdentityRecord"] },
   // The durable log's self-report. `degraded` is the field that must not
   // drift: drop it and an incomplete log renders as a complete one.
   { label: "diagnostics", rustPath: rust("logging.rs"), tsPath: ts("diagnostics", "types.ts"), structs: ["PersistedLog"] },
