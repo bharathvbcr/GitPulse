@@ -47,7 +47,7 @@
     buildDevcouncilInstallCommand,
     buildManviInstallCommand,
   } from "../../tools/devcouncilInstall";
-  import AgentConnectPanel from "../AgentConnectPanel.svelte";
+  import AgentReadinessPanel from "../AgentReadinessPanel.svelte";
   import { enqueueConsoleLaunch } from "../../terminal/consoleLaunches";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { copyText } from "../../desktop/clipboard";
@@ -827,7 +827,11 @@
           </div>
 
         {:else if $wizard.step === "connect"}
-          <AgentConnectPanel />
+          <AgentReadinessPanel
+            active={$wizard.open && $wizard.step === "connect"}
+            repoPath={$repoStore.currentPath}
+            stage2InitiallyExpanded={false}
+          />
 
         {:else}
           {#if outcome === "passed"}

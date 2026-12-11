@@ -16,6 +16,7 @@ mod adv_w4b_tests;
 mod agent_connect;
 pub mod agent_env;
 mod agent_mailbox;
+pub mod agent_readiness;
 pub mod ai;
 pub mod alerts;
 pub mod analyzer;
@@ -347,6 +348,7 @@ pub fn run() {
         .manage(workbench::WorkbenchState::default())
         .manage(mavi::MaviState::default())
         .manage(mods::ModsState::load_default())
+        .manage(crate::agent_readiness::AgentReadinessState::default())
         .setup(|app| {
             use tauri::Manager as _;
             // On Windows/Linux, `tauri_plugin_single_instance` establishes
@@ -1032,6 +1034,8 @@ pub fn run() {
             cmd_mcp_info,
             cmd_agent_connect_plan,
             cmd_agent_connect_apply,
+            cmd_agent_readiness_status,
+            cmd_agent_readiness_apply_stage1,
             cmd_external_tools_status,
             cmd_external_tool_install,
             cmd_external_tool_install_cancel,

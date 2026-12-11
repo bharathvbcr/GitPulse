@@ -290,6 +290,51 @@
               plan: connectPlan("done"),
             };
           }
+          if (cmd === "cmd_agent_readiness_status") {
+            window.__gpConnect.plans++;
+            const planState = connectPlan(window.__gpConnect.linked ? "done" : "todo");
+            return {
+              checked_at_ms: Date.now(),
+              overall: window.__gpConnect.linked ? "warning" : "not_configured",
+              machine_ready: false,
+              hosts: [
+                { key: "claude", label: "Claude Code", program: "claude", installed: true, resolved_path: "/usr/local/bin/claude", mcp_supported: true, mcp_registered: true, launcher_kind: "claude", install_hint: "npm install -g @anthropic-ai/claude-code" },
+                { key: "codex", label: "Codex", program: "codex", installed: true, resolved_path: "/usr/local/bin/codex", mcp_supported: true, mcp_registered: false, launcher_kind: "codex", install_hint: "npm install -g @openai/codex" },
+              ],
+              connect_plan: planState,
+              probes: {
+                path_probe: { status: "pass", summary: "~/.local/bin is on your login-shell PATH", detail: "Verified ~/.local/bin is reachable.", remediation_commands: [], local_bin_on_path: true, shadowing_binaries: [], shell_name: "zsh" },
+                mcp_probe: { status: "pass", summary: "waylode-mcp stdio handshake passed", detail: "waylode-mcp 0.2.0 (protocol 2025-03-26)", remediation_commands: [] },
+              },
+              repo_integration: null,
+            };
+          }
+          if (cmd === "cmd_agent_readiness_apply_stage1") {
+            window.__gpConnect.applies++;
+            window.__gpConnect.linked = true;
+            const planState = connectPlan("done");
+            return {
+              results: [
+                { id: "link:gitpulse-mcp", ok: true, message: "Linked gitpulse-mcp." },
+                { id: "link:gitpulse-hook", ok: true, message: "Linked gitpulse-hook." },
+              ],
+              snapshot: {
+                checked_at_ms: Date.now(),
+                overall: "warning",
+                machine_ready: false,
+                hosts: [
+                  { key: "claude", label: "Claude Code", program: "claude", installed: true, resolved_path: "/usr/local/bin/claude", mcp_supported: true, mcp_registered: true, launcher_kind: "claude", install_hint: "npm install -g @anthropic-ai/claude-code" },
+                  { key: "codex", label: "Codex", program: "codex", installed: true, resolved_path: "/usr/local/bin/codex", mcp_supported: true, mcp_registered: false, launcher_kind: "codex", install_hint: "npm install -g @openai/codex" },
+                ],
+                connect_plan: planState,
+                probes: {
+                  path_probe: { status: "pass", summary: "~/.local/bin is on your login-shell PATH", detail: "Verified ~/.local/bin is reachable.", remediation_commands: [], local_bin_on_path: true, shadowing_binaries: [], shell_name: "zsh" },
+                  mcp_probe: { status: "pass", summary: "waylode-mcp stdio handshake passed", detail: "waylode-mcp 0.2.0 (protocol 2025-03-26)", remediation_commands: [] },
+                },
+                repo_integration: null,
+              },
+            };
+          }
           if (cmd === "cmd_mcp_info") return mcpInfo;
           if (cmd === "cmd_devcouncil_suite_status") return suiteReport;
           if (cmd === "cmd_devmap_integration_survey") {

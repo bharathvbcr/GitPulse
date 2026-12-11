@@ -58,8 +58,96 @@ pub async fn cmd_agent_connect_plan() -> Result<crate::agent_connect::ConnectPla
 /// Applies the connect plan after the user confirmed the one shown. Rebuilds
 /// the plan itself, so only what is true now is written.
 #[tauri::command(async)]
-pub async fn cmd_agent_connect_apply() -> Result<crate::agent_connect::ConnectOutcome, IpcError> {
-    off_thread(|| Ok(crate::agent_connect::apply_for_this_app())).await
+pub async fn cmd_agent_connect_apply(
+    state: State<'_, crate::agent_readiness::AgentReadinessState>,
+    app: AppHandle,
+) -> Result<crate::agent_connect::ConnectOutcome, IpcError> {
+    let outcome = off_thread(|| Ok(crate::agent_connect::apply_for_this_app())).await?;
+    if let Ok(snapshot) = off_thread(|| Ok(crate::agent_readiness::probe_for_this_app(None))).await
+    {
+        use tauri::Emitter as _;
+        let cached = state.update(snapshot);
+        let _ = app.emit(
+            crate::agent_readiness::AGENT_READINESS_CHANGED_EVENT,
+            &cached,
+        );
+    }
+    Ok(outcome)
+}
+
+/// Returns the unified agent readiness snapshot (host CLIs, Stage 1 MCP plan,
+/// bounded PATH & `waylode-mcp` stdio health probes, and optional repo survey).
+/// Serves the cached snapshot unless `refresh` is true or no snapshot is cached.
+#[tauri::command(async)]
+pub async fn cmd_agent_readiness_status(
+    repo_path: Option<String>,
+    refresh: Option<bool>,
+    state: State<'_, crate::agent_readiness::AgentReadinessState>,
+    app: AppHandle,
+) -> Result<crate::agent_readiness::AgentReadinessSnapshot, IpcError> {
+    let normalized_repo = repo_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(str::to_string);
+    if !refresh.unwrap_or(false) {
+        if let Some(cached) = state.cached() {
+            let repo_matches = match (&normalized_repo, &cached.repo_integration) {
+                (None, _) => true,
+                (Some(req), Some(summary)) => summary.repo_path == *req,
+                (Some(_), None) => false,
+            };
+            if repo_matches {
+                return Ok(cached);
+            }
+        }
+    }
+    let snapshot = off_thread(move || {
+        Ok(crate::agent_readiness::probe_for_this_app(
+            normalized_repo.as_deref(),
+        ))
+    })
+    .await?;
+    let cached = state.update(snapshot);
+    {
+        use tauri::Emitter as _;
+        let _ = app.emit(
+            crate::agent_readiness::AGENT_READINESS_CHANGED_EVENT,
+            &cached,
+        );
+    }
+    Ok(cached)
+}
+
+/// Applies Stage 1 (machine-wide binary links + MCP registration), immediately
+/// runs bounded PATH & `waylode-mcp` verification probes, updates the backend
+/// readiness cache, and broadcasts the updated snapshot to all frontend surfaces.
+#[tauri::command(async)]
+pub async fn cmd_agent_readiness_apply_stage1(
+    repo_path: Option<String>,
+    state: State<'_, crate::agent_readiness::AgentReadinessState>,
+    app: AppHandle,
+) -> Result<crate::agent_readiness::AgentReadinessApplyOutcome, IpcError> {
+    let normalized_repo = repo_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(str::to_string);
+    let outcome = off_thread(move || {
+        Ok(crate::agent_readiness::apply_stage1_for_this_app(
+            normalized_repo.as_deref(),
+        ))
+    })
+    .await?;
+    let cached = state.update(outcome.snapshot.clone());
+    {
+        use tauri::Emitter as _;
+        let _ = app.emit(
+            crate::agent_readiness::AGENT_READINESS_CHANGED_EVENT,
+            &cached,
+        );
+    }
+    Ok(outcome)
 }
 
 /// Probe whether `devmap` / `manvi` are installed, which path answered, and

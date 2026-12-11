@@ -32,6 +32,8 @@
     "allow-cmd-agent-handoff",
     "allow-cmd-agent-models",
     "allow-cmd-agent-peers",
+    "allow-cmd-agent-readiness-apply-stage1",
+    "allow-cmd-agent-readiness-status",
     "allow-cmd-ai-coverage-report",
     "allow-cmd-ai-explain-commit",
     "allow-cmd-ai-fix-health",
