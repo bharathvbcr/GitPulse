@@ -49,6 +49,13 @@ describe("forge/client — all 5 Wave-2 multi-forge & tracker IPCs", () => {
     await loadForgeContext(repo);
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_load_context", { repo });
 
+    invokeMock.mockResolvedValueOnce({ pull_requests: [] });
+    await loadForgeContext(repo, "/repo");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_load_context", {
+      repo,
+      repoPath: "/repo",
+    });
+
     invokeMock.mockResolvedValueOnce({ id: "note-1", url: null, body: "LGTM" });
     await postForgeNote(repo, 42, "LGTM");
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_post_note", {
@@ -108,6 +115,10 @@ describe("forge/client — all 5 Wave-2 multi-forge & tracker IPCs", () => {
     expect(payload.priority).toBe(0);
     expect(payload.primary_repository_id).toBe("repo-1");
     expect(payload.description).toContain("https://linear.app/acme/issue/ENG-1");
+    expect(payload.source_tracker).toBe("linear");
+    expect(payload.external_key).toBe("ENG-1");
+    expect(payload.external_id).toBe("uuid-1");
+    expect(payload.external_url).toBe("https://linear.app/acme/issue/ENG-1");
 
     const putTaskFn = vi.fn().mockResolvedValue({ id: imported.id });
     const res = await importTasksToWorkbench([imported], "repo-1", putTaskFn, () => "req-1");
