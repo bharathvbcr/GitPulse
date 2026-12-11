@@ -550,7 +550,20 @@ export function createSessionLifecycle(options: {
     /** The user's Close: ends the process. A view going away uses `dispose`. */
     close,
     isCurrent: (sessionId: string) => !disposed && id === sessionId,
+    /**
+     * Releases local lifecycle ownership after an atomic backend PTY transfer
+     * (`cmd_terminal_transfer_prepare`) without calling `idle()`, `kill()`, or
+     * `detach()` — the backend already detached the session under its transfer lease.
+     */
+    releaseForTransfer() {
+      disposed = true;
+      input?.dispose();
+      input = null;
+      pendingSize = null;
+      release();
+    },
     dispose() {
+      if (disposed) return;
       disposed = true;
       input?.dispose();
       pendingSize = null;

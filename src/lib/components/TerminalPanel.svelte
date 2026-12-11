@@ -94,7 +94,13 @@
   import type { TerminalRunResult } from "../terminal/runResult";
   import { isImeComposition } from "../keyboard/imeGuard";
   import { copyText } from "../desktop/clipboard";
-  import { openPopoutWindow } from "../windowing/popout";
+  import {
+    openBrokeredPopoutWindow,
+    openPopoutWindow,
+    prepareTerminalTransfer,
+    registerPopoutDescriptor,
+  } from "../windowing/popout";
+  import { currentWindowLabel, listenTerminalHandoffEvents } from "../windowing/popoutEvents";
   import { describeError } from "../ui/copy/describeFailure";
   import TerminalSession from "./TerminalSession.svelte";
   import BrowserSession from "./BrowserSession.svelte";
@@ -326,6 +332,8 @@
     onOpenExplorerPage,
     onCreateAgentWorktree,
     checkouts = [],
+    popoutMode = false,
+    initialTransfer = null,
   }: {
     repoPath?: string | null;
     /** False while another repository's panel (or a closed dock) is showing. */
@@ -381,6 +389,15 @@
      * only requests for its own checkout.
      */
     checkouts?: readonly (CheckoutTab & HostCandidate)[];
+    /** True when hosted inside a detached PopoutShell window. */
+    popoutMode?: boolean;
+    /** Claimed PTY transfer metadata to attach immediately in popoutMode. */
+    initialTransfer?: {
+      popoutId: string;
+      sessionId: string;
+      launcher?: LauncherKind;
+      title?: string | null;
+    } | null;
   } = $props();
 
   type ExecutionEntry = ConsoleExecutionEntry;
@@ -452,11 +469,46 @@
     // The session limit is an agent default; read it before the first
     // session so the panel stops where the backend does.
     void loadAgentDefaults().catch(() => {});
-    const adoptionFallbackTimer = isTauri()
+    const adoptionFallbackTimer = !popoutMode && isTauri()
       ? setTimeout(() => {
           adoptionTimedOut = true;
         }, 1500)
       : null;
+    const unsubHandoff = listenTerminalHandoffEvents({
+      onReleased: (payload) => {
+        const releasedTabId = tabIdForBackendSession(payload.session_id);
+        if (!releasedTabId) return;
+        sessions[releasedTabId]?.releaseForTransfer();
+        dropTab(releasedTabId);
+      },
+      onReverted: !popoutMode
+        ? (payload) => {
+            if (!repoPath || !sameRepo(payload.repo_path, repoPath, pathOpts)) return;
+            if (tabIdForBackendSession(payload.session_id)) return;
+            const launcher = (payload.launcher || "shell") as LauncherKind;
+            tabState = openTab(tabState, launcher, {
+              runId: "",
+              title: payload.title ?? "",
+              attach: { sessionId: payload.session_id },
+            });
+          }
+        : undefined,
+      onIncoming: !popoutMode
+        ? (payload) => {
+            if (!repoPath || !sameRepo(payload.repo_path, repoPath, pathOpts)) return;
+            if (tabIdForBackendSession(payload.session_id)) return;
+            const launcher = (payload.launcher || "shell") as LauncherKind;
+            tabState = openTab(tabState, launcher, {
+              runId: "",
+              title: payload.title ?? "",
+              attach: {
+                sessionId: payload.session_id,
+                transferPopoutId: payload.popout_id,
+              },
+            });
+          }
+        : undefined,
+    });
     const unsubAgentPanel = agentEvents.subscribePanelEvents({
       onChildSpawned: handleChildSpawned,
       onChildClosed: handleChildClosed,
@@ -506,6 +558,7 @@
       releaseLastSurface();
       unsubAgentPanel();
       unsubSessionLedger();
+      unsubHandoff();
       if (adoptionFallbackTimer !== null) clearTimeout(adoptionFallbackTimer);
       if (copiedResetTimer !== null) {
         clearTimeout(copiedResetTimer);
@@ -581,6 +634,23 @@
     return Boolean(requestFor(get(taskTerminalRequests), repoPath, pathOpts, checkouts));
   }
   function initialTabs(): TabState {
+    if (popoutMode) {
+      if (initialTransfer?.sessionId) {
+        return openTab(
+          { tabs: [], activeId: null },
+          initialTransfer.launcher ?? "shell",
+          {
+            runId: "",
+            title: initialTransfer.title ?? "",
+            attach: {
+              sessionId: initialTransfer.sessionId,
+              transferPopoutId: initialTransfer.popoutId,
+            },
+          },
+        );
+      }
+      return initialState();
+    }
     if (requestWillOpenFirstTab()) return { tabs: [], activeId: null };
     // A reload leaves this repository's tabs saved by session id. Starting with
     // a fresh shell would hide them in Sessions; start empty and let the
@@ -590,7 +660,7 @@
   }
   /** The tab strip a reload left saved for this repository, if the host can still hold its sessions. */
   function savedStripToRestore() {
-    if (!isTauri()) return null;
+    if (popoutMode || !isTauri()) return null;
     const key = splitStorageKey(repoPath);
     if (!key) return null;
     try {
@@ -1125,6 +1195,7 @@
   });
 
   function splitStorageKey(path: string | null | undefined): string | null {
+    if (popoutMode) return null;
     return path ? `gitpulse.terminal.splitLayout:${path}` : null;
   }
 
@@ -1182,7 +1253,7 @@
    * Nothing restorable (every session ended) falls back to today's fresh shell.
    */
   $effect(() => {
-    if (!stripRestorePending) return;
+    if (popoutMode || !stripRestorePending) return;
     const key = splitStorageKey(repoPath);
     if (!key) return;
     const settled = $detachedAdoptionSettled;
@@ -1510,6 +1581,7 @@
   }
 
   $effect(() => {
+    if (popoutMode) return;
     const key = splitStorageKey(repoPath);
     const currentGroups = splitGroups;
     const currentActiveGroupId = activeGroup?.id ?? null;
@@ -3252,6 +3324,55 @@
     browsers = pages;
     const { [id]: _file, ...files } = filePanes;
     filePanes = files;
+  }
+
+  /** Atomically pops out the active terminal session into a detached window. */
+  async function popoutActiveTerminal(): Promise<void> {
+    if (!repoPath) return;
+    const current = activeTab;
+    const sessionId = current ? (backendSessionIdByTabId[current.id] ?? null) : null;
+    const launcher =
+      current && current.launcher !== "browser" && current.launcher !== "file"
+        ? current.launcher
+        : "shell";
+    const title = current?.title ?? current?.name ?? null;
+    if (!isTauri()) {
+      await openPopoutWindow("terminal", repoPath);
+      return;
+    }
+    const sourceWindowLabel = await currentWindowLabel();
+    if (!sessionId) {
+      await openBrokeredPopoutWindow({
+        kind: "terminal",
+        repo_path: repoPath,
+        session_id: "",
+        launcher,
+        title,
+        source_window_label: sourceWindowLabel,
+      });
+      return;
+    }
+    try {
+      const popoutId = await registerPopoutDescriptor({
+        kind: "terminal",
+        repo_path: repoPath,
+        session_id: sessionId,
+        launcher,
+        title,
+        source_window_label: sourceWindowLabel,
+      });
+      await prepareTerminalTransfer({
+        sessionId,
+        popoutId,
+        sourceWindowLabel,
+        repoPath,
+        launcher,
+        title,
+      });
+      await openPopoutWindow("terminal", repoPath, { popoutId });
+    } catch (err) {
+      sessionError = `Failed to pop out terminal: ${err instanceof Error ? err.message : String(err)}`;
+    }
   }
 
   /**
@@ -5285,7 +5406,7 @@
     onFindSession={() => (sessionSearchOpen ? closeChrome() : openSessionSearch())}
     {expanded}
     {onToggleExpanded}
-    onPopout={() => void openPopoutWindow("terminal", repoPath)}
+    onPopout={popoutMode ? undefined : () => void popoutActiveTerminal()}
     {onClose}
     bind:overflowEl={sessionListTrigger}
     bind:menuOpen={dockMenuOpen}
@@ -8227,6 +8348,7 @@
               taskRunId={tab.taskRunId}
               resume={tab.resume}
               attachSessionId={tab.attachSessionId}
+              transferPopoutId={tab.transferPopoutId}
               bind:this={sessions[tab.id]}
               warming={warming.has(tab.id)}
               repoPath={repoPath}

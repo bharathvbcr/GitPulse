@@ -9,7 +9,8 @@ import { describeDestination, resolveSection } from "../views/viewRegistry";
 import { createDiffSelection } from "./diffSelection";
 import { sameRepo, type PathIdentityOptions } from "./paths";
 import type { ViewTab } from "./persist";
-import type { DiffPayload, RepoSession } from "./storeTypes";
+import type { DiffPayload, RepoSession, SelectionKind } from "./storeTypes";
+import { emitDiffSelectionChanged } from "../windowing/popoutEvents";
 
 export type ViewSessionPatch =
   | Partial<RepoSession>
@@ -92,12 +93,38 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
     openEpoch: deps.getOpenEpoch,
   });
 
+  function broadcastSelection(spec: {
+    selectionKind: SelectionKind;
+    filePath: string | null;
+    isStaged: boolean;
+    commitId: string | null;
+    compareBase: string | null;
+  }): void {
+    const session = deps.activeSession();
+    if (!session?.path) return;
+    emitDiffSelectionChanged({
+      repoPath: session.path,
+      selectionKind: spec.selectionKind,
+      filePath: spec.filePath,
+      isStaged: spec.isStaged,
+      commitId: spec.commitId,
+      compareBase: spec.compareBase,
+    });
+  }
+
   function selectFileDiff(filePath: string, isStaged: boolean = false): Promise<void> {
     // Every caller (the sidebar's file list, the diff pane itself, the refetch
     // after a mutation, which asks only while History → Diff is shown through
     // the feature clamp) shows the diff in History; with that door closed a
     // click would show nothing.
     if (doorClosed("history", "diff")) return Promise.resolve();
+    broadcastSelection({
+      selectionKind: "file",
+      filePath,
+      isStaged,
+      commitId: null,
+      compareBase: null,
+    });
     return diffSelection.select({
       read: (invoke, repoPath, ignoreWhitespace) =>
         invoke<DiffPayload>("cmd_get_file_diff", {
@@ -116,6 +143,13 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
   }
 
   function selectCommitDiff(commitId: string): Promise<void> {
+    broadcastSelection({
+      selectionKind: "commit",
+      filePath: null,
+      isStaged: false,
+      commitId,
+      compareBase: null,
+    });
     return diffSelection.select({
       read: (invoke, repoPath) =>
         invoke<DiffPayload>("cmd_get_commit_diff", { repoPath, commitId }),
@@ -129,6 +163,13 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
 
   function selectCommitFileDiff(commitId: string, filePath: string): Promise<void> {
     if (doorClosed("history", "diff")) return Promise.resolve();
+    broadcastSelection({
+      selectionKind: "commit",
+      filePath,
+      isStaged: false,
+      commitId,
+      compareBase: null,
+    });
     return diffSelection.select({
       read: (invoke, repoPath) =>
         invoke<DiffPayload>("cmd_get_commit_file_diff", {
@@ -146,6 +187,13 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
 
   function selectRangeDiff(from: string, to: string): Promise<void> {
     if (doorClosed("history", "diff")) return Promise.resolve();
+    broadcastSelection({
+      selectionKind: "range",
+      filePath: `${from}...${to}`,
+      isStaged: false,
+      commitId: null,
+      compareBase: null,
+    });
     return diffSelection.select({
       read: (invoke, repoPath) =>
         invoke<DiffPayload>("cmd_get_range_diff", { repoPath, from, to }),
@@ -163,6 +211,13 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
     filePath: string | null,
   ): Promise<void> {
     if (doorClosed("history", "diff")) return Promise.resolve();
+    broadcastSelection({
+      selectionKind: "compare",
+      filePath,
+      isStaged: false,
+      commitId: target,
+      compareBase: base,
+    });
     return diffSelection.select({
       read: (invoke, repoPath) =>
         invoke<DiffPayload>("cmd_get_compare_diff", {

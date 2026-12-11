@@ -901,3 +901,51 @@ describe("a start the backend refuses because the repository is not trusted", ()
     }
   });
 });
+
+describe("atomic popout transfer release", () => {
+  it("releases local ownership without calling idle, kill, or detach", async () => {
+    const registry = createSessionRegistry();
+    const transport = {
+      spawn: vi.fn(async () => ({ id: "term-xfer-1", shell: "/bin/zsh", cwd: "/repo" })),
+      write: vi.fn(async () => {}),
+      resize: vi.fn(async () => {}),
+      kill: vi.fn(async () => {}),
+      detach: vi.fn(async () => true),
+    };
+    const idle = vi.fn(async () => true);
+    const hooks = {
+      state: vi.fn(),
+      started: vi.fn(),
+      output: vi.fn(),
+      exit: vi.fn(),
+      reset: vi.fn(),
+      warning: vi.fn(),
+    };
+    const owner = createSessionLifecycle({
+      key: "tab-xfer",
+      repoPath: "/repo",
+      label: "Shell",
+      registry,
+      transport,
+      hooks,
+      idle,
+      bus: {
+        prepare: async () => () => {},
+        pendingCount: () => 0,
+        openOutput: () => ({ channel: {}, bind: () => {}, release: () => {} }),
+        subscribe: () => () => {},
+      },
+    });
+    await owner.start();
+    expect(owner.isCurrent("term-xfer-1")).toBe(true);
+
+    owner.releaseForTransfer();
+    owner.dispose();
+    await flush();
+
+    expect(owner.isCurrent("term-xfer-1")).toBe(false);
+    expect(idle).not.toHaveBeenCalled();
+    expect(transport.kill).not.toHaveBeenCalled();
+    expect(transport.detach).not.toHaveBeenCalled();
+  });
+});
