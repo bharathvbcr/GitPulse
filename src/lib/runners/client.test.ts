@@ -1,8 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const invokeMock = vi.fn();
+const listenMock = vi.fn();
 vi.mock("../ipc/invoke", () => ({
   invoke: (...args: unknown[]) => invokeMock(...args),
+}));
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: (...args: unknown[]) => listenMock(...args),
 }));
 
 import {
@@ -18,7 +22,11 @@ import {
   grantRunnerApproval,
   isValidHostPublicKeyFormat,
   listRunnerApprovals,
+  listenRunnerMachineState,
+  machineStateLabel,
+  machineStateTone,
   parseBudgetCapCents,
+  RUNNER_MACHINE_STATE_EVENT,
   parseHourlyEstimateCents,
   parseWholeNumber,
   probeFindings,
@@ -27,6 +35,7 @@ import {
   truncationNotice,
   type ApprovalList,
   type ApprovalView,
+  type MachineStatusSnapshot,
   type ProbeCheck,
   type RunnerProbe,
   listRunnerSessions,
@@ -50,6 +59,7 @@ import {
 describe("runners/client — all 17 Wave-2 runner & cloud_vms IPCs", () => {
   beforeEach(() => {
     invokeMock.mockReset();
+    listenMock.mockReset();
   });
 
   it("validates pinned host public key format and formatting helpers", () => {
@@ -370,5 +380,47 @@ describe("runner panel helpers", () => {
     expect(tokenSavedLabel(true)).toContain("yes");
     expect(tokenSavedLabel(false)).toContain("no");
     expect(tokenSavedLabel(null)).toContain("unknown");
+  });
+
+  it("subscribes to runner-machine-state events and formats machine state labels and tones", async () => {
+    const unlisten = vi.fn();
+    const handlers: Array<(event: { payload: MachineStatusSnapshot }) => void> = [];
+    listenMock.mockImplementationOnce(async (_event: string, cb: (event: { payload: MachineStatusSnapshot }) => void) => {
+      handlers.push(cb);
+      return unlisten;
+    });
+
+    const received: MachineStatusSnapshot[] = [];
+    const stop = await listenRunnerMachineState((snap) => received.push(snap));
+    expect(listenMock).toHaveBeenCalledWith(RUNNER_MACHINE_STATE_EVENT, expect.any(Function));
+    expect(RUNNER_MACHINE_STATE_EVENT).toBe("runner-machine-state");
+
+    const sample: MachineStatusSnapshot = {
+      machine_id: "r-1",
+      state: "connected",
+      posture: "ungated",
+      posture_badge: "Remote · Ungated",
+      consecutive_network_failures: 0,
+      consecutive_auth_failures: 0,
+      next_retry_after_ms: null,
+      last_disconnect_cause: null,
+      total_rx_bytes: 128,
+    };
+    handlers[0]?.({ payload: sample });
+    expect(received).toEqual([sample]);
+    stop();
+    expect(unlisten).toHaveBeenCalledOnce();
+
+    expect(machineStateLabel("connected")).toBe("Connected");
+    expect(machineStateLabel("connecting")).toBe("Connecting");
+    expect(machineStateLabel("needs_login")).toBe("Needs login");
+    expect(machineStateLabel("needs_update")).toBe("Needs update");
+    expect(machineStateLabel("unreachable")).toBe("Unreachable");
+
+    expect(machineStateTone("connected")).toBe("ok");
+    expect(machineStateTone("connecting")).toBe("neutral");
+    expect(machineStateTone("needs_login")).toBe("warn");
+    expect(machineStateTone("needs_update")).toBe("warn");
+    expect(machineStateTone("unreachable")).toBe("danger");
   });
 });

@@ -35,6 +35,9 @@
     grantRunnerApproval,
     isValidHostPublicKeyFormat,
     listRunnerApprovals,
+    listenRunnerMachineState,
+    machineStateLabel,
+    machineStateTone,
     parseBudgetCapCents,
     parseHourlyEstimateCents,
     parseWholeNumber,
@@ -58,6 +61,7 @@
     type CloudVmView,
     type CloudVmsConfigInput,
     type CloudVmsConfigView,
+    type MachineStatusSnapshot,
     type ProvisionBudgetView,
     type RunnerLauncher,
     type RunnerPermissionMode,
@@ -74,6 +78,7 @@
 
   let status = $state<RunnerStatus | null>(null);
   let runners = $state<RunnerView[]>([]);
+  let machineStates = $state<Record<string, MachineStatusSnapshot>>({});
   let sessions = $state<RunnerSession[]>([]);
   let budget = $state<ProvisionBudgetView | null>(null);
   let approvals = $state<ApprovalList | null>(null);
@@ -162,6 +167,26 @@
 
   onMount(() => {
     if (active && !status && !loading) void refreshAll();
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void listenRunnerMachineState((snapshot) => {
+      if (disposed) return;
+      machineStates = { ...machineStates, [snapshot.machine_id]: snapshot };
+    })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch(() => {
+        // Non-Tauri test/SSR environments do not expose event listeners.
+      });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
   });
 
   async function handleAddRunner(event: SubmitEvent) {
@@ -593,24 +618,34 @@
                   </button>
                 </div>
               </div>
-              {#if runner.last_probe}
+              {#if runner.last_probe || machineStates[runner.id]}
+                {@const liveState = machineStates[runner.id]}
                 <div class="flex flex-wrap items-center gap-1.5 text-micro">
-                  <span class="gp-chip" data-tone={runner.last_probe.ready ? "ok" : "warn"}>
-                    {runner.last_probe.ready ? "Ready" : "Check failed"}
-                  </span>
-                  {#if runner.last_probe.os || runner.last_probe.arch}
-                    <span class="text-textMuted font-mono">
-                      {runner.last_probe.os ?? "?"}/{runner.last_probe.arch ?? "?"}
+                  {#if liveState}
+                    <span class="gp-chip" data-tone={machineStateTone(liveState.state)} data-testid="runner-machine-state">
+                      {machineStateLabel(liveState.state)}
                     </span>
                   {/if}
-                  {#if runner.last_probe.free_bytes !== null}
-                    <span class="text-textMuted inline-flex items-center gap-1">
-                      <HardDrive size={10} />
-                      {formatRunnerBytes(runner.last_probe.free_bytes)} free
+                  {#if runner.last_probe}
+                    <span class="gp-chip" data-tone={runner.last_probe.ready ? "ok" : "warn"}>
+                      {runner.last_probe.ready ? "Ready" : "Check failed"}
                     </span>
+                    {#if runner.last_probe.os || runner.last_probe.arch}
+                      <span class="text-textMuted font-mono">
+                        {runner.last_probe.os ?? "?"}/{runner.last_probe.arch ?? "?"}
+                      </span>
+                    {/if}
+                    {#if runner.last_probe.free_bytes !== null}
+                      <span class="text-textMuted inline-flex items-center gap-1">
+                        <HardDrive size={10} />
+                        {formatRunnerBytes(runner.last_probe.free_bytes)} free
+                      </span>
+                    {/if}
                   {/if}
                 </div>
-                <RunnerProbeFindings probe={runner.last_probe} />
+                {#if runner.last_probe}
+                  <RunnerProbeFindings probe={runner.last_probe} />
+                {/if}
               {/if}
             </li>
           {/each}
