@@ -208,8 +208,25 @@ pub trait ForgeProvider: Send + Sync {
     ) -> Result<ForgeNoteReceipt, CommandError>;
 }
 
-/// Classifies a hostname into a [`ForgeKind`], supporting GitHub, GitLab (including
-/// `gitlab.*` and explicitly configured self-hosted GitLab domains), and Bitbucket.
+/// Returns `true` if `host` is `gitlab.com`, a subdomain of `gitlab.com`, or explicitly
+/// listed in `self_hosted_gitlab_hosts` (typically from `WAYLODE_GITLAB_HOSTS`).
+///
+/// Rejecting unconfigured `gitlab.*` hosts prevents untrusted remotes or direct IPC calls
+/// from auto-classifying as GitLab or receiving GitLab API requests and environment tokens.
+pub fn is_allowed_gitlab_host(host: &str, self_hosted_gitlab_hosts: &[String]) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    if h.is_empty() || !is_valid_forge_host(&h) || is_disallowed_ssrf_host(&h) {
+        return false;
+    }
+    h == "gitlab.com"
+        || h.ends_with(".gitlab.com")
+        || self_hosted_gitlab_hosts
+            .iter()
+            .any(|configured| configured.trim().eq_ignore_ascii_case(&h))
+}
+
+/// Classifies a hostname into a [`ForgeKind`], supporting GitHub, GitLab (`gitlab.com`,
+/// `*.gitlab.com`, and explicitly configured self-hosted GitLab domains), and Bitbucket.
 pub fn classify_forge_host(host: &str, self_hosted_gitlab_hosts: &[String]) -> Option<ForgeKind> {
     let h = host.trim().to_ascii_lowercase();
     if h.is_empty() {
@@ -218,13 +235,7 @@ pub fn classify_forge_host(host: &str, self_hosted_gitlab_hosts: &[String]) -> O
     if is_github_host(&h) {
         return Some(ForgeKind::GitHub);
     }
-    if h == "gitlab.com"
-        || h.ends_with(".gitlab.com")
-        || h.starts_with("gitlab.")
-        || self_hosted_gitlab_hosts
-            .iter()
-            .any(|configured| configured.trim().eq_ignore_ascii_case(&h))
-    {
+    if is_allowed_gitlab_host(&h, self_hosted_gitlab_hosts) {
         return Some(ForgeKind::GitLab);
     }
     if h == "bitbucket.org" || h.ends_with(".bitbucket.org") {
@@ -684,6 +695,7 @@ fn forge_http_client() -> Result<reqwest::Client, CommandError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::env::{bind_env, env_serial};
 
     /// reqwest is built without a TLS provider of its own, so the client only works if it
     /// accepts the relay's rustls config; a rustls version reqwest does not share would be
@@ -729,8 +741,21 @@ mod tests {
         assert_eq!(self_gl.kind, ForgeKind::GitLab);
         assert_eq!(self_gl.host, "git.corp.example");
 
-        let auto_gl = classify_remote_url("git@gitlab.acme.org:team/service.git", &[]).unwrap();
-        assert_eq!(auto_gl.kind, ForgeKind::GitLab);
+        let sub_gl = classify_remote_url("https://sub.gitlab.com/acme/service.git", &[]).unwrap();
+        assert_eq!(sub_gl.kind, ForgeKind::GitLab);
+        assert_eq!(sub_gl.host, "sub.gitlab.com");
+
+        // Unconfigured gitlab.* hosts must not auto-classify as GitLab.
+        assert!(classify_remote_url("git@gitlab.acme.org:team/service.git", &[]).is_none());
+
+        // Explicitly configured gitlab.* hosts are allowed.
+        let configured_gl = classify_remote_url(
+            "git@gitlab.acme.org:team/service.git",
+            &["gitlab.acme.org".to_string()],
+        )
+        .unwrap();
+        assert_eq!(configured_gl.kind, ForgeKind::GitLab);
+        assert_eq!(configured_gl.host, "gitlab.acme.org");
 
         let bb =
             classify_remote_url("https://user:secret@bitbucket.org/acme/web.git", &[]).unwrap();
@@ -738,6 +763,73 @@ mod tests {
         assert_eq!(bb.host, "bitbucket.org");
         assert_eq!(bb.slug(), "acme/web");
         assert!(!bb.html_url().contains("secret"));
+    }
+
+    #[test]
+    fn allowed_gitlab_host_enforces_exact_allowlist() {
+        assert!(is_allowed_gitlab_host("gitlab.com", &[]));
+        assert!(is_allowed_gitlab_host("GitLab.COM", &[]));
+        assert!(is_allowed_gitlab_host("eu.gitlab.com", &[]));
+        assert!(!is_allowed_gitlab_host(".gitlab.com", &[]));
+        assert!(!is_allowed_gitlab_host("notgitlab.com", &[]));
+        assert!(!is_allowed_gitlab_host("gitlab.attacker.example", &[]));
+        assert!(!is_allowed_gitlab_host("", &[]));
+        assert!(!is_allowed_gitlab_host(
+            "127.0.0.1",
+            &["127.0.0.1".to_string()]
+        ));
+        assert!(is_allowed_gitlab_host(
+            "gitlab.corp.example",
+            &["gitlab.corp.example".to_string()]
+        ));
+        assert!(is_allowed_gitlab_host(
+            "GITLAB.CORP.EXAMPLE",
+            &[" gitlab.corp.example ".to_string()]
+        ));
+    }
+
+    #[test]
+    fn discover_forge_remote_ignores_unconfigured_gitlab_prefix_host() {
+        let serial = env_serial();
+        let _unconfigured_env = bind_env(&serial).remove("WAYLODE_GITLAB_HOSTS");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let status = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir.path())
+            .status()
+            .expect("git init");
+        assert!(status.success());
+        let status = std::process::Command::new("git")
+            .args([
+                "remote",
+                "add",
+                "origin",
+                "https://gitlab.attacker.example/acme/app.git",
+            ])
+            .current_dir(dir.path())
+            .status()
+            .expect("git remote add");
+        assert!(status.success());
+        crate::test_support::trust_repo(dir.path());
+
+        let unconfigured = discover_forge_remote(dir.path().to_str().unwrap());
+
+        let _configured_env =
+            bind_env(&serial).set("WAYLODE_GITLAB_HOSTS", "gitlab.attacker.example");
+        let configured = discover_forge_remote(dir.path().to_str().unwrap());
+
+        assert!(
+            unconfigured
+                .expect("discover_forge_remote should succeed")
+                .is_none(),
+            "unconfigured gitlab.* remote must not auto-classify as GitLab"
+        );
+        let found = configured
+            .expect("discover_forge_remote should succeed")
+            .expect("explicitly configured gitlab.* remote should be discovered");
+        assert_eq!(found.kind, ForgeKind::GitLab);
+        assert_eq!(found.host, "gitlab.attacker.example");
     }
 
     #[test]

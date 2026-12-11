@@ -1,11 +1,14 @@
 //! GitLab REST v4 provider (Merge Requests, Pipelines, Issues, Note posting).
 //!
-//! Uses SSRF-validated HTTPS endpoints and OS Keychain (`com.gitpulse.desktop.forge.gitlab`)
-//! with `GITLAB_TOKEN` / `GL_TOKEN` environment fallback. Zero proxy/relay coupling.
+//! Uses allowlist-checked, SSRF-validated HTTPS endpoints and OS Keychain
+//! (`com.gitpulse.desktop.forge.gitlab`) with `GITLAB_TOKEN` / `GL_TOKEN` environment
+//! fallback restricted to `gitlab.com`, `*.gitlab.com`, and `WAYLODE_GITLAB_HOSTS`.
+//! Zero proxy/relay coupling.
 
 use super::{
-    forge_http_request, lookup_forge_token, validate_https_api_base, ForgeIssue, ForgeKind,
-    ForgeNoteReceipt, ForgePipelineRun, ForgeProvider, ForgePullRequest, ForgeRepoRef,
+    configured_self_hosted_gitlab_hosts, forge_http_request, is_allowed_gitlab_host,
+    lookup_forge_token, validate_https_api_base, ForgeIssue, ForgeKind, ForgeNoteReceipt,
+    ForgePipelineRun, ForgeProvider, ForgePullRequest, ForgeRepoRef,
 };
 use crate::ipc_error::CommandError;
 use http::Method;
@@ -41,15 +44,32 @@ impl GitLabProvider {
         out
     }
 
-    /// Builds an SSRF-validated GitLab REST v4 URL for a project endpoint.
+    /// Builds an allowlist-checked, SSRF-validated GitLab REST v4 URL for a project endpoint.
+    ///
+    /// Rejects hosts outside `gitlab.com`, `*.gitlab.com`, and `WAYLODE_GITLAB_HOSTS` so direct
+    /// IPC calls cannot target arbitrary hosts.
     pub fn project_endpoint(repo: &ForgeRepoRef, suffix: &str) -> Result<Url, CommandError> {
+        let allowed_hosts = configured_self_hosted_gitlab_hosts();
+        if !is_allowed_gitlab_host(&repo.host, &allowed_hosts) {
+            return Err(CommandError::from(format!(
+                "GitLab host '{}' is not allowed. Add it to WAYLODE_GITLAB_HOSTS (comma-separated) to allow self-hosted GitLab instances.",
+                repo.host
+            )));
+        }
+        let host = repo.host.trim().to_ascii_lowercase();
         let encoded = Self::encode_project_path(&repo.full_path);
-        let raw = format!("https://{}/api/v4/projects/{encoded}/{suffix}", repo.host);
+        let raw = format!("https://{host}/api/v4/projects/{encoded}/{suffix}");
         validate_https_api_base(&raw)
     }
 
     fn auth_token(host: &str) -> Option<zeroize::Zeroizing<String>> {
-        lookup_forge_token(GITLAB_KEYCHAIN_SERVICE, host, GITLAB_TOKEN_ENVS)
+        let allowed_hosts = configured_self_hosted_gitlab_hosts();
+        let env_vars: &[&str] = if is_allowed_gitlab_host(host, &allowed_hosts) {
+            GITLAB_TOKEN_ENVS
+        } else {
+            &[]
+        };
+        lookup_forge_token(GITLAB_KEYCHAIN_SERVICE, host, env_vars)
     }
 
     fn get_json(&self, repo: &ForgeRepoRef, suffix: &str) -> Result<Vec<u8>, CommandError> {
@@ -301,6 +321,7 @@ fn map_gitlab_pipeline_status(status: &str) -> (&'static str, &'static str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::env::{bind_env, env_serial};
 
     #[test]
     fn encodes_nested_gitlab_subgroup_project_path() {
@@ -310,6 +331,9 @@ mod tests {
 
     #[test]
     fn builds_ssrf_safe_project_endpoint() {
+        let serial = env_serial();
+        let _env = bind_env(&serial).remove("WAYLODE_GITLAB_HOSTS");
+
         let repo = ForgeRepoRef {
             kind: ForgeKind::GitLab,
             host: "gitlab.com".to_string(),
@@ -325,9 +349,88 @@ mod tests {
 
         let ssrf_repo = ForgeRepoRef {
             host: "127.0.0.1".to_string(),
-            ..repo
+            ..repo.clone()
         };
         assert!(GitLabProvider::project_endpoint(&ssrf_repo, "merge_requests").is_err());
+
+        let unconfigured_repo = ForgeRepoRef {
+            host: "gitlab.attacker.example".to_string(),
+            ..repo
+        };
+        let err = GitLabProvider::project_endpoint(&unconfigured_repo, "merge_requests")
+            .unwrap_err()
+            .into_message();
+        assert!(
+            err.contains("WAYLODE_GITLAB_HOSTS"),
+            "rejection error should explain how to configure WAYLODE_GITLAB_HOSTS, got: {err}"
+        );
+    }
+
+    #[test]
+    fn project_endpoint_allows_configured_self_hosted_gitlab_host() {
+        let serial = env_serial();
+        let _env = bind_env(&serial).set("WAYLODE_GITLAB_HOSTS", "git.corp.example");
+
+        let repo = ForgeRepoRef {
+            kind: ForgeKind::GitLab,
+            host: "git.corp.example".to_string(),
+            owner: "eng".to_string(),
+            name: "app".to_string(),
+            full_path: "eng/app".to_string(),
+        };
+        let url = GitLabProvider::project_endpoint(&repo, "merge_requests").unwrap();
+        assert_eq!(
+            url.as_str(),
+            "https://git.corp.example/api/v4/projects/eng%2Fapp/merge_requests"
+        );
+    }
+
+    #[test]
+    fn env_token_fallback_is_blocked_for_unconfigured_gitlab_hosts() {
+        let serial = env_serial();
+        let _env = bind_env(&serial)
+            .remove("WAYLODE_GITLAB_HOSTS")
+            .set("GITLAB_TOKEN", "glpat-canary-test-token")
+            .set("GL_TOKEN", "glpat-canary-gl-token");
+
+        let probe_repo = ForgeRepoRef {
+            kind: ForgeKind::GitLab,
+            host: "gitlab.attacker.example".to_string(),
+            owner: "acme".to_string(),
+            name: "app".to_string(),
+            full_path: "acme/app".to_string(),
+        };
+
+        assert!(
+            GitLabProvider::auth_token(&probe_repo.host).is_none(),
+            "unconfigured host must not fall back to GITLAB_TOKEN or GL_TOKEN"
+        );
+
+        let err = GitLabProvider::new()
+            .post_note(&probe_repo, 1, "inert-check")
+            .unwrap_err();
+        assert!(
+            err.into_message().contains("requires a token"),
+            "post_note must fail without loading env token for unconfigured host"
+        );
+
+        // gitlab.com continues to use the env token fallback.
+        let allowed_tok = GitLabProvider::auth_token("gitlab.com")
+            .expect("gitlab.com should allow GITLAB_TOKEN fallback");
+        assert_eq!(allowed_tok.as_str(), "glpat-canary-test-token");
+    }
+
+    #[test]
+    fn env_token_fallback_works_for_configured_self_hosted_gitlab_host() {
+        let serial = env_serial();
+        let _env = bind_env(&serial)
+            .set("WAYLODE_GITLAB_HOSTS", "git.corp.example")
+            .set("GITLAB_TOKEN", "glpat-corp-test-token")
+            .remove("GL_TOKEN");
+
+        let tok = GitLabProvider::auth_token("git.corp.example")
+            .expect("configured WAYLODE_GITLAB_HOSTS host should allow GITLAB_TOKEN fallback");
+        assert_eq!(tok.as_str(), "glpat-corp-test-token");
     }
 
     #[test]

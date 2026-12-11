@@ -105,6 +105,9 @@
         if (found.kind !== "git_hub") {
           forgeContext = await loadForgeContext(found);
           selectedPrNumber = forgeContext.pull_requests[0]?.number ?? null;
+          if (forgeContext.error) {
+            error = forgeContext.error;
+          }
         }
       }
     } catch (err) {
@@ -126,7 +129,11 @@
     try {
       forgeContext = await loadForgeContext(ref);
       selectedPrNumber = forgeContext.pull_requests[0]?.number ?? null;
-      notice = `Loaded ${forgeContext.pull_requests.length} ${forgePrNoun(ref.kind)}(s) and ${forgeContext.workflow_runs.length} pipeline(s) from ${forgeKindLabel(ref.kind)}.`;
+      if (forgeContext.error) {
+        error = forgeContext.error;
+      } else {
+        notice = `Loaded ${forgeContext.pull_requests.length} ${forgePrNoun(ref.kind)}(s) and ${forgeContext.workflow_runs.length} pipeline(s) from ${forgeKindLabel(ref.kind)}.`;
+      }
     } catch (err) {
       error = formatError(err);
     } finally {
