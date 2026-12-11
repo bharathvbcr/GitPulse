@@ -147,6 +147,16 @@
   import { askConfirm } from "../stores/modalStore";
   import { copyText } from "../desktop/clipboard";
   import ConflictComparison from "./ConflictComparison.svelte";
+  import {
+    dropConflictProposal,
+    fetchDeliveryStatus,
+    landConflictProposal,
+    pendingProposalRef,
+    verifyConflictProposal,
+    type DeliveryTransaction,
+    type LandDecisionSummary,
+    type ProposalLandOutcome,
+  } from "../forge/delivery";
 
   const contentRevisions = repoStore.contentRevisions;
   let conflictedFiles = $derived($repoStore.statuses.filter(s => s.is_conflicted));
@@ -478,7 +488,14 @@
   let proposalChoices = $state<Record<string, ProposalResolutionChoiceInput>>({});
   let proposalLoading = $state(false);
   let proposalBuilding = $state(false);
+  let proposalVerifying = $state(false);
+  let proposalLanding = $state(false);
+  let proposalDropping = $state(false);
+  let proposalPanelOpen = $state(false);
   let proposalError = $state<string | null>(null);
+  let proposalDecision = $state<LandDecisionSummary | null>(null);
+  let proposalLanded = $state<ProposalLandOutcome | null>(null);
+  let deliveryState = $state<DeliveryTransaction | null>(null);
   let resolvedProposalTree = $state<ResolvedProposalTree | null>(null);
 
   async function refreshProposalRefs(surfaceError = false) {
@@ -567,6 +584,11 @@
         target_tip_oid: snap.tip_oid,
         resolutions,
       });
+      proposalLanded = null;
+      const verified = await verifyConflictProposal(repo, snap.proposal_ref, resolvedProposalTree.tree_oid);
+      harnessStore.recordVerdict(verified.policy, repo);
+      proposalDecision = verified.land_decision;
+      deliveryState = await fetchDeliveryStatus(repo).catch(() => deliveryState);
     } catch (e) {
       proposalError = formatError(e);
       reportPanelError("conflict", e);
@@ -575,14 +597,127 @@
     }
   }
 
+  async function verifyAndLandProposal() {
+    const repo = $currentRepoPath;
+    const snap = proposalSnapshot;
+    if (!repo || !snap || proposalVerifying || proposalLanding) return;
+    proposalError = null;
+    proposalVerifying = true;
+    try {
+      let treeOid = resolvedProposalTree?.tree_oid ?? null;
+      if (!treeOid) {
+        const resolutions = snap.files.map((file) => ({
+          file_path: file.file_path,
+          revision: file.snapshot.revision ?? null,
+          choice: proposalChoices[file.file_path] ?? ("AcceptProposal" as const),
+        }));
+        const built = await buildResolvedProposalTree(repo, {
+          proposal_ref: snap.proposal_ref,
+          expected_proposal_commit_oid: snap.proposal_commit_oid,
+          target_tip_oid: snap.tip_oid,
+          resolutions,
+        });
+        resolvedProposalTree = built;
+        treeOid = built.tree_oid;
+      }
+      const verified = await verifyConflictProposal(repo, snap.proposal_ref, treeOid);
+      harnessStore.recordVerdict(verified.policy, repo);
+      proposalDecision = verified.land_decision;
+      if (!verified.verified) {
+        proposalError = verified.land_decision.reason ?? "Scratch verification failed: conflict markers remain.";
+        return;
+      }
+      if (!verified.land_decision.allowed) {
+        proposalError = verified.land_decision.reason ?? "Landing blocked by conflict verdict policy.";
+        return;
+      }
+      proposalVerifying = false;
+      proposalLanding = true;
+      const landed = await landConflictProposal(repo, snap.proposal_ref, {
+        candidateTreeOid: verified.verified_tree_oid,
+      });
+      harnessStore.recordVerdict(landed.policy, repo);
+      harnessStore.recordAction({
+        repoPath: repo,
+        kind: "proposal-land",
+        label: `land proposal ${snap.proposal_ref} -> ${landed.target_branch}`,
+        ok: true,
+        verdict: landed.policy,
+      });
+      proposalLanded = landed;
+      deliveryState = await fetchDeliveryStatus(repo).catch(() => deliveryState);
+      await refreshProposalRefs(false);
+      await repoStore.refresh();
+    } catch (e) {
+      proposalError = formatError(e);
+      reportPanelError("conflict", e);
+    } finally {
+      proposalVerifying = false;
+      proposalLanding = false;
+    }
+  }
+
+  async function dropCurrentProposal() {
+    const repo = $currentRepoPath;
+    const refName = proposalSnapshot?.proposal_ref ?? selectedProposalRef.trim();
+    if (!repo || !refName || proposalDropping) return;
+    const confirmed = await askConfirm({
+      title: "Drop conflict proposal",
+      message: `Delete ${refName} from the local object database?`,
+      confirmLabel: "Drop proposal",
+    });
+    if (!confirmed) return;
+    proposalDropping = true;
+    proposalError = null;
+    try {
+      const outcome = await dropConflictProposal(repo, refName);
+      harnessStore.recordVerdict(outcome.policy, repo);
+      deliveryState = await fetchDeliveryStatus(repo).catch(() => deliveryState);
+      proposalSnapshot = null;
+      resolvedProposalTree = null;
+      proposalDecision = null;
+      proposalLanded = null;
+      selectedProposalRef = "";
+      await refreshProposalRefs(false);
+    } catch (e) {
+      proposalError = formatError(e);
+      reportPanelError("conflict", e);
+    } finally {
+      proposalDropping = false;
+    }
+  }
+
+  const activeProposalRecord = $derived(
+    deliveryState?.proposals.find((p) => p.proposal_ref === (proposalSnapshot?.proposal_ref ?? selectedProposalRef)) ?? null,
+  );
+
+  $effect(() => {
+    const targetRef = $pendingProposalRef;
+    const repo = $currentRepoPath;
+    if (!targetRef || !repo) return;
+    untrack(() => {
+      pendingProposalRef.set(null);
+      proposalPanelOpen = true;
+      selectedProposalRef = targetRef;
+      void inspectProposal();
+    });
+  });
+
   $effect(() => {
     void reviewedRepository;
     untrack(() => {
       reviewGuard?.cancel(); reviewPath = null; reviewDiff = null; reviewError = null; reviewLoading = false;
       recoveryFile = null; recoveryVersion = 0;
       proposalRefs = []; selectedProposalRef = ""; proposalSnapshot = null; proposalChoices = {};
-      proposalError = null; resolvedProposalTree = null;
+      proposalError = null; resolvedProposalTree = null; proposalDecision = null; proposalLanded = null;
       void refreshProposalRefs(false);
+      if (reviewedRepository) {
+        void fetchDeliveryStatus(reviewedRepository)
+          .then((tx) => {
+            deliveryState = tx;
+          })
+          .catch(() => {});
+      }
     });
   });
 </script>
@@ -597,7 +732,7 @@
     {#if conflictedFiles.length > 0}<span class="file-count">{conflictedFiles.length} file{conflictedFiles.length === 1 ? "" : "s"} to resolve</span>{/if}
   </header>
   {#if storageNotice}<div class="source-notice" role="status">{storageNotice}</div>{/if}
-  <details class="recovery-panel" data-testid="odb-proposal-panel">
+  <details class="recovery-panel" data-testid="odb-proposal-panel" bind:open={proposalPanelOpen}>
     <summary>Pure-ODB conflict proposals{#if proposalRefs.length > 0} · {proposalRefs.length}{/if}</summary>
     <div class="mt-2 flex flex-col gap-2">
       <div class="flex flex-wrap items-center gap-1.5">
@@ -683,22 +818,63 @@
               {/if}
             </div>
           {/each}
-          <div class="flex items-center gap-2">
+          <div class="flex items-center justify-between gap-2 flex-wrap">
+            <div class="flex items-center gap-2 flex-wrap">
+              <button
+                type="button"
+                class="gp-btn"
+                data-size="sm"
+                data-testid="proposal-build-tree-btn"
+                disabled={proposalBuilding || proposalVerifying || proposalLanding || proposalSnapshot.files.length === 0}
+                onclick={() => void buildProposalTree()}
+              >{proposalBuilding ? "Building ODB tree…" : "Build resolved ODB tree"}</button>
+              <button
+                type="button"
+                class="gp-btn"
+                data-size="sm"
+                data-variant="primary"
+                data-testid="proposal-verify-land-btn"
+                disabled={proposalBuilding || proposalVerifying || proposalLanding || proposalSnapshot.files.length === 0}
+                onclick={() => void verifyAndLandProposal()}
+              >{proposalVerifying ? "Verifying in scratch…" : proposalLanding ? "Landing via CAS…" : "Verify & Land Proposal"}</button>
+            </div>
             <button
               type="button"
               class="gp-btn"
               data-size="sm"
-              data-variant="primary"
-              data-testid="proposal-build-tree-btn"
-              disabled={proposalBuilding || proposalSnapshot.files.length === 0}
-              onclick={() => void buildProposalTree()}
-            >{proposalBuilding ? "Building ODB tree…" : "Build resolved ODB tree"}</button>
+              data-testid="proposal-drop-btn"
+              disabled={proposalDropping || proposalLanding}
+              onclick={() => void dropCurrentProposal()}
+            >{proposalDropping ? "Dropping…" : "Drop Proposal"}</button>
           </div>
+          {#if activeProposalRecord || proposalDecision}
+            {@const decision = proposalDecision ?? activeProposalRecord?.land_decision ?? null}
+            <div class="flex flex-wrap items-center gap-2 text-micro font-mono" data-testid="proposal-verdict-summary">
+              {#if activeProposalRecord}
+                <span class="gp-chip" data-tone={activeProposalRecord.status === "landed" || activeProposalRecord.status === "verified" ? "ok" : activeProposalRecord.status === "held" ? "warn" : "muted"}>
+                  State: {activeProposalRecord.status}
+                </span>
+              {/if}
+              {#if decision}
+                <span class="gp-chip" data-tone={decision.allowed ? "ok" : "warn"}>
+                  {decision.allowed ? "Gate: Allowed" : "Gate: Blocked"}
+                </span>
+                {#if decision.reason}
+                  <span class="text-textMuted">{decision.reason}</span>
+                {/if}
+              {/if}
+            </div>
+          {/if}
         </div>
       {/if}
       {#if resolvedProposalTree}
         <div class="source-notice" role="status" data-testid="proposal-resolved-tree">
           Resolved ODB tree <code>{resolvedProposalTree.tree_oid}</code> ({resolvedProposalTree.resolved_files.length} file{resolvedProposalTree.resolved_files.length === 1 ? "" : "s"}).
+        </div>
+      {/if}
+      {#if proposalLanded}
+        <div class="source-notice" role="status" data-testid="proposal-landed-notice">
+          Landed onto <code>{proposalLanded.target_branch}</code> at commit <code>{proposalLanded.landed_commit_oid.slice(0, 12)}</code> (tree <code>{proposalLanded.candidate_tree_oid.slice(0, 12)}</code>).
         </div>
       {/if}
     </div>

@@ -125,6 +125,71 @@ pub async fn cmd_build_resolved_proposal_tree(
     .await
 }
 
+#[tauri::command(async)]
+pub async fn cmd_verify_conflict_proposal(
+    repo_path: String,
+    proposal_ref: String,
+    candidate_tree_oid: Option<String>,
+) -> Result<crate::forge::delivery::ProposalVerifyOutcome, IpcError> {
+    off_thread(move || {
+        crate::engine::process::mark_user_action(&repo_path);
+        crate::forge::delivery::verify_proposal_in_scratch(
+            &repo_path,
+            &proposal_ref,
+            candidate_tree_oid.as_deref(),
+        )
+    })
+    .await
+}
+
+#[tauri::command(async)]
+pub async fn cmd_land_conflict_proposal(
+    repo_path: String,
+    proposal_ref: String,
+    target_branch: Option<String>,
+    candidate_tree_oid: Option<String>,
+    policy_allows_auto_land: Option<bool>,
+) -> Result<crate::forge::delivery::ProposalLandOutcome, IpcError> {
+    off_thread(move || {
+        crate::engine::process::mark_user_action(&repo_path);
+        let target = match target_branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(branch) => branch.to_string(),
+            None => crate::forge::delivery::status_delivery(&repo_path)?.target_branch,
+        };
+        let verify_required = !policy_allows_auto_land.unwrap_or(false);
+        crate::forge::delivery::land_proposal_cas(
+            &repo_path,
+            &proposal_ref,
+            &target,
+            candidate_tree_oid.as_deref(),
+            verify_required,
+        )
+    })
+    .await
+}
+
+#[tauri::command(async)]
+pub async fn cmd_drop_conflict_proposal(
+    repo_path: String,
+    proposal_ref: String,
+) -> Result<crate::forge::delivery::ProposalDropOutcome, IpcError> {
+    off_thread(move || {
+        crate::engine::process::mark_user_action(&repo_path);
+        let (dropped, policy) =
+            crate::forge::delivery::drop_proposal_guarded(&repo_path, &proposal_ref)?;
+        Ok(crate::forge::delivery::ProposalDropOutcome {
+            proposal_ref,
+            dropped,
+            policy,
+        })
+    })
+    .await
+}
+
 #[cfg(test)]
 #[path = "conflict_tests.rs"]
 mod tests;
