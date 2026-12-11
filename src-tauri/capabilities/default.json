@@ -453,6 +453,8 @@
     "allow-cmd-create-file",
     "allow-cmd-spend-summary",
     "allow-cmd-spend-breakers-save",
+    "allow-cmd-spend-breaker-waive",
+    "allow-cmd-spend-breaker-revoke-waiver",
     "allow-cmd-policy-dry-run",
     "allow-cmd-create-capability-grant",
     "allow-cmd-revoke-capability-grant",
