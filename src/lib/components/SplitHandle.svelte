@@ -142,7 +142,7 @@
     border-radius: var(--gp-r-full);
     border: 1px solid rgb(var(--c-border) / 0.65);
     background: rgb(var(--c-surface) / 0.94);
-    box-shadow: var(--shadow-sm);
+    box-shadow: var(--shadow-bubble);
     cursor: default;
   }
   .gp-split-steppers[data-orientation="vertical"] { flex-direction: column; }
