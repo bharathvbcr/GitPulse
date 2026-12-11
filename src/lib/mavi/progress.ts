@@ -11,7 +11,7 @@
  * reload. A row with no known start (an older host) shows no time rather
  * than a wrong one.
  */
-import type { ThreadState } from "./types";
+import type { PlanStep, ThreadPlan, ThreadState } from "./types";
 
 export type RunningKind = "subagent" | "background";
 
@@ -23,17 +23,27 @@ export interface RunningWork {
   readonly since: number | null;
 }
 
+export interface PlanProgress {
+  readonly steps: readonly PlanStep[];
+  readonly completed: number;
+  readonly total: number;
+  readonly active: PlanStep | null;
+  readonly explanation: string | null;
+}
+
 export interface ThreadProgress {
   /** Every running item, oldest first (unknown starts last). */
   readonly items: readonly RunningWork[];
   readonly subagents: number;
   readonly background: number;
+  /** Active execution plan checklist, or null when the thread has no plan steps. */
+  readonly plan: PlanProgress | null;
 }
 
 /** How many rows the strip lists before "and N more". */
 export const PROGRESS_ROWS = 5;
 
-const EMPTY: ThreadProgress = { items: [], subagents: 0, background: 0 };
+const EMPTY: ThreadProgress = { items: [], subagents: 0, background: 0, plan: null };
 
 function text(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value.trim() : null;
@@ -44,13 +54,32 @@ function backgroundLabel(description: string, type: string): string {
   return description;
 }
 
+function derivePlanProgress(plan: ThreadPlan | null | undefined): PlanProgress | null {
+  if (!plan || plan.steps.length === 0) return null;
+  let completed = 0;
+  let active: PlanStep | null = null;
+  for (const step of plan.steps) {
+    if (step.status === "completed") completed += 1;
+    else if (!active && step.status === "in_progress") active = step;
+  }
+  return {
+    steps: plan.steps,
+    completed,
+    total: plan.steps.length,
+    active,
+    explanation: plan.explanation,
+  };
+}
+
 /**
- * The running work in `state`. A subagent is a `Task`/`Agent` call still
- * running in the foreground; one sent to the background is listed once, as
- * the background task Claude Code reports for it. Nothing runs once the
- * agent has ended.
+ * The running work and execution plan in `state`. A subagent is a `Task`/`Agent`
+ * call still running in the foreground; one sent to the background is listed
+ * once, as the background task Claude Code reports for it. Nothing runs once
+ * the agent has ended.
  */
-export function threadProgress(state: Pick<ThreadState, "items" | "backgroundTasks" | "ended"> | null): ThreadProgress {
+export function threadProgress(
+  state: (Pick<ThreadState, "items" | "backgroundTasks" | "ended"> & { plan?: ThreadPlan | null }) | null,
+): ThreadProgress {
   if (!state || state.ended) return EMPTY;
   const items: RunningWork[] = [];
   let subagents = 0;
@@ -68,9 +97,10 @@ export function threadProgress(state: Pick<ThreadState, "items" | "backgroundTas
   for (const task of state.backgroundTasks) {
     items.push({ id: `bg:${task.id}`, kind: "background", label: backgroundLabel(task.description, task.type), since: task.since });
   }
-  if (items.length === 0) return EMPTY;
+  const plan = derivePlanProgress(state.plan);
+  if (items.length === 0 && !plan) return EMPTY;
   items.sort((a, b) => (a.since ?? Number.POSITIVE_INFINITY) - (b.since ?? Number.POSITIVE_INFINITY));
-  return { items, subagents, background: state.backgroundTasks.length };
+  return { items, subagents, background: state.backgroundTasks.length, plan };
 }
 
 function plural(n: number, one: string, many: string): string {
@@ -83,6 +113,11 @@ export function progressHeadline(progress: ThreadProgress): string {
   if (progress.subagents) parts.push(plural(progress.subagents, "subagent", "subagents"));
   if (progress.background) parts.push(plural(progress.background, "background task", "background tasks"));
   return parts.length ? `${parts.join(" and ")} running` : "";
+}
+
+/** "Execution plan · 3 of 5" for the pinned checklist header. */
+export function planHeadline(plan: PlanProgress): string {
+  return `Execution plan · ${plan.completed} of ${plan.total}`;
 }
 
 /** Elapsed time for a row: "45s", "3m 05s", "1h 02m"; "" when the start is unknown. */

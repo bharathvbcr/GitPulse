@@ -16,12 +16,16 @@
  * - Unknown line types are skipped, never an error.
  */
 import { MAVI_MODES } from "./client";
+import { hunksFromInput, parseUnifiedDiff } from "./changes";
+import { isEditTool, toolPath } from "./rows";
 import type {
   AssistantItem,
   BackgroundTask,
   MaviAttachmentInfo,
   MaviAttachmentKind,
   MaviHunk,
+  PlanStep,
+  PlanStepStatus,
   ThinkingItem,
   ThreadState,
   TimelineItem,
@@ -46,6 +50,7 @@ export function emptyThread(): ThreadState {
     activity: null,
     costUsd: 0,
     backgroundTasks: [],
+    plan: null,
     lineAt: null,
     turnFiles: {},
     stderr: [],
@@ -215,6 +220,246 @@ function resultText(content: unknown): string {
     .join("\n");
 }
 
+function normalizePlanStatus(raw: unknown): PlanStepStatus {
+  const value = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  if (value === "completed" || value === "done" || value === "finished") return "completed";
+  if (
+    value === "in_progress" ||
+    value === "inprogress" ||
+    value === "in-progress" ||
+    value === "running" ||
+    value === "active" ||
+    value === "working"
+  ) {
+    return "in_progress";
+  }
+  return "pending";
+}
+
+function stepText(entry: Json): string | null {
+  for (const key of ["content", "step", "text", "subject", "title", "description"]) {
+    const value = str(entry[key])?.trim();
+    if (value) return value;
+  }
+  return null;
+}
+
+function stepId(entry: Json, index: number): string {
+  for (const key of ["id", "taskId", "task_id"]) {
+    const raw = entry[key];
+    if (typeof raw === "string" && raw.trim()) return raw.trim();
+    if (typeof raw === "number" && Number.isFinite(raw)) return String(raw);
+  }
+  return `step:${index + 1}`;
+}
+
+function matchPreviousStep(previous: readonly PlanStep[], id: string, text: string): PlanStep | undefined {
+  return previous.find((s) => s.id === id) ?? previous.find((s) => s.text === text);
+}
+
+function mergePlanStep(
+  prev: PlanStep | undefined,
+  id: string,
+  text: string,
+  status: PlanStepStatus,
+  activeText: string | undefined,
+  at: number | null,
+): PlanStep {
+  let startedAt = prev?.startedAt ?? null;
+  let completedAt = prev?.completedAt ?? null;
+  if (status === "in_progress") {
+    startedAt = startedAt ?? at;
+    completedAt = null;
+  } else if (status === "completed") {
+    startedAt = startedAt ?? at;
+    completedAt = completedAt ?? at;
+  } else {
+    completedAt = null;
+  }
+  return {
+    id,
+    text,
+    status,
+    ...(activeText ? { activeText } : {}),
+    startedAt,
+    completedAt,
+  };
+}
+
+/** Replaces the thread's execution plan snapshot while preserving step timestamps. */
+function applyPlanSnapshot(state: ThreadState, rawEntries: unknown, explanation: string | null = null): void {
+  const entries = arr(rawEntries);
+  const previous = state.plan?.steps ?? [];
+  const steps: PlanStep[] = [];
+  for (let i = 0; i < entries.length; i++) {
+    const entry = obj(entries[i]);
+    if (!entry) continue;
+    const text = stepText(entry);
+    if (!text) continue;
+    const id = stepId(entry, i);
+    const status = normalizePlanStatus(entry.status);
+    const activeText = str(entry.activeForm)?.trim() || str(entry.active_form)?.trim() || undefined;
+    const prev = matchPreviousStep(previous, id, text);
+    steps.push(mergePlanStep(prev, id, text, status, activeText, state.lineAt));
+  }
+  if (steps.length === 0) return;
+  state.plan = {
+    steps,
+    explanation: explanation ?? state.plan?.explanation ?? null,
+    updatedAt: state.lineAt ?? state.plan?.updatedAt ?? null,
+  };
+}
+
+function applyTaskCreate(state: ThreadState, toolId: string, input: Json): void {
+  const text = stepText(input);
+  if (!text) return;
+  const id =
+    (typeof input.taskId === "string" || typeof input.taskId === "number" ? String(input.taskId) : null) ??
+    str(input.id)?.trim() ??
+    toolId;
+  const status = normalizePlanStatus(input.status);
+  const activeText = str(input.activeForm)?.trim() || str(input.active_form)?.trim() || undefined;
+  const prevSteps = state.plan?.steps ?? [];
+  const existingIdx = prevSteps.findIndex((s) => s.id === id || s.id === toolId);
+  const nextStep = mergePlanStep(existingIdx >= 0 ? prevSteps[existingIdx] : undefined, id, text, status, activeText, state.lineAt);
+  const steps = existingIdx >= 0 ? prevSteps.map((s, idx) => (idx === existingIdx ? nextStep : s)) : [...prevSteps, nextStep];
+  state.plan = {
+    steps,
+    explanation: state.plan?.explanation ?? null,
+    updatedAt: state.lineAt ?? state.plan?.updatedAt ?? null,
+  };
+}
+
+function applyTaskCreateResult(state: ThreadState, toolId: string, text: string, meta: Json | null): void {
+  if (!state.plan) return;
+  const idx = state.plan.steps.findIndex((s) => s.id === toolId);
+  if (idx < 0) return;
+  const assignedRaw =
+    obj(meta?.task)?.id ??
+    meta?.taskId ??
+    meta?.id ??
+    (/task\s*#?([A-Za-z0-9_-]+)/i.exec(text)?.[1] ?? null);
+  const assigned =
+    typeof assignedRaw === "string" && assignedRaw.trim()
+      ? assignedRaw.trim()
+      : typeof assignedRaw === "number" && Number.isFinite(assignedRaw)
+        ? String(assignedRaw)
+        : null;
+  if (!assigned || assigned === toolId) return;
+  const steps = state.plan.steps.map((s, i) => (i === idx ? { ...s, id: assigned } : s));
+  state.plan = { ...state.plan, steps };
+}
+
+function applyTaskUpdate(state: ThreadState, input: Json): void {
+  const rawId = input.taskId ?? input.task_id ?? input.id;
+  const id =
+    typeof rawId === "string" && rawId.trim()
+      ? rawId.trim()
+      : typeof rawId === "number" && Number.isFinite(rawId)
+        ? String(rawId)
+        : null;
+  const rawStatus = str(input.status)?.trim().toLowerCase() ?? "";
+  const prevSteps = state.plan?.steps ?? [];
+
+  let idx = id ? prevSteps.findIndex((s) => s.id === id) : -1;
+  if (idx < 0 && id && /^\d+$/.test(id)) {
+    const oneBased = Number(id) - 1;
+    if (oneBased >= 0 && oneBased < prevSteps.length) idx = oneBased;
+  }
+  const incomingText = stepText(input);
+  if (idx < 0 && incomingText) {
+    idx = prevSteps.findIndex((s) => s.text === incomingText);
+  }
+
+  if (rawStatus === "deleted") {
+    if (idx >= 0) {
+      const steps = prevSteps.filter((_, i) => i !== idx);
+      state.plan = steps.length ? { ...state.plan!, steps, updatedAt: state.lineAt ?? state.plan?.updatedAt ?? null } : null;
+    }
+    return;
+  }
+
+  const activeText = str(input.activeForm)?.trim() || str(input.active_form)?.trim() || undefined;
+  if (idx >= 0) {
+    const existing = prevSteps[idx]!;
+    const nextStatus = rawStatus ? normalizePlanStatus(rawStatus) : existing.status;
+    const nextText = incomingText ?? existing.text;
+    const nextStep = mergePlanStep(existing, existing.id, nextText, nextStatus, activeText ?? existing.activeText, state.lineAt);
+    const steps = prevSteps.map((s, i) => (i === idx ? nextStep : s));
+    state.plan = {
+      steps,
+      explanation: state.plan?.explanation ?? null,
+      updatedAt: state.lineAt ?? state.plan?.updatedAt ?? null,
+    };
+    return;
+  }
+
+  if (!incomingText && !id) return;
+  const step = mergePlanStep(
+    undefined,
+    id ?? `step:${prevSteps.length + 1}`,
+    incomingText ?? `Task #${id}`,
+    rawStatus ? normalizePlanStatus(rawStatus) : "pending",
+    activeText,
+    state.lineAt,
+  );
+  state.plan = {
+    steps: [...prevSteps, step],
+    explanation: state.plan?.explanation ?? null,
+    updatedAt: state.lineAt ?? state.plan?.updatedAt ?? null,
+  };
+}
+
+function normalizePath(path: string): string {
+  return path.replace(/\\/g, "/").replace(/^\.\//, "");
+}
+
+function pathsMatch(a: string, b: string): boolean {
+  const na = normalizePath(a);
+  const nb = normalizePath(b);
+  return na === nb || na.endsWith(`/${nb}`) || nb.endsWith(`/${na}`);
+}
+
+function applyCodexDiff(state: ThreadState, line: Json): void {
+  const diff = str(line.diff) ?? "";
+  const files = arr(line.files).filter((f): f is string => typeof f === "string" && f.trim().length > 0);
+  const toolUseId = str(line.tool_use_id);
+  const parsedByFile = parseUnifiedDiff(diff, files);
+  if (parsedByFile.size === 0) return;
+
+  for (const [filePath, parsedHunks] of parsedByFile) {
+    if (!filePath || parsedHunks.length === 0) continue;
+    let target: ToolItem | undefined;
+    if (toolUseId) {
+      const byId = toolById(state, toolUseId);
+      if (byId && isEditTool(byId.name)) {
+        const existingPath = toolPath(byId);
+        if (!existingPath || pathsMatch(existingPath, filePath)) target = byId;
+      }
+    }
+    if (!target) {
+      for (let i = state.items.length - 1; i >= 0; i--) {
+        const item = state.items[i]!;
+        if (item.turn < state.turn) break;
+        if (item.kind !== "tool" || !isEditTool(item.name)) continue;
+        const existingPath = toolPath(item);
+        if (existingPath && pathsMatch(existingPath, filePath)) {
+          target = item;
+          break;
+        }
+      }
+    }
+    if (target) {
+      target.patch = parsedHunks;
+      if (target.status === "running") target.status = "ok";
+    } else {
+      const syntheticTool = newTool(state, `codex-diff:${state.turn}:${uid(state)}`, "Edit", { file_path: filePath }, null);
+      syntheticTool.status = "ok";
+      syntheticTool.patch = parsedHunks;
+    }
+  }
+}
+
 function hunks(value: unknown): MaviHunk[] | null {
   const list = arr(value)
     .map((h) => obj(h))
@@ -347,6 +592,13 @@ function onAssistant(state: ThreadState, line: Json): void {
       tool.name = str(block.name) ?? tool.name;
       tool.input = input;
       tool.partialInput = "";
+      if (tool.name === "TodoWrite" && Array.isArray(input.todos)) {
+        applyPlanSnapshot(state, input.todos);
+      } else if (tool.name === "TaskCreate") {
+        applyTaskCreate(state, id, input);
+      } else if (tool.name === "TaskUpdate") {
+        applyTaskUpdate(state, input);
+      }
     }
   }
 }
@@ -372,8 +624,30 @@ function onUser(state: ThreadState, line: Json): void {
       if (tool.approval?.state === "open") tool.approval.state = "void";
       if (meta) {
         const patch = hunks(meta.structuredPatch);
-        if (patch) tool.patch = patch;
+        if (patch) {
+          tool.patch = patch;
+        } else if (isEditTool(tool.name)) {
+          const diffText = str(meta.diff) ?? str(meta.patch);
+          if (diffText) {
+            const pathHint = toolPath(tool);
+            const parsed = parseUnifiedDiff(diffText, pathHint ? [pathHint] : []);
+            const firstHunks = [...parsed.values()].flat();
+            if (firstHunks.length) tool.patch = firstHunks;
+          } else if (typeof meta.newText === "string" || typeof meta.new_string === "string") {
+            const synthetic = hunksFromInput({ name: "Edit", input: meta });
+            if (synthetic.length) tool.patch = synthetic;
+          }
+        }
         if (str(meta.backgroundTaskId)) tool.background = true;
+      }
+      if (!tool.patch && isEditTool(tool.name) && text.includes("@@ -")) {
+        const pathHint = toolPath(tool);
+        const parsed = parseUnifiedDiff(text, pathHint ? [pathHint] : []);
+        const firstHunks = [...parsed.values()].flat();
+        if (firstHunks.length) tool.patch = firstHunks;
+      }
+      if (tool.name === "TaskCreate" && !isError) {
+        applyTaskCreateResult(state, id, text, meta);
       }
     } else if (block.type === "text") {
       const text = str(block.text) ?? "";
@@ -654,6 +928,15 @@ function onMavi(state: ThreadState, line: Json): void {
       break;
     case "mavi_redacted":
       push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone: "info", text: "A line held a credential and was withheld." });
+      break;
+    case "mavi_plan":
+    case "mavi_acp_plan": {
+      const entries = line.steps ?? line.entries ?? line.plan ?? line.todos;
+      applyPlanSnapshot(state, entries, str(line.explanation));
+      break;
+    }
+    case "mavi_codex_diff":
+      applyCodexDiff(state, line);
       break;
     default:
       break;

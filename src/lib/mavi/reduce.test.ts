@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { applyAll, applyLine, continueInNewSession, emptyThread, MAX_ITEMS, openApprovals } from "./reduce";
-import { toRows, summarize } from "./rows";
+import { describeTool, toRows, summarize, verbOf } from "./rows";
 import { allTurnTotals, collectChanges, hunksFromInput, describeCode } from "./changes";
 import type { ThreadState, ToolItem } from "./types";
 
@@ -461,5 +461,304 @@ describe("mavi_mode", () => {
     const countBefore = state.items.length;
     applyLine(state, JSON.stringify({ type: "mavi_mode", at: 4000 }));
     expect(state.items).toHaveLength(countBefore);
+  });
+});
+
+describe("execution plan reduction", () => {
+  it("updates ThreadState.plan from TodoWrite and preserves step timestamps", () => {
+    const state = emptyThread();
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "assistant",
+        message: {
+          id: "m1",
+          content: [
+            {
+              type: "tool_use",
+              id: "todo1",
+              name: "TodoWrite",
+              input: {
+                todos: [
+                  { id: "1", content: "Inspect schema", status: "in_progress", activeForm: "Inspecting schema" },
+                  { id: "2", content: "Write tests", status: "pending" },
+                ],
+              },
+            },
+          ],
+        },
+      }),
+      1,
+      10_000,
+    );
+    expect(state.plan?.steps).toEqual([
+      {
+        id: "1",
+        text: "Inspect schema",
+        activeText: "Inspecting schema",
+        status: "in_progress",
+        startedAt: 10_000,
+        completedAt: null,
+      },
+      {
+        id: "2",
+        text: "Write tests",
+        status: "pending",
+        startedAt: null,
+        completedAt: null,
+      },
+    ]);
+
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "assistant",
+        message: {
+          id: "m2",
+          content: [
+            {
+              type: "tool_use",
+              id: "todo2",
+              name: "TodoWrite",
+              input: {
+                todos: [
+                  { id: "1", content: "Inspect schema", status: "completed" },
+                  { id: "2", content: "Write tests", status: "in_progress" },
+                ],
+              },
+            },
+          ],
+        },
+      }),
+      2,
+      18_000,
+    );
+    expect(state.plan?.steps).toEqual([
+      {
+        id: "1",
+        text: "Inspect schema",
+        status: "completed",
+        startedAt: 10_000,
+        completedAt: 18_000,
+      },
+      {
+        id: "2",
+        text: "Write tests",
+        status: "in_progress",
+        startedAt: 18_000,
+        completedAt: null,
+      },
+    ]);
+  });
+
+  it("updates ThreadState.plan deterministically from TaskCreate and TaskUpdate", () => {
+    const state = emptyThread();
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "assistant",
+        message: {
+          id: "m1",
+          content: [{ type: "tool_use", id: "tc1", name: "TaskCreate", input: { subject: "Parse diffs" } }],
+        },
+      }),
+      1,
+      1000,
+    );
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "user",
+        message: {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "tc1", content: "Task #1 created" }],
+        },
+      }),
+      2,
+      1100,
+    );
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "assistant",
+        message: {
+          id: "m2",
+          content: [
+            { type: "tool_use", id: "tu1", name: "TaskUpdate", input: { taskId: "1", status: "in_progress" } },
+          ],
+        },
+      }),
+      3,
+      2000,
+    );
+    expect(state.plan?.steps).toEqual([
+      { id: "1", text: "Parse diffs", status: "in_progress", startedAt: 2000, completedAt: null },
+    ]);
+
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "assistant",
+        message: {
+          id: "m3",
+          content: [{ type: "tool_use", id: "tu2", name: "TaskUpdate", input: { taskId: "1", status: "completed" } }],
+        },
+      }),
+      4,
+      5000,
+    );
+    expect(state.plan?.steps[0]).toMatchObject({
+      id: "1",
+      text: "Parse diffs",
+      status: "completed",
+      startedAt: 2000,
+      completedAt: 5000,
+    });
+  });
+
+  it("updates ThreadState.plan from Codex mavi_plan and ACP mavi_acp_plan events", () => {
+    const codex = emptyThread();
+    applyLine(
+      codex,
+      JSON.stringify({
+        type: "mavi_plan",
+        source: "codex",
+        explanation: "Normalize diff stream",
+        steps: [
+          { id: "s1", text: "Inspect Codex schema", status: "completed" },
+          { id: "s2", text: "Parse mavi_codex_diff into hunks", status: "in_progress" },
+          { id: "s3", text: "Verify tests", status: "pending" },
+        ],
+      }),
+      1,
+      3000,
+    );
+    expect(codex.plan?.explanation).toBe("Normalize diff stream");
+    expect(codex.plan?.steps.map((s) => [s.text, s.status])).toEqual([
+      ["Inspect Codex schema", "completed"],
+      ["Parse mavi_codex_diff into hunks", "in_progress"],
+      ["Verify tests", "pending"],
+    ]);
+
+    const acp = emptyThread();
+    applyLine(
+      acp,
+      JSON.stringify({
+        type: "mavi_acp_plan",
+        entries: [
+          { content: "Read config", status: "completed" },
+          { content: "Apply patch", status: "inProgress" },
+        ],
+      }),
+      1,
+      4000,
+    );
+    expect(acp.plan?.steps.map((s) => [s.text, s.status])).toEqual([
+      ["Read config", "completed"],
+      ["Apply patch", "in_progress"],
+    ]);
+  });
+
+  it("recognizes TaskCreate and TaskUpdate in rows.ts and summarizes plan progress", () => {
+    expect(verbOf("TaskCreate")).toBe("plan");
+    expect(verbOf("TaskUpdate")).toBe("plan");
+    const todo = {
+      name: "TodoWrite",
+      input: {
+        todos: [
+          { content: "Step 1", status: "completed" },
+          { content: "Step 2", status: "in_progress", activeForm: "Working on step 2" },
+          { content: "Step 3", status: "pending" },
+        ],
+      },
+      partialInput: "",
+    } as unknown as ToolItem;
+    expect(summarize([todo])).toBe("Updated plan (1 of 3)");
+    expect(describeTool(todo, null)).toBe("Plan (1 of 3) · Working on step 2");
+
+    const tc = { name: "TaskCreate", input: { subject: "Add diff parser" }, partialInput: "" } as unknown as ToolItem;
+    const tu = { name: "TaskUpdate", input: { taskId: "1", status: "completed" }, partialInput: "" } as unknown as ToolItem;
+    expect(describeTool(tc, null)).toBe("Add diff parser");
+    expect(describeTool(tu, null)).toBe("Task #1 (completed)");
+    expect(summarize([tc, tu])).toBe("Updated plan (1 of 2)");
+  });
+});
+
+describe("Codex and ACP live diff parity", () => {
+  it("parses mavi_codex_diff into MaviHunk records and non-zero +/- counts in collectChanges", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "fix auth", turn: 1 }));
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "assistant",
+        message: {
+          id: "m1",
+          content: [{ type: "tool_use", id: "fc-1", name: "Edit", input: { file_path: "src/auth.rs", files: ["src/auth.rs"] } }],
+        },
+      }),
+    );
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "mavi_codex_diff",
+        tool_use_id: "fc-1",
+        files: ["src/auth.rs"],
+        diff: "@@ -10,2 +10,3 @@ fn check() {\n keep\n-old\n+new\n+added",
+      }),
+    );
+    applyLine(state, JSON.stringify({ type: "result", subtype: "success", is_error: false }));
+
+    const changes = collectChanges(state, "/repo", { kind: "turn", turn: 1 });
+    expect(changes).toHaveLength(1);
+    expect(changes[0]).toMatchObject({
+      path: "src/auth.rs",
+      attributed: true,
+      latestState: "applied",
+      added: 2,
+      removed: 1,
+    });
+    expect(changes[0]!.edits[0]!.fromInput).toBe(false);
+    expect(changes[0]!.edits[0]!.hunks).toEqual([
+      { oldStart: 10, oldLines: 2, newStart: 10, newLines: 3, lines: [" keep", "-old", "+new", "+added"] },
+    ]);
+    expect(allTurnTotals(state, "/repo").get(1)).toEqual({ files: 1, added: 2, removed: 1 });
+  });
+
+  it("extracts parsed hunks for ACP Edit tool calls from tool_use_result diff metadata", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "update lib", turn: 1 }));
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "assistant",
+        message: {
+          id: "m1",
+          content: [{ type: "tool_use", id: "tc-9", name: "Edit", input: { file_path: "src/lib.rs" } }],
+        },
+      }),
+    );
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "user",
+        message: {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "tc-9", is_error: false, content: "ok" }],
+        },
+        tool_use_result: { oldText: "let x = 1;\n", newText: "let x = 2;\nlet y = 3;\n" },
+      }),
+    );
+
+    const changes = collectChanges(state, "/repo", { kind: "turn", turn: 1 });
+    expect(changes).toHaveLength(1);
+    expect(changes[0]).toMatchObject({
+      path: "src/lib.rs",
+      attributed: true,
+      latestState: "applied",
+      added: 2,
+      removed: 1,
+    });
+    expect(changes[0]!.edits[0]!.hunks[0]!.lines).toEqual(["-let x = 1;", "+let x = 2;", "+let y = 3;"]);
   });
 });
