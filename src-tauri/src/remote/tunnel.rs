@@ -9,6 +9,7 @@ use crate::alerts::approval_broker::ApprovalTicketSummary;
 use crate::insights::spend::{
     SessionSpendRow, SpendBreakerConfig, SpendBreakerStatus, SpendSummary,
 };
+#[cfg(feature = "gui")]
 use crate::mavi::MaviState;
 use crate::remote::codex_app_server::CodexAppServerClient;
 use crate::remote::config::{KeychainStatus, REMOTE_APPROVAL_STATE_FILE};
@@ -297,6 +298,8 @@ pub enum RemoteStopTarget {
         turn_id: Option<String>,
     },
     /// Hosted Mavi session controlled via `MaviSession::interrupt` / `MaviSession::stop`.
+    /// Mavi threads are hosted only by the desktop app, so a headless build has none.
+    #[cfg(feature = "gui")]
     Mavi {
         state: MaviState,
         session_id: String,
@@ -490,6 +493,7 @@ async fn execute_verified_stop(
                 },
             }
         }
+        #[cfg(feature = "gui")]
         RemoteStopTarget::Mavi { state, session_id } => {
             let res = match req.mode {
                 SessionStopMode::InterruptTurn => state.interrupt_session(session_id),

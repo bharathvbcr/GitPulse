@@ -74,6 +74,17 @@ pub(crate) mod macos_cf;
 pub mod markdown;
 #[cfg(feature = "gui")]
 pub mod mavi;
+/// The headless build hosts no Mavi threads (the chat surface, its sessions and
+/// `MaviState` are desktop-only), but `wayloded` still answers the
+/// `mavi.file_diff` and `mavi.fingerprint` control-plane RPCs a desktop's
+/// remote thread asks of it. Those need only the SSH path rules and the
+/// worktree diff and fingerprint readers, which use no Tauri, so the headless
+/// build compiles just those two files from `src/mavi/`.
+#[cfg(not(feature = "gui"))]
+pub mod mavi {
+    pub mod ssh;
+    pub(crate) mod worktree;
+}
 pub mod mcp;
 // Declarative mods are a desktop customization surface: the watcher emits to the
 // Tauri webview, and every caller is the desktop shell. Headless builds have no
