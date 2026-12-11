@@ -1,4 +1,5 @@
 import { get, writable } from "svelte/store";
+import { diagnostics } from "../diagnostics/diagnostics";
 import { describeError } from "../ui/copy/describeFailure";
 
 export interface PromptBaseOptions {
@@ -63,10 +64,55 @@ function takePending(): PendingPrompt | null {
   return current;
 }
 
+/** Number of currently mounted `PromptModal` instances in this document. */
+let mountedHostCount = 0;
+
+/**
+ * Registers a mounted `PromptModal` host and returns an idempotent unregister
+ * callback. While zero hosts are mounted in a browser document, `begin()`
+ * resolves immediately as cancelled instead of hanging forever; if the last
+ * host unmounts while a prompt is open (e.g. an error-boundary crash), the
+ * pending prompt is cancelled immediately so callers never deadlock.
+ */
+export function registerPromptHost(): () => void {
+  mountedHostCount += 1;
+  let registered = true;
+  return () => {
+    if (!registered) return;
+    registered = false;
+    mountedHostCount = Math.max(0, mountedHostCount - 1);
+    if (mountedHostCount === 0) {
+      const orphaned = takePending();
+      if (orphaned) {
+        diagnostics.warn(
+          "modal",
+          `Prompt host unmounted while "${orphaned.options.title}" was open; resolving as cancelled.`,
+        );
+        orphaned.resolve(null);
+      }
+    }
+  };
+}
+
+/** Number of currently mounted `PromptModal` hosts. */
+export function getPromptHostCount(): number {
+  return mountedHostCount;
+}
+
 function begin(options: PromptOptions): Promise<string | boolean | null> {
   // One prompt at a time: a newer request retires the previous one as
   // cancelled so its awaiter never hangs.
   takePending()?.resolve(null);
+  // In a browser/webview document, a PromptModal host must be mounted to
+  // render and answer prompts. In plain Node unit tests (`document` absent),
+  // tests drive `completePrompt` / `cancelPrompt` directly without mounting.
+  if (mountedHostCount === 0 && typeof document !== "undefined") {
+    diagnostics.warn(
+      "modal",
+      `Prompt "${options.title}" requested with no mounted PromptModal host; resolving as cancelled.`,
+    );
+    return Promise.resolve(null);
+  }
   return new Promise((resolve) => {
     promptState.set({ options, resolve });
   });

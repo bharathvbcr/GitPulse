@@ -123,4 +123,10 @@ describe("PromptModal", () => {
     completePrompt(ALTERNATE_ANSWER);
     expect(await plain).toBe(false);
   });
+
+  it("registers and unregisters its modal host through onMount", async () => {
+    const { readFileSync } = await import("node:fs");
+    const source = readFileSync(new URL("./PromptModal.svelte", import.meta.url), "utf8");
+    expect(source).toContain("onMount(() => registerPromptHost())");
+  });
 });

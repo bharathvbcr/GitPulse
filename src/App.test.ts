@@ -573,3 +573,61 @@ describe("title-bar overflow", () => {
     expect(gate.indexOf("blockedWhilePrompting")).toBeLessThan(gate.indexOf("canDispatchMenuEvent("));
   });
 });
+
+describe("shared overlays in popout mode", () => {
+  const { template } = scriptAndTemplate(source);
+  const popoutStart = template.indexOf("{#if !isPopoutMode}");
+  const popoutShellMarker = template.indexOf('<LazyView load={loadPopoutShell}', popoutStart);
+  const popoutElse = template.lastIndexOf("{:else}", popoutShellMarker);
+  const popoutEnd = template.indexOf("{/if}", popoutShellMarker);
+  const mainOnlyBranch = template.slice(popoutStart, popoutElse);
+  const sharedFooter = template.slice(popoutEnd + "{/if}".length);
+  const popoutShellSource = readFileSync(
+    join(dirname(fileURLToPath(import.meta.url)), "lib/components/PopoutShell.svelte"),
+    "utf8",
+  );
+
+  it("mounts ToastContainer, Tooltip, and PromptModal unconditionally outside {#if !isPopoutMode}", () => {
+    expect(popoutStart).toBeGreaterThan(-1);
+    expect(popoutElse).toBeGreaterThan(popoutStart);
+    expect(popoutEnd).toBeGreaterThan(popoutShellMarker);
+
+    for (const overlay of ["<ToastContainer />", "<Tooltip />", "<PromptModal />"]) {
+      expect(sharedFooter, `${overlay} must be rendered outside {#if !isPopoutMode}`).toContain(overlay);
+      expect(mainOnlyBranch, `${overlay} must not be duplicated inside {#if !isPopoutMode}`).not.toContain(overlay);
+      expect(popoutShellSource, `${overlay} must not be duplicated in PopoutShell`).not.toContain(overlay);
+      expect(template.split(overlay).length - 1, `${overlay} must mount at most once`).toBe(1);
+    }
+  });
+
+  it("keeps PromptModal inside its protected wrapper and dedicated error boundary", () => {
+    const start = sharedFooter.indexOf('<div data-waylode-protected="true"');
+    const end = sharedFooter.indexOf("</div>", start);
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    const block = sharedFooter.slice(start, end + "</div>".length);
+    expect(block).toContain("<svelte:boundary");
+    expect(block).toContain('paneCrashes.report("prompt", error)');
+    expect(block).toContain("<PromptModal />");
+  });
+
+  it("removes the redundant inner {#if !isPopoutMode} guard around CrashReportDialog", () => {
+    expect(template.match(/\{#if !isPopoutMode\}/g)).toHaveLength(1);
+    expect(mainOnlyBranch).toContain("loadCrashReportDialog");
+  });
+
+  it("keeps main-window-only overlays inside {#if !isPopoutMode}", () => {
+    for (const mainOnly of [
+      "loadCommandPalette",
+      "loadSettingsModal",
+      "<ProductTour",
+      "<CoachMark",
+      "loadCrashReportDialog",
+      "<Splash />",
+    ]) {
+      expect(mainOnlyBranch, `${mainOnly} must stay in main-window branch`).toContain(mainOnly);
+      expect(sharedFooter, `${mainOnly} must not mount in popout mode`).not.toContain(mainOnly);
+    }
+  });
+});
+

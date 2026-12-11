@@ -38,10 +38,11 @@ describe("Waylode DOM moddability and protected contracts", () => {
 
   it("places PromptModal inside a sibling [data-waylode-protected='true'] boundary, never inside a moddable ancestor", () => {
     const app = read("src/App.svelte");
-    const protectedBlock = app.slice(
-      app.indexOf('<div data-waylode-protected="true"'),
-      app.indexOf("<Splash />"),
-    );
+    const start = app.indexOf('<div data-waylode-protected="true"');
+    const end = app.indexOf("</div>", start);
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    const protectedBlock = app.slice(start, end + "</div>".length);
     expect(protectedBlock).toContain("<PromptModal />");
     expect(protectedBlock).not.toContain('data-waylode-moddable="true"');
   });
