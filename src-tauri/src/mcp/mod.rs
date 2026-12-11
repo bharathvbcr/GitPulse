@@ -2929,7 +2929,10 @@ pub fn tools() -> Vec<Value> {
 /// By default returns the 3-tool discovery and invocation facade (<4 KB total)
 /// so clients keep startup context constant regardless of catalog growth. When
 /// `--legacy-flat-tools` or `WAYLODE_MCP_FLAT_TOOLS=1` is set, returns the flat
-/// canonical tool list filtered to exclude disabled `McpFamily` tools.
+/// canonical tool list filtered to exclude disabled `McpFamily` tools (and
+/// includes deprecated `gitpulse_*` aliases when `WAYLODE_MCP_EXPOSE_LEGACY=1`
+/// is also set; in facade mode `gitpulse_*` aliases still resolve via
+/// `waylode_tool_invoke`, `waylode_tool_describe`, and direct calls).
 pub fn listed_tools() -> Vec<Value> {
     if !flat_tools_enabled() {
         return facade::facade_tools().to_vec();
@@ -5238,17 +5241,26 @@ pub fn tool_catalog() -> Vec<McpToolInfo> {
 fn discover_instructions() -> String {
     let mut families = crate::tool_config::mcp_enabled_family_keys();
     if suppress_devmap_tools() {
-        families.retain(|family| *family != "devmap");
+        let has_enabled_devmap_family_tool = catalog().iter().any(|entry| {
+            entry["name"].as_str().is_some_and(|name| {
+                facade::is_canonical_tool_enabled(name)
+                    && crate::tool_config::mcp_tool_family_keys(name).contains(&"devmap")
+            })
+        });
+        if !has_enabled_devmap_family_tool {
+            families.retain(|family| *family != "devmap");
+        }
     }
     families.push("core");
     let family_list = families.join(", ");
+    let pairing_note = "Set WAYLODE_MCP_NO_DEVMAP=1 when pairing waylode-mcp with standalone devmap mcp to avoid duplicate devmap_* registrations.";
     if flat_tools_enabled() {
         format!(
-            "Waylode control plane (legacy flat-tools mode). Enabled tool families: {family_list}. Full schemas are also readable via waylode://tools/{{name}}/schema and repository views via waylode://<facet>{{+repo_path}} (waylode://server/manifest lists server capabilities). Pass absolute repo_path on every repository-scoped call."
+            "Waylode control plane (legacy flat-tools mode). Enabled tool families: {family_list}. Full schemas are also readable via waylode://tools/{{name}}/schema and repository views via waylode://<facet>{{+repo_path}} (waylode://server/manifest lists server capabilities). Pass absolute repo_path on every repository-scoped call. {pairing_note}"
         )
     } else {
         format!(
-            "Waylode control plane via 3-tool facade: call waylode_catalog_search to find enabled tools by keyword/family/read_only, waylode_tool_describe (or resource waylode://tools/{{name}}/schema) to inspect full JSON schemas, and waylode_tool_invoke to execute any enabled canonical tool. Enabled families: {family_list}. Views are also addressable as waylode://<facet>{{+repo_path}} resources. Pass absolute repo_path on every repository-scoped call."
+            "Waylode control plane via 3-tool facade: call waylode_catalog_search to find enabled tools by keyword/family/read_only, waylode_tool_describe (or resource waylode://tools/{{name}}/schema) to inspect full JSON schemas, and waylode_tool_invoke to execute any enabled canonical tool. Enabled families: {family_list}. Views are also addressable as waylode://<facet>{{+repo_path}} resources. Pass absolute repo_path on every repository-scoped call. {pairing_note}"
         )
     }
 }

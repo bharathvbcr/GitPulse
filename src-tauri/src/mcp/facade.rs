@@ -394,6 +394,13 @@ fn handle_tool_invoke(arguments: &Value) -> Result<Value, String> {
             args.tool_name
         ));
     }
+    if suppress_devmap_tools() && super::devmap_parity::TOOL_NAMES.contains(&canonical.as_ref()) {
+        return Err(format!(
+            "Tool '{}' is unavailable while {} is enabled.",
+            canonical,
+            super::NO_DEVMAP_ENV
+        ));
+    }
     let inner_args = args.arguments.unwrap_or_else(|| json!({}));
     super::handle_tool_call(&args.tool_name, &inner_args)
 }

@@ -1326,6 +1326,55 @@ fn facade_discovery_schema_resource_invoke_and_legacy_flat_flag_work_over_stdio(
         !flat_names.contains(&"waylode_awake_session"),
         "default-off awake tool must be excluded in --legacy-flat-tools mode"
     );
+
+    // 4. WAYLODE_MCP_NO_DEVMAP=1 rejects suppressed devmap_* via waylode_tool_invoke
+    //    while keeping the devmap family in discover instructions for waylode_codeintel_*.
+    let mut no_devmap = Session::open_with(|_home, command| {
+        command.env("WAYLODE_MCP_NO_DEVMAP", "1");
+    });
+    let no_devmap_replies = no_devmap.ask(
+        vec![
+            (201, line(201, "server/discover", json!({}))),
+            (
+                202,
+                line(
+                    202,
+                    "tools/call",
+                    json!({
+                        "name": "waylode_tool_invoke",
+                        "arguments": {
+                            "tool_name": "devmap_status",
+                            "arguments": { "repo_path": "/no/such/repo" }
+                        }
+                    }),
+                ),
+            ),
+        ],
+        WAIT,
+    );
+    let instructions = no_devmap_replies[&201]["result"]["instructions"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        instructions.contains("devmap"),
+        "discover instructions should keep devmap family when waylode_codeintel_* tools remain enabled: {instructions}"
+    );
+    assert!(
+        instructions.contains("WAYLODE_MCP_NO_DEVMAP=1"),
+        "discover instructions should retain pairing guidance: {instructions}"
+    );
+    assert_eq!(
+        no_devmap_replies[&202]["result"]["isError"], true,
+        "suppressed devmap_* tool must be rejected by waylode_tool_invoke: {}",
+        no_devmap_replies[&202]
+    );
+    let err_text = no_devmap_replies[&202]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        err_text.contains("WAYLODE_MCP_NO_DEVMAP"),
+        "expected WAYLODE_MCP_NO_DEVMAP refusal message, got: {err_text}"
+    );
 }
 
 #[test]
