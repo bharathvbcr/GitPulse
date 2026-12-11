@@ -81,9 +81,19 @@
     Radio,
     Bookmark,
     BookmarkPlus,
-    AlertTriangle,
   } from "@lucide/svelte";
   import LiveSpendHud from "./LiveSpendHud.svelte";
+  import TerminalBroadcastBar from "./TerminalBroadcastBar.svelte";
+  import {
+    dispatchBroadcastSignal,
+    dispatchBroadcastText,
+    pruneExcludedBroadcastIds,
+    resolveBroadcastState,
+    toggleBroadcastPaneSelection,
+    type BroadcastDispatchResult,
+    type BroadcastSignal,
+    type BroadcastTargetSession,
+  } from "../terminal/broadcastInput";
   import {
     captureSplitRecipe,
     materializeRecipeTree,
@@ -631,6 +641,8 @@
   let splitGroups = $state<SplitGroup[]>([]);
   let zoomedPaneId = $state<string | null>(null);
   let broadcastInput = $state(false);
+  let broadcastExcludedIds = $state<Set<string>>(new Set());
+  let broadcastBar = $state<TerminalBroadcastBar | undefined>(undefined);
   let recipesMenuOpen = $state(false);
   let recipeNameDraft = $state("");
   let recipesAnchorEl = $state<HTMLButtonElement | undefined>(undefined);
@@ -873,32 +885,79 @@
   const splitIds = $derived(splitRoot ? visibleIds : null);
   const splitLayout = $derived(computeSplitLayout(splitRoot, activeId, zoomedPaneId));
   const allSplitLeafIds = $derived(splitRoot ? leafPaneIds(splitRoot) : []);
-  /** The panes broadcast could reach: terminal panes of the split, not file or browser panes. */
-  const broadcastEligible = $derived(
-    splitRoot
-      ? allSplitLeafIds.filter((id) => {
-          const tab = tabState.tabs.find((candidate) => candidate.id === id);
-          return tab && tab.launcher !== "file" && tab.launcher !== "browser";
-        })
-      : [],
+  const broadcastState = $derived(
+    resolveBroadcastState({
+      splitRoot,
+      activeId,
+      zoomedPaneId,
+      tabs: tabState.tabs,
+      excludedIds: broadcastExcludedIds,
+      labelFor: tabLabel,
+    }),
   );
-  const broadcastTargets = $derived(broadcastInput ? broadcastEligible : []);
 
-  // Broadcast turns off once fewer than two panes could receive it. The effect
-  // never reads `broadcastInput` (it writes it, so a tracked read would make it
-  // invalidate itself); the toggle refuses to turn it on below two panes instead.
+  // Broadcast closes once the split group no longer has at least two terminal
+  // panes (zooming keeps the bar open in a paused state so unzooming restores
+  // the user's target selection). Prune stale exclusions whenever panes close.
   $effect(() => {
-    if (!splitRoot || broadcastEligible.length < 2) {
-      broadcastInput = false;
-    }
+    const canBroadcast = broadcastState.canBroadcast;
+    const eligibleIds = broadcastState.panes.map((pane) => pane.id);
+    untrack(() => {
+      if (!canBroadcast) {
+        broadcastInput = false;
+      }
+      const pruned = pruneExcludedBroadcastIds(broadcastExcludedIds, eligibleIds);
+      if (pruned.size !== broadcastExcludedIds.size) {
+        broadcastExcludedIds = pruned;
+      }
+    });
   });
 
-  function handlePanePtyInput(sourceTabId: string, data: string, binary: boolean) {
-    if (!broadcastInput || !splitRoot) return;
-    for (const targetId of broadcastTargets) {
-      if (targetId === sourceTabId) continue;
-      sessions[targetId]?.sendRawInput(data, binary);
+  function toggleBroadcastBar() {
+    if (broadcastInput) {
+      broadcastInput = false;
+      return;
     }
+    if (!broadcastState.canBroadcast) return;
+    broadcastInput = true;
+    void tick().then(() => broadcastBar?.focusInput());
+  }
+
+  function broadcastSessionsFor(targetIds: readonly string[]): Record<string, BroadcastTargetSession | undefined> {
+    const map: Record<string, BroadcastTargetSession | undefined> = {};
+    for (const id of targetIds) {
+      const session = sessions[id];
+      if (!session) continue;
+      map[id] = {
+        insertChecked: (text, options) => session.insertChecked(text, options),
+        sendRawInput: (data, binary) => session.sendRawInput(data, binary),
+      };
+    }
+    return map;
+  }
+
+  function activeBroadcastTargets() {
+    const allowed = new Set(broadcastState.dispatchTargetIds);
+    return broadcastState.panes.filter((pane) => pane.visible && allowed.has(pane.id));
+  }
+
+  function handleBroadcastText(text: string, sendNewline: boolean): BroadcastDispatchResult {
+    const targets = activeBroadcastTargets();
+    return dispatchBroadcastText(
+      text,
+      targets,
+      broadcastSessionsFor(targets.map((target) => target.id)),
+      { sendNewline },
+    );
+  }
+
+  function handleBroadcastSignal(signal: BroadcastSignal): BroadcastDispatchResult {
+    const targets = activeBroadcastTargets();
+    return dispatchBroadcastSignal(
+      signal,
+      targets,
+      broadcastSessionsFor(targets.map((target) => target.id)),
+    );
   }
 
   let recipeBranchSeq = 0;
@@ -6233,17 +6292,17 @@
         <LiveSpendHud variant="terminal" {repoPath} />
         <button
           type="button"
-          class="gp-btn px-1.5! py-0.5! text-micro! flex items-center gap-1 {broadcastInput ? 'bg-danger/15 border-danger/65 text-danger font-semibold' : 'text-textMuted'}"
+          class="gp-btn px-1.5! py-0.5! text-micro! flex items-center gap-1 {broadcastInput ? 'bg-accent/15 border-accent/65 text-accent font-semibold' : 'text-textMuted'}"
           data-size="sm"
           data-testid="terminal-broadcast-toggle"
           aria-pressed={broadcastInput}
-          disabled={!splitRoot}
+          disabled={!broadcastState.canBroadcast}
           title={broadcastInput
-            ? "Broadcast Input ACTIVE — keystrokes go to all panes in the active split group. Click to turn off."
-            : splitRoot
-              ? "Broadcast typed keystrokes to all panes in the active split group"
-              : "Open a split group (2+ panes) to broadcast input"}
-          onclick={() => (broadcastInput = !broadcastInput && broadcastEligible.length >= 2)}
+            ? "Broadcast input bar is open — click to close"
+            : broadcastState.canBroadcast
+              ? "Open broadcast input bar to send commands to selected visible split panes"
+              : "Open a split group (2+ terminal panes) to broadcast input"}
+          onclick={toggleBroadcastBar}
         >
           <Radio size={12} class={broadcastInput ? "animate-pulse" : ""} />
           <span>{broadcastInput ? "Broadcast ON" : "Broadcast"}</span>
@@ -7425,24 +7484,27 @@
     <div class="relative h-0 shrink-0" style:z-index={LAYERS.SCROLL_CUE} data-terminal-overlay="notices">
       <div class="absolute inset-x-0 top-0 flex flex-col gap-2 px-3 pt-2 pointer-events-none *:pointer-events-auto *:shadow-lg *:max-h-[60vh] *:overflow-y-auto">
       {#if broadcastInput && splitRoot && mode === "shell"}
-        <div
-          class="gp-notice text-micro flex items-center justify-between gap-2"
-          data-tone="danger"
-          role="status"
-          data-testid="terminal-broadcast-banner"
-        >
-          <span class="flex items-center gap-1.5 font-semibold">
-            <AlertTriangle size={12} class="shrink-0" />
-            <span>BROADCAST INPUT ACTIVE — keystrokes go to {broadcastTargets.length} panes in this split group</span>
-          </span>
-          <button
-            type="button"
-            class="gp-btn text-danger border-danger/65"
-            data-size="sm"
-            onclick={() => (broadcastInput = false)}
-          >
-            Turn off
-          </button>
+        <div data-testid="terminal-broadcast-banner">
+          <TerminalBroadcastBar
+            bind:this={broadcastBar}
+            state={broadcastState}
+            onTogglePane={(paneId) => {
+              broadcastExcludedIds = toggleBroadcastPaneSelection(broadcastExcludedIds, paneId);
+            }}
+            onSelectAllVisible={() => {
+              const next = new Set(broadcastExcludedIds);
+              for (const id of broadcastState.visibleTerminalIds) next.delete(id);
+              broadcastExcludedIds = next;
+            }}
+            onClearAllVisible={() => {
+              const next = new Set(broadcastExcludedIds);
+              for (const id of broadcastState.visibleTerminalIds) next.add(id);
+              broadcastExcludedIds = next;
+            }}
+            onDispatchText={handleBroadcastText}
+            onDispatchSignal={handleBroadcastSignal}
+            onClose={() => (broadcastInput = false)}
+          />
         </div>
       {/if}
       {#if trayEntries.length > 0}
@@ -8262,7 +8324,6 @@
               onSendToAgent={sendReferenceToAgent}
               onRunInNewShell={(cmd, sub) => void runCommandInNewSplitShell(tab.id, cmd, sub)}
               onAgentStatus={(st) => { tabAgentStatuses = { ...tabAgentStatuses, [tab.id]: st }; }}
-              onPtyInput={(data, binary) => handlePanePtyInput(tab.id, data, binary)}
               revealSelf={() => { showShell(); selectTab(tab.id); void tick().then(() => revealTab(tab.id)); }}
               confirmCloseSelf={() => confirmClose(tab.id)}
               title={effectiveSessionTitle(tab, effectiveAgentStatuses[tab.id])}
