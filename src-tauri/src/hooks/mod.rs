@@ -5446,6 +5446,7 @@ mod secret_gate {
                     Some(&ScanFailure(
                         "hook deadline exceeded before the staged changes could be scanned".into(),
                     )),
+                    None,
                 )
                 .into_message(),
             );
@@ -5576,6 +5577,7 @@ mod secret_gate {
                         Some(&ScanFailure(
                             "hook deadline exceeded before the push could be scanned".into(),
                         )),
+                        None,
                     )
                     .into_message(),
                 );

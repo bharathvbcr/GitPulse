@@ -54,8 +54,8 @@
 //! not all here fails the scan.
 
 use super::staged::{
-    record_override_event, refusal_with_approval, scan_blobs, Gate, OverrideApproval, Policy,
-    ScanFailure,
+    record_override_event, refusal, refusal_with_approval, scan_blobs, Gate, OverrideApproval,
+    Policy, ScanFailure,
 };
 use super::{
     note_scan_completed, pair_sections, parse_patch, parse_raw, Paired, RawEntry, SkipReason,
@@ -742,6 +742,12 @@ fn push_target_ref(repo: &Path, range: &PushRange, refs: PushRefs<'_>) -> String
     match refs {
         PushRefs::Tag(tag) => format!("{}:refs/tags/{tag}", range.remote),
         PushRefs::Branch(Some(branch)) => format!("{}:refs/heads/{branch}", range.remote),
+        // Multi-ref pushes bind to the namespace they update; the digest also
+        // carries every resolved commit and non-commit, so a ref that moves in
+        // that namespace still invalidates the approval.
+        PushRefs::All => format!("{}:refs/heads/*", range.remote),
+        PushRefs::Tags => format!("{}:refs/tags/*", range.remote),
+        PushRefs::Mirror => format!("{}:refs/*", range.remote),
         PushRefs::Branch(None) => {
             let head = git(repo, &["rev-parse", "--symbolic-full-name", "HEAD"])
                 .ok()
