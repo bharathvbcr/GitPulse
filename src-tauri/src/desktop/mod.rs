@@ -25,6 +25,7 @@ mod tray;
 #[cfg(target_os = "macos")]
 pub mod webcrash;
 pub mod webview_perf;
+pub mod workspace_windows;
 
 pub use hibernate::{
     cmd_idle_memory_status, cmd_main_hibernate, cmd_main_ready, cmd_webview_idle_hint,
@@ -153,42 +154,89 @@ pub fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, id: &str) {
 }
 
 pub fn handle_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
-    // A window that has just taken focus is on screen. (Losing focus says
-    // nothing: the window may still be showing.)
-    if matches!(event, WindowEvent::Focused(true)) && window.label() == "main" {
+    let label = window.label();
+    // A workspace window that has just taken focus is on screen. (Losing focus
+    // says nothing: the window may still be showing.)
+    if matches!(event, WindowEvent::Focused(true))
+        && workspace_windows::is_workspace_window_label(label)
+    {
         crate::workbench::external_changes::note_main_window_on_screen(true);
-        if let Some(desktop) = window.app_handle().try_state::<DesktopState>() {
-            if !desktop.hibernation.is_hibernated_or_absent() {
-                desktop
-                    .hibernation
-                    .set_lifecycle(hibernate::MainWindowLifecycle::Visible);
+        crate::sysload::sampler::set_app_hibernated(false);
+        if label == workspace_windows::MAIN_LABEL {
+            if let Some(desktop) = window.app_handle().try_state::<DesktopState>() {
+                if !desktop.hibernation.is_hibernated_or_absent() {
+                    desktop
+                        .hibernation
+                        .set_lifecycle(hibernate::MainWindowLifecycle::Visible);
+                }
             }
         }
     }
-    if matches!(event, WindowEvent::Destroyed) && window.label() == "main" {
+    if matches!(event, WindowEvent::Destroyed) {
         let app = window.app_handle();
-        if let Some(desktop) = app.try_state::<DesktopState>() {
-            desktop.hibernation.set_main_ready(false);
-            let lifecycle = desktop.hibernation.lifecycle();
-            if lifecycle == hibernate::MainWindowLifecycle::Hibernating {
-                hibernate::complete_hibernated_transition(app);
-            } else if lifecycle != hibernate::MainWindowLifecycle::Waking
-                && lifecycle != hibernate::MainWindowLifecycle::Hibernated
-            {
-                desktop
-                    .hibernation
-                    .set_lifecycle(hibernate::MainWindowLifecycle::Hibernated);
-                crate::workbench::external_changes::note_main_window_on_screen(false);
-            }
-            if desktop.hibernation.take_wake_after_destroy() {
-                let wake_app = app.clone();
-                if let Err(error) = app.run_on_main_thread(move || {
-                    if let Err(err) = reveal_main(&wake_app) {
-                        log::warn!(target: "desktop", "Could not reveal main window after destroy: {err}");
+        if label == workspace_windows::MAIN_LABEL {
+            crate::alerts::clear_visible_sessions_for_window(label);
+            if let Some(desktop) = app.try_state::<DesktopState>() {
+                desktop.hibernation.set_main_ready(false);
+                let lifecycle = desktop.hibernation.lifecycle();
+                if lifecycle == hibernate::MainWindowLifecycle::Hibernating {
+                    hibernate::complete_hibernated_transition(app);
+                } else if lifecycle != hibernate::MainWindowLifecycle::Waking
+                    && lifecycle != hibernate::MainWindowLifecycle::Hibernated
+                {
+                    desktop
+                        .hibernation
+                        .set_lifecycle(hibernate::MainWindowLifecycle::Hibernated);
+                    if !workspace_windows::any_visible_workspace_window_excluding(
+                        app,
+                        Some(workspace_windows::MAIN_LABEL),
+                    ) {
+                        crate::workbench::external_changes::note_main_window_on_screen(false);
                     }
-                }) {
-                    log::warn!(target: "desktop", "Could not schedule post-destroy wake: {error}");
                 }
+                if desktop.hibernation.take_wake_after_destroy() {
+                    let wake_app = app.clone();
+                    if let Err(error) = app.run_on_main_thread(move || {
+                        if let Err(err) = reveal_main(&wake_app) {
+                            log::warn!(target: "desktop", "Could not reveal main window after destroy: {err}");
+                        }
+                    }) {
+                        log::warn!(target: "desktop", "Could not schedule post-destroy wake: {error}");
+                    }
+                }
+            }
+        } else if workspace_windows::is_popout_label(label) {
+            if let Some(sessions) = app.try_state::<crate::terminal::TerminalSessions>() {
+                let detached = crate::terminal::detach_for_window(&sessions, label);
+                if detached > 0 {
+                    log::info!(
+                        target: "terminal",
+                        "popout window '{label}' closed; {detached} terminal session(s) detached and still running"
+                    );
+                }
+            }
+            crate::alerts::clear_visible_sessions_for_window(label);
+            let any_visible =
+                workspace_windows::any_visible_workspace_window_excluding(app, Some(label));
+            if !any_visible {
+                crate::workbench::external_changes::note_main_window_on_screen(false);
+                if app.try_state::<DesktopState>().is_some_and(|desktop| {
+                    desktop.hibernation.lifecycle() == hibernate::MainWindowLifecycle::Hibernated
+                }) {
+                    crate::sysload::sampler::set_app_hibernated(true);
+                }
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let state = menu_state(app);
+                apply_dock_policy(
+                    app,
+                    dock_policy(
+                        state.show_status_icon,
+                        state.hide_dock_when_closed,
+                        any_visible,
+                    ),
+                );
             }
         }
     }
@@ -201,7 +249,8 @@ pub fn handle_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) 
 
 /// Returns whether the native close must be prevented after routing it.
 fn request_window_close<R: Runtime>(window: &Window<R>) -> bool {
-    if window.label() == popover::LABEL {
+    let label = window.label();
+    if label == popover::LABEL {
         // Through the popover's own hide, so its visibility and idle timer
         // follow a close the way they follow every other dismissal.
         if let Err(error) = popover::hide(window.app_handle()) {
@@ -209,16 +258,41 @@ fn request_window_close<R: Runtime>(window: &Window<R>) -> bool {
         }
         return true;
     }
-    // Auxiliary windows may close independently; only the main window owns
-    // the session's hide-or-quit behavior.
-    if window.label() != "main" {
+    let app = window.app_handle();
+    let hide_to_tray = menu_state(app).show_status_icon && app.tray_by_id(tray::TRAY_ID).is_some();
+    if workspace_windows::is_popout_label(label) {
+        let other_popouts = workspace_windows::any_open_popout_window_excluding(app, Some(label));
+        let main_visible = workspace_windows::main_is_visible(app);
+        // If closing this popout leaves no workspace window visible and the
+        // tray icon is off (e.g. main was previously hidden while this popout
+        // was open), route through the normal exit flow.
+        if !other_popouts && !main_visible && !hide_to_tray {
+            if exit::begin(app, exit::Origin::Internal) != exit::Begin::Proceed {
+                return true;
+            }
+            if let Some(desktop) = app.try_state::<DesktopState>() {
+                desktop.hibernation.mark_closing_to_quit();
+            }
+            app.exit(0);
+        }
         return false;
     }
-    let app = window.app_handle();
-    if menu_state(app).show_status_icon && app.tray_by_id(tray::TRAY_ID).is_some() {
+    // Non-workspace auxiliary windows may close independently; only the main
+    // window owns the session's hide-or-quit behavior.
+    if label != workspace_windows::MAIN_LABEL {
+        return false;
+    }
+    let has_open_popouts = workspace_windows::any_open_popout_window(app);
+    if hide_to_tray || has_open_popouts {
         match window.hide() {
             Ok(()) => {
-                crate::workbench::external_changes::note_main_window_on_screen(false);
+                let any_visible = workspace_windows::any_visible_workspace_window_excluding(
+                    app,
+                    Some(workspace_windows::MAIN_LABEL),
+                );
+                if !any_visible {
+                    crate::workbench::external_changes::note_main_window_on_screen(false);
+                }
                 if let Some(desktop) = app.try_state::<DesktopState>() {
                     desktop
                         .hibernation
@@ -229,7 +303,11 @@ fn request_window_close<R: Runtime>(window: &Window<R>) -> bool {
                     let state = menu_state(app);
                     apply_dock_policy(
                         app,
-                        dock_policy(state.show_status_icon, state.hide_dock_when_closed, false),
+                        dock_policy(
+                            state.show_status_icon,
+                            state.hide_dock_when_closed,
+                            any_visible,
+                        ),
                     );
                 }
                 return true;
@@ -320,33 +398,53 @@ pub fn handle_page_load<R: Runtime>(
     webview: &tauri::Webview<R>,
     payload: &tauri::webview::PageLoadPayload<'_>,
 ) {
-    if webview.label() != "main"
-        || !matches!(payload.event(), tauri::webview::PageLoadEvent::Started)
-    {
+    if !matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
         return;
     }
-    if let Some(desktop) = webview.app_handle().try_state::<DesktopState>() {
-        desktop.hibernation.set_main_ready(false);
+    let label = webview.label();
+    if !workspace_windows::is_workspace_window_label(label) {
+        return;
     }
-    exit::disarm(webview.app_handle(), "the main window's page is reloading");
-    let sessions = webview.state::<crate::terminal::TerminalSessions>();
-    let detached = crate::terminal::detach_all(&sessions);
-    if detached > 0 {
-        log::info!(target: "terminal", "page reloaded; {detached} terminal session(s) detached and still running");
-    }
-    // Browser panes are native views the old page laid out. Nothing on the new
-    // page knows them, so left open they would sit over it with no tab, no
-    // address bar and no way to close them. Scheduled rather than run here so
-    // it lands on the main thread wherever this callback is called from.
-    #[cfg(target_os = "macos")]
-    if let Err(error) = webview.app_handle().run_on_main_thread(|| {
-        match crate::browser::close_all() {
-            Ok(0) => {}
-            Ok(closed) => log::info!(target: "browser", "page reloaded; {closed} browser session(s) closed"),
-            Err(error) => log::warn!(target: "browser", "page reloaded; browser sessions were not closed: {error}"),
+    crate::alerts::clear_visible_sessions_for_window(label);
+    if label == workspace_windows::MAIN_LABEL {
+        if let Some(desktop) = webview.app_handle().try_state::<DesktopState>() {
+            desktop.hibernation.set_main_ready(false);
         }
-    }) {
-        log::warn!(target: "browser", "page reloaded; closing browser sessions was not scheduled: {error}");
+        exit::disarm(webview.app_handle(), "the main window's page is reloading");
+        if let Some(sessions) = webview
+            .app_handle()
+            .try_state::<crate::terminal::TerminalSessions>()
+        {
+            let detached = crate::terminal::detach_for_window(&sessions, label);
+            if detached > 0 {
+                log::info!(target: "terminal", "page reloaded; {detached} terminal session(s) detached and still running");
+            }
+        }
+        // Browser panes are native views the old page laid out. Nothing on the new
+        // page knows them, so left open they would sit over it with no tab, no
+        // address bar and no way to close them. Scheduled rather than run here so
+        // it lands on the main thread wherever this callback is called from.
+        #[cfg(target_os = "macos")]
+        if let Err(error) = webview.app_handle().run_on_main_thread(|| {
+            match crate::browser::close_all() {
+                Ok(0) => {}
+                Ok(closed) => log::info!(target: "browser", "page reloaded; {closed} browser session(s) closed"),
+                Err(error) => log::warn!(target: "browser", "page reloaded; browser sessions were not closed: {error}"),
+            }
+        }) {
+            log::warn!(target: "browser", "page reloaded; closing browser sessions was not scheduled: {error}");
+        }
+    } else if let Some(sessions) = webview
+        .app_handle()
+        .try_state::<crate::terminal::TerminalSessions>()
+    {
+        let detached = crate::terminal::detach_for_window(&sessions, label);
+        if detached > 0 {
+            log::info!(
+                target: "terminal",
+                "popout window '{label}' reloaded; {detached} terminal session(s) detached and still running"
+            );
+        }
     }
 }
 
@@ -388,6 +486,25 @@ pub(crate) fn route_exit_requested<R: Runtime>(
     begin
 }
 
+/// Returns whether a macOS Dock click (`RunEvent::Reopen`) should restore
+/// `"main"`. True whenever there are no visible windows OR `"main"` itself is
+/// hidden or hibernated, even if detached popout windows are currently visible.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn should_reveal_main_on_reopen<R: Runtime>(
+    app: &AppHandle<R>,
+    has_visible_windows: bool,
+) -> bool {
+    if !has_visible_windows || !workspace_windows::main_is_visible(app) {
+        return true;
+    }
+    app.try_state::<DesktopState>().is_some_and(|desktop| {
+        matches!(
+            desktop.hibernation.lifecycle(),
+            hibernate::MainWindowLifecycle::Hidden | hibernate::MainWindowLifecycle::Hibernated
+        )
+    })
+}
+
 pub fn handle_run_event<R: Runtime>(app: &AppHandle<R>, event: &RunEvent) {
     // Only the macOS arms below read `app`; the exit arms reap the sidecar and
     // take nothing. Consumed explicitly rather than renamed to `_app` so the
@@ -401,7 +518,7 @@ pub fn handle_run_event<R: Runtime>(app: &AppHandle<R>, event: &RunEvent) {
             has_visible_windows,
             ..
         } => {
-            if !has_visible_windows {
+            if should_reveal_main_on_reopen(app, *has_visible_windows) {
                 if let Err(error) = reveal_main(app) {
                     log::warn!(target: "desktop", "Could not reveal main window: {error}");
                 }
@@ -1348,7 +1465,11 @@ pub fn apply_background_boot_tray<R: Runtime>(
     #[cfg(target_os = "macos")]
     apply_dock_policy(
         app,
-        dock_policy(show_status_icon, hide_dock_when_closed, false),
+        dock_policy(
+            show_status_icon,
+            hide_dock_when_closed,
+            workspace_windows::any_visible_workspace_window(app),
+        ),
     );
     Ok(())
 }
@@ -1508,8 +1629,12 @@ pub enum DockMode {
     Regular,
 }
 
-pub fn dock_policy(show_status_icon: bool, hide_dock_pref: bool, main_visible: bool) -> DockMode {
-    if show_status_icon && hide_dock_pref && !main_visible {
+pub fn dock_policy(
+    show_status_icon: bool,
+    hide_dock_pref: bool,
+    any_workspace_window_visible: bool,
+) -> DockMode {
+    if show_status_icon && hide_dock_pref && !any_workspace_window_visible {
         DockMode::Accessory
     } else {
         DockMode::Regular
@@ -2817,6 +2942,111 @@ mod tests {
             terminals.inner(),
             &spawned.id,
             crate::terminal::KillOrigin::Unspecified,
+        );
+    }
+
+    #[test]
+    fn closing_main_with_open_popout_hides_main_even_when_tray_is_off() {
+        use tauri::{WebviewUrl, WebviewWindowBuilder};
+        let app = tauri::test::mock_builder()
+            .manage(DesktopState::default())
+            .build(crate::context())
+            .unwrap();
+        let main = WebviewWindowBuilder::new(&app, "main", WebviewUrl::default())
+            .visible(true)
+            .build()
+            .unwrap();
+        let _popout =
+            WebviewWindowBuilder::new(&app, "waylode-popout-terminal-1", WebviewUrl::default())
+                .visible(true)
+                .build()
+                .unwrap();
+
+        // Tray icon is off by default, yet closing main must hide (prevent close)
+        // while a popout window remains open.
+        assert!(request_window_close(&main.as_ref().window()));
+        let desktop = app.state::<DesktopState>();
+        assert_eq!(
+            desktop.hibernation.lifecycle(),
+            hibernate::MainWindowLifecycle::Hidden
+        );
+        assert!(!desktop.hibernation.is_closing_to_quit());
+    }
+
+    #[test]
+    fn reopen_reveals_main_when_hidden_or_hibernated_even_with_visible_popout() {
+        use tauri::{WebviewUrl, WebviewWindowBuilder};
+        let app = tauri::test::mock_builder()
+            .manage(DesktopState::default())
+            .build(crate::context())
+            .unwrap();
+        let handle = app.handle();
+        let main = WebviewWindowBuilder::new(&app, "main", WebviewUrl::default())
+            .visible(true)
+            .build()
+            .unwrap();
+        let _popout =
+            WebviewWindowBuilder::new(&app, "waylode-popout-diff-1", WebviewUrl::default())
+                .visible(true)
+                .build()
+                .unwrap();
+
+        // When main is visible and active, Reopen with visible windows does not need reveal.
+        assert!(!should_reveal_main_on_reopen(handle, true));
+
+        // When main is hidden while a popout stays visible, Reopen must reveal main.
+        main.hide().unwrap();
+        app.state::<DesktopState>()
+            .hibernation
+            .set_lifecycle(hibernate::MainWindowLifecycle::Hidden);
+        assert!(should_reveal_main_on_reopen(handle, true));
+
+        // When main is hibernated while a popout stays visible, Reopen must reveal main.
+        app.state::<DesktopState>()
+            .hibernation
+            .set_lifecycle(hibernate::MainWindowLifecycle::Hibernated);
+        assert!(should_reveal_main_on_reopen(handle, true));
+    }
+
+    #[test]
+    fn complete_hibernated_transition_skips_app_hibernation_while_popout_visible() {
+        use tauri::{WebviewUrl, WebviewWindowBuilder};
+        struct ResetHibernated;
+        impl Drop for ResetHibernated {
+            fn drop(&mut self) {
+                crate::sysload::sampler::set_app_hibernated(false);
+            }
+        }
+        let _reset = ResetHibernated;
+        crate::sysload::sampler::set_app_hibernated(false);
+
+        let app = tauri::test::mock_builder()
+            .manage(DesktopState::default())
+            .build(crate::context())
+            .unwrap();
+        let handle = app.handle();
+        let popout =
+            WebviewWindowBuilder::new(&app, "waylode-popout-terminal-1", WebviewUrl::default())
+                .visible(true)
+                .build()
+                .unwrap();
+
+        let desktop = app.state::<DesktopState>();
+        desktop
+            .hibernation
+            .set_lifecycle(hibernate::MainWindowLifecycle::Hidden);
+        let _ = desktop.hibernation.begin_hibernating();
+        hibernate::complete_hibernated_transition(handle);
+        assert!(
+            !crate::sysload::sampler::is_app_hibernated(),
+            "app-wide hibernation must not engage while a popout window is visible"
+        );
+
+        // Once the last popout is destroyed, app-wide hibernation activates.
+        handle_window_event(&popout.as_ref().window(), &WindowEvent::Destroyed);
+        assert!(
+            crate::sysload::sampler::is_app_hibernated(),
+            "closing the last popout while main is hibernated must engage app-wide hibernation"
         );
     }
 }

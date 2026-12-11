@@ -61,6 +61,11 @@ pub fn set_app_hibernated(hibernated: bool) {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn is_app_hibernated() -> bool {
+    APP_HIBERNATED.load(Ordering::SeqCst)
+}
+
 pub fn active_agent_work_present(dir: &Path) -> bool {
     if let Some(shared) = APP_SAMPLER.get() {
         let procs = shared

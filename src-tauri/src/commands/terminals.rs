@@ -20,6 +20,7 @@ use crate::ipc_error::CommandError;
 #[allow(clippy::too_many_arguments)]
 pub async fn cmd_terminal_spawn(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     state: State<'_, crate::terminal::TerminalSessions>,
     repo_path: String,
     rows: u16,
@@ -37,6 +38,7 @@ pub async fn cmd_terminal_spawn(
     on_output: crate::terminal::OutputChannel,
 ) -> Result<crate::terminal::TerminalSpawned, IpcError> {
     let state = state.inner().clone();
+    let window_label = window.label().to_owned();
     off_thread(move || {
         // Judged first, before anything reads settings or spawns: a purpose
         // this build does not know is refused, never ignored. It selects the
@@ -157,6 +159,7 @@ pub async fn cmd_terminal_spawn(
                 return Err(error);
             }
         };
+        state.record_session_window(&spawned.id, &window_label);
         Ok(spawned)
     })
     .await
@@ -242,20 +245,24 @@ pub async fn cmd_terminal_sessions(
 /// `on_output`. Refused for a session a tab still holds.
 #[tauri::command(async)]
 pub async fn cmd_terminal_attach(
+    window: tauri::WebviewWindow,
     state: State<'_, crate::terminal::TerminalSessions>,
     session_id: String,
     rows: u16,
     cols: u16,
     on_output: crate::terminal::OutputChannel,
 ) -> Result<crate::terminal::TerminalSpawned, String> {
+    let window_label = window.label().to_owned();
     crate::terminal::control_async(&state, "terminal_attach", move |state| {
-        crate::terminal::attach_session(
+        let spawned = crate::terminal::attach_session(
             state,
             &session_id,
             rows,
             cols,
             crate::terminal::OutputSink::channel(on_output),
-        )
+        )?;
+        state.record_session_window(&spawned.id, &window_label);
+        Ok(spawned)
     })
     .await
 }
@@ -432,10 +439,13 @@ pub async fn cmd_terminal_set_split_child_grid(
 /// being closed. Returns whether there was a live session to detach.
 #[tauri::command(async)]
 pub async fn cmd_terminal_detach(
+    window: tauri::WebviewWindow,
     state: State<'_, crate::terminal::TerminalSessions>,
     session_id: String,
 ) -> Result<bool, String> {
+    let window_label = window.label().to_owned();
     crate::terminal::control_async(&state, "terminal_detach", move |state| {
+        state.clear_session_window_for(&session_id, &window_label);
         crate::terminal::detach_session(state, &session_id)
     })
     .await

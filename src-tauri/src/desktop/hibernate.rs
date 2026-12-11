@@ -874,7 +874,8 @@ pub fn finalize_hibernate_destroy<R: Runtime>(
     }
 
     if let Some(sessions) = app.try_state::<crate::terminal::TerminalSessions>() {
-        let detached = crate::terminal::detach_all(&sessions);
+        let detached =
+            crate::terminal::detach_for_window(&sessions, super::workspace_windows::MAIN_LABEL);
         if detached > 0 {
             log::info!(
                 target: "terminal",
@@ -882,6 +883,7 @@ pub fn finalize_hibernate_destroy<R: Runtime>(
             );
         }
     }
+    crate::alerts::clear_visible_sessions_for_window(super::workspace_windows::MAIN_LABEL);
     #[cfg(target_os = "macos")]
     match crate::browser::close_all() {
         Ok(0) => {}
@@ -899,7 +901,12 @@ pub fn finalize_hibernate_destroy<R: Runtime>(
         }
     }
 
-    crate::workbench::external_changes::note_main_window_on_screen(false);
+    if !super::workspace_windows::any_visible_workspace_window_excluding(
+        app,
+        Some(super::workspace_windows::MAIN_LABEL),
+    ) {
+        crate::workbench::external_changes::note_main_window_on_screen(false);
+    }
     desktop.hibernation.set_main_ready(false);
     super::exit::disarm(app, "the main window is hibernating");
 
@@ -926,8 +933,13 @@ pub fn complete_hibernated_transition<R: Runtime>(app: &AppHandle<R>) {
     if !desktop.hibernation.record_hibernate(now_ms()) {
         return;
     }
-    crate::workbench::external_changes::note_main_window_on_screen(false);
-    crate::sysload::sampler::set_app_hibernated(true);
+    if !super::workspace_windows::any_visible_workspace_window_excluding(
+        app,
+        Some(super::workspace_windows::MAIN_LABEL),
+    ) {
+        crate::workbench::external_changes::note_main_window_on_screen(false);
+        crate::sysload::sampler::set_app_hibernated(true);
+    }
 
     let trim_app = app.clone();
     if let Err(error) = crate::supervisor::spawn_once("idle-trim", "idle memory trim", move || {

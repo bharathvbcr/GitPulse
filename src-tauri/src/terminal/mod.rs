@@ -1221,6 +1221,9 @@ pub struct TerminalSessions {
     pub(crate) orchestration: Arc<orchestrate::OrchestrationRegistry>,
     /// Durable per-tab recovery ledger (`session_ledger`).
     pub(crate) session_ledger: Arc<session_ledger::SessionLedger>,
+    /// Maps each attached `session_id` to the Tauri window label currently
+    /// hosting its view (`"main"` or `"waylode-popout-*"`).
+    window_owners: Arc<Mutex<HashMap<String, String>>>,
     /// Direct handle to the backing unit-test engine when constructed with `Default`
     /// in unit tests, so white-box tests can inspect/poison internal engine state.
     #[cfg(test)]
@@ -1240,6 +1243,9 @@ pub struct TerminalSessions {
     pub(crate) orchestration: Arc<orchestrate::OrchestrationRegistry>,
     /// Durable per-tab recovery ledger (`session_ledger`).
     pub(crate) session_ledger: Arc<session_ledger::SessionLedger>,
+    /// Maps each attached `session_id` to the Tauri window label currently
+    /// hosting its view (`"main"` or `"waylode-popout-*"`).
+    window_owners: Arc<Mutex<HashMap<String, String>>>,
 }
 
 #[cfg(not(unix))]
@@ -1252,6 +1258,7 @@ impl Default for TerminalSessions {
             engine,
             incidents: Arc::default(),
             session_ledger: Arc::new(session_ledger::SessionLedger::in_memory()),
+            window_owners: Arc::default(),
         }
     }
 }
@@ -1322,6 +1329,7 @@ impl Default for TerminalSessions {
             agent_meta,
             orchestration,
             session_ledger: Arc::new(session_ledger::SessionLedger::in_memory()),
+            window_owners: Arc::default(),
             test_engine,
             _unit_host_dir: Some(unit_dir),
         }
@@ -1347,6 +1355,7 @@ struct SessionParts {
     leave_running: Arc<AtomicBool>,
     agent_meta: Arc<Mutex<HashMap<String, AgentSessionMeta>>>,
     session_ledger: Arc<session_ledger::SessionLedger>,
+    window_owners: Arc<Mutex<HashMap<String, String>>>,
     #[cfg(test)]
     test_engine: Engine,
     #[cfg(test)]
@@ -1367,6 +1376,7 @@ impl TerminalSessions {
                 leave_running: self.leave_running.clone(),
                 agent_meta: self.agent_meta.clone(),
                 session_ledger: self.session_ledger.clone(),
+                window_owners: self.window_owners.clone(),
                 #[cfg(test)]
                 test_engine: self.test_engine.clone(),
                 #[cfg(test)]
@@ -1391,6 +1401,7 @@ impl WeakTerminalSessions {
             agent_meta: rest.agent_meta.clone(),
             orchestration: self.orchestration.upgrade()?,
             session_ledger: rest.session_ledger.clone(),
+            window_owners: rest.window_owners.clone(),
             #[cfg(test)]
             test_engine: rest.test_engine.clone(),
             #[cfg(test)]
@@ -1423,6 +1434,53 @@ impl TerminalSessions {
     /// Durable per-tab recovery ledger for hosted agent & shell tabs.
     pub fn session_ledger(&self) -> &Arc<session_ledger::SessionLedger> {
         &self.session_ledger
+    }
+
+    /// Records that `window_label` currently owns the view for `session_id`.
+    pub fn record_session_window(&self, session_id: &str, window_label: &str) {
+        if session_id.is_empty() || window_label.is_empty() {
+            return;
+        }
+        crate::supervisor::lock_or_recover(&self.window_owners)
+            .insert(session_id.to_owned(), window_label.to_owned());
+    }
+
+    /// Clears any recorded owning window label for `session_id`.
+    pub fn clear_session_window(&self, session_id: &str) {
+        crate::supervisor::lock_or_recover(&self.window_owners).remove(session_id);
+    }
+
+    /// Clears `session_id`'s owning window label only if it matches `window_label`.
+    pub fn clear_session_window_for(&self, session_id: &str, window_label: &str) {
+        let mut owners = crate::supervisor::lock_or_recover(&self.window_owners);
+        if owners.get(session_id).map(String::as_str) == Some(window_label) {
+            owners.remove(session_id);
+        }
+    }
+
+    /// Returns the window label currently recorded as owning `session_id`, if any.
+    pub fn session_window(&self, session_id: &str) -> Option<String> {
+        crate::supervisor::lock_or_recover(&self.window_owners)
+            .get(session_id)
+            .cloned()
+    }
+
+    /// Removes and returns all session IDs currently owned by `window_label`.
+    fn take_sessions_for_window(&self, window_label: &str) -> Vec<String> {
+        let mut owners = crate::supervisor::lock_or_recover(&self.window_owners);
+        let ids: Vec<String> = owners
+            .iter()
+            .filter(|(_, owner)| owner.as_str() == window_label)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &ids {
+            owners.remove(id);
+        }
+        ids
+    }
+
+    fn clear_all_session_windows(&self) {
+        crate::supervisor::lock_or_recover(&self.window_owners).clear();
     }
 
     /// Marks every non-withdrawn running session as `AppQuit` before shutdown
@@ -1556,6 +1614,7 @@ impl TerminalSessions {
             agent_meta,
             orchestration,
             session_ledger: Arc::new(session_ledger::SessionLedger::in_memory()),
+            window_owners: Arc::default(),
             #[cfg(test)]
             test_engine: Engine::default(),
             #[cfg(test)]
@@ -1585,6 +1644,7 @@ impl TerminalSessions {
             agent_meta,
             orchestration,
             session_ledger: Arc::new(session_ledger::SessionLedger::in_memory()),
+            window_owners: Arc::default(),
             #[cfg(test)]
             test_engine: Engine::default(),
             #[cfg(test)]
@@ -4085,6 +4145,7 @@ pub fn record_webview_evidence(
 /// Each live session stops waiting on that page's acknowledgements; none is
 /// stopped. Returns how many were detached.
 pub fn detach_all(state: &TerminalSessions) -> usize {
+    state.clear_all_session_windows();
     #[cfg(unix)]
     {
         // The ids are read before the detach so the lifecycle log can say
@@ -4106,6 +4167,30 @@ pub fn detach_all(state: &TerminalSessions) -> usize {
     {
         engine_detach_all(&state.engine)
     }
+}
+
+/// Detaches only the live terminal sessions currently owned by `window_label`
+/// (e.g. `"main"` or `"waylode-popout-terminal-1"`), leaving sessions owned by
+/// all other windows attached and streaming. Returns how many live sessions
+/// were detached.
+pub fn detach_for_window(state: &TerminalSessions, window_label: &str) -> usize {
+    let ids = state.take_sessions_for_window(window_label);
+    let mut detached = 0;
+    for session_id in &ids {
+        match detach_session(state, session_id) {
+            Ok(true) => detached += 1,
+            Ok(false) => {}
+            Err(error) => {
+                log::warn!(
+                    target: "terminal",
+                    "could not detach terminal session {} for window {}: {error}",
+                    loggable_id(session_id),
+                    window_label
+                );
+            }
+        }
+    }
+    detached
 }
 
 pub(in crate::terminal) fn engine_detach_all(engine: &Engine) -> usize {
@@ -4259,6 +4344,7 @@ impl Takeover {
 /// stops it. Returns whether it was live and is now detached; an id that has
 /// already ended is not an error, there is simply nothing left to keep.
 pub fn detach_session(state: &TerminalSessions, session_id: &str) -> Result<bool, String> {
+    state.clear_session_window(session_id);
     #[cfg(unix)]
     {
         let detached = state.host.detach(session_id)?;
@@ -6960,6 +7046,7 @@ pub fn kill_session_as(
     {
         engine_kill_session(&state.engine, session_id)?;
     }
+    state.clear_session_window(session_id);
     state.orchestration.mark_ended(session_id, None);
     Ok(KillOutcome::Killed)
 }
@@ -8912,6 +8999,73 @@ mod tests {
         };
         assert_eq!(seen("task-marker", Some(Arc::new(Run))), "[run-4f2a]");
         assert_eq!(seen("plain-marker", None), "[unset]");
+    }
+
+    /// Detaching for one window must detach only that window's live PTY
+    /// sessions and leave sessions owned by other windows attached.
+    #[cfg(unix)]
+    #[test]
+    fn detach_for_window_only_detaches_target_window_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        init_test_repo(dir.path());
+        let app = tauri::test::mock_builder().build(crate::context()).unwrap();
+        let state = TerminalSessions::default();
+
+        let main_sess = spawn_session_inner(
+            app.handle(),
+            &state,
+            dir.path().to_str().unwrap(),
+            None,
+            24,
+            80,
+            Some("/bin/sleep".into()),
+            Some(vec!["30".into()]),
+            None,
+            discard(),
+            None,
+        )
+        .unwrap();
+        let popout_sess = spawn_session_inner(
+            app.handle(),
+            &state,
+            dir.path().to_str().unwrap(),
+            None,
+            24,
+            80,
+            Some("/bin/sleep".into()),
+            Some(vec!["30".into()]),
+            None,
+            discard(),
+            None,
+        )
+        .unwrap();
+
+        state.record_session_window(&main_sess.id, "main");
+        state.record_session_window(&popout_sess.id, "waylode-popout-terminal-1");
+
+        // Reloading/hibernating "main" detaches only main's session.
+        assert_eq!(detach_for_window(&state, "main"), 1);
+        assert_eq!(state.session_window(&main_sess.id), None);
+        assert_eq!(
+            state.session_window(&popout_sess.id).as_deref(),
+            Some("waylode-popout-terminal-1")
+        );
+        // main's session is now detached and can be reattached; popout's is still
+        // attached and therefore refuses a duplicate attach.
+        assert!(attach_session(&state, &popout_sess.id, 24, 80, discard()).is_err());
+        let reattached = attach_session(&state, &main_sess.id, 24, 80, discard()).unwrap();
+        assert_eq!(reattached.id, main_sess.id);
+        state.record_session_window(&main_sess.id, "main");
+
+        // Closing/reloading the popout detaches only the popout's session.
+        assert_eq!(detach_for_window(&state, "waylode-popout-terminal-1"), 1);
+        assert_eq!(state.session_window(&popout_sess.id), None);
+        assert_eq!(state.session_window(&main_sess.id).as_deref(), Some("main"));
+        assert!(attach_session(&state, &main_sess.id, 24, 80, discard()).is_err());
+        assert!(attach_session(&state, &popout_sess.id, 24, 80, discard()).is_ok());
+
+        let _ = kill_session(&state, &main_sess.id, KillOrigin::Unspecified);
+        let _ = kill_session(&state, &popout_sess.id, KillOrigin::Unspecified);
     }
 
     /// The defect: a webview reload left every PTY running with nobody to
