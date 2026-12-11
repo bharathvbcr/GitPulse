@@ -1,7 +1,12 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { writable } from "svelte/store";
 import { resetForegroundFocus } from "../runtime/foreground";
-import { installBackgroundScope } from "./backgroundScope";
+import {
+  applyFeatureGatedBackgroundScope,
+  createFeatureGatedFileTargets,
+  EMPTY_BACKGROUND_SCOPE,
+  installBackgroundScope,
+} from "./backgroundScope";
 import { createPacedQueue, type BackgroundScope } from "./pacedQueue";
 
 class Visibility extends EventTarget {
@@ -83,4 +88,144 @@ it("keeps queues paused when the window blurs while visibility stays visible", (
   dispose();
   frame.dispatchEvent(new Event("blur"));
   expect(apply).toHaveBeenLastCalledWith({ activeKey: null, retainedKeys: [], visible: false });
+});
+
+it("passes empty scopes to code-map or insights controllers when their owning feature is disabled", () => {
+  const active: BackgroundScope = { activeKey: "/repo", retainedKeys: ["/repo"], visible: true };
+
+  const capture = (disabled: readonly string[]) => {
+    const liveIndex = vi.fn<(scope: BackgroundScope) => void>();
+    const autoInit = vi.fn<(scope: BackgroundScope) => void>();
+    const docsVault = vi.fn<(scope: BackgroundScope) => void>();
+    const repoMetrics = vi.fn<(scope: BackgroundScope) => void>();
+    applyFeatureGatedBackgroundScope(active, disabled, { liveIndex, autoInit, docsVault, repoMetrics });
+    return {
+      liveIndex: liveIndex.mock.calls[0]?.[0],
+      autoInit: autoInit.mock.calls[0]?.[0],
+      docsVault: docsVault.mock.calls[0]?.[0],
+      repoMetrics: repoMetrics.mock.calls[0]?.[0],
+    };
+  };
+
+  expect(capture([])).toEqual({
+    liveIndex: active,
+    autoInit: active,
+    docsVault: active,
+    repoMetrics: active,
+  });
+
+  expect(capture(["view:code"])).toEqual({
+    liveIndex: EMPTY_BACKGROUND_SCOPE,
+    autoInit: EMPTY_BACKGROUND_SCOPE,
+    docsVault: EMPTY_BACKGROUND_SCOPE,
+    repoMetrics: active,
+  });
+
+  expect(capture(["section:code:map"])).toEqual({
+    liveIndex: EMPTY_BACKGROUND_SCOPE,
+    autoInit: EMPTY_BACKGROUND_SCOPE,
+    docsVault: EMPTY_BACKGROUND_SCOPE,
+    repoMetrics: active,
+  });
+
+  expect(capture(["view:insights"])).toEqual({
+    liveIndex: active,
+    autoInit: active,
+    docsVault: active,
+    repoMetrics: EMPTY_BACKGROUND_SCOPE,
+  });
+
+  expect(capture(["view:code", "view:insights"])).toEqual({
+    liveIndex: EMPTY_BACKGROUND_SCOPE,
+    autoInit: EMPTY_BACKGROUND_SCOPE,
+    docsVault: EMPTY_BACKGROUND_SCOPE,
+    repoMetrics: EMPTY_BACKGROUND_SCOPE,
+  });
+});
+
+it("re-applies background scopes immediately when feature toggles change", () => {
+  const workspace = writable({ currentPath: "/repo", openTabs: [{ path: "/repo" }] });
+  const features = writable<{ disabled: readonly string[] }>({ disabled: ["view:code"] });
+  const target = new Visibility();
+  const liveIndex = vi.fn<(scope: BackgroundScope) => void>();
+  const autoInit = vi.fn<(scope: BackgroundScope) => void>();
+  const docsVault = vi.fn<(scope: BackgroundScope) => void>();
+  const repoMetrics = vi.fn<(scope: BackgroundScope) => void>();
+
+  let currentDisabled: readonly string[] = ["view:code"];
+  const unsub = features.subscribe((s) => { currentDisabled = s.disabled; });
+
+  const dispose = installBackgroundScope({
+    subscribe: workspace.subscribe,
+    subscribeFeatures: features.subscribe,
+    target,
+    apply: (scope) => {
+      applyFeatureGatedBackgroundScope(scope, currentDisabled, {
+        liveIndex,
+        autoInit,
+        docsVault,
+        repoMetrics,
+      });
+    },
+  });
+
+  const expectedActive: BackgroundScope = { activeKey: "/repo", retainedKeys: ["/repo"], visible: true };
+  expect(liveIndex).toHaveBeenLastCalledWith(EMPTY_BACKGROUND_SCOPE);
+  expect(autoInit).toHaveBeenLastCalledWith(EMPTY_BACKGROUND_SCOPE);
+  expect(docsVault).toHaveBeenLastCalledWith(EMPTY_BACKGROUND_SCOPE);
+  expect(repoMetrics).toHaveBeenLastCalledWith(expectedActive);
+
+  // Turning view:code back on resumes background scope wiring immediately.
+  features.set({ disabled: [] });
+  expect(liveIndex).toHaveBeenLastCalledWith(expectedActive);
+  expect(autoInit).toHaveBeenLastCalledWith(expectedActive);
+  expect(docsVault).toHaveBeenLastCalledWith(expectedActive);
+  expect(repoMetrics).toHaveBeenLastCalledWith(expectedActive);
+
+  // Turning view:insights off immediately passes empty scope to repoMetrics only.
+  features.set({ disabled: ["view:insights"] });
+  expect(liveIndex).toHaveBeenLastCalledWith(expectedActive);
+  expect(autoInit).toHaveBeenLastCalledWith(expectedActive);
+  expect(docsVault).toHaveBeenLastCalledWith(expectedActive);
+  expect(repoMetrics).toHaveBeenLastCalledWith(EMPTY_BACKGROUND_SCOPE);
+
+  dispose();
+  unsub();
+});
+
+it("skips file-derived target callbacks when their owning view or section is disabled", () => {
+  let disabled: readonly string[] = [];
+  const metrics = vi.fn();
+  const codeIndex = vi.fn();
+  const docs = vi.fn();
+  const targets = createFeatureGatedFileTargets(() => disabled, { metrics, codeIndex, docs });
+
+  targets.metrics("/repo", null);
+  targets.codeIndex("/repo");
+  targets.docs("/repo");
+  expect(metrics).toHaveBeenCalledTimes(1);
+  expect(codeIndex).toHaveBeenCalledTimes(1);
+  expect(docs).toHaveBeenCalledTimes(1);
+
+  disabled = ["section:code:map"];
+  targets.metrics("/repo", null);
+  targets.codeIndex("/repo");
+  targets.docs("/repo");
+  expect(metrics).toHaveBeenCalledTimes(2);
+  expect(codeIndex).toHaveBeenCalledTimes(1);
+  expect(docs).toHaveBeenCalledTimes(1);
+
+  disabled = ["view:code"];
+  targets.codeIndex("/repo");
+  targets.docs("/repo");
+  expect(codeIndex).toHaveBeenCalledTimes(1);
+  expect(docs).toHaveBeenCalledTimes(1);
+
+  disabled = ["view:insights"];
+  targets.metrics("/repo", null);
+  targets.codeIndex("/repo");
+  targets.docs("/repo");
+  expect(metrics).toHaveBeenCalledTimes(2);
+  expect(codeIndex).toHaveBeenCalledTimes(2);
+  expect(docs).toHaveBeenCalledTimes(2);
 });

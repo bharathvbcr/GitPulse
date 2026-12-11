@@ -762,6 +762,20 @@ fn skip_disabled_outcome() -> LiveRefreshOutcome {
     }
 }
 
+/// An activation or watcher tick refused because Code or Code → Map is off.
+fn skip_map_disabled_outcome() -> LiveRefreshOutcome {
+    LiveRefreshOutcome {
+        decision: LiveRefreshDecision::SkipDisabled,
+        facts: UNEXAMINED.into(),
+        build: None,
+        reason: Some("Code Map is turned off in Settings → Features".into()),
+        cooldown_remaining_ms: None,
+        artifacts_restored: false,
+        index_too_slow: false,
+        probe_pending: false,
+    }
+}
+
 /// What a build that could not be started means for the decision that wanted
 /// it. Only the gate's own predicate classifies a deferral, so this cannot
 /// drift from the message the gate writes.
@@ -1172,19 +1186,33 @@ pub fn maybe_refresh(repo_path: &str, repo_changed: bool) -> LiveRefreshOutcome 
 /// status probe is bounded the same way: it runs on its own thread and the call
 /// waits at most [`PROBE_GRACE`] for it (see "Off the IPC path").
 pub fn start_refresh(repo_path: &str, repo_changed: bool) -> LiveRefreshOutcome {
-    start_refresh_if(
+    let map_enabled = code_map_enabled();
+    let edits_refresh = map_enabled && crate::tool_config::feature_enabled(LIVE_REFRESH_FEATURE);
+    live_refresh_gated(
         repo_path,
         repo_changed,
-        crate::tool_config::feature_enabled(LIVE_REFRESH_FEATURE),
+        Instant::now(),
+        LiveBuildRun::Detached,
+        edits_refresh,
+        map_enabled,
     )
 }
 
 /// The feature id Settings → Features turns watcher-driven refresh off by.
 const LIVE_REFRESH_FEATURE: &str = "bg:devmap-live-refresh";
+/// View and section feature ids that own the Code Map and its background probes.
+const CODE_VIEW_FEATURE: &str = "view:code";
+const CODE_MAP_SECTION_FEATURE: &str = "section:code:map";
+
+fn code_map_enabled() -> bool {
+    crate::tool_config::feature_enabled(CODE_VIEW_FEATURE)
+        && crate::tool_config::feature_enabled(CODE_MAP_SECTION_FEATURE)
+}
 
 /// [`start_refresh`] with the feature's state given, so a test states it.
 /// Only a watcher tick (`repo_changed`) is refused when it is off: activation
 /// and worktree seeding pass `false` and still build a stale index.
+#[cfg(test)]
 fn start_refresh_if(repo_path: &str, repo_changed: bool, enabled: bool) -> LiveRefreshOutcome {
     live_refresh_gated(
         repo_path,
@@ -1192,6 +1220,7 @@ fn start_refresh_if(repo_path: &str, repo_changed: bool, enabled: bool) -> LiveR
         Instant::now(),
         LiveBuildRun::Detached,
         enabled,
+        true,
     )
 }
 
@@ -1444,21 +1473,23 @@ pub(crate) fn live_refresh(
     now: Instant,
     run: LiveBuildRun,
 ) -> LiveRefreshOutcome {
-    live_refresh_gated(repo_path, repo_changed, now, run, true)
+    live_refresh_gated(repo_path, repo_changed, now, run, true, code_map_enabled())
 }
 
 /// [`live_refresh`] with watcher-driven refresh (`bg:devmap-live-refresh`)
-/// on or off. Off refuses only a watcher tick, and only after the two answers
-/// that do not start anything: a finished build is still handed back, and a
-/// running one still answers `skip_building`. Refusing first would strand the
-/// outcome of a build that was running when the switch flipped, and end the
-/// frontend's wait for it with a plain "skipped".
+/// and Code Map view/section (`view:code`, `section:code:map`) on or off.
+/// When Code Map is off, both activation and watcher ticks return
+/// `SkipDisabled` before probing. When only `bg:devmap-live-refresh` is off,
+/// only watcher ticks are refused. Both checks run after collecting a finished
+/// build and reporting an in-flight build as `SkipBuilding`, so a build that
+/// was already running when the switch flipped is never stranded.
 fn live_refresh_gated(
     repo_path: &str,
     repo_changed: bool,
     now: Instant,
     run: LiveBuildRun,
     edits_refresh: bool,
+    map_enabled: bool,
 ) -> LiveRefreshOutcome {
     // A build an earlier ask started has finished: its outcome is the answer,
     // whatever this ask was for. It is stored before the writer slot is
@@ -1502,6 +1533,9 @@ fn live_refresh_gated(
             index_too_slow: false,
             probe_pending: false,
         };
+    }
+    if !map_enabled {
+        return skip_map_disabled_outcome();
     }
     if repo_changed && !edits_refresh {
         return skip_disabled_outcome();
@@ -2035,6 +2069,36 @@ mod tests {
             serde_json::to_value(LiveRefreshDecision::SkipDisabled).unwrap(),
             "skip_disabled"
         );
+    }
+
+    /// Disabling `view:code` or `section:code:map` skips both activation and
+    /// watcher ticks in `start_refresh` before probing or building.
+    #[test]
+    fn start_refresh_skips_activation_and_watcher_ticks_when_code_map_is_disabled() {
+        let path = "/gitpulse-test/code-map-disabled";
+        for disabled_id in ["view:code", "section:code:map"] {
+            crate::tool_config::with_test_config(|_| {
+                crate::tool_config::set_features(vec![disabled_id.into()]).unwrap();
+                for repo_changed in [false, true] {
+                    let outcome = start_refresh(path, repo_changed);
+                    assert_eq!(
+                        outcome.decision,
+                        LiveRefreshDecision::SkipDisabled,
+                        "expected SkipDisabled for {disabled_id} (repo_changed={repo_changed}): {outcome:?}"
+                    );
+                    assert!(!outcome.decision.should_refresh());
+                    assert!(outcome.build.is_none() && !outcome.probe_pending);
+                    assert!(
+                        outcome
+                            .reason
+                            .as_deref()
+                            .is_some_and(|r| r.contains("turned off")),
+                        "{:?}",
+                        outcome.reason
+                    );
+                }
+            });
+        }
     }
 
     /// Turning live refresh off while a build runs neither strands the build

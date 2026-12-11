@@ -1144,42 +1144,171 @@ pub(crate) fn driver_store(
     held.as_ref().map(|(store, _)| store)
 }
 
+/// The supervisor subsystem name for Diagnostics while sweeps are paused.
+const SUBSYSTEM: &str = "workbench-verification";
+/// Diagnostics reason while both Tasks surfaces are turned off.
+const TASKS_PAUSED_REASON: &str =
+    "turned off in Settings → Features (surface:tasks and section:work:tasks); verification sweeps are paused";
+
+/// One wake of the verification driver loop, without the sleep.
+///
+/// When both `surface:tasks` and `section:work:tasks` are disabled, any held
+/// SQLite handle is dropped, no profile upgrade or sweep runs, and the paused
+/// state is noted once in `supervisor::note_degraded`.
+fn sweep_tick(
+    host: &WorkbenchState,
+    backend: &impl Backend,
+    driver: &mut Driver,
+    own: &mut Option<(Store, FileId)>,
+    paused: &mut bool,
+    tasks_enabled: bool,
+) -> Option<Report> {
+    if !tasks_enabled {
+        *own = None;
+        if !*paused {
+            crate::supervisor::note_degraded(SUBSYSTEM, TASKS_PAUSED_REASON);
+            *paused = true;
+        }
+        return None;
+    }
+    if *paused {
+        crate::supervisor::note_recovered(SUBSYSTEM);
+        *paused = false;
+    }
+    match host.ensure_existing_profile_upgraded() {
+        Ok(true) => {
+            if let Some(open) = driver_store(host.profile_path().ok(), own) {
+                let report = driver.sweep(open, backend);
+                if report != Report::default() {
+                    log::info!(target: "workbench", "verification driver: {report:?}");
+                }
+                return Some(report);
+            }
+        }
+        Ok(false) => {
+            *own = None;
+        }
+        Err(error) => {
+            *own = None;
+            log::warn!(
+                target: "workbench",
+                "verification driver waiting on profile gate: {}: {}",
+                error.code,
+                error.message
+            );
+        }
+    }
+    None
+}
+
 /// Start the driver thread. A thread that fails to start costs automatic
 /// verification only: the Verify action still works.
 pub(crate) fn install(host: WorkbenchState) {
-    if let Err(error) = crate::supervisor::spawn_service("workbench-verification", move || {
+    if let Err(error) = crate::supervisor::spawn_service(SUBSYSTEM, move || {
         let backend = HostBackend(host.clone());
         let mut driver = Driver::default();
         // Its own connection: a sweep waits on the sidecar, and the
         // board's reads must not queue behind that.
         let mut own: Option<(Store, FileId)> = None;
+        let mut paused = false;
         while host.check_open().is_ok() {
-            match host.ensure_existing_profile_upgraded() {
-                Ok(true) => {
-                    if let Some(open) = driver_store(host.profile_path().ok(), &mut own) {
-                        let report = driver.sweep(open, &backend);
-                        if report != Report::default() {
-                            log::info!(target: "workbench", "verification driver: {report:?}");
-                        }
-                    }
-                }
-                Ok(false) => {
-                    own = None;
-                }
-                Err(error) => {
-                    own = None;
-                    log::warn!(
-                        target: "workbench",
-                        "verification driver waiting on profile gate: {}: {}",
-                        error.code,
-                        error.message
-                    );
-                }
-            }
+            let enabled = super::external_changes::tasks_surfaces_enabled();
+            sweep_tick(&host, &backend, &mut driver, &mut own, &mut paused, enabled);
             std::thread::sleep(SWEEP_PERIOD);
+        }
+        if paused {
+            crate::supervisor::note_recovered(SUBSYSTEM);
         }
     }) {
         log::warn!(target: "workbench", "verification driver did not start: {error}");
+    }
+}
+
+#[cfg(test)]
+mod tick_guard_tests {
+    use super::*;
+
+    struct NoopBackend;
+    impl Backend for NoopBackend {
+        fn start(&self, _params: Value) -> Result<Value, WorkbenchError> {
+            unreachable!("backend must not be called when tasks surfaces are disabled")
+        }
+        fn head_of(&self, _worktree: &str) -> Result<String, CommandError> {
+            unreachable!("git must not be called when tasks surfaces are disabled")
+        }
+        fn base_of(&self, _worktree: &str, _head: &str) -> Result<String, CommandError> {
+            unreachable!("git must not be called when tasks surfaces are disabled")
+        }
+        fn now(&self) -> Instant {
+            Instant::now()
+        }
+        fn cancelled(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn sweep_tick_skips_sqlite_and_notes_degraded_when_tasks_surfaces_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workbench.sqlite");
+        let host = WorkbenchState::for_profile(&path);
+        // Seed a real profile so an ungated tick would open it and populate `own`.
+        host.board_request("items.list", r#"{"limit":1,"query":""}"#)
+            .unwrap();
+
+        let mut driver = Driver::default();
+        let mut own = None;
+        let mut paused = false;
+
+        crate::tool_config::with_test_config(|_| {
+            crate::tool_config::set_features(vec![
+                "surface:tasks".into(),
+                "section:work:tasks".into(),
+            ])
+            .unwrap();
+            let enabled = super::super::external_changes::tasks_surfaces_enabled();
+            assert!(!enabled);
+
+            let report = sweep_tick(
+                &host,
+                &NoopBackend,
+                &mut driver,
+                &mut own,
+                &mut paused,
+                enabled,
+            );
+            assert!(report.is_none());
+            assert!(own.is_none(), "no SQLite store opened while tasks are off");
+            assert!(paused);
+            assert!(
+                crate::supervisor::degraded()
+                    .iter()
+                    .any(|d| d.subsystem == SUBSYSTEM && d.reason.contains("turned off")),
+                "paused state must be noted in supervisor::note_degraded"
+            );
+
+            // Re-enabling either surface clears the degraded state and resumes opening the store.
+            crate::tool_config::set_features(vec!["surface:tasks".into()]).unwrap();
+            let enabled = super::super::external_changes::tasks_surfaces_enabled();
+            assert!(enabled);
+            let report = sweep_tick(
+                &host,
+                &NoopBackend,
+                &mut driver,
+                &mut own,
+                &mut paused,
+                enabled,
+            );
+            assert!(report.is_some());
+            assert!(own.is_some(), "SQLite store opens once tasks resume");
+            assert!(!paused);
+            assert!(
+                !crate::supervisor::degraded()
+                    .iter()
+                    .any(|d| d.subsystem == SUBSYSTEM),
+                "degraded record must clear once resumed"
+            );
+        });
     }
 }
 

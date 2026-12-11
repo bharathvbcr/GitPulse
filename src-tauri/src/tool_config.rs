@@ -4743,6 +4743,19 @@ pub async fn cmd_custom_launchers_save(
     .await
 }
 
+/// Test-only helper that points `tools.json` at a temporary directory under
+/// the global env lock and invalidates the config cache on entry and exit.
+#[cfg(test)]
+pub(crate) fn with_test_config(f: impl FnOnce(&Path)) {
+    let serial = crate::test_support::env::env_serial();
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("tools.json");
+    let _env = crate::test_support::env::bind_env(&serial)
+        .set(TOOL_CONFIG_ENV, &path)
+        .invalidating(invalidate_cache);
+    f(&path);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

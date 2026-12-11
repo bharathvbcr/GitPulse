@@ -11,7 +11,11 @@
   import { autoInit } from "./lib/codeintel/autoInit";
   import type { DevmapBuildProgress } from "./lib/codeintel/types";
   import { onDocsRepoChanged, setDocsVaultRefreshScope } from "./lib/docs/liveVault";
-  import { installBackgroundScope } from "./lib/async/backgroundScope";
+  import {
+    applyFeatureGatedBackgroundScope,
+    createFeatureGatedFileTargets,
+    installBackgroundScope,
+  } from "./lib/async/backgroundScope";
   import { graphStore } from "./lib/stores/graphStore";
   import { themeStore } from "./lib/stores/themeStore";
   import { filterStore } from "./lib/stores/filterStore";
@@ -741,6 +745,7 @@
 
     track(installBackgroundScope({
       subscribe: repoStore.subscribe,
+      subscribeFeatures: featureStore.subscribe,
       target: document,
       apply: (scope) => {
         const trusted = pathsTrustedForBackground(
@@ -752,10 +757,12 @@
           retainedKeys: trusted.retainedKeys,
           visible: scope.visible,
         };
-        liveIndex.setScope(background);
-        autoInit.setScope(background);
-        setDocsVaultRefreshScope(background);
-        repoMetrics.setScope(background);
+        applyFeatureGatedBackgroundScope(background, get(featureStore).disabled, {
+          liveIndex: (next) => liveIndex.setScope(next),
+          autoInit: (next) => autoInit.setScope(next),
+          docsVault: (next) => setDocsVaultRefreshScope(next),
+          repoMetrics: (next) => repoMetrics.setScope(next),
+        });
       },
     }));
 
@@ -1362,13 +1369,16 @@
     // Views derived from the checkout's files. Shared by watcher events and by
     // the status poll, which sees the nested edits the non-recursive worktree
     // watch cannot.
-    const fileDerivedTargets = {
-      metrics: (repo: string, touched: RepoChange | null) => repoMetrics.invalidate(repo, touched),
-      // Live index: gated incremental `devmap build` when the map is stale
-      // (or the watcher dirty signal forces it) and no build is in flight.
-      codeIndex: (repo: string) => liveIndex.onRepoChanged(repo),
-      docs: (repo: string) => onDocsRepoChanged(repo),
-    };
+    const fileDerivedTargets = createFeatureGatedFileTargets(
+      () => get(featureStore).disabled,
+      {
+        metrics: (repo: string, touched: RepoChange | null) => repoMetrics.invalidate(repo, touched),
+        // Live index: gated incremental `devmap build` when the map is stale
+        // (or the watcher dirty signal forces it) and no build is in flight.
+        codeIndex: (repo: string) => liveIndex.onRepoChanged(repo),
+        docs: (repo: string) => onDocsRepoChanged(repo),
+      },
+    );
     track(
       repoStore.onPolledChange((repo, polled) => {
         const blocked = get(repoStore).openTabs.some(
