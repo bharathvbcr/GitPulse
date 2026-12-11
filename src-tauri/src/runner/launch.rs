@@ -701,9 +701,10 @@ mod tests {
         };
         // Bounded: the pipe is opened read-write (so the open never blocks), and a
         // watchdog ends the wait; the descriptor is closed before the pipe goes.
-        assert!(at(&open) < at("sleep 30"), "{mac}");
+        let wait = format!("sleep {MAC_SIGNIN_WAIT_SECS}");
+        assert!(at(&open) < at(&wait), "{mac}");
         assert!(
-            at("sleep 30") < at(&read),
+            at(&wait) < at(&read),
             "the watchdog is armed before the read"
         );
         assert!(at(&read) < at("exec 3<&-") && at("exec 3<&-") < at("rm -f"));
