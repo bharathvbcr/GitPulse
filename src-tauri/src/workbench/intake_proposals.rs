@@ -121,6 +121,13 @@ pub(crate) fn scan_ref_params(input: &str) -> Result<Value, WorkbenchError> {
 enum Origin {
     /// A gap-scan proposal, by Manvi's 16-hex fingerprint.
     Scan { fingerprint: String },
+    /// A CI auto-fix playbook proposal, deduplicated by playbook, run, and
+    /// attempt so users explicitly review and start any fix lane from backlog.
+    CiPlaybook {
+        playbook_id: String,
+        run_id: u64,
+        attempt_number: u32,
+    },
 }
 
 #[derive(Deserialize)]
@@ -135,6 +142,8 @@ struct FileInput {
     priority: Option<u8>,
     #[serde(default)]
     labels: Vec<String>,
+    #[serde(default)]
+    acceptance_criteria: Vec<String>,
     /// Open tasks the person was shown as possibly the same work and says this
     /// is separate from. Honoured exactly as `gitpulse_add_task` honours it.
     #[serde(default)]
@@ -143,6 +152,21 @@ struct FileInput {
 
 fn is_fingerprint(fp: &str) -> bool {
     fp.len() == 16 && fp.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn playbook_slug(raw: &str) -> String {
+    let mut slug = String::new();
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+        } else if !slug.ends_with('-') && !slug.is_empty() {
+            slug.push('-');
+        }
+        if slug.len() >= 48 {
+            break;
+        }
+    }
+    slug.trim_end_matches('-').to_owned()
 }
 
 /// The task as the board will hold it, and the key that makes filing it twice
@@ -157,6 +181,7 @@ fn filed_task(input: FileInput) -> Result<(String, ExternalTask, Vec<String>), W
         kind,
         priority,
         mut labels,
+        acceptance_criteria,
         reviewed_related,
     } = input;
     let mut description = description;
@@ -175,6 +200,31 @@ fn filed_task(input: FileInput) -> Result<(String, ExternalTask, Vec<String>), W
             }
             format!("scan-{fingerprint}")
         }
+        Origin::CiPlaybook {
+            playbook_id,
+            run_id,
+            attempt_number,
+        } => {
+            if playbook_id.trim().is_empty()
+                || playbook_id.chars().any(char::is_control)
+                || run_id == 0
+                || attempt_number == 0
+            {
+                return Err(invalid(
+                    "A CI playbook proposal needs a playbook_id, positive run_id, and positive attempt_number.",
+                ));
+            }
+            let slug = playbook_slug(&playbook_id);
+            if slug.is_empty() {
+                return Err(invalid(
+                    "A CI playbook proposal playbook_id must contain ASCII letters or digits.",
+                ));
+            }
+            if !labels.iter().any(|l| l == "ci-autofix") {
+                labels.push("ci-autofix".to_owned());
+            }
+            format!("ci-playbook-{slug}-{run_id}-a{attempt_number}")
+        }
     };
     let task = ExternalTask {
         key,
@@ -183,6 +233,7 @@ fn filed_task(input: FileInput) -> Result<(String, ExternalTask, Vec<String>), W
         kind,
         priority,
         labels,
+        acceptance_criteria,
         ..ExternalTask::default()
     };
     Ok((repo_path, task, reviewed_related))

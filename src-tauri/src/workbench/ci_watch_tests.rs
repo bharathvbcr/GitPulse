@@ -81,8 +81,11 @@ struct Fake {
     /// Finishes handed over again, as two pollers could.
     replay: RefCell<Vec<Finished>>,
     asked: Cell<usize>,
+    failed_log: RefCell<Option<String>>,
+    failed_log_asked: Cell<usize>,
     wakes: Cell<usize>,
     clock: Cell<Duration>,
+    unix_offset: Cell<i64>,
     epoch: Instant,
     cancelled: Cell<bool>,
 }
@@ -98,8 +101,11 @@ impl Fake {
             observer: RefCell::new(Observer::default()),
             replay: RefCell::new(Vec::new()),
             asked: Cell::new(0),
+            failed_log: RefCell::new(None),
+            failed_log_asked: Cell::new(0),
             wakes: Cell::new(0),
             clock: Cell::new(Duration::ZERO),
+            unix_offset: Cell::new(0),
             epoch: Instant::now(),
             cancelled: Cell::new(false),
         }
@@ -109,6 +115,9 @@ impl Fake {
     }
     fn advance(&self, by: Duration) {
         self.clock.set(self.clock.get() + by);
+    }
+    fn advance_unix(&self, secs: i64) {
+        self.unix_offset.set(self.unix_offset.get() + secs);
     }
 }
 
@@ -137,6 +146,10 @@ impl Backend for Fake {
         *self.last.borrow_mut() = Some(report.clone());
         report
     }
+    fn failed_log(&self, _: &str, _: u64) -> Option<String> {
+        self.failed_log_asked.set(self.failed_log_asked.get() + 1);
+        self.failed_log.borrow().clone()
+    }
     fn take_finished(&self, max: usize) -> Vec<Finished> {
         let mut all = self.observer.borrow_mut().take_pending(max);
         all.extend(self.replay.borrow_mut().drain(..));
@@ -152,7 +165,7 @@ impl Backend for Fake {
         self.epoch + self.clock.get()
     }
     fn unix_now(&self) -> i64 {
-        intake::now_millis() / 1000
+        (intake::now_millis() / 1000) + self.unix_offset.get()
     }
     fn cancelled(&self) -> bool {
         self.cancelled.get()
@@ -249,6 +262,22 @@ impl World {
             .iter()
             .map(|n| n["title"].as_str().unwrap().to_owned())
             .collect()
+    }
+
+    fn board_items(&self) -> Vec<Value> {
+        query(
+            &self.store,
+            "items.list",
+            &json!({"limit":50,"query":""}).to_string(),
+        )
+        .unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+
+    fn board_item(&self, id: &str) -> Value {
+        query(&self.store, "items.get", &json!({"id": id}).to_string()).unwrap()["item"].clone()
     }
 }
 
@@ -1128,4 +1157,321 @@ fn an_enabled_watcher_still_sweeps() {
     assert!(watcher
         .sweep_if_enabled(true, &world.store, &fake)
         .is_some());
+}
+
+// --- widened prefixes and CI playbook wiring --------------------------------
+
+#[test]
+fn all_five_watched_branch_prefixes_are_polled_attributed_and_found_by_attempt_in() {
+    let watched_branches = [
+        ("gp", "gitpulse/fix-1234abcd"),
+        ("pr", "pr/42"),
+        ("ag", "agent/isolated-7"),
+        ("lane", "waylode-lane/container-3"),
+        ("wl", "waylode/remote-session-9"),
+    ];
+
+    for (idx, (key, branch)) in watched_branches.iter().enumerate() {
+        let full_ref = format!("refs/heads/{branch}");
+        assert!(
+            is_watched_head_ref(&full_ref),
+            "{full_ref} should be watched"
+        );
+        let candidate = candidate_of(&run_row(json!({"head_ref": full_ref})), 1_000).unwrap();
+        assert!(candidate.attempt, "{branch} must be flagged as an attempt");
+        assert_eq!(candidate.branch.as_deref(), Some(*branch));
+
+        let world = world();
+        let repo = world.attempt(key, Some(branch));
+        let fake = Fake::new();
+        let mut watcher = Watcher::default();
+        let run_id = 500 + idx as u64;
+
+        fake.say(listing(vec![ci_run(run_id, "in_progress", "", branch)]));
+        let first = sweep(&mut watcher, &world, &fake);
+        assert_eq!(
+            first.polled, 1,
+            "{branch}: expected repository to be polled"
+        );
+
+        fake.say(listing(vec![ci_run(
+            run_id,
+            "completed",
+            "failure",
+            branch,
+        )]));
+        let second = sweep(&mut watcher, &world, &fake);
+        assert_eq!(second.recorded, 1, "{branch}: expected failure attributed");
+
+        let inbox = world.inbox();
+        assert_eq!(inbox.len(), 1, "{branch}");
+        assert_eq!(inbox[0]["signal"]["branch"], *branch);
+
+        let found = attempt_in(&world.store, repo.path(), branch)
+            .unwrap()
+            .unwrap_or_else(|| panic!("attempt_in should find {branch}"));
+        assert_eq!(found.branch, *branch);
+        assert_eq!(found.task_id, format!("task-{key}"));
+    }
+
+    // `refs/heads/main` stays ignored across candidate_of, polling, and attempt_in.
+    assert!(!is_watched_head_ref("refs/heads/main"));
+    let main_world = world();
+    let main_repo = main_world.attempt("main", Some("main"));
+    let fake = Fake::new();
+    let mut watcher = Watcher::default();
+    let report = sweep(&mut watcher, &main_world, &fake);
+    assert_eq!(report.polled, 0, "main-only repo must not be polled");
+    assert_eq!(fake.asked.get(), 0);
+    assert_eq!(
+        attempt_in(&main_world.store, main_repo.path(), "main").unwrap(),
+        None
+    );
+}
+
+#[test]
+fn playbook_engine_files_one_deduplicated_backlog_task_and_enforces_budgets_and_cooldowns() {
+    let world = world();
+    let branch = "agent/fix-ci-42";
+    let _repo = world.attempt("a", Some(branch));
+    let fake = Fake::new();
+    let secret = format!("{}_{}", "ghp", "abcdefghijklmnopqrstuvwxyz0123456789");
+    *fake.failed_log.borrow_mut() = Some(format!(
+        "running tests...\nerror[E0425]: missing symbol\ntoken={secret}\ntest suite ... FAILED"
+    ));
+
+    let playbook = CiAutoFixPlaybook {
+        id: "rust-ci".into(),
+        name: "Rust CI Auto-Fix".into(),
+        enabled: true,
+        workflow_pattern: "CI".into(),
+        check_pattern: "*".into(),
+        branch_prefix: "agent/".into(),
+        launcher: "claude".into(),
+        instruction_template: "Inspect the failing test and propose a minimal fix.".into(),
+        max_retries: 2,
+        cooldown_secs: 5,
+        labels: vec!["rust".into()],
+    };
+    let mut watcher = Watcher::with_playbooks(vec![playbook]);
+
+    let run_with_sha = |id: u64, status: &str, conclusion: &str, c: char| {
+        let mut r = ci_run(id, status, conclusion, branch);
+        r.head_sha = sha(c);
+        r
+    };
+
+    // Failure 1 (sha '1') -> triggers attempt 1/2 and files 1 approval-gated backlog card.
+    fake.say(listing(vec![run_with_sha(101, "in_progress", "", '1')]));
+    sweep(&mut watcher, &world, &fake);
+    fake.say(listing(vec![run_with_sha(
+        101,
+        "completed",
+        "failure",
+        '1',
+    )]));
+    let r1 = sweep(&mut watcher, &world, &fake);
+    assert_eq!(r1.recorded, 1);
+    assert_eq!(fake.failed_log_asked.get(), 1);
+
+    let playbook_cards = |w: &World| -> Vec<Value> {
+        w.board_items()
+            .into_iter()
+            .filter(|item| item["id"] != "task-a")
+            .collect()
+    };
+
+    let cards = playbook_cards(&world);
+    assert_eq!(cards.len(), 1, "exactly one backlog card filed: {cards:?}");
+    let first_id = cards[0]["id"].as_str().unwrap();
+    let first_card = world.board_item(first_id);
+    assert_eq!(first_card["status"], "backlog");
+    let desc = first_card["description"].as_str().unwrap_or_default();
+    assert!(
+        desc.contains(crate::github::ci_watch_playbook::UNTRUSTED_CI_LOG_BEGIN),
+        "expected untrusted log frame in description: {desc}"
+    );
+    assert!(
+        desc.contains("FAILED"),
+        "expected failure line in description: {desc}"
+    );
+    assert!(
+        !desc.contains(&secret),
+        "raw secrets must be redacted before filing backlog card"
+    );
+    let labels = first_card["labels"].to_string();
+    assert!(labels.contains("ci-autofix"), "{labels}");
+    assert!(labels.contains("rust"), "{labels}");
+
+    // Original task's failure_block must stay free of raw logs and secrets.
+    let task_logs = world.logs("a");
+    assert!(task_logs.contains("--- CI failed on agent/fix-ci-42"));
+    assert!(!task_logs.contains("error[E0425]"));
+    assert!(!task_logs.contains(&secret));
+
+    // Re-filing the exact same (playbook_id, run_id, attempt_number) deduplicates via file_proposal.
+    let dup_reply = intake::file_proposal(
+        &world.store,
+        &json!({
+            "repo_path": _repo.path().canonicalize().unwrap().to_str().unwrap(),
+            "origin": {
+                "kind": "ci_playbook",
+                "playbook_id": "rust-ci",
+                "run_id": 101,
+                "attempt_number": 1,
+            },
+            "title": "Duplicate title should still deduplicate",
+            "description": "Duplicate body",
+            "labels": ["ci-autofix"],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(dup_reply["outcome"], "already_filed", "{dup_reply}");
+    assert_eq!(dup_reply["item_id"], first_card["id"]);
+    assert_eq!(playbook_cards(&world).len(), 1);
+
+    // Failure 2 (same head SHA '1', after cooldown +10s) -> skipped by DuplicateHeadSha.
+    fake.advance_unix(10);
+    fake.say(listing(vec![run_with_sha(102, "in_progress", "", '1')]));
+    sweep(&mut watcher, &world, &fake);
+    fake.say(listing(vec![run_with_sha(
+        102,
+        "completed",
+        "failure",
+        '1',
+    )]));
+    assert_eq!(sweep(&mut watcher, &world, &fake).recorded, 1);
+    assert_eq!(
+        playbook_cards(&world).len(),
+        1,
+        "DuplicateHeadSha must not file a second card"
+    );
+
+    // Failure 3 (new head SHA '2', within cooldown +2s from attempt 1) -> skipped by CooldownActive.
+    fake.advance_unix(-8);
+    fake.say(listing(vec![run_with_sha(103, "in_progress", "", '2')]));
+    sweep(&mut watcher, &world, &fake);
+    fake.say(listing(vec![run_with_sha(
+        103,
+        "completed",
+        "failure",
+        '2',
+    )]));
+    assert_eq!(sweep(&mut watcher, &world, &fake).recorded, 1);
+    assert_eq!(
+        playbook_cards(&world).len(),
+        1,
+        "CooldownActive must not file a second card"
+    );
+
+    // Failure 4 (new head SHA '3', past cooldown +8s from attempt 1) -> triggers attempt 2/2.
+    fake.advance_unix(6);
+    fake.say(listing(vec![run_with_sha(104, "in_progress", "", '3')]));
+    sweep(&mut watcher, &world, &fake);
+    fake.say(listing(vec![run_with_sha(
+        104,
+        "completed",
+        "failure",
+        '3',
+    )]));
+    assert_eq!(sweep(&mut watcher, &world, &fake).recorded, 1);
+    assert_eq!(
+        playbook_cards(&world).len(),
+        2,
+        "attempt 2/2 after cooldown on new SHA should file a second backlog card"
+    );
+
+    // Failure 5 (new head SHA '4', past cooldown +8s from attempt 2) -> blocked by RetryBudgetExhausted (max_retries=2).
+    fake.advance_unix(8);
+    fake.say(listing(vec![run_with_sha(105, "in_progress", "", '4')]));
+    sweep(&mut watcher, &world, &fake);
+    fake.say(listing(vec![run_with_sha(
+        105,
+        "completed",
+        "failure",
+        '4',
+    )]));
+    assert_eq!(sweep(&mut watcher, &world, &fake).recorded, 1);
+    assert_eq!(
+        playbook_cards(&world).len(),
+        2,
+        "RetryBudgetExhausted must prevent filing beyond max_retries"
+    );
+}
+
+#[test]
+fn playbook_engine_handles_missing_failed_log_safely_and_dry_runs_without_rules() {
+    // 1. Active playbook with failed_log returning None (gh timeout/failure/untrusted)
+    //    still records the signal and files a backlog task with safe metadata.
+    let world_active = world();
+    let branch = "pr/99";
+    let _repo = world_active.attempt("a", Some(branch));
+    let fake = Fake::new();
+    // failed_log defaults to None.
+    let playbook = CiAutoFixPlaybook {
+        id: "pr-fix".into(),
+        name: "PR CI Fix".into(),
+        enabled: true,
+        workflow_pattern: "*".into(),
+        check_pattern: "*".into(),
+        branch_prefix: "pr/".into(),
+        launcher: "claude".into(),
+        instruction_template: "Check the PR workflow failure.".into(),
+        max_retries: 1,
+        cooldown_secs: 60,
+        labels: vec![],
+    };
+    let mut watcher = Watcher::with_playbooks(vec![playbook]);
+    fake.say(listing(vec![ci_run(201, "in_progress", "", branch)]));
+    sweep(&mut watcher, &world_active, &fake);
+    fake.say(listing(vec![ci_run(201, "completed", "failure", branch)]));
+    let report = sweep(&mut watcher, &world_active, &fake);
+    assert_eq!(report.recorded, 1);
+    assert_eq!(fake.failed_log_asked.get(), 1);
+    let filed: Vec<Value> = world_active
+        .board_items()
+        .into_iter()
+        .filter(|item| item["id"] != "task-a")
+        .collect();
+    assert_eq!(filed.len(), 1);
+    let filed_card = world_active.board_item(filed[0]["id"].as_str().unwrap());
+    assert_eq!(filed_card["status"], "backlog");
+    assert!(
+        filed_card["description"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("https://github.com/acme/app/actions/runs/201"),
+        "expected run URL in backlog card description: {filed_card}"
+    );
+
+    // 2. Default watcher (no active rules) dry-runs without calling failed_log or filing tasks.
+    let world_dry = world();
+    let _repo_dry = world_dry.attempt("b", Some("waylode/session-1"));
+    let fake_dry = Fake::new();
+    let mut watcher_dry = Watcher::default();
+    fake_dry.say(listing(vec![ci_run(
+        202,
+        "in_progress",
+        "",
+        "waylode/session-1",
+    )]));
+    sweep(&mut watcher_dry, &world_dry, &fake_dry);
+    fake_dry.say(listing(vec![ci_run(
+        202,
+        "completed",
+        "failure",
+        "waylode/session-1",
+    )]));
+    assert_eq!(sweep(&mut watcher_dry, &world_dry, &fake_dry).recorded, 1);
+    assert_eq!(
+        fake_dry.failed_log_asked.get(),
+        0,
+        "dry-run watcher must not spawn gh for failed logs when no playbooks are active"
+    );
+    assert_eq!(
+        world_dry.board_items().len(),
+        1,
+        "dry-run watcher must not file extra backlog cards"
+    );
 }
