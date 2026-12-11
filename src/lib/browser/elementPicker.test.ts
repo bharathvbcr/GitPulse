@@ -404,6 +404,58 @@ describe("formatting & node helpers", () => {
     expect(details).toContain('Attributes: type="submit"');
   });
 
+  it("includes inline styles, CSS variables, and matched rules across CSS, details, and rich prompts when styles are enabled", () => {
+    const richStyled = makePick({
+      inline_style: "padding: 8px 12px; background: var(--btn-bg);",
+      custom_properties: [
+        { name: "--btn-bg", value: "#2563eb" },
+        { name: "--btn-radius", value: "6px" },
+      ],
+      matched_rules: [
+        {
+          selector: ".cta.primary",
+          source: "styles/buttons.css",
+          declarations: [
+            { name: "background-color", value: "var(--btn-bg)" },
+            { name: "border-radius", value: "var(--btn-radius)" },
+          ],
+        },
+      ],
+    });
+
+    const css = formatComputedStylesCss(richStyled);
+    expect(css).toContain("/* Inline style */\npadding: 8px 12px; background: var(--btn-bg);");
+    expect(css).toContain("/* CSS variables */\n--btn-bg: #2563eb;\n--btn-radius: 6px;");
+    expect(css).toContain(
+      "/* Matched rules */\n.cta.primary /* styles/buttons.css */ {\n  background-color: var(--btn-bg);\n  border-radius: var(--btn-radius);\n}",
+    );
+
+    const details = formatElementDetailsText(richStyled);
+    expect(details).toContain("Inline style: padding: 8px 12px; background: var(--btn-bg);");
+    expect(details).toContain("CSS variables: --btn-bg=#2563eb; --btn-radius=6px");
+    expect(details).toContain(
+      "Matched rules: .cta.primary (styles/buttons.css) { background-color:var(--btn-bg); border-radius:var(--btn-radius) }",
+    );
+
+    // Without includeStyles, single-element prompt remains identical to formatPickedElementReference.
+    expect(formatRichElementPrompt("/tmp/crop.png", [richStyled])).toBe(
+      formatPickedElementReference("/tmp/crop.png", richStyled),
+    );
+
+    // With includeStyles, compact single-line inline/vars/rules segments are appended.
+    const styledPrompt = formatRichElementPrompt("/tmp/crop.png", [richStyled], {
+      includeStyles: true,
+    });
+    expect(styledPrompt).not.toMatch(/[\r\n\x00-\x1f\x7f]/);
+    expect(styledPrompt.endsWith(" ")).toBe(true);
+    expect(styledPrompt).toContain("styles={");
+    expect(styledPrompt).toContain("inline={padding: 8px 12px; background: var(--btn-bg);}");
+    expect(styledPrompt).toContain("vars={--btn-bg:#2563eb; --btn-radius:6px}");
+    expect(styledPrompt).toContain(
+      "rules={.cta.primary{background-color:var(--btn-bg); border-radius:var(--btn-radius)}}",
+    );
+  });
+
   it("computes compact display labels and compares element node identity", () => {
     expect(pickDisplayLabel(makePick())).toBe("button#deploy");
     expect(

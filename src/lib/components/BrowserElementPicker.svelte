@@ -71,6 +71,7 @@
     preview,
     busy = false,
     snapshotVersion = 0,
+    syncPending = false,
     onInspectPoint,
     onConfirmSend,
     onRefreshSnapshot,
@@ -79,6 +80,7 @@
     preview: BrowserSnapshotPreview;
     busy?: boolean;
     snapshotVersion?: number;
+    syncPending?: boolean;
     onInspectPoint: (
       x: number,
       y: number,
@@ -1108,6 +1110,14 @@
       { group: "Box", label: "Opacity", value: s.opacity },
     ].filter((row) => row.value && row.value !== "none" && row.value !== "normal");
   });
+
+  const standardAttributes = $derived.by(() =>
+    (lockedPick?.attributes ?? []).filter((attr) => !attr.name.startsWith("data-")),
+  );
+
+  const customDataAttributes = $derived.by(() =>
+    (lockedPick?.attributes ?? []).filter((attr) => attr.name.startsWith("data-")),
+  );
 </script>
 
 <!-- Justified: a pointer-only picking canvas over a screenshot of the remote page;
@@ -1367,6 +1377,18 @@
     </button>
 
     {#if onRefreshSnapshot}
+      {#if syncPending && !refreshing}
+        <span
+          class="gp-chip shrink-0 text-micro"
+          data-size="inline"
+          data-tone="info"
+          title="DOM changed; refreshing snapshot automatically"
+          data-testid="browser-pick-sync-pending"
+        >
+          <LoaderCircle size={10} class="animate-spin" />
+          <span>Syncing…</span>
+        </span>
+      {/if}
       <button
         type="button"
         class="gp-btn shrink-0"
@@ -1816,12 +1838,24 @@
                 <span class="font-mono text-warn break-all select-text">{lockedPick.shadow_host || "open shadow root"}</span>
               </div>
             {/if}
-            {#if (lockedPick.attributes?.length ?? 0) > 0}
+            {#if standardAttributes.length > 0}
               <div class="flex items-start gap-2">
                 <span class="w-24 shrink-0 text-textMuted">Attributes</span>
                 <div class="flex flex-wrap gap-1 min-w-0">
-                  {#each lockedPick.attributes ?? [] as attr, i (`${attr.name}:${i}`)}
+                  {#each standardAttributes as attr, i (`${attr.name}:${i}`)}
                     <span class="gp-chip font-mono" data-size="inline" data-tone="neutral">
+                      {attr.name}="{attr.value}"
+                    </span>
+                  {/each}
+                </div>
+              </div>
+            {/if}
+            {#if customDataAttributes.length > 0}
+              <div class="flex items-start gap-2" data-testid="browser-pick-data-attrs">
+                <span class="w-24 shrink-0 text-textMuted">Data attrs</span>
+                <div class="flex flex-wrap gap-1 min-w-0">
+                  {#each customDataAttributes as attr, i (`${attr.name}:${i}`)}
+                    <span class="gp-chip font-mono" data-size="inline" data-tone="info">
                       {attr.name}="{attr.value}"
                     </span>
                   {/each}
@@ -1830,7 +1864,7 @@
             {/if}
           </div>
         {:else if activeTab === "styles"}
-          <div class="space-y-1.5" data-testid="browser-pick-panel-styles">
+          <div class="space-y-2" data-testid="browser-pick-panel-styles">
             {#if lockedPick.styles}
               <div class="flex flex-wrap items-center gap-3 pb-1">
                 {#if lockedPick.styles.color}
@@ -1866,6 +1900,53 @@
               {/if}
             {:else}
               <div class="text-textMuted">Computed styles unavailable for this selection.</div>
+            {/if}
+
+            {#if lockedPick.inline_style}
+              <div class="pt-1.5 space-y-1" data-testid="browser-pick-inline-style">
+                <div class="text-micro font-medium text-textMuted">Inline style</div>
+                <div class="rounded bg-background/50 px-2 py-1 font-mono text-micro text-textPrimary break-all select-text">
+                  {lockedPick.inline_style}
+                </div>
+              </div>
+            {/if}
+
+            {#if (lockedPick.matched_rules?.length ?? 0) > 0}
+              <div class="pt-1.5 space-y-1.5" data-testid="browser-pick-matched-rules">
+                <div class="text-micro font-medium text-textMuted">Matched rules</div>
+                <div class="space-y-1.5">
+                  {#each lockedPick.matched_rules ?? [] as rule, idx (`${rule.selector}:${idx}`)}
+                    <div class="rounded border border-edge bg-background/50 px-2 py-1 space-y-0.5">
+                      <div class="flex items-center justify-between gap-2 min-w-0">
+                        <span class="font-mono text-micro text-accent truncate">{rule.selector}</span>
+                        <span class="font-mono text-micro text-textMuted shrink-0 truncate max-w-[40%]">{rule.source}</span>
+                      </div>
+                      <div class="space-y-0.5 pl-2">
+                        {#each rule.declarations as decl, dIdx (`${decl.name}:${dIdx}`)}
+                          <div class="flex items-baseline justify-between gap-2 font-mono text-micro min-w-0">
+                            <span class="text-textMuted shrink-0">{decl.name}</span>
+                            <span class="text-textPrimary truncate select-text">{decl.value}</span>
+                          </div>
+                        {/each}
+                      </div>
+                    </div>
+                  {/each}
+                </div>
+              </div>
+            {/if}
+
+            {#if (lockedPick.custom_properties?.length ?? 0) > 0}
+              <div class="pt-1.5 space-y-1" data-testid="browser-pick-custom-props">
+                <div class="text-micro font-medium text-textMuted">CSS variables</div>
+                <div class="grid grid-cols-2 gap-x-4 gap-y-1">
+                  {#each lockedPick.custom_properties ?? [] as prop (prop.name)}
+                    <div class="flex items-center justify-between gap-2 min-w-0">
+                      <span class="font-mono text-micro text-info truncate">{prop.name}</span>
+                      <span class="font-mono text-micro text-textPrimary truncate select-text">{prop.value}</span>
+                    </div>
+                  {/each}
+                </div>
+              </div>
             {/if}
           </div>
         {:else if activeTab === "box"}

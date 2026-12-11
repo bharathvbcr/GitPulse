@@ -25,6 +25,7 @@ export interface PaneBounds {
 export interface BrowserSnapshotPreview {
   path: string;
   data_url: string;
+  dom_revision?: number;
 }
 
 /** Bounding box of a picked DOM element in the child webview's CSS viewport coordinates. */
@@ -76,6 +77,19 @@ export interface BrowserComputedStyles {
   overflow: string;
   z_index: string;
   opacity: string;
+}
+
+/** A bounded CSS property/value pair (used for CSS custom properties and matched rule declarations). */
+export interface BrowserCssProperty {
+  name: string;
+  value: string;
+}
+
+/** A bounded CSS style rule matched against an inspected DOM element. */
+export interface BrowserMatchedCssRule {
+  selector: string;
+  source: string;
+  declarations: BrowserCssProperty[];
 }
 
 /** Summary node for an ancestor, child, sibling, search match, or overlapping stack item at an inspected point. */
@@ -132,6 +146,10 @@ export interface BrowserElementPick {
   next_sibling?: BrowserElementNode | null;
   interactive_ancestor?: BrowserElementNode | null;
   matches?: BrowserElementNode[];
+  dom_revision?: number;
+  inline_style?: string;
+  custom_properties?: BrowserCssProperty[];
+  matched_rules?: BrowserMatchedCssRule[];
 }
 
 /** What a session's page did, as `src-tauri/src/browser` reports it. */
@@ -598,4 +616,157 @@ export async function cropSnapshotToElementBase64(
   if (!pngBlob) return null;
   const buf = await pngBlob.arrayBuffer();
   return bytesToBase64(new Uint8Array(buf));
+}
+
+/** Snapshot metadata baseline used to detect live DOM drift while the native view is hidden. */
+export interface PickSnapshotBaseline {
+  domRevision?: number;
+  scrollX?: number;
+  scrollY?: number;
+  viewportWidth?: number;
+  viewportHeight?: number;
+}
+
+/**
+ * Returns `true` when an inspected element's live DOM revision, scroll offset,
+ * or viewport dimensions have drifted away from the active frozen snapshot.
+ */
+export function hasPickSnapshotDrifted(
+  baseline: PickSnapshotBaseline | null,
+  pick: Pick<
+    BrowserElementPick,
+    "dom_revision" | "scroll_x" | "scroll_y" | "viewport_width" | "viewport_height"
+  >,
+): boolean {
+  if (!baseline) return false;
+  if (
+    baseline.domRevision !== undefined &&
+    baseline.domRevision > 0 &&
+    pick.dom_revision !== undefined &&
+    pick.dom_revision > 0 &&
+    pick.dom_revision !== baseline.domRevision
+  ) {
+    return true;
+  }
+  if (
+    baseline.scrollX !== undefined &&
+    pick.scroll_x !== undefined &&
+    Number.isFinite(pick.scroll_x) &&
+    Math.abs(pick.scroll_x - baseline.scrollX) >= 1
+  ) {
+    return true;
+  }
+  if (
+    baseline.scrollY !== undefined &&
+    pick.scroll_y !== undefined &&
+    Number.isFinite(pick.scroll_y) &&
+    Math.abs(pick.scroll_y - baseline.scrollY) >= 1
+  ) {
+    return true;
+  }
+  if (
+    baseline.viewportWidth !== undefined &&
+    Number.isFinite(pick.viewport_width) &&
+    Math.abs(pick.viewport_width - baseline.viewportWidth) >= 1
+  ) {
+    return true;
+  }
+  if (
+    baseline.viewportHeight !== undefined &&
+    Number.isFinite(pick.viewport_height) &&
+    Math.abs(pick.viewport_height - baseline.viewportHeight) >= 1
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export interface SnapshotDriftRefresher {
+  notifyDrift: () => void;
+  runManual: () => Promise<void>;
+  cancel: () => void;
+  dispose: () => void;
+  isPending: () => boolean;
+}
+
+/**
+ * Coordinates debounced automatic snapshot refreshes when the live DOM drifts
+ * behind the frozen picker screenshot, enforcing a 250ms debounce, an in-flight
+ * lock, and a 1s minimum cooldown between automatic recaptures.
+ */
+export function createSnapshotDriftRefresher(options: {
+  debounceMs?: number;
+  cooldownMs?: number;
+  now?: () => number;
+  onRefresh: () => Promise<void> | void;
+  onPendingChange?: (pending: boolean) => void;
+}): SnapshotDriftRefresher {
+  const debounceMs = options.debounceMs ?? 250;
+  const cooldownMs = options.cooldownMs ?? 1000;
+  const now = options.now ?? (() => Date.now());
+
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let pending = false;
+  let inFlight = false;
+  let disposed = false;
+  let lastAutoFinishedAt = 0;
+
+  function setPending(next: boolean) {
+    if (pending === next) return;
+    pending = next;
+    options.onPendingChange?.(next);
+  }
+
+  function clearTimer() {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  }
+
+  async function executeRefresh(isAuto: boolean): Promise<void> {
+    if (disposed || inFlight) return;
+    clearTimer();
+    setPending(false);
+    inFlight = true;
+    try {
+      await options.onRefresh();
+    } finally {
+      inFlight = false;
+      if (isAuto) {
+        lastAutoFinishedAt = now();
+      }
+    }
+  }
+
+  return {
+    notifyDrift() {
+      if (disposed || inFlight) return;
+      clearTimer();
+      const remainingCooldown =
+        lastAutoFinishedAt > 0 ? Math.max(0, cooldownMs - (now() - lastAutoFinishedAt)) : 0;
+      const delay = Math.max(debounceMs, remainingCooldown);
+      setPending(true);
+      timer = setTimeout(() => {
+        timer = null;
+        void executeRefresh(true);
+      }, delay);
+    },
+    async runManual() {
+      if (disposed) return;
+      await executeRefresh(false);
+    },
+    cancel() {
+      clearTimer();
+      setPending(false);
+    },
+    dispose() {
+      disposed = true;
+      clearTimer();
+      setPending(false);
+    },
+    isPending() {
+      return pending;
+    },
+  };
 }

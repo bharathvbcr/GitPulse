@@ -63,8 +63,8 @@ mod pane;
 
 #[cfg(all(target_os = "macos", feature = "gui"))]
 pub use pane::{
-    close, close_all, inspect_point, is_open, open, open_count, set_bounds, set_visible,
-    snapshot_png, with_webview, EventSink,
+    close, close_all, inspect_point, is_open, open, open_count, read_dom_revision, set_bounds,
+    set_visible, snapshot_png, with_webview, EventSink,
 };
 
 use serde::{Deserialize, Serialize};
@@ -209,6 +209,7 @@ pub fn cap(text: &str, max: usize) -> String {
 pub struct BrowserSnapshotPreview {
     pub path: String,
     pub data_url: String,
+    pub dom_revision: u64,
 }
 
 /// Bounding box of an inspected DOM element in the child webview's CSS viewport coordinates.
@@ -265,6 +266,21 @@ pub struct BrowserComputedStyles {
     pub overflow: String,
     pub z_index: String,
     pub opacity: String,
+}
+
+/// A bounded CSS property/value pair (used for CSS custom properties and matched rule declarations).
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct BrowserCssProperty {
+    pub name: String,
+    pub value: String,
+}
+
+/// A bounded CSS style rule matched against an inspected DOM element.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct BrowserMatchedCssRule {
+    pub selector: String,
+    pub source: String,
+    pub declarations: Vec<BrowserCssProperty>,
 }
 
 /// Summary node used for ancestor breadcrumbs, overlapping hit-test layers,
@@ -324,6 +340,10 @@ pub struct BrowserElementPick {
     pub next_sibling: Option<BrowserElementNode>,
     pub interactive_ancestor: Option<BrowserElementNode>,
     pub matches: Vec<BrowserElementNode>,
+    pub dom_revision: u64,
+    pub inline_style: String,
+    pub custom_properties: Vec<BrowserCssProperty>,
+    pub matched_rules: Vec<BrowserMatchedCssRule>,
 }
 
 /// Bounded options passed to [`inspect_point`] and [`inspect_point_script`].
@@ -373,9 +393,63 @@ pub fn validate_inspect_point(
     Ok((x / viewport_width, y / viewport_height))
 }
 
+/// Idempotent JS snippet that installs a lightweight DOM revision counter on `window`
+/// (inside `WKContentWorld.defaultClientWorld`) incremented on DOM mutations, scroll,
+/// and resize events.
+const DOM_REVISION_TRACKER_JS: &str = r##"(() => {
+  try {
+    if (!window.__gpDomRevInstalled) {
+      window.__gpDomRevInstalled = true;
+      window.__gpDomRev = Number(window.__gpDomRev) || 1;
+      const bump = () => {
+        window.__gpDomRev = (Number(window.__gpDomRev) || 1) + 1;
+      };
+      if (typeof MutationObserver === "function") {
+        const target = document.documentElement || document;
+        if (target) {
+          const obs = new MutationObserver(bump);
+          obs.observe(target, { subtree: true, childList: true, attributes: true, characterData: true });
+          window.__gpDomRevObserver = obs;
+        }
+      }
+      window.addEventListener("scroll", bump, { passive: true, capture: true });
+      window.addEventListener("resize", bump, { passive: true });
+    }
+    return Number(window.__gpDomRev) || 1;
+  } catch (_) {
+    return 0;
+  }
+})()"##;
+
+/// Builds a lightweight one-shot script that ensures the DOM revision tracker is installed
+/// and returns the current revision as a string.
+pub fn dom_revision_script() -> String {
+    format!("(() => String({DOM_REVISION_TRACKER_JS}))()")
+}
+
+/// Parses the revision returned by [`dom_revision_script`], accepting either a plain
+/// integer string (`WKContentWorld`) or a JSON-quoted string (`wry`), defaulting to `0`.
+pub fn parse_dom_revision(raw: &str) -> u64 {
+    let trimmed = raw.trim();
+    if let Ok(n) = trimmed.parse::<u64>() {
+        return n;
+    }
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if let Some(n) = val.as_u64() {
+            return n;
+        }
+        if let Some(s) = val.as_str() {
+            if let Ok(n) = s.trim().parse::<u64>() {
+                return n;
+            }
+        }
+    }
+    0
+}
+
 /// Builds a self-contained one-shot JavaScript IIFE that inspects the element at
 /// `(norm_x * innerWidth, norm_y * innerHeight)` (or resolves `options.query` /
-/// `options.selector`) without installing any globals.
+/// `options.selector`) and tracks DOM revision changes in the isolated client world.
 pub fn inspect_point_script(norm_x: f64, norm_y: f64, options: &InspectPointOptions) -> String {
     let nx = if norm_x.is_finite() {
         norm_x.clamp(0.0, 1.0)
@@ -398,8 +472,10 @@ pub fn inspect_point_script(norm_x: f64, norm_y: f64, options: &InspectPointOpti
     let frame_url_json = serde_json::to_string(&frame_url_opt).unwrap_or_else(|_| "null".into());
     let shadow_host_json =
         serde_json::to_string(&shadow_host_opt).unwrap_or_else(|_| "null".into());
+    let dom_rev_js = DOM_REVISION_TRACKER_JS;
     format!(
         r##"(() => {{
+  const domRev = {dom_rev_js};
   const vw = Math.max(1, Number(window.innerWidth || document.documentElement?.clientWidth || 1));
   const vh = Math.max(1, Number(window.innerHeight || document.documentElement?.clientHeight || 1));
   const px = Math.min(vw - 0.5, Math.max(0, {nx:.6} * vw));
@@ -764,19 +840,22 @@ pub fn inspect_point_script(norm_x: f64, norm_y: f64, options: &InspectPointOpti
     return getText(node);
   }};
 
-  const sanitizeAttrVal = (name, raw) => {{
-    const val = cleanStr(raw, 256);
+  const sanitizeAttrVal = (name, raw, maxLen = 160) => {{
+    let val = cleanStr(raw, Math.max(256, maxLen));
     if (!val) return "";
     if (/^(data|blob):/i.test(val)) return "[redacted]";
     if (/^eyJ[A-Za-z0-9_-]{{10,}}\.[A-Za-z0-9_-]{{10,}}/.test(val)) return "[redacted]";
-    if ((name === "href" || name === "src" || /^https?:\/\//i.test(val) || val.includes("?"))
+    val = val.replace(/url\(\s*(['"]?)(?:data|blob):[^)]*\1\s*\)/gi, "url([redacted])");
+    val = val.replace(/eyJ[A-Za-z0-9_-]{{10,}}\.[A-Za-z0-9_-]{{10,}}(?:\.[A-Za-z0-9_-]+)?/g, "[redacted]");
+    val = val.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{{8,}}/gi, "Bearer [redacted]");
+    if ((name === "href" || name === "src" || name === "style" || /^https?:\/\//i.test(val) || val.includes("?"))
       && /[?&](?:token|secret|key|auth|password|sig|signature|access_token|api_key)=/i.test(val)) {{
-      return val.replace(/([?&](?:token|secret|key|auth|password|sig|signature|access_token|api_key)=)[^&#]*/gi, "$1[redacted]").slice(0, 160);
+      val = val.replace(/([?&](?:token|secret|key|auth|password|sig|signature|access_token|api_key)=)[^&#"'\s)]*/gi, "$1[redacted]");
     }}
-    if (val.length > 96 && !/\s/.test(val) && !/^https?:\/\//i.test(val) && !val.startsWith("/")) {{
+    if (name !== "style" && val.length > 96 && !/\s/.test(val) && !/^https?:\/\//i.test(val) && !val.startsWith("/")) {{
       return val.slice(0, 32) + "...[truncated]";
     }}
-    return val.slice(0, 160);
+    return val.slice(0, maxLen);
   }};
 
   const ALLOWED_ATTRS = [
@@ -794,16 +873,35 @@ pub fn inspect_point_script(norm_x: f64, norm_y: f64, options: &InspectPointOpti
     if (!node || typeof node.hasAttribute !== "function") return [];
     const sensitive = isSensitiveInput(node);
     const out = [];
+    const seen = new Set();
     for (const name of ALLOWED_ATTRS) {{
-      if (out.length >= 16) break;
+      if (out.length >= 32) break;
       if (name === "value" && sensitive) continue;
       if (!node.hasAttribute(name)) continue;
       const raw = safeAttr(node, name);
       if (BOOL_ATTRS.has(name)) {{
         out.push({{ name, value: cleanStr(raw, 32) || "true" }});
+        seen.add(name);
       }} else {{
         const val = sanitizeAttrVal(name, raw);
-        if (val) out.push({{ name, value: val }});
+        if (val) {{
+          out.push({{ name, value: val }});
+          seen.add(name);
+        }}
+      }}
+    }}
+    if (out.length < 32 && node.attributes) {{
+      for (let i = 0; i < node.attributes.length && out.length < 32; i++) {{
+        const attr = node.attributes[i];
+        if (!attr || typeof attr.name !== "string") continue;
+        const name = attr.name.trim().toLowerCase();
+        if (!name.startsWith("data-") || name.length <= 5 || seen.has(name)) continue;
+        if (!/^data-[a-z0-9_-]+$/.test(name)) continue;
+        const val = sanitizeAttrVal(name, attr.value ?? "");
+        if (val) {{
+          out.push({{ name, value: val }});
+          seen.add(name);
+        }}
       }}
     }}
     return out;
@@ -1466,6 +1564,127 @@ pub fn inspect_point_script(norm_x: f64, norm_y: f64, options: &InspectPointOpti
     opacity: cs ? cleanStr(cs.opacity, 64) : ""
   }};
 
+  // Inline style, CSS custom properties, and matched stylesheet rules.
+  const inlineStyle = sanitizeAttrVal("style", safeAttr(el, "style"), 512);
+  const customPropMap = new Map();
+  const addCustomProp = (propName, rawVal) => {{
+    if (customPropMap.size >= 24) return;
+    const name = cleanStr(propName, 64);
+    if (!name.startsWith("--") || customPropMap.has(name)) return;
+    const computed = cs ? cleanStr(cs.getPropertyValue(name), 256) : "";
+    const val = sanitizeAttrVal("style", computed || rawVal, 160);
+    if (val) customPropMap.set(name, val);
+  }};
+  if (el.style) {{
+    for (let i = 0; i < el.style.length && customPropMap.size < 24; i++) {{
+      const prop = el.style[i];
+      if (typeof prop === "string" && prop.startsWith("--")) {{
+        addCustomProp(prop, el.style.getPropertyValue(prop));
+      }}
+    }}
+  }}
+  const matchedRules = [];
+  let scannedRules = 0;
+  const formatSheetSource = (sheet) => {{
+    const href = sheet && typeof sheet.href === "string" ? sheet.href : "";
+    if (!href) return "<style>";
+    const safeHref = sanitizeUrl(href);
+    try {{
+      const u = new URL(safeHref);
+      const parts = u.pathname.split("/").filter(Boolean);
+      const tail = parts.length > 0 ? parts.slice(-2).join("/") : u.hostname;
+      return cleanStr(tail, 160) || "<style>";
+    }} catch (_) {{
+      return cleanStr(safeHref, 160) || "<style>";
+    }}
+  }};
+  const visitCssRules = (ruleList, source, depth) => {{
+    if (!ruleList || depth > 4 || matchedRules.length >= 16 || scannedRules >= 2000) return;
+    for (let i = 0; i < ruleList.length; i++) {{
+      if (matchedRules.length >= 16 || scannedRules >= 2000) break;
+      scannedRules++;
+      const rule = ruleList[i];
+      if (!rule) continue;
+      if (rule.selectorText && rule.style) {{
+        let matched = false;
+        try {{
+          matched = typeof el.matches === "function" && el.matches(rule.selectorText);
+        }} catch (_) {{
+          matched = false;
+        }}
+        if (!matched) continue;
+        const decls = [];
+        for (let j = 0; j < rule.style.length; j++) {{
+          const prop = rule.style[j];
+          if (typeof prop !== "string" || !prop) continue;
+          const rawVal = rule.style.getPropertyValue(prop);
+          const priority = rule.style.getPropertyPriority(prop);
+          const fullVal = priority ? (rawVal + " !" + priority) : rawVal;
+          if (prop.startsWith("--")) addCustomProp(prop, rawVal);
+          if (decls.length < 16) {{
+            const cleanProp = cleanStr(prop, 64);
+            const cleanVal = sanitizeAttrVal("style", fullVal, 160);
+            if (cleanProp && cleanVal) decls.push({{ name: cleanProp, value: cleanVal }});
+          }}
+        }}
+        if (decls.length > 0) {{
+          matchedRules.push({{
+            selector: cleanStr(rule.selectorText, 160),
+            source,
+            declarations: decls
+          }});
+        }}
+      }} else if (rule.cssRules) {{
+        if (typeof rule.conditionText === "string" && rule.media && curFrame.win.matchMedia) {{
+          let mediaOk = true;
+          try {{
+            mediaOk = curFrame.win.matchMedia(rule.conditionText).matches;
+          }} catch (_) {{
+            mediaOk = false;
+          }}
+          if (!mediaOk) continue;
+        }}
+        try {{
+          visitCssRules(rule.cssRules, source, depth + 1);
+        }} catch (_) {{}}
+      }}
+    }}
+  }};
+  const collectStyleSheets = (sheetList) => {{
+    if (!sheetList) return;
+    for (let i = 0; i < sheetList.length && matchedRules.length < 16 && scannedRules < 2000; i++) {{
+      const sheet = sheetList[i];
+      if (!sheet || sheet.disabled) continue;
+      let rules = null;
+      try {{
+        rules = sheet.cssRules;
+      }} catch (_) {{
+        continue;
+      }}
+      visitCssRules(rules, formatSheetSource(sheet), 0);
+    }}
+  }};
+  try {{
+    const elRoot = el.getRootNode && el.getRootNode();
+    if (elRoot && elRoot.nodeType === 11) {{
+      collectStyleSheets(elRoot.styleSheets);
+      collectStyleSheets(elRoot.adoptedStyleSheets);
+    }}
+    collectStyleSheets(curFrame.doc && curFrame.doc.styleSheets);
+    collectStyleSheets(curFrame.doc && curFrame.doc.adoptedStyleSheets);
+  }} catch (_) {{}}
+  if (cs && customPropMap.size < 24) {{
+    try {{
+      for (let i = 0; i < cs.length && customPropMap.size < 24; i++) {{
+        const prop = cs[i];
+        if (typeof prop === "string" && prop.startsWith("--")) {{
+          addCustomProp(prop, cs.getPropertyValue(prop));
+        }}
+      }}
+    }} catch (_) {{}}
+  }}
+  const customProperties = Array.from(customPropMap.entries()).map(([name, value]) => ({{ name, value }}));
+
   // Sanitized HTML snippet (<= 240 chars).
   const tag = safeTag(el);
   const id = cleanStr(safeAttr(el, "id"), 64);
@@ -1522,7 +1741,11 @@ pub fn inspect_point_script(norm_x: f64, norm_y: f64, options: &InspectPointOpti
     prev_sibling: prevSibling,
     next_sibling: nextSibling,
     interactive_ancestor: interactiveAncestor,
-    matches: matchNodes.map((m) => makeNodeSummary(m.node, m.frame))
+    matches: matchNodes.map((m) => makeNodeSummary(m.node, m.frame)),
+    dom_revision: domRev,
+    inline_style: inlineStyle,
+    custom_properties: customProperties,
+    matched_rules: matchedRules
   }});
 }})()"##
     )
@@ -1586,6 +1809,21 @@ struct RawComputedStyles {
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
+struct RawCssProperty {
+    name: String,
+    value: String,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RawMatchedCssRule {
+    selector: String,
+    source: String,
+    declarations: Vec<RawCssProperty>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct RawElementNode {
     selector: String,
     short_selector: String,
@@ -1640,6 +1878,10 @@ struct RawElementPick {
     next_sibling: Option<RawElementNode>,
     interactive_ancestor: Option<RawElementNode>,
     matches: Vec<RawElementNode>,
+    dom_revision: u64,
+    inline_style: String,
+    custom_properties: Vec<RawCssProperty>,
+    matched_rules: Vec<RawMatchedCssRule>,
 }
 
 fn finite_or_zero(val: f64) -> f64 {
@@ -1824,6 +2066,153 @@ fn sanitize_url_string(raw: &str, max_chars: usize) -> String {
     cap(&redacted, max_chars)
 }
 
+fn is_allowed_data_attr(name: &str) -> bool {
+    name.starts_with("data-")
+        && name.len() > 5
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+/// Redacts embedded `url(data:...)` / `url(blob:...)`, JWTs, Bearer tokens, and
+/// sensitive query parameters inside CSS/inline-style strings, then caps to `max_chars`.
+fn sanitize_css_value(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("data:") || lower.starts_with("blob:") || looks_like_jwt(trimmed) {
+        return "[redacted]".into();
+    }
+    let mut out = String::with_capacity(trimmed.len());
+    let mut rest = trimmed;
+    while !rest.is_empty() {
+        let lower_rest = rest.to_ascii_lowercase();
+        let next_url = lower_rest.find("url(");
+        let next_bearer = lower_rest.find("bearer ");
+        let next_jwt = rest.find("eyJ");
+        let next_pos = [next_url, next_bearer, next_jwt]
+            .into_iter()
+            .flatten()
+            .min();
+        let Some(pos) = next_pos else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..pos]);
+        rest = &rest[pos..];
+        let lower_at = rest.to_ascii_lowercase();
+        if lower_at.starts_with("url(") {
+            if let Some(close) = rest.find(')') {
+                let inner = rest[4..close]
+                    .trim()
+                    .trim_matches(|c| c == '\'' || c == '"');
+                let inner_lower = inner.to_ascii_lowercase();
+                if inner_lower.starts_with("data:") || inner_lower.starts_with("blob:") {
+                    out.push_str("url([redacted])");
+                } else {
+                    out.push_str("url(");
+                    out.push_str(&redact_sensitive_query_params(&rest[4..close]));
+                    out.push(')');
+                }
+                rest = &rest[close + 1..];
+                continue;
+            }
+        } else if lower_at.starts_with("bearer ") {
+            let after_prefix = &rest[7..];
+            let tok_len = after_prefix
+                .find(|c: char| c.is_whitespace() || c == ';' || c == '"' || c == '\'' || c == ')')
+                .unwrap_or(after_prefix.len());
+            if tok_len >= 8 {
+                out.push_str("Bearer [redacted]");
+                rest = &after_prefix[tok_len..];
+                continue;
+            }
+        } else if rest.starts_with("eyJ") {
+            let tok_len = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.'))
+                .unwrap_or(rest.len());
+            let candidate = &rest[..tok_len];
+            if looks_like_jwt(candidate) {
+                out.push_str("[redacted]");
+                rest = &rest[tok_len..];
+                continue;
+            }
+        }
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        rest = &rest[ch.len_utf8()..];
+    }
+    let redacted = redact_sensitive_query_params(&out);
+    cap(redacted.trim(), max_chars)
+}
+
+fn sanitize_custom_properties(raw: Vec<RawCssProperty>) -> Vec<BrowserCssProperty> {
+    let mut out = Vec::with_capacity(raw.len().min(24));
+    let mut seen = std::collections::HashSet::new();
+    for prop in raw {
+        let name = cap(prop.name.trim(), 64);
+        if !name.starts_with("--") || name.len() <= 2 || !seen.insert(name.clone()) {
+            continue;
+        }
+        let value = sanitize_css_value(&prop.value, 160);
+        if value.is_empty() {
+            continue;
+        }
+        out.push(BrowserCssProperty { name, value });
+        if out.len() >= 24 {
+            break;
+        }
+    }
+    out
+}
+
+fn sanitize_matched_rules(raw: Vec<RawMatchedCssRule>) -> Vec<BrowserMatchedCssRule> {
+    let mut out = Vec::with_capacity(raw.len().min(16));
+    for rule in raw {
+        let selector = cap(rule.selector.trim(), 160);
+        if selector.is_empty() {
+            continue;
+        }
+        let source = {
+            let cleaned = sanitize_url_string(rule.source.trim(), 160);
+            if cleaned.is_empty() {
+                "<style>".to_owned()
+            } else {
+                cleaned
+            }
+        };
+        let mut declarations = Vec::with_capacity(rule.declarations.len().min(16));
+        for decl in rule.declarations {
+            let name = cap(decl.name.trim(), 64);
+            if name.is_empty() {
+                continue;
+            }
+            let value = sanitize_css_value(&decl.value, 160);
+            if value.is_empty() {
+                continue;
+            }
+            declarations.push(BrowserCssProperty { name, value });
+            if declarations.len() >= 16 {
+                break;
+            }
+        }
+        if declarations.is_empty() {
+            continue;
+        }
+        out.push(BrowserMatchedCssRule {
+            selector,
+            source,
+            declarations,
+        });
+        if out.len() >= 16 {
+            break;
+        }
+    }
+    out
+}
+
 fn sanitize_attributes(tag: &str, raw: Vec<RawElementAttr>) -> (Vec<BrowserElementAttr>, bool) {
     let is_sensitive_input = (tag == "input" || tag == "textarea")
         && raw.iter().take(64).any(|attr| {
@@ -1834,10 +2223,12 @@ fn sanitize_attributes(tag: &str, raw: Vec<RawElementAttr>) -> (Vec<BrowserEleme
                     || name.eq_ignore_ascii_case("autocomplete"))
                     && contains_sensitive_token(val))
         });
-    let mut normalized: Vec<BrowserElementAttr> = Vec::with_capacity(raw.len().min(16));
+    let mut normalized: Vec<BrowserElementAttr> = Vec::with_capacity(raw.len().min(32));
     for attr in raw {
         let name = cap(&attr.name.trim().to_ascii_lowercase(), 48);
-        if name.is_empty() || !ALLOWED_PICK_ATTRS.contains(&name.as_str()) {
+        if name.is_empty()
+            || (!ALLOWED_PICK_ATTRS.contains(&name.as_str()) && !is_allowed_data_attr(&name))
+        {
             continue;
         }
         if is_sensitive_input && name == "value" {
@@ -1852,12 +2243,14 @@ fn sanitize_attributes(tag: &str, raw: Vec<RawElementAttr>) -> (Vec<BrowserEleme
             value = "[redacted]".into();
         } else if name == "href" || name == "src" || value.contains('?') {
             value = cap(&redact_sensitive_query_params(&value), 160);
+        } else {
+            value = sanitize_css_value(&value, 160);
         }
         if value.is_empty() {
             continue;
         }
         normalized.push(BrowserElementAttr { name, value });
-        if normalized.len() >= 16 {
+        if normalized.len() >= 32 {
             break;
         }
     }
@@ -1995,6 +2388,10 @@ pub fn parse_evaluated_element_pick(raw: &str) -> Result<BrowserElementPick, Str
             .take(20)
             .map(sanitize_element_node)
             .collect(),
+        dom_revision: parsed.dom_revision,
+        inline_style: sanitize_css_value(&parsed.inline_style, 512),
+        custom_properties: sanitize_custom_properties(parsed.custom_properties),
+        matched_rules: sanitize_matched_rules(parsed.matched_rules),
     })
 }
 
@@ -2367,7 +2764,7 @@ mod tests {
         assert_eq!(pick.stack.len(), 12);
         assert_eq!(pick.children.len(), 12);
         assert_eq!(pick.matches.len(), 20);
-        assert_eq!(pick.attributes.len(), 16);
+        assert_eq!(pick.attributes.len(), 18);
         assert_eq!(pick.stack[0].tag, "div");
         assert_eq!(pick.stack[0].rect.width, 0.0);
         assert_eq!(pick.stack[0].rect.height, MAX_EXTENT);
@@ -2495,5 +2892,147 @@ mod tests {
         assert!(clamped.contains(&format!("const reqQuery = \"{}\";", "q".repeat(256))));
         assert!(clamped.contains("const reqFrameUrl = null;"));
         assert!(clamped.contains(&format!("const reqShadowHost = \"{}\";", "h".repeat(256))));
+        assert!(clamped.contains("MutationObserver"));
+        assert!(
+            clamped.contains("document.styleSheets")
+                || clamped.contains("curFrame.doc.styleSheets")
+        );
+        assert!(clamped.contains("dom_revision: domRev"));
+        assert!(clamped.contains("inline_style: inlineStyle"));
+        assert!(clamped.contains("custom_properties: customProperties"));
+        assert!(clamped.contains("matched_rules: matchedRules"));
+    }
+
+    #[test]
+    fn dom_revision_script_and_parser_handle_direct_and_wry_wrapped_values() {
+        let script = dom_revision_script();
+        assert!(script.contains("__gpDomRev"));
+        assert!(script.contains("MutationObserver"));
+        assert!(script.contains("scroll"));
+        assert!(script.contains("resize"));
+
+        assert_eq!(parse_dom_revision("42"), 42);
+        assert_eq!(parse_dom_revision("\"17\""), 17);
+        assert_eq!(parse_dom_revision(" 99 \n"), 99);
+        assert_eq!(parse_dom_revision("null"), 0);
+        assert_eq!(parse_dom_revision("not-a-number"), 0);
+    }
+
+    #[test]
+    fn parse_evaluated_element_pick_sanitizes_custom_data_attrs_inline_style_vars_and_rules() {
+        let mut attrs: Vec<serde_json::Value> = vec![
+            serde_json::json!({ "name": "onclick", "value": "alert(1)" }),
+            serde_json::json!({ "name": "data-custom-id", "value": "card-42" }),
+            serde_json::json!({ "name": "data-bad name", "value": "drop-me" }),
+            serde_json::json!({ "name": "data-secret-url", "value": "https://example.com/a?token=supersecret&ok=1" }),
+            serde_json::json!({ "name": "data-jwt", "value": "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig" }),
+        ];
+        for i in 0..40 {
+            attrs.push(serde_json::json!({
+                "name": format!("data-item-{i}"),
+                "value": format!("val-{i}")
+            }));
+        }
+        let mut custom_props: Vec<serde_json::Value> = vec![
+            serde_json::json!({ "name": "not-a-var", "value": "ignored" }),
+            serde_json::json!({ "name": "--accent", "value": "#3b82f6" }),
+            serde_json::json!({ "name": "--accent", "value": "duplicate-ignored" }),
+            serde_json::json!({ "name": "--bg-img", "value": "url(data:image/png;base64,AAA)" }),
+        ];
+        for i in 0..30 {
+            custom_props.push(serde_json::json!({
+                "name": format!("--token-{i}"),
+                "value": format!("{i}px")
+            }));
+        }
+        let many_decls: Vec<serde_json::Value> = (0..25)
+            .map(|i| {
+                serde_json::json!({
+                    "name": format!("prop-{i}"),
+                    "value": if i == 0 {
+                        "url(data:image/svg+xml;base64,AAAA)".to_owned()
+                    } else {
+                        format!("val-{i}")
+                    }
+                })
+            })
+            .collect();
+        let many_rules: Vec<serde_json::Value> = (0..22)
+            .map(|i| {
+                serde_json::json!({
+                    "selector": format!(".rule-{i}"),
+                    "source": format!("http://localhost:5173/app.css?api_key=secret{i}"),
+                    "declarations": many_decls
+                })
+            })
+            .collect();
+
+        let payload = serde_json::json!({
+            "selector": "div.card",
+            "tag": "div",
+            "url": "http://localhost:5173/",
+            "viewport_width": 1200.0,
+            "viewport_height": 800.0,
+            "dom_revision": 12,
+            "attributes": attrs,
+            "inline_style": "background: url(data:image/png;base64,SECRET); color: red; --auth: Bearer supersecrettoken123; background-image: url(https://cdn.local/img.png?token=abc123&v=1)",
+            "custom_properties": custom_props,
+            "matched_rules": many_rules
+        })
+        .to_string();
+
+        let pick = parse_evaluated_element_pick(&payload).unwrap();
+        assert_eq!(pick.dom_revision, 12);
+        assert_eq!(pick.attributes.len(), 32);
+        assert!(!pick.attributes.iter().any(|a| a.name == "onclick"));
+        assert!(!pick.attributes.iter().any(|a| a.name == "data-bad name"));
+        assert_eq!(
+            pick.attributes
+                .iter()
+                .find(|a| a.name == "data-custom-id")
+                .map(|a| a.value.as_str()),
+            Some("card-42")
+        );
+        assert_eq!(
+            pick.attributes
+                .iter()
+                .find(|a| a.name == "data-secret-url")
+                .map(|a| a.value.as_str()),
+            Some("https://example.com/a?token=[redacted]&ok=1")
+        );
+        assert_eq!(
+            pick.attributes
+                .iter()
+                .find(|a| a.name == "data-jwt")
+                .map(|a| a.value.as_str()),
+            Some("[redacted]")
+        );
+        assert!(pick.inline_style.contains("url([redacted])"));
+        assert!(pick.inline_style.contains("Bearer [redacted]"));
+        assert!(pick.inline_style.contains("token=[redacted]"));
+        assert!(!pick.inline_style.contains("SECRET"));
+        assert!(!pick.inline_style.contains("supersecrettoken123"));
+        assert!(!pick.inline_style.contains("abc123"));
+
+        assert_eq!(pick.custom_properties.len(), 24);
+        assert!(pick
+            .custom_properties
+            .iter()
+            .all(|p| p.name.starts_with("--")));
+        assert_eq!(pick.custom_properties[0].name, "--accent");
+        assert_eq!(pick.custom_properties[0].value, "#3b82f6");
+        assert_eq!(pick.custom_properties[1].name, "--bg-img");
+        assert_eq!(pick.custom_properties[1].value, "url([redacted])");
+
+        assert_eq!(pick.matched_rules.len(), 16);
+        assert_eq!(pick.matched_rules[0].declarations.len(), 16);
+        assert_eq!(
+            pick.matched_rules[0].source,
+            "http://localhost:5173/app.css?api_key=[redacted]"
+        );
+        assert_eq!(
+            pick.matched_rules[0].declarations[0].value,
+            "url([redacted])"
+        );
     }
 }
