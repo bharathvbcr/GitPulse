@@ -99,6 +99,7 @@ pub mod sysload;
 pub mod task_source;
 pub mod tasks;
 pub mod teardown;
+pub mod telemetry_broker;
 pub mod terminal;
 #[cfg(test)]
 pub(crate) mod test_support;
@@ -1016,6 +1017,7 @@ pub fn run() {
             cmd_workspace_search,
             cmd_workspace_link_candidates,
             cmd_insights_snapshot,
+            cmd_telemetry_broker_snapshot,
             cmd_collision_risk,
             cmd_fleet_snapshot,
             cmd_fleet_record_metrics,

@@ -35,6 +35,7 @@
     LayoutList,
     ListChecks,
     Loader2,
+    PanelRight,
     Play,
     RefreshCw,
     Rows3,
@@ -81,8 +82,16 @@
   import { inboxFocusRequest, takeInboxFocus } from "../agents/inboxFocus";
   import { displayName, sameRepo } from "../repos/paths";
   import { maviStore } from "../mavi/store.svelte";
-  import { maviAgentRows, maviHeadline } from "../mavi/agentsRows";
+  import { maviAgentRows, maviHeadline, type MaviAgentRow } from "../mavi/agentsRows";
+  import { collectChanges } from "../mavi/changes";
   import MaviAgentsTable from "./mavi/MaviAgentsTable.svelte";
+  import LiveFollowDrawer, { type LiveFollowTarget } from "./LiveFollowDrawer.svelte";
+  import {
+    EMPTY_BROKER_SNAPSHOT,
+    fetchTelemetryBrokerSnapshot,
+    type BrokerFileDiff,
+    type BrokerSnapshot,
+  } from "../agents/broker";
   import { createRegisteredRepositories, repositoryPaths, taskProbeFromBoard } from "../agents/tasks";
   import {
     AGENT_COLUMNS,
@@ -136,6 +145,25 @@
   let inboxFocusSeq = $state(0);
   const activeRepoPath = $derived($agentsRepositoryScope || $repoStore.currentPath || "");
   let peerBusCounts = $state<{ peers: number; handoffs: number }>({ peers: 0, handoffs: 0 });
+  let brokerSnapshot = $state<BrokerSnapshot>(EMPTY_BROKER_SNAPSHOT);
+  let liveFollowOpen = $state(false);
+  let selectedFollow = $state<{ kind: "plane"; id: string } | { kind: "mavi"; key: string } | null>(null);
+
+  $effect(() => {
+    if (!showing) return;
+    let cancelled = false;
+    const refreshBroker = () => {
+      void fetchTelemetryBrokerSnapshot().then((snap) => {
+        if (!cancelled) brokerSnapshot = snap;
+      });
+    };
+    refreshBroker();
+    const stop = createAdaptiveTimer(refreshBroker, 2000);
+    return () => {
+      cancelled = true;
+      stop();
+    };
+  });
 
   $effect(() => {
     const repo = activeRepoPath;
@@ -188,6 +216,7 @@
     terminals,
     tasks: taskProbe,
     paths: pathOpts,
+    broker: brokerSnapshot,
   }));
   // The plane is a tree: a terminal that continues an attempt, and a child
   // agent process, sit under the row they came from. The scope and the filter
@@ -307,6 +336,109 @@
   const headline = $derived(
     maviClause ? `${planeHeadline(plane, countAgentRows(visible))} · ${maviClause}` : planeHeadline(plane, countAgentRows(visible)),
   );
+
+  function selectPlaneRowForFollow(row: AgentRow) {
+    selectedFollow = { kind: "plane", id: row.id };
+    liveFollowOpen = true;
+  }
+
+  function selectMaviRowForFollow(row: MaviAgentRow) {
+    selectedFollow = { kind: "mavi", key: row.key };
+    liveFollowOpen = true;
+  }
+
+  function toggleLiveFollow() {
+    if (liveFollowOpen) {
+      liveFollowOpen = false;
+      return;
+    }
+    if (!selectedFollow) {
+      const firstPlane = rowsById.values().next().value as AgentRow | undefined;
+      if (firstPlane) selectedFollow = { kind: "plane", id: firstPlane.id };
+      else if (maviRows[0]) selectedFollow = { kind: "mavi", key: maviRows[0].key };
+    }
+    liveFollowOpen = true;
+  }
+
+  function rowFollowState(row: AgentRow): LiveFollowTarget["state"] {
+    if (row.brokerState === "working" || row.brokerState === "needs_you" || row.brokerState === "idle" || row.brokerState === "done") {
+      return row.brokerState;
+    }
+    if (row.attention.includes("needs-you") || row.attention.includes("pending") || row.attention.includes("error")) {
+      return "needs_you";
+    }
+    if (isRowActivelyRunning(row)) return "working";
+    if (isRowDone(row)) return "done";
+    if (row.presence === "live") return "idle";
+    return "unknown";
+  }
+
+  const liveFollowTarget = $derived.by((): LiveFollowTarget | null => {
+    if (!liveFollowOpen) return null;
+    const sel = selectedFollow;
+    if (sel?.kind === "plane") {
+      const row = rowsById.get(sel.id);
+      if (row) {
+        return {
+          id: row.id,
+          title: row.session,
+          kindLabel: agentKindLabel(row.kind),
+          checkout: row.checkout,
+          worktreePath: row.worktreePath,
+          state: rowFollowState(row),
+          startedAtMs: row.brokerStartedAt ?? row.attentionAt ?? null,
+          entrypoint: row.entrypoint ?? null,
+          plan: row.planSteps ?? [],
+          files: row.modifiedFiles ?? [],
+          addedLines: row.addedLines ?? 0,
+          removedLines: row.removedLines ?? 0,
+          activeSubagents: row.activeSubagents,
+        };
+      }
+    }
+    if (sel?.kind === "mavi") {
+      const row = maviRows.find((m) => m.key === sel.key);
+      if (row) {
+        const thread = maviStore.timelines[row.key] ?? null;
+        const changes = thread ? collectChanges(thread, row.root, { kind: "thread" }) : [];
+        const files: BrokerFileDiff[] = changes.map((c) => ({
+          path: c.path,
+          added: c.added,
+          removed: c.removed,
+          binary: false,
+          hunks: c.edits.flatMap((e) => e.hunks),
+          updatedAtMs: row.lastActivityAt,
+          source: "mavi",
+        }));
+        const addedLines = files.reduce((acc, f) => acc + f.added, 0);
+        const removedLines = files.reduce((acc, f) => acc + f.removed, 0);
+        const state: LiveFollowTarget["state"] =
+          row.status === "working"
+            ? "working"
+            : row.status === "needs_you" || row.status === "failed"
+              ? "needs_you"
+              : row.live
+                ? "idle"
+                : "done";
+        return {
+          id: `mavi:${row.key}`,
+          title: row.title,
+          kindLabel: "Mavi",
+          checkout: row.where,
+          worktreePath: row.root ?? row.where,
+          state,
+          startedAtMs: row.lastActivityAt || null,
+          entrypoint: row.ssh ? "ssh" : "mavi",
+          plan: thread?.plan ?? [],
+          files,
+          addedLines,
+          removedLines,
+          activeSubagents: [],
+        };
+      }
+    }
+    return null;
+  });
   // Exactly one row is in the tab order (a roving tabindex), and it is the one
   // last focused while that row is still drawn.
   const activeId = $derived(
@@ -905,6 +1037,19 @@
           {visibleRowCount} of {scopedRowCount}
         </span>
       {/if}
+      <button
+        type="button"
+        class="gp-btn shrink-0"
+        data-size="sm"
+        data-active={liveFollowOpen ? "true" : undefined}
+        aria-pressed={liveFollowOpen}
+        data-testid="agents-live-follow-toggle"
+        title="Toggle Live Follow inspector drawer"
+        onclick={toggleLiveFollow}
+      >
+        <PanelRight size={12} aria-hidden="true" />
+        <span>Live Follow</span>
+      </button>
       <!-- One filter at a time, so a segmented switch, not toggles. -->
       <div class="flex min-w-0 max-w-full items-center gap-1.5" role="group" aria-label="Show">
         <span class="gp-label shrink-0">Show</span>
@@ -1230,7 +1375,8 @@
       </section>
     {/if}
 
-  <div class="gp-page">
+  <div class="flex-1 min-h-0 flex min-w-0">
+  <div class="gp-page flex-1 min-w-0">
     {#if visible.length === 0 && maviRows.length > 0}
       <!-- Mavi threads below are agent work, so no "nothing here" state; an
            unread or failed plane still says so rather than looking quiet. -->
@@ -1411,16 +1557,22 @@
             {@const activelyRunning = isRowActivelyRunning(row)}
             {@const rowDone = isRowDone(row)}
             <tr
-              class="hover:bg-surfaceHover/60 focus-visible:outline-2 focus-visible:outline-accent"
+              class="hover:bg-surfaceHover/60 cursor-pointer focus-visible:outline-2 focus-visible:outline-accent"
+              class:bg-surfaceHover={selectedFollow?.kind === "plane" && selectedFollow.id === row.id}
               data-testid="agents-row"
               data-row-id={row.id}
               data-level={item.level}
               data-origin={row.origin}
+              data-selected={selectedFollow?.kind === "plane" && selectedFollow.id === row.id ? "true" : undefined}
               aria-level={item.level}
               aria-posinset={entry.posInSet}
               aria-setsize={entry.setSize}
               aria-expanded={entry.expandable ? entry.expanded : undefined}
               tabindex={row.id === activeId ? 0 : -1}
+              onclick={(event) => {
+                if ((event.target as HTMLElement | null)?.closest("button, a, input")) return;
+                selectPlaneRowForFollow(row);
+              }}
               onfocus={(event) => {
                 if (event.target === event.currentTarget) focusedId = row.id;
               }}
@@ -1610,7 +1762,16 @@
               {/if}
               {#if columnVisible("changes")}
                 <td class="px-3 py-2 align-top tabular-nums">
-                  {row.dirtyKnown ? row.dirtyFiles : "Not read"}
+                  {#if row.dirtyKnown}
+                    {row.dirtyFiles}
+                  {:else if (row.addedLines ?? 0) > 0 || (row.removedLines ?? 0) > 0}
+                    <span class="font-mono text-micro">
+                      <span class="text-ok">+{row.addedLines ?? 0}</span>
+                      <span class="text-danger ml-1">-{row.removedLines ?? 0}</span>
+                    </span>
+                  {:else}
+                    Not read
+                  {/if}
                 </td>
               {/if}
             </tr>
@@ -1620,8 +1781,23 @@
       </table>
     {/if}
     {#if maviRows.length > 0}
-      <MaviAgentsTable rows={maviRows} {compact} {columnVisible} />
+      <MaviAgentsTable
+        rows={maviRows}
+        {compact}
+        {columnVisible}
+        selectedKey={selectedFollow?.kind === "mavi" ? selectedFollow.key : null}
+        onSelect={selectMaviRowForFollow}
+      />
     {/if}
+  </div>
+  {#if liveFollowTarget}
+    <LiveFollowDrawer
+      target={liveFollowTarget}
+      brokerLive={brokerSnapshot.live}
+      {now}
+      onClose={() => (liveFollowOpen = false)}
+    />
+  {/if}
   </div>
   {/if}
 </div>

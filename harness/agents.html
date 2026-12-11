@@ -152,6 +152,117 @@
           if (mode === "fail") throw new Error("insights down");
           return snapshot();
         },
+        cmd_telemetry_broker_snapshot: () => ({
+          live: true,
+          updatedAtMs: Date.now(),
+          sessions: [
+            {
+              key: "claude:pid:900",
+              kind: "claude",
+              sessionId: "claude-alpha-900",
+              pid: 900,
+              cwd: ALPHA,
+              entrypoint: "cli",
+              state: "working",
+              startedAtMs: Date.now() - 4 * 60_000,
+              updatedAtMs: Date.now() - 1_500,
+              plan: [
+                { id: "step-1", content: "Inspect broker socket and watcher seam", activeForm: null, status: "completed" },
+                { id: "step-2", content: "Normalize Claude TodoWrite and Codex plan updates", activeForm: "Normalizing plan snapshots", status: "in_progress" },
+                { id: "step-3", content: "Wire unified diff hunks into Live Follow drawer", activeForm: null, status: "pending" },
+              ],
+              files: [
+                {
+                  path: "src-tauri/src/telemetry_broker/mod.rs",
+                  added: 2,
+                  removed: 1,
+                  binary: false,
+                  source: "broker_diff",
+                  updatedAtMs: Date.now() - 2_000,
+                  hunks: [
+                    {
+                      oldStart: 41,
+                      oldLines: 3,
+                      newStart: 41,
+                      newLines: 4,
+                      lines: [
+                        " pub struct TelemetryBroker {",
+                        "-    sessions: HashMap<String, BrokerSession>,",
+                        "+    sessions: HashMap<String, BrokerSession>,",
+                        "+    max_sessions: usize,",
+                        " }",
+                      ],
+                    },
+                  ],
+                },
+                {
+                  path: "src/lib/components/LiveFollowDrawer.svelte",
+                  added: 18,
+                  removed: 0,
+                  binary: false,
+                  source: "watcher",
+                  updatedAtMs: Date.now() - 1_500,
+                  hunks: [
+                    {
+                      oldStart: 1,
+                      oldLines: 0,
+                      newStart: 1,
+                      newLines: 3,
+                      lines: [
+                        "+<aside class=\"live-follow-drawer\" aria-label=\"Live Follow Inspector\">",
+                        "+  <header class=\"lf-header\">Live Follow</header>",
+                        "+</aside>",
+                      ],
+                    },
+                  ],
+                },
+              ],
+              addedLines: 20,
+              removedLines: 1,
+            },
+            ...(lineage ? [{
+              key: "codex:pid:901",
+              kind: "codex",
+              sessionId: "codex-alpha-901",
+              pid: 901,
+              cwd: ALPHA,
+              entrypoint: "cli",
+              state: "idle",
+              startedAtMs: Date.now() - 90_000,
+              updatedAtMs: Date.now() - 5_000,
+              plan: [
+                { id: "c-1", content: "Run cargo check --no-default-features", activeForm: null, status: "completed" },
+              ],
+              files: [
+                {
+                  path: "src-tauri/src/mavi/codex.rs",
+                  added: 4,
+                  removed: 1,
+                  binary: false,
+                  source: "broker_diff",
+                  updatedAtMs: Date.now() - 6_000,
+                  hunks: [
+                    {
+                      oldStart: 180,
+                      oldLines: 2,
+                      newStart: 180,
+                      newLines: 5,
+                      lines: [
+                        "-        \"turn/plan/updated\" => vec![],",
+                        "+        \"turn/plan/updated\" => {",
+                        "+            let entries = extract_plan_entries(params);",
+                        "+            vec![json!({ \"type\": \"mavi_codex_plan\", \"entries\": entries })]",
+                        "+        }",
+                      ],
+                    },
+                  ],
+                },
+              ],
+              addedLines: 4,
+              removedLines: 1,
+            }] : []),
+          ],
+        }),
         cmd_workbench_request: async (args) => {
           await maybeHold();
           if (args.method === "repositories.list") {

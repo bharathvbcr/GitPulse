@@ -16,12 +16,15 @@
  * - Unknown line types are skipped, never an error.
  */
 import { MAVI_MODES } from "./client";
+import { parseUnifiedDiff } from "./changes";
 import type {
   AssistantItem,
   BackgroundTask,
   MaviAttachmentInfo,
   MaviAttachmentKind,
   MaviHunk,
+  MaviPlanStatus,
+  MaviPlanStep,
   ThinkingItem,
   ThreadState,
   TimelineItem,
@@ -48,6 +51,8 @@ export function emptyThread(): ThreadState {
     backgroundTasks: [],
     lineAt: null,
     turnFiles: {},
+    plan: [],
+    codexDiffs: [],
     stderr: [],
     ended: null,
     lastSeq: 0,
@@ -347,6 +352,7 @@ function onAssistant(state: ThreadState, line: Json): void {
       tool.name = str(block.name) ?? tool.name;
       tool.input = input;
       tool.partialInput = "";
+      applyPlanTool(state, tool.name, tool.id, input);
     }
   }
 }
@@ -655,8 +661,111 @@ function onMavi(state: ThreadState, line: Json): void {
     case "mavi_redacted":
       push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone: "info", text: "A line held a credential and was withheld." });
       break;
+    case "mavi_acp_plan":
+    case "mavi_codex_plan":
+    case "mavi_plan_snapshot": {
+      const entries = arr(line.entries ?? line.plan ?? line.todos);
+      state.plan = normalizePlanEntries(entries);
+      break;
+    }
+    case "mavi_codex_diff": {
+      const diffText = str(line.diff) ?? "";
+      const files = arr(line.files).filter((f): f is string => typeof f === "string");
+      const parsed = parseUnifiedDiff(diffText, files);
+      if (!state.codexDiffs) state.codexDiffs = [];
+      for (const [path, entry] of parsed) {
+        state.codexDiffs.push({
+          id: `codex-diff:${state.turn}:${uid(state)}`,
+          turn: state.turn,
+          path,
+          hunks: entry.hunks,
+          binary: entry.binary,
+        });
+        // Attach parsed hunks onto the latest matching Edit tool in this turn when present.
+        for (let i = state.items.length - 1; i >= 0; i--) {
+          const item = state.items[i]!;
+          if (item.kind !== "tool" || item.turn !== state.turn) continue;
+          if (item.name === "Edit" && !item.patch && (item.input.file_path === path || (Array.isArray(item.input.files) && item.input.files.includes(path)))) {
+            item.patch = entry.hunks;
+            break;
+          }
+        }
+      }
+      break;
+    }
     default:
       break;
+  }
+}
+
+function normalizePlanStatus(raw: string | null): MaviPlanStatus {
+  const s = (raw ?? "").trim().toLowerCase();
+  if (s === "completed" || s === "done" || s === "finished") return "completed";
+  if (s === "in_progress" || s === "in-progress" || s === "active" || s === "working" || s === "running") return "in_progress";
+  return "pending";
+}
+
+function normalizePlanEntries(entries: unknown[]): MaviPlanStep[] {
+  const out: MaviPlanStep[] = [];
+  for (let i = 0; i < entries.length; i++) {
+    const item = obj(entries[i]);
+    if (!item) continue;
+    const content = (str(item.content) ?? str(item.step) ?? str(item.subject) ?? str(item.title) ?? str(item.text))?.trim();
+    if (!content) continue;
+    const id = (str(item.id) ?? str(item.taskId))?.trim() || `step-${i + 1}`;
+    const activeForm = (str(item.activeForm) ?? str(item.active_form))?.trim() || undefined;
+    out.push({
+      id,
+      content,
+      status: normalizePlanStatus(str(item.status)),
+      ...(activeForm ? { activeForm } : {}),
+    });
+  }
+  return out;
+}
+
+function applyPlanTool(state: ThreadState, name: string, toolId: string, input: Json): void {
+  if (name === "TodoWrite") {
+    const todos = arr(input.todos);
+    if (todos.length > 0 || Array.isArray(input.todos)) {
+      state.plan = normalizePlanEntries(todos);
+    }
+    return;
+  }
+  if (name === "TaskCreate") {
+    const subject = (str(input.subject) ?? str(input.content) ?? str(input.description))?.trim();
+    if (!subject) return;
+    const activeForm = str(input.activeForm)?.trim() || undefined;
+    const next: MaviPlanStep = {
+      id: str(input.taskId)?.trim() || toolId,
+      content: subject,
+      status: normalizePlanStatus(str(input.status)),
+      ...(activeForm ? { activeForm } : {}),
+    };
+    const plan = state.plan ? [...state.plan] : [];
+    const idx = plan.findIndex((s) => s.id === next.id);
+    if (idx >= 0) plan[idx] = next;
+    else plan.push(next);
+    state.plan = plan;
+    return;
+  }
+  if (name === "TaskUpdate") {
+    const taskId = (str(input.taskId) ?? str(input.id))?.trim();
+    if (!taskId || !state.plan) return;
+    const plan = [...state.plan];
+    const idx = plan.findIndex((s) => s.id === taskId);
+    if (idx < 0) return;
+    const prev = plan[idx]!;
+    const subject = (str(input.subject) ?? str(input.content))?.trim();
+    const activeForm = str(input.activeForm)?.trim();
+    const statusRaw = str(input.status);
+    plan[idx] = {
+      id: prev.id,
+      content: subject || prev.content,
+      status: statusRaw ? normalizePlanStatus(statusRaw) : prev.status,
+      ...(activeForm ? { activeForm } : prev.activeForm ? { activeForm: prev.activeForm } : {}),
+    };
+    state.plan = plan;
   }
 }
 

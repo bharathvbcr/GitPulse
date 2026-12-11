@@ -1643,6 +1643,26 @@ impl Session {
             }
             _ => {}
         }
+        let broker_kind = match self.backend {
+            MaviBackend::Claude => "claude",
+            MaviBackend::Codex => "codex",
+            MaviBackend::Acp => "manvi",
+        };
+        let broker_cwd = match &self.target {
+            MaviTarget::Local { root } => Some(root.clone()),
+            MaviTarget::Ssh { .. } => None,
+        };
+        let broker_sid = core.conversation_id.as_deref().unwrap_or(self.id.as_str());
+        let broker_line = value.to_string();
+        crate::telemetry_broker::global().ingest_vendor_line(
+            broker_kind,
+            &broker_line,
+            None,
+            Some(broker_sid),
+            broker_cwd.as_deref(),
+            crate::telemetry_broker::now_unix_ms(),
+            None,
+        );
         dirty
     }
 

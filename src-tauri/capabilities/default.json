@@ -243,6 +243,7 @@
     "allow-cmd-inbox-read",
     "allow-cmd-inbox-withdraw",
     "allow-cmd-insights-snapshot",
+    "allow-cmd-telemetry-broker-snapshot",
     "allow-cmd-isolation-audit-devcontainer",
     "allow-cmd-isolation-egress-log",
     "allow-cmd-isolation-enforce-floor",

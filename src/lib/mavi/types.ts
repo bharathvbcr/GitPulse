@@ -259,6 +259,23 @@ export interface TurnFiles {
   readonly reason: string | null;
 }
 
+export type MaviPlanStatus = "pending" | "in_progress" | "completed";
+
+export interface MaviPlanStep {
+  readonly id: string;
+  readonly content: string;
+  readonly status: MaviPlanStatus;
+  readonly activeForm?: string;
+}
+
+export interface CodexDiffEntry {
+  readonly id: string;
+  readonly turn: number;
+  readonly path: string;
+  readonly hunks: readonly MaviHunk[];
+  readonly binary: boolean;
+}
+
 export interface ThreadState {
   items: TimelineItem[];
   /** The newest turn number seen. */
@@ -277,6 +294,10 @@ export interface ThreadState {
   /** The host's receive time of the line being applied; null when unknown. Read while applying only. */
   lineAt: number | null;
   turnFiles: Record<number, TurnFiles>;
+  /** Normalized execution plan steps from Claude TodoWrite/TaskCreate/TaskUpdate, Codex, and ACP. */
+  plan?: MaviPlanStep[];
+  /** Unified diff hunks parsed from `mavi_codex_diff` and broker-captured worktree patches. */
+  codexDiffs?: CodexDiffEntry[];
   stderr: string[];
   ended: string | null;
   lastSeq: number;

@@ -71,6 +71,10 @@ const UNOBSERVABLE_KINDS: &[(&str, &str)] = &[
         "manvi",
         "Manvi keeps no registry of running sessions that GitPulse can read, so its live sessions cannot be counted",
     ),
+    (
+        "cursor",
+        "Cursor keeps no registry of running sessions that GitPulse can read, so its live sessions cannot be counted",
+    ),
 ];
 
 /// What one detector saw, before attribution to any repository.
@@ -453,14 +457,33 @@ fn from_scan_snapshot_with(
         let agy_brain_sid = (session.kind == AgentKind::Antigravity)
             .then(|| agy_brain_matched.get(&session.pid).copied())
             .flatten();
-        let session_id = entry
+        let fallback_sid = entry
             .and_then(|e| nonempty(&e.session_id))
             .or_else(|| agy_match.map(|m| m.session_id.clone()))
             .or_else(|| agy_brain_sid.map(str::to_string));
-        let registry_cwd = entry.map(|e| e.cwd.clone()).or_else(|| {
-            agy_match.and_then(|m| m.cwd.clone().or_else(|| m.workspace_paths.first().cloned()))
-        });
-        let entrypoint = if let Some(e) = entry {
+        let broker_enrich = crate::telemetry_broker::global().enrichment_for(
+            session.kind.name(),
+            pid,
+            fallback_sid.as_deref(),
+            cwd,
+        );
+        let session_id = broker_enrich
+            .as_ref()
+            .and_then(|b| b.session_id.clone())
+            .or(fallback_sid);
+        let registry_cwd = entry
+            .map(|e| e.cwd.clone())
+            .or_else(|| {
+                agy_match.and_then(|m| m.cwd.clone().or_else(|| m.workspace_paths.first().cloned()))
+            })
+            .or_else(|| broker_enrich.as_ref().and_then(|b| b.cwd.clone()));
+        let entrypoint = if let Some(ep) = broker_enrich
+            .as_ref()
+            .and_then(|b| b.entrypoint.as_deref())
+            .filter(|s| !s.is_empty())
+        {
+            ep.to_owned()
+        } else if let Some(e) = entry {
             e.entrypoint.clone()
         } else if let Some(m) = agy_match {
             m.surface.clone().unwrap_or_else(|| {
@@ -476,9 +499,17 @@ fn from_scan_snapshot_with(
             } else {
                 "cli".into()
             }
+        } else if session.ide_hosted {
+            "ide".into()
         } else {
             String::new()
         };
+        let status = broker_enrich
+            .as_ref()
+            .filter(|b| b.state != "unknown")
+            .map(|b| b.state.clone())
+            .or_else(|| entry.map(|e| e.status.clone()))
+            .unwrap_or_default();
 
         let mut extra_roots: Vec<String> = Vec::new();
         if let Some(roots) = proc_workspace_roots.get(&session.pid) {
@@ -507,7 +538,7 @@ fn from_scan_snapshot_with(
             kind: session.kind.name().into(),
             pid,
             entrypoint,
-            status: entry.map(|e| e.status.clone()).unwrap_or_default(),
+            status,
             cwd: cwd.clone(),
             tree: session.tree.clone(),
             run_id: session.run_id.clone(),
@@ -2173,6 +2204,17 @@ fn resolve_session_state(
             "hub".into(),
             Some(now_ms.saturating_sub(entry.changed_ms) / 1000),
         );
+    }
+    if let Some(broker_state) = crate::telemetry_broker::global().enrichment_for(
+        &live.kind,
+        live.pid,
+        live.session_id.as_deref(),
+        &live.cwd,
+    ) {
+        if broker_state.state != "unknown" {
+            let age = Some(now_ms.saturating_sub(broker_state.updated_at_ms) / 1000);
+            return (broker_state.state, "broker".into(), age);
+        }
     }
     if live.kind == "claude" {
         if let Some(rec) = reg.matching_entry(live.pid, live.start_us.unwrap_or(0)) {
