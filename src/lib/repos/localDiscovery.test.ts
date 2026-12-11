@@ -50,10 +50,12 @@ describe("localDiscovery helpers", () => {
     expect(groups[1].repositories.map((r) => r.name)).toEqual(["zeta"]);
   });
 
-  it("computes parentFolderOfPath for POSIX and Windows paths", () => {
+  it("computes parentFolderOfPath for POSIX and Windows paths including drive roots", () => {
     expect(parentFolderOfPath("/Users/dev/code/app")).toBe("/Users/dev/code");
     expect(parentFolderOfPath("/Users/dev/code/app/")).toBe("/Users/dev/code");
     expect(parentFolderOfPath("C:\\code\\app")).toBe("C:\\code");
+    expect(parentFolderOfPath("C:\\repo")).toBe("C:\\");
+    expect(parentFolderOfPath("C:/repo")).toBe("C:/");
   });
 
   it("allows trusting only when refused is null and trusted is false", () => {
@@ -125,21 +127,51 @@ describe("localDiscovery helpers", () => {
     });
   });
 
-  it("opens multiple selected repositories in order, activating only the first opened tab", async () => {
+  it("bounds concurrency and caps folder count in inspectParentFolders", async () => {
+    let active = 0;
+    let maxActive = 0;
+    const mockInvoke = vi.fn().mockImplementation(async (_cmd: string, args: { path: string }) => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      active -= 1;
+      return {
+        path: args.path,
+        identity: `id-${args.path}`,
+        refused: null,
+        trusted: false,
+      };
+    });
+
+    const folders = Array.from({ length: 12 }, (_, i) => `/work/dir-${i}`);
+    const results = await inspectParentFolders(folders, mockInvoke, {
+      concurrency: 3,
+      maxFolders: 8,
+    });
+    expect(mockInvoke).toHaveBeenCalledTimes(8);
+    expect(Object.keys(results)).toHaveLength(8);
+    expect(maxActive).toBeLessThanOrEqual(3);
+  });
+
+  it("opens multiple selected repositories in order, activating only the first opened tab and continuing after rejections", async () => {
     const calls: Array<{ path: string; activate?: boolean; skipHydrate?: boolean }> = [];
-    const opened = await openSelectedRepos(
-      ["/work/a", "/work/b", "/work/a", "/work/c"],
+    const result = await openSelectedRepos(
+      ["/work/a", "/work/b", "/work/a", "/work/c", "/work/d"],
       async (path, extras) => {
         calls.push({ path, ...extras });
-        return path !== "/work/a"; // simulate first failing so second activates
+        if (path === "/work/a") return false;
+        if (path === "/work/c") throw new Error("permission denied");
+        return true;
       },
     );
 
-    expect(opened).toBe(2);
+    expect(result.opened).toBe(2);
+    expect(result.failed.map((f) => f.path)).toEqual(["/work/a", "/work/c"]);
     expect(calls).toEqual([
       { path: "/work/a", activate: true, skipHydrate: false },
       { path: "/work/b", activate: true, skipHydrate: false },
       { path: "/work/c", activate: false, skipHydrate: true },
+      { path: "/work/d", activate: false, skipHydrate: true },
     ]);
   });
 
@@ -161,5 +193,9 @@ describe("localDiscovery helpers", () => {
     expect(trustScopeBadge("folder").tone).toBe("ok");
     expect(trustScopeBadge("inert").tone).toBe("info");
     expect(trustScopeBadge("none").tone).toBe("warn");
+    expect(trustScopeBadge("none", "inspection failed")).toEqual({
+      label: "Trust unknown",
+      tone: "neutral",
+    });
   });
 });

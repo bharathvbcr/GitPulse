@@ -43,6 +43,7 @@
   let openingSelected = $state(false);
   let trustingFolder = $state<string | null>(null);
   let trustStatus = $state<{ text: string; failed: boolean } | null>(null);
+  let scanGeneration = 0;
 
   const groupedRepos = $derived(
     preview ? groupReposByParentFolder(preview.repositories) : [],
@@ -53,22 +54,29 @@
   const selectedCount = $derived(selectedPaths.size);
 
   async function scan() {
+    const gen = ++scanGeneration;
     loading = true;
     error = null;
     trustStatus = null;
     try {
       const next = await previewWorkspaceImport(sourceKind || null, customPath || null);
+      if (gen !== scanGeneration) return;
       preview = next;
       selectedPaths = new Set();
       const parentFolders = groupReposByParentFolder(
         next.repositories.filter((repo) => repo.exists),
       ).map((group) => group.parentFolder);
-      folderInspections =
+      const inspections =
         parentFolders.length > 0 ? await inspectParentFolders(parentFolders) : {};
+      if (gen !== scanGeneration) return;
+      folderInspections = inspections;
     } catch (err) {
+      if (gen !== scanGeneration) return;
       error = formatError(err);
     } finally {
-      loading = false;
+      if (gen === scanGeneration) {
+        loading = false;
+      }
     }
   }
 
@@ -93,6 +101,7 @@
 
   async function trustParentFolder(parentFolder: string, folderPreview: FolderPreview) {
     if (trustingFolder) return;
+    const gen = scanGeneration;
     trustingFolder = parentFolder;
     trustStatus = null;
     try {
@@ -100,14 +109,17 @@
         path: folderPreview.path,
         expectedIdentity: folderPreview.identity,
       });
+      if (gen !== scanGeneration) return;
       if (!granted) {
         trustStatus = { text: FOLDER_NOT_CONFIRMED, failed: false };
         return;
       }
       trustStatus = { text: `Trusted ${folderPreview.path}.`, failed: false };
       const refreshed = await inspectParentFolders([parentFolder]);
+      if (gen !== scanGeneration) return;
       folderInspections = { ...folderInspections, ...refreshed };
     } catch (err) {
+      if (gen !== scanGeneration) return;
       trustStatus = { text: formatError(err), failed: true };
     } finally {
       trustingFolder = null;
@@ -122,10 +134,19 @@
   async function openSelectedImportedRepos() {
     if (openingSelected || selectedPaths.size === 0) return;
     openingSelected = true;
+    error = null;
     try {
-      const opened = await openSelectedRepos([...selectedPaths], (path, extras) =>
+      const { opened, failed } = await openSelectedRepos([...selectedPaths], (path, extras) =>
         repoStore.openRepo(path, extras),
       );
+      if (failed.length > 0) {
+        const summary = failed.map((item) => `${item.path}: ${item.error}`).join(" · ");
+        error =
+          opened > 0
+            ? `Opened ${opened} repository(ies); failed to open ${failed.length}: ${summary}`
+            : `Failed to open ${failed.length} repository(ies): ${summary}`;
+        return;
+      }
       if (opened > 0) onClose?.();
     } finally {
       openingSelected = false;

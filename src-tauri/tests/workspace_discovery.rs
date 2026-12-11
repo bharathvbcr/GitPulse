@@ -151,3 +151,40 @@ fn standard_roots_exclude_tcc_paths_and_require_opt_in() {
         assert!(!root.contains(".Trash"));
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn standard_roots_reject_child_symlinks_and_gitfile_pointers_into_tcc() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let fake_home = tmp.path();
+
+    let code_dir = fake_home.join("code");
+    fs::create_dir_all(&code_dir).expect("create code");
+    let desktop_dir = fake_home.join("Desktop");
+    make_git_dir_repo(&desktop_dir.join("secret-desktop-repo"));
+    let docs_gitdir = fake_home.join("Documents").join("hidden-gitdir");
+    fs::create_dir_all(&docs_gitdir).expect("create docs gitdir");
+
+    // Child symlink inside ~/code pointing into ~/Desktop must not be traversed.
+    symlink(&desktop_dir, code_dir.join("desktop-link")).expect("symlink to Desktop");
+
+    // Repo inside ~/code whose .git gitfile points into ~/Documents must skip trust inspection.
+    make_gitfile_repo(&code_dir.join("linked-meta-repo"), &docs_gitdir);
+
+    let res = discover_local_repos_with_limits(None, true, Some(fake_home), ScanLimits::default())
+        .expect("standard root scan");
+
+    let names: Vec<&str> = res.repositories.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, vec!["linked-meta-repo"]);
+    assert!(
+        res.repositories[0].trust_error.is_some(),
+        "expected trust_error when gitfile points into protected folder"
+    );
+    assert!(
+        res.warnings.iter().any(|w| w.contains("protected folder")),
+        "expected warning for protected folder symlink/metadata, got {:?}",
+        res.warnings
+    );
+}

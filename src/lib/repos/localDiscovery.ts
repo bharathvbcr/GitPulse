@@ -9,7 +9,18 @@ export interface DiscoveredLocalRepo {
   name: string;
   parent_folder: string;
   trust_scope: TrustScope;
+  trust_error?: string | null;
 }
+
+export interface OpenSelectedReposResult {
+  opened: number;
+  failed: Array<{ path: string; error: string }>;
+}
+
+/** Maximum number of concurrent `cmd_inspect_trusted_folder` IPC calls. */
+export const INSPECT_CONCURRENCY = 6;
+/** Maximum number of unique parent folders inspected in one pass. */
+export const MAX_INSPECT_FOLDERS = 200;
 
 export interface LocalRepoDiscoveryResult {
   scanned_roots: string[];
@@ -54,6 +65,10 @@ export function parentFolderOfPath(rawPath: string): string {
   const cut = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
   if (cut < 0) return trimmed;
   if (cut === 0) return trimmed[0];
+  // Preserve Windows drive-root separator (e.g. `C:\repo` -> `C:\`, not drive-relative `C:`).
+  if (cut === 2 && /^[A-Za-z]:[\\/]/.test(trimmed)) {
+    return trimmed.slice(0, 3);
+  }
   return trimmed.slice(0, cut);
 }
 
@@ -87,32 +102,47 @@ export function canTrustFolder(preview: FolderPreview | null | undefined): boole
 }
 
 /**
- * Inspects each unique parent folder via `cmd_inspect_trusted_folder`.
+ * Inspects each unique parent folder via `cmd_inspect_trusted_folder` using
+ * bounded concurrency and a hard folder cap so large imports cannot flood IPC.
  */
 export async function inspectParentFolders(
   folders: readonly string[],
   invokeFn: InvokeFn = invoke,
+  options: { concurrency?: number; maxFolders?: number } = {},
 ): Promise<Record<string, FolderInspectionState>> {
-  const unique = [...new Set(folders.filter((folder) => folder.trim().length > 0))];
-  const entries = await Promise.all(
-    unique.map(async (folder): Promise<[string, FolderInspectionState]> => {
+  const maxFolders = Math.max(1, options.maxFolders ?? MAX_INSPECT_FOLDERS);
+  const concurrency = Math.max(1, options.concurrency ?? INSPECT_CONCURRENCY);
+  const unique = [...new Set(folders.filter((folder) => folder.trim().length > 0))].slice(
+    0,
+    maxFolders,
+  );
+  const results: Record<string, FolderInspectionState> = {};
+  let nextIndex = 0;
+
+  async function worker() {
+    while (nextIndex < unique.length) {
+      const folder = unique[nextIndex++];
       try {
         const preview = await invokeFn<FolderPreview>("cmd_inspect_trusted_folder", {
           path: folder,
         });
-        return [folder, { status: "ready", preview }];
+        results[folder] = { status: "ready", preview };
       } catch (cause: unknown) {
-        return [folder, { status: "error", error: describeError(cause, "trusted folders") }];
+        results[folder] = { status: "error", error: describeError(cause, "trusted folders") };
       }
-    }),
-  );
-  return Object.fromEntries(entries);
+    }
+  }
+
+  const workerCount = Math.min(concurrency, unique.length);
+  await Promise.all(Array.from({ length: workerCount }, () => worker()));
+  return results;
 }
 
 /**
  * Opens multiple selected repositories into their own workspace tabs in one action.
  * Activates the first opened tab and opens the rest without stealing focus or
- * flooding concurrent hydrations.
+ * flooding concurrent hydrations. Individual failures are collected without aborting
+ * the remaining repositories.
  */
 export async function openSelectedRepos(
   paths: readonly string[],
@@ -120,27 +150,40 @@ export async function openSelectedRepos(
     path: string,
     extras?: { activate?: boolean; skipHydrate?: boolean },
   ) => Promise<boolean | void>,
-): Promise<number> {
+): Promise<OpenSelectedReposResult> {
   const unique = [...new Set(paths.filter((p) => p.trim().length > 0))];
   let opened = 0;
   let activated = false;
+  const failed: Array<{ path: string; error: string }> = [];
   for (const path of unique) {
-    const result = await openRepo(path, {
-      activate: !activated,
-      skipHydrate: activated,
-    });
-    if (result !== false) {
-      opened += 1;
-      activated = true;
+    try {
+      const result = await openRepo(path, {
+        activate: !activated,
+        skipHydrate: activated,
+      });
+      if (result !== false) {
+        opened += 1;
+        activated = true;
+      } else {
+        failed.push({ path, error: "Couldn't open repository." });
+      }
+    } catch (cause: unknown) {
+      failed.push({ path, error: describeError(cause, "open repository") });
     }
   }
-  return opened;
+  return { opened, failed };
 }
 
-export function trustScopeBadge(scope: TrustScope): {
+export function trustScopeBadge(
+  scope: TrustScope,
+  trustError?: string | null,
+): {
   label: string;
   tone: "ok" | "info" | "warn" | "neutral";
 } {
+  if (trustError) {
+    return { label: "Trust unknown", tone: "neutral" };
+  }
   switch (scope) {
     case "folder":
       return { label: "Trusted folder", tone: "ok" };

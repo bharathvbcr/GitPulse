@@ -11,12 +11,13 @@
 //!   `~/Desktop`, `~/Documents`, `~/Downloads`, or `~/.Trash`.
 //! - **Zero Git subprocess execution:** Repository detection inspects only
 //!   filesystem markers (`.git` directories or regular `.git` gitfiles) and
-//!   computes trust scope via [`crate::repository_trust::inspect`], which never
-//!   spawns `git` or executes hooks, filters, or repository config.
+//!   computes trust scope via [`crate::repository_trust::inspect`], which reads
+//!   repository metadata and configuration text without spawning `git` or
+//!   executing hooks, filters, or repository config.
 //! - **Strict scan bounds:** Enforces maximum depth (3), maximum discovered
-//!   repositories (200), maximum visited directory entries (10,000), symlink
-//!   cycle protection, and skips `.git`, `node_modules`, `target`, `.venv`, and
-//!   hidden dot-directories.
+//!   repositories (200), maximum visited directory entries (10,000), a wall-clock
+//!   scan timeout, symlink cycle protection, and skips `.git`, `node_modules`,
+//!   `target`, `.venv`, and hidden dot-directories.
 
 use crate::ipc_error::{CommandError, IpcError};
 use crate::repository_trust::TrustScope;
@@ -24,7 +25,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// Maximum directory traversal depth below each scan root (root is depth 0).
 pub const MAX_SCAN_DEPTH: usize = 3;
@@ -32,6 +36,8 @@ pub const MAX_SCAN_DEPTH: usize = 3;
 pub const MAX_DISCOVERED_REPOS: usize = 200;
 /// Maximum number of directory entries visited across all roots in one scan.
 pub const MAX_VISITED_ENTRIES: usize = 10_000;
+/// Wall-clock timeout for a single IPC discovery scan.
+pub const SCAN_TIMEOUT: Duration = Duration::from_secs(15);
 /// Maximum bytes read when checking whether a regular `.git` file is a gitfile.
 const MAX_GITFILE_BYTES: u64 = 4096;
 
@@ -54,6 +60,9 @@ pub struct DiscoveredLocalRepo {
     pub parent_folder: String,
     /// Current trust scope (`none`, `inert`, `checkout`, `repository`, or `folder`).
     pub trust_scope: TrustScope,
+    /// Present when trust inspection failed or was skipped for safety.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,9 +122,45 @@ impl VisitedDirKey {
     }
 }
 
+struct ScanControl {
+    cancel: Option<Arc<AtomicBool>>,
+    deadline: Option<Instant>,
+    timed_out: bool,
+}
+
+impl ScanControl {
+    fn unlimited() -> Self {
+        Self {
+            cancel: None,
+            deadline: None,
+            timed_out: false,
+        }
+    }
+
+    fn is_stopped(&mut self) -> bool {
+        if self.timed_out {
+            return true;
+        }
+        if let Some(cancel) = &self.cancel {
+            if cancel.load(Ordering::Relaxed) {
+                self.timed_out = true;
+                return true;
+            }
+        }
+        if let Some(deadline) = self.deadline {
+            if Instant::now() >= deadline {
+                self.timed_out = true;
+                return true;
+            }
+        }
+        false
+    }
+}
+
 /// Read-only local repository discovery IPC command.
 ///
-/// Runs on a blocking worker thread via `tokio::task::spawn_blocking`.
+/// Runs on a blocking worker thread via `tokio::task::spawn_blocking` with a
+/// bounded wall-clock timeout so unresponsive/network mounts cannot hang the UI.
 /// Scans either a user-picked `root_path` or, when `scan_standard_roots` is
 /// explicitly `Some(true)`, standard non-TCC developer roots under `$HOME`.
 #[cfg_attr(feature = "gui", tauri::command(async))]
@@ -123,13 +168,37 @@ pub async fn cmd_discover_local_repos(
     root_path: Option<String>,
     scan_standard_roots: Option<bool>,
 ) -> Result<LocalRepoDiscoveryResult, IpcError> {
-    tokio::task::spawn_blocking(move || {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_for_task = Arc::clone(&cancel);
+    let handle = tokio::task::spawn_blocking(move || {
         crate::ipc_error::run_command_as(Some("cmd_discover_local_repos"), move || {
-            discover_local_repos(root_path.as_deref(), scan_standard_roots.unwrap_or(false))
+            let home = std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(PathBuf::from);
+            discover_local_repos_with_control(
+                root_path.as_deref().map(Path::new),
+                scan_standard_roots.unwrap_or(false),
+                home.as_deref(),
+                ScanLimits::default(),
+                ScanControl {
+                    cancel: Some(cancel_for_task),
+                    deadline: Some(Instant::now() + SCAN_TIMEOUT),
+                    timed_out: false,
+                },
+            )
         })
-    })
-    .await
-    .map_err(|e| IpcError::from(format!("local repository discovery task failed: {e}")))?
+    });
+
+    match tokio::time::timeout(SCAN_TIMEOUT + Duration::from_secs(2), handle).await {
+        Ok(join_res) => join_res
+            .map_err(|e| IpcError::from(format!("local repository discovery task failed: {e}")))?,
+        Err(_) => {
+            cancel.store(true, Ordering::Relaxed);
+            Err(IpcError::from(
+                "Local repository scan timed out. A mounted or network folder may be unresponsive.",
+            ))
+        }
+    }
 }
 
 /// Synchronous entry point for discovering local Git repositories.
@@ -154,8 +223,25 @@ pub fn discover_local_repos_with_limits(
     home: Option<&Path>,
     limits: ScanLimits,
 ) -> Result<LocalRepoDiscoveryResult, CommandError> {
+    discover_local_repos_with_control(
+        root_path,
+        scan_standard_roots,
+        home,
+        limits,
+        ScanControl::unlimited(),
+    )
+}
+
+fn discover_local_repos_with_control(
+    root_path: Option<&Path>,
+    scan_standard_roots: bool,
+    home: Option<&Path>,
+    limits: ScanLimits,
+    mut control: ScanControl,
+) -> Result<LocalRepoDiscoveryResult, CommandError> {
     let mut result = LocalRepoDiscoveryResult::default();
     let mut roots_to_scan: Vec<PathBuf> = Vec::new();
+    let mut excluded_tcc: Vec<PathBuf> = Vec::new();
 
     if let Some(raw_root) = root_path.filter(|p| !p.as_os_str().is_empty()) {
         let canonical = fs::canonicalize(raw_root).map_err(|err| {
@@ -179,27 +265,43 @@ pub fn discover_local_repos_with_limits(
             return Ok(result);
         };
         let canonical_home = fs::canonicalize(home_dir).unwrap_or_else(|_| home_dir.to_path_buf());
-        let excluded_tcc: Vec<PathBuf> = TCC_PROTECTED_SUBDIRS
-            .iter()
-            .map(|sub| {
-                let raw = canonical_home.join(sub);
-                fs::canonicalize(&raw).unwrap_or(raw)
-            })
-            .collect();
+        // Build protected exclusions purely lexically without touching the filesystem
+        // inside Desktop/Documents/Downloads/.Trash (avoids triggering macOS TCC).
+        for sub in TCC_PROTECTED_SUBDIRS {
+            excluded_tcc.push(canonical_home.join(sub));
+            if home_dir != canonical_home {
+                excluded_tcc.push(home_dir.join(sub));
+            }
+        }
 
         for name in STANDARD_DEV_ROOTS {
+            if control.is_stopped() {
+                break;
+            }
             let candidate = canonical_home.join(name);
             // Probe only the named developer subdirectory; never enumerate $HOME.
-            let Ok(_) = fs::symlink_metadata(&candidate) else {
+            let Ok(meta) = fs::symlink_metadata(&candidate) else {
                 continue;
             };
+            if meta.file_type().is_symlink() {
+                if let Ok(target) = fs::read_link(&candidate) {
+                    let lexical_target = lexical_resolve(&canonical_home, &target);
+                    if is_under_excluded_path(&lexical_target, &excluded_tcc) {
+                        result.warnings.push(format!(
+                            "Skipped '{}' because it links into a protected folder.",
+                            candidate.display()
+                        ));
+                        continue;
+                    }
+                }
+            }
             let Ok(canonical) = fs::canonicalize(&candidate) else {
                 continue;
             };
             if !canonical.is_dir() {
                 continue;
             }
-            if excluded_tcc.iter().any(|tcc| canonical.starts_with(tcc)) {
+            if is_under_excluded_path(&canonical, &excluded_tcc) {
                 result.warnings.push(format!(
                     "Skipped '{}' because it resolves into a protected folder.",
                     candidate.display()
@@ -217,7 +319,16 @@ pub fn discover_local_repos_with_limits(
     let mut seen_repo_paths: BTreeSet<String> = BTreeSet::new();
 
     for root in roots_to_scan {
-        let root_str = root.to_string_lossy().into_owned();
+        if control.is_stopped() {
+            break;
+        }
+        let Some(root_str) = root.to_str().map(str::to_owned) else {
+            result.warnings.push(format!(
+                "Skipped root with non-UTF-8 path: {}",
+                root.display()
+            ));
+            continue;
+        };
         if !result.scanned_roots.contains(&root_str) {
             result.scanned_roots.push(root_str);
         }
@@ -225,13 +336,21 @@ pub fn discover_local_repos_with_limits(
             &root,
             0,
             limits,
+            &excluded_tcc,
+            &mut control,
             &mut visited_dirs,
             &mut seen_repo_paths,
             &mut result,
         );
-        if result.repo_limit_reached || result.entry_limit_reached {
+        if result.repo_limit_reached || result.entry_limit_reached || control.timed_out {
             break;
         }
+    }
+
+    if control.timed_out {
+        result
+            .warnings
+            .push("Scan stopped early after reaching the time limit.".to_owned());
     }
 
     result.repositories.sort_by(|a, b| {
@@ -240,21 +359,30 @@ pub fn discover_local_repos_with_limits(
             .then_with(|| a.name.cmp(&b.name))
             .then_with(|| a.path.cmp(&b.path))
     });
-    result.truncated =
-        result.depth_truncated || result.repo_limit_reached || result.entry_limit_reached;
+    result.truncated = result.depth_truncated
+        || result.repo_limit_reached
+        || result.entry_limit_reached
+        || control.timed_out;
 
     Ok(result)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_dir(
     canonical_dir: &Path,
     depth: usize,
     limits: ScanLimits,
+    excluded_tcc: &[PathBuf],
+    control: &mut ScanControl,
     visited_dirs: &mut HashSet<VisitedDirKey>,
     seen_repo_paths: &mut BTreeSet<String>,
     result: &mut LocalRepoDiscoveryResult,
 ) {
-    if result.repo_limit_reached || result.entry_limit_reached {
+    if result.repo_limit_reached || result.entry_limit_reached || control.is_stopped() {
+        return;
+    }
+
+    if is_under_excluded_path(canonical_dir, excluded_tcc) {
         return;
     }
 
@@ -268,26 +396,66 @@ fn scan_dir(
             result.repo_limit_reached = true;
             return;
         }
-        let path_str = canonical_dir.to_string_lossy().into_owned();
+        let Some(path_str) = canonical_dir.to_str().map(str::to_owned) else {
+            result.warnings.push(format!(
+                "Skipped repository with non-UTF-8 path: {}",
+                canonical_dir.display()
+            ));
+            return;
+        };
+        let parent_folder = match canonical_dir.parent() {
+            Some(parent) => match parent.to_str() {
+                Some(s) => s.to_owned(),
+                None => {
+                    result.warnings.push(format!(
+                        "Skipped repository with non-UTF-8 parent path: {}",
+                        canonical_dir.display()
+                    ));
+                    return;
+                }
+            },
+            None => path_str.clone(),
+        };
+
         if seen_repo_paths.insert(path_str.clone()) {
             let name = canonical_dir
                 .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
+                .and_then(|n| n.to_str())
                 .filter(|n| !n.is_empty())
+                .map(str::to_owned)
                 .unwrap_or_else(|| path_str.clone());
-            let parent_folder = canonical_dir
-                .parent()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path_str.clone());
-            // `repository_trust::inspect` never spawns git; it reads only metadata & config text.
-            let trust_scope = crate::repository_trust::inspect(&path_str)
-                .map(|preview| preview.scope)
-                .unwrap_or(TrustScope::None);
+
+            let (trust_scope, trust_error) = if !excluded_tcc.is_empty()
+                && git_metadata_enters_excluded(canonical_dir, excluded_tcc)
+            {
+                let msg = format!(
+                    "Skipped trust inspection for '{}' because its Git metadata points into a protected folder.",
+                    path_str
+                );
+                result.warnings.push(msg.clone());
+                (TrustScope::None, Some(msg))
+            } else {
+                // `repository_trust::inspect` never spawns git; it reads only metadata & config text.
+                match crate::repository_trust::inspect(&path_str) {
+                    Ok(preview) => (preview.scope, None),
+                    Err(err) => {
+                        let msg = format!(
+                            "Could not inspect trust for '{}': {}",
+                            path_str,
+                            err.message()
+                        );
+                        result.warnings.push(msg.clone());
+                        (TrustScope::None, Some(msg))
+                    }
+                }
+            };
+
             result.repositories.push(DiscoveredLocalRepo {
                 path: path_str,
                 name,
                 parent_folder,
                 trust_scope,
+                trust_error,
             });
         }
         // Stop descending once a Git repository root is identified.
@@ -307,6 +475,9 @@ fn scan_dir(
 
     let mut child_dirs: Vec<PathBuf> = Vec::new();
     for entry_res in entries {
+        if control.is_stopped() {
+            return;
+        }
         if result.visited_entries >= limits.max_entries {
             result.entry_limit_reached = true;
             return;
@@ -330,10 +501,35 @@ fn scan_dir(
         }
 
         let child_path = entry.path();
+        if !excluded_tcc.is_empty() {
+            if is_under_excluded_path(&child_path, excluded_tcc) {
+                continue;
+            }
+            if file_type.is_symlink() {
+                if let Ok(target) = fs::read_link(&child_path) {
+                    let lexical_target = lexical_resolve(canonical_dir, &target);
+                    if is_under_excluded_path(&lexical_target, excluded_tcc) {
+                        result.warnings.push(format!(
+                            "Skipped '{}' because it links into a protected folder.",
+                            child_path.display()
+                        ));
+                        continue;
+                    }
+                }
+            }
+        }
+
         let Ok(canonical_child) = fs::canonicalize(&child_path) else {
             continue;
         };
         if !canonical_child.is_dir() {
+            continue;
+        }
+        if is_under_excluded_path(&canonical_child, excluded_tcc) {
+            result.warnings.push(format!(
+                "Skipped '{}' because it resolves into a protected folder.",
+                child_path.display()
+            ));
             continue;
         }
 
@@ -347,13 +543,15 @@ fn scan_dir(
 
     child_dirs.sort();
     for child in child_dirs {
-        if result.repo_limit_reached || result.entry_limit_reached {
+        if result.repo_limit_reached || result.entry_limit_reached || control.is_stopped() {
             break;
         }
         scan_dir(
             &child,
             depth + 1,
             limits,
+            excluded_tcc,
+            control,
             visited_dirs,
             seen_repo_paths,
             result,
@@ -363,6 +561,146 @@ fn scan_dir(
 
 fn should_skip_dir_name(name: &str) -> bool {
     name.starts_with('.') || SKIP_DIR_NAMES.contains(&name)
+}
+
+/// Lexically resolves `target` against `base` without touching the filesystem.
+fn lexical_resolve(base: &Path, target: &Path) -> PathBuf {
+    let joined = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        base.join(target)
+    };
+    let mut normalized = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+fn is_under_excluded_path(path: &Path, excluded: &[PathBuf]) -> bool {
+    if excluded.is_empty() {
+        return false;
+    }
+    if excluded.iter().any(|excl| path.starts_with(excl)) {
+        return true;
+    }
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        let path_parts: Vec<String> = path
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+            .collect();
+        for excl in excluded {
+            let excl_parts: Vec<String> = excl
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+                .collect();
+            if !excl_parts.is_empty()
+                && path_parts.len() >= excl_parts.len()
+                && path_parts[..excl_parts.len()] == excl_parts[..]
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns true if `.git` (symlink, gitfile, or `commondir`) points into any excluded
+/// protected folder, checked lexically first so protected folders are never probed.
+fn git_metadata_enters_excluded(repo_dir: &Path, excluded: &[PathBuf]) -> bool {
+    let dot_git = repo_dir.join(".git");
+    let Ok(meta) = fs::symlink_metadata(&dot_git) else {
+        return false;
+    };
+
+    let resolved_git_dir = if meta.file_type().is_symlink() {
+        let Ok(target) = fs::read_link(&dot_git) else {
+            return false;
+        };
+        let lexical = lexical_resolve(repo_dir, &target);
+        if is_under_excluded_path(&lexical, excluded) {
+            return true;
+        }
+        match fs::canonicalize(&dot_git) {
+            Ok(c) => {
+                if is_under_excluded_path(&c, excluded) {
+                    return true;
+                }
+                c
+            }
+            Err(_) => return false,
+        }
+    } else if meta.is_file() {
+        let Some(gitdir_raw) = read_gitfile_target(&dot_git) else {
+            return false;
+        };
+        let lexical = lexical_resolve(repo_dir, Path::new(&gitdir_raw));
+        if is_under_excluded_path(&lexical, excluded) {
+            return true;
+        }
+        match fs::canonicalize(&lexical) {
+            Ok(c) => {
+                if is_under_excluded_path(&c, excluded) {
+                    return true;
+                }
+                c
+            }
+            Err(_) => lexical,
+        }
+    } else if meta.is_dir() {
+        dot_git
+    } else {
+        return false;
+    };
+
+    let commondir_file = resolved_git_dir.join("commondir");
+    if let Ok(cm_meta) = fs::symlink_metadata(&commondir_file) {
+        if cm_meta.is_file() {
+            if let Ok(file) = fs::File::open(&commondir_file) {
+                let mut buf = String::new();
+                if file
+                    .take(MAX_GITFILE_BYTES)
+                    .read_to_string(&mut buf)
+                    .is_ok()
+                {
+                    let trimmed = buf.trim();
+                    if !trimmed.is_empty() {
+                        let lexical = lexical_resolve(&resolved_git_dir, Path::new(trimmed));
+                        if is_under_excluded_path(&lexical, excluded) {
+                            return true;
+                        }
+                        if let Ok(c) = fs::canonicalize(&lexical) {
+                            if is_under_excluded_path(&c, excluded) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    false
+}
+
+fn read_gitfile_target(dot_git: &Path) -> Option<String> {
+    let file = fs::File::open(dot_git).ok()?;
+    let mut buf = String::new();
+    file.take(MAX_GITFILE_BYTES).read_to_string(&mut buf).ok()?;
+    let rest = buf.trim_start().strip_prefix("gitdir:")?;
+    let target = rest.lines().next()?.trim();
+    if target.is_empty() {
+        None
+    } else {
+        Some(target.to_owned())
+    }
 }
 
 /// Detects a Git repository purely via filesystem markers:
@@ -377,17 +715,7 @@ fn is_git_repo_dir(dir: &Path) -> bool {
         return true;
     }
     if meta.is_file() {
-        let Ok(file) = fs::File::open(&dot_git) else {
-            return false;
-        };
-        let mut buf = String::new();
-        if file
-            .take(MAX_GITFILE_BYTES)
-            .read_to_string(&mut buf)
-            .is_ok()
-        {
-            return buf.trim_start().starts_with("gitdir:");
-        }
+        return read_gitfile_target(&dot_git).is_some();
     }
     false
 }

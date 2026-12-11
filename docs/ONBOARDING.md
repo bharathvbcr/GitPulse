@@ -65,9 +65,10 @@ Open the Privacy & Permissions panel anytime from:
 The panel enforces an **asks for no macOS permissions at launch** rule: Waylode never triggers macOS TCC
 dialogs on startup or in the background. Welcome-screen discovery (**Scan a folder**, optional **Scan common
 code folders**, and **Import from IDE**) runs strictly on explicit user action, never automatically on launch,
-never touches `~/Desktop`, `~/Documents`, or `~/Downloads` during standard-folder scans, and inspects only
-`.git` filesystem markers without spawning `git`. Permissions are only requested by macOS when you
-explicitly trigger an action that requires them, or when you follow a System Settings deep link.
+never touches `~/Desktop`, `~/Documents`, `~/Downloads`, or `~/.Trash` during standard-folder scans, detects
+repositories from `.git` filesystem markers, and reads only repository metadata and configuration text to
+determine current trust scope without spawning `git` or running hooks or filters. Permissions are only requested
+by macOS when you explicitly trigger an action that requires them, or when you follow a System Settings deep link.
 
 ### 1. App Bundle & Signing Status
 

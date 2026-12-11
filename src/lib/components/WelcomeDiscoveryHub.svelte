@@ -55,6 +55,7 @@
   let trustingFolder = $state<string | null>(null);
   let trustStatus = $state<{ text: string; failed: boolean } | null>(null);
   let trustedFoldersOpen = $state(false);
+  let scanGeneration = 0;
 
   const groups = $derived(
     discovery ? groupReposByParentFolder(discovery.repositories) : [],
@@ -68,21 +69,28 @@
   });
 
   async function runDiscovery(mode: { rootPath?: string; scanStandardRoots?: boolean }) {
+    const gen = ++scanGeneration;
     scanning = true;
     scanError = null;
     trustStatus = null;
     lastScanMode = mode;
     try {
       const result = await discoverLocalRepos(mode);
+      if (gen !== scanGeneration) return;
       discovery = result;
       selectedPaths = new Set();
       const parentFolders = result.repositories.map((repo) => repo.parent_folder);
-      folderInspections =
+      const inspections =
         parentFolders.length > 0 ? await inspectParentFolders(parentFolders) : {};
+      if (gen !== scanGeneration) return;
+      folderInspections = inspections;
     } catch (cause: unknown) {
+      if (gen !== scanGeneration) return;
       scanError = describeError(cause, "local repository scan");
     } finally {
-      scanning = false;
+      if (gen === scanGeneration) {
+        scanning = false;
+      }
     }
   }
 
@@ -120,6 +128,8 @@
   }
 
   function clearResults() {
+    scanGeneration += 1;
+    scanning = false;
     discovery = null;
     lastScanMode = null;
     folderInspections = {};
@@ -130,6 +140,7 @@
 
   async function trustParentFolder(parentFolder: string, preview: FolderPreview) {
     if (trustingFolder) return;
+    const gen = scanGeneration;
     trustingFolder = parentFolder;
     trustStatus = null;
     try {
@@ -137,6 +148,7 @@
         path: preview.path,
         expectedIdentity: preview.identity,
       });
+      if (gen !== scanGeneration) return;
       if (!granted) {
         trustStatus = { text: FOLDER_NOT_CONFIRMED, failed: false };
         return;
@@ -144,12 +156,15 @@
       trustStatus = { text: `Trusted ${preview.path}.`, failed: false };
       // Re-inspect and refresh discovery so repo trust badges reflect the new folder grant.
       const refreshed = await inspectParentFolders([parentFolder]);
+      if (gen !== scanGeneration) return;
       folderInspections = { ...folderInspections, ...refreshed };
       if (lastScanMode) {
         const updated = await discoverLocalRepos(lastScanMode);
+        if (gen !== scanGeneration) return;
         discovery = updated;
       }
     } catch (cause: unknown) {
+      if (gen !== scanGeneration) return;
       trustStatus = { text: describeError(cause, "trusted folders"), failed: true };
     } finally {
       trustingFolder = null;
@@ -159,10 +174,18 @@
   async function handleOpenSelected() {
     if (openingSelected || selectedPaths.size === 0) return;
     openingSelected = true;
+    scanError = null;
     try {
-      await openSelectedRepos([...selectedPaths], (path, extras) =>
+      const { opened, failed } = await openSelectedRepos([...selectedPaths], (path, extras) =>
         repoStore.openRepo(path, extras),
       );
+      if (failed.length > 0) {
+        const summary = failed.map((item) => `${item.path}: ${item.error}`).join(" · ");
+        scanError =
+          opened > 0
+            ? `Opened ${opened} repository(ies); failed to open ${failed.length}: ${summary}`
+            : `Failed to open ${failed.length} repository(ies): ${summary}`;
+      }
     } finally {
       openingSelected = false;
     }
@@ -366,7 +389,7 @@
 
               <ul class="flex flex-col gap-1">
                 {#each group.repositories as repo (repo.path)}
-                  {@const badge = trustScopeBadge(repo.trust_scope)}
+                  {@const badge = trustScopeBadge(repo.trust_scope, repo.trust_error)}
                   {@const checked = selectedPaths.has(repo.path)}
                   <li
                     class="flex items-center justify-between gap-2 rounded-md bg-surface px-2.5 py-1.5 border border-edge"
@@ -380,7 +403,9 @@
                       />
                       <FolderGit2 size={13} class="text-accent shrink-0" />
                       <span class="text-xs font-medium text-textPrimary truncate">{repo.name}</span>
-                      <span class="gp-chip" data-tone={badge.tone}>{badge.label}</span>
+                      <span class="gp-chip" data-tone={badge.tone} title={repo.trust_error ?? undefined}>
+                        {badge.label}
+                      </span>
                     </div>
                     <button
                       type="button"
