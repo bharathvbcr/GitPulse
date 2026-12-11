@@ -594,6 +594,21 @@
                   </li>
                 {/each}
               </ul>
+              {#if !bestRung}
+                <div class="gp-notice" data-tone="warn" role="status" data-testid="setup-missing-toolchain-hint">
+                  <AlertTriangle size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
+                  <div class="min-w-0 flex-1 space-y-1.5 text-micro">
+                    <p>
+                      {$wizard.tool === "devmap"
+                        ? "Install Rust / Cargo (and a C compiler) before building DevMap in-app."
+                        : "Install a matching Go toolchain before building Manvi in-app."}
+                    </p>
+                    <button type="button" class="gp-btn" data-size="sm" onclick={() => setWizardStep("preflight")}>
+                      View prerequisites
+                    </button>
+                  </div>
+                </div>
+              {/if}
             {/if}
             {#if toolStatus}
               <p class="font-mono text-micro text-textMuted break-all">{toolStatusSummary(toolStatus)}</p>

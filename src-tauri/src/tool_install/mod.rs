@@ -746,6 +746,14 @@ pub fn assess_ladder_for_status(tool: ExternalTool) -> LadderAssessment {
 }
 
 fn assess_ladder_with(tool: ExternalTool, probe: ReleaseProbe) -> LadderAssessment {
+    assess_ladder_with_pins(tool, probe, release::PINNED_RELEASES)
+}
+
+fn assess_ladder_with_pins(
+    tool: ExternalTool,
+    probe: ReleaseProbe,
+    pins: &[release::PinnedRelease],
+) -> LadderAssessment {
     let on_path = match tool {
         ExternalTool::Devmap => crate::devmap::cli::resolve_binary().ok().map(|r| r.path),
         ExternalTool::Manvi => crate::harness::sidecar::resolve_binary(),
@@ -775,27 +783,31 @@ fn assess_ladder_with(tool: ExternalTool, probe: ReleaseProbe) -> LadderAssessme
         }
     });
 
-    // Rung 2 — prebuilt. Status uses URLs only; wizard/install HEAD-probes.
-    let release = match probe {
-        ReleaseProbe::UrlsOnly => release::release_urls(tool),
-        ReleaseProbe::Network => release::probe_release(tool),
-    };
-    rungs.push(match release {
-        release::ReleaseAvailability::Available { ref asset_name, .. } => RungStatus {
-            rung: InstallRung::PrebuiltRelease,
-            available: true,
-            block: None,
-            command: Some(format!("download {asset_name} + verify checksum")),
-            cost: "seconds".into(),
-        },
-        release::ReleaseAvailability::Unavailable { reason } => RungStatus {
-            rung: InstallRung::PrebuiltRelease,
-            available: false,
-            block: Some(reason),
-            command: None,
-            cost: "seconds".into(),
-        },
-    });
+    // Rung 2 — prebuilt. Omitted when no pinned release exists for this tool
+    // and platform so callers and the UI do not surface a permanently
+    // unavailable rung. Status uses URLs only; wizard/install HEAD-probes.
+    if release::has_pinned_release_in(pins, tool) {
+        let release = match probe {
+            ReleaseProbe::UrlsOnly => release::release_urls_in(pins, tool),
+            ReleaseProbe::Network => release::probe_release_in(pins, tool),
+        };
+        rungs.push(match release {
+            release::ReleaseAvailability::Available { ref asset_name, .. } => RungStatus {
+                rung: InstallRung::PrebuiltRelease,
+                available: true,
+                block: None,
+                command: Some(format!("download {asset_name} + verify checksum")),
+                cost: "seconds".into(),
+            },
+            release::ReleaseAvailability::Unavailable { reason } => RungStatus {
+                rung: InstallRung::PrebuiltRelease,
+                available: false,
+                block: Some(reason),
+                command: None,
+                cost: "seconds".into(),
+            },
+        });
+    }
 
     // Rung 3 — toolchain remote
     let (toolchain_ok, toolchain_block) = match tool {
@@ -2271,10 +2283,18 @@ fn install_from_checkout(tool: ExternalTool) -> InstallOutcome {
 }
 
 pub fn preflight(tool: ExternalTool) -> PreflightReport {
+    preflight_with(tool, release::PINNED_RELEASES, process::find_external_tool)
+}
+
+fn preflight_with(
+    tool: ExternalTool,
+    pins: &[release::PinnedRelease],
+    find_tool: impl Fn(&str) -> Option<String>,
+) -> PreflightReport {
     let mut requirements = Vec::new();
     match tool {
         ExternalTool::Devmap => {
-            let cargo = process::find_external_tool("cargo");
+            let cargo = find_tool("cargo");
             let ver = cargo.as_ref().and_then(|p| {
                 let mut cmd = Command::new(p);
                 cmd.arg("--version");
@@ -2294,9 +2314,9 @@ pub fn preflight(tool: ExternalTool) -> PreflightReport {
                     .is_none()
                     .then(|| "needed for cargo install / --git".into()),
             });
-            let cc = process::find_external_tool("cc")
-                .or_else(|| process::find_external_tool("clang"))
-                .or_else(|| process::find_external_tool("gcc"));
+            let cc = find_tool("cc")
+                .or_else(|| find_tool("clang"))
+                .or_else(|| find_tool("gcc"));
             requirements.push(PreflightRequirement {
                 name: "c_compiler".into(),
                 found: cc.is_some(),
@@ -2310,7 +2330,7 @@ pub fn preflight(tool: ExternalTool) -> PreflightReport {
             });
         }
         ExternalTool::Manvi => {
-            let go = process::find_external_tool("go");
+            let go = find_tool("go");
             let ver = go.as_ref().and_then(|p| {
                 let mut cmd = Command::new(p);
                 cmd.arg("version");
@@ -2338,31 +2358,40 @@ pub fn preflight(tool: ExternalTool) -> PreflightReport {
             });
         }
     }
-    let curl = process::find_external_tool("curl");
-    requirements.push(PreflightRequirement {
-        name: "curl".into(),
-        found: curl.is_some(),
-        path: curl.clone(),
-        version: None,
-        satisfies: curl.is_some(),
-        note: curl
-            .is_none()
-            .then(|| "needed only for the prebuilt-release rung".into()),
-    });
+    let source_ok = requirements.iter().all(|r| r.satisfies);
+    let has_pinned = release::has_pinned_release_in(pins, tool);
+    let prebuilt_ok = if has_pinned {
+        let curl = find_tool("curl");
+        let curl_found = curl.is_some();
+        requirements.push(PreflightRequirement {
+            name: "curl".into(),
+            found: curl_found,
+            path: curl,
+            version: None,
+            satisfies: curl_found,
+            note: (!curl_found).then(|| "needed only for the prebuilt-release rung".into()),
+        });
+        curl_found
+    } else {
+        false
+    };
 
-    let estimate = match tool {
+    let source_estimate = match tool {
         ExternalTool::Devmap => {
             // Phase 0 measured on this machine: cargo install --git 83s;
             // cold release (fresh CARGO_TARGET_DIR) 77s.
-            "prebuilt: seconds; cargo --git ~83s measured / cold release ~77s; checkout similar (grammars + LTO)".into()
+            "cargo --git ~83s measured / cold release ~77s; checkout similar (grammars + LTO)"
         }
-        ExternalTool::Manvi => {
-            "prebuilt: seconds; go install @latest / checkout: under a minute typically".into()
-        }
+        ExternalTool::Manvi => "go install @latest / checkout: under a minute typically",
+    };
+    let estimate = if has_pinned {
+        format!("prebuilt: seconds; {source_estimate}")
+    } else {
+        source_estimate.to_string()
     };
     PreflightReport {
         tool,
-        ok: requirements.iter().any(|r| r.satisfies),
+        ok: source_ok || prebuilt_ok,
         requirements,
         estimate,
     }
@@ -3098,17 +3127,146 @@ mod tests {
         // failure reason would mean the status path regressed onto probe_release.
         for tool in [ExternalTool::Devmap, ExternalTool::Manvi] {
             let ladder = assess_ladder_for_status(tool);
+            for rung in &ladder.rungs {
+                if let Some(block) = &rung.block {
+                    assert!(
+                        !block.contains("could not check releases"),
+                        "status ladder hit the network for {tool:?}: {block}"
+                    );
+                }
+            }
+            if !release::has_pinned_release(tool) {
+                assert!(
+                    ladder
+                        .rungs
+                        .iter()
+                        .all(|r| r.rung != InstallRung::PrebuiltRelease),
+                    "unpinned {tool:?} should omit PrebuiltRelease rung"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unpinned_ladder_omits_prebuilt_rung_and_pinned_table_restores_it() {
+        for tool in [ExternalTool::Devmap, ExternalTool::Manvi] {
+            let status_ladder = assess_ladder_for_status(tool);
+            assert!(
+                status_ladder
+                    .rungs
+                    .iter()
+                    .all(|r| r.rung != InstallRung::PrebuiltRelease),
+                "assess_ladder_for_status({tool:?}) must omit PrebuiltRelease when unpinned"
+            );
+            let wizard_ladder = assess_ladder(tool);
+            assert!(
+                wizard_ladder
+                    .rungs
+                    .iter()
+                    .all(|r| r.rung != InstallRung::PrebuiltRelease),
+                "assess_ladder({tool:?}) must omit PrebuiltRelease when unpinned"
+            );
+        }
+
+        let pins = [
+            release::PinnedRelease {
+                tool: "devmap",
+                version: "v0.9.0",
+                target: release::platform_target(),
+                asset_name: "devmap-v0.9.0.tar.xz",
+                format: release::AssetFormat::TarXz,
+                sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+            },
+            release::PinnedRelease {
+                tool: "manvi",
+                version: "v0.9.0",
+                target: release::platform_target(),
+                asset_name: "manvi-v0.9.0",
+                format: release::AssetFormat::Raw,
+                sha256: "1111111111111111111111111111111111111111111111111111111111111111",
+            },
+        ];
+        for tool in [ExternalTool::Devmap, ExternalTool::Manvi] {
+            if !release::has_pinned_release_in(&pins, tool) {
+                continue;
+            }
+            let ladder = assess_ladder_with_pins(tool, ReleaseProbe::UrlsOnly, &pins);
             let prebuilt = ladder
                 .rungs
                 .iter()
                 .find(|r| r.rung == InstallRung::PrebuiltRelease)
-                .expect("prebuilt rung");
-            if let Some(block) = &prebuilt.block {
-                assert!(
-                    !block.contains("could not check releases"),
-                    "status ladder hit the network for {tool:?}: {block}"
-                );
+                .expect("pinned tool must include PrebuiltRelease rung");
+            assert!(prebuilt.available);
+            assert!(prebuilt
+                .command
+                .as_deref()
+                .unwrap_or("")
+                .contains("verify checksum"));
+        }
+    }
+
+    #[test]
+    fn unpinned_preflight_omits_curl_and_requires_toolchain() {
+        // Devmap: even when cc and curl are present, missing cargo fails preflight.
+        let devmap_report = preflight_with(ExternalTool::Devmap, &[], |prog| match prog {
+            "cc" => Some("/usr/bin/cc".into()),
+            "curl" => Some("/usr/bin/curl".into()),
+            _ => None,
+        });
+        assert!(!devmap_report.ok);
+        assert!(devmap_report.requirements.iter().all(|r| r.name != "curl"));
+        assert!(!devmap_report.estimate.contains("prebuilt: seconds"));
+        assert!(devmap_report.estimate.contains("83") && devmap_report.estimate.contains("77"));
+
+        // Manvi: even when curl is present, missing go fails preflight.
+        let manvi_report = preflight_with(ExternalTool::Manvi, &[], |prog| match prog {
+            "curl" => Some("/usr/bin/curl".into()),
+            _ => None,
+        });
+        assert!(!manvi_report.ok);
+        assert!(manvi_report.requirements.iter().all(|r| r.name != "curl"));
+        assert!(!manvi_report.estimate.contains("prebuilt: seconds"));
+
+        // Supplying a non-empty pin table restores curl and the prebuilt estimate prefix.
+        let pins = [
+            release::PinnedRelease {
+                tool: "devmap",
+                version: "v0.9.0",
+                target: release::platform_target(),
+                asset_name: "devmap-v0.9.0.tar.xz",
+                format: release::AssetFormat::TarXz,
+                sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+            },
+            release::PinnedRelease {
+                tool: "manvi",
+                version: "v0.9.0",
+                target: release::platform_target(),
+                asset_name: "manvi-v0.9.0",
+                format: release::AssetFormat::Raw,
+                sha256: "1111111111111111111111111111111111111111111111111111111111111111",
+            },
+        ];
+        for tool in [ExternalTool::Devmap, ExternalTool::Manvi] {
+            if !release::has_pinned_release_in(&pins, tool) {
+                continue;
             }
+            let pinned = preflight_with(tool, &pins, |prog| match prog {
+                "curl" => Some("/usr/bin/curl".into()),
+                _ => None,
+            });
+            assert!(pinned.ok, "pinned {tool:?} with curl should pass preflight");
+            assert!(
+                pinned
+                    .requirements
+                    .iter()
+                    .any(|r| r.name == "curl" && r.satisfies),
+                "pinned {tool:?} must include curl requirement"
+            );
+            assert!(
+                pinned.estimate.starts_with("prebuilt: seconds; "),
+                "pinned {tool:?} must advertise prebuilt estimate: {}",
+                pinned.estimate
+            );
         }
     }
 

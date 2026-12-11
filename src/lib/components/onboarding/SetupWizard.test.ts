@@ -84,4 +84,10 @@ describe("SetupWizard dialog accessibility", () => {
     expect(source).toContain('$wizard.preset !== "all"');
     expect(source).toContain("Install DevCouncil & Manvi");
   });
+
+  it("shows a toolchain prerequisite hint linking to preflight when no install rung is available", () => {
+    expect(source).toContain('data-testid="setup-missing-toolchain-hint"');
+    expect(source).toContain("{#if !bestRung}");
+    expect(source).toContain('setWizardStep("preflight")');
+  });
 });
