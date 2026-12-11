@@ -24,7 +24,16 @@ vi.mock("@tauri-apps/api/webviewWindow", () => ({
   },
 }));
 
-import { buildPopoutUrl, openPopoutWindow, parsePopoutQuery, popoutWindowTitle } from "./popout";
+import {
+  POPOUT_SURFACE_KINDS,
+  POPOUT_SURFACES,
+  buildPopoutUrl,
+  isPopoutKind,
+  isPopoutSurfaceKind,
+  openPopoutWindow,
+  parsePopoutQuery,
+  popoutWindowTitle,
+} from "./popout";
 
 describe("popout window through Tauri's own WebviewWindow", () => {
   beforeEach(() => {
@@ -67,5 +76,57 @@ describe("popout window through Tauri's own WebviewWindow", () => {
   it("names and addresses popouts consistently", () => {
     expect(popoutWindowTitle("diff", "C:\\work\\app\\")).toBe("Waylode Diff — app");
     expect(buildPopoutUrl("terminal", "  ", "http://localhost/?repo=old")).toBe("http://localhost/?popout=terminal");
+  });
+
+  it("registers all nine surface kinds and supports saved workspace layout URLs", async () => {
+    expect(POPOUT_SURFACE_KINDS).toEqual([
+      "diff",
+      "terminal",
+      "files",
+      "mavi",
+      "agents",
+      "html-preview",
+      "worktrees",
+      "repo-map",
+      "tasks",
+    ]);
+
+    for (const kind of POPOUT_SURFACE_KINDS) {
+      expect(isPopoutSurfaceKind(kind)).toBe(true);
+      expect(isPopoutKind(kind)).toBe(true);
+      expect(POPOUT_SURFACES[kind].windowTitle).toContain("Waylode");
+      const url = buildPopoutUrl(kind, "/work/repo", "http://localhost:1420/");
+      expect(parsePopoutQuery(new URL(url).search)).toEqual({ kind, repoPath: "/work/repo" });
+    }
+
+    expect(isPopoutSurfaceKind("workspace")).toBe(false);
+    expect(isPopoutKind("workspace")).toBe(true);
+    expect(parsePopoutQuery("?popout=unknown&repo=/work/repo")).toBeNull();
+
+    const workspaceRes = await openPopoutWindow("workspace", "/work/repo", {
+      tauri: true,
+      baseHref: "http://localhost:1420/",
+      layoutId: "ws-agent-preview",
+      layoutName: "Agent + Preview",
+    });
+    expect(workspaceRes.opened).toBe(true);
+    expect(workspaceRes.label.startsWith("waylode-popout-")).toBe(true);
+    expect(parsePopoutQuery(new URL(workspaceRes.url).search)).toEqual({
+      kind: "workspace",
+      repoPath: "/work/repo",
+      layoutId: "ws-agent-preview",
+    });
+    expect(tauriWindow.created[0].options).toMatchObject({
+      title: "Waylode Workspace: Agent + Preview — repo",
+    });
+
+    const htmlUrl = buildPopoutUrl("html-preview", "/work/repo", "http://localhost:1420/", {
+      filePath: "docs/index.html",
+    });
+    expect(parsePopoutQuery(new URL(htmlUrl).search)).toEqual({
+      kind: "html-preview",
+      repoPath: "/work/repo",
+      filePath: "docs/index.html",
+    });
   });
 });

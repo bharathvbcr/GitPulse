@@ -99,6 +99,7 @@
   import EmptyState from "./EmptyState.svelte";
   import LanguageLogo from "./LanguageLogo.svelte";
   import ScrollCue from "./ScrollCue.svelte";
+  import PopoutTrigger from "./PopoutTrigger.svelte";
   import { classifyFileChange, statusBadgeClass, statusBadgeLabel } from "../files/fileStatus";
   import { focusTabAt, handleTablistKeydown } from "../dom/tablist";
   import { observeResize } from "../dom/observeResize";
@@ -988,6 +989,12 @@
     {/if}
 
     <div class="flex items-center gap-1 shrink-0">
+      <PopoutTrigger
+        surface="files"
+        repoPath={$currentRepoPath}
+        filePath={activeTabPath}
+        testId="files-popout-btn"
+      />
       {#if openTabs.length > 1}
         <!-- Two word-buttons used to sit here eating roughly 130px of the tab
              strip on every repository with more than one file open. -->

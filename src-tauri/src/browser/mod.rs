@@ -63,8 +63,9 @@ mod pane;
 
 #[cfg(all(target_os = "macos", feature = "gui"))]
 pub use pane::{
-    close, close_all, inspect_point, is_open, open, open_count, set_bounds, set_visible,
-    snapshot_png, with_webview, EventSink,
+    close, close_all, close_for_window, inspect_point, is_open, open, open_count,
+    open_count_for_window, set_bounds, set_visible, snapshot_png, window_label, with_webview,
+    EventSink,
 };
 
 use serde::{Deserialize, Serialize};

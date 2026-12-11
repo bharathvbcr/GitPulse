@@ -50,6 +50,7 @@
   import AgentInbox from "./AgentInbox.svelte";
   import LauncherIcon from "./LauncherIcon.svelte";
   import PageHeader from "./PageHeader.svelte";
+  import PopoutTrigger from "./PopoutTrigger.svelte";
   import RepoLogo from "./RepoLogo.svelte";
   import { formatAge } from "../storage/format";
   import { tick, untrack } from "svelte";
@@ -810,6 +811,7 @@
           {/if}
         </button>
       </div>
+      <PopoutTrigger surface="agents" testId="agents-popout-btn" />
         <button
           type="button"
           class="gp-btn" data-size="sm"

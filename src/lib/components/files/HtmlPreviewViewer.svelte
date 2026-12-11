@@ -65,6 +65,7 @@
   } from "../../files/htmlPreview";
   import CodeViewer from "./CodeViewer.svelte";
   import ScrollCue from "../ScrollCue.svelte";
+  import PopoutTrigger from "../PopoutTrigger.svelte";
 
   let {
     filePath,
@@ -1003,6 +1004,13 @@
               <span class="hidden @xl/htmlview:inline">Copy</span>
             {/if}
           </button>
+
+          <PopoutTrigger
+            surface="html-preview"
+            repoPath={repoPath}
+            filePath={filePath}
+            testId="html-preview-popout-btn"
+          />
 
           {#if !readOnly}
           <button

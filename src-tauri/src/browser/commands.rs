@@ -27,10 +27,11 @@ fn loadable(url: &str) -> Result<String, String> {
         .map_err(|why| format!("Browser sessions open local development servers only: {why}"))
 }
 
-/// Opens session `id`'s pane at `bounds` in the main window, showing `url`.
+/// Opens session `id`'s pane at `bounds` in the calling window, showing `url`.
 #[tauri::command]
 pub async fn cmd_browser_open(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     id: String,
     url: String,
     bounds: Bounds,
@@ -50,7 +51,7 @@ pub async fn cmd_browser_open(
         .ok()
         .flatten()
     };
-    imp::open(app, id, url, bounds, unreachable).await
+    imp::open(app, window, id, url, bounds, unreachable).await
 }
 
 /// Moves or resizes session `id`'s pane.
@@ -79,7 +80,12 @@ pub async fn cmd_browser_set_visible(
 /// Points session `id` at `url`. A URL the policy refuses is answered here,
 /// since the pane's own navigation handler cancels without a word.
 #[tauri::command]
-pub async fn cmd_browser_navigate(app: AppHandle, id: String, url: String) -> Result<(), String> {
+pub async fn cmd_browser_navigate(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    id: String,
+    url: String,
+) -> Result<(), String> {
     validate_id(&id)?;
     let url = loadable(&url)?;
     // wry reports no failed navigation, so whether anything answers there is
@@ -94,7 +100,7 @@ pub async fn cmd_browser_navigate(app: AppHandle, id: String, url: String) -> Re
         .ok()
         .flatten()
     };
-    imp::navigate(app, id, url, unreachable).await
+    imp::navigate(app, window, id, url, unreachable).await
 }
 
 /// Back, forward or reload in session `id`.
@@ -193,13 +199,16 @@ mod imp {
     use super::BrowserGo;
     use crate::desktop::on_main_thread;
     use std::sync::Arc;
-    use tauri::{AppHandle, Emitter, Manager};
+    use tauri::{AppHandle, Emitter};
 
-    fn sink(app: &AppHandle) -> EventSink {
+    fn sink(app: &AppHandle, window_label: String) -> EventSink {
         let app = app.clone();
         Arc::new(move |event: PaneEvent| {
-            if let Err(error) = app.emit(EVENT, event) {
-                log::warn!(target: "browser", "a browser page event was not delivered: {error}");
+            if let Err(error) = app.emit_to(&window_label, EVENT, event) {
+                log::warn!(
+                    target: "browser",
+                    "a browser page event was not delivered to {window_label}: {error}"
+                );
             }
         })
     }
@@ -210,25 +219,24 @@ mod imp {
 
     /// Says, before a load, that nothing answers where it goes
     /// (`browser::unreachable_event`, asked by the command).
-    fn report(app: &AppHandle, unreachable: Option<PaneEvent>) {
+    fn report(app: &AppHandle, window_label: &str, unreachable: Option<PaneEvent>) {
         if let Some(event) = unreachable {
-            sink(app)(event);
+            sink(app, window_label.to_owned())(event);
         }
     }
 
     pub async fn open(
         app: AppHandle,
+        window: tauri::WebviewWindow,
         id: String,
         url: String,
         bounds: Bounds,
         unreachable: Option<PaneEvent>,
     ) -> Result<(), String> {
-        report(&app, unreachable);
+        let window_label = window.label().to_owned();
+        report(&app, &window_label, unreachable);
         on_main_thread(app, move |app| {
-            let window = app
-                .get_webview_window("main")
-                .ok_or("the main window is not open")?;
-            browser::open(&window, &id, &url, bounds, Some(sink(app))).map_err(text)
+            browser::open(&window, &id, &url, bounds, Some(sink(app, window_label))).map_err(text)
         })
         .await
     }
@@ -246,11 +254,13 @@ mod imp {
 
     pub async fn navigate(
         app: AppHandle,
+        window: tauri::WebviewWindow,
         id: String,
         url: String,
         unreachable: Option<PaneEvent>,
     ) -> Result<(), String> {
-        report(&app, unreachable);
+        let window_label = window.label().to_owned();
+        report(&app, &window_label, unreachable);
         on_main_thread(app, move |_| {
             browser::with_webview(&id, |webview| webview.load_url(&url))
                 .map_err(text)?
@@ -382,6 +392,7 @@ mod imp {
 
     pub async fn open(
         _: AppHandle,
+        _: tauri::WebviewWindow,
         _: String,
         _: String,
         _: Bounds,
@@ -397,6 +408,7 @@ mod imp {
     }
     pub async fn navigate(
         _: AppHandle,
+        _: tauri::WebviewWindow,
         _: String,
         _: String,
         _: Option<PaneEvent>,
@@ -451,11 +463,11 @@ mod tests {
         for (command, call) in [
             (
                 "cmd_browser_open",
-                "imp::open(app, id, url, bounds, unreachable)",
+                "imp::open(app, window, id, url, bounds, unreachable)",
             ),
             (
                 "cmd_browser_navigate",
-                "imp::navigate(app, id, url, unreachable)",
+                "imp::navigate(app, window, id, url, unreachable)",
             ),
         ] {
             let body = body_of("", &format!("pub async fn {command}("), "");
@@ -468,7 +480,7 @@ mod tests {
         for name in ["open", "navigate"] {
             let body = body_of("mod imp {", &format!("pub async fn {name}("), "    ");
             let report = body
-                .find("report(&app, unreachable);")
+                .find("report(&app, &window_label, unreachable);")
                 .unwrap_or_else(|| panic!("imp::{name} does not say the page is unreachable"));
             let load = body.find("on_main_thread(").expect("the load");
             assert!(report < load, "imp::{name} says it only after the load");

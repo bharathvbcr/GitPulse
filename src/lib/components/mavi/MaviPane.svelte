@@ -67,6 +67,7 @@
   import MaviShareContext from "./MaviShareContext.svelte";
   import MaviSharedContextBar from "./MaviSharedContextBar.svelte";
   import Checkbox from "../Checkbox.svelte";
+  import PopoutTrigger from "../PopoutTrigger.svelte";
 
   let {
     paneId,
@@ -657,6 +658,12 @@
         <div class="flex-1 text-xs font-medium text-textPrimary">Mavi</div>
       {/if}
       <div class="flex items-center gap-1.5 shrink-0">
+        <PopoutTrigger
+          surface="mavi"
+          repoPath={$currentRepoPath}
+          threadKey={threadKey}
+          testId="mavi-pane-popout-btn"
+        />
         {#if focused && !changesOpen && record && !showNew}
           {#if changedFileCount > 0}
             <button

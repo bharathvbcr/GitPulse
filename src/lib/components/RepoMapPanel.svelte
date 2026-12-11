@@ -75,6 +75,9 @@
   import { focusTabAt, handleTablistKeydown, panelId, tabId, tabProps } from "../dom/tablist";
   import { Loader2, Network } from "@lucide/svelte";
   import EmptyState from "./EmptyState.svelte";
+  import PopoutTrigger from "./PopoutTrigger.svelte";
+  import { POPOUT_SURFACES } from "../windowing/popout";
+  const CODE_MAP_SURFACE = POPOUT_SURFACES["repo-map"].kind;
   import { isMacOS } from "../platform";
   import { liquidSelection } from "../ui/transitions";
   import { requestReveal } from "../files/revealRequests";
@@ -1041,6 +1044,11 @@
       <span class="text-warn" data-testid="map-status-unknown">Couldn't read the index status.</span>
     {/if}
     <span class="ml-auto flex items-center gap-1.5">
+      <PopoutTrigger
+        surface={CODE_MAP_SURFACE}
+        repoPath={currentRepo}
+        testId="code-map-popout-btn"
+      />
       <button
         type="button"
         class="gp-btn text-meta px-2 py-0.5"

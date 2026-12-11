@@ -165,29 +165,58 @@ pub fn handle_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) 
             }
         }
     }
-    if matches!(event, WindowEvent::Destroyed) && window.label() == "main" {
+    if matches!(event, WindowEvent::Destroyed) {
         let app = window.app_handle();
-        if let Some(desktop) = app.try_state::<DesktopState>() {
-            desktop.hibernation.set_main_ready(false);
-            let lifecycle = desktop.hibernation.lifecycle();
-            if lifecycle == hibernate::MainWindowLifecycle::Hibernating {
-                hibernate::complete_hibernated_transition(app);
-            } else if lifecycle != hibernate::MainWindowLifecycle::Waking
-                && lifecycle != hibernate::MainWindowLifecycle::Hibernated
-            {
-                desktop
-                    .hibernation
-                    .set_lifecycle(hibernate::MainWindowLifecycle::Hibernated);
-                crate::workbench::external_changes::note_main_window_on_screen(false);
-            }
-            if desktop.hibernation.take_wake_after_destroy() {
-                let wake_app = app.clone();
-                if let Err(error) = app.run_on_main_thread(move || {
-                    if let Err(err) = reveal_main(&wake_app) {
-                        log::warn!(target: "desktop", "Could not reveal main window after destroy: {err}");
+        let label = window.label().to_owned();
+        #[cfg(target_os = "macos")]
+        {
+            let close_label = label.clone();
+            if let Err(error) = app.run_on_main_thread(move || {
+                match crate::browser::close_for_window(&close_label) {
+                    Ok(0) => {}
+                    Ok(closed) => {
+                        log::info!(
+                            target: "browser",
+                            "window {close_label} destroyed; {closed} browser session(s) closed"
+                        );
                     }
-                }) {
-                    log::warn!(target: "desktop", "Could not schedule post-destroy wake: {error}");
+                    Err(error) => {
+                        log::warn!(
+                            target: "browser",
+                            "window {close_label} destroyed; browser sessions were not closed: {error}"
+                        );
+                    }
+                }
+            }) {
+                log::warn!(
+                    target: "browser",
+                    "window {label} destroyed; closing browser sessions was not scheduled: {error}"
+                );
+            }
+        }
+        if label == "main" {
+            if let Some(desktop) = app.try_state::<DesktopState>() {
+                desktop.hibernation.set_main_ready(false);
+                let lifecycle = desktop.hibernation.lifecycle();
+                if lifecycle == hibernate::MainWindowLifecycle::Hibernating {
+                    hibernate::complete_hibernated_transition(app);
+                } else if lifecycle != hibernate::MainWindowLifecycle::Waking
+                    && lifecycle != hibernate::MainWindowLifecycle::Hibernated
+                {
+                    desktop
+                        .hibernation
+                        .set_lifecycle(hibernate::MainWindowLifecycle::Hibernated);
+                    crate::workbench::external_changes::note_main_window_on_screen(false);
+                }
+                if desktop.hibernation.take_wake_after_destroy() {
+                    let wake_app = app.clone();
+                    if let Err(error) = app.run_on_main_thread(move || {
+                        if let Err(err) = reveal_main(&wake_app) {
+                            log::warn!(target: "desktop", "Could not reveal main window after destroy: {err}");
+                        }
+                    }) {
+                        log::warn!(target: "desktop", "Could not schedule post-destroy wake: {error}");
+                    }
                 }
             }
         }
@@ -288,7 +317,7 @@ pub fn navigation_allowed_for_webview(webview_label: &str, url: &tauri::Url) -> 
     if navigation_allowed(url) {
         return true;
     }
-    webview_label == "main"
+    (webview_label == "main" || webview_label.starts_with("waylode-popout-"))
         && (url.as_str() == "about:srcdoc" || url.as_str().starts_with("about:srcdoc#"))
 }
 
@@ -320,33 +349,46 @@ pub fn handle_page_load<R: Runtime>(
     webview: &tauri::Webview<R>,
     payload: &tauri::webview::PageLoadPayload<'_>,
 ) {
-    if webview.label() != "main"
-        || !matches!(payload.event(), tauri::webview::PageLoadEvent::Started)
-    {
+    if !matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
         return;
     }
-    if let Some(desktop) = webview.app_handle().try_state::<DesktopState>() {
-        desktop.hibernation.set_main_ready(false);
-    }
-    exit::disarm(webview.app_handle(), "the main window's page is reloading");
-    let sessions = webview.state::<crate::terminal::TerminalSessions>();
-    let detached = crate::terminal::detach_all(&sessions);
-    if detached > 0 {
-        log::info!(target: "terminal", "page reloaded; {detached} terminal session(s) detached and still running");
+    let label = webview.label().to_owned();
+    if label == "main" {
+        if let Some(desktop) = webview.app_handle().try_state::<DesktopState>() {
+            desktop.hibernation.set_main_ready(false);
+        }
+        exit::disarm(webview.app_handle(), "the main window's page is reloading");
+        let sessions = webview.state::<crate::terminal::TerminalSessions>();
+        let detached = crate::terminal::detach_all(&sessions);
+        if detached > 0 {
+            log::info!(target: "terminal", "page reloaded; {detached} terminal session(s) detached and still running");
+        }
     }
     // Browser panes are native views the old page laid out. Nothing on the new
     // page knows them, so left open they would sit over it with no tab, no
     // address bar and no way to close them. Scheduled rather than run here so
     // it lands on the main thread wherever this callback is called from.
     #[cfg(target_os = "macos")]
-    if let Err(error) = webview.app_handle().run_on_main_thread(|| {
-        match crate::browser::close_all() {
-            Ok(0) => {}
-            Ok(closed) => log::info!(target: "browser", "page reloaded; {closed} browser session(s) closed"),
-            Err(error) => log::warn!(target: "browser", "page reloaded; browser sessions were not closed: {error}"),
+    {
+        let close_label = label.clone();
+        if let Err(error) = webview.app_handle().run_on_main_thread(move || {
+            match crate::browser::close_for_window(&close_label) {
+                Ok(0) => {}
+                Ok(closed) => log::info!(
+                    target: "browser",
+                    "window {close_label} reloaded; {closed} browser session(s) closed"
+                ),
+                Err(error) => log::warn!(
+                    target: "browser",
+                    "window {close_label} reloaded; browser sessions were not closed: {error}"
+                ),
+            }
+        }) {
+            log::warn!(
+                target: "browser",
+                "window {label} reloaded; closing browser sessions was not scheduled: {error}"
+            );
         }
-    }) {
-        log::warn!(target: "browser", "page reloaded; closing browser sessions was not scheduled: {error}");
     }
 }
 

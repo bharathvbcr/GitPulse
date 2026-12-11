@@ -54,6 +54,7 @@
   import { isSurfaceShortcutEligible } from "../ui/shortcutGuards";
   import { KEYMAP_ACTION_EVENT, keymapStore } from "../stores/keymapStore";
   import LazyView from "./LazyView.svelte";
+  import PopoutTrigger from "./PopoutTrigger.svelte";
   import { agentKind, agentKindLabel, agentSessionSlug, isAgentWorktree, isGitPulseLane } from "../work/agentWorktree";
   import { isCaseInsensitiveFs, sameRepo } from "../repos/paths";
   import { trustExtended } from "../repos/trustExtension";
@@ -996,6 +997,11 @@
       <span>Worktrees ({worktrees.length})</span>
     </span>
     <div class="flex items-center gap-1">
+      <PopoutTrigger
+        surface="worktrees"
+        repoPath={$currentRepoPath}
+        testId="worktrees-popout-btn"
+      />
       <button
         onclick={prune}
         title="Prune stale worktree metadata"

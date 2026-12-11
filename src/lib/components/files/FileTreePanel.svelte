@@ -104,6 +104,7 @@
   import ScrollCue from "../ScrollCue.svelte";
   import EmptyState from "../EmptyState.svelte";
   import LanguageLogo from "../LanguageLogo.svelte";
+  import PopoutTrigger from "../PopoutTrigger.svelte";
   import { terminalDropZones } from "../../terminal/dropZoneRegistry";
 
   let {
@@ -1542,6 +1543,12 @@
       >
         <SlidersHorizontal size={13} />
       </button>
+      <PopoutTrigger
+        surface="files"
+        repoPath={repoPath ?? $currentRepoPath}
+        filePath={selectedFile}
+        testId="file-tree-popout-btn"
+      />
       {#if headerActions}
         <span class="mx-0.5 h-4 w-px bg-edge shrink-0" aria-hidden="true"></span>
         {@render headerActions()}

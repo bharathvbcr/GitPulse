@@ -16,6 +16,7 @@
   import CodeViewer from "./CodeViewer.svelte";
   import LazyMount from "../LazyMount.svelte";
   import ScrollCue from "../ScrollCue.svelte";
+  import PopoutTrigger from "../PopoutTrigger.svelte";
   // The Markdown, HTML, and SVG viewers stay deferred in separate chunks until
   // opened. Module scope: the loader identity is LazyMount's cache key.
   const loadMarkDevViewer = () => import("./MarkDevViewer.svelte");
@@ -197,6 +198,13 @@
             data-size="sm"
           >+</button>
         </div>
+
+        <PopoutTrigger
+          surface="files"
+          repoPath={effectiveRepoPath}
+          filePath={filePath}
+          testId="media-viewer-popout-btn"
+        />
       </div>
         </div>
       </div>
@@ -278,6 +286,12 @@
       </div>
       {#if !readOnly}
       <div class="flex items-center gap-2 shrink-0">
+        <PopoutTrigger
+          surface="files"
+          repoPath={effectiveRepoPath}
+          filePath={filePath}
+          testId="media-binary-popout-btn"
+        />
         <button
           type="button"
           onclick={openMediaInDefaultApp}

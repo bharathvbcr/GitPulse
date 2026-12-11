@@ -34,6 +34,7 @@
   import MaviChanges from "./MaviChanges.svelte";
   import MaviCustomizePopover from "./MaviCustomizePopover.svelte";
   import MaviEndSessionDialog from "./MaviEndSessionDialog.svelte";
+  import PopoutTrigger from "../PopoutTrigger.svelte";
 
   const RAIL_KEY = "gitpulse.mavi.rail";
   const CHANGES_KEY = "gitpulse.mavi.changes";
@@ -380,6 +381,11 @@
   </div>
 
   {#snippet customize()}
+    <PopoutTrigger
+      surface="mavi"
+      threadKey={maviStore.focusedThreadKey}
+      testId="mavi-view-popout-btn"
+    />
     <MaviCustomizePopover bind:open={customizeOpen} />
   {/snippet}
 

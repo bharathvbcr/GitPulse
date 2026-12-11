@@ -63,6 +63,10 @@
     type PickerCaptureMode,
   } from "../browser/elementPicker";
   import BrowserElementPicker from "./BrowserElementPicker.svelte";
+  import {
+    WORKSPACE_LAYOUT_CHANGE_EVENT,
+    WORKSPACE_OVERLAY_CHANGE_EVENT,
+  } from "../windowing/workspaceLayout";
 
   let {
     tabId,
@@ -101,6 +105,7 @@
   let unreachable = $state(false);
   let opened = $state(false);
   let occluded = $state(false);
+  let workspaceOverlayOpen = $state(false);
   // Raw: always replaced whole, and handed to the backend as a plain object.
   let bounds = $state.raw<PaneBounds | null>(null);
   let host = $state<HTMLDivElement | null>(null);
@@ -108,7 +113,15 @@
   let disposed = false;
   let opening = false;
 
-  const shown = $derived(paneShown({ opened, onscreen, occluded, picking, bounds }));
+  const shown = $derived(
+    paneShown({
+      opened,
+      onscreen,
+      occluded: occluded || workspaceOverlayOpen,
+      picking,
+      bounds,
+    }),
+  );
 
   /**
    * Every command to this session's pane, in order. They are separate async
@@ -175,13 +188,25 @@
     measure();
     const resize = new ResizeObserver(schedule);
     resize.observe(el);
+    const onWorkspaceLayout = () => {
+      schedule();
+    };
+    const onWorkspaceOverlay = (event: Event) => {
+      const detail = (event as CustomEvent<{ open?: boolean }>).detail;
+      workspaceOverlayOpen = Boolean(detail?.open);
+      schedule();
+    };
     window.addEventListener("resize", schedule);
     window.addEventListener("scroll", schedule, true);
+    window.addEventListener(WORKSPACE_LAYOUT_CHANGE_EVENT, onWorkspaceLayout);
+    window.addEventListener(WORKSPACE_OVERLAY_CHANGE_EVENT, onWorkspaceOverlay);
     const unzoom = pageZoom.subscribe(schedule);
     return () => {
       resize.disconnect();
       window.removeEventListener("resize", schedule);
       window.removeEventListener("scroll", schedule, true);
+      window.removeEventListener(WORKSPACE_LAYOUT_CHANGE_EVENT, onWorkspaceLayout);
+      window.removeEventListener(WORKSPACE_OVERLAY_CHANGE_EVENT, onWorkspaceOverlay);
       unzoom();
     };
   });
