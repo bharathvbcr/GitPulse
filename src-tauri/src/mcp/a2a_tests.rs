@@ -3876,7 +3876,7 @@ fn session_teardown_enforces_credentials_and_peer_lane_ownership() {
         .expect_err("bogus caller_token must be rejected");
         assert!(
             err.contains("invalid or expired terminal session credentials"),
-            "dry_run={dry_run}: {err}"
+            "dry_run={dry_run}: expected invalid-credentials refusal"
         );
     }
 
@@ -3892,7 +3892,7 @@ fn session_teardown_enforces_credentials_and_peer_lane_ownership() {
     .expect_err("caller_session_id without caller_token must be rejected");
     assert!(
         partial_sid.contains("partial terminal caller credentials"),
-        "{partial_sid}"
+        "expected partial-credentials refusal when caller_token is missing"
     );
 
     let partial_tok = handle_tool_call(
@@ -3906,7 +3906,7 @@ fn session_teardown_enforces_credentials_and_peer_lane_ownership() {
     .expect_err("caller_token without caller_session_id must be rejected");
     assert!(
         partial_tok.contains("partial terminal caller credentials"),
-        "{partial_tok}"
+        "expected partial-credentials refusal when caller_session_id is missing"
     );
 
     // 3. Unproven standalone caller cannot deregister a session-bound peer or release its lane.
