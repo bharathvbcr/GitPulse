@@ -90,6 +90,7 @@ jobs:
         with:
           workspaces: |
             src-tauri
+            crates/waylode-core
             crates/waylode-worktree
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           # Saved after a red or cancelled run too: the cache is written only

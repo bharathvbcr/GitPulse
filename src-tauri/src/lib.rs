@@ -13,8 +13,10 @@ pub mod acp;
 mod adv_w3l2_tests;
 #[cfg(all(test, target_os = "macos"))]
 mod adv_w4b_tests;
-mod agent_connect;
+pub mod agent_connect;
 pub mod agent_env;
+pub use waylode_core::host_registry;
+pub use waylode_core::mcp_discovery;
 mod agent_mailbox;
 pub mod ai;
 pub mod alerts;

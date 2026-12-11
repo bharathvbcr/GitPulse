@@ -5176,7 +5176,12 @@ fn build_tools() -> Vec<Value> {
             awake_snapshot_output_schema(),
             false,
         ),
+        crate::mcp_discovery::discover_tool_definition(),
     ];
+    debug_assert_eq!(
+        crate::mcp_discovery::DISCOVER_TOOL_NAME,
+        "waylode_discover_tools"
+    );
     tools.extend(devmap_parity::tool_definitions());
     tools
 }
@@ -5721,6 +5726,9 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
     // ever substitutes a default for an argument that was sent.
     validate_arguments(name, arguments)?;
     match name {
+        crate::mcp_discovery::DISCOVER_TOOL_NAME => {
+            crate::mcp_discovery::handle_discover_tools(arguments, &tools())
+        }
         "waylode_insights" => {
             let a: RepoArgs = parse(name, arguments)?;
             Ok(with_production_retry(|retry| {
@@ -8927,7 +8935,12 @@ pub fn run(ready: Ready) -> JsonRpcResponse {
         // legacy clients use it as a liveness check. Answering it in the legacy
         // era only keeps those working without inventing a modern method.
         "ping" if !modern => ok(id, json!({})),
-        "tools/list" => match paged("tools", tools(), "tools", TOOLS_TTL_MS) {
+        "tools/list" => match paged(
+            "tools",
+            crate::mcp_discovery::filter_tools_for_session(tools()),
+            "tools",
+            TOOLS_TTL_MS,
+        ) {
             Ok(result) => ok(id, result),
             Err(error) => invalid_params(id, error.message()),
         },

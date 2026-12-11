@@ -34,8 +34,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use waylode_lib::engine::cow_clone::reflink_copy_file;
-use waylode_lib::engine::process::capture_command;
+use waylode_core::engine::cow_clone::reflink_copy_file;
+use waylode_core::engine::process::capture_command;
 
 /// Environment variable overriding `<git-common-dir>/gitpulse/build-cache`.
 pub const ENV_BUILD_CACHE_DIR: &str = "WAYLODE_BUILD_CACHE_DIR";
@@ -245,7 +245,7 @@ fn unique_temp_path(target: &Path) -> PathBuf {
 /// Resolves `<git-common-dir>/gitpulse/build-cache` for a repository or worktree.
 pub fn resolve_build_cache_dir(repo_or_worktree: &Path) -> Result<PathBuf, String> {
     if let Some(explicit) =
-        waylode_lib::env_compat::var_compat(ENV_BUILD_CACHE_DIR, LEGACY_ENV_BUILD_CACHE_DIR)
+        waylode_core::env_compat::var_compat(ENV_BUILD_CACHE_DIR, LEGACY_ENV_BUILD_CACHE_DIR)
     {
         let trimmed = explicit.trim();
         if !trimmed.is_empty() {
@@ -2678,7 +2678,7 @@ fn collect_emitted_artifacts(
 /// Stage 1 normalization and `.d` / stderr path rewriting.
 fn detect_worktree_roots(cwd: &Path) -> (Option<PathBuf>, Option<PathBuf>) {
     if let Some(raw) =
-        waylode_lib::env_compat::var_compat(ENV_WORKTREE_ROOT, LEGACY_ENV_WORKTREE_ROOT)
+        waylode_core::env_compat::var_compat(ENV_WORKTREE_ROOT, LEGACY_ENV_WORKTREE_ROOT)
     {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
@@ -3218,7 +3218,7 @@ fn store_successful_compile(
 /// (or via `WAYLODE_RUSTC_BIN` / `GITPULSE_RUSTC_BIN` / sibling fallback).
 pub fn resolve_waylode_rustc_bin() -> Result<PathBuf, String> {
     if let Some(explicit) =
-        waylode_lib::env_compat::var_compat("WAYLODE_RUSTC_BIN", "GITPULSE_RUSTC_BIN")
+        waylode_core::env_compat::var_compat("WAYLODE_RUSTC_BIN", "GITPULSE_RUSTC_BIN")
     {
         let p = PathBuf::from(explicit.trim());
         if p.is_file() {

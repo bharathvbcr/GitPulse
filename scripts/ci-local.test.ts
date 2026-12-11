@@ -131,6 +131,7 @@ describe("ci:local mirrors the workflows it stands in for", () => {
     expect(cargo.some((line) => line.includes("llvm-cov"))).toBe(true);
     const manifests = [
       "src-tauri/Cargo.toml",
+      "crates/waylode-core/Cargo.toml",
       "crates/waylode-worktree/Cargo.toml",
       "crates/waylode-gate-proxy/Cargo.toml",
       "src-tauri/crates/waylode-vt/Cargo.toml",
@@ -140,9 +141,15 @@ describe("ci:local mirrors the workflows it stands in for", () => {
     }
   });
 
-  // Before these gates nothing in CI or ci:local built the zero-copy build
-  // cache (waylode-worktree) or the remote verdict relay (waylode-gate-proxy).
-  it.each(["crates/waylode-worktree", "crates/waylode-gate-proxy", "src-tauri/crates/waylode-vt"])(
+  // Before these gates nothing in CI or ci:local built the standalone headless
+  // core (waylode-core), zero-copy build cache (waylode-worktree), or the
+  // remote verdict relay (waylode-gate-proxy).
+  it.each([
+    "crates/waylode-core",
+    "crates/waylode-worktree",
+    "crates/waylode-gate-proxy",
+    "src-tauri/crates/waylode-vt",
+  ])(
     "builds and tests %s, which is not a src-tauri workspace member",
     (crateDir) => {
       const manifest = `${crateDir}/Cargo.toml`;

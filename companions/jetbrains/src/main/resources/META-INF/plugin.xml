@@ -1,0 +1,17 @@
+<idea-plugin>
+  <id>dev.waylode.mcp.companion</id>
+  <name>Waylode MCP Companion</name>
+  <version>0.2.0-beta.2</version>
+  <vendor url="https://github.com/bharathvbcr/GitPulse">Waylode</vendor>
+  <description><![CDATA[
+    Zero-touch JetBrains companion descriptor for discovering the local
+    <code>waylode-mcp</code> stdio server with progressive tool discovery enabled
+    (<code>WAYLODE_MCP_PROGRESSIVE=1</code>, <code>WAYLODE_MCP_PROFILE=core</code>).
+  ]]></description>
+
+  <depends>com.intellij.modules.platform</depends>
+
+  <extensions defaultExtensionNs="com.intellij">
+    <!-- Companion metadata for JetBrains AI Assistant / MCP server auto-discovery. -->
+  </extensions>
+</idea-plugin>

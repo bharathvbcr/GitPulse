@@ -1,0 +1,26 @@
+{
+  "name": "waylode-mcp-companion",
+  "displayName": "Waylode MCP Companion",
+  "description": "Zero-touch MCP server provider definition for discovering local waylode-mcp in VS Code with progressive tool discovery enabled.",
+  "version": "0.2.0-beta.2",
+  "publisher": "waylode",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.99.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "mcpServerDefinitionProviders": [
+      {
+        "id": "waylode.mcp",
+        "label": "Waylode MCP"
+      }
+    ]
+  }
+}

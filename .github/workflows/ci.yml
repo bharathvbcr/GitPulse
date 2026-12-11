@@ -257,6 +257,7 @@ jobs:
         with:
           workspaces: |
             src-tauri
+            crates/waylode-core
             crates/waylode-worktree
             crates/waylode-gate-proxy
             src-tauri/crates/waylode-vt
@@ -305,6 +306,16 @@ jobs:
       - name: Headless Tests
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: bun run check:headless-tests
+
+      # crates/waylode-core is the standalone headless core crate (zero Tauri/GUI
+      # dependencies) that ships the `waylode` CLI and backs `waylode-worktree`.
+      - name: Core Crate Format Check
+        if: ${{ !cancelled() && runner.os != 'Windows' }}
+        run: cargo fmt --manifest-path crates/waylode-core/Cargo.toml -- --check
+
+      - name: Core Crate Clippy
+        if: ${{ !cancelled() && runner.os != 'Windows' }}
+        run: cargo clippy --manifest-path crates/waylode-core/Cargo.toml --locked --lib --bins -- -D warnings
 
       # crates/waylode-worktree is its own workspace with its own Cargo.lock and
       # its own target dir (crates/waylode-worktree/target), so it never contends
@@ -543,6 +554,7 @@ jobs:
         with:
           workspaces: |
             src-tauri
+            crates/waylode-core
             crates/waylode-worktree
             crates/waylode-gate-proxy
             src-tauri/crates/waylode-vt
@@ -599,6 +611,10 @@ jobs:
 
       - name: Rust Doctests
         run: xvfb-run -a dbus-run-session -- cargo test --manifest-path src-tauri/Cargo.toml --locked --doc -- --test-threads=1
+
+      - name: Core Crate Tests
+        if: ${{ !cancelled() }}
+        run: cargo test --manifest-path crates/waylode-core/Cargo.toml --locked --no-default-features --no-fail-fast -- --test-threads=1
 
       - name: Worktree Crate Tests
         if: ${{ !cancelled() }}
@@ -1174,6 +1190,7 @@ jobs:
         with:
           workspaces: |
             src-tauri
+            crates/waylode-core
             crates/waylode-worktree
             crates/waylode-gate-proxy
             src-tauri/crates/waylode-vt
@@ -1233,6 +1250,10 @@ jobs:
       # nextest does not run doctests.
       - name: Rust Doctests
         run: cargo test --manifest-path src-tauri/Cargo.toml --locked --doc -- --test-threads=1
+
+      - name: Core Crate Tests
+        if: ${{ !cancelled() }}
+        run: cargo test --manifest-path crates/waylode-core/Cargo.toml --locked --no-default-features --no-fail-fast -- --test-threads=1
 
       - name: Worktree Crate Tests
         if: ${{ !cancelled() }}

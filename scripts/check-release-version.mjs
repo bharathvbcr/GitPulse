@@ -360,7 +360,11 @@ export function discoverCrateLocks(root) {
  * do not depend on the app crate, so their lock never records it and the
  * lock-based discovery cannot see them. Named here instead.
  */
-export const APP_VERSIONED_CRATES = Object.freeze(["waylode-gate-proxy"]);
+export const APP_VERSIONED_CRATES = Object.freeze([
+  "waylode-core",
+  "waylode-worktree",
+  "waylode-gate-proxy",
+]);
 
 /**
  * Whether a `crates/<name>/` crate must track the app version: its lock
