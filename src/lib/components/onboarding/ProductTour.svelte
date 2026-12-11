@@ -59,6 +59,8 @@
   } from "../../desktop/permissions";
   import Logo from "../Logo.svelte";
   import BrandMark from "../BrandMark.svelte";
+  import ReadinessPanel from "./ReadinessPanel.svelte";
+  import { readinessSummary, type ReadinessReport } from "../../repos/readiness";
 
   let {
     tour = productTour,
@@ -116,6 +118,7 @@
   let workspaceVisited = $state(false);
   let tasksVisited = $state(false);
   let tipsVisited = $state(false);
+  let environmentReady = $state(false);
   let permissionsSnapshot = $state<SystemPermissionsSnapshot | null>(null);
   let permissionsLoading = $state(false);
   let permissionsLoaded = $state(false);
@@ -152,7 +155,7 @@
 
   const step = $derived(TOUR_STEPS[$tour.step] ?? "welcome");
   const chapter = $derived(TOUR_CHAPTERS[step]);
-  const live = $derived(step !== "welcome" && step !== "ready");
+  const live = $derived(step !== "welcome" && step !== "environment" && step !== "ready");
   const selector = $derived.by(() => {
     if (step === "views" && !repositoryVisible) return "[data-tour='unavailable']";
     if (step === "workspace") return agentsOpen && !fleetOpen ? "[data-tour='agents']" : "[data-tour='fleet']";
@@ -162,7 +165,9 @@
     return `[data-tour='${step}']`;
   });
   const achieved = $derived(
-    step === "repository"
+    step === "environment"
+      ? environmentReady
+      : step === "repository"
       ? !!repositoryPath
       : step === "views"
         ? !!repositoryPath && repositoryVisible
@@ -209,12 +214,17 @@
   );
   const targetSystemPane = $derived<SystemSettingsPane>("notifications");
   const checklist = $derived([
+    { id: "environment", label: "Environment", done: environmentReady },
     { id: "repository", label: "Repository", done: !!repositoryPath },
     { id: "views", label: "Views", done: viewsVisited || (!!repositoryPath && repositoryVisible && step === "views") },
     { id: "workspace", label: "Workspace", done: workspaceVisited || fleetOpen || agentsOpen || terminalOpen },
     { id: "tasks", label: "Tasks", done: tasksVisited || tasksOpen },
     { id: "permissions", label: "Permissions", done: settingsVisited },
   ]);
+
+  function handleReadinessReport(report: ReadinessReport) {
+    environmentReady = readinessSummary(report).coreReady;
+  }
 
   onMount(() => tour.initialize());
   $effect(() => {
@@ -490,6 +500,12 @@
           <p class="text-xs">
             Every step is optional. Replay anytime from {READY_REPLAY_PATH}.
           </p>
+        {:else if step === "environment"}
+          <p>
+            Verify Git clone support, your commit identity, optional credentials, and local environment health
+            before daily work begins. Optional warnings never block offline Git work.
+          </p>
+          <ReadinessPanel repoPath={repositoryPath} onReport={handleReadinessReport} />
         {:else if step === "repository"}
           <p>
             {target

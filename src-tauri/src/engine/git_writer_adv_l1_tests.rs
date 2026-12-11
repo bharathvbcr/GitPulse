@@ -233,6 +233,10 @@ fn adv_l1_the_force_refusal_cannot_tell_an_old_git_from_an_unprobed_one() {
         status,
         version: None,
         message: Some(message.to_string()),
+        clone_ready: false,
+        clone_warning: None,
+        submodule_ready: false,
+        submodule_warning: None,
     };
     let old =
         require_force_if_includes(&answer(GitPreflightStatus::Outdated, "too old")).unwrap_err();

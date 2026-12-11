@@ -13,6 +13,14 @@ export interface GitPreflight {
   status: GitPreflightStatus;
   version: string | null;
   message: string | null;
+  /** True when git satisfies `MIN_CLONE_GIT_VERSION` (2.45.1). */
+  clone_ready: boolean;
+  /** Actionable warning when git is >= 2.36.0 but < 2.45.1. */
+  clone_warning: string | null;
+  /** True when git satisfies `MIN_SUBMODULE_GIT_VERSION` (2.50.1). */
+  submodule_ready: boolean;
+  /** Actionable warning when git is >= 2.36.0 but < 2.50.1. */
+  submodule_warning: string | null;
 }
 
 const STATUSES: readonly GitPreflightStatus[] = ["ok", "missing", "outdated", "broken", "unchecked"];
@@ -26,7 +34,16 @@ export function parseGitPreflight(value: unknown): GitPreflight {
     throw new Error("Invalid git preflight status");
   }
   const text = (field: unknown) => (typeof field === "string" ? field : null);
-  return { status: status as GitPreflightStatus, version: text(record.version), message: text(record.message) };
+  const bool = (field: unknown) => (typeof field === "boolean" ? field : false);
+  return {
+    status: status as GitPreflightStatus,
+    version: text(record.version),
+    message: text(record.message),
+    clone_ready: bool(record.clone_ready),
+    clone_warning: text(record.clone_warning),
+    submodule_ready: bool(record.submodule_ready),
+    submodule_warning: text(record.submodule_warning),
+  };
 }
 
 /**
@@ -37,6 +54,45 @@ export function parseGitPreflight(value: unknown): GitPreflight {
 export function preflightProblem(preflight: GitPreflight): string | null {
   if (preflight.status === "ok" || preflight.status === "unchecked") return null;
   return preflight.message ?? "Git couldn't be used.";
+}
+
+export interface StartupPreflightNotice {
+  tone: "error" | "warn" | "unchecked";
+  message: string;
+  canRetry: boolean;
+}
+
+/**
+ * Actionable startup notice for `App.svelte`'s non-blocking banner.
+ * Unlike `preflightProblem`, `unchecked` is surfaced with a retry control
+ * instead of being silently hidden, and a Git between 2.36.0 and 2.45.0
+ * surfaces its clone-floor warning.
+ */
+export function preflightStartupNotice(preflight: GitPreflight): StartupPreflightNotice | null {
+  if (preflight.status === "unchecked") {
+    return {
+      tone: "unchecked",
+      message:
+        preflight.message ??
+        "Git readiness wasn't checked at startup because the system was busy.",
+      canRetry: true,
+    };
+  }
+  if (preflight.status !== "ok") {
+    return {
+      tone: "error",
+      message: preflight.message ?? "Git couldn't be used.",
+      canRetry: true,
+    };
+  }
+  if (!preflight.clone_ready && preflight.clone_warning) {
+    return {
+      tone: "warn",
+      message: preflight.clone_warning,
+      canRetry: true,
+    };
+  }
+  return null;
 }
 
 /** Mirrors the Rust `GitIdentity`. */

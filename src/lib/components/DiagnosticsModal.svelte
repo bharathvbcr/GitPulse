@@ -111,6 +111,8 @@
   import Checkbox from "./Checkbox.svelte";
   import DiagnosticsBundleCard from "./settings/DiagnosticsBundleCard.svelte";
   import Toggle from "./Toggle.svelte";
+  import ReadinessPanel from "./onboarding/ReadinessPanel.svelte";
+  import { currentRepoPath } from "../stores/repoStore";
   import { TriangleAlert, CircleAlert, ChevronDown, ClipboardCopy, Copy, Trash2, Activity, Check, FolderOpen, Bug } from "@lucide/svelte";
 
   let {
@@ -603,6 +605,13 @@
       </div>
 
       <div class="min-h-0 flex-1 overflow-y-auto p-2 space-y-2 scroll-py-8" data-dialog-body use:scrollEdgeFade>
+        <section
+          aria-label="Environment and credentials readiness"
+          class="rounded-xl border border-edge bg-background px-3 py-2.5"
+        >
+          <ReadinessPanel repoPath={$currentRepoPath} />
+        </section>
+
         <section
           aria-label="Backend diagnostics"
           class="rounded-xl border border-edge bg-background px-3 py-2 space-y-2"

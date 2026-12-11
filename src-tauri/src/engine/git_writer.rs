@@ -1540,6 +1540,53 @@ Unset the local override with `git config --local --unset-all user.name` and \
         Self::identity_in(&repo)
     }
 
+    /// Resolves `user.name` and `user.email` from the user's global git config
+    /// and author environment variables without requiring an open repository.
+    ///
+    /// A missing `~/.gitconfig` (exit code 1 from `git config --global --list`)
+    /// is treated as an empty config rather than an error, so first-time
+    /// onboarding sees an unset identity rather than a hard failure.
+    pub fn identity_global() -> Result<GitIdentity, CommandError> {
+        use crate::engine::git_cli::git_command;
+        use crate::engine::process::run_bounded;
+
+        let out = run_bounded(
+            git_command(None, &["config", "--global", "--list", "-z"]),
+            "git",
+            Duration::from_secs(10),
+            None,
+        )?
+        .require_complete("git")?;
+
+        let mut config = HashMap::new();
+        if out.success {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for entry in text.split('\0').filter(|e| !e.is_empty()) {
+                match entry.split_once('\n') {
+                    Some((k, v)) => {
+                        config.insert(k.to_string(), v.to_string());
+                    }
+                    None => {
+                        config.insert(entry.to_string(), String::new());
+                    }
+                }
+            }
+        } else if out.status_code != 1 {
+            // Exit code 1 means the global config file does not exist yet;
+            // any other non-zero exit is a real failure.
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(CommandError::from(if stderr.is_empty() {
+                format!("git config --global --list exited with {}", out.status_code)
+            } else {
+                stderr
+            }));
+        }
+
+        Ok(Self::identity_from_config(&config, &|name| {
+            std::env::var(name).ok()
+        }))
+    }
+
     fn identity_in(repo: &Path) -> Result<GitIdentity, CommandError> {
         Self::identity_with(repo, &|name| std::env::var(name).ok())
     }
@@ -1819,6 +1866,34 @@ Unset the local override with `git config --local --unset-all user.name` and \
             git_text(&repo, &args)?;
         }
         Self::identity_in(&repo)
+    }
+
+    /// Writes `user.name` and `user.email` to the user's global git config
+    /// without requiring an open repository. Used during first-time onboarding.
+    pub fn set_global_identity(name: &str, email: &str) -> Result<GitIdentity, CommandError> {
+        use crate::engine::git_cli::git_command;
+        use crate::engine::process::run_bounded;
+
+        Self::validate_identity(name, email)?;
+        for argv in Self::identity_argv(IdentityScope::Global, name.trim(), email.trim()) {
+            let args: Vec<&str> = argv.iter().skip(1).map(String::as_str).collect();
+            let out = run_bounded(
+                git_command(None, &args),
+                "git",
+                Duration::from_secs(10),
+                None,
+            )?
+            .require_complete("git")?;
+            if !out.success {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                return Err(CommandError::from(if stderr.is_empty() {
+                    format!("git config --global exited with {}", out.status_code)
+                } else {
+                    stderr
+                }));
+            }
+        }
+        Self::identity_global()
     }
 
     pub fn commit(repo_path: &str, message: &str, amend: bool) -> Result<String, CommandError> {
@@ -10172,6 +10247,10 @@ mod tests {
             status,
             version: Some(line.to_string()),
             message: Some("too old".into()),
+            clone_ready: false,
+            clone_warning: None,
+            submodule_ready: false,
+            submodule_warning: None,
         };
         let err =
             require_force_if_includes(&probe(GitPreflightStatus::Outdated, "git version 2.29.3"))
