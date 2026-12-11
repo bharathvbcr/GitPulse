@@ -268,6 +268,16 @@ pub async fn cmd_devmap_map_preview(
     off_thread(move || Ok(crate::devmap::load_map_preview(&repo_path))).await
 }
 
+/// Code-graph health panels (`god_nodes`, `circular_imports`, `hotspots`, and
+/// provenance flags) read directly from `code_graph.json` without building a
+/// canvas node projection.
+#[tauri::command(async)]
+pub async fn cmd_devmap_graph_health(
+    repo_path: String,
+) -> Result<crate::devmap::CodeGraphHealth, IpcError> {
+    off_thread(move || Ok(crate::devmap::load_code_graph_health(&repo_path))).await
+}
+
 // --- multi-repo workspace registry (devmap workspace.json) ------------
 
 /// List repositories in the workspace registry.

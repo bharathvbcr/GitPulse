@@ -141,13 +141,11 @@ pub struct CodeintelEdge {
     pub confidence: f32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CodeintelDeadSymbol {
-    pub symbol_name: String,
-    pub file_path: String,
-    pub confidence: f32,
-    pub is_exempt: bool,
-    pub exemption_reason: Option<String>,
+/// Lossless alias for upstream dead-symbol reports (including `evidence`).
+pub type CodeintelDeadSymbol = devmap_analyze::DeadSymbolReport;
+
+fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -180,10 +178,17 @@ pub struct CodeintelResponse<T> {
     pub items: Vec<T>,
     pub total: u32,
     pub shown: u32,
+    #[serde(default)]
+    pub hidden: u32,
     pub truncated: bool,
+    #[serde(default)]
+    pub tokens_used: u32,
     /// Set when the producer stopped early — distinct from budget truncation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub walk_incomplete: Option<String>,
+    /// Advisory note from a complete answer (e.g. dependencies filter or ambiguity).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// What the uncommitted-worktree overlay contributed or could not: symbols recovered
     /// by the fallback scan, an unreadable overlay, or a failed or capped live change
     /// list. Present means the answer is not a plain index read; it is not an early stop.
@@ -192,6 +197,21 @@ pub struct CodeintelResponse<T> {
     /// Population across the resolution ladder before any `min_rung` filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rungs: Option<CodeintelRungHistogram>,
+    /// Abandoned strongly-connected symbol clusters from `dead_symbols`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dead_clusters: Option<Vec<devmap_analyze::DeadClusterReport>>,
+    /// Clusters found but omitted by the producer's `DEAD_CLUSTER_CAP`.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub dead_clusters_truncated: usize,
+    /// Why `dead_clusters` is absent when the component pass ran and refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dead_clusters_incomplete: Option<String>,
+    /// Uncalled symbols spared by visibility or exemption reasons in `dead_symbols`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excluded: Option<devmap_analyze::ExcludedPopulation>,
+    /// Unresolved call sites naming an `impact` target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unresolved_namesakes: Option<devmap_query::UnresolvedNamesakes>,
     /// The path, language and kind filters the answer was restricted to, with
     /// the scoped and whole corpus sizes. Absent when nothing was narrowed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -213,10 +233,18 @@ impl<T> CodeintelResponse<T> {
             items: Vec::new(),
             total: 0,
             shown: 0,
+            hidden: 0,
             truncated: false,
+            tokens_used: 0,
             walk_incomplete: None,
+            note: None,
             overlay_note: None,
             rungs: None,
+            dead_clusters: None,
+            dead_clusters_truncated: 0,
+            dead_clusters_incomplete: None,
+            excluded: None,
+            unresolved_namesakes: None,
             scope: None,
         }
     }
@@ -229,10 +257,18 @@ impl<T> CodeintelResponse<T> {
             items,
             total,
             shown,
+            hidden: total.saturating_sub(shown),
             truncated,
+            tokens_used: 0,
             walk_incomplete: None,
+            note: None,
             overlay_note: None,
             rungs: None,
+            dead_clusters: None,
+            dead_clusters_truncated: 0,
+            dead_clusters_incomplete: None,
+            excluded: None,
+            unresolved_namesakes: None,
             scope: None,
         }
     }
@@ -535,17 +571,26 @@ fn require_argument(label: &str, value: &str) -> Result<(), String> {
 /// the trouble of computing is the only thing separating the two cases, so it is
 /// what crosses the boundary.
 fn from_engine<S, T>(response: Response<S>, map: impl Fn(S) -> T) -> CodeintelResponse<T> {
+    // Exhaustive destructuring (no `..`): if upstream `devmap_query::Response`
+    // gains a field, this fails to compile instead of silently dropping it.
     let Response {
+        source_freshness,
         items,
-        total,
         shown,
+        hidden,
+        total,
         truncated,
+        tokens_used,
         resolution,
         walk_incomplete,
+        note,
         rungs,
-        source_freshness,
+        dead_clusters,
+        dead_clusters_truncated,
+        dead_clusters_incomplete,
+        excluded,
+        unresolved_namesakes,
         scope,
-        ..
     } = response;
     let mut out = match resolution {
         ResolutionAvailability::Unavailable { reason } => CodeintelResponse::unavailable(reason),
@@ -556,11 +601,19 @@ fn from_engine<S, T>(response: Response<S>, map: impl Fn(S) -> T) -> CodeintelRe
             truncated,
         ),
     };
+    out.hidden = hidden;
+    out.tokens_used = tokens_used;
     out.walk_incomplete = walk_incomplete.and_then(|reason| {
         fold_qualification_reason(std::iter::once(reason), QUALIFICATION_MAX_CHARS)
     });
+    out.note = note;
     out.rungs = rungs.map(CodeintelRungHistogram::from);
     out.source_freshness = source_freshness;
+    out.dead_clusters = dead_clusters;
+    out.dead_clusters_truncated = dead_clusters_truncated;
+    out.dead_clusters_incomplete = dead_clusters_incomplete;
+    out.excluded = excluded;
+    out.unresolved_namesakes = unresolved_namesakes;
     out.scope = scope;
     out
 }
@@ -2005,13 +2058,7 @@ pub fn dead_symbols(
     let budget = token_budget.unwrap_or(DEFAULT_CODEINTEL_BUDGET);
 
     match engine.dead_symbols(budget) {
-        Ok(res) => from_engine(res, |dead| CodeintelDeadSymbol {
-            symbol_name: dead.symbol_name,
-            file_path: dead.file_path,
-            confidence: dead.confidence,
-            is_exempt: dead.is_exempt,
-            exemption_reason: dead.exemption_reason,
-        }),
+        Ok(res) => from_engine(res, |dead| dead),
         Err(e) => CodeintelResponse::unavailable(format!("Dead symbols analysis failed: {e}")),
     }
 }
@@ -3310,11 +3357,8 @@ pub fn explore_with(
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CodeintelCloneGroup {
-    pub size: usize,
-    pub members: Vec<String>,
-}
+/// Lossless alias for upstream `devmap_analyze::CloneGroup`.
+pub type CodeintelCloneGroup = devmap_analyze::CloneGroup;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodeintelClones {
@@ -3325,8 +3369,35 @@ pub struct CodeintelClones {
     pub unsigned_symbols: usize,
 }
 
-/// Duplicate-code groups with coverage honesty.
+/// Duplicate-code groups with coverage honesty (unfiltered).
 pub fn clones(repo_path: &str, token_budget: Option<u32>) -> CodeintelClones {
+    clones_filtered(repo_path, token_budget, None, None, None)
+}
+
+/// Duplicate-code groups with optional `kind`, `min_nodes`, and `path` filters.
+pub fn clones_filtered(
+    repo_path: &str,
+    token_budget: Option<u32>,
+    kind: Option<&str>,
+    min_nodes: Option<u32>,
+    path: Option<&str>,
+) -> CodeintelClones {
+    let wanted_kind = match kind {
+        None => None,
+        Some(raw) => match devmap_query::parse_clone_kind(raw) {
+            Some(parsed) => Some(parsed),
+            None => {
+                let msg = format!("clone kind must be 'exact' or 'structural', got '{raw}'");
+                return CodeintelClones {
+                    available: false,
+                    reason: Some(msg.clone()),
+                    groups: CodeintelResponse::unavailable(msg),
+                    signed_symbols: 0,
+                    unsigned_symbols: 0,
+                };
+            }
+        },
+    };
     let (store, stacked) = match open_repo_map_with_stacked(repo_path) {
         Ok(s) => s,
         Err(e) => {
@@ -3341,16 +3412,9 @@ pub fn clones(repo_path: &str, token_budget: Option<u32>) -> CodeintelClones {
     };
     let engine = StoreQueryEngine::new(&store).with_stacked(stacked.as_ref());
     let budget = token_budget.unwrap_or(DEFAULT_CODEINTEL_BUDGET);
-    match engine.clones(budget, None, 0, None) {
+    match engine.clones(budget, wanted_kind, min_nodes.unwrap_or(0), path) {
         Ok(report) => {
-            let groups = from_engine(report.groups, |g| CodeintelCloneGroup {
-                size: g.members.len(),
-                members: g
-                    .members
-                    .into_iter()
-                    .map(|m| format!("{}::{}", m.file_path, m.symbol_name))
-                    .collect(),
-            });
+            let groups = from_engine(report.groups, |g| g);
             CodeintelClones {
                 available: groups.available,
                 reason: groups.reason.clone(),
@@ -5982,5 +6046,123 @@ pub(crate) mod tests {
         sync_worktree_overlay(lane.to_str().unwrap()).unwrap();
 
         (sandbox, anchor, lane, c1, c2, devmap)
+    }
+
+    #[test]
+    fn from_engine_preserves_every_upstream_response_field_without_loss() {
+        let mut by_reason = std::collections::BTreeMap::new();
+        by_reason.insert("entrypoint".to_string(), 2u64);
+        let upstream = Response {
+            source_freshness: SourceFreshness::unverified("unit test"),
+            items: vec![devmap_analyze::DeadSymbolReport {
+                symbol_name: "orphan".to_string(),
+                file_path: "src/orphan.rs".to_string(),
+                confidence: 0.4,
+                is_exempt: false,
+                exemption_reason: Some("unresolved_namesake".to_string()),
+                evidence: Some(devmap_analyze::DeadEvidence {
+                    sites: 3,
+                    first_path: Some("src/caller.rs".to_string()),
+                    first_byte: Some(120),
+                    first_line: Some(14),
+                }),
+            }],
+            shown: 1,
+            hidden: 2,
+            total: 3,
+            truncated: true,
+            tokens_used: 412,
+            resolution: ResolutionAvailability::Available,
+            walk_incomplete: Some("depth cap".to_string()),
+            note: Some("advisory note".to_string()),
+            rungs: Some(RungHistogram {
+                deterministic: 4,
+                high: 2,
+                speculative: 1,
+                filtered_out: 3,
+            }),
+            dead_clusters: Some(vec![devmap_analyze::DeadClusterReport {
+                cluster_id: 7,
+                members: vec!["src/a.rs::foo".to_string(), "src/b.rs::bar".to_string()],
+                size: 5,
+                confidence: 0.9,
+                reason: "strongly_connected_dead".to_string(),
+            }]),
+            dead_clusters_truncated: 2,
+            dead_clusters_incomplete: Some("cluster cap".to_string()),
+            excluded: Some(devmap_analyze::ExcludedPopulation {
+                not_examined: 10,
+                exempt: 2,
+                languages: vec![devmap_analyze::ExcludedLanguage {
+                    language: "rust".to_string(),
+                    not_examined: 10,
+                    exempt: 2,
+                    by_reason,
+                }],
+            }),
+            unresolved_namesakes: Some(devmap_query::UnresolvedNamesakes {
+                generation_id: 1,
+                names: vec!["orphan".to_string()],
+                names_not_checked: 0,
+                sites: vec![devmap_query::UnresolvedSite {
+                    source_file: "src/caller.rs".to_string(),
+                    source_symbol: "main".to_string(),
+                    callee_name: "orphan".to_string(),
+                    receiver: None,
+                    classification: "DynamicDispatch".to_string(),
+                    withheld: None,
+                }],
+                sites_omitted: 0,
+                other_language_sites: 0,
+                truncated: false,
+            }),
+            scope: Some(ScopeReport {
+                paths: vec!["src/".to_string()],
+                languages: vec!["rust".to_string()],
+                kinds: vec!["function".to_string()],
+                files: 2,
+                symbols: 12,
+                corpus_files: 20,
+                corpus_symbols: 100,
+                related_tests_outside_scope: 0,
+            }),
+        };
+
+        let upstream_json = serde_json::to_value(&upstream).unwrap();
+        let adapted = from_engine(upstream, |dead| dead);
+        let adapted_json = serde_json::to_value(&adapted).unwrap();
+
+        for (key, upstream_val) in upstream_json.as_object().unwrap() {
+            if key == "resolution" {
+                assert_eq!(adapted_json["available"], serde_json::json!(true));
+                continue;
+            }
+            assert_eq!(
+                adapted_json.get(key),
+                Some(upstream_val),
+                "upstream Response field `{key}` was dropped or mutated during adaptation"
+            );
+        }
+    }
+
+    #[test]
+    fn clone_group_serialization_preserves_every_upstream_field() {
+        let group = devmap_analyze::CloneGroup {
+            kind: devmap_analyze::CloneKind::Structural,
+            signature: 0xdead_beef_cafe_babe,
+            min_nodes: 48,
+            members: vec![devmap_analyze::CloneMember {
+                file_path: "src/dup.rs".to_string(),
+                symbol_name: "compute".to_string(),
+                qualified_name: "dup::compute".to_string(),
+                span_start: 100,
+                span_end: 260,
+            }],
+            members_omitted: 3,
+        };
+        let upstream_json = serde_json::to_value(&group).unwrap();
+        let wrapped = CodeintelResponse::ok(vec![group], 1, 1, false);
+        let wrapped_json = serde_json::to_value(&wrapped).unwrap();
+        assert_eq!(wrapped_json["items"][0], upstream_json);
     }
 }

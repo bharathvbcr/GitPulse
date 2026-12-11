@@ -122,6 +122,7 @@
     "allow-cmd-devcouncil-init",
     "allow-cmd-devcouncil-suite-status",
     "allow-cmd-devmap-build",
+    "allow-cmd-devmap-graph-health",
     "allow-cmd-devmap-integration-apply",
     "allow-cmd-devmap-integration-preview",
     "allow-cmd-devmap-integration-survey",

@@ -1006,6 +1006,7 @@ pub fn run() {
             cmd_devmap_repo_map,
             cmd_devmap_viz,
             cmd_devmap_map_preview,
+            cmd_devmap_graph_health,
             cmd_workspace_list,
             cmd_workspace_sync,
             cmd_devcouncil_init,

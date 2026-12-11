@@ -178,6 +178,7 @@ dc-store = { path = "vendored/dc-store" }
 # library call, and the socket, the daemon lifecycle and its 30-minute idle
 # self-retirement are all things not to have.
 devmap-query = { path = "vendored/devmap-query", default-features = false }
+devmap-analyze = { path = "vendored/devmap-analyze", default-features = false }
 devmap-store = { path = "vendored/devmap-store", default-features = false }
 devmap-resolve = { path = "vendored/devmap-resolve", default-features = false }
 # Path admission only (`is_indexable_source`, fixture dirs, Data liveness).

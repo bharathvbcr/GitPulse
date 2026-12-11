@@ -38,6 +38,7 @@ pub const TOOL_NAMES: &[&str] = &[
     "devmap_neighbors",
     "devmap_dead_symbols",
     "devmap_clones",
+    "devmap_diagnostics",
     "devmap_preview",
     "devmap_explore",
     "devmap_affected_tests",
@@ -78,6 +79,63 @@ fn targets_spec() -> Spec {
 // Argument structs for the tools whose shape is their own. The ones shared with
 // the `gitpulse_*` surface (`RepoArgs`, `BudgetArgs`) live in the
 // parent module.
+
+const CLONE_KINDS: &[&str] = &["exact", "structural"];
+const DIAGNOSTIC_CHECKS: &[&str] = &["dead_symbols", "clones", "graph_health"];
+
+fn clone_kind_spec() -> Spec {
+    Spec::Enum {
+        desc: "Restrict to one clone kind (`exact` or `structural`). Omit for both.",
+        values: CLONE_KINDS,
+    }
+}
+
+fn clone_min_nodes_spec() -> Spec {
+    Spec::int(
+        "Ignore clone groups whose members are smaller than this AST node count.",
+        1,
+        u64::from(u32::MAX),
+    )
+}
+
+fn clone_path_spec() -> Spec {
+    path_spec(
+        "Repository-relative file or directory (or absolute path under the indexed root): only clone groups holding a symbol from it.",
+    )
+}
+
+tool_args! {
+    pub(super) struct ClonesArgs {
+        repo_path: String = repo_spec(),
+        budget: Option<u32> = budget_spec(),
+        kind: Option<String> = clone_kind_spec(),
+        min_nodes: Option<u32> = clone_min_nodes_spec(),
+        path: Option<String> = clone_path_spec(),
+    }
+}
+
+tool_args! {
+    pub(super) struct DiagnosticsArgs {
+        repo_path: String = repo_spec(),
+        check: String = Spec::Enum {
+            desc: "Which diagnostic check to run: `dead_symbols`, `clones`, or `graph_health`.",
+            values: DIAGNOSTIC_CHECKS,
+        },
+        budget: Option<u32> = budget_spec(),
+        kind: Option<String> = Spec::Enum {
+            desc: "Clone-only filter: restrict to one clone kind (`exact` or `structural`). Rejected unless `check` is `clones`.",
+            values: CLONE_KINDS,
+        },
+        min_nodes: Option<u32> = Spec::int(
+            "Clone-only filter: ignore clone groups smaller than this AST node count. Rejected unless `check` is `clones`.",
+            1,
+            u64::from(u32::MAX),
+        ),
+        path: Option<String> = path_spec(
+            "Clone-only filter: repository-relative file or directory. Rejected unless `check` is `clones`.",
+        ),
+    }
+}
 
 tool_args! {
     pub(super) struct DependenciesArgs {
@@ -247,8 +305,16 @@ fn envelope_schema(item: Value) -> Value {
             "total": { "type": "integer", "minimum": 0 },
             "shown": { "type": "integer", "minimum": 0 },
             "truncated": { "type": "boolean" },
+            "hidden": { "type": "integer", "minimum": 0 },
+            "tokens_used": { "type": "integer", "minimum": 0 },
             "walk_incomplete": { "type": "string" },
+            "note": { "type": "string" },
             "rungs": { "type": "object" },
+            "dead_clusters": { "type": "array", "items": { "type": "object" } },
+            "dead_clusters_truncated": { "type": "integer", "minimum": 0 },
+            "dead_clusters_incomplete": { "type": "string" },
+            "excluded": { "type": "object" },
+            "unresolved_namesakes": { "type": "object" },
             "scope": { "type": "object" }
         },
         "required": ["source_freshness", "available", "items", "total", "shown", "truncated"]
@@ -345,28 +411,100 @@ fn dead_symbols_output_schema() -> Value {
             "file_path": { "type": "string" },
             "confidence": { "type": "number" },
             "is_exempt": { "type": "boolean" },
-            "exemption_reason": { "type": ["string", "null"] }
+            "exemption_reason": { "type": ["string", "null"] },
+            "evidence": {
+                "type": "object",
+                "properties": {
+                    "sites": { "type": "integer", "minimum": 0 },
+                    "first_path": { "type": ["string", "null"] },
+                    "first_byte": { "type": ["integer", "null"] },
+                    "first_line": { "type": ["integer", "null"] }
+                },
+                "required": ["sites"]
+            }
         },
         "required": ["symbol_name", "file_path", "confidence", "is_exempt"]
     }))
 }
 
+fn clone_member_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "file_path": { "type": "string" },
+            "symbol_name": { "type": "string" },
+            "qualified_name": { "type": "string" },
+            "span_start": { "type": "integer", "minimum": 0 },
+            "span_end": { "type": "integer", "minimum": 0 }
+        },
+        "required": ["file_path", "symbol_name", "qualified_name", "span_start", "span_end"]
+    })
+}
+
+fn clone_group_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "kind": { "type": "string" },
+            "signature": { "type": "integer", "minimum": 0 },
+            "min_nodes": { "type": "integer", "minimum": 0 },
+            "members": { "type": "array", "items": clone_member_schema() },
+            "members_omitted": { "type": "integer", "minimum": 0 }
+        },
+        "required": ["kind", "signature", "min_nodes", "members", "members_omitted"]
+    })
+}
+
 fn clones_output_schema() -> Value {
     composite_schema(
         json!({
-            "groups": envelope_schema(json!({
-                "type": "object",
-                "properties": {
-                    "size": { "type": "integer" },
-                    "members": { "type": "array", "items": { "type": "string" } }
-                },
-                "required": ["size", "members"]
-            })),
+            "groups": envelope_schema(clone_group_schema()),
             "signed_symbols": { "type": "integer", "minimum": 0 },
             "unsigned_symbols": { "type": "integer", "minimum": 0 }
         }),
         &["groups", "signed_symbols", "unsigned_symbols"],
     )
+}
+
+fn diagnostics_output_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "check": { "type": "string", "enum": DIAGNOSTIC_CHECKS },
+            "available": { "type": "boolean" },
+            "reason": { "type": ["string", "null"] },
+            "items": { "type": "array" },
+            "dead_clusters": { "type": "array", "items": { "type": "object" } },
+            "dead_clusters_truncated": { "type": "integer", "minimum": 0 },
+            "dead_clusters_incomplete": { "type": "string" },
+            "excluded": { "type": "object" },
+            "groups": envelope_schema(clone_group_schema()),
+            "signed_symbols": { "type": "integer", "minimum": 0 },
+            "unsigned_symbols": { "type": "integer", "minimum": 0 },
+            "path": { "type": ["string", "null"] },
+            "generation_id": { "type": ["integer", "null"] },
+            "analysis_status": { "type": ["string", "null"] },
+            "god_nodes": { "type": "array", "items": { "type": "object" } },
+            "god_nodes_computed": { "type": "boolean" },
+            "god_nodes_shown": { "type": "integer", "minimum": 0 },
+            "god_nodes_total": { "type": "integer", "minimum": 0 },
+            "god_nodes_truncated": { "type": "boolean" },
+            "circular_imports": { "type": "array", "items": { "type": "object" } },
+            "circular_imports_computed": { "type": "boolean" },
+            "circular_imports_shown": { "type": "integer", "minimum": 0 },
+            "circular_imports_total": { "type": "integer", "minimum": 0 },
+            "circular_imports_truncated": { "type": "boolean" },
+            "hotspots": { "type": "array", "items": { "type": "object" } },
+            "hotspots_computed": { "type": "boolean" },
+            "hotspots_unavailable_reason": { "type": "string" },
+            "hotspots_shown": { "type": "integer", "minimum": 0 },
+            "hotspots_total": { "type": "integer", "minimum": 0 },
+            "hotspots_truncated": { "type": "boolean" },
+            "hotspots_churn_truncated": { "type": "boolean" },
+            "unavailable": { "type": "array", "items": { "type": "string" } }
+        },
+        "required": ["check", "available"]
+    })
 }
 
 fn preview_output_schema() -> Value {
@@ -565,7 +703,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "devmap_dead_symbols",
             "DevMap dead symbols",
-            "Unreferenced symbols. Unavailable is reported; an empty list never means the check did not run.",
+            "Unreferenced symbols with dead clusters, exclusion counts, and per-row evidence. Unavailable is reported; an empty list never means the check did not run.",
             BudgetArgs::properties(),
             &BudgetArgs::required(),
             dead_symbols_output_schema(),
@@ -573,10 +711,18 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "devmap_clones",
             "DevMap clones",
-            "Duplicate and structurally similar code groups.",
-            BudgetArgs::properties(),
-            &BudgetArgs::required(),
+            "Duplicate and structurally similar code groups, with optional kind, min_nodes, and path filters.",
+            ClonesArgs::properties(),
+            &ClonesArgs::required(),
             clones_output_schema(),
+        ),
+        tool(
+            "devmap_diagnostics",
+            "DevMap diagnostics",
+            "Unified structural health facade: dead symbols (with clusters and exclusions), filtered clones, or code_graph.json health panels (god_nodes, circular_imports, hotspots, and provenance flags).",
+            DiagnosticsArgs::properties(),
+            &DiagnosticsArgs::required(),
+            diagnostics_output_schema(),
         ),
         tool(
             "devmap_preview",
@@ -703,8 +849,57 @@ pub fn handle(name: &str, arguments: &Value) -> Result<Value, CommandError> {
             )))
         }
         "devmap_clones" => {
-            let a: BudgetArgs = parse(name, arguments)?;
-            Ok(json!(crate::codeintel::clones(&a.repo_path, a.budget)))
+            let a: ClonesArgs = parse(name, arguments)?;
+            Ok(json!(crate::codeintel::clones_filtered(
+                &a.repo_path,
+                a.budget,
+                a.kind.as_deref(),
+                a.min_nodes,
+                a.path.as_deref(),
+            )))
+        }
+        "devmap_diagnostics" => {
+            let a: DiagnosticsArgs = parse(name, arguments)?;
+            if a.check != "clones" {
+                let mut rejected = Vec::new();
+                if a.kind.is_some() {
+                    rejected.push("kind");
+                }
+                if a.min_nodes.is_some() {
+                    rejected.push("min_nodes");
+                }
+                if a.path.is_some() {
+                    rejected.push("path");
+                }
+                if !rejected.is_empty() {
+                    return Err(CommandError::plain(format!(
+                        "clone-only parameter{} ({}) cannot be used when check is '{}'",
+                        if rejected.len() == 1 { "" } else { "s" },
+                        rejected.join(", "),
+                        a.check
+                    )));
+                }
+            }
+            let mut payload = match a.check.as_str() {
+                "dead_symbols" => json!(crate::codeintel::dead_symbols(&a.repo_path, a.budget)),
+                "clones" => json!(crate::codeintel::clones_filtered(
+                    &a.repo_path,
+                    a.budget,
+                    a.kind.as_deref(),
+                    a.min_nodes,
+                    a.path.as_deref(),
+                )),
+                "graph_health" => json!(crate::devmap::load_code_graph_health(&a.repo_path)),
+                other => {
+                    return Err(CommandError::plain(format!(
+                        "diagnostics check must be 'dead_symbols', 'clones', or 'graph_health', got '{other}'"
+                    )));
+                }
+            };
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("check".into(), json!(a.check));
+            }
+            Ok(payload)
         }
         "devmap_preview" => {
             let a: PreviewArgs = parse(name, arguments)?;
@@ -907,7 +1102,7 @@ mod tests {
     use super::*;
 
     // Checks only that `tool_definitions()` advertises exactly this module's
-    // `TOOL_NAMES`, in order, and that there are 12. It cannot see upstream's
+    // `TOOL_NAMES`, in order, and that there are 13. It cannot see upstream's
     // list; that comparison is in `scripts/check-schema-parity.mjs`.
     #[test]
     fn advertised_names_match_upstream_tool_names() {
@@ -917,7 +1112,7 @@ mod tests {
             .map(|t| t["name"].as_str().unwrap())
             .collect();
         assert_eq!(advertised, TOOL_NAMES);
-        assert_eq!(TOOL_NAMES.len(), 12);
+        assert_eq!(TOOL_NAMES.len(), 13);
     }
 
     /// A two-hop chain behind one indexed generation: `probe_caller` calls
@@ -1647,5 +1842,154 @@ mod tests {
             "expected delta_caller.rs in ask_evidence files: {out}"
         );
         assert!(out["related_tests"]["available"].is_boolean(), "{out}");
+    }
+
+    #[test]
+    fn devmap_diagnostics_serves_all_three_checks_and_rejects_clone_filters_on_other_checks() {
+        let (dir, root) = two_hop_repo();
+        let graph_path = crate::devmap::viz::code_graph_path(dir.path());
+        std::fs::create_dir_all(graph_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &graph_path,
+            serde_json::to_string(&json!({
+                "meta": {
+                    "generation_id": 1,
+                    "god_nodes": [
+                        { "id": "src/hub.rs", "path": "src/hub.rs", "name": "hub.rs", "degree": 18, "fan_in": 12, "fan_out": 6 }
+                    ],
+                    "circular_imports": [
+                        { "nodes": ["src/a.rs", "src/b.rs"], "length": 2 }
+                    ],
+                    "hotspots": [],
+                    "devmap_rust": {
+                        "analysis_status": "ok",
+                        "god_nodes_computed": true,
+                        "god_nodes_shown": 1,
+                        "god_nodes_total": 1,
+                        "god_nodes_truncated": false,
+                        "circular_imports_computed": true,
+                        "circular_imports_shown": 1,
+                        "circular_imports_total": 1,
+                        "circular_imports_truncated": false,
+                        "hotspots_computed": false,
+                        "hotspots_unavailable_reason": "shallow clone",
+                        "hotspots_shown": 0,
+                        "hotspots_total": 0,
+                        "hotspots_truncated": false,
+                        "hotspots_churn_truncated": false,
+                        "unavailable": ["hotspots"]
+                    }
+                },
+                "nodes": [],
+                "links": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let dead = ask(
+            "devmap_diagnostics",
+            json!({ "repo_path": root, "check": "dead_symbols", "budget": 2000 }),
+        );
+        assert_eq!(dead["check"], "dead_symbols", "{dead}");
+        assert!(dead["available"].is_boolean(), "{dead}");
+        assert!(dead["items"].is_array(), "{dead}");
+
+        let clones = ask(
+            "devmap_diagnostics",
+            json!({
+                "repo_path": root,
+                "check": "clones",
+                "budget": 2000,
+                "kind": "exact",
+                "min_nodes": 1
+            }),
+        );
+        assert_eq!(clones["check"], "clones", "{clones}");
+        assert!(clones["groups"]["items"].is_array(), "{clones}");
+        assert!(clones["signed_symbols"].is_u64(), "{clones}");
+        assert!(clones["unsigned_symbols"].is_u64(), "{clones}");
+
+        let health = ask(
+            "devmap_diagnostics",
+            json!({ "repo_path": root, "check": "graph_health" }),
+        );
+        assert_eq!(health["check"], "graph_health", "{health}");
+        assert_eq!(health["available"], true, "{health}");
+        assert_eq!(health["god_nodes"].as_array().unwrap().len(), 1, "{health}");
+        assert_eq!(
+            health["circular_imports"].as_array().unwrap().len(),
+            1,
+            "{health}"
+        );
+        assert_eq!(health["hotspots_computed"], false, "{health}");
+        assert_eq!(
+            health["hotspots_unavailable_reason"], "shallow clone",
+            "{health}"
+        );
+
+        let rejected = handle(
+            "devmap_diagnostics",
+            &json!({ "repo_path": root, "check": "dead_symbols", "kind": "exact" }),
+        )
+        .expect_err("clone-only params must be rejected when check != clones");
+        assert!(
+            rejected.message().contains("clone-only"),
+            "unexpected error: {}",
+            rejected.message()
+        );
+    }
+
+    #[test]
+    fn devmap_clones_and_dead_symbols_schemas_preserve_full_upstream_fields() {
+        let clones_schema = clones_output_schema();
+        let group_props =
+            &clones_schema["properties"]["groups"]["properties"]["items"]["items"]["properties"];
+        for key in [
+            "kind",
+            "signature",
+            "min_nodes",
+            "members",
+            "members_omitted",
+        ] {
+            assert!(
+                group_props[key].is_object(),
+                "clones_output_schema missing CloneGroup field `{key}`"
+            );
+        }
+        let member_props = &group_props["members"]["items"]["properties"];
+        for key in [
+            "file_path",
+            "symbol_name",
+            "qualified_name",
+            "span_start",
+            "span_end",
+        ] {
+            assert!(
+                member_props[key].is_object(),
+                "clones_output_schema missing CloneMember field `{key}`"
+            );
+        }
+
+        let dead_schema = dead_symbols_output_schema();
+        for key in [
+            "dead_clusters",
+            "dead_clusters_truncated",
+            "dead_clusters_incomplete",
+            "excluded",
+            "hidden",
+            "tokens_used",
+            "note",
+            "unresolved_namesakes",
+        ] {
+            assert!(
+                dead_schema["properties"][key].is_object(),
+                "dead_symbols_output_schema missing Response field `{key}`"
+            );
+        }
+        assert!(
+            dead_schema["properties"]["items"]["items"]["properties"]["evidence"].is_object(),
+            "dead_symbols_output_schema missing DeadSymbolReport.evidence"
+        );
     }
 }

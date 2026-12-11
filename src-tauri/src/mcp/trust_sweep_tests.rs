@@ -87,6 +87,7 @@ fn hand_arguments(name: &str) -> Option<Value> {
     Some(match name {
         // Optional in the schema, but with neither the handler answers before
         // it looks at the repository.
+        "devmap_diagnostics" => json!({ "check": "dead_symbols" }),
         "waylode_codeintel_blast" => json!({ "since": "HEAD" }),
         "waylode_agent_handoff" => json!({
             "from_peer": "claude:a", "to_peer": "agy:b", "title": "probe", "acceptance": ["probe"]

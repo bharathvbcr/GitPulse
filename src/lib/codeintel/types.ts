@@ -63,12 +63,60 @@ export interface CodeintelEdge {
   confidence: number;
 }
 
+export interface DeadEvidence {
+  sites: number;
+  first_path?: string | null;
+  first_byte?: number | null;
+  first_line?: number | null;
+}
+
 export interface CodeintelDeadSymbol {
   symbol_name: string;
   file_path: string;
   confidence: number;
   is_exempt: boolean;
   exemption_reason?: string | null;
+  evidence?: DeadEvidence | null;
+}
+
+export interface DeadClusterReport {
+  cluster_id: number;
+  members: string[];
+  size: number;
+  confidence: number;
+  reason: string;
+}
+
+export interface ExcludedLanguage {
+  language: string;
+  not_examined: number;
+  exempt: number;
+  by_reason: Record<string, number>;
+}
+
+export interface ExcludedPopulation {
+  not_examined: number;
+  exempt: number;
+  languages: ExcludedLanguage[];
+}
+
+export interface UnresolvedSite {
+  source_file: string;
+  source_symbol: string;
+  callee_name: string;
+  receiver?: string | null;
+  classification: string;
+  withheld?: string | null;
+}
+
+export interface UnresolvedNamesakes {
+  generation_id: number;
+  names: string[];
+  names_not_checked: number;
+  sites: UnresolvedSite[];
+  sites_omitted: number;
+  other_language_sites: number;
+  truncated: boolean;
 }
 
 export interface CodeintelRungHistogram {
@@ -109,13 +157,27 @@ export interface CodeintelResponse<T> {
   items: T[];
   total: number;
   shown: number;
+  hidden?: number;
   truncated: boolean;
+  tokens_used?: number;
   /** Producer stopped early — distinct from budget truncation. Omitted when absent. */
   walk_incomplete?: string;
   /** What the uncommitted-worktree overlay contributed or could not (fallback-scan symbols, an unreadable overlay, a failed or capped live change list). Present means the answer is not a plain index read; it is not an early stop. Omitted when absent. */
   overlay_note?: string;
+  /** Advisory note carried verbatim from upstream `devmap_query::Response`. */
+  note?: string;
   /** Population across the resolution ladder before any min_rung filter. Omitted when absent. */
   rungs?: CodeintelRungHistogram;
+  /** Dead-symbol strongly connected clusters carried verbatim from upstream. */
+  dead_clusters?: DeadClusterReport[];
+  /** Count of dead clusters omitted by budget/cap. */
+  dead_clusters_truncated?: number;
+  /** Reason dead-cluster computation was incomplete, if any. */
+  dead_clusters_incomplete?: string;
+  /** Population excluded from dead-symbol analysis (not_examined + exempt). */
+  excluded?: ExcludedPopulation;
+  /** Unresolved namesake call sites explaining lower dead-symbol confidence. */
+  unresolved_namesakes?: UnresolvedNamesakes;
   /** The path, language and kind filters the answer was restricted to, with the scoped and whole corpus sizes. */
   scope?: ScopeReport;
 }
@@ -1028,6 +1090,57 @@ export interface LiveRefreshOutcome {
 
 /** Envelope from `cmd_devmap_viz` / `cmd_devmap_map_preview` / docs graph. */
 export type GraphVizKind = "code_graph" | "map_preview";
+
+/** One heavily-connected node from `code_graph.json`'s `meta.god_nodes`. */
+export interface CodeGraphGodNode {
+  id: string;
+  path: string;
+  name: string;
+  degree: number;
+  fan_in: number;
+  fan_out: number;
+}
+
+/** One file-import strongly connected component from `meta.circular_imports`. */
+export interface CodeGraphImportCycle {
+  nodes: string[];
+  length: number;
+}
+
+/** One churn x coupling hotspot from `meta.hotspots`. */
+export interface CodeGraphHotspot {
+  path: string;
+  churn: number;
+  fan_in: number;
+  score: number;
+}
+
+/** Health panels and provenance metadata returned by `cmd_devmap_graph_health`. */
+export interface CodeGraphHealth {
+  available: boolean;
+  reason: string | null;
+  path: string | null;
+  generation_id: number | null;
+  analysis_status: string | null;
+  god_nodes: CodeGraphGodNode[];
+  god_nodes_computed: boolean;
+  god_nodes_shown: number;
+  god_nodes_total: number;
+  god_nodes_truncated: boolean;
+  circular_imports: CodeGraphImportCycle[];
+  circular_imports_computed: boolean;
+  circular_imports_shown: number;
+  circular_imports_total: number;
+  circular_imports_truncated: boolean;
+  hotspots: CodeGraphHotspot[];
+  hotspots_computed: boolean;
+  hotspots_unavailable_reason: string;
+  hotspots_shown: number;
+  hotspots_total: number;
+  hotspots_truncated: boolean;
+  hotspots_churn_truncated: boolean;
+  unavailable: string[];
+}
 /** Client-built doc navigator graph — not a Rust `GraphVizKind` variant. */
 export type DocGraphKind = "doc_graph";
 export type CanvasGraphKind = GraphVizKind | DocGraphKind;

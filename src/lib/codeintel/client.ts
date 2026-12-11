@@ -7,6 +7,7 @@ import {
   parseIntegrationPlan,
   parseSuiteReport,
   parseSuspectsPayload,
+  type CodeGraphHealth,
   type CodeintelSuspectsPayload,
   type CodeintelDeadSymbol,
   type CodeintelEdge,
@@ -205,6 +206,11 @@ export async function getCodeGraphViz(
     symbols,
     maxNodes,
   });
+}
+
+/** Load `code_graph.json` health panels (`god_nodes`, `circular_imports`, `hotspots`) without projecting canvas nodes. */
+export async function getCodeGraphHealth(repoPath: string): Promise<CodeGraphHealth> {
+  return invoke<CodeGraphHealth>("cmd_devmap_graph_health", { repoPath });
 }
 
 export async function getMapPreviewViz(repoPath: string): Promise<GraphVizLoad> {

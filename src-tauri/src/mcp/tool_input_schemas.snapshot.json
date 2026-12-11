@@ -105,6 +105,27 @@
         "minimum": 1,
         "type": "integer"
       },
+      "kind": {
+        "description": "Restrict to one clone kind (`exact` or `structural`). Omit for both.",
+        "enum": [
+          "exact",
+          "structural"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      },
+      "min_nodes": {
+        "description": "Ignore clone groups whose members are smaller than this AST node count.",
+        "maximum": 4294967295,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "path": {
+        "description": "Repository-relative file or directory (or absolute path under the indexed root): only clone groups holding a symbol from it. (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
       "repo_path": {
         "description": "Absolute path to a git repository (at most 4096 characters)",
         "maxLength": 4096,
@@ -175,6 +196,59 @@
     "required": [
       "repo_path",
       "target"
+    ],
+    "type": "object"
+  },
+  "devmap_diagnostics": {
+    "additionalProperties": false,
+    "properties": {
+      "budget": {
+        "description": "Maximum tokens of results",
+        "maximum": 200000,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "check": {
+        "description": "Which diagnostic check to run: `dead_symbols`, `clones`, or `graph_health`.",
+        "enum": [
+          "dead_symbols",
+          "clones",
+          "graph_health"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      },
+      "kind": {
+        "description": "Clone-only filter: restrict to one clone kind (`exact` or `structural`). Rejected unless `check` is `clones`.",
+        "enum": [
+          "exact",
+          "structural"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      },
+      "min_nodes": {
+        "description": "Clone-only filter: ignore clone groups smaller than this AST node count. Rejected unless `check` is `clones`.",
+        "maximum": 4294967295,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "path": {
+        "description": "Clone-only filter: repository-relative file or directory. Rejected unless `check` is `clones`. (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "check"
     ],
     "type": "object"
   },
