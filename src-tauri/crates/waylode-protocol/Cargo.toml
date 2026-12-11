@@ -15,9 +15,14 @@ crate-type = ["rlib", "staticlib", "cdylib"]
 base64 = "0.23"
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
 ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize"] }
+futures-util = "0.3"
 getrandom = "0.4"
 hkdf = "0.13"
+http = "1"
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
+reqwest = { version = "0.13.4", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
 serde = { version = "1", features = ["derive"] }
 # `float_roundtrip`: the default parser can round a literal one ulp off, so a float the
 # canonicalizer validated would be signed as a different number (found by fuzzing).
@@ -25,5 +30,8 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.11"
 snow = { version = "0.10", default-features = false, features = ["default-resolver", "use-chacha20poly1305", "use-curve25519", "use-sha2", "use-getrandom", "std"] }
 thiserror = "2"
+tokio = { version = "=1.53.3", features = ["rt", "sync", "time", "net", "io-util", "macros"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
+url = "2"
 x25519-dalek = { version = "3", default-features = false, features = ["zeroize"] }
 zeroize = { version = "1", features = ["derive"] }

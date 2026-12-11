@@ -48,14 +48,24 @@ export interface ControlPlaneState {
 export interface EncryptedTunnelSocket {
   sendEncryptedEvent(payload: Record<string, unknown>): void;
   close(code?: number, reason?: string): void;
+  notifyForeground?(): void;
+  notifyNetworkChanged?(): void;
+  updateHostEpoch?(newEpoch: number): void;
   onopen: (() => void) | null;
   onmessage: ((event: { data: string }) => void) | null;
   onclose: ((event: { code: number; reason?: string }) => void) | null;
   onerror: ((event: unknown) => void) | null;
+  onstatechange?: ((state: ConnectionState) => void) | null;
 }
 
 export interface ControlPlaneTransport {
   readonly protocol: "noise_ik_gptf_v1";
+  /**
+   * When true, the transport (e.g. native Rust UniFFI supervisor) owns reconnect
+   * scheduling, heartbeats, and epoch re-handshake, so ControlPlaneClient does
+   * not spawn duplicate JS setTimeout reconnect timers.
+   */
+  readonly managesLifecycle?: boolean;
   connectEncrypted(requestUri: string): EncryptedTunnelSocket;
   fetchJson?<TResponse>(
     method: "GET" | "POST" | "PUT" | "DELETE",
@@ -196,6 +206,11 @@ export class ControlPlaneClient {
     this.closedByUser = false;
     this.clearReconnectTimer();
 
+    // Close any prior socket before replacing `this.tunnel` to prevent duplicate sockets.
+    const priorTunnel = this.tunnel;
+    this.tunnel = null;
+    priorTunnel?.close(1000, "reconnect_replace");
+
     const parsed = assertSecureRelayUrl(this.options.relayWsBaseUrl);
     const basePath = parsed.pathname && parsed.pathname !== "/" ? parsed.pathname : "/v1/tunnel/ws";
     const existingQuery = parsed.search ? parsed.search.slice(1) : "";
@@ -206,7 +221,27 @@ export class ControlPlaneClient {
     const socket = this.options.transport.connectEncrypted(requestUri);
     this.tunnel = socket;
 
+    const nativeManaged = Boolean(this.options.transport.managesLifecycle);
+
+    socket.onstatechange = (nextState) => {
+      if (this.tunnel !== socket) return;
+      if (nextState === "revoked") {
+        this.handleRevocationOrDowngrade(
+          "Device revoked or remote_control entitlement downgraded (close 4003).",
+        );
+        return;
+      }
+      if (nextState === "connected") {
+        this.reconnectAttempt = 0;
+      }
+      this.setState({
+        connectionState: nextState,
+        resyncing: nextState === "connected" ? this.state.resyncing : false,
+      });
+    };
+
     socket.onopen = () => {
+      if (this.tunnel !== socket) return;
       this.reconnectAttempt = 0;
       this.setState({ connectionState: "connected" });
       // Opus R6: Host is source of truth; request full inbox_snapshot on connect/reconnect.
@@ -214,17 +249,26 @@ export class ControlPlaneClient {
     };
 
     socket.onmessage = (event) => {
+      if (this.tunnel !== socket) return;
       this.handleRawMessage(event.data);
     };
 
     socket.onclose = (event) => {
-      this.tunnel = null;
+      if (this.tunnel !== socket) return;
       if (event.code === RELAY_CLOSE_REVOKED_OR_DOWNGRADED) {
+        this.tunnel = null;
         this.handleRevocationOrDowngrade(
           event.reason || "Device revoked or remote_control entitlement downgraded (close 4003).",
         );
         return;
       }
+      if (nativeManaged) {
+        // Native Rust supervisor owns reconnect backoff and socket recycling;
+        // keep `this.tunnel` handle attached unless the session was permanently closed.
+        this.setState({ connectionState: "disconnected", resyncing: false });
+        return;
+      }
+      this.tunnel = null;
       this.setState({ connectionState: "disconnected", resyncing: false });
       if (!this.closedByUser) {
         this.scheduleReconnect();
@@ -232,8 +276,43 @@ export class ControlPlaneClient {
     };
 
     socket.onerror = () => {
-      // onclose handles backoff & resync
+      if (this.tunnel !== socket) return;
+      // onclose / native supervisor handles backoff & resync
     };
+  }
+
+  /**
+   * Forwards OS foreground-resume notification to the native Rust transport supervisor
+   * so stale sockets are recycled immediately without relying on throttled JS timers.
+   */
+  notifyForeground(): void {
+    if (this.state.connectionState === "revoked" || this.closedByUser) {
+      return;
+    }
+    if (this.tunnel?.notifyForeground) {
+      this.tunnel.notifyForeground();
+      return;
+    }
+    if (!this.tunnel) {
+      this.connect();
+    }
+  }
+
+  /**
+   * Forwards OS network-connectivity-change notification to the native Rust transport
+   * supervisor so half-open sockets are recycled immediately on Wi-Fi/cellular switches.
+   */
+  notifyNetworkChanged(): void {
+    if (this.state.connectionState === "revoked" || this.closedByUser) {
+      return;
+    }
+    if (this.tunnel?.notifyNetworkChanged) {
+      this.tunnel.notifyNetworkChanged();
+      return;
+    }
+    if (!this.tunnel) {
+      this.connect();
+    }
   }
 
   disconnect(): void {
@@ -445,9 +524,13 @@ export class ControlPlaneClient {
         } else {
           nextSessions.push(event.session);
         }
+        const nextLastSeq =
+          event.host_epoch > this.state.hostEpoch
+            ? event.seq
+            : Math.max(this.state.lastSeq, event.seq);
         this.setState({
           hostEpoch: event.host_epoch,
-          lastSeq: Math.max(this.state.lastSeq, event.seq),
+          lastSeq: nextLastSeq,
           sessions: nextSessions,
         });
         break;
@@ -457,9 +540,13 @@ export class ControlPlaneClient {
         const filtered = this.state.openTickets.filter(
           (t) => t.ticket_id !== event.ticket.ticket_id,
         );
+        const nextLastSeq =
+          event.host_epoch > this.state.hostEpoch
+            ? event.seq
+            : Math.max(this.state.lastSeq, event.seq);
         this.setState({
           hostEpoch: event.host_epoch,
-          lastSeq: Math.max(this.state.lastSeq, event.seq),
+          lastSeq: nextLastSeq,
           openTickets: [event.ticket, ...filtered],
         });
         break;
@@ -467,9 +554,18 @@ export class ControlPlaneClient {
 
       case "approval_resolved": {
         const remaining = this.state.openTickets.filter((t) => t.ticket_id !== event.ticket_id);
+        const nextEpoch = event.host_epoch ?? this.state.hostEpoch;
+        const nextLastSeq =
+          event.seq !== undefined
+            ? nextEpoch > this.state.hostEpoch
+              ? event.seq
+              : Math.max(this.state.lastSeq, event.seq)
+            : nextEpoch > this.state.hostEpoch
+              ? 0
+              : this.state.lastSeq;
         this.setState({
-          hostEpoch: event.host_epoch ?? this.state.hostEpoch,
-          lastSeq: event.seq !== undefined ? Math.max(this.state.lastSeq, event.seq) : this.state.lastSeq,
+          hostEpoch: nextEpoch,
+          lastSeq: nextLastSeq,
           openTickets: remaining,
         });
         if (event.outcome === "not_applied") {
@@ -487,9 +583,13 @@ export class ControlPlaneClient {
       }
 
       case "steering_expired": {
+        const nextLastSeq =
+          event.host_epoch > this.state.hostEpoch
+            ? event.seq
+            : Math.max(this.state.lastSeq, event.seq);
         this.setState({
           hostEpoch: event.host_epoch,
-          lastSeq: Math.max(this.state.lastSeq, event.seq),
+          lastSeq: nextLastSeq,
         });
         this.pushBanner({
           severity: "warning",
@@ -502,9 +602,13 @@ export class ControlPlaneClient {
       }
 
       case "pty_consent_granted": {
+        const nextLastSeq =
+          event.host_epoch > this.state.hostEpoch
+            ? event.seq
+            : Math.max(this.state.lastSeq, event.seq);
         this.setState({
           hostEpoch: event.host_epoch,
-          lastSeq: Math.max(this.state.lastSeq, event.seq),
+          lastSeq: nextLastSeq,
           ptyGrants: {
             ...this.state.ptyGrants,
             [event.grant.session_key]: event.grant,
@@ -516,9 +620,13 @@ export class ControlPlaneClient {
       case "pty_consent_revoked": {
         const nextGrants = { ...this.state.ptyGrants };
         delete nextGrants[event.session_key];
+        const nextLastSeq =
+          event.host_epoch > this.state.hostEpoch
+            ? event.seq
+            : Math.max(this.state.lastSeq, event.seq);
         this.setState({
           hostEpoch: event.host_epoch,
-          lastSeq: Math.max(this.state.lastSeq, event.seq),
+          lastSeq: nextLastSeq,
           ptyGrants: nextGrants,
         });
         this.pushBanner({
@@ -539,11 +647,17 @@ export class ControlPlaneClient {
       }
 
       case "cursor_gap": {
-        // Opus R6: Relay ring dropped frames; immediately request authoritative inbox_snapshot from host.
+        // Opus R6: Relay ring dropped frames; reset lastSeq on epoch advance and
+        // immediately request authoritative inbox_snapshot from host.
+        const epochChanged = event.current_epoch !== this.state.hostEpoch;
         this.setState({
           hostEpoch: event.current_epoch,
+          lastSeq: epochChanged ? 0 : this.state.lastSeq,
           resyncing: true,
         });
+        if (epochChanged) {
+          this.tunnel?.updateHostEpoch?.(event.current_epoch);
+        }
         this.pushBanner({
           severity: "info",
           kind: "cursor_gap",

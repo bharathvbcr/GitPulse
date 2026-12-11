@@ -33,12 +33,13 @@ use super::revocations::{
     TrustAnchorProvider,
 };
 use super::tunnel::{
-    build_host_tunnel_url, read_remote_approval_state, run_host_tunnel_once, sign_relay_request,
-    ApprovalChannel, ApprovalDecisionKind, ApprovalTicket, ControlPlaneEvent, FrameClass,
-    HostNoiseManager, HostTunnelParams, NoiseHandshake, OuterFrame, ReconnectBackoff,
-    SignedApprovalDecision, SignedSteeringConfirm, StaticInboxSnapshotProvider,
-    SteeringIngressGate, SteeringIngressVerdict, TunnelSessionEnd, RECONNECT_BACKOFF_MAX,
-    RECONNECT_BACKOFF_MIN, WS_CLOSE_GOING_AWAY, WS_CLOSE_REVOKED_OR_DOWNGRADED,
+    build_host_tunnel_url, read_remote_approval_state, run_host_tunnel_once,
+    run_host_tunnel_once_with_config, sign_relay_request, ApprovalChannel, ApprovalDecisionKind,
+    ApprovalTicket, ControlPlaneEvent, FrameClass, HostNoiseManager, HostTunnelParams,
+    NoiseHandshake, OuterFrame, ReconnectBackoff, SignedApprovalDecision, SignedSteeringConfirm,
+    StaticInboxSnapshotProvider, SteeringIngressGate, SteeringIngressVerdict, SupervisorConfig,
+    TunnelSessionEnd, RECONNECT_BACKOFF_MAX, RECONNECT_BACKOFF_MIN, WS_CLOSE_GOING_AWAY,
+    WS_CLOSE_REVOKED_OR_DOWNGRADED,
 };
 use super::{run_relay_mode, run_relay_with_trust_anchor};
 use crate::daemon_lock;
@@ -864,6 +865,97 @@ async fn tunnel_returns_going_away_on_1001_and_keychain_locked_without_connectin
     let hdrs =
         sign_relay_request("host-1", &host_ed_seed, "GET", &uri, 1700000000000, &[]).unwrap();
     assert_eq!(hdrs.device_id, "host-1");
+}
+
+#[tokio::test]
+async fn host_tunnel_watchdog_releases_remote_approvals_on_silent_half_open_peer() {
+    let now = now_secs();
+    let (_, identity_pub, _, _, _, rev_cache) = build_verified_mobile_fixture(now, vec![]);
+    let host_ed_seed = [0x46u8; 32];
+    let host_x_secret = [0x56u8; 32];
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let saw_ping = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_ping_srv = Arc::clone(&saw_ping);
+
+    let srv = tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let (stream, _) = listener.accept().await.unwrap();
+        let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        // Drop back to the raw TCP stream so tungstenite does NOT auto-reply
+        // with Pong frames — simulating a genuinely silent half-open peer.
+        let mut raw = ws.into_inner();
+        let mut buf = [0u8; 1024];
+        while let Ok(n) = raw.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            // RFC 6455 masked WebSocket Ping frame: FIN(0x80) | opcode(0x09) = 0x89.
+            if buf[..n]
+                .windows(2)
+                .any(|w| w[0] == 0x89 && (w[1] & 0x80) != 0)
+            {
+                saw_ping_srv.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    });
+
+    let state_dir = tempfile::tempdir().unwrap();
+    let trust = InMemoryTrustAnchor::unlocked(identity_pub, host_ed_seed, host_x_secret);
+    let rev_arc = Arc::new(Mutex::new(rev_cache));
+    let mgr_arc = Arc::new(Mutex::new(HostNoiseManager::new("host-mac-1", 3)));
+    let snap = StaticInboxSnapshotProvider::default();
+    let (_tx, rx) = watch::channel(false);
+
+    let params = HostTunnelParams {
+        relay_url: format!("ws://{addr}"),
+        host_device_id: "host-mac-1".into(),
+        state_dir: state_dir.path().to_path_buf(),
+        after_epoch: 3,
+        after_seq: 0,
+    };
+    let fast_cfg = SupervisorConfig {
+        heartbeat_interval: Duration::from_millis(60),
+        read_timeout: Duration::from_millis(200),
+        handshake_timeout: Duration::from_secs(2),
+        backoff_min: Duration::from_millis(20),
+        backoff_max: Duration::from_millis(50),
+    };
+
+    let started = std::time::Instant::now();
+    let end = run_host_tunnel_once_with_config(
+        &params, &trust, &rev_arc, &mgr_arc, &snap, None, None, rx, &fast_cfg,
+    )
+    .await;
+    let elapsed = started.elapsed();
+    let _ = srv.await;
+
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "host tunnel must exit promptly within heartbeat deadline, took {elapsed:?}"
+    );
+    assert!(
+        saw_ping.load(std::sync::atomic::Ordering::SeqCst),
+        "host tunnel watchdog must emit WebSocket Ping frames"
+    );
+    match end {
+        TunnelSessionEnd::TransportError(msg) => {
+            assert!(
+                msg.contains("heartbeat_timeout"),
+                "expected heartbeat_timeout, got {msg}"
+            );
+        }
+        other => panic!("expected TransportError(heartbeat_timeout), got {other:?}"),
+    }
+
+    let persisted = read_remote_approval_state(state_dir.path()).unwrap();
+    assert!(
+        persisted.is_released(),
+        "half-open timeout must release remote-approval.state to ReleasedToNative: {persisted:?}"
+    );
+    let json = serde_json::to_string(&persisted).unwrap();
+    assert!(json.contains("heartbeat_timeout"), "{json}");
 }
 
 // ---------------------------------------------------------------------------

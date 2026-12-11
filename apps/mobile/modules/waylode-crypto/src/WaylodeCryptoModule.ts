@@ -9,9 +9,12 @@ import {
   type DevicePublicKeys,
   type NativeApprovalSheetOutcome,
   type NativeApprovalSheetRequest,
-  type NativeWaylodeCryptoBinding,
   type NativeSteeringSheetOutcome,
   type NativeSteeringSheetRequest,
+  type NativeTransportEvent,
+  type NativeTransportOpenParams,
+  type NativeTransportSubscription,
+  type NativeWaylodeCryptoBinding,
   type RelayAuthHeaders,
   type SignedApprovalDecision,
   type TunnelInitiatorParams,
@@ -140,6 +143,75 @@ export const WaylodeCrypto = {
 
   async tunnelClose(sessionId: string): Promise<void> {
     return resolveNativeBinding().tunnelClose(sessionId);
+  },
+
+  async transportOpen(params: NativeTransportOpenParams): Promise<{ session_id: string }> {
+    const binding = resolveNativeBinding();
+    if (typeof binding.transportOpen !== "function") {
+      throw new Error("Fail-closed: Native Rust transportOpen unavailable in this build.");
+    }
+    const result = await binding.transportOpen(params);
+    assertNoRawKeyMaterial(result, "transportOpen");
+    return result;
+  },
+
+  async transportSendEvent(sessionId: string, payloadJson: string): Promise<void> {
+    const binding = resolveNativeBinding();
+    if (typeof binding.transportSendEvent !== "function") {
+      throw new Error("Fail-closed: Native Rust transportSendEvent unavailable in this build.");
+    }
+    await binding.transportSendEvent(sessionId, payloadJson);
+  },
+
+  async transportNotifyForeground(sessionId: string): Promise<void> {
+    const binding = resolveNativeBinding();
+    if (typeof binding.transportNotifyForeground !== "function") {
+      throw new Error(
+        "Fail-closed: Native Rust transportNotifyForeground unavailable in this build.",
+      );
+    }
+    await binding.transportNotifyForeground(sessionId);
+  },
+
+  async transportNotifyNetworkChanged(sessionId: string): Promise<void> {
+    const binding = resolveNativeBinding();
+    if (typeof binding.transportNotifyNetworkChanged !== "function") {
+      throw new Error(
+        "Fail-closed: Native Rust transportNotifyNetworkChanged unavailable in this build.",
+      );
+    }
+    await binding.transportNotifyNetworkChanged(sessionId);
+  },
+
+  async transportUpdateHostEpoch(sessionId: string, newEpoch: number): Promise<void> {
+    const binding = resolveNativeBinding();
+    if (typeof binding.transportUpdateHostEpoch !== "function") {
+      throw new Error(
+        "Fail-closed: Native Rust transportUpdateHostEpoch unavailable in this build.",
+      );
+    }
+    await binding.transportUpdateHostEpoch(sessionId, newEpoch);
+  },
+
+  async transportClose(sessionId: string): Promise<void> {
+    const binding = resolveNativeBinding();
+    if (typeof binding.transportClose !== "function") {
+      return;
+    }
+    await binding.transportClose(sessionId);
+  },
+
+  addTransportListener(
+    listener: (event: NativeTransportEvent) => void,
+  ): NativeTransportSubscription {
+    const binding = resolveNativeBinding();
+    if (typeof binding.addTransportListener === "function") {
+      return binding.addTransportListener(listener);
+    }
+    if (typeof binding.addListener === "function") {
+      return binding.addListener("onTransportEvent", listener);
+    }
+    throw new Error("Fail-closed: Native Rust transport event listener unavailable in this build.");
   },
 
   /**
