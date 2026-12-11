@@ -1477,9 +1477,19 @@ where
     )
 }
 
-/// Background work the person can turn off from Settings → Features, by id.
+/// Default-on background work the person can turn off from Settings → Features, by id.
 /// Mirrored by the frontend's background catalog (a parity test pins both).
-pub const KNOWN_BACKGROUND_FEATURES: &[&str] = &["bg:ci-watch", "bg:devmap-live-refresh"];
+pub const KNOWN_BACKGROUND_FEATURES: &[&str] =
+    &["bg:ci-watch", "bg:devmap-live-refresh", "bg:github-alerts"];
+
+/// Opt-in (default-off) background work the person can turn on from Settings → Features, by id.
+/// Fails closed when absent or unreadable. Mirrored by the frontend's catalog (a parity test pins both).
+pub const KNOWN_OPT_IN_BACKGROUND_FEATURES: &[&str] = &["bg:auto-coverage", "bg:update-check"];
+
+/// Whether `id` is an opt-in (default-off) background feature that must fail closed.
+pub fn is_opt_in_feature(id: &str) -> bool {
+    KNOWN_OPT_IN_BACKGROUND_FEATURES.contains(&id)
+}
 
 /// Whole surfaces the person can turn off (`surface:<name>`): the planes
 /// beside the repository views. Mirrored by the frontend's catalog (a parity
@@ -1521,6 +1531,8 @@ const MAX_FEATURE_ID_BYTES: usize = 64;
 pub struct FeatureSettings {
     #[serde(default)]
     pub disabled: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enabled: Vec<String>,
     /// Other keys of the block, kept so a newer build's settings survive.
     #[serde(flatten)]
     extra: serde_json::Map<String, serde_json::Value>,
@@ -1602,11 +1614,15 @@ where
     let raw = serde_json::Value::deserialize(deserializer)?;
     let parsed = serde_json::from_value::<FeatureSettings>(raw.clone())
         .map_err(|error| error.to_string())
-        .and_then(|settings| validate_feature_ids(&settings.disabled).map(|()| settings));
+        .and_then(|settings| {
+            validate_feature_ids(&settings.disabled)?;
+            validate_feature_ids(&settings.enabled)?;
+            Ok(settings)
+        });
     Ok(parsed.unwrap_or_else(|error| {
         log::warn!(
             target: "tool_config",
-            "unreadable features block; every feature stays enabled until it is fixed: {error}"
+            "unreadable features block; default-on features stay enabled and opt-in features stay disabled until it is fixed: {error}"
         );
         FeatureSettings {
             unreadable: true,
@@ -1621,9 +1637,11 @@ where
 #[serde(rename_all = "camelCase")]
 pub struct FeaturesView {
     pub disabled: Vec<String>,
+    pub enabled: Vec<String>,
     pub unreadable: bool,
     pub error: Option<String>,
     pub known_background: Vec<String>,
+    pub known_opt_in_background: Vec<String>,
 }
 
 /// Which repositories have turned on posting a verification result to GitHub
@@ -4030,15 +4048,21 @@ pub fn features_view() -> FeaturesView {
         .iter()
         .map(|id| (*id).to_string())
         .collect();
+    let known_opt_in_background = KNOWN_OPT_IN_BACKGROUND_FEATURES
+        .iter()
+        .map(|id| (*id).to_string())
+        .collect();
     match load() {
         Ok(cfg) if cfg.features.unreadable => FeaturesView {
             disabled: Vec::new(),
+            enabled: Vec::new(),
             unreadable: true,
             error: Some(
-                "the features block in tools.json could not be read; every feature stays enabled until it is fixed"
+                "the features block in tools.json could not be read; default-on features stay enabled and opt-in features stay disabled until it is fixed"
                     .into(),
             ),
             known_background,
+            known_opt_in_background,
         },
         Ok(cfg) => FeaturesView {
             disabled: cfg
@@ -4047,32 +4071,51 @@ pub fn features_view() -> FeaturesView {
                 .into_iter()
                 .filter(|id| !PINNED_FEATURES.contains(&id.as_str()))
                 .collect(),
+            enabled: cfg.features.enabled,
             unreadable: false,
             error: None,
             known_background,
+            known_opt_in_background,
         },
         Err(error) => FeaturesView {
             disabled: Vec::new(),
+            enabled: Vec::new(),
             unreadable: true,
             error: Some(error),
             known_background,
+            known_opt_in_background,
         },
     }
 }
 
-/// Whether the feature `id` is enabled. Fails open: an unreadable block or
-/// file enables everything, because turning a feature off is an opt-in that an
-/// unreadable setting must not impose.
+/// Whether the feature `id` is enabled.
+///
+/// Default-on features fail open: an absent or unreadable block leaves them
+/// enabled, because turning a feature off is an opt-out that a broken config
+/// must not impose. Opt-in features (`KNOWN_OPT_IN_BACKGROUND_FEATURES`) fail
+/// closed: they return `true` only when `tools.json` loaded cleanly, the
+/// `features` block is readable, and `id` is listed in `features.enabled`.
 pub fn feature_enabled(id: &str) -> bool {
+    if is_opt_in_feature(id) {
+        return load().is_ok_and(|cfg| {
+            !cfg.features.unreadable && cfg.features.enabled.iter().any(|on| on == id)
+        });
+    }
     load().map_or(true, |cfg| {
         cfg.features.unreadable || !cfg.features.disabled.iter().any(|off| off == id)
     })
 }
 
-/// Replaces the disabled list. Refused while the block is unreadable and when
-/// an id fails the shape or bounds. Ids this build does not know are kept.
-pub fn set_features(disabled: Vec<String>) -> Result<(), String> {
+/// Replaces the disabled list (and optionally the opt-in enabled list). Refused
+/// while the block is unreadable and when any id fails the shape or bounds. Ids
+/// this build does not know are kept. When `enabled` is `None`, the stored
+/// `enabled` list is left untouched so callers that only manage `disabled` do
+/// not wipe opt-in choices.
+pub fn set_features(disabled: Vec<String>, enabled: Option<Vec<String>>) -> Result<(), String> {
     validate_feature_ids(&disabled)?;
+    if let Some(ref on) = enabled {
+        validate_feature_ids(on)?;
+    }
     update(|cfg| {
         if cfg.features.unreadable {
             return Err(
@@ -4080,6 +4123,9 @@ pub fn set_features(disabled: Vec<String>) -> Result<(), String> {
             );
         }
         cfg.features.disabled = disabled;
+        if let Some(on) = enabled {
+            cfg.features.enabled = on;
+        }
         Ok(())
     })
 }
@@ -4884,11 +4930,23 @@ mod tests {
         with_temp_config(|path| {
             write_raw(path, r#"{"version":1}"#);
             assert!(feature_enabled("bg:ci-watch"));
+            assert!(feature_enabled("bg:github-alerts"));
+            assert!(!feature_enabled("bg:auto-coverage"));
+            assert!(!feature_enabled("bg:update-check"));
             let view = features_view();
-            assert!(view.disabled.is_empty() && !view.unreadable && view.error.is_none());
+            assert!(
+                view.disabled.is_empty()
+                    && view.enabled.is_empty()
+                    && !view.unreadable
+                    && view.error.is_none()
+            );
             assert_eq!(
                 view.known_background,
-                ["bg:ci-watch", "bg:devmap-live-refresh"]
+                ["bg:ci-watch", "bg:devmap-live-refresh", "bg:github-alerts"]
+            );
+            assert_eq!(
+                view.known_opt_in_background,
+                ["bg:auto-coverage", "bg:update-check"]
             );
         });
     }
@@ -4902,20 +4960,70 @@ mod tests {
             );
             assert!(!feature_enabled("bg:ci-watch"));
             assert!(feature_enabled("bg:devmap-live-refresh"));
-            set_features(vec!["bg:devmap-live-refresh".into()]).unwrap();
+            set_features(vec!["bg:devmap-live-refresh".into()], None).unwrap();
             assert!(feature_enabled("bg:ci-watch"));
             assert!(!feature_enabled("bg:devmap-live-refresh"));
             assert_eq!(
                 features_of(path),
                 serde_json::json!({"disabled": ["bg:devmap-live-refresh"]})
             );
-            set_features(Vec::new()).unwrap();
+            set_features(Vec::new(), Some(Vec::new())).unwrap();
             let stored: serde_json::Value =
                 serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
             assert!(
                 stored.get("features").is_none(),
                 "an empty list is the default and is not written"
             );
+        });
+    }
+
+    #[test]
+    fn features_opt_in_jobs_default_off_and_fail_closed_while_default_on_fails_open() {
+        with_temp_config(|path| {
+            // Absent file: default-on is enabled, opt-in is disabled.
+            assert!(feature_enabled("bg:github-alerts"));
+            assert!(!feature_enabled("bg:auto-coverage"));
+            assert!(!feature_enabled("bg:update-check"));
+
+            // Opting in enables only the listed opt-in jobs; disabling bg:github-alerts turns it off.
+            set_features(
+                vec!["bg:github-alerts".into()],
+                Some(vec!["bg:auto-coverage".into()]),
+            )
+            .unwrap();
+            assert!(!feature_enabled("bg:github-alerts"));
+            assert!(feature_enabled("bg:auto-coverage"));
+            assert!(!feature_enabled("bg:update-check"));
+            let view = features_view();
+            assert_eq!(view.disabled, ["bg:github-alerts"]);
+            assert_eq!(view.enabled, ["bg:auto-coverage"]);
+            assert!(!view.unreadable);
+
+            // Passing enabled: None preserves existing opt-in selections.
+            set_features(Vec::new(), None).unwrap();
+            assert!(feature_enabled("bg:github-alerts"));
+            assert!(feature_enabled("bg:auto-coverage"));
+            assert_eq!(features_view().enabled, ["bg:auto-coverage"]);
+
+            // Unreadable features block: default-on fails open, opt-in fails closed.
+            write_raw(
+                path,
+                r#"{"version":1,"features":{"disabled":[],"enabled":"bg:auto-coverage"}}"#,
+            );
+            assert!(feature_enabled("bg:github-alerts"));
+            assert!(!feature_enabled("bg:auto-coverage"));
+            assert!(!feature_enabled("bg:update-check"));
+            let unreadable_view = features_view();
+            assert!(unreadable_view.unreadable);
+            assert!(unreadable_view.disabled.is_empty());
+            assert!(unreadable_view.enabled.is_empty());
+            assert!(set_features(Vec::new(), Some(vec!["bg:update-check".into()])).is_err());
+
+            // Corrupt tools.json: default-on fails open, opt-in fails closed.
+            write_raw(path, "{not valid json");
+            assert!(feature_enabled("bg:github-alerts"));
+            assert!(!feature_enabled("bg:auto-coverage"));
+            assert!(!feature_enabled("bg:update-check"));
         });
     }
 
@@ -4927,7 +5035,7 @@ mod tests {
                 r#"{"version":1,"features":{"disabled":["view:work","view:mavi","section:insights:pulse"]}}"#,
             );
             assert_eq!(features_view().disabled, ["view:mavi"]);
-            set_features(vec!["view:work".into(), "bg:ci-watch".into()]).unwrap();
+            set_features(vec!["view:work".into(), "bg:ci-watch".into()], None).unwrap();
             assert_eq!(features_view().disabled, ["bg:ci-watch"]);
             assert_eq!(
                 features_of(path),
@@ -4950,10 +5058,14 @@ mod tests {
             );
             assert!(
                 feature_enabled("bg:ci-watch"),
-                "unreadable enables everything"
+                "unreadable enables default-on features"
+            );
+            assert!(
+                !feature_enabled("bg:auto-coverage"),
+                "unreadable keeps opt-in features disabled"
             );
             let view = features_view();
-            assert!(view.unreadable && view.disabled.is_empty());
+            assert!(view.unreadable && view.disabled.is_empty() && view.enabled.is_empty());
             assert!(view.error.is_some());
         });
     }
@@ -4962,7 +5074,7 @@ mod tests {
     fn features_an_unreadable_block_refuses_a_save_and_survives_an_unrelated_one() {
         with_temp_config(|path| {
             write_raw(path, r#"{"version":1,"features":{"disabled":[7]}}"#);
-            assert!(set_features(vec!["bg:ci-watch".into()]).is_err());
+            assert!(set_features(vec!["bg:ci-watch".into()], None).is_err());
             set_lappi_settings(LappiSettings {
                 ask_on_ambiguous_commit_type: true,
                 record_caller_data: false,
@@ -4998,7 +5110,11 @@ mod tests {
                 vec![format!("bg:{}", "a".repeat(62))],
                 many,
             ] {
-                assert!(set_features(bad.clone()).is_err(), "{bad:?}");
+                assert!(set_features(bad.clone(), None).is_err(), "{bad:?}");
+                assert!(
+                    set_features(Vec::new(), Some(bad.clone())).is_err(),
+                    "{bad:?}"
+                );
                 let block = serde_json::json!({"version":1,"features":{"disabled":bad}});
                 write_raw(path, &block.to_string());
                 assert!(features_view().unreadable, "{block}");
@@ -5006,8 +5122,8 @@ mod tests {
             }
             let at_limit = vec![format!("bg:{}", "a".repeat(61))];
             write_raw(path, r#"{"version":1}"#);
-            set_features(at_limit).unwrap();
-            set_features(ids(64)).unwrap();
+            set_features(at_limit, None).unwrap();
+            set_features(ids(64), None).unwrap();
             assert_eq!(features_view().disabled.len(), 64);
         });
     }
@@ -5015,17 +5131,25 @@ mod tests {
     #[test]
     fn features_surface_and_hide_ids_have_their_own_shape() {
         with_temp_config(|_path| {
-            set_features(vec![
-                "surface:fleet".into(),
-                "hide:host-load".into(),
-                "bg:ci-watch".into(),
-            ])
+            set_features(
+                vec![
+                    "surface:fleet".into(),
+                    "hide:host-load".into(),
+                    "bg:ci-watch".into(),
+                ],
+                None,
+            )
             .unwrap();
             assert_eq!(
                 features_view().disabled,
                 ["surface:fleet", "hide:host-load", "bg:ci-watch"]
             );
-            for known in KNOWN_SURFACE_FEATURES.iter().chain(KNOWN_HIDE_FEATURES) {
+            for known in KNOWN_SURFACE_FEATURES
+                .iter()
+                .chain(KNOWN_HIDE_FEATURES)
+                .chain(KNOWN_BACKGROUND_FEATURES)
+                .chain(KNOWN_OPT_IN_BACKGROUND_FEATURES)
+            {
                 validate_feature_id(known).unwrap();
             }
             for bad in [
@@ -5041,7 +5165,7 @@ mod tests {
                 "Hide:terminal",
                 "surfaces:fleet",
             ] {
-                assert!(set_features(vec![bad.to_string()]).is_err(), "{bad}");
+                assert!(set_features(vec![bad.to_string()], None).is_err(), "{bad}");
             }
         });
     }
@@ -5194,7 +5318,11 @@ mod tests {
             );
             assert!(feature_enabled("bg:ci-watch"));
             assert!(!features_view().unreadable);
-            set_features(vec!["bg:from-the-future".into(), "bg:ci-watch".into()]).unwrap();
+            set_features(
+                vec!["bg:from-the-future".into(), "bg:ci-watch".into()],
+                None,
+            )
+            .unwrap();
             assert_eq!(
                 features_of(path),
                 serde_json::json!({"disabled": ["bg:from-the-future", "bg:ci-watch"], "later": true})

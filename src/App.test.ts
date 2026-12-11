@@ -343,7 +343,7 @@ describe("App overlay wiring", () => {
     const { script } = scriptAndTemplate(source);
     expect(script).toContain("maybeNotifyGithubAlerts");
     expect(script).toContain("loadGithubAlerts");
-    expect(script).toContain("autoScanGithubAlerts");
+    expect(script).toContain("bg:github-alerts");
     expect(script).toContain('setActiveTab("insights", "health")');
     expect(script).toContain('diagnostics.warn("github-alerts:check"');
     expect(script).toContain("scanGithubAlerts(path)");

@@ -64,7 +64,15 @@
   import { isImeComposition } from "./lib/keyboard/imeGuard";
   import { sectionForChord } from "./lib/views/viewShortcuts";
   import { featureStore } from "./lib/features/featureStore";
-  import { elementHidden, featureReason, sectionDisabled, surfaceDisabled, viewDisabled } from "./lib/features/clamp";
+  import {
+    elementHidden,
+    featureReason,
+    isFeatureDisabled,
+    isFeatureEnabled,
+    sectionDisabled,
+    surfaceDisabled,
+    viewDisabled,
+  } from "./lib/features/clamp";
   import { VIEW_PANE_ID } from "./lib/views/viewRegistry";
   import Tooltip from "./lib/components/Tooltip.svelte";
   import ToastContainer from "./lib/components/ToastContainer.svelte";
@@ -1492,17 +1500,17 @@
 
     // GitHub Dependabot / code scanning at repository open. Detached from
     // boot the same way as the release check: a slow `gh api` must not delay
-    // workspace restore. Preference off means no request at all.
+    // workspace restore. Feature off means no request at all.
     //
     // The scan belongs to Insights → Health, so it also needs that section on
-    // (Settings → Features). It waits for Rust's answer so a stale last-known
-    // copy cannot start a request the user turned off.
+    // (Settings → Features). It waits for Rust's answer (`features.loaded`) so
+    // a stale last-known copy cannot start a request the user turned off.
     void featureStore.load();
     const githubScanWanted = () => {
       const features = get(featureStore);
       return (
-        get(interfaceStore).autoScanGithubAlerts &&
-        (features.loaded || features.error !== null) &&
+        features.loaded &&
+        !isFeatureDisabled("bg:github-alerts", features.disabled) &&
         !sectionDisabled("insights", "health", features.disabled)
       );
     };
@@ -1546,26 +1554,28 @@
       const path = get(repoStore).currentPath;
       if (path) scanGithubAlerts(path);
     };
-    track(interfaceStore.subscribe(reconsiderGithubScan));
     track(featureStore.subscribe(reconsiderGithubScan));
 
-    // Opt-in release check. `maybeNotifyUpdate` makes no request at all while
-    // the preference is off, so the default build never contacts the network
-    // about itself. Detached from the boot sequence deliberately: a slow or
-    // unreachable remote must not delay the workspace restoring.
+    // Opt-in release check (`bg:update-check`). `maybeNotifyUpdate` makes no
+    // request at all while the feature is off or before `featureStore` has
+    // loaded, so the default build never contacts the network about itself.
+    // Detached from the boot sequence deliberately: a slow or unreachable
+    // remote must not delay the workspace restoring.
+    const updateCheckWanted = () => isFeatureEnabled("bg:update-check", get(featureStore));
     const runBackgroundUpdateCheck = (bypassThrottle = false) => {
       if (listeners.disposed) return;
       const prefs = get(interfaceStore);
+      const enabled = updateCheckWanted();
       const expectedChannel = prefs.includeBetaUpdates ? "beta" : "stable";
       const stillValid = () => {
         if (listeners.disposed) return false;
         const current = get(interfaceStore);
         const currentChannel = current.includeBetaUpdates ? "beta" : "stable";
-        return current.checkForUpdates && currentChannel === expectedChannel;
+        return updateCheckWanted() && currentChannel === expectedChannel;
       };
       void maybeNotifyUpdate({
         prefs: {
-          checkForUpdates: prefs.checkForUpdates,
+          checkForUpdates: enabled,
           lastUpdateCheckAt: bypassThrottle ? 0 : prefs.lastUpdateCheckAt,
           dismissedUpdateVersion: prefs.dismissedUpdateVersion,
         },
@@ -1603,20 +1613,27 @@
 
     runBackgroundUpdateCheck();
 
-    let prevCheckForUpdates = $interfaceStore.checkForUpdates;
+    let prevCheckForUpdates = updateCheckWanted();
     let prevIncludeBetaUpdates = $interfaceStore.includeBetaUpdates;
-    track(
-      interfaceStore.subscribe((prefs) => {
-        const turnedOn = prefs.checkForUpdates && !prevCheckForUpdates;
-        const channelChanged =
-          prefs.checkForUpdates && prefs.includeBetaUpdates !== prevIncludeBetaUpdates;
-        prevCheckForUpdates = prefs.checkForUpdates;
-        prevIncludeBetaUpdates = prefs.includeBetaUpdates;
-        if (turnedOn || channelChanged) {
-          runBackgroundUpdateCheck(channelChanged);
-        }
-      }),
-    );
+    const reconsiderUpdateCheck = () => {
+      const enabled = updateCheckWanted();
+      const includeBeta = get(interfaceStore).includeBetaUpdates;
+      const turnedOn = enabled && !prevCheckForUpdates;
+      const turnedOff = !enabled && prevCheckForUpdates;
+      const channelChanged = enabled && includeBeta !== prevIncludeBetaUpdates;
+      prevCheckForUpdates = enabled;
+      prevIncludeBetaUpdates = includeBeta;
+      if (turnedOff) {
+        // Turning the check off clears any prior dismissal so re-enabling later
+        // reports honestly rather than staying silent about a dismissed version.
+        interfaceStore.dismissUpdateVersion("");
+      }
+      if (turnedOn || channelChanged) {
+        runBackgroundUpdateCheck(channelChanged);
+      }
+    };
+    track(featureStore.subscribe(reconsiderUpdateCheck));
+    track(interfaceStore.subscribe(reconsiderUpdateCheck));
 
     // The adaptive timer stops while the window is in the background (hidden or
     // merely unfocused, see isBackgroundDocument) and ticks once on return, but its cadence is capped at CADENCE_CEILING_MS, so an hourly

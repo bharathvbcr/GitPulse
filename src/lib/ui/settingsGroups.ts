@@ -95,8 +95,6 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   { section: "diff", label: "Opening a diff", settings: ["diff-layout", "diff-wrap", "diff-syntax", "diff-whitespace"] },
   { section: "diff", label: "Code display", settings: ["tab-width", "preferred-editor"] },
 
-  { section: "analysis", label: "When a repository opens", settings: ["auto-github-alerts", "auto-coverage"] },
-
   { section: "agents", label: "Agent defaults", settings: ["agent-defaults", "agent-isolation"] },
   {
     section: "agents",
@@ -161,7 +159,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   { section: "awake", label: "Browser throttling", settings: ["awake-browser-throttling"] },
   { section: "awake", label: "iPhone Hotspot", settings: ["awake-hotspot"] },
 
-  { section: "updates", label: "Releases", settings: ["update-check", "update-betas", "update-now"] },
+  { section: "updates", label: "Releases", settings: ["update-betas", "update-now"] },
 ];
 
 /** One group as the reader can see it right now: only the settings still on screen. */

@@ -70,6 +70,7 @@ export const WORKSPACE_PRESETS: readonly WorkspacePresetSpec[] = [
       "surface:agents",
       "bg:ci-watch",
       "bg:devmap-live-refresh",
+      "bg:github-alerts",
     ],
     prefsPatch: {
       hiddenViews: [],

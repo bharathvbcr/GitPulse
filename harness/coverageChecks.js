@@ -13,7 +13,7 @@ import { tick } from "svelte";
 import { get } from "svelte/store";
 import { repoStore } from "../src/lib/stores/repoStore";
 import { harnessStore } from "../src/lib/stores/harnessStore";
-import { interfaceStore } from "../src/lib/stores/interfaceStore";
+import { featureStore } from "../src/lib/features/featureStore";
 import { diagnostics } from "../src/lib/diagnostics/diagnostics";
 import { coverageMetric } from "../src/lib/metrics/repoMetrics";
 import { promptState, completePrompt } from "../src/lib/stores/modalStore";
@@ -427,7 +427,7 @@ export async function runCoverageChecks(ctx) {
     knobs.customReport = () => empty(world.families.map(item => ({ ...item, found: world.produced.has(item.family) })));
     setMode("custom");
     runs.length = 0;
-    interfaceStore.setAutoRunCoverage(true);
+    await featureStore.setFeature("bg:auto-coverage", true);
     await openFresh("/fixture/Auto1");
     await until(() => autoRuns("/fixture/Auto1") >= 5);
     await settle();
@@ -439,13 +439,13 @@ export async function runCoverageChecks(ctx) {
     await wait(); await wait();
     ok("the fresh report from its own run cannot start the suites again", () => autoRuns("/fixture/Auto1") === firstBatch, () => [autoRuns("/fixture/Auto1"), firstBatch]);
 
-    interfaceStore.setAutoRunCoverage(false);
+    await featureStore.setFeature("bg:auto-coverage", false);
     await openFresh("/fixture/Auto2");
     await until(() => !!card("javascript") && idle());
     await new Promise(resolve => setTimeout(resolve, 500));
     ok("without the opt-in nothing starts by itself", () => autoRuns("/fixture/Auto2") === 0);
 
-    interfaceStore.setAutoRunCoverage(true);
+    await featureStore.setFeature("bg:auto-coverage", true);
     setMode("measured");
     await openFresh("/fixture/Auto3");
     await until(() => header().includes("62.5%") && idle());
@@ -459,7 +459,7 @@ export async function runCoverageChecks(ctx) {
     await new Promise(resolve => setTimeout(resolve, 1000));
     knobs.scanDelay = 0;
     ok("a scan that lands after the user left does not start suites in that repository", () => autoRuns("/fixture/Auto4") === 0);
-    interfaceStore.setAutoRunCoverage(false);
+    await featureStore.setFeature("bg:auto-coverage", false);
     runs.length = 0;
 
     // ---- Run output: no captured stream is dropped --------------------------

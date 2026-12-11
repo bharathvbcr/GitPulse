@@ -46,7 +46,8 @@
 <script lang="ts">
   import { onDestroy, tick, untrack } from "svelte";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
-  import { interfaceStore } from "../stores/interfaceStore";
+  import { featureStore } from "../features/featureStore";
+  import { isFeatureDisabled } from "../features/clamp";
   import { invoke } from "../ipc/invoke";
   import {
     activeScanBackoff,
@@ -1143,7 +1144,13 @@
     }
     // Launch also fetches these; this call joins that in-flight request or
     // hydrates from its cache so opening Health after a warning is not empty.
-    if ($interfaceStore.autoScanGithubAlerts && !github) void scanDependabot(path);
+    if (
+      $featureStore.loaded &&
+      !isFeatureDisabled("bg:github-alerts", $featureStore.disabled) &&
+      !github
+    ) {
+      void scanDependabot(path);
+    }
   }
 
   // Declared last: the first call runs synchronously, during this script.

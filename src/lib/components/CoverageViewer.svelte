@@ -23,6 +23,8 @@
 <script lang="ts">
   import { untrack } from "svelte";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
+  import { featureStore } from "../features/featureStore";
+  import { isFeatureEnabled } from "../features/clamp";
   import { invoke } from "../ipc/invoke";
   import { runManviAction } from "../terminal/manviAction";
   import {
@@ -1262,7 +1264,7 @@
    * coverage artifacts into the working tree.
    */
   function maybeAutoRunCoverage(repo: string, guard: AsyncGuard) {
-    if (!$interfaceStore.autoRunCoverage) return;
+    if (!isFeatureEnabled("bg:auto-coverage", $featureStore)) return;
     if (autoRunAttempted.has(repo)) return;
     // A scan that landed after the user moved on must not start suites in a
     // repository they are no longer looking at.
