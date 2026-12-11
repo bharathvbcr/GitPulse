@@ -29,7 +29,8 @@ use crate::workbench::process_birth::{self, Liveness};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Registry entries one probe will read. Claude Code prunes its registry as
 /// sessions exit, so a real one holds tens of entries; past this the kind is
@@ -178,12 +179,61 @@ fn fixture_observation(path: &Path) -> Observation {
     }
 }
 
-/// Observes every agent kind on this machine.
-pub(crate) fn observe() -> Observation {
-    #[cfg(debug_assertions)]
-    if let Some(path) = std::env::var_os(OBSERVATION_FIXTURE_ENV) {
-        return fixture_observation(Path::new(&path));
+/// Single-slot singleflight TTL cache for host-wide live-session observations,
+/// modeled on `Memo<T>` in `collision_memo.rs`.
+///
+/// Holding the mutex across the scan coalesces concurrent callers onto one OS
+/// process scan and disk registry sweep. Failed scans and cancelled reads are
+/// never cached and evict any stale entry so the next caller retries at once.
+struct ObservationCache {
+    held: Mutex<Option<(Instant, Observation)>>,
+}
+
+impl ObservationCache {
+    const fn new() -> Self {
+        Self {
+            held: Mutex::new(None),
+        }
     }
+
+    fn get_or_scan(
+        &self,
+        ttl: Duration,
+        scan: impl FnOnce() -> Result<Observation, Observation>,
+    ) -> (Observation, Duration) {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((at, obs)) = held.as_ref() {
+            let age = at.elapsed();
+            if age < ttl {
+                return (obs.clone(), age);
+            }
+        }
+        let started = Instant::now();
+        match scan() {
+            Ok(obs)
+                if crate::engine::process::read_cancel::current()
+                    .is_some_and(|flag| flag.is_cancelled()) =>
+            {
+                *held = None;
+                (obs, Duration::ZERO)
+            }
+            Ok(obs) => {
+                *held = Some((started, obs.clone()));
+                (obs, Duration::ZERO)
+            }
+            Err(failed) => {
+                *held = None;
+                (failed, Duration::ZERO)
+            }
+        }
+    }
+}
+
+static OBSERVATION_CACHE: ObservationCache = ObservationCache::new();
+
+/// Runs one uncached observation scan, returning `Err(obs)` when the detector
+/// failed so the cache never retains a failed observation.
+fn observe_uncached() -> Result<Observation, Observation> {
     let configs = crate::workbench::conversation::claude_config_dirs();
     let registries: Vec<PathBuf> = configs
         .dirs
@@ -194,22 +244,65 @@ pub(crate) fn observe() -> Observation {
         Ok(scanned) => {
             let reg = read_claude_registry_snapshot(&registries, None);
             let agy_snap = crate::workbench::conversation::discover_antigravity_sessions();
-            from_scan_snapshot_with(
+            Ok(from_scan_snapshot_with(
                 &scanned.scan.sessions,
                 scanned.scan.caller,
                 &reg,
                 &agy_snap,
                 &scanned.workspace_roots,
-            )
+            ))
         }
         // A scan that exists and failed is a failed detector; falling back to
         // the registry would report its undercount as if it were the answer.
-        Err(error) if crate::sysload::procscan::SCAN_SUPPORTED => failed_scan(&error),
-        Err(_) => observe_registries(
-            &registries,
-            configs.error.as_deref(),
-            &process_birth::running_since,
-        ),
+        Err(error) if crate::sysload::procscan::SCAN_SUPPORTED => Err(failed_scan(&error)),
+        Err(_) => {
+            let obs = observe_registries(
+                &registries,
+                configs.error.as_deref(),
+                &process_birth::running_since,
+            );
+            if obs.iter().any(|kind| kind.ok) {
+                Ok(obs)
+            } else {
+                Err(obs)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+static OBSERVE_CACHED_CALLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn observe_cached_calls() -> usize {
+    OBSERVE_CACHED_CALLS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Observes every agent kind on this machine, reusing a process-wide
+/// singleflight cache while the cached observation is younger than `ttl`.
+///
+/// Returns `(observation, age)` where `age` is `Duration::ZERO` on a fresh scan
+/// or fixture read. Debug builds with `WAYLODE_TEST_SESSION_OBSERVATION` set
+/// always bypass the cache so end-to-end tests stay deterministic.
+pub(crate) fn observe_cached(ttl: Duration) -> (Observation, Duration) {
+    #[cfg(test)]
+    OBSERVE_CACHED_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    #[cfg(debug_assertions)]
+    if let Some(path) = std::env::var_os(OBSERVATION_FIXTURE_ENV) {
+        return (fixture_observation(Path::new(&path)), Duration::ZERO);
+    }
+    OBSERVATION_CACHE.get_or_scan(ttl, observe_uncached)
+}
+
+/// Observes every agent kind on this machine.
+pub(crate) fn observe() -> Observation {
+    #[cfg(debug_assertions)]
+    if let Some(path) = std::env::var_os(OBSERVATION_FIXTURE_ENV) {
+        return fixture_observation(Path::new(&path));
+    }
+    match observe_uncached() {
+        Ok(obs) | Err(obs) => obs,
     }
 }
 
@@ -3787,5 +3880,129 @@ mod fixture_tests {
         let seen = fixture_observation(&path);
         assert_eq!(seen.len(), 1, "{seen:?}");
         assert!(seen[0].ok && seen[0].kind == "manvi" && seen[0].unverified == vec![None]);
+    }
+}
+
+#[cfg(test)]
+mod observation_cache_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    fn ok_obs(tag: &str) -> Observation {
+        vec![KindObservation {
+            kind: tag.to_string(),
+            ok: true,
+            ..KindObservation::default()
+        }]
+    }
+
+    #[test]
+    fn concurrent_callers_within_ttl_share_one_scan_and_failed_scans_are_never_cached() {
+        let cache = Arc::new(ObservationCache::new());
+        let scans = Arc::new(AtomicUsize::new(0));
+        let ttl = Duration::from_secs(60);
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let leader = {
+            let (cache, scans) = (Arc::clone(&cache), Arc::clone(&scans));
+            std::thread::spawn(move || {
+                cache.get_or_scan(ttl, || {
+                    scans.fetch_add(1, Ordering::SeqCst);
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Ok(ok_obs("first"))
+                })
+            })
+        };
+
+        // Wait until the leader holds the cache lock inside `scan`.
+        entered_rx.recv().unwrap();
+
+        let arrived = Arc::new(AtomicUsize::new(0));
+        let followers: Vec<_> = (0..7)
+            .map(|_| {
+                let (cache, scans, arrived) =
+                    (Arc::clone(&cache), Arc::clone(&scans), Arc::clone(&arrived));
+                std::thread::spawn(move || {
+                    arrived.fetch_add(1, Ordering::SeqCst);
+                    cache.get_or_scan(ttl, || {
+                        scans.fetch_add(1, Ordering::SeqCst);
+                        Ok(ok_obs("follower"))
+                    })
+                })
+            })
+            .collect();
+
+        while arrived.load(Ordering::SeqCst) < followers.len() {
+            std::thread::yield_now();
+        }
+        release_tx.send(()).unwrap();
+
+        let (leader_obs, leader_age) = leader.join().unwrap();
+        assert_eq!(leader_obs.len(), 1);
+        assert_eq!(leader_obs[0].kind, "first");
+        assert_eq!(leader_age, Duration::ZERO, "leader must observe zero age");
+
+        for worker in followers {
+            let (obs, age) = worker.join().unwrap();
+            assert_eq!(obs.len(), 1);
+            assert_eq!(obs[0].kind, "first");
+            assert!(age < ttl);
+        }
+        assert_eq!(
+            scans.load(Ordering::SeqCst),
+            1,
+            "concurrent callers must coalesce onto one underlying scan"
+        );
+
+        // A failed scan when expired is never cached and evicts the stale entry.
+        let (failed, fail_age) = cache.get_or_scan(Duration::ZERO, || {
+            scans.fetch_add(1, Ordering::SeqCst);
+            Err(failed_scan("boom"))
+        });
+        assert_eq!(fail_age, Duration::ZERO);
+        assert!(failed.iter().all(|kind| !kind.ok));
+        assert_eq!(scans.load(Ordering::SeqCst), 2);
+
+        // Immediately following call with a long TTL must retry rather than serving
+        // either the failed scan or the previously evicted entry.
+        let (recovered, recovered_age) = cache.get_or_scan(ttl, || {
+            scans.fetch_add(1, Ordering::SeqCst);
+            Ok(ok_obs("recovered"))
+        });
+        assert_eq!(recovered_age, Duration::ZERO);
+        assert_eq!(recovered[0].kind, "recovered");
+        assert_eq!(scans.load(Ordering::SeqCst), 3);
+
+        // Subsequent call within TTL reuses the recovered entry.
+        let (reused, reused_age) = cache.get_or_scan(ttl, || {
+            scans.fetch_add(1, Ordering::SeqCst);
+            Ok(ok_obs("should-not-run"))
+        });
+        assert_eq!(reused[0].kind, "recovered");
+        assert!(reused_age < ttl);
+        assert_eq!(scans.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn cancelled_scan_is_not_cached() {
+        use crate::engine::process::read_cancel::{enter, ReadCancel};
+
+        let cache = ObservationCache::new();
+        let ttl = Duration::from_secs(60);
+        let cancel = ReadCancel::new();
+        {
+            let _asker = enter(Some(&cancel));
+            cancel.cancel();
+            let (obs, age) = cache.get_or_scan(ttl, || Ok(ok_obs("cancelled")));
+            assert_eq!(obs[0].kind, "cancelled");
+            assert_eq!(age, Duration::ZERO);
+        }
+
+        let (next, age) = cache.get_or_scan(ttl, || Ok(ok_obs("fresh")));
+        assert_eq!(next[0].kind, "fresh");
+        assert_eq!(age, Duration::ZERO);
     }
 }
