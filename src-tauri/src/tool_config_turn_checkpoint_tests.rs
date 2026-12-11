@@ -55,3 +55,37 @@ fn the_default_is_not_written_and_an_enabled_value_round_trips() {
     let back: ToolConfig = serde_json::from_str(&text).unwrap();
     assert!(back.turn_checkpoints.enabled);
 }
+
+fn with_temp_config(f: impl FnOnce(&Path)) {
+    let serial = crate::test_support::env::env_serial();
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("tools.json");
+    let _env = crate::test_support::env::bind_env(&serial)
+        .set(TOOL_CONFIG_ENV, &path)
+        .invalidating(invalidate_cache);
+    f(&path);
+}
+
+#[test]
+fn set_turn_checkpoint_settings_persists_toggle_and_omits_default() {
+    with_temp_config(|path| {
+        assert!(!turn_checkpoint_settings().enabled, "off by default");
+
+        set_turn_checkpoint_settings(TurnCheckpointSettings { enabled: true }).unwrap();
+        invalidate_cache();
+        assert!(turn_checkpoint_settings().enabled);
+        let stored: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(stored["turn_checkpoints"]["enabled"], true);
+
+        set_turn_checkpoint_settings(TurnCheckpointSettings { enabled: false }).unwrap();
+        invalidate_cache();
+        assert!(!turn_checkpoint_settings().enabled);
+        let stored: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        assert!(
+            stored.get("turn_checkpoints").is_none(),
+            "default disabled setting is omitted from tools.json"
+        );
+    });
+}

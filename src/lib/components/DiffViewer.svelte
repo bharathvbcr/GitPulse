@@ -257,6 +257,11 @@
   } from "../diff/fileRail";
   import { createCommitPicker, type CommitFilesRead } from "../diff/commitPick";
   import { commitLabel, compareLabel, toggleHistoryView, toggleTurnsView, type RailTab } from "../diff/historyRail";
+  import {
+    listTurnCheckpoints,
+    loadTurnCheckpointSettings,
+    turnCheckpointSettings,
+  } from "../diff/turnCheckpoints";
   import { shortHash } from "../format";
   import type { CompareFiles } from "../diff/compareTypes";
   import CommitGraphRail from "./CommitGraphRail.svelte";
@@ -459,6 +464,44 @@
   let railWidth = $state(248);
   /** Owned here so the rail's tab survives a file switch and ⌥H can flip it. */
   let railTab = $state<RailTab>("files");
+  let hasSavedTurnCheckpoints = $state(false);
+  const showTurnsTab = $derived(
+    $repoStore.currentPath !== null &&
+      ($turnCheckpointSettings.enabled || hasSavedTurnCheckpoints),
+  );
+
+  $effect(() => {
+    void loadTurnCheckpointSettings().catch(() => undefined);
+  });
+
+  $effect(() => {
+    const path = $repoStore.currentPath;
+    const enabled = $turnCheckpointSettings.enabled;
+    if (!path) {
+      hasSavedTurnCheckpoints = false;
+      return;
+    }
+    if (enabled) return;
+    let cancelled = false;
+    void listTurnCheckpoints(path, 1)
+      .then((res) => {
+        if (!cancelled) {
+          hasSavedTurnCheckpoints = res.total > 0 || res.entries.length > 0;
+        }
+      })
+      .catch(() => {
+        if (!cancelled) hasSavedTurnCheckpoints = false;
+      });
+    return () => {
+      cancelled = true;
+    };
+  });
+
+  $effect(() => {
+    if (!showTurnsTab && railTab === "turns") {
+      railTab = "files";
+    }
+  });
   let wordWrap = $state(diffDefaults.diffWordWrap);
   let syntaxOn = $state(diffDefaults.diffSyntaxHighlight);
   interface LoadedImageSide {
@@ -1876,7 +1919,7 @@
       toggleHistory();
       return;
     }
-    if (event.code === "KeyT" && !event.shiftKey && $repoStore.currentPath !== null) {
+    if (event.code === "KeyT" && !event.shiftKey && showTurnsTab) {
       if (typing) return;
       event.preventDefault();
       toggleTurns();
@@ -2541,7 +2584,7 @@
       </button>
     {/if}
 
-    {#if $repoStore.currentPath !== null}
+    {#if showTurnsTab}
       <button
         type="button"
         class="gp-btn {turnsShowing ? PRESSED : 'text-textMuted'}"
@@ -2886,6 +2929,7 @@
         width={railWidth}
         onResize={(next) => (railWidth = next)}
         bind:tab={railTab}
+        turns={showTurnsTab ? turnsPanel : undefined}
       >
         {#snippet history()}
           <CommitGraphRail
@@ -2900,14 +2944,21 @@
             onPickWorkingTree={pickWorkingTree}
           />
         {/snippet}
-        {#snippet turns()}
-          <LazyMount
-            load={loadTurnCheckpointsPanel}
-            name="Agent turn checkpoints"
-            props={{ repoPath: $repoStore.currentPath }}
-          />
-        {/snippet}
       </DiffFileRail>
+      {#snippet turnsPanel()}
+        <LazyMount
+          load={loadTurnCheckpointsPanel}
+          name="Agent turn checkpoints"
+          props={{
+            repoPath: $repoStore.currentPath,
+            onRestored: () => {
+              if ($repoStore.currentPath) {
+                void repoStore.refresh($repoStore.currentPath);
+              }
+            },
+          }}
+        />
+      {/snippet}
     {/if}
 
     <div class="flex min-w-0 flex-1 flex-col">

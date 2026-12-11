@@ -625,6 +625,12 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     keywords: "idle memory efficiency shed shedding hibernate hibernation webview gpu webgl ram footprint background balanced aggressive off ptyd wake skeleton",
   },
   {
+    id: "turn-checkpoints",
+    section: "agents",
+    label: "Turn checkpoints",
+    keywords: "turn checkpoints snapshots worktree hash agent boundaries restore undo refs gitpulse turns",
+  },
+  {
     id: "host-load-swap",
     section: "agents",
     label: "Host load: swap used",

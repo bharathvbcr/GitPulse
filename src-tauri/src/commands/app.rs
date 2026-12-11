@@ -505,6 +505,25 @@ pub async fn cmd_host_load_settings_save(
     .await
 }
 
+/// Current turn-checkpoint settings, as stored (off by default).
+#[tauri::command(async)]
+pub async fn cmd_turn_checkpoint_settings(
+) -> Result<crate::tool_config::TurnCheckpointSettings, IpcError> {
+    off_thread(|| Ok(crate::tool_config::turn_checkpoint_settings())).await
+}
+
+/// Persists turn-checkpoint settings to `tools.json` and returns the stored value.
+#[tauri::command(async)]
+pub async fn cmd_turn_checkpoint_settings_save(
+    settings: crate::tool_config::TurnCheckpointSettings,
+) -> Result<crate::tool_config::TurnCheckpointSettings, IpcError> {
+    off_thread(move || {
+        crate::tool_config::set_turn_checkpoint_settings(settings)?;
+        Ok(crate::tool_config::turn_checkpoint_settings())
+    })
+    .await
+}
+
 /// Current idle memory efficiency settings, as stored.
 #[tauri::command(async)]
 pub async fn cmd_idle_memory_settings() -> Result<crate::tool_config::IdleMemorySettings, IpcError>

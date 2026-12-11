@@ -11,9 +11,16 @@ import {
   filterTurnCheckpoints,
   formatOmissionSummary,
   formatRelativeTurnTime,
+  getTurnCheckpointSettings,
+  isDirtyWorktreeRestoreError,
   listTurnCheckpoints,
+  loadTurnCheckpointSettings,
+  resetTurnCheckpointSettingsCacheForTests,
   restoreTurnCheckpoint,
+  saveTurnCheckpointSettings,
   totalOmittedFiles,
+  turnCheckpointSettings,
+  updateTurnCheckpointSettings,
   type Omissions,
   type TurnCheckpointSummary,
 } from "./turnCheckpoints";
@@ -132,5 +139,56 @@ describe("turnCheckpoints helpers", () => {
     expect(formatRelativeTurnTime(now - 300, now)).toBe("5m ago");
     expect(formatRelativeTurnTime(now - 7_200, now)).toBe("2h ago");
     expect(formatRelativeTurnTime(now - 172_800, now)).toBe("2d ago");
+  });
+
+  it("loads and saves turn checkpoint settings via IPC and updates the shared store", async () => {
+    resetTurnCheckpointSettingsCacheForTests();
+    invoke.mockReset();
+    invoke.mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === "cmd_turn_checkpoint_settings") return { enabled: false };
+      if (cmd === "cmd_turn_checkpoint_settings_save") {
+        return (args as { settings: { enabled: boolean } }).settings;
+      }
+      return {};
+    });
+
+    const initial = await getTurnCheckpointSettings();
+    expect(initial).toEqual({ enabled: false });
+
+    const loaded = await loadTurnCheckpointSettings(true);
+    expect(loaded).toEqual({ enabled: false });
+
+    let latest = { enabled: false };
+    const unsub = turnCheckpointSettings.subscribe((val) => {
+      latest = val;
+    });
+    const saved = await updateTurnCheckpointSettings(true);
+    expect(saved).toEqual({ enabled: true });
+    expect(latest).toEqual({ enabled: true });
+
+    const directSaved = await saveTurnCheckpointSettings({ enabled: false });
+    expect(directSaved).toEqual({ enabled: false });
+    unsub();
+
+    expect(invoke.mock.calls).toContainEqual(["cmd_turn_checkpoint_settings"]);
+    expect(invoke.mock.calls).toContainEqual([
+      "cmd_turn_checkpoint_settings_save",
+      { settings: { enabled: true } },
+    ]);
+  });
+
+  it("detects dirty-worktree restore refusal errors accurately", () => {
+    expect(
+      isDirtyWorktreeRestoreError(
+        "working tree has uncommitted changes; pass force=true to overwrite them",
+      ),
+    ).toBe(true);
+    expect(
+      isDirtyWorktreeRestoreError({
+        message: "working tree became dirty before restore; pass force=true to overwrite",
+      }),
+    ).toBe(true);
+    expect(isDirtyWorktreeRestoreError("checkpoint ref not found")).toBe(false);
+    expect(isDirtyWorktreeRestoreError(null)).toBe(false);
   });
 });

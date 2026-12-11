@@ -727,6 +727,25 @@ impl WorkbenchState {
         if method == "queue.verify_combined" {
             return queue_driver::verify_combined(self, input);
         }
+        if method == "rate_governor.status" {
+            let parsed: Value = if input.trim().is_empty() {
+                json!({})
+            } else {
+                serde_json::from_str(input)
+                    .map_err(|e| WorkbenchError::new("invalid_input", e.to_string()))?
+            };
+            let provider = parsed
+                .get("provider")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let gov = rate_governor::RateGovernor::shared();
+            let providers = match provider {
+                Some(p) => vec![gov.snapshot(p)],
+                None => gov.all_snapshots(),
+            };
+            return Ok(json!({ "providers": providers }));
+        }
         if method == "github_sync.poll" {
             return github_sync::poll(self, input);
         }
@@ -2835,5 +2854,33 @@ done
             .register(reclone.to_str().unwrap(), "unused", "register-2")
             .unwrap();
         assert_eq!(again["repository"]["id"], "repo-1");
+    }
+
+    #[test]
+    fn rate_governor_status_query_exposes_provider_backoff_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = state(&dir.path().join("profile.sqlite"));
+        let provider = "test-status-query-provider";
+        super::rate_governor::RateGovernor::shared()
+            .record_rate_limit(provider, Some(std::time::Duration::from_secs(30)));
+
+        let single = host
+            .request(
+                "rate_governor.status",
+                &json!({ "provider": provider }).to_string(),
+            )
+            .unwrap();
+        let providers = single["providers"].as_array().unwrap();
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0]["provider"], provider);
+        assert!(providers[0]["consecutive_429s"].as_u64().unwrap() >= 1);
+        assert!(providers[0]["backoff_remaining_ms"].as_u64().unwrap() > 0);
+
+        let all = host.request("rate_governor.status", "{}").unwrap();
+        assert!(all["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["provider"] == provider));
     }
 }

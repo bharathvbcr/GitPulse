@@ -6,6 +6,7 @@
 //! preventing synchronized 429 retry storms when launching 10+ parallel lanes.
 
 use serde::Serialize;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
@@ -44,13 +45,13 @@ impl Default for RateGovernorConfig {
 }
 
 impl RateGovernorConfig {
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn with_default_cap(mut self, cap: usize) -> Self {
         self.default_max_concurrent = cap.max(1);
         self
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn with_provider_cap(mut self, provider: &str, cap: usize) -> Self {
         self.provider_caps
             .insert(RateGovernor::canonical_provider(provider), cap.max(1));
@@ -100,7 +101,6 @@ impl std::fmt::Display for RateLimitWait {
 
 impl std::error::Error for RateLimitWait {}
 
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ProviderRateSnapshot {
     pub provider: String,
@@ -113,7 +113,6 @@ pub struct ProviderRateSnapshot {
 #[derive(Debug, Default)]
 struct ProviderState {
     in_flight: usize,
-    cap_override: Option<usize>,
     consecutive_429s: u32,
     blocked_until: Option<Instant>,
 }
@@ -140,7 +139,7 @@ pub struct RatePermit {
 }
 
 impl RatePermit {
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn provider(&self) -> &str {
         &self.provider
     }
@@ -207,9 +206,6 @@ impl RateGovernor {
     }
 
     fn cap_for(state: &GovernorState, key: &str) -> usize {
-        if let Some(cap) = state.providers.get(key).and_then(|p| p.cap_override) {
-            return cap.max(1);
-        }
         if let Some(cap) = state.config.provider_caps.get(key) {
             return (*cap).max(1);
         }
@@ -226,21 +222,8 @@ impl RateGovernor {
         Self::cap_for(&guard, &key)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn set_provider_cap(&self, provider: &str, max_concurrent: usize) {
-        let key = Self::canonical_provider(provider);
-        let mut guard = self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        guard.providers.entry(key).or_default().cap_override = Some(max_concurrent.max(1));
-        drop(guard);
-        self.inner.changed.notify_all();
-    }
-
     /// Non-blocking attempt to acquire a concurrency permit for `provider`.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn try_acquire(&self, provider: &str) -> Result<RatePermit, RateLimitWait> {
         let key = Self::canonical_provider(provider);
         let now = Instant::now();
@@ -434,7 +417,7 @@ impl RateGovernor {
             .and_then(|until| (until > now).then(|| until.saturating_duration_since(now)))
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Returns a point-in-time snapshot of `provider`'s concurrency and active 429 cooldown.
     pub fn snapshot(&self, provider: &str) -> ProviderRateSnapshot {
         let key = Self::canonical_provider(provider);
         let now = Instant::now();
@@ -443,10 +426,29 @@ impl RateGovernor {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let cap = Self::cap_for(&guard, &key);
+        Self::snapshot_locked(&guard, &key, now)
+    }
+
+    /// Returns sorted point-in-time snapshots for all providers currently tracked by this governor.
+    pub fn all_snapshots(&self) -> Vec<ProviderRateSnapshot> {
+        let now = Instant::now();
+        let guard = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut keys: Vec<String> = guard.providers.keys().cloned().collect();
+        keys.sort();
+        keys.into_iter()
+            .map(|key| Self::snapshot_locked(&guard, &key, now))
+            .collect()
+    }
+
+    fn snapshot_locked(guard: &GovernorState, key: &str, now: Instant) -> ProviderRateSnapshot {
+        let cap = Self::cap_for(guard, key);
         let (in_flight, consecutive_429s, backoff_remaining_ms) = guard
             .providers
-            .get(&key)
+            .get(key)
             .map(|entry| {
                 let rem = entry
                     .blocked_until
@@ -456,12 +458,67 @@ impl RateGovernor {
             })
             .unwrap_or((0, 0, 0));
         ProviderRateSnapshot {
-            provider: key,
+            provider: key.to_owned(),
             in_flight,
             max_concurrent: cap,
             consecutive_429s,
             backoff_remaining_ms,
         }
+    }
+
+    /// Strips ANSI CSI, OSC, and 2-byte ESC escape sequences from terminal text
+    /// before scanning for rate-limit signals so SGR color codes cannot split
+    /// phrases like `HTTP 429 Too Many Requests`.
+    pub fn strip_ansi_escapes(text: &str) -> Cow<'_, str> {
+        if !text.as_bytes().contains(&0x1b) {
+            return Cow::Borrowed(text);
+        }
+        let bytes = text.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == 0x1b {
+                i += 1;
+                if i >= bytes.len() {
+                    break;
+                }
+                match bytes[i] {
+                    // CSI sequence: ESC [ <params 0x30..=0x3F>* <intermediates 0x20..=0x2F>* <final 0x40..=0x7E>
+                    b'[' => {
+                        i += 1;
+                        while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                            i += 1;
+                        }
+                        if i < bytes.len() {
+                            i += 1;
+                        }
+                    }
+                    // OSC sequence: ESC ] ... (BEL | ST)
+                    b']' => {
+                        i += 1;
+                        while i < bytes.len() {
+                            if bytes[i] == 0x07 {
+                                i += 1;
+                                break;
+                            }
+                            if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                                i += 2;
+                                break;
+                            }
+                            i += 1;
+                        }
+                    }
+                    // Other 2-byte ESC sequences
+                    _ => {
+                        i += 1;
+                    }
+                }
+            } else {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+        Cow::Owned(String::from_utf8_lossy(&out).into_owned())
     }
 
     /// Detects explicit API `429` / rate-limit error phrases in provider output
@@ -539,10 +596,9 @@ mod tests {
                 limit: 2
             }
         ));
-        gov.set_provider_cap("codex", 3);
-        let p3 = gov.try_acquire("codex").unwrap();
         assert!(gov.try_acquire("claude").is_ok());
-        drop((p1, p2, p3));
+        drop((p1, p2));
+        assert!(gov.try_acquire("codex").is_ok());
     }
 
     #[test]
@@ -646,5 +702,36 @@ mod tests {
             RateGovernor::detect_rate_limit_signal("error: rate_limit_error"),
             Some(Duration::ZERO)
         );
+    }
+
+    #[test]
+    fn strips_ansi_sequences_and_lists_all_provider_snapshots() {
+        let plain = "no escapes here";
+        assert!(matches!(
+            RateGovernor::strip_ansi_escapes(plain),
+            Cow::Borrowed("no escapes here")
+        ));
+
+        let colored =
+            "\x1b[31mHTTP \x1b[1;31m429\x1b[0m Too Many Requests\n\x1b]0;agent\x07Retry-After: 7";
+        let stripped = RateGovernor::strip_ansi_escapes(colored);
+        assert_eq!(
+            RateGovernor::detect_rate_limit_signal(&stripped),
+            Some(Duration::from_secs(7))
+        );
+
+        let gov = RateGovernor::new(RateGovernorConfig {
+            base_backoff: Duration::from_secs(30),
+            ..Default::default()
+        });
+        let _p = gov.try_acquire("claude").unwrap();
+        gov.record_rate_limit("codex", None);
+        let snaps = gov.all_snapshots();
+        assert_eq!(snaps.len(), 2);
+        assert_eq!(snaps[0].provider, "claude");
+        assert_eq!(snaps[0].in_flight, 1);
+        assert_eq!(snaps[1].provider, "codex");
+        assert_eq!(snaps[1].consecutive_429s, 1);
+        assert!(snaps[1].backoff_remaining_ms > 0);
     }
 }

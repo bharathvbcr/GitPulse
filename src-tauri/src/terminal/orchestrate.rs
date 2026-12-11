@@ -933,6 +933,7 @@ struct OrchestratedRecord {
     blocks: Option<CommandBlockRecorder>,
     telemetry: SharedSessionTelemetry,
     rate_permit: Option<crate::workbench::rate_governor::RatePermit>,
+    last_rate_limit_at: Option<Instant>,
     /// What the session is, minted at spawn ([`OrchestrationRegistry::bind_identity`]).
     /// Absent for a session restored from the terminal host, which carries no
     /// identity until the ledger does (spec 004 T-15).
@@ -1025,10 +1026,28 @@ impl Drop for OrchestrationRegistry {
     }
 }
 
+/// Minimum interval between recorded 429 backoff events for the same session so
+/// a multi-line rate-limit error banner split across PTY chunks counts once.
+const RATE_LIMIT_SIGNAL_DEBOUNCE: Duration = Duration::from_secs(2);
+
 /// Applies one batch of a session's output to its screen, block recorder and
 /// (for a host session) telemetry scanner. Holds the registry lock for that
 /// one batch only (`BATCH_BYTES`), so a reader waits behind at most one.
 fn apply_screen_batch(inner: &Mutex<RegistryInner>, feed: &ScreenFeed, batch: &Batch) {
+    apply_screen_batch_with_governor(
+        inner,
+        feed,
+        batch,
+        crate::workbench::rate_governor::RateGovernor::shared(),
+    );
+}
+
+fn apply_screen_batch_with_governor(
+    inner: &Mutex<RegistryInner>,
+    feed: &ScreenFeed,
+    batch: &Batch,
+    governor: &crate::workbench::rate_governor::RateGovernor,
+) {
     let mut guard = inner
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1037,6 +1056,7 @@ fn apply_screen_batch(inner: &Mutex<RegistryInner>, feed: &ScreenFeed, batch: &B
     if !feed.is_current(batch) {
         return;
     }
+    let mut rate_limit_launcher: Option<String> = None;
     if let Some(record) = guard.sessions.get_mut(&batch.session) {
         let (rows, cols) = (record.rows, record.cols);
         if record.parser.is_some() {
@@ -1070,6 +1090,12 @@ fn apply_screen_batch(inner: &Mutex<RegistryInner>, feed: &ScreenFeed, batch: &B
                 if let Ok(mut tel) = record.telemetry.0.lock() {
                     tel.last_output_ms = clock_ms();
                 }
+                let debounced = record
+                    .last_rate_limit_at
+                    .is_some_and(|at| at.elapsed() < RATE_LIMIT_SIGNAL_DEBOUNCE);
+                if record.launcher != "shell" && !debounced {
+                    rate_limit_launcher = Some(record.launcher.clone());
+                }
             }
             #[cfg(unix)]
             {
@@ -1082,6 +1108,26 @@ fn apply_screen_batch(inner: &Mutex<RegistryInner>, feed: &ScreenFeed, batch: &B
         }
     }
     feed.applied(batch);
+    drop(guard);
+
+    if let Some(launcher) = rate_limit_launcher {
+        let text = String::from_utf8_lossy(&batch.bytes);
+        if let Some(cooldown) = record_agent_output_rate_limit(&launcher, &text, governor) {
+            let mut guard = inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(record) = guard.sessions.get_mut(&batch.session) {
+                record.last_rate_limit_at = Some(Instant::now());
+            }
+            drop(guard);
+            log::warn!(
+                target: "terminal",
+                "429 rate-limit signal detected for session {} ({launcher}); backing off for {}ms",
+                batch.session,
+                cooldown.as_millis()
+            );
+        }
+    }
 }
 
 fn run_screen_worker(inner: &Mutex<RegistryInner>, changed: &Condvar, feed: &ScreenFeed) {
@@ -1273,6 +1319,7 @@ impl OrchestrationRegistry {
                 blocks,
                 telemetry,
                 rate_permit: None,
+                last_rate_limit_at: None,
                 posture: None,
                 isolation_posture: crate::isolation::policy::IsolationPosture::Native,
             },
@@ -1460,6 +1507,7 @@ impl OrchestrationRegistry {
                     blocks: track_screen.then(CommandBlockRecorder::default),
                     telemetry,
                     rate_permit: None,
+                    last_rate_limit_at: None,
                     posture: None,
                     isolation_posture: snap.isolation_posture,
                 },
@@ -3848,7 +3896,6 @@ fn acquire_agent_launch_permit(
         .map_err(|wait| format!("swarm rate governor throttled {launcher} spawn: {wait}"))
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn record_agent_output_rate_limit(
     launcher: &str,
     text: &str,
@@ -3857,7 +3904,8 @@ fn record_agent_output_rate_limit(
     if launcher == "shell" {
         return None;
     }
-    let hint = crate::workbench::rate_governor::RateGovernor::detect_rate_limit_signal(text)?;
+    let cleaned = crate::workbench::rate_governor::RateGovernor::strip_ansi_escapes(text);
+    let hint = crate::workbench::rate_governor::RateGovernor::detect_rate_limit_signal(&cleaned)?;
     Some(governor.record_rate_limit(launcher, (!hint.is_zero()).then_some(hint)))
 }
 
@@ -9425,6 +9473,65 @@ pub(crate) mod tests {
         assert!(cooldown >= Duration::from_secs(54), "{cooldown:?}");
         assert!(acquire_agent_launch_permit("codex", &gov, Duration::from_millis(10)).is_err());
         assert!(acquire_agent_launch_permit("claude", &gov, Duration::from_millis(10)).is_ok());
+    }
+
+    #[test]
+    fn screen_batch_strips_ansi_debounces_429_and_ignores_shell_or_normal_output() {
+        use crate::workbench::rate_governor::{RateGovernor, RateGovernorConfig};
+
+        let gov = RateGovernor::new(RateGovernorConfig {
+            default_max_concurrent: 2,
+            base_backoff: Duration::from_secs(60),
+            max_backoff: Duration::from_secs(120),
+            jitter_ratio: 0.1,
+            ..Default::default()
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().canonicalize().unwrap();
+        let state = TerminalSessions::default();
+        tracked_child(&state, &repo, "codex-1");
+        tracked_child(&state, &repo, "shell-1");
+        {
+            let mut inner = state.orchestration.lock();
+            inner.sessions.get_mut("codex-1").unwrap().launcher = "codex".to_owned();
+            inner.sessions.get_mut("shell-1").unwrap().launcher = "shell".to_owned();
+        }
+
+        // Helper that pushes bytes into a dedicated feed and runs one batch through our governor.
+        let feed = ScreenFeed::default();
+        feed.register("codex-1");
+        feed.register("shell-1");
+
+        // Normal test output containing "429" must not trigger backoff.
+        feed.push("codex-1", b"cargo test 429 passed\r\n", false);
+        let b0 = feed.take().unwrap();
+        apply_screen_batch_with_governor(&state.orchestration.inner, &feed, &b0, &gov);
+        assert_eq!(gov.snapshot("codex").consecutive_429s, 0);
+
+        // Shell session outputting HTTP 429 must never trigger backoff.
+        feed.push("shell-1", b"HTTP 429 Too Many Requests\r\n", false);
+        let b_shell = feed.take().unwrap();
+        apply_screen_batch_with_governor(&state.orchestration.inner, &feed, &b_shell, &gov);
+        assert_eq!(gov.snapshot("shell").consecutive_429s, 0);
+
+        // ANSI-colored 429 output from a codex child triggers backoff on codex only.
+        feed.push(
+            "codex-1",
+            b"\x1b[31mHTTP \x1b[1m429\x1b[0m Too Many Requests\r\n",
+            false,
+        );
+        let b1 = feed.take().unwrap();
+        apply_screen_batch_with_governor(&state.orchestration.inner, &feed, &b1, &gov);
+        assert_eq!(gov.snapshot("codex").consecutive_429s, 1);
+        assert!(acquire_agent_launch_permit("codex", &gov, Duration::from_millis(10)).is_err());
+        assert!(acquire_agent_launch_permit("claude", &gov, Duration::from_millis(10)).is_ok());
+
+        // Second 429 line in the same error banner within debounce window is ignored.
+        feed.push("codex-1", b"error: rate_limit_error\r\n", false);
+        let b2 = feed.take().unwrap();
+        apply_screen_batch_with_governor(&state.orchestration.inner, &feed, &b2, &gov);
+        assert_eq!(gov.snapshot("codex").consecutive_429s, 1);
     }
 
     #[test]

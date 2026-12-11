@@ -1,7 +1,81 @@
 /**
  * IPC helpers and pure formatters for `refs/gitpulse/turns/` checkpoint browsing.
  */
+import { writable } from "svelte/store";
 import { invoke } from "../ipc/invoke";
+
+export interface TurnCheckpointSettings {
+  enabled: boolean;
+}
+
+const DEFAULT_TURN_CHECKPOINT_SETTINGS: TurnCheckpointSettings = { enabled: false };
+
+/** Shared reactive store keeping Settings → Agents and DiffViewer in sync. */
+export const turnCheckpointSettings = writable<TurnCheckpointSettings>(
+  DEFAULT_TURN_CHECKPOINT_SETTINGS,
+);
+
+let settingsLoaded = false;
+
+export async function getTurnCheckpointSettings(): Promise<TurnCheckpointSettings> {
+  return invoke<TurnCheckpointSettings>("cmd_turn_checkpoint_settings");
+}
+
+export async function saveTurnCheckpointSettings(
+  settings: TurnCheckpointSettings,
+): Promise<TurnCheckpointSettings> {
+  return invoke<TurnCheckpointSettings>("cmd_turn_checkpoint_settings_save", { settings });
+}
+
+export async function loadTurnCheckpointSettings(force = false): Promise<TurnCheckpointSettings> {
+  if (settingsLoaded && !force) {
+    let current = DEFAULT_TURN_CHECKPOINT_SETTINGS;
+    turnCheckpointSettings.subscribe((v) => {
+      current = v;
+    })();
+    return current;
+  }
+  const next = await getTurnCheckpointSettings();
+  settingsLoaded = true;
+  turnCheckpointSettings.set(next);
+  return next;
+}
+
+export async function updateTurnCheckpointSettings(
+  enabled: boolean,
+): Promise<TurnCheckpointSettings> {
+  const saved = await saveTurnCheckpointSettings({ enabled });
+  settingsLoaded = true;
+  turnCheckpointSettings.set(saved);
+  return saved;
+}
+
+export function resetTurnCheckpointSettingsCacheForTests(): void {
+  settingsLoaded = false;
+  turnCheckpointSettings.set(DEFAULT_TURN_CHECKPOINT_SETTINGS);
+}
+
+/**
+ * Returns true when `cmd_restore_turn_checkpoint` refused because the worktree
+ * has uncommitted changes and requires an explicit `force: true` confirmation.
+ */
+export function isDirtyWorktreeRestoreError(err: unknown): boolean {
+  const raw =
+    typeof err === "string"
+      ? err
+      : err && typeof err === "object"
+        ? [
+            "message" in err ? String((err as { message?: unknown }).message ?? "") : "",
+            "detail" in err ? String((err as { detail?: unknown }).detail ?? "") : "",
+          ].join(" ")
+        : String(err ?? "");
+  const lower = raw.toLowerCase();
+  return (
+    lower.includes("working tree has uncommitted changes") ||
+    lower.includes("working tree became dirty before restore") ||
+    lower.includes("pass force=true to overwrite")
+  );
+}
 
 /** Mirrors `Omissions` in src-tauri/src/engine/turn_checkpoint.rs: what a checkpoint left out. */
 export interface Omissions {

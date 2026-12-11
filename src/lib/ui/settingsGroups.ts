@@ -115,6 +115,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
     settings: [
       "host-load",
       "idle-memory",
+      "turn-checkpoints",
       "host-load-swap",
       "host-load-compressor",
       "host-load-cpu",
