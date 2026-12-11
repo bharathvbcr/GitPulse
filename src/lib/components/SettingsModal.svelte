@@ -119,6 +119,7 @@
   import LocalModelServers from "./LocalModelServers.svelte";
   import ManviStewardSettings from "./ManviStewardSettings.svelte";
   import { harnessStore } from "../stores/harnessStore";
+  import { resetAllOnboarding } from "../tools/onboardingStore";
   import {
     MANVI_FOCUS_TARGETS,
     manviFocusRequest,
@@ -243,13 +244,13 @@
   }
 
   /** Tells the reader the click did something; cleared when Settings closes. */
-  let tipsStatus = $state("");
-  function resetTips() {
-    interfaceStore.resetCoachMarks();
-    tipsStatus = "Tips restored";
+  let onboardingStatus = $state("");
+  async function resetOnboarding() {
+    const ok = await resetAllOnboarding();
+    onboardingStatus = ok ? "Onboarding reset" : "Couldn't reset onboarding";
   }
   $effect(() => {
-    if (!isOpen) tipsStatus = "";
+    if (!isOpen) onboardingStatus = "";
   });
 
   async function refreshLaunchAtLogin() {
@@ -1142,8 +1143,8 @@
                   filtering={!filter.all}
                   {themePreference}
                   onTheme={setTheme}
-                  {tipsStatus}
-                  onResetTips={resetTips}
+                  {onboardingStatus}
+                  onResetOnboarding={() => void resetOnboarding()}
                   onReplayTour={replayWalkthrough}
                 />
               {:else if entry.id === "layout"}

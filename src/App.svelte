@@ -96,13 +96,13 @@
   import DropOverlay from "./lib/components/DropOverlay.svelte";
   import {
     dismissFirstRun,
+    hydrateOnboarding,
     onboardingStore,
     openSetupWizard,
-    refreshToolConfig,
     refreshToolsStatus,
   } from "./lib/tools/onboardingStore";
 
-  const showFirstRunCard = onboardingStore.showFirstRunCard;
+  const showWelcomeChecklist = onboardingStore.showWelcomeChecklist;
   const setupWizard = onboardingStore.wizard;
   import WorkspaceView from "./lib/components/WorkspaceView.svelte";
   import LazyView from "./lib/components/LazyView.svelte";
@@ -853,7 +853,7 @@
     window.addEventListener("gitpulse:setup-tools", openToolsSetup);
     track(() => window.removeEventListener("gitpulse:setup-tools", openToolsSetup));
     void refreshToolsStatus();
-    void refreshToolConfig();
+    void hydrateOnboarding();
 
     let appBracketPrefix: "[" | "]" | null = null;
     let appBracketTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1906,6 +1906,51 @@
           </button>
         </div>
 
+        {#if $showWelcomeChecklist}
+          <div
+            class="w-full text-left rounded-xl border border-accent/35 bg-surface/60 p-3.5 space-y-2.5"
+            data-testid="welcome-onboarding-checklist"
+          >
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-xs font-semibold text-textPrimary">Get started</span>
+              <button
+                type="button"
+                class="text-micro text-textMuted hover:text-textPrimary"
+                onclick={() => void dismissFirstRun()}
+              >
+                Dismiss
+              </button>
+            </div>
+            <p class="text-meta text-textMuted leading-relaxed">
+              Take the 9-step walkthrough, pick a workspace preset, or set up optional DevCouncil and Manvi CLIs.
+            </p>
+            <LazyMount load={loadWorkspacePresetPicker} name="the workspace preset picker" />
+            <div class="flex flex-wrap items-center gap-2 pt-1">
+              <button
+                type="button"
+                class="gp-btn text-meta px-2.5 py-1"
+                onclick={() => window.dispatchEvent(new CustomEvent("waylode:open-walkthrough"))}
+              >
+                Guided walkthrough
+              </button>
+              <button
+                type="button"
+                class="gp-btn text-meta px-2.5 py-1"
+                onclick={() => openSetupWizard("devmap", "explain")}
+              >
+                Optional tools
+              </button>
+              <button
+                type="button"
+                class="gp-btn text-meta px-2.5 py-1"
+                onclick={() => openSetupWizard("devmap", "connect")}
+              >
+                Connect agent
+              </button>
+            </div>
+          </div>
+        {/if}
+
         {#if $repoStore.recentRepos.length > 0}
           <div class="w-full text-left pt-4">
             <div class="flex items-center gap-1.5 gp-label mb-2">
@@ -2020,42 +2065,6 @@
       shortcut="⌘K"
       class="bottom-10 right-6"
     />
-
-    {#if $showFirstRunCard}
-      <div
-        style:z-index={LAYERS.TOUR} class="gp-pop gp-card fixed bottom-10 left-6 max-w-sm rounded-2xl border border-accent/35 bg-surface p-3 shadow-float"
-        role="status"
-      >
-        <div class="text-xs font-semibold text-textPrimary mb-1">DevCouncil &amp; Manvi setup</div>
-        <p class="text-meta text-textMuted leading-relaxed mb-2">
-          Install DevCouncil (DevMap + Analysis suite) and Manvi in one step, or connect Claude Code, Codex, and Cursor to Waylode's MCP server — core Git works without either.
-        </p>
-        <LazyMount load={loadWorkspacePresetPicker} name="the workspace preset picker" />
-        <div class="flex items-center gap-2 mt-2">
-          <button
-            type="button"
-            class="gp-btn text-meta px-2 py-0.5"
-            onclick={() => openSetupWizard("devmap", "explain")}
-          >
-            Install DevCouncil &amp; Manvi
-          </button>
-          <button
-            type="button"
-            class="gp-btn text-meta px-2 py-0.5"
-            onclick={() => openSetupWizard("devmap", "connect")}
-          >
-            Connect agent
-          </button>
-          <button
-            type="button"
-            class="text-meta text-textMuted hover:text-textPrimary"
-            onclick={() => void dismissFirstRun()}
-          >
-            Dismiss
-          </button>
-        </div>
-      </div>
-    {/if}
   {/if}
   </div>
 

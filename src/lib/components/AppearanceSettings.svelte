@@ -52,8 +52,8 @@
     filtering = false,
     themePreference,
     onTheme,
-    tipsStatus = "",
-    onResetTips,
+    onboardingStatus = "",
+    onResetOnboarding,
     onReplayTour,
   }: {
     /** Whether a control survives the search filter and the host's capabilities. */
@@ -62,8 +62,8 @@
     filtering?: boolean;
     themePreference: ThemePreference;
     onTheme: (preference: ThemePreference) => void;
-    tipsStatus?: string;
-    onResetTips: () => void;
+    onboardingStatus?: string;
+    onResetOnboarding: () => void;
     onReplayTour: () => void;
   } = $props();
 
@@ -840,7 +840,7 @@
   <!-- Interface -->
   <section
     class="gp-card p-4 flex flex-col gap-3"
-    hidden={!any(["timestamps", "branch-rows", "coach-marks", "walkthrough-replay"])}
+    hidden={!any(["timestamps", "branch-rows", "onboarding"])}
     data-group="interface"
   >
     <h3 class="gp-label">Interface</h3>
@@ -882,34 +882,25 @@
     </div>
 
     <div
-      data-setting="coach-marks"
-      hidden={!shown("coach-marks")}
+      data-setting="onboarding"
+      hidden={!shown("onboarding")}
       class="flex items-center justify-between gap-3"
     >
       <div class="min-w-0">
-        <div class="text-meta font-medium text-textPrimary">First-run coach marks</div>
-        <div class="text-micro text-textMuted">Bring back the one-time tips shown on a fresh install.</div>
-      </div>
-      <button type="button" onclick={onResetTips} class="gp-btn shrink-0" data-variant="secondary" data-size="sm">
-        Reset tips
-      </button>
-      {#if tipsStatus}<span class="text-micro text-textMuted" role="status">{tipsStatus}</span>{/if}
-    </div>
-
-    <div
-      data-setting="walkthrough-replay"
-      hidden={!shown("walkthrough-replay")}
-      class="flex items-center justify-between gap-3"
-    >
-      <div class="min-w-0">
-        <div class="text-meta font-medium text-textPrimary">Guided walkthrough</div>
+        <div class="text-meta font-medium text-textPrimary">Onboarding &amp; guided walkthrough</div>
         <div class="text-micro text-textMuted">
-          Replay the six-step tour. It starts from where you left off, or from the beginning once finished.
+          Replay the 9-step guided walkthrough (resumes where you left off, or restarts once finished) or reset all onboarding progress, coach marks, and checklist state stored in <span class="font-mono">tools.json</span>.
         </div>
       </div>
-      <button type="button" onclick={onReplayTour} class="gp-btn shrink-0" data-variant="secondary" data-size="sm">
-        Replay tour
-      </button>
+      <div class="flex items-center gap-2 shrink-0">
+        {#if onboardingStatus}<span class="text-micro text-textMuted" role="status">{onboardingStatus}</span>{/if}
+        <button type="button" onclick={onReplayTour} class="gp-btn" data-variant="secondary" data-size="sm">
+          Replay tour
+        </button>
+        <button type="button" onclick={onResetOnboarding} class="gp-btn" data-variant="secondary" data-size="sm">
+          Reset onboarding
+        </button>
+      </div>
     </div>
   </section>
 

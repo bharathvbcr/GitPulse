@@ -9,17 +9,21 @@ repository trust revocation, and capabilities Waylode does not request in one pl
 
 ---
 
-## 9-step interactive walkthrough
+## 9-step interactive walkthrough & unified onboarding
 
-The guided walkthrough opens automatically the first time Waylode runs in a webview profile
-(and introduces itself to existing profiles without saved tour progress). You can replay or
-resume it at any time from:
+On a clean profile, the welcome screen remains unobstructed and presents a compact, dismissible
+**Get started** checklist linking to the 9-step guided walkthrough, workspace preset selection,
+and the optional CLI Setup Wizard. You can launch, resume, or replay the 9-step walkthrough at
+any time from:
 
+- **Welcome screen → Get started → Guided walkthrough**
 - **Help → Guided Walkthrough…** (native menu bar)
-- **Settings → Appearance → Guided walkthrough → Replay Tour**
+- **Settings → Appearance → Onboarding & guided walkthrough → Replay tour**
 
 When opened from Settings, the Settings dialog closes automatically so the walkthrough's live
-spotlights can point at header and workspace controls underneath.
+spotlights can point at header and workspace controls underneath. All onboarding overlays
+(`ProductTour`, `SetupWizard`, and `CoachMark`) are coordinated through the unified onboarding
+store so at most one overlay renders on `LAYERS.TOUR` at a time.
 
 ### Walkthrough chapters & clickable pills
 
@@ -34,21 +38,32 @@ anytime with **Later**, the close button, or `Escape`.
 | 3 | **Five Views & 11 Lenses** | Interactive switcher for **Work** (`F10`), **Mavi** (`⌥⌘4` / `Ctrl+Shift+4`), **Code** (`⌥⌘1` / `Ctrl+Shift+1`), **History** (`⌥⌘2` / `Ctrl+Shift+2`), and **Insights** (`⌥⌘3` / `Ctrl+Shift+3`), explaining their 11 lenses. |
 | 4 | **Workspace — Fleet, Agents & Terminal Dock** | Covers the three global/docked surfaces: **Fleet** (`⌘⇧F` / `Ctrl+Shift+F`), **Agents** plane (`⌘⇧A` / `Ctrl+Shift+A`), and persistent **Terminal Dock** (`⌃\`` / `Ctrl+\``). |
 | 5 | **Shared Task Board** | Opens the real 5-column **Tasks** board (Backlog, Ready, In progress, Review, Done) without creating placeholder cards, and explains `waylode_add_task` and card-to-agent handoffs. |
-| 6 | **Connect Agents & Optional Tools** | Walks through **Settings → Agents → Connect your agent** (links bundled `waylode-mcp` and `waylode-hook` into `~/.local/bin`) and **Help → Set Up Optional Tools** (DevMap, Manvi). |
+| 6 | **Connect Agents & Optional Tools** | Walks through **Settings → Agents → Connect your agent** (links bundled `waylode-mcp` and `waylode-hook` into `~/.local/bin`) and opens the **Setup Wizard** (**Set up optional tools**) as the sole installer for DevCouncil and Manvi. |
 | 7 | **Privacy & Permissions** | Opens **Settings → Privacy & Permissions** (without modifying grants or credentials), explaining OS folder access, Repository Trust, and capabilities Waylode does not request. |
 | 8 | **Command Palette & Power Tips** | Highlights `⌘K` / `Ctrl+K` with all 8 modes (`>` commands, `/` files, `%` repos, `#` commits, `@` branches, `:` symbols, `::` workspace symbols, `?` help) and `⌥1`–`⌥4` section chords. |
 | 9 | **Ready Checklist** | Summarizes completed vs. skipped chapters and offers **Finish** (or **Finish and open a repository**) to record completion. |
 
-### Persistence & error recovery
+### Unified persistence, migration & error recovery
 
-- **Storage key:** Progress is saved locally in `gitpulse.product-tour.v1` inside the webview's
-  `localStorage`, completely independent of CLI installation, repository state, or OS trust grants.
+- **Single source of truth (`tools.json`):** All onboarding state — walkthrough progress
+  (`tour_step`, `tour_status`), dismissed coach marks (`seen_coach_marks`), welcome checklist
+  dismissal (`dismissed`), and optional tool setup flags (`completed_at`, `skipped_tools`) —
+  persists locally in Rust `tools.json` (`OnboardingState`). Clearing webview `localStorage` does
+  not re-trigger completed onboarding prompts or coach marks.
+- **Automatic one-time migration:** Upgrading from earlier builds automatically imports legacy
+  `gitpulse.product-tour.v1` and `gitpulse_interface_prefs.seenCoachMarks` values into
+  `tools.json` when the new fields are absent, preserving dismissed or completed state without
+  re-opening prompts. Non-Tauri browser harnesses fall back gracefully to `localStorage`.
+- **Single-operation reset:** **Settings → Appearance → Onboarding & guided walkthrough → Reset
+  onboarding** clears all onboarding fields in `tools.json` in one operation and clears legacy
+  `localStorage` keys.
 - **Resume & replay:** Deferring (`Later` / `Escape`) preserves your current chapter so reopening
   resumes where you left off. Clicking **Finish** records completion; replaying afterward starts
   from Chapter 1 (Welcome). Reloading or crashing mid-tour resumes the active chapter.
-- **Explicit storage failure handling:** Corrupt state resets safely to Chapter 1. If `localStorage`
-  cannot be read or written, the guide surfaces an alert instead of silently claiming completion and
-  offers **Close without saving** for a session-only exit.
+- **Explicit storage failure handling:** Unknown or malformed fields in `tools.json` degrade
+  leniently field-by-field on downgrade. If walkthrough progress cannot be saved, the guide
+  surfaces an alert instead of silently claiming completion and offers **Close without saving**
+  for a session-only exit.
 - **Live guide accessibility:** Chapters 2–8 run as live non-modal guides beside the spotlighted
   control. Use **Focus highlighted control** to move keyboard focus directly to the spotlighted UI
   target; small viewports scroll the card body cleanly.

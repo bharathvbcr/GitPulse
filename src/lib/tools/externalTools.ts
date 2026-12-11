@@ -87,16 +87,23 @@ export interface InstallOutcome {
 
 export type SharedCheckoutGuardMode = "off" | "ask" | "enforce";
 
+export type OnboardingTourStatus = "active" | "deferred" | "completed";
+
+export interface OnboardingStateConfig {
+  completed_at?: string | null;
+  skipped_tools: string[];
+  dismissed: boolean;
+  tour_step?: number | null;
+  tour_status?: OnboardingTourStatus | null;
+  seen_coach_marks?: Record<string, boolean>;
+}
+
 export interface ToolConfigView {
   config: {
     version: number;
     devmap: { source_root?: string | null; binary?: string | null; disabled?: boolean };
     manvi: { source_root?: string | null; binary?: string | null; disabled?: boolean };
-    onboarding: {
-      completed_at?: string | null;
-      skipped_tools: string[];
-      dismissed: boolean;
-    };
+    onboarding: OnboardingStateConfig;
     shared_checkout_guard?: SharedCheckoutGuardMode;
   };
   path: string;

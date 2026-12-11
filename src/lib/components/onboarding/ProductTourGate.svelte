@@ -9,6 +9,11 @@
   import { onMount, type ComponentProps } from "svelte";
   import type ProductTour from "./ProductTour.svelte";
   import { productTour } from "../../tools/productTour";
+  import {
+    hydrateOnboarding,
+    onboardingStore,
+    registerOnboardingSyncListener,
+  } from "../../tools/onboardingStore";
   import LazyView from "../LazyView.svelte";
   import { loadProductTour } from "../lazyLoaders";
 
@@ -18,13 +23,26 @@
   // Justified: read once on purpose; a tour does not change stores while it is
   // mounted, and `$tour` needs a plain store binding, not a reactive one.
   // svelte-ignore state_referenced_locally
+  const customTour = props.tour !== undefined;
+  // svelte-ignore state_referenced_locally
   const tour = props.tour ?? productTour;
-  // The saved progress decides whether the tour opens at launch (first run, or
-  // left mid-way). ProductTour used to read it on its own mount, but it now
-  // mounts only once the tour is open, so the gate reads it, at launch. It is
-  // idempotent, so ProductTour's own call stays harmless. Reading it here also
-  // means Settings' replay resumes from the saved step rather than from step 0.
-  onMount(() => tour.initialize());
+  const wizard = onboardingStore.wizard;
+
+  // In production (default `productTour`), hydrate asynchronously from Rust
+  // `tools.json` so `gp-welcome` stays unobstructed on first paint and cleared
+  // `localStorage` never re-opens a completed tour. When a harness passes its
+  // own `tour` store, initialize it directly.
+  onMount(() => {
+    if (customTour) {
+      tour.initialize();
+      return;
+    }
+    const unsubscribe = registerOnboardingSyncListener((state) => {
+      tour.syncFromOnboarding(state);
+    });
+    void hydrateOnboarding();
+    return unsubscribe;
+  });
 
   // Help → Guided Walkthrough… and the Command Palette trigger this custom
   // window event so App.svelte never statically imports `productTour` or
@@ -36,6 +54,6 @@
   });
 </script>
 
-{#if $tour.open}
+{#if $tour.open && !$wizard.open}
   <LazyView load={loadProductTour} name="the product tour" {props} />
 {/if}

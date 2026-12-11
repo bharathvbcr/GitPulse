@@ -1,5 +1,7 @@
 <script lang="ts">
   import { interfaceStore } from "../stores/interfaceStore";
+  import { isTauri } from "../platform";
+  import { dismissCoachMark, onboardingStore } from "../tools/onboardingStore";
   import { Sparkles, X } from "@lucide/svelte";
   import { fade, scale } from "svelte/transition";
   import { backdropFadeOut, cardScale } from "../ui/transitions";
@@ -23,6 +25,9 @@
     class?: string;
   } = $props();
 
+  const seenCoachMarks = onboardingStore.seenCoachMarks;
+  const canShowCoachMark = onboardingStore.canShowCoachMark;
+
   // Callers author chords in macOS notation, as every other shortcut table in
   // the app does, and the translation happens once here rather than at each
   // call site. Both fields are mapped: the chord sits in the keycap AND is
@@ -30,14 +35,17 @@
   const shownShortcut = $derived(shortcut ? shortcutTextLabel(shortcut, $hostPlatform.os) : shortcut);
   const shownDescription = $derived(shortcutTextLabel(description, $hostPlatform.os));
 
-  let isSeen = $derived(Boolean($interfaceStore.seenCoachMarks?.[id]));
+  let isSeen = $derived(
+    Boolean($seenCoachMarks?.[id] || (!isTauri() && $interfaceStore.seenCoachMarks?.[id])),
+  );
+  let visible = $derived(!isSeen && $canShowCoachMark);
 
   function dismiss() {
-    interfaceStore.dismissCoachMark(id);
+    void dismissCoachMark(id);
   }
 </script>
 
-{#if !isSeen}
+{#if visible}
   <div
     class="gp-pop gp-card fixed rounded-2xl p-3 border border-accent/35 bg-surface shadow-float max-w-xs select-none {extraClass}"
     style="z-index: {LAYERS.TOUR}"
