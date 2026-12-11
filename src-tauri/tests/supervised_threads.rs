@@ -33,6 +33,7 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ("terminal/executor.rs", 1, "an on-demand lane worker that runs every job under catch_unwind; a job that panics drops its reply, which its caller reports as an error, and the next submission starts a replacement if the pool is short"),
     ("terminal/mod.rs", 1, "hold_master, a #[doc(hidden)] hook for tests that holds a master lock until its MasterHold is released and joins the thread"),
     ("mavi/codex.rs", 4, "tokio tasks on a Mavi session's own current_thread runtime, which runs inside that session's supervised driver thread (supervisor::spawn_one_of_many, mavi-codex / mavi-acp): the Codex notification and approval pumps and the ACP event pump, aborted when the driver's control loop ends, and one ACP prompt task per turn, bounded by the agent's prompt timeout. The runtime is dropped when the driver returns, which cancels any task still running, so none outlives its session"),
+    ("browser/proxy.rs", 2, "per-pane loopback egress proxy accept loop (tauri::async_runtime::spawn) and per-connection relay task (tokio::spawn) on the shared tokio runtime; both select on the pane's shutdown watch channel, which LoopbackProxy::drop, pane close, and teardown::steps (browser::shutdown_proxies) signal so no task outlives its pane or app exit"),
 ];
 
 /// Modules compiled only under `#[cfg(test)]`; each must say so where declared.

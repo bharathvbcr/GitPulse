@@ -1023,9 +1023,14 @@ mod tests {
 
             // 7. Shutdown stops the listener cleanly.
             proxy.shutdown();
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            let closed = tokio::time::timeout(Duration::from_secs(2), async {
+                while TcpStream::connect(proxy_addr).await.is_ok() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
             assert!(
-                TcpStream::connect(proxy_addr).await.is_err(),
+                closed.is_ok(),
                 "proxy listener should be closed after shutdown"
             );
         });
