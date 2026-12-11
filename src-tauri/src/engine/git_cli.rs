@@ -106,7 +106,25 @@ pub fn validate_repo_path(repo_path: &str) -> Result<PathBuf, String> {
     if is_git_repository(&canonical) {
         return Ok(canonical);
     }
+    if let Some(enclosing) = enclosing_git_worktree_root(&canonical) {
+        return Err(format!(
+            "Not a Git repository: {} (inside git repository root {}; pass that root as \
+             repo_path instead)",
+            canonical.display(),
+            devmap_query::bounded_text(&enclosing.display().to_string(), 200),
+        ));
+    }
     Err(format!("Not a Git repository: {}", canonical.display()))
+}
+
+fn enclosing_git_worktree_root(canonical: &Path) -> Option<PathBuf> {
+    let mut current = canonical.parent()?;
+    loop {
+        if current.join(".git").exists() {
+            return Some(current.to_path_buf());
+        }
+        current = current.parent()?;
+    }
 }
 
 pub(crate) fn is_git_repository(canonical: &Path) -> bool {
@@ -4924,5 +4942,41 @@ mod tests {
         assert!(!take_post_action_credit(&missing, Instant::now()));
         assert!(note_tab_activated("relative/path").is_err());
         assert!(note_tab_activated("").is_err());
+    }
+
+    #[test]
+    fn validate_repo_path_fails_closed_on_subdirectory_with_enclosing_git_root_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("monorepo");
+        let subdir = repo.join("packages").join("api");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&subdir).unwrap();
+        let canonical_repo = repo.canonicalize().unwrap();
+
+        let err = validate_repo_path(&subdir.to_string_lossy())
+            .expect_err("monorepo subdirectory must fail closed");
+        assert!(
+            err.starts_with("Not a Git repository:"),
+            "error must preserve Not a Git repository prefix: {err}"
+        );
+        assert!(
+            err.contains(&canonical_repo.display().to_string()),
+            "error must name enclosing git root {}: {err}",
+            canonical_repo.display()
+        );
+        assert!(
+            err.contains("pass that root as repo_path instead"),
+            "error must give actionable retry hint: {err}"
+        );
+
+        let non_git = dir.path().join("plain");
+        std::fs::create_dir_all(&non_git).unwrap();
+        let plain_err = validate_repo_path(&non_git.to_string_lossy())
+            .expect_err("non-git dir must fail closed");
+        assert!(plain_err.starts_with("Not a Git repository:"));
+        assert!(
+            !plain_err.contains("inside git repository root"),
+            "non-git dir must not include enclosing root hint: {plain_err}"
+        );
     }
 }

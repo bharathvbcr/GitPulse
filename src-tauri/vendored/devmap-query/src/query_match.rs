@@ -5,6 +5,105 @@
 //! `module::symbol`, `Type::method`, a path, or a symbol name (including
 //! `Type.method`).
 
+use std::borrow::Cow;
+use std::path::Path;
+
+/// Whether the path portion of a query target looks like an absolute filesystem
+/// path (Unix `/...`, UNC/rooted `\...`, or Windows drive `C:/...` / `C:\...`).
+///
+/// Used at traversal entry to avoid reading `latest_repo_root()` from SQLite
+/// when the target is already a relative path or bare symbol name.
+pub(crate) fn looks_absolute_prefix(target: &str) -> bool {
+    let trimmed = target.trim();
+    let head = trimmed.split_once("::").map_or(trimmed, |(h, _)| h);
+    is_absolute_like(head)
+}
+
+fn is_absolute_like(path: &str) -> bool {
+    path.starts_with('/')
+        || path.starts_with('\\')
+        || (path.len() >= 3
+            && path.as_bytes()[0].is_ascii_alphabetic()
+            && path.as_bytes()[1] == b':'
+            && matches!(path.as_bytes()[2], b'/' | b'\\'))
+}
+
+/// Normalize a traversal or file query target once at query entry so that
+/// `./`-prefixed paths, backslash-separated paths, and in-root absolute paths
+/// (including `file::symbol` and `file::Type::method` prefixes) resolve to the
+/// repository-relative spelling the store indexes, while keeping `path_matches`
+/// zero-allocation per edge.
+///
+/// Returns `Cow::Borrowed` whenever the trimmed target is already canonical.
+pub fn normalize_target<'a>(repo_root: Option<&str>, target: &'a str) -> Cow<'a, str> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Cow::Borrowed(trimmed);
+    }
+    if let Some((prefix, suffix)) = trimmed.split_once("::") {
+        if prefix.is_empty() || suffix.is_empty() {
+            return Cow::Borrowed(trimmed);
+        }
+        let normalized_prefix = normalize_path_prefix(repo_root, prefix);
+        return match normalized_prefix {
+            Cow::Borrowed(p) if p == prefix => Cow::Borrowed(trimmed),
+            other => Cow::Owned(format!("{other}::{suffix}")),
+        };
+    }
+    normalize_path_prefix(repo_root, trimmed)
+}
+
+fn normalize_path_prefix<'a>(repo_root: Option<&str>, path: &'a str) -> Cow<'a, str> {
+    if !path.contains('\\') {
+        let stripped = strip_leading_dot_slash(path);
+        if is_absolute_like(stripped) {
+            if let Some(root) = repo_root {
+                if let Some(relative) = strip_repo_root_prefix(stripped, root) {
+                    return Cow::Borrowed(strip_leading_dot_slash(relative));
+                }
+            }
+        }
+        return Cow::Borrowed(stripped);
+    }
+
+    let unified = path.replace('\\', "/");
+    let stripped = strip_leading_dot_slash(&unified);
+    if is_absolute_like(stripped) {
+        if let Some(root) = repo_root {
+            if let Some(relative) = strip_repo_root_prefix(stripped, root) {
+                return Cow::Owned(strip_leading_dot_slash(relative).to_string());
+            }
+        }
+    }
+    Cow::Owned(stripped.to_string())
+}
+
+fn strip_leading_dot_slash(mut path: &str) -> &str {
+    while let Some(rest) = path.strip_prefix("./") {
+        path = rest;
+    }
+    path
+}
+
+fn strip_repo_root_prefix<'a>(path: &'a str, repo_root: &str) -> Option<&'a str> {
+    if let Some(rel) = strip_normalized_root(path, repo_root) {
+        return Some(rel);
+    }
+    let canonical_root = Path::new(repo_root).canonicalize().ok()?;
+    let canonical_str = canonical_root.to_string_lossy();
+    strip_normalized_root(path, canonical_str.as_ref())
+}
+
+fn strip_normalized_root<'a>(path: &'a str, root: &str) -> Option<&'a str> {
+    let root_unified = root.replace('\\', "/");
+    let root_trimmed = root_unified.trim_end_matches('/');
+    if root_trimmed.is_empty() {
+        return None;
+    }
+    let rest = path.strip_prefix(root_trimmed)?;
+    rest.strip_prefix('/')
+}
+
 pub fn traversal_start_matches(query: &str, symbol: &str, file: &str) -> bool {
     let trimmed = query.trim();
     match classify(trimmed) {
@@ -824,5 +923,74 @@ mod tests {
         assert!(!symbol_matches(inst, "+render"));
         assert!(symbol_matches(cls, "+render"));
         assert!(!symbol_matches(cls, "-render"));
+    }
+
+    #[test]
+    fn normalize_target_handles_dot_slash_backslashes_repo_root_and_qualified_targets() {
+        // Already canonical inputs borrow without allocating.
+        assert!(matches!(
+            normalize_target(Some("/repo"), "src/auth.rs"),
+            Cow::Borrowed("src/auth.rs")
+        ));
+        assert!(matches!(
+            normalize_target(Some("/repo"), "src/auth.rs::verify"),
+            Cow::Borrowed("src/auth.rs::verify")
+        ));
+        assert!(matches!(
+            normalize_target(Some("/repo"), "Type::method"),
+            Cow::Borrowed("Type::method")
+        ));
+
+        // Leading ./ and backslashes.
+        assert_eq!(normalize_target(None, "./src/auth.rs"), "src/auth.rs");
+        assert_eq!(normalize_target(None, "././src/auth.rs"), "src/auth.rs");
+        assert_eq!(normalize_target(None, r".\src\auth.rs"), "src/auth.rs");
+        assert_eq!(
+            normalize_target(None, "./src/auth.rs::verify"),
+            "src/auth.rs::verify"
+        );
+        assert_eq!(
+            normalize_target(None, r".\src\auth.rs::Type::method"),
+            "src/auth.rs::Type::method"
+        );
+
+        // In-root absolute paths (Unix and Windows).
+        assert_eq!(
+            normalize_target(Some("/repo"), "/repo/src/auth.rs"),
+            "src/auth.rs"
+        );
+        assert_eq!(
+            normalize_target(Some("/repo/"), "/repo/./src/auth.rs"),
+            "src/auth.rs"
+        );
+        assert_eq!(
+            normalize_target(Some("/repo"), "/repo/src/auth.rs::verify"),
+            "src/auth.rs::verify"
+        );
+        assert_eq!(
+            normalize_target(Some("/repo"), "/repo/src/auth.rs::Type::method"),
+            "src/auth.rs::Type::method"
+        );
+        assert_eq!(
+            normalize_target(Some(r"C:\repo"), r"C:\repo\src\auth.rs::verify"),
+            "src/auth.rs::verify"
+        );
+
+        // Prefix boundary: /repo must not strip /repo2.
+        assert_eq!(
+            normalize_target(Some("/repo"), "/repo2/src/auth.rs"),
+            "/repo2/src/auth.rs"
+        );
+        // Out-of-root absolute paths remain untouched.
+        assert_eq!(
+            normalize_target(Some("/repo"), "/other/src/auth.rs"),
+            "/other/src/auth.rs"
+        );
+        // Malformed empty qualified segments remain untouched so matching rejects them.
+        assert_eq!(normalize_target(Some("/repo"), "::verify"), "::verify");
+        assert_eq!(
+            normalize_target(Some("/repo"), "src/auth.rs::"),
+            "src/auth.rs::"
+        );
     }
 }

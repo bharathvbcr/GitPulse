@@ -182,11 +182,12 @@ impl<'a> QueryEngine<'a> {
                 reason: error.to_string(),
             });
         }
-        let query = &req.query;
+        let normalized = crate::query_match::normalize_target(None, &req.query);
+        let query = normalized.as_ref();
         let extraction = self
             .extractions
             .iter()
-            .find(|extraction| &extraction.file_path == query);
+            .find(|extraction| extraction.file_path == query);
         if let Some(extraction) = extraction {
             if matches!(extraction.parse_outcome, ParseOutcome::Failed { .. }) {
                 return unavailable_response(ResolutionAvailability::Unavailable {
@@ -194,7 +195,7 @@ impl<'a> QueryEngine<'a> {
                 });
             }
         }
-        let target = query.trim();
+        let target = query;
         // A file query reads every edge written in the file; a symbol query reads
         // the edges leaving the `(symbol, file)` nodes it names.
         let mut outbound_nodes: Option<BTreeSet<(String, String)>> = None;
@@ -208,7 +209,7 @@ impl<'a> QueryEngine<'a> {
                     });
                 (
                     file_edge_coverage_gap(&extraction.parse_outcome),
-                    BTreeSet::from([(query.clone(), query.clone())]),
+                    BTreeSet::from([(query.to_string(), query.to_string())]),
                     RadiusSide::FileCallees,
                     shadowed_symbol_count(query, symbols),
                 )
@@ -284,7 +285,7 @@ impl<'a> QueryEngine<'a> {
                 continue;
             }
             let outbound = match &outbound_nodes {
-                None => &edge.source_file == query,
+                None => edge.source_file == query,
                 Some(nodes) => {
                     nodes.contains(&(edge.source_symbol.clone(), edge.source_file.clone()))
                 }
@@ -336,7 +337,8 @@ impl<'a> QueryEngine<'a> {
                 reason: error.to_string(),
             });
         }
-        let target = req.query.trim();
+        let normalized = crate::query_match::normalize_target(None, &req.query);
+        let target = normalized.as_ref();
         let starts: BTreeSet<(String, String)> = self
             .resolution
             .edges
@@ -402,7 +404,8 @@ impl<'a> QueryEngine<'a> {
                 reason: error.to_string(),
             });
         }
-        let target = req.query.trim();
+        let normalized = crate::query_match::normalize_target(None, &req.query);
+        let target = normalized.as_ref();
         let starts: BTreeSet<(String, String)> = self
             .resolution
             .edges
