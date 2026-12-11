@@ -3962,15 +3962,15 @@ fn propagate_claude_account_marker(source_repo: &Path, new_worktree: &Path) {
     }
 }
 
-fn parse_ls_files_stage0(raw: &[u8]) -> Vec<(String, String, String)> {
+/// Returns `None` if any non-empty record is not valid UTF-8, so callers can
+/// fall back to git instead of silently omitting a non-UTF-8 tracked file.
+fn parse_ls_files_stage0(raw: &[u8]) -> Option<Vec<(String, String, String)>> {
     let mut entries = Vec::new();
     for rec in raw.split(|&b| b == 0) {
         if rec.is_empty() {
             continue;
         }
-        let Ok(rec_str) = std::str::from_utf8(rec) else {
-            continue;
-        };
+        let rec_str = std::str::from_utf8(rec).ok()?;
         let Some((meta, rel_path)) = rec_str.split_once('\t') else {
             continue;
         };
@@ -3983,7 +3983,7 @@ fn parse_ls_files_stage0(raw: &[u8]) -> Vec<(String, String, String)> {
             entries.push((mode.to_string(), oid.to_string(), rel_path.to_string()));
         }
     }
-    entries
+    Some(entries)
 }
 
 fn parse_porcelain_dirty_paths_z(raw: &[u8]) -> std::collections::HashSet<String> {
@@ -4314,6 +4314,24 @@ fn clones_that_are_not_their_blob(
     Ok(wrong)
 }
 
+/// Returns whether an index path is strictly a relative path composed only of
+/// normal components without Windows backslash separators, preventing path
+/// traversal or drive-prefix escapes when joining onto `repo` or `target`.
+fn is_safe_cow_rel_path(rel: &str) -> bool {
+    if rel.is_empty() || rel.contains('\\') || rel.starts_with('/') {
+        return false;
+    }
+    if rel
+        .split('/')
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return false;
+    }
+    Path::new(rel)
+        .components()
+        .all(|comp| matches!(comp, std::path::Component::Normal(_)))
+}
+
 /// Clean regular donor entries and the upfront CoW probe candidate.
 struct DonorCleanProbe {
     clean_entries: HashMap<String, (String, String)>,
@@ -4334,7 +4352,10 @@ fn collect_donor_clean_and_probe(
     let mut probe_src: Option<(PathBuf, bool)> = None;
     let mut probe_is_non_empty = false;
     for (mode, oid, rel) in donor_entries {
-        if dirty_paths.contains(&rel) || !matches!(mode.as_str(), "100644" | "100755") {
+        if dirty_paths.contains(&rel)
+            || !matches!(mode.as_str(), "100644" | "100755")
+            || !is_safe_cow_rel_path(&rel)
+        {
             continue;
         }
         if !probe_is_non_empty {
@@ -4416,7 +4437,9 @@ fn try_add_worktree_cow(
     if ls_donor.status_code != 0 {
         return Ok(None);
     }
-    let donor_entries = parse_ls_files_stage0(&ls_donor.stdout);
+    let Some(donor_entries) = parse_ls_files_stage0(&ls_donor.stdout) else {
+        return Ok(None);
+    };
     if donor_entries.is_empty() {
         return Ok(None);
     }
@@ -4476,7 +4499,11 @@ fn try_add_worktree_cow(
         if ls_target.status_code != 0 {
             return Err("git ls-files failed in new worktree".to_string().into());
         }
-        let target_entries = parse_ls_files_stage0(&ls_target.stdout);
+        let Some(target_entries) = parse_ls_files_stage0(&ls_target.stdout) else {
+            return Err("git ls-files returned non-UTF-8 path in new worktree"
+                .to_string()
+                .into());
+        };
 
         let mut created_dirs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
         created_dirs.insert(target.to_path_buf());
@@ -4488,6 +4515,7 @@ fn try_add_worktree_cow(
             .iter()
             .filter(|(mode, oid, rel)| {
                 matches!(mode.as_str(), "100644" | "100755")
+                    && is_safe_cow_rel_path(rel)
                     && named_exactly_by_stdin_paths(rel)
                     && donor_clean
                         .get(rel)
@@ -4500,6 +4528,7 @@ fn try_add_worktree_cow(
 
         for (mode, oid, rel) in target_entries {
             let can_clone = matches!(mode.as_str(), "100644" | "100755")
+                && is_safe_cow_rel_path(&rel)
                 && named_exactly_by_stdin_paths(&rel)
                 && !converted.contains(&rel)
                 && donor_clean
@@ -4554,14 +4583,20 @@ fn try_add_worktree_cow(
             crate::engine::git_cli::git_captured(target, &["diff-files", "--name-only", "-z"])?;
         if drifted.status_code == 0 && !drifted.stdout.is_empty() {
             let mut heal_paths = Vec::new();
+            let mut has_non_utf8 = false;
             for raw in drifted.stdout.split(|&b| b == 0) {
                 if !raw.is_empty() {
                     if let Ok(rel) = std::str::from_utf8(raw) {
                         heal_paths.push(rel.to_string());
+                    } else {
+                        has_non_utf8 = true;
+                        break;
                     }
                 }
             }
-            if !heal_paths.is_empty() {
+            if has_non_utf8 {
+                git_text(target, &["checkout", "-f", "-q", "HEAD"])?;
+            } else if !heal_paths.is_empty() {
                 for chunk in heal_paths.chunks(128) {
                     let mut args = Vec::with_capacity(4 + chunk.len());
                     args.extend_from_slice(&["checkout-index", "-f", "-q", "--"]);
@@ -4581,7 +4616,18 @@ fn try_add_worktree_cow(
 
     if materialize.is_err() {
         // Self-heal in place via full checkout so a partial CoW materialization never fails worktree creation.
-        git_text(target, &["checkout", "-f", "-q", "HEAD"])?;
+        if let Err(err) = git_text(target, &["checkout", "-f", "-q", "HEAD"]) {
+            // Best-effort cleanup of the registered worktree and newly created branch
+            // so a subsequent retry is not blocked by a half-created worktree.
+            let _ = crate::engine::git_cli::git_captured(
+                repo,
+                &["worktree", "remove", "--force", target_path],
+            );
+            if let Some(branch) = new_branch {
+                let _ = crate::engine::git_cli::git_captured(repo, &["branch", "-D", branch]);
+            }
+            return Err(err);
+        }
     }
 
     Ok(Some(target_path.to_string()))

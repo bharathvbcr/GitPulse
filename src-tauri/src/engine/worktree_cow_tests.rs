@@ -522,6 +522,7 @@ fn a_clone_is_never_verified_against_a_file_that_stdin_paths_would_name_instead(
     let repo = repo_with_awkward_names(sandbox.path(), false);
     let ls = crate::engine::git_cli::git_captured(&repo, &["ls-files", "-s", "-z"]).unwrap();
     let cloned: Vec<(String, String)> = parse_ls_files_stage0(&ls.stdout)
+        .unwrap()
         .into_iter()
         .map(|(_, oid, rel)| (rel, oid))
         .collect();
@@ -797,6 +798,7 @@ fn a_clone_whose_bytes_are_not_its_blob_is_reported() {
     git_in(&repo, &["commit", "-m", "initial"]);
     let ls = crate::engine::git_cli::git_captured(&repo, &["ls-files", "-s", "-z"]).unwrap();
     let cloned: Vec<(String, String)> = parse_ls_files_stage0(&ls.stdout)
+        .unwrap()
         .into_iter()
         .map(|(_, oid, rel)| (rel, oid))
         .collect();
@@ -981,10 +983,40 @@ fn worktree_checkout_preserves_100755_executable_mode() {
     assert!(status.stdout.is_empty(), "lane must be clean");
 }
 
+#[test]
+fn is_safe_cow_rel_path_rejects_traversal_and_windows_separators() {
+    assert!(is_safe_cow_rel_path("plain.txt"));
+    assert!(is_safe_cow_rel_path("src/engine/worktree.rs"));
+    assert!(is_safe_cow_rel_path(".gitattributes"));
+
+    assert!(!is_safe_cow_rel_path(""));
+    assert!(!is_safe_cow_rel_path("..\\outside.txt"));
+    assert!(!is_safe_cow_rel_path("../outside.txt"));
+    assert!(!is_safe_cow_rel_path("sub/../../outside.txt"));
+    assert!(!is_safe_cow_rel_path("/etc/passwd"));
+    assert!(!is_safe_cow_rel_path("a\\b.txt"));
+    assert!(!is_safe_cow_rel_path("a/./b.txt"));
+}
+
+#[test]
+fn parse_ls_files_stage0_returns_none_on_non_utf8_record() {
+    let valid = b"100644 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 0\tsrc/main.rs\0";
+    let parsed = parse_ls_files_stage0(valid).expect("valid UTF-8 ls-files output");
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].2, "src/main.rs");
+
+    let invalid = b"100644 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 0\tbad-\xff-name.txt\0";
+    assert!(
+        parse_ls_files_stage0(invalid).is_none(),
+        "non-UTF-8 tracked paths must return None so callers fall back to git"
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn linux_ficlone_open_mode_preserves_git_executable_bit() {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::io::{Read, Write};
+    use std::os::unix::fs::PermissionsExt;
 
     assert_eq!(
         crate::engine::cow_clone::linux_ficlone_open_mode(true),
@@ -996,33 +1028,57 @@ fn linux_ficlone_open_mode_preserves_git_executable_bit() {
     );
 
     let sandbox = tempfile::TempDir::new().unwrap();
-    let exec_path = sandbox.path().join("exec.sh");
-    let plain_path = sandbox.path().join("plain.txt");
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(crate::engine::cow_clone::linux_ficlone_open_mode(true))
-        .open(&exec_path)
-        .unwrap();
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(crate::engine::cow_clone::linux_ficlone_open_mode(false))
-        .open(&plain_path)
-        .unwrap();
+    let src_exec = sandbox.path().join("src-exec.sh");
+    let src_plain = sandbox.path().join("src-plain.txt");
+    std::fs::write(&src_exec, b"#!/bin/sh\necho ok\n").unwrap();
+    std::fs::write(&src_plain, b"plain\n").unwrap();
 
-    let exec_mode = std::fs::metadata(&exec_path).unwrap().permissions().mode();
-    let plain_mode = std::fs::metadata(&plain_path).unwrap().permissions().mode();
+    // Always exercise `try_linux_ficlone_with` (the exact OpenOptions + mode +
+    // cleanup path used by `try_linux_ficlone`) regardless of host filesystem.
+    let exec_dst = sandbox.path().join("exec.sh");
+    let plain_dst = sandbox.path().join("plain.txt");
+    let failed_dst = sandbox.path().join("failed.sh");
+
+    let copy_stub = |src_file: &std::fs::File, dst_file: &std::fs::File| -> bool {
+        let mut buf = Vec::new();
+        let mut reader = src_file;
+        let mut writer = dst_file;
+        reader.read_to_end(&mut buf).is_ok() && writer.write_all(&buf).is_ok()
+    };
+
+    assert_eq!(
+        crate::engine::cow_clone::try_linux_ficlone_with(&src_exec, &exec_dst, true, copy_stub),
+        Ok(true)
+    );
+    assert_eq!(
+        crate::engine::cow_clone::try_linux_ficlone_with(&src_plain, &plain_dst, false, copy_stub),
+        Ok(true)
+    );
+    assert_eq!(
+        crate::engine::cow_clone::try_linux_ficlone_with(&src_exec, &failed_dst, true, |_, _| {
+            false
+        }),
+        Ok(false)
+    );
+    assert!(
+        !failed_dst.exists(),
+        "failed FICLONE must remove the newly created destination file"
+    );
+
+    let exec_mode = std::fs::metadata(&exec_dst).unwrap().permissions().mode();
+    let plain_mode = std::fs::metadata(&plain_dst).unwrap().permissions().mode();
     assert_ne!(
         exec_mode & 0o100,
         0,
-        "mode 0o777 with umask must preserve owner execute bit, got 0o{exec_mode:o}"
+        "executable FICLONE target must preserve owner execute bit, got 0o{exec_mode:o}"
     );
     assert_eq!(
         plain_mode & 0o111,
         0,
-        "mode 0o666 with umask must not set execute bits, got 0o{plain_mode:o}"
+        "non-executable FICLONE target must not set execute bits, got 0o{plain_mode:o}"
     );
+    assert_eq!(std::fs::read(&exec_dst).unwrap(), b"#!/bin/sh\necho ok\n");
+    assert_eq!(std::fs::read(&plain_dst).unwrap(), b"plain\n");
 
     // If running on a FICLONE-capable Linux filesystem (btrfs/XFS/bcachefs),
     // exercise CowFileCloner::clone_file end-to-end as well.

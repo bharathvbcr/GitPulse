@@ -986,7 +986,7 @@ impl CowFileCloner {
             | CowBackend::WindowsRefsDuplicateExtents => Some(Self {
                 backend: report.backend,
                 #[cfg(windows)]
-                cluster_size: crate::sysload::block_size(dir).unwrap_or(4096).max(4096),
+                cluster_size: windows_cluster_size(dir),
             }),
             CowBackend::ByteCopyFallback => None,
         }
@@ -1400,13 +1400,52 @@ fn probe_windows_volume_capability(path: &Path) -> CowCapabilityReport {
 }
 
 #[cfg(windows)]
+fn windows_cluster_size(path: &Path) -> u64 {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDiskFreeSpaceW(
+            lpRootPathName: *const u16,
+            lpSectorsPerCluster: *mut u32,
+            lpBytesPerSector: *mut u32,
+            lpNumberOfFreeClusters: *mut u32,
+            lpTotalNumberOfClusters: *mut u32,
+        ) -> i32;
+    }
+
+    if let Some(vol_root) = windows_volume_root(path) {
+        let mut sectors_per_cluster: u32 = 0;
+        let mut bytes_per_sector: u32 = 0;
+        let mut free_clusters: u32 = 0;
+        let mut total_clusters: u32 = 0;
+        // SAFETY: `vol_root` is NUL-terminated UTF-16 and each out-pointer targets a writable u32.
+        let ok = unsafe {
+            GetDiskFreeSpaceW(
+                vol_root.as_ptr(),
+                &mut sectors_per_cluster,
+                &mut bytes_per_sector,
+                &mut free_clusters,
+                &mut total_clusters,
+            )
+        };
+        if ok != 0 {
+            let cluster =
+                u64::from(sectors_per_cluster).saturating_mul(u64::from(bytes_per_sector));
+            if cluster > 0 {
+                return cluster;
+            }
+        }
+    }
+    4096
+}
+
+#[cfg(windows)]
 fn try_windows_refs_duplicate_extents(src: &Path, dst: &Path) -> Result<bool, ()> {
     let parent = dst.parent().unwrap_or(dst);
     let cap = probe_windows_volume_capability(parent);
     if !cap.supported || cap.backend != CowBackend::WindowsRefsDuplicateExtents {
         return Ok(false);
     }
-    let cluster_size = crate::sysload::block_size(parent).unwrap_or(4096).max(4096);
+    let cluster_size = windows_cluster_size(parent);
     try_windows_refs_duplicate_extents_with_cluster(src, dst, cluster_size)
 }
 
@@ -1657,12 +1696,17 @@ pub(crate) fn linux_ficlone_open_mode(executable: bool) -> u32 {
 }
 
 #[cfg(target_os = "linux")]
-fn try_linux_ficlone(src: &Path, dst: &Path, executable: bool) -> Result<bool, ()> {
+pub(crate) fn try_linux_ficlone_with<F>(
+    src: &Path,
+    dst: &Path,
+    executable: bool,
+    clone_fds: F,
+) -> Result<bool, ()>
+where
+    F: FnOnce(&fs::File, &fs::File) -> bool,
+{
     use std::fs::OpenOptions;
     use std::os::unix::fs::OpenOptionsExt;
-    use std::os::unix::io::AsRawFd;
-
-    const FICLONE: libc::c_ulong = 0x40049409;
 
     let src_file = OpenOptions::new().read(true).open(src).map_err(|_| ())?;
     let dst_file = OpenOptions::new()
@@ -1672,18 +1716,28 @@ fn try_linux_ficlone(src: &Path, dst: &Path, executable: bool) -> Result<bool, (
         .open(dst)
         .map_err(|_| ())?;
 
-    // SAFETY: both descriptors come from `File`s that stay open for the whole
-    // call (they are dropped at the end of this function), so neither can be
-    // closed or reused underneath it. FICLONE takes the source descriptor as
-    // its integer argument and writes no memory of ours.
-    let res = unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE, src_file.as_raw_fd()) };
-    if res == 0 {
+    if clone_fds(&src_file, &dst_file) {
         Ok(true)
     } else {
         drop(dst_file);
         let _ = fs::remove_file(dst);
         Ok(false)
     }
+}
+
+#[cfg(target_os = "linux")]
+fn try_linux_ficlone(src: &Path, dst: &Path, executable: bool) -> Result<bool, ()> {
+    use std::os::unix::io::AsRawFd;
+
+    const FICLONE: libc::c_ulong = 0x40049409;
+
+    try_linux_ficlone_with(src, dst, executable, |src_file, dst_file| {
+        // SAFETY: both descriptors come from `File`s that stay open for the whole
+        // call (they are dropped after the closure returns), so neither can be
+        // closed or reused underneath it. FICLONE takes the source descriptor as
+        // its integer argument and writes no memory of ours.
+        unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE, src_file.as_raw_fd()) == 0 }
+    })
 }
 
 /// Counts the files and bytes of a finished clone, under the same bounds as
