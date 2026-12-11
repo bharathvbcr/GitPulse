@@ -375,16 +375,18 @@
   // Debounce backend query execution when the shared history search input changes.
   $effect(() => {
     const nextQuery = $filterStore.searchQuery.trim();
-    if (nextQuery === activeQuery) return;
-    const timer = setTimeout(() => {
-      activeQuery = nextQuery;
-      if (mode === "ops") {
-        void loadOps(nextQuery);
-      } else {
-        void load(nextQuery);
-      }
-    }, SEARCH_DEBOUNCE_MS);
-    return () => clearTimeout(timer);
+    return untrack(() => {
+      if (nextQuery === activeQuery) return;
+      const timer = setTimeout(() => {
+        activeQuery = nextQuery;
+        if (mode === "ops") {
+          void loadOps(nextQuery);
+        } else {
+          void load(nextQuery);
+        }
+      }, SEARCH_DEBOUNCE_MS);
+      return () => clearTimeout(timer);
+    });
   });
 
   $effect(() => {

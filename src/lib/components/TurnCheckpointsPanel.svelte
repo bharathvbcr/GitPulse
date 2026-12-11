@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from "svelte";
   import { ArrowLeft, Filter, History, RefreshCw, ShieldAlert } from "@lucide/svelte";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { describeError } from "../ui/copy/describeFailure";
@@ -197,12 +198,14 @@
 
   $effect(() => {
     const nextQuery = query.trim();
-    if (nextQuery === activeQuery) return;
-    const timer = setTimeout(() => {
-      activeQuery = nextQuery;
-      void refresh(nextQuery);
-    }, SEARCH_DEBOUNCE_MS);
-    return () => clearTimeout(timer);
+    return untrack(() => {
+      if (nextQuery === activeQuery) return;
+      const timer = setTimeout(() => {
+        activeQuery = nextQuery;
+        void refresh(nextQuery);
+      }, SEARCH_DEBOUNCE_MS);
+      return () => clearTimeout(timer);
+    });
   });
 
   $effect(() => {

@@ -1,6 +1,11 @@
 <script lang="ts" generics="T">
   import type { Snippet } from "svelte";
-  import { computeVirtualWindow, isNearBottom } from "../history/virtualWindow";
+  import {
+    clampScrollTop,
+    computeWindow,
+    ensureNonEmptyWindow,
+  } from "../dom/virtualWindow";
+  import { isNearBottom } from "../history/virtualWindow";
   import { LAYERS } from "../ui/layers";
 
   interface Props {
@@ -39,21 +44,32 @@
     row,
   }: Props = $props();
 
+  const FALLBACK_VIEWPORT_HEIGHT = 480;
+
   let containerEl = $state<HTMLDivElement | null>(null);
   let scrollTop = $state(0);
   let viewportHeight = $state(0);
 
-  let windowState = $derived(
-    computeVirtualWindow({
-      totalCount: items.length,
-      itemHeight,
-      viewportHeight,
-      scrollTop,
-      overscan,
-    }),
+  let effectiveViewport = $derived(
+    Number.isFinite(viewportHeight) && viewportHeight > 0
+      ? viewportHeight
+      : FALLBACK_VIEWPORT_HEIGHT,
   );
+  let effectiveScrollTop = $derived(
+    clampScrollTop(scrollTop, items.length, itemHeight, effectiveViewport),
+  );
+  let win = $derived(
+    ensureNonEmptyWindow(
+      computeWindow(effectiveScrollTop, effectiveViewport, items.length, itemHeight, overscan),
+      items.length,
+      itemHeight,
+      effectiveViewport,
+    ),
+  );
+  let topSpacerHeight = $derived(win.start * itemHeight);
+  let bottomSpacerHeight = $derived(Math.max(0, (items.length - win.end) * itemHeight));
 
-  let visibleItems = $derived(items.slice(windowState.startIndex, windowState.endIndex));
+  let visibleItems = $derived(items.slice(win.start, win.end));
 
   function handleScroll(event: Event) {
     const target = event.currentTarget as HTMLDivElement;
@@ -80,16 +96,6 @@
     observer.observe(el);
     return () => observer.disconnect();
   });
-
-  // Clamp scrollTop when a new query shrinks the list so the viewport does not
-  // stay scrolled past the end of the shorter result set.
-  $effect(() => {
-    const maxScroll = Math.max(0, windowState.totalHeight - viewportHeight);
-    if (scrollTop > maxScroll && containerEl) {
-      containerEl.scrollTop = 0;
-      scrollTop = 0;
-    }
-  });
 </script>
 
 <div
@@ -108,22 +114,22 @@
         </thead>
       {/if}
       <tbody>
-        {#if windowState.topSpacerHeight > 0}
+        {#if topSpacerHeight > 0}
           <tr aria-hidden="true" data-virtual-spacer="top">
             <td
               colspan={colSpan}
-              style="height: {windowState.topSpacerHeight}px; padding: 0; border: 0;"
+              style="height: {topSpacerHeight}px; padding: 0; border: 0;"
             ></td>
           </tr>
         {/if}
-        {#each visibleItems as item, offset (getKey(item, windowState.startIndex + offset))}
-          {@render row(item, windowState.startIndex + offset)}
+        {#each visibleItems as item, offset (getKey(item, win.start + offset))}
+          {@render row(item, win.start + offset)}
         {/each}
-        {#if windowState.bottomSpacerHeight > 0}
+        {#if bottomSpacerHeight > 0}
           <tr aria-hidden="true" data-virtual-spacer="bottom">
             <td
               colspan={colSpan}
-              style="height: {windowState.bottomSpacerHeight}px; padding: 0; border: 0;"
+              style="height: {bottomSpacerHeight}px; padding: 0; border: 0;"
             ></td>
           </tr>
         {/if}
@@ -131,21 +137,21 @@
     </table>
   {:else}
     <div class={listClass}>
-      {#if windowState.topSpacerHeight > 0}
+      {#if topSpacerHeight > 0}
         <div
           aria-hidden="true"
           data-virtual-spacer="top"
-          style="height: {windowState.topSpacerHeight}px;"
+          style="height: {topSpacerHeight}px;"
         ></div>
       {/if}
-      {#each visibleItems as item, offset (getKey(item, windowState.startIndex + offset))}
-        {@render row(item, windowState.startIndex + offset)}
+      {#each visibleItems as item, offset (getKey(item, win.start + offset))}
+        {@render row(item, win.start + offset)}
       {/each}
-      {#if windowState.bottomSpacerHeight > 0}
+      {#if bottomSpacerHeight > 0}
         <div
           aria-hidden="true"
           data-virtual-spacer="bottom"
-          style="height: {windowState.bottomSpacerHeight}px;"
+          style="height: {bottomSpacerHeight}px;"
         ></div>
       {/if}
     </div>
