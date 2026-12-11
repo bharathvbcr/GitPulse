@@ -283,6 +283,22 @@ pub(crate) fn render_message(
             binding,
             ..
         } => format_steward_xml(msg_id, model, mode, tier, binding, &envelope.claim.text),
+        EnvelopeProvenance::UntrustedSpacePeer {
+            space_id,
+            channel_id,
+            seq,
+            sender_account,
+            sender_device_id,
+            ..
+        } => format!(
+            "<untrusted-space-peer space_id=\"{}\" channel_id=\"{}\" seq=\"{}\" sender_account=\"{}\" sender_device_id=\"{}\">\n{}\n</untrusted-space-peer>",
+            xml_escape_attr(space_id),
+            xml_escape_attr(channel_id),
+            seq,
+            xml_escape_attr(sender_account),
+            xml_escape_attr(sender_device_id),
+            &envelope.claim.text,
+        ),
     }
 }
 
@@ -311,7 +327,9 @@ pub(crate) fn acknowledge_read(
             repo_root: prov_repo_root,
             ..
         } => (msg_id.as_str(), prov_repo_root.as_str()),
-        EnvelopeProvenance::HumanConfirmed => return,
+        EnvelopeProvenance::HumanConfirmed | EnvelopeProvenance::UntrustedSpacePeer { .. } => {
+            return
+        }
     };
     let (Some(root), Some(reader)) = (
         trusted_bus_root(repo_root, prov_repo_root),

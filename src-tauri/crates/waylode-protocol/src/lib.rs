@@ -7,8 +7,10 @@
 #![deny(missing_docs)]
 
 pub mod canonical;
+pub mod cloud_a2a;
 pub mod crypto;
 pub mod error;
+pub mod relay;
 pub mod uniffi_api;
 pub mod wire;
 
