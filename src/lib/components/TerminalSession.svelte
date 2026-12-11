@@ -471,6 +471,11 @@
     TERMINAL_FONT_DEFAULT, TERMINAL_FONT_MIN, TERMINAL_FONT_MAX,
     SEARCH_HIGHLIGHT_LIMIT, SEARCH_QUERY_LIMIT,
   } from "../terminal/viewControls";
+  import {
+    createBroadcastInputGate,
+    deliverBroadcastPayload,
+    type BroadcastPayload,
+  } from "../terminal/broadcast";
 
   /**
    * One interactive PTY: a shell or agent CLI, its xterm, and nothing else.
@@ -516,7 +521,7 @@
     onSendToAgent,
     onRunInNewShell,
     onAgentStatus,
-    onPtyInput,
+    onBroadcastInput,
     initialCommand,
     title,
     userNamed = false,
@@ -603,8 +608,8 @@
     ) => boolean;
     /** Reveals a repository-relative directory (or root when `""`) in the Explorer sidebar. */
     onRevealDirectory?: (dirPath: string) => void;
-    /** Optional broadcast hook fired when the user types into this PTY. */
-    onPtyInput?: (data: string, binary: boolean) => void;
+    /** Optional broadcast hook fired only for user-initiated keystrokes, IME commits, pastes, or prompt inserts. */
+    onBroadcastInput?: (payload: BroadcastPayload) => void;
     /** Opens a read-only Markdown/text snippet inside a split `TerminalFilePane` beside this terminal. */
     onOpenSnippetSplit?: (title: string, content: string) => boolean;
     /** Sends a reference or formatted failing-command payload to the active/paired agent session. */
@@ -1536,18 +1541,17 @@
       if (!isTerminalReplyOnly(data)) lastKeystrokeAt = performance.now();
       if (nativeSessionId && sessionActivity.input(nativeSessionId, data)) reportAttentionAnswered(nativeSessionId);
       lifecycle?.write(data);
-      onPtyInput?.(data, false);
+      if (broadcastGate.consumeForData(data)) onBroadcastInput?.({ kind: "keys", data });
     });
     created.onBinary((data) => {
       lifecycle?.write(data, true);
-      onPtyInput?.(data, true);
     });
     // The renderer benches (scripts/tui-redraw-bench.mjs) ask for frame
     // pacing from inside the session. The answer goes back as the terminal's
     // own reply, not as typing; see diagnostics/frameProbe.ts.
     created.parser.registerOscHandler(FRAME_PROBE_OSC, (payload) => {
       const reply = handleFrameProbeCommand(frameProbe, payload);
-      if (reply) created.input(reply, false);
+      if (reply) broadcastGate.runSuppressed(() => created.input(reply, false));
       return true;
     });
     created.parser.registerOscHandler(7, (payload) => {
@@ -1701,8 +1705,11 @@
     // falls through to the shell untouched.
     created.attachCustomKeyEventHandler((event) => {
       if (event.type !== "keydown") return true;
-      if (handleViewChord(event)) return false;
-      return !onChord(event);
+      if (handleViewChord(event) || onChord(event)) {
+        broadcastGate.disarmSync();
+        return false;
+      }
+      return true;
     });
     created.onSelectionChange(() => {
       hasActiveSelection = created.hasSelection();
@@ -2654,14 +2661,19 @@
     if (term) {
       const plan = planInsert(text, { bracketed: term.modes.bracketedPasteMode, shell: launcher === "shell" });
       if (plan.kind === "refuse") return plan.reason;
-      if (plan.kind === "paste") term.paste(plan.text);
-      else term.input(plan.text, true);
+      if (plan.kind === "paste") {
+        broadcastGate.runSuppressed(() => term!.paste(plan.text));
+        if (plan.text) onBroadcastInput?.({ kind: "paste", text: plan.text });
+      } else {
+        broadcastGate.withUserInput(() => term!.input(plan.text, true));
+      }
       if (options?.focus !== false) term.focus();
       return null;
     }
     if (lifecycle) {
       if (/[\r\n]/.test(text)) return "That session has no terminal to paste a block of lines into yet.";
       lifecycle.write(text);
+      onBroadcastInput?.({ kind: "keys", data: text });
       return null;
     }
     return "That session is not ready for input yet.";
@@ -2686,11 +2698,12 @@
         if (disposed || exited) return "That session has ended.";
         if (term !== target.term || lifecycle !== target.lifecycle) return "The session restarted before the prompt was submitted.";
         if (term) {
-          term.input("\r", true);
+          broadcastGate.withUserInput(() => term!.input("\r", true));
           return null;
         }
         if (lifecycle) {
           lifecycle.write("\r");
+          onBroadcastInput?.({ kind: "keys", data: "\r" });
           return null;
         }
         return "That session is not ready for input yet.";
@@ -2708,6 +2721,28 @@
     if (disposed || exited || !lifecycle) return false;
     lifecycle.write(data, binary);
     return true;
+  }
+
+  /**
+   * Delivers a typed broadcast payload from a sibling pane without
+   * re-triggering broadcast fan-out. Pastes strip injected markers and respect
+   * this pane's own `bracketedPasteMode`.
+   */
+  export function deliverBroadcastInput(payload: BroadcastPayload): boolean {
+    if (disposed || exited || !lifecycle) return false;
+    const currentTerm = term;
+    const currentLifecycle = lifecycle;
+    return deliverBroadcastPayload(payload, {
+      bracketedPasteMode: Boolean(currentTerm?.modes.bracketedPasteMode),
+      writeRaw: (data) => currentLifecycle.write(data),
+      pasteBracketed: (text) => {
+        if (currentTerm) {
+          broadcastGate.runSuppressed(() => currentTerm.paste(text));
+        } else {
+          currentLifecycle.write(text);
+        }
+      },
+    });
   }
 
   /** What this terminal's fit measured, for the grid a pane beside it would hold; null out of sight. */
@@ -2961,6 +2996,8 @@
     };
   }
 
+  const broadcastGate = createBroadcastInputGate();
+
   const hardenedHelpers = new WeakSet<HTMLTextAreaElement>();
   function hardenHelper(textarea: HTMLTextAreaElement) {
     if (hardenedHelpers.has(textarea)) return;
@@ -3064,10 +3101,17 @@
     };
     const pastePlainText = (raw: string, current: XTerm) => {
       const plan = planPaste(raw, current.modes.bracketedPasteMode);
-      if (!plan.question) { current.paste(plan.text); return; }
+      if (!plan.question) {
+        broadcastGate.runSuppressed(() => current.paste(plan.text));
+        if (plan.text) onBroadcastInput?.({ kind: "paste", text: plan.text });
+        return;
+      }
       void askConfirm({ ...plan.question, confirmLabel: "Paste" }).then((confirmed) => {
         if (disposed || term !== current) return;
-        if (confirmed) current.paste(plan.text);
+        if (confirmed) {
+          broadcastGate.runSuppressed(() => current.paste(plan.text));
+          if (plan.text) onBroadcastInput?.({ kind: "paste", text: plan.text });
+        }
         current.focus();
       });
     };
@@ -3165,8 +3209,11 @@
           event.preventDefault();
           event.stopPropagation();
           eraseGuard.reset();
-          if (term) term.input(edit, true);
-          else lifecycle?.write(edit);
+          if (term) broadcastGate.withUserInput(() => term!.input(edit, true));
+          else if (lifecycle) {
+            lifecycle.write(edit);
+            onBroadcastInput?.({ kind: "keys", data: edit });
+          }
           return;
         }
       }
@@ -3184,11 +3231,31 @@
       // Through xterm, as if typed: it scrolls to the prompt, honours
       // disableStdin, and fires onData, which is the one path to the PTY.
       if (decision.send) {
-        if (term) term.input(decision.send, true);
-        else lifecycle?.write(decision.send);
+        if (term) broadcastGate.withUserInput(() => term!.input(decision.send!, true));
+        else if (lifecycle) {
+          lifecycle.write(decision.send);
+          onBroadcastInput?.({ kind: "keys", data: decision.send });
+        }
       }
       if (decision.cancelDefault) event.preventDefault();
-      if (decision.suppress) event.stopPropagation();
+      if (decision.suppress) {
+        event.stopPropagation();
+      } else {
+        const inputType = (event as InputEvent).inputType;
+        if (
+          event.type === "keydown" ||
+          event.type === "keypress" ||
+          ((event.type === "beforeinput" || event.type === "input") && inputType !== "insertFromPaste")
+        ) {
+          broadcastGate.armSync();
+        }
+        if (
+          event.type === "compositionend" ||
+          (event.type === "keydown" && (event as KeyboardEvent).keyCode === 229)
+        ) {
+          broadcastGate.armAsyncComposition();
+        }
+      }
     };
     if (host) {
       // Parent capture is registered before open(), so it runs before xterm
@@ -3320,6 +3387,7 @@
       if (peerWakeTimer) { clearTimeout(peerWakeTimer); peerWakeTimer = null; }
       if (peerFallbackTimer) { clearTimeout(peerFallbackTimer); peerFallbackTimer = null; }
       disposed = true;
+      broadcastGate.dispose();
       selectToCopy.reset();
       copyFlash.dispose();
       titleCoalescer.dispose();

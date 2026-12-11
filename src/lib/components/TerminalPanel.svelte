@@ -90,6 +90,7 @@
     splitRecipesStore,
     type SavedSplitRecipe,
   } from "../terminal/splitRecipes";
+  import { deriveBroadcastState, type BroadcastPayload } from "../terminal/broadcast";
   import { tokenizeCommand } from "../terminal/tokenize";
   import type { TerminalRunResult } from "../terminal/runResult";
   import { isImeComposition } from "../keyboard/imeGuard";
@@ -184,6 +185,7 @@
     adjacentPane,
     allGroupedPaneIds,
     applyTabStripDrop,
+    broadcastFanOutTargets,
     buildTabStripSegments,
     chooseSplitPartner,
     pairJoinTargets,
@@ -630,7 +632,7 @@
   const activeIsNonTerminal = $derived(activeLauncher === "browser" || activeLauncher === "file");
   let splitGroups = $state<SplitGroup[]>([]);
   let zoomedPaneId = $state<string | null>(null);
-  let broadcastInput = $state(false);
+  let broadcastRequested = $state(false);
   let recipesMenuOpen = $state(false);
   let recipeNameDraft = $state("");
   let recipesAnchorEl = $state<HTMLButtonElement | undefined>(undefined);
@@ -873,31 +875,39 @@
   const splitIds = $derived(splitRoot ? visibleIds : null);
   const splitLayout = $derived(computeSplitLayout(splitRoot, activeId, zoomedPaneId));
   const allSplitLeafIds = $derived(splitRoot ? leafPaneIds(splitRoot) : []);
-  /** The panes broadcast could reach: terminal panes of the split, not file or browser panes. */
-  const broadcastEligible = $derived(
-    splitRoot
-      ? allSplitLeafIds.filter((id) => {
-          const tab = tabState.tabs.find((candidate) => candidate.id === id);
-          return tab && tab.launcher !== "file" && tab.launcher !== "browser";
-        })
-      : [],
+  const broadcastState = $derived(
+    deriveBroadcastState({
+      requested: broadcastRequested,
+      splitRoot,
+      activeId,
+      zoomedPaneId,
+      isEligibleTerminal: (id) => {
+        const tab = tabState.tabs.find((candidate) => candidate.id === id);
+        return Boolean(tab && tab.launcher !== "file" && tab.launcher !== "browser");
+      },
+    }),
   );
-  const broadcastTargets = $derived(broadcastInput ? broadcastEligible : []);
+  /** The panes broadcast could reach: terminal panes of the split, not file or browser panes. */
+  const broadcastEligible = $derived(broadcastState.eligibleIds);
+  const broadcastActive = $derived(broadcastState.active);
+  const broadcastPausedByZoom = $derived(broadcastState.pausedByZoom);
+  const broadcastTargets = $derived(broadcastState.targets);
 
-  // Broadcast turns off once fewer than two panes could receive it. The effect
-  // never reads `broadcastInput` (it writes it, so a tracked read would make it
+  // Broadcast turns off once fewer than two panes could receive it (e.g. split
+  // closed or a sibling tab closed). Zooming pauses broadcast without clearing
+  // `broadcastRequested`, so unzooming resumes automatically. The effect never
+  // reads `broadcastRequested` (it writes it, so a tracked read would make it
   // invalidate itself); the toggle refuses to turn it on below two panes instead.
   $effect(() => {
     if (!splitRoot || broadcastEligible.length < 2) {
-      broadcastInput = false;
+      broadcastRequested = false;
     }
   });
 
-  function handlePanePtyInput(sourceTabId: string, data: string, binary: boolean) {
-    if (!broadcastInput || !splitRoot) return;
-    for (const targetId of broadcastTargets) {
-      if (targetId === sourceTabId) continue;
-      sessions[targetId]?.sendRawInput(data, binary);
+  function handlePaneBroadcastInput(sourceTabId: string, payload: BroadcastPayload) {
+    if (!broadcastActive || !splitRoot) return;
+    for (const targetId of broadcastFanOutTargets(broadcastTargets, sourceTabId)) {
+      sessions[targetId]?.deliverBroadcastInput(payload);
     }
   }
 
@@ -6233,20 +6243,27 @@
         <LiveSpendHud variant="terminal" {repoPath} />
         <button
           type="button"
-          class="gp-btn px-1.5! py-0.5! text-micro! flex items-center gap-1 {broadcastInput ? 'bg-danger/15 border-danger/65 text-danger font-semibold' : 'text-textMuted'}"
+          class="gp-btn px-1.5! py-0.5! text-micro! flex items-center gap-1 {broadcastActive
+            ? 'bg-danger/15 border-danger/65 text-danger font-semibold'
+            : broadcastPausedByZoom
+              ? 'bg-warn/15 border-warn/65 text-warn font-semibold'
+              : 'text-textMuted'}"
           data-size="sm"
           data-testid="terminal-broadcast-toggle"
-          aria-pressed={broadcastInput}
-          disabled={!splitRoot}
-          title={broadcastInput
-            ? "Broadcast Input ACTIVE — keystrokes go to all panes in the active split group. Click to turn off."
-            : splitRoot
-              ? "Broadcast typed keystrokes to all panes in the active split group"
-              : "Open a split group (2+ panes) to broadcast input"}
-          onclick={() => (broadcastInput = !broadcastInput && broadcastEligible.length >= 2)}
+          data-broadcast-state={broadcastActive ? "active" : broadcastPausedByZoom ? "paused" : "off"}
+          aria-pressed={broadcastRequested}
+          disabled={!splitRoot || broadcastEligible.length < 2}
+          title={broadcastActive
+            ? `Broadcast Input ACTIVE — keystrokes go to ${broadcastTargets.length} visible panes in the active split group. Click to turn off.`
+            : broadcastPausedByZoom
+              ? "Broadcast Input PAUSED while zoomed — keystrokes stay in the zoomed pane and will resume on unzoom. Click to turn off."
+              : splitRoot && broadcastEligible.length >= 2
+                ? "Broadcast typed keystrokes to all visible panes in the active split group"
+                : "Open a split group (2+ terminal panes) to broadcast input"}
+          onclick={() => (broadcastRequested = !broadcastRequested && broadcastEligible.length >= 2)}
         >
-          <Radio size={12} class={broadcastInput ? "animate-pulse" : ""} />
-          <span>{broadcastInput ? "Broadcast ON" : "Broadcast"}</span>
+          <Radio size={12} class={broadcastActive ? "animate-pulse" : ""} />
+          <span>{broadcastActive ? "Broadcast ON" : broadcastPausedByZoom ? "Broadcast Paused" : "Broadcast"}</span>
         </button>
         <button
           bind:this={recipesAnchorEl}
@@ -7424,25 +7441,43 @@
          every grid and PTY size, alone. The wrapper takes no pointer events; its children do. -->
     <div class="relative h-0 shrink-0" style:z-index={LAYERS.SCROLL_CUE} data-terminal-overlay="notices">
       <div class="absolute inset-x-0 top-0 flex flex-col gap-2 px-3 pt-2 pointer-events-none *:pointer-events-auto *:shadow-lg *:max-h-[60vh] *:overflow-y-auto">
-      {#if broadcastInput && splitRoot && mode === "shell"}
+      {#if (broadcastActive || broadcastPausedByZoom) && splitRoot && mode === "shell"}
         <div
           class="gp-notice text-micro flex items-center justify-between gap-2"
-          data-tone="danger"
+          data-tone={broadcastPausedByZoom ? "warn" : "danger"}
+          data-broadcast-state={broadcastPausedByZoom ? "paused" : "active"}
           role="status"
           data-testid="terminal-broadcast-banner"
         >
           <span class="flex items-center gap-1.5 font-semibold">
             <AlertTriangle size={12} class="shrink-0" />
-            <span>BROADCAST INPUT ACTIVE — keystrokes go to {broadcastTargets.length} panes in this split group</span>
+            {#if broadcastPausedByZoom}
+              <span>BROADCAST INPUT PAUSED (pane zoomed) — keystrokes stay in this pane until you unzoom</span>
+            {:else}
+              <span>BROADCAST INPUT ACTIVE — keystrokes go to {broadcastTargets.length} panes in this split group</span>
+            {/if}
           </span>
-          <button
-            type="button"
-            class="gp-btn text-danger border-danger/65"
-            data-size="sm"
-            onclick={() => (broadcastInput = false)}
-          >
-            Turn off
-          </button>
+          <div class="flex items-center gap-1.5 shrink-0">
+            {#if broadcastPausedByZoom}
+              <button
+                type="button"
+                class="gp-btn text-warn border-warn/65"
+                data-size="sm"
+                data-testid="terminal-broadcast-unzoom"
+                onclick={() => (zoomedPaneId = null)}
+              >
+                Unzoom & resume
+              </button>
+            {/if}
+            <button
+              type="button"
+              class="gp-btn {broadcastPausedByZoom ? 'text-warn border-warn/65' : 'text-danger border-danger/65'}"
+              data-size="sm"
+              onclick={() => (broadcastRequested = false)}
+            >
+              Turn off
+            </button>
+          </div>
         </div>
       {/if}
       {#if trayEntries.length > 0}
@@ -8262,7 +8297,7 @@
               onSendToAgent={sendReferenceToAgent}
               onRunInNewShell={(cmd, sub) => void runCommandInNewSplitShell(tab.id, cmd, sub)}
               onAgentStatus={(st) => { tabAgentStatuses = { ...tabAgentStatuses, [tab.id]: st }; }}
-              onPtyInput={(data, binary) => handlePanePtyInput(tab.id, data, binary)}
+              onBroadcastInput={(payload) => handlePaneBroadcastInput(tab.id, payload)}
               revealSelf={() => { showShell(); selectTab(tab.id); void tick().then(() => revealTab(tab.id)); }}
               confirmCloseSelf={() => confirmClose(tab.id)}
               title={effectiveSessionTitle(tab, effectiveAgentStatuses[tab.id])}
