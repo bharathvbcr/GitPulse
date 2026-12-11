@@ -71,7 +71,7 @@ export async function runCoverageChecks(ctx) {
     aiCalls.length = 0;
   };
   const switchTo = async name => { button(`Repository ${name}`).click(); await wait(); await wait(); };
-  const done = result => ({ command: "", gated: true, policy: null, timed_out: false, truncated: false, truncation_reason: null, duration_ms: 5, exit_code: 0, stdout_tail: "", stderr_tail: "", ...result });
+  const done = result => ({ command: "", gated: true, policy: null, timed_out: false, cancelled: false, truncated: false, truncation_reason: null, duration_ms: 5, exit_code: 0, stdout_tail: "", stderr_tail: "", ...result });
   const aiResult = text => ({
     text, reasoning: "", model: "fixture-model", base_url: "", context_window: 0, context_source: "fixture", prompt_tokens: 1, completion_tokens: 1,
     truncated: false, diff_truncated: false, diff_used_bytes: 0, diff_total_bytes: 0, elapsed_ms: 1,

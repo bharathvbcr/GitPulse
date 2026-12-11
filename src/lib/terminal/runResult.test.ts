@@ -12,6 +12,7 @@ function result(overrides: Partial<TerminalRunResult> = {}): TerminalRunResult {
     gated: true,
     policy: null,
     timed_out: false,
+    cancelled: false,
     exit_code: 1,
     stdout_tail: "",
     stderr_tail: "",
@@ -96,8 +97,32 @@ describe("runPassed", () => {
     expect(runPassed(result({ exit_code: 1 }))).toBe(false);
     expect(runPassed(result({ exit_code: null }))).toBe(false);
     // A killed process can still report exit 0 on some platforms; the timeout
-    // flag is authoritative.
+    // and cancelled flags are authoritative.
     expect(runPassed(result({ exit_code: 0, timed_out: true }))).toBe(false);
+    expect(runPassed(result({ exit_code: 0, cancelled: true }))).toBe(false);
+  });
+});
+
+describe("cancelled run formatting", () => {
+  it("labels cancelled runs in summary and keeps both partial streams in detail", () => {
+    const res = result({
+      cancelled: true,
+      exit_code: null,
+      stdout_tail: "running 12 tests...",
+      stderr_tail: "warning: slow test",
+      duration_ms: 4200,
+    });
+    expect(formatRunSummary(res)).toBe("Stopped after 4.2s.");
+    const detail = formatRunDetail(res);
+    expect(detail).toContain("Stopped after 4.2s.");
+    expect(detail).toContain("stderr:\nwarning: slow test");
+    expect(detail).toContain("stdout:\nrunning 12 tests...");
+  });
+
+  it("explains plainly when a stopped run captured no output", () => {
+    const detail = formatRunDetail(result({ cancelled: true, exit_code: null, duration_ms: 1500 }));
+    expect(detail).toContain("Stopped after 1.5s.");
+    expect(detail).toContain("No output was captured before it was stopped.");
   });
 });
 

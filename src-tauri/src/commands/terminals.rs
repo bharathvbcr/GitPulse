@@ -691,11 +691,35 @@ pub async fn cmd_manvi_run_action(
     args: Vec<String>,
     action_kind: crate::terminal::ManviActionKind,
     timeout_secs: Option<u64>,
+    run_id: Option<String>,
+    on_output: tauri::ipc::Channel<crate::terminal::ManviActionOutputChunk>,
 ) -> Result<crate::terminal::TerminalRunResult, IpcError> {
+    let sink: Option<crate::terminal::ManviOutputSink> = Some(Box::new(
+        move |chunk: crate::terminal::ManviActionOutputChunk| {
+            let _ = on_output.send(chunk);
+        },
+    ));
     off_thread(move || {
-        crate::terminal::run_manvi_action(&repo_path, &args, action_kind, timeout_secs)
+        crate::terminal::run_manvi_action_observed(
+            &repo_path,
+            &args,
+            action_kind,
+            timeout_secs,
+            run_id.as_deref(),
+            sink,
+        )
     })
     .await
+}
+
+/// Requests OS-level cancellation of an active `cmd_manvi_run_action` run by
+/// its caller-generated `run_id`.
+///
+/// Deliberately runs inline rather than queuing behind `off_thread` so a Stop
+/// click is never blocked behind saturated worker threads.
+#[tauri::command(async)]
+pub async fn cmd_manvi_cancel_action(run_id: String) -> Result<bool, IpcError> {
+    Ok(crate::terminal::cancel_manvi_action(&run_id))
 }
 
 /// Decodes a base64 PNG pasted from the user's clipboard into an owner-only
