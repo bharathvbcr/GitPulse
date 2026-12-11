@@ -1228,8 +1228,7 @@ mod tests {
             GixRead::Ok(v) => v,
             GixRead::Fallback(why) => panic!("unexpected fallback: {why}"),
         };
-        let cli_entries =
-            crate::engine::worktree::read_worktree_entries_cli_for_test(root).unwrap();
+        let cli_entries = crate::engine::worktree::read_worktree_entries_cli(root).unwrap();
         assert_eq!(gix_entries, cli_entries);
 
         // Bare repo with linked worktree
@@ -1259,8 +1258,7 @@ mod tests {
             GixRead::Ok(v) => v,
             GixRead::Fallback(why) => panic!("unexpected bare fallback: {why}"),
         };
-        let cli_bare =
-            crate::engine::worktree::read_worktree_entries_cli_for_test(&bare_dir).unwrap();
+        let cli_bare = crate::engine::worktree::read_worktree_entries_cli(&bare_dir).unwrap();
         assert_eq!(gix_bare, cli_bare);
     }
 

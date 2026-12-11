@@ -813,7 +813,7 @@ pub(crate) fn read_worktree_entries(repo: &Path) -> Result<Vec<ParsedWorktree>, 
     read_worktree_entries_cli(repo)
 }
 
-fn read_worktree_entries_cli(repo: &Path) -> Result<Vec<ParsedWorktree>, CommandError> {
+pub(crate) fn read_worktree_entries_cli(repo: &Path) -> Result<Vec<ParsedWorktree>, CommandError> {
     let run =
         crate::engine::git_cli::git_captured(repo, &["worktree", "list", "--porcelain", "-z"])
             .and_then(|run| run.require_complete("Worktree listing"))?;
@@ -827,13 +827,6 @@ fn read_worktree_entries_cli(repo: &Path) -> Result<Vec<ParsedWorktree>, Command
     Ok(parse_worktree_porcelain_z(&String::from_utf8_lossy(
         &run.stdout,
     )))
-}
-
-#[cfg(test)]
-pub(crate) fn read_worktree_entries_cli_for_test(
-    repo: &Path,
-) -> Result<Vec<ParsedWorktree>, CommandError> {
-    read_worktree_entries_cli(repo)
 }
 
 /// Parses `git worktree list --porcelain -z` output.
