@@ -55,7 +55,7 @@ export interface RepoOperation {
   conflicted_total: number;
   available: OperationAction[];
   warnings?: string[];
-  bisect?: BisectInfo | null;
+  bisect?: BisectInfo;
 }
 
 /**

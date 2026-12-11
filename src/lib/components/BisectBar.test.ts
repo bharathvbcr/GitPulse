@@ -55,7 +55,7 @@ describe("BisectBar", () => {
       stripMarkupComments(
         render(BisectBar, {
           props: {
-            operationState: state(bisectOp({ kind: "Merge", bisect: null })),
+            operationState: state(bisectOp({ kind: "Merge", bisect: undefined })),
           },
         }).body,
       ).trim(),

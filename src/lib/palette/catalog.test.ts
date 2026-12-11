@@ -508,7 +508,6 @@ describe("git bisect palette commands", () => {
         conflicted_paths: [],
         conflicted_total: 0,
         available: ["abort"],
-        bisect: null,
       },
       probeFailed: false,
     };

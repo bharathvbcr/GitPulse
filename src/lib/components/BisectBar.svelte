@@ -262,7 +262,7 @@
 
 {#if isBisect && operation}
   <section
-    class="shrink-0 border-b border-edge bg-accent/6 px-3 py-2 text-xs"
+    class="shrink-0 bg-accent/6 px-3 py-2 text-xs"
     aria-label="Git bisect controls"
     data-testid="bisect-bar"
   >
@@ -481,7 +481,7 @@
             placeholder="Test command (e.g. npm test, cargo test --lib)"
             aria-label="Bisect test command"
             disabled={isRunningAutomated}
-            class="gp-input min-w-[220px] flex-1 font-mono text-meta"
+            class="gp-field min-w-[220px] flex-1 font-mono text-meta"
             data-testid="bisect-run-command"
           />
           <label class="inline-flex items-center gap-1 text-meta text-textMuted">
@@ -493,7 +493,7 @@
               max="3600"
               disabled={isRunningAutomated}
               aria-label="Per-step timeout in seconds"
-              class="gp-input w-20 font-mono text-meta"
+              class="gp-field w-20 font-mono text-meta"
               data-testid="bisect-run-timeout"
             />
           </label>

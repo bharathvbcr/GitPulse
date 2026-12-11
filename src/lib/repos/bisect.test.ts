@@ -43,7 +43,7 @@ describe("bisectBadgesForOperation", () => {
   it("returns an empty map when no bisect is active", () => {
     expect(bisectBadgesForOperation(null).size).toBe(0);
     expect(
-      bisectBadgesForOperation(bisectOp({ kind: "Merge", bisect: null })).size,
+      bisectBadgesForOperation(bisectOp({ kind: "Merge", bisect: undefined })).size,
     ).toBe(0);
   });
 
