@@ -11,9 +11,7 @@
 //! the result.
 
 use crate::engine::agent_bus::{self, AgentBusMessage, MAX_MESSAGE_BODY_BYTES};
-use crate::engine::git_cli::{
-    self, git_captured, git_captured_with_stdin, git_text, git_with_index,
-};
+use crate::engine::git_cli::{self, git_captured, git_text};
 use crate::engine::git_writer::{
     absent_oid_for_len, is_full_oid, validate_ref_name, SNAPSHOT_IDENTITY_ARGS,
 };
@@ -393,13 +391,6 @@ impl PrivateIndex {
             SEQUENCE.fetch_add(1, Ordering::Relaxed)
         ))))
     }
-
-    fn git(&self, repo: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-        let mut full: Vec<&str> = STAGING_FLAGS.to_vec();
-        full.extend_from_slice(args);
-        git_with_index(repo, &self.0, &full, b"")
-            .map_err(crate::ipc_error::CommandError::into_message)
-    }
 }
 
 impl Drop for PrivateIndex {
@@ -557,6 +548,12 @@ fn vet_snapshot_files(repo: &Path, files: &[String], force_ignored: bool) -> Res
             "the snapshot would carry {bytes} bytes, over the limit of {MAX_SNAPSHOT_BYTES}"
         ));
     }
+    let scan_paths: Vec<String> = all.into_iter().collect();
+    let budget = crate::leak_scan::snapshot::SnapshotScanBudget::default();
+    let report = crate::leak_scan::snapshot::scan_worktree_paths(repo, &scan_paths, &budget);
+    if !report.is_clean() {
+        return Err(report.format_refusal("handoff snapshot"));
+    }
     Ok(())
 }
 
@@ -587,9 +584,20 @@ pub fn snapshot_work(
     }
     vet_snapshot_files(repo, files, force_ignored)?;
 
+    let quarantine =
+        crate::engine::object_quarantine::ObjectQuarantine::new(repo).map_err(|e| e.to_string())?;
+    let deadline = std::time::Instant::now() + crate::engine::process::DEFAULT_TIMEOUT;
+
     let index = PrivateIndex::new(repo)?;
-    index.git(repo, &["read-tree", "HEAD"])?;
-    index.git(repo, &["add", "-u"])?;
+    let run_index = |args: &[&str]| -> Result<Vec<u8>, String> {
+        let mut full: Vec<&str> = STAGING_FLAGS.to_vec();
+        full.extend_from_slice(args);
+        quarantine
+            .run_with_index(repo, &index.0, &full, b"", deadline)
+            .map_err(|e| e.to_string())
+    };
+    run_index(&["read-tree", "HEAD"])?;
+    run_index(&["add", "-u"])?;
     if !files.is_empty() {
         let specs: Vec<String> = files.iter().map(|f| format!(":(literal){f}")).collect();
         let mut args: Vec<&str> = vec!["add"];
@@ -598,9 +606,9 @@ pub fn snapshot_work(
         }
         args.push("--");
         args.extend(specs.iter().map(String::as_str));
-        index.git(repo, &args)?;
+        run_index(&args)?;
     }
-    let tree_out = index.git(repo, &["write-tree"])?;
+    let tree_out = run_index(&["write-tree"])?;
     let tree = String::from_utf8_lossy(&tree_out).trim().to_string();
     oid("tree id", &tree)?;
     drop(index);
@@ -608,8 +616,9 @@ pub fn snapshot_work(
     let message = format!("waylode handoff {handoff_id}\n\nWaylode-Handoff: {handoff_id}\n");
     let mut commit_args: Vec<&str> = SNAPSHOT_IDENTITY_ARGS.to_vec();
     commit_args.extend(["commit-tree", &tree, "-p", &base, "-F", "-"]);
-    let commit_run = git_captured_with_stdin(repo, &commit_args, message.as_bytes())
-        .map_err(crate::ipc_error::CommandError::into_message)?;
+    let commit_run = quarantine
+        .run_with_stdin(repo, &commit_args, message.as_bytes(), deadline)
+        .map_err(|e| e.to_string())?;
     if !commit_run.success {
         return Err(format!(
             "git commit-tree failed: {}",
@@ -623,6 +632,25 @@ pub fn snapshot_work(
         .trim()
         .to_string();
     oid("commit id", &commit)?;
+
+    // Scan the exact quarantined snapshot diff before migrating any object into
+    // `.git/objects`, closing TOCTOU races between vetting and staging.
+    let budget = crate::leak_scan::snapshot::SnapshotScanBudget::default();
+    let report = crate::leak_scan::snapshot::scan_diff_blobs(
+        repo,
+        &base,
+        &commit,
+        Some(&quarantine),
+        &budget,
+    )?;
+    if !report.is_clean() {
+        return Err(report.format_refusal("handoff snapshot"));
+    }
+
+    quarantine
+        .migrate_all_objects(repo, deadline)
+        .map_err(crate::ipc_error::CommandError::into_message)?;
+    drop(quarantine);
 
     let created = git_captured(
         repo,
@@ -693,6 +721,9 @@ pub fn sweep_stale_work_refs(
             drop_work_ref(repo, id);
             dropped.push(reference.to_string());
         }
+    }
+    if !dropped.is_empty() {
+        let _ = crate::engine::odb_prune::maybe_prune_odb(repo, now_unix);
     }
     Ok(dropped)
 }

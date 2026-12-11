@@ -235,7 +235,7 @@ fn untracked_files_enter_unless_ignored_env_or_flagged_and_the_omissions_are_cou
 }
 
 #[test]
-fn a_scanner_that_fails_admits_no_untracked_file_but_still_captures_tracked_changes() {
+fn a_scanner_that_fails_admits_no_untracked_or_tracked_changes() {
     let dir = init();
     let root = dir.path();
     std::fs::write(root.join("tracked.txt"), "edited\n").unwrap();
@@ -250,12 +250,14 @@ fn a_scanner_that_fails_admits_no_untracked_file_but_still_captures_tracked_chan
     assert_eq!(result.omissions.wholesale.as_deref(), Some("scan_failed"));
     assert_eq!(result.omissions.untracked_admitted, 0);
     assert_eq!(result.omissions.untracked_omitted(), 2);
+    // Fail-closed: when the scanner errors, tracked edits are omitted and HEAD
+    // contents are preserved in the checkpoint tree.
     assert_eq!(
         git_ok(
             root,
             &["show", &format!("{}:tracked.txt", result.commit.unwrap())]
         ),
-        "edited"
+        "base"
     );
 }
 
@@ -864,15 +866,11 @@ fn diff_shows_the_checkpoint_against_its_parent_or_against_another_checkpoint() 
 #[test]
 fn diff_output_is_bounded_and_redacted() {
     let dir = init();
-    let rig = rig(40_000_000);
+    let test_rig = rig(40_000_000);
     let big: String = (0..40_000).map(|i| format!("line number {i}\n")).collect();
     assert!(big.len() > MAX_DIFF_BYTES);
-    std::fs::write(
-        dir.path().join("tracked.txt"),
-        format!("{big}key = {}\n", secret()),
-    )
-    .unwrap();
-    let taken = take(&dir, &rig.cfg);
+    std::fs::write(dir.path().join("tracked.txt"), &big).unwrap();
+    let taken = take(&dir, &test_rig.cfg);
     let diff = diff_turn_checkpoint(&path_of(&dir), &taken.id.unwrap(), None).unwrap();
     assert!(diff.truncated);
     assert!(
@@ -881,13 +879,18 @@ fn diff_output_is_bounded_and_redacted() {
         diff.patch.len()
     );
 
+    // Simulate a legacy pre-existing checkpoint that captured a secret before
+    // tracked-file scanning was added, and verify `diff_turn_checkpoint` still
+    // redacts it on read.
     let dir2 = init();
+    let mut legacy_rig = rig(40_000_000);
+    legacy_rig.cfg.scanner = |_| Ok(false);
     std::fs::write(
         dir2.path().join("tracked.txt"),
         format!("key = {}\n", secret()),
     )
     .unwrap();
-    let taken = take(&dir2, &rig.cfg);
+    let taken = take(&dir2, &legacy_rig.cfg);
     let diff = diff_turn_checkpoint(&path_of(&dir2), &taken.id.unwrap(), None).unwrap();
     assert!(diff.redacted);
     assert!(!diff.patch.contains(&secret()));

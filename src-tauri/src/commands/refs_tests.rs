@@ -53,6 +53,7 @@ fn restore_turn_checkpoint_and_non_standard_ref_inventory_commands_work() {
         None,
         cp_ref.clone(),
         Some(false),
+        None,
     ));
     assert!(refused.is_err());
 
@@ -61,6 +62,7 @@ fn restore_turn_checkpoint_and_non_standard_ref_inventory_commands_work() {
         None,
         cp_ref.clone(),
         Some(true),
+        None,
     ))
     .expect("cmd_restore_turn_checkpoint with force");
     assert_eq!(restored.checkpoint_ref, cp_ref);
@@ -102,6 +104,7 @@ fn restore_turn_checkpoint_and_non_standard_ref_inventory_commands_work() {
         Some(wt_str.clone()),
         wt_ref.clone(),
         Some(true),
+        None,
     ))
     .expect("linked worktree restore");
     assert_eq!(wt_restored.checkpoint_ref, wt_ref);

@@ -1489,12 +1489,64 @@ pub(crate) fn git_captured_quarantined(
     alternates: &std::ffi::OsStr,
     timeout: Duration,
 ) -> Result<BoundedRun, CommandError> {
+    git_captured_quarantined_with_stdin(repo, args, None, object_dir, alternates, timeout)
+}
+
+/// Like [`git_captured_quarantined`], optionally feeding `stdin_bytes` to the
+/// quarantined git process.
+pub(crate) fn git_captured_quarantined_with_stdin(
+    repo: &Path,
+    args: &[&str],
+    stdin_bytes: Option<&[u8]>,
+    object_dir: &Path,
+    alternates: &std::ffi::OsStr,
+    timeout: Duration,
+) -> Result<BoundedRun, CommandError> {
     crate::repository_trust::require_git_safe(repo)?;
     let label = format!("git {}", subcommand(args));
     let mut command = git_command(Some(repo), args);
     command.env("GIT_OBJECT_DIRECTORY", object_dir);
     command.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", alternates);
-    run_bounded(command, &label, timeout, None)
+    run_bounded(command, &label, timeout, stdin_bytes)
+}
+
+/// Like [`git_with_index`], with object writes redirected to `object_dir` and
+/// existing repository objects read through `alternates`.
+pub(crate) fn git_with_index_quarantined(
+    repo: &Path,
+    index: &Path,
+    args: &[&str],
+    stdin_bytes: &[u8],
+    object_dir: &Path,
+    alternates: &std::ffi::OsStr,
+    timeout: Duration,
+) -> Result<Vec<u8>, CommandError> {
+    crate::repository_trust::require_git_safe(repo)?;
+    let mut command = git_command(Some(repo), args);
+    #[cfg(windows)]
+    let plain_index = index.to_str().and_then(simplified_windows_path);
+    #[cfg(windows)]
+    let index = plain_index.as_deref().map(Path::new).unwrap_or(index);
+    command.env("GIT_INDEX_FILE", index);
+    command.env("GIT_OBJECT_DIRECTORY", object_dir);
+    command.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", alternates);
+    let output = run_bounded(
+        command,
+        "git quarantined index transaction",
+        timeout,
+        Some(stdin_bytes),
+    )?;
+    if let Some(reason) = output.incomplete {
+        return Err(format!("Quarantined index transaction output {}", reason.describe()).into());
+    }
+    if !output.success {
+        return Err(format!(
+            "Quarantined index transaction failed: {}",
+            String::from_utf8_lossy(&output.stderr[..output.stderr.len().min(2000)])
+        )
+        .into());
+    }
+    Ok(output.stdout)
 }
 
 /// Spawns a quarantined git child process for lockstep stdin/stdout streaming
