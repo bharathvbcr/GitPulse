@@ -252,19 +252,17 @@ fn hibernated_idle_parks_with_zero_probes_and_wakes_immediately_on_active_work_o
     );
 
     // Signaling active work wakes exec_probe immediately (< 500 ms).
-    let wake_start = Instant::now();
     coord.set_active_work(true);
-    while probes.load(Ordering::Acquire) == 0 && wake_start.elapsed() < Duration::from_millis(500) {
-        std::thread::sleep(Duration::from_millis(5));
-    }
     assert!(
-        probes.load(Ordering::Acquire) >= 1,
+        crate::test_support::wait_until(Duration::from_millis(500), || {
+            probes.load(Ordering::Acquire) >= 1
+        }),
         "exec_probe should wake within 500ms when active_work becomes true"
     );
 
     // Clearing active work while still hibernated re-parks exec_probe.
     coord.set_active_work(false);
-    std::thread::sleep(Duration::from_millis(40));
+    std::thread::sleep(Duration::from_millis(100));
     let parked_count = probes.load(Ordering::Acquire);
     std::thread::sleep(Duration::from_millis(120));
     assert_eq!(
@@ -274,15 +272,11 @@ fn hibernated_idle_parks_with_zero_probes_and_wakes_immediately_on_active_work_o
     );
 
     // Un-hibernating wakes exec_probe immediately.
-    let resume_start = Instant::now();
     coord.set_hibernated(false);
-    while probes.load(Ordering::Acquire) == parked_count
-        && resume_start.elapsed() < Duration::from_millis(500)
-    {
-        std::thread::sleep(Duration::from_millis(5));
-    }
     assert!(
-        probes.load(Ordering::Acquire) > parked_count,
+        crate::test_support::wait_until(Duration::from_millis(500), || {
+            probes.load(Ordering::Acquire) > parked_count
+        }),
         "exec_probe should wake within 500ms on resume from hibernation"
     );
 

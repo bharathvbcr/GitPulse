@@ -1162,13 +1162,10 @@ mod tests {
 
         beacon.set_hibernated(false);
         beacon.set_on_screen(true);
-        let start = Instant::now();
-        while polls.load(std::sync::atomic::Ordering::Acquire) == 0
-            && start.elapsed() < Duration::from_millis(500)
-        {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(polls.load(std::sync::atomic::Ordering::Acquire) >= 1);
+        assert!(crate::test_support::wait_until(
+            Duration::from_millis(500),
+            || polls.load(std::sync::atomic::Ordering::Acquire) >= 1,
+        ));
 
         open.store(false, std::sync::atomic::Ordering::Release);
         beacon.wake();

@@ -151,16 +151,6 @@ impl LifecycleCoordinator {
     }
 
     #[cfg(test)]
-    pub(crate) fn poison_for_test(self: &Arc<Self>) {
-        let poisoner = Arc::clone(self);
-        let _ = std::thread::spawn(move || {
-            let _held = poisoner.state.lock().unwrap();
-            panic!("poison the coordinator");
-        })
-        .join();
-    }
-
-    #[cfg(test)]
     pub(crate) fn is_poisoned_for_test(&self) -> bool {
         self.state.is_poisoned()
     }
@@ -531,6 +521,17 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    impl LifecycleCoordinator {
+        pub(crate) fn poison_for_test(self: &Arc<Self>) {
+            let poisoner = Arc::clone(self);
+            let _ = std::thread::spawn(move || {
+                let _held = poisoner.state.lock().unwrap();
+                panic!("poison the coordinator");
+            })
+            .join();
+        }
+    }
+
     #[test]
     fn monotonic_generations_and_state_transitions() {
         let coord = LifecycleCoordinator::new(true);
@@ -593,14 +594,16 @@ mod tests {
             worker_woke.fetch_add(1, Ordering::Release);
         });
 
-        std::thread::sleep(Duration::from_millis(40));
+        std::thread::sleep(Duration::from_millis(100));
         assert_eq!(woke.load(Ordering::Acquire), 0);
 
         let start = Instant::now();
         coord.wake_verification();
         handle.join().expect("worker joined");
         assert_eq!(woke.load(Ordering::Acquire), 1);
-        assert!(start.elapsed() < Duration::from_millis(500));
+        assert!(
+            start.elapsed() < crate::test_support::coverage_relaxed(Duration::from_millis(500))
+        );
     }
 
     #[test]

@@ -2822,13 +2822,10 @@ mod tests {
         });
 
         let wait_for = |target: usize| {
-            let start = Instant::now();
-            while ticks.load(Ordering::Acquire) < target && start.elapsed() < Duration::from_secs(2)
-            {
-                std::thread::sleep(Duration::from_millis(5));
-            }
             assert!(
-                ticks.load(Ordering::Acquire) >= target,
+                crate::test_support::wait_until(Duration::from_secs(2), || {
+                    ticks.load(Ordering::Acquire) >= target
+                }),
                 "expected at least {target} idle ticks, got {}",
                 ticks.load(Ordering::Acquire)
             );
