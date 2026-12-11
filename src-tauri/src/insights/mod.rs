@@ -9,6 +9,7 @@
 mod app_facets;
 pub mod claims;
 mod collision_memo;
+pub(crate) mod collision_push;
 mod entity_collision;
 #[cfg(test)]
 mod head_divergence_tests;
@@ -28,7 +29,8 @@ pub use app_facets::{
     APP_TTL as APP_FACETS_TTL,
 };
 pub use collision_memo::{
-    collision_for_path_memoized, MemoizedCollision, TTL as COLLISION_MEMO_TTL,
+    collision_for_path_memoized, collision_risk_memoized, MemoizedCollision,
+    TTL as COLLISION_MEMO_TTL,
 };
 pub use entity_collision::{
     classify_incoming, classify_overlapping_path, parse_old_side_ranges, EntityCollisionKind,

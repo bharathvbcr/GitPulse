@@ -112,25 +112,26 @@ pub fn serve(repo: &str) -> Result<AppFacets, String> {
         .map_err(CommandError::into_message)?
         .to_string_lossy()
         .into_owned();
+    live_sessions::note_activity();
+    if let Some(cached) = cached_clean_facets(&canonical, APP_TTL) {
+        return Ok(cached);
+    }
+    let observed = live_sessions::latest_or_observe();
+    let observation = Arc::clone(&observed.observation);
     let reading = canonical.clone();
     let budget = scaled(APP_BUDGET);
     // The reading runs on a thread of its own, which the request's cancel flag
     // (thread-local) does not follow, so it is carried in by hand.
     let cancel = crate::engine::process::read_cancel::current();
+    #[cfg(test)]
+    SERVE_WORKER_SPAWNS.fetch_add(1, Ordering::SeqCst);
     let result = serve_bounded_tracked(canonical.clone(), scaled(HANDLER_DEADLINE), move || {
         let _cancellable = crate::engine::process::read_cancel::enter(cancel.as_ref());
         // Read-only insights snapshots run under Reactive admission (not
         // Background), so memory-pressure background shedding and the 48-token
         // background reserve do not starve MCP callers into fallback git scans.
         with_admission(Admission::Reactive, || {
-            serve_with(
-                &reading,
-                &live_sessions::observe(),
-                shared(),
-                APP_TTL,
-                budget,
-                budget,
-            )
+            serve_with(&reading, &observation, shared(), APP_TTL, budget, budget)
         })
     });
     match result {
@@ -141,6 +142,9 @@ pub fn serve(repo: &str) -> Result<AppFacets, String> {
         Err(err) => cached_clean_facets(&canonical, APP_TTL).ok_or(err),
     }
 }
+
+#[cfg(test)]
+static SERVE_WORKER_SPAWNS: AtomicUsize = AtomicUsize::new(0);
 
 /// `bound` as production uses it. Under test a literal sub-second bound that a
 /// cold read of several worktrees must beat fails on a loaded host (a read of
@@ -1117,3 +1121,98 @@ pub fn snapshot_from_app_partial(
 #[cfg(test)]
 #[path = "app_facets_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod warm_cache_tests {
+    use super::*;
+
+    #[test]
+    fn warm_clean_cache_hit_returns_before_spawning_worker_thread() {
+        let repo = crate::test_support::git_repo();
+        let repo_str = repo.path().to_string_lossy().into_owned();
+        let canonical = crate::engine::validate_repo_git_safe(&repo_str)
+            .expect("test repo should validate")
+            .to_string_lossy()
+            .into_owned();
+
+        // Seed a clean cached facet entry for this canonical repo so the test
+        // does not depend on host process table state.
+        let clean = AppFacets {
+            repo: canonical.clone(),
+            age_ms: 5,
+            worktrees: Some(WorktreeFacet {
+                ok: true,
+                error: String::new(),
+                count: 1,
+                dirty: 0,
+                scanned: 1,
+                dirty_unknown: 0,
+                blocked: 0,
+                blocked_unknown: 0,
+                truncated: false,
+                items: Vec::new(),
+            }),
+            agents: Some(AgentSummary {
+                ok: true,
+                sessions: 0,
+                kinds: Vec::new(),
+                live: super::super::LiveSessionFacet {
+                    ok: true,
+                    sessions: 0,
+                    kinds: Vec::new(),
+                    worktrees: Vec::new(),
+                    attribution_error: String::new(),
+                },
+                truncated: false,
+            }),
+            changes: Some(ChangesFacet {
+                ok: true,
+                error: String::new(),
+                files: 0,
+                staged: 0,
+                unstaged: 0,
+                untracked: 0,
+                conflicted: 0,
+                additions: 0,
+                deletions: 0,
+                churn_warnings: 0,
+                churn_overflowed: false,
+                truncated: false,
+            }),
+            collisions: Some(CollisionRisk {
+                ok: true,
+                error: String::new(),
+                overlapping_files: 0,
+                worktrees_involved: 0,
+                scanned_worktrees: 1,
+                unscanned_worktrees: 0,
+                failed_worktrees: 0,
+                truncated_worktrees: Vec::new(),
+                truncated: false,
+                items: Vec::new(),
+                sessions_ok: true,
+                sessions_error: String::new(),
+                shared_worktree_files: 0,
+                shared_worktrees: Vec::new(),
+                missing_worktrees: Vec::new(),
+                file_claims: Vec::new(),
+                claims_error: String::new(),
+                claims_total: 0,
+                claims_truncated: false,
+            }),
+            deadline_expired: false,
+            not_scanned: Vec::new(),
+        };
+        remember_clean_facets(&canonical, &clean);
+
+        let before = SERVE_WORKER_SPAWNS.load(Ordering::SeqCst);
+        let hit = serve(&repo_str).expect("warm clean cache hit should succeed");
+        let after = SERVE_WORKER_SPAWNS.load(Ordering::SeqCst);
+        assert_eq!(
+            after, before,
+            "warm clean cache hit must return before spawning a worker thread"
+        );
+        assert_eq!(hit.repo, canonical);
+        assert!(hit.age_ms >= 5);
+    }
+}

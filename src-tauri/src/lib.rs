@@ -558,7 +558,25 @@ pub fn run() {
                 // The tab watches, and watches the app keeps on the worktrees
                 // its insights and collision answers read, may vouch that a
                 // worktree is unchanged so its status is not read again.
-                watcher::scan_watch::install(app.state::<watcher::WatcherState>().inner());
+                let watcher_state = app.state::<watcher::WatcherState>().inner().clone();
+                watcher::scan_watch::install(&watcher_state);
+                insights::collision_push::install(app.handle().clone(), watcher_state.clone());
+                let bg_app = app.handle().clone();
+                insights::live_sessions::start_background_observer(
+                    std::sync::Arc::new(move || {
+                        if watcher_state.watched_roots().is_empty() {
+                            return false;
+                        }
+                        use tauri::Manager as _;
+                        bg_app
+                            .webview_windows()
+                            .values()
+                            .any(|w| w.is_visible().unwrap_or(false))
+                    }),
+                    std::sync::Arc::new(|_| {
+                        insights::collision_push::notify_sessions_changed();
+                    }),
+                );
             }
             // Off the setup path: making the links runs the hook beside this
             // executable to ask whether it is a lease wrapper, bounded at two

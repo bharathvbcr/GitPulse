@@ -29,7 +29,9 @@ use crate::workbench::process_birth::{self, Liveness};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Registry entries one probe will read. Claude Code prunes its registry as
 /// sessions exit, so a real one holds tens of entries; past this the kind is
@@ -211,6 +213,398 @@ pub(crate) fn observe() -> Observation {
             &process_birth::running_since,
         ),
     }
+}
+
+/// Active sampling cadence for the supervised background session observer.
+pub(crate) const OBSERVER_ACTIVE_INTERVAL: Duration = Duration::from_secs(2);
+/// Idle window after the last hook, MCP, or UI wake before the observer backs off.
+pub(crate) const OBSERVER_IDLE_WINDOW: Duration = Duration::from_secs(30);
+/// Backoff schedule when no watched repositories / UI are active and no recent
+/// hook or MCP requests have arrived.
+pub(crate) const OBSERVER_BACKOFF_STEPS: &[Duration] = &[
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+];
+/// Maximum age of a published snapshot before a hot-path reader falls back to
+/// a singleflight synchronous scan.
+pub(crate) const OBSERVER_MAX_STALENESS: Duration = Duration::from_secs(10);
+
+/// A published live-session observation paired with its capture age and
+/// degradation status.
+#[derive(Debug, Clone)]
+pub(crate) struct ObservedSnapshot {
+    pub observation: Arc<Observation>,
+    pub age: Duration,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub degraded: bool,
+}
+
+/// Timing parameters for [`SessionObserver`], parameterized so unit and
+/// integration tests can exercise backoff and staleness without multi-second waits.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ObserverConfig {
+    pub active_interval: Duration,
+    pub idle_window: Duration,
+    pub backoff_steps: &'static [Duration],
+    pub max_staleness: Duration,
+}
+
+impl Default for ObserverConfig {
+    fn default() -> Self {
+        Self {
+            active_interval: OBSERVER_ACTIVE_INTERVAL,
+            idle_window: OBSERVER_IDLE_WINDOW,
+            backoff_steps: OBSERVER_BACKOFF_STEPS,
+            max_staleness: OBSERVER_MAX_STALENESS,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct KindFingerprint {
+    kind: String,
+    ok: bool,
+    unverified: usize,
+    live: Vec<(u32, String, Option<String>)>,
+}
+
+/// Deterministic membership signature used to decide whether live session
+/// attribution may have changed between two observations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SessionFingerprint {
+    entries: Vec<KindFingerprint>,
+}
+
+fn session_fingerprint(obs: &Observation) -> SessionFingerprint {
+    let mut entries = Vec::with_capacity(obs.len());
+    for kind in obs {
+        let mut live: Vec<(u32, String, Option<String>)> = kind
+            .live
+            .iter()
+            .map(|s| (s.pid, s.cwd.clone(), s.registry_cwd.clone()))
+            .collect();
+        live.sort();
+        entries.push(KindFingerprint {
+            kind: kind.kind.clone(),
+            ok: kind.ok,
+            unverified: kind.unverified.len(),
+            live,
+        });
+    }
+    entries.sort_by(|a, b| a.kind.cmp(&b.kind));
+    SessionFingerprint { entries }
+}
+
+/// Returns true when every detector in `obs` failed (e.g. `failed_scan`).
+fn is_failed_observation(obs: &Observation) -> bool {
+    !obs.is_empty() && obs.iter().all(|k| !k.ok)
+}
+
+/// Marks a failed scan as degraded over a previously valid snapshot without
+/// silently dropping previously observed live sessions.
+fn degrade_over_previous(prev: &Observation, failed: &Observation) -> Observation {
+    let reason = failed
+        .iter()
+        .find(|k| !k.error.is_empty())
+        .map(|k| k.error.as_str())
+        .unwrap_or("live session scan failed");
+    prev.iter()
+        .map(|kind| {
+            let mut degraded = kind.clone();
+            degraded.ok = false;
+            degraded.error = if degraded.error.is_empty() {
+                reason.to_string()
+            } else {
+                degraded.error
+            };
+            degraded
+        })
+        .collect()
+}
+
+struct PublishedEntry {
+    observation: Arc<Observation>,
+    captured_at: Instant,
+    degraded: bool,
+    fingerprint: SessionFingerprint,
+}
+
+struct WakeState {
+    last_activity: Option<Instant>,
+    wake_seq: u64,
+    in_backoff: bool,
+    stop: bool,
+}
+
+type ActivePredicate = Arc<dyn Fn() -> bool + Send + Sync>;
+type ChangeCallback = Arc<dyn Fn(&Arc<Observation>) + Send + Sync>;
+type ScanFn = Arc<dyn Fn() -> Observation + Send + Sync>;
+
+/// Supervised background observer that publishes immutable `Arc<Observation>`
+/// snapshots on an adaptive cadence and serves non-blocking hot-path reads.
+pub(crate) struct SessionObserver {
+    config: ObserverConfig,
+    published: Mutex<Option<PublishedEntry>>,
+    singleflight: crate::singleflight::SingleFlight<(), ObservedSnapshot>,
+    wake_state: Mutex<WakeState>,
+    wake_cv: Condvar,
+    is_active: Mutex<ActivePredicate>,
+    on_change: Mutex<Option<ChangeCallback>>,
+    scan: ScanFn,
+}
+
+impl SessionObserver {
+    pub(crate) fn new(config: ObserverConfig, scan: ScanFn, is_active: ActivePredicate) -> Self {
+        Self {
+            config,
+            published: Mutex::new(None),
+            singleflight: crate::singleflight::SingleFlight::default(),
+            wake_state: Mutex::new(WakeState {
+                last_activity: None,
+                wake_seq: 0,
+                in_backoff: false,
+                stop: false,
+            }),
+            wake_cv: Condvar::new(),
+            is_active: Mutex::new(is_active),
+            on_change: Mutex::new(None),
+            scan,
+        }
+    }
+
+    pub(crate) fn set_hooks(&self, is_active: ActivePredicate, on_change: ChangeCallback) {
+        *crate::supervisor::lock_or_recover(&self.is_active) = is_active;
+        *crate::supervisor::lock_or_recover(&self.on_change) = Some(on_change);
+    }
+
+    /// Marks hook, MCP, or UI activity and wakes the background loop out of
+    /// idle backoff immediately.
+    pub(crate) fn note_activity(&self) {
+        let mut wake = crate::supervisor::lock_or_recover(&self.wake_state);
+        wake.last_activity = Some(Instant::now());
+        if wake.in_backoff {
+            wake.wake_seq = wake.wake_seq.wrapping_add(1);
+            self.wake_cv.notify_all();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stop(&self) {
+        let mut wake = crate::supervisor::lock_or_recover(&self.wake_state);
+        wake.stop = true;
+        self.wake_cv.notify_all();
+    }
+
+    fn is_recently_active(&self, now: Instant) -> bool {
+        let ui_active = {
+            let pred = crate::supervisor::lock_or_recover(&self.is_active);
+            Arc::clone(&pred)
+        };
+        if ui_active() {
+            return true;
+        }
+        let wake = crate::supervisor::lock_or_recover(&self.wake_state);
+        wake.last_activity
+            .is_some_and(|at| now.saturating_duration_since(at) < self.config.idle_window)
+    }
+
+    /// Publishes a newly scanned observation, marking it degraded if a failed
+    /// scan arrives over a previously valid snapshot. Returns the published
+    /// snapshot and whether session membership changed.
+    pub(crate) fn publish(&self, obs: Observation, now: Instant) -> (ObservedSnapshot, bool) {
+        let failed = is_failed_observation(&obs);
+        let (snapshot, changed) = {
+            let mut slot = crate::supervisor::lock_or_recover(&self.published);
+            let (final_obs, degraded) = if failed {
+                match slot.as_ref() {
+                    Some(prev) if !prev.degraded => {
+                        (degrade_over_previous(&prev.observation, &obs), true)
+                    }
+                    _ => (obs, true),
+                }
+            } else {
+                (obs, false)
+            };
+            let fingerprint = session_fingerprint(&final_obs);
+            let changed = slot
+                .as_ref()
+                .is_none_or(|prev| prev.fingerprint != fingerprint);
+            let observation = Arc::new(final_obs);
+            *slot = Some(PublishedEntry {
+                observation: Arc::clone(&observation),
+                captured_at: now,
+                degraded,
+                fingerprint,
+            });
+            (
+                ObservedSnapshot {
+                    observation,
+                    age: Duration::ZERO,
+                    degraded,
+                },
+                changed,
+            )
+        };
+        if changed {
+            let cb = crate::supervisor::lock_or_recover(&self.on_change).clone();
+            if let Some(cb) = cb {
+                cb(&snapshot.observation);
+            }
+        }
+        (snapshot, changed)
+    }
+
+    /// Returns the latest published `Arc<Observation>` and its age without
+    /// blocking on an OS scan. Falls back to a singleflight synchronous scan
+    /// only before the first snapshot exists or when the snapshot exceeds
+    /// `config.max_staleness`.
+    pub(crate) fn read_latest_or_scan(&self) -> ObservedSnapshot {
+        self.note_activity();
+        if let Some(hit) = self.try_read_fresh() {
+            return hit;
+        }
+        self.singleflight.run((), || {
+            if let Some(hit) = self.try_read_fresh() {
+                return hit;
+            }
+            let obs = (self.scan)();
+            self.publish(obs, Instant::now()).0
+        })
+    }
+
+    fn try_read_fresh(&self) -> Option<ObservedSnapshot> {
+        let slot = crate::supervisor::lock_or_recover(&self.published);
+        let entry = slot.as_ref()?;
+        let age = entry.captured_at.elapsed();
+        if age <= self.config.max_staleness {
+            Some(ObservedSnapshot {
+                observation: Arc::clone(&entry.observation),
+                age,
+                degraded: entry.degraded,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Runs the adaptive background observation loop until stopped.
+    pub(crate) fn run_loop(&self) {
+        let mut idle_step: usize = 0;
+        loop {
+            if crate::supervisor::lock_or_recover(&self.wake_state).stop {
+                return;
+            }
+            let obs = (self.scan)();
+            self.publish(obs, Instant::now());
+
+            let (mut wait, mut backing_off) = if self.is_recently_active(Instant::now()) {
+                idle_step = 0;
+                (self.config.active_interval, false)
+            } else {
+                let steps = self.config.backoff_steps;
+                let dur = if steps.is_empty() {
+                    self.config.active_interval
+                } else {
+                    steps[idle_step.min(steps.len() - 1)]
+                };
+                idle_step = idle_step.saturating_add(1);
+                (dur, dur > self.config.active_interval)
+            };
+
+            let mut wake = crate::supervisor::lock_or_recover(&self.wake_state);
+            if wake.stop {
+                return;
+            }
+            if backing_off
+                && wake.last_activity.is_some_and(|at| {
+                    Instant::now().saturating_duration_since(at) < self.config.idle_window
+                })
+            {
+                idle_step = 0;
+                wait = self.config.active_interval;
+                backing_off = false;
+            }
+            wake.in_backoff = backing_off;
+            let start_seq = wake.wake_seq;
+            let deadline = Instant::now() + wait;
+            while !wake.stop && wake.wake_seq == start_seq {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let (guard, timeout) = self
+                    .wake_cv
+                    .wait_timeout(wake, remaining)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                wake = guard;
+                if timeout.timed_out() {
+                    break;
+                }
+            }
+            wake.in_backoff = false;
+            if wake.wake_seq != start_seq {
+                idle_step = 0;
+            }
+        }
+    }
+}
+
+fn global_observer() -> &'static Arc<SessionObserver> {
+    static OBSERVER: OnceLock<Arc<SessionObserver>> = OnceLock::new();
+    OBSERVER.get_or_init(|| {
+        Arc::new(SessionObserver::new(
+            ObserverConfig::default(),
+            Arc::new(observe),
+            Arc::new(|| false),
+        ))
+    })
+}
+
+/// Starts the process-wide supervised background session observer once.
+pub(crate) fn start_background_observer(is_active: ActivePredicate, on_change: ChangeCallback) {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    let observer = Arc::clone(global_observer());
+    observer.set_hooks(is_active, on_change);
+    if STARTED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    if let Err(error) = crate::supervisor::spawn_service("insights-session-observer", move || {
+        observer.run_loop();
+    }) {
+        STARTED.store(false, Ordering::Release);
+        log::warn!(
+            target: "insights",
+            "live session background observer did not start: {error}"
+        );
+    }
+}
+
+/// Records hook, MCP, or UI activity so the background observer stays on its
+/// active cadence or wakes from idle backoff.
+pub(crate) fn note_activity() {
+    global_observer().note_activity();
+}
+
+/// Non-blocking hot-path read of the latest published `Arc<Observation>` and
+/// its age. Preserves the `WAYLODE_TEST_SESSION_OBSERVATION` debug fixture
+/// bypass without touching the background observer.
+pub(crate) fn latest_or_observe() -> ObservedSnapshot {
+    #[cfg(debug_assertions)]
+    if let Some(path) = std::env::var_os(OBSERVATION_FIXTURE_ENV) {
+        let obs = fixture_observation(Path::new(&path));
+        let degraded = is_failed_observation(&obs);
+        return ObservedSnapshot {
+            observation: Arc::new(obs),
+            age: Duration::ZERO,
+            degraded,
+        };
+    }
+    global_observer().read_latest_or_scan()
 }
 
 /// The kinds the process scan observes.
@@ -3787,5 +4181,214 @@ mod fixture_tests {
         let seen = fixture_observation(&path);
         assert_eq!(seen.len(), 1, "{seen:?}");
         assert!(seen[0].ok && seen[0].kind == "manvi" && seen[0].unverified == vec![None]);
+    }
+}
+
+#[cfg(test)]
+mod background_observer_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    fn ok_observation(pid: u32, cwd: &str) -> Observation {
+        vec![KindObservation {
+            kind: "claude".into(),
+            ok: true,
+            live: vec![LiveSession {
+                kind: "claude".into(),
+                pid,
+                entrypoint: String::new(),
+                status: String::new(),
+                cwd: cwd.into(),
+                tree: None,
+                run_id: None,
+                parent_pid: None,
+                session_id: None,
+                proc_start: None,
+                registry_cwd: None,
+                start_us: None,
+                is_caller: false,
+                ide_hosted: false,
+                terminal_session_id: None,
+            }],
+            ..KindObservation::default()
+        }]
+    }
+
+    const TEST_BACKOFF_LONG: &[Duration] = &[Duration::from_secs(10)];
+    const TEST_BACKOFF_STEPS: &[Duration] =
+        &[Duration::from_millis(500), Duration::from_millis(1000)];
+
+    #[test]
+    fn hot_path_readers_use_published_snapshot_with_accurate_age_and_singleflight_fallback() {
+        let scans = Arc::new(AtomicUsize::new(0));
+        let scans_clone = Arc::clone(&scans);
+        let observer = Arc::new(SessionObserver::new(
+            ObserverConfig {
+                active_interval: Duration::from_secs(10),
+                idle_window: Duration::from_secs(10),
+                backoff_steps: TEST_BACKOFF_LONG,
+                max_staleness: Duration::from_millis(350),
+            },
+            Arc::new(move || {
+                let n = scans_clone.fetch_add(1, Ordering::SeqCst) as u32 + 1;
+                std::thread::sleep(Duration::from_millis(100));
+                ok_observation(1000 + n, "/tmp/repo")
+            }),
+            Arc::new(|| true),
+        ));
+
+        // Before the first snapshot exists, concurrent readers share one
+        // singleflight synchronous scan.
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let obs = Arc::clone(&observer);
+            let start = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                start.wait();
+                obs.read_latest_or_scan()
+            }));
+        }
+        let results: Vec<ObservedSnapshot> =
+            handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(
+            scans.load(Ordering::SeqCst),
+            1,
+            "concurrent cold readers should share one singleflight scan"
+        );
+        for snap in &results {
+            assert!(!snap.degraded);
+            assert_eq!(snap.observation[0].live[0].pid, 1001);
+        }
+
+        // Subsequent hot-path reads while fresh must NOT trigger a scan and
+        // must report accurate non-zero age.
+        std::thread::sleep(Duration::from_millis(100));
+        let warm = observer.read_latest_or_scan();
+        assert_eq!(scans.load(Ordering::SeqCst), 1, "warm read must not scan");
+        assert!(
+            warm.age >= Duration::from_millis(80),
+            "expected accurate age >= 80ms, got {:?}",
+            warm.age
+        );
+        assert!(
+            Arc::ptr_eq(&warm.observation, &results[0].observation),
+            "warm read should return the same published Arc<Observation>"
+        );
+
+        // Once the snapshot exceeds max_staleness, the next read falls back to
+        // a synchronous scan and refreshes the published snapshot.
+        std::thread::sleep(Duration::from_millis(300));
+        let refreshed = observer.read_latest_or_scan();
+        assert_eq!(
+            scans.load(Ordering::SeqCst),
+            2,
+            "stale snapshot must fall back to synchronous scan"
+        );
+        assert_eq!(refreshed.observation[0].live[0].pid, 1002);
+        assert!(refreshed.age < crate::test_support::coverage_relaxed(Duration::from_millis(100)));
+    }
+
+    #[test]
+    fn failed_scan_over_valid_snapshot_marks_observation_degraded() {
+        let observer = SessionObserver::new(
+            ObserverConfig::default(),
+            Arc::new(Vec::new),
+            Arc::new(|| true),
+        );
+
+        let (first, changed) = observer.publish(ok_observation(42, "/tmp/work"), Instant::now());
+        assert!(changed);
+        assert!(!first.degraded);
+        assert!(first.observation[0].ok);
+        assert_eq!(first.observation[0].live.len(), 1);
+
+        let (degraded, changed_after_fail) =
+            observer.publish(failed_scan("proc table unavailable"), Instant::now());
+        assert!(changed_after_fail);
+        assert!(
+            degraded.degraded,
+            "failed scan over valid snapshot must be marked degraded"
+        );
+        assert!(
+            degraded.observation.iter().all(|k| !k.ok),
+            "degraded observation must mark kinds ok=false"
+        );
+        assert!(
+            degraded.observation[0]
+                .error
+                .contains("proc table unavailable"),
+            "degraded observation must carry scan failure reason"
+        );
+        assert_eq!(
+            degraded.observation[0].live[0].pid, 42,
+            "degraded observation preserves previously observed sessions while flagging degraded"
+        );
+    }
+
+    #[test]
+    fn background_observer_backs_off_when_idle_and_wakes_on_activity() {
+        let scans = Arc::new(AtomicUsize::new(0));
+        let scans_clone = Arc::clone(&scans);
+        let ui_active = Arc::new(AtomicBool::new(false));
+        let ui_active_clone = Arc::clone(&ui_active);
+        let changes = Arc::new(AtomicUsize::new(0));
+        let changes_clone = Arc::clone(&changes);
+
+        let observer = Arc::new(SessionObserver::new(
+            ObserverConfig {
+                active_interval: Duration::from_millis(25),
+                idle_window: Duration::from_millis(150),
+                backoff_steps: TEST_BACKOFF_STEPS,
+                max_staleness: Duration::from_secs(5),
+            },
+            Arc::new(move || {
+                let n = scans_clone.fetch_add(1, Ordering::SeqCst) as u32;
+                ok_observation(if n < 2 { 500 } else { 501 }, "/tmp/repo")
+            }),
+            Arc::new(move || ui_active_clone.load(Ordering::Acquire)),
+        ));
+        observer.set_hooks(
+            Arc::new(move || ui_active.load(Ordering::Acquire)),
+            Arc::new(move |_| {
+                changes_clone.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+
+        let bg = Arc::clone(&observer);
+        let thread = std::thread::spawn(move || bg.run_loop());
+
+        // Wait for the first scan while idle.
+        assert!(
+            crate::test_support::wait_until(Duration::from_secs(2), || {
+                scans.load(Ordering::SeqCst) >= 1
+            }),
+            "first idle scan should complete"
+        );
+        assert_eq!(scans.load(Ordering::SeqCst), 1);
+
+        // Because UI is inactive and no activity arrived, the observer should
+        // back off (>= 500ms), so after 100ms it should still have only 1 scan.
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            scans.load(Ordering::SeqCst),
+            1,
+            "idle observer must back off instead of polling at active cadence"
+        );
+
+        // Waking via hook/MCP/subscriber activity should resume active cadence
+        // immediately (25ms interval).
+        observer.note_activity();
+        assert!(
+            crate::test_support::wait_until(Duration::from_millis(500), || {
+                scans.load(Ordering::SeqCst) >= 3 && changes.load(Ordering::SeqCst) >= 2
+            }),
+            "observer should wake immediately and resume active cadence, scans={}, changes={}",
+            scans.load(Ordering::SeqCst),
+            changes.load(Ordering::SeqCst),
+        );
+
+        observer.stop();
+        thread.join().unwrap();
     }
 }

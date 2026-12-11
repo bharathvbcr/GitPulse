@@ -393,7 +393,7 @@ pub async fn cmd_insights_snapshot(
 pub async fn cmd_collision_risk(
     repo_path: String,
 ) -> Result<crate::insights::CollisionRisk, IpcError> {
-    off_thread(move || Ok(crate::insights::collision_risk(&repo_path))).await
+    off_thread(move || Ok(crate::insights::collision_risk_memoized(&repo_path, None).risk)).await
 }
 
 /// The cheap facet for a whole workspace of repositories, in one round trip.
