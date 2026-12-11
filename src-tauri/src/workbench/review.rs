@@ -11,11 +11,18 @@
 //! agent or a stale window to find.
 
 use crate::ipc_error::CommandError;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::reconcile::{walk, HELD};
 use super::{query, WorkbenchError, WorkbenchState};
+
+/// Decision kind for host-only remote PR mutation approvals.
+pub const PR_MUTATION_APPROVAL_KIND: &str = "pr_mutation_approval";
+/// Default short TTL for a remote PR mutation approval (5 minutes).
+pub const PR_MUTATION_APPROVAL_DEFAULT_TTL_SECS: u64 = 300;
+/// Maximum allowed TTL for a remote PR mutation approval (15 minutes).
+pub const PR_MUTATION_APPROVAL_MAX_TTL_SECS: u64 = 900;
 
 /// The run states in which an attempt has ended and its branch can no longer
 /// move under a review (dc-store `runs::TERMINAL`).
@@ -274,6 +281,428 @@ pub(crate) fn record(
         decide["answer"] = json!(note);
     }
     state.with_store(|store| query(store, "decisions.decide", &decide.to_string()))
+}
+
+/// One pull request target bound inside a host-only `pr_mutation_approval`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrMutationTarget {
+    pub number: u64,
+    pub head_oid: String,
+}
+
+/// Host-only operator consent record binding a remote PR mutation to the
+/// repository, action kind, target PR numbers, head OIDs, and a short TTL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrMutationApproval {
+    pub id: String,
+    pub kind: String,
+    pub repository: String,
+    pub action_kind: String,
+    pub targets: Vec<PrMutationTarget>,
+    pub payload_digest: String,
+    pub note: Option<String>,
+    pub created_at: u64,
+    pub expires_at: u64,
+}
+
+/// Reason a `pr_mutation_approval` check failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrMutationApprovalError {
+    Missing,
+    Expired {
+        approval_id: String,
+        expires_at: u64,
+    },
+    RepoMismatch {
+        approval_id: String,
+    },
+    ActionMismatch {
+        approval_id: String,
+        approved_action: String,
+        requested_action: String,
+    },
+    TargetMismatch {
+        approval_id: String,
+        number: u64,
+    },
+    StaleHead {
+        approval_id: String,
+        number: u64,
+        approved_head: String,
+        target_head: String,
+    },
+    Store(String),
+}
+
+const PR_MUTATION_APPROVALS_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS host_pr_mutation_approvals (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    repository TEXT NOT NULL,
+    action_kind TEXT NOT NULL,
+    targets_json TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    payload_digest TEXT NOT NULL,
+    note TEXT,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_host_pr_mutation_approvals_repo_action
+    ON host_pr_mutation_approvals (repository, action_kind, expires_at);
+";
+
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default()
+}
+
+/// Canonical repository identifier for `pr_mutation_approval` binding:
+/// the Git common directory when `repo_path` is a Git repository (so linked
+/// worktrees share approvals), falling back to the canonical path.
+pub(crate) fn canonical_repo_key(repo_path: &str) -> String {
+    let path = std::path::Path::new(repo_path);
+    if let Ok(common) = crate::harness::review::common_dir(path) {
+        return common;
+    }
+    path.canonicalize()
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn open_pr_approvals_db(state: &WorkbenchState) -> Result<rusqlite::Connection, WorkbenchError> {
+    let path = state.profile_path()?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| WorkbenchError::new("store_error", format!("create profile dir: {e}")))?;
+    }
+    let conn = rusqlite::Connection::open(&path)
+        .map_err(|e| WorkbenchError::new("store_error", format!("open workbench profile: {e}")))?;
+    conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;")
+        .map_err(|e| WorkbenchError::new("store_error", format!("configure sqlite: {e}")))?;
+    conn.execute_batch(PR_MUTATION_APPROVALS_SCHEMA)
+        .map_err(|e| WorkbenchError::new("store_error", format!("init pr approvals table: {e}")))?;
+    Ok(conn)
+}
+
+fn normalize_pr_action_kind(raw: &str) -> Result<&'static str, WorkbenchError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "merge" => Ok("merge"),
+        "close" => Ok("close"),
+        "bulk_merge" => Ok("bulk_merge"),
+        other => Err(WorkbenchError::new(
+            "invalid_input",
+            format!("unsupported PR mutation action kind {other:?}"),
+        )),
+    }
+}
+
+fn action_kind_satisfies(approved_action: &str, requested_action: &str) -> bool {
+    match (approved_action, requested_action) {
+        ("merge", "merge") | ("bulk_merge", "merge") | ("bulk_merge", "bulk_merge") => true,
+        ("close", "close") => true,
+        _ => false,
+    }
+}
+
+/// Records a host-only `pr_mutation_approval` decision in the local workbench
+/// store, binding operator consent to `repo_path`, `action_kind`, sorted
+/// `(number, head_oid)` targets, and a short TTL.
+pub fn record_pr_mutation_approval(
+    state: &WorkbenchState,
+    repo_path: &str,
+    action_kind: &str,
+    targets: &[PrMutationTarget],
+    note: Option<&str>,
+    ttl_secs: Option<u64>,
+) -> Result<PrMutationApproval, WorkbenchError> {
+    let action_kind = normalize_pr_action_kind(action_kind)?;
+    if targets.is_empty() {
+        return Err(WorkbenchError::new(
+            "invalid_input",
+            "pr_mutation_approval requires at least one target PR",
+        ));
+    }
+    let ttl = ttl_secs.unwrap_or(PR_MUTATION_APPROVAL_DEFAULT_TTL_SECS);
+    if ttl == 0 || ttl > PR_MUTATION_APPROVAL_MAX_TTL_SECS {
+        return Err(WorkbenchError::new(
+            "invalid_input",
+            format!(
+                "pr_mutation_approval TTL must be between 1 and {PR_MUTATION_APPROVAL_MAX_TTL_SECS} seconds"
+            ),
+        ));
+    }
+    let mut normalized_targets = Vec::with_capacity(targets.len());
+    for target in targets {
+        if target.number == 0 {
+            return Err(WorkbenchError::new(
+                "invalid_input",
+                "pr_mutation_approval target PR number must be > 0",
+            ));
+        }
+        let oid = target.head_oid.trim().to_ascii_lowercase();
+        if !matches!(oid.len(), 40 | 64) || !oid.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(WorkbenchError::new(
+                "invalid_input",
+                format!(
+                    "pr_mutation_approval target PR #{} needs a 40- or 64-hex head_oid",
+                    target.number
+                ),
+            ));
+        }
+        normalized_targets.push(PrMutationTarget {
+            number: target.number,
+            head_oid: oid,
+        });
+    }
+    normalized_targets.sort_by(|a, b| a.number.cmp(&b.number).then(a.head_oid.cmp(&b.head_oid)));
+    normalized_targets.dedup();
+
+    let repository = canonical_repo_key(repo_path);
+    let created_at = now_unix_secs();
+    let expires_at = created_at.saturating_add(ttl);
+    let clean_note = note
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let payload = json!({
+        "kind": PR_MUTATION_APPROVAL_KIND,
+        "repository": repository,
+        "action_kind": action_kind,
+        "targets": normalized_targets,
+        "note": clean_note,
+        "created_at": created_at,
+        "expires_at": expires_at,
+    });
+    let payload_json = payload.to_string();
+    let payload_digest = crate::tool_install::release::bytes_sha256_hex(payload_json.as_bytes())
+        .map_err(|e| WorkbenchError::new("store_error", e.into_message()))?;
+    let targets_json = serde_json::to_string(&normalized_targets)
+        .map_err(|e| WorkbenchError::new("store_error", e.to_string()))?;
+    let id = format!("prmut-{}", &payload_digest[..24]);
+
+    let conn = open_pr_approvals_db(state)?;
+    conn.execute(
+        "INSERT OR REPLACE INTO host_pr_mutation_approvals
+            (id, kind, repository, action_kind, targets_json, payload_json, payload_digest, note, created_at, expires_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        rusqlite::params![
+            id,
+            PR_MUTATION_APPROVAL_KIND,
+            repository,
+            action_kind,
+            targets_json,
+            payload_json,
+            payload_digest,
+            clean_note,
+            i64::try_from(created_at).unwrap_or(i64::MAX),
+            i64::try_from(expires_at).unwrap_or(i64::MAX),
+        ],
+    )
+    .map_err(|e| WorkbenchError::new("store_error", format!("insert pr_mutation_approval: {e}")))?;
+
+    Ok(PrMutationApproval {
+        id,
+        kind: PR_MUTATION_APPROVAL_KIND.to_string(),
+        repository,
+        action_kind: action_kind.to_string(),
+        targets: normalized_targets,
+        payload_digest,
+        note: clean_note,
+        created_at,
+        expires_at,
+    })
+}
+
+fn approval_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PrMutationApproval> {
+    let targets_json: String = row.get(4)?;
+    let targets: Vec<PrMutationTarget> = serde_json::from_str(&targets_json).unwrap_or_default();
+    let created_at_i64: i64 = row.get(7)?;
+    let expires_at_i64: i64 = row.get(8)?;
+    Ok(PrMutationApproval {
+        id: row.get(0)?,
+        kind: row.get(1)?,
+        repository: row.get(2)?,
+        action_kind: row.get(3)?,
+        targets,
+        payload_digest: row.get(5)?,
+        note: row.get(6)?,
+        created_at: u64::try_from(created_at_i64).unwrap_or_default(),
+        expires_at: u64::try_from(expires_at_i64).unwrap_or_default(),
+    })
+}
+
+/// Reads one `pr_mutation_approval` record by ID from the workbench store.
+pub fn get_pr_mutation_approval(
+    state: &WorkbenchState,
+    approval_id: &str,
+) -> Result<Option<PrMutationApproval>, WorkbenchError> {
+    let path = state.profile_path()?;
+    if !path.exists() {
+        return Ok(None);
+    }
+    let conn = open_pr_approvals_db(state)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, kind, repository, action_kind, targets_json, payload_digest, note, created_at, expires_at
+             FROM host_pr_mutation_approvals
+             WHERE id = ?1",
+        )
+        .map_err(|e| WorkbenchError::new("store_error", e.to_string()))?;
+    let mut rows = stmt
+        .query([approval_id])
+        .map_err(|e| WorkbenchError::new("store_error", e.to_string()))?;
+    if let Some(row) = rows
+        .next()
+        .map_err(|e| WorkbenchError::new("store_error", e.to_string()))?
+    {
+        approval_from_row(row)
+            .map(Some)
+            .map_err(|e| WorkbenchError::new("store_error", e.to_string()))
+    } else {
+        Ok(None)
+    }
+}
+
+fn check_approval_match(
+    approval: &PrMutationApproval,
+    repo_key: &str,
+    action_kind: &str,
+    number: u64,
+    head_oid: Option<&str>,
+    now: u64,
+) -> Result<(), PrMutationApprovalError> {
+    if approval.kind != PR_MUTATION_APPROVAL_KIND {
+        return Err(PrMutationApprovalError::Missing);
+    }
+    if now >= approval.expires_at {
+        return Err(PrMutationApprovalError::Expired {
+            approval_id: approval.id.clone(),
+            expires_at: approval.expires_at,
+        });
+    }
+    if approval.repository != repo_key {
+        return Err(PrMutationApprovalError::RepoMismatch {
+            approval_id: approval.id.clone(),
+        });
+    }
+    if !action_kind_satisfies(&approval.action_kind, action_kind) {
+        return Err(PrMutationApprovalError::ActionMismatch {
+            approval_id: approval.id.clone(),
+            approved_action: approval.action_kind.clone(),
+            requested_action: action_kind.to_string(),
+        });
+    }
+    let Some(target) = approval.targets.iter().find(|t| t.number == number) else {
+        return Err(PrMutationApprovalError::TargetMismatch {
+            approval_id: approval.id.clone(),
+            number,
+        });
+    };
+    if let Some(oid) = head_oid {
+        let normalized = oid.trim().to_ascii_lowercase();
+        if target.head_oid != normalized {
+            return Err(PrMutationApprovalError::StaleHead {
+                approval_id: approval.id.clone(),
+                number,
+                approved_head: target.head_oid.clone(),
+                target_head: normalized,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Verifies that `approval_id` exists, is non-expired, and binds `(repo_path,
+/// action_kind, number, head_oid)`.
+pub fn verify_pr_mutation_approval(
+    state: &WorkbenchState,
+    repo_path: &str,
+    approval_id: &str,
+    action_kind: &str,
+    number: u64,
+    head_oid: Option<&str>,
+    now_secs: Option<u64>,
+) -> Result<PrMutationApproval, PrMutationApprovalError> {
+    let Some(approval) = get_pr_mutation_approval(state, approval_id)
+        .map_err(|e| PrMutationApprovalError::Store(e.message))?
+    else {
+        return Err(PrMutationApprovalError::Missing);
+    };
+    let repo_key = canonical_repo_key(repo_path);
+    let now = now_secs.unwrap_or_else(now_unix_secs);
+    check_approval_match(&approval, &repo_key, action_kind, number, head_oid, now)?;
+    Ok(approval)
+}
+
+/// Finds the newest matching, non-expired `pr_mutation_approval` for
+/// `(repo_path, action_kind, number, head_oid)` in the workbench store.
+/// If a non-expired approval exists for the same PR with a different head OID,
+/// returns [`PrMutationApprovalError::StaleHead`].
+pub fn find_matching_pr_mutation_approval(
+    state: &WorkbenchState,
+    repo_path: &str,
+    action_kind: &str,
+    number: u64,
+    head_oid: Option<&str>,
+    now_secs: Option<u64>,
+) -> Result<PrMutationApproval, PrMutationApprovalError> {
+    let path = state
+        .profile_path()
+        .map_err(|e| PrMutationApprovalError::Store(e.message))?;
+    if !path.exists() {
+        return Err(PrMutationApprovalError::Missing);
+    }
+    let conn =
+        open_pr_approvals_db(state).map_err(|e| PrMutationApprovalError::Store(e.message))?;
+    let repo_key = canonical_repo_key(repo_path);
+    let now = now_secs.unwrap_or_else(now_unix_secs);
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, kind, repository, action_kind, targets_json, payload_digest, note, created_at, expires_at
+             FROM host_pr_mutation_approvals
+             WHERE repository = ?1
+             ORDER BY created_at DESC",
+        )
+        .map_err(|e| PrMutationApprovalError::Store(e.to_string()))?;
+    let mut rows = stmt
+        .query([&repo_key])
+        .map_err(|e| PrMutationApprovalError::Store(e.to_string()))?;
+    let mut stale_err: Option<PrMutationApprovalError> = None;
+    let mut expired_err: Option<PrMutationApprovalError> = None;
+    while let Some(row) = rows
+        .next()
+        .map_err(|e| PrMutationApprovalError::Store(e.to_string()))?
+    {
+        let approval =
+            approval_from_row(row).map_err(|e| PrMutationApprovalError::Store(e.to_string()))?;
+        match check_approval_match(&approval, &repo_key, action_kind, number, head_oid, now) {
+            Ok(()) => return Ok(approval),
+            Err(err @ PrMutationApprovalError::StaleHead { .. }) => {
+                if stale_err.is_none() {
+                    stale_err = Some(err);
+                }
+            }
+            Err(err @ PrMutationApprovalError::Expired { .. }) => {
+                if expired_err.is_none()
+                    && action_kind_satisfies(&approval.action_kind, action_kind)
+                    && approval.targets.iter().any(|t| t.number == number)
+                {
+                    expired_err = Some(err);
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    if let Some(err) = stale_err {
+        return Err(err);
+    }
+    if let Some(err) = expired_err {
+        return Err(err);
+    }
+    Err(PrMutationApprovalError::Missing)
 }
 
 /// One attempt's review, as its task panel shows it.

@@ -473,7 +473,9 @@ impl RateGovernor {
             || lower.contains("status 429")
             || lower.contains("status: 429")
             || lower.contains("rate_limit_error")
-            || lower.contains("rate limit exceeded");
+            || lower.contains("rate limit exceeded")
+            || lower.contains("secondary rate limit")
+            || lower.contains("abuse detection");
         if !is_429 {
             return None;
         }

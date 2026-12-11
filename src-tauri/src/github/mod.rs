@@ -3015,6 +3015,13 @@ pub enum PrMergeMethod {
     Rebase,
 }
 
+/// One pull-request target in a [`PrAction::BulkMerge`] batch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BulkMergeItem {
+    pub number: u64,
+    pub head_oid: String,
+}
+
 /// An outward-facing pull-request action. Every variant publishes something
 /// on GitHub, so the frontend confirms each one before sending it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3040,6 +3047,51 @@ pub enum PrAction {
         delete_branch: bool,
         head_oid: String,
     },
+    /// Closes a pull request after verifying its reviewed `head_oid`.
+    Close {
+        number: u64,
+        head_oid: String,
+        #[serde(default)]
+        comment: Option<String>,
+        #[serde(default)]
+        delete_branch: bool,
+    },
+    /// Merges multiple pull requests in paced order, or previews them when `dry_run` is true.
+    BulkMerge {
+        items: Vec<BulkMergeItem>,
+        method: PrMergeMethod,
+        delete_branch: bool,
+        dry_run: bool,
+    },
+}
+
+fn validate_pr_head_oid(action_label: &str, head_oid: &str) -> Result<(), CommandError> {
+    if !matches!(head_oid.len(), 40 | 64) || !head_oid.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!(
+            "{action_label} needs the head commit the pull request was reviewed at"
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Builds the exact `gh pr merge` argv for a single item in a bulk merge.
+pub fn bulk_merge_item_argv(
+    remote: &GitHubRepoRef,
+    item: &BulkMergeItem,
+    method: PrMergeMethod,
+    delete_branch: bool,
+) -> Result<Vec<String>, CommandError> {
+    pr_action_argv(
+        remote,
+        &PrAction::Merge {
+            number: item.number,
+            method,
+            delete_branch,
+            head_oid: item.head_oid.clone(),
+        },
+        None,
+    )
 }
 
 /// The exact argv a [`PrAction`] runs, program name included — the single
@@ -3119,11 +3171,7 @@ pub fn pr_action_argv(
             if *number == 0 {
                 return Err("Invalid pull request number".into());
             }
-            if !matches!(head_oid.len(), 40 | 64)
-                || !head_oid.chars().all(|c| c.is_ascii_hexdigit())
-            {
-                return Err("Merge needs the head commit the pull request was reviewed at".into());
-            }
+            validate_pr_head_oid("Merge", head_oid)?;
             let flag = match method {
                 PrMergeMethod::Merge => "--merge",
                 PrMergeMethod::Squash => "--squash",
@@ -3142,6 +3190,33 @@ pub fn pr_action_argv(
             if *delete_branch {
                 args.push("--delete-branch".into());
             }
+        }
+        PrAction::Close {
+            number,
+            head_oid,
+            comment,
+            delete_branch,
+        } => {
+            if *number == 0 {
+                return Err("Invalid pull request number".into());
+            }
+            validate_pr_head_oid("Close", head_oid)?;
+            args.extend(["close".to_string(), number.to_string()]);
+            if let Some(text) = comment.as_deref() {
+                if !text.trim().is_empty() {
+                    validate_gh_body("Close comment", text)?;
+                    args.extend(["--comment".to_string(), text.to_string()]);
+                }
+            }
+            if *delete_branch {
+                args.push("--delete-branch".into());
+            }
+        }
+        PrAction::BulkMerge { .. } => {
+            return Err(
+                "Bulk merge runs multiple pull-request commands; use bulk_merge_item_argv or cmd_github_pr_bulk_merge"
+                    .into(),
+            );
         }
     }
     args.extend(gh_repo_flags(remote));

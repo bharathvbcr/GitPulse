@@ -28,6 +28,123 @@ pub(crate) const ATTEMPT_BRANCH_PREFIX: &str = "gitpulse/";
 /// repository with more is refused rather than judged on a prefix of them.
 const MAX_ATTEMPT_BRANCHES: usize = 512;
 
+/// One remote PR mutation parsed from a guarded `gh pr merge` or `gh pr close`
+/// argv.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RemotePrMutation {
+    /// `"merge"` or `"close"`.
+    pub action_kind: String,
+    /// Target PR number, if present on the command line.
+    pub number: Option<u64>,
+    /// Target head OID from `--match-head-commit`, if present.
+    pub head_oid: Option<String>,
+}
+
+/// Parses a `gh pr merge` or `gh pr close` command for the remote PR approval
+/// gate. Returns `None` for other commands.
+pub(crate) fn remote_pr_mutation(argv: &[&str]) -> Option<RemotePrMutation> {
+    if argv.first().copied() != Some("gh") {
+        return None;
+    }
+    let mut i = 1;
+    // Skip leading global `gh` flags like `-R owner/repo` / `--repo owner/repo`.
+    while i < argv.len() {
+        let arg = argv[i];
+        if arg == "-R" || arg == "--repo" {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with("--repo=") || (arg.starts_with("-R") && arg.len() > 2) {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    if argv.get(i).copied() != Some("pr") {
+        return None;
+    }
+    i += 1;
+    // Skip `gh pr` flags before the subcommand.
+    while i < argv.len() {
+        let arg = argv[i];
+        if arg == "-R" || arg == "--repo" {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    let verb = *argv.get(i)?;
+    if !matches!(verb, "merge" | "close") {
+        return None;
+    }
+    let rest = &argv[i + 1..];
+    let valued_flags: &[&str] = &[
+        "-R",
+        "--repo",
+        "--match-head-commit",
+        "-t",
+        "--subject",
+        "-b",
+        "--body",
+        "-F",
+        "--body-file",
+        "-c",
+        "--comment",
+        "--author-email",
+    ];
+    let mut number: Option<u64> = None;
+    let mut head_oid: Option<String> = None;
+    let mut j = 0;
+    let mut options_done = false;
+    while j < rest.len() {
+        let arg = rest[j];
+        if !options_done {
+            if arg == "--" {
+                options_done = true;
+                j += 1;
+                continue;
+            }
+            if arg == "--match-head-commit" {
+                if let Some(val) = rest.get(j + 1) {
+                    head_oid = Some((*val).to_string());
+                    j += 2;
+                    continue;
+                }
+            }
+            if let Some(val) = arg.strip_prefix("--match-head-commit=") {
+                head_oid = Some(val.to_string());
+                j += 1;
+                continue;
+            }
+            if valued_flags.contains(&arg) {
+                j += 2;
+                continue;
+            }
+            if arg.starts_with('-') {
+                j += 1;
+                continue;
+            }
+        }
+        if number.is_none() {
+            if let Ok(parsed) = arg.trim_start_matches('#').parse::<u64>() {
+                if parsed > 0 {
+                    number = Some(parsed);
+                }
+            }
+        }
+        j += 1;
+    }
+    Some(RemotePrMutation {
+        action_kind: verb.to_string(),
+        number,
+        head_oid,
+    })
+}
+
 /// The revisions a guarded command would land on the current branch, or
 /// `None` when it lands nothing (a different verb, or `--abort`/`--continue`,
 /// which resume or drop an operation the gate already judged when it began).
@@ -197,31 +314,150 @@ pub(crate) const RULE_UNREVIEWED: &str = "review.unreviewed";
 pub(crate) const RULE_STALE: &str = "review.stale";
 pub(crate) const RULE_REFUSED: &str = "review.refused";
 pub(crate) const RULE_UNAVAILABLE: &str = "review.unavailable";
+pub(crate) const RULE_PR_UNAPPROVED: &str = "review.pr_unapproved";
 
-/// The review gate: `Ok` when the command lands no agent attempt, the gate is
-/// off for this repository, or every attempt landed has a decision that
-/// permits landing exactly its current tip.
+/// The review gate: `Ok` when the command lands no agent attempt (and performs
+/// no unapproved remote PR mutation), the gate is off for this repository (for
+/// local `git merge`/`cherry-pick`), or every target has a valid decision.
 ///
 /// A refusal is GitPulse's own (`checked: false` — the harness is not asked),
 /// returned as a verdict so [`super::guard_command`] records it in the ledger
 /// like every other gate decision.
+#[allow(dead_code)]
 pub(crate) fn gate(repo_path: &str, argv: &[&str]) -> Result<(), Box<super::PolicyVerdict>> {
-    let Some(revisions) = landed_revisions(argv) else {
-        return Ok(());
-    };
-    let repo = Path::new(repo_path);
+    gate_with_approval(repo_path, argv, None, None).map(|_| ())
+}
+
+/// Like [`gate`], returning the verified `PrMutationApproval` when `argv` is a
+/// remote PR mutation (`gh pr merge` or `gh pr close`).
+pub(crate) fn gate_with_approval(
+    repo_path: &str,
+    argv: &[&str],
+    approval_id: Option<&str>,
+    expected_head_oid: Option<&str>,
+) -> Result<Option<crate::workbench::review::PrMutationApproval>, Box<super::PolicyVerdict>> {
     let target = super::render_command(argv);
     let refuse = |rule: &str, reason: String| refusal(rule, &target, reason);
+
+    if let Some(mutation) = remote_pr_mutation(argv) {
+        let Some(number) = mutation.number else {
+            return Err(refuse(
+                RULE_PR_UNAPPROVED,
+                format!(
+                    "remote PR {} requires an explicit PR number and host pr_mutation_approval",
+                    mutation.action_kind
+                ),
+            ));
+        };
+        let effective_head_oid = match (mutation.head_oid.as_deref(), expected_head_oid) {
+            (Some(cmd_oid), Some(exp_oid)) if !cmd_oid.eq_ignore_ascii_case(exp_oid) => {
+                return Err(refuse(
+                    RULE_STALE,
+                    format!(
+                        "PR #{number} command head commit ({cmd_oid}) does not match expected head commit ({exp_oid})"
+                    ),
+                ));
+            }
+            (Some(cmd_oid), _) => Some(cmd_oid),
+            (None, Some(exp_oid)) => Some(exp_oid),
+            (None, None) => None,
+        };
+        if mutation.action_kind == "merge" && effective_head_oid.is_none() {
+            return Err(refuse(
+                RULE_PR_UNAPPROVED,
+                format!(
+                    "gh pr merge for PR #{number} requires --match-head-commit bound to a pr_mutation_approval"
+                ),
+            ));
+        }
+        let state = crate::workbench::review::store();
+        let verified = match approval_id.map(str::trim).filter(|id| !id.is_empty()) {
+            Some(id) => crate::workbench::review::verify_pr_mutation_approval(
+                &state,
+                repo_path,
+                id,
+                &mutation.action_kind,
+                number,
+                effective_head_oid,
+                None,
+            ),
+            None => crate::workbench::review::find_matching_pr_mutation_approval(
+                &state,
+                repo_path,
+                &mutation.action_kind,
+                number,
+                effective_head_oid,
+                None,
+            ),
+        };
+        use crate::workbench::review::PrMutationApprovalError;
+        return match verified {
+            Ok(approval) => Ok(Some(approval)),
+            Err(PrMutationApprovalError::StaleHead {
+                approval_id,
+                number,
+                approved_head,
+                target_head,
+            }) => Err(refuse(
+                RULE_STALE,
+                format!(
+                    "pr_mutation_approval {approval_id} for PR #{number} approved head {}, but target head is {}",
+                    &approved_head[..approved_head.len().min(12)],
+                    &target_head[..target_head.len().min(12)],
+                ),
+            )),
+            Err(PrMutationApprovalError::Expired { approval_id, .. }) => Err(refuse(
+                RULE_PR_UNAPPROVED,
+                format!(
+                    "pr_mutation_approval {approval_id} for PR #{number} has expired; record a fresh operator approval"
+                ),
+            )),
+            Err(PrMutationApprovalError::RepoMismatch { approval_id }) => Err(refuse(
+                RULE_PR_UNAPPROVED,
+                format!("pr_mutation_approval {approval_id} is bound to a different repository"),
+            )),
+            Err(PrMutationApprovalError::ActionMismatch {
+                approval_id,
+                approved_action,
+                requested_action,
+            }) => Err(refuse(
+                RULE_PR_UNAPPROVED,
+                format!(
+                    "pr_mutation_approval {approval_id} approved {approved_action}, not {requested_action}"
+                ),
+            )),
+            Err(PrMutationApprovalError::TargetMismatch { approval_id, number }) => Err(refuse(
+                RULE_PR_UNAPPROVED,
+                format!("pr_mutation_approval {approval_id} does not include PR #{number}"),
+            )),
+            Err(PrMutationApprovalError::Missing) => Err(refuse(
+                RULE_PR_UNAPPROVED,
+                format!(
+                    "remote PR {} for PR #{number} has no matching non-expired pr_mutation_approval in the workbench ledger",
+                    mutation.action_kind
+                ),
+            )),
+            Err(PrMutationApprovalError::Store(err)) => Err(refuse(
+                RULE_UNAVAILABLE,
+                format!("could not read pr_mutation_approval ledger: {err}"),
+            )),
+        };
+    }
+
+    let Some(revisions) = landed_revisions(argv) else {
+        return Ok(None);
+    };
+    let repo = Path::new(repo_path);
     let enabled = common_dir(repo)
         .and_then(|dir| crate::tool_config::review_gate_enabled(&dir).map_err(CommandError::from));
     if matches!(enabled, Ok(false)) {
-        return Ok(());
+        return Ok(None);
     }
     let landed = match attempts_landed(repo, &revisions) {
         Ok(landed) => landed,
         // A revision that cannot be resolved lands nothing Git will accept;
         // whether it is an attempt is only the gate's business when it is on.
-        Err(_) if enabled.is_err() => return Ok(()),
+        Err(_) if enabled.is_err() => return Ok(None),
         Err(error) => {
             return Err(refuse(
                 RULE_UNAVAILABLE,
@@ -233,7 +469,7 @@ pub(crate) fn gate(repo_path: &str, argv: &[&str]) -> Result<(), Box<super::Poli
         }
     };
     if landed.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     if let Err(error) = enabled {
         return Err(refuse(
@@ -323,7 +559,7 @@ pub(crate) fn gate(repo_path: &str, argv: &[&str]) -> Result<(), Box<super::Poli
             }
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 fn refusal(rule: &str, target: &str, reason: String) -> Box<super::PolicyVerdict> {
@@ -408,7 +644,158 @@ mod tests {
         assert_eq!(argv(&["git", "cherry-pick", "--continue"]), None);
         assert_eq!(argv(&["git", "commit", "-m", "x"]), None);
         assert_eq!(argv(&["git", "merge"]), None);
-        assert_eq!(argv(&["gh", "pr", "merge", "1"]), None);
+        assert_eq!(
+            remote_pr_mutation(&[
+                "gh",
+                "pr",
+                "merge",
+                "1",
+                "--squash",
+                "--match-head-commit",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            ]),
+            Some(RemotePrMutation {
+                action_kind: "merge".to_string(),
+                number: Some(1),
+                head_oid: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
+            })
+        );
+        assert_eq!(
+            remote_pr_mutation(&["gh", "pr", "close", "7", "--delete-branch"]),
+            Some(RemotePrMutation {
+                action_kind: "close".to_string(),
+                number: Some(7),
+                head_oid: None,
+            })
+        );
+        assert_eq!(remote_pr_mutation(&["gh", "pr", "view", "7"]), None);
+    }
+
+    #[test]
+    fn remote_pr_merge_and_close_require_matching_non_expired_approval() {
+        let dir = crate::test_support::git_repo();
+        let repo = dir.path().to_str().unwrap();
+        let profile = dir.path().join("profile.sqlite");
+        let _profile = crate::workbench::review::use_test_profile(&profile);
+        let state = crate::workbench::review::store();
+
+        let head_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let head_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        // 1. Unapproved gh pr merge and gh pr close are blocked.
+        let unapproved_merge = gate(
+            repo,
+            &[
+                "gh",
+                "pr",
+                "merge",
+                "12",
+                "--squash",
+                "--match-head-commit",
+                head_a,
+            ],
+        )
+        .expect_err("unapproved gh pr merge must be blocked");
+        assert_eq!(unapproved_merge.rule, RULE_PR_UNAPPROVED);
+
+        let unapproved_close = gate(repo, &["gh", "pr", "close", "12"])
+            .expect_err("unapproved gh pr close must be blocked");
+        assert_eq!(unapproved_close.rule, RULE_PR_UNAPPROVED);
+
+        // 2. Merge without --match-head-commit is blocked even when an approval exists.
+        let merge_approval = crate::workbench::review::record_pr_mutation_approval(
+            &state,
+            repo,
+            "merge",
+            &[crate::workbench::review::PrMutationTarget {
+                number: 12,
+                head_oid: head_a.to_string(),
+            }],
+            Some("verified"),
+            Some(300),
+        )
+        .unwrap();
+
+        let missing_oid = gate(repo, &["gh", "pr", "merge", "12", "--squash"])
+            .expect_err("gh pr merge without --match-head-commit must be blocked");
+        assert_eq!(missing_oid.rule, RULE_PR_UNAPPROVED);
+
+        // 3. Stale head commit is blocked with RULE_STALE.
+        let stale_merge = gate_with_approval(
+            repo,
+            &[
+                "gh",
+                "pr",
+                "merge",
+                "12",
+                "--squash",
+                "--match-head-commit",
+                head_b,
+            ],
+            Some(&merge_approval.id),
+            Some(head_b),
+        )
+        .expect_err("stale-head gh pr merge must be blocked");
+        assert_eq!(stale_merge.rule, RULE_STALE);
+
+        // 4. Matching non-expired merge approval passes.
+        let passed = gate_with_approval(
+            repo,
+            &[
+                "gh",
+                "pr",
+                "merge",
+                "12",
+                "--squash",
+                "--match-head-commit",
+                head_a,
+            ],
+            Some(&merge_approval.id),
+            Some(head_a),
+        )
+        .expect("matching pr_mutation_approval must allow gh pr merge");
+        assert_eq!(passed.unwrap().id, merge_approval.id);
+
+        // 5. Merge approval does NOT authorize close.
+        let wrong_action = gate_with_approval(
+            repo,
+            &["gh", "pr", "close", "12"],
+            Some(&merge_approval.id),
+            Some(head_a),
+        )
+        .expect_err("merge approval must not authorize close");
+        assert_eq!(wrong_action.rule, RULE_PR_UNAPPROVED);
+
+        // 6. Close approval authorizes close at matching head, blocks stale head.
+        let close_approval = crate::workbench::review::record_pr_mutation_approval(
+            &state,
+            repo,
+            "close",
+            &[crate::workbench::review::PrMutationTarget {
+                number: 12,
+                head_oid: head_a.to_string(),
+            }],
+            Some("superseded"),
+            Some(300),
+        )
+        .unwrap();
+        let stale_close = gate_with_approval(
+            repo,
+            &["gh", "pr", "close", "12"],
+            Some(&close_approval.id),
+            Some(head_b),
+        )
+        .expect_err("stale-head gh pr close must be blocked");
+        assert_eq!(stale_close.rule, RULE_STALE);
+
+        let passed_close = gate_with_approval(
+            repo,
+            &["gh", "pr", "close", "12"],
+            Some(&close_approval.id),
+            Some(head_a),
+        )
+        .expect("matching close approval must pass");
+        assert_eq!(passed_close.unwrap().id, close_approval.id);
     }
 
     fn repo_with_attempt() -> (tempfile::TempDir, String) {

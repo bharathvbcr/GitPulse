@@ -198,26 +198,353 @@ pub async fn cmd_github_pr_diff(
     off_thread(move || crate::github::fetch_pull_request_diff(&repo_path, number)).await
 }
 
-/// Creates, reviews or merges a pull request through gh. Each is published
-/// on GitHub, so the frontend confirms first. The argv is built once, judged,
-/// and that same argv is what runs.
+const GITHUB_RATE_PROVIDER: &str = "github";
+const GITHUB_RATE_ACQUIRE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const BULK_MERGE_PACE_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
+const BULK_MERGE_MAX_CONSECUTIVE_429S: u32 = 3;
+
+/// Per-item outcome of [`cmd_github_pr_bulk_merge`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BulkMergeItemOutcome {
+    pub number: u64,
+    pub head_oid: String,
+    pub method: crate::github::PrMergeMethod,
+    pub status: String,
+    pub output: Option<String>,
+    pub error: Option<String>,
+    pub policy: Option<crate::harness::PolicyVerdict>,
+}
+
+/// Result of [`cmd_github_pr_bulk_merge`], both for `dry_run` previews and
+/// rate-limited live executions.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BulkMergeResult {
+    pub dry_run: bool,
+    pub method: crate::github::PrMergeMethod,
+    pub delete_branch: bool,
+    pub approval_id: Option<String>,
+    pub items: Vec<BulkMergeItemOutcome>,
+    pub aborted_due_to_rate_limit: bool,
+}
+
+/// Records a host-only `pr_mutation_approval` in the workbench store for a
+/// remote PR merge, close, or bulk merge.
+#[tauri::command(async)]
+pub async fn cmd_github_approve_pr_mutation(
+    repo_path: String,
+    action_kind: String,
+    targets: Vec<crate::workbench::review::PrMutationTarget>,
+    note: Option<String>,
+    ttl_secs: Option<u64>,
+) -> Result<crate::workbench::review::PrMutationApproval, IpcError> {
+    off_thread(move || {
+        let state = crate::workbench::review::store();
+        crate::workbench::review::record_pr_mutation_approval(
+            &state,
+            &repo_path,
+            &action_kind,
+            &targets,
+            note.as_deref(),
+            ttl_secs,
+        )
+        .map_err(|e| CommandError::from(e.message))
+    })
+    .await
+}
+
+fn run_governed_pr_call<F>(
+    governor: &crate::workbench::rate_governor::RateGovernor,
+    acquire_timeout: std::time::Duration,
+    runner: F,
+) -> Result<String, (CommandError, Option<std::time::Duration>)>
+where
+    F: FnOnce() -> Result<String, CommandError>,
+{
+    let _permit = governor
+        .acquire_within(GITHUB_RATE_PROVIDER, acquire_timeout)
+        .map_err(|wait| (CommandError::from(wait.to_string()), Some(wait.retry_after)))?;
+    match runner() {
+        Ok(out) => {
+            governor.record_success(GITHUB_RATE_PROVIDER);
+            Ok(out)
+        }
+        Err(err) => {
+            if let Some(hint) =
+                crate::workbench::rate_governor::RateGovernor::detect_rate_limit_signal(
+                    err.message(),
+                )
+            {
+                let hint_opt = (hint > std::time::Duration::ZERO).then_some(hint);
+                let delay = governor.record_rate_limit(GITHUB_RATE_PROVIDER, hint_opt);
+                Err((err, Some(delay)))
+            } else {
+                Err((err, None))
+            }
+        }
+    }
+}
+
+fn execute_pr_action_with_runner<F>(
+    repo_path: &str,
+    action: &crate::github::PrAction,
+    approval_id: Option<&str>,
+    governor: &crate::workbench::rate_governor::RateGovernor,
+    acquire_timeout: std::time::Duration,
+    runner: F,
+) -> Result<Guarded<String>, CommandError>
+where
+    F: FnOnce(&str, &[String]) -> Result<String, CommandError>,
+{
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    let head = match action {
+        crate::github::PrAction::Create { .. } => GitReader::current_branch(repo_path)?,
+        _ => None,
+    };
+    let (requires_approval, expected_head_oid) = match action {
+        crate::github::PrAction::Merge { head_oid, .. }
+        | crate::github::PrAction::Close { head_oid, .. } => (true, Some(head_oid.as_str())),
+        _ => (false, None),
+    };
+    if requires_approval
+        && approval_id
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .is_none()
+    {
+        return Err(
+            "Remote PR merge or close requires a valid host approval_id from the workbench ledger"
+                .into(),
+        );
+    }
+    let argv = crate::github::pr_action_argv(&remote, action, head.as_deref())?;
+    let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let policy = crate::harness::guard_command_with_approval(
+        repo_path,
+        &refs,
+        approval_id,
+        expected_head_oid,
+    )
+    .map_err(CommandError::from)?;
+    let output = run_governed_pr_call(governor, acquire_timeout, || runner(repo_path, &argv))
+        .map_err(|(err, _)| err)?;
+    Ok(Guarded { policy, output })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_pr_bulk_merge_with_runner<F>(
+    repo_path: &str,
+    items: &[crate::github::BulkMergeItem],
+    method: crate::github::PrMergeMethod,
+    delete_branch: bool,
+    dry_run: bool,
+    approval_id: Option<&str>,
+    governor: &crate::workbench::rate_governor::RateGovernor,
+    pace_delay: std::time::Duration,
+    acquire_timeout: std::time::Duration,
+    max_consecutive_429s: u32,
+    mut runner: F,
+) -> Result<BulkMergeResult, CommandError>
+where
+    F: FnMut(&str, &[String]) -> Result<String, CommandError>,
+{
+    if items.is_empty() {
+        return Err("Bulk merge requires at least one pull request item".into());
+    }
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+
+    // Validate every item upfront before any preview or remote write.
+    let mut planned_argvs = Vec::with_capacity(items.len());
+    for item in items {
+        let argv = crate::github::bulk_merge_item_argv(&remote, item, method, delete_branch)?;
+        planned_argvs.push((item, argv));
+    }
+
+    if dry_run {
+        let preview_items = items
+            .iter()
+            .map(|item| BulkMergeItemOutcome {
+                number: item.number,
+                head_oid: item.head_oid.clone(),
+                method,
+                status: "dry_run".to_string(),
+                output: None,
+                error: None,
+                policy: None,
+            })
+            .collect();
+        return Ok(BulkMergeResult {
+            dry_run: true,
+            method,
+            delete_branch,
+            approval_id: approval_id.map(str::to_owned),
+            items: preview_items,
+            aborted_due_to_rate_limit: false,
+        });
+    }
+
+    let approval_id = approval_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| {
+            CommandError::from(
+                "Bulk merge requires a valid host approval_id from the workbench ledger",
+            )
+        })?;
+
+    let mut outcomes = Vec::with_capacity(items.len());
+    let mut consecutive_429s: u32 = 0;
+    let mut aborted_due_to_rate_limit = false;
+
+    for (idx, (item, argv)) in planned_argvs.iter().enumerate() {
+        if aborted_due_to_rate_limit {
+            outcomes.push(BulkMergeItemOutcome {
+                number: item.number,
+                head_oid: item.head_oid.clone(),
+                method,
+                status: "aborted_rate_limit".to_string(),
+                output: None,
+                error: Some(
+                    "Aborted remaining items after repeated 429 rate-limit responses".into(),
+                ),
+                policy: None,
+            });
+            continue;
+        }
+        if idx > 0 && !pace_delay.is_zero() {
+            std::thread::sleep(pace_delay);
+        }
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let policy = match crate::harness::guard_command_with_approval(
+            repo_path,
+            &refs,
+            Some(approval_id),
+            Some(&item.head_oid),
+        ) {
+            Ok(verdict) => verdict,
+            Err(err) => {
+                outcomes.push(BulkMergeItemOutcome {
+                    number: item.number,
+                    head_oid: item.head_oid.clone(),
+                    method,
+                    status: "blocked".to_string(),
+                    output: None,
+                    error: Some(err),
+                    policy: None,
+                });
+                continue;
+            }
+        };
+
+        let mut item_done = false;
+        while !item_done {
+            match run_governed_pr_call(governor, acquire_timeout, || runner(repo_path, argv)) {
+                Ok(out) => {
+                    consecutive_429s = 0;
+                    outcomes.push(BulkMergeItemOutcome {
+                        number: item.number,
+                        head_oid: item.head_oid.clone(),
+                        method,
+                        status: "merged".to_string(),
+                        output: Some(out),
+                        error: None,
+                        policy: Some(policy.clone()),
+                    });
+                    item_done = true;
+                }
+                Err((err, Some(_backoff))) => {
+                    consecutive_429s = consecutive_429s.saturating_add(1);
+                    if consecutive_429s >= max_consecutive_429s {
+                        aborted_due_to_rate_limit = true;
+                        outcomes.push(BulkMergeItemOutcome {
+                            number: item.number,
+                            head_oid: item.head_oid.clone(),
+                            method,
+                            status: "rate_limited".to_string(),
+                            output: None,
+                            error: Some(err.into_message()),
+                            policy: Some(policy.clone()),
+                        });
+                        item_done = true;
+                    }
+                    // Otherwise retry after RateGovernor::acquire_within honors the scheduled backoff.
+                }
+                Err((err, None)) => {
+                    consecutive_429s = 0;
+                    outcomes.push(BulkMergeItemOutcome {
+                        number: item.number,
+                        head_oid: item.head_oid.clone(),
+                        method,
+                        status: "failed".to_string(),
+                        output: None,
+                        error: Some(err.into_message()),
+                        policy: Some(policy.clone()),
+                    });
+                    item_done = true;
+                }
+            }
+        }
+    }
+
+    Ok(BulkMergeResult {
+        dry_run: false,
+        method,
+        delete_branch,
+        approval_id: Some(approval_id.to_string()),
+        items: outcomes,
+        aborted_due_to_rate_limit,
+    })
+}
+
+/// Creates, reviews, merges, or closes a pull request through gh. Merge and
+/// close actions require a valid host `approval_id` bound to the PR number and
+/// head OID, routed through `guard_command_with_approval` and `RateGovernor`.
 #[tauri::command(async)]
 pub async fn cmd_github_pr_action(
     repo_path: String,
     action: crate::github::PrAction,
+    approval_id: Option<String>,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
-        let remote = discover_github_remote(&repo_path)?
-            .ok_or_else(|| "No GitHub remote configured".to_string())?;
-        let head = match action {
-            crate::github::PrAction::Create { .. } => GitReader::current_branch(&repo_path)?,
-            _ => None,
-        };
-        let argv = crate::github::pr_action_argv(&remote, &action, head.as_deref())?;
-        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-        let policy = guard(&repo_path, &refs)?;
-        let output = crate::github::run_pr_action(&repo_path, &argv)?;
-        Ok(Guarded { policy, output })
+        execute_pr_action_with_runner(
+            &repo_path,
+            &action,
+            approval_id.as_deref(),
+            crate::workbench::rate_governor::RateGovernor::shared(),
+            GITHUB_RATE_ACQUIRE_TIMEOUT,
+            crate::github::run_pr_action,
+        )
+    })
+    .await
+}
+
+/// Previews (`dry_run: true`, zero remote calls) or executes a rate-limited
+/// bulk merge of pull requests, requiring a valid host `approval_id` and
+/// pacing each merge through `guard_command_with_approval` and `RateGovernor`.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_bulk_merge(
+    repo_path: String,
+    items: Vec<crate::github::BulkMergeItem>,
+    method: crate::github::PrMergeMethod,
+    delete_branch: bool,
+    dry_run: bool,
+    approval_id: Option<String>,
+) -> Result<BulkMergeResult, IpcError> {
+    off_thread(move || {
+        execute_pr_bulk_merge_with_runner(
+            &repo_path,
+            &items,
+            method,
+            delete_branch,
+            dry_run,
+            approval_id.as_deref(),
+            crate::workbench::rate_governor::RateGovernor::shared(),
+            BULK_MERGE_PACE_DELAY,
+            GITHUB_RATE_ACQUIRE_TIMEOUT,
+            BULK_MERGE_MAX_CONSECUTIVE_429S,
+            crate::github::run_pr_action,
+        )
     })
     .await
 }
@@ -493,4 +820,289 @@ pub async fn cmd_ci_local(
         Ok::<_, CommandError>(report)
     })
     .await
+}
+
+#[cfg(test)]
+mod pr_mutation_tests {
+    use super::*;
+    use crate::github::{BulkMergeItem, PrAction, PrMergeMethod};
+    use crate::workbench::rate_governor::{RateGovernor, RateGovernorConfig};
+    use crate::workbench::review::{record_pr_mutation_approval, PrMutationTarget};
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    fn init_github_repo() -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::test_support::git_in(root, &["init", "-q", "-b", "main"]);
+        crate::test_support::git_in(
+            root,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/acme/demo.git",
+            ],
+        );
+        crate::test_support::trust_repo(root);
+        let root_str = root.to_str().unwrap().to_string();
+        (dir, root_str)
+    }
+
+    fn fast_governor() -> RateGovernor {
+        RateGovernor::new(RateGovernorConfig {
+            default_max_concurrent: 1,
+            base_backoff: Duration::from_millis(1),
+            max_backoff: Duration::from_millis(5),
+            jitter_ratio: 0.0,
+            ..RateGovernorConfig::default()
+        })
+    }
+
+    #[test]
+    fn bulk_merge_dry_run_performs_zero_remote_calls() {
+        let (_dir, repo_path) = init_github_repo();
+        let gov = fast_governor();
+        let calls = Cell::new(0usize);
+        let items = vec![
+            BulkMergeItem {
+                number: 101,
+                head_oid: "aaaa1111bbbb2222cccc3333dddd4444eeee5555".to_string(),
+            },
+            BulkMergeItem {
+                number: 102,
+                head_oid: "1111aaaa2222bbbb3333cccc4444dddd5555eeee".to_string(),
+            },
+        ];
+
+        let res = execute_pr_bulk_merge_with_runner(
+            &repo_path,
+            &items,
+            PrMergeMethod::Squash,
+            true,
+            true,
+            None,
+            &gov,
+            Duration::ZERO,
+            Duration::from_secs(1),
+            3,
+            |_repo, _argv| {
+                calls.set(calls.get() + 1);
+                Ok("should not run".to_string())
+            },
+        )
+        .expect("dry_run should succeed without approval or remote calls");
+
+        assert_eq!(calls.get(), 0, "dry_run must make zero remote calls");
+        assert!(res.dry_run);
+        assert!(!res.aborted_due_to_rate_limit);
+        assert_eq!(res.items.len(), 2);
+        assert_eq!(res.items[0].number, 101);
+        assert_eq!(res.items[0].status, "dry_run");
+        assert_eq!(res.items[1].number, 102);
+        assert_eq!(res.items[1].status, "dry_run");
+    }
+
+    #[test]
+    fn pr_action_merge_and_close_require_matching_host_approval() {
+        let _lock = crate::harness::sidecar::test_serial();
+        let (_dir, repo_path) = init_github_repo();
+        let profile_dir = tempfile::tempdir().unwrap();
+        let _profile = crate::workbench::review::use_test_profile(&profile_dir.path().join("p.db"));
+        let gov = fast_governor();
+
+        let head = "aaaa1111bbbb2222cccc3333dddd4444eeee5555".to_string();
+        let merge_action = PrAction::Merge {
+            number: 42,
+            method: PrMergeMethod::Squash,
+            delete_branch: false,
+            head_oid: head.clone(),
+        };
+
+        // Missing approval_id must fail before invoking runner.
+        let calls = Cell::new(0usize);
+        let err = execute_pr_action_with_runner(
+            &repo_path,
+            &merge_action,
+            None,
+            &gov,
+            Duration::from_secs(1),
+            |_repo, _argv| {
+                calls.set(calls.get() + 1);
+                Ok("merged".to_string())
+            },
+        )
+        .expect_err("merge without approval_id must fail");
+        assert_eq!(calls.get(), 0);
+        assert!(err.message().contains("approval_id"));
+
+        // Record a host approval for PR 42 with `head`.
+        let store = crate::workbench::review::store();
+        let approval = record_pr_mutation_approval(
+            &store,
+            &repo_path,
+            "merge",
+            &[PrMutationTarget {
+                number: 42,
+                head_oid: head.clone(),
+            }],
+            Some("approved in test"),
+            Some(300),
+        )
+        .expect("record approval");
+
+        // Stale head OID must fail closed even with a valid approval ID.
+        let stale_merge = PrAction::Merge {
+            number: 42,
+            method: PrMergeMethod::Squash,
+            delete_branch: false,
+            head_oid: "ffffffffffffffffffffffffffffffffffffffff".to_string(),
+        };
+        let err = execute_pr_action_with_runner(
+            &repo_path,
+            &stale_merge,
+            Some(&approval.id),
+            &gov,
+            Duration::from_secs(1),
+            |_repo, _argv| {
+                calls.set(calls.get() + 1);
+                Ok("merged".to_string())
+            },
+        )
+        .expect_err("merge with stale head OID must fail");
+        assert_eq!(calls.get(), 0);
+        assert!(
+            err.message().contains("stale")
+                || err.message().contains("head")
+                || err.message().contains("pr_mutation_approval")
+                || err.message().contains("approval"),
+            "unexpected stale-head error: {}",
+            err.message()
+        );
+
+        // Matching approval ID + head OID executes through runner.
+        let ok = execute_pr_action_with_runner(
+            &repo_path,
+            &merge_action,
+            Some(&approval.id),
+            &gov,
+            Duration::from_secs(1),
+            |_repo, argv| {
+                calls.set(calls.get() + 1);
+                assert!(argv.iter().any(|a| a == "merge"));
+                assert!(argv.iter().any(|a| a == "42"));
+                Ok("merged #42".to_string())
+            },
+        )
+        .expect("approved merge should succeed");
+        assert_eq!(calls.get(), 1);
+        assert_eq!(ok.output, "merged #42");
+
+        // Close action with matching close approval succeeds.
+        let close_approval = record_pr_mutation_approval(
+            &store,
+            &repo_path,
+            "close",
+            &[PrMutationTarget {
+                number: 43,
+                head_oid: head.clone(),
+            }],
+            None,
+            Some(300),
+        )
+        .expect("record close approval");
+        let close_action = PrAction::Close {
+            number: 43,
+            head_oid: head,
+            comment: Some("closing".to_string()),
+            delete_branch: true,
+        };
+        let closed = execute_pr_action_with_runner(
+            &repo_path,
+            &close_action,
+            Some(&close_approval.id),
+            &gov,
+            Duration::from_secs(1),
+            |_repo, argv| {
+                assert!(argv.iter().any(|a| a == "close"));
+                assert!(argv.iter().any(|a| a == "--delete-branch"));
+                Ok("closed #43".to_string())
+            },
+        )
+        .expect("approved close should succeed");
+        assert_eq!(closed.output, "closed #43");
+    }
+
+    #[test]
+    fn bulk_merge_aborts_remaining_items_after_repeated_429s() {
+        let _lock = crate::harness::sidecar::test_serial();
+        let (_dir, repo_path) = init_github_repo();
+        let profile_dir = tempfile::tempdir().unwrap();
+        let _profile = crate::workbench::review::use_test_profile(&profile_dir.path().join("p.db"));
+        let gov = fast_governor();
+
+        let items = vec![
+            BulkMergeItem {
+                number: 10,
+                head_oid: "1010101010101010101010101010101010101010".to_string(),
+            },
+            BulkMergeItem {
+                number: 11,
+                head_oid: "1111111111111111111111111111111111111111".to_string(),
+            },
+            BulkMergeItem {
+                number: 12,
+                head_oid: "1212121212121212121212121212121212121212".to_string(),
+            },
+        ];
+        let store = crate::workbench::review::store();
+        let targets: Vec<PrMutationTarget> = items
+            .iter()
+            .map(|i| PrMutationTarget {
+                number: i.number,
+                head_oid: i.head_oid.clone(),
+            })
+            .collect();
+        let approval = record_pr_mutation_approval(
+            &store,
+            &repo_path,
+            "bulk_merge",
+            &targets,
+            Some("bulk merge test"),
+            Some(300),
+        )
+        .expect("record bulk approval");
+
+        let mut call_count = 0usize;
+        let res = execute_pr_bulk_merge_with_runner(
+            &repo_path,
+            &items,
+            PrMergeMethod::Squash,
+            false,
+            false,
+            Some(&approval.id),
+            &gov,
+            Duration::ZERO,
+            Duration::from_secs(1),
+            2,
+            |_repo, argv| {
+                call_count += 1;
+                if argv.iter().any(|a| a == "10") {
+                    return Ok("merged #10".to_string());
+                }
+                Err(CommandError::from(
+                    "HTTP 429: secondary rate limit exceeded; retry-after: 0",
+                ))
+            },
+        )
+        .expect("bulk merge returns structured result");
+
+        assert!(res.aborted_due_to_rate_limit);
+        assert_eq!(res.items.len(), 3);
+        assert_eq!(res.items[0].status, "merged");
+        assert_eq!(res.items[1].status, "rate_limited");
+        assert_eq!(res.items[2].status, "aborted_rate_limit");
+        // Item #10 ran once, item #11 retried until hitting max_consecutive_429s (2), item #12 never ran.
+        assert_eq!(call_count, 3);
+    }
 }

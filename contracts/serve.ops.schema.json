@@ -187,6 +187,25 @@
             "required": false
           }
         },
+        "approval": {
+          "type": "object",
+          "required": false,
+          "nullable": true,
+          "fields": {
+            "approval_id": {
+              "type": "string",
+              "required": true
+            },
+            "approved_by": {
+              "type": "string",
+              "required": false
+            },
+            "command_digest": {
+              "type": "string",
+              "required": true
+            }
+          }
+        },
         "command": {
           "type": "string",
           "required": true

@@ -96,7 +96,8 @@
         "command.harness_only",
         "command.operand.unverifiable",
         "path.engine_unavailable",
-        "command.engine_unavailable"
+        "command.engine_unavailable",
+        "command.remote_pr_mutation"
       ]
     },
     "severityByRule": {
@@ -131,7 +132,8 @@
         "command.harness_only": { "const": "hard" },
         "command.operand.unverifiable": { "const": "hard" },
         "path.engine_unavailable": { "const": "hard" },
-        "command.engine_unavailable": { "const": "hard" }
+        "command.engine_unavailable": { "const": "hard" },
+        "command.remote_pr_mutation": { "const": "hard" }
       }
     },
     "classification": {
