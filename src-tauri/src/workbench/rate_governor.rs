@@ -43,14 +43,13 @@ impl Default for RateGovernorConfig {
     }
 }
 
+#[cfg(test)]
 impl RateGovernorConfig {
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn with_default_cap(mut self, cap: usize) -> Self {
         self.default_max_concurrent = cap.max(1);
         self
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn with_provider_cap(mut self, provider: &str, cap: usize) -> Self {
         self.provider_caps
             .insert(RateGovernor::canonical_provider(provider), cap.max(1));
@@ -100,20 +99,9 @@ impl std::fmt::Display for RateLimitWait {
 
 impl std::error::Error for RateLimitWait {}
 
-#[cfg_attr(not(test), allow(dead_code))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ProviderRateSnapshot {
-    pub provider: String,
-    pub in_flight: usize,
-    pub max_concurrent: usize,
-    pub consecutive_429s: u32,
-    pub backoff_remaining_ms: u64,
-}
-
 #[derive(Debug, Default)]
 struct ProviderState {
     in_flight: usize,
-    cap_override: Option<usize>,
     consecutive_429s: u32,
     blocked_until: Option<Instant>,
 }
@@ -137,13 +125,6 @@ struct Inner {
 pub struct RatePermit {
     inner: Arc<Inner>,
     provider: String,
-}
-
-impl RatePermit {
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn provider(&self) -> &str {
-        &self.provider
-    }
 }
 
 impl Drop for RatePermit {
@@ -207,9 +188,6 @@ impl RateGovernor {
     }
 
     fn cap_for(state: &GovernorState, key: &str) -> usize {
-        if let Some(cap) = state.providers.get(key).and_then(|p| p.cap_override) {
-            return cap.max(1);
-        }
         if let Some(cap) = state.config.provider_caps.get(key) {
             return (*cap).max(1);
         }
@@ -224,32 +202,6 @@ impl RateGovernor {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         Self::cap_for(&guard, &key)
-    }
-
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn set_provider_cap(&self, provider: &str, max_concurrent: usize) {
-        let key = Self::canonical_provider(provider);
-        let mut guard = self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        guard.providers.entry(key).or_default().cap_override = Some(max_concurrent.max(1));
-        drop(guard);
-        self.inner.changed.notify_all();
-    }
-
-    /// Non-blocking attempt to acquire a concurrency permit for `provider`.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn try_acquire(&self, provider: &str) -> Result<RatePermit, RateLimitWait> {
-        let key = Self::canonical_provider(provider);
-        let now = Instant::now();
-        let mut guard = self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        Self::try_acquire_locked(&self.inner, &mut guard, &key, now)
     }
 
     /// Acquires a concurrency permit for `provider`, waiting up to `timeout`
@@ -434,36 +386,6 @@ impl RateGovernor {
             .and_then(|until| (until > now).then(|| until.saturating_duration_since(now)))
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn snapshot(&self, provider: &str) -> ProviderRateSnapshot {
-        let key = Self::canonical_provider(provider);
-        let now = Instant::now();
-        let guard = self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let cap = Self::cap_for(&guard, &key);
-        let (in_flight, consecutive_429s, backoff_remaining_ms) = guard
-            .providers
-            .get(&key)
-            .map(|entry| {
-                let rem = entry
-                    .blocked_until
-                    .and_then(|until| (until > now).then(|| until.saturating_duration_since(now)))
-                    .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-                (entry.in_flight, entry.consecutive_429s, rem)
-            })
-            .unwrap_or((0, 0, 0));
-        ProviderRateSnapshot {
-            provider: key,
-            in_flight,
-            max_concurrent: cap,
-            consecutive_429s,
-            backoff_remaining_ms,
-        }
-    }
-
     /// Detects explicit API `429` / rate-limit error phrases in provider output
     /// and extracts an optional `Retry-After: <seconds>` hint.
     pub fn detect_rate_limit_signal(text: &str) -> Option<Duration> {
@@ -525,13 +447,14 @@ mod tests {
         });
         assert_eq!(completed.load(Ordering::SeqCst), 12);
         assert!(max_seen.load(Ordering::SeqCst) <= 3);
-        assert_eq!(gov.snapshot("claude").in_flight, 0);
+        assert_eq!(gov.effective_cap("claude"), 3);
+        assert_eq!(gov.effective_cap("codex"), 2);
 
         // Provider caps are isolated per provider.
-        let p1 = gov.try_acquire("codex").unwrap();
-        assert_eq!(p1.provider(), "codex");
-        let p2 = gov.try_acquire("codex").unwrap();
-        let err = gov.try_acquire("codex").unwrap_err();
+        let p1 = gov.acquire_within("codex", Duration::ZERO).unwrap();
+        let p2 = gov.acquire_within("codex", Duration::ZERO).unwrap();
+        let err = gov.acquire_within("codex", Duration::ZERO).unwrap_err();
+        assert_eq!(err.provider, "codex");
         assert!(matches!(
             err.reason,
             RateWaitReason::ConcurrencyCap {
@@ -539,10 +462,8 @@ mod tests {
                 limit: 2
             }
         ));
-        gov.set_provider_cap("codex", 3);
-        let p3 = gov.try_acquire("codex").unwrap();
-        assert!(gov.try_acquire("claude").is_ok());
-        drop((p1, p2, p3));
+        assert!(gov.acquire_within("claude", Duration::ZERO).is_ok());
+        drop((p1, p2));
     }
 
     #[test]
@@ -550,18 +471,25 @@ mod tests {
         let gov = RateGovernor::new(RateGovernorConfig::default().with_default_cap(1));
         let gov_clone = gov.clone();
         let joined = std::thread::spawn(move || {
-            let _permit = gov_clone.try_acquire("manvi").unwrap();
+            let _permit = gov_clone.acquire_within("manvi", Duration::ZERO).unwrap();
             panic!("simulated worker failure while holding permit");
         })
         .join();
         assert!(joined.is_err());
 
         // Slot MUST be released automatically when panic unwound `_permit`.
-        assert_eq!(gov.snapshot("manvi").in_flight, 0);
-        let reacquired = gov.try_acquire("manvi").unwrap();
-        assert_eq!(gov.snapshot("manvi").in_flight, 1);
+        let reacquired = gov.acquire_within("manvi", Duration::ZERO).unwrap();
+        assert!(matches!(
+            gov.acquire_within("manvi", Duration::ZERO)
+                .unwrap_err()
+                .reason,
+            RateWaitReason::ConcurrencyCap {
+                active: 1,
+                limit: 1
+            }
+        ));
         drop(reacquired);
-        assert_eq!(gov.snapshot("manvi").in_flight, 0);
+        assert!(gov.acquire_within("manvi", Duration::ZERO).is_ok());
     }
 
     #[test]
@@ -580,7 +508,8 @@ mod tests {
 
         let d1 = gov.record_rate_limit("agy", None);
         assert!((30_000..=50_000).contains(&d1.as_millis()), "d1={d1:?}");
-        let wait = gov.try_acquire("agy").unwrap_err();
+        assert!(gov.backoff_remaining("agy").is_some());
+        let wait = gov.acquire_within("agy", Duration::ZERO).unwrap_err();
         assert!(matches!(
             wait.reason,
             RateWaitReason::RateLimitBackoff {
@@ -594,15 +523,39 @@ mod tests {
 
         let d3 = gov.record_rate_limit("agy", Some(Duration::from_secs(250)));
         assert!((187_500..=312_500).contains(&d3.as_millis()), "d3={d3:?}");
-        assert_eq!(gov.snapshot("agy").consecutive_429s, 3);
+        assert!(matches!(
+            gov.acquire_within("agy", Duration::ZERO)
+                .unwrap_err()
+                .reason,
+            RateWaitReason::RateLimitBackoff {
+                consecutive_429s: 3,
+                ..
+            }
+        ));
 
         // Success halves penalty until cleared (3 -> 1 -> 0).
         gov.record_success("agy");
-        assert_eq!(gov.snapshot("agy").consecutive_429s, 1);
+        assert!(matches!(
+            gov.acquire_within("agy", Duration::ZERO)
+                .unwrap_err()
+                .reason,
+            RateWaitReason::RateLimitBackoff {
+                consecutive_429s: 1,
+                ..
+            }
+        ));
         gov.record_success("agy");
-        assert_eq!(gov.snapshot("agy").consecutive_429s, 0);
         // A success decays the penalty but does not end a backoff still running.
-        assert!(gov.try_acquire("agy").is_err());
+        assert!(matches!(
+            gov.acquire_within("agy", Duration::ZERO)
+                .unwrap_err()
+                .reason,
+            RateWaitReason::RateLimitBackoff {
+                consecutive_429s: 0,
+                ..
+            }
+        ));
+        assert!(gov.backoff_remaining("agy").is_some());
 
         // Wait for cooldown to expire, then acquire succeeds.
         let short = RateGovernor::new(RateGovernorConfig {
@@ -613,7 +566,8 @@ mod tests {
         });
         let d = short.record_rate_limit("agy", None);
         std::thread::sleep(d + Duration::from_millis(20));
-        assert!(short.try_acquire("agy").is_ok());
+        assert!(short.backoff_remaining("agy").is_none());
+        assert!(short.acquire_within("agy", Duration::ZERO).is_ok());
 
         // Jitter spreads delays across concurrent 429 recordings.
         let mut delays = Vec::new();

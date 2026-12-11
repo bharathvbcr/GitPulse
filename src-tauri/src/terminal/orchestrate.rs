@@ -933,6 +933,9 @@ struct OrchestratedRecord {
     blocks: Option<CommandBlockRecorder>,
     telemetry: SharedSessionTelemetry,
     rate_permit: Option<crate::workbench::rate_governor::RatePermit>,
+    /// Monotonic timestamp of the last 429 signal recorded for this session,
+    /// used to debounce repeated detections across rapid screen batches.
+    last_rate_limit_at: Option<Instant>,
     /// What the session is, minted at spawn ([`OrchestrationRegistry::bind_identity`]).
     /// Absent for a session restored from the terminal host, which carries no
     /// identity until the ledger does (spec 004 T-15).
@@ -1025,6 +1028,11 @@ impl Drop for OrchestrationRegistry {
     }
 }
 
+/// Minimum interval between consecutive 429 rate-limit recordings from the
+/// same session's output stream, preventing rapid redraws or chunked error
+/// banners from escalating exponential backoff multiple times for one 429.
+const RATE_LIMIT_OUTPUT_DEBOUNCE: Duration = Duration::from_secs(2);
+
 /// Applies one batch of a session's output to its screen, block recorder and
 /// (for a host session) telemetry scanner. Holds the registry lock for that
 /// one batch only (`BATCH_BYTES`), so a reader waits behind at most one.
@@ -1037,6 +1045,7 @@ fn apply_screen_batch(inner: &Mutex<RegistryInner>, feed: &ScreenFeed, batch: &B
     if !feed.is_current(batch) {
         return;
     }
+    let mut rate_limit_launcher: Option<String> = None;
     if let Some(record) = guard.sessions.get_mut(&batch.session) {
         let (rows, cols) = (record.rows, record.cols);
         if record.parser.is_some() {
@@ -1070,6 +1079,13 @@ fn apply_screen_batch(inner: &Mutex<RegistryInner>, feed: &ScreenFeed, batch: &B
                 if let Ok(mut tel) = record.telemetry.0.lock() {
                     tel.last_output_ms = clock_ms();
                 }
+                if record.launcher != "shell"
+                    && record
+                        .last_rate_limit_at
+                        .is_none_or(|at| at.elapsed() >= RATE_LIMIT_OUTPUT_DEBOUNCE)
+                {
+                    rate_limit_launcher = Some(record.launcher.clone());
+                }
             }
             #[cfg(unix)]
             {
@@ -1079,6 +1095,29 @@ fn apply_screen_batch(inner: &Mutex<RegistryInner>, feed: &ScreenFeed, batch: &B
                     }
                 }
             }
+        }
+    }
+    drop(guard);
+    if let Some(launcher) = rate_limit_launcher {
+        let text = String::from_utf8_lossy(&batch.bytes);
+        if let Some(cooldown) = record_agent_output_rate_limit(
+            &launcher,
+            &text,
+            crate::workbench::rate_governor::RateGovernor::shared(),
+        ) {
+            let mut guard = inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(record) = guard.sessions.get_mut(&batch.session) {
+                record.last_rate_limit_at = Some(Instant::now());
+            }
+            drop(guard);
+            log::warn!(
+                target: "terminal",
+                "detected 429 rate limit in session {} ({launcher}); backing off for {}ms",
+                batch.session,
+                cooldown.as_millis()
+            );
         }
     }
     feed.applied(batch);
@@ -1273,6 +1312,7 @@ impl OrchestrationRegistry {
                 blocks,
                 telemetry,
                 rate_permit: None,
+                last_rate_limit_at: None,
                 posture: None,
                 isolation_posture: crate::isolation::policy::IsolationPosture::Native,
             },
@@ -1460,6 +1500,7 @@ impl OrchestrationRegistry {
                     blocks: track_screen.then(CommandBlockRecorder::default),
                     telemetry,
                     rate_permit: None,
+                    last_rate_limit_at: None,
                     posture: None,
                     isolation_posture: snap.isolation_posture,
                 },
@@ -3848,7 +3889,6 @@ fn acquire_agent_launch_permit(
         .map_err(|wait| format!("swarm rate governor throttled {launcher} spawn: {wait}"))
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn record_agent_output_rate_limit(
     launcher: &str,
     text: &str,
@@ -3857,7 +3897,14 @@ fn record_agent_output_rate_limit(
     if launcher == "shell" {
         return None;
     }
-    let hint = crate::workbench::rate_governor::RateGovernor::detect_rate_limit_signal(text)?;
+    let stripped;
+    let clean = if text.contains('\u{1b}') {
+        stripped = crate::ci_local::strip_ansi(text);
+        stripped.as_str()
+    } else {
+        text
+    };
+    let hint = crate::workbench::rate_governor::RateGovernor::detect_rate_limit_signal(clean)?;
     Some(governor.record_rate_limit(launcher, (!hint.is_zero()).then_some(hint)))
 }
 
@@ -9417,14 +9464,140 @@ pub(crate) mod tests {
             .unwrap();
         drop(p3);
         state.orchestration.mark_ended("agent-2", Some(0));
-        assert_eq!(gov.snapshot("codex").in_flight, 0);
+        // Both slots are released: we can immediately re-acquire up to cap=2.
+        let r1 = acquire_agent_launch_permit("codex", &gov, Duration::ZERO)
+            .unwrap()
+            .unwrap();
+        let r2 = acquire_agent_launch_permit("codex", &gov, Duration::ZERO)
+            .unwrap()
+            .unwrap();
+        drop((r1, r2));
 
-        // 429 output signal triggers backoff on that provider only.
-        let cooldown =
-            record_agent_output_rate_limit("codex", "HTTP 429 Too Many Requests", &gov).unwrap();
+        // 429 output signal (including ANSI-colored text) triggers backoff on that provider only.
+        let cooldown = record_agent_output_rate_limit(
+            "codex",
+            "\x1b[31mHTTP 429\x1b[0m Too Many Requests",
+            &gov,
+        )
+        .unwrap();
         assert!(cooldown >= Duration::from_secs(54), "{cooldown:?}");
+        assert!(gov.backoff_remaining("codex").is_some());
         assert!(acquire_agent_launch_permit("codex", &gov, Duration::from_millis(10)).is_err());
         assert!(acquire_agent_launch_permit("claude", &gov, Duration::from_millis(10)).is_ok());
+    }
+
+    #[test]
+    fn screen_worker_detects_ansi_429_output_and_debounces_per_session() {
+        use crate::workbench::rate_governor::{RateGovernor, RateWaitReason};
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().canonicalize().unwrap();
+        let state = TerminalSessions::default();
+        let parent = "rate-limit-parent";
+        let _ = state.orchestration.register_test_parent(parent, &repo);
+
+        // Use an isolated provider key so this test never collides with parallel tests
+        // sharing RateGovernor::shared().
+        let provider = "test-screen-worker-429-provider";
+        let child = "rate-limit-child-agent";
+        let token = mint_session_token().unwrap();
+        state
+            .orchestration
+            .register_session(
+                child,
+                &token,
+                &repo,
+                &repo,
+                provider,
+                28,
+                120,
+                crate::terminal::new_shared_telemetry(),
+                Some(ChildSpawnMeta {
+                    parent_session_id: parent.to_owned(),
+                    launcher: provider.to_owned(),
+                    title: None,
+                    name: None,
+                    labels: BTreeMap::new(),
+                    outlive_parent: false,
+                    pool_id: None,
+                    pool_token_hash: None,
+                }),
+            )
+            .unwrap();
+
+        // Emit an ANSI-styled 429 error through observe_output -> screen worker -> apply_screen_batch.
+        let payload = b"\x1b[31mHTTP 429\x1b[0m Too Many Requests\nRetry-After: 15\r\n";
+        state.orchestration.observe_output(child, payload);
+
+        // Wait for the background screen worker to process the batch.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if RateGovernor::shared().backoff_remaining(provider).is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            RateGovernor::shared().backoff_remaining(provider).is_some(),
+            "expected screen worker to record 429 backoff in RateGovernor::shared()"
+        );
+        let err = acquire_agent_launch_permit(provider, RateGovernor::shared(), Duration::ZERO)
+            .unwrap_err();
+        assert!(err.contains("rate governor throttled"), "{err}");
+
+        // A second 429 batch arriving immediately within the debounce window must NOT
+        // escalate consecutive_429s past 1.
+        state.orchestration.observe_output(child, payload);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let observed = state
+                .orchestration
+                .lock()
+                .sessions
+                .get(child)
+                .map(|r| r.observed_bytes)
+                .unwrap_or(0);
+            if observed >= (payload.len() * 2) as u64 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let wait = RateGovernor::shared()
+            .acquire_within(provider, Duration::ZERO)
+            .unwrap_err();
+        assert!(
+            matches!(
+                wait.reason,
+                RateWaitReason::RateLimitBackoff {
+                    consecutive_429s: 1,
+                    ..
+                }
+            ),
+            "expected per-session debounce to keep consecutive_429s == 1, got {wait:?}"
+        );
+
+        // Shell sessions must never trigger rate-limit backoff on 429 output.
+        let shell_child = "rate-limit-shell-child";
+        tracked_child(&state, &repo, shell_child);
+        state.orchestration.observe_output(shell_child, payload);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let observed = state
+                .orchestration
+                .lock()
+                .sessions
+                .get(shell_child)
+                .map(|r| r.observed_bytes)
+                .unwrap_or(0);
+            if observed >= payload.len() as u64 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            RateGovernor::shared().backoff_remaining("shell").is_none(),
+            "shell output must not record rate-limit backoff"
+        );
     }
 
     #[test]

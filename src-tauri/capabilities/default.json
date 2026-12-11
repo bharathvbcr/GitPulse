@@ -335,7 +335,6 @@
     "allow-cmd-resolve-path-target",
     "allow-cmd-resolve-repo",
     "allow-cmd-restack",
-    "allow-cmd-restore-turn-checkpoint",
     "allow-cmd-reveal-repository",
     "allow-cmd-reveal-worktree-path",
     "allow-cmd-revert",

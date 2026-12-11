@@ -9,13 +9,12 @@
 //! sweeping expired queues so renderers cannot forge checkout paths, commits,
 //! or verification outcomes.
 
-use super::rate_governor::{RateGovernor, RateLimitWait, RatePermit};
+use super::rate_governor::RateGovernor;
 use super::verification_gate::{self, Gate};
 use super::{intake, is_record_id, query, terminal_launch, WorkbenchError, WorkbenchState};
 use dc_store::Store;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
-use std::time::Duration;
 
 const SWEEP_PAGE_SIZE: usize = 100;
 const SWEEP_MAX_PAGES: usize = 10;
@@ -46,33 +45,6 @@ pub(crate) fn governed_concurrency_limit(
     Ok(requested
         .unwrap_or(gov_cap)
         .clamp(MIN_QUEUE_CONCURRENCY, gov_cap))
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn acquire_queue_dispatch_with(
-    governor: &RateGovernor,
-    provider: &str,
-    timeout: Duration,
-) -> Result<RatePermit, RateLimitWait> {
-    governor.acquire_within(provider, timeout)
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn acquire_queue_dispatch(
-    provider: &str,
-    timeout: Duration,
-) -> Result<RatePermit, RateLimitWait> {
-    acquire_queue_dispatch_with(RateGovernor::shared(), provider, timeout)
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn record_queue_rate_limit(provider: &str, retry_after: Option<Duration>) -> Duration {
-    RateGovernor::shared().record_rate_limit(provider, retry_after)
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn record_queue_success(provider: &str) {
-    RateGovernor::shared().record_success(provider);
 }
 
 fn invalid(message: impl Into<String>) -> WorkbenchError {
@@ -1025,6 +997,7 @@ mod tests {
     #[test]
     fn queue_driver_enforces_rate_governor_concurrency_cap_and_429_backoff() {
         use super::super::rate_governor::RateGovernorConfig;
+        use std::time::Duration;
 
         let gov = RateGovernor::new(RateGovernorConfig::default().with_provider_cap("claude", 2));
         // Requested limit of 4 is clamped down to governor's cap (2).
@@ -1033,14 +1006,6 @@ mod tests {
             2
         );
         assert_eq!(governed_concurrency_limit(None, &gov, "claude").unwrap(), 2);
-
-        // Concurrent dispatch acquires obey cap=2 and release cleanly on drop.
-        let p1 = acquire_queue_dispatch_with(&gov, "claude", Duration::from_millis(20)).unwrap();
-        let p2 = acquire_queue_dispatch_with(&gov, "claude", Duration::from_millis(20)).unwrap();
-        assert!(acquire_queue_dispatch_with(&gov, "claude", Duration::from_millis(30)).is_err());
-        drop(p1);
-        let p3 = acquire_queue_dispatch_with(&gov, "claude", Duration::from_millis(20)).unwrap();
-        drop((p2, p3));
 
         // 429 rate-limit blocks new queue dispatches until cleared/decayed.
         // The block is checked on a governor whose backoff is a minute, so no
@@ -1060,13 +1025,14 @@ mod tests {
             2
         );
 
-        // Shared-governor wrappers execute cleanly on an isolated provider key.
+        // Shared governor blocks queue dispatch when in active backoff for an isolated key.
         let shared_provider = "test-queue-shared-provider";
-        let shared_permit =
-            acquire_queue_dispatch(shared_provider, Duration::from_millis(20)).unwrap();
-        drop(shared_permit);
-        let shared_cd = record_queue_rate_limit(shared_provider, Some(Duration::from_millis(10)));
+        let shared_cd =
+            RateGovernor::shared().record_rate_limit(shared_provider, Some(Duration::from_secs(5)));
         assert!(shared_cd >= Duration::from_millis(1));
-        record_queue_success(shared_provider);
+        let shared_err =
+            governed_concurrency_limit(Some(2), RateGovernor::shared(), shared_provider)
+                .unwrap_err();
+        assert_eq!(shared_err.code, "rate_limited");
     }
 }
