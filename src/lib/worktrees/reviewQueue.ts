@@ -63,7 +63,7 @@ export function buildBatchMergeLanes(
           : squashesByDefault(wt.branch),
       commit_message: null,
       hot_files: null,
-      verify_in_scratch: options.verifyInScratch ?? false,
+      verify_in_scratch: options.verifyInScratch ?? true,
     });
   }
   return out;

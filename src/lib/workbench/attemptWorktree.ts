@@ -409,6 +409,8 @@ export interface WorktreeMergeBatchOutcome {
   error: string | null;
   conflict_paths: string[];
   held_reason: HeldReason | null;
+  scratch_runs?: number;
+  bisected?: boolean;
 }
 
 export interface WorktreeMergeBatchResult {

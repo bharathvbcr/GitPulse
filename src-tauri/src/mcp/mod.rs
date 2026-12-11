@@ -8002,7 +8002,9 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
         req.squash = squash;
         req.commit_message = lane.commit_message.clone();
         req.hot_files = lane.hot_files.clone().unwrap_or_default();
-        req.verify_in_scratch = lane.verify_in_scratch.unwrap_or(false);
+        req.verify_in_scratch = lane
+            .verify_in_scratch
+            .unwrap_or(crate::engine::land_queue::DEFAULT_VERIFY_IN_SCRATCH);
         queued_indices.push(idx);
         requests.push(req);
     }
@@ -8148,6 +8150,8 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                         "backup_ref": backup_ref,
                         "conflict_paths": [],
                         "error": note,
+                        "scratch_runs": landed.telemetry.scratch_runs,
+                        "bisected": landed.telemetry.bisected,
                     })
                 }
                 Err(crate::engine::land_queue::LandError::Conflict { message, paths, .. }) => {

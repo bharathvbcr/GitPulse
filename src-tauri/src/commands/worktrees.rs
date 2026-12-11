@@ -510,6 +510,10 @@ pub struct WorktreeMergeBatchOutcome {
     pub error: Option<String>,
     pub conflict_paths: Vec<String>,
     pub held_reason: Option<crate::engine::merge_tree::HeldReason>,
+    #[serde(default)]
+    pub scratch_runs: usize,
+    #[serde(default)]
+    pub bisected: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -585,6 +589,8 @@ fn failed_batch_outcome(
         error: Some(message),
         conflict_paths,
         held_reason,
+        scratch_runs: 0,
+        bisected: false,
     }
 }
 
@@ -747,7 +753,9 @@ pub(crate) fn worktree_merge_batch_guarded(
         req.squash = squash;
         req.commit_message = lane.commit_message.clone();
         req.hot_files = lane.hot_files.clone().unwrap_or_default();
-        req.verify_in_scratch = lane.verify_in_scratch.unwrap_or(false);
+        req.verify_in_scratch = lane
+            .verify_in_scratch
+            .unwrap_or(crate::engine::land_queue::DEFAULT_VERIFY_IN_SCRATCH);
         queued_indices.push(idx);
         requests.push(req);
     }
@@ -871,6 +879,8 @@ pub(crate) fn worktree_merge_batch_guarded(
                         error: None,
                         conflict_paths: Vec::new(),
                         held_reason: None,
+                        scratch_runs: landed.telemetry.scratch_runs,
+                        bisected: landed.telemetry.bisected,
                     }
                 }
                 Err(err) => {
