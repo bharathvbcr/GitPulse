@@ -31,7 +31,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::sysload::{free_bytes, FreeSpace, LowDisk, LowDiskCause, Reading, Why, LOW_DISK_FLOOR};
 
@@ -108,6 +108,10 @@ const MAX_BUILD_SCRIPTS: usize = 100_000;
 /// Cloned only when a caller opts in.
 pub const VIRTUALENV_DIRS: &[&str] = &[".venv", "venv"];
 
+/// Default maximum time [`hold_cargo_build_locks`] waits with bounded backoff
+/// for a brief anchor Cargo build lock to release before skipping `target/`.
+pub const DEFAULT_CARGO_LOCK_WAIT: Duration = Duration::from_secs(3);
+
 /// Which caches [`reflink_ignored_caches`] considers, the bounds each copy
 /// runs under, and how free space on the worktree's volume is read.
 #[derive(Debug, Clone, Copy)]
@@ -120,6 +124,10 @@ pub struct CacheSelection {
     /// gets none and `CacheReport::clone_budget` says why. Zero here; real
     /// worktree creation reads the policy through [`Self::for_new_worktree`].
     pub max_target_clones: u32,
+    /// Maximum time to wait with bounded backoff for an anchor Cargo build lock
+    /// to clear before skipping `target/`. Set to [`Duration::ZERO`] for an
+    /// immediate non-blocking check.
+    pub cargo_lock_wait: Duration,
 }
 
 impl Default for CacheSelection {
@@ -129,6 +137,7 @@ impl Default for CacheSelection {
             caps: CowCaps::DEFAULT,
             free_space: free_bytes,
             max_target_clones: 0,
+            cargo_lock_wait: DEFAULT_CARGO_LOCK_WAIT,
         }
     }
 }
@@ -1564,13 +1573,20 @@ fn count_dir_stats(
 /// uses, so every one that exists is taken: a lock nobody holds costs nothing.
 const CARGO_LOCK_FILES: [&str; 3] = [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"];
 
-/// Takes, without waiting, every `<target>/<profile>/<lock>` of [`CARGO_LOCK_FILES`] the
-/// anchor has — the locks cargo holds for a whole build of that profile — so no
-/// anchor build writes the tree while it is cloned. Released when the files
-/// drop. A profile with no lock file has no build to wait for.
-fn hold_cargo_build_locks(target: &Path) -> Result<Vec<fs::File>, CommandError> {
+/// Takes shared reader locks on every `<target>/<profile>/<lock>` of
+/// [`CARGO_LOCK_FILES`] the anchor has — the locks cargo holds exclusively for
+/// a whole build of that profile — so sibling worktree clones proceed in
+/// parallel while no anchor build writes the tree during cloning. Retries with
+/// bounded exponential backoff (1–25 ms) up to `max_wait` when an anchor build
+/// holds an exclusive lock. Released when the returned files drop. A profile
+/// with no lock file has no build to wait for.
+fn hold_cargo_build_locks(
+    target: &Path,
+    max_wait: Duration,
+) -> Result<Vec<fs::File>, CommandError> {
     let profiles =
         fs::read_dir(target).map_err(|e| format!("Cannot read '{}': {e}", target.display()))?;
+    let deadline = Instant::now() + max_wait;
     let mut held = Vec::new();
     for (index, profile) in profiles.enumerate() {
         if index >= MAX_TARGET_PROFILES {
@@ -1589,18 +1605,33 @@ fn hold_cargo_build_locks(target: &Path) -> Result<Vec<fs::File>, CommandError> 
                 Err(_) if !profile.path().is_dir() => continue,
                 Err(e) => return Err(format!("Cannot open '{}': {e}", lock_path.display()).into()),
             };
-            match file.try_lock() {
-                Ok(()) => held.push(file),
-                Err(fs::TryLockError::WouldBlock) => {
+            let mut backoff_ms = 1u64;
+            loop {
+                match file.try_lock_shared() {
+                    Ok(()) => {
+                        held.push(file);
+                        break;
+                    }
+                    Err(fs::TryLockError::WouldBlock) => {}
+                    Err(fs::TryLockError::Error(e))
+                        if e.kind() == std::io::ErrorKind::Interrupted =>
+                    {
+                        continue;
+                    }
+                    Err(fs::TryLockError::Error(e)) => {
+                        return Err(format!("Cannot lock '{}': {e}", lock_path.display()).into())
+                    }
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
                     return Err(format!(
                         "anchor build in progress ('{}' is locked)",
                         lock_path.display()
                     )
-                    .into())
+                    .into());
                 }
-                Err(fs::TryLockError::Error(e)) => {
-                    return Err(format!("Cannot lock '{}': {e}", lock_path.display()).into())
-                }
+                std::thread::sleep(Duration::from_millis(backoff_ms).min(remaining));
+                backoff_ms = (backoff_ms * 2).min(25);
             }
         }
     }
@@ -2211,7 +2242,14 @@ pub fn clone_ignored_caches(
             reading
         };
         let copied = if *is_cargo_target {
-            clone_cargo_target(anchor, worktree, &anchor_dir, &worktree_dir, caps)
+            clone_cargo_target(
+                anchor,
+                worktree,
+                &anchor_dir,
+                &worktree_dir,
+                caps,
+                selection.cargo_lock_wait,
+            )
         } else {
             copy_dir_rechecked(
                 &anchor_dir,
@@ -2266,14 +2304,16 @@ pub fn clone_ignored_caches(
 }
 
 /// Clones the anchor's Cargo target directory: a real directory, under its
-/// build locks, by clone only, with recorded build-script paths rewritten
-/// to the destination before the copy is renamed into place.
+/// shared build locks (released immediately after `clone_tree` completes,
+/// before path rewriting), by clone only, with recorded build-script paths
+/// rewritten to the destination before the copy is renamed into place.
 fn clone_cargo_target(
     anchor_root: &Path,
     worktree_root: &Path,
     anchor_dir: &Path,
     worktree_dir: &Path,
     caps: CowCaps,
+    cargo_lock_wait: Duration,
 ) -> Result<ReflinkResult, CopyStop> {
     let from_target = utf8_path(anchor_dir, "Source")?.trim_end_matches(['/', '\\']);
     let to_target = utf8_path(worktree_dir, "Destination")?.trim_end_matches(['/', '\\']);
@@ -2290,11 +2330,18 @@ fn clone_cargo_target(
                 .to_string(),
         ));
     }
-    let _held = hold_cargo_build_locks(anchor_dir)
-        .map_err(|reason| reason.wrap(|reason| format!("skipped: {reason}")))?;
+    let held = std::cell::RefCell::new(
+        hold_cargo_build_locks(anchor_dir, cargo_lock_wait)
+            .map_err(|reason| reason.wrap(|reason| format!("skipped: {reason}")))?,
+    );
     let mut pairs = vec![(from_target, to_target), (from_root, to_root)];
     pairs.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
-    let rewrite = |staging: &Path| rewrite_build_outputs(staging, &pairs);
+    let rewrite = |staging: &Path| {
+        // Release the anchor's Cargo build locks as soon as `clone_tree`
+        // finishes, before rewriting paths in the private staging tree.
+        held.borrow_mut().clear();
+        rewrite_build_outputs(staging, &pairs)
+    };
     copy_dir_staged(
         anchor_dir,
         worktree_dir,
@@ -2978,6 +3025,180 @@ mod tests {
             assert!(worktree
                 .join("target/debug/deps/libserde-1a2b.rlib")
                 .is_file());
+        });
+    }
+
+    /// Multiple simultaneous `reflink_ignored_caches` calls acquire shared
+    /// reader locks on `.cargo-lock` and clone `target/` in parallel without
+    /// blocking each other (even with zero lock wait and another shared reader
+    /// already active).
+    #[test]
+    fn concurrent_reflink_ignored_caches_share_cargo_locks_without_blocking() {
+        let (main, _parent, linked) = crate::test_support::repo_with_worktrees(4);
+        fs::create_dir_all(main.path().join(".git/info")).unwrap();
+        fs::write(
+            main.path().join(".git/info/exclude"),
+            "target/\nnode_modules/\n",
+        )
+        .unwrap();
+        let anchor = main.path().canonicalize().unwrap();
+        fs::create_dir_all(anchor.join("target/debug/deps")).unwrap();
+        fs::write(anchor.join("target/debug/deps/libserde-1a2b.rlib"), "rlib").unwrap();
+        let lock_path = anchor.join("target/debug/.cargo-lock");
+        fs::write(&lock_path, "").unwrap();
+
+        // Hold an active shared reader lock simulating a sibling clone already
+        // in progress while 4 more lanes fan out at the exact same instant.
+        let sibling_reader = File::open(&lock_path).unwrap();
+        sibling_reader.try_lock_shared().unwrap();
+
+        let barrier = std::sync::Barrier::new(linked.len());
+        let no_wait = CacheSelection {
+            cargo_lock_wait: Duration::ZERO,
+            ..CacheSelection::default()
+        };
+
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = linked
+                .iter()
+                .map(|wt| {
+                    let anchor_ref = &anchor;
+                    let barrier_ref = &barrier;
+                    scope.spawn(move || {
+                        with_emulated_clone(|| {
+                            barrier_ref.wait();
+                            reflink_ignored_caches(anchor_ref, wt, &no_wait)
+                        })
+                    })
+                })
+                .collect();
+            for (idx, handle) in handles.into_iter().enumerate() {
+                let res = handle.join().unwrap().unwrap_or_else(|e| {
+                    panic!(
+                        "lane {idx} failed under shared lock: {msg}",
+                        msg = e.message()
+                    )
+                });
+                assert!(
+                    res.iter()
+                        .any(|r| Path::new(&r.destination).ends_with("target")),
+                    "lane {idx} did not clone target/"
+                );
+            }
+        });
+
+        sibling_reader.unlock().unwrap();
+        for wt in &linked {
+            assert!(wt.join("target/debug/deps/libserde-1a2b.rlib").is_file());
+        }
+    }
+
+    /// A brief exclusive lock on `.cargo-lock` (e.g. a fast anchor `cargo check`)
+    /// is waited out with bounded backoff; once released, `target/` clones cleanly.
+    #[test]
+    fn brief_exclusive_cargo_lock_retries_and_clones_target_once_released() {
+        with_emulated_clone(|| {
+            let (_main, _parent, anchor, worktree, _script) = anchor_with_cargo_target();
+            let lock_path = anchor.join("target/debug/.cargo-lock");
+            fs::write(&lock_path, "").unwrap();
+            let held = File::open(&lock_path).unwrap();
+            held.lock().unwrap();
+
+            let releaser = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                held.unlock().unwrap();
+            });
+
+            let started = Instant::now();
+            let copied = reflink_ignored_caches(&anchor, &worktree, &CacheSelection::default())
+                .expect("brief exclusive lock should clear within default wait");
+            let waited = started.elapsed();
+            releaser.join().unwrap();
+
+            assert!(
+                waited >= Duration::from_millis(150),
+                "expected to wait for the 200ms lock, waited {waited:?}"
+            );
+            assert!(
+                copied
+                    .iter()
+                    .any(|r| Path::new(&r.destination).ends_with("target")),
+                "target/ should have been cloned after retry"
+            );
+            assert!(worktree
+                .join("target/debug/deps/libserde-1a2b.rlib")
+                .is_file());
+            assert!(worktree.join("node_modules/pkg/index.js").is_file());
+        });
+    }
+
+    /// An exclusive lock held past the bounded wait cap skips `target/` with
+    /// `"anchor build in progress"` while still cloning `node_modules`.
+    #[test]
+    fn exclusive_cargo_lock_past_bounded_wait_skips_target_and_clones_other_caches() {
+        with_emulated_clone(|| {
+            let (_main, _parent, anchor, worktree, _script) = anchor_with_cargo_target();
+            let lock_path = anchor.join("target/debug/.cargo-lock");
+            fs::write(&lock_path, "").unwrap();
+            let held = File::open(&lock_path).unwrap();
+            held.lock().unwrap();
+
+            let short_wait = CacheSelection {
+                cargo_lock_wait: Duration::from_millis(120),
+                ..CacheSelection::default()
+            };
+            let started = Instant::now();
+            let synced = reflink_ignored_caches(&anchor, &worktree, &short_wait);
+            let waited = started.elapsed();
+            held.unlock().unwrap();
+
+            let error = synced.expect_err("target/ held past bounded wait must be skipped");
+            assert!(
+                error.contains("anchor build in progress"),
+                "{error}",
+                error = error.message()
+            );
+            assert!(
+                waited >= Duration::from_millis(100) && waited < Duration::from_secs(2),
+                "waited {waited:?}"
+            );
+            assert!(!worktree.join("target").exists());
+            assert!(worktree.join("node_modules/pkg/index.js").is_file());
+        });
+    }
+
+    /// `cargo_lock_wait: Duration::ZERO` skips a held exclusive lock immediately
+    /// without sleeping, while still cloning non-Cargo caches.
+    #[test]
+    fn zero_cargo_lock_wait_override_skips_immediately_without_sleeping() {
+        with_emulated_clone(|| {
+            let (_main, _parent, anchor, worktree, _script) = anchor_with_cargo_target();
+            let lock_path = anchor.join("target/debug/.cargo-lock");
+            fs::write(&lock_path, "").unwrap();
+            let held = File::open(&lock_path).unwrap();
+            held.lock().unwrap();
+
+            let no_wait = CacheSelection {
+                cargo_lock_wait: Duration::ZERO,
+                ..CacheSelection::default()
+            };
+            let started = Instant::now();
+            let synced = reflink_ignored_caches(&anchor, &worktree, &no_wait);
+            let waited = started.elapsed();
+            held.unlock().unwrap();
+
+            let error = synced.expect_err("target/ under held lock must be skipped immediately");
+            assert!(
+                error.contains("anchor build in progress"),
+                "{error}",
+                error = error.message()
+            );
+            assert!(
+                waited < Duration::from_secs(1),
+                "zero-wait override should not stall, waited {waited:?}"
+            );
+            assert!(!worktree.join("target").exists());
+            assert!(worktree.join("node_modules/pkg/index.js").is_file());
         });
     }
 
