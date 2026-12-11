@@ -305,6 +305,9 @@ pub fn session_of(
 /// "unknown".
 #[derive(Debug, Clone, Serialize)]
 pub struct LeaseStatus {
+    /// Whether build slot leases are supported on this platform (`true` on
+    /// Unix, `false` on Windows).
+    pub supported: bool,
     /// Leases are switched on in Settings.
     pub on: bool,
     /// The setting, before the governor lowers it.
@@ -401,6 +404,56 @@ pub fn unleased_running(_holders: &[LeaseHolder], _waiters: &[LeaseWaiter]) -> R
     Err("build leases are not supported on this platform".into())
 }
 
+/// Status returned on platforms without a build-lease backend (Windows).
+/// Never runs Unix link checks or reports false `links_missing` errors.
+pub fn unsupported_status(
+    settings: &crate::tool_config::HostLoadLeases,
+    load: &Load,
+) -> LeaseStatus {
+    LeaseStatus {
+        supported: false,
+        on: settings.mode == crate::tool_config::LeaseMode::On,
+        configured: settings.slots,
+        capacity: capacity(settings.slots, load),
+        holders: Vec::new(),
+        overflow: None,
+        queue: Vec::new(),
+        unreadable: Vec::new(),
+        error: None,
+        links_missing: None,
+        misses: None,
+        misses_truncated: false,
+        misses_error: None,
+        unleased_running: None,
+        unleased_error: None,
+        now_mono_ns: super::Clock::now().mono_ns,
+    }
+}
+
+/// Resolves the hook binary beside `dir`, preferring `waylode-hook` and falling
+/// back to legacy `gitpulse-hook` when only the legacy binary exists.
+pub fn resolve_hook_binary_in(dir: &Path) -> PathBuf {
+    let primary = dir.join("waylode-hook");
+    if primary.exists() {
+        primary
+    } else {
+        let legacy = dir.join("gitpulse-hook");
+        if legacy.exists() {
+            legacy
+        } else {
+            primary
+        }
+    }
+}
+
+/// Resolves the hook binary beside the current executable (`waylode-hook`, with
+/// `gitpulse-hook` fallback).
+pub fn resolve_hook_binary() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(resolve_hook_binary_in))
+}
+
 /// The lease state for Health: the setting, the governor's verdict, the board.
 /// `scan_processes` false skips the process-table read behind
 /// `unleased_running`.
@@ -411,8 +464,37 @@ pub fn status(
     misses: Result<(usize, bool), String>,
     scan_processes: bool,
 ) -> LeaseStatus {
+    #[cfg(not(unix))]
+    {
+        let _ = (config_dir, misses, scan_processes);
+        unsupported_status(settings, load)
+    }
+    #[cfg(unix)]
+    {
+        let hook = resolve_hook_binary();
+        status_with_hook(
+            config_dir,
+            hook.as_deref(),
+            settings,
+            load,
+            misses,
+            scan_processes,
+        )
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn status_with_hook(
+    config_dir: Option<&Path>,
+    hook: Option<&Path>,
+    settings: &crate::tool_config::HostLoadLeases,
+    load: &Load,
+    misses: Result<(usize, bool), String>,
+    scan_processes: bool,
+) -> LeaseStatus {
     let capacity = capacity(settings.slots, load);
     let mut out = LeaseStatus {
+        supported: true,
         on: settings.mode == crate::tool_config::LeaseMode::On,
         configured: settings.slots,
         capacity,
@@ -441,26 +523,16 @@ pub fn status(
         return out;
     };
     let bin = bin_dir(config);
-    let hook = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("gitpulse-hook")));
-    out.links_missing = links_problem(&bin, hook.as_deref());
-    #[cfg(unix)]
-    {
-        match Dir::open(&lease_dir(config)) {
-            Ok(dir) => {
-                let board = dir.board(&Own::default());
-                out.holders = board.holders;
-                out.overflow = board.overflow;
-                out.queue = board.waiters;
-                out.unreadable = board.unreadable;
-            }
-            Err(why) => out.error = Some(why),
+    out.links_missing = links_problem(&bin, hook);
+    match Dir::open(&lease_dir(config)) {
+        Ok(dir) => {
+            let board = dir.board(&Own::default());
+            out.holders = board.holders;
+            out.overflow = board.overflow;
+            out.queue = board.waiters;
+            out.unreadable = board.unreadable;
         }
-    }
-    #[cfg(not(unix))]
-    {
-        out.error = Some("build leases are not supported on this platform".into());
+        Err(why) => out.error = Some(why),
     }
     if scan_processes {
         match unleased_running(&out.holders, &out.queue) {
@@ -501,8 +573,29 @@ fn parse_record(bytes: &[u8]) -> Option<LeaseRecord> {
         .map(LeaseRecord::bounded)
 }
 
-/// The programs the app links into [`bin_dir`].
-pub const LINKED_PROGRAMS: [&str; 2] = ["cargo", "go"];
+/// The programs the app links into [`bin_dir`]. Matches
+/// `hooks::lease_wrapper::PROGRAMS` on macOS and excludes `xcodebuild` on
+/// non-macOS Unix targets.
+#[cfg(target_os = "macos")]
+pub const LINKED_PROGRAMS: &[&str] = &[
+    "cargo",
+    "go",
+    "bun",
+    "npm",
+    "pnpm",
+    "vitest",
+    "tsc",
+    "pytest",
+    "cmake",
+    "xcodebuild",
+];
+
+/// The programs the app links into [`bin_dir`]. Matches
+/// `hooks::lease_wrapper::PROGRAMS` excluding `xcodebuild` on non-macOS targets.
+#[cfg(not(target_os = "macos"))]
+pub const LINKED_PROGRAMS: &[&str] = &[
+    "cargo", "go", "bun", "npm", "pnpm", "vitest", "tsc", "pytest", "cmake",
+];
 
 /// How long `gitpulse-hook --version` may take before the binary is taken as
 /// unverified. It answers from a constant, so this is only ever spent on a
@@ -763,6 +856,79 @@ pub fn launch_env(
     }
 }
 
+/// Whether local Unix agent sessions should have `lease-bin` injected on `PATH`
+/// given the current `HostLoadLeases` setting and Manvi steward slowdown policy.
+/// Always `false` on non-Unix platforms.
+#[must_use]
+pub fn should_inject_for_current_policy() -> bool {
+    #[cfg(unix)]
+    {
+        let steward_settings = crate::tool_config::manvi_steward_settings();
+        let (steward_forced, _) = crate::harness::steward::env_override_of(
+            std::env::var(crate::harness::steward::STEWARD_ENV)
+                .ok()
+                .as_deref(),
+        );
+        // The steward can only slow builds when Manvi is configured, so a user
+        // without Manvi keeps exactly the PATH their lease setting gives.
+        crate::hooks::lease_wrapper::should_inject_lease_bin(
+            crate::tool_config::host_load_leases().mode,
+            crate::harness::steward::any_slow_policy_enabled(&steward_settings, steward_forced)
+                && crate::harness::steward::manvi_ready_cached(),
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// Computes the lease-bin environment updates for a local agent launch using
+/// the per-user config directory and current lease/steward policy.
+pub fn agent_launch_env(
+    existing_path: Option<&std::ffi::OsStr>,
+) -> Vec<(&'static str, Option<std::ffi::OsString>)> {
+    let config = crate::tool_config::default_config_dir();
+    launch_env(
+        config.as_deref(),
+        existing_path,
+        should_inject_for_current_policy(),
+    )
+}
+
+/// Applies computed [`launch_env`] entries to a `std::process::Command`.
+pub fn apply_launch_env(
+    command: &mut std::process::Command,
+    entries: &[(&'static str, Option<std::ffi::OsString>)],
+) {
+    for (name, value) in entries {
+        match value {
+            Some(value) => {
+                command.env(name, value);
+            }
+            None => {
+                command.env_remove(name);
+            }
+        }
+    }
+}
+
+/// Applies [`agent_launch_env`] to a local `std::process::Command`, preserving
+/// any `PATH` already configured on `command` (or falling back to the ambient
+/// `PATH` when none was explicitly set).
+pub fn apply_agent_launch_env(command: &mut std::process::Command) {
+    let explicit_path = command
+        .get_envs()
+        .find(|(k, _)| *k == std::ffi::OsStr::new("PATH"))
+        .map(|(_, v)| v.map(std::ffi::OsStr::to_os_string));
+    let existing_path = match explicit_path {
+        Some(v) => v,
+        None => std::env::var_os("PATH"),
+    };
+    let entries = agent_launch_env(existing_path.as_deref());
+    apply_launch_env(command, &entries);
+}
+
 /// Makes `<config>/lease-bin/{cargo,go}` symlinks to `hook`, replacing a
 /// wrong or missing one by rename so a build never finds the folder half made.
 /// `Err` says what could not be done; links already right are left alone.
@@ -787,7 +953,7 @@ pub fn ensure_links(config_dir: &Path, hook: &Path) -> Result<(), String> {
         check_hook(hook)
     } else {
         HookCheck::NotAWrapper(format!(
-            "{} does not exist, so there is nothing for the cargo and go links to point at",
+            "{} does not exist, so there is nothing for the build-lease links to point at",
             hook.display()
         ))
     };
@@ -802,7 +968,7 @@ pub fn ensure_links(config_dir: &Path, hook: &Path) -> Result<(), String> {
     if let Some(why) = why {
         let mut removed = Vec::new();
         let mut kept = Vec::new();
-        for name in LINKED_PROGRAMS {
+        for &name in LINKED_PROGRAMS {
             let link = bin.join(name);
             if link.symlink_metadata().is_err()
                 || !matches!(link_state(&link, None), LinkState::Broken(_))

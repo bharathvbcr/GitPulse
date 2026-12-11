@@ -107,6 +107,7 @@ fn is_dev_or_watch_script(script: Option<&str>) -> bool {
 /// Whether `program` invoked with `words` is a heavy build/test/check command
 /// that should take a build lease.
 pub fn is_leased_command(program: &str, words: &[String]) -> bool {
+    let program = program.rsplit('/').next().unwrap_or(program);
     if matches!(program, "cargo" | "go") {
         return leased(program, words);
     }

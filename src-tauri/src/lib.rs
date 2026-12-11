@@ -192,21 +192,7 @@ fn install_lease_links() {
         log::warn!(target: "leases", "no per-user config directory; build leases have no links");
         return;
     };
-    let hook = std::env::current_exe().ok().and_then(|exe| {
-        let dir = exe.parent()?;
-        let primary = dir.join("waylode-hook");
-        if primary.exists() {
-            Some(primary)
-        } else {
-            let legacy = dir.join("gitpulse-hook");
-            if legacy.exists() {
-                Some(legacy)
-            } else {
-                Some(primary)
-            }
-        }
-    });
-    let Some(hook) = hook else {
+    let Some(hook) = sysload::lease::resolve_hook_binary() else {
         log::warn!(target: "leases", "cannot locate waylode-hook; build leases have no links");
         return;
     };

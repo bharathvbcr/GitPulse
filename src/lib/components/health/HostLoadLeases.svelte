@@ -101,55 +101,61 @@
 
   {#if leases}
     <h4 class="gp-label">Build slots</h4>
-    <p class="{leases.capacity.refuses ? 'text-warn' : 'text-textMuted'}" data-testid="host-load-lease-capacity">
-      {capacityLine(leases)}
-    </p>
-    {#if leases.error}
-      <p class="text-warn" data-testid="host-load-lease-error">
-        The slot directory couldn't be read: {leases.error}. Builds are not being counted.
+    {#if leases.supported === false}
+      <p class="text-textMuted" data-testid="host-load-lease-unsupported">
+        {capacityLine(leases)}
+      </p>
+    {:else}
+      <p class="{leases.capacity.refuses ? 'text-warn' : 'text-textMuted'}" data-testid="host-load-lease-capacity">
+        {capacityLine(leases)}
+      </p>
+      {#if leases.error}
+        <p class="text-warn" data-testid="host-load-lease-error">
+          The slot directory couldn't be read: {leases.error}. Builds are not being counted.
+        </p>
+      {/if}
+      {#each leases.unreadable as why (why)}
+        <p class="text-warn">{why}</p>
+      {/each}
+      {#if leases.links_missing}
+        <p class="text-warn" data-testid="host-load-lease-links">
+          The build-lease wrappers are not in place: {leases.links_missing}
+        </p>
+      {/if}
+
+      {#if leases.holders.length > 0}
+        <HealthTable caption="Builds holding a slot" columns={HOLDER_COLUMNS}>
+          {#each leases.holders as holder (holder.slot)}
+            <tr>
+              {#each holderCells(holder, leases.now_mono_ns) as cell, at (at)}
+                <td class="px-3 py-1.5 break-all {at === 0 ? 'text-textPrimary' : 'text-textMuted'}">{cell}</td>
+              {/each}
+            </tr>
+          {/each}
+        </HealthTable>
+      {/if}
+      {#if overflowLine(leases)}
+        <p class="text-warn" data-testid="host-load-lease-overflow">{overflowLine(leases)}</p>
+      {/if}
+      {#if leases.queue.length > 0}
+        <HealthTable caption="Builds waiting for a slot" columns={WAITER_COLUMNS}>
+          {#each keyedList(leases.queue, (w) => w.name) as { item: waiter, key }, place (key)}
+            <tr>
+              {#each waiterCells(waiter, place, leases.now_mono_ns) as cell, at (at)}
+                <td class="px-3 py-1.5 break-all {at === 0 ? 'text-textPrimary' : 'text-textMuted'}">{cell}</td>
+              {/each}
+            </tr>
+          {/each}
+        </HealthTable>
+      {/if}
+
+      <p class="{leases.misses === null || leases.misses > 0 ? 'text-warn' : 'text-textMuted'}" data-testid="host-load-lease-misses">
+        {missesLine(leases)}
+      </p>
+      <p class="{leases.unleased_running === null || leases.unleased_running > 0 ? 'text-warn' : 'text-textMuted'}" data-testid="host-load-lease-unleased">
+        {unleasedLine(leases)}
       </p>
     {/if}
-    {#each leases.unreadable as why (why)}
-      <p class="text-warn">{why}</p>
-    {/each}
-    {#if leases.links_missing}
-      <p class="text-warn" data-testid="host-load-lease-links">
-        The cargo and go wrappers are not in place: {leases.links_missing}
-      </p>
-    {/if}
-
-    {#if leases.holders.length > 0}
-      <HealthTable caption="Builds holding a slot" columns={HOLDER_COLUMNS}>
-        {#each leases.holders as holder (holder.slot)}
-          <tr>
-            {#each holderCells(holder, leases.now_mono_ns) as cell, at (at)}
-              <td class="px-3 py-1.5 break-all {at === 0 ? 'text-textPrimary' : 'text-textMuted'}">{cell}</td>
-            {/each}
-          </tr>
-        {/each}
-      </HealthTable>
-    {/if}
-    {#if overflowLine(leases)}
-      <p class="text-warn" data-testid="host-load-lease-overflow">{overflowLine(leases)}</p>
-    {/if}
-    {#if leases.queue.length > 0}
-      <HealthTable caption="Builds waiting for a slot" columns={WAITER_COLUMNS}>
-        {#each keyedList(leases.queue, (w) => w.name) as { item: waiter, key }, place (key)}
-          <tr>
-            {#each waiterCells(waiter, place, leases.now_mono_ns) as cell, at (at)}
-              <td class="px-3 py-1.5 break-all {at === 0 ? 'text-textPrimary' : 'text-textMuted'}">{cell}</td>
-            {/each}
-          </tr>
-        {/each}
-      </HealthTable>
-    {/if}
-
-    <p class="{leases.misses === null || leases.misses > 0 ? 'text-warn' : 'text-textMuted'}" data-testid="host-load-lease-misses">
-      {missesLine(leases)}
-    </p>
-    <p class="{leases.unleased_running === null || leases.unleased_running > 0 ? 'text-warn' : 'text-textMuted'}" data-testid="host-load-lease-unleased">
-      {unleasedLine(leases)}
-    </p>
   {/if}
 
   {#if idle}

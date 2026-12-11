@@ -436,12 +436,10 @@ impl Drop for AcpClient {
 }
 
 impl AcpClient {
-    /// Spawns an ACP agent child process strictly via
-    /// `crate::engine::process::build_capture_command` and `procguard::spawn`.
-    pub fn spawn(
-        config: AcpLaunchConfig,
-        permission_callback: Option<PermissionCallback>,
-    ) -> Result<Self, AcpError> {
+    /// Builds the ACP agent [`std::process::Command`] via
+    /// `build_capture_command` with Unix build-lease PATH injection applied
+    /// when enabled.
+    pub(crate) fn build_spawn_command(config: &AcpLaunchConfig) -> std::process::Command {
         let arg_refs: Vec<&str> = config.args.iter().map(String::as_str).collect();
         let extra_env: Vec<(&str, &str)> = config
             .env
@@ -462,6 +460,17 @@ impl AcpClient {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        crate::sysload::lease::apply_agent_launch_env(&mut cmd);
+        cmd
+    }
+
+    /// Spawns an ACP agent child process strictly via
+    /// `crate::engine::process::build_capture_command` and `procguard::spawn`.
+    pub fn spawn(
+        config: AcpLaunchConfig,
+        permission_callback: Option<PermissionCallback>,
+    ) -> Result<Self, AcpError> {
+        let mut cmd = Self::build_spawn_command(&config);
 
         let (mut child, registration) =
             procguard::spawn(&mut cmd, "acp agent", crate::procguard::Ownership::Owned)
@@ -1185,5 +1194,36 @@ done
             .expect("prompt");
         assert_eq!(res.stop_reason, StopReason::EndTurn);
         client.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn acp_spawn_command_injects_lease_bin_on_unix() {
+        let temp = tempfile::tempdir().unwrap();
+        let serial = crate::test_support::env::env_serial();
+        let _home = crate::test_support::env::bind_env(&serial).set("HOME", temp.path());
+        let _xdg = crate::test_support::env::bind_env(&serial).remove("XDG_CONFIG_HOME");
+        let config_dir = crate::tool_config::default_config_dir().unwrap();
+        let hook = temp.path().join("waylode-hook");
+        crate::test_support::fake_lease_hook(&hook);
+        crate::sysload::lease::ensure_links(&config_dir, &hook).unwrap();
+        let expected_bin = crate::sysload::lease::bin_dir(&config_dir);
+
+        let cfg = AcpLaunchConfig::new("acp-agent", temp.path());
+        let cmd = AcpClient::build_spawn_command(&cfg);
+        let path = cmd
+            .get_envs()
+            .find(|(k, _)| *k == std::ffi::OsStr::new("PATH"))
+            .and_then(|(_, v)| v)
+            .expect("ACP command must set PATH with lease-bin");
+        assert_eq!(
+            std::env::split_paths(path).next().unwrap(),
+            expected_bin,
+            "ACP agent must prepend lease-bin to PATH"
+        );
+        assert!(cmd
+            .get_envs()
+            .any(|(k, v)| k == crate::hooks::lease_env::BIN_ENV
+                && v == Some(expected_bin.as_os_str())));
     }
 }

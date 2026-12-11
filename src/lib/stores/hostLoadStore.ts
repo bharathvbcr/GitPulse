@@ -1044,6 +1044,8 @@ export interface LeaseCapacity {
 
 /** `sysload::lease::Status`: every field that could not be read says why instead of reading zero. */
 export interface LeaseStatus {
+  /** Whether build slot leases are supported on this platform (`false` on Windows). */
+  supported: boolean;
   on: boolean;
   configured: number;
   capacity: LeaseCapacity;

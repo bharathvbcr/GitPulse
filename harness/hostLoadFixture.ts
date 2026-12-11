@@ -148,6 +148,7 @@ export function hostLoadSettingsFixture(): HostLoadSettings {
  */
 export function leaseStatusFixture(): LeaseStatus {
   return {
+    supported: true,
     on: true,
     configured: 4,
     capacity: { configured: 4, slots: 4, refuses: false, tier: "clear", note: null },

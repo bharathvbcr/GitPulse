@@ -326,15 +326,23 @@ pub struct CodexAppServerClient {
 }
 
 impl CodexAppServerClient {
-    /// Spawns `codex app-server` (or configured mock binary) with piped stdio
-    /// and starts the background NDJSON JSON-RPC reader task.
-    pub fn spawn(config: CodexLaunchConfig) -> Result<Self, CodexError> {
+    /// Builds the `codex app-server` [`Command`] with Unix build-lease PATH
+    /// injection applied when enabled.
+    pub(crate) fn build_spawn_command(config: &CodexLaunchConfig) -> Command {
         let mut cmd = Command::new(&config.program);
         cmd.args(&config.args)
             .current_dir(&config.cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        crate::sysload::lease::apply_agent_launch_env(&mut cmd);
+        cmd
+    }
+
+    /// Spawns `codex app-server` (or configured mock binary) with piped stdio
+    /// and starts the background NDJSON JSON-RPC reader task.
+    pub fn spawn(config: CodexLaunchConfig) -> Result<Self, CodexError> {
+        let mut cmd = Self::build_spawn_command(&config);
 
         // Started through procguard, like every long-lived child: trust
         // admission, its own process group, and the quit sweep.
@@ -749,4 +757,39 @@ fn extract_id(value: &Value, keys: &[&str]) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(all(test, unix))]
+mod lease_wiring_tests {
+    use super::*;
+
+    #[test]
+    fn codex_app_server_command_injects_lease_bin_on_unix() {
+        let temp = tempfile::tempdir().unwrap();
+        let serial = crate::test_support::env::env_serial();
+        let _home = crate::test_support::env::bind_env(&serial).set("HOME", temp.path());
+        let _xdg = crate::test_support::env::bind_env(&serial).remove("XDG_CONFIG_HOME");
+        let config_dir = crate::tool_config::default_config_dir().unwrap();
+        let hook = temp.path().join("waylode-hook");
+        crate::test_support::fake_lease_hook(&hook);
+        crate::sysload::lease::ensure_links(&config_dir, &hook).unwrap();
+        let expected_bin = crate::sysload::lease::bin_dir(&config_dir);
+
+        let cfg = CodexLaunchConfig::default_for_repo(temp.path());
+        let cmd = CodexAppServerClient::build_spawn_command(&cfg);
+        let path = cmd
+            .get_envs()
+            .find(|(k, _)| *k == std::ffi::OsStr::new("PATH"))
+            .and_then(|(_, v)| v)
+            .expect("codex app-server command must set PATH with lease-bin");
+        assert_eq!(
+            std::env::split_paths(path).next().unwrap(),
+            expected_bin,
+            "codex app-server must prepend lease-bin to PATH"
+        );
+        assert!(cmd
+            .get_envs()
+            .any(|(k, v)| k == crate::hooks::lease_env::BIN_ENV
+                && v == Some(expected_bin.as_os_str())));
+    }
 }
