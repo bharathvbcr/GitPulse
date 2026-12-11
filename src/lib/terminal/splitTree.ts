@@ -81,6 +81,16 @@ export function leafPaneIds(root: SplitNode | null): string[] {
   return out;
 }
 
+/**
+ * Returns sibling broadcast targets for input originating from `sourceId`.
+ * Returns an empty list when `sourceId` is not a member of `targets` so input
+ * from hidden panes, background tabs, or floating panes never fans out.
+ */
+export function broadcastFanOutTargets(targets: readonly string[], sourceId: string): string[] {
+  if (!targets.includes(sourceId)) return [];
+  return targets.filter((id) => id !== sourceId);
+}
+
 export function hasPane(root: SplitNode | null, paneId: string): boolean {
   if (!root || !paneId) return false;
   if (root.kind === "leaf") return root.paneId === paneId;

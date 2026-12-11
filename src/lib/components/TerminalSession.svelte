@@ -332,6 +332,7 @@
   import { foregroundName, isProvablyIdle, parseTerminalContext, readSessionContext, type ContextRead } from "../terminal/sessionContext";
   import { isEditingElsewhere } from "../keyboard/terminalFocus";
   import { planInsert, planPaste } from "../terminal/pasteGuard";
+  import { adaptBroadcastPaste, filterBroadcastInput } from "../terminal/broadcastInput";
   import { composerHold, submitComposedPrompt, type ComposerOutcome } from "../terminal/agentComposer";
   import AgentComposer from "./AgentComposer.svelte";
   import { askConfirm } from "../stores/modalStore";
@@ -1536,11 +1537,18 @@
       if (!isTerminalReplyOnly(data)) lastKeystrokeAt = performance.now();
       if (nativeSessionId && sessionActivity.input(nativeSessionId, data)) reportAttentionAnswered(nativeSessionId);
       lifecycle?.write(data);
-      onPtyInput?.(data, false);
+      const broadcastPayload = filterBroadcastInput(data);
+      if (broadcastPayload) {
+        onPtyInput?.(
+          broadcastPasteActive ? adaptBroadcastPaste(broadcastPayload, true, true) : broadcastPayload,
+          false,
+        );
+      }
     });
     created.onBinary((data) => {
+      // Binary events carry legacy mouse or protocol replies rather than user
+      // typing, so they stay in the originating PTY and are never broadcast.
       lifecycle?.write(data, true);
-      onPtyInput?.(data, true);
     });
     // The renderer benches (scripts/tui-redraw-bench.mjs) ask for frame
     // pacing from inside the session. The answer goes back as the terminal's
@@ -2648,13 +2656,23 @@
    * reason otherwise. A block with line breaks goes in only as one bracketed
    * paste (`planInsert`); typed, its first break would submit it.
    */
+  let broadcastPasteActive = false;
+  function pasteIntoTerminal(target: XTerm, text: string): void {
+    broadcastPasteActive = true;
+    try {
+      target.paste(text);
+    } finally {
+      broadcastPasteActive = false;
+    }
+  }
+
   export function insertChecked(text: string, options?: { focus?: boolean }): string | null {
     if (!text) return "There is nothing to insert.";
     if (disposed || exited) return "That session has ended.";
     if (term) {
       const plan = planInsert(text, { bracketed: term.modes.bracketedPasteMode, shell: launcher === "shell" });
       if (plan.kind === "refuse") return plan.reason;
-      if (plan.kind === "paste") term.paste(plan.text);
+      if (plan.kind === "paste") pasteIntoTerminal(term, plan.text);
       else term.input(plan.text, true);
       if (options?.focus !== false) term.focus();
       return null;
@@ -2706,7 +2724,9 @@
   /** Writes raw bytes directly to this PTY (used by split broadcast input without re-emitting onData). */
   export function sendRawInput(data: string, binary = false): boolean {
     if (disposed || exited || !lifecycle) return false;
-    lifecycle.write(data, binary);
+    const payload = binary ? data : adaptBroadcastPaste(data, Boolean(term?.modes.bracketedPasteMode));
+    if (!payload) return false;
+    lifecycle.write(payload, binary);
     return true;
   }
 
@@ -3064,10 +3084,10 @@
     };
     const pastePlainText = (raw: string, current: XTerm) => {
       const plan = planPaste(raw, current.modes.bracketedPasteMode);
-      if (!plan.question) { current.paste(plan.text); return; }
+      if (!plan.question) { pasteIntoTerminal(current, plan.text); return; }
       void askConfirm({ ...plan.question, confirmLabel: "Paste" }).then((confirmed) => {
         if (disposed || term !== current) return;
-        if (confirmed) current.paste(plan.text);
+        if (confirmed) pasteIntoTerminal(current, plan.text);
         current.focus();
       });
     };

@@ -340,7 +340,7 @@ export function stripTitleSpinner(value: string): string {
  * cursor-position and device-attribute reports, mode reports, OSC colour
  * replies, mouse reports. None of them is the reader answering anything.
  */
-const TERMINAL_REPLY = new RegExp(
+export const TERMINAL_REPLY = new RegExp(
   [
     "\\x1b\\[[IO]",
     "\\x1b\\[\\d+;\\d+R",

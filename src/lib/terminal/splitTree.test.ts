@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   adjacentPane,
+  broadcastFanOutTargets,
   clampSplitRatio,
   computeSplitLayout,
   equalizeSplits,
@@ -1067,5 +1068,26 @@ describe("insertChildSplitPane and removePaneAndReequalize", () => {
     }
     expect(leafPaneIds(tree)).toHaveLength(MAX_SPLIT_PANES);
     expect(insertChildSplitPane(tree, "parent", "overflow", 1200, 800)).toBeNull();
+  });
+});
+
+describe("broadcastFanOutTargets", () => {
+  it("fans out only to sibling targets when sourceId is a member of targets", () => {
+    expect(broadcastFanOutTargets(["p1", "p2", "p3"], "p1")).toEqual(["p2", "p3"]);
+    expect(broadcastFanOutTargets(["p1", "p2", "p3"], "p2")).toEqual(["p1", "p3"]);
+  });
+
+  it("blocks fan-out when sourceId is outside targets (background tab, floating pane, or hidden sibling)", () => {
+    expect(broadcastFanOutTargets(["p1", "p2"], "bg-tab")).toEqual([]);
+    expect(broadcastFanOutTargets(["p1", "p2"], "floating-pane")).toEqual([]);
+    expect(broadcastFanOutTargets([], "p1")).toEqual([]);
+  });
+
+  it("leaves zero broadcast targets when a split pane is zoomed", () => {
+    const tree = splitPane(null, "p1", "p2", "row", "after", 0.5);
+    const zoomedVisible = visiblePaneIds(tree, "p1", "p1");
+    expect(zoomedVisible).toEqual(["p1"]);
+    expect(broadcastFanOutTargets(zoomedVisible, "p1")).toEqual([]);
+    expect(broadcastFanOutTargets(zoomedVisible, "p2")).toEqual([]);
   });
 });

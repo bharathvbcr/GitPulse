@@ -230,6 +230,7 @@
     terminalSplitChord,
     upsertSplitGroup,
     visiblePaneIds,
+    broadcastFanOutTargets,
     type PersistedSplitLeafMeta,
     type SashDescriptor,
     type SplitDirection,
@@ -873,10 +874,10 @@
   const splitIds = $derived(splitRoot ? visibleIds : null);
   const splitLayout = $derived(computeSplitLayout(splitRoot, activeId, zoomedPaneId));
   const allSplitLeafIds = $derived(splitRoot ? leafPaneIds(splitRoot) : []);
-  /** The panes broadcast could reach: terminal panes of the split, not file or browser panes. */
+  /** The panes broadcast could reach: visible terminal panes of the split, not file or browser panes. */
   const broadcastEligible = $derived(
     splitRoot
-      ? allSplitLeafIds.filter((id) => {
+      ? visibleIds.filter((id) => {
           const tab = tabState.tabs.find((candidate) => candidate.id === id);
           return tab && tab.launcher !== "file" && tab.launcher !== "browser";
         })
@@ -895,8 +896,7 @@
 
   function handlePanePtyInput(sourceTabId: string, data: string, binary: boolean) {
     if (!broadcastInput || !splitRoot) return;
-    for (const targetId of broadcastTargets) {
-      if (targetId === sourceTabId) continue;
+    for (const targetId of broadcastFanOutTargets(broadcastTargets, sourceTabId)) {
       sessions[targetId]?.sendRawInput(data, binary);
     }
   }

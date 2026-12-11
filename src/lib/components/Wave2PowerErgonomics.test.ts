@@ -69,7 +69,12 @@ describe("Wave-2 Power Ergonomics UI wiring", () => {
     expect(panel).toContain('data-testid="terminal-recipes-btn"');
     expect(panel).toContain('data-testid="terminal-recipes-menu"');
     expect(panel).toContain("sendRawInput");
+    expect(panel).toContain("broadcastFanOutTargets(broadcastTargets, sourceTabId)");
+    expect(panel).toMatch(/const broadcastEligible = \$derived\(\s*splitRoot\s*\?\s*visibleIds\.filter/);
     expect(session).toContain("export function sendRawInput");
+    expect(session).toContain("filterBroadcastInput(data)");
+    expect(session).toContain("adaptBroadcastPaste(data, Boolean(term?.modes.bracketedPasteMode))");
+    expect(session).not.toMatch(/onBinary\(\(data\)\s*=>\s*\{[^}]*onPtyInput/);
     expect(TERMINAL_AGENT_SCROLLBACK_DEFAULT).toBe(4000);
     expect(TERMINAL_AGENT_SCROLLBACK_DEFAULT).toBeLessThan(TERMINAL_SCROLLBACK_DEFAULT);
   });
