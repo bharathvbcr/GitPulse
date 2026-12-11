@@ -79,6 +79,12 @@ fn read_steward_env() -> Option<String> {
 pub const STEWARD_SUBDIR: &str = "steward";
 /// Active critical-slowdown lease read by `hooks::load_gate`.
 pub const ACTIVE_FILE: &str = "active.json";
+/// Persisted UTC daily counter for paid cloud steward calls (`<config>/steward/cloud_budget.json`).
+pub const CLOUD_BUDGET_FILE: &str = "cloud_budget.json";
+/// Maximum size accepted when reading `steward/cloud_budget.json`.
+const MAX_CLOUD_BUDGET_BYTES: u64 = 4 * 1024;
+/// Synthetic session ID recorded on `session.usage` ledger events emitted by the steward.
+const STEWARD_LEDGER_SESSION_ID: &str = "manvi-steward";
 /// Bounded run history retained in memory for Settings & Health inspection.
 pub const MAX_HISTORY: usize = 20;
 /// Maximum output tokens requested from `work.assist.complete` for one directive.
@@ -296,6 +302,14 @@ struct InnerState {
     credential_rejected: Option<String>,
     wake_requested: Option<&'static str>,
     last_critical_wake: Option<Instant>,
+    /// True once the current critical pressure episode has already triggered
+    /// its early `critical_wake`. Cleared only when a non-critical pulse (or
+    /// stand-down / reader transition) arrives so sustained critical load with
+    /// `slow_critical: false` wakes once per episode instead of every 15s.
+    critical_episode_woke: bool,
+    /// In-memory mirror `(utc_day, calls)` of the daily cloud call budget so
+    /// the cap is still enforced even if `config_dir` is unavailable.
+    daily_cloud_calls: Option<(String, u32)>,
 }
 
 /// Publishes a status to the app (a Tauri event), set by [`install`].
@@ -989,6 +1003,7 @@ pub(crate) fn notify_pulse_on(rt: &StewardRuntime, pulse: &HostLoadPulse) {
     // this instance needs to release throttles it held before losing election.
     if pulse.role == crate::sysload::Role::Reader {
         guard.last_critical_wake = None;
+        guard.critical_episode_woke = false;
         if guard.critical_throttle_active || !guard.throttled.is_empty() {
             guard.wake_requested = Some("scheduled");
             rt.wake_cv.notify_one();
@@ -997,20 +1012,25 @@ pub(crate) fn notify_pulse_on(rt: &StewardRuntime, pulse: &HostLoadPulse) {
     }
     let critical = is_critical_pulse(pulse);
     if critical {
-        if !guard.critical_throttle_active {
+        if !guard.critical_episode_woke && !guard.critical_throttle_active {
             let debounced = guard
                 .last_critical_wake
                 .is_some_and(|at| at.elapsed() < CRITICAL_WAKE_DEBOUNCE);
             if !debounced {
+                guard.critical_episode_woke = true;
                 guard.last_critical_wake = Some(Instant::now());
                 guard.wake_requested = Some("critical_wake");
                 rt.wake_cv.notify_one();
             }
+        } else {
+            guard.critical_episode_woke = true;
         }
     } else {
-        // Always clear `last_critical_wake` once a governable non-critical sample
-        // arrives (even when `slow_critical` is disabled so `critical_throttle_active`
-        // stayed false), ensuring a subsequent critical episode wakes immediately.
+        // Clear both the episode flag and `last_critical_wake` once a governable
+        // non-critical sample arrives (even when `slow_critical` is disabled so
+        // `critical_throttle_active` stayed false), ensuring a subsequent
+        // critical episode wakes immediately.
+        guard.critical_episode_woke = false;
         guard.last_critical_wake = None;
         if guard.critical_throttle_active {
             // Wake promptly to release OS background throttles and active.json once pressure clears.
@@ -1077,6 +1097,7 @@ pub(crate) fn decide_worker_step_with_epoch(
     if !is_master_enabled(settings, forced_enabled) {
         guard.wake_requested = None;
         guard.last_critical_wake = None;
+        guard.critical_episode_woke = false;
         if guard.critical_throttle_active || !guard.throttled.is_empty() {
             return (WorkerDecision::ReleaseAndSleep(None), epoch);
         }
@@ -1487,6 +1508,132 @@ fn write_private_steward_file(config_dir: &Path, name: &str, bytes: &[u8]) -> Re
     crate::hooks::advisory_once::write_private_atomic(&dir, name, bytes)
 }
 
+/// Persisted UTC daily counter for paid cloud steward calls
+/// (`<config_dir>/steward/cloud_budget.json`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct DailyCloudBudget {
+    pub version: u32,
+    pub utc_day: String,
+    pub calls: u32,
+}
+
+/// Formats `now_ms` (Unix epoch milliseconds) as a UTC calendar date `"YYYY-MM-DD"`.
+pub(crate) fn utc_day_from_ms(now_ms: u64) -> String {
+    let iso = crate::ledger::ids::iso8601_utc(now_ms);
+    iso.get(0..10).unwrap_or("1970-01-01").to_string()
+}
+
+/// Reads `<config_dir>/steward/cloud_budget.json` for `utc_day`, rolling over to
+/// `0` calls when the file is missing, unreadable, or belongs to a prior UTC day.
+pub(crate) fn read_daily_cloud_budget(config_dir: &Path, utc_day: &str) -> DailyCloudBudget {
+    let empty = DailyCloudBudget {
+        version: 1,
+        utc_day: utc_day.to_string(),
+        calls: 0,
+    };
+    let path = config_dir.join(STEWARD_SUBDIR).join(CLOUD_BUDGET_FILE);
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut raw = Vec::new();
+    let read = opts.open(&path).ok().and_then(|f| {
+        f.take(MAX_CLOUD_BUDGET_BYTES + 1)
+            .read_to_end(&mut raw)
+            .ok()
+    });
+    let Some(parsed) = read
+        .filter(|_| raw.len() as u64 <= MAX_CLOUD_BUDGET_BYTES)
+        .and_then(|_| serde_json::from_slice::<DailyCloudBudget>(&raw).ok())
+        .filter(|b| b.version == 1 && b.utc_day == utc_day)
+    else {
+        return empty;
+    };
+    parsed
+}
+
+fn current_daily_cloud_calls(rt: &StewardRuntime, config_dir: Option<&Path>, utc_day: &str) -> u32 {
+    let disk_calls = config_dir
+        .map(|dir| read_daily_cloud_budget(dir, utc_day).calls)
+        .unwrap_or(0);
+    let guard = crate::supervisor::lock_or_recover(&rt.inner);
+    let mem_calls = guard
+        .daily_cloud_calls
+        .as_ref()
+        .filter(|(day, _)| day == utc_day)
+        .map(|(_, count)| *count)
+        .unwrap_or(0);
+    disk_calls.max(mem_calls)
+}
+
+/// Read-only check whether at least one paid cloud steward call remains for
+/// the UTC day of `now_ms`.
+pub(crate) fn has_daily_cloud_budget(
+    rt: &StewardRuntime,
+    config_dir: Option<&Path>,
+    now_ms: u64,
+    limit: u32,
+) -> Result<u32, String> {
+    let utc_day = utc_day_from_ms(now_ms);
+    let used = current_daily_cloud_calls(rt, config_dir, &utc_day);
+    if used >= limit {
+        return Err(format!(
+            "Daily steward cloud call limit reached ({used}/{limit} for {utc_day} UTC)."
+        ));
+    }
+    Ok(used)
+}
+
+/// Atomically checks and consumes one call from the persisted UTC daily cloud
+/// call budget. Persists `<config_dir>/steward/cloud_budget.json` so restarts
+/// do not reset the daily quota.
+pub(crate) fn consume_daily_cloud_budget(
+    rt: &StewardRuntime,
+    config_dir: Option<&Path>,
+    now_ms: u64,
+    limit: u32,
+) -> Result<u32, String> {
+    let utc_day = utc_day_from_ms(now_ms);
+    let mut guard = crate::supervisor::lock_or_recover(&rt.inner);
+    let disk_calls = config_dir
+        .map(|dir| read_daily_cloud_budget(dir, &utc_day).calls)
+        .unwrap_or(0);
+    let mem_calls = guard
+        .daily_cloud_calls
+        .as_ref()
+        .filter(|(day, _)| day == &utc_day)
+        .map(|(_, count)| *count)
+        .unwrap_or(0);
+    let used = disk_calls.max(mem_calls);
+    if used >= limit {
+        guard.daily_cloud_calls = Some((utc_day.clone(), used));
+        return Err(format!(
+            "Daily steward cloud call limit reached ({used}/{limit} for {utc_day} UTC)."
+        ));
+    }
+    let next = used.saturating_add(1);
+    guard.daily_cloud_calls = Some((utc_day.clone(), next));
+    if let Some(dir) = config_dir {
+        let record = DailyCloudBudget {
+            version: 1,
+            utc_day,
+            calls: next,
+        };
+        if let Ok(bytes) = serde_json::to_vec(&record) {
+            if let Err(err) = write_private_steward_file(dir, CLOUD_BUDGET_FILE, &bytes) {
+                log::warn!(
+                    target: "manvi_steward",
+                    "could not persist steward daily cloud budget: {err}"
+                );
+            }
+        }
+    }
+    Ok(next)
+}
+
 /// The processes this GitPulse put (or let inherit) into background priority,
 /// kept on disk so a GitPulse that crashed or was killed has them restored at
 /// its next start instead of leaving them slowed until they exit.
@@ -1768,6 +1915,9 @@ pub(crate) struct CriticalCleanRequest<'a> {
     pub clean_shared_caches: bool,
     pub retention_days: u32,
     pub disk_critical: bool,
+    pub now_ms: u64,
+    pub max_daily_cloud_calls: u32,
+    pub allow_cloud_selection: bool,
     pub load: &'a HostLoadStatus,
     pub manvi: &'a ManviStatus,
 }
@@ -1868,6 +2018,93 @@ fn model_call_error(provider: &str, failure: ManviError) -> ModelCallError {
     }
 }
 
+/// Parsed completion payload from Manvi's `work.assist.complete` (`AssistResult`),
+/// preserving exact provider, model, and token counts for spend ledger accounting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AssistCompletion {
+    pub text: String,
+    pub provider: String,
+    pub model: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+}
+
+/// Parses a raw `work.assist.complete` JSON reply into [`AssistCompletion`],
+/// validating `ok`, `provider`, and optional `truncated` rejection.
+pub(crate) fn parse_assist_completion(
+    reply: &serde_json::Value,
+    expected_provider: &str,
+    fallback_model: &str,
+    reject_truncated: bool,
+) -> Result<AssistCompletion, ModelCallError> {
+    if reply["ok"] != true {
+        return Err("Manvi returned a non-ok completion response".into());
+    }
+    let provider = reply["provider"].as_str().unwrap_or_default();
+    if provider != expected_provider {
+        return Err(format!(
+            "Manvi answered from `{provider}` instead of expected `{expected_provider}`"
+        )
+        .into());
+    }
+    if reject_truncated && reply["truncated"] == true {
+        return Err(
+            "Manvi completion hit max_output_tokens before finishing structured output".into(),
+        );
+    }
+    let model = reply["model"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_model)
+        .to_string();
+    let input_tokens = reply["input_tokens"].as_u64().unwrap_or(0);
+    let output_tokens = reply["output_tokens"].as_u64().unwrap_or(0);
+    let text = reply["text"].as_str().unwrap_or_default().to_string();
+    Ok(AssistCompletion {
+        text,
+        provider: provider.to_string(),
+        model,
+        input_tokens,
+        output_tokens,
+    })
+}
+
+/// Appends a `session.usage` ledger event for a completed cloud steward call so
+/// `insights::spend::spend_summary_in_dir` includes steward API spend. Failure
+/// logs a warning without blocking directive delivery or crashing the worker.
+pub(crate) fn record_steward_cloud_usage(repo_path: &str, completion: &AssistCompletion) {
+    let draft = crate::ledger::Draft {
+        repo_path: repo_path.to_string(),
+        action: "session.usage".to_string(),
+        actor_kind: Some(crate::ledger::ActorKind::System),
+        actor_id: Some("manvi".to_string()),
+        session_id: Some(STEWARD_LEDGER_SESSION_ID.to_string()),
+        outcome: Some(crate::ledger::Outcome::Ok),
+        detail_json: Some(
+            json!({
+                "model": completion.model,
+                "provider": completion.provider,
+                "source": "manvi_steward",
+                "usage": {
+                    "input": completion.input_tokens,
+                    "output": completion.output_tokens,
+                    "cache_read": 0,
+                    "cache_creation": 0
+                }
+            })
+            .to_string(),
+        ),
+        ..Default::default()
+    };
+    if crate::ledger::record(draft).is_none() {
+        log::warn!(
+            target: "manvi_steward",
+            "could not record steward cloud usage event in ledger for {repo_path}"
+        );
+    }
+}
+
 pub(crate) trait StewardDeps {
     fn now_ms(&self) -> u64;
     fn config_dir(&self) -> Option<PathBuf>;
@@ -1886,13 +2123,16 @@ pub(crate) trait StewardDeps {
     }
     fn repo_trusted(&self, repo_root: &str) -> bool;
     fn repo_common_dir(&self, path: &str) -> Option<String>;
+    fn repo_has_active_peers(&self, repo_root: &str) -> Result<bool, String>;
+    fn spend_breaker_refusal(&self, repo_root: &str, config_dir: Option<&Path>) -> Option<String>;
+    fn record_cloud_usage(&self, repo_root: &str, completion: &AssistCompletion);
     fn manvi_complete(
         &self,
         selection: &ModelSelection,
         system: &str,
         user: &str,
         max_tokens: i64,
-    ) -> Result<String, ModelCallError>;
+    ) -> Result<AssistCompletion, ModelCallError>;
     // One call carries the whole directive envelope the bus and mailbox need.
     #[allow(clippy::too_many_arguments)]
     fn deliver_repo_directive(
@@ -1935,7 +2175,7 @@ impl LiveDeps<'_> {
         user: &str,
         max_tokens: i64,
         reject_truncated: bool,
-    ) -> Result<String, ModelCallError> {
+    ) -> Result<AssistCompletion, ModelCallError> {
         match self.workbench.assist_served(selection) {
             Ok(true) => {}
             Ok(false) => return Err(crate::ai::OLD_MANVI_MESSAGE.into()),
@@ -1952,23 +2192,7 @@ impl LiveDeps<'_> {
             "max_output_tokens": max_tokens,
         }))
         .map_err(|failure| model_call_error(route.provider, failure))?;
-        if reply["ok"] != true {
-            return Err("Manvi returned a non-ok completion response".into());
-        }
-        let provider = reply["provider"].as_str().unwrap_or_default();
-        if provider != route.provider {
-            return Err(format!(
-                "Manvi answered from `{provider}` instead of expected `{}`",
-                route.provider
-            )
-            .into());
-        }
-        if reject_truncated && reply["truncated"] == true {
-            return Err(
-                "Manvi completion hit max_output_tokens before finishing structured output".into(),
-            );
-        }
-        Ok(reply["text"].as_str().unwrap_or_default().to_string())
+        parse_assist_completion(&reply, route.provider, &route.model, reject_truncated)
     }
 }
 
@@ -2063,19 +2287,39 @@ impl StewardDeps for LiveDeps<'_> {
         canonical_common_dir(path)
     }
 
+    fn repo_has_active_peers(&self, repo_root: &str) -> Result<bool, String> {
+        let peers =
+            agent_bus::list_reconciled_peers(repo_root).map_err(|e| e.message().to_string())?;
+        Ok(peers.iter().any(is_active_peer))
+    }
+
+    fn spend_breaker_refusal(&self, repo_root: &str, config_dir: Option<&Path>) -> Option<String> {
+        crate::insights::spend::hook_refusal_in_dir(
+            repo_root,
+            STEWARD_LEDGER_SESSION_ID,
+            config_dir,
+        )
+    }
+
+    fn record_cloud_usage(&self, repo_root: &str, completion: &AssistCompletion) {
+        record_steward_cloud_usage(repo_root, completion);
+    }
+
     fn manvi_complete(
         &self,
         selection: &ModelSelection,
         system: &str,
         user: &str,
         max_tokens: i64,
-    ) -> Result<String, ModelCallError> {
-        let raw = self.call_manvi_assist_checked(selection, system, user, max_tokens, false)?;
-        let text = sanitize_directive(&raw);
+    ) -> Result<AssistCompletion, ModelCallError> {
+        let mut completion =
+            self.call_manvi_assist_checked(selection, system, user, max_tokens, false)?;
+        let text = sanitize_directive(&completion.text);
         if text.is_empty() {
             return Err("Manvi returned an empty steward directive".into());
         }
-        Ok(text)
+        completion.text = text;
+        Ok(completion)
     }
 
     fn deliver_repo_directive(
@@ -2136,12 +2380,28 @@ impl StewardDeps for LiveDeps<'_> {
             }
             Ok(())
         };
-        let cloud_selection = (req.manvi.mode == "cloud")
+        let cloud_selection = (req.allow_cloud_selection && req.manvi.mode == "cloud")
             .then_some(req.manvi.typed.as_ref())
             .flatten();
         if let Some(sel) = cloud_selection {
+            let config_dir = self.config_dir();
+            let usage_repo = req
+                .trusted_anchor_repo
+                .or_else(|| req.trusted_cleanable_repos.first().map(String::as_str));
             let eval = cleanup_evaluator(&req.manvi.model, |system, user, max_tokens| {
-                self.call_manvi_assist_checked(sel, system, user, max_tokens, true)
+                consume_daily_cloud_budget(
+                    runtime(),
+                    config_dir.as_deref(),
+                    req.now_ms,
+                    req.max_daily_cloud_calls,
+                )
+                .map_err(ModelCallError::from)?;
+                let completion =
+                    self.call_manvi_assist_checked(sel, system, user, max_tokens, true)?;
+                if let Some(repo_root) = usage_repo {
+                    self.record_cloud_usage(repo_root, &completion);
+                }
+                Ok(completion.text)
             });
             run_critical_hygiene_pass_impl(
                 req.trusted_cleanable_repos,
@@ -2174,6 +2434,10 @@ impl StewardDeps for LiveDeps<'_> {
     }
 }
 
+fn is_active_peer(peer: &agent_bus::ReconciledPeer) -> bool {
+    peer.liveness == "live" && !matches!(peer.record.turn_state.as_str(), "idle" | "exited")
+}
+
 /// Posts a system-steward directive to `<git-common-dir>/gitpulse/lanes/messages.json`
 /// under [`MessageOrigin::SystemSteward`] and deposits matching
 /// [`EnvelopeProvenance::SystemSteward`] envelopes into active Claude/Antigravity
@@ -2191,12 +2455,7 @@ pub(crate) fn deliver_directive_to_repo(
     directive: &str,
 ) -> Result<u32, String> {
     let peers = agent_bus::list_reconciled_peers(repo_root).map_err(|e| e.message().to_string())?;
-    let active_peers: Vec<_> = peers
-        .into_iter()
-        .filter(|peer| {
-            peer.liveness == "live" && !matches!(peer.record.turn_state.as_str(), "idle" | "exited")
-        })
-        .collect();
+    let active_peers: Vec<_> = peers.into_iter().filter(is_active_peer).collect();
     if active_peers.is_empty() {
         return Ok(0);
     }
@@ -4139,6 +4398,7 @@ pub(crate) fn evaluate_tick_with(
         let prev_throttled = {
             let mut guard = crate::supervisor::lock_or_recover(&rt.inner);
             guard.critical_throttle_active = false;
+            guard.critical_episode_woke = false;
             guard.last_critical_wake = None;
             std::mem::take(&mut guard.throttled)
         };
@@ -4532,6 +4792,7 @@ pub(crate) fn evaluate_tick_with(
             let mut guard = crate::supervisor::lock_or_recover(&rt.inner);
             guard.critical_throttle_active = false;
             if !critical {
+                guard.critical_episode_woke = false;
                 guard.last_critical_wake = None;
             }
             std::mem::take(&mut guard.throttled)
@@ -4597,12 +4858,48 @@ pub(crate) fn evaluate_tick_with(
             // command policy. It must be one with cleanup switched on: a
             // repository that opted out is never the one a prune runs under.
             let trusted_anchor = clean_repos.first().map(String::as_str);
+            let config_dir = deps.config_dir();
+            let allow_cloud_selection = if manvi.mode == "cloud" {
+                let breaker_repos: Vec<&str> = if !clean_repos.is_empty() {
+                    clean_repos.iter().map(String::as_str).collect()
+                } else {
+                    candidate_repos.iter().map(String::as_str).collect()
+                };
+                if let Some(refusal) = breaker_repos
+                    .iter()
+                    .find_map(|repo| deps.spend_breaker_refusal(repo, config_dir.as_deref()))
+                {
+                    warnings.push(format!(
+                        "Skipped Manvi cloud cleanup selection ({refusal}); fell back to age-gated cleanup (>= {} days).",
+                        settings.clean_retention_days
+                    ));
+                    false
+                } else if let Err(budget_err) = has_daily_cloud_budget(
+                    rt,
+                    config_dir.as_deref(),
+                    now_ms,
+                    settings.max_daily_cloud_calls,
+                ) {
+                    warnings.push(format!(
+                        "Skipped Manvi cloud cleanup selection ({budget_err}); fell back to age-gated cleanup (>= {} days).",
+                        settings.clean_retention_days
+                    ));
+                    false
+                } else {
+                    true
+                }
+            } else {
+                false
+            };
             let clean_out = deps.clean_critical_storage(&CriticalCleanRequest {
                 trusted_cleanable_repos: &clean_repos,
                 trusted_anchor_repo: trusted_anchor,
                 clean_shared_caches,
                 retention_days: settings.clean_retention_days,
                 disk_critical: storage_critical,
+                now_ms,
+                max_daily_cloud_calls: settings.max_daily_cloud_calls,
+                allow_cloud_selection,
                 load: &load,
                 manvi: &manvi,
             });
@@ -4620,83 +4917,14 @@ pub(crate) fn evaluate_tick_with(
         }
     }
 
-    // 3. Synthesize directive with Manvi (`work.assist.complete`), protecting
-    //    severe RAM crises from local-model weight loading.
-    let selection = manvi.typed.as_ref().expect("checked manvi_ready above");
-    let severe_memory = load.pressure == PressureInput::Critical
-        || (critical
-            && matches!(
-                binding,
-                Some(
-                    Binding::MemoryPressure
-                        | Binding::CompressorThrash
-                        | Binding::CompressorSegments
-                        | Binding::Swap
-                )
-            ));
-    let free_disk = load
-        .snapshot
-        .as_ref()
-        .and_then(|s| s.host.free_disk.value());
-    let (directive, model_generated) = if manvi.mode == "local" && severe_memory {
-        warnings.push(
-            "Skipped calling Manvi's local model server during severe memory pressure so model weights do not consume RAM; sent deterministic directive."
-                .into(),
-        );
-        (
-            deterministic_directive(
-                tier,
-                binding,
-                disk_remedy,
-                free_disk,
-                throttled_now,
-                reclaimed_bytes,
-            ),
-            false,
-        )
-    } else {
-        let digest = telemetry_digest(&load, disk_remedy, throttled_now, reclaimed_bytes);
-        let answer =
-            deps.manvi_complete(selection, STEWARD_SYSTEM_PROMPT, &digest, MAX_OUTPUT_TOKENS);
-        // Only a cloud call says anything about the Claude key: success clears
-        // a rejection, Anthropic's refusal of the key sets it, and any other
-        // failure (or a local model's answer) leaves it as it was.
-        if manvi.mode == "cloud" {
-            record_cloud_key_answer(
-                &mut crate::supervisor::lock_or_recover(&rt.inner),
-                &manvi.model,
-                key_answer_of_call(&answer),
-            );
-        }
-        match answer {
-            Ok(text) => (text, true),
-            Err(err) => {
-                warnings.push(format!(
-                    "Manvi completion did not produce a directive ({err}); sent deterministic directive."
-                ));
-                (
-                    deterministic_directive(
-                        tier,
-                        binding,
-                        disk_remedy,
-                        free_disk,
-                        throttled_now,
-                        reclaimed_bytes,
-                    ),
-                    false,
-                )
-            }
-        }
-    };
-
-    // 4. Message active agents across trusted repositories, respecting per-repo cooldowns.
-    let mut messaged_sessions = 0u32;
-    let mut messaged_repositories = 0u32;
+    // 3. Precheck repository cooldowns and active agent peers BEFORE calling
+    //    `deps.manvi_complete` so idle or cooled-down ticks make zero paid calls.
     let cooldown_ms = settings
         .interval_secs
         .clamp(STEWARD_MIN_INTERVAL_SECS, STEWARD_MAX_INTERVAL_SECS)
         .saturating_mul(1_000);
     let cur_rank = tier_rank(tier);
+    let mut eligible_targets: Vec<(String, String)> = Vec::new();
     for (bus_key, repo_root) in &message_targets {
         let should_send = trigger == "manual" || {
             let guard = crate::supervisor::lock_or_recover(&rt.inner);
@@ -4714,6 +4942,135 @@ pub(crate) fn evaluate_tick_with(
         if !should_send {
             continue;
         }
+        match deps.repo_has_active_peers(repo_root) {
+            Ok(true) => eligible_targets.push((bus_key.clone(), repo_root.clone())),
+            Ok(false) => {}
+            Err(err) => warnings.push(format!(
+                "{repo_root}: could not inspect active agents ({err})"
+            )),
+        }
+    }
+
+    // 4. Synthesize directive with Manvi (`work.assist.complete`) only when at
+    //    least one eligible repository has an active agent peer. Cloud calls
+    //    are gated by the spend circuit breaker and daily cloud call budget,
+    //    and record `session.usage` in the ledger; local models never consume
+    //    the cloud budget and still skip under severe RAM crises.
+    let selection = manvi.typed.as_ref().expect("checked manvi_ready above");
+    let severe_memory = load.pressure == PressureInput::Critical
+        || (critical
+            && matches!(
+                binding,
+                Some(
+                    Binding::MemoryPressure
+                        | Binding::CompressorThrash
+                        | Binding::CompressorSegments
+                        | Binding::Swap
+                )
+            ));
+    let free_disk = load
+        .snapshot
+        .as_ref()
+        .and_then(|s| s.host.free_disk.value());
+    let (directive, model_generated) = if eligible_targets.is_empty() {
+        (String::new(), false)
+    } else if manvi.mode == "local" && severe_memory {
+        warnings.push(
+            "Skipped calling Manvi's local model server during severe memory pressure so model weights do not consume RAM; sent deterministic directive."
+                .into(),
+        );
+        (
+            deterministic_directive(
+                tier,
+                binding,
+                disk_remedy,
+                free_disk,
+                throttled_now,
+                reclaimed_bytes,
+            ),
+            false,
+        )
+    } else {
+        let config_dir = deps.config_dir();
+        let cloud_gate_refusal = if manvi.mode == "cloud" {
+            if let Some(refusal) = eligible_targets.iter().find_map(|(_, repo_root)| {
+                deps.spend_breaker_refusal(repo_root, config_dir.as_deref())
+            }) {
+                Some(refusal)
+            } else {
+                consume_daily_cloud_budget(
+                    rt,
+                    config_dir.as_deref(),
+                    now_ms,
+                    settings.max_daily_cloud_calls,
+                )
+                .err()
+            }
+        } else {
+            None
+        };
+        if let Some(reason) = cloud_gate_refusal {
+            warnings.push(format!(
+                "Skipped calling Manvi cloud model ({reason}); sent deterministic directive."
+            ));
+            (
+                deterministic_directive(
+                    tier,
+                    binding,
+                    disk_remedy,
+                    free_disk,
+                    throttled_now,
+                    reclaimed_bytes,
+                ),
+                false,
+            )
+        } else {
+            let digest = telemetry_digest(&load, disk_remedy, throttled_now, reclaimed_bytes);
+            let answer =
+                deps.manvi_complete(selection, STEWARD_SYSTEM_PROMPT, &digest, MAX_OUTPUT_TOKENS);
+            // Only a cloud call says anything about the Claude key: success clears
+            // a rejection, Anthropic's refusal of the key sets it, and any other
+            // failure (or a local model's answer) leaves it as it was.
+            if manvi.mode == "cloud" {
+                record_cloud_key_answer(
+                    &mut crate::supervisor::lock_or_recover(&rt.inner),
+                    &manvi.model,
+                    key_answer_of_call(&answer),
+                );
+            }
+            match answer {
+                Ok(completion) => {
+                    if manvi.mode == "cloud" {
+                        if let Some((_, primary_repo)) = eligible_targets.first() {
+                            deps.record_cloud_usage(primary_repo, &completion);
+                        }
+                    }
+                    (completion.text, true)
+                }
+                Err(err) => {
+                    warnings.push(format!(
+                        "Manvi completion did not produce a directive ({err}); sent deterministic directive."
+                    ));
+                    (
+                        deterministic_directive(
+                            tier,
+                            binding,
+                            disk_remedy,
+                            free_disk,
+                            throttled_now,
+                            reclaimed_bytes,
+                        ),
+                        false,
+                    )
+                }
+            }
+        }
+    };
+
+    // 5. Message active agents across eligible trusted repositories.
+    let mut messaged_sessions = 0u32;
+    let mut messaged_repositories = 0u32;
+    for (bus_key, repo_root) in &eligible_targets {
         let msg_id = format!(
             "steward-{now_ms}-{}",
             SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1
@@ -4810,8 +5167,11 @@ mod tests {
         trusted: BTreeSet<String>,
         common_dirs: HashMap<String, String>,
         llm_reply: Result<String, ModelCallError>,
+        llm_usage: (u64, u64),
         llm_calls: RefCell<usize>,
         active_sessions_by_repo: HashMap<String, u32>,
+        spend_breaker_refusals: HashMap<String, String>,
+        recorded_usage: RefCell<Vec<(String, AssistCompletion)>>,
         delivered: RefCell<Vec<(String, String)>>,
         candidates: Vec<AgentThrottleCandidate>,
         on_throttle_scan: Option<ThrottleScanHook>,
@@ -4820,6 +5180,7 @@ mod tests {
         already_background: RefCell<BTreeSet<i32>>,
         clean_result: CleanPassOutcome,
         clean_calls: RefCell<Vec<CleanCall>>,
+        clean_cloud_allowed: RefCell<Vec<bool>>,
     }
 
     /// Runs during the throttle scan, to change settings mid-tick.
@@ -4977,15 +5338,45 @@ mod tests {
         fn repo_common_dir(&self, path: &str) -> Option<String> {
             self.common_dirs.get(path).cloned()
         }
+        fn repo_has_active_peers(&self, repo_root: &str) -> Result<bool, String> {
+            let count = self
+                .active_sessions_by_repo
+                .get(repo_root)
+                .copied()
+                .unwrap_or(2);
+            Ok(count > 0)
+        }
+        fn spend_breaker_refusal(
+            &self,
+            repo_root: &str,
+            _config_dir: Option<&Path>,
+        ) -> Option<String> {
+            self.spend_breaker_refusals.get(repo_root).cloned()
+        }
+        fn record_cloud_usage(&self, repo_root: &str, completion: &AssistCompletion) {
+            self.recorded_usage
+                .borrow_mut()
+                .push((repo_root.to_string(), completion.clone()));
+        }
         fn manvi_complete(
             &self,
-            _selection: &ModelSelection,
+            selection: &ModelSelection,
             _system: &str,
             _user: &str,
             _max_tokens: i64,
-        ) -> Result<String, ModelCallError> {
+        ) -> Result<AssistCompletion, ModelCallError> {
             *self.llm_calls.borrow_mut() += 1;
-            self.llm_reply.clone()
+            let (provider, model) = match selection {
+                ModelSelection::Claude { model } => ("anthropic", model.clone()),
+                ModelSelection::Local { model, .. } => ("local", model.clone()),
+            };
+            self.llm_reply.clone().map(|text| AssistCompletion {
+                text,
+                provider: provider.to_string(),
+                model,
+                input_tokens: self.llm_usage.0,
+                output_tokens: self.llm_usage.1,
+            })
         }
         fn deliver_repo_directive(
             &self,
@@ -5041,6 +5432,9 @@ mod tests {
                 req.trusted_anchor_repo.map(str::to_owned),
                 req.clean_shared_caches,
             ));
+            self.clean_cloud_allowed
+                .borrow_mut()
+                .push(req.allow_cloud_selection);
             self.clean_result.clone()
         }
     }
@@ -5066,8 +5460,11 @@ mod tests {
             trusted: BTreeSet::from(["/trusted/a".to_string()]),
             common_dirs: HashMap::from([("/trusted/a".to_string(), "/trusted/a/.git".to_string())]),
             llm_reply: Ok("CPU load is elevated. Cap cargo builds to 2 jobs.".into()),
+            llm_usage: (640, 140),
             llm_calls: RefCell::new(0),
             active_sessions_by_repo: HashMap::new(),
+            spend_breaker_refusals: HashMap::new(),
+            recorded_usage: RefCell::new(Vec::new()),
             delivered: RefCell::new(Vec::new()),
             candidates: Vec::new(),
             on_throttle_scan: None,
@@ -5075,6 +5472,7 @@ mod tests {
             already_background: RefCell::new(BTreeSet::new()),
             clean_result: CleanPassOutcome::default(),
             clean_calls: RefCell::new(Vec::new()),
+            clean_cloud_allowed: RefCell::new(Vec::new()),
         }
     }
 
@@ -8045,7 +8443,7 @@ Trailing note {done}."#;
             message: "E_PROVIDER_AUTH: assist completion unavailable: anthropic: 401".into(),
             credential_rejected: true,
         });
-        deps.now_ms += 1_000;
+        deps.now_ms += 180_000;
         let refused = evaluate_tick_with(&rt, "scheduled", None, &deps);
         assert_eq!(*deps.llm_calls.borrow(), 2);
         assert!(!refused.model_generated);
@@ -8067,11 +8465,11 @@ Trailing note {done}."#;
 
         // A later outage does not clear it; a call that succeeds does.
         deps.llm_reply = Err("E_DEPENDENCY: overloaded".into());
-        deps.now_ms += 1_000;
+        deps.now_ms += 180_000;
         evaluate_tick_with(&rt, "scheduled", None, &deps);
         assert_eq!(status(&rt, &deps).manvi_state, "rejected");
         deps.llm_reply = Ok("CPU load is elevated. Cap cargo builds to 2 jobs.".into());
-        deps.now_ms += 1_000;
+        deps.now_ms += 180_000;
         let fixed = evaluate_tick_with(&rt, "scheduled", None, &deps);
         assert!(fixed.model_generated);
         assert_eq!(status(&rt, &deps).manvi_state, "ready");
@@ -8155,5 +8553,280 @@ Trailing note {done}."#;
         );
         assert_eq!(out.reclaimed_bytes, 0);
         assert!(backup.exists());
+    }
+
+    #[test]
+    fn sustained_critical_load_with_slow_critical_disabled_wakes_once_per_episode() {
+        let rt = StewardRuntime::default();
+        let severe = make_load(SensorState::Fresh, Tier::Severe, Some(Binding::Swap), false);
+        let clear = make_load(SensorState::Fresh, Tier::Clear, None, true);
+        let severe_pulse = crate::sysload::pulse_of(&severe);
+        let clear_pulse = crate::sysload::pulse_of(&clear);
+
+        // First critical pulse wakes the worker once.
+        notify_pulse_on(&rt, &severe_pulse);
+        {
+            let mut g = crate::supervisor::lock_or_recover(&rt.inner);
+            assert_eq!(g.wake_requested, Some("critical_wake"));
+            assert!(g.critical_episode_woke);
+            // Worker consumes the wakeup with `slow_critical: false` (`critical_throttle_active == false`),
+            // and 20s (> CRITICAL_WAKE_DEBOUNCE) elapse during sustained critical load.
+            g.wake_requested = None;
+            g.critical_throttle_active = false;
+            g.last_critical_wake = Instant::now().checked_sub(Duration::from_secs(20));
+        }
+
+        // Subsequent critical pulses in the same episode must NOT schedule another critical_wake.
+        notify_pulse_on(&rt, &severe_pulse);
+        assert_eq!(
+            crate::supervisor::lock_or_recover(&rt.inner).wake_requested,
+            None,
+            "sustained critical load must wake at most once per episode"
+        );
+
+        // Non-critical pulse ends the episode so the next critical episode wakes immediately.
+        notify_pulse_on(&rt, &clear_pulse);
+        assert!(!crate::supervisor::lock_or_recover(&rt.inner).critical_episode_woke);
+        notify_pulse_on(&rt, &severe_pulse);
+        assert_eq!(
+            crate::supervisor::lock_or_recover(&rt.inner).wake_requested,
+            Some("critical_wake"),
+            "a new critical episode after recovery must wake immediately"
+        );
+    }
+
+    #[test]
+    fn prechecks_skip_cloud_completion_when_no_active_peers_or_in_cooldown() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = StewardRuntime::default();
+        let mut deps = base_deps(tmp.path());
+        deps.load = make_load(
+            SensorState::Fresh,
+            Tier::Severe,
+            Some(Binding::CpuLoad),
+            false,
+        );
+        deps.active_sessions_by_repo.insert("/trusted/a".into(), 0);
+
+        // Zero active peers -> zero LLM calls and zero daily cloud budget consumed.
+        let idle = evaluate_tick_with(&rt, "critical_wake", None, &deps);
+        assert_eq!(idle.outcome, "acted");
+        assert!(!idle.model_generated);
+        assert_eq!(idle.messaged_sessions, 0);
+        assert_eq!(*deps.llm_calls.borrow(), 0);
+        assert!(deps.recorded_usage.borrow().is_empty());
+        assert_eq!(
+            read_daily_cloud_budget(tmp.path(), &utc_day_from_ms(deps.now_ms)).calls,
+            0
+        );
+
+        // Active peer arrives -> 1 cloud call, 1 usage record, 1 budget unit consumed.
+        deps.active_sessions_by_repo.insert("/trusted/a".into(), 1);
+        deps.now_ms += 10_000;
+        let active = evaluate_tick_with(&rt, "scheduled", None, &deps);
+        assert!(active.model_generated);
+        assert_eq!(active.messaged_sessions, 1);
+        assert_eq!(*deps.llm_calls.borrow(), 1);
+        assert_eq!(deps.recorded_usage.borrow().len(), 1);
+
+        // Repeat tick within cooldown at same tier/binding -> zero additional cloud calls.
+        deps.now_ms += 15_000;
+        let cooled = evaluate_tick_with(&rt, "scheduled", None, &deps);
+        assert!(!cooled.model_generated);
+        assert_eq!(cooled.messaged_sessions, 0);
+        assert_eq!(*deps.llm_calls.borrow(), 1);
+    }
+
+    #[test]
+    fn daily_cloud_budget_persists_rolls_over_at_utc_midnight_and_exempts_local_models() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut deps = base_deps(tmp.path());
+        // 2026-12-11T23:50:00Z
+        deps.now_ms = 1_797_033_000_000;
+        assert_eq!(utc_day_from_ms(deps.now_ms), "2026-12-11");
+        deps.settings.borrow_mut().max_daily_cloud_calls = 2;
+        deps.load = make_load(
+            SensorState::Fresh,
+            Tier::Elevated,
+            Some(Binding::CpuLoad),
+            true,
+        );
+
+        // Call 1 in runtime #1.
+        let rt1 = StewardRuntime::default();
+        let first = evaluate_tick_with(&rt1, "scheduled", None, &deps);
+        assert!(first.model_generated);
+        assert_eq!(*deps.llm_calls.borrow(), 1);
+        assert_eq!(read_daily_cloud_budget(tmp.path(), "2026-12-11").calls, 1);
+
+        // Simulate app restart with a fresh StewardRuntime: persisted counter is honored.
+        let rt2 = StewardRuntime::default();
+        deps.now_ms += 200_000; // 23:53:20Z
+        let second = evaluate_tick_with(&rt2, "scheduled", None, &deps);
+        assert!(second.model_generated);
+        assert_eq!(*deps.llm_calls.borrow(), 2);
+        assert_eq!(read_daily_cloud_budget(tmp.path(), "2026-12-11").calls, 2);
+
+        // Call 3 on the same UTC day (23:56:40Z) hits the cap and falls back to deterministic.
+        deps.now_ms += 200_000;
+        deps.disk_remedy = true;
+        let capped = evaluate_tick_with(&rt2, "scheduled", None, &deps);
+        assert!(!capped.model_generated);
+        assert_eq!(*deps.llm_calls.borrow(), 2);
+        assert!(
+            capped
+                .warnings
+                .iter()
+                .any(|w| w.contains("Daily steward cloud call limit reached")),
+            "{:?}",
+            capped.warnings
+        );
+        assert_eq!(
+            *deps.clean_cloud_allowed.borrow(),
+            vec![false],
+            "exhausted daily budget must also disable cloud cleanup selection"
+        );
+        deps.disk_remedy = false;
+
+        // Local loopback model does NOT consume or get blocked by the cloud daily cap.
+        deps.manvi = ManviProbe::Answered(Box::new(local_manvi()));
+        deps.now_ms += 180_000; // 23:59:40Z
+        let local_tick = evaluate_tick_with(&rt2, "scheduled", None, &deps);
+        assert!(local_tick.model_generated);
+        assert_eq!(*deps.llm_calls.borrow(), 3);
+        assert_eq!(read_daily_cloud_budget(tmp.path(), "2026-12-11").calls, 2);
+
+        // Roll over across UTC midnight to 2026-12-12T00:02:40Z -> cloud budget resets.
+        deps.manvi = ManviProbe::Answered(Box::new(cloud_manvi()));
+        deps.now_ms += 180_000;
+        assert_eq!(utc_day_from_ms(deps.now_ms), "2026-12-12");
+        let rolled = evaluate_tick_with(&rt2, "scheduled", None, &deps);
+        assert!(rolled.model_generated);
+        assert_eq!(*deps.llm_calls.borrow(), 4);
+        assert_eq!(read_daily_cloud_budget(tmp.path(), "2026-12-12").calls, 1);
+    }
+
+    #[test]
+    fn spend_breaker_refusal_falls_back_to_deterministic_and_static_cleanup_including_manual() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = StewardRuntime::default();
+        let mut deps = base_deps(tmp.path());
+        deps.load = make_load(
+            SensorState::Fresh,
+            Tier::Severe,
+            Some(Binding::LowDisk),
+            false,
+        );
+        deps.disk_remedy = true;
+        deps.spend_breaker_refusals.insert(
+            "/trusted/a".into(),
+            "spend_breaker_tripped: Daily AI spend cap reached ($5.00 / $5.00).".into(),
+        );
+
+        // Scheduled tick under tripped breaker: zero cloud calls, deterministic directive, static cleanup.
+        let sched = evaluate_tick_with(&rt, "scheduled", None, &deps);
+        assert_eq!(sched.outcome, "acted");
+        assert!(!sched.model_generated);
+        assert_eq!(*deps.llm_calls.borrow(), 0);
+        assert_eq!(sched.messaged_sessions, 2);
+        assert!(sched.directive.contains("Host load is severe"));
+        assert!(
+            sched
+                .warnings
+                .iter()
+                .any(|w| w.contains("spend_breaker_tripped")),
+            "{:?}",
+            sched.warnings
+        );
+        assert_eq!(*deps.clean_cloud_allowed.borrow(), vec![false]);
+        assert_eq!(
+            read_daily_cloud_budget(tmp.path(), &utc_day_from_ms(deps.now_ms)).calls,
+            0,
+            "breaker refusal must not consume daily cloud budget"
+        );
+
+        // Manual run must also respect the spend breaker.
+        let manual = evaluate_tick_with(&rt, "manual", None, &deps);
+        assert!(!manual.model_generated);
+        assert_eq!(*deps.llm_calls.borrow(), 0);
+        assert_eq!(manual.messaged_sessions, 2);
+        assert_eq!(*deps.clean_cloud_allowed.borrow(), vec![false, false]);
+    }
+
+    #[test]
+    fn assist_usage_parsing_and_ledger_recording_appear_in_spend_summary() {
+        let reply = json!({
+            "ok": true,
+            "provider": "anthropic",
+            "model": "claude-sonnet-4-6",
+            "context_window": 200_000,
+            "max_output_tokens": 320,
+            "text": "Host CPU is elevated. Cap cargo jobs to 2.",
+            "reasoning": "",
+            "stop_reason": "end_turn",
+            "truncated": false,
+            "input_tokens": 12_500,
+            "output_tokens": 2_500,
+            "redactions": 0
+        });
+        let parsed =
+            parse_assist_completion(&reply, "anthropic", "claude-sonnet-4-6", false).unwrap();
+        assert_eq!(parsed.provider, "anthropic");
+        assert_eq!(parsed.model, "claude-sonnet-4-6");
+        assert_eq!(parsed.input_tokens, 12_500);
+        assert_eq!(parsed.output_tokens, 2_500);
+        assert_eq!(parsed.text, "Host CPU is elevated. Cap cargo jobs to 2.");
+
+        let cfg_dir = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        crate::test_support::git_in(repo.path(), &["init", "-q"]);
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        record_steward_cloud_usage(&repo_str, &parsed);
+
+        let summary = crate::insights::spend::spend_summary_in_dir(
+            &repo_str,
+            Some(cfg_dir.path()),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(summary.total_input_tokens, 12_500);
+        assert_eq!(summary.total_output_tokens, 2_500);
+        assert_eq!(summary.sessions.len(), 1);
+        assert_eq!(summary.sessions[0].session_id, STEWARD_LEDGER_SESSION_ID);
+        assert_eq!(summary.sessions[0].model, "claude-sonnet-4-6");
+        assert!(summary.today_cost_nano_usd > 0);
+
+        // Configure a tiny daily cap so `hook_refusal_in_dir` trips on the recorded steward spend.
+        crate::insights::spend::save_breaker_config_in_dir(
+            cfg_dir.path(),
+            &crate::insights::spend::SpendBreakerConfig {
+                enabled: true,
+                daily_cap_usd: Some(0.01),
+                session_cap_usd: None,
+            },
+        )
+        .unwrap();
+        let refusal = crate::insights::spend::hook_refusal_in_dir(
+            &repo_str,
+            STEWARD_LEDGER_SESSION_ID,
+            Some(cfg_dir.path()),
+        );
+        assert!(
+            refusal
+                .as_deref()
+                .is_some_and(|r| r.contains("spend_breaker_tripped")),
+            "expected spend breaker refusal after steward cloud spend, got {refusal:?}"
+        );
+
+        // Ledger write failure on an invalid path must log a warning without panicking.
+        record_steward_cloud_usage("/nonexistent/gitpulse/steward/ledger/repo", &parsed);
     }
 }

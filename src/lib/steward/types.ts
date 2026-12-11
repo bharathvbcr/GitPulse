@@ -29,6 +29,7 @@ export interface ManviStewardSettings {
   slow_critical: boolean;
   clean_critical: boolean;
   clean_retention_days: number;
+  max_daily_cloud_calls: number;
   repositories: Record<string, RepoStewardOverride>;
 }
 

@@ -1666,6 +1666,14 @@ pub const STEWARD_DEFAULT_RETENTION_DAYS: u32 = 3;
 /// own floor rather than the 7 days `validate_retention(_, true)` holds for
 /// unattended Storage cleaning on a schedule.
 pub const STEWARD_MIN_RETENTION_DAYS: u32 = 3;
+/// Conservative default cap on paid cloud LLM calls per UTC day from the
+/// background Manvi steward (directive synthesis and cleanup selection).
+pub const STEWARD_DEFAULT_MAX_DAILY_CLOUD_CALLS: u32 = 20;
+/// Lower bound for `max_daily_cloud_calls` (`0` disables cloud steward calls
+/// while keeping free deterministic guidance active).
+pub const STEWARD_MIN_DAILY_CLOUD_CALLS: u32 = 0;
+/// Upper bound for `max_daily_cloud_calls` to prevent runaway background bills.
+pub const STEWARD_MAX_DAILY_CLOUD_CALLS: u32 = 500;
 pub const STEWARD_MAX_REPO_OVERRIDES: usize = 256;
 
 /// Bounds the steward's cleanup retention: [`STEWARD_MIN_RETENTION_DAYS`] up
@@ -1695,6 +1703,10 @@ fn steward_default_interval_secs() -> u64 {
 
 fn steward_default_retention_days() -> u32 {
     STEWARD_DEFAULT_RETENTION_DAYS
+}
+
+fn steward_default_max_daily_cloud_calls() -> u32 {
+    STEWARD_DEFAULT_MAX_DAILY_CLOUD_CALLS
 }
 
 /// Per-repository override for the Manvi system steward, keyed by the
@@ -1760,6 +1772,8 @@ pub struct ManviStewardSettings {
     pub clean_critical: bool,
     #[serde(default = "steward_default_retention_days")]
     pub clean_retention_days: u32,
+    #[serde(default = "steward_default_max_daily_cloud_calls")]
+    pub max_daily_cloud_calls: u32,
     #[serde(default)]
     pub repositories: std::collections::BTreeMap<String, RepoStewardOverride>,
 }
@@ -1773,6 +1787,7 @@ impl Default for ManviStewardSettings {
             slow_critical: false,
             clean_critical: false,
             clean_retention_days: STEWARD_DEFAULT_RETENTION_DAYS,
+            max_daily_cloud_calls: STEWARD_DEFAULT_MAX_DAILY_CLOUD_CALLS,
             repositories: std::collections::BTreeMap::new(),
         }
     }
@@ -1791,6 +1806,13 @@ impl ManviStewardSettings {
         }
         validate_steward_retention(self.clean_retention_days)
             .map_err(|e| format!("Steward cleanup retention: {e}"))?;
+        if !(STEWARD_MIN_DAILY_CLOUD_CALLS..=STEWARD_MAX_DAILY_CLOUD_CALLS)
+            .contains(&self.max_daily_cloud_calls)
+        {
+            return Err(format!(
+                "Steward daily cloud call limit must be between {STEWARD_MIN_DAILY_CLOUD_CALLS} and {STEWARD_MAX_DAILY_CLOUD_CALLS}."
+            ));
+        }
         if self.repositories.len() > STEWARD_MAX_REPO_OVERRIDES {
             return Err(format!(
                 "At most {STEWARD_MAX_REPO_OVERRIDES} repository steward overrides may be stored."
@@ -1819,6 +1841,9 @@ impl ManviStewardSettings {
         if validate_steward_retention(self.clean_retention_days).is_err() {
             self.clean_retention_days = STEWARD_DEFAULT_RETENTION_DAYS;
         }
+        self.max_daily_cloud_calls = self
+            .max_daily_cloud_calls
+            .clamp(STEWARD_MIN_DAILY_CLOUD_CALLS, STEWARD_MAX_DAILY_CLOUD_CALLS);
         self.repositories.retain(|key, over| {
             !over.is_empty()
                 && !key.trim().is_empty()
@@ -1892,6 +1917,11 @@ impl ManviStewardSettings {
             object,
             "clean_retention_days",
             &mut settings.clean_retention_days,
+        );
+        field(
+            object,
+            "max_daily_cloud_calls",
+            &mut settings.max_daily_cloud_calls,
         );
         if let Some(repos_val) = object.get("repositories") {
             match repos_val.as_object() {
@@ -7043,6 +7073,7 @@ mod model_setting_tests {
                 slow_critical: true,
                 clean_critical: false,
                 clean_retention_days: 14,
+                max_daily_cloud_calls: STEWARD_DEFAULT_MAX_DAILY_CLOUD_CALLS,
                 repositories: std::collections::BTreeMap::new(),
             })
             .unwrap();
@@ -7172,6 +7203,64 @@ mod model_setting_tests {
         with_temp_config(|_| {
             set_manvi_steward_settings(ManviStewardSettings::default()).unwrap();
             assert_eq!(manvi_steward_settings().clean_retention_days, 3);
+        });
+    }
+
+    #[test]
+    fn manvi_steward_daily_cloud_call_cap_defaults_and_validates_bounds() {
+        let defaults = ManviStewardSettings::default();
+        assert_eq!(
+            defaults.max_daily_cloud_calls,
+            STEWARD_DEFAULT_MAX_DAILY_CLOUD_CALLS
+        );
+        assert_eq!(defaults.validate(), Ok(()));
+
+        for valid in [
+            STEWARD_MIN_DAILY_CLOUD_CALLS,
+            1,
+            20,
+            STEWARD_MAX_DAILY_CLOUD_CALLS,
+        ] {
+            let candidate = ManviStewardSettings {
+                max_daily_cloud_calls: valid,
+                ..ManviStewardSettings::default()
+            };
+            assert_eq!(candidate.validate(), Ok(()), "cap {valid} must be valid");
+        }
+
+        let too_high = ManviStewardSettings {
+            max_daily_cloud_calls: STEWARD_MAX_DAILY_CLOUD_CALLS + 1,
+            ..ManviStewardSettings::default()
+        };
+        assert!(too_high.validate().is_err());
+
+        let unnamed =
+            ManviStewardSettings::from_stored(serde_json::json!({ "interval_secs": 240 }));
+        assert_eq!(
+            unnamed.max_daily_cloud_calls,
+            STEWARD_DEFAULT_MAX_DAILY_CLOUD_CALLS
+        );
+
+        let clamped = ManviStewardSettings::from_stored(serde_json::json!({
+            "max_daily_cloud_calls": STEWARD_MAX_DAILY_CLOUD_CALLS + 250
+        }));
+        assert_eq!(clamped.max_daily_cloud_calls, STEWARD_MAX_DAILY_CLOUD_CALLS);
+
+        let malformed = ManviStewardSettings::from_stored(serde_json::json!({
+            "max_daily_cloud_calls": "unlimited"
+        }));
+        assert_eq!(
+            malformed.max_daily_cloud_calls,
+            STEWARD_DEFAULT_MAX_DAILY_CLOUD_CALLS
+        );
+
+        with_temp_config(|_| {
+            set_manvi_steward_settings(ManviStewardSettings {
+                max_daily_cloud_calls: 12,
+                ..ManviStewardSettings::default()
+            })
+            .unwrap();
+            assert_eq!(manvi_steward_settings().max_daily_cloud_calls, 12);
         });
     }
 

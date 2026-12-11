@@ -16,6 +16,7 @@ export const DEFAULT_MANVI_STEWARD_SETTINGS: ManviStewardSettings = {
   slow_critical: false,
   clean_critical: false,
   clean_retention_days: 3,
+  max_daily_cloud_calls: 20,
   repositories: {},
 };
 
