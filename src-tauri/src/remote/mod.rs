@@ -177,19 +177,21 @@ pub fn run_relay_with_trust_anchor(
     let snapshot_provider = StaticInboxSnapshotProvider::new(Vec::new());
 
     rt.block_on(async move {
-        let ctrl_c_tx = shutdown_tx.clone();
-        tokio::spawn(async move {
-            let _ = tokio::signal::ctrl_c().await;
-            let _ = ctrl_c_tx.send(true);
-        });
-        run_relay_supervisor(
+        let supervisor = run_relay_supervisor(
             config_dir,
             effective,
             trust,
             &snapshot_provider,
             shutdown_rx,
-        )
-        .await;
+        );
+        tokio::pin!(supervisor);
+        tokio::select! {
+            () = &mut supervisor => {}
+            _ = tokio::signal::ctrl_c() => {
+                let _ = shutdown_tx.send(true);
+                supervisor.await;
+            }
+        }
     });
     let _ = write_remote_approval_state(
         config_dir,
