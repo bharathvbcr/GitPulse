@@ -678,7 +678,7 @@ fn old_side_diff(repo: &Path, file_path: &str) -> Result<(Vec<OldSideHunk>, Stri
 
 /// The largest working file an incoming edit is located in. A source file past
 /// this is not read, and an edit that cannot be located is asked about.
-const MAX_INCOMING_FILE_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_INCOMING_FILE_BYTES: usize = 4 * 1024 * 1024;
 
 fn read_working_text(repo: &Path, file_path: &str) -> Result<String, String> {
     let bytes =
@@ -1683,6 +1683,7 @@ class C:
             }],
             partial: String::new(),
             entity: Some(v.clone()),
+            committed_preview: None,
         };
         matches!(
             collision_decision(&facts).hook_specific_output,

@@ -1159,6 +1159,9 @@ pub struct CollisionFacts {
     /// Symbol classification for `target`, when the collision payload carried
     /// one. Absence means the notice stays at today's file-level wording.
     pub entity: Option<crate::insights::EntityCollisionVerdict>,
+    /// Quarantined three-way merge preview against diverged sibling worktrees
+    /// that already committed changes to `target`.
+    pub committed_preview: Option<crate::insights::CommittedMergePreview>,
 }
 
 /// Freshness window for shared-checkout edit lease enforcement (`5 min`).
@@ -1221,6 +1224,83 @@ pub fn collision_decision_with_claims(facts: &CollisionFacts, claims: &ClaimNoti
     }
 
     if facts.others.is_empty() {
+        if let Some(preview) = facts.committed_preview.as_ref() {
+            if preview.requires_ask() {
+                let count = preview.siblings.len();
+                let mut reason = format!(
+                    "GitPulse: {} has committed changes in {} diverged worktree{} that may conflict with this edit.\n",
+                    or_unknown(&facts.target),
+                    count,
+                    if count == 1 { "" } else { "s" }
+                );
+                reason.push_str(&format_committed_preview_lines(&preview.siblings));
+                if !facts.partial.is_empty() {
+                    reason.push_str(&format!("\n(Scan was incomplete: {}.)", facts.partial));
+                }
+                return HookOutput {
+                    hook_specific_output: Some(decision(
+                        PRE_TOOL_USE,
+                        PermissionDecision::Ask,
+                        reason,
+                    )),
+                    system_message: None,
+                };
+            }
+            if preview.all_clean() {
+                let count = preview.siblings.len();
+                let mut context = format!(
+                    "GitPulse: {} has committed changes in {} diverged worktree{}, and the three-way merge preview merged cleanly without textual conflict markers. Three-way merge simulation does not detect semantic conflicts.\n",
+                    or_unknown(&facts.target),
+                    count,
+                    if count == 1 { "" } else { "s" }
+                );
+                context.push_str(&format_committed_preview_lines(&preview.siblings));
+                let mut extra_notes = claims.lines.clone();
+                if claims.owner_unknown {
+                    extra_notes.push(format!(
+                        "{} is dirty here, owner unknown",
+                        or_unknown(&facts.target)
+                    ));
+                }
+                if !extra_notes.is_empty() {
+                    context.push_str(&format!("\nClaims: {}.", extra_notes.join("; ")));
+                }
+                let mut gaps = Vec::new();
+                if !facts.partial.is_empty() {
+                    gaps.push(facts.partial.clone());
+                }
+                if !claims.store_error.is_empty() {
+                    gaps.push(format!(
+                        "the claim store could not be read ({})",
+                        claims.store_error
+                    ));
+                }
+                if !claims.store_degraded.is_empty() {
+                    gaps.push(format!(
+                        "the claim store was degraded ({})",
+                        claims.store_degraded
+                    ));
+                }
+                if !gaps.is_empty() {
+                    context.push_str(&format!("\n(Scan was incomplete: {}.)", gaps.join("; ")));
+                }
+                let summary = format!(
+                    "GitPulse: {} has committed changes in {} diverged worktree{}, but the three-way merge preview merged cleanly.",
+                    or_unknown(&facts.target),
+                    count,
+                    if count == 1 { "" } else { "s" }
+                );
+                return HookOutput {
+                    hook_specific_output: Some(HookSpecificOutput {
+                        hook_event_name: PRE_TOOL_USE.to_string(),
+                        permission_decision: None,
+                        permission_decision_reason: None,
+                        additional_context: Some(context),
+                    }),
+                    system_message: Some(summary),
+                };
+            }
+        }
         return negative_claim_decision(facts, claims);
     }
 
@@ -1246,16 +1326,31 @@ pub fn collision_decision_with_claims(facts: &CollisionFacts, claims: &ClaimNoti
         reason.push('\n');
     }
     reason.push_str(&entity_collision_tail(facts));
+    let committed_requires_ask = facts
+        .committed_preview
+        .as_ref()
+        .is_some_and(crate::insights::CommittedMergePreview::requires_ask);
+    if let Some(preview) = facts
+        .committed_preview
+        .as_ref()
+        .filter(|p| !p.siblings.is_empty())
+    {
+        reason.push_str("\nCommitted changes in diverged worktrees:\n");
+        reason.push_str(&format_committed_preview_lines(&preview.siblings));
+    }
     if !facts.partial.is_empty() {
         reason.push_str(&format!("\n(Scan was incomplete: {}.)", facts.partial));
     }
 
     // Same file, but the symbols do not overlap (or the index could not say):
     // an Ask would turn an edit that cannot conflict into a refusal, because a
-    // headless agent's Ask is a deny. The agent is told instead.
-    if facts.entity.as_ref().is_some_and(|e| {
-        e.kind == crate::insights::EntityCollisionKind::DisjointSymbols || e.index_stale()
-    }) {
+    // headless agent's Ask is a deny. The agent is told instead — unless a
+    // committed sibling preview itself requires Ask.
+    if !committed_requires_ask
+        && facts.entity.as_ref().is_some_and(|e| {
+            e.kind == crate::insights::EntityCollisionKind::DisjointSymbols || e.index_stale()
+        })
+    {
         let summary = format!(
             "GitPulse: {} is also changed in another worktree, but this edit is not known to conflict.",
             or_unknown(&facts.target)
@@ -1451,6 +1546,28 @@ fn shared_checkout_guard_decision(
     }
 }
 
+fn format_committed_preview_lines(siblings: &[crate::insights::CommittedSiblingPreview]) -> String {
+    let mut out = String::new();
+    for sibling in siblings {
+        out.push_str(&format!("  - {}", sibling.worktree));
+        if !sibling.branch.is_empty() {
+            out.push_str(&format!(" [branch {}]", sibling.branch));
+        }
+        match &sibling.outcome {
+            crate::insights::CommittedSiblingOutcome::Clean => {
+                out.push_str(" — three-way merge preview is clean (no textual conflict markers)\n");
+            }
+            crate::insights::CommittedSiblingOutcome::Conflict { reason } => {
+                out.push_str(&format!(" — {reason}\n"));
+            }
+            crate::insights::CommittedSiblingOutcome::FallbackAsk { reason, .. } => {
+                out.push_str(&format!(" — could not verify clean merge ({reason})\n"));
+            }
+        }
+    }
+    out
+}
+
 /// Closing sentence for a positive collision finding.
 ///
 /// Shared-symbol and file-level keep the historical "will conflict" wording.
@@ -1516,6 +1633,7 @@ pub fn collision_facts(
             others: Vec::new(),
             partial: String::new(),
             entity: None,
+            committed_preview: None,
         };
     }
 
@@ -1592,6 +1710,7 @@ pub fn collision_facts(
         others,
         partial: partial.join("; "),
         entity,
+        committed_preview: None,
     }
 }
 
@@ -2241,6 +2360,49 @@ fn collision_guard_evaluated(
             budget.saturating_sub(started.elapsed()),
         ));
     }
+    if facts.ok {
+        let preview_budget = clamp_to_total(
+            budget.saturating_sub(started.elapsed()),
+            STARTED.get().copied(),
+        );
+        let pending_edit = pending_file_edit(input);
+        let preview = if preview_budget.is_zero() {
+            insights::CommittedMergePreview {
+                siblings: Vec::new(),
+                partial: "committed merge preview timed out".into(),
+            }
+        } else {
+            within_budget(preview_budget, {
+                let root = root.clone();
+                let here = here.clone();
+                let target = target.clone();
+                move || {
+                    insights::preview_committed_merge(
+                        &root,
+                        &here,
+                        &target,
+                        &pending_edit,
+                        preview_budget,
+                    )
+                }
+            })
+            .unwrap_or_else(|| insights::CommittedMergePreview {
+                siblings: Vec::new(),
+                partial: "committed merge preview timed out".into(),
+            })
+        };
+        if !preview.partial.is_empty() {
+            if facts.partial.is_empty() {
+                facts.partial = preview.partial.clone();
+            } else {
+                facts.partial.push_str("; ");
+                facts.partial.push_str(&preview.partial);
+            }
+        }
+        if !preview.siblings.is_empty() || !preview.partial.is_empty() {
+            facts.committed_preview = Some(preview);
+        }
+    }
     log::debug!(
         target: "hooks",
         "collision guard: target={} ok={} others={} partial={} scanned={}",
@@ -2273,6 +2435,141 @@ fn collision_guard_evaluated(
 /// worktree reads. Longer than the grace a read already begun is given, so the
 /// answer is back, partial, before the wait on it is abandoned.
 const SCAN_DEADLINE_MARGIN: Duration = Duration::from_millis(1_500);
+
+/// Extracts the pending file edit payload from `input` for three-way merge
+/// preview reconstruction.
+fn pending_file_edit(input: &HookInput) -> insights::PendingFileEdit {
+    let raw = input.raw_tool_input.as_ref();
+    let str_field = |obj: Option<&Value>, keys: &[&str]| -> Option<String> {
+        let map = obj?.as_object()?;
+        for key in keys {
+            if let Some(value) = map.get(*key).and_then(Value::as_str) {
+                return Some(value.to_string());
+            }
+        }
+        None
+    };
+    let bool_field = |obj: Option<&Value>, keys: &[&str]| -> bool {
+        let Some(map) = obj.and_then(Value::as_object) else {
+            return false;
+        };
+        keys.iter()
+            .any(|key| map.get(*key).and_then(Value::as_bool) == Some(true))
+    };
+
+    match input.tool_name.as_str() {
+        "Write" | "write_file" | "write_to_file" => {
+            match str_field(raw, &["content", "Content", "CodeContent"]) {
+                Some(content) => insights::PendingFileEdit::WholeContent(content),
+                None => insights::PendingFileEdit::Unreconstructable(
+                    "write payload did not include full incoming file content".into(),
+                ),
+            }
+        }
+        "NotebookEdit" | "notebook_edit" => insights::PendingFileEdit::Unreconstructable(
+            "notebook cell edit cannot be reconstructed into a full file for merge preview".into(),
+        ),
+        "Edit" => match (
+            str_field(raw, &["old_string"]),
+            str_field(raw, &["new_string"]),
+        ) {
+            (Some(old_string), Some(new_string)) if !old_string.is_empty() => {
+                insights::PendingFileEdit::Replacements(vec![insights::EditReplacement {
+                    old_string,
+                    new_string,
+                    replace_all: bool_field(raw, &["replace_all"]),
+                }])
+            }
+            _ => insights::PendingFileEdit::Unreconstructable(
+                "edit payload did not provide both old_string and new_string".into(),
+            ),
+        },
+        "edit_file" | "replace_file_content" => {
+            if let Some(chunks) = raw
+                .and_then(|v| v.get("ReplacementChunks"))
+                .and_then(Value::as_array)
+                .filter(|c| !c.is_empty())
+            {
+                let mut reps = Vec::with_capacity(chunks.len());
+                for chunk in chunks {
+                    match (
+                        str_field(Some(chunk), &["TargetContent", "Target"]),
+                        str_field(Some(chunk), &["ReplacementContent", "Replacement"]),
+                    ) {
+                        (Some(old_string), Some(new_string)) if !old_string.is_empty() => {
+                            reps.push(insights::EditReplacement {
+                                old_string,
+                                new_string,
+                                replace_all: bool_field(Some(chunk), &["AllowMultiple"]),
+                            });
+                        }
+                        _ => {
+                            return insights::PendingFileEdit::Unreconstructable(
+                                "edit chunk did not provide both target and replacement text"
+                                    .into(),
+                            );
+                        }
+                    }
+                }
+                insights::PendingFileEdit::Replacements(reps)
+            } else {
+                match (
+                    str_field(raw, &["TargetContent", "Target"]),
+                    str_field(raw, &["ReplacementContent", "Replacement"]),
+                ) {
+                    (Some(old_string), Some(new_string)) if !old_string.is_empty() => {
+                        insights::PendingFileEdit::Replacements(vec![insights::EditReplacement {
+                            old_string,
+                            new_string,
+                            replace_all: bool_field(raw, &["AllowMultiple"]),
+                        }])
+                    }
+                    _ => insights::PendingFileEdit::Unreconstructable(
+                        "edit payload did not provide both target and replacement text".into(),
+                    ),
+                }
+            }
+        }
+        "MultiEdit" | "multi_edit" | "multi_replace_file_content" => {
+            let Some(edits) = raw
+                .and_then(|v| v.get("edits").or_else(|| v.get("ReplacementChunks")))
+                .and_then(Value::as_array)
+                .filter(|a| !a.is_empty())
+            else {
+                return insights::PendingFileEdit::Unreconstructable(
+                    "multi-edit payload carried no replacement entries".into(),
+                );
+            };
+            let mut reps = Vec::with_capacity(edits.len());
+            for edit in edits {
+                match (
+                    str_field(Some(edit), &["old_string", "TargetContent", "Target"]),
+                    str_field(
+                        Some(edit),
+                        &["new_string", "ReplacementContent", "Replacement"],
+                    ),
+                ) {
+                    (Some(old_string), Some(new_string)) if !old_string.is_empty() => {
+                        reps.push(insights::EditReplacement {
+                            old_string,
+                            new_string,
+                            replace_all: bool_field(Some(edit), &["replace_all", "AllowMultiple"]),
+                        });
+                    }
+                    _ => {
+                        return insights::PendingFileEdit::Unreconstructable(
+                            "multi-edit entry did not provide both old and new text".into(),
+                        );
+                    }
+                }
+            }
+            insights::PendingFileEdit::Replacements(reps)
+        }
+        _ => insights::PendingFileEdit::Unreconstructable(
+            "edit payload could not be reconstructed in memory for merge preview".into(),
+        ),
+    }
+}
 
 /// The symbol verdict for the edit about to be made, with that edit folded in.
 ///
@@ -2449,6 +2746,7 @@ fn unchecked(target: &str, why: &str) -> HookOutput {
         others: Vec::new(),
         partial: String::new(),
         entity: None,
+        committed_preview: None,
     })
 }
 
@@ -7886,6 +8184,7 @@ mod tests {
             others: Vec::new(),
             partial: String::new(),
             entity: None,
+            committed_preview: None,
         });
         let failed = collision_decision(&CollisionFacts {
             ok: false,
@@ -7894,6 +8193,7 @@ mod tests {
             others: Vec::new(),
             partial: String::new(),
             entity: None,
+            committed_preview: None,
         });
 
         // The whole contract in one assertion: these must not be the same bytes.
@@ -7921,6 +8221,7 @@ mod tests {
             others: Vec::new(),
             partial: String::new(),
             entity: None,
+            committed_preview: None,
         });
         let partial = collision_decision(&CollisionFacts {
             ok: true,
@@ -7929,6 +8230,7 @@ mod tests {
             others: Vec::new(),
             partial: "2 worktree(s) were not scanned".to_string(),
             entity: None,
+            committed_preview: None,
         });
         assert_ne!(complete.render(), partial.render());
         assert!(partial
@@ -7991,6 +8293,7 @@ mod tests {
             }],
             partial: String::new(),
             entity: None,
+            committed_preview: None,
         });
         let specific = output
             .hook_specific_output
@@ -8032,6 +8335,7 @@ mod tests {
                 contended_lines: Vec::new(),
                 stale: false,
             }),
+            committed_preview: None,
         });
         let specific = output.hook_specific_output.as_ref().expect("a notice");
         // An Ask is a deny to a headless agent, which would refuse an edit
@@ -8068,6 +8372,7 @@ mod tests {
                 contended_lines: Vec::new(),
                 stale: true,
             }),
+            committed_preview: None,
         });
         let specific = output.hook_specific_output.as_ref().expect("a notice");
         assert_eq!(
@@ -8165,6 +8470,7 @@ mod tests {
             others: Vec::new(),
             partial: String::new(),
             entity: None,
+            committed_preview: None,
         };
         let message = collision_decision(&facts)
             .system_message
@@ -8302,6 +8608,7 @@ mod tests {
             }],
             partial: "1 worktree(s) were not scanned".to_string(),
             entity: None,
+            committed_preview: None,
         });
         let specific = output.hook_specific_output.expect("still decides");
         assert_eq!(specific.permission_decision, Some(PermissionDecision::Ask));
@@ -8396,6 +8703,7 @@ mod tests {
             others: Vec::new(),
             partial: String::new(),
             entity: None,
+            committed_preview: None,
         };
         let notice = collision_decision_with_claims(&clean, &claimed);
         let text = said(&notice);

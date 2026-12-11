@@ -1094,6 +1094,27 @@ pub(crate) fn git_captured_with_stdin(
     git_captured_inner(repo, args, Some(stdin_bytes), MAX_OUTPUT_BYTES)
 }
 
+/// [`git_captured`] under a caller-owned deadline.
+pub(crate) fn git_captured_timeout(
+    repo: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<BoundedRun, CommandError> {
+    git_captured_timeout_capped(repo, args, timeout, MAX_OUTPUT_BYTES)
+}
+
+/// [`git_captured_timeout`] with an explicit stdout byte cap.
+pub(crate) fn git_captured_timeout_capped(
+    repo: &Path,
+    args: &[&str],
+    timeout: Duration,
+    cap: usize,
+) -> Result<BoundedRun, CommandError> {
+    crate::repository_trust::require_git_safe(repo)?;
+    let label = format!("git {}", subcommand(args));
+    run_bounded_capped(git_command(Some(repo), args), &label, timeout, None, cap)
+}
+
 /// [`git_captured_with_stdin`] under a caller-owned deadline, for a question
 /// whose answer is worth less than the default ninety seconds (the watcher's
 /// ignore queries).

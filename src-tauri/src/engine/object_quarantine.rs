@@ -973,6 +973,44 @@ pub(crate) fn is_partial_clone(repo: &Path) -> Result<bool, CommandError> {
     }
 }
 
+/// A private temporary scratch directory removed on drop.
+///
+/// Reuses the same private-permission directory creation and stale-directory
+/// sweep as [`ObjectQuarantine`] so callers like three-way merge previews leave
+/// zero files behind on normal return, error, or panic.
+#[derive(Debug)]
+pub(crate) struct ScratchDir {
+    dir: PathBuf,
+}
+
+impl ScratchDir {
+    /// Creates a fresh private directory under the system temporary directory.
+    pub(crate) fn new() -> Result<Self, QuarantineError> {
+        sweep_stale(&std::env::temp_dir(), STALE_AFTER);
+        Ok(Self {
+            dir: create_private_dir()?,
+        })
+    }
+
+    /// Path to the private scratch directory.
+    pub(crate) fn path(&self) -> &Path {
+        &self.dir
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        if let Err(e) = std::fs::remove_dir_all(&self.dir) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                log::warn!(
+                    "scratch directory {} was not removed: {e}",
+                    self.dir.display()
+                );
+            }
+        }
+    }
+}
+
 impl Drop for ObjectQuarantine {
     fn drop(&mut self) {
         if let Err(e) = std::fs::remove_dir_all(&self.dir) {
