@@ -95,6 +95,7 @@
   const reportMods = (message: string) => toastStore.error(message);
   import DropOverlay from "./lib/components/DropOverlay.svelte";
   import {
+    closeSetupWizard,
     dismissFirstRun,
     onboardingStore,
     openSetupWizard,
@@ -287,11 +288,35 @@
     paletteOpenSignal += 1;
   }
 
+  /** Section requested by openSettingsSection when a chunk load failed, restored on toast retry. */
+  let retrySettingsSection: SettingsSectionId | null = null;
+
+  /** Reopens Settings after a failed chunk load succeeds on toast retry. */
+  function retrySettingsModal() {
+    const section = retrySettingsSection;
+    retrySettingsSection = null;
+    if (section) {
+      void openSettingsSection(section);
+    } else {
+      isSettingsModalOpen = true;
+    }
+  }
+
   /** Opens Settings directly to a section, waiting for the lazy chunk on first open. */
   async function openSettingsSection(section: SettingsSectionId) {
     requestedSettingsSection = section;
     isSettingsModalOpen = true;
-    await loadSettingsModal();
+    settingsMounted = true;
+    try {
+      await loadSettingsModal();
+    } catch {
+      // LazyMount owns the diagnostics entry and sticky retry toast; avoid a duplicate toast.
+      retrySettingsSection = section;
+      isSettingsModalOpen = false;
+      requestedSettingsSection = null;
+      return;
+    }
+    retrySettingsSection = null;
     await tick();
     window.dispatchEvent(new CustomEvent("waylode:open-settings", { detail: { section } }));
   }
@@ -2079,7 +2104,12 @@
     agentsOpen={$interfaceStore.globalSurface === "agents"}
     terminalOpen={terminalDockOpen} />
   {#if setupWizardMounted}
-    <LazyMount load={loadSetupWizard} name="The setup wizard" />
+    <LazyMount
+      load={loadSetupWizard}
+      name="The setup wizard"
+      onError={() => { setupWizardMounted = false; closeSetupWizard(); }}
+      onRetry={() => openSetupWizard($setupWizard.tool, $setupWizard.step)}
+    />
   {/if}
 
   {#if tasksMounted && !surfaceDisabled("tasks", $featureStore.disabled)}
@@ -2129,22 +2159,58 @@
        down the log that records it. -->
   <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("overlays", error)}>
     {#if rebaseMounted}
-      <LazyMount load={loadRebaseModal} name="The rebase planner" props={{ isOpen: isRebaseModalOpen, onClose: () => (isRebaseModalOpen = false) }} />
+      <LazyMount
+        load={loadRebaseModal}
+        name="The rebase planner"
+        props={{ isOpen: isRebaseModalOpen, onClose: () => (isRebaseModalOpen = false) }}
+        onError={() => { rebaseMounted = false; isRebaseModalOpen = false; }}
+        onRetry={openRebaseDialog}
+      />
     {/if}
     {#if cloneMounted}
-      <LazyMount load={loadCloneModal} name="The clone dialog" props={{ isOpen: isCloneModalOpen, onClose: () => (isCloneModalOpen = false) }} />
+      <LazyMount
+        load={loadCloneModal}
+        name="The clone dialog"
+        props={{ isOpen: isCloneModalOpen, onClose: () => (isCloneModalOpen = false) }}
+        onError={() => { cloneMounted = false; isCloneModalOpen = false; }}
+        onRetry={openCloneDialog}
+      />
     {/if}
     {#if settingsMounted}
-      <LazyMount load={loadSettingsModal} name="Settings" props={{ isOpen: isSettingsModalOpen, requestedSection: requestedSettingsSection, onClose: () => { isSettingsModalOpen = false; requestedSettingsSection = null; } }} />
+      <LazyMount
+        load={loadSettingsModal}
+        name="Settings"
+        props={{ isOpen: isSettingsModalOpen, requestedSection: requestedSettingsSection, onClose: () => { isSettingsModalOpen = false; requestedSettingsSection = null; retrySettingsSection = null; } }}
+        onError={() => { if (requestedSettingsSection) retrySettingsSection = requestedSettingsSection; settingsMounted = false; isSettingsModalOpen = false; requestedSettingsSection = null; }}
+        onRetry={retrySettingsModal}
+      />
     {/if}
     {#if shortcutsMounted}
-      <LazyMount load={loadShortcutsModal} name="The shortcuts sheet" props={{ isOpen: isShortcutsOpen, onClose: () => (isShortcutsOpen = false) }} />
+      <LazyMount
+        load={loadShortcutsModal}
+        name="The shortcuts sheet"
+        props={{ isOpen: isShortcutsOpen, onClose: () => (isShortcutsOpen = false) }}
+        onError={() => { shortcutsMounted = false; isShortcutsOpen = false; }}
+        onRetry={() => (isShortcutsOpen = true)}
+      />
     {/if}
     {#if paletteMounted}
-      <LazyMount load={loadCommandPalette} name="The command palette" props={{ openSignal: paletteOpenSignal, onClone: openCloneDialog, onRebase: openRebaseDialog }} />
+      <LazyMount
+        load={loadCommandPalette}
+        name="The command palette"
+        props={{ openSignal: paletteOpenSignal, onClone: openCloneDialog, onRebase: openRebaseDialog }}
+        onError={() => { paletteMounted = false; paletteOpenSignal = 0; }}
+        onRetry={openCommandPalette}
+      />
     {/if}
     {#if branchCleanupMounted}
-      <LazyMount load={loadBranchCleanupModal} name="Branch cleanup" props={{ isOpen: isBranchCleanupOpen, onClose: () => (isBranchCleanupOpen = false) }} />
+      <LazyMount
+        load={loadBranchCleanupModal}
+        name="Branch cleanup"
+        props={{ isOpen: isBranchCleanupOpen, onClose: () => (isBranchCleanupOpen = false) }}
+        onError={() => { branchCleanupMounted = false; isBranchCleanupOpen = false; }}
+        onRetry={openBranchCleanupDialog}
+      />
     {/if}
     <LeaderHud />
     <Tooltip />
@@ -2156,7 +2222,13 @@
   </div>
   <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("diagnostics", error)}>
     {#if diagnosticsMounted}
-      <LazyMount load={loadDiagnosticsModal} name="Diagnostics" props={{ isOpen: isDiagnosticsOpen, onClose: () => (isDiagnosticsOpen = false), onReportIssue: () => openHelpPage("issues/new/choose") }} />
+      <LazyMount
+        load={loadDiagnosticsModal}
+        name="Diagnostics"
+        props={{ isOpen: isDiagnosticsOpen, onClose: () => (isDiagnosticsOpen = false), onReportIssue: () => openHelpPage("issues/new/choose") }}
+        onError={() => { diagnosticsMounted = false; isDiagnosticsOpen = false; }}
+        onRetry={() => (isDiagnosticsOpen = true)}
+      />
     {/if}
   </svelte:boundary>
   <Splash />
