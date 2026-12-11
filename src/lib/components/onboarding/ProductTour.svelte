@@ -487,6 +487,17 @@
               </div>
             {/each}
           </div>
+          <details class="tour-tile" data-testid="welcome-technical-details">
+            <summary class="cursor-pointer select-none text-xs font-medium text-textMuted hover:text-textPrimary">
+              Technical details · CLI names (DevCouncil, DevMap, Manvi, Lappi) &amp; local host
+            </summary>
+            <p class="text-xs text-textMuted mt-1.5 leading-snug">
+              Optional CLI tools include <strong>DevCouncil</strong> (<code>devmap</code> code map and analysis tools),
+              <strong>Manvi</strong> (<code>manvi</code> policy gate and local model routing), and
+              <strong>Lappi</strong> (local commit-type helper). When supported, persistent terminals run in the
+              local <code>waylode-ptyd</code> host process.
+            </p>
+          </details>
           <p class="text-xs">
             Every step is optional. Replay anytime from {READY_REPLAY_PATH}.
           </p>
@@ -621,7 +632,7 @@
             </p>
           {/if}
           <p class="text-xs">
-            The code map adds code intelligence; Manvi provides policy and agent workflows. Configure either when you need it.
+            The code map adds code intelligence; Manvi (policy checks) provides policy and agent workflows. Configure either when you need it.
           </p>
         {:else if step === "agents-setup"}
           <p>
@@ -630,7 +641,7 @@
           </p>
           <div class="tour-tile space-y-2" data-testid="tour-tools-install">
             <div class="flex flex-wrap items-center justify-between gap-2">
-              <span class="text-xs font-semibold text-textPrimary">Install DevCouncil &amp; Manvi</span>
+              <span class="text-xs font-semibold text-textPrimary">Install DevCouncil (code map &amp; analysis) &amp; Manvi (policy checks)</span>
               <div class="flex items-center gap-1.5">
                 {#if $suiteReport}
                   <span class="gp-chip text-micro" data-tone={devcouncilReady ? "ok" : "warn"}>
@@ -638,12 +649,12 @@
                   </span>
                 {:else if $toolStatus}
                   <span class="gp-chip text-micro" data-tone={devcouncilReady ? "ok" : "warn"}>
-                    DevMap {devcouncilReady ? "Ready" : "Missing"}
+                    Code map {devcouncilReady ? "Ready" : "Missing"}
                   </span>
                 {/if}
                 {#if $toolStatus}
                   <span class="gp-chip text-micro" data-tone={manviReady ? "ok" : "warn"}>
-                    manvi {manviReady ? "Ready" : "Missing"}
+                    Manvi {manviReady ? "Ready" : "Missing"}
                   </span>
                 {/if}
               </div>
@@ -660,7 +671,7 @@
               {/if}
             {:else if stackReady}
               <p role="status" class="tour-success text-xs">
-                <Check size={15} /> DevCouncil and Manvi are installed and ready.
+                <Check size={15} /> DevCouncil (code map &amp; analysis) and Manvi (policy checks) are installed and ready.
               </p>
             {:else}
               <div class="flex flex-wrap items-center gap-2">

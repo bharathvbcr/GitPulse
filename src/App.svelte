@@ -2028,7 +2028,7 @@
       >
         <div class="text-xs font-semibold text-textPrimary mb-1">DevCouncil &amp; Manvi setup</div>
         <p class="text-meta text-textMuted leading-relaxed mb-2">
-          Install DevCouncil (DevMap + Analysis suite) and Manvi in one step, or connect Claude Code, Codex, and Cursor to Waylode's MCP server — core Git works without either.
+          Install DevCouncil (code map &amp; analysis) and Manvi (policy checks) in one step, or connect Claude Code, Codex, and Cursor to Waylode's MCP server — core Git works without either.
         </p>
         <LazyMount load={loadWorkspacePresetPicker} name="the workspace preset picker" />
         <div class="flex items-center gap-2 mt-2">

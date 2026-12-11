@@ -117,7 +117,7 @@ describe("WorkOverviewPane", () => {
     state.verdict = "blocked";
     const body = pane();
     expect(body).toContain('data-testid="work-blocked-verdict"');
-    expect(body).toContain("Manvi blocked the last action.");
+    expect(body).toContain("Manvi policy blocked the last action.");
     expect(body).toContain("Show activity");
     expect(body.indexOf("work-blocked-verdict")).toBeLessThan(body.indexOf(OVERVIEW));
   });

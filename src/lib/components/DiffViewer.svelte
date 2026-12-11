@@ -1585,7 +1585,7 @@
     const currentPath = activeViewedPath ?? currentSection?.path ?? currentFilePath ?? "";
     const resolved = await resolveSymbolDefinition(repo, symbolName, currentPath);
     if (!resolved) {
-      toastStore.info(`No DevMap definition found for "${symbolName}".`);
+      toastStore.info(`No code map definition found for "${symbolName}".`);
       return;
     }
     requestReveal(resolved.filePath, resolved.line, 1);
@@ -2924,7 +2924,7 @@
             {#if currentHunkSymbol}
               <span class="min-w-0 truncate font-mono text-accent">{currentHunkSymbol}</span>
               {#if currentHunkCounts}
-                <span class="gp-chip shrink-0 px-1.5! py-0! text-micro!" data-tone="neutral" data-testid="diff-symbol-pills" title="DevMap callers / callees for {currentHunkSymbol}">
+                <span class="gp-chip shrink-0 px-1.5! py-0! text-micro!" data-tone="neutral" data-testid="diff-symbol-pills" title="Code map callers / callees for {currentHunkSymbol}">
                   ↓{currentHunkCounts.callers} ↑{currentHunkCounts.callees}{currentHunkCounts.incomplete ? "+" : ""}
                 </span>
               {/if}

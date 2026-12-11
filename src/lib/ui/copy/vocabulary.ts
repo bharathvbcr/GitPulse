@@ -204,7 +204,7 @@ export const RETIRED_VERB_TERMS: readonly BannedTerm[] = [
 
 /**
  * Banned in user-visible strings (UI_RULES §3). Case-insensitive unless the
- * case is the point (MANVI vs Manvi, lowercase `devmap` vs DevMap).
+ * case is the point (MANVI vs Manvi).
  */
 export const BANNED_UI_TERMS: readonly BannedTerm[] = [
   {
@@ -225,9 +225,9 @@ export const BANNED_UI_TERMS: readonly BannedTerm[] = [
   },
   {
     term: "devmap",
-    pattern: /(?<![\w./-])devmap(?![\w/-])/,
+    pattern: /(?<![\w./-])devmap(?![\w/-])/i,
     use: "code map",
-    note: "Case-sensitive: lowercase only. DevMap may name the CLI in Settings → Agents, which the lint cannot see. Paths (devmap/…, .devmap) are excluded; a CLI command in a code-formatted span is not and needs a human look.",
+    note: "Case-insensitive: catches capitalized DevMap too. Settings → Agents files that name the DevMap CLI are allow-listed in scripts/design-lint.config.json. Paths (devmap/…, .devmap) are excluded.",
   },
   {
     term: "MANVI",

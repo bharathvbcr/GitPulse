@@ -142,4 +142,22 @@ describe("KeepTerminalsSetting", () => {
     expect(body).not.toContain("Terminal sessions run in a separate host process");
     expect(body).not.toContain("gitpulse-ptyd");
   });
+
+  it("keeps waylode-ptyd out of the primary note and inside a collapsed Technical details disclosure", () => {
+    const { body } = render(KeepTerminalsSetting, {
+      props: {
+        active: false,
+        initialBackend: { backend: "host", trouble: [] },
+      },
+    });
+    const noteMatch = body.match(/data-testid="keep-terminals-note"[^>]*>([\s\S]*?)<\/p>/);
+    expect(noteMatch).not.toBeNull();
+    expect(noteMatch![1]).not.toContain("waylode-ptyd");
+
+    const detailsMatch = body.match(/<details[^>]*data-testid="keep-terminals-technical-details"[^>]*>([\s\S]*?)<\/details>/);
+    expect(detailsMatch).not.toBeNull();
+    expect(detailsMatch![0]).not.toMatch(/<details[^>]*\bopen\b/);
+    expect(detailsMatch![1]).toContain("Technical details");
+    expect(detailsMatch![1]).toContain("waylode-ptyd");
+  });
 });

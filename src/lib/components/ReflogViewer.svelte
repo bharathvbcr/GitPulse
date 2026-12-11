@@ -329,7 +329,7 @@
       {:else if $filterStore.searchQuery.trim() && entries.length > 0}
         {shown.length} of {plural(entries.length, "loaded entry", "loaded entries")} match
       {:else}
-        HEAD's reflog · {plural(entries.length, "entry", "entries")}
+        HEAD's reflog (recent branch movements) · {plural(entries.length, "entry", "entries")}
       {/if}
     </span>
     <button type="button" onclick={() => (mode === "ops" ? void loadOps() : void load())} class="gp-btn" data-size="sm">Refresh</button>

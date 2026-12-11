@@ -40,6 +40,60 @@
       "file": "src/lib/components/HarnessBadge.svelte",
       "term": "<select>",
       "reason": "An invisible native <select> (opacity 0, inset 0) sits over a gp-select face that draws the chosen model with its own icon. The native element keeps keyboard, screen-reader role and the platform popup; the painting is the gp-select span beside it."
+    },
+    {
+      "rule": 14,
+      "file": "src/lib/ui/settingsCatalog.ts",
+      "term": "devmap",
+      "reason": "Settings → Agents catalog entry names the DevMap CLI binary alongside Manvi."
+    },
+    {
+      "rule": 14,
+      "file": "src/lib/ui/settingsGroups.ts",
+      "term": "devmap",
+      "reason": "Settings → Agents group heading names the DevMap CLI binary alongside Manvi."
+    },
+    {
+      "rule": 14,
+      "file": "src/lib/ui/settingsSections.ts",
+      "term": "devmap",
+      "reason": "Settings → Agents section description names the DevMap CLI binary for installation."
+    },
+    {
+      "rule": 14,
+      "file": "src/lib/tools/agentIntegration.ts",
+      "term": "devmap",
+      "reason": "Settings → Agents host integration prompt names the DevMap CLI binary being registered."
+    },
+    {
+      "rule": 14,
+      "file": "src/lib/tools/devcouncilInstall.ts",
+      "term": "devmap",
+      "reason": "Settings → Agents installer preset and doctor descriptions name the DevMap CLI binary."
+    },
+    {
+      "rule": 14,
+      "file": "src/lib/tools/devcouncilSuite.ts",
+      "term": "devmap",
+      "reason": "Settings → Agents doctor diagnostic names the DevMap CLI check."
+    },
+    {
+      "rule": 14,
+      "file": "src/lib/tools/onboardingStore.ts",
+      "term": "devmap",
+      "reason": "CLI install progress labels name the DevMap CLI binary being installed."
+    },
+    {
+      "rule": 14,
+      "file": "src/lib/components/onboarding/SetupWizard.svelte",
+      "term": "devmap",
+      "reason": "Optional CLI setup wizard names the DevMap CLI binary being installed."
+    },
+    {
+      "rule": 14,
+      "file": "src/lib/components/onboarding/ProductTour.svelte",
+      "term": "devmap",
+      "reason": "Collapsed Technical details disclosure in the Welcome walkthrough lists CLI binary names (DevMap/devmap) for reference."
     }
   ],
   "deferred": []

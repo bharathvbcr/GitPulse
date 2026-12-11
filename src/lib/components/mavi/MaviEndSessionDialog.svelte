@@ -103,7 +103,7 @@
               aria-pressed={engine === "ai"}
               onclick={() => (engine = "ai")}
             >
-              Local / Manvi AI
+              Local model (Manvi)
             </button>
           </div>
         </div>
@@ -128,7 +128,7 @@
           </div>
         {:else}
           <p class="text-micro text-textMuted leading-relaxed">
-            Uses your configured Manvi or local loopback model server.
+            Uses your local AI model server configured in Policy settings.
           </p>
         {/if}
       </div>
