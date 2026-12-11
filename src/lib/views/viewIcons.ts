@@ -59,6 +59,7 @@ export const SECTION_ICONS: Readonly<Record<ViewTab, Readonly<Record<string, Vie
     coverage: TestTube,
     health: HeartPulse,
     storage: HardDrive,
+    search: Search,
   },
 };
 

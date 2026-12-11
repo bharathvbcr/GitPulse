@@ -25,6 +25,8 @@ use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+#[cfg(feature = "gui")]
+use tauri::State;
 
 /// Default maximum search hits returned when caller omits `limit`.
 pub const DEFAULT_FTS_LIMIT: usize = 30;
@@ -838,12 +840,12 @@ pub fn search_repo_provenance(
 #[cfg(feature = "gui")]
 #[tauri::command(async)]
 pub async fn cmd_transcript_fts_search(
-    terminal_state: tauri::State<'_, crate::terminal::TerminalSessions>,
+    state: State<'_, crate::terminal::TerminalSessions>,
     repo_path: String,
     query: String,
     limit: Option<usize>,
 ) -> Result<TranscriptFtsSearchResponse, IpcError> {
-    let sessions = terminal_state.inner().clone();
+    let sessions = state.inner().clone();
     off_thread(move || {
         let repo = validate_repo(&repo_path)?;
         let repo_str = repo.to_string_lossy().into_owned();
