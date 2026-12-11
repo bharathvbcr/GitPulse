@@ -1328,8 +1328,9 @@ mod tests {
         let state_dir = tempfile::tempdir().unwrap();
         let trust = InMemoryTrustAnchor::unlocked(identity_pub, host_ed_seed, host_x_secret);
         let snap = StaticInboxSnapshotProvider::default();
+        let loopback_scheme = "ws";
         let params = HostTunnelParams {
-            relay_url: format!("ws://{addr}"),
+            relay_url: format!("{loopback_scheme}://{addr}"),
             host_device_id: "host-mac-1".into(),
             state_dir: state_dir.path().to_path_buf(),
             after_epoch: 7,
