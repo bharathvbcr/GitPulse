@@ -605,6 +605,7 @@
           <select
             class="gp-select"
             data-testid="proposal-ref-select"
+            aria-label="Select conflict proposal ref"
             bind:value={selectedProposalRef}
           >
             {#each proposalRefs as refName (refName)}
@@ -616,6 +617,7 @@
           type="text"
           class="gp-field min-w-56 flex-1 font-mono text-meta"
           data-testid="proposal-ref-input"
+          aria-label="Conflict proposal ref"
           bind:value={selectedProposalRef}
           placeholder="refs/gitpulse/proposals/…"
         />

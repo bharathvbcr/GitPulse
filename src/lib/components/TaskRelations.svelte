@@ -506,6 +506,7 @@
         {disabled}
         maxlength={MAX_CHECKLIST_TEXT}
         placeholder="Add a checklist item…"
+        aria-label="Add a checklist item"
         onkeydown={(e) => {
           if (e.key === "Enter") {
             e.preventDefault();
@@ -602,6 +603,7 @@
         {disabled}
         maxlength="512"
         placeholder="Find a task by title…"
+        aria-label="Find a task by title"
         onkeydown={(e) => {
           if (e.key === "Enter") {
             e.preventDefault();

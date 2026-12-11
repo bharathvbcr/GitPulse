@@ -1026,6 +1026,7 @@
       <input
         bind:value={newPath}
         placeholder="/absolute/path for the worktree"
+        aria-label="Worktree path"
         required
         class="gp-field w-full font-mono"
       />
@@ -1033,11 +1034,13 @@
         <input
           bind:value={newBranch}
           placeholder="new branch (optional)"
+          aria-label="New branch name"
           class="gp-field flex-1 min-w-0 font-mono"
         />
         <input
           bind:value={startPoint}
           placeholder="start point"
+          aria-label="Start point"
           class="gp-field flex-1 min-w-0 font-mono"
         />
       </div>

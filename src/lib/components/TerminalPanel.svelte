@@ -8404,6 +8404,7 @@
             type="text"
             class="gp-field w-full text-xs"
             placeholder="Recipe name (optional)…"
+            aria-label="Split recipe name"
             bind:value={recipeNameDraft}
             data-testid="terminal-recipe-name-input"
           />
