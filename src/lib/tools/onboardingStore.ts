@@ -107,6 +107,13 @@ export const onboardingStore = {
   verify,
   verifying,
   actionError,
+  /** True when tool config is loaded and onboarding was neither dismissed nor completed. */
+  firstRunPending: derived(config, ($config) => {
+    if (!$config) return false;
+    if ($config.config.onboarding.dismissed) return false;
+    if ($config.config.onboarding.completed_at) return false;
+    return true;
+  }),
   /** True when either tool is missing and onboarding was not dismissed. */
   showFirstRunCard: derived([status, config], ([$status, $config]) => {
     if (!$status || !$config) return false;

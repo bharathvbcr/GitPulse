@@ -102,6 +102,7 @@
     refreshToolsStatus,
   } from "./lib/tools/onboardingStore";
 
+  const firstRunPending = onboardingStore.firstRunPending;
   const showFirstRunCard = onboardingStore.showFirstRunCard;
   const setupWizard = onboardingStore.wizard;
   import WorkspaceView from "./lib/components/WorkspaceView.svelte";
@@ -1906,6 +1907,12 @@
           </button>
         </div>
 
+        {#if $interfaceStore.activeProfileId === null}
+          <div class="w-full text-left">
+            <LazyMount load={loadWorkspacePresetPicker} name="the workspace preset picker" />
+          </div>
+        {/if}
+
         {#if $repoStore.recentRepos.length > 0}
           <div class="w-full text-left pt-4">
             <div class="flex items-center gap-1.5 gp-label mb-2">
@@ -2021,31 +2028,40 @@
       class="bottom-10 right-6"
     />
 
-    {#if $showFirstRunCard}
+    {#if $showFirstRunCard || ($firstRunPending && $interfaceStore.activeProfileId === null)}
       <div
         style:z-index={LAYERS.TOUR} class="gp-pop gp-card fixed bottom-10 left-6 max-w-sm rounded-2xl border border-accent/35 bg-surface p-3 shadow-float"
         role="status"
       >
-        <div class="text-xs font-semibold text-textPrimary mb-1">DevCouncil &amp; Manvi setup</div>
-        <p class="text-meta text-textMuted leading-relaxed mb-2">
-          Install DevCouncil (DevMap + Analysis suite) and Manvi in one step, or connect Claude Code, Codex, and Cursor to Waylode's MCP server — core Git works without either.
-        </p>
+        {#if $showFirstRunCard}
+          <div class="text-xs font-semibold text-textPrimary mb-1">DevCouncil &amp; Manvi setup</div>
+          <p class="text-meta text-textMuted leading-relaxed mb-2">
+            Install DevCouncil (DevMap + Analysis suite) and Manvi in one step, or connect Claude Code, Codex, and Cursor to Waylode's MCP server — core Git works without either.
+          </p>
+        {:else}
+          <div class="text-xs font-semibold text-textPrimary mb-1">Choose your workspace preset</div>
+          <p class="text-meta text-textMuted leading-relaxed mb-2">
+            Pick a starting layout for views, surfaces, and background workers — you can change this anytime in Settings → Profiles.
+          </p>
+        {/if}
         <LazyMount load={loadWorkspacePresetPicker} name="the workspace preset picker" />
         <div class="flex items-center gap-2 mt-2">
-          <button
-            type="button"
-            class="gp-btn text-meta px-2 py-0.5"
-            onclick={() => openSetupWizard("devmap", "explain")}
-          >
-            Install DevCouncil &amp; Manvi
-          </button>
-          <button
-            type="button"
-            class="gp-btn text-meta px-2 py-0.5"
-            onclick={() => openSetupWizard("devmap", "connect")}
-          >
-            Connect agent
-          </button>
+          {#if $showFirstRunCard}
+            <button
+              type="button"
+              class="gp-btn text-meta px-2 py-0.5"
+              onclick={() => openSetupWizard("devmap", "explain")}
+            >
+              Install DevCouncil &amp; Manvi
+            </button>
+            <button
+              type="button"
+              class="gp-btn text-meta px-2 py-0.5"
+              onclick={() => openSetupWizard("devmap", "connect")}
+            >
+              Connect agent
+            </button>
+          {/if}
           <button
             type="button"
             class="text-meta text-textMuted hover:text-textPrimary"

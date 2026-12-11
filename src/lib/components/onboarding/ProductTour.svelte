@@ -59,6 +59,8 @@
   } from "../../desktop/permissions";
   import Logo from "../Logo.svelte";
   import BrandMark from "../BrandMark.svelte";
+  import LazyMount from "../LazyMount.svelte";
+  import { loadWorkspacePresetPicker } from "../lazyLoaders";
 
   let {
     tour = productTour,
@@ -487,6 +489,7 @@
               </div>
             {/each}
           </div>
+          <LazyMount load={loadWorkspacePresetPicker} name="the workspace preset picker" />
           <p class="text-xs">
             Every step is optional. Replay anytime from {READY_REPLAY_PATH}.
           </p>
