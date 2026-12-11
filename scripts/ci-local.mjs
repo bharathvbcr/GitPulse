@@ -179,6 +179,13 @@ export const GATES = [
     covers: ["bun run check:brand-assets"],
   },
   {
+    id: "edition-parity",
+    name: "Edition parity check",
+    program: "bun",
+    args: ["run", "check:edition-parity"],
+    covers: ["bun run check:edition-parity"],
+  },
+  {
     // docs/design/UI_RULES.md section 1, mechanically. --strict fails on any violation
     // outside the allow-list in scripts/design-lint.config.json (brand art, each with a
     // reason) and on a count that rose over the baseline; allowed and deferred hits are

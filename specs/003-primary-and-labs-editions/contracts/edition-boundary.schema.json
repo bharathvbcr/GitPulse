@@ -176,6 +176,9 @@
           "paywalled": true,
           "capabilities": [
             "space_radar",
+            "team_presence",
+            "team_blast",
+            "cloud_a2a",
             "team_killswitch",
             "unlimited_private_pr_gates",
             "team_spend_rollups"

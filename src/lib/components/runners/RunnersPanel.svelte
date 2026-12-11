@@ -383,7 +383,8 @@
       profile: cfgProfile.trim(),
       owner_tag: cfgOwnerTag.trim() || "solo",
       monthly_budget_cap_cents: capCents,
-      instance_type: cfgInstanceType.trim() || null,
+      // Absent, not null: the Rust field is an optional string (`runners/types.ts`).
+      instance_type: cfgInstanceType.trim() || undefined,
       idle_destroy_after_s: idle.value,
     };
     busyId = "save-cloud-cfg";

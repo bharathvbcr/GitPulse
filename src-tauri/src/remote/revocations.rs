@@ -20,6 +20,8 @@
 //! - [`InMemoryTrustAnchor`] is strictly `#[cfg(test)]`-only.
 
 use crate::remote::config::{probe_keychain_status, KeychainStatus};
+#[cfg(target_os = "macos")]
+use crate::remote::config::{DEFAULT_KEYCHAIN_ACCESS_GROUP, LEGACY_KEYCHAIN_ACCESS_GROUP};
 use std::collections::HashSet;
 use std::time::Duration;
 pub use waylode_protocol::crypto::{
@@ -34,7 +36,9 @@ use zeroize::Zeroizing;
 pub const DEFAULT_REVOCATION_STALE_TTL: Duration = Duration::from_secs(15 * 60);
 
 /// Keychain service identifier for Waylode remote-control trust anchors.
-pub const TRUST_ANCHOR_SERVICE: &str = "com.gitpulse.desktop.remote-trust";
+pub const TRUST_ANCHOR_SERVICE: &str = "dev.vbcr.waylode.remote-trust";
+/// Legacy GitPulse Keychain service identifier read as fallback during migration.
+pub const LEGACY_TRUST_ANCHOR_SERVICE: &str = "com.gitpulse.desktop.remote-trust";
 /// Keychain account name storing the 32-byte pinned Account IdentityKey Ed25519 pubkey.
 pub const IDENTITY_PUB_ACCOUNT: &str = "account-identity-ed25519-pub";
 /// Keychain account name storing the 32-byte host device Ed25519 signing seed.
@@ -134,7 +138,38 @@ impl PlatformTrustAnchor {
         }
         #[cfg(target_os = "macos")]
         {
-            macos_data_protection::read_item_32(&self.access_group, &self.service, account)
+            match macos_data_protection::read_item_32(&self.access_group, &self.service, account) {
+                Ok(key) => Ok(key),
+                Err(TrustAnchorError::Unavailable(primary_err)) => {
+                    // Backwards-compatible fallback to legacy GitPulse Keychain
+                    // service / access group when using Waylode defaults.
+                    if self.service == TRUST_ANCHOR_SERVICE
+                        && self.access_group == DEFAULT_KEYCHAIN_ACCESS_GROUP
+                    {
+                        match macos_data_protection::read_item_32(
+                            LEGACY_KEYCHAIN_ACCESS_GROUP,
+                            LEGACY_TRUST_ANCHOR_SERVICE,
+                            account,
+                        ) {
+                            Ok(key) => return Ok(key),
+                            Err(TrustAnchorError::Unavailable(_)) => {}
+                            Err(legacy_err) => return Err(legacy_err),
+                        }
+                    } else if self.service == TRUST_ANCHOR_SERVICE {
+                        match macos_data_protection::read_item_32(
+                            &self.access_group,
+                            LEGACY_TRUST_ANCHOR_SERVICE,
+                            account,
+                        ) {
+                            Ok(key) => return Ok(key),
+                            Err(TrustAnchorError::Unavailable(_)) => {}
+                            Err(legacy_err) => return Err(legacy_err),
+                        }
+                    }
+                    Err(TrustAnchorError::Unavailable(primary_err))
+                }
+                Err(other) => Err(other),
+            }
         }
         #[cfg(not(target_os = "macos"))]
         {

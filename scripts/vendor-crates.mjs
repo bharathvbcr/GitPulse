@@ -745,13 +745,59 @@ export function contractFiles(dir) {
 export const MANVI_OWNED_CONTRACTS = new Set(["serve.ops.schema.json"]);
 
 /**
- * The vendored contract files, without the ones Manvi owns.
+ * Contracts owned locally by GitPulse / GitPulse-labs (not vendored from DevCouncil).
+ * `scripts/check-edition-parity.mjs` verifies their checksums and cross-repo parity;
+ * vendor checks ignore these files and filter their entries when comparing `CHECKSUMS`
+ * against DevCouncil's upstream `CHECKSUMS`.
+ */
+export const LOCAL_OWNED_CONTRACTS = new Set([
+  "edition-boundary.schema.json",
+  "svelte-parity-allowlist.json",
+]);
+
+/**
+ * Strips lines belonging to `LOCAL_OWNED_CONTRACTS` from `contracts/CHECKSUMS`
+ * so the upstream-vendored portion still hashes identically to DevCouncil's copy.
+ * @param {string} text
+ */
+function stripLocalChecksumEntries(text) {
+  return text
+    .split("\n")
+    .filter((line) => {
+      const m = /^[0-9a-f]{64}\s{2}(.+)$/.exec(line.trim());
+      return !(m && LOCAL_OWNED_CONTRACTS.has(m[1]));
+    })
+    .join("\n");
+}
+
+/**
+ * Extracts `LOCAL_OWNED_CONTRACTS` lines from an existing `contracts/CHECKSUMS`
+ * so vendor refreshes preserve them.
+ * @param {string} text
+ * @returns {string[]}
+ */
+function extractLocalChecksumEntries(text) {
+  return text.split("\n").filter((line) => {
+    const m = /^[0-9a-f]{64}\s{2}(.+)$/.exec(line.trim());
+    return Boolean(m && LOCAL_OWNED_CONTRACTS.has(m[1]));
+  });
+}
+
+/**
+ * The vendored contract files, without the ones Manvi or this repo owns.
  * @param {string} dir
  */
 function vendoredContractFiles(dir) {
   const files = contractFiles(dir);
   if (files === null) return null;
-  return Object.fromEntries(Object.entries(files).filter(([name]) => !MANVI_OWNED_CONTRACTS.has(name)));
+  const filtered = Object.fromEntries(
+    Object.entries(files).filter(([name]) => !MANVI_OWNED_CONTRACTS.has(name) && !LOCAL_OWNED_CONTRACTS.has(name)),
+  );
+  const checksumsPath = path.join(dir, "CHECKSUMS");
+  if ("CHECKSUMS" in filtered && existsSync(checksumsPath)) {
+    filtered.CHECKSUMS = sha256(Buffer.from(stripLocalChecksumEntries(readFileSync(checksumsPath, "utf8")), "utf8"));
+  }
+  return filtered;
 }
 
 /**
@@ -788,9 +834,18 @@ function prepareContracts(source) {
  */
 function installContracts(from, contracts) {
   mkdirSync(CONTRACTS_DIR, { recursive: true });
+  const existingChecksumsPath = path.join(CONTRACTS_DIR, "CHECKSUMS");
+  const preservedLocalChecksums = existsSync(existingChecksumsPath)
+    ? extractLocalChecksumEntries(readFileSync(existingChecksumsPath, "utf8"))
+    : [];
   for (const name of Object.keys(contracts.files)) {
     const temp = path.join(CONTRACTS_DIR, `.${name}.vendoring`);
-    cpSync(path.join(from, name), temp);
+    if (name === "CHECKSUMS" && preservedLocalChecksums.length > 0) {
+      const upstreamText = readFileSync(path.join(from, name), "utf8").trimEnd();
+      writeFileSync(temp, `${upstreamText}\n${preservedLocalChecksums.join("\n")}\n`, "utf8");
+    } else {
+      cpSync(path.join(from, name), temp);
+    }
     renameSync(temp, path.join(CONTRACTS_DIR, name));
   }
   for (const name of Object.keys(vendoredContractFiles(CONTRACTS_DIR) ?? {})) {

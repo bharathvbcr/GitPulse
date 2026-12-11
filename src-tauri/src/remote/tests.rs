@@ -1891,3 +1891,61 @@ fn approval_state_write_does_not_follow_a_planted_temp_symlink_and_is_private() 
     assert_eq!(mode(dir.path()), 0o700);
     assert!(!tmp.exists(), "the temp name is gone after the rename");
 }
+
+#[test]
+fn waylode_defaults_and_legacy_relay_fallbacks_are_accepted() {
+    use super::config::{
+        DEFAULT_CLOUD_RELAY_URL, DEFAULT_KEYCHAIN_ACCESS_GROUP, LEGACY_CLOUD_RELAY_URL,
+        LEGACY_KEYCHAIN_ACCESS_GROUP,
+    };
+    use super::revocations::{LEGACY_TRUST_ANCHOR_SERVICE, TRUST_ANCHOR_SERVICE};
+
+    assert_eq!(DEFAULT_CLOUD_RELAY_URL, "wss://relay.waylode.dev");
+    assert_eq!(LEGACY_CLOUD_RELAY_URL, "wss://relay.gitpulse.dev");
+    assert_eq!(DEFAULT_KEYCHAIN_ACCESS_GROUP, "dev.vbcr.waylode.shared");
+    assert_eq!(LEGACY_KEYCHAIN_ACCESS_GROUP, "com.gitpulse.desktop.shared");
+    assert_eq!(TRUST_ANCHOR_SERVICE, "dev.vbcr.waylode.remote-trust");
+    assert_eq!(
+        LEGACY_TRUST_ANCHOR_SERVICE,
+        "com.gitpulse.desktop.remote-trust"
+    );
+
+    let now = now_secs();
+    let legacy_pro = RemoteControlConfig {
+        tier: Tier::Pro,
+        remote_control_enabled: true,
+        relay_url: Some(LEGACY_CLOUD_RELAY_URL.into()),
+        ..Default::default()
+    };
+    let eff = evaluate_relay_gate(&legacy_pro, None, now)
+        .expect("legacy relay.gitpulse.dev URL must remain accepted on Pro tier");
+    assert_eq!(eff.relay_url, LEGACY_CLOUD_RELAY_URL);
+}
+
+#[test]
+fn edition_contract_parity_matches_core_tiers_and_invariants() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let schema_path = manifest_dir.join("../contracts/edition-boundary.schema.json");
+    let raw = std::fs::read_to_string(&schema_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", schema_path.display()));
+    let schema: serde_json::Value = serde_json::from_str(&raw).expect("valid schema json");
+    let example = &schema["examples"][0];
+    assert_eq!(example["primary_edition"]["license"], "MIT OR Apache-2.0");
+    assert_eq!(example["primary_edition"]["requires_sign_in"], false);
+    assert_eq!(example["primary_edition"]["paywalled"], false);
+
+    let tiers = example["wire_tiers"].as_array().expect("wire_tiers array");
+    let ids: Vec<&str> = tiers
+        .iter()
+        .map(|t| t["tier_id"].as_str().expect("tier_id string"))
+        .collect();
+    assert_eq!(
+        ids,
+        vec![
+            Tier::Free.as_str(),
+            Tier::Pro.as_str(),
+            Tier::Team.as_str(),
+            Tier::Enterprise.as_str(),
+        ]
+    );
+}
