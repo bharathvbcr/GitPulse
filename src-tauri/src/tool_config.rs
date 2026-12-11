@@ -1416,6 +1416,44 @@ where
     }))
 }
 
+/// Opt-in configuration for automated CI failure playbooks (`ci_playbooks` in
+/// `tools.json`).
+///
+/// Defaults to dry-run preview mode (`auto_launch: false`): settled CI failures
+/// are evaluated and previewed, and launching a fix lane requires either an
+/// explicit user approval command or opting into `auto_launch: true` here.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CiPlaybookSettings {
+    /// When true, matching playbooks may launch a fix lane automatically
+    /// instead of holding the launch spec for manual approval. Off by default.
+    #[serde(default)]
+    pub auto_launch: bool,
+    /// Declarative CI auto-fix playbooks evaluated on settled failures.
+    #[serde(default)]
+    pub playbooks: Vec<crate::github::ci_watch_playbook::CiAutoFixPlaybook>,
+}
+
+impl CiPlaybookSettings {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+fn lenient_ci_playbooks<'de, D>(deserializer: D) -> Result<CiPlaybookSettings, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(raw).unwrap_or_else(|error| {
+        log::warn!(
+            target: "tool_config",
+            "ignoring unreadable ci_playbooks block, playbooks stay in dry-run mode: {error}"
+        );
+        CiPlaybookSettings::default()
+    }))
+}
+
 /// Whether merging an agent attempt's commits needs a recorded review
 /// (`docs/AGENT_OUTPUT_REVIEW.md`): a host-wide default, and a per-repository
 /// override keyed by the repository's canonical common Git directory, so every
@@ -2061,6 +2099,14 @@ pub struct ToolConfig {
         skip_serializing_if = "TurnCheckpointSettings::is_default"
     )]
     pub turn_checkpoints: TurnCheckpointSettings,
+    /// Opt-in CI failure playbook configuration and auto-launch switch.
+    /// Defaults to dry-run preview mode (`auto_launch: false`).
+    #[serde(
+        default,
+        deserialize_with = "lenient_ci_playbooks",
+        skip_serializing_if = "CiPlaybookSettings::is_default"
+    )]
+    pub ci_playbooks: CiPlaybookSettings,
     /// How heavy builds are leased (`sysload::lease`): only the fields that
     /// differ from their default are stored, at the top level so an older
     /// build keeps the key.
@@ -2234,6 +2280,7 @@ impl Default for ToolConfig {
             host_load_profile: crate::sysload::ProfileChoice::Auto,
             host_load_disk_guard: crate::sysload::DiskGuard::default(),
             turn_checkpoints: TurnCheckpointSettings::default(),
+            ci_playbooks: CiPlaybookSettings::default(),
             host_load_leases: HostLoadLeases::default(),
             host_load_idle: HostLoadIdle::default(),
             host_load_sessions: HostLoadSessions::default(),
@@ -4233,6 +4280,18 @@ pub fn set_turn_checkpoint_settings(next: TurnCheckpointSettings) -> Result<(), 
         cfg.turn_checkpoints = next;
         Ok(())
     })
+}
+
+/// Stored CI playbook configuration and opt-in auto-launch switch.
+/// Any failure to read `tools.json` stays in dry-run preview mode.
+pub fn ci_playbook_settings() -> CiPlaybookSettings {
+    load().map(|cfg| cfg.ci_playbooks).unwrap_or_default()
+}
+
+/// Whether the user has explicitly opted into automatic fix-lane launches on
+/// settled CI failures. False (dry-run preview mode) by default.
+pub fn ci_playbook_auto_launch_enabled() -> bool {
+    ci_playbook_settings().auto_launch
 }
 
 /// Stores the switches and the thresholds. A threshold that fails validation

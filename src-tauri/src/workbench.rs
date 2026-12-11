@@ -157,6 +157,9 @@ struct Inner {
     /// The PTY registry, attached at startup. Run reconciliation reads it to
     /// leave alone any run whose terminal this process still holds.
     terminals: OnceLock<crate::terminal::TerminalSessions>,
+    /// Shared CI playbook engine, persisted retry history, pending dry-run specs,
+    /// and active-branch launch guard shared between `ci_watch` and IPC commands.
+    ci_playbooks: Arc<ci_watch::CiPlaybookHub>,
 }
 
 #[derive(Clone, Default)]
@@ -191,6 +194,14 @@ impl WorkbenchState {
 
     fn terminals(&self) -> Option<&crate::terminal::TerminalSessions> {
         self.0.terminals.get()
+    }
+
+    pub(crate) fn attached_terminals(&self) -> Option<&crate::terminal::TerminalSessions> {
+        self.0.terminals.get()
+    }
+
+    pub(crate) fn ci_playbooks(&self) -> Arc<ci_watch::CiPlaybookHub> {
+        Arc::clone(&self.0.ci_playbooks)
     }
 
     /// Whether anything has a file or working directory open under a path,

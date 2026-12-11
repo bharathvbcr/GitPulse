@@ -445,6 +445,7 @@ pub fn run() {
                 // CI results on an agent's branch reach its task and the
                 // inbox; delivery is the notification coordinator above.
                 workbench::ci_watch::install(
+                    app.handle().clone(),
                     app.state::<workbench::WorkbenchState>().inner().clone(),
                 );
             }
@@ -842,6 +843,8 @@ pub fn run() {
             cmd_github_rerun_run,
             cmd_github_cancel_run,
             cmd_ci_local,
+            cmd_ci_playbook_preview,
+            cmd_ci_playbook_approve_launch,
             cmd_watch_repo,
             cmd_unwatch_repo,
             cmd_resolve_repo,
