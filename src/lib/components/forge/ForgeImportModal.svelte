@@ -142,7 +142,7 @@
     error = null;
     notice = null;
     try {
-      const receipt = await postForgeNote(ref, selectedPrNumber, noteBody.trim());
+      const receipt = await postForgeNote(ref, selectedPrNumber, noteBody.trim(), $currentRepoPath ?? "");
       lastReceipt = receipt;
       noteBody = "";
       notice = `Posted note #${receipt.id} on ${forgePrNoun(ref.kind)} !${selectedPrNumber}.`;

@@ -60,10 +60,11 @@
   import { prHeadFreshness, prRevisions } from "../provenance/pullRequests";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { harnessStore, verdictLabel, type Guarded } from "../stores/harnessStore";
-  import type {
-    WorkflowInfo,
-    WorkflowRunInfo,
-    CiLocalReport,
+  import {
+    capabilitiesForForge,
+    type WorkflowInfo,
+    type WorkflowRunInfo,
+    type CiLocalReport,
   } from "../github/types";
   import {
     canCancelRun,
@@ -79,7 +80,6 @@
   } from "../github/runActions";
   import ListPreviewToggle from "./ListPreviewToggle.svelte";
   import { formatReleaseDate } from "../ops/model";
-  import { pullRequestCreateUrl } from "../github/compareUrl";
   import {
     checkoutPullRequestInPlace,
     describePrWorktree,
@@ -113,12 +113,29 @@
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import type { GitHubRunsReport } from "../github/types";
   import LazyMount from "./LazyMount.svelte";
-  import { discoverForgeRemote, forgeKindLabel, type ForgeRepoRef } from "../forge/client";
+  import {
+    discoverForgeRemote,
+    forgeKindLabel,
+    forgePrNoun,
+    forgePrPrefix,
+    loadForgeContext,
+    type ForgeKind,
+    type ForgeRepoRef,
+  } from "../forge/client";
 
   const loadForgeImportModal = () => import("./forge/ForgeImportModal.svelte");
   let forgeModalOpen = $state(false);
   let forgeModalMounted = $state(false);
   let discoveredForge = $state<ForgeRepoRef | null>(null);
+  const activeForgeKind = $derived<ForgeKind>(discoveredForge?.kind ?? "git_hub");
+  const activeForgeOverride = $derived<ForgeRepoRef | null>(
+    discoveredForge && discoveredForge.kind !== "git_hub" ? discoveredForge : null,
+  );
+  const activeForgeCaps = $derived(capabilitiesForForge(activeForgeKind));
+  const activeForgeLabel = $derived(forgeKindLabel(activeForgeKind));
+  const prNoun = $derived(forgePrNoun(activeForgeKind));
+  const prNounLower = $derived(prNoun.toLowerCase());
+  const prPrefix = $derived(forgePrPrefix(activeForgeKind));
   $effect(() => {
     if (forgeModalOpen) forgeModalMounted = true;
   });
@@ -130,7 +147,12 @@
     }
     void discoverForgeRemote(repo).then(
       (ref) => {
-        if ($currentRepoPath === repo) discoveredForge = ref;
+        if ($currentRepoPath !== repo) return;
+        const prev = discoveredForge;
+        discoveredForge = ref;
+        if (ref && ref.kind !== "git_hub" && prev?.full_path !== ref.full_path) {
+          void loadFor(repo, true);
+        }
       },
       () => {},
     );
@@ -162,13 +184,6 @@
   // opened in the same second disagree about their age.
   let velocityNow = $state(Date.now());
   const velocity = $derived(summarizeVelocity(ctx?.pull_requests ?? [], velocityNow));
-  const prCreateUrl = $derived(
-    pullRequestCreateUrl(
-      ctx?.html_url ?? "",
-      $repoStore.defaultBranch ?? "main",
-      $repoStore.currentBranch ?? "",
-    ),
-  );
   let loading = $state(false);
   /** A background refresh is out; kept apart from `loading` so it never spins or disables anything. */
   let quietRefreshing = false;
@@ -461,7 +476,10 @@
     inflight = guard;
     loading = true;
     try {
-      const next = await readGitHubContext<GitHubContext>(repo, { force });
+      const next =
+        discoveredForge && discoveredForge.kind !== "git_hub"
+          ? await loadForgeContext(discoveredForge)
+          : await readGitHubContext<GitHubContext>(repo, { force });
       // Row 2's glance reads the branch's pull request from here; a failed
       // read is not recorded (pullRequestReads.ts).
       notePullRequests(repo, next);
@@ -928,13 +946,16 @@
 <div class="flex-1 flex flex-col bg-background h-full text-xs font-sans">
   <PageHeader title="Remote">
     {#snippet meta()}
+      {#if discoveredForge && discoveredForge.kind !== "git_hub"}
+        <span class="gp-chip font-mono" data-tone="accent">{activeForgeLabel}</span>
+      {/if}
       {#if ctx?.owner}
         {#if ctx.html_url}
           <button
             type="button"
             class="text-meta text-textMuted font-mono truncate hover:text-accent"
             onclick={() => ctx && openExternal(ctx.html_url)}
-            title="Open {ctx.owner}/{ctx.repo} on GitHub"
+            title="Open {ctx.owner}/{ctx.repo} on {activeForgeLabel}"
           >
             {ctx.owner}/{ctx.repo}
           </button>
@@ -952,22 +973,35 @@
       {/if}
     {/snippet}
     {#snippet actions()}
-      {#if prCreateUrl}
+      {#if ctx && !ctx.error}
         <button
           type="button"
           class="gp-btn"
-          onclick={() => prCreateUrl && openExternal(prCreateUrl)}
-          title="Open GitHub's new-pull-request form for {$repoStore.currentBranch} onto {$repoStore.defaultBranch ?? "main"}"
+          aria-expanded={creatingPr}
+          onclick={() => (creatingPr = !creatingPr)}
+          title="Open a new {prNounLower} on {activeForgeLabel}"
         >
           <span class="inline-flex items-center gap-1.5">
             <Plus size={13} />
-            New pull request
+            New {prNounLower}
           </span>
         </button>
       {/if}
       {#if ctx?.html_url}
-        <button type="button" class="gp-btn" onclick={() => ctx && openExternal(`${ctx.html_url}/actions`)}>
-          Actions
+        <button
+          type="button"
+          class="gp-btn"
+          onclick={() =>
+            ctx &&
+            openExternal(
+              activeForgeKind === "git_lab"
+                ? `${ctx.html_url}/-/pipelines`
+                : activeForgeKind === "bitbucket"
+                  ? `${ctx.html_url}/pipelines`
+                  : `${ctx.html_url}/actions`,
+            )}
+        >
+          {activeForgeKind === "git_hub" ? "Actions" : "Pipelines"}
         </button>
       {/if}
       <button type="button" class="gp-btn" onclick={runCiLocally} disabled={ciRunning}>
@@ -1000,10 +1034,10 @@
     {/snippet}
   </PageHeader>
   <PageBody>
-  {#if discoveredForge && discoveredForge.kind !== "git_hub"}
+  {#if discoveredForge && discoveredForge.kind !== "git_hub" && ctx?.error}
     <div class="gp-notice flex items-center justify-between gap-2" data-tone="accent" data-testid="non-github-forge-banner">
       <span class="text-meta">
-        Detected {forgeKindLabel(discoveredForge.kind)} remote <code class="font-mono">{discoveredForge.full_path}</code> on <code class="font-mono">{discoveredForge.host}</code>.
+        Detected {activeForgeLabel} remote <code class="font-mono">{discoveredForge.full_path}</code> on <code class="font-mono">{discoveredForge.host}</code>. Configure a token to load and manage {prNounLower}s here.
       </span>
       <button
         type="button"
@@ -1011,7 +1045,7 @@
         data-size="sm"
         onclick={() => (forgeModalOpen = true)}
       >
-        Open {forgeKindLabel(discoveredForge.kind)} MRs
+        Configure {activeForgeLabel}
       </button>
     </div>
   {/if}
@@ -1171,7 +1205,7 @@
       <div class="@4xl:col-span-2 space-y-5 min-w-0">
         <section>
           <div class="flex items-center justify-between gap-3 mb-2">
-            <h3 class="gp-label">Open pull requests</h3>
+            <h3 class="gp-label">Open {prNounLower}s</h3>
             <div class="flex items-center gap-2">
               {#if prFilterOn}
                 <span class="text-meta text-textMuted font-mono">
@@ -1184,7 +1218,7 @@
                 data-size="sm"
                 aria-expanded={creatingPr}
                 onclick={() => (creatingPr = !creatingPr)}
-              ><Plus size={12} /> New pull request</button>
+              ><Plus size={12} /> New {prNounLower}</button>
             </div>
           </div>
           {#if creatingPr && $repoStore.currentPath}
@@ -1193,6 +1227,9 @@
               slug="{ctx.owner}/{ctx.repo}"
               headBranch={currentBranch}
               defaultBase={$repoStore.defaultBranch ?? "main"}
+              forgeKind={activeForgeKind}
+              forgeOverride={activeForgeOverride}
+              capabilities={activeForgeCaps}
               onCreated={(message) => { creatingPr = false; void reloadThenNotice(message); }}
               onCancel={() => (creatingPr = false)}
             />
@@ -1282,7 +1319,7 @@
                     <div class="min-w-0">
                       <div class="flex items-center gap-2 text-textPrimary font-medium flex-wrap">
                         <GitPullRequest size={14} class="text-accent shrink-0" />
-                        <span class="truncate">#{pr.number} {pr.title}</span>
+                        <span class="truncate">{prPrefix}{pr.number} {pr.title}</span>
                         <FreshnessBadge freshness={prHeadFreshness($freshnessStore.byRevision, pr)} />
                         {#if pr.is_draft}
                           <span class="gp-chip" data-tone="neutral">draft</span>
@@ -1338,8 +1375,8 @@
                         type="button"
                         onclick={() => openExternal(pr.url)}
                         class="gp-icon-btn"
-                        title="Open on GitHub"
-                        aria-label={`Open PR #${pr.number} on GitHub`}
+                        title="Open on {activeForgeLabel}"
+                        aria-label={`Open ${prNoun} ${prPrefix}${pr.number} on ${activeForgeLabel}`}
                       >
                         <ExternalLink size={14} />
                       </button>
@@ -1350,6 +1387,9 @@
                       repoPath={$repoStore.currentPath}
                       number={pr.number}
                       slug="{ctx.owner}/{ctx.repo}"
+                      forgeKind={activeForgeKind}
+                      forgeOverride={activeForgeOverride}
+                      capabilities={activeForgeCaps}
                       locked={prActionsLocked}
                       onChanged={(message) => void reloadThenNotice(message)}
                       onCheckedOut={(message) => void checkedOutInPlace(message)}

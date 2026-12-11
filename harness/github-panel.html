@@ -195,16 +195,17 @@
           }
           return structuredClone(contexts[a.repoPath]);
         },
-        cmd_github_pr_view: (a) => ({
+        cmd_forge_pr_view: (a) => ({
           number: a.number, title: `PR ${a.number}`, state: "OPEN", url: `https://github.com/acme/app/pull/${a.number}`, is_draft: false,
           author: "ada", head_ref: `topic-${a.number}`, base_ref: "main", head_oid: "c".repeat(40), body: "Adds repository search.", body_truncated: false,
           additions: 12, deletions: 3, changed_files: 2, mergeable: "MERGEABLE", merge_state: "CLEAN", review_decision: "APPROVED", ci_status: "success",
         }),
         // A merge takes the pull request out of the next listing, as on GitHub.
-        cmd_github_pr_action: (a) => {
+        cmd_forge_pr_action: (a) => {
           if (a.action.kind === "merge") contexts[A].pull_requests = contexts[A].pull_requests.filter((p) => p.number !== a.action.number);
           return { policy: null, output: `Merged #${a.action.number} into main.` };
         },
+        cmd_get_file_content: () => "",
         cmd_github_workflows: (a) => workflowsFor(a.repoPath),
         cmd_review_outgoing_commits: () => ({
           range: "origin/feat/search..HEAD", total_commits: 2, reviewed_commits: 2, truncated: false, conventional_commits: 1, issue_linked_commits: 0,
@@ -480,14 +481,16 @@
             verdicts.at(-1)?.verdict?.status === "warned");
           filterStore.clear();
 
-          // ---- external links --------------------------------------------------
+          // ---- unified PR creation & external links -----------------------------
           button("New pull request", $("[data-page-header]", stage)).click();
           await settle();
-          check("New pull request opens GitHub's compare form through the canonical opener", () =>
-            opened.at(-1)?.startsWith("https://github.com/acme/app/compare/main...") && windowOpens.length === 0);
-          buttonLabelled("Open PR #2 on GitHub").click();
+          check("New pull request opens the unified in-app creation form rather than an external browser", () =>
+            !!$("[data-pr-create]", stage) && opened.length === 0 && windowOpens.length === 0);
+          button("New pull request", $("[data-page-header]", stage)).click();
           await settle();
-          check("and so does every pull request link — never window.open", () =>
+          buttonLabelled("Open Pull Request #2 on GitHub").click();
+          await settle();
+          check("external pull request links use the canonical opener — never window.open", () =>
             opened.at(-1) === "https://github.com/acme/app/pull/2" && windowOpens.length === 0);
 
           // ---- CI:local -------------------------------------------------------------

@@ -3042,21 +3042,80 @@ pub enum PrAction {
     },
 }
 
-/// The exact argv a [`PrAction`] runs, program name included — the single
-/// value both the command gate judges and [`run_pr_action`] executes.
-/// `head_branch` is the current branch, needed only by `Create`.
-pub fn pr_action_argv(
+impl From<&PrAction> for forge::ForgePrAction {
+    fn from(action: &PrAction) -> Self {
+        match action {
+            PrAction::Create {
+                title,
+                body,
+                base,
+                draft,
+            } => Self::Create {
+                title: title.clone(),
+                body: body.clone(),
+                base: base.clone(),
+                draft: *draft,
+                reviewers: Vec::new(),
+                labels: Vec::new(),
+            },
+            PrAction::Review {
+                number,
+                verdict,
+                body,
+            } => Self::Review {
+                number: *number,
+                verdict: *verdict,
+                body: body.clone(),
+            },
+            PrAction::Merge {
+                number,
+                method,
+                delete_branch,
+                head_oid,
+            } => Self::Merge {
+                number: *number,
+                method: *method,
+                delete_branch: *delete_branch,
+                head_oid: head_oid.clone(),
+            },
+        }
+    }
+}
+
+fn validate_gh_arg_item(kind: &str, value: &str) -> Result<String, CommandError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(CommandError::from(format!("{kind} cannot be empty")));
+    }
+    if trimmed.starts_with('-') {
+        return Err(CommandError::from(format!(
+            "{kind} must not start with '-'"
+        )));
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err(CommandError::from(format!(
+            "{kind} contains control characters"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// The exact argv a [`forge::ForgePrAction`] runs on GitHub, program name included —
+/// the single value both the command gate judges and [`run_pr_action`] executes.
+pub fn forge_pr_action_argv(
     remote: &GitHubRepoRef,
-    action: &PrAction,
+    action: &forge::ForgePrAction,
     head_branch: Option<&str>,
 ) -> Result<Vec<String>, CommandError> {
     let mut args: Vec<String> = vec!["gh".into(), "pr".into()];
     match action {
-        PrAction::Create {
+        forge::ForgePrAction::Create {
             title,
             body,
             base,
             draft,
+            reviewers,
+            labels,
         } => {
             validate_gh_title("Pull request", title)?;
             validate_gh_body("Pull request", body)?;
@@ -3086,8 +3145,70 @@ pub fn pr_action_argv(
             if *draft {
                 args.push("--draft".into());
             }
+            for reviewer in reviewers {
+                let clean = validate_gh_arg_item("Reviewer", reviewer)?;
+                args.extend(["--reviewer".to_string(), clean]);
+            }
+            for label in labels {
+                let clean = validate_gh_arg_item("Label", label)?;
+                args.extend(["--label".to_string(), clean]);
+            }
         }
-        PrAction::Review {
+        forge::ForgePrAction::Ready { number } => {
+            if *number == 0 {
+                return Err("Invalid pull request number".into());
+            }
+            args.extend(["ready".to_string(), number.to_string()]);
+        }
+        forge::ForgePrAction::Edit {
+            number,
+            title,
+            body,
+            base,
+            add_labels,
+            remove_labels,
+            add_reviewers,
+        } => {
+            if *number == 0 {
+                return Err("Invalid pull request number".into());
+            }
+            if title.is_none()
+                && body.is_none()
+                && base.is_none()
+                && add_labels.is_empty()
+                && remove_labels.is_empty()
+                && add_reviewers.is_empty()
+            {
+                return Err("Edit requires at least one change".into());
+            }
+            args.extend(["edit".to_string(), number.to_string()]);
+            if let Some(ref t) = title {
+                validate_gh_title("Pull request", t)?;
+                args.extend(["--title".to_string(), t.trim().to_string()]);
+            }
+            if let Some(ref b) = body {
+                validate_gh_body("Pull request", b)?;
+                args.extend(["--body".to_string(), b.clone()]);
+            }
+            if let Some(ref next_base) = base {
+                crate::engine::git_writer::validate_ref_name(next_base)
+                    .map_err(|e| e.wrap(|e| format!("Base branch: {e}")))?;
+                args.extend(["--base".to_string(), next_base.clone()]);
+            }
+            for label in add_labels {
+                let clean = validate_gh_arg_item("Label", label)?;
+                args.extend(["--add-label".to_string(), clean]);
+            }
+            for label in remove_labels {
+                let clean = validate_gh_arg_item("Label", label)?;
+                args.extend(["--remove-label".to_string(), clean]);
+            }
+            for reviewer in add_reviewers {
+                let clean = validate_gh_arg_item("Reviewer", reviewer)?;
+                args.extend(["--add-reviewer".to_string(), clean]);
+            }
+        }
+        forge::ForgePrAction::Review {
             number,
             verdict,
             body,
@@ -3110,7 +3231,7 @@ pub fn pr_action_argv(
                 args.extend(["--body".to_string(), body.clone()]);
             }
         }
-        PrAction::Merge {
+        forge::ForgePrAction::Merge {
             number,
             method,
             delete_branch,
@@ -3143,9 +3264,198 @@ pub fn pr_action_argv(
                 args.push("--delete-branch".into());
             }
         }
+        forge::ForgePrAction::Close { number, comment } => {
+            if *number == 0 {
+                return Err("Invalid pull request number".into());
+            }
+            args.extend(["close".to_string(), number.to_string()]);
+            if let Some(ref c) = comment {
+                if !c.trim().is_empty() {
+                    validate_gh_body("Close comment", c)?;
+                    args.extend(["--comment".to_string(), c.clone()]);
+                }
+            }
+        }
+        forge::ForgePrAction::Reopen { number } => {
+            if *number == 0 {
+                return Err("Invalid pull request number".into());
+            }
+            args.extend(["reopen".to_string(), number.to_string()]);
+        }
+        forge::ForgePrAction::UpdateBranch { number } => {
+            if *number == 0 {
+                return Err("Invalid pull request number".into());
+            }
+            args.extend(["update-branch".to_string(), number.to_string()]);
+        }
     }
     args.extend(gh_repo_flags(remote));
     Ok(args)
+}
+
+/// The exact argv a [`PrAction`] runs, program name included — the single
+/// value both the command gate judges and [`run_pr_action`] executes.
+/// `head_branch` is the current branch, needed only by `Create`.
+pub fn pr_action_argv(
+    remote: &GitHubRepoRef,
+    action: &PrAction,
+    head_branch: Option<&str>,
+) -> Result<Vec<String>, CommandError> {
+    let unified = forge::ForgePrAction::from(action);
+    forge_pr_action_argv(remote, &unified, head_branch)
+}
+
+/// [`forge::ForgeProvider`] implementation backed by the GitHub CLI (`gh`).
+#[derive(Debug, Clone)]
+pub struct GitHubForgeProvider {
+    repo_path: String,
+}
+
+impl GitHubForgeProvider {
+    pub fn new(repo_path: impl Into<String>) -> Self {
+        Self {
+            repo_path: repo_path.into(),
+        }
+    }
+
+    pub fn to_github_repo_ref(repo: &forge::ForgeRepoRef) -> GitHubRepoRef {
+        GitHubRepoRef {
+            host: repo.host.clone(),
+            owner: repo.owner.clone(),
+            name: repo.name.clone(),
+        }
+    }
+
+    pub fn build_action_argv(
+        &self,
+        repo: &forge::ForgeRepoRef,
+        action: &forge::ForgePrAction,
+        head_branch: Option<&str>,
+    ) -> Result<Vec<String>, CommandError> {
+        let gh_remote = Self::to_github_repo_ref(repo);
+        forge_pr_action_argv(&gh_remote, action, head_branch)
+    }
+
+    pub fn execute_judged_argv(&self, argv: &[String]) -> Result<String, CommandError> {
+        run_pr_action(&self.repo_path, argv)
+    }
+}
+
+impl forge::ForgeProvider for GitHubForgeProvider {
+    fn kind(&self) -> forge::ForgeKind {
+        forge::ForgeKind::GitHub
+    }
+
+    fn capabilities(&self) -> forge::ForgeCapabilities {
+        forge::ForgeKind::GitHub.capabilities()
+    }
+
+    fn list_pull_requests(
+        &self,
+        repo: &forge::ForgeRepoRef,
+    ) -> Result<Vec<forge::ForgePullRequest>, CommandError> {
+        let gh_remote = Self::to_github_repo_ref(repo);
+        let (prs, _) = list_pull_requests(&gh_remote).map_err(CommandError::from)?;
+        Ok(prs
+            .into_iter()
+            .map(|pr| forge::ForgePullRequest {
+                number: pr.number,
+                title: pr.title,
+                state: pr.state,
+                head_ref: pr.head_ref,
+                base_ref: pr.base_ref,
+                url: pr.url,
+                is_draft: pr.is_draft,
+                ci_status: pr.ci_status,
+                created_at: pr.created_at,
+                updated_at: pr.updated_at,
+                author: pr.head_owner,
+            })
+            .collect())
+    }
+
+    fn get_pull_request_detail(
+        &self,
+        _repo: &forge::ForgeRepoRef,
+        number: u64,
+    ) -> Result<PullRequestDetail, CommandError> {
+        view_pull_request(&self.repo_path, number)
+    }
+
+    fn execute_pr_action(
+        &self,
+        repo: &forge::ForgeRepoRef,
+        action: &forge::ForgePrAction,
+        head_branch: Option<&str>,
+    ) -> Result<String, CommandError> {
+        let argv = self.build_action_argv(repo, action, head_branch)?;
+        self.execute_judged_argv(&argv)
+    }
+
+    fn list_pipelines(
+        &self,
+        repo: &forge::ForgeRepoRef,
+    ) -> Result<Vec<forge::ForgePipelineRun>, CommandError> {
+        let gh_remote = Self::to_github_repo_ref(repo);
+        let (runs, _) = list_workflow_runs(&gh_remote).map_err(CommandError::from)?;
+        Ok(runs
+            .into_iter()
+            .map(|run| forge::ForgePipelineRun {
+                id: run.id,
+                name: run.name,
+                status: run.status,
+                conclusion: run.conclusion,
+                branch: run.head_branch,
+                sha: run.head_sha,
+                url: run.url,
+                created_at: run.created_at,
+                updated_at: run.updated_at,
+            })
+            .collect())
+    }
+
+    fn list_issues(
+        &self,
+        repo: &forge::ForgeRepoRef,
+    ) -> Result<Vec<forge::ForgeIssue>, CommandError> {
+        let gh_remote = Self::to_github_repo_ref(repo);
+        let (issues, _) = list_issues(&gh_remote).map_err(CommandError::from)?;
+        Ok(issues
+            .into_iter()
+            .map(|issue| forge::ForgeIssue {
+                number: issue.number,
+                title: issue.title,
+                state: issue.state,
+                url: issue.url,
+                labels: issue.labels,
+                updated_at: issue.updated_at,
+                author: issue.author,
+            })
+            .collect())
+    }
+
+    fn post_note(
+        &self,
+        repo: &forge::ForgeRepoRef,
+        pr_number: u64,
+        body: &str,
+    ) -> Result<forge::ForgeNoteReceipt, CommandError> {
+        let action = forge::ForgePrAction::Review {
+            number: pr_number,
+            verdict: PrReviewVerdict::Comment,
+            body: body.to_string(),
+        };
+        let out = self.execute_pr_action(repo, &action, None)?;
+        Ok(forge::ForgeNoteReceipt {
+            id: pr_number.to_string(),
+            url: if out.starts_with("https://") {
+                Some(out)
+            } else {
+                None
+            },
+            body: body.trim().to_string(),
+        })
+    }
 }
 
 /// Runs an argv [`pr_action_argv`] built — the same value the gate judged,
@@ -4289,6 +4599,159 @@ mod tests {
             "Issue title must not be empty"
         );
         assert!(run_pr_action("/nonexistent", &["gh".into(), "issue".into()]).is_err());
+    }
+
+    #[test]
+    fn github_forge_provider_builds_all_lifecycle_argvs_and_passes_guard() {
+        use forge::{ForgeKind, ForgePrAction, ForgeProvider, ForgeRepoRef};
+
+        let provider = GitHubForgeProvider::new("/tmp");
+        let caps = provider.capabilities();
+        assert!(caps.supports_draft);
+        assert!(caps.supports_ready);
+        assert!(caps.supports_edit);
+        assert!(caps.supports_retarget);
+        assert!(caps.supports_close);
+        assert!(caps.supports_reopen);
+        assert!(caps.supports_update_branch);
+
+        let repo = ForgeRepoRef {
+            kind: ForgeKind::GitHub,
+            host: "github.com".into(),
+            owner: "acme".into(),
+            name: "gitpulse".into(),
+            full_path: "acme/gitpulse".into(),
+        };
+
+        let create = ForgePrAction::Create {
+            title: "Add unified lifecycle".into(),
+            body: "Details".into(),
+            base: "main".into(),
+            draft: true,
+            reviewers: vec!["ada".into()],
+            labels: vec!["enhancement".into()],
+        };
+        let create_argv = provider
+            .build_action_argv(&repo, &create, Some("feat/forge"))
+            .unwrap();
+        assert_eq!(
+            create_argv,
+            [
+                "gh",
+                "pr",
+                "create",
+                "--title",
+                "Add unified lifecycle",
+                "--body",
+                "Details",
+                "--base",
+                "main",
+                "--head",
+                "feat/forge",
+                "--draft",
+                "--reviewer",
+                "ada",
+                "--label",
+                "enhancement",
+                "--repo",
+                "acme/gitpulse",
+            ]
+        );
+        // Verify the built argv passes through the harness command gate cleanly.
+        let refs: Vec<&str> = create_argv.iter().map(String::as_str).collect();
+        assert!(crate::harness::guard_command("/tmp", &refs).is_ok());
+
+        let ready_argv = provider
+            .build_action_argv(&repo, &ForgePrAction::Ready { number: 42 }, None)
+            .unwrap();
+        assert_eq!(ready_argv, ["gh", "pr", "ready", "42", "--repo", "acme/gitpulse"]);
+
+        let edit_argv = provider
+            .build_action_argv(
+                &repo,
+                &ForgePrAction::Edit {
+                    number: 42,
+                    title: Some("New title".into()),
+                    body: None,
+                    base: Some("develop".into()),
+                    add_labels: vec!["ready".into()],
+                    remove_labels: vec!["wip".into()],
+                    add_reviewers: vec!["grace".into()],
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            edit_argv,
+            [
+                "gh",
+                "pr",
+                "edit",
+                "42",
+                "--title",
+                "New title",
+                "--base",
+                "develop",
+                "--add-label",
+                "ready",
+                "--remove-label",
+                "wip",
+                "--add-reviewer",
+                "grace",
+                "--repo",
+                "acme/gitpulse",
+            ]
+        );
+
+        let close_argv = provider
+            .build_action_argv(
+                &repo,
+                &ForgePrAction::Close {
+                    number: 42,
+                    comment: Some("Superseded".into()),
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            close_argv,
+            [
+                "gh",
+                "pr",
+                "close",
+                "42",
+                "--comment",
+                "Superseded",
+                "--repo",
+                "acme/gitpulse",
+            ]
+        );
+
+        let reopen_argv = provider
+            .build_action_argv(&repo, &ForgePrAction::Reopen { number: 42 }, None)
+            .unwrap();
+        assert_eq!(reopen_argv, ["gh", "pr", "reopen", "42", "--repo", "acme/gitpulse"]);
+
+        let update_argv = provider
+            .build_action_argv(&repo, &ForgePrAction::UpdateBranch { number: 42 }, None)
+            .unwrap();
+        assert_eq!(
+            update_argv,
+            ["gh", "pr", "update-branch", "42", "--repo", "acme/gitpulse"]
+        );
+
+        // Verify parity with legacy PrAction -> pr_action_argv
+        let legacy_review = PrAction::Review {
+            number: 12,
+            verdict: PrReviewVerdict::Approve,
+            body: String::new(),
+        };
+        assert_eq!(
+            pr_action_argv(&acme(), &legacy_review, None).unwrap(),
+            provider
+                .build_action_argv(&repo, &ForgePrAction::from(&legacy_review), None)
+                .unwrap()
+        );
     }
 
     /// The action enum's wire shape is what the frontend sends.

@@ -11,7 +11,8 @@ pub mod trackers;
 
 use crate::engine::git_cli::{git_text, validate_repo};
 use crate::github::{
-    is_github_host, outcome, GitHubContext, IssueInfo, PullRequestInfo, WorkflowRunInfo,
+    is_github_host, outcome, GitHubContext, IssueInfo, PrMergeMethod, PrReviewVerdict,
+    PullRequestDetail, PullRequestInfo, WorkflowRunInfo,
 };
 use crate::ipc_error::CommandError;
 use http::{header, HeaderValue, Method};
@@ -51,6 +52,62 @@ impl ForgeKind {
         match self {
             Self::GitLab => "Merge Request",
             Self::GitHub | Self::Bitbucket => "Pull Request",
+        }
+    }
+
+    pub fn capabilities(self) -> ForgeCapabilities {
+        match self {
+            Self::GitHub => ForgeCapabilities {
+                supports_draft: true,
+                supports_ready: true,
+                supports_edit: true,
+                supports_retarget: true,
+                supports_review_approve: true,
+                supports_review_request_changes: true,
+                supports_review_comment: true,
+                supports_merge: true,
+                supports_merge_squash: true,
+                supports_merge_rebase: true,
+                supports_close: true,
+                supports_reopen: true,
+                supports_update_branch: true,
+                supports_reviewers: true,
+                supports_labels: true,
+            },
+            Self::GitLab => ForgeCapabilities {
+                supports_draft: true,
+                supports_ready: true,
+                supports_edit: true,
+                supports_retarget: true,
+                supports_review_approve: true,
+                supports_review_request_changes: false,
+                supports_review_comment: true,
+                supports_merge: true,
+                supports_merge_squash: true,
+                supports_merge_rebase: false,
+                supports_close: true,
+                supports_reopen: true,
+                supports_update_branch: true,
+                supports_reviewers: true,
+                supports_labels: true,
+            },
+            Self::Bitbucket => ForgeCapabilities {
+                supports_draft: false,
+                supports_ready: false,
+                supports_edit: true,
+                supports_retarget: true,
+                supports_review_approve: true,
+                supports_review_request_changes: true,
+                supports_review_comment: true,
+                supports_merge: true,
+                supports_merge_squash: true,
+                supports_merge_rebase: false,
+                supports_close: true,
+                supports_reopen: false,
+                supports_update_branch: false,
+                supports_reviewers: false,
+                supports_labels: false,
+            },
         }
     }
 }
@@ -191,13 +248,256 @@ pub struct ForgeNoteReceipt {
     pub body: String,
 }
 
-/// Common provider interface implemented by GitLab and Bitbucket (and extensible to GitHub).
+/// Capability matrix reported by each [`ForgeProvider`] so UI controls degrade
+/// explicitly rather than failing at runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForgeCapabilities {
+    pub supports_draft: bool,
+    pub supports_ready: bool,
+    pub supports_edit: bool,
+    pub supports_retarget: bool,
+    pub supports_review_approve: bool,
+    pub supports_review_request_changes: bool,
+    pub supports_review_comment: bool,
+    pub supports_merge: bool,
+    pub supports_merge_squash: bool,
+    pub supports_merge_rebase: bool,
+    pub supports_close: bool,
+    pub supports_reopen: bool,
+    pub supports_update_branch: bool,
+    pub supports_reviewers: bool,
+    pub supports_labels: bool,
+}
+
+/// Forge-agnostic pull request / merge request lifecycle mutation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ForgePrAction {
+    Create {
+        title: String,
+        body: String,
+        base: String,
+        draft: bool,
+        #[serde(default)]
+        reviewers: Vec<String>,
+        #[serde(default)]
+        labels: Vec<String>,
+    },
+    Ready {
+        number: u64,
+    },
+    Edit {
+        number: u64,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        body: Option<String>,
+        #[serde(default)]
+        base: Option<String>,
+        #[serde(default)]
+        add_labels: Vec<String>,
+        #[serde(default)]
+        remove_labels: Vec<String>,
+        #[serde(default)]
+        add_reviewers: Vec<String>,
+    },
+    Review {
+        number: u64,
+        verdict: PrReviewVerdict,
+        body: String,
+    },
+    Merge {
+        number: u64,
+        method: PrMergeMethod,
+        delete_branch: bool,
+        #[serde(default)]
+        head_oid: String,
+    },
+    Close {
+        number: u64,
+        #[serde(default)]
+        comment: Option<String>,
+    },
+    Reopen {
+        number: u64,
+    },
+    UpdateBranch {
+        number: u64,
+    },
+}
+
+/// Builds a canonical, secret-free policy descriptor for an outward HTTPS forge
+/// mutation so the command gate can judge GitLab and Bitbucket mutations with
+/// the same policy engine used for `gh` calls, without ever exposing Keychain
+/// tokens or credentials.
+pub fn forge_action_policy_descriptor(
+    repo: &ForgeRepoRef,
+    action: &ForgePrAction,
+    head_branch: Option<&str>,
+) -> Result<Vec<String>, CommandError> {
+    let forge = match repo.kind {
+        ForgeKind::GitHub => "github",
+        ForgeKind::GitLab => "gitlab",
+        ForgeKind::Bitbucket => "bitbucket",
+    };
+    let mut args = vec![
+        "forge".to_string(),
+        forge.to_string(),
+        "pr".to_string(),
+    ];
+    match action {
+        ForgePrAction::Create {
+            title,
+            base,
+            draft,
+            ..
+        } => {
+            if title.trim().is_empty() {
+                return Err(CommandError::from(format!(
+                    "{} title cannot be empty",
+                    repo.kind.pr_noun()
+                )));
+            }
+            crate::engine::git_writer::validate_ref_name(base)
+                .map_err(|e| e.wrap(|e| format!("Base branch: {e}")))?;
+            let head = head_branch
+                .ok_or_else(|| CommandError::from("A branch must be checked out; HEAD is detached"))?;
+            crate::engine::git_writer::validate_ref_name(head)
+                .map_err(|e| e.wrap(|e| format!("Head branch: {e}")))?;
+            if head == base {
+                return Err(CommandError::from(format!(
+                    "The head and base branch are both {head}"
+                )));
+            }
+            args.extend([
+                "create".to_string(),
+                "--base".to_string(),
+                base.to_string(),
+                "--head".to_string(),
+                head.to_string(),
+            ]);
+            if *draft {
+                args.push("--draft".to_string());
+            }
+        }
+        ForgePrAction::Ready { number } => {
+            if *number == 0 {
+                return Err(CommandError::from("Invalid pull request number"));
+            }
+            args.extend(["ready".to_string(), number.to_string()]);
+        }
+        ForgePrAction::Edit {
+            number,
+            title,
+            body,
+            base,
+            add_labels,
+            remove_labels,
+            add_reviewers,
+        } => {
+            if *number == 0 {
+                return Err(CommandError::from("Invalid pull request number"));
+            }
+            if title.is_none()
+                && body.is_none()
+                && base.is_none()
+                && add_labels.is_empty()
+                && remove_labels.is_empty()
+                && add_reviewers.is_empty()
+            {
+                return Err(CommandError::from("Edit requires at least one change"));
+            }
+            args.extend(["edit".to_string(), number.to_string()]);
+            if let Some(ref next_base) = base {
+                crate::engine::git_writer::validate_ref_name(next_base)
+                    .map_err(|e| e.wrap(|e| format!("Base branch: {e}")))?;
+                args.extend(["--base".to_string(), next_base.clone()]);
+            }
+        }
+        ForgePrAction::Review {
+            number,
+            verdict,
+            body,
+        } => {
+            if *number == 0 {
+                return Err(CommandError::from("Invalid pull request number"));
+            }
+            if !matches!(verdict, PrReviewVerdict::Approve) && body.trim().is_empty() {
+                return Err(CommandError::from(
+                    "A review that comments or requests changes needs a body",
+                ));
+            }
+            let flag = match verdict {
+                PrReviewVerdict::Approve => "--approve",
+                PrReviewVerdict::RequestChanges => "--request-changes",
+                PrReviewVerdict::Comment => "--comment",
+            };
+            args.extend(["review".to_string(), number.to_string(), flag.to_string()]);
+        }
+        ForgePrAction::Merge {
+            number,
+            method,
+            delete_branch,
+            ..
+        } => {
+            if *number == 0 {
+                return Err(CommandError::from("Invalid pull request number"));
+            }
+            let flag = match method {
+                PrMergeMethod::Merge => "--merge",
+                PrMergeMethod::Squash => "--squash",
+                PrMergeMethod::Rebase => "--rebase",
+            };
+            args.extend(["merge".to_string(), number.to_string(), flag.to_string()]);
+            if *delete_branch {
+                args.push("--delete-branch".to_string());
+            }
+        }
+        ForgePrAction::Close { number, .. } => {
+            if *number == 0 {
+                return Err(CommandError::from("Invalid pull request number"));
+            }
+            args.extend(["close".to_string(), number.to_string()]);
+        }
+        ForgePrAction::Reopen { number } => {
+            if *number == 0 {
+                return Err(CommandError::from("Invalid pull request number"));
+            }
+            args.extend(["reopen".to_string(), number.to_string()]);
+        }
+        ForgePrAction::UpdateBranch { number } => {
+            if *number == 0 {
+                return Err(CommandError::from("Invalid pull request number"));
+            }
+            args.extend(["update-branch".to_string(), number.to_string()]);
+        }
+    }
+    args.extend([
+        "--repo".to_string(),
+        format!("{}/{}", repo.host, repo.full_path),
+    ]);
+    Ok(args)
+}
+
+/// Common provider interface implemented by GitHub, GitLab, and Bitbucket.
 pub trait ForgeProvider: Send + Sync {
     fn kind(&self) -> ForgeKind;
+    fn capabilities(&self) -> ForgeCapabilities;
     fn list_pull_requests(
         &self,
         repo: &ForgeRepoRef,
     ) -> Result<Vec<ForgePullRequest>, CommandError>;
+    fn get_pull_request_detail(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u64,
+    ) -> Result<PullRequestDetail, CommandError>;
+    fn execute_pr_action(
+        &self,
+        repo: &ForgeRepoRef,
+        action: &ForgePrAction,
+        head_branch: Option<&str>,
+    ) -> Result<String, CommandError>;
     fn list_pipelines(&self, repo: &ForgeRepoRef) -> Result<Vec<ForgePipelineRun>, CommandError>;
     fn list_issues(&self, repo: &ForgeRepoRef) -> Result<Vec<ForgeIssue>, CommandError>;
     fn post_note(

@@ -49,12 +49,22 @@ describe("forge/client — all 5 Wave-2 multi-forge & tracker IPCs", () => {
     await loadForgeContext(repo);
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_load_context", { repo });
 
-    invokeMock.mockResolvedValueOnce({ id: "note-1", url: null, body: "LGTM" });
-    await postForgeNote(repo, 42, "LGTM");
-    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_post_note", {
-      repo,
-      prNumber: 42,
+    invokeMock.mockResolvedValueOnce({ output: "https://gitlab.com/acme/core/app/-/merge_requests/42#note_1", policy: null });
+    const receipt = await postForgeNote(repo, 42, "LGTM", "/repo");
+    expect(receipt).toEqual({
+      id: "42",
+      url: "https://gitlab.com/acme/core/app/-/merge_requests/42#note_1",
       body: "LGTM",
+    });
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_pr_action", {
+      repoPath: "/repo",
+      action: {
+        kind: "review",
+        number: 42,
+        verdict: "comment",
+        body: "LGTM",
+      },
+      forgeOverride: repo,
     });
 
     invokeMock.mockResolvedValueOnce([]);

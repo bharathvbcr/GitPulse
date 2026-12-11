@@ -40,14 +40,16 @@
       let failView10 = true;
       mockIPC((cmd, args) => {
         switch (cmd) {
-          case "cmd_github_pr_view":
+          case "cmd_forge_pr_view":
             views += 1;
             if (args.number === 10 && failView10) { failView10 = false; throw new Error("gh: HTTP 502 from api.github.com"); }
             return detail(args.number);
-          case "cmd_github_pr_action":
+          case "cmd_forge_pr_action":
             if (refuseNext) { const message = refuseNext; refuseNext = null; throw new Error(message); }
             sent.push(args.action);
             return { policy: null, output: `done ${args.action.kind}` };
+          case "cmd_get_file_content":
+            return "";
           case "cmd_github_open_pr_worktree":
             sent.push({ kind: "worktree", number: args.number, cowCaches: args.cowCaches, runHooks: args.runHooks });
             return {

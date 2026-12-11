@@ -1,4 +1,5 @@
-import type { PrAction, PullRequestDetail } from "./types";
+import type { ForgePrAction, PrAction, PullRequestDetail } from "./types";
+import { forgeKindLabel, forgePrNoun, type ForgeKind, type ForgeRepoRef } from "../forge/client";
 import { shortHash } from "../format";
 import { invoke } from "../ipc/invoke";
 import { invalidateGitHubContext } from "../ipc/githubContext";
@@ -85,23 +86,38 @@ export async function checkoutPullRequestInPlace(
 
 export { withVerdict };
 
+export interface PrActionContext {
+  pr?: PullRequestDetail | null;
+  headBranch?: string | null;
+  forgeKind?: ForgeKind;
+  forgeOverride?: ForgeRepoRef | null;
+}
+
 /**
- * Confirms, sends and journals one pull-request action — the only way the
- * panel sends one. Resolves `null` when the person cancels; a refusal or a
- * gh failure rejects with gh's own message.
+ * Confirms, sends and journals one pull-request or merge-request action —
+ * the only way the panel sends one. Resolves `null` when the person cancels;
+ * a refusal or forge failure rejects with the backend's message.
  */
 export async function confirmAndRunPrAction(
   repoPath: string,
-  action: PrAction,
+  action: ForgePrAction,
   slug: string,
-  context: { pr?: PullRequestDetail | null; headBranch?: string | null },
+  context: PrActionContext,
 ): Promise<Guarded<string> | null> {
   const confirmation = describePrAction(action, slug, context);
   const confirmed = await askConfirm(confirmation);
   if (!confirmed) return null;
-  const label = action.kind === "create" ? `pr create ${action.base}` : `pr ${action.kind} #${action.number}`;
+  const prefix = context.forgeKind === "git_lab" ? "!" : "#";
+  const label =
+    action.kind === "create"
+      ? `pr create ${action.base}`
+      : `pr ${action.kind} ${prefix}${action.number}`;
   try {
-    const result = await invoke<Guarded<string>>("cmd_github_pr_action", { repoPath, action });
+    const result = await invoke<Guarded<string>>("cmd_forge_pr_action", {
+      repoPath,
+      action,
+      forgeOverride: context.forgeOverride ?? null,
+    });
     harnessStore.recordVerdict(result.policy, repoPath);
     harnessStore.recordAction({ repoPath, kind: `pr-${action.kind}`, label, ok: true });
     return result;
@@ -110,7 +126,7 @@ export async function confirmAndRunPrAction(
     throw error;
   } finally {
     // Merged, closed or created: every reader of the shared GitHub context
-    // (Work, the GitHub panel, the MANVI panel) must see it, not a read taken
+    // (Work, the Remote panel, the MANVI panel) must see it, not a read taken
     // before the action.
     invalidateGitHubContext(repoPath);
   }
@@ -136,37 +152,95 @@ const METHOD_LABEL = {
 } as const;
 
 /**
- * The confirmation every pull-request action shows before it is sent.
+ * The confirmation every pull-request or merge-request action shows before it
+ * is sent.
  *
- * Each of these is published on GitHub under the person's account and is
- * visible to everyone with access to the repository, which every message
- * says. `slug` names where it lands; `pr` is the detail the reader looked at
- * (for review and merge), so the message can name the exact head commit a
- * merge is pinned to.
+ * Each of these is published on the active forge (GitHub, GitLab, or Bitbucket)
+ * under the person's account and is visible to everyone with access to the
+ * repository, which every message says. `slug` names where it lands; `pr` is
+ * the detail the reader looked at, so the message can name the exact head
+ * commit a merge is pinned to.
  */
 export function describePrAction(
   action: PrAction,
   slug: string,
-  context: { pr?: PullRequestDetail | null; headBranch?: string | null },
+  context: PrActionContext,
 ): PrActionConfirmation {
-  const published = `This is published on GitHub (${slug}) under your account.`;
+  const kind: ForgeKind = context.forgeKind ?? "git_hub";
+  const forgeName = forgeKindLabel(kind);
+  const noun = forgePrNoun(kind);
+  const nounLower = noun.toLowerCase();
+  const prefix = kind === "git_lab" ? "!" : "#";
+  const published = `This is published on ${forgeName} (${slug}) under your account.`;
+
   switch (action.kind) {
-    case "create":
+    case "create": {
+      const lines = [
+        `Open ${action.draft ? "a draft" : "a"} ${nounLower} from ${context.headBranch ?? "the current branch"} into ${action.base}?`,
+        `Title: ${action.title.trim()}`,
+      ];
+      if (action.reviewers && action.reviewers.length > 0) {
+        lines.push(`Reviewers: ${action.reviewers.join(", ")}`);
+      }
+      if (action.labels && action.labels.length > 0) {
+        lines.push(`Labels: ${action.labels.join(", ")}`);
+      }
+      lines.push(
+        `Waylode does not push implicitly: make sure the branch is on ${forgeName} (or use push-before-create).`,
+        published,
+      );
       return {
-        title: "Open Pull Request",
-        message: [
-          `Open ${action.draft ? "a draft" : "a"} pull request from ${context.headBranch ?? "the current branch"} into ${action.base}?`,
-          `Title: ${action.title.trim()}`,
-          "Waylode does not push: the branch must already be on GitHub, or gh refuses.",
-          published,
-        ].join("\n\n"),
-        confirmLabel: "Open Pull Request",
+        title: `Open ${noun}`,
+        message: lines.join("\n\n"),
+        confirmLabel: `Open ${noun}`,
         destructive: false,
       };
-    case "review": {
-      const subject = context.pr ? `#${action.number} ${context.pr.title}` : `#${action.number}`;
+    }
+    case "ready": {
+      const subject = context.pr
+        ? `${prefix}${action.number} ${context.pr.title}`
+        : `${prefix}${action.number}`;
       return {
-        title: action.verdict === "approve" ? "Approve Pull Request" : "Submit Review",
+        title: "Mark Ready for Review",
+        message: [
+          `Mark ${subject} ready for review?`,
+          `This removes its draft status so reviewers can merge it.`,
+          published,
+        ].join("\n\n"),
+        confirmLabel: "Mark Ready",
+        destructive: false,
+      };
+    }
+    case "edit": {
+      const subject = context.pr
+        ? `${prefix}${action.number} ${context.pr.title}`
+        : `${prefix}${action.number}`;
+      const changes: string[] = [];
+      if (action.title !== undefined) changes.push(`Title: ${action.title.trim()}`);
+      if (action.base !== undefined) changes.push(`Target branch: ${action.base}`);
+      if (action.body !== undefined) changes.push("Description updated.");
+      if (action.add_labels && action.add_labels.length > 0) {
+        changes.push(`Add labels: ${action.add_labels.join(", ")}`);
+      }
+      if (action.remove_labels && action.remove_labels.length > 0) {
+        changes.push(`Remove labels: ${action.remove_labels.join(", ")}`);
+      }
+      if (action.add_reviewers && action.add_reviewers.length > 0) {
+        changes.push(`Add reviewers: ${action.add_reviewers.join(", ")}`);
+      }
+      return {
+        title: `Update ${noun}`,
+        message: [`Update ${subject}?`, changes.join("\n"), published].filter(Boolean).join("\n\n"),
+        confirmLabel: "Save Changes",
+        destructive: false,
+      };
+    }
+    case "review": {
+      const subject = context.pr
+        ? `${prefix}${action.number} ${context.pr.title}`
+        : `${prefix}${action.number}`;
+      return {
+        title: action.verdict === "approve" ? `Approve ${noun}` : "Submit Review",
         message: [
           `${VERDICT_LABEL[action.verdict]} ${subject}?`,
           action.body.trim() ? `Review text:\n${action.body.trim()}` : "No review text.",
@@ -179,20 +253,66 @@ export function describePrAction(
     case "merge": {
       const pr = context.pr;
       const lines = [
-        `Merge #${action.number}${pr ? ` ${pr.title}` : ""}${pr ? ` from ${pr.head_ref} into ${pr.base_ref}` : ""} as ${METHOD_LABEL[action.method]}?`,
-        `Only if its head is still ${shortHash(action.head_oid)} — a newer push makes gh refuse rather than merge commits not shown here.`,
+        `Merge ${prefix}${action.number}${pr ? ` ${pr.title}` : ""}${pr ? ` from ${pr.head_ref} into ${pr.base_ref}` : ""} as ${METHOD_LABEL[action.method]}?`,
       ];
+      if (action.head_oid) {
+        lines.push(
+          `Only if its head is still ${shortHash(action.head_oid)} — a newer push makes ${forgeName} refuse rather than merge commits not shown here.`,
+        );
+      }
       if (action.delete_branch) {
         lines.push(
-          `The branch${pr ? ` ${pr.head_ref}` : ""} is then deleted on GitHub and locally; if you have it checked out, gh switches you to the base branch.`,
+          `The branch${pr ? ` ${pr.head_ref}` : ""} is then deleted on ${forgeName}${kind === "git_hub" ? " and locally; if you have it checked out, gh switches you to the base branch" : ""}.`,
         );
       }
       lines.push(`${published} A merge cannot be undone from here.`);
       return {
-        title: "Merge Pull Request",
+        title: `Merge ${noun}`,
         message: lines.join("\n\n"),
         confirmLabel: "Merge",
         destructive: true,
+      };
+    }
+    case "close": {
+      const subject = context.pr
+        ? `${prefix}${action.number} ${context.pr.title}`
+        : `${prefix}${action.number}`;
+      const verb = kind === "bitbucket" ? "Decline" : "Close";
+      const lines = [`${verb} ${subject}?`];
+      if (action.comment?.trim()) {
+        lines.push(`Comment:\n${action.comment.trim()}`);
+      }
+      lines.push(published);
+      return {
+        title: `${verb} ${noun}`,
+        message: lines.join("\n\n"),
+        confirmLabel: `${verb} ${noun}`,
+        destructive: true,
+      };
+    }
+    case "reopen": {
+      const subject = context.pr
+        ? `${prefix}${action.number} ${context.pr.title}`
+        : `${prefix}${action.number}`;
+      return {
+        title: `Reopen ${noun}`,
+        message: [`Reopen ${subject}?`, published].join("\n\n"),
+        confirmLabel: `Reopen ${noun}`,
+        destructive: false,
+      };
+    }
+    case "update_branch": {
+      const subject = context.pr
+        ? `${prefix}${action.number} ${context.pr.title}`
+        : `${prefix}${action.number}`;
+      return {
+        title: "Update Branch",
+        message: [
+          `Update ${subject} with the latest commits from its base branch on ${forgeName}?`,
+          published,
+        ].join("\n\n"),
+        confirmLabel: "Update Branch",
+        destructive: false,
       };
     }
   }
