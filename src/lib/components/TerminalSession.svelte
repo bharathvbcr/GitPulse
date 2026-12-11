@@ -314,6 +314,7 @@
   import { isTauri } from "../platform";
   import { hostPlatform } from "../stores/platformStore";
   import { invoke } from "../ipc/invoke";
+  import type { SigninHandoffEvent, SigninHandoffStatus } from "../runners/client";
   import { Terminal as XTerm } from "@xterm/xterm";
   import { SearchAddon } from "@xterm/addon-search";
   import { SerializeAddon } from "@xterm/addon-serialize";
@@ -711,6 +712,22 @@
   let declineButton = $state<HTMLButtonElement | null>(null);
   let container = $state<HTMLDivElement | null>(null);
   let warning = $state<string | null>(null);
+  interface RunnerSigninBanner {
+    status: SigninHandoffStatus;
+    message: string;
+    diagnostic: string | null;
+    recoveryHint: string | null;
+  }
+  let runnerSigninBanner = $state<RunnerSigninBanner | null>(null);
+  const pendingRunnerSignin = new Map<string, RunnerSigninBanner | null>();
+
+  $effect(() => {
+    const tid = activePtyId;
+    if (tid && pendingRunnerSignin.has(tid)) {
+      runnerSigninBanner = pendingRunnerSignin.get(tid) ?? null;
+      pendingRunnerSignin.delete(tid);
+    }
+  });
   /** Typing is queued behind a send the host has not answered; retracts itself, separate from `warning`. */
   let slowInput = $state<string | null>(null);
   let shellPath = $state("");
@@ -3251,7 +3268,45 @@
     themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["class", "style"] });
     lifecycle = createLifecycle();
     let unlistenPeerInbox: (() => void) | null = null;
+    let unlistenRunnerSignin: (() => void) | null = null;
     if (isTauri()) {
+      void listen<SigninHandoffEvent>("runner-signin-status", (event) => {
+        if (disposed) return;
+        const payload = event.payload;
+        if (!payload || !payload.status) return;
+        const banner: RunnerSigninBanner | null =
+          payload.status === "cancelled"
+            ? null
+            : {
+                status: payload.status,
+                message:
+                  payload.message ??
+                  (payload.status === "waiting"
+                    ? "Waiting for SSH authentication to deliver your Mac sign-in…"
+                    : payload.status === "delivered"
+                      ? "Mac sign-in delivered to the remote session."
+                      : "Mac sign-in delivery failed."),
+                diagnostic: payload.diagnostic ?? null,
+                recoveryHint: payload.recovery_hint ?? null,
+              };
+        const matchesTerminal = Boolean(
+          (activePtyId && payload.terminal_id === activePtyId) ||
+            (nativeSessionId && payload.terminal_id === nativeSessionId),
+        );
+        if (!matchesTerminal) {
+          if (payload.terminal_id) {
+            if (pendingRunnerSignin.size >= 16) pendingRunnerSignin.clear();
+            pendingRunnerSignin.set(payload.terminal_id, banner);
+          }
+          return;
+        }
+        runnerSigninBanner = banner;
+      })
+        .then((stop) => {
+          if (disposed) stop();
+          else unlistenRunnerSignin = stop;
+        })
+        .catch(() => {});
       void listen("gitpulse-peer-inbox", (event) => {
         if (disposed || !launcher) return;
         const wake = parsePeerWake(event.payload);
@@ -3317,6 +3372,8 @@
       armTimers.clear();
       unlistenPeerInbox?.();
       unlistenPeerInbox = null;
+      unlistenRunnerSignin?.();
+      unlistenRunnerSignin = null;
       if (peerWakeTimer) { clearTimeout(peerWakeTimer); peerWakeTimer = null; }
       if (peerFallbackTimer) { clearTimeout(peerFallbackTimer); peerFallbackTimer = null; }
       disposed = true;
@@ -3924,6 +3981,32 @@
       style="z-index: {LAYERS.SCROLL_CUE}"
       class="absolute top-1 inset-x-3 flex flex-col items-end gap-1 pointer-events-none *:pointer-events-auto"
     >
+      {#if runnerSigninBanner}
+        <div
+          role={runnerSigninBanner.status === "failed" ? "alert" : "status"}
+          data-testid="runner-signin-banner"
+          data-status={runnerSigninBanner.status}
+          class="gp-card flex gap-2 items-start text-meta px-3 py-1 bg-surface shadow-lg w-fit max-w-[min(32rem,100%)] {runnerSigninBanner.status === 'failed' ? 'text-danger' : runnerSigninBanner.status === 'delivered' ? 'text-ok' : 'text-warn'}"
+        >
+          <span class="flex-1 min-w-0 [overflow-wrap:anywhere]">
+            {runnerSigninBanner.message}
+            {#if runnerSigninBanner.diagnostic}
+              <span class="block text-micro opacity-80 font-mono">{runnerSigninBanner.diagnostic}</span>
+            {/if}
+            {#if runnerSigninBanner.recoveryHint}
+              <span class="block text-micro opacity-90">{runnerSigninBanner.recoveryHint}</span>
+            {/if}
+          </span>
+          <button
+            type="button"
+            aria-label="Dismiss sign-in status"
+            class="gp-icon-btn"
+            onclick={() => (runnerSigninBanner = null)}
+          >
+            <X size={12} />
+          </button>
+        </div>
+      {/if}
       {#if warning}
         <!-- Compact like the find bar: capped at 28rem or the grid's width, whichever is less, and anchored
              to the corner. An unbreakable word (a URL) breaks anywhere rather than setting the card's

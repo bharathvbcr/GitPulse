@@ -33,8 +33,8 @@
     getProvisionStatus,
     getRunnerStatus,
     grantRunnerApproval,
-    isValidHostPublicKeyFormat,
     listRunnerApprovals,
+    runnerRefusalText,
     parseBudgetCapCents,
     parseHourlyEstimateCents,
     parseWholeNumber,
@@ -86,9 +86,16 @@
   let busyId = $state<string | null>(null);
 
   // Add runner form
+  type PinMode = "scan" | "paste_key" | "host_ca";
   let newAlias = $state("");
   let newLabel = $state("");
+  let pinMode = $state<PinMode>("scan");
   let newHostKey = $state("");
+  let newHostCaLine = $state("");
+
+  function formatRunnerError(err: unknown): string {
+    return runnerRefusalText(err) ?? formatError(err);
+  }
 
   // Start session form
   let startRunnerId = $state("");
@@ -148,7 +155,7 @@
         budgetCapDollars = String(Math.round((nextCfg.monthly_budget_cap_cents || nextBudget.monthly_cap_cents || 5000) / 100));
       }
     } catch (err) {
-      error = formatError(err);
+      error = formatRunnerError(err);
     } finally {
       loading = false;
     }
@@ -170,23 +177,22 @@
       error = "Enter an ~/.ssh/config Host alias.";
       return;
     }
-    if (!isValidHostPublicKeyFormat(newHostKey)) {
-      error = "A pinned SSH host public key (<type> <base64>) is required — Waylode never trusts on first connection (no TOFU).";
-      return;
-    }
     busyId = "add-runner";
     error = null;
     notice = null;
     try {
-      const added = await addRunner(newAlias, newLabel || null, newHostKey);
+      const hostPublicKey = pinMode === "paste_key" ? newHostKey : null;
+      const hostCaLine = pinMode === "host_ca" ? newHostCaLine : null;
+      const added = await addRunner(newAlias, newLabel || null, hostPublicKey, hostCaLine);
       runners = [...runners, added];
       if (!startRunnerId) startRunnerId = added.id;
       newAlias = "";
       newLabel = "";
       newHostKey = "";
-      notice = `Added SSH runner "${added.label}" with pinned host key.`;
+      newHostCaLine = "";
+      notice = `Added SSH runner "${added.label}" with pinned host trust.`;
     } catch (err) {
-      error = formatError(err);
+      error = formatRunnerError(err);
     } finally {
       busyId = null;
     }
@@ -201,7 +207,7 @@
       runners = runners.map((r) => (r.id === runnerId ? { ...r, last_probe: probe } : r));
       notice = probeNotice(probe);
     } catch (err) {
-      error = formatError(err);
+      error = formatRunnerError(err);
     } finally {
       busyId = null;
     }
@@ -217,7 +223,7 @@
       if (startRunnerId === runnerId) startRunnerId = runners[0]?.id ?? "";
       notice = "Removed runner.";
     } catch (err) {
-      error = formatError(err);
+      error = formatRunnerError(err);
     } finally {
       busyId = null;
     }
@@ -253,7 +259,7 @@
       startPrompt = "";
       notice = `Started remote ${started.session.launcher} session ${started.session.id} (tab ${started.terminal.id}).`;
     } catch (err) {
-      error = formatError(err);
+      error = formatRunnerError(err);
     } finally {
       busyId = null;
     }
@@ -266,7 +272,7 @@
       const term = await reconnectRunnerSession({ sessionId });
       notice = `Reconnected session ${sessionId} in terminal tab ${term.id}.`;
     } catch (err) {
-      error = formatError(err);
+      error = formatRunnerError(err);
     } finally {
       busyId = null;
     }
@@ -280,7 +286,7 @@
       notice = `${outcome.result}: ${outcome.detail}`;
       sessions = await listRunnerSessions($currentRepoPath);
     } catch (err) {
-      error = formatError(err);
+      error = formatRunnerError(err);
     } finally {
       busyId = null;
     }
@@ -295,7 +301,7 @@
       notice = `Brought back ${review.files_total} file(s) to quarantine ref ${review.quarantine_ref}${review.files_truncated ? " (the list shown is partial)" : ""}.`;
       sessions = await listRunnerSessions($currentRepoPath);
     } catch (err) {
-      error = formatError(err);
+      error = formatRunnerError(err);
     } finally {
       busyId = null;
     }
@@ -309,7 +315,7 @@
       sessions = sessions.filter((s) => s.id !== sessionId);
       notice = `Cleaned up remote files for session ${sessionId}.`;
     } catch (err) {
-      error = formatError(err);
+      error = formatRunnerError(err);
     } finally {
       busyId = null;
     }
@@ -529,16 +535,79 @@
             aria-label="Runner label"
           />
         </div>
-        <input
-          type="text"
-          class="gp-field font-mono text-micro"
-          placeholder="Pinned host public key (e.g. ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA…)"
-          bind:value={newHostKey}
-          aria-label="Pinned SSH host public key"
-          data-testid="runner-hostkey-input"
-        />
+        <div class="flex flex-wrap items-center gap-1.5" role="radiogroup" aria-label="Host key pinning mode" data-testid="runner-pin-mode-group">
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            data-variant={pinMode === "scan" ? "primary" : "ghost"}
+            aria-pressed={pinMode === "scan"}
+            onclick={() => {
+              pinMode = "scan";
+              error = null;
+            }}
+            data-testid="runner-pin-mode-scan"
+          >
+            Scan and confirm fingerprint
+          </button>
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            data-variant={pinMode === "paste_key" ? "primary" : "ghost"}
+            aria-pressed={pinMode === "paste_key"}
+            onclick={() => {
+              pinMode = "paste_key";
+              error = null;
+            }}
+            data-testid="runner-pin-mode-paste-key"
+          >
+            Paste host public key
+          </button>
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            data-variant={pinMode === "host_ca" ? "primary" : "ghost"}
+            aria-pressed={pinMode === "host_ca"}
+            onclick={() => {
+              pinMode = "host_ca";
+              error = null;
+            }}
+            data-testid="runner-pin-mode-host-ca"
+          >
+            Paste @cert-authority line
+          </button>
+        </div>
+        {#if pinMode === "paste_key"}
+          <input
+            type="text"
+            class="gp-field font-mono text-micro"
+            placeholder="Pinned host public key (e.g. ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA…)"
+            bind:value={newHostKey}
+            aria-label="Pinned SSH host public key"
+            data-testid="runner-hostkey-input"
+          />
+        {:else if pinMode === "host_ca"}
+          <input
+            type="text"
+            class="gp-field font-mono text-micro"
+            placeholder="@cert-authority *.example.internal ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA…"
+            bind:value={newHostCaLine}
+            aria-label="SSH @cert-authority line"
+            data-testid="runner-hostca-input"
+          />
+        {/if}
         <div class="flex items-center justify-between gap-2">
-          <span class="text-micro text-textMuted">Out-of-band host key required (no TOFU).</span>
+          <span class="text-micro text-textMuted">
+            {#if pinMode === "scan"}
+              Scans the host key and asks you to confirm its SHA-256 fingerprint in a native dialog (no TOFU).
+            {:else if pinMode === "paste_key"}
+              Validated by OpenSSH and confirmed via native fingerprint dialog before pinning.
+            {:else}
+              Validated as an OpenSSH <code class="font-mono">@cert-authority</code> entry and confirmed via native dialog.
+            {/if}
+          </span>
           <button
             type="submit"
             class="gp-btn"
