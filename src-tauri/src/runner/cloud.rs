@@ -31,7 +31,9 @@
 //!   the provisioner is [`super::provision::UnconfiguredProvisioner`], which
 //!   fails closed. That is decided on every call, not once at launch.
 
-use super::provision::{ProvisionOutcome, ProvisionRequest, Provisioner, Registration, Teardown};
+use super::provision::{
+    InstanceSnapshot, ProvisionOutcome, ProvisionRequest, Provisioner, Registration, Teardown,
+};
 use super::registry;
 use super::service::plain;
 use super::ssh::{is_recorded_path, validate_alias};
@@ -50,7 +52,9 @@ pub const HELPER_ENV: &str = "WAYLODE_CLOUD_PATH";
 pub const LEGACY_HELPER_ENV: &str = "GITPULSE_CLOUD_PATH";
 pub const HELPER_NAME: &str = "gitpulse-cloud";
 /// The contract version this build speaks (`cloud/gitpulse-cloud/CONTRACT.md`).
-pub const CONTRACT_VERSION: u64 = 1;
+pub const CONTRACT_VERSION: u64 = 2;
+/// Backwards-compatible fallback contract version when an older helper binary is installed.
+pub const LEGACY_CONTRACT_VERSION: u64 = 1;
 pub const KIND: &str = "aws_ec2";
 
 const CONFIG_VERSION: u32 = 1;
@@ -515,6 +519,9 @@ impl CloudProvisioner {
     }
 
     /// One request, one response. `Ok` holds the `result` object.
+    /// Speaks `CONTRACT_VERSION` (v2) and transparently falls back to
+    /// `LEGACY_CONTRACT_VERSION` (v1) if an older helper binary reports
+    /// `unsupported_version`.
     fn call(
         &self,
         op: &str,
@@ -523,8 +530,25 @@ impl CloudProvisioner {
         timeout_s: u64,
         params: Value,
     ) -> Result<Value, CallError> {
+        match self.call_with_version(CONTRACT_VERSION, op, cfg, region, timeout_s, &params) {
+            Err(CallError::Helper(ref err)) if err.code == "unsupported_version" => {
+                self.call_with_version(LEGACY_CONTRACT_VERSION, op, cfg, region, timeout_s, &params)
+            }
+            other => other,
+        }
+    }
+
+    fn call_with_version(
+        &self,
+        contract_version: u64,
+        op: &str,
+        cfg: &CloudConfig,
+        region: &str,
+        timeout_s: u64,
+        params: &Value,
+    ) -> Result<Value, CallError> {
         let mut request = json!({
-            "v": CONTRACT_VERSION,
+            "v": contract_version,
             "op": op,
             "region": region,
             "timeout_s": timeout_s,
@@ -593,7 +617,14 @@ impl CloudProvisioner {
                 }
             )));
         };
-        if answer.get("v").and_then(Value::as_u64) != Some(CONTRACT_VERSION) {
+        let resp_v = answer.get("v").and_then(Value::as_u64);
+        let is_unsupported_ver_err = answer.get("ok").and_then(Value::as_bool) == Some(false)
+            && answer
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(Value::as_str)
+                == Some("unsupported_version");
+        if resp_v != Some(contract_version) && !is_unsupported_ver_err {
             return Err(CallError::Transport(
                 "it speaks a different contract version than this build".into(),
             ));
@@ -735,6 +766,10 @@ impl Provisioner for CloudProvisioner {
                     .as_ref()
                     .map_or(0, |b| b.current_spend_cents),
                 hard_stop: Some(true),
+                period_ym: file
+                    .provision_budget
+                    .as_ref()
+                    .and_then(|b| b.period_ym.clone()),
             }
         } else {
             return Err(
@@ -836,6 +871,43 @@ impl Provisioner for CloudProvisioner {
             },
             Err(error) => Teardown::Failed(error.describe(region)),
         }
+    }
+
+    fn describe(&self, resource_id: &str) -> Result<Option<InstanceSnapshot>, String> {
+        let Some((region, instance)) = split_resource_id(resource_id) else {
+            return Err(format!(
+                "'{}' is not a region/instance id this adapter created.",
+                plain(resource_id, 80)
+            ));
+        };
+        let cfg = self.config()?;
+        let result = self
+            .call(
+                "describe",
+                &cfg,
+                region,
+                self.quick_timeout_s,
+                json!({ "instance_id": instance }),
+            )
+            .map_err(|error| error.describe(region))?;
+        let state = str_field(&result, "state")
+            .ok_or_else(|| "The cloud helper's describe answer had no state.".to_string())?
+            .to_string();
+        let instance_id = str_field(&result, "instance_id")
+            .unwrap_or(instance)
+            .to_string();
+        let launched_at = str_field(&result, "launched_at")
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let state_reason = str_field(&result, "state_reason")
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        Ok(Some(InstanceSnapshot {
+            instance_id,
+            state,
+            launched_at,
+            state_reason,
+        }))
     }
 }
 

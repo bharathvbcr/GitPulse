@@ -101,6 +101,10 @@ pub struct ProvisionerRecord {
     pub region: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<String>,
+    /// Unix ms timestamp through which VM runtime cost was last accrued into
+    /// `provision_budget.current_spend_cents` and the `vm.runtime` ledger.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_accrued_at: Option<i64>,
 }
 
 /// Absolute runner paths the probe resolved once, through the login shell.
@@ -375,6 +379,17 @@ fn validate(file: &RunnersFile) -> Result<(), Unusable> {
     if file.runners.len() > MAX_RUNNERS {
         return Err(unusable("it lists too many runners"));
     }
+    if let Some(period) = file
+        .provision_budget
+        .as_ref()
+        .and_then(|b| b.period_ym.as_deref())
+    {
+        if crate::insights::spend::validate_period_ym(period).is_err() {
+            return Err(unusable(
+                "provision_budget.period_ym is not a valid YYYY-MM period",
+            ));
+        }
+    }
     let mut ids = std::collections::BTreeSet::new();
     let mut aliases = std::collections::BTreeSet::new();
     for runner in &file.runners {
@@ -584,6 +599,7 @@ mod tests {
                 monthly_cap_cents: 5000,
                 current_spend_cents: 120,
                 hard_stop: Some(true),
+                period_ym: Some("2026-11".into()),
             }),
             runners: vec![Runner {
                 id: "r-0123456789ab".into(),
@@ -601,6 +617,7 @@ mod tests {
                     hourly_cost_cents: Some(12),
                     region: Some("us-east".into()),
                     size: Some("small".into()),
+                    last_accrued_at: Some(1_800_000_000_000),
                 }),
                 last_probe: Some(RunnerProbe {
                     at: "2026-11-15T00:00:00Z".into(),

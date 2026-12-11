@@ -696,14 +696,16 @@
       {#if budget}
         <div class="gp-card p-3 flex flex-col gap-1.5 bg-background/60" data-testid="cloud-budget-card">
           <div class="flex items-center justify-between text-meta">
-            <span class="font-medium text-textPrimary">Committed hourly estimates / cap</span>
+            <span class="font-medium text-textPrimary">
+              Accrued Cloud VM compute / monthly cap{budget.period_ym ? ` (${budget.period_ym} UTC)` : ""}
+            </span>
             <span class="font-mono text-textMuted">
               {formatCentsUsd(budget.current_spend_cents)} / {budget.cap_set ? formatCentsUsd(budget.monthly_cap_cents) : "not set"}
               ({formatCentsUsd(budget.remaining_cents)} remaining)
             </span>
           </div>
           <div class="text-micro text-textMuted" data-testid="cloud-budget-honesty">
-            A sum of one-hour estimates, one added per VM provisioned, from Waylode's price table or the value you typed. It is not AWS billing and does not grow while a VM runs.
+            Tracks estimated VM compute accrued in {budget.period_ym ?? "the current UTC month"} (resets monthly) and clamps each VM's on-instance auto-shutdown timer to your remaining cap. Reconciles against AWS EC2 state on wake; check AWS Billing for exact invoice totals.
           </div>
           {#if cloudConfig}
             <div class="text-micro text-textMuted">
@@ -779,7 +781,7 @@
                     {#if vm.ungated}<UngatedChip />{/if}
                   </div>
                   <div class="text-micro text-textMuted">
-                    {vm.region ?? "?"} · {vm.size ?? "?"} · {vm.hourly_cost_usd}/hr · {vm.live_sessions} live · {vm.not_brought_back} unquarantined
+                    {vm.region ?? "?"} · {vm.size ?? "?"} · {vm.hourly_cost_usd} · {vm.live_sessions} live · {vm.not_brought_back} unquarantined
                   </div>
                 </div>
                 <div class="flex items-center gap-1 shrink-0">

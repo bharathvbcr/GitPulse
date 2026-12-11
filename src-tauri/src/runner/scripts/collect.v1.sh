@@ -32,8 +32,72 @@ main() {
   tree=$("$git" write-tree)
   head_tree=$("$git" rev-parse --verify 'HEAD^{tree}')
 
+emit_usage() {
+  usage_file="$1"
+  wt_dir="$2"
+  command -v python3 >/dev/null 2>&1 || return 0
+  python3 - "$usage_file" "$wt_dir" 2>/dev/null <<'PY' || true
+import glob, json, os, sys
+usage_file, wt_dir = sys.argv[1], sys.argv[2]
+inp = out = cr = cc = 0
+model = ""
+def add_usage(u):
+    global inp, out, cr, cc
+    if not isinstance(u, dict):
+        return
+    inp += int(u.get("input", u.get("input_tokens", 0)) or 0)
+    out += int(u.get("output", u.get("output_tokens", 0)) or 0)
+    cr += int(u.get("cache_read", u.get("cache_read_input_tokens", 0)) or 0)
+    cc += int(u.get("cache_creation", u.get("cache_creation_input_tokens", 0)) or 0)
+if os.path.isfile(usage_file):
+    try:
+        with open(usage_file, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        if isinstance(d, dict):
+            model = str(d.get("model") or "")
+            add_usage(d.get("usage", d))
+    except Exception:
+        pass
+if inp == 0 and out == 0 and cr == 0 and cc == 0:
+    home = os.path.expanduser("~")
+    wt_norm = os.path.realpath(wt_dir) if os.path.exists(wt_dir) else wt_dir
+    for pattern in (
+        os.path.join(home, ".claude", "projects", "*", "*.jsonl"),
+        os.path.join(home, ".codex", "sessions", "**", "*.jsonl"),
+    ):
+        for p in glob.glob(pattern, recursive=True):
+            try:
+                if os.path.getsize(p) > 8 * 1024 * 1024:
+                    continue
+                with open(p, "r", encoding="utf-8", errors="ignore") as f:
+                    text = f.read()
+                if wt_norm not in text and wt_dir not in text:
+                    continue
+                for line in text.splitlines():
+                    line = line.strip()
+                    if not line.startswith("{"):
+                        continue
+                    rec = json.loads(line)
+                    msg = rec.get("message") if isinstance(rec.get("message"), dict) else rec
+                    if isinstance(msg, dict):
+                        if not model and isinstance(msg.get("model"), str):
+                            model = msg["model"]
+                        add_usage(msg.get("usage"))
+            except Exception:
+                continue
+if inp or out or cr or cc:
+    print(f"usage_input={inp}")
+    print(f"usage_output={out}")
+    print(f"usage_cache_read={cr}")
+    print(f"usage_cache_creation={cc}")
+    if model:
+        print(f"usage_model={model}")
+PY
+}
+
   if [ "$mode" = peek ]; then
     printf 'tree=%s\nhead=%s\n' "$tree" "$head"
+    emit_usage "$root/sessions/$sid/usage.json" "$wt"
     return 0
   fi
   [ "$mode" = snapshot ] || { echo "unknown mode" >&2; exit 2; }
@@ -46,6 +110,7 @@ main() {
   fi
   "$git" --git-dir="$mirror" update-ref "refs/waylode/out/$sid" "$tip"
   printf 'tip=%s\ntree=%s\nhead=%s\n' "$tip" "$tree" "$head"
+  emit_usage "$root/sessions/$sid/usage.json" "$wt"
 }
 
 main "$@"

@@ -92,6 +92,7 @@ impl Fx {
                     monthly_cap_cents,
                     current_spend_cents: spent,
                     hard_stop: Some(true),
+                    period_ym: None,
                 }),
             },
         )
@@ -111,7 +112,7 @@ impl Fx {
         self.answer(
             "provision",
             &format!(
-                r#"{{"v":1,"ok":true,"op":"provision","result":{{"alias":"gp-cloud-1","user":"gitpulse","host":"203.0.113.7","host_public_key":"{key}","instance_id":"{INSTANCE}","region":"us-east-1","hourly_cost_cents":2}}}}"#
+                r#"{{"v":2,"ok":true,"op":"provision","result":{{"alias":"gp-cloud-1","user":"gitpulse","host":"203.0.113.7","host_public_key":"{key}","instance_id":"{INSTANCE}","region":"us-east-1","hourly_cost_cents":2}}}}"#
             ),
             0,
         );
@@ -120,7 +121,7 @@ impl Fx {
     fn failed(&self, op: &str, code: &str, message: &str, extra: &str, exit: i32) {
         self.answer(
             op,
-            &format!(r#"{{"v":1,"ok":false,"op":"{op}","error":{{"code":"{code}","message":"{message}"{extra}}}}}"#),
+            &format!(r#"{{"v":2,"ok":false,"op":"{op}","error":{{"code":"{code}","message":"{message}"{extra}}}}}"#),
             exit,
         );
     }
@@ -457,7 +458,7 @@ fn an_unusable_helper_answer_is_a_failure_never_a_registration() {
         .unwrap_err()
         .contains("exited 4"));
     // A different contract version.
-    fx.answer("provision", r#"{"v":2,"ok":true,"result":{}}"#, 0);
+    fx.answer("provision", r#"{"v":99,"ok":true,"result":{}}"#, 0);
     assert!(fx
         .prov()
         .provision(&req())
@@ -466,7 +467,7 @@ fn an_unusable_helper_answer_is_a_failure_never_a_registration() {
     // Success without the fields that matter.
     fx.answer(
         "provision",
-        r#"{"v":1,"ok":true,"result":{"alias":"gp-cloud-1"}}"#,
+        r#"{"v":2,"ok":true,"result":{"alias":"gp-cloud-1"}}"#,
         0,
     );
     assert!(fx
@@ -477,7 +478,7 @@ fn an_unusable_helper_answer_is_a_failure_never_a_registration() {
     // An answer about another VM.
     fx.answer(
         "provision",
-        &format!(r#"{{"v":1,"ok":true,"result":{{"alias":"other","user":"u","host":"h","host_public_key":"{GOOD_KEY}","instance_id":"{INSTANCE}","region":"us-east-1"}}}}"#),
+        &format!(r#"{{"v":2,"ok":true,"result":{{"alias":"other","user":"u","host":"h","host_public_key":"{GOOD_KEY}","instance_id":"{INSTANCE}","region":"us-east-1"}}}}"#),
         0,
     );
     assert!(fx
@@ -523,7 +524,7 @@ fn the_helper_is_killed_at_its_deadline() {
 #[test]
 fn teardown_runs_in_the_region_the_vm_is_in_and_maps_the_answer() {
     let fx = Fx::new();
-    fx.answer("teardown", &format!(r#"{{"v":1,"ok":true,"op":"teardown","result":{{"instance_id":"{INSTANCE}","result":"destroyed"}}}}"#), 0);
+    fx.answer("teardown", &format!(r#"{{"v":2,"ok":true,"op":"teardown","result":{{"instance_id":"{INSTANCE}","result":"destroyed"}}}}"#), 0);
     assert_eq!(
         fx.prov().teardown(&format!("eu-west-2/{INSTANCE}")),
         Teardown::Destroyed
@@ -536,7 +537,7 @@ fn teardown_runs_in_the_region_the_vm_is_in_and_maps_the_answer() {
     );
     assert_eq!(sent[0]["params"]["instance_id"], INSTANCE);
 
-    fx.answer("teardown", &format!(r#"{{"v":1,"ok":true,"op":"teardown","result":{{"instance_id":"{INSTANCE}","result":"already_gone"}}}}"#), 0);
+    fx.answer("teardown", &format!(r#"{{"v":2,"ok":true,"op":"teardown","result":{{"instance_id":"{INSTANCE}","result":"already_gone"}}}}"#), 0);
     assert_eq!(
         fx.prov().teardown(&format!("us-east-1/{INSTANCE}")),
         Teardown::AlreadyGone
@@ -549,7 +550,7 @@ fn teardown_runs_in_the_region_the_vm_is_in_and_maps_the_answer() {
 
     fx.answer(
         "teardown",
-        r#"{"v":1,"ok":true,"result":{"result":"maybe"}}"#,
+        r#"{"v":2,"ok":true,"result":{"result":"maybe"}}"#,
         0,
     );
     assert!(matches!(
@@ -616,7 +617,7 @@ fn provision_and_teardown_through_the_service() {
     fx.answer(
         "teardown",
         &format!(
-            r#"{{"v":1,"ok":true,"result":{{"instance_id":"{INSTANCE}","result":"destroyed"}}}}"#
+            r#"{{"v":2,"ok":true,"result":{{"instance_id":"{INSTANCE}","result":"destroyed"}}}}"#
         ),
         0,
     );
@@ -642,7 +643,7 @@ fn a_vm_that_cannot_be_registered_is_destroyed_not_left_billing() {
     fx.answer(
         "teardown",
         &format!(
-            r#"{{"v":1,"ok":true,"result":{{"instance_id":"{INSTANCE}","result":"destroyed"}}}}"#
+            r#"{{"v":2,"ok":true,"result":{{"instance_id":"{INSTANCE}","result":"destroyed"}}}}"#
         ),
         0,
     );
@@ -758,4 +759,74 @@ fn an_unpriced_instance_type_needs_the_callers_estimate() {
     );
     asked.estimated_hourly_cents = 81;
     assert_eq!(fx.prov().hourly_cents(&asked), Ok(81));
+}
+
+#[cfg(unix)]
+#[test]
+fn describe_and_reconcile_removes_self_terminated_vm() {
+    let fx = Fx::new();
+    fx.set_budget(Some(500), 0);
+    fx.provisioned(GOOD_KEY);
+    let svc = service(&fx);
+    let _view = svc.provision_vm(req()).unwrap();
+    assert_eq!(svc.list().unwrap().len(), 1);
+
+    // Simulate the VM having self-terminated on AWS while the laptop slept.
+    fx.answer(
+        "describe",
+        &format!(
+            r#"{{"v":2,"ok":true,"op":"describe","result":{{"instance_id":"{INSTANCE}","state":"terminated","launched_at":"2026-04-15T10:00:00Z"}}}}"#
+        ),
+        0,
+    );
+    let reconciled = svc.reconcile_provisioned_vms();
+    assert_eq!(reconciled, 1);
+    assert!(
+        svc.list().unwrap().is_empty(),
+        "self-terminated VM should be removed from runners.json during reconciliation"
+    );
+    let vm_ledger = fx
+        .dir
+        .path()
+        .join(crate::insights::spend::VM_RUNTIME_LEDGER_FILE);
+    assert!(
+        vm_ledger.exists(),
+        "reconciling a terminated VM should record a vm.runtime entry"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cloud_provisioner_falls_back_to_v1_on_unsupported_version() {
+    let fx = Fx::new();
+    // Write a tiny helper script that rejects v=2 with unsupported_version and accepts v=1.
+    let v1_helper = fx.dir.path().join("gitpulse-cloud-v1-only");
+    let script = format!(
+        r#"#!/bin/sh
+read -r line
+case "$line" in
+  *'"v":2'*)
+    printf '%s\n' '{{"v":1,"ok":false,"op":"describe","error":{{"code":"unsupported_version","message":"contract version 2 is not supported"}}}}'
+    exit 2
+    ;;
+  *)
+    printf '%s\n' '{{"v":1,"ok":true,"op":"describe","result":{{"instance_id":"{INSTANCE}","state":"running","launched_at":"2026-04-15T10:00:00Z"}}}}'
+    exit 0
+    ;;
+esac
+"#
+    );
+    std::fs::write(&v1_helper, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&v1_helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let prov = CloudProvisioner::new(v1_helper, fx.state.clone());
+    let snap = prov
+        .describe(&format!("us-east-1/{INSTANCE}"))
+        .expect("v1 fallback should succeed")
+        .expect("snapshot present");
+    assert_eq!(snap.state, "running");
+    assert_eq!(snap.launched_at.as_deref(), Some("2026-04-15T10:00:00Z"));
 }

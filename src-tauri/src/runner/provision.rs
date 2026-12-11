@@ -93,6 +93,61 @@ pub struct BudgetCapConfig {
     pub current_spend_cents: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hard_stop: Option<bool>,
+    /// Active UTC billing period (`YYYY-MM`). When the current UTC month
+    /// advances past `period_ym`, `current_spend_cents` resets to 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub period_ym: Option<String>,
+}
+
+/// Returns the UTC `YYYY-MM` period string for a Unix millisecond timestamp.
+pub fn current_utc_period_ym(now_ms: i64) -> String {
+    let ms = u64::try_from(now_ms).unwrap_or(0);
+    let iso = crate::ledger::ids::iso8601_utc(ms);
+    iso.get(0..7).unwrap_or("1970-01").to_string()
+}
+
+/// Resets `current_spend_cents` to 0 when the UTC month rolls over past
+/// `cap.period_ym`. If `period_ym` was absent (legacy file), initializes it
+/// to the current UTC period without erasing mid-month spend. Returns `true`
+/// if `cap` was modified.
+pub fn rollover_budget_if_needed(cap: &mut BudgetCapConfig, now_ms: i64) -> bool {
+    let current = current_utc_period_ym(now_ms);
+    match cap.period_ym.as_deref() {
+        Some(existing) if existing == current => false,
+        Some(_) => {
+            cap.current_spend_cents = 0;
+            cap.period_ym = Some(current);
+            true
+        }
+        None => {
+            cap.period_ym = Some(current);
+            true
+        }
+    }
+}
+
+/// Provider snapshot of a provisioned Cloud VM returned by [`Provisioner::describe`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstanceSnapshot {
+    pub instance_id: String,
+    /// Provider state (e.g. `running`, `pending`, `shutting-down`, `terminated`, `stopped`, `not_found`).
+    pub state: String,
+    /// RFC 3339 launch timestamp reported by the provider, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launched_at: Option<String>,
+    /// Optional provider state transition reason (e.g. `Client.InstanceInitiatedShutdown`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_reason: Option<String>,
+}
+
+impl InstanceSnapshot {
+    /// Whether the instance has terminated or disappeared on the provider side.
+    pub fn is_gone(&self) -> bool {
+        matches!(
+            self.state.as_str(),
+            "terminated" | "shutting-down" | "not_found"
+        )
+    }
 }
 
 /// Request to provision a Cloud VM via a configured [`Provisioner`].
@@ -189,6 +244,12 @@ pub trait Provisioner: Send + Sync {
     }
     /// Destroys the server `resource_id` named.
     fn teardown(&self, resource_id: &str) -> Teardown;
+    /// Queries live instance state and `launched_at` from the provider for
+    /// startup/wake reconciliation. Returns `Ok(None)` when the adapter does
+    /// not support `describe`.
+    fn describe(&self, _resource_id: &str) -> Result<Option<InstanceSnapshot>, String> {
+        Ok(None)
+    }
 }
 
 /// Fail-closed default provisioner when no cloud VM provider adapter is configured.
@@ -711,6 +772,7 @@ mod tests {
             monthly_cap_cents: 0,
             current_spend_cents: 0,
             hard_stop: Some(true),
+            period_ym: Some("2026-12".into()),
         };
         assert!(validate_budget_before_provision(Some(&zero_cap), 50).is_err());
 
@@ -718,10 +780,25 @@ mod tests {
             monthly_cap_cents: 100,
             current_spend_cents: 80,
             hard_stop: Some(true),
+            period_ym: Some("2026-12".into()),
         };
         assert!(validate_budget_before_provision(Some(&tight_cap), 20).is_ok());
         let over = validate_budget_before_provision(Some(&tight_cap), 21).unwrap_err();
         assert!(over.contains("exceeded"), "{over}");
+
+        // UTC month rollover resets current_spend_cents automatically.
+        let mut rolling = BudgetCapConfig {
+            monthly_cap_cents: 500,
+            current_spend_cents: 450,
+            hard_stop: Some(true),
+            period_ym: Some("2026-11".into()),
+        };
+        // 2026-12-01T00:00:00Z = 1_796_083_200_000 ms
+        let dec_2026_ms = 1_796_083_200_000_i64;
+        assert!(rollover_budget_if_needed(&mut rolling, dec_2026_ms));
+        assert_eq!(rolling.period_ym.as_deref(), Some("2026-12"));
+        assert_eq!(rolling.current_spend_cents, 0);
+        assert!(!rollover_budget_if_needed(&mut rolling, dec_2026_ms));
     }
 
     #[test]

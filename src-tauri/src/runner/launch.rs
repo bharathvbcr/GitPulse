@@ -95,6 +95,28 @@ pub fn agent_flags(
     repo: &Path,
     model: Option<&ModelChoice>,
 ) -> Result<Vec<String>, RunnerRefusal> {
+    agent_flags_with_limits(
+        launcher,
+        permission_mode,
+        acknowledged,
+        repo,
+        model,
+        None,
+        None,
+    )
+}
+
+/// [`agent_flags`] with optional per-session USD budget and turn caps passed as
+/// native CLI flags where supported (e.g. Claude `--max-budget-usd` / `--max-turns`).
+pub fn agent_flags_with_limits(
+    launcher: &str,
+    permission_mode: Option<&str>,
+    acknowledged: bool,
+    repo: &Path,
+    model: Option<&ModelChoice>,
+    max_budget_usd: Option<f64>,
+    max_turns: Option<u32>,
+) -> Result<Vec<String>, RunnerRefusal> {
     validate_launcher(launcher)?;
     refuse_mode(permission_mode)?;
     let options = LaunchOptions {
@@ -103,7 +125,7 @@ pub fn agent_flags(
         model,
         hook: None,
     };
-    let flags = interactive_args(
+    let mut flags = interactive_args(
         Some(launcher),
         permission_mode,
         acknowledged,
@@ -114,8 +136,19 @@ pub fn agent_flags(
         false,
         None,
     )
-    .map_err(|message| refusal(Code::InvalidConfig, message))?;
-    Ok(flags.unwrap_or_default())
+    .map_err(|message| refusal(Code::InvalidConfig, message))?
+    .unwrap_or_default();
+    if launcher == "claude" {
+        if let Some(usd) = max_budget_usd.filter(|v| v.is_finite() && *v > 0.0) {
+            flags.push("--max-budget-usd".to_string());
+            flags.push(format!("{usd:.2}"));
+        }
+        if let Some(turns) = max_turns.filter(|t| *t > 0) {
+            flags.push("--max-turns".to_string());
+            flags.push(turns.to_string());
+        }
+    }
+    Ok(flags)
 }
 
 /// How long `start.sh` waits for the Mac's sign-in before it gives up. Longer
@@ -1085,5 +1118,30 @@ mod tests {
             .expect("unset first");
         assert!(unset < mac.find("exec 3<>").unwrap() && unset < mac.find("IFS= read").unwrap());
         assert!(mac.find("WL_PROMPT=").unwrap() < unset);
+    }
+
+    #[test]
+    fn agent_flags_with_limits_appends_claude_budget_and_turn_caps() {
+        let dir = tempfile::tempdir().unwrap();
+        let flags =
+            agent_flags_with_limits("claude", None, false, dir.path(), None, Some(2.5), Some(25))
+                .unwrap();
+        assert!(
+            flags
+                .windows(2)
+                .any(|w| w[0] == "--max-budget-usd" && w[1] == "2.50"),
+            "expected --max-budget-usd 2.50 in {flags:?}"
+        );
+        assert!(
+            flags
+                .windows(2)
+                .any(|w| w[0] == "--max-turns" && w[1] == "25"),
+            "expected --max-turns 25 in {flags:?}"
+        );
+        // Non-claude launchers ignore claude-only budget flags safely.
+        let codex =
+            agent_flags_with_limits("codex", None, false, dir.path(), None, Some(2.5), Some(25))
+                .unwrap();
+        assert!(!codex.iter().any(|f| f == "--max-budget-usd"));
     }
 }

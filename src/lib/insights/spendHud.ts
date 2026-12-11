@@ -35,8 +35,14 @@ export interface SpendSummary {
   pricing_source: string;
   today_cost_usd: number;
   today_cost_nano_usd: number;
+  today_llm_cost_usd?: number;
+  today_remote_llm_cost_usd?: number;
+  today_compute_cost_usd?: number;
   month_cost_usd: number;
   month_cost_nano_usd: number;
+  month_llm_cost_usd?: number;
+  month_remote_llm_cost_usd?: number;
+  month_compute_cost_usd?: number;
   total_input_tokens: number;
   total_output_tokens: number;
   total_cache_read_tokens: number;
@@ -51,6 +57,9 @@ export type BudgetAlertLevel = "ok" | "warn" | "tripped";
 export interface LiveSpendHudModel {
   totalTokens: number;
   costUsd: number;
+  llmCostUsd: number;
+  remoteLlmCostUsd: number;
+  computeCostUsd: number;
   contextPercent: number | null;
   contextWindowTokens: number | null;
   alertLevel: BudgetAlertLevel;
@@ -143,7 +152,12 @@ export function computeLiveSpendHud(input: {
   const estimatedRunUsd =
     runTokens && runTokens.total > 0 ? estimateUsdFromTokens(runTokens) : 0;
   const summaryCost = summary ? summary.today_cost_usd : 0;
-  const costUsd = Math.max(summaryCost, liveCostFromMavi, estimatedRunUsd);
+  const computeCostUsd = summary?.today_compute_cost_usd ?? 0;
+  const remoteLlmCostUsd = summary?.today_remote_llm_cost_usd ?? 0;
+  const summaryLocalLlm =
+    summary?.today_llm_cost_usd ?? Math.max(0, summaryCost - computeCostUsd - remoteLlmCostUsd);
+  const llmCostUsd = Math.max(summaryLocalLlm, liveCostFromMavi, estimatedRunUsd);
+  const costUsd = Math.max(summaryCost, llmCostUsd + remoteLlmCostUsd + computeCostUsd);
 
   const activeModel =
     input.model ??
@@ -192,6 +206,9 @@ export function computeLiveSpendHud(input: {
   return {
     totalTokens,
     costUsd,
+    llmCostUsd,
+    remoteLlmCostUsd,
+    computeCostUsd,
     contextPercent,
     contextWindowTokens,
     alertLevel,

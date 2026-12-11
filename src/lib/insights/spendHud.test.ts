@@ -94,4 +94,40 @@ describe("spendHud", () => {
     expect(hud.alertLevel).toBe("tripped");
     expect(hud.alertReason).toBe("Daily $25.00 cap reached");
   });
+
+  it("exposes combined local LLM, remote LLM, and Cloud VM compute breakdown", () => {
+    const hud = computeLiveSpendHud({
+      summary: {
+        repo_path: "/repo",
+        period_ym: "2026-11",
+        pricing_source: "models.dev",
+        today_cost_usd: 1.9,
+        today_cost_nano_usd: 1_900_000_000,
+        today_llm_cost_usd: 0.4,
+        today_remote_llm_cost_usd: 0.6,
+        today_compute_cost_usd: 0.9,
+        month_cost_usd: 1.9,
+        month_cost_nano_usd: 1_900_000_000,
+        month_llm_cost_usd: 0.4,
+        month_remote_llm_cost_usd: 0.6,
+        month_compute_cost_usd: 0.9,
+        total_input_tokens: 50_000,
+        total_output_tokens: 10_000,
+        total_cache_read_tokens: 0,
+        total_cache_creation_tokens: 0,
+        sessions: [],
+        breakers: { enabled: true, daily_cap_usd: 10, session_cap_usd: 5 },
+        breaker_status: {
+          armed: true,
+          tripped: false,
+          daily_tripped: false,
+          tripped_sessions: [],
+        },
+      },
+    });
+    expect(hud.llmCostUsd).toBeCloseTo(0.4);
+    expect(hud.remoteLlmCostUsd).toBeCloseTo(0.6);
+    expect(hud.computeCostUsd).toBeCloseTo(0.9);
+    expect(hud.costUsd).toBeCloseTo(1.9);
+  });
 });

@@ -14,13 +14,16 @@ use std::path::{Path, PathBuf};
 
 pub const SPEND_BREAKERS_FILE: &str = "spend-breakers.json";
 pub const MODELS_PRICING_CACHE_FILE: &str = "models-pricing-cache.json";
+pub const VM_RUNTIME_LEDGER_FILE: &str = "vm-runtime-ledger.jsonl";
 const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 const MAX_PRICING_CACHE_BYTES: u64 = 256 * 1024;
+const MAX_VM_LEDGER_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_LEDGER_READ_BYTES: usize = 4 * 1024 * 1024;
 const LEDGER_PAGE_SIZE: u32 = 1000;
 const MAX_LEDGER_PAGES: usize = 500;
 const MAX_CAP_USD: f64 = 100_000.0;
 const NANO_PER_USD: f64 = 1_000_000_000.0;
+const NANO_PER_CENT: u64 = 10_000_000;
 
 /// Resolves the per-user configuration directory, honouring
 /// `WAYLODE_TOOL_CONFIG` / `GITPULSE_TOOL_CONFIG` overrides in tests.
@@ -512,6 +515,18 @@ pub struct SpendSummary {
     pub today_cost_nano_usd: u64,
     pub month_cost_usd: f64,
     pub month_cost_nano_usd: u64,
+    #[serde(default)]
+    pub today_llm_cost_usd: f64,
+    #[serde(default)]
+    pub today_remote_llm_cost_usd: f64,
+    #[serde(default)]
+    pub today_compute_cost_usd: f64,
+    #[serde(default)]
+    pub month_llm_cost_usd: f64,
+    #[serde(default)]
+    pub month_remote_llm_cost_usd: f64,
+    #[serde(default)]
+    pub month_compute_cost_usd: f64,
     pub total_input_tokens: u64,
     pub total_output_tokens: u64,
     pub total_cache_read_tokens: u64,
@@ -519,6 +534,179 @@ pub struct SpendSummary {
     pub sessions: Vec<SessionSpendRow>,
     pub breakers: SpendBreakerConfig,
     pub breaker_status: SpendBreakerStatus,
+}
+
+/// One Cloud VM compute runtime billing record persisted locally (`vm.runtime`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmRuntimeEvent {
+    /// Deterministic deduplication key (e.g. `vm-<resource_id>-<start_ms>-<end_ms>`).
+    pub event_id: String,
+    pub ts_utc: String,
+    pub resource_id: String,
+    pub alias: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<String>,
+    pub duration_s: u64,
+    pub hourly_cost_cents: u64,
+    pub cost_cents: u64,
+    pub cost_nano_usd: u64,
+    #[serde(default)]
+    pub terminated: bool,
+}
+
+impl VmRuntimeEvent {
+    pub fn from_cents(
+        event_id: String,
+        ts_utc: String,
+        resource_id: String,
+        alias: String,
+        region: Option<String>,
+        size: Option<String>,
+        duration_s: u64,
+        hourly_cost_cents: u64,
+        cost_cents: u64,
+        terminated: bool,
+    ) -> Self {
+        Self {
+            event_id,
+            ts_utc,
+            resource_id,
+            alias,
+            region,
+            size,
+            duration_s,
+            hourly_cost_cents,
+            cost_cents,
+            cost_nano_usd: cost_cents.saturating_mul(NANO_PER_CENT),
+            terminated,
+        }
+    }
+}
+
+/// Appends a `vm.runtime` event to any associated repository ledgers AND to the
+/// local per-user `vm-runtime-ledger.jsonl` file (100% local, sign-in-free, `0o600`).
+pub fn append_vm_runtime_event(
+    config_dir: Option<&Path>,
+    repo_paths: &[String],
+    event: &VmRuntimeEvent,
+) {
+    let detail_json = serde_json::to_string(event).ok();
+    for repo in repo_paths {
+        if repo.trim().is_empty() {
+            continue;
+        }
+        let _ = crate::ledger::append(crate::ledger::Draft {
+            repo_path: repo.clone(),
+            action: "vm.runtime".into(),
+            actor_kind: Some(crate::ledger::ActorKind::System),
+            actor_id: Some("cloud_vm".into()),
+            object: Some(event.resource_id.clone()),
+            outcome: Some(crate::ledger::Outcome::Ok),
+            duration_ms: i64::try_from(event.duration_s.saturating_mul(1000)).ok(),
+            detail_json: detail_json.clone(),
+            ..Default::default()
+        });
+    }
+    let Some(dir) = config_dir else {
+        return;
+    };
+    let Some(line) = detail_json else {
+        return;
+    };
+    let path = dir.join(VM_RUNTIME_LEDGER_FILE);
+    let _ = std::fs::create_dir_all(dir);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    if let Ok(mut file) = opts.open(&path) {
+        let _ = writeln!(file, "{line}");
+        let _ = file.sync_all();
+    }
+}
+
+/// Appends a remote runner `session.usage` delta event to the repository ledger.
+pub fn append_remote_usage_event(
+    repo_path: &str,
+    session_id: &str,
+    agent_kind: &str,
+    model: Option<&str>,
+    usage: TokenUsage,
+    runner_id: &str,
+    runner_alias: &str,
+) -> Result<(), String> {
+    if usage.input == 0 && usage.output == 0 && usage.cache_read == 0 && usage.cache_creation == 0 {
+        return Ok(());
+    }
+    let detail = serde_json::json!({
+        "remote": true,
+        "runner_id": runner_id,
+        "runner_alias": runner_alias,
+        "model": model.unwrap_or(""),
+        "usage": {
+            "input": usage.input,
+            "output": usage.output,
+            "cache_read": usage.cache_read,
+            "cache_creation": usage.cache_creation,
+        }
+    });
+    crate::ledger::append(crate::ledger::Draft {
+        repo_path: repo_path.to_string(),
+        action: "session.usage".into(),
+        actor_kind: Some(crate::ledger::ActorKind::Agent),
+        actor_id: Some(sanitize_agent_kind(agent_kind)),
+        session_id: Some(session_id.to_string()),
+        outcome: Some(crate::ledger::Outcome::Ok),
+        detail_json: Some(detail.to_string()),
+        ..Default::default()
+    })
+    .map(|_| ())
+    .map_err(|e| format!("Could not record remote session.usage: {e}"))
+}
+
+/// Sums previously recorded `session.usage` token totals for one session in
+/// `repo_path` so remote polling can emit idempotent incremental deltas.
+pub fn recorded_session_usage_totals(repo_path: &str, session_id: &str) -> TokenUsage {
+    let mut totals = TokenUsage::default();
+    let mut after_id: i64 = 0;
+    for _ in 0..MAX_LEDGER_PAGES {
+        let query = EventQuery {
+            after: after_id,
+            limit: LEDGER_PAGE_SIZE,
+            descending: false,
+            action: Some("session.usage".to_string()),
+            session_id: Some(session_id.to_string()),
+            ..Default::default()
+        };
+        let Ok(Some(page)) = query_readonly_page(repo_path, &query, MAX_LEDGER_READ_BYTES) else {
+            break;
+        };
+        if page.events.is_empty() {
+            break;
+        }
+        let mut last_id = after_id;
+        for ev in &page.events {
+            if ev.id > last_id {
+                last_id = ev.id;
+            }
+            if let Some((usage, _, _)) = parse_usage_detail(ev.detail_json.as_deref()) {
+                totals.input = totals.input.saturating_add(usage.input);
+                totals.output = totals.output.saturating_add(usage.output);
+                totals.cache_read = totals.cache_read.saturating_add(usage.cache_read);
+                totals.cache_creation = totals.cache_creation.saturating_add(usage.cache_creation);
+            }
+        }
+        if last_id <= after_id || (!page.more && !page.byte_capped) {
+            break;
+        }
+        after_id = last_id;
+    }
+    totals
 }
 
 fn utc_today_and_period() -> (String, String) {
@@ -581,7 +769,7 @@ fn json_token_u64(v: &serde_json::Value) -> u64 {
     0
 }
 
-fn parse_usage_detail(detail_json: Option<&str>) -> Option<(TokenUsage, Option<String>)> {
+fn parse_usage_detail(detail_json: Option<&str>) -> Option<(TokenUsage, Option<String>, bool)> {
     let raw = detail_json?;
     let val: serde_json::Value = serde_json::from_str(raw).ok()?;
     let u = val.get("usage")?;
@@ -600,7 +788,65 @@ fn parse_usage_detail(detail_json: Option<&str>) -> Option<(TokenUsage, Option<S
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    Some((usage, model))
+    let is_remote = val
+        .get("remote")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    Some((usage, model, is_remote))
+}
+
+fn parse_vm_runtime_detail(detail_json: Option<&str>) -> Option<(u64, Option<String>)> {
+    let raw = detail_json?;
+    let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let nano = val
+        .get("cost_nano_usd")
+        .and_then(serde_json::Value::as_u64)
+        .or_else(|| {
+            val.get("cost_cents")
+                .and_then(serde_json::Value::as_u64)
+                .map(|c| c.saturating_mul(NANO_PER_CENT))
+        })?;
+    if nano == 0 {
+        return None;
+    }
+    let event_id = val
+        .get("event_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some((nano, event_id))
+}
+
+fn read_local_vm_runtime_events(config_dir: Option<&Path>) -> Vec<VmRuntimeEvent> {
+    let Some(dir) = config_dir else {
+        return Vec::new();
+    };
+    let path = dir.join(VM_RUNTIME_LEDGER_FILE);
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        return Vec::new();
+    };
+    if !meta.is_file() || meta.len() > MAX_VM_LEDGER_BYTES {
+        return Vec::new();
+    }
+    let Ok(file) = std::fs::File::open(&path) else {
+        return Vec::new();
+    };
+    let mut buf = Vec::new();
+    if file
+        .take(MAX_VM_LEDGER_BYTES + 1)
+        .read_to_end(&mut buf)
+        .is_err()
+        || buf.len() as u64 > MAX_VM_LEDGER_BYTES
+    {
+        return Vec::new();
+    }
+    let Ok(text) = String::from_utf8(buf) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|line| serde_json::from_str::<VmRuntimeEvent>(line.trim()).ok())
+        .collect()
 }
 
 /// Evaluates solo daily/session runaway circuit breakers (100% local & free in Primary).
@@ -676,8 +922,12 @@ pub fn spend_summary_in_dir(
     let (catalog, pricing_source) = load_pricing_catalog(config_dir);
     let breakers = load_breaker_config_in_dir(config_dir);
 
-    let mut today_nano: u64 = 0;
-    let mut month_nano: u64 = 0;
+    let mut today_local_llm_nano: u64 = 0;
+    let mut today_remote_llm_nano: u64 = 0;
+    let mut today_compute_nano: u64 = 0;
+    let mut month_local_llm_nano: u64 = 0;
+    let mut month_remote_llm_nano: u64 = 0;
+    let mut month_compute_nano: u64 = 0;
     let mut total_input: u64 = 0;
     let mut total_output: u64 = 0;
     let mut total_cache_read: u64 = 0;
@@ -721,16 +971,24 @@ pub fn spend_summary_in_dir(
             if !ev.ts_utc.starts_with(&period_ym) {
                 continue;
             }
-            let Some((usage, model_opt)) = parse_usage_detail(ev.detail_json.as_deref()) else {
+            let Some((usage, model_opt, is_remote)) = parse_usage_detail(ev.detail_json.as_deref())
+            else {
                 continue;
             };
             let agent_kind = sanitize_agent_kind(ev.actor_id.as_deref().unwrap_or(&ev.actor_kind));
             let pricing = resolve_model_pricing(&catalog, model_opt.as_deref(), &agent_kind);
             let nano = compute_cost_nano_usd(usage, pricing);
 
-            month_nano = month_nano.saturating_add(nano);
-            if ev.ts_utc.starts_with(today_prefix) {
-                today_nano = today_nano.saturating_add(nano);
+            if is_remote {
+                month_remote_llm_nano = month_remote_llm_nano.saturating_add(nano);
+                if ev.ts_utc.starts_with(today_prefix) {
+                    today_remote_llm_nano = today_remote_llm_nano.saturating_add(nano);
+                }
+            } else {
+                month_local_llm_nano = month_local_llm_nano.saturating_add(nano);
+                if ev.ts_utc.starts_with(today_prefix) {
+                    today_local_llm_nano = today_local_llm_nano.saturating_add(nano);
+                }
             }
             total_input = total_input.saturating_add(usage.input);
             total_output = total_output.saturating_add(usage.output);
@@ -765,6 +1023,83 @@ pub fn spend_summary_in_dir(
         }
         after_id = last_id;
     }
+
+    // Ingest `vm.runtime` events from the repository ledger and local
+    // per-user `vm-runtime-ledger.jsonl`, deduplicating by `event_id`.
+    let mut seen_vm_events = std::collections::BTreeSet::<String>::new();
+    let mut vm_after_id: i64 = 0;
+    for _ in 0..MAX_LEDGER_PAGES {
+        let query = EventQuery {
+            after: vm_after_id,
+            limit: LEDGER_PAGE_SIZE,
+            descending: false,
+            since_ts: Some(period_since_ts.clone()),
+            action: Some("vm.runtime".to_string()),
+            ..Default::default()
+        };
+        let Some(page) =
+            query_readonly_page(&repo_str, &query, MAX_LEDGER_READ_BYTES).map_err(|e| {
+                CommandError::plain(format!("Could not read ledger for vm.runtime spend: {e}"))
+            })?
+        else {
+            break;
+        };
+        if page.events.is_empty() {
+            break;
+        }
+        let mut last_id = vm_after_id;
+        for ev in &page.events {
+            if ev.id > last_id {
+                last_id = ev.id;
+            }
+            if !ev.ts_utc.starts_with(&period_ym) {
+                continue;
+            }
+            let Some((nano, event_id)) = parse_vm_runtime_detail(ev.detail_json.as_deref()) else {
+                continue;
+            };
+            if let Some(id) = event_id {
+                if !seen_vm_events.insert(id) {
+                    continue;
+                }
+            }
+            month_compute_nano = month_compute_nano.saturating_add(nano);
+            if ev.ts_utc.starts_with(today_prefix) {
+                today_compute_nano = today_compute_nano.saturating_add(nano);
+            }
+        }
+        if last_id <= vm_after_id || (!page.more && !page.byte_capped) {
+            break;
+        }
+        vm_after_id = last_id;
+    }
+    for vm_ev in read_local_vm_runtime_events(config_dir) {
+        if !vm_ev.ts_utc.starts_with(&period_ym) {
+            continue;
+        }
+        let nano = if vm_ev.cost_nano_usd > 0 {
+            vm_ev.cost_nano_usd
+        } else {
+            vm_ev.cost_cents.saturating_mul(NANO_PER_CENT)
+        };
+        if nano == 0 {
+            continue;
+        }
+        if !vm_ev.event_id.is_empty() && !seen_vm_events.insert(vm_ev.event_id) {
+            continue;
+        }
+        month_compute_nano = month_compute_nano.saturating_add(nano);
+        if vm_ev.ts_utc.starts_with(today_prefix) {
+            today_compute_nano = today_compute_nano.saturating_add(nano);
+        }
+    }
+
+    let today_nano = today_local_llm_nano
+        .saturating_add(today_remote_llm_nano)
+        .saturating_add(today_compute_nano);
+    let month_nano = month_local_llm_nano
+        .saturating_add(month_remote_llm_nano)
+        .saturating_add(month_compute_nano);
 
     let session_cap = if breakers.enabled {
         breakers.session_cap_usd
@@ -807,6 +1142,12 @@ pub fn spend_summary_in_dir(
         today_cost_nano_usd: today_nano,
         month_cost_usd: nano_to_usd(month_nano),
         month_cost_nano_usd: month_nano,
+        today_llm_cost_usd: nano_to_usd(today_local_llm_nano),
+        today_remote_llm_cost_usd: nano_to_usd(today_remote_llm_nano),
+        today_compute_cost_usd: nano_to_usd(today_compute_nano),
+        month_llm_cost_usd: nano_to_usd(month_local_llm_nano),
+        month_remote_llm_cost_usd: nano_to_usd(month_remote_llm_nano),
+        month_compute_cost_usd: nano_to_usd(month_compute_nano),
         total_input_tokens: total_input,
         total_output_tokens: total_output,
         total_cache_read_tokens: total_cache_read,
@@ -1168,5 +1509,114 @@ mod tests {
         ] {
             assert!(validate_breaker_config(&bad).is_err());
         }
+    }
+
+    #[test]
+    fn unified_ledger_combines_local_llm_remote_llm_and_vm_compute_and_trips_breaker() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let repo_str = repo.to_string_lossy().into_owned();
+        let (today, period) = utc_today_and_period();
+
+        // 1. Local LLM usage (~$0.30 for claude-sonnet-4-6: 100k input @ $3/M = $0.30).
+        crate::ledger::append(crate::ledger::Draft {
+            repo_path: repo_str.clone(),
+            action: "session.usage".into(),
+            actor_kind: Some(ActorKind::Agent),
+            actor_id: Some("claude".into()),
+            session_id: Some("local-sess".into()),
+            outcome: Some(Outcome::Ok),
+            detail_json: Some(
+                serde_json::json!({
+                    "model": "claude-sonnet-4-6",
+                    "usage": { "input": 100_000, "output": 0, "cache_read": 0, "cache_creation": 0 }
+                })
+                .to_string(),
+            ),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // 2. Remote runner LLM usage (~$0.60 for claude-sonnet-4-6: 200k input @ $3/M = $0.60).
+        append_remote_usage_event(
+            &repo_str,
+            "remote-sess",
+            "claude",
+            Some("claude-sonnet-4-6"),
+            TokenUsage {
+                input: 200_000,
+                output: 0,
+                cache_read: 0,
+                cache_creation: 0,
+            },
+            "r-vm1",
+            "gp-cloud-1",
+        )
+        .unwrap();
+
+        // 3. Cloud VM compute runtime ($0.50 = 50 cents), written to BOTH config_dir
+        //    and repo ledger to verify deduplication by event_id.
+        let vm_ev = VmRuntimeEvent::from_cents(
+            "vm-i-abc-1000-2000".into(),
+            format!("{today}T12:00:00Z"),
+            "us-east-1/i-abc".into(),
+            "gp-cloud-1".into(),
+            Some("us-east-1".into()),
+            Some("medium".into()),
+            3600,
+            50,
+            50,
+            true,
+        );
+        append_vm_runtime_event(Some(dir.path()), &[repo_str.clone()], &vm_ev);
+
+        // Set daily cap to $1.00 — combined spend is $0.30 + $0.60 + $0.50 = $1.40 -> tripped!
+        save_breaker_config_in_dir(
+            dir.path(),
+            &SpendBreakerConfig {
+                enabled: true,
+                daily_cap_usd: Some(1.0),
+                session_cap_usd: Some(5.0),
+            },
+        )
+        .unwrap();
+
+        let summary =
+            spend_summary_in_dir(&repo_str, Some(dir.path()), Some(&today), Some(&period)).unwrap();
+        assert!(
+            (summary.today_llm_cost_usd - 0.30).abs() < 0.01,
+            "local={}",
+            summary.today_llm_cost_usd
+        );
+        assert!(
+            (summary.today_remote_llm_cost_usd - 0.60).abs() < 0.01,
+            "remote={}",
+            summary.today_remote_llm_cost_usd
+        );
+        assert!(
+            (summary.today_compute_cost_usd - 0.50).abs() < 0.01,
+            "compute={}",
+            summary.today_compute_cost_usd
+        );
+        assert!(
+            (summary.today_cost_usd - 1.40).abs() < 0.01,
+            "total={}",
+            summary.today_cost_usd
+        );
+        assert!(
+            summary.breaker_status.daily_tripped,
+            "combined LLM + compute should trip daily breaker"
+        );
+
+        // Verify recorded_session_usage_totals tracks the remote session cleanly.
+        let totals = recorded_session_usage_totals(&repo_str, "remote-sess");
+        assert_eq!(totals.input, 200_000);
     }
 }

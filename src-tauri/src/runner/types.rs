@@ -152,6 +152,7 @@ pub struct CloudVmView {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ProvisionBudgetView {
     pub cap_set: bool,
+    pub period_ym: String,
     pub monthly_cap_cents: u64,
     pub current_spend_cents: u64,
     pub remaining_cents: u64,

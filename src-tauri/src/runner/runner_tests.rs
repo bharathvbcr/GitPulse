@@ -3479,6 +3479,7 @@ fn remove_refuses_provisioned_cloud_vm_without_teardown() {
                 hourly_cost_cents: Some(12),
                 region: Some("us-east".into()),
                 size: Some("small".into()),
+                last_accrued_at: Some(NOW_MS),
             }),
             last_probe: None,
             tools: None,

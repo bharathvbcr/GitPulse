@@ -46,4 +46,11 @@ describe("RunnersPanel", () => {
     expect(source).toContain("parseHourlyEstimateCents(vmHourlyCents)");
     expect(source).not.toContain("vmHourlyCents.trim()");
   });
+
+  it("displays accrued monthly compute spend with period_ym and avoids duplicate /hr suffix", () => {
+    expect(source).not.toContain("{vm.hourly_cost_usd}/hr");
+    expect(source).toContain("{vm.hourly_cost_usd}");
+    expect(source).toContain("budget.period_ym");
+    expect(source).toContain("auto-shutdown timer");
+  });
 });

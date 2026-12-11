@@ -1274,10 +1274,18 @@ impl RunnerService {
         format!("${:.2}/hr", (cents as f64) / 100.0)
     }
 
-    fn budget_view(file: &RunnersFile) -> ProvisionBudgetView {
+    fn budget_view(file: &RunnersFile, now_ms: i64) -> ProvisionBudgetView {
+        let current_period = provision::current_utc_period_ym(now_ms);
         let cap = file.provision_budget.as_ref();
         let monthly_cap_cents = cap.map_or(0, |c| c.monthly_cap_cents);
-        let current_spend_cents = cap.map_or(0, |c| c.current_spend_cents);
+        let rolled_over = cap
+            .and_then(|c| c.period_ym.as_deref())
+            .is_some_and(|p| p != current_period);
+        let current_spend_cents = if rolled_over {
+            0
+        } else {
+            cap.map_or(0, |c| c.current_spend_cents)
+        };
         let remaining_cents = monthly_cap_cents.saturating_sub(current_spend_cents);
         let cap_set = monthly_cap_cents > 0;
         let vms = file
@@ -1307,6 +1315,7 @@ impl RunnerService {
             .collect();
         ProvisionBudgetView {
             cap_set,
+            period_ym: current_period,
             monthly_cap_cents,
             current_spend_cents,
             remaining_cents,
@@ -1314,11 +1323,147 @@ impl RunnerService {
         }
     }
 
-    /// Reads the Cloud VM monthly budget status and provisioned VM list.
+    /// Reads the Cloud VM monthly budget status and provisioned VM list,
+    /// reconciling any active or self-terminated VMs first.
     pub fn provision_budget_status(&self) -> Result<ProvisionBudgetView, RunnerError> {
         self.gate_cloud_vms()?;
+        let _ = self.reconcile_provisioned_vms();
         let file = self.load()?;
-        Ok(Self::budget_view(&file))
+        Ok(Self::budget_view(&file, self.now_ms()))
+    }
+
+    /// Reconciles provisioned Cloud VMs against the provider (`describe`),
+    /// rolling over the UTC monthly budget if needed, accruing elapsed runtime
+    /// since `last_accrued_at`, recording `vm.runtime` spend in the local
+    /// ledger, and removing VMs that self-terminated while the laptop slept.
+    pub fn reconcile_provisioned_vms(&self) -> usize {
+        let now = self.now_ms();
+        let file = match self.load() {
+            Ok(f) => f,
+            Err(_) => return 0,
+        };
+        let provisioned: Vec<Runner> = file
+            .runners
+            .iter()
+            .filter(|r| r.origin == Origin::Provisioned && r.provisioner.is_some())
+            .cloned()
+            .collect();
+
+        // Roll over monthly budget even when no VMs are currently active.
+        if file.provision_budget.as_ref().is_some_and(|b| {
+            b.period_ym.as_deref() != Some(provision::current_utc_period_ym(now).as_str())
+        }) {
+            let _ = self.update(|f| {
+                if let Some(b) = f.provision_budget.as_mut() {
+                    provision::rollover_budget_if_needed(b, now);
+                }
+                Ok(())
+            });
+        }
+
+        if provisioned.is_empty() {
+            return 0;
+        }
+
+        let provisioner = self.provisioner();
+        let config_dir = self.cloud_vms_config_dir().ok();
+        let mut reconciled_count = 0usize;
+
+        for runner in provisioned {
+            let Some(rec) = runner.provisioner.clone() else {
+                continue;
+            };
+            let snapshot = provisioner.describe(&rec.resource_id).ok().flatten();
+            let gone = snapshot.as_ref().is_some_and(|s| s.is_gone());
+            let launch_ms = snapshot
+                .as_ref()
+                .and_then(|s| s.launched_at.as_deref())
+                .and_then(parse_rfc3339_utc_ms)
+                .map(|aws_ms| aws_ms.min(rec.created_at))
+                .unwrap_or(rec.created_at);
+            let hourly = rec.hourly_cost_cents.unwrap_or(0);
+            let prev_accrued = rec.last_accrued_at.unwrap_or(launch_ms);
+            let (budget_delta, ledger_cents, duration_s) =
+                compute_vm_accrual(launch_ms, rec.last_accrued_at, now, hourly);
+
+            let mut cleaned_files: Option<(Option<String>, Option<String>)> = None;
+            let update_ok = self
+                .update(|f| {
+                    if let Some(b) = f.provision_budget.as_mut() {
+                        provision::rollover_budget_if_needed(b, now);
+                        b.current_spend_cents = b.current_spend_cents.saturating_add(budget_delta);
+                    }
+                    if gone {
+                        if let Some(pos) = f.runners.iter().position(|r| r.id == runner.id) {
+                            let removed = f.runners.remove(pos);
+                            cleaned_files =
+                                Some((removed.ssh.known_hosts_file, removed.ssh.config_file));
+                        }
+                    } else if let Some(r) = f.runners.iter_mut().find(|r| r.id == runner.id) {
+                        if let Some(p) = r.provisioner.as_mut() {
+                            if budget_delta > 0 || p.last_accrued_at.is_none() {
+                                p.last_accrued_at = Some(now);
+                            }
+                        }
+                    }
+                    Ok(())
+                })
+                .is_ok();
+
+            if !update_ok {
+                continue;
+            }
+
+            if gone || ledger_cents > 0 {
+                let effective_ledger_cents = if gone && ledger_cents == 0 {
+                    // Self-terminated before any accrual was logged: record the
+                    // initial minimum hour charge so the ledger matches spend.
+                    if rec.last_accrued_at.is_none_or(|t| t <= launch_ms) {
+                        hourly
+                    } else {
+                        0
+                    }
+                } else {
+                    ledger_cents
+                };
+                if effective_ledger_cents > 0 {
+                    let repo_paths = distinct_repo_paths(&runner.sessions);
+                    let ts_utc = crate::ledger::ids::iso8601_utc(u64::try_from(now).unwrap_or(0));
+                    let event_id = format!("vm-{}-{}-{}", rec.resource_id, prev_accrued, now);
+                    let ev = crate::insights::spend::VmRuntimeEvent::from_cents(
+                        event_id,
+                        ts_utc,
+                        rec.resource_id.clone(),
+                        runner.alias.clone(),
+                        rec.region.clone(),
+                        rec.size.clone(),
+                        duration_s,
+                        hourly,
+                        effective_ledger_cents,
+                        gone,
+                    );
+                    crate::insights::spend::append_vm_runtime_event(
+                        config_dir.as_deref(),
+                        &repo_paths,
+                        &ev,
+                    );
+                }
+            }
+
+            if let Some((kh, cfg)) = cleaned_files {
+                self.forget_approvals(&runner.id);
+                if let Some(path) = kh {
+                    self.remove_owned_known_hosts(&path);
+                }
+                if let Some(path) = cfg {
+                    self.remove_owned_ssh_config(&path);
+                }
+                reconciled_count += 1;
+            } else if budget_delta > 0 {
+                reconciled_count += 1;
+            }
+        }
+        reconciled_count
     }
 
     fn cloud_vms_config_dir(&self) -> Result<PathBuf, RunnerError> {
@@ -1359,16 +1504,21 @@ impl RunnerService {
         let saved = provision::save_cloud_vms_config_in_dir(&dir, &input)
             .map_err(|msg| refuse(Code::InvalidConfig, msg))?;
         let cap = saved.monthly_budget_cap_cents;
+        let now = self.now_ms();
         self.update(|file| {
-            let current_spend_cents = file
+            let mut next = file
                 .provision_budget
-                .as_ref()
-                .map_or(0, |b| b.current_spend_cents);
-            file.provision_budget = Some(provision::BudgetCapConfig {
-                monthly_cap_cents: cap,
-                current_spend_cents,
-                hard_stop: Some(true),
-            });
+                .clone()
+                .unwrap_or(provision::BudgetCapConfig {
+                    monthly_cap_cents: cap,
+                    current_spend_cents: 0,
+                    hard_stop: Some(true),
+                    period_ym: Some(provision::current_utc_period_ym(now)),
+                });
+            provision::rollover_budget_if_needed(&mut next, now);
+            next.monthly_cap_cents = cap;
+            next.hard_stop = Some(true);
+            file.provision_budget = Some(next);
             Ok(())
         })?;
         Ok(provision::CloudVmsConfigView::from(saved))
@@ -1387,17 +1537,22 @@ impl RunnerService {
             )
             .into());
         }
+        let now = self.now_ms();
         let view = self.update(|file| {
-            let current_spend_cents = file
+            let mut next = file
                 .provision_budget
-                .as_ref()
-                .map_or(0, |b| b.current_spend_cents);
-            file.provision_budget = Some(provision::BudgetCapConfig {
-                monthly_cap_cents,
-                current_spend_cents,
-                hard_stop: Some(true),
-            });
-            Ok(Self::budget_view(file))
+                .clone()
+                .unwrap_or(provision::BudgetCapConfig {
+                    monthly_cap_cents,
+                    current_spend_cents: 0,
+                    hard_stop: Some(true),
+                    period_ym: Some(provision::current_utc_period_ym(now)),
+                });
+            provision::rollover_budget_if_needed(&mut next, now);
+            next.monthly_cap_cents = monthly_cap_cents;
+            next.hard_stop = Some(true);
+            file.provision_budget = Some(next);
+            Ok(Self::budget_view(file, now))
         })?;
         Ok(view)
     }
@@ -1515,6 +1670,7 @@ impl RunnerService {
                 hourly_cost_cents: Some(outcome.hourly_cost_cents),
                 region: Some(req.region.trim().to_string()),
                 size: Some(req.size.trim().to_string()),
+                last_accrued_at: Some(now),
             }),
             last_probe: None,
             tools: None,
@@ -1553,6 +1709,7 @@ impl RunnerService {
                 return Err(refuse(code, msg));
             }
             if let Some(budget) = file.provision_budget.as_mut() {
+                provision::rollover_budget_if_needed(budget, now);
                 budget.current_spend_cents = budget
                     .current_spend_cents
                     .saturating_add(outcome.hourly_cost_cents);
@@ -1626,13 +1783,55 @@ impl RunnerService {
             }
         };
 
+        let now = self.now_ms();
+        let hourly = record.hourly_cost_cents.unwrap_or(0);
+        let prev_accrued = record.last_accrued_at.unwrap_or(record.created_at);
+        let (budget_delta, ledger_cents, duration_s) =
+            compute_vm_accrual(record.created_at, record.last_accrued_at, now, hourly);
+        let effective_ledger_cents = if ledger_cents == 0
+            && record
+                .last_accrued_at
+                .is_none_or(|t| t <= record.created_at)
+        {
+            hourly
+        } else {
+            ledger_cents
+        };
+
         let (known_hosts_to_clean, ssh_config_to_clean) = self.update(|file| {
+            if let Some(budget) = file.provision_budget.as_mut() {
+                provision::rollover_budget_if_needed(budget, now);
+                budget.current_spend_cents =
+                    budget.current_spend_cents.saturating_add(budget_delta);
+            }
             let Some(pos) = file.runners.iter().position(|r| r.id == runner_id) else {
                 return Err(refuse(Code::UnknownRunner, "No runner has that id."));
             };
             let removed = file.runners.remove(pos);
             Ok((removed.ssh.known_hosts_file, removed.ssh.config_file))
         })?;
+        if effective_ledger_cents > 0 {
+            let repo_paths = distinct_repo_paths(&runner.sessions);
+            let ts_utc = crate::ledger::ids::iso8601_utc(u64::try_from(now).unwrap_or(0));
+            let event_id = format!("vm-{}-{}-{}", record.resource_id, prev_accrued, now);
+            let ev = crate::insights::spend::VmRuntimeEvent::from_cents(
+                event_id,
+                ts_utc,
+                record.resource_id.clone(),
+                runner.alias.clone(),
+                record.region.clone(),
+                record.size.clone(),
+                duration_s,
+                hourly,
+                effective_ledger_cents,
+                true,
+            );
+            crate::insights::spend::append_vm_runtime_event(
+                self.cloud_vms_config_dir().ok().as_deref(),
+                &repo_paths,
+                &ev,
+            );
+        }
         self.forget_approvals(runner_id);
         if let Some(path) = known_hosts_to_clean {
             self.remove_owned_known_hosts(&path);
@@ -2009,6 +2208,24 @@ impl RunnerService {
             }
             Ok(())
         })?;
+        // Best-effort poll remote token usage for live sessions so the local
+        // spend ledger stays current while remote agents are running.
+        for session in &runner.sessions {
+            if !live.contains(&session.id) {
+                continue;
+            }
+            if let Ok(collected) = self.run_script(
+                &self.env_for(&runner),
+                &runner.alias,
+                "Collecting remote usage",
+                COLLECT,
+                &[&tools.git, &session.repo_key, &session.id, "peek"],
+                SCRIPT_TIMEOUT,
+            ) {
+                let answer = key_values(&collected.stdout);
+                self.ingest_remote_usage_kv(&runner, session, &answer);
+            }
+        }
         Ok(Some(live))
     }
 
@@ -2936,12 +3153,41 @@ impl RunnerService {
         self.gate(false)?;
         launch::validate_launcher(request.launcher)?;
         let defaults = crate::tool_config::agent_defaults();
-        let flags = launch::agent_flags(
+        let config_dir = self.cloud_vms_config_dir().ok();
+        let mut effective_session_cap: Option<f64> = None;
+        if let Ok(summary) = crate::insights::spend::spend_summary_in_dir(
+            request.repo_path,
+            config_dir.as_deref(),
+            None,
+            None,
+        ) {
+            if summary.breaker_status.daily_tripped {
+                let reason = summary.breaker_status.reason.unwrap_or_else(|| {
+                    "Daily spend limit reached; remote agent launch blocked.".to_string()
+                });
+                return Err(refuse(Code::BudgetExceeded, reason).into());
+            }
+            let session_cap = summary.breakers.session_cap_usd.filter(|&c| c > 0.0);
+            let remaining_daily = summary
+                .breakers
+                .daily_cap_usd
+                .filter(|&c| c > 0.0)
+                .map(|c| (c - summary.today_cost_usd).max(0.01));
+            effective_session_cap = match (session_cap, remaining_daily) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+        }
+        let flags = launch::agent_flags_with_limits(
             request.launcher,
             request.permission_mode,
             request.acknowledged,
             Path::new(request.repo_path),
             defaults.model_for(request.launcher),
+            effective_session_cap,
+            None,
         )?;
         let prompt = request.prompt.map(str::trim).filter(|p| !p.is_empty());
         if let Some(prompt) = prompt {
@@ -3737,6 +3983,11 @@ impl RunnerService {
             }
         };
         self.set_tick_problem(None);
+        let file = if self.reconcile_provisioned_vms() > 0 {
+            self.load().unwrap_or(file)
+        } else {
+            file
+        };
         let now = self.now_ms();
         for runner in &file.runners {
             let Some(tools) = &runner.tools else {
@@ -3854,6 +4105,7 @@ impl RunnerService {
             SCRIPT_TIMEOUT,
         )?;
         let answer = key_values(&collected.stdout);
+        self.ingest_remote_usage_kv(&runner, &session, &answer);
         let (Some(tip), Some(tree)) = (answer.get("tip"), answer.get("tree")) else {
             return Err(refuse(
                 Code::RemoteFailed,
@@ -4031,6 +4283,69 @@ impl RunnerService {
         })?;
         Ok(())
     }
+
+    /// Ingests cumulative remote token usage key-values emitted by
+    /// `collect.v1.sh` (`usage_input`, `usage_output`, `usage_cache_read`,
+    /// `usage_cache_creation`, `usage_model`) as an incremental `session.usage`
+    /// delta in the local repository ledger.
+    fn ingest_remote_usage_kv(
+        &self,
+        runner: &Runner,
+        session: &Session,
+        answer: &BTreeMap<String, String>,
+    ) {
+        let parse_u64 = |k: &str| {
+            answer
+                .get(k)
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(0)
+        };
+        let reported = crate::insights::spend::TokenUsage {
+            input: parse_u64("usage_input"),
+            output: parse_u64("usage_output"),
+            cache_read: parse_u64("usage_cache_read"),
+            cache_creation: parse_u64("usage_cache_creation"),
+        };
+        if reported.input == 0
+            && reported.output == 0
+            && reported.cache_read == 0
+            && reported.cache_creation == 0
+        {
+            return;
+        }
+        let recorded =
+            crate::insights::spend::recorded_session_usage_totals(&session.repo_path, &session.id);
+        let delta = crate::insights::spend::TokenUsage {
+            input: reported.input.saturating_sub(recorded.input),
+            output: reported.output.saturating_sub(recorded.output),
+            cache_read: reported.cache_read.saturating_sub(recorded.cache_read),
+            cache_creation: reported
+                .cache_creation
+                .saturating_sub(recorded.cache_creation),
+        };
+        if delta.input == 0
+            && delta.output == 0
+            && delta.cache_read == 0
+            && delta.cache_creation == 0
+        {
+            return;
+        }
+        let model = answer
+            .get("usage_model")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty());
+        if let Err(err) = crate::insights::spend::append_remote_usage_event(
+            &session.repo_path,
+            &session.id,
+            &session.launcher,
+            model,
+            delta,
+            &runner.id,
+            &runner.alias,
+        ) {
+            log::warn!(target: "runner", "{err}");
+        }
+    }
 }
 
 /// Starts the kill-switch tick on a supervised thread: a panicking tick is
@@ -4041,10 +4356,13 @@ pub fn start_tick() -> std::io::Result<std::thread::JoinHandle<()>> {
     crate::supervisor::spawn_loop("gitpulse-runner-killswitch", TICK_INTERVAL, || {
         let path = registry::default_path();
         let busy = match registry::load(path.as_deref()) {
-            Ok(file) => !file
-                .runners
-                .iter()
-                .all(|r| r.sessions.iter().all(|s| s.state == SessionState::Ended)),
+            Ok(file) => {
+                file.runners.iter().any(|r| r.origin == Origin::Provisioned)
+                    || !file
+                        .runners
+                        .iter()
+                        .all(|r| r.sessions.iter().all(|s| s.state == SessionState::Ended))
+            }
             // An unreadable file is not an idle one: the sessions it holds
             // cannot be named, so they cannot be stopped. The tick runs on the
             // service, which records and logs that.
@@ -4119,4 +4437,86 @@ fn classify_git_transport(message: &str) -> RunnerRefusal {
             ssh::stderr_tail(message.as_bytes())
         ),
     )
+}
+
+/// Parses an RFC3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ` or fractional
+/// seconds) into Unix epoch milliseconds.
+fn parse_rfc3339_utc_ms(raw: &str) -> Option<i64> {
+    let s = raw.trim().strip_suffix('Z')?;
+    let (date_part, time_part) = s.split_once('T')?;
+    let mut d = date_part.split('-');
+    let year: i64 = d.next()?.parse().ok()?;
+    let month: u32 = d.next()?.parse().ok()?;
+    let day: u32 = d.next()?.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let time_whole = time_part.split('.').next()?;
+    let mut t = time_whole.split(':');
+    let hour: i64 = t.next()?.parse().ok()?;
+    let minute: i64 = t.next()?.parse().ok()?;
+    let second: i64 = t.next()?.parse().ok()?;
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=60).contains(&second) {
+        return None;
+    }
+    // Howard Hinnant's civil-from-days inverse: days since 1970-01-01.
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = i64::from(month);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days
+        .checked_mul(86_400)?
+        .checked_add(hour * 3_600 + minute * 60 + second)?;
+    secs.checked_mul(1_000)
+}
+
+fn billable_cents_for_elapsed_ms(elapsed_ms: i64, hourly_cents: u64) -> u64 {
+    if hourly_cents == 0 || elapsed_ms <= 0 {
+        return 0;
+    }
+    let num = (elapsed_ms as u128).saturating_mul(u128::from(hourly_cents));
+    num.div_ceil(3_600_000) as u64
+}
+
+/// Computes `(budget_delta_cents, ledger_delta_cents, duration_s)` for a
+/// provisioned VM between `last_accrued_at` (or `launch_ms`) and `now_ms`.
+///
+/// `provision_vm` reserves the initial `hourly_cents` upfront in
+/// `provision_budget.current_spend_cents`, so `budget_delta_cents` only
+/// increments once cumulative elapsed spend exceeds that first hour, while
+/// `ledger_delta_cents` tracks actual cumulative runtime cents for `vm.runtime`.
+fn compute_vm_accrual(
+    launch_ms: i64,
+    last_accrued_at: Option<i64>,
+    now_ms: i64,
+    hourly_cents: u64,
+) -> (u64, u64, u64) {
+    let prev_ms = last_accrued_at.unwrap_or(launch_ms).max(launch_ms);
+    let duration_s = u64::try_from(now_ms.saturating_sub(prev_ms)).unwrap_or(0) / 1_000;
+    let total_billable =
+        billable_cents_for_elapsed_ms(now_ms.saturating_sub(launch_ms), hourly_cents);
+    let prev_elapsed = prev_ms.saturating_sub(launch_ms);
+    let prev_budget_billed =
+        billable_cents_for_elapsed_ms(prev_elapsed, hourly_cents).max(hourly_cents);
+    let budget_delta = total_billable.saturating_sub(prev_budget_billed);
+    let prev_ledger_billed = if last_accrued_at.is_none_or(|t| t <= launch_ms) {
+        0
+    } else {
+        billable_cents_for_elapsed_ms(prev_elapsed, hourly_cents)
+    };
+    let ledger_delta = total_billable.saturating_sub(prev_ledger_billed);
+    (budget_delta, ledger_delta, duration_s)
+}
+
+fn distinct_repo_paths(sessions: &[Session]) -> Vec<String> {
+    let mut set = BTreeSet::new();
+    for s in sessions {
+        if !s.repo_path.trim().is_empty() {
+            set.insert(s.repo_path.clone());
+        }
+    }
+    set.into_iter().collect()
 }

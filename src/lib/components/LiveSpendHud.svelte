@@ -77,6 +77,22 @@
   const tone = $derived(
     hud.alertLevel === "tripped" ? "danger" : hud.alertLevel === "warn" ? "warn" : "neutral",
   );
+
+  const breakdownTooltip = $derived.by(() => {
+    const parts = [
+      `Live spend ${formatUsd(hud.costUsd)}`,
+      `${formatCompactTokens(hud.totalTokens)} tokens`,
+    ];
+    if (hud.computeCostUsd > 0 || hud.remoteLlmCostUsd > 0) {
+      parts.push(
+        `LLM ${formatUsd(hud.llmCostUsd + hud.remoteLlmCostUsd)} · VM ${formatUsd(hud.computeCostUsd)}`,
+      );
+    }
+    if (hud.contextPercent !== null) {
+      parts.push(`${hud.contextPercent}% context`);
+    }
+    return parts.join(" · ");
+  });
 </script>
 
 <span
@@ -87,8 +103,7 @@
       : 'text-textMuted bg-surfaceHover/60'}"
   data-testid={testId}
   data-tone={tone}
-  title={hud.alertReason ??
-    `Live AI spend ${formatUsd(hud.costUsd)} · ${formatCompactTokens(hud.totalTokens)} tokens${hud.contextPercent !== null ? ` · ${hud.contextPercent}% context` : ""}`}
+  title={hud.alertReason ?? breakdownTooltip}
 >
   {#if hud.alertLevel !== "ok"}
     <AlertTriangle size={10} class="shrink-0" />
@@ -98,6 +113,9 @@
   <span>{formatCompactTokens(hud.totalTokens)} tok</span>
   <span aria-hidden="true">·</span>
   <span>{formatUsd(hud.costUsd)}</span>
+  {#if hud.computeCostUsd > 0}
+    <span class="opacity-80" data-testid="spend-hud-compute">({formatUsd(hud.computeCostUsd)} VM)</span>
+  {/if}
   {#if hud.contextPercent !== null}
     <span aria-hidden="true">·</span>
     <span>{hud.contextPercent}% ctx</span>
