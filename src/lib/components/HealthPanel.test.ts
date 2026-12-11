@@ -51,6 +51,25 @@ describe("HealthPanel rendering", () => {
     expect(source).toContain("onclick={() => scan()}");
   });
 
+  it("narrows HEALTH_SECTIONS to the 11 per-repository audit sections and omits host controls", () => {
+    expect(HEALTH_SECTIONS.map((s) => s.id)).toEqual([
+      "summary",
+      "plan",
+      "vulnerabilities",
+      "dependabot",
+      "code-scanning",
+      "secrets",
+      "issues",
+      "outdated",
+      "packages",
+      "code-graph",
+      "dead-code",
+    ]);
+    expect(source).not.toContain("<TerminalIncidentsSection");
+    expect(source).not.toContain("<HostLoadSection");
+    expect(source).not.toContain("<HostReliefSection");
+  });
+
   it("labels outdated results as npm-only, through the catalog heading", () => {
     expect(HEALTH_SECTIONS.find((s) => s.id === "outdated")?.heading).toBe(
       "Outdated npm packages",
@@ -121,7 +140,7 @@ describe("HealthPanel missing-code-map notice", () => {
     const graphCard = source.slice(source.indexOf('<HealthSection id="code-graph">'), source.indexOf('id="dead-code"'));
     expect(graphCard).toContain("<MissingToolNotice");
     expect(graphCard).toContain("graph={codegraph}");
-    const deadCard = source.slice(source.indexOf('id="dead-code"'), source.indexOf("<TerminalIncidentsSection"));
+    const deadCard = source.slice(source.indexOf('id="dead-code"'), source.indexOf("</PageBody>"));
     expect(deadCard).toContain("<MissingToolNotice");
     // The raw reason is no longer printed inline.
     expect(graphCard).not.toContain("({codegraph.reason})");

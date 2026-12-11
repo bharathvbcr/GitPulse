@@ -92,9 +92,9 @@
         const first = summary.agents.find((offer) => offer.repo_path);
         if (first) await repoStoreFocus.openRepo(first.repo_path);
       }
-      repoStore.setActiveTab("insights", "health");
+      repoStore.setActiveTab("insights", "host");
     } catch (error) {
-      toastStore.error(`Couldn't open Health. ${formatError(error)}`);
+      toastStore.error(`Couldn't open Host. ${formatError(error)}`);
     }
   }
 </script>

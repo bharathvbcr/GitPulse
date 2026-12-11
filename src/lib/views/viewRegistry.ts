@@ -188,11 +188,9 @@ export const VIEW_REGISTRY: Readonly<Record<ViewTab, ViewRegistration>> = {
     id: "insights",
     label: "Insights",
     summary:
-      "On-demand measurements of this repository: activity, coverage, health (dependencies and secrets) and disk. A scan that couldn't run is never shown as clean.",
-    paletteCommand: "Open Insights — activity, dependencies, coverage, secrets and disk",
-    // Scans of one subject: this repository. They were separate header
-    // entries, each empty until someone ran it. As sections they share one
-    // scan-card shell and one honesty contract about truncation.
+      "On-demand measurements of this repository — activity, coverage, health (dependencies and secrets) and disk — plus machine-wide host load, memory protection, and terminal incidents. A scan that couldn't run is never shown as clean.",
+    paletteCommand: "Open Insights — activity, dependencies, coverage, secrets, disk and host",
+    // Scans of this repository plus the machine-wide Host operations pane.
     sections: [
       {
         id: "pulse",
@@ -225,6 +223,13 @@ export const VIEW_REGISTRY: Readonly<Record<ViewTab, ViewRegistration>> = {
         label: "Storage",
         summary: "Where disk went: git objects, worktrees, and ignored build artifacts.",
         paletteCommand: "Scan repository disk usage",
+      },
+      {
+        id: "host",
+        label: "Host",
+        summary:
+          "This machine's memory pressure, governor verdicts, memory protection, and terminal incident recovery across every repository.",
+        paletteCommand: "Open Host — load, memory protection and terminal incidents",
       },
     ],
   },

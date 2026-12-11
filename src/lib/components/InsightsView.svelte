@@ -27,11 +27,13 @@
     loadCoverage,
     loadHealth,
     loadStorage,
+    loadHost,
   }: {
     loadPulse: ViewLoader;
     loadCoverage: ViewLoader;
     loadHealth: ViewLoader;
     loadStorage: ViewLoader;
+    loadHost: ViewLoader;
   } = $props();
 
   const section = $derived(activeSectionFor("insights", $repoStore.viewSections));
@@ -66,7 +68,7 @@
       <LazyView load={loadSearchInspector} name="Search & MCP Inspector" props={{ initialTab: toolsMode }} />
     </div>
   {/if}
-  <ViewSectionPanel {view} {section}>
+  <ViewSectionPanel {view} {section} keyByRepo={section !== "host"}>
 
     {#if section === "coverage"}
       <LazyView load={loadCoverage} name="Coverage" />
@@ -74,6 +76,8 @@
       <LazyView load={loadHealth} name="Health" />
     {:else if section === "storage"}
       <LazyView load={loadStorage} name="Storage" />
+    {:else if section === "host"}
+      <LazyView load={loadHost} name="Host" />
     {:else}
       <LazyView load={loadPulse} name="Pulse" />
     {/if}
