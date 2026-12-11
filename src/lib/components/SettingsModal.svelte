@@ -43,11 +43,13 @@
     ArrowDown,
     EyeOff,
     Moon,
+    FolderGit2,
   } from "@lucide/svelte";
 
   const loadModsSection = () => import("./settings/ModsSettingsSection.svelte");
   const loadTerminalSection = () => import("./settings/TerminalSettingsSection.svelte");
   const loadProfilesSection = () => import("./settings/ProfilesSettingsSection.svelte");
+  const loadWorktreeEnvSection = () => import("./settings/WorktreeEnvSettingsSection.svelte");
   import { getMcpInfo } from "../insights/client";
   import type { McpInfo } from "../insights/types";
   import { copyText } from "../desktop/clipboard";
@@ -810,6 +812,7 @@
     agents: Plug,
     permissions: Lock,
     hygiene: ShieldCheck,
+    worktree_env: FolderGit2,
     awake: Moon,
     updates: RefreshCw,
   };
@@ -2136,6 +2139,12 @@
                     {#if isOpen && activeSection === "hygiene"}<HygieneDefaultsPanel />{/if}
                   </div>
                   <div class="gp-card p-4" data-setting="global-cleaner" hidden={!shown("global-cleaner")}><GlobalCleaner active={isOpen && activeSection === "hygiene"} /></div>
+                </div>
+              {:else if entry.id === "worktree_env"}
+                <div data-setting="worktree-env-editor" hidden={!shown("worktree-env-editor")}>
+                  {#if isOpen && activeSection === "worktree_env"}
+                    <LazyMount load={loadWorktreeEnvSection} name="Worktree environment settings" />
+                  {/if}
                 </div>
               {:else if entry.id === "awake"}
                 <AwakeSettings

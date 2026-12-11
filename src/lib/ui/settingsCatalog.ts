@@ -102,6 +102,12 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
   { id: "hygiene-defaults", section: "hygiene", label: "Hygiene defaults", keywords: "repository hygiene default retention days inherit override per repository shared cache review weekly all repositories scope storage preview" },
   { id: "global-cleaner", section: "hygiene", label: "Global build cleaner", keywords: "repository hygiene storage disk cache clean cleanup schedule scheduled retention exclusions roots cargo go build artifacts reclaim worktree worktrees stale prune clone clones budget target idle disk space per-project vetoes" },
   {
+    id: "worktree-env-editor",
+    section: "worktree_env",
+    label: "Worktree environment & hooks",
+    keywords: "worktree environment hooks scripts setup teardown pre_remove post_create pre_merge post_merge run actions worktreeinclude conductor import detect ports os overrides macos linux windows local overrides",
+  },
+  {
     id: "awake-session-control",
     section: "awake",
     label: "Keep Awake session",

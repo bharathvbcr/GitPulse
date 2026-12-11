@@ -266,6 +266,10 @@ export interface WorktreeInfo {
    * load. Absent when everything was measured.
    */
   scan_note?: string;
+  /** Start of this worktree's allocated 10-port block (`WAYLODE_PORT`). */
+  port_start?: number;
+  /** End of this worktree's allocated 10-port block (`WAYLODE_PORT_END`). */
+  port_end?: number;
 }
 
 /**
@@ -322,6 +326,10 @@ export interface WorktreeRemoval {
   cleanup_error?: string | null;
   /** As on {@link MergeTeardownResult.sweep_problems}. */
   sweep_problems?: string[];
+  /** A `pre_remove` hook failed during a forced removal. */
+  hook_error?: string | null;
+  /** `pre_remove` hooks were listed in `.gitpulse/hooks` but not approved, so none ran. */
+  hook_notice?: string | null;
 }
 
 /**
@@ -352,11 +360,30 @@ export type MergeTeardownError =
 /** `engine::merge_tree::HeldReason`. */
 export type HeldReason = "checkout_dirty" | "checkout_unreadable" | "checkout_locked" | "commit_hooks";
 
+/** `engine::worktree_hooks::HookPhaseOverrides`. */
+export interface HookPhaseOverrides {
+  post_create?: string[];
+  pre_merge?: string[];
+  post_merge?: string[];
+  pre_remove?: string[];
+}
+
+/** `engine::worktree_hooks::WorktreeRunAction`. */
+export interface WorktreeRunAction {
+  id: string;
+  label: string;
+  command: string;
+  os_overrides: Record<string, string>;
+}
+
 /** `engine::worktree_hooks::WorktreeHooksConfig`. */
 export interface WorktreeHooksConfig {
   post_create: string[];
   pre_merge: string[];
   post_merge: string[];
+  pre_remove: string[];
+  run_actions: WorktreeRunAction[];
+  os_overrides: Record<string, HookPhaseOverrides>;
 }
 
 /**
@@ -369,6 +396,64 @@ export interface WorktreeHooksPreview {
   content: string;
   config: WorktreeHooksConfig;
   approved: boolean;
+  local_config?: WorktreeHooksConfig;
+}
+
+/** `engine::worktree_hooks::HookExecutionResult`. */
+export interface HookExecutionResult {
+  hook_name: string;
+  command: string;
+  success: boolean;
+  exit_code?: number | null;
+  stdout: string;
+  stderr: string;
+  duration_ms: number;
+}
+
+/** `engine::worktree_hooks::WorktreeHooksImportDraft`. */
+export interface WorktreeHooksImportDraft {
+  source: string;
+  config: WorktreeHooksConfig;
+  notes: string[];
+}
+
+/** `leak_scan::Hit` (never carries raw secret values). */
+export interface Hit {
+  rule: string;
+  path: string;
+  line: number;
+}
+
+/** `leak_scan::worktree_include::SecretCopyCategory`. */
+export type SecretCopyCategory =
+  | "env_file"
+  | "private_key"
+  | "certificate"
+  | "credential_file"
+  | "detected_secret";
+
+/** `leak_scan::worktree_include::WorktreeIncludeWarning`. */
+export interface WorktreeIncludeWarning {
+  pattern: string;
+  line: number;
+  category: SecretCopyCategory;
+  matched_paths: string[];
+  secret_hits: Hit[];
+  message: string;
+}
+
+/** `leak_scan::worktree_include::WorktreeIncludeScan`. */
+export interface WorktreeIncludeScan {
+  present: boolean;
+  warnings: WorktreeIncludeWarning[];
+  unreadable_reason?: string | null;
+}
+
+/** `engine::worktree_hooks::WorktreeIncludeDocument`. */
+export interface WorktreeIncludeDocument {
+  present: boolean;
+  content: string;
+  scan: WorktreeIncludeScan;
 }
 
 /** What seeding a worktree's DevMap store did (mirrors the Rust `DevmapOutcome`). */
@@ -444,9 +529,13 @@ export function worktreeSetupNotices(
   if (done.cache_error) notices.push(`The worktree was created, but its build caches were not copied: ${done.cache_error}`);
   if (when === "create" && done.clone_budget) notices.push(done.clone_budget);
   if (done.hook_error) {
-    notices.push(when === "create"
-      ? `The worktree was created, but its post-create hook did not finish, so it may not be set up: ${done.hook_error}`
-      : `The merge and teardown finished, but the post-merge hook did not: ${done.hook_error}`);
+    notices.push(
+      when === "create"
+        ? `The worktree was created, but its post-create hook did not finish, so it may not be set up: ${done.hook_error}`
+        : when === "remove"
+          ? `The worktree was removed, but its pre-remove hook did not finish: ${done.hook_error}`
+          : `The merge and teardown finished, but the post-merge hook did not: ${done.hook_error}`,
+    );
   }
   if (done.hook_notice) notices.push(done.hook_notice);
   if (when === "merge" && done.checkout_note) notices.push(done.checkout_note);
