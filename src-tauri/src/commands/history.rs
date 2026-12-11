@@ -85,9 +85,7 @@ pub async fn cmd_restack(
         // line that did not run (the old plan-then-lock TOCTOU).
         let repo = validate_repo(&repo_path)?;
         let repo_lock = crate::engine::git_writer::repo_mutation_lock(&repo);
-        let _lock_guard = repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _lock_guard = repo_lock.lock()?;
         validate_ref_name(&branch)?;
         validate_ref_name(&onto)?;
         // A cascade supplies the parent tip it read the stack at; every other

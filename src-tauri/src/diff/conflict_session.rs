@@ -944,9 +944,7 @@ pub fn save_with_gate(
     }
     let repo = validate_repo(repo_path)?;
     let mutex = repo_mutation_lock(&repo);
-    let _guard = mutex
-        .lock()
-        .map_err(|_| "A previous repository mutation panicked; restart Waylode before resolving")?;
+    let _guard = mutex.lock()?;
     let mut transaction = IndexTransaction::begin(&repo)?;
     let (current, source) = snapshot_inner(&repo, &request.file_path)?;
     if current.revision != request.revision {

@@ -1808,12 +1808,48 @@ fn consists_only_of_gits_index_lock_failure(diagnosis: &str) -> bool {
     advice > 0
 }
 
-/// Backoff for attempts 1..=3: 50 + 150 + 300 ms = 500 ms, plus a tiny pid jitter
-/// so concurrent waiters do not stampede the lock file together.
+/// Monotonic counter mixed with the process ID so concurrent threads inside
+/// one process do not retry transient `.git/*.lock` failures in lockstep.
+static LOCK_RETRY_JITTER_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Capped exponential backoff for attempts 1..=6:
+/// 50 + 100 + 200 + 400 + 800 + 1500 ms = 3050 ms, plus jitter derived from
+/// both the process ID and a monotonic counter so concurrent waiters across
+/// threads or processes do not stampede the lock file together.
 fn lock_retry_backoff_ms(attempt: usize) -> u64 {
-    const STEPS: [u64; 3] = [50, 150, 300];
-    let base = STEPS[(attempt.saturating_sub(1)).min(2)];
-    base + (std::process::id() as u64 % 20)
+    const STEPS: [u64; 6] = [50, 100, 200, 400, 800, 1500];
+    let base = STEPS[attempt.saturating_sub(1).min(STEPS.len() - 1)];
+    let seq = LOCK_RETRY_JITTER_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let jitter = (std::process::id() as u64).wrapping_add(seq.wrapping_mul(7)) % 20;
+    base + jitter
+}
+
+/// Sleeps up to `duration` between transient Git lock retries while polling
+/// `read_cancel` and `HookObserver` cancellation so aborted UI or MCP calls
+/// exit promptly instead of blocking for the full backoff window.
+fn sleep_for_lock_retry(
+    duration: Duration,
+    sub: &str,
+    cancel: Option<&read_cancel::ReadCancel>,
+    hooked: Option<(&Path, &hooks::HookedRun)>,
+) -> Result<(), CommandError> {
+    const SLICE: Duration = Duration::from_millis(20);
+    let wake_at = Instant::now() + duration;
+    loop {
+        if cancel.is_some_and(read_cancel::ReadCancel::is_cancelled) {
+            return Err(read_cancel::cancelled());
+        }
+        if let Some((repo, run)) = hooked {
+            if run.cancelled() {
+                return Err(hooks::cancelled_message(repo, sub).into());
+            }
+        }
+        let remaining = wake_at.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        std::thread::sleep(remaining.min(SLICE));
+    }
 }
 
 /// Shared bounded-invocation loop behind [`git_timeout`] and
@@ -1889,7 +1925,7 @@ fn git_run_inner(
     let label = format!("git {}", sub);
     let started = Instant::now();
     let mut attempts = 0;
-    const MAX_LOCK_RETRIES: usize = 3;
+    const MAX_LOCK_RETRIES: usize = 6;
     // A command that runs hooks can be cancelled from the UI while it lives,
     // and its timeout or cancel names the hooks instead of blaming git.
     let hooked = repo
@@ -1913,6 +1949,11 @@ fn git_run_inner(
             .is_some_and(read_cancel::ReadCancel::is_cancelled)
         {
             return Err(read_cancel::cancelled());
+        }
+        if let Some((repo, run)) = &hooked {
+            if run.cancelled() {
+                return Err(hooks::cancelled_message(repo, sub).into());
+            }
         }
         let cmd = git_command(repo, args);
         let remaining = timeout.saturating_sub(started.elapsed());
@@ -1983,10 +2024,14 @@ fn git_run_inner(
         if !diagnosis.is_empty() {
             if attempts < MAX_LOCK_RETRIES && lock_retry_wanted(repo, sub, diagnosis) {
                 attempts += 1;
-                std::thread::sleep(
-                    Duration::from_millis(lock_retry_backoff_ms(attempts))
-                        .min(timeout.saturating_sub(started.elapsed())),
-                );
+                let sleep_for = Duration::from_millis(lock_retry_backoff_ms(attempts))
+                    .min(timeout.saturating_sub(started.elapsed()));
+                sleep_for_lock_retry(
+                    sleep_for,
+                    sub,
+                    cancel.as_ref(),
+                    hooked.as_ref().map(|(repo, run)| (*repo, run)),
+                )?;
                 continue;
             }
             return Err(clamp_failure_message(diagnosis, sub).into());
@@ -2347,8 +2392,86 @@ mod tests {
             "pathspec 'ghost.txt' did not match any files"
         ));
         assert!(lock_retry_backoff_ms(1) >= 50);
-        assert!(lock_retry_backoff_ms(2) >= 150);
-        assert!(lock_retry_backoff_ms(3) >= 300);
+        assert!(lock_retry_backoff_ms(2) >= 100);
+        assert!(lock_retry_backoff_ms(3) >= 200);
+        assert!(lock_retry_backoff_ms(4) >= 400);
+        assert!(lock_retry_backoff_ms(5) >= 800);
+        assert!(lock_retry_backoff_ms(6) >= 1500);
+        assert!(lock_retry_backoff_ms(7) >= 1500);
+    }
+
+    #[test]
+    fn lock_retry_backoff_spreads_concurrent_calls_and_caps_at_1500ms() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..8 {
+            let ms = lock_retry_backoff_ms(1);
+            assert!((50..70).contains(&ms), "attempt 1 out of range: {ms}");
+            seen.insert(ms);
+        }
+        assert!(
+            seen.len() > 1,
+            "successive calls in the same process should not produce identical jitter: {seen:?}"
+        );
+        let capped = lock_retry_backoff_ms(10);
+        assert!(
+            (1500..1520).contains(&capped),
+            "backoff must cap at 1500ms + jitter, got {capped}"
+        );
+    }
+
+    #[test]
+    fn git_run_inner_survives_1_5s_external_index_lock() {
+        let dir = tempfile::TempDir::new().unwrap();
+        init_plain_git_repo(dir.path());
+        std::fs::write(dir.path().join("hello.txt"), "world\n").unwrap();
+
+        let lock_path = resolve_git_dir(dir.path()).unwrap().join("index.lock");
+        std::fs::write(&lock_path, b"external-holder").unwrap();
+
+        let releaser_path = lock_path.clone();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1500));
+            let _ = std::fs::remove_file(&releaser_path);
+        });
+
+        let started = Instant::now();
+        let result = git_text(dir.path(), &["add", "hello.txt"]);
+        releaser.join().unwrap();
+
+        result.expect("git add should succeed after external 1.5s index.lock clears");
+        assert!(
+            started.elapsed() >= Duration::from_millis(1400),
+            "should have waited for external lock removal"
+        );
+        let staged = git_text(dir.path(), &["diff", "--cached", "--name-only"]).unwrap();
+        assert_eq!(staged.trim(), "hello.txt");
+    }
+
+    #[test]
+    fn lock_retry_sleep_exits_promptly_on_read_cancel() {
+        let cancel = read_cancel::ReadCancel::new();
+        let cancel_trigger = cancel.clone();
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            cancel_trigger.cancel();
+        });
+
+        let started = Instant::now();
+        let err = sleep_for_lock_retry(Duration::from_secs(5), "add", Some(&cancel), None)
+            .expect_err("cancelled retry sleep must return Err");
+        trigger.join().unwrap();
+
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "cancelled retry sleep should exit promptly, took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            err.message(),
+            read_cancel::cancelled().message(),
+            "expected read_cancel error, got: {}",
+            err.message()
+        );
     }
 
     /// Every message shape the classifier is handed: raw from `git_run`, and

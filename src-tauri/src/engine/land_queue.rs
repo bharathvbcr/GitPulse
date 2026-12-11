@@ -1382,9 +1382,15 @@ impl LandQueueRegistry {
         }
 
         let repo_lock = repo_mutation_lock(repo);
-        let _guard = repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = match repo_lock.lock() {
+            Ok(guard) => guard,
+            Err(err) => {
+                let _ = abort_land_intent(repo, &invocation_id);
+                return PublishOutcome::Failed(LandError::Failed {
+                    message: err.into_message(),
+                });
+            }
+        };
 
         let actual_tip = match read_target_tip(repo, target_branch) {
             Ok(tip) => tip,

@@ -357,9 +357,7 @@ where
         validate_submodule_path(path)?;
     }
     let lock = repo_mutation_lock(&repo);
-    let _guard = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = lock.lock()?;
 
     // A named path must actually be a submodule. Without this, a typo becomes
     // git's "pathspec did not match" — which reads as a missing file rather
