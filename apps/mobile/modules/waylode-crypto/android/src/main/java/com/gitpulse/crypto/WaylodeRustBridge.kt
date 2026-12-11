@@ -112,6 +112,53 @@ object WaylodeRustBridge {
     external fun nativeTunnelFree(handle: Long)
     external fun nativeDeriveEd25519Public(secret: ByteArray): ByteArray
     external fun nativeDeriveX25519Public(secret: ByteArray): ByteArray
+    external fun nativeVerifyPairingQr(rawQrJson: String, nowMs: Long): String
+    external fun nativeBuildEnrollmentRegisterBody(deviceName: String, ed25519PubB64: String): String
+    external fun nativeBuildEnrollmentEncKeyRequest(
+        deviceId: String,
+        ed25519Seed: ByteArray,
+        x25519PubB64: String,
+        timestampMs: Long,
+    ): String
+    external fun nativeBuildEnrollmentCreateRequest(
+        deviceId: String,
+        ed25519Seed: ByteArray,
+        x25519PubB64: String,
+        approvalPubP256B64: String?,
+        pairingToken: String,
+        timestampMs: Long,
+    ): String
+    external fun nativeBuildEnrollmentPollRequest(
+        deviceId: String,
+        ed25519Seed: ByteArray,
+        timestampMs: Long,
+    ): String
+    external fun nativeVerifyEnrollmentResponse(
+        responseJson: String,
+        verifiedQrJson: String,
+        expectedMobileDeviceId: String,
+        expectedMobileEd25519PubB64: String,
+        expectedMobileX25519PubB64: String,
+        expectedMobileP256PubB64: String?,
+        pinnedIdentityPubEd25519: ByteArray?,
+        revocationsJson: String?,
+        minRevocationVersion: Long,
+        nowSec: Long,
+        nowMs: Long,
+    ): String
+
+    fun saveWrappedBlob(context: Context, keyName: String, bytes: ByteArray) {
+        wrapIdentitySecret(context, keyName, bytes)
+    }
+
+    fun loadWrappedBlob(context: Context, keyName: String): ByteArray? {
+        return unwrapIdentitySecret(context, keyName)
+    }
+
+    fun deleteWrappedBlob(context: Context, keyName: String) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().remove(keyName).apply()
+    }
 
     fun openPreviewWithStoredIdentityKey(
         context: Context,

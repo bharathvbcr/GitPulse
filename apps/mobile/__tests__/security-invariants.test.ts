@@ -31,6 +31,7 @@ import {
   isPtyInputUnlocked,
   type EncryptedTunnelSocket,
 } from "../src/client/ControlPlaneClient";
+import { createNoiseRelayTransport } from "../src/client/noiseRelayTransport";
 import { parsePairingQrPayload } from "../src/protocol/types";
 
 const MOBILE_ROOT = path.resolve(__dirname, "..");
@@ -66,6 +67,38 @@ function makeMockBinding(
         key_storage_backend: "ios_secure_enclave",
       };
     },
+    async verifyPairingQr(rawQrPayload) {
+      const parsed = JSON.parse(rawQrPayload) as Record<string, unknown>;
+      return {
+        host_id: String(parsed.host_id ?? parsed.host_device_id ?? "host-mac-1"),
+        host_label: String(parsed.host_label ?? parsed.host_name ?? "MacBook Pro"),
+        relay_url: String(parsed.relay_url ?? "wss://relay.waylode.dev"),
+        host_x25519_pub_b64: String(parsed.host_x25519_pub_b64 ?? "hostXPubB64=="),
+        pairing_token: String(parsed.pairing_token ?? parsed.enrolment_token ?? "enrol-tok-1"),
+        safety_code: "482-910",
+        expires_at_ms: Number(parsed.expires_at_ms ?? Date.now() + 60_000),
+        verified_in_native: true,
+      };
+    },
+    async completeEnrollment(req) {
+      const parsed = JSON.parse(req.raw_qr_payload) as Record<string, unknown>;
+      const hostId = String(parsed.host_id ?? parsed.host_device_id ?? "host-mac-1");
+      return {
+        host_id: hostId,
+        host_label: String(parsed.host_label ?? parsed.host_name ?? "MacBook Pro"),
+        relay_url: String(parsed.relay_url ?? "wss://relay.waylode.dev"),
+        safety_code: "482-910",
+        cert_handle: `cert:${hostId}`,
+        cert_version: 2,
+        paired_at_ms: 1_700_000_000_000,
+        cert_expires_at_sec: 1_702_592_000,
+        storage_backend: "ios_keychain",
+      };
+    },
+    async getPairedHost() {
+      return null;
+    },
+    async clearPairedHost() {},
     async hashCanonical() {
       return "a".repeat(64);
     },
@@ -749,5 +782,134 @@ describe("Opus #23 P1: Steering authenticity via native biometric P-256 SignedSt
     expect(kotlinSheet).toContain("text = exactText");
     expect(kotlinSheet).toContain("BiometricPrompt.CryptoObject(signature)");
     expect(kotlinSheet).toContain('"text_sha256" to textSha256');
+  });
+
+  it("WaylodeCrypto pairing & Keychain persistence enforce zero raw key leakage", async () => {
+    __setWaylodeCryptoBindingForTests(makeMockBinding());
+
+    const rawQr = JSON.stringify({
+      host_id: "host-mac-1",
+      host_label: "MacBook Pro",
+      relay_url: "wss://relay.waylode.dev",
+      host_x25519_pub_b64: "hostXPubB64==",
+      pairing_token: "enrol-tok-1",
+      safety_code: "482-910",
+      expires_at_ms: 1_900_000_000_000,
+    });
+    const verified = await WaylodeCrypto.verifyPairingQr(rawQr);
+    expect(verified.safety_code).toBe("482-910");
+    expect(verified.host_id).toBe("host-mac-1");
+    expect(verified.verified_in_native).toBe(true);
+
+    const summary = await WaylodeCrypto.completeEnrollment({
+      raw_qr_payload: rawQr,
+      device_name: "Test iPhone",
+    });
+    expect(summary.cert_handle).toBe("cert:host-mac-1");
+    expect(summary.storage_backend).toBe("ios_keychain");
+
+    // Leaking private key material across the bridge must fail closed.
+    __setWaylodeCryptoBindingForTests(
+      makeMockBinding({
+        async getPairedHost() {
+          return {
+            host_id: "host-mac-1",
+            host_label: "MacBook Pro",
+            relay_url: "wss://relay.waylode.dev",
+            safety_code: "482-910",
+            cert_handle: "cert:host-mac-1",
+            cert_version: 2,
+            paired_at_ms: 1_700_000_000_000,
+            cert_expires_at_sec: 1_702_592_000,
+            storage_backend: "ios_keychain",
+            private_key_b64: "LEAKED_SECRET",
+          } as never;
+        },
+      }),
+    );
+    await expect(WaylodeCrypto.getPairedHost()).rejects.toThrow(/Opus M2/i);
+  });
+
+  it("noiseRelayTransport accepts opaque certHandle without exposing raw cert JSON to JS", async () => {
+    const receivedParams: unknown[] = [];
+    __setWaylodeCryptoBindingForTests(
+      makeMockBinding({
+        async tunnelInitiatorNew(params) {
+          receivedParams.push(params);
+          return { session_id: "sess-handle-1", handshake_init_b64: "initB64==" };
+        },
+      }),
+    );
+
+    const sockets: Array<{
+      onopen: (() => void) | null;
+      onmessage: ((ev: { data: string }) => void) | null;
+      onclose: ((ev: { code: number; reason?: string }) => void) | null;
+      onerror: ((ev: unknown) => void) | null;
+      send: (data: string) => void;
+      close: () => void;
+    }> = [];
+    const transport = createNoiseRelayTransport({
+      relayBaseUrl: "wss://relay.waylode.dev",
+      getDeviceId: () => "ios-dev-1",
+      getPairedHost: () => ({
+        hostId: "host-mac-1",
+        hostLabel: "MacBook Pro",
+        relayUrl: "wss://relay.waylode.dev",
+        certHandle: "cert:host-mac-1",
+      }),
+      getHostEpoch: () => 1,
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          version: 1,
+          issued_at: 1_700_000_000,
+          expires_at: 1_900_000_000,
+          revoked_device_ids: [],
+          identity_sig_b64: "revSig==",
+        }),
+      }),
+      createRawSocket: () => {
+        const sock = {
+          onopen: null as (() => void) | null,
+          onmessage: null as ((ev: { data: string }) => void) | null,
+          onclose: null as ((ev: { code: number; reason?: string }) => void) | null,
+          onerror: null as ((ev: unknown) => void) | null,
+          send() {},
+          close() {},
+        };
+        sockets.push(sock);
+        return sock;
+      },
+    });
+
+    transport.connectEncrypted("/v1/tunnel/ws?after_epoch=0&after_seq=0");
+
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(sockets).toHaveLength(1);
+    sockets[0].onopen?.();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    expect(receivedParams).toHaveLength(1);
+    expect((receivedParams[0] as Record<string, unknown>).cert_handle).toBe("cert:host-mac-1");
+  });
+
+  it("pair.tsx and ControlPlaneContext delegate pairing and trust hydration to Rust UniFFI", () => {
+    const pairSource = fs.readFileSync(path.join(MOBILE_ROOT, "app/pair.tsx"), "utf8");
+    expect(pairSource).toContain("verifyPairingQr");
+    expect(pairSource).toContain("completeEnrollment");
+    expect(pairSource).toContain("unpairHost");
+    expect(pairSource).not.toContain("parsePairingQrPayload");
+
+    const ctxSource = fs.readFileSync(
+      path.join(MOBILE_ROOT, "src/state/ControlPlaneContext.tsx"),
+      "utf8",
+    );
+    expect(ctxSource).toContain("WaylodeCrypto.getPairedHost()");
+    expect(ctxSource).toContain("WaylodeCrypto.verifyPairingQr");
+    expect(ctxSource).toContain("WaylodeCrypto.completeEnrollment");
+    expect(ctxSource).toContain("WaylodeCrypto.clearPairedHost");
+    expect(ctxSource).toContain("client.connect()");
   });
 });

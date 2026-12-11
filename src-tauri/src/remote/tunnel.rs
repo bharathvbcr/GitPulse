@@ -25,6 +25,10 @@ pub use waylode_protocol::crypto::{
     EpochHandshakeReplayGuard, NoiseHandshake, RelayAuthHeaders, RevocationPolicy, TunnelSession,
     DEVICE_HEADER, NOISE_PARAMS, REPLAY_WINDOW_SIZE, SIGNATURE_HEADER, TIMESTAMP_HEADER,
 };
+pub use waylode_protocol::pairing::{
+    build_host_enrolment_approval_request, derive_safety_code, derive_safety_code_from_b64,
+    SignedRelayHttpRequest,
+};
 pub use waylode_protocol::wire::{
     ApprovalChannel, ApprovalDecisionKind, ApprovalOutcome, ApprovalResolvedEvent, ApprovalTicket,
     CapabilitySet, ControlPlaneEvent, DeviceCertificate, FrameClass, OuterFrame, SessionSnapshot,
@@ -86,10 +90,42 @@ pub const RECONNECT_BACKOFF_MAX: Duration = Duration::from_secs(15);
 /// Maximum per-epoch cached msg1 digests in [`EpochHandshakeReplayGuard`].
 const MSG1_REPLAY_GUARD_CAPACITY: usize = 256;
 
+/// Noise `IK` handshake initiation frame sent by mobile on `/v1/tunnel/ws`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoiseIkInitFrame {
+    pub v: u8,
+    #[serde(rename = "type")]
+    pub msg_type: String,
+    pub stream_id: String,
+    pub from_device: String,
+    #[serde(default)]
+    pub to_devices: Vec<String>,
+    pub handshake_init_b64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate_b64: Option<String>,
+}
+
+/// Noise `IK` handshake response frame returned by host on `/v1/tunnel/ws`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoiseIkRespFrame {
+    pub v: u8,
+    #[serde(rename = "type")]
+    pub msg_type: String,
+    pub stream_id: String,
+    pub from_device: String,
+    #[serde(default)]
+    pub to_devices: Vec<String>,
+    pub handshake_resp_b64: String,
+}
+
 /// Wire message multiplexed on `/v1/tunnel/ws` text frames.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum RelayWireMessage {
+    /// Mobile Noise `IK` handshake initiation (`{v: 1, type: "noise_ik_init", ...}`).
+    NoiseIkInit(NoiseIkInitFrame),
+    /// Host Noise `IK` handshake response (`{v: 1, type: "noise_ik_resp", ...}`).
+    NoiseIkResp(NoiseIkRespFrame),
     /// Relay cursor-gap event (`{type: "cursor_gap", current_epoch, oldest_available_seq, latest_seq}`).
     CursorGap(Box<ControlPlaneEvent>),
     /// Metadata-free wake push (`{v: 1, kind, host_device, stream_seq, expires_at, preview_ct_b64?}`).
@@ -868,6 +904,49 @@ pub async fn run_host_tunnel_once(
                     Some(Ok(Message::Text(text))) => {
                         if let Ok(wire) = serde_json::from_str::<RelayWireMessage>(&text) {
                             match wire {
+                                RelayWireMessage::NoiseIkInit(init)
+                                    if init.msg_type == "noise_ik_init" =>
+                                {
+                                    match handle_noise_ik_init(
+                                        &init,
+                                        &params.host_device_id,
+                                        trust,
+                                        revocations,
+                                        noise_mgr,
+                                        now_unix_secs(),
+                                    ) {
+                                        Ok(resp_frame) => {
+                                            if let Ok(json) = serde_json::to_string(&resp_frame) {
+                                                if let Err(e) =
+                                                    ws_sink.send(Message::Text(json.into())).await
+                                                {
+                                                    return TunnelSessionEnd::TransportError(
+                                                        format!("send noise_ik_resp: {e}"),
+                                                    );
+                                                }
+                                            }
+                                            snapshot_seq += 1;
+                                            if let Err(err) = emit_inbox_snapshot(
+                                                &mut ws_sink,
+                                                &params.host_device_id,
+                                                snapshot_seq,
+                                                noise_mgr,
+                                                snapshot_provider,
+                                            )
+                                            .await
+                                            {
+                                                return TunnelSessionEnd::TransportError(err);
+                                            }
+                                        }
+                                        Err(err) => {
+                                            log::warn!(
+                                                target: "wayloded",
+                                                "rejected noise_ik_init from {}: {err}",
+                                                init.from_device
+                                            );
+                                        }
+                                    }
+                                }
                                 RelayWireMessage::CursorGap(event)
                                     if matches!(*event, ControlPlaneEvent::CursorGap { .. }) =>
                                 {
@@ -911,7 +990,10 @@ pub async fn run_host_tunnel_once(
                                         }
                                     }
                                 }
-                                RelayWireMessage::CursorGap(_) | RelayWireMessage::WakePush(_) => {}
+                                RelayWireMessage::NoiseIkInit(_)
+                                | RelayWireMessage::NoiseIkResp(_)
+                                | RelayWireMessage::CursorGap(_)
+                                | RelayWireMessage::WakePush(_) => {}
                             }
                         }
                     }
@@ -920,6 +1002,158 @@ pub async fn run_host_tunnel_once(
             }
         }
     }
+}
+
+/// Processes an inbound `noise_ik_init` frame using `HostNoiseManager::accept_mobile`
+/// and returns the `noise_ik_resp` wire frame to transmit back over `/v1/tunnel/ws`.
+pub fn handle_noise_ik_init(
+    init: &NoiseIkInitFrame,
+    host_device_id: &str,
+    trust: &dyn TrustAnchorProvider,
+    revocations: &Arc<Mutex<RevocationCache>>,
+    noise_mgr: &Arc<Mutex<HostNoiseManager>>,
+    now_secs: i64,
+) -> Result<NoiseIkRespFrame, String> {
+    let msg1 = base64::engine::general_purpose::STANDARD
+        .decode(init.handshake_init_b64.trim())
+        .map_err(|e| format!("invalid handshake_init_b64: {e}"))?;
+    let cert_b64 = init
+        .certificate_b64
+        .as_deref()
+        .ok_or_else(|| "noise_ik_init missing certificate_b64".to_string())?;
+    let cert_bytes = base64::engine::general_purpose::STANDARD
+        .decode(cert_b64.trim())
+        .map_err(|e| format!("invalid certificate_b64: {e}"))?;
+    let mobile_cert: DeviceCertificate = serde_json::from_slice(&cert_bytes)
+        .map_err(|e| format!("invalid mobile DeviceCertificate: {e}"))?;
+    if mobile_cert.device_id != init.from_device {
+        return Err(format!(
+            "noise_ik_init device_id mismatch: frame {} vs cert {}",
+            init.from_device, mobile_cert.device_id
+        ));
+    }
+    let host_x_secret = trust
+        .host_noise_static_x25519()
+        .map_err(|e| format!("load host x25519 static secret: {e}"))?;
+
+    let (msg2, stream_id) = {
+        let rev = revocations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut mgr = noise_mgr
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let expected_stream = mgr.stream_id();
+        if !init.stream_id.is_empty() && init.stream_id != expected_stream {
+            return Err(format!(
+                "noise_ik_init stream_id mismatch: expected {expected_stream}, got {}",
+                init.stream_id
+            ));
+        }
+        let msg2 = mgr
+            .accept_mobile(&host_x_secret, &mobile_cert, &rev, &msg1, now_secs)
+            .map_err(|e| format!("accept_mobile: {e}"))?;
+        (msg2, expected_stream)
+    };
+
+    Ok(NoiseIkRespFrame {
+        v: GPTF_VERSION,
+        msg_type: "noise_ik_resp".to_string(),
+        stream_id,
+        from_device: host_device_id.to_string(),
+        to_devices: vec![init.from_device.clone()],
+        handshake_resp_b64: base64::engine::general_purpose::STANDARD.encode(msg2),
+    })
+}
+
+/// Approves a pending mobile enrollment on the relay using the shared
+/// `waylode_protocol::pairing::build_host_enrolment_approval_request` logic.
+#[allow(clippy::too_many_arguments)]
+pub async fn approve_mobile_enrollment(
+    relay_base_url: &str,
+    identity_seed: &[u8; 32],
+    host_device_id: &str,
+    trust: &dyn TrustAnchorProvider,
+    mobile_device_id: &str,
+    mobile_name: &str,
+    mobile_ed25519_pub: &[u8; 32],
+    mobile_x25519_pub: &[u8; 32],
+    mobile_approval_pub_p256_sec1: Option<&[u8]>,
+    host_cert: Option<&DeviceCertificate>,
+    sealed_payload: &[u8],
+    ttl_sec: i64,
+) -> Result<DeviceCertificate, String> {
+    let host_ed_seed = trust
+        .host_device_ed25519_seed()
+        .map_err(|e| format!("load host ed25519 seed: {e}"))?;
+    let (mobile_cert, signed_req) = build_host_enrolment_approval_request(
+        identity_seed,
+        host_device_id,
+        &host_ed_seed,
+        mobile_device_id,
+        mobile_name,
+        mobile_ed25519_pub,
+        mobile_x25519_pub,
+        mobile_approval_pub_p256_sec1,
+        host_cert,
+        sealed_payload,
+        now_unix_secs(),
+        ttl_sec,
+        now_unix_ms(),
+    )
+    .map_err(|e| format!("build enrollment approval: {e}"))?;
+
+    let http_base = relay_http_base_url(relay_base_url);
+    let url = format!("{http_base}{}", signed_req.request_uri);
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .header(DEVICE_HEADER, signed_req.headers.device)
+        .header(TIMESTAMP_HEADER, signed_req.headers.timestamp)
+        .header(SIGNATURE_HEADER, signed_req.headers.signature)
+        .body(signed_req.body_json.unwrap_or_default())
+        .send()
+        .await
+        .map_err(|e| format!("POST {}: {e}", signed_req.request_uri))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format!(
+            "relay rejected enrolment approval ({status}): {body}"
+        ));
+    }
+
+    Ok(mobile_cert)
+}
+
+/// Converts a relay WebSocket base URL (`wss`, or loopback-only plaintext `ws` in tests)
+/// to its corresponding `https://` or `http://` origin.
+pub(crate) fn relay_http_base_url(ws_or_http_url: &str) -> String {
+    let trimmed = ws_or_http_url.trim();
+    let base = if let Ok(mut parsed) = url::Url::parse(trimmed) {
+        match parsed.scheme() {
+            "wss" => {
+                let _ = parsed.set_scheme("https");
+            }
+            "ws" => {
+                let _ = parsed.set_scheme("http");
+            }
+            _ => {}
+        }
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        parsed.to_string()
+    } else {
+        trimmed.to_string()
+    };
+    let without_ws = base
+        .split("/v1/tunnel/ws")
+        .next()
+        .unwrap_or(&base)
+        .trim_end_matches('/');
+    without_ws.to_string()
 }
 
 async fn emit_inbox_snapshot<S, E>(
@@ -1070,6 +1304,26 @@ mod tests {
         assert_eq!(
             host_mgr.open_from_mobile(&valid_frame, &rev_cache).unwrap(),
             event
+        );
+    }
+
+    #[test]
+    fn relay_http_base_url_converts_schemes_and_strips_ws_path() {
+        assert_eq!(
+            relay_http_base_url("wss://relay.gitpulse.dev/v1/tunnel/ws"),
+            "https://relay.gitpulse.dev"
+        );
+        assert_eq!(
+            relay_http_base_url("wss://relay.gitpulse.dev:8443/prefix/v1/tunnel/ws?region=us#frag"),
+            "https://relay.gitpulse.dev:8443/prefix"
+        );
+        assert_eq!(
+            relay_http_base_url("ws://127.0.0.1:8080/v1/tunnel/ws"),
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(
+            relay_http_base_url("https://relay.gitpulse.dev/"),
+            "https://relay.gitpulse.dev"
         );
     }
 }

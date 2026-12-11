@@ -14,6 +14,8 @@ import expo.modules.kotlin.Promise
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
 import java.security.KeyPairGenerator
 import java.security.KeyStore
 import java.security.PrivateKey
@@ -34,6 +36,7 @@ class WaylodeCryptoModule : Module() {
         private const val META_PREFS = "gitpulse_device_meta"
         private const val KEY_DEVICE_ID = "device_id"
         private const val KEY_STRONGBOX_BACKED = "strongbox_backed"
+        private const val PAIRED_HOST_KEY = "paired_host_v1"
     }
 
     private val reactContext: Context
@@ -44,6 +47,24 @@ class WaylodeCryptoModule : Module() {
 
         AsyncFunction("ensureDeviceKeys") {
             ensureOrCreateDeviceKeys()
+        }
+
+        AsyncFunction("verifyPairingQr") { rawQrPayload: String, nowMs: Long? ->
+            val tsMs = nowMs ?: System.currentTimeMillis()
+            val verifiedJson = WaylodeRustBridge.nativeVerifyPairingQr(rawQrPayload, tsMs)
+            jsonObjectToMap(JSONObject(verifiedJson))
+        }
+
+        AsyncFunction("completeEnrollment") { request: Map<String, Any?> ->
+            runNativeEnrollment(request)
+        }
+
+        AsyncFunction("getPairedHost") {
+            loadPairedHostSummary()
+        }
+
+        AsyncFunction("clearPairedHost") {
+            WaylodeRustBridge.deleteWrappedBlob(reactContext, PAIRED_HOST_KEY)
         }
 
         AsyncFunction("hashCanonical") { toolName: String, toolInputJson: String, cwd: String ->
@@ -86,7 +107,15 @@ class WaylodeCryptoModule : Module() {
         }
 
         AsyncFunction("tunnelInitiatorNew") { params: Map<String, Any?> ->
-            val remoteCertJson = params["remote_cert_json"] as? String ?: ""
+            val explicitCert = params["remote_cert_json"] as? String ?: ""
+            val certHandle = params["cert_handle"] as? String ?: ""
+            val remoteCertJson = if (explicitCert.isNotEmpty()) {
+                explicitCert
+            } else if (certHandle.isNotEmpty()) {
+                resolveRemoteCertJson(certHandle)
+            } else {
+                throw IllegalArgumentException("tunnelInitiatorNew requires remote_cert_json or cert_handle")
+            }
             val revocationsJson = params["revocations_json"] as? String ?: ""
             val minRevVersion = (params["min_revocation_version"] as? Number)?.toLong() ?: 0L
             val nowSec = (params["now_sec"] as? Number)?.toLong() ?: (System.currentTimeMillis() / 1000L)
@@ -425,5 +454,225 @@ class WaylodeCryptoModule : Module() {
         val generated = "android-${UUID.randomUUID()}"
         prefs.edit().putString(KEY_DEVICE_ID, generated).apply()
         return generated
+    }
+
+    private fun jsonObjectToMap(obj: JSONObject): Map<String, Any?> {
+        val out = mutableMapOf<String, Any?>()
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            val v = obj.opt(k)
+            out[k] = when (v) {
+                JSONObject.NULL -> null
+                is JSONObject -> jsonObjectToMap(v)
+                else -> v
+            }
+        }
+        return out
+    }
+
+    private fun loadPairedHostRecord(): JSONObject? {
+        val raw = WaylodeRustBridge.loadWrappedBlob(reactContext, PAIRED_HOST_KEY) ?: return null
+        return JSONObject(String(raw, Charsets.UTF_8))
+    }
+
+    private fun loadPairedHostSummary(): Map<String, Any?>? {
+        val record = loadPairedHostRecord() ?: return null
+        return mapOf(
+            "host_id" to record.optString("host_id"),
+            "host_label" to record.optString("host_label"),
+            "relay_url" to record.optString("relay_url"),
+            "safety_code" to record.optString("safety_code"),
+            "cert_handle" to record.optString("cert_handle"),
+            "cert_version" to record.optInt("cert_version", 2),
+            "paired_at_ms" to record.optLong("paired_at_ms", 0L),
+            "cert_expires_at_sec" to record.optLong("cert_expires_at_sec", 0L),
+            "storage_backend" to "android_keystore",
+        )
+    }
+
+    private fun resolveRemoteCertJson(certHandle: String): String {
+        val record = loadPairedHostRecord()
+            ?: throw IllegalStateException("No paired host stored in Android Keystore")
+        if (record.optString("cert_handle") != certHandle) {
+            throw IllegalArgumentException("Paired host cert_handle mismatch: $certHandle")
+        }
+        val cert = record.optString("remote_cert_json")
+        require(cert.isNotEmpty()) { "Stored paired host record missing remote_cert_json" }
+        return cert
+    }
+
+    private fun relayHttpBaseUrl(wsUrl: String): String {
+        var base = wsUrl.trim()
+        require(base.lowercase().startsWith("wss://")) { "Enrollment requires a wss:// relay URL" }
+        base = "https://" + base.substring(6)
+        val idx = base.lowercase().indexOf("/v1/tunnel/ws")
+        if (idx >= 0) {
+            base = base.substring(0, idx)
+        }
+        return base.trimEnd('/')
+    }
+
+    private fun performHttp(
+        method: String,
+        urlString: String,
+        headers: Map<String, String>,
+        body: String?,
+    ): Pair<Int, String> {
+        val conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
+            requestMethod = method
+            connectTimeout = 20_000
+            readTimeout = 20_000
+            setRequestProperty("Content-Type", "application/json")
+            headers.forEach { (k, v) -> setRequestProperty(k, v) }
+            if (body != null) {
+                doOutput = true
+            }
+        }
+        try {
+            if (body != null) {
+                conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+            }
+            val status = conn.responseCode
+            val stream = if (status in 200..299) conn.inputStream else conn.errorStream
+            val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+            return status to text
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun executeSignedRustRequest(baseHttp: String, reqJson: String): Pair<Int, String> {
+        val obj = JSONObject(reqJson)
+        val method = obj.getString("method")
+        val uri = obj.getString("request_uri")
+        val hdrObj = obj.getJSONObject("headers")
+        val headers = mutableMapOf<String, String>()
+        val keys = hdrObj.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            headers[k] = hdrObj.getString(k)
+        }
+        val body = if (obj.has("body_json") && !obj.isNull("body_json")) obj.getString("body_json") else null
+        return performHttp(method, baseHttp + uri, headers, body)
+    }
+
+    private fun runNativeEnrollment(request: Map<String, Any?>): Map<String, Any?> {
+        val rawQr = request["raw_qr_payload"] as? String
+        require(!rawQr.isNullOrBlank()) { "completeEnrollment requires raw_qr_payload" }
+
+        val nowMs = System.currentTimeMillis()
+        val verifiedQrJson = WaylodeRustBridge.nativeVerifyPairingQr(rawQr, nowMs)
+        val qrObj = JSONObject(verifiedQrJson)
+        val relayUrl = qrObj.getString("relay_url")
+        val pairingToken = qrObj.getString("pairing_token")
+        val baseHttp = relayHttpBaseUrl(relayUrl)
+
+        val keys = ensureOrCreateDeviceKeys()
+        val edPubB64 = keys["ed25519_pub_b64"] as String
+        val xPubB64 = keys["x25519_pub_b64"] as String
+        val p256PubB64 = keys["approval_pub_p256_b64"] as? String
+        val deviceName = (request["device_name"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+            ?: "${Build.MANUFACTURER} ${Build.MODEL}".trim()
+
+        // Step 1: POST /v1/devices
+        val regBody = WaylodeRustBridge.nativeBuildEnrollmentRegisterBody(deviceName, edPubB64)
+        val regHeaders = mutableMapOf<String, String>()
+        val token = request["session_token"] as? String
+        if (!token.isNullOrBlank()) {
+            regHeaders["Authorization"] = "Bearer $token"
+        }
+        val (regStatus, regText) = performHttp("POST", "$baseHttp/v1/devices", regHeaders, regBody)
+        require(regStatus == 200 || regStatus == 201) { "POST /v1/devices failed with HTTP $regStatus" }
+
+        var deviceId = ensureDeviceId()
+        runCatching { JSONObject(regText).optString("device_id") }
+            .getOrNull()
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { assigned ->
+                deviceId = assigned
+                reactContext.getSharedPreferences(META_PREFS, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString(KEY_DEVICE_ID, assigned)
+                    .apply()
+            }
+
+        val edSeed = WaylodeRustBridge.ensureWrappedIdentitySecret(reactContext, "ed25519_v1")
+        try {
+            // Step 2: PUT /v1/devices/me/enc-key
+            val encReqJson = WaylodeRustBridge.nativeBuildEnrollmentEncKeyRequest(
+                deviceId,
+                edSeed,
+                xPubB64,
+                System.currentTimeMillis(),
+            )
+            val (encStatus, _) = executeSignedRustRequest(baseHttp, encReqJson)
+            require(encStatus == 200 || encStatus == 204) {
+                "PUT /v1/devices/me/enc-key failed with HTTP $encStatus"
+            }
+
+            // Step 3: POST /v1/enrolments
+            val createReqJson = WaylodeRustBridge.nativeBuildEnrollmentCreateRequest(
+                deviceId,
+                edSeed,
+                xPubB64,
+                p256PubB64,
+                pairingToken,
+                System.currentTimeMillis(),
+            )
+            val (createStatus, _) = executeSignedRustRequest(baseHttp, createReqJson)
+            require(createStatus == 200 || createStatus == 201) {
+                "POST /v1/enrolments failed with HTTP $createStatus"
+            }
+
+            // Step 4: GET /v1/enrolments/self
+            val pollReqJson = WaylodeRustBridge.nativeBuildEnrollmentPollRequest(
+                deviceId,
+                edSeed,
+                System.currentTimeMillis(),
+            )
+            val (pollStatus, pollText) = executeSignedRustRequest(baseHttp, pollReqJson)
+            require(pollStatus == 200) { "GET /v1/enrolments/self failed with HTTP $pollStatus" }
+
+            val pinnedIdentity = WaylodeRustBridge.loadWrappedBlob(
+                reactContext,
+                "account_identity_pub_ed25519_v1",
+            )
+            val nowSec = System.currentTimeMillis() / 1000L
+            val verifiedEnrolJson = WaylodeRustBridge.nativeVerifyEnrollmentResponse(
+                pollText,
+                verifiedQrJson,
+                deviceId,
+                edPubB64,
+                xPubB64,
+                p256PubB64,
+                pinnedIdentity,
+                null,
+                0L,
+                nowSec,
+                System.currentTimeMillis(),
+            )
+
+            val recordObj = JSONObject(verifiedEnrolJson).getJSONObject("record")
+            val idPubB64 = recordObj.optString("identity_pub_ed25519_b64")
+            if (idPubB64.isNotEmpty()) {
+                val idPubBytes = Base64.decode(idPubB64, Base64.NO_WRAP)
+                if (idPubBytes.size == 32) {
+                    WaylodeRustBridge.saveWrappedBlob(
+                        reactContext,
+                        "account_identity_pub_ed25519_v1",
+                        idPubBytes,
+                    )
+                }
+            }
+            WaylodeRustBridge.saveWrappedBlob(
+                reactContext,
+                PAIRED_HOST_KEY,
+                recordObj.toString().toByteArray(Charsets.UTF_8),
+            )
+            return loadPairedHostSummary() ?: emptyMap()
+        } finally {
+            Arrays.fill(edSeed, 0.toByte())
+        }
     }
 }
