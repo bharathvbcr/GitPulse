@@ -277,6 +277,14 @@ function summarizeConfigImport(summary: ConfigImportSummary): string[] {
   return parts;
 }
 
+let importQueue: Promise<unknown> = Promise.resolve();
+
+function serializeImport<T>(run: () => Promise<T>): Promise<T> {
+  const next = importQueue.then(run, run);
+  importQueue = next.catch(() => undefined);
+  return next;
+}
+
 /**
  * Auto-detects and imports a unified `waylode-profile/1` bundle, a legacy
  * UI-only `waylode-profile/1` file, a legacy `PortableWaylodeConfig` file,
@@ -286,7 +294,14 @@ function summarizeConfigImport(summary: ConfigImportSummary): string[] {
  * first and aborts without mutating `interfaceStore`, `keymapStore`,
  * `notificationRoutingStore`, or `splitRecipesStore` if persistence fails.
  */
-export async function importUnifiedWorkspaceJson(
+export function importUnifiedWorkspaceJson(
+  input: string | unknown,
+  deps: UnifiedImportDeps,
+): Promise<UnifiedImportResult> {
+  return serializeImport(() => runUnifiedWorkspaceImport(input, deps));
+}
+
+async function runUnifiedWorkspaceImport(
   input: string | unknown,
   deps: UnifiedImportDeps,
 ): Promise<UnifiedImportResult> {

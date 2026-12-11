@@ -228,4 +228,44 @@ describe("configPortability", () => {
     expect(get(notificationRoutingStore).focusDnd).toBe(false);
     expect(splitRecipesStore.getAll()).toHaveLength(0);
   });
+
+  it("serializes overlapping imports so an earlier slow import cannot overwrite a later one", async () => {
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+
+    const firstBundle = {
+      schema: PROFILE_SCHEMA_ID,
+      name: "Earlier",
+      exportedAt: 1000,
+      settings: { sidebarSide: "right", disabledFeatures: ["view:mavi"] },
+    };
+    const secondBundle = {
+      schema: PROFILE_SCHEMA_ID,
+      name: "Later",
+      exportedAt: 2000,
+      settings: { sidebarSide: "left" },
+    };
+
+    const p1 = importUnifiedWorkspaceJson(firstBundle, {
+      saveDisabledFeatures: async () => {
+        await firstGate;
+        return true;
+      },
+      getCurrentDisabledFeatures: () => ["view:mavi"],
+      importTools: async () => ({}),
+    });
+    const p2 = importUnifiedWorkspaceJson(secondBundle, {
+      saveDisabledFeatures: async () => true,
+      getCurrentDisabledFeatures: () => [],
+      importTools: async () => ({}),
+    });
+
+    releaseFirst();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1.ok).toBe(true);
+    expect(r2.ok).toBe(true);
+    expect(get(interfaceStore).sidebarSide).toBe("left");
+  });
 });

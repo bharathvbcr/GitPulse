@@ -19,8 +19,11 @@
   let profileName = $state("My Workspace");
   let exportedJson = $state("");
   let exportedFilename = $state("waylode-workspace.json");
+  let exportedKind = $state<"workspace" | "tools" | null>(null);
+  let exportSeq = 0;
   let exportCopied = $state(false);
   let importJson = $state("");
+  let importing = $state(false);
   let statusMsg = $state<string | null>(null);
   let errorMsg = $state<string | null>(null);
 
@@ -50,75 +53,96 @@
   }
 
   function exportWorkspace() {
+    exportSeq += 1;
     exportedJson = buildWorkspaceJson();
     exportedFilename = "waylode-workspace.json";
+    exportedKind = "workspace";
     statusMsg =
       "Exported unified waylode-profile/1 workspace JSON (UI profile, keybindings, editor, notifications, and terminal recipes).";
     errorMsg = null;
   }
 
+  function resolveExportPayload(): { payload: string; filename: string } {
+    if (exportedKind === "tools" && exportedJson) {
+      return { payload: exportedJson, filename: exportedFilename };
+    }
+    exportSeq += 1;
+    const payload = buildWorkspaceJson();
+    exportedJson = payload;
+    exportedFilename = "waylode-workspace.json";
+    exportedKind = "workspace";
+    return { payload, filename: exportedFilename };
+  }
+
   async function handleCopyJson() {
     errorMsg = null;
-    const payload = exportedJson || buildWorkspaceJson();
-    if (!exportedJson) {
-      exportedJson = payload;
-      exportedFilename = "waylode-workspace.json";
-    }
+    const { payload } = resolveExportPayload();
     if (await copyText(payload)) {
       exportCopied = true;
       setTimeout(() => (exportCopied = false), 1800);
+    } else {
+      errorMsg = "Couldn't copy JSON to the clipboard.";
     }
   }
 
   function handleDownloadJson() {
     errorMsg = null;
-    const payload = exportedJson || buildWorkspaceJson();
-    if (!exportedJson) {
-      exportedJson = payload;
-      exportedFilename = "waylode-workspace.json";
-    }
+    const { payload, filename } = resolveExportPayload();
     const blob = new Blob([payload], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = exportedFilename;
+    a.download = filename;
     a.click();
     URL.revokeObjectURL(url);
   }
 
   async function handleExportTools() {
+    const seq = ++exportSeq;
     errorMsg = null;
     try {
       const doc = await exportToolsConfig();
+      if (seq !== exportSeq) return;
       exportedJson = JSON.stringify(doc, null, 2);
       exportedFilename = "waylode-tools.json";
+      exportedKind = "tools";
       statusMsg =
         "Exported portable tools.json settings. Secrets and protection modes are not included.";
     } catch (e) {
+      if (seq !== exportSeq) return;
       errorMsg = e instanceof Error ? e.message : String(e);
     }
   }
 
   async function handleUnifiedImport() {
+    if (importing) return;
+    importing = true;
     errorMsg = null;
     statusMsg = null;
-    const result = await importUnifiedWorkspaceJson(importJson, {
-      saveDisabledFeatures: (ids) => featureStore.save(ids),
-      getFeatureError: () => $featureStore.error,
-      getCurrentDisabledFeatures: () => $featureStore.disabled,
-      importTools: (payload) => importToolsConfig(payload),
-    });
-    if (result.ok) {
-      statusMsg = result.message;
-    } else {
-      errorMsg = result.error;
+    try {
+      const result = await importUnifiedWorkspaceJson(importJson, {
+        saveDisabledFeatures: (ids) => featureStore.save(ids),
+        getFeatureError: () => $featureStore.error,
+        getCurrentDisabledFeatures: () => $featureStore.disabled,
+        importTools: (payload) => importToolsConfig(payload),
+      });
+      if (result.ok) {
+        statusMsg = result.message;
+      } else {
+        errorMsg = result.error;
+      }
+    } finally {
+      importing = false;
     }
   }
 
   async function handleImportFile(event: Event) {
     const input = event.currentTarget as HTMLInputElement;
     const file = input.files?.[0];
-    if (!file) return;
+    if (!file || importing) {
+      input.value = "";
+      return;
+    }
     importJson = await file.text();
     await handleUnifiedImport();
     input.value = "";
@@ -234,7 +258,7 @@
         class="gp-btn"
         data-variant="primary"
         data-size="sm"
-        disabled={!importJson.trim()}
+        disabled={!importJson.trim() || importing}
         data-testid="workspace-import-apply"
         onclick={() => void handleUnifiedImport()}
       >
