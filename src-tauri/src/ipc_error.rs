@@ -90,12 +90,17 @@ pub enum IpcErrorKind {
     /// none of the supported ones for `Auto`. `detail.editor` is the choice
     /// that was asked for; the frontend points at the editor setting.
     EditorNotFound,
+    /// A push was rejected because the remote branch has diverged
+    /// (non-fast-forward) or the `--force-with-lease` / `--force-if-includes`
+    /// lease was stale. `detail` carries `{ branch, remote, is_default,
+    /// is_protected, stale_lease }`.
+    PushNonFastForward,
 }
 
 impl IpcErrorKind {
     /// Every kind, in wire spelling order. The round-trip tests walk this so a
     /// new kind cannot be added without being serialised and read back.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Unclassified,
         Self::DeferredUnderLoad,
         Self::RepositoryTrustRequired,
@@ -107,6 +112,7 @@ impl IpcErrorKind {
         Self::ReadCancelled,
         Self::SecretScanBlocked,
         Self::EditorNotFound,
+        Self::PushNonFastForward,
     ];
 }
 

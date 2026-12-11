@@ -5735,3 +5735,143 @@ describe("a push the secret scan refused", () => {
     expect(offer).toContain('{ label: "Push anyway", onClick: async () => (await again()).ok }');
   });
 });
+
+describe("a push rejected as non-fast-forward or stale-lease", () => {
+  afterEach(async () => {
+    toastStore.clear();
+    const { closePushRecovery } = await import("../pushRecoveryStore");
+    closePushRecovery();
+  });
+
+  it("suppresses session.error and opens recovery on the exact refused target even after switching tabs", async () => {
+    const { pushRecoveryState } = await import("../pushRecoveryStore");
+    const pushes: Record<string, unknown>[] = [];
+    const pulls: Record<string, unknown>[] = [];
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_push: async (_cmd, args) => {
+          pushes.push({ ...(args ?? {}) });
+          if (!args?.force) {
+            throw new IpcError(
+              "push_non_fast_forward",
+              "To origin\n ! [rejected] feat/amend -> feat/amend (non-fast-forward)",
+              {
+                branch: "feat/amend",
+                remote: "origin",
+                is_default: false,
+                is_protected: false,
+                stale_lease: false,
+              },
+            );
+          }
+          return { policy: null, output: "forced with lease" } as never;
+        },
+        cmd_pull: async (_cmd, args) => {
+          pulls.push({ ...(args ?? {}) });
+          return { policy: null, output: "rebased" } as never;
+        },
+      }),
+    );
+
+    await store.openRepo("/r/a");
+    const outcome = await store.push(undefined, "feat/amend");
+    expect(outcome.ok).toBe(false);
+    expect(outcome.surfaced).toBe(true);
+    expect(get(store).error).toBeNull();
+
+    const recovery = get(pushRecoveryState);
+    expect(recovery?.mode).toBe("rejected");
+    expect(recovery?.branch).toBe("feat/amend");
+    expect(recovery?.remote).toBe("origin");
+    expect(recovery?.isDefault).toBe(false);
+    expect(recovery?.isProtected).toBe(false);
+    expect(recovery?.staleLease).toBe(false);
+    expect(recovery?.target?.path).toBe("/r/a");
+
+    // Switch to another repo tab before clicking recovery actions.
+    await store.openRepo("/r/b");
+    expect(get(store).currentPath).toBe("/r/b");
+
+    // Force push with lease targets /r/a (the refused target), not /r/b.
+    const forced = await store.push(recovery?.pushRemote, recovery?.pushBranch, true, recovery?.target);
+    expect(forced.ok).toBe(true);
+    expect(pushes[1]).toEqual({
+      repoPath: "/r/a",
+      remote: undefined,
+      branch: "feat/amend",
+      force: true,
+    });
+
+    // Pull (rebase) also targets /r/a.
+    const pulled = await store.pull(recovery?.pushRemote, recovery?.pushBranch, true, recovery?.target);
+    expect(pulled.ok).toBe(true);
+    expect(pulls[0]).toEqual({
+      repoPath: "/r/a",
+      remote: undefined,
+      branch: "feat/amend",
+      rebase: true,
+    });
+  });
+
+  it("opens stale-lease recovery when force-with-lease fails because the remote moved", async () => {
+    const { pushRecoveryState } = await import("../pushRecoveryStore");
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_push: async () => {
+          throw new IpcError(
+            "push_non_fast_forward",
+            "To origin\n ! [rejected] main -> main (stale info)",
+            {
+              branch: "main",
+              remote: "origin",
+              is_default: true,
+              is_protected: true,
+              stale_lease: true,
+            },
+          );
+        },
+      }),
+    );
+
+    await store.openRepo("/r/a");
+    const outcome = await store.push("origin", "main", true);
+    expect(outcome.ok).toBe(false);
+    expect(outcome.surfaced).toBe(true);
+    expect(get(store).error).toBeNull();
+
+    const recovery = get(pushRecoveryState);
+    expect(recovery?.staleLease).toBe(true);
+    expect(recovery?.isDefault).toBe(true);
+    expect(recovery?.isProtected).toBe(true);
+  });
+
+  it("preserves secret-scan override when retrying with force = true", async () => {
+    const pushes: Record<string, unknown>[] = [];
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_push: async (_cmd, args) => {
+          pushes.push({ ...(args ?? {}) });
+          if (!args?.allowSecrets) {
+            throw new IpcError("secret_scan_blocked", "Push blocked by the secret scan.", { gate: "push" });
+          }
+          return { policy: null, output: "pushed" } as never;
+        },
+      }),
+    );
+
+    await store.openRepo("/r/a");
+    const outcome = await store.push("origin", "feat/x", true);
+    expect(outcome.ok).toBe(false);
+    expect(outcome.surfaced).toBe(true);
+    const toast = get(toastStore).find((t) => t.action?.label === "Push anyway");
+    expect(toast).toBeDefined();
+    expect(await toast!.action!.onClick()).toBe(true);
+    expect(pushes[1]).toEqual({
+      repoPath: "/r/a",
+      remote: "origin",
+      branch: "feat/x",
+      force: true,
+      allowSecrets: true,
+    });
+  });
+});

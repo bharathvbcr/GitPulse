@@ -8,7 +8,7 @@ use crate::engine::process::{
     is_deferred_under_load, is_slot_wait_timeout, with_background_processes, BoundedRun,
     OutputStream, ProcessObserver, NETWORK_TIMEOUT,
 };
-use crate::ipc_error::CommandError;
+use crate::ipc_error::{CommandError, IpcErrorKind};
 use crate::leak_scan::range::{guard_push as guard_pushed_secrets, PushRefs};
 use crate::leak_scan::staged::guard_commit as guard_staged_secrets;
 pub use crate::leak_scan::staged::Policy as SecretPolicy;
@@ -3362,6 +3362,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         guard_pushed_secrets(&repo, repository, PushRefs::Branch(branch), secrets)?;
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         git_text_network(&repo, &refs)
+            .map_err(|err| classify_push_error(&repo, repository, branch, forced[0], err))
     }
 
     /// Pushes exactly one tag ref. Using a fully-qualified refspec avoids an
@@ -5079,6 +5080,117 @@ fn implicit_push_remote(repo: &Path) -> Result<String, CommandError> {
         }
     }
     unpublished_push_remote(repo)
+}
+
+/// Classifies a failed `git push` stderr message as a non-fast-forward or
+/// stale-lease rejection, returning `Some(stale_lease)`.
+///
+/// Matches only git's own local rejection status lines (`! [rejected] ...`)
+/// so server-side hook refusals (`! [remote rejected] ...`), authentication
+/// failures, and transport errors stay `Unclassified`.
+fn classify_push_rejection(stderr: &str, was_forced: bool) -> Option<bool> {
+    let mut saw_non_fast_forward = false;
+    for raw_line in stderr.lines() {
+        let line = raw_line.trim();
+        if !line.starts_with("! [rejected]") {
+            continue;
+        }
+        if line.ends_with("(stale info)") || line.ends_with("(remote ref updated since checkout)") {
+            return Some(true);
+        }
+        if line.ends_with("(non-fast-forward)") || line.ends_with("(fetch first)") {
+            saw_non_fast_forward = true;
+        }
+    }
+    if saw_non_fast_forward {
+        return Some(was_forced);
+    }
+    None
+}
+
+/// True when `branch` is the default branch, matches `DEFAULT_PROTECTED_BRANCHES`,
+/// or is locked via `waylode.lockedBranch` / `gitpulse.lockedBranch`.
+fn is_protected_push_branch(repo: &Path, branch: &str, is_default: bool) -> bool {
+    if is_default || branch.is_empty() {
+        return is_default;
+    }
+    if crate::engine::deadbranch::DEFAULT_PROTECTED_BRANCHES
+        .iter()
+        .any(|p| p.eq_ignore_ascii_case(branch))
+    {
+        return true;
+    }
+    let full_ref = format!("refs/heads/{branch}");
+    crate::engine::deadbranch::locked_in_refs(repo, &[])
+        .map(|locked| locked.contains(&full_ref))
+        .unwrap_or(false)
+}
+
+/// Builds the typed `PushNonFastForward` error with its structured recovery
+/// detail payload (`branch`, `remote`, `is_default`, `is_protected`,
+/// `stale_lease`). Shared with `ipc_error::tests` so the wire contract fixture
+/// exercises the real producer.
+pub(crate) fn push_non_fast_forward_error(
+    message: String,
+    branch: &str,
+    remote: &str,
+    is_default: bool,
+    is_protected: bool,
+    stale_lease: bool,
+) -> CommandError {
+    let detail = serde_json::json!({
+        "branch": branch,
+        "remote": remote,
+        "is_default": is_default,
+        "is_protected": is_protected,
+        "stale_lease": stale_lease,
+    });
+    CommandError::typed_with_detail(IpcErrorKind::PushNonFastForward, message, detail)
+}
+
+/// Attaches `IpcErrorKind::PushNonFastForward` and structured recovery metadata
+/// when `err` is an unclassified non-fast-forward or stale-lease push refusal.
+fn classify_push_error(
+    repo: &Path,
+    repository: Option<&str>,
+    branch: Option<&str>,
+    was_forced: bool,
+    err: CommandError,
+) -> CommandError {
+    // Never overwrite an error another layer already typed (e.g. deferral or trust).
+    if err.origin().is_some() {
+        return err;
+    }
+    let Some(stale_lease) = classify_push_rejection(err.message(), was_forced) else {
+        return err;
+    };
+    let branch_name = branch
+        .map(String::from)
+        .or_else(|| read_head_branch(repo).ok().flatten())
+        .unwrap_or_default();
+    let remote_name = repository
+        .map(String::from)
+        .or_else(|| {
+            if !branch_name.is_empty() {
+                let key = format!("branch.{branch_name}.remote");
+                if let Ok(Some(configured)) = config_get_exact(repo, &key) {
+                    return Some(configured);
+                }
+            }
+            implicit_push_remote(repo).ok()
+        })
+        .unwrap_or_else(|| "origin".to_string());
+    let is_default =
+        !branch_name.is_empty() && is_default_branch(repo, &branch_name).unwrap_or(false);
+    let is_protected = is_protected_push_branch(repo, &branch_name, is_default);
+    push_non_fast_forward_error(
+        err.into_message(),
+        &branch_name,
+        &remote_name,
+        is_default,
+        is_protected,
+        stale_lease,
+    )
 }
 
 /// The one validator for a branch, tag, remote or revision name that reaches a
@@ -10240,6 +10352,91 @@ mod tests {
             theirs,
             "a bare lease is what auto-fetch defeats"
         );
+    }
+
+    #[test]
+    fn non_fast_forward_push_is_classified_with_structured_detail() {
+        let (local, _origin) = diverged_clone();
+        // Normal push on a diverged default branch (`main`) returns PushNonFastForward
+        // with is_default=true, is_protected=true, stale_lease=false.
+        let ipc = crate::ipc_error::run_command(|| {
+            GitWriter::push(&repo_path(&local), None, None, false)
+        })
+        .expect_err("diverged push must fail");
+        assert_eq!(ipc.kind, IpcErrorKind::PushNonFastForward);
+        let detail = ipc.detail.expect("structured detail");
+        assert_eq!(detail["branch"], "main");
+        assert_eq!(detail["remote"], "origin");
+        assert_eq!(detail["is_default"], true);
+        assert_eq!(detail["is_protected"], true);
+        assert_eq!(detail["stale_lease"], false);
+
+        // Diverged feature branch reports is_default=false, is_protected=false.
+        git_ok(local.path(), &["checkout", "-q", "-b", "feat/amend-me"]);
+        git_ok(
+            local.path(),
+            &["push", "-q", "-u", "origin", "feat/amend-me"],
+        );
+        git_ok(
+            local.path(),
+            &["commit", "-q", "--amend", "-m", "amended feature commit"],
+        );
+        let feat_ipc = crate::ipc_error::run_command(|| {
+            GitWriter::push(&repo_path(&local), None, None, false)
+        })
+        .expect_err("amended feature branch push must fail");
+        assert_eq!(feat_ipc.kind, IpcErrorKind::PushNonFastForward);
+        let feat_detail = feat_ipc.detail.expect("feature detail");
+        assert_eq!(feat_detail["branch"], "feat/amend-me");
+        assert_eq!(feat_detail["remote"], "origin");
+        assert_eq!(feat_detail["is_default"], false);
+        assert_eq!(feat_detail["is_protected"], false);
+        assert_eq!(feat_detail["stale_lease"], false);
+
+        // Force-with-lease succeeds on the valid lease.
+        GitWriter::push(&repo_path(&local), None, None, true)
+            .expect("force-with-lease succeeds when lease is fresh");
+    }
+
+    #[test]
+    fn stale_lease_push_is_classified_with_stale_lease_true() {
+        let (local, _origin) = diverged_clone();
+        GitWriter::auto_fetch(&repo_path(&local)).expect("auto-fetch runs");
+        git_ok(
+            local.path(),
+            &["commit", "-q", "--amend", "-m", "mine, amended"],
+        );
+        let ipc = crate::ipc_error::run_command(|| {
+            GitWriter::push(&repo_path(&local), Some("origin"), Some("main"), true)
+        })
+        .expect_err("stale lease force push must fail");
+        assert_eq!(ipc.kind, IpcErrorKind::PushNonFastForward);
+        let detail = ipc.detail.expect("stale lease detail");
+        assert_eq!(detail["branch"], "main");
+        assert_eq!(detail["remote"], "origin");
+        assert_eq!(detail["is_default"], true);
+        assert_eq!(detail["is_protected"], true);
+        assert_eq!(detail["stale_lease"], true);
+    }
+
+    #[test]
+    fn classify_push_rejection_ignores_remote_hooks_and_unrelated_errors() {
+        let hook_stderr = "To /tmp/origin.git\n ! [remote rejected] main -> main (pre-receive hook declined)\nerror: failed to push some refs to '/tmp/origin.git'";
+        assert_eq!(classify_push_rejection(hook_stderr, false), None);
+        assert_eq!(classify_push_rejection(hook_stderr, true), None);
+
+        let auth_stderr = "fatal: Authentication failed for 'https://example.com/repo.git'";
+        assert_eq!(classify_push_rejection(auth_stderr, false), None);
+
+        let stale_stderr = "To /tmp/origin.git\n ! [rejected]        feat/a -> feat/a (stale info)\nerror: failed to push some refs";
+        assert_eq!(classify_push_rejection(stale_stderr, true), Some(true));
+
+        let includes_stderr = "To /tmp/origin.git\n ! [rejected]        feat/a -> feat/a (remote ref updated since checkout)\nerror: failed to push some refs";
+        assert_eq!(classify_push_rejection(includes_stderr, true), Some(true));
+
+        let nff_stderr = "To /tmp/origin.git\n ! [rejected]        feat/a -> feat/a (non-fast-forward)\nerror: failed to push some refs";
+        assert_eq!(classify_push_rejection(nff_stderr, false), Some(false));
+        assert_eq!(classify_push_rejection(nff_stderr, true), Some(true));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 import type { RebaseStep } from "../rebase/planner";
 import { derived, get, readable, writable, type Readable } from "svelte/store";
-import { invoke, ipcErrorKind } from "../ipc/invoke";
+import { invoke, ipcErrorKind, readIpcError } from "../ipc/invoke";
 import { interfaceStore } from "./interfaceStore";
 import { applyFeatureClamp } from "../features/clamp";
 import { featureStore } from "../features/featureStore";
@@ -9,6 +9,10 @@ import { describeError, mirrorUserFacingError } from "../ui/copy/describeFailure
 import { diagnostics } from "../diagnostics/diagnostics";
 import { harnessStore } from "./harnessStore";
 import { toastStore } from "./toastStore";
+import {
+  openPushRejected,
+  parsePushNonFastForwardDetail,
+} from "./pushRecoveryStore";
 import {
   type BranchInfo,
   type DeadbranchCleanResult,
@@ -692,6 +696,27 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
   /** The secret scan refused the push: the one failure "Push anyway" answers. */
   const secretScanRefused = (err: unknown) => ipcErrorKind(err) === "secret_scan_blocked";
 
+  /** A push rejected as non-fast-forward or stale-lease: answered by the recovery dialog. */
+  const pushNonFastForward = (err: unknown) => ipcErrorKind(err) === "push_non_fast_forward";
+
+  /**
+   * Opens the guided recovery dialog when a push fails with `push_non_fast_forward`,
+   * targeting the exact repository `refused` so tab switches cannot misdirect recovery.
+   */
+  function offerPushRecovery(
+    outcome: MutationOutcome,
+    context: { target: MutationTarget | null; remote?: string; branch?: string },
+  ): MutationOutcome {
+    if (outcome.ok || !pushNonFastForward(outcome.cause)) return outcome;
+    const ipc = readIpcError(outcome.cause);
+    const detail = parsePushNonFastForwardDetail(ipc?.detail, {
+      remote: context.remote,
+      branch: context.branch,
+    });
+    openPushRejected(detail, context);
+    return { ...outcome, surfaced: true };
+  }
+
   /**
    * A push the secret scan refused, offered once more past the scan. The
    * toast carries the refusal (shape, commit, path and line, never a value);
@@ -1350,9 +1375,15 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
               force,
               ...(allowSecrets ? { allowSecrets } : {}),
             }),
-          { target: at, expected: allowSecrets ? undefined : secretScanRefused },
+          {
+            target: at,
+            expected: (err) => (!allowSecrets && secretScanRefused(err)) || pushNonFastForward(err),
+          },
         );
-      return offerPushPastSecretScan(await run(false, target), () => run(true, refused));
+      return offerPushRecovery(
+        offerPushPastSecretScan(await run(false, target), () => run(true, refused)),
+        { target: refused, remote, branch },
+      );
     },
     reportIssue: async (
       title: string,
