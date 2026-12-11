@@ -25,7 +25,17 @@
     type ConnectResult,
   } from "../tools/agentConnect";
 
-  let { active = true }: { active?: boolean } = $props();
+  let {
+    active = true,
+    repositoryPath = null,
+    onOpenRepoIntegration = undefined,
+    onPlanChange = undefined,
+  }: {
+    active?: boolean;
+    repositoryPath?: string | null;
+    onOpenRepoIntegration?: () => void;
+    onPlanChange?: (plan: ConnectPlan | null) => void;
+  } = $props();
 
   let plan = $state<ConnectPlan | null>(null);
   let results = $state<ConnectResult[]>([]);
@@ -35,6 +45,35 @@
   let copyNote = $state<string | null>(null);
   let commandsNote = $state<{ id: string; text: string } | null>(null);
   let loaded = $state(false);
+
+  const verification = $derived(plan?.verification ?? null);
+
+  function pathTone(status: string): "ok" | "warn" | undefined {
+    if (status === "ok") return "ok";
+    if (status === "missing" || status === "shadowed") return "warn";
+    return undefined;
+  }
+
+  function pathLabel(status: string): string {
+    if (status === "ok") return "On PATH";
+    if (status === "missing") return "Missing from PATH";
+    if (status === "shadowed") return "Shadowed";
+    return "Unverified";
+  }
+
+  function healthTone(status: string): "ok" | "warn" | "danger" | undefined {
+    if (status === "ok") return "ok";
+    if (status === "failed") return "danger";
+    if (status === "timeout") return "warn";
+    return undefined;
+  }
+
+  function healthLabel(status: string): string {
+    if (status === "ok") return "Verified";
+    if (status === "failed") return "Failed";
+    if (status === "timeout") return "Timed out";
+    return "Skipped";
+  }
 
   function failure(verb: string, object: string, cause: unknown): string {
     const copy = describeFailure({ verb, object }, cause);
@@ -47,9 +86,11 @@
     try {
       plan = await getAgentConnectPlan();
       error = null;
+      onPlanChange?.(plan);
     } catch (cause) {
       plan = null;
       error = failure("check", "the agent connection", cause);
+      onPlanChange?.(null);
     } finally {
       loading = false;
       loaded = true;
@@ -71,6 +112,7 @@
       results = outcome.results;
       plan = outcome.plan;
       error = null;
+      onPlanChange?.(plan);
     } catch (cause) {
       error = failure("connect", "your agent", cause);
     } finally {
@@ -129,6 +171,47 @@
       <p class="text-textMuted text-micro leading-snug" data-testid="connect-no-agents">
         No Claude Code, Codex, Cursor, or Antigravity config was found on this machine. Copy the setup prompt and give it to your agent instead.
       </p>
+    {/if}
+    {#if verification}
+      <div class="rounded-xl border border-edge bg-background/60 p-2.5 space-y-2 text-micro leading-snug" data-testid="connect-verification">
+        <div class="space-y-1" data-testid="connect-path-probe">
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-textPrimary text-meta font-medium">Shell PATH (~/.local/bin)</span>
+            <span class="gp-chip text-micro" data-tone={pathTone(verification.path_probe.status)}>
+              {pathLabel(verification.path_probe.status)}
+            </span>
+          </div>
+          <p class="text-textMuted">{verification.path_probe.detail}</p>
+          {#if verification.path_probe.remediation_commands.length > 0}
+            <!-- Copyable shell profile line; Waylode never edits shell profiles automatically. -->
+            <span class="mt-1 flex items-start gap-1.5" data-testid="connect-path-remediation">
+              <code class="text-textPrimary block min-w-0 flex-1 font-mono break-all whitespace-pre-wrap">{verification.path_probe.remediation_commands.join("\n")}</code>
+              <button
+                type="button"
+                class="gp-btn shrink-0 inline-flex items-center gap-1"
+                data-size="sm"
+                onclick={() => void copyCommands("path-remediation", verification.path_probe.remediation_commands)}
+              >
+                <Clipboard size={10} />
+                Copy
+              </button>
+            </span>
+            {#if commandsNote?.id === "path-remediation"}
+              <span class="text-textMuted block" role="status">{commandsNote.text}</span>
+            {/if}
+          {/if}
+        </div>
+
+        <div class="pt-1 space-y-1" data-testid="connect-mcp-health">
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-textPrimary text-meta font-medium">waylode-mcp health</span>
+            <span class="gp-chip text-micro" data-tone={healthTone(verification.mcp_health.status)}>
+              {healthLabel(verification.mcp_health.status)}
+            </span>
+          </div>
+          <p class="text-textMuted">{verification.mcp_health.detail}</p>
+        </div>
+      </div>
     {/if}
     {#if plan.actions.length > 0}
       <ul class="space-y-1.5">
@@ -195,5 +278,13 @@
   </div>
   {#if copyNote}
     <p class="text-textMuted text-micro" role="status">{copyNote}</p>
+  {/if}
+  {#if repositoryPath && onOpenRepoIntegration}
+    <div class="pt-1 text-micro text-textMuted flex flex-wrap items-center justify-between gap-2" data-testid="connect-repo-integration-link">
+      <span>Need repository guides, rules, or hooks for this repository?</span>
+      <button type="button" class="gp-btn" data-size="sm" onclick={onOpenRepoIntegration}>
+        Repository integration in Settings
+      </button>
+    </div>
   {/if}
 </div>

@@ -102,6 +102,11 @@
   import ExplorerRail from "./files/ExplorerRail.svelte";
   import DockHeader from "./DockHeader.svelte";
   import DockAgentsSection, { type DockAgentRow } from "./DockAgentsSection.svelte";
+  import {
+    getAgentCliAvailability,
+    resolveDockAgentLaunchers,
+    type AgentCliAvailability,
+  } from "../tools/agentConnect";
   import DockConsoleSection, { type ConsoleExecutionEntry } from "./DockConsoleSection.svelte";
   import {
     clampExplorerSidebarWidth,
@@ -1926,15 +1931,32 @@
       };
     }),
   );
+  let agentCliAvailability = $state<AgentCliAvailability | null>(null);
+  let agentCliProbeInFlight = false;
+
+  $effect(() => {
+    if (!visible || section !== "agents" || agentCliProbeInFlight || agentCliAvailability !== null) return;
+    agentCliProbeInFlight = true;
+    void getAgentCliAvailability(false)
+      .then((snapshot) => {
+        agentCliAvailability = snapshot;
+      })
+      .catch(() => {
+        // Non-Tauri or unavailable environment: leave null so default launchers stay usable.
+      })
+      .finally(() => {
+        agentCliProbeInFlight = false;
+      });
+  });
+
   const agentLaunchers = $derived(
-    sessionTypes
-      .filter((type) => isHandoffCapableLauncher(type.kind))
-      .map((type) => ({
-        kind: type.kind,
-        label: type.label,
-        disabled: !repoPath || !canCreateKind(type.kind),
-        title: capacityTitleFor(type.kind),
-      })),
+    resolveDockAgentLaunchers(
+      sessionTypes.filter((type) => isHandoffCapableLauncher(type.kind)),
+      agentCliAvailability,
+      repoPath,
+      canCreateKind,
+      capacityTitleFor,
+    ),
   );
   /** Agents here that want the reader: the dot on the header's Agents button. */
   const agentAttention = $derived(

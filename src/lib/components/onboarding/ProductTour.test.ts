@@ -45,4 +45,15 @@ describe("ProductTour scroll edge", () => {
     expect(source).toContain("runInstallStack");
     expect(source).toContain("Install DevCouncil &amp; Manvi");
   });
+
+  it("embeds AgentConnectPanel above optional CLI install controls and gates step 6 completion on verified connection or skip", () => {
+    expect(source).toContain('data-testid="tour-agent-connect"');
+    expect(source).toContain("<AgentConnectPanel");
+    expect(source.indexOf('data-testid="tour-agent-connect"')).toBeLessThan(
+      source.indexOf('data-testid="tour-tools-install"'),
+    );
+    expect(source).toContain('AGENT_TOOL_HIGHLIGHTS.filter((tool) => tool.id !== "mcp")');
+    expect(source).toContain("agentConnectVerified || agentsSetupSkipped");
+    expect(source).not.toContain("agentsOpen || stackReady");
+  });
 });

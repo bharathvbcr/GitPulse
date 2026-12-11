@@ -62,6 +62,15 @@ pub async fn cmd_agent_connect_apply() -> Result<crate::agent_connect::ConnectOu
     off_thread(|| Ok(crate::agent_connect::apply_for_this_app())).await
 }
 
+/// Cached, timeout-bounded probe of installed agent CLIs for dock launchers.
+#[tauri::command(async)]
+pub async fn cmd_agent_cli_availability(
+    refresh: Option<bool>,
+) -> Result<crate::agent_connect::AgentCliAvailability, IpcError> {
+    let force = refresh.unwrap_or(false);
+    off_thread(move || Ok(crate::agent_connect::agent_cli_availability(force))).await
+}
+
 /// Probe whether `devmap` / `manvi` are installed, which path answered, and
 /// whether a sibling checkout can feed an in-app install.
 #[tauri::command(async)]

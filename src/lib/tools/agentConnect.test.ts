@@ -14,7 +14,10 @@ import {
   canConnect,
   connectConfirmText,
   connectSummary,
+  getAgentCliAvailability,
   getAgentConnectPlan,
+  hasVerifiedAgentConnection,
+  resolveDockAgentLaunchers,
   type ConnectAction,
   type ConnectPlan,
 } from "./agentConnect";
@@ -228,5 +231,93 @@ describe("connect UI wiring", () => {
     const lib = readFileSync(join(here, "../../../src-tauri/src/lib.rs"), "utf8");
     expect(lib).toContain("cmd_agent_connect_plan,");
     expect(lib).toContain("cmd_agent_connect_apply,");
+    expect(lib).toContain("cmd_agent_cli_availability,");
+  });
+
+  it("offers a direct jump to connect in SetupWizard and renders live verification in AgentConnectPanel", () => {
+    const wizard = read("components/onboarding/SetupWizard.svelte");
+    expect(wizard).toContain('data-testid="setup-jump-connect"');
+    expect(wizard).toContain('setWizardStep("connect")');
+
+    const panel = read("components/AgentConnectPanel.svelte");
+    expect(panel).toContain('data-testid="connect-verification"');
+    expect(panel).toContain('data-testid="connect-path-probe"');
+    expect(panel).toContain('data-testid="connect-mcp-health"');
+    expect(panel).toContain('data-testid="connect-repo-integration-link"');
+  });
+});
+
+describe("verification and launcher availability helpers", () => {
+  it("queries cmd_agent_cli_availability with refresh flag", async () => {
+    invoke.mockResolvedValueOnce({ launchers: [], timed_out: false });
+    await getAgentCliAvailability(true);
+    expect(invoke).toHaveBeenCalledWith("cmd_agent_cli_availability", { refresh: true });
+  });
+
+  it("marks verified connection only when an agent is registered and waylode-mcp health is ok", () => {
+    const verifiedPlan = plan({
+      actions: [action({ id: "register:claude", kind: "register", agent: "claude", state: "done" })],
+      verification: {
+        path_probe: {
+          status: "ok",
+          shell: "/bin/zsh",
+          local_bin_dir: "/Users/me/.local/bin",
+          local_bin_on_path: true,
+          cargo_bin_shadows: false,
+          shadowed_binaries: [],
+          detail: "ok",
+          remediation_commands: [],
+        },
+        mcp_health: {
+          status: "ok",
+          binary_path: MCP,
+          protocol_version: "2024-11-05",
+          server_name: "waylode",
+          server_version: "0.2.0",
+          latency_ms: 4,
+          detail: "ok",
+        },
+      },
+    });
+    expect(hasVerifiedAgentConnection(verifiedPlan)).toBe(true);
+    expect(
+      hasVerifiedAgentConnection({
+        ...verifiedPlan,
+        verification: {
+          ...verifiedPlan.verification!,
+          mcp_health: { ...verifiedPlan.verification!.mcp_health, status: "failed" },
+        },
+      }),
+    ).toBe(false);
+    expect(
+      hasVerifiedAgentConnection({
+        ...verifiedPlan,
+        actions: [action({ id: "register:claude", kind: "register", agent: "claude", state: "todo" })],
+      }),
+    ).toBe(false);
+  });
+
+  it("disables and labels missing CLIs in dock agent launchers", () => {
+    const resolved = resolveDockAgentLaunchers(
+      [
+        { kind: "claude", label: "Claude" },
+        { kind: "codex", label: "Codex" },
+      ],
+      {
+        timed_out: false,
+        launchers: [
+          { kind: "claude", label: "Claude", program: "claude", installed: true, path: "/usr/local/bin/claude" },
+          { kind: "codex", label: "Codex", program: "codex", installed: false, path: null },
+        ],
+      },
+      "/repo/app",
+      () => true,
+      (kind) => `Start ${kind}`,
+    );
+
+    expect(resolved[0]).toMatchObject({ kind: "claude", disabled: false, installed: true, title: "Start claude" });
+    expect(resolved[1]).toMatchObject({ kind: "codex", disabled: true, installed: false });
+    expect(resolved[1].title).toContain("not installed");
+    expect(resolved[1].title).toContain("Settings → Agents");
   });
 });

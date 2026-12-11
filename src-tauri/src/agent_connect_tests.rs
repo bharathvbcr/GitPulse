@@ -175,6 +175,44 @@ fn fixture() -> Fixture {
     }
 }
 
+struct FakeProber;
+impl VerificationProber for FakeProber {
+    fn probe_path(
+        &self,
+        home: &Path,
+        _cargo_bin: &Path,
+        _mcp: Option<&Path>,
+        _hook: Option<&Path>,
+    ) -> PathProbeResult {
+        PathProbeResult {
+            status: PathProbeStatus::Ok,
+            shell: Some("/bin/zsh".into()),
+            local_bin_dir: home.join(".local/bin").to_string_lossy().into_owned(),
+            local_bin_on_path: true,
+            cargo_bin_shadows: false,
+            shadowed_binaries: Vec::new(),
+            detail: "ok".into(),
+            remediation_commands: Vec::new(),
+        }
+    }
+
+    fn probe_mcp(&self, binary: Option<&Path>) -> McpHealthResult {
+        McpHealthResult {
+            status: McpHealthStatus::Ok,
+            binary_path: binary
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            protocol_version: Some("2024-11-05".into()),
+            server_name: Some("waylode".into()),
+            server_version: Some("0.2.0".into()),
+            latency_ms: 2,
+            detail: "waylode-mcp answered MCP initialize cleanly.".into(),
+        }
+    }
+}
+
+static FAKE_PROBER: FakeProber = FakeProber;
+
 fn env<'a>(
     fx: &Fixture,
     runner: &'a dyn CliRunner,
@@ -188,6 +226,7 @@ fn env<'a>(
         hook: Ok(fx.bundle.join("waylode-hook")),
         find_tool: find,
         runner,
+        prober: Some(&FAKE_PROBER),
     }
 }
 
@@ -1351,4 +1390,190 @@ fn foreign_dangling_symlink_is_blocked_and_apply_link_rechecks_target() {
         std::fs::read_link(&stale_waylode).unwrap(),
         fx.bundle.join("waylode-hook")
     );
+}
+
+#[test]
+fn evaluate_shell_path_detects_ok_missing_and_cargo_shadowing() {
+    let fx = fixture();
+    let local_bin = fx.home.join(".local/bin");
+    let cargo_bin = fx.home.join(".cargo/bin");
+    std::fs::create_dir_all(&local_bin).unwrap();
+    std::fs::create_dir_all(&cargo_bin).unwrap();
+
+    let sep = if cfg!(windows) { ";" } else { ":" };
+
+    // 1. Present on PATH with no cargo shadowing -> Ok
+    let ok_path = format!("{}{sep}/usr/bin", local_bin.display());
+    let ok = evaluate_shell_path(
+        &ok_path,
+        Some("/bin/zsh".into()),
+        &fx.home,
+        &cargo_bin,
+        Some(&fx.bundle.join("waylode-mcp")),
+        Some(&fx.bundle.join("waylode-hook")),
+    );
+    assert_eq!(ok.status, PathProbeStatus::Ok);
+    assert!(ok.local_bin_on_path);
+    assert!(!ok.cargo_bin_shadows);
+    assert!(ok.remediation_commands.is_empty());
+
+    // 2. Missing from PATH -> Missing with zsh remediation command
+    let missing = evaluate_shell_path(
+        "/usr/local/bin:/usr/bin",
+        Some("/bin/zsh".into()),
+        &fx.home,
+        &cargo_bin,
+        Some(&fx.bundle.join("waylode-mcp")),
+        Some(&fx.bundle.join("waylode-hook")),
+    );
+    assert_eq!(missing.status, PathProbeStatus::Missing);
+    assert!(!missing.local_bin_on_path);
+    assert!(missing
+        .remediation_commands
+        .iter()
+        .any(|c| c.contains("~/.zshrc") && c.contains(".local/bin")));
+
+    // 3. Older binary in ~/.cargo/bin preceding ~/.local/bin -> Shadowed
+    std::fs::write(cargo_bin.join(link_dest_name("waylode-hook")), b"old").unwrap();
+    let shadowed_path = format!("{}{sep}{}", cargo_bin.display(), local_bin.display());
+    let shadowed = evaluate_shell_path(
+        &shadowed_path,
+        Some("/usr/bin/fish".into()),
+        &fx.home,
+        &cargo_bin,
+        Some(&fx.bundle.join("waylode-mcp")),
+        Some(&fx.bundle.join("waylode-hook")),
+    );
+    assert_eq!(shadowed.status, PathProbeStatus::Shadowed);
+    assert!(shadowed.cargo_bin_shadows);
+    assert_eq!(shadowed.shadowed_binaries.len(), 1);
+    assert!(shadowed
+        .remediation_commands
+        .iter()
+        .any(|c| c == "cargo uninstall waylode"));
+}
+
+#[cfg(unix)]
+#[test]
+fn probe_mcp_health_validates_handshake_errors_and_timeouts() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fx = fixture();
+
+    // 1. Valid MCP initialize responder
+    let ok_script = fx.bundle.join("mock-mcp-ok");
+    std::fs::write(
+        &ok_script,
+        "#!/bin/sh\nread line\nprintf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"serverInfo\":{\"name\":\"waylode\",\"version\":\"0.2.0\"}}}\\n'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&ok_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let ok_res = probe_mcp_health_with_deadline(&ok_script, Duration::from_secs(3));
+    assert_eq!(ok_res.status, McpHealthStatus::Ok, "{ok_res:?}");
+    assert_eq!(ok_res.protocol_version.as_deref(), Some("2024-11-05"));
+    assert_eq!(ok_res.server_name.as_deref(), Some("waylode"));
+
+    // 2. Failing responder (returns JSON-RPC error)
+    let err_script = fx.bundle.join("mock-mcp-err");
+    std::fs::write(
+        &err_script,
+        "#!/bin/sh\nread line\nprintf '{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32603,\"message\":\"startup failed\"}}\\n'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&err_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let err_res = probe_mcp_health_with_deadline(&err_script, Duration::from_secs(3));
+    assert_eq!(err_res.status, McpHealthStatus::Failed, "{err_res:?}");
+    assert!(err_res.detail.contains("startup failed"), "{err_res:?}");
+
+    // 3. Hanging responder -> bounded timeout within deadline
+    let hang_script = fx.bundle.join("mock-mcp-hang");
+    std::fs::write(&hang_script, "#!/bin/sh\nsleep 30\n").unwrap();
+    std::fs::set_permissions(&hang_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let started = std::time::Instant::now();
+    let timeout_res = probe_mcp_health_with_deadline(&hang_script, Duration::from_millis(300));
+    let elapsed = started.elapsed();
+    assert_eq!(
+        timeout_res.status,
+        McpHealthStatus::Timeout,
+        "{timeout_res:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "probe should time out well within 3s, took {elapsed:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn probe_login_shell_path_respects_timeout_and_never_edits_profile() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fx = fixture();
+    let fake_shell = fx.bundle.join("slow-shell");
+    std::fs::write(&fake_shell, "#!/bin/sh\nsleep 30\n").unwrap();
+    std::fs::set_permissions(&fake_shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let started = std::time::Instant::now();
+    let res = probe_login_shell_path_with(
+        fake_shell.to_str().unwrap(),
+        &fx.home,
+        &fx.home.join(".cargo/bin"),
+        None,
+        None,
+        Duration::from_millis(300),
+    );
+    assert_eq!(res.status, PathProbeStatus::Unknown, "{res:?}");
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert!(!fx.home.join(".zshrc").exists());
+    assert!(!fx.home.join(".bashrc").exists());
+    assert!(!fx.home.join(".profile").exists());
+}
+
+#[test]
+fn apply_populates_structured_verification_on_outcome_and_plan() {
+    let fx = fixture();
+    let runner = FakeRunner::new(vec![]);
+    let e = env(&fx, &runner, &none);
+    let outcome = apply(&e);
+    assert_eq!(outcome.verification.path_probe.status, PathProbeStatus::Ok);
+    assert_eq!(outcome.verification.mcp_health.status, McpHealthStatus::Ok);
+    assert_eq!(outcome.verification, outcome.plan.verification);
+}
+
+#[test]
+fn probe_agent_cli_availability_reports_installed_and_missing_launchers() {
+    let finder = |name: &str| match name {
+        "claude" => Some("/usr/local/bin/claude".to_string()),
+        "agy" => Some("/opt/homebrew/bin/agy".to_string()),
+        _ => None,
+    };
+    let availability = probe_agent_cli_availability_with(&finder);
+    assert!(!availability.timed_out);
+    assert_eq!(availability.launchers.len(), 5);
+
+    let claude = availability
+        .launchers
+        .iter()
+        .find(|l| l.kind == "claude")
+        .unwrap();
+    assert!(claude.installed);
+    assert_eq!(claude.path.as_deref(), Some("/usr/local/bin/claude"));
+
+    let codex = availability
+        .launchers
+        .iter()
+        .find(|l| l.kind == "codex")
+        .unwrap();
+    assert!(!codex.installed);
+    assert_eq!(codex.path, None);
+
+    let agy = availability
+        .launchers
+        .iter()
+        .find(|l| l.kind == "agy")
+        .unwrap();
+    assert!(agy.installed);
 }

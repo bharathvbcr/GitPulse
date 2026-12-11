@@ -39,7 +39,7 @@
   interface Props {
     here: DockAgentRow[];
     elsewhere: DockAgentRow[];
-    launchers: { kind: SessionKind; label: string; disabled: boolean; title: string }[];
+    launchers: { kind: SessionKind; label: string; disabled: boolean; title: string; installed?: boolean }[];
     followAgent: boolean;
     canFollow: boolean;
     currentRepoPath?: string | null;
@@ -395,12 +395,16 @@
           class="gp-btn"
           data-size="sm"
           data-testid="dock-agents-launch-{launcher.kind}"
+          data-installed={launcher.installed === false ? "false" : launcher.installed === true ? "true" : undefined}
           disabled={launcher.disabled}
           title={launcher.title}
           onclick={() => onLaunch(launcher.kind)}
         >
           <LauncherIcon kind={launcher.kind} size={12} class="shrink-0" />
-          {launcher.label}
+          <span>{launcher.label}</span>
+          {#if launcher.installed === false}
+            <span class="text-textMuted text-micro opacity-80" data-testid="dock-agents-launch-missing-{launcher.kind}">Not installed</span>
+          {/if}
         </button>
       {/each}
       <div class="ml-auto flex items-center gap-1.5">

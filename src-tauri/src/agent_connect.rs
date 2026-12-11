@@ -36,7 +36,89 @@ pub const LEGACY_SERVER_NAME: &str = "gitpulse";
 
 const CLI_DEADLINE: Duration = Duration::from_secs(30);
 const CLI_OUTPUT_CAP: usize = 64 * 1024;
+const PROBE_DEADLINE: Duration = Duration::from_secs(3);
+const PROBE_OUTPUT_CAP: usize = 32 * 1024;
+const CLI_AVAILABILITY_TTL: Duration = Duration::from_secs(30);
 const MESSAGE_CAP: usize = 600;
+
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PathProbeStatus {
+    /// `~/.local/bin` is on the login shell PATH and not shadowed by `~/.cargo/bin`.
+    Ok,
+    /// `~/.local/bin` is not on the login shell PATH.
+    Missing,
+    /// `~/.cargo/bin` contains a Waylode binary that shadows `~/.local/bin` on PATH.
+    Shadowed,
+    /// Shell PATH could not be probed within the timeout or on this platform.
+    Unknown,
+}
+
+/// Read-only login-shell PATH verification result.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct PathProbeResult {
+    pub status: PathProbeStatus,
+    pub shell: Option<String>,
+    pub local_bin_dir: String,
+    pub local_bin_on_path: bool,
+    pub cargo_bin_shadows: bool,
+    pub shadowed_binaries: Vec<String>,
+    pub detail: String,
+    /// Copyable remediation commands for the user; Waylode never edits shell profiles automatically.
+    pub remediation_commands: Vec<String>,
+}
+
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum McpHealthStatus {
+    /// `waylode-mcp` answered MCP `initialize` over stdio cleanly.
+    Ok,
+    /// `waylode-mcp` failed to start or returned an invalid/error response.
+    Failed,
+    /// `waylode-mcp` did not respond within the 3-second deadline and was terminated.
+    Timeout,
+    /// No `waylode-mcp` binary was available to probe.
+    Skipped,
+}
+
+/// Read-only `waylode-mcp` stdio `initialize` handshake verification result.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct McpHealthResult {
+    pub status: McpHealthStatus,
+    pub binary_path: String,
+    pub protocol_version: Option<String>,
+    pub server_name: Option<String>,
+    pub server_version: Option<String>,
+    pub latency_ms: u64,
+    pub detail: String,
+}
+
+/// Structured verification attached to both `ConnectPlan` and `ConnectOutcome`.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct ConnectVerification {
+    pub path_probe: PathProbeResult,
+    pub mcp_health: McpHealthResult,
+}
+
+/// Availability of one dock agent launcher CLI on this machine.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct AgentCliStatus {
+    /// Dock launcher kind (`claude`, `codex`, `agy`, `manvi`, `grok`).
+    pub kind: String,
+    /// Human-facing launcher label.
+    pub label: String,
+    /// CLI executable name probed on PATH.
+    pub program: String,
+    pub installed: bool,
+    pub path: Option<String>,
+}
+
+/// Cached, bounded CLI availability snapshot for dock agent launchers.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct AgentCliAvailability {
+    pub launchers: Vec<AgentCliStatus>,
+    pub timed_out: bool,
+}
 
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -95,6 +177,8 @@ pub struct ConnectPlan {
     /// on this machine or not. Empty when the server binary was not found.
     pub agent_commands: Vec<AgentCommand>,
     pub actions: Vec<ConnectAction>,
+    /// Live read-only verification for shell PATH reachability and `waylode-mcp` health.
+    pub verification: ConnectVerification,
 }
 
 impl ConnectPlan {
@@ -118,6 +202,8 @@ pub struct ConnectOutcome {
     pub results: Vec<ActionResult>,
     /// The plan re-read after applying, so the UI shows what is left.
     pub plan: ConnectPlan,
+    /// Structured verification run after apply completed.
+    pub verification: ConnectVerification,
 }
 
 /// Combined stdout and stderr of one finished agent-CLI call.
@@ -154,6 +240,40 @@ impl CliRunner for BoundedCliRunner {
     }
 }
 
+/// Read-only verification probes injectable for deterministic tests.
+pub trait VerificationProber {
+    fn probe_path(
+        &self,
+        home: &Path,
+        cargo_bin: &Path,
+        mcp: Option<&Path>,
+        hook: Option<&Path>,
+    ) -> PathProbeResult;
+    fn probe_mcp(&self, binary: Option<&Path>) -> McpHealthResult;
+}
+
+/// Real bounded verification prober (<= 3s timeout, capped output, zero profile edits).
+pub struct BoundedVerificationProber;
+
+impl VerificationProber for BoundedVerificationProber {
+    fn probe_path(
+        &self,
+        home: &Path,
+        cargo_bin: &Path,
+        mcp: Option<&Path>,
+        hook: Option<&Path>,
+    ) -> PathProbeResult {
+        probe_login_shell_path(home, cargo_bin, mcp, hook)
+    }
+
+    fn probe_mcp(&self, binary: Option<&Path>) -> McpHealthResult {
+        match binary {
+            Some(path) => probe_mcp_health(path),
+            None => skipped_mcp_health(),
+        }
+    }
+}
+
 /// Everything the plan reads from the machine, injectable for tests.
 pub struct ConnectEnv<'a> {
     pub home: PathBuf,
@@ -166,6 +286,8 @@ pub struct ConnectEnv<'a> {
     pub hook: Result<PathBuf, String>,
     pub find_tool: &'a dyn Fn(&str) -> Option<String>,
     pub runner: &'a dyn CliRunner,
+    /// Optional probe override; when `None`, uses [`BoundedVerificationProber`].
+    pub prober: Option<&'a dyn VerificationProber>,
 }
 
 type Agent = IntegrationHost;
@@ -1565,6 +1687,8 @@ fn cursor_local_plugin_state(cursor_dir: &Path) -> (PluginServer, Option<Connect
 /// Builds the plan. Reads the filesystem and runs the agents' read-only
 /// `mcp get`; changes nothing.
 pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
+    let default_prober = BoundedVerificationProber;
+    let prober: &dyn VerificationProber = env.prober.unwrap_or(&default_prober);
     let mut plan = ConnectPlan {
         available: false,
         reason: String::new(),
@@ -1573,6 +1697,14 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
         agents_found: Vec::new(),
         agent_commands: Vec::new(),
         actions: Vec::new(),
+        verification: ConnectVerification {
+            path_probe: unknown_path_probe(
+                &env.home.join(".local").join("bin"),
+                None,
+                "Shell PATH was not checked yet.".into(),
+            ),
+            mcp_health: skipped_mcp_health(),
+        },
     };
     // Without an absolute home every link path would resolve against the
     // process's working directory, so refuse rather than write there.
@@ -2317,6 +2449,7 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
         plan.reason.push(' ');
     }
     plan.reason = plan.reason.trim().to_string();
+    plan.verification = run_verification(env, prober);
     plan
 }
 
@@ -2452,9 +2585,12 @@ pub fn apply(env: &ConnectEnv) -> ConnectOutcome {
         };
         results.push(result);
     }
+    let refreshed_plan = build_plan(env);
+    let verification = refreshed_plan.verification.clone();
     ConnectOutcome {
         results,
-        plan: build_plan(env),
+        plan: refreshed_plan,
+        verification,
     }
 }
 
@@ -2635,8 +2771,556 @@ fn with_real_env<T>(f: impl FnOnce(&ConnectEnv) -> T) -> T {
         hook,
         find_tool: &find,
         runner: &BoundedCliRunner,
+        prober: Some(&BoundedVerificationProber),
     };
     f(&env)
+}
+
+fn skipped_mcp_health() -> McpHealthResult {
+    McpHealthResult {
+        status: McpHealthStatus::Skipped,
+        binary_path: String::new(),
+        protocol_version: None,
+        server_name: None,
+        server_version: None,
+        latency_ms: 0,
+        detail: "No waylode-mcp binary was available to probe.".into(),
+    }
+}
+
+fn unknown_path_probe(local_bin: &Path, shell: Option<String>, detail: String) -> PathProbeResult {
+    let remediation_commands = path_remediation_commands(shell.as_deref(), false);
+    PathProbeResult {
+        status: PathProbeStatus::Unknown,
+        shell,
+        local_bin_dir: local_bin.to_string_lossy().into_owned(),
+        local_bin_on_path: false,
+        cargo_bin_shadows: false,
+        shadowed_binaries: Vec::new(),
+        detail,
+        remediation_commands,
+    }
+}
+
+fn shell_basename(shell: Option<&str>) -> &str {
+    shell
+        .and_then(|s| Path::new(s).file_name().and_then(|n| n.to_str()))
+        .unwrap_or("sh")
+}
+
+/// Copyable remediation commands for missing `~/.local/bin` or shadowing `~/.cargo/bin`.
+/// Waylode never edits the user's shell profile automatically.
+pub(crate) fn path_remediation_commands(shell: Option<&str>, cargo_shadows: bool) -> Vec<String> {
+    let mut cmds = Vec::new();
+    match shell_basename(shell) {
+        "zsh" => {
+            cmds.push("echo 'export PATH=\"$HOME/.local/bin:$PATH\"' >> ~/.zshrc".into());
+        }
+        "bash" => {
+            cmds.push("echo 'export PATH=\"$HOME/.local/bin:$PATH\"' >> ~/.bashrc".into());
+        }
+        "fish" => {
+            cmds.push("fish_add_path ~/.local/bin".into());
+        }
+        _ => {
+            cmds.push("echo 'export PATH=\"$HOME/.local/bin:$PATH\"' >> ~/.profile".into());
+        }
+    }
+    if cargo_shadows {
+        cmds.push("cargo uninstall waylode".into());
+    }
+    cmds
+}
+
+fn normalize_path_entry(entry: &str, home: &Path) -> PathBuf {
+    let trimmed = entry.trim();
+    if trimmed == "~" {
+        return home.to_path_buf();
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        return home.join(rest);
+    }
+    if let Some(rest) = trimmed.strip_prefix("$HOME/") {
+        return home.join(rest);
+    }
+    if trimmed == "$HOME" {
+        return home.to_path_buf();
+    }
+    PathBuf::from(trimmed)
+}
+
+fn paths_match(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+/// Evaluates a probed `PATH` string for `~/.local/bin` reachability and `~/.cargo/bin` shadowing.
+pub(crate) fn evaluate_shell_path(
+    raw_path: &str,
+    shell: Option<String>,
+    home: &Path,
+    cargo_bin: &Path,
+    mcp: Option<&Path>,
+    hook: Option<&Path>,
+) -> PathProbeResult {
+    let local_bin = home.join(".local").join("bin");
+    let local_bin_dir = local_bin.to_string_lossy().into_owned();
+    let entries: Vec<PathBuf> = std::env::split_paths(raw_path)
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| normalize_path_entry(&p.to_string_lossy(), home))
+        .collect();
+
+    let local_idx = entries.iter().position(|p| paths_match(p, &local_bin));
+    let cargo_idx = entries.iter().position(|p| paths_match(p, cargo_bin));
+    let local_bin_on_path = local_idx.is_some();
+
+    let mut shadowed_binaries = Vec::new();
+    for (name, bundled) in [("waylode-mcp", mcp), ("waylode-hook", hook)] {
+        let candidate = cargo_bin.join(link_dest_name(name));
+        if std::fs::symlink_metadata(&candidate).is_ok()
+            && !bundled.is_some_and(|src| same_file(&candidate, src))
+        {
+            shadowed_binaries.push(candidate.to_string_lossy().into_owned());
+        }
+    }
+
+    let cargo_precedes_local = match (cargo_idx, local_idx) {
+        (Some(ci), Some(li)) => ci < li,
+        (Some(_), None) => true,
+        _ => false,
+    };
+    let cargo_bin_shadows = !shadowed_binaries.is_empty() && cargo_precedes_local;
+
+    if cargo_bin_shadows {
+        let mut remediation = Vec::new();
+        if !local_bin_on_path {
+            remediation.extend(path_remediation_commands(shell.as_deref(), false));
+        }
+        remediation.push("cargo uninstall waylode".into());
+        let detail = if local_bin_on_path {
+            format!(
+                "{} appears before {} on your shell PATH and contains an older copy ({}).",
+                cargo_bin.display(),
+                local_bin.display(),
+                shadowed_binaries.join(", ")
+            )
+        } else {
+            format!(
+                "{} is not on your shell PATH, and {} contains an older copy ({}).",
+                local_bin.display(),
+                cargo_bin.display(),
+                shadowed_binaries.join(", ")
+            )
+        };
+        return PathProbeResult {
+            status: PathProbeStatus::Shadowed,
+            shell,
+            local_bin_dir,
+            local_bin_on_path,
+            cargo_bin_shadows: true,
+            shadowed_binaries,
+            detail,
+            remediation_commands: remediation,
+        };
+    }
+
+    if !local_bin_on_path {
+        let remediation_commands = path_remediation_commands(shell.as_deref(), false);
+        return PathProbeResult {
+            status: PathProbeStatus::Missing,
+            shell,
+            local_bin_dir,
+            local_bin_on_path: false,
+            cargo_bin_shadows: false,
+            shadowed_binaries,
+            detail: format!(
+                "{} is not on your login shell PATH. Hooks and plugins that invoke waylode-hook or waylode-mcp by name need it on PATH.",
+                local_bin.display()
+            ),
+            remediation_commands,
+        };
+    }
+
+    PathProbeResult {
+        status: PathProbeStatus::Ok,
+        shell,
+        local_bin_dir,
+        local_bin_on_path: true,
+        cargo_bin_shadows: false,
+        shadowed_binaries,
+        detail: format!(
+            "{} is reachable on your login shell PATH.",
+            local_bin.display()
+        ),
+        remediation_commands: Vec::new(),
+    }
+}
+
+/// Runs a read-only, timeout-bounded (<= 3s) login-shell probe for `$PATH`.
+pub fn probe_login_shell_path_with(
+    shell_program: &str,
+    home: &Path,
+    cargo_bin: &Path,
+    mcp: Option<&Path>,
+    hook: Option<&Path>,
+    deadline: Duration,
+) -> PathProbeResult {
+    let local_bin = home.join(".local").join("bin");
+    #[cfg(not(unix))]
+    {
+        let _ = (shell_program, cargo_bin, mcp, hook, deadline);
+        return unknown_path_probe(
+            &local_bin,
+            None,
+            "Login-shell PATH probing is only available on Unix platforms.".into(),
+        );
+    }
+    #[cfg(unix)]
+    {
+        let mut cmd = Command::new(shell_program);
+        let is_fish = shell_basename(Some(shell_program)) == "fish";
+        if is_fish {
+            cmd.args(["-lc", "string join : $PATH"]);
+        } else {
+            cmd.args(["-lc", "printf '%s' \"$PATH\""]);
+        }
+        cmd.current_dir(std::env::temp_dir());
+        cmd.env("HOME", home);
+        let bounded = process::run_bounded_capped(
+            cmd,
+            "shell-path-probe",
+            deadline.min(PROBE_DEADLINE),
+            None,
+            PROBE_OUTPUT_CAP,
+        );
+        match bounded {
+            Ok(run) => match run.require_complete("shell-path-probe") {
+                Ok(completed) if completed.success => {
+                    let raw = String::from_utf8_lossy(&completed.stdout);
+                    // Shells with noisy profiles may print banner lines before our printf;
+                    // take the last non-empty line as PATH.
+                    let path_line = raw
+                        .lines()
+                        .rev()
+                        .find(|line| !line.trim().is_empty())
+                        .unwrap_or("");
+                    evaluate_shell_path(
+                        path_line,
+                        Some(shell_program.to_string()),
+                        home,
+                        cargo_bin,
+                        mcp,
+                        hook,
+                    )
+                }
+                Ok(completed) => {
+                    let stderr = cap(&String::from_utf8_lossy(&completed.stderr));
+                    unknown_path_probe(
+                        &local_bin,
+                        Some(shell_program.to_string()),
+                        if stderr.is_empty() {
+                            format!("Login shell `{shell_program}` exited without reporting PATH.")
+                        } else {
+                            format!("Login shell `{shell_program}` failed: {stderr}")
+                        },
+                    )
+                }
+                Err(err) => unknown_path_probe(
+                    &local_bin,
+                    Some(shell_program.to_string()),
+                    format!(
+                        "Login shell PATH probe did not finish: {}",
+                        cap(err.message())
+                    ),
+                ),
+            },
+            Err(err) => unknown_path_probe(
+                &local_bin,
+                Some(shell_program.to_string()),
+                format!(
+                    "Could not run login shell PATH probe: {}",
+                    cap(err.message())
+                ),
+            ),
+        }
+    }
+}
+
+/// Probes the user's configured login shell (`$SHELL`, defaulting to `/bin/sh`).
+pub fn probe_login_shell_path(
+    home: &Path,
+    cargo_bin: &Path,
+    mcp: Option<&Path>,
+    hook: Option<&Path>,
+) -> PathProbeResult {
+    let shell = std::env::var("SHELL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "/bin/sh".to_string());
+    probe_login_shell_path_with(&shell, home, cargo_bin, mcp, hook, PROBE_DEADLINE)
+}
+
+const MCP_INIT_PROBE_REQUEST: &str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"waylode-connect-probe\",\"version\":\"1.0\"}}}\n";
+
+/// Spawns `binary`, sends a single MCP `initialize` request over stdio, validates the JSON-RPC
+/// response, and cleanly terminates the child within `deadline` (capped at 3 seconds).
+pub fn probe_mcp_health_with_deadline(binary: &Path, deadline: Duration) -> McpHealthResult {
+    let binary_path = binary.to_string_lossy().into_owned();
+    if !binary.exists() {
+        return McpHealthResult {
+            status: McpHealthStatus::Skipped,
+            binary_path,
+            protocol_version: None,
+            server_name: None,
+            server_version: None,
+            latency_ms: 0,
+            detail: "waylode-mcp binary does not exist at the expected path yet.".into(),
+        };
+    }
+
+    let started = std::time::Instant::now();
+    let mut cmd = Command::new(binary);
+    cmd.current_dir(std::env::temp_dir());
+    let bounded = process::run_bounded_capped(
+        cmd,
+        "waylode-mcp",
+        deadline.min(PROBE_DEADLINE),
+        Some(MCP_INIT_PROBE_REQUEST.as_bytes()),
+        PROBE_OUTPUT_CAP,
+    );
+    let latency_ms = started.elapsed().as_millis() as u64;
+
+    let run = match bounded {
+        Ok(r) => match r.require_complete("waylode-mcp") {
+            Ok(completed) => completed,
+            Err(err) => {
+                let msg = cap(err.message());
+                return McpHealthResult {
+                    status: McpHealthStatus::Failed,
+                    binary_path,
+                    protocol_version: None,
+                    server_name: None,
+                    server_version: None,
+                    latency_ms,
+                    detail: format!("waylode-mcp probe did not complete cleanly: {msg}"),
+                };
+            }
+        },
+        Err(err) => {
+            let msg = cap(err.message());
+            let timed_out = msg.to_ascii_lowercase().contains("timed out");
+            return McpHealthResult {
+                status: if timed_out {
+                    McpHealthStatus::Timeout
+                } else {
+                    McpHealthStatus::Failed
+                },
+                binary_path,
+                protocol_version: None,
+                server_name: None,
+                server_version: None,
+                latency_ms,
+                detail: if timed_out {
+                    "waylode-mcp timed out waiting for MCP initialize response (3s limit).".into()
+                } else {
+                    format!("Could not start waylode-mcp: {msg}")
+                },
+            };
+        }
+    };
+
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let stderr = cap(&String::from_utf8_lossy(&run.stderr));
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        if value.get("id").and_then(|v| v.as_i64()) != Some(1) {
+            continue;
+        }
+        if let Some(error) = value.get("error") {
+            let msg = error
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown MCP error");
+            return McpHealthResult {
+                status: McpHealthStatus::Failed,
+                binary_path,
+                protocol_version: None,
+                server_name: None,
+                server_version: None,
+                latency_ms,
+                detail: format!("waylode-mcp returned an initialize error: {}", cap(msg)),
+            };
+        }
+        if let Some(result) = value.get("result") {
+            let protocol_version = result
+                .get("protocolVersion")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let server_name = result
+                .get("serverInfo")
+                .and_then(|s| s.get("name"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let server_version = result
+                .get("serverInfo")
+                .and_then(|s| s.get("version"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            if protocol_version.is_some() && server_name.is_some() {
+                let detail = format!(
+                    "waylode-mcp answered MCP initialize cleanly (protocol {}, {latency_ms}ms).",
+                    protocol_version.as_deref().unwrap_or("unknown")
+                );
+                return McpHealthResult {
+                    status: McpHealthStatus::Ok,
+                    binary_path,
+                    protocol_version,
+                    server_name,
+                    server_version,
+                    latency_ms,
+                    detail,
+                };
+            }
+        }
+    }
+
+    let detail = if !stderr.is_empty() {
+        format!("waylode-mcp did not return a valid MCP initialize response: {stderr}")
+    } else if !run.success {
+        "waylode-mcp exited with an error before completing MCP initialize.".into()
+    } else {
+        "waylode-mcp exited without returning a valid MCP initialize response.".into()
+    };
+    McpHealthResult {
+        status: McpHealthStatus::Failed,
+        binary_path,
+        protocol_version: None,
+        server_name: None,
+        server_version: None,
+        latency_ms,
+        detail,
+    }
+}
+
+/// Probes `binary` with the standard 3-second MCP health deadline.
+pub fn probe_mcp_health(binary: &Path) -> McpHealthResult {
+    probe_mcp_health_with_deadline(binary, PROBE_DEADLINE)
+}
+
+fn run_verification(env: &ConnectEnv, prober: &dyn VerificationProber) -> ConnectVerification {
+    let path_probe = prober.probe_path(
+        &env.home,
+        &env.cargo_bin,
+        env.mcp.as_ref().ok().map(PathBuf::as_path),
+        env.hook.as_ref().ok().map(PathBuf::as_path),
+    );
+    let linked_mcp = link_path(&env.home, "waylode-mcp");
+    let mcp_target: Option<&Path> = if linked_mcp.exists() {
+        Some(linked_mcp.as_path())
+    } else {
+        env.mcp.as_ref().ok().map(PathBuf::as_path)
+    };
+    let mcp_health = prober.probe_mcp(mcp_target);
+    ConnectVerification {
+        path_probe,
+        mcp_health,
+    }
+}
+
+/// Probes installed vs missing agent CLIs for dock launchers using `probe_host_clis_with`
+/// plus additional dock launchers (`manvi`, `grok`).
+pub fn probe_agent_cli_availability_with(
+    find_tool: &dyn Fn(&str) -> Option<String>,
+) -> AgentCliAvailability {
+    let host_statuses = probe_host_clis_with(find_tool);
+    let host_path =
+        |host: IntegrationHost| host_cli_program(&host_statuses, host).map(str::to_string);
+
+    let specs: [(&str, &str, &str, Option<String>); 5] = [
+        (
+            "claude",
+            "Claude",
+            "claude",
+            host_path(IntegrationHost::Claude),
+        ),
+        ("manvi", "Manvi", "manvi", find_tool("manvi")),
+        ("codex", "Codex", "codex", host_path(IntegrationHost::Codex)),
+        ("grok", "Grok", "grok", find_tool("grok")),
+        (
+            "agy",
+            "Antigravity",
+            "agy",
+            host_path(IntegrationHost::Antigravity),
+        ),
+    ];
+
+    let launchers = specs
+        .into_iter()
+        .map(|(kind, label, program, path)| AgentCliStatus {
+            kind: kind.to_string(),
+            label: label.to_string(),
+            program: program.to_string(),
+            installed: path.is_some(),
+            path,
+        })
+        .collect();
+
+    AgentCliAvailability {
+        launchers,
+        timed_out: false,
+    }
+}
+
+/// Cached, timeout-bounded (<= 3s) host CLI availability probe for dock launchers.
+pub fn agent_cli_availability(refresh: bool) -> AgentCliAvailability {
+    use std::sync::{mpsc, Mutex, OnceLock};
+    use std::time::Instant;
+
+    static CACHE: OnceLock<Mutex<Option<(Instant, AgentCliAvailability)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+
+    if !refresh {
+        if let Ok(guard) = cache.lock() {
+            if let Some((at, snapshot)) = guard.as_ref() {
+                if at.elapsed() < CLI_AVAILABILITY_TTL {
+                    return snapshot.clone();
+                }
+            }
+        }
+    }
+
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let result = probe_agent_cli_availability_with(&process::find_external_tool);
+        let _ = tx.send(result);
+    });
+
+    let snapshot = match rx.recv_timeout(PROBE_DEADLINE) {
+        Ok(result) => result,
+        Err(_) => AgentCliAvailability {
+            launchers: Vec::new(),
+            timed_out: true,
+        },
+    };
+
+    if !snapshot.timed_out {
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some((Instant::now(), snapshot.clone()));
+        }
+    }
+
+    snapshot
 }
 
 #[cfg(test)]
@@ -2654,6 +3338,43 @@ mod cursor_antigravity_tests {
         }
     }
 
+    struct NoopProber;
+    impl VerificationProber for NoopProber {
+        fn probe_path(
+            &self,
+            home: &Path,
+            _cargo_bin: &Path,
+            _mcp: Option<&Path>,
+            _hook: Option<&Path>,
+        ) -> PathProbeResult {
+            PathProbeResult {
+                status: PathProbeStatus::Ok,
+                shell: Some("/bin/zsh".into()),
+                local_bin_dir: home.join(".local/bin").to_string_lossy().into_owned(),
+                local_bin_on_path: true,
+                cargo_bin_shadows: false,
+                shadowed_binaries: Vec::new(),
+                detail: "ok".into(),
+                remediation_commands: Vec::new(),
+            }
+        }
+        fn probe_mcp(&self, binary: Option<&Path>) -> McpHealthResult {
+            McpHealthResult {
+                status: McpHealthStatus::Ok,
+                binary_path: binary
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                protocol_version: Some("2024-11-05".into()),
+                server_name: Some("waylode".into()),
+                server_version: Some("0.2.0".into()),
+                latency_ms: 1,
+                detail: "ok".into(),
+            }
+        }
+    }
+
+    static NOOP_PROBER: NoopProber = NoopProber;
+
     fn make_env<'a>(
         home: PathBuf,
         bundle: &Path,
@@ -2668,6 +3389,7 @@ mod cursor_antigravity_tests {
             hook: Ok(bundle.join("waylode-hook")),
             find_tool: find,
             runner,
+            prober: Some(&NOOP_PROBER),
         }
     }
 
