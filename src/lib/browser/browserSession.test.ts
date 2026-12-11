@@ -110,38 +110,42 @@ describe("page events from the backend", () => {
 describe("the commands", () => {
   it("names each command and its arguments as the backend registers them", async () => {
     const bounds = { x: 1, y: 2, width: 3, height: 4 };
-    await browserIpc.open("t1", "http://localhost:3000/", bounds);
+    const repoPath = "/tmp/worktree";
+    await browserIpc.open("t1", "http://localhost:3000/", bounds, repoPath);
     await browserIpc.setBounds("t1", bounds);
     await browserIpc.setVisible("t1", false);
-    await browserIpc.navigate("t1", "http://localhost:3000/b");
-    await browserIpc.go("t1", "back");
+    await browserIpc.navigate("t1", "http://localhost:3000/b", repoPath);
+    await browserIpc.go("t1", "back", repoPath);
     await browserIpc.close("t1");
-    await browserIpc.snapshot("t1");
-    await browserIpc.snapshotPreview("t1");
-    await browserIpc.inspectPoint("t1", 120, 80, 640, 480);
-    await browserIpc.inspectPoint("t1", 120, 80, 640, 480, { stackIndex: 2, ancestorDepth: 1 });
-    await browserIpc.inspectPoint("t1", 120, 80, 640, 480, { stackIndex: 0 });
-    await browserIpc.inspectPoint("t1", 0, 0, 640, 480, {
+    await browserIpc.snapshot("t1", repoPath);
+    await browserIpc.snapshotPreview("t1", repoPath);
+    await browserIpc.inspectPoint("t1", 120, 80, 640, 480, repoPath);
+    await browserIpc.inspectPoint("t1", 120, 80, 640, 480, repoPath, { stackIndex: 2, ancestorDepth: 1 });
+    await browserIpc.inspectPoint("t1", 120, 80, 640, 480, repoPath, { stackIndex: 0 });
+    await browserIpc.inspectPoint("t1", 0, 0, 640, 480, repoPath, {
       selector: "button#save",
       query: "@button Save",
       frameUrl: "http://localhost:5173/frame",
       shadowHost: "my-widget",
     });
     expect(invoke.mock.calls).toEqual([
-      ["cmd_browser_open", { id: "t1", url: "http://localhost:3000/", bounds }],
+      ["cmd_browser_open", { id: "t1", url: "http://localhost:3000/", bounds, repoPath }],
       ["cmd_browser_set_bounds", { id: "t1", bounds }],
       ["cmd_browser_set_visible", { id: "t1", visible: false }],
-      ["cmd_browser_navigate", { id: "t1", url: "http://localhost:3000/b" }],
-      ["cmd_browser_go", { id: "t1", to: "back" }],
+      ["cmd_browser_navigate", { id: "t1", url: "http://localhost:3000/b", repoPath }],
+      ["cmd_browser_go", { id: "t1", to: "back", repoPath }],
       ["cmd_browser_close", { id: "t1" }],
-      ["cmd_browser_snapshot", { id: "t1" }],
-      ["cmd_browser_snapshot_preview", { id: "t1" }],
-      ["cmd_browser_inspect_point", { id: "t1", x: 120, y: 80, viewportWidth: 640, viewportHeight: 480 }],
+      ["cmd_browser_snapshot", { id: "t1", repoPath }],
+      ["cmd_browser_snapshot_preview", { id: "t1", repoPath }],
+      ["cmd_browser_inspect_point", { id: "t1", x: 120, y: 80, viewportWidth: 640, viewportHeight: 480, repoPath }],
       [
         "cmd_browser_inspect_point",
-        { id: "t1", x: 120, y: 80, viewportWidth: 640, viewportHeight: 480, stackIndex: 2, ancestorDepth: 1 },
+        { id: "t1", x: 120, y: 80, viewportWidth: 640, viewportHeight: 480, repoPath, stackIndex: 2, ancestorDepth: 1 },
       ],
-      ["cmd_browser_inspect_point", { id: "t1", x: 120, y: 80, viewportWidth: 640, viewportHeight: 480, stackIndex: 0 }],
+      [
+        "cmd_browser_inspect_point",
+        { id: "t1", x: 120, y: 80, viewportWidth: 640, viewportHeight: 480, repoPath, stackIndex: 0 },
+      ],
       [
         "cmd_browser_inspect_point",
         {
@@ -150,6 +154,7 @@ describe("the commands", () => {
           y: 0,
           viewportWidth: 640,
           viewportHeight: 480,
+          repoPath,
           selector: "button#save",
           query: "@button Save",
           frameUrl: "http://localhost:5173/frame",

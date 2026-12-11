@@ -66,6 +66,7 @@
 
   let {
     tabId,
+    repoPath = null,
     onscreen = false,
     onTitle,
     initialUrl,
@@ -74,6 +75,8 @@
     onSendToAgent,
   }: {
     tabId: string;
+    /** Worktree path this browser session is bound to (`tab.checkout ?? repoPath`). */
+    repoPath?: string | null;
     /** This tab's pane is the one (or one of the split panes) on screen. */
     onscreen?: boolean;
     /** The page's title, for the tab strip. */
@@ -87,6 +90,16 @@
     /** Attaches a captured viewport PNG (`@path`) to the active coding agent. */
     onSendToAgent?: (reference: string) => void;
   } = $props();
+
+  const activeRepoPath = $derived(repoPath ?? $currentRepoPath ?? null);
+
+  function requireRepoPath(): string {
+    const target = activeRepoPath?.trim();
+    if (!target) {
+      throw new Error("Open a trusted repository before using a browser session.");
+    }
+    return target;
+  }
 
   let address = $state(lastAddress());
   let editing = $state(false);
@@ -229,12 +242,12 @@
   let discoveryError = $state<string | null>(null);
   let discoverySeq = 0;
 
-  async function refreshLocalServers(repoPath = $currentRepoPath) {
+  async function refreshLocalServers(targetRepoPath = activeRepoPath) {
     const seq = ++discoverySeq;
     discoveringServers = true;
     discoveryError = null;
     try {
-      const result = await browserIpc.discoverLocalServers(repoPath);
+      const result = await browserIpc.discoverLocalServers(targetRepoPath);
       if (!disposed && seq === discoverySeq) {
         serverDiscovery = result;
       }
@@ -257,7 +270,7 @@
   }
 
   $effect(() => {
-    const repo = $currentRepoPath;
+    const repo = activeRepoPath;
     if (!opened && onscreen && (!initialUrl || terminated)) {
       void refreshLocalServers(repo);
     }
@@ -339,7 +352,8 @@
     if (opened) {
       await pageEventsReady();
       await send(async () => {
-        await browserIpc.navigate(tabId, url);
+        const targetRepo = requireRepoPath();
+        await browserIpc.navigate(tabId, url, targetRepo);
         if (url !== "about:blank") onUrl?.(url);
       });
       return;
@@ -351,7 +365,8 @@
     const at = bounds ?? { x: 0, y: 0, width: 0, height: 0 };
     try {
       await send(async () => {
-        await browserIpc.open(tabId, url, at);
+        const targetRepo = requireRepoPath();
+        await browserIpc.open(tabId, url, at, targetRepo);
         // wry shows a new view at once; hide it again if it should not be.
         opened = true;
         sentBounds = at;
@@ -371,7 +386,12 @@
       void submit();
       return;
     }
-    if (opened) void send(() => browserIpc.go(tabId, to));
+    if (opened) {
+      void send(async () => {
+        const targetRepo = requireRepoPath();
+        await browserIpc.go(tabId, to, targetRepo);
+      });
+    }
   }
 
   function cancelPickElement() {
@@ -447,7 +467,8 @@
     capturing = true;
     error = null;
     try {
-      const pngPath = await browserIpc.snapshot(tabId);
+      const targetRepo = requireRepoPath();
+      const pngPath = await browserIpc.snapshot(tabId, targetRepo);
       const formattedPath = /\s/.test(pngPath) ? `"${pngPath}"` : pngPath;
       onSendToAgent(`@${formattedPath} `);
     } catch (cause) {
@@ -467,7 +488,8 @@
     capturing = true;
     error = null;
     try {
-      const preview = await browserIpc.snapshotPreview(tabId);
+      const targetRepo = requireRepoPath();
+      const preview = await browserIpc.snapshotPreview(tabId, targetRepo);
       if (!disposed) {
         pickPreview = preview;
         picking = true;
@@ -493,7 +515,8 @@
       shadowHost?: string;
     },
   ): Promise<BrowserElementPick> {
-    return browserIpc.inspectPoint(tabId, x, y, viewportWidth, viewportHeight, options);
+    const targetRepo = requireRepoPath();
+    return browserIpc.inspectPoint(tabId, x, y, viewportWidth, viewportHeight, targetRepo, options);
   }
 
   async function refreshPickSnapshot() {
@@ -504,10 +527,11 @@
       await send(async () => {
         if (!opened || !picking) return;
         try {
+          const targetRepo = requireRepoPath();
           sentVisible = true;
           await browserIpc.setVisible(tabId, true);
           await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-          const fresh = await browserIpc.snapshotPreview(tabId);
+          const fresh = await browserIpc.snapshotPreview(tabId, targetRepo);
           if (!disposed && picking) {
             pickPreview = fresh;
             pickSnapshotVersion++;
@@ -546,9 +570,11 @@
             : await cropSnapshotToElementBase64(snapshot.data_url, picks[0]);
         if (encoded) {
           try {
+            const targetRepo = requireRepoPath();
             imagePath = await invoke<string>("cmd_terminal_save_clipboard_image", {
               tabId,
               pngBase64: encoded,
+              repoPath: targetRepo,
             });
           } catch (cause) {
             imagePath = snapshot.path;
