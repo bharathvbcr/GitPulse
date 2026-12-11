@@ -401,6 +401,8 @@ export interface WorktreeMergeBatchOutcome {
   green_ref_note: string | null;
   /** Set when the landing ran no verification and would be refused once landing fails closed. */
   would_refuse?: string | null;
+  /** True when this outcome was produced by a zero-mutation dry run. */
+  dry_run?: boolean;
   worktree_removed: boolean;
   removal_error: string | null;
   branch_deleted: boolean;
@@ -415,6 +417,7 @@ export interface WorktreeMergeBatchResult {
   target_branch: string;
   before_oid: string | null;
   after_oid: string | null;
+  dry_run?: boolean;
   policy: PolicyVerdict;
   outcomes: WorktreeMergeBatchOutcome[];
 }

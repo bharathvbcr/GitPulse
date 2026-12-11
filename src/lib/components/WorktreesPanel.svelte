@@ -172,6 +172,7 @@
   let batchRemoveWorktrees = $state(true);
   let batchVerifyInScratch = $state(true);
   let batchBusy = $state(false);
+  let batchDryRunning = $state(false);
   let batchConfirm = $state(false);
   let batchResult = $state<WorktreeMergeBatchResult | null>(null);
   let inflight: AsyncGuard | null = null;
@@ -866,10 +867,64 @@
     else next.delete(path);
     batchSelected = next;
     batchConfirm = false;
+    if (batchResult?.dry_run) batchResult = null;
+  }
+
+  function formatDryRunVerdict(out: WorktreeMergeBatchResult["outcomes"][number]): string {
+    if (out.ok) {
+      if (out.already_landed) return "already landed";
+      return out.would_refuse ? "ready" : "ready · verified";
+    }
+    if (out.error_code === "conflict") {
+      const count = out.conflict_paths.length;
+      return count > 0 ? `conflict (${count} ${count === 1 ? "file" : "files"})` : "conflict";
+    }
+    if (out.error && (out.error.includes("failed verification") || out.error.includes("CI:local"))) {
+      return "ci failed";
+    }
+    return out.error_code ? out.error_code.replace(/_/g, " ") : "held";
+  }
+
+  async function runBatchDryRun() {
+    if (batchBusy || batchDryRunning || batchSelected.size === 0) return;
+    batchConfirm = false;
+    const target = repoStore.captureTarget();
+    if (!target) return;
+    const epoch = tabScope.epoch;
+    batchDryRunning = true;
+    error = null;
+    batchResult = null;
+    try {
+      const lanes = buildBatchMergeLanes(worktrees, batchSelected, { verifyInScratch: batchVerifyInScratch });
+      if (lanes.length === 0) return;
+      for (const lane of lanes) {
+        if (!lane.worktree_path) continue;
+        const trusted = await repoStore.trustRepo(lane.worktree_path);
+        if (!trusted) return;
+      }
+      if (!repoStore.targetIsActive(target)) {
+        toastStore.error("Repository changed while running dry run; nothing was checked.");
+        return;
+      }
+      const res = await invoke<WorktreeMergeBatchResult>("cmd_worktree_merge_batch", {
+        repoPath: target.path,
+        targetBranch: null,
+        lanes,
+        removeWorktrees: false,
+        dryRun: true,
+      });
+      if (tabScope.isCurrent(epoch)) batchResult = res;
+    } catch (err: unknown) {
+      const msg = reportPanelError("worktrees", err);
+      if (tabScope.isCurrent(epoch)) error = msg;
+      else toastStore.error(`Dry run failed: ${msg}`);
+    } finally {
+      if (tabScope.isCurrent(epoch)) batchDryRunning = false;
+    }
   }
 
   async function runBatchLand() {
-    if (batchBusy || batchSelected.size === 0) return;
+    if (batchBusy || batchDryRunning || batchSelected.size === 0) return;
     if (!batchConfirm) {
       batchConfirm = true;
       return;
@@ -898,6 +953,7 @@
         targetBranch: null,
         lanes,
         removeWorktrees: batchRemoveWorktrees,
+        dryRun: false,
       });
       if (tabScope.isCurrent(epoch)) batchResult = res;
       const landedCount = res.outcomes.filter((o) => o.ok).length;
@@ -1149,28 +1205,41 @@
               if (batchSelected.size === eligibleLand.length) batchSelected = new Set();
               else batchSelected = new Set(eligibleLand.map((w) => w.path));
               batchConfirm = false;
+              if (batchResult?.dry_run) batchResult = null;
             }}
           >
             {batchSelected.size === eligibleLand.length ? "Clear queue" : `Select ${eligibleLand.length} clean`}
           </button>
-          <button
-            type="button"
-            class="gp-btn px-2! text-micro flex items-center gap-1"
-            data-size="sm"
-            data-variant={batchConfirm ? "danger" : "primary"}
-            disabled={batchBusy || batchSelected.size === 0}
-            data-testid="worktrees-land-queue-btn"
-            onclick={() => void runBatchLand()}
-          >
-            <Layers size={11} />
-            <span>
-              {batchBusy
-                ? "Landing…"
-                : batchConfirm
-                  ? `Confirm Land (${batchSelected.size})`
-                  : `Land Queue (${batchSelected.size})`}
-            </span>
-          </button>
+          <div class="flex items-center gap-1.5">
+            <button
+              type="button"
+              class="gp-btn px-2! text-micro"
+              data-size="sm"
+              disabled={batchBusy || batchDryRunning || batchSelected.size === 0}
+              data-testid="worktrees-dry-run-btn"
+              onclick={() => void runBatchDryRun()}
+            >
+              {batchDryRunning ? "Previewing…" : "Dry Run"}
+            </button>
+            <button
+              type="button"
+              class="gp-btn px-2! text-micro flex items-center gap-1"
+              data-size="sm"
+              data-variant={batchConfirm ? "danger" : "primary"}
+              disabled={batchBusy || batchDryRunning || batchSelected.size === 0}
+              data-testid="worktrees-land-queue-btn"
+              onclick={() => void runBatchLand()}
+            >
+              <Layers size={11} />
+              <span>
+                {batchBusy
+                  ? "Landing…"
+                  : batchConfirm
+                    ? `Confirm Land (${batchSelected.size})`
+                    : `Land Queue (${batchSelected.size})`}
+              </span>
+            </button>
+          </div>
         </div>
         <div class="flex flex-wrap items-center gap-3 pt-0.5 text-micro text-textMuted">
           <Checkbox
@@ -1191,12 +1260,24 @@
         {/if}
       {/if}
       {#if batchResult}
-        <div class="space-y-0.5 mt-1 pt-1" data-testid="worktrees-land-queue-result">
+        <div
+          class="space-y-0.5 mt-1.5 {batchResult.dry_run ? 'rounded-xl bg-surface/50 px-2 py-1.5' : 'pt-1'}"
+          data-testid="worktrees-land-queue-result"
+        >
+          {#if batchResult.dry_run}
+            <p class="text-micro text-warn pb-0.5" data-testid="worktrees-dry-run-banner" role="status">
+              Dry run preview on {batchResult.target_branch} — no refs moved
+            </p>
+          {/if}
           {#each batchResult.outcomes as out (out.branch)}
             <div class="flex items-center justify-between gap-1 font-mono">
               <span class="truncate">{out.branch}</span>
               <span class={out.ok ? "text-ok" : "text-danger"}>
-                {out.ok ? (out.already_landed ? "already landed" : "landed") : out.error_code ?? "held"}
+                {#if batchResult.dry_run}
+                  {formatDryRunVerdict(out)}
+                {:else}
+                  {out.ok ? (out.already_landed ? "already landed" : "landed") : out.error_code ? out.error_code.replace(/_/g, " ") : "held"}
+                {/if}
               </span>
             </div>
           {/each}

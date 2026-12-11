@@ -13,14 +13,14 @@
 
 use crate::engine::cow_clone::{clone_ignored_caches, CacheSelection};
 use crate::engine::git_cli::{
-    git_captured, git_supports, git_text, resolve_git_common_dir, resolve_git_dir,
-    without_lazy_fetch, HOOK_LIST, MERGE_TREE_WRITE_TREE,
+    git_captured, git_captured_quarantined, git_supports, git_text, resolve_git_common_dir,
+    resolve_git_dir, without_lazy_fetch, HOOK_LIST, MERGE_TREE_WRITE_TREE,
 };
 use crate::engine::git_writer::{is_full_oid, GitWriter};
 use crate::engine::object_quarantine::{
     parse_merge_tree_output, refuse_partial_clone, MergeOutcome, QuarantineError,
 };
-use crate::engine::process::plain_path_text;
+use crate::engine::process::{plain_path_text, DEFAULT_TIMEOUT};
 use crate::ipc_error::CommandError;
 use crate::sysload::{free_bytes, FreeSpace, Reading, LOW_DISK_FLOOR};
 use serde::{Deserialize, Serialize};
@@ -846,6 +846,81 @@ fn verify_in_detached_temp_dir(
                 "The candidate {candidate} was verified, but its scratch worktree could not be removed.{leftover} Nothing was merged."
             ))),
         },
+    }
+}
+
+/// Checks out a quarantined `candidate` into a detached temporary directory
+/// using `GIT_OBJECT_DIRECTORY` = `quarantine_dir` and
+/// `GIT_ALTERNATE_OBJECT_DIRECTORIES` = `alternates`, runs `verify`, and
+/// removes the temporary worktree without migrating objects into the main ODB
+/// or recording a verified candidate in cache.
+pub(crate) fn verify_in_scratch_quarantined(
+    repo: &Path,
+    candidate: &str,
+    quarantine_dir: &Path,
+    alternates: &std::ffi::OsStr,
+    verify: &mut CandidateVerifier<'_>,
+    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+) -> Result<ScratchReport, IntegrateFailure> {
+    let scratch = std::env::temp_dir().join(format!(
+        "gitpulse-dryrun-{}-{}",
+        std::process::id(),
+        SCRATCH_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    if scratch.exists() {
+        return Err(refused_text(format!(
+            "The dry-run scratch checkout {} already exists, so {} was not checked. Nothing was merged.",
+            scratch.display(),
+            candidate
+        )));
+    }
+    let path = scratch.to_str().ok_or_else(|| {
+        refused_text(
+            "The dry-run scratch checkout path is not UTF-8, so the candidate was not checked. Nothing was merged.",
+        )
+    })?;
+    let add = ["worktree", "add", "--detach", path, candidate];
+    gate(&add).map_err(refused)?;
+    let add_run = git_captured_quarantined(repo, &add, quarantine_dir, alternates, DEFAULT_TIMEOUT)
+        .map_err(refused)?
+        .require_complete("git worktree add")
+        .map_err(refused)?;
+    if !add_run.success {
+        let _ = std::fs::remove_dir_all(&scratch);
+        let _ = git_text(repo, &["worktree", "prune"]);
+        return Err(refused_text(format!(
+            "Could not check out quarantined dry-run candidate {candidate}: {}",
+            String::from_utf8_lossy(&add_run.stderr).trim()
+        )));
+    }
+
+    let verdict = verify(Path::new(path), candidate);
+
+    let remove = ["worktree", "remove", "--force", path];
+    let removed = gate(&remove).and_then(|()| git_text(repo, &remove));
+    if removed.is_err() {
+        let _ = std::fs::remove_dir_all(&scratch);
+        let _ = git_text(repo, &["worktree", "prune"]);
+    }
+    let leftover = match &removed {
+        Err(error) => format!(
+            " The dry-run scratch worktree at {path} could not be removed: {}.",
+            error.message()
+        ),
+        Ok(_) => String::new(),
+    };
+    match verdict {
+        Err(why) => Err(IntegrateFailure::CandidateFailed {
+            message: format!(
+                "The candidate {candidate} for merging into the target failed verification ({why}). \
+                 Nothing was merged.{leftover}"
+            ),
+            candidate: candidate.to_string(),
+        }),
+        Ok(()) => Ok(ScratchReport {
+            fallback: None,
+            verified: true,
+        }),
     }
 }
 
