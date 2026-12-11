@@ -523,6 +523,25 @@ pub async fn cmd_idle_memory_settings_save(
     .await
 }
 
+/// Current opt-in turn checkpoint capture setting, as stored in `tools.json`.
+#[tauri::command(async)]
+pub async fn cmd_turn_checkpoint_settings(
+) -> Result<crate::tool_config::TurnCheckpointSettings, IpcError> {
+    off_thread(|| Ok(crate::tool_config::turn_checkpoint_settings())).await
+}
+
+/// Persists the opt-in turn checkpoint capture setting to `tools.json`.
+#[tauri::command(async)]
+pub async fn cmd_set_turn_checkpoint_settings(
+    settings: crate::tool_config::TurnCheckpointSettings,
+) -> Result<crate::tool_config::TurnCheckpointSettings, IpcError> {
+    off_thread(move || {
+        crate::tool_config::set_turn_checkpoint_settings(settings).map_err(CommandError::from)?;
+        Ok(crate::tool_config::turn_checkpoint_settings())
+    })
+    .await
+}
+
 /// Whether this repository posts verification results to GitHub. Off until
 /// turned on; an unreadable setting is an error, never a yes.
 #[tauri::command(async)]

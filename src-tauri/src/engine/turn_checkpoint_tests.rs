@@ -1446,3 +1446,134 @@ fn restore_turn_checkpoint_works_for_linked_worktree_without_detaching_head() {
         "refs/heads/other"
     );
 }
+
+#[test]
+fn fork_turn_checkpoint_creates_branch_and_worktree_without_touching_working_tree() {
+    let dir = init();
+    let root = dir.path();
+
+    // Capture a checkpoint with edited tracked content.
+    std::fs::write(root.join("tracked.txt"), "checkpoint-state\n").unwrap();
+    let rig = rig(5_000_000);
+    let captured = take(&dir, &rig.cfg);
+    assert_eq!(captured.outcome, CaptureOutcome::Captured, "{captured:?}");
+    let cp_ref = captured.ref_name.unwrap();
+    let cp_commit = captured.commit.unwrap();
+
+    // Dirty the working tree with different content to prove fork does not alter it.
+    std::fs::write(root.join("tracked.txt"), "current-dirty-work\n").unwrap();
+
+    // 1. Fork to a new local branch.
+    let forked_branch = fork_turn_checkpoint(
+        root,
+        &cp_ref,
+        "fork/turn-branch",
+        TurnCheckpointForkMode::Branch,
+        None,
+    )
+    .expect("fork to branch");
+    assert_eq!(forked_branch.checkpoint_ref, cp_ref);
+    assert_eq!(forked_branch.commit, cp_commit);
+    assert_eq!(forked_branch.mode, TurnCheckpointForkMode::Branch);
+    assert_eq!(forked_branch.branch, "fork/turn-branch");
+    assert_eq!(forked_branch.worktree_path, None);
+    assert_eq!(
+        git_ok(root, &["rev-parse", "refs/heads/fork/turn-branch"]),
+        cp_commit
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("tracked.txt")).unwrap(),
+        "current-dirty-work\n"
+    );
+
+    // 2. Fork to a linked worktree at an explicit path.
+    let wt_parent = tempfile::TempDir::new().unwrap();
+    let wt_target = wt_parent.path().join("forked-wt");
+    let forked_wt = fork_turn_checkpoint(
+        root,
+        &cp_ref,
+        "fork/turn-wt",
+        TurnCheckpointForkMode::Worktree,
+        Some(wt_target.to_str().unwrap()),
+    )
+    .expect("fork to worktree");
+    assert_eq!(forked_wt.checkpoint_ref, cp_ref);
+    assert_eq!(forked_wt.commit, cp_commit);
+    assert_eq!(forked_wt.mode, TurnCheckpointForkMode::Worktree);
+    assert_eq!(forked_wt.branch, "fork/turn-wt");
+    assert_eq!(
+        forked_wt.worktree_path.as_deref(),
+        Some(wt_target.to_str().unwrap())
+    );
+    assert_eq!(
+        std::fs::read_to_string(wt_target.join("tracked.txt")).unwrap(),
+        "checkpoint-state\n"
+    );
+    assert_eq!(
+        git_ok(&wt_target, &["symbolic-ref", "-q", "HEAD"]),
+        "refs/heads/fork/turn-wt"
+    );
+    // Original working tree remains completely untouched.
+    assert_eq!(
+        std::fs::read_to_string(root.join("tracked.txt")).unwrap(),
+        "current-dirty-work\n"
+    );
+}
+
+#[test]
+fn fork_turn_checkpoint_rejects_invalid_refs_branch_names_and_collisions() {
+    let dir = init();
+    let root = dir.path();
+
+    std::fs::write(root.join("tracked.txt"), "cp-v1\n").unwrap();
+    let rig = rig(6_000_000);
+    let captured = take(&dir, &rig.cfg);
+    let cp_ref = captured.ref_name.unwrap();
+
+    // Non-turn ref rejected.
+    let err = fork_turn_checkpoint(
+        root,
+        "refs/heads/main",
+        "fork/bad-ref",
+        TurnCheckpointForkMode::Branch,
+        None,
+    )
+    .unwrap_err();
+    assert!(err.contains(TURN_REF_PREFIX), "{err}");
+
+    // Invalid branch names rejected before mutating.
+    for bad in [
+        "",
+        "   ",
+        "-flag",
+        "refs/heads/foo",
+        "bad..name",
+        "has space",
+    ] {
+        assert!(
+            fork_turn_checkpoint(root, &cp_ref, bad, TurnCheckpointForkMode::Branch, None).is_err(),
+            "expected branch name {bad:?} to be rejected"
+        );
+    }
+
+    // Existing branch collision rejected.
+    let dup = fork_turn_checkpoint(root, &cp_ref, "main", TurnCheckpointForkMode::Branch, None)
+        .unwrap_err();
+    assert!(dup.contains("already exists"), "{dup}");
+
+    // Colliding worktree path rejected before creating branch.
+    let existing = tempfile::TempDir::new().unwrap();
+    let path_err = fork_turn_checkpoint(
+        root,
+        &cp_ref,
+        "fork/no-partial-branch",
+        TurnCheckpointForkMode::Worktree,
+        Some(existing.path().to_str().unwrap()),
+    )
+    .unwrap_err();
+    assert!(path_err.contains("already exists"), "{path_err}");
+    assert!(
+        !super::local_branch_exists(root, "fork/no-partial-branch").unwrap(),
+        "failed worktree fork must not create a branch"
+    );
+}

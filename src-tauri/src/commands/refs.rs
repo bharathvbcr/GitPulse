@@ -329,13 +329,12 @@ pub async fn cmd_restore_turn_checkpoint(
             .unwrap_or(&repo_path);
         let argv = ["git", "read-tree", "--reset", "-u", &checkpoint_ref];
         let _ = guard(wt_str, &argv)?;
-        let restored = crate::engine::turn_checkpoint::restore_turn_checkpoint(
+        let restored = crate::engine::turn_checkpoint::restore_turn_checkpoint_typed(
             std::path::Path::new(&repo_path),
             std::path::Path::new(wt_str),
             &checkpoint_ref,
             force.unwrap_or(false),
-        )
-        .map_err(CommandError::from)?;
+        )?;
         crate::ledger::record_turn_checkpoint_restore_event(
             wt_str,
             &restored.checkpoint_ref,
@@ -349,6 +348,68 @@ pub async fn cmd_restore_turn_checkpoint(
             crate::ledger::ids::now_millis(),
         );
         Ok(restored)
+    })
+    .await
+}
+
+/// Forks a turn checkpoint into a new local branch or linked worktree.
+#[tauri::command(async)]
+pub async fn cmd_fork_turn_checkpoint(
+    repo_path: String,
+    checkpoint_ref: String,
+    branch_name: String,
+    mode: crate::engine::turn_checkpoint::TurnCheckpointForkMode,
+    worktree_path: Option<String>,
+) -> Result<crate::engine::turn_checkpoint::TurnCheckpointFork, IpcError> {
+    off_thread(move || {
+        let branch = branch_name.trim().to_string();
+        let resolved_worktree = match mode {
+            crate::engine::turn_checkpoint::TurnCheckpointForkMode::Branch => {
+                let argv = GitWriter::create_branch_argv(&branch, Some(&checkpoint_ref))?;
+                let _ = guard(&repo_path, &GitWriter::argv_refs(&argv))?;
+                None
+            }
+            crate::engine::turn_checkpoint::TurnCheckpointForkMode::Worktree => {
+                GitWriter::create_branch_argv(&branch, Some(&checkpoint_ref))?;
+                let explicit = worktree_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let target_path = crate::engine::worktree::resolve_worktree_path_for_branch(
+                    &repo_path, &branch, explicit,
+                )?;
+                let target_str = target_path
+                    .to_str()
+                    .ok_or_else(|| CommandError::from("worktree path is not valid UTF-8"))?
+                    .to_string();
+                let argv = crate::engine::worktree::add_worktree_argv(
+                    &target_str,
+                    Some(&branch),
+                    Some(&checkpoint_ref),
+                    false,
+                );
+                let _ = guard(&repo_path, &GitWriter::argv_refs(&argv))?;
+                Some(target_str)
+            }
+        };
+        let forked = crate::engine::turn_checkpoint::fork_turn_checkpoint(
+            std::path::Path::new(&repo_path),
+            &checkpoint_ref,
+            &branch,
+            mode,
+            resolved_worktree.as_deref(),
+        )
+        .map_err(CommandError::from)?;
+        crate::ledger::record_turn_checkpoint_fork_event(
+            &repo_path,
+            &forked.checkpoint_ref,
+            &forked.commit,
+            forked.mode.as_str(),
+            &forked.branch,
+            forked.worktree_path.as_deref(),
+            crate::ledger::ids::now_millis(),
+        );
+        Ok(forked)
     })
     .await
 }

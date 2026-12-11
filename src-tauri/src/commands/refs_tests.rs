@@ -54,7 +54,12 @@ fn restore_turn_checkpoint_and_non_standard_ref_inventory_commands_work() {
         cp_ref.clone(),
         Some(false),
     ));
-    assert!(refused.is_err());
+    assert_eq!(
+        refused
+            .expect_err("dirty restore without force should fail")
+            .kind,
+        crate::ipc_error::IpcErrorKind::DirtyWorkingTree
+    );
 
     let restored = tauri::async_runtime::block_on(cmd_restore_turn_checkpoint(
         repo_str,
@@ -120,4 +125,112 @@ fn restore_turn_checkpoint_and_non_standard_ref_inventory_commands_work() {
         )
         .expect("query turn.checkpoint.restore event");
     assert!(count >= 1, "expected turn.checkpoint.restore ledger event");
+}
+
+#[test]
+fn fork_turn_checkpoint_command_creates_branch_worktree_and_ledger_events() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repo = dir.path();
+    crate::test_support::git_in(repo, &["init", "-b", "main", "."]);
+    crate::test_support::git_in(repo, &["config", "user.name", "Tester"]);
+    crate::test_support::git_in(repo, &["config", "user.email", "test@example.com"]);
+    std::fs::write(repo.join("tracked.txt"), "v1\n").unwrap();
+    crate::test_support::git_in(repo, &["add", "tracked.txt"]);
+    crate::test_support::git_in(repo, &["commit", "-m", "init"]);
+    crate::test_support::trust_repo(repo);
+
+    std::fs::write(repo.join("tracked.txt"), "v2-forkable\n").unwrap();
+    let repo_str = repo.to_str().unwrap().to_string();
+    let capture = crate::engine::turn_checkpoint::capture_turn_checkpoint(
+        &repo_str,
+        &crate::engine::turn_checkpoint::CaptureRequest {
+            event: crate::engine::turn_checkpoint::TurnEvent::TurnEnd,
+            session_id: Some("sess-fork"),
+            label: Some("forkable turn"),
+        },
+        &crate::engine::turn_checkpoint::CaptureConfig::production(),
+    );
+    let cp_ref = capture.ref_name.expect("checkpoint ref created");
+
+    // Dirty the working tree to ensure fork leaves it intact.
+    std::fs::write(repo.join("tracked.txt"), "v3-uncommitted\n").unwrap();
+
+    // Fork into a branch.
+    let branch_fork = tauri::async_runtime::block_on(cmd_fork_turn_checkpoint(
+        repo_str.clone(),
+        cp_ref.clone(),
+        "feat/forked-branch".to_string(),
+        crate::engine::turn_checkpoint::TurnCheckpointForkMode::Branch,
+        None,
+    ))
+    .expect("cmd_fork_turn_checkpoint branch");
+    assert_eq!(branch_fork.branch, "feat/forked-branch");
+    assert_eq!(
+        branch_fork.mode,
+        crate::engine::turn_checkpoint::TurnCheckpointForkMode::Branch
+    );
+    assert!(branch_fork.worktree_path.is_none());
+
+    // Fork into a linked worktree.
+    let wt_parent = tempfile::tempdir().expect("wt parent");
+    let wt_path = wt_parent.path().join("fork-wt");
+    let wt_fork = tauri::async_runtime::block_on(cmd_fork_turn_checkpoint(
+        repo_str.clone(),
+        cp_ref.clone(),
+        "feat/forked-wt".to_string(),
+        crate::engine::turn_checkpoint::TurnCheckpointForkMode::Worktree,
+        Some(wt_path.to_str().unwrap().to_string()),
+    ))
+    .expect("cmd_fork_turn_checkpoint worktree");
+    assert_eq!(wt_fork.branch, "feat/forked-wt");
+    assert_eq!(
+        wt_fork.mode,
+        crate::engine::turn_checkpoint::TurnCheckpointForkMode::Worktree
+    );
+    assert_eq!(wt_fork.worktree_path.as_deref(), wt_path.to_str());
+    assert_eq!(
+        std::fs::read_to_string(wt_path.join("tracked.txt")).unwrap(),
+        "v2-forkable\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("tracked.txt")).unwrap(),
+        "v3-uncommitted\n"
+    );
+
+    let ledger_path = crate::ledger::ledger_path(&repo_str);
+    let conn = rusqlite::Connection::open(ledger_path).expect("open ledger");
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM events WHERE action = ?1 AND object = ?2",
+            rusqlite::params![crate::ledger::TURN_CHECKPOINT_FORK_ACTION, cp_ref],
+            |row| row.get(0),
+        )
+        .expect("query turn.checkpoint.fork event");
+    assert_eq!(count, 2, "expected two turn.checkpoint.fork ledger events");
+}
+
+#[test]
+fn turn_checkpoint_settings_commands_round_trip() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg_path = dir.path().join("tools.json");
+    let _env = crate::test_support::ScopedEnv::set(
+        crate::tool_config::LEGACY_TOOL_CONFIG_ENV,
+        cfg_path.to_str().unwrap(),
+    );
+
+    let initial = tauri::async_runtime::block_on(cmd_turn_checkpoint_settings())
+        .expect("initial turn checkpoint settings");
+    assert!(!initial.enabled, "turn checkpoints must default to off");
+
+    let saved = tauri::async_runtime::block_on(cmd_set_turn_checkpoint_settings(
+        crate::tool_config::TurnCheckpointSettings { enabled: true },
+    ))
+    .expect("enable turn checkpoints");
+    assert!(saved.enabled);
+
+    let reread = tauri::async_runtime::block_on(cmd_turn_checkpoint_settings())
+        .expect("reread turn checkpoint settings");
+    assert!(reread.enabled);
+    let disk = std::fs::read_to_string(&cfg_path).expect("read tools.json");
+    assert!(disk.contains("turn_checkpoints"), "{disk}");
 }
