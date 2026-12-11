@@ -1,4 +1,4 @@
-import { writable } from "svelte/store";
+import { writable, type Readable } from "svelte/store";
 import { createDeferredWrite, flushOnPageHide } from "../async/deferredWrite";
 import {
   clampTerminalFontSize,
@@ -18,6 +18,8 @@ import { isRefScope, type RefScope } from "../graph/refScope";
 import { sanitizeHiddenSections, sanitizeHiddenViews } from "../views/viewVisibility";
 import { sanitizeViewOrder } from "../views/viewNav";
 import type { GlobalSurfaceName } from "../features/catalog";
+import { applyInterfaceFeatureClamp, surfaceDisabled } from "../features/clamp";
+import { featureStore, type FeatureState } from "../features/featureStore";
 import { isStatusBarMode, type StatusBarMode } from "../ui/statusBarMode";
 import {
   isDiagnosticsButtonMode,
@@ -1089,11 +1091,27 @@ function persist(prefs: InterfacePrefs) {
  */
 export const INTERFACE_PERSIST_DELAY_MS = 250;
 
-function createInterfaceStore() {
+export interface InterfaceStoreDeps {
+  features?: Readable<Pick<FeatureState, "disabled">>;
+}
+
+export function createInterfaceStore(deps: InterfaceStoreDeps = {}) {
+  const features = deps.features ?? featureStore;
   let current = readPrefs();
+  let disabledNow: readonly string[] = [];
   setSignalledAsksForReader(current.bellAsksForReader);
   syncBrandLogoStore(current.logoStyle, current.logoPalette);
-  const { subscribe, set } = writable<InterfacePrefs>(current);
+  const { subscribe, set: setPublished } = writable<InterfacePrefs>(current);
+  // Clamping is applied only at publication: `current` keeps the persisted
+  // globalSurface untouched so re-enabling a surface restores what was saved.
+  function publish(next: InterfacePrefs) {
+    setPublished(applyInterfaceFeatureClamp(next, disabledNow));
+  }
+  features.subscribe(({ disabled }) => {
+    if (disabled === disabledNow) return;
+    disabledNow = disabled;
+    publish(current);
+  });
   const pendingSave = createDeferredWrite(() => persist(current), INTERFACE_PERSIST_DELAY_MS);
   flushOnPageHide(() => pendingSave.flush());
 
@@ -1104,7 +1122,7 @@ function createInterfaceStore() {
       current = refreshed;
       setSignalledAsksForReader(refreshed.bellAsksForReader);
       syncBrandLogoStore(refreshed.logoStyle, refreshed.logoPalette);
-      set(refreshed);
+      publish(refreshed);
     });
   }
 
@@ -1114,7 +1132,7 @@ function createInterfaceStore() {
     persist(next);
     setSignalledAsksForReader(next.bellAsksForReader);
     syncBrandLogoStore(next.logoStyle, next.logoPalette);
-    set(next);
+    publish(next);
   }
 
   /**
@@ -1138,7 +1156,7 @@ function createInterfaceStore() {
     current = { ...current, ...partial };
     setSignalledAsksForReader(current.bellAsksForReader);
     syncBrandLogoStore(current.logoStyle, current.logoPalette);
-    set(current);
+    publish(current);
     pendingSave.schedule();
   }
 
@@ -1270,10 +1288,22 @@ function createInterfaceStore() {
     setAutoRunCoverage: (enabled: boolean) => patch({ autoRunCoverage: enabled }),
     setAutoScanGithubAlerts: (enabled: boolean) =>
       patch({ autoScanGithubAlerts: enabled }),
-    setGlobalSurface: (globalSurface: GlobalSurface) => patch({ globalSurface }),
-    setFleetOpen: (open: boolean) => patch({ globalSurface: open ? "fleet" : "repository" }),
-    toggleFleet: () => patch((prefs) => ({ globalSurface: prefs.globalSurface === "fleet" ? "repository" : "fleet" })),
-    setTasksOpen: (open: boolean) => patch({ globalSurface: open ? "tasks" : "repository" }),
+    setGlobalSurface: (globalSurface: GlobalSurface) => {
+      if (globalSurface !== "repository" && surfaceDisabled(globalSurface, disabledNow)) return;
+      patch({ globalSurface });
+    },
+    setFleetOpen: (open: boolean) => {
+      if (open && surfaceDisabled("fleet", disabledNow)) return;
+      patch({ globalSurface: open ? "fleet" : "repository" });
+    },
+    toggleFleet: () => {
+      if (surfaceDisabled("fleet", disabledNow)) return;
+      patch((prefs) => ({ globalSurface: prefs.globalSurface === "fleet" ? "repository" : "fleet" }));
+    },
+    setTasksOpen: (open: boolean) => {
+      if (open && surfaceDisabled("tasks", disabledNow)) return;
+      patch({ globalSurface: open ? "tasks" : "repository" });
+    },
     toggleFleetPulse: () => patch((prefs) => ({ fleetPulseOpen: !prefs.fleetPulseOpen })),
     toggleFleetColumn: (key: string) =>
       patch((prefs) => ({
@@ -1283,7 +1313,10 @@ function createInterfaceStore() {
       })),
     showAllFleetColumns: () => patch({ fleetHiddenColumns: [] }),
     toggleFleetCompact: () => patch((prefs) => ({ fleetCompact: !prefs.fleetCompact })),
-    setAgentsOpen: (open: boolean) => patch({ globalSurface: open ? "agents" : "repository" }),
+    setAgentsOpen: (open: boolean) => {
+      if (open && surfaceDisabled("agents", disabledNow)) return;
+      patch({ globalSurface: open ? "agents" : "repository" });
+    },
     toggleAgentsColumn: (key: string) =>
       patch((prefs) => ({
         agentsHiddenColumns: prefs.agentsHiddenColumns.includes(key)

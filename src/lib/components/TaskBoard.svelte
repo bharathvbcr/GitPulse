@@ -12,6 +12,8 @@
   import { bindForegroundChanges, readBackgroundDocument } from "../runtime/foreground";
   import { isCaseInsensitiveFs } from "../repos/paths";
   import { repoStore } from "../stores/repoStore";
+  import { featureStore } from "../features/featureStore";
+  import { surfaceDisabled } from "../features/clamp";
   import { toastStore } from "../stores/toastStore";
   import { copyText } from "../desktop/clipboard";
   import { portal } from "../dom/portal";
@@ -3046,7 +3048,7 @@
         {#if inProgressCount > 0}<span class="gp-chip" data-kind="label" data-tone="accent">{inProgressCount} in progress</span>{/if}
         <!-- A repository's board has no navigator, so this is its one way to
              the boards for every task and for its workspaces. -->
-        {#if repositoryPath}<button type="button" class="gp-btn" data-variant="ghost" data-size="sm" data-testid="task-board-all" title="Open the Tasks board for every repository and workspace" onclick={() => interfaceStore.setGlobalSurface("tasks")}>All tasks</button>{/if}
+        {#if repositoryPath && !surfaceDisabled("tasks", $featureStore.disabled)}<button type="button" class="gp-btn" data-variant="ghost" data-size="sm" data-testid="task-board-all" title="Open the Tasks board for every repository and workspace" onclick={() => interfaceStore.setGlobalSurface("tasks")}>All tasks</button>{/if}
       {/snippet}
       {#snippet actions()}
         <!-- Two rows, laid out on purpose. The title row: find a task, the

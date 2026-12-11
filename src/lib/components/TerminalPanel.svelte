@@ -7,6 +7,8 @@
   import { platformChord, shortcutTextLabel } from "../ui/platformCopy";
   import { get } from "svelte/store";
   import { interfaceStore } from "../stores/interfaceStore";
+  import { featureStore } from "../features/featureStore";
+  import { surfaceDisabled } from "../features/clamp";
   import { hostPressure, resourceProfile } from "../stores/hostLoadStore";
   import { prewarmTabLimit } from "../resourceBudgets";
   import { closeWithConfirmation, sessionByNativeId, terminalSessions, type TerminalSessionRecord } from "../terminal/sessionRegistry";
@@ -8451,7 +8453,7 @@
         canFollow={Boolean(repoPath)}
         currentRepoPath={repoPath || null}
         currentRepoName={checkoutInfo?.label.repository ?? (repoPath ? displayName(repoPath) : null)}
-        onOpenGlobalAgents={() => interfaceStore.setGlobalSurface("agents")}
+        onOpenGlobalAgents={surfaceDisabled("agents", $featureStore.disabled) ? undefined : () => interfaceStore.setGlobalSurface("agents")}
         onSelect={selectAgentRow}
         onGoTo={goToAgentSession}
         onLaunch={launchAgent}

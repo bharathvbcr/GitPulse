@@ -963,7 +963,7 @@ export function canDispatchMenuEvent(
     return !!event.path && state.repositories.some((entry) => sameRepo(entry.path, event.path ?? "", options));
   }
   if (event.id === "focus-agent") {
-    return Boolean(event.path);
+    return Boolean(event.path) && menuActionEnabled(state, "agents");
   }
   if (!menuActionEnabled(state, event.id)) return false;
   const global = GLOBAL_ACTIONS.includes(event.id) || ["zoom-in", "zoom-out", "reset-zoom", "check-updates",

@@ -1,5 +1,7 @@
 <script lang="ts">
   import { repoStore } from "../stores/repoStore";
+  import { featureStore } from "../features/featureStore";
+  import { elementHidden } from "../features/clamp";
   import { hostPlatform } from "../stores/platformStore";
   import { shortcutTextLabel } from "../ui/platformCopy";
   import { PanelBottom } from "@lucide/svelte";
@@ -186,7 +188,7 @@
 <!-- The terminal left the header when it stopped being a view. The pill
      still toggles the dock; its menu only calls actions the dock already
      has (focus, new session, switch). -->
-{#if $repoStore.currentPath}
+{#if $repoStore.currentPath && !elementHidden("terminal", $featureStore.disabled)}
   <!-- Justified: pointer enter/leave and focus only open the menu. The
        button inside toggles the dock; menu buttons are the other actions. -->
   <!-- svelte-ignore a11y_no_static_element_interactions -->

@@ -16,6 +16,8 @@
 
 import { get, writable } from "svelte/store";
 import { interfaceStore } from "../stores/interfaceStore";
+import { DISABLED_REASON, surfaceDisabled } from "../features/clamp";
+import { disabledFeatures } from "../features/featureStore";
 import { getTaskRun, type TaskRun } from "./client";
 
 const pending = writable<string | null>(null);
@@ -28,6 +30,7 @@ export function isTaskId(value: unknown): value is string {
 
 /** Queues `taskId` and shows the Tasks surface, where the board opens it. */
 export function requestTaskOpen(taskId: string): void {
+  if (surfaceDisabled("tasks", disabledFeatures())) throw new Error(DISABLED_REASON);
   if (!isTaskId(taskId)) throw new Error("That task cannot be opened: its id is not valid.");
   pending.set(taskId);
   interfaceStore.setGlobalSurface("tasks");

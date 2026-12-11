@@ -348,24 +348,23 @@
   );
   let fleetMounted = $state(false);
   let tasksMounted = $state(false);
-  // A surface turned off in Settings → Features cannot stay the one on screen.
-  $effect(() => {
-    const surface = $interfaceStore.globalSurface;
-    if (surface !== "repository" && surfaceDisabled(surface, $featureStore.disabled)) {
-      interfaceStore.setGlobalSurface("repository");
-    }
-  });
   let agentsMounted = $state(false);
   let fleetShed = $state(false);
   let tasksShed = $state(false);
   let agentsShed = $state(false);
   // Each surface's mounted/shed flags are its effect's own output, so they are
-  // read and written under untrack: the effect re-runs on the surface and the
-  // idle stage only, never on a flag it just wrote.
+  // read and written under untrack: the effect re-runs on the surface, its
+  // feature toggle, and the idle stage only, never on a flag it just wrote.
   $effect(() => {
-    const open = $interfaceStore.globalSurface === "tasks";
+    const disabled = surfaceDisabled("tasks", $featureStore.disabled);
+    const open = !disabled && $interfaceStore.globalSurface === "tasks";
     const shedNow = shouldShedInactiveSurfaces;
     return untrack(() => {
+      if (disabled) {
+        tasksMounted = false;
+        tasksShed = false;
+        return;
+      }
       if (open) {
         tasksMounted = true;
         if (!tasksShed) return;
@@ -381,9 +380,15 @@
     });
   });
   $effect(() => {
-    const open = fleetOpen;
+    const disabled = surfaceDisabled("fleet", $featureStore.disabled);
+    const open = !disabled && fleetOpen;
     const shedNow = shouldShedInactiveSurfaces;
     return untrack(() => {
+      if (disabled) {
+        fleetMounted = false;
+        fleetShed = false;
+        return;
+      }
       if (open) {
         fleetMounted = true;
         if (!fleetShed) return;
@@ -399,9 +404,15 @@
     });
   });
   $effect(() => {
-    const open = $interfaceStore.globalSurface === "agents";
+    const disabled = surfaceDisabled("agents", $featureStore.disabled);
+    const open = !disabled && $interfaceStore.globalSurface === "agents";
     const shedNow = shouldShedInactiveSurfaces;
     return untrack(() => {
+      if (disabled) {
+        agentsMounted = false;
+        agentsShed = false;
+        return;
+      }
       if (open) {
         agentsMounted = true;
         if (!agentsShed) return;
@@ -1230,6 +1241,9 @@
     }
 
     async function focusAgentRequest(id: string) {
+      const disabled = get(featureStore).disabled;
+      const agentsOff = surfaceDisabled("agents", disabled);
+      const tasksOff = surfaceDisabled("tasks", disabled);
       if (id.startsWith("term:")) {
         const sessionId = id.slice("term:".length);
         // A Mavi thread asking for the reader is listed by its agent session.
@@ -1238,7 +1252,7 @@
         if (record) {
           const outcome = await focusTerminalSession(record);
           if (outcome.ok) return;
-          if (record.taskRunId) {
+          if (record.taskRunId && !tasksOff) {
             try {
               await openTaskForRun(record.taskRunId);
               return;
@@ -1248,21 +1262,25 @@
           }
         }
         toastStore.info("That agent session is no longer active.");
-        interfaceStore.setAgentsOpen(true);
+        if (!agentsOff) interfaceStore.setAgentsOpen(true);
         return;
       }
       if (id.startsWith("run:")) {
         const runId = id.slice("run:".length);
-        try {
-          await openTaskForRun(runId);
-          return;
-        } catch {
-          toastStore.info("That agent run is no longer waiting.");
-          interfaceStore.setAgentsOpen(true);
-          return;
+        if (!tasksOff) {
+          try {
+            await openTaskForRun(runId);
+            return;
+          } catch {
+            // Fall through to toast + Agents surface below.
+          }
         }
+        toastStore.info("That agent run is no longer waiting.");
+        if (!agentsOff) interfaceStore.setAgentsOpen(true);
+        return;
       }
       if (id.startsWith("inbox:")) {
+        if (agentsOff) return;
         const threadKey = id.slice("inbox:".length);
         const targetRepo =
           get(nativeMenuState).agentRequests.find((req) => req.id === id)?.repoPath ?? null;
@@ -1271,7 +1289,7 @@
         window.dispatchEvent(new CustomEvent("gitpulse:inbox-changed"));
         return;
       }
-      interfaceStore.setAgentsOpen(true);
+      if (!agentsOff) interfaceStore.setAgentsOpen(true);
     }
 
     const shellHandlers: NativeShellHandlers = {

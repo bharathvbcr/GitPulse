@@ -28,6 +28,17 @@ const SURFACE_ITEMS: Readonly<Record<string, GlobalSurfaceName>> = {
   agents: "agents",
 };
 
+/** Palette items that target a view without using a `<view>:` prefix. */
+const VIEW_ITEMS: Readonly<Record<string, ViewTab>> = {
+  "file-reveal-in-explorer": "code",
+};
+
+/** Global surface values: the repository workspace or one of the optional planes. */
+export type ClampedGlobalSurface = "repository" | GlobalSurfaceName;
+
+/** Surface tabs in header order, for keyboard focus fallback. */
+const SURFACE_TAB_ORDER: readonly GlobalSurfaceName[] = ["fleet", "agents", "tasks"];
+
 /**
  * Why a door for `id` is closed, or undefined when it is open. A `hide:*` id
  * says "hidden"; everything else says "turned off".
@@ -142,6 +153,50 @@ export function clampSession(
   return { activeTab: tab, viewSections: sections };
 }
 
+/**
+ * Where a global surface lands once disabled features are subtracted.
+ * Pure: returns `"repository"` when a non-repository surface is disabled so
+ * persisted preferences stay intact and re-enabling restores them.
+ */
+export function clampGlobalSurface(
+  surface: ClampedGlobalSurface,
+  disabled: readonly string[],
+): ClampedGlobalSurface {
+  if (surface !== "repository" && surfaceDisabled(surface, disabled)) {
+    return "repository";
+  }
+  return surface;
+}
+
+/**
+ * First global surface tab that is both enabled and visible in the header,
+ * or `null` when none remain. Used as the roving tabindex entry point when no
+ * repository is open.
+ */
+export function fallbackSurfaceStop(
+  disabled: readonly string[],
+  hiddenSurfaces: readonly string[] = [],
+): GlobalSurfaceName | null {
+  for (const name of SURFACE_TAB_ORDER) {
+    if (!surfaceDisabled(name, disabled) && !hiddenSurfaces.includes(name)) {
+      return name;
+    }
+  }
+  return null;
+}
+
+/**
+ * A projected interface preference object with `globalSurface` clamped;
+ * returns the input object unchanged when nothing is clamped.
+ */
+export function applyInterfaceFeatureClamp<
+  T extends { globalSurface: ClampedGlobalSurface },
+>(prefs: T, disabled: readonly string[]): T {
+  const clamped = clampGlobalSurface(prefs.globalSurface, disabled);
+  if (clamped === prefs.globalSurface) return prefs;
+  return { ...prefs, globalSurface: clamped };
+}
+
 /** `disabled` with `id` turned on or off; pinned ids are never added. */
 export function withFeatureState(
   disabled: readonly string[],
@@ -167,6 +222,8 @@ export function featureReasonForItem(
   if (disabled.length === 0) return undefined;
   const surface = SURFACE_ITEMS[itemId];
   if (surface !== undefined) return surfaceDisabled(surface, disabled) ? DISABLED_REASON : undefined;
+  const mappedView = VIEW_ITEMS[itemId];
+  if (mappedView !== undefined) return viewDisabled(mappedView, disabled) ? DISABLED_REASON : undefined;
   if (itemId === "terminal-dock") return elementHidden("terminal", disabled) ? HIDDEN_REASON : undefined;
   const [head, next] = itemId.split(":");
   const view = REGISTERED_VIEWS.find((entry) => entry.id === head);

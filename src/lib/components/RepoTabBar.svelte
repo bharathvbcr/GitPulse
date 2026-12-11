@@ -3,7 +3,7 @@
   import { repoStore, type OpenRepoTab } from "../stores/repoStore";
   import { interfaceStore } from "../stores/interfaceStore";
   import { featureStore } from "../features/featureStore";
-  import { surfaceDisabled } from "../features/clamp";
+  import { fallbackSurfaceStop, surfaceDisabled } from "../features/clamp";
   import { isCaseInsensitiveFs, displayName, identityKey, isPathAmong } from "../repos/paths";
   import { portal } from "../dom/portal";
   import { bindHorizontalWheel } from "../dom/overflowHint";
@@ -351,8 +351,12 @@
   const surfaceStop = $derived<"fleet" | "agents" | "tasks" | null>(
     fleetOpen ? "fleet" : agentsOpen ? "agents" : tasksOpen ? "tasks" : null,
   );
-  /** With nothing selected (no repository, none active), Fleet is the way in. */
-  const fallbackStop = $derived(surfaceStop === null && rovingTabId === null ? "fleet" : null);
+  /** With nothing selected (no repository, none active), fall back to the first enabled visible surface tab. */
+  const fallbackStop = $derived(
+    surfaceStop === null && rovingTabId === null
+      ? fallbackSurfaceStop($featureStore.disabled, $interfaceStore.hiddenSurfaces)
+      : null,
+  );
 
   function closeStripMenu(options?: { restoreFocus?: boolean }) {
     const opener = stripMenuOpener;
