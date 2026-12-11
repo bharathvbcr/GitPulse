@@ -1174,7 +1174,7 @@ mod tests {
             serde_json::json!({"repo": "/r/a", "provider": "claude", "prompt": "hi"}),
         ));
         state.push_pending(PendingMainEvent::Emit {
-            event: super::MENU_EVENT.into(),
+            event: crate::desktop::MENU_EVENT.into(),
             payload: serde_json::json!({"id": "focus-agent:t1"}),
         });
         assert_eq!(state.pending_len(), 4);
