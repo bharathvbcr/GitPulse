@@ -77,9 +77,15 @@ fn a_grant_that_could_not_be_checked_later_is_refused_before_asking() {
     let never = |_: &str, _: &str| -> bool { panic!("the person must not be asked") };
     let mut unpinned = host_now();
     unpinned.host_key_set.clear();
-    assert!(store
+    let unpinned_err = store
         .grant_confirmed(&request(Tier::Folder), &unpinned, NOW, &never)
-        .is_err());
+        .unwrap_err();
+    assert!(
+        unpinned_err
+            .to_string()
+            .contains("Remove this runner and add it again"),
+        "{unpinned_err}"
+    );
     let mut unread = host_now();
     unread.remote = None;
     assert!(store

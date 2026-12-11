@@ -498,6 +498,7 @@
     taskRunId,
     resume,
     attachSessionId,
+    attachSpawned,
     active,
     onscreen = false,
     warming = false,
@@ -549,6 +550,8 @@
     resume?: ResumeLaunch;
     /** Take over this still-running session (left by a reloaded page) instead of starting one. */
     attachSessionId?: string;
+    /** Pre-bound PTY metadata (e.g. from `RunnersPanel`) so this tab subscribes directly without re-attaching. */
+    attachSpawned?: TerminalSpawned;
     initialPermissionMode?: PermissionMode | null;
     parentSessionId?: string | null;
     childAlias?: string | null;
@@ -2012,6 +2015,8 @@
 
   /** The session this tab is still to take over, until its first start. */
   let attachPending: string | null = untrack(() => attachSessionId ?? null);
+  /** Already-bound PTY metadata to adopt directly on first start without calling `cmd_terminal_attach`. */
+  let attachSpawnedPending: TerminalSpawned | null = untrack(() => attachSpawned ?? null);
 
   /**
    * Runs a command that starts or takes over a session with that session's
@@ -2067,6 +2072,8 @@
           // ordinary way, because the session it took over has ended.
           const attachTo = attachPending;
           attachPending = null;
+          const adoptedSpawned = attachSpawnedPending;
+          attachSpawnedPending = null;
           const hadResumeOverride = resumeOverride !== null;
           const resumeId = resumeOverride ?? forkedId ?? resume?.sessionId ?? null;
           resumeOverride = null;
@@ -2090,6 +2097,10 @@
             cfg.args = decided.args;
             hostedId = decided.sessionId;
             spawnResume = decided.resume;
+          }
+          if (adoptedSpawned) {
+            if (boxed) lifecycle?.resize(rows, cols);
+            return Promise.resolve(adoptedSpawned);
           }
           if (attachTo) {
             return withOutput((onOutput) => invoke<TerminalSpawned>("cmd_terminal_attach", { sessionId: attachTo, rows, cols, onOutput }));

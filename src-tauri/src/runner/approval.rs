@@ -492,7 +492,7 @@ impl Store {
         if current.host_key_set.is_empty() || current.host_key_set.len() > MAX_HOST_KEYS {
             return Err(fail(
                 "This host has no pinned host key, so an approval could not be checked later. \
-                 Pin its host key first.",
+                 Remove this runner and add it again so Waylode can pin its host key.",
             ));
         }
         let Some(stat) = &current.remote else {
