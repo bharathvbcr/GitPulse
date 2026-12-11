@@ -2210,3 +2210,71 @@ fn teammate_peer_agent_never_promotes_to_human_and_respects_peer_overflow_and_ma
         .iter()
         .any(|c| c.claim.text.contains("waylode_agent_inbox")));
 }
+
+#[test]
+fn untrusted_space_peer_json_roundtrip_and_non_waking_invariant() {
+    let (_tmp, mailbox) = mailbox();
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+
+    // Exact JSON payload written by Labs `space_bridge.rs` (with and without optional repo_root).
+    let raw_with_root = serde_json::json!({
+        "kind": "untrusted_space_peer",
+        "space_id": "sp_team_1",
+        "channel_id": "ch_eng",
+        "seq": 42,
+        "sender_account": "gh:alice",
+        "sender_device_id": "dev_alice",
+        "repo_root": "/tmp/example-repo"
+    });
+    let parsed: EnvelopeProvenance =
+        serde_json::from_value(raw_with_root.clone()).expect("deserialize UntrustedSpacePeer");
+    assert!(
+        !parsed.can_wake(),
+        "UntrustedSpacePeer must never auto-wake"
+    );
+    assert_ne!(parsed, EnvelopeProvenance::HumanConfirmed);
+    assert_eq!(
+        serde_json::to_value(&parsed).expect("re-serialize UntrustedSpacePeer"),
+        raw_with_root
+    );
+
+    let raw_without_root = serde_json::json!({
+        "kind": "untrusted_space_peer",
+        "space_id": "sp_team_1",
+        "channel_id": "ch_eng",
+        "seq": 43,
+        "sender_account": "gh:bob",
+        "sender_device_id": "dev_bob"
+    });
+    let parsed_default_root: EnvelopeProvenance =
+        serde_json::from_value(raw_without_root).expect("deserialize without repo_root");
+    assert_eq!(
+        parsed_default_root,
+        EnvelopeProvenance::UntrustedSpacePeer {
+            space_id: "sp_team_1".into(),
+            channel_id: "ch_eng".into(),
+            seq: 43,
+            sender_account: "gh:bob".into(),
+            sender_device_id: "dev_bob".into(),
+            repo_root: String::new(),
+        }
+    );
+    assert!(!parsed_default_root.can_wake());
+
+    // Deposit and read back through Primary mailbox without error or auto-wake.
+    mailbox
+        .deposit_with_provenance(SESSION, "spb_roundtrip_1", "@agent check CI", parsed, now)
+        .expect("deposit UntrustedSpacePeer");
+    assert!(!mailbox
+        .has_pending_matching(SESSION, now, crate::hooks::deliver::wake_filter)
+        .unwrap());
+    let claimed = mailbox.try_claim_batch(SESSION, MAX_PENDING, now).unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert!(!claimed[0].human_verified);
+    assert!(matches!(
+        claimed[0].provenance,
+        EnvelopeProvenance::UntrustedSpacePeer { seq: 42, .. }
+    ));
+    let rendered = crate::hooks::deliver::render_message(&claimed[0], None, None);
+    assert!(rendered.contains("<waylode-team-message trust=\"unverified_peer_human\""));
+}
