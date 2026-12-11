@@ -321,6 +321,7 @@ fn map_gitlab_pipeline_status(status: &str) -> (&'static str, &'static str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::env::{bind_env, env_serial};
 
     #[test]
     fn encodes_nested_gitlab_subgroup_project_path() {
@@ -328,37 +329,10 @@ mod tests {
         assert_eq!(encoded, "acme%2Fplatform%2Fcore-engine");
     }
 
-    struct EnvGuard {
-        key: &'static str,
-        prev: Option<std::ffi::OsString>,
-    }
-
-    impl EnvGuard {
-        fn set(key: &'static str, value: Option<&str>) -> Self {
-            let prev = std::env::var_os(key);
-            match value {
-                Some(v) => std::env::set_var(key, v),
-                None => std::env::remove_var(key),
-            }
-            Self { key, prev }
-        }
-    }
-
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            match self.prev.take() {
-                Some(v) => std::env::set_var(self.key, v),
-                None => std::env::remove_var(self.key),
-            }
-        }
-    }
-
     #[test]
     fn builds_ssrf_safe_project_endpoint() {
-        let _lock = super::super::FORGE_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let _hosts = EnvGuard::set("WAYLODE_GITLAB_HOSTS", None);
+        let serial = env_serial();
+        let _env = bind_env(&serial).remove("WAYLODE_GITLAB_HOSTS");
 
         let repo = ForgeRepoRef {
             kind: ForgeKind::GitLab,
@@ -394,10 +368,8 @@ mod tests {
 
     #[test]
     fn project_endpoint_allows_configured_self_hosted_gitlab_host() {
-        let _lock = super::super::FORGE_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let _hosts = EnvGuard::set("WAYLODE_GITLAB_HOSTS", Some("git.corp.example"));
+        let serial = env_serial();
+        let _env = bind_env(&serial).set("WAYLODE_GITLAB_HOSTS", "git.corp.example");
 
         let repo = ForgeRepoRef {
             kind: ForgeKind::GitLab,
@@ -415,12 +387,11 @@ mod tests {
 
     #[test]
     fn env_token_fallback_is_blocked_for_unconfigured_gitlab_hosts() {
-        let _lock = super::super::FORGE_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let _hosts = EnvGuard::set("WAYLODE_GITLAB_HOSTS", None);
-        let _token = EnvGuard::set("GITLAB_TOKEN", Some("glpat-canary-test-token"));
-        let _gl_token = EnvGuard::set("GL_TOKEN", Some("glpat-canary-gl-token"));
+        let serial = env_serial();
+        let _env = bind_env(&serial)
+            .remove("WAYLODE_GITLAB_HOSTS")
+            .set("GITLAB_TOKEN", "glpat-canary-test-token")
+            .set("GL_TOKEN", "glpat-canary-gl-token");
 
         let probe_repo = ForgeRepoRef {
             kind: ForgeKind::GitLab,
@@ -451,12 +422,11 @@ mod tests {
 
     #[test]
     fn env_token_fallback_works_for_configured_self_hosted_gitlab_host() {
-        let _lock = super::super::FORGE_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let _hosts = EnvGuard::set("WAYLODE_GITLAB_HOSTS", Some("git.corp.example"));
-        let _token = EnvGuard::set("GITLAB_TOKEN", Some("glpat-corp-test-token"));
-        let _gl_token = EnvGuard::set("GL_TOKEN", None);
+        let serial = env_serial();
+        let _env = bind_env(&serial)
+            .set("WAYLODE_GITLAB_HOSTS", "git.corp.example")
+            .set("GITLAB_TOKEN", "glpat-corp-test-token")
+            .remove("GL_TOKEN");
 
         let tok = GitLabProvider::auth_token("git.corp.example")
             .expect("configured WAYLODE_GITLAB_HOSTS host should allow GITLAB_TOKEN fallback");

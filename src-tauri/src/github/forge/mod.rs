@@ -693,11 +693,9 @@ fn forge_http_client() -> Result<reqwest::Client, CommandError> {
 }
 
 #[cfg(test)]
-pub(crate) static FORGE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::env::{bind_env, env_serial};
 
     /// reqwest is built without a TLS provider of its own, so the client only works if it
     /// accepts the relay's rustls config; a rustls version reqwest does not share would be
@@ -792,9 +790,8 @@ mod tests {
 
     #[test]
     fn discover_forge_remote_ignores_unconfigured_gitlab_prefix_host() {
-        let _guard = FORGE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let prev = std::env::var_os("WAYLODE_GITLAB_HOSTS");
-        std::env::remove_var("WAYLODE_GITLAB_HOSTS");
+        let serial = env_serial();
+        let _unconfigured_env = bind_env(&serial).remove("WAYLODE_GITLAB_HOSTS");
 
         let dir = tempfile::tempdir().expect("tempdir");
         let status = std::process::Command::new("git")
@@ -818,14 +815,9 @@ mod tests {
 
         let unconfigured = discover_forge_remote(dir.path().to_str().unwrap());
 
-        std::env::set_var("WAYLODE_GITLAB_HOSTS", "gitlab.attacker.example");
+        let _configured_env =
+            bind_env(&serial).set("WAYLODE_GITLAB_HOSTS", "gitlab.attacker.example");
         let configured = discover_forge_remote(dir.path().to_str().unwrap());
-
-        if let Some(val) = prev {
-            std::env::set_var("WAYLODE_GITLAB_HOSTS", val);
-        } else {
-            std::env::remove_var("WAYLODE_GITLAB_HOSTS");
-        }
 
         assert!(
             unconfigured
