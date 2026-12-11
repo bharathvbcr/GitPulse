@@ -16,6 +16,12 @@
       "devmap.query",
       "devmap.status",
       "harness.resolve",
+      "pr.cluster",
+      "pr.execute",
+      "pr.list",
+      "pr.plan",
+      "pr.status",
+      "pr.sync",
       "serve.status",
       "serve.stop_all",
       "serve.takeover",
@@ -1055,6 +1061,1072 @@
         "request_id": {
           "type": "string",
           "required": false
+        }
+      }
+    },
+    "PRClusterParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "base_ref": {
+          "type": "string",
+          "required": false
+        },
+        "pr_numbers": {
+          "type": "array",
+          "required": false,
+          "items": {
+            "type": "integer",
+            "required": false
+          }
+        },
+        "repo_root": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    "PRClusterResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "base_ref": {
+          "type": "string",
+          "required": true
+        },
+        "cluster_id": {
+          "type": "string",
+          "required": true
+        },
+        "clusters": {
+          "type": "array",
+          "required": true,
+          "items": {
+            "type": "object",
+            "required": false,
+            "fields": {
+              "canonical_number": {
+                "type": "integer",
+                "required": true
+              },
+              "duplicates": {
+                "type": "array",
+                "required": false,
+                "items": {
+                  "type": "integer",
+                  "required": false
+                }
+              },
+              "files": {
+                "type": "array",
+                "required": false,
+                "items": {
+                  "type": "string",
+                  "required": false
+                }
+              },
+              "members": {
+                "type": "array",
+                "required": true,
+                "items": {
+                  "type": "integer",
+                  "required": false
+                }
+              },
+              "patch_id": {
+                "type": "string",
+                "required": true
+              }
+            }
+          }
+        },
+        "computed_at": {
+          "type": "string",
+          "required": true
+        },
+        "duplicate_groups": {
+          "type": "integer",
+          "required": true
+        },
+        "repo_root": {
+          "type": "string",
+          "required": true
+        },
+        "total_prs": {
+          "type": "integer",
+          "required": true
+        },
+        "unclustered": {
+          "type": "array",
+          "required": false,
+          "items": {
+            "type": "integer",
+            "required": false
+          }
+        }
+      }
+    },
+    "PRExecuteParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "decision_id": {
+          "type": "string",
+          "required": true
+        },
+        "plan_digest": {
+          "type": "string",
+          "required": true
+        },
+        "plan_id": {
+          "type": "string",
+          "required": true
+        },
+        "rate_limit_ms": {
+          "type": "integer",
+          "required": false
+        },
+        "repo_root": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    "PRExecuteResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "completed": {
+          "type": "integer",
+          "required": true
+        },
+        "decision_id": {
+          "type": "string",
+          "required": true
+        },
+        "failed": {
+          "type": "integer",
+          "required": true
+        },
+        "job_id": {
+          "type": "string",
+          "required": true
+        },
+        "plan_digest": {
+          "type": "string",
+          "required": true
+        },
+        "plan_id": {
+          "type": "string",
+          "required": true
+        },
+        "rate_limited": {
+          "type": "boolean",
+          "required": false
+        },
+        "repo_root": {
+          "type": "string",
+          "required": true
+        },
+        "results": {
+          "type": "array",
+          "required": true,
+          "items": {
+            "type": "object",
+            "required": false,
+            "fields": {
+              "action": {
+                "type": "string",
+                "required": true
+              },
+              "error": {
+                "type": "string",
+                "required": false
+              },
+              "head_sha": {
+                "type": "string",
+                "required": true
+              },
+              "merge_commit": {
+                "type": "string",
+                "required": false
+              },
+              "number": {
+                "type": "integer",
+                "required": true
+              },
+              "status": {
+                "type": "string",
+                "required": true
+              },
+              "updated_at": {
+                "type": "string",
+                "required": false
+              }
+            }
+          }
+        },
+        "resume_after": {
+          "type": "string",
+          "required": false
+        },
+        "skipped": {
+          "type": "integer",
+          "required": true
+        },
+        "started_at": {
+          "type": "string",
+          "required": true
+        },
+        "state": {
+          "type": "string",
+          "required": true
+        },
+        "total": {
+          "type": "integer",
+          "required": true
+        },
+        "updated_at": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    "PRListParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "bucket": {
+          "type": "string",
+          "required": false
+        },
+        "repo_root": {
+          "type": "string",
+          "required": true
+        },
+        "state": {
+          "type": "string",
+          "required": false
+        }
+      }
+    },
+    "PRListResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "count": {
+          "type": "integer",
+          "required": true
+        },
+        "prs": {
+          "type": "array",
+          "required": true,
+          "items": {
+            "type": "object",
+            "required": false,
+            "fields": {
+              "author": {
+                "type": "string",
+                "required": false
+              },
+              "base_ref_name": {
+                "type": "string",
+                "required": false
+              },
+              "bucket": {
+                "type": "string",
+                "required": false
+              },
+              "fetched": {
+                "type": "boolean",
+                "required": false
+              },
+              "files_changed": {
+                "type": "array",
+                "required": false,
+                "items": {
+                  "type": "string",
+                  "required": false
+                }
+              },
+              "head_ref_name": {
+                "type": "string",
+                "required": false
+              },
+              "head_sha": {
+                "type": "string",
+                "required": true
+              },
+              "is_draft": {
+                "type": "boolean",
+                "required": false
+              },
+              "labels": {
+                "type": "array",
+                "required": false,
+                "items": {
+                  "type": "string",
+                  "required": false
+                }
+              },
+              "local_ref": {
+                "type": "string",
+                "required": false
+              },
+              "merge_state_status": {
+                "type": "string",
+                "required": false
+              },
+              "mergeable": {
+                "type": "string",
+                "required": false
+              },
+              "number": {
+                "type": "integer",
+                "required": true
+              },
+              "patch_id": {
+                "type": "string",
+                "required": false
+              },
+              "review_decision": {
+                "type": "string",
+                "required": false
+              },
+              "state": {
+                "type": "string",
+                "required": false
+              },
+              "title": {
+                "type": "string",
+                "required": true
+              },
+              "updated_at": {
+                "type": "string",
+                "required": false
+              }
+            }
+          }
+        },
+        "repo_root": {
+          "type": "string",
+          "required": true
+        },
+        "synced_at": {
+          "type": "string",
+          "required": false
+        }
+      }
+    },
+    "PRPlanParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "actions": {
+          "type": "array",
+          "required": false,
+          "items": {
+            "type": "object",
+            "required": false,
+            "fields": {
+              "action": {
+                "type": "string",
+                "required": true
+              },
+              "number": {
+                "type": "integer",
+                "required": true
+              },
+              "reason": {
+                "type": "string",
+                "required": false
+              }
+            }
+          }
+        },
+        "base_ref": {
+          "type": "string",
+          "required": false
+        },
+        "method": {
+          "type": "string",
+          "required": false
+        },
+        "repo_root": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    "PRPlanResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "actions": {
+          "type": "array",
+          "required": true,
+          "items": {
+            "type": "object",
+            "required": false,
+            "fields": {
+              "action": {
+                "type": "string",
+                "required": true
+              },
+              "base_ref": {
+                "type": "string",
+                "required": false
+              },
+              "conflicts": {
+                "type": "array",
+                "required": false,
+                "items": {
+                  "type": "string",
+                  "required": false
+                }
+              },
+              "dry_run_detail": {
+                "type": "string",
+                "required": false
+              },
+              "dry_run_ok": {
+                "type": "boolean",
+                "required": true
+              },
+              "head_sha": {
+                "type": "string",
+                "required": true
+              },
+              "method": {
+                "type": "string",
+                "required": false
+              },
+              "number": {
+                "type": "integer",
+                "required": true
+              },
+              "order": {
+                "type": "integer",
+                "required": true
+              },
+              "reason": {
+                "type": "string",
+                "required": false
+              },
+              "title": {
+                "type": "string",
+                "required": false
+              }
+            }
+          }
+        },
+        "approval_state": {
+          "type": "string",
+          "required": true
+        },
+        "base_ref": {
+          "type": "string",
+          "required": true
+        },
+        "created_at": {
+          "type": "string",
+          "required": true
+        },
+        "decision_id": {
+          "type": "string",
+          "required": true
+        },
+        "decision_payload_digest": {
+          "type": "string",
+          "required": true
+        },
+        "decision_revision": {
+          "type": "integer",
+          "required": true
+        },
+        "dry_run_ok": {
+          "type": "boolean",
+          "required": true
+        },
+        "method": {
+          "type": "string",
+          "required": true
+        },
+        "plan_digest": {
+          "type": "string",
+          "required": true
+        },
+        "plan_id": {
+          "type": "string",
+          "required": true
+        },
+        "repo_root": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    "PRStatusParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "job_id": {
+          "type": "string",
+          "required": false
+        },
+        "plan_id": {
+          "type": "string",
+          "required": false
+        },
+        "repo_root": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    "PRStatusResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "job": {
+          "type": "object",
+          "required": false,
+          "nullable": true,
+          "fields": {
+            "completed": {
+              "type": "integer",
+              "required": true
+            },
+            "decision_id": {
+              "type": "string",
+              "required": true
+            },
+            "failed": {
+              "type": "integer",
+              "required": true
+            },
+            "job_id": {
+              "type": "string",
+              "required": true
+            },
+            "plan_digest": {
+              "type": "string",
+              "required": true
+            },
+            "plan_id": {
+              "type": "string",
+              "required": true
+            },
+            "rate_limited": {
+              "type": "boolean",
+              "required": false
+            },
+            "repo_root": {
+              "type": "string",
+              "required": true
+            },
+            "results": {
+              "type": "array",
+              "required": true,
+              "items": {
+                "type": "object",
+                "required": false,
+                "fields": {
+                  "action": {
+                    "type": "string",
+                    "required": true
+                  },
+                  "error": {
+                    "type": "string",
+                    "required": false
+                  },
+                  "head_sha": {
+                    "type": "string",
+                    "required": true
+                  },
+                  "merge_commit": {
+                    "type": "string",
+                    "required": false
+                  },
+                  "number": {
+                    "type": "integer",
+                    "required": true
+                  },
+                  "status": {
+                    "type": "string",
+                    "required": true
+                  },
+                  "updated_at": {
+                    "type": "string",
+                    "required": false
+                  }
+                }
+              }
+            },
+            "resume_after": {
+              "type": "string",
+              "required": false
+            },
+            "skipped": {
+              "type": "integer",
+              "required": true
+            },
+            "started_at": {
+              "type": "string",
+              "required": true
+            },
+            "state": {
+              "type": "string",
+              "required": true
+            },
+            "total": {
+              "type": "integer",
+              "required": true
+            },
+            "updated_at": {
+              "type": "string",
+              "required": true
+            }
+          }
+        },
+        "latest_cluster": {
+          "type": "object",
+          "required": false,
+          "nullable": true,
+          "fields": {
+            "base_ref": {
+              "type": "string",
+              "required": true
+            },
+            "cluster_id": {
+              "type": "string",
+              "required": true
+            },
+            "clusters": {
+              "type": "array",
+              "required": true,
+              "items": {
+                "type": "object",
+                "required": false,
+                "fields": {
+                  "canonical_number": {
+                    "type": "integer",
+                    "required": true
+                  },
+                  "duplicates": {
+                    "type": "array",
+                    "required": false,
+                    "items": {
+                      "type": "integer",
+                      "required": false
+                    }
+                  },
+                  "files": {
+                    "type": "array",
+                    "required": false,
+                    "items": {
+                      "type": "string",
+                      "required": false
+                    }
+                  },
+                  "members": {
+                    "type": "array",
+                    "required": true,
+                    "items": {
+                      "type": "integer",
+                      "required": false
+                    }
+                  },
+                  "patch_id": {
+                    "type": "string",
+                    "required": true
+                  }
+                }
+              }
+            },
+            "computed_at": {
+              "type": "string",
+              "required": true
+            },
+            "duplicate_groups": {
+              "type": "integer",
+              "required": true
+            },
+            "repo_root": {
+              "type": "string",
+              "required": true
+            },
+            "total_prs": {
+              "type": "integer",
+              "required": true
+            },
+            "unclustered": {
+              "type": "array",
+              "required": false,
+              "items": {
+                "type": "integer",
+                "required": false
+              }
+            }
+          }
+        },
+        "plan": {
+          "type": "object",
+          "required": false,
+          "nullable": true,
+          "fields": {
+            "actions": {
+              "type": "array",
+              "required": true,
+              "items": {
+                "type": "object",
+                "required": false,
+                "fields": {
+                  "action": {
+                    "type": "string",
+                    "required": true
+                  },
+                  "base_ref": {
+                    "type": "string",
+                    "required": false
+                  },
+                  "conflicts": {
+                    "type": "array",
+                    "required": false,
+                    "items": {
+                      "type": "string",
+                      "required": false
+                    }
+                  },
+                  "dry_run_detail": {
+                    "type": "string",
+                    "required": false
+                  },
+                  "dry_run_ok": {
+                    "type": "boolean",
+                    "required": true
+                  },
+                  "head_sha": {
+                    "type": "string",
+                    "required": true
+                  },
+                  "method": {
+                    "type": "string",
+                    "required": false
+                  },
+                  "number": {
+                    "type": "integer",
+                    "required": true
+                  },
+                  "order": {
+                    "type": "integer",
+                    "required": true
+                  },
+                  "reason": {
+                    "type": "string",
+                    "required": false
+                  },
+                  "title": {
+                    "type": "string",
+                    "required": false
+                  }
+                }
+              }
+            },
+            "approval_state": {
+              "type": "string",
+              "required": true
+            },
+            "base_ref": {
+              "type": "string",
+              "required": true
+            },
+            "created_at": {
+              "type": "string",
+              "required": true
+            },
+            "decision_id": {
+              "type": "string",
+              "required": true
+            },
+            "decision_payload_digest": {
+              "type": "string",
+              "required": true
+            },
+            "decision_revision": {
+              "type": "integer",
+              "required": true
+            },
+            "dry_run_ok": {
+              "type": "boolean",
+              "required": true
+            },
+            "method": {
+              "type": "string",
+              "required": true
+            },
+            "plan_digest": {
+              "type": "string",
+              "required": true
+            },
+            "plan_id": {
+              "type": "string",
+              "required": true
+            },
+            "repo_root": {
+              "type": "string",
+              "required": true
+            }
+          }
+        },
+        "repo_root": {
+          "type": "string",
+          "required": true
+        },
+        "synced_at": {
+          "type": "string",
+          "required": false
+        },
+        "synced_count": {
+          "type": "integer",
+          "required": true
+        }
+      }
+    },
+    "PRSyncParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "fetch_refs": {
+          "type": "boolean",
+          "required": false,
+          "nullable": true
+        },
+        "limit": {
+          "type": "integer",
+          "required": false
+        },
+        "prs": {
+          "type": "array",
+          "required": false,
+          "items": {
+            "type": "object",
+            "required": false,
+            "fields": {
+              "author": {
+                "type": "string",
+                "required": false
+              },
+              "base_ref_name": {
+                "type": "string",
+                "required": false
+              },
+              "bucket": {
+                "type": "string",
+                "required": false
+              },
+              "fetched": {
+                "type": "boolean",
+                "required": false
+              },
+              "files_changed": {
+                "type": "array",
+                "required": false,
+                "items": {
+                  "type": "string",
+                  "required": false
+                }
+              },
+              "head_ref_name": {
+                "type": "string",
+                "required": false
+              },
+              "head_sha": {
+                "type": "string",
+                "required": true
+              },
+              "is_draft": {
+                "type": "boolean",
+                "required": false
+              },
+              "labels": {
+                "type": "array",
+                "required": false,
+                "items": {
+                  "type": "string",
+                  "required": false
+                }
+              },
+              "local_ref": {
+                "type": "string",
+                "required": false
+              },
+              "merge_state_status": {
+                "type": "string",
+                "required": false
+              },
+              "mergeable": {
+                "type": "string",
+                "required": false
+              },
+              "number": {
+                "type": "integer",
+                "required": true
+              },
+              "patch_id": {
+                "type": "string",
+                "required": false
+              },
+              "review_decision": {
+                "type": "string",
+                "required": false
+              },
+              "state": {
+                "type": "string",
+                "required": false
+              },
+              "title": {
+                "type": "string",
+                "required": true
+              },
+              "updated_at": {
+                "type": "string",
+                "required": false
+              }
+            }
+          }
+        },
+        "remote": {
+          "type": "string",
+          "required": false
+        },
+        "repo_root": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    "PRSyncResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "count": {
+          "type": "integer",
+          "required": true
+        },
+        "fetch_errors": {
+          "type": "array",
+          "required": false,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
+        "fetched_refs": {
+          "type": "integer",
+          "required": true
+        },
+        "prs": {
+          "type": "array",
+          "required": true,
+          "items": {
+            "type": "object",
+            "required": false,
+            "fields": {
+              "author": {
+                "type": "string",
+                "required": false
+              },
+              "base_ref_name": {
+                "type": "string",
+                "required": false
+              },
+              "bucket": {
+                "type": "string",
+                "required": false
+              },
+              "fetched": {
+                "type": "boolean",
+                "required": false
+              },
+              "files_changed": {
+                "type": "array",
+                "required": false,
+                "items": {
+                  "type": "string",
+                  "required": false
+                }
+              },
+              "head_ref_name": {
+                "type": "string",
+                "required": false
+              },
+              "head_sha": {
+                "type": "string",
+                "required": true
+              },
+              "is_draft": {
+                "type": "boolean",
+                "required": false
+              },
+              "labels": {
+                "type": "array",
+                "required": false,
+                "items": {
+                  "type": "string",
+                  "required": false
+                }
+              },
+              "local_ref": {
+                "type": "string",
+                "required": false
+              },
+              "merge_state_status": {
+                "type": "string",
+                "required": false
+              },
+              "mergeable": {
+                "type": "string",
+                "required": false
+              },
+              "number": {
+                "type": "integer",
+                "required": true
+              },
+              "patch_id": {
+                "type": "string",
+                "required": false
+              },
+              "review_decision": {
+                "type": "string",
+                "required": false
+              },
+              "state": {
+                "type": "string",
+                "required": false
+              },
+              "title": {
+                "type": "string",
+                "required": true
+              },
+              "updated_at": {
+                "type": "string",
+                "required": false
+              }
+            }
+          }
+        },
+        "remote": {
+          "type": "string",
+          "required": true
+        },
+        "repo_root": {
+          "type": "string",
+          "required": true
+        },
+        "synced_at": {
+          "type": "string",
+          "required": true
         }
       }
     },

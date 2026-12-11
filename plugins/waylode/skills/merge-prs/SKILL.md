@@ -38,81 +38,68 @@ For local unpushed branches, use `waylode:commit-and-merge` instead; if you need
    - Prefer the one its recent history uses: `gh pr list --state merged --limit 20 --json number,mergeCommit`, plus the default branch's `git log --first-parent` (merge commits or single squashed commits).
    - If two are allowed and history does not settle it, ask.
 
-## 1. List
+## 1. Sync & List (via `manvi serve`)
 
-Run `gh pr list --state open --limit 200 --json number,title,author,headRefName,headRefOid,baseRefName,isDraft,isCrossRepository,mergeable,mergeStateStatus,reviewDecision,labels,updatedAt`.
-- If 200 come back, there may be more. Say so, rather than presenting the list as complete.
-- `mergeable` can read `UNKNOWN` while GitHub computes it. Re-read that pull request after a few seconds, at most three times, and then report it as unknown.
+Sync the open pull request backlog and fetch PR head refs locally into `refs/remotes/pr/<n>` using the `manvi serve` PR daemon:
+- Via MCP: `waylode_pr_sync` (with `repo_path`, `limit: 200`, `fetch_refs: true`), then `waylode_pr_list`.
+- Via CLI: `waylode-worktree --json pr sync --repo <repo_path> --limit 200` and `waylode-worktree --json pr list --repo <repo_path>`.
+- Via Manvi native tools: `devcouncil_pr_sync` and `devcouncil_pr_list`.
 
-## 2. Sort
+The daemon persists the synced backlog snapshot on disk so long-lived PR campaigns survive across sessions and restarts. If 200 pull requests return, say so rather than presenting the list as complete.
 
-**Read the checks.** Run `gh pr checks <n> --required --json name,state,bucket` and read the `bucket` of each row. With `--json` the command exits 0 even while checks are pending, so never judge by its exit status.
-- An empty list, or an error saying there are no required checks, means **no required checks**.
-- In that case, read `gh pr checks <n> --json name,state,bucket` too, and report what ran.
+## 2. Cluster & Sort (local Git objects, zero cloud relay)
 
-Then check each pull request in order, and put it in the first bucket that fits.
+Run local canonical `git patch-id --stable` clustering in `manvi serve` to detect exact duplicate PRs and file overlap without making additional remote calls:
+- Via MCP: `waylode_pr_cluster` (with `repo_path`, `base_ref: <default>`).
+- Via CLI: `waylode-worktree --json pr cluster --repo <repo_path> --base <default>`.
+- Via Manvi native tools: `devcouncil_pr_cluster`.
 
-| Bucket | When |
-|---|---|
-| skip: draft | `isDraft` |
-| skip: not into the default branch | `baseRefName` is neither the default branch nor another open pull request's head (a stack) |
-| skip: conflicts | `mergeable` is `CONFLICTING` (`mergeStateStatus` `DIRTY`) |
-| skip: changes requested | `reviewDecision` is `CHANGES_REQUESTED` |
-| checks failing | a required check's bucket is `fail` or `cancel` |
-| checks pending | a required check's bucket is `pending` |
-| no checks | no required checks: nothing has verified it |
-| behind | `mergeStateStatus` is `BEHIND`: the base protection wants it up to date |
-| blocked | `mergeStateStatus` is `BLOCKED`: a required review, a required conversation resolution or another rule is unmet. Name which one; GitHub's branch protection decides, not this skill. |
-| needs review | no person has approved the diff (`reviewDecision` empty or `REVIEW_REQUIRED`), and nothing above applies |
-| ready | `mergeStateStatus` `CLEAN`, `HAS_HOOKS` or `UNSTABLE`, every required check passing, and the diff approved by a person or reviewed in step 3 |
+Cluster results persist in `manvi serve` and identify canonical PRs vs. duplicate PRs. For required status checks on candidate PRs, inspect `gh pr checks <n> --required --json name,state,bucket` when needed, and verify each PR's bucket (`skip:draft`, `skip:conflicts`, `skip:changes_requested`, `behind`, `blocked`, `needs_review`, `ready`).
 
-**Only ready pull requests merge.** A "needs review" pull request becomes ready only if step 3 finds nothing critical, and GitHub itself does not block it.
+**Only ready pull requests merge.** A `needs_review` pull request becomes ready only if step 3 finds nothing critical and GitHub's branch protection allows it.
 
-**Stacks.** A pull request whose base is another open pull request's head merges after that one.
-- Once the lower one has merged, the upper one's base must change to the default branch (`gh pr edit <n> --base <default>`). Ask before doing that.
-- Never delete the lower branch while the upper pull request still targets it.
-
-**No checks.** A pull request nothing has verified is not ready. Offer to verify it locally:
-1. Fetch its head into a local ref: `git fetch origin +pull/<n>/head:refs/remotes/pr/<n>`. The `+` lets it follow a force-push.
-2. Check that the fetched sha equals the pull request's `headRefOid`. If it differs, the head moved: re-read the pull request.
-3. Verify it as `waylode:commit-and-merge` step 4 does, with this skill holding `coordinator.lock`. That uses the repository's full gate, or `waylode:merge-train` for several pull requests.
+**Stacks.** A pull request whose base is another open pull request's head merges after that one. Never delete the lower branch while the upper pull request still targets it.
 
 ## 3. Review
 
-**What gets reviewed:** every pull request in "needs review", and any ready one whose diff no person has approved.
-- Review `gh pr diff <n>` with the strongest model the host has (in Claude Code, an `Agent` with `model: "opus"`; on Antigravity, Codex, Cursor, or OpenCode, the host's strongest review model or subagent).
-- Give the reviewer the pull request's description, `waylode_provenance` (when the head commits exist locally), `devmap_impact` on the symbols the diff changes, and the repository's instructions.
+**What gets reviewed:** every pull request in `needs_review`, and any ready one whose diff no person has approved.
+- Review the local PR diff (`refs/remotes/pr/<n>`) with the strongest model the host has.
+- Give the reviewer the pull request's description, `waylode_provenance`, `devmap_impact` on the symbols the diff changes, and the repository's instructions.
 - Ask for correctness bugs, regressions, missing tests, and anything that widens access or touches secrets.
 
 **What a review can do:**
 - A model review informs the owner. It never satisfies the repository's own review requirement.
 - A critical finding moves that pull request to skip. Offer to post the finding as a pull request comment, but only post it with the owner's yes.
 
-## 4. Plan, then get a yes
+## 4. Dry-Run Plan & Durable Approval (`work.decisions.*`)
 
-Show one row per pull request:
+Submit the dry-run plan to `manvi serve`:
+- Via MCP: `waylode_pr_plan` (with `repo_path`, `base_ref`, `method`).
+- Via CLI: `waylode-worktree --json pr plan --repo <repo_path> --base <default> --method <merge|squash|rebase>`.
+- Via Manvi native tools: `devcouncil_pr_plan`.
+
+`manvi serve` runs local `git merge-tree --write-tree` dry-run checks on every planned merge, pins each PR's exact `head_sha`, computes a deterministic SHA-256 `plan_digest`, and creates a durable pending `work.decisions.*` approval record (`decision_id`, `decision_payload_digest`) that survives restarts.
+
+Show the owner one row per planned action:
 - number and title;
-- bucket;
-- the head sha to pin (`headRefOid` as read now);
-- the method;
-- the order;
+- action (`merge` or `close` duplicate) and bucket;
+- pinned `head_sha` and local `dry_run_ok` status;
+- `plan_id`, `plan_digest`, and `decision_id`;
 - whether its head branch is locked-in.
 
-**Order.** Stacks go bottom first. Otherwise the oldest ready pull request goes first, then the smallest. Wait for the owner's yes, and take the plan as they edit it.
+**Wait for owner approval.** Do not call `pr.execute` until the owner approves the linked `work.decisions.*` record (`work.decisions.decide` with `decision: "approve"`). `manvi serve` refuses any unapproved `pr.execute` with `E_PR_APPROVAL_REQUIRED` and makes zero remote forge calls.
 
-## 5. Merge, one at a time
+## 5. Rate-Limited Execution & Status Polling
 
-For each pull request in the approved order:
-1. **Re-read it** (`gh pr view <n> --json headRefOid,mergeable,mergeStateStatus,reviewDecision`).
-   - Stop on that pull request if its head is no longer the pinned sha, or if it is no longer mergeable.
-   - The earlier merges moved the base, so `BEHIND` and new conflicts show up here.
-2. **Merge:** `gh pr merge <n> --<method> --match-head-commit <pinned sha>`.
-   - Add `--delete-branch` only if the owner asked for it and the head branch is not locked-in. That flag deletes the local branch as well as the remote one.
-   - When `deleteBranchOnMerge` is on, the remote head is deleted anyway. Only merge a locked-in head after the owner's explicit yes from "Before you start".
-   - In a merge queue, gh adds the pull request to the queue instead of merging it. Report it as queued, not merged.
-3. **Read the result** with `gh pr view <n> --json state,mergeCommit`. Only `MERGED` with a merge commit counts.
-4. **Next one.** If the next pull request is now behind, ask before `gh pr update-branch <n>`: it pushes a commit to that branch.
-5. **Stacks.** After a lower pull request merges with its head branch deleted, GitHub may close or retarget the pull request stacked on it. Re-read the upper one before going on.
+Once the owner approves the `work.decisions.*` record, start or resume execution in `manvi serve`:
+- Via MCP: `waylode_pr_execute` (`repo_path`, `plan_id`, `plan_digest`, `decision_id`), then poll `waylode_pr_status`.
+- Via CLI: `waylode-worktree --json pr execute --repo <repo_path> --plan-id <id> --plan-digest <sha256> --decision-id <id>`, then poll `waylode-worktree --json pr status --repo <repo_path> --job-id <id>`.
+- Via Manvi native tools: `devcouncil_pr_execute` and `devcouncil_pr_status`.
+
+`manvi serve` runs mutations in a bounded background worker:
+1. Re-checks each PR's live remote head SHA against the pinned `head_sha` before every mutation (skipping any PR whose head moved).
+2. Merges with `--match-head-commit <pinned_sha>` (never `--admin`, never force-push) or closes exact duplicates with an auditable reason.
+3. Pauses cleanly on GitHub rate-limit responses (`state: "rate_limited"`, `resume_after`) and resumes automatically without manual retries, persisting per-PR progress across restarts.
 
 ## 6. Bring the local repository along
 

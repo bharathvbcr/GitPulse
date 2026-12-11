@@ -2523,6 +2523,56 @@ tool_args! {
     }
 }
 
+tool_args! {
+    struct PrSyncArgs {
+        repo_path: String = repo_spec(),
+        remote: Option<String> = Spec::bytes("Git remote name (default: origin)", 1, 128),
+        limit: Option<u32> = Spec::int("Maximum open pull requests to sync (default 200, max 500)", 1, 500),
+        fetch_refs: Option<bool> = Spec::flag("Whether to fetch PR head refs locally into refs/remotes/pr/<n> (default true)"),
+    }
+}
+
+tool_args! {
+    struct PrListArgs {
+        repo_path: String = repo_spec(),
+        state: Option<String> = Spec::bytes("Optional PR state filter (e.g. OPEN)", 1, 32),
+        bucket: Option<String> = Spec::bytes("Optional triage bucket filter (e.g. ready, needs_review, skip:draft)", 1, 64),
+    }
+}
+
+tool_args! {
+    struct PrClusterArgs {
+        repo_path: String = repo_spec(),
+        base_ref: Option<String> = path_spec("Base git ref for local merge-base diff and patch-ID computation (default: repo default branch)"),
+    }
+}
+
+tool_args! {
+    struct PrPlanArgs {
+        repo_path: String = repo_spec(),
+        base_ref: Option<String> = path_spec("Base git ref for local merge-tree dry-run verification"),
+        method: Option<String> = Spec::one_of("Merge method: merge, squash, or rebase (default: squash)", &["merge", "squash", "rebase"]),
+    }
+}
+
+tool_args! {
+    struct PrExecuteArgs {
+        repo_path: String = repo_spec(),
+        plan_id: String = Spec::bytes("Plan identifier returned by waylode_pr_plan", 1, 128),
+        plan_digest: String = Spec::bytes("64-hex SHA-256 digest of the approved plan", 64, 64),
+        decision_id: String = Spec::bytes("Approved work.decisions.* decision id", 1, 128),
+        rate_limit_ms: Option<u64> = Spec::int("Optional pacing delay in milliseconds between remote mutations", 0, 60000),
+    }
+}
+
+tool_args! {
+    struct PrStatusArgs {
+        repo_path: String = repo_spec(),
+        job_id: Option<String> = Spec::bytes("Optional execution job id", 1, 128),
+        plan_id: Option<String> = Spec::bytes("Optional plan id", 1, 128),
+    }
+}
+
 fn awake_sudoers_output_schema() -> Value {
     let mut props = serde_json::Map::new();
     for (k, v) in [
@@ -4984,6 +5034,57 @@ fn build_tools() -> Vec<Value> {
             }),
             false,
         ),
+        mutating_tool(
+            "waylode_pr_sync",
+            "Sync open PR metadata and local refs via manvi serve",
+            "Forward pr.sync to the hosted manvi serve PR daemon (or local sidecar): fetches open PR metadata and local refs into refs/remotes/pr/<n> and persists the backlog snapshot across restarts.",
+            PrSyncArgs::properties(),
+            &PrSyncArgs::required(),
+            json!({ "type": "object" }),
+            false,
+        ),
+        tool(
+            "waylode_pr_list",
+            "List synced pull requests from manvi serve",
+            "Read-only query forwarding pr.list to manvi serve to list persisted open PRs and their triage buckets.",
+            PrListArgs::properties(),
+            &PrListArgs::required(),
+            json!({ "type": "object" }),
+        ),
+        tool(
+            "waylode_pr_cluster",
+            "Cluster pull requests locally by canonical git patch-id",
+            "Read-only local patch-ID clustering forwarded to manvi serve (pr.cluster) using local Git objects with zero cloud relay.",
+            PrClusterArgs::properties(),
+            &PrClusterArgs::required(),
+            json!({ "type": "object" }),
+        ),
+        mutating_tool(
+            "waylode_pr_plan",
+            "Build a dry-run verified PR plan and queue durable approval",
+            "Forward pr.plan to manvi serve: runs local merge-tree dry-run checks, pins head SHAs, computes SHA-256 plan_digest, and creates a pending work.decisions.* approval record.",
+            PrPlanArgs::properties(),
+            &PrPlanArgs::required(),
+            json!({ "type": "object" }),
+            false,
+        ),
+        mutating_tool(
+            "waylode_pr_execute",
+            "Execute an approved PR plan in manvi serve",
+            "Forward pr.execute to manvi serve: refuses with E_PR_APPROVAL_REQUIRED unless the linked work.decisions.* approval matches the exact plan_digest and pinned head SHAs; runs rate-limited background execution.",
+            PrExecuteArgs::properties(),
+            &PrExecuteArgs::required(),
+            json!({ "type": "object" }),
+            false,
+        ),
+        tool(
+            "waylode_pr_status",
+            "Read PR campaign, plan, and execution job status",
+            "Read-only query forwarding pr.status to manvi serve for durable backlog, cluster, plan, and rate-limited job progress.",
+            PrStatusArgs::properties(),
+            &PrStatusArgs::required(),
+            json!({ "type": "object" }),
+        ),
         tool(
             "waylode_codeintel_search",
             "Symbol search",
@@ -7259,6 +7360,36 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         "waylode_stack_restack" => handle_stack_restack(parse(name, arguments)?),
         "waylode_checkpoint_restore" => handle_checkpoint_restore(parse(name, arguments)?),
         "waylode_worktree_commit" => handle_worktree_commit(parse(name, arguments)?),
+        "waylode_pr_sync" => {
+            let a: PrSyncArgs = parse(name, arguments)?;
+            crate::harness::pr::sync(&a.repo_path, a.remote.as_deref(), a.limit, a.fetch_refs)
+        }
+        "waylode_pr_list" => {
+            let a: PrListArgs = parse(name, arguments)?;
+            crate::harness::pr::list(&a.repo_path, a.state.as_deref(), a.bucket.as_deref())
+        }
+        "waylode_pr_cluster" => {
+            let a: PrClusterArgs = parse(name, arguments)?;
+            crate::harness::pr::cluster(&a.repo_path, a.base_ref.as_deref(), None)
+        }
+        "waylode_pr_plan" => {
+            let a: PrPlanArgs = parse(name, arguments)?;
+            crate::harness::pr::plan(&a.repo_path, a.base_ref.as_deref(), a.method.as_deref(), None)
+        }
+        "waylode_pr_execute" => {
+            let a: PrExecuteArgs = parse(name, arguments)?;
+            crate::harness::pr::execute(
+                &a.repo_path,
+                &a.plan_id,
+                &a.plan_digest,
+                &a.decision_id,
+                a.rate_limit_ms,
+            )
+        }
+        "waylode_pr_status" => {
+            let a: PrStatusArgs = parse(name, arguments)?;
+            crate::harness::pr::status(&a.repo_path, a.job_id.as_deref(), a.plan_id.as_deref())
+        }
         name if name.starts_with("devmap_") => {
             devmap_parity::handle(name, arguments).map_err(CommandError::into_message)
         }
@@ -15672,6 +15803,12 @@ mod tests {
             ("waylode_stack_restack", StackRestackArgs),
             ("waylode_checkpoint_restore", CheckpointRestoreArgs),
             ("waylode_worktree_commit", WorktreeCommitArgs),
+            ("waylode_pr_sync", PrSyncArgs),
+            ("waylode_pr_list", PrListArgs),
+            ("waylode_pr_cluster", PrClusterArgs),
+            ("waylode_pr_plan", PrPlanArgs),
+            ("waylode_pr_execute", PrExecuteArgs),
+            ("waylode_pr_status", PrStatusArgs),
             ("waylode_codeintel_search", SearchArgs),
             ("waylode_codeintel_impact", CodeintelImpactArgs),
             ("waylode_codeintel_dependencies", CodeintelDependenciesArgs),
@@ -15826,6 +15963,12 @@ mod tests {
                 ("waylode_stack_restack", StackRestackArgs),
                 ("waylode_checkpoint_restore", CheckpointRestoreArgs),
                 ("waylode_worktree_commit", WorktreeCommitArgs),
+                ("waylode_pr_sync", PrSyncArgs),
+                ("waylode_pr_list", PrListArgs),
+                ("waylode_pr_cluster", PrClusterArgs),
+                ("waylode_pr_plan", PrPlanArgs),
+                ("waylode_pr_execute", PrExecuteArgs),
+                ("waylode_pr_status", PrStatusArgs),
                 ("waylode_codeintel_search", SearchArgs),
                 ("waylode_codeintel_impact", CodeintelImpactArgs),
                 ("waylode_codeintel_dependencies", CodeintelDependenciesArgs),

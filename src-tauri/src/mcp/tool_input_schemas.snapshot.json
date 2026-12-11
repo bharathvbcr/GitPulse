@@ -4125,5 +4125,164 @@
       "branch"
     ],
     "type": "object"
+  },
+  "waylode_pr_cluster": {
+    "additionalProperties": false,
+    "properties": {
+      "base_ref": {
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "repo_path": {
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
+    ],
+    "type": "object"
+  },
+  "waylode_pr_execute": {
+    "additionalProperties": false,
+    "properties": {
+      "decision_id": {
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "plan_digest": {
+        "maxLength": 64,
+        "minLength": 64,
+        "type": "string"
+      },
+      "plan_id": {
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "rate_limit_ms": {
+        "maximum": 60000,
+        "minimum": 0,
+        "type": "integer"
+      },
+      "repo_path": {
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "plan_id",
+      "plan_digest",
+      "decision_id"
+    ],
+    "type": "object"
+  },
+  "waylode_pr_list": {
+    "additionalProperties": false,
+    "properties": {
+      "bucket": {
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
+      "repo_path": {
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "state": {
+        "maxLength": 32,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
+    ],
+    "type": "object"
+  },
+  "waylode_pr_plan": {
+    "additionalProperties": false,
+    "properties": {
+      "base_ref": {
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "method": {
+        "enum": [
+          "merge",
+          "squash",
+          "rebase"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      },
+      "repo_path": {
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
+    ],
+    "type": "object"
+  },
+  "waylode_pr_status": {
+    "additionalProperties": false,
+    "properties": {
+      "job_id": {
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "plan_id": {
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "repo_path": {
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
+    ],
+    "type": "object"
+  },
+  "waylode_pr_sync": {
+    "additionalProperties": false,
+    "properties": {
+      "fetch_refs": {
+        "type": "boolean"
+      },
+      "limit": {
+        "maximum": 500,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "remote": {
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "repo_path": {
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
+    ],
+    "type": "object"
   }
 }

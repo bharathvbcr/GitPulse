@@ -3054,6 +3054,9 @@ fn missing_op_message(op: &str) -> String {
         }
         "work.runs.managed.continue" => "follow-ups to a managed run",
         "work.assist.complete" => "GitPulse's AI features through Manvi",
+        "pr.sync" | "pr.list" | "pr.cluster" | "pr.plan" | "pr.execute" | "pr.status" => {
+            "PR orchestration through Manvi"
+        }
         _ => "task enhancements",
     };
     format!("This Manvi binary does not advertise {op}. Update Manvi to use {feature}.")
