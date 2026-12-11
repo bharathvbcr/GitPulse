@@ -455,6 +455,10 @@ pub(crate) mod hermetic {
         // prefers: a test would otherwise resolve to whatever their shell names.
         "VISUAL",
         "EDITOR",
+        // A developer's own glab config directory: `glab_config_gitlab_hosts`
+        // reads `config.yml` from it to discover self-hosted GitLab hosts, so
+        // an inherited value would leak host classifications into tests.
+        "GLAB_CONFIG_DIR",
     ];
 
     /// The desktop-session variables in `SCRUBBED`. Removing them keeps a test's
