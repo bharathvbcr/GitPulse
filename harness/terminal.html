@@ -9,7 +9,7 @@
     <script src="./hostOverrides.js"></script>
     <script type="module">
       import { mockIPC } from "@tauri-apps/api/mocks";
-import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
+import { adoptOutput, pushOutput, pushedBytes, emitExit , withBatchedRepoInvoke } from "./tauriMocks";
       import { createChecks } from "./checks.ts";
       import { flushProgress } from "./progress";
       import { hostLoadStatusFixture } from "./hostLoadFixture";
@@ -401,7 +401,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           default: throw new Error(`Unimplemented fixture: ${cmd}`);
         }
       };
-      mockIPC(ipcHandler, { shouldMockEvents: true });
+      mockIPC(withBatchedRepoInvoke(ipcHandler), { shouldMockEvents: true });
 
       const { mount } = await import("svelte");
       const { repoStore } = await import("../src/lib/stores/repoStore");

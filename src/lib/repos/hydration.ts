@@ -298,9 +298,16 @@ export function createHydrationController(deps: HydrationDeps) {
     const parsedTags = bundle.tags_failed
       ? { tags: [] as TagInfo[], truncated: false, failed: true }
       : parseTagList(bundle.tags);
-    const parsedStash = bundle.stash_failed
-      ? { entries: [] as StashEntry[], truncated: false, failed: true }
-      : { ...parseStashList(bundle.stash), failed: false };
+    let parsedStash: { entries: StashEntry[]; truncated: boolean; failed: boolean };
+    if (bundle.stash_failed) {
+      parsedStash = { entries: [], truncated: false, failed: true };
+    } else {
+      try {
+        parsedStash = { ...parseStashList(bundle.stash), failed: false };
+      } catch {
+        parsedStash = { entries: [], truncated: false, failed: true };
+      }
+    }
     return {
       tags: parsedTags.tags,
       tagsTruncated: parsedTags.truncated,

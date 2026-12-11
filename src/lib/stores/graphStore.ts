@@ -1164,7 +1164,11 @@ export function createGraphStore(
       outcome: { Ok: CommitGraphPayload } | { Err: unknown },
     ): Promise<void> => {
       if ("Ok" in outcome) {
-        await applyGraphPayload(prepared, outcome.Ok);
+        try {
+          await applyGraphPayload(prepared, outcome.Ok);
+        } catch (err) {
+          applyGraphError(prepared, err);
+        }
       } else {
         applyGraphError(prepared, outcome.Err);
       }

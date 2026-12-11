@@ -105,7 +105,8 @@ const fixture = {
   cmd_pull: a => {transfers.push({kind:"pull",branch:a.branch});return "";},
   cmd_merge_branch: async a => {merges.push(a);if(pendingMerge)await new Promise(resolve => {pendingMerge(resolve);});if(failMerge)throw Error("Fixture merge failed");return "Merged";},
 };
-window.__TAURI_INTERNALS__ = {invoke:async(cmd,args) => {if(fixture[cmd])return fixture[cmd](args);if(cmd.startsWith("plugin:event|"))return 1;unexpected.push(cmd);throw Error(`Unconfigured command: ${cmd}`);},transformCallback:cb=>cb};
+const { withBatchedRepoInvoke } = await import("./tauriMocks.ts");
+window.__TAURI_INTERNALS__ = {invoke:withBatchedRepoInvoke(async(cmd,args) => {if(fixture[cmd])return fixture[cmd](args);if(cmd.startsWith("plugin:event|"))return 1;unexpected.push(cmd);throw Error(`Unconfigured command: ${cmd}`);}),transformCallback:cb=>cb};
 if(params.has("check")) {
   window.__gpStubs.set("clipboard",{writeText:async text=>{if(copyFailed)throw Error("Fixture clipboard denied");copies.push(text);}});
   document.execCommand = () => false;

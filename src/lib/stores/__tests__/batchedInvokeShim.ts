@@ -76,14 +76,29 @@ async function readSnapshotBundle(
   return { statuses, branches, metadata };
 }
 
+export type SyncOrAsyncInvokeFn = (
+  cmd: string,
+  args?: Record<string, unknown>,
+  options?: InvokeOptions,
+) => unknown;
+
 /**
- * Test-only adapter that lets existing unit test harnesses (which stub the
- * fine-grained `cmd_resolve_repo`, `cmd_watch_repo`, `cmd_get_status`, etc.)
- * satisfy the new batched composite commands (`cmd_resolve_repos_batch`,
+ * Test-only adapter that lets existing unit test and browser harnesses (which
+ * stub the fine-grained `cmd_resolve_repo`, `cmd_watch_repo`, `cmd_get_status`,
+ * etc.) satisfy the new batched composite commands (`cmd_resolve_repos_batch`,
  * `cmd_open_or_activate_repo`, `cmd_refresh_repo_bundle`) without changing
  * any test assertions.
  */
-export function withBatchedRepoInvoke(baseInvoke: InvokeFn): InvokeFn {
+export function withBatchedRepoInvoke(baseInvoke: SyncOrAsyncInvokeFn): InvokeFn {
+  // Normalise sync handlers (e.g. `mockIPC((cmd, args) => ...)`) so a
+  // synchronous throw turns into a rejected promise that Promise.allSettled
+  // and `.then(..., onReject)` catch instead of aborting sibling reads.
+  const callBase: InvokeFn = async <T = unknown>(
+    cmd: string,
+    args?: Record<string, unknown>,
+    options?: InvokeOptions,
+  ): Promise<T> => (await baseInvoke(cmd, args, options)) as T;
+
   return (async <T = unknown>(
     cmd: string,
     args?: Record<string, unknown>,
@@ -94,7 +109,7 @@ export function withBatchedRepoInvoke(baseInvoke: InvokeFn): InvokeFn {
       const entries = await Promise.all(
         repoPaths.map(async (path): Promise<ResolvedRepoBatchEntry> => {
           try {
-            const resolved = await baseInvoke<ResolvedRepo>("cmd_resolve_repo", { repoPath: path });
+            const resolved = await callBase<ResolvedRepo>("cmd_resolve_repo", { repoPath: path });
             return { Ok: resolved };
           } catch (err) {
             return { Err: err };
@@ -113,11 +128,11 @@ export function withBatchedRepoInvoke(baseInvoke: InvokeFn): InvokeFn {
       const includeResolved = Boolean(args?.includeResolved);
 
       const notePromise = noteActivated
-        ? baseInvoke("cmd_note_tab_activated", { repoPath }).catch(() => undefined)
+        ? callBase("cmd_note_tab_activated", { repoPath }).catch(() => undefined)
         : Promise.resolve();
 
       const watchPromise = registerWatch
-        ? baseInvoke<string>(
+        ? callBase<string>(
             "cmd_watch_repo",
             scope !== undefined ? { repoPath, scope } : { repoPath },
           ).then(
@@ -127,11 +142,11 @@ export function withBatchedRepoInvoke(baseInvoke: InvokeFn): InvokeFn {
         : Promise.resolve({ watch_path: null as string | null, watch_error: null as IpcError | null });
 
       const resolvedPromise = includeResolved
-        ? baseInvoke<ResolvedRepo>("cmd_resolve_repo", { repoPath }).catch(() => null)
+        ? callBase<ResolvedRepo>("cmd_resolve_repo", { repoPath }).catch(() => null)
         : Promise.resolve(null);
 
       const snapshotPromise = includeSnapshot
-        ? readSnapshotBundle(baseInvoke, repoPath, "all", options).then(
+        ? readSnapshotBundle(callBase, repoPath, "all", options).then(
             (snapshot) => ({ ok: true as const, snapshot }),
             (err) => ({ ok: false as const, err }),
           )
@@ -164,15 +179,15 @@ export function withBatchedRepoInvoke(baseInvoke: InvokeFn): InvokeFn {
       const graphReq = args?.graph as CommitGraphBundleRequest | undefined;
 
       const [snapshotRes, resolvedRes, graphRes] = await Promise.all([
-        readSnapshotBundle(baseInvoke, repoPath, facet, options).then(
+        readSnapshotBundle(callBase, repoPath, facet, options).then(
           (snapshot) => ({ ok: true as const, snapshot }),
           (err) => ({ ok: false as const, err }),
         ),
         includeResolved
-          ? baseInvoke<ResolvedRepo>("cmd_resolve_repo", { repoPath }).catch(() => null)
+          ? callBase<ResolvedRepo>("cmd_resolve_repo", { repoPath }).catch(() => null)
           : Promise.resolve(null),
         graphReq
-          ? baseInvoke<CommitGraphPayload>(
+          ? callBase<CommitGraphPayload>(
               "cmd_get_commit_graph",
               {
                 repoPath,
@@ -204,6 +219,6 @@ export function withBatchedRepoInvoke(baseInvoke: InvokeFn): InvokeFn {
       return payload as unknown as T;
     }
 
-    return baseInvoke<T>(cmd, args, options);
+    return callBase<T>(cmd, args, options);
   }) as InvokeFn;
 }

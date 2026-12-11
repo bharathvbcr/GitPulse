@@ -339,7 +339,8 @@
       const { holdForeground } = await import("./foreground.ts");
       holdForeground();
       const { mockIPC } = await import("@tauri-apps/api/mocks");
-      mockIPC(handler, { shouldMockEvents: true });
+      const { withBatchedRepoInvoke } = await import("./tauriMocks.ts");
+      mockIPC(withBatchedRepoInvoke(handler), { shouldMockEvents: true });
       // getCurrentWindow() reads the window label from the host-provided metadata, which
       // the IPC mock does not install; without it the shell's native-drag subscription
       // throws after the menu listeners, so a file drop could never be exercised here.

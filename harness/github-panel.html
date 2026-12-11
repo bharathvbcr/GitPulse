@@ -260,8 +260,9 @@
       const emitEvent = (event, payload) => { for (const handler of eventHandlers[event] ?? []) handler({ event, id: 0, payload }); };
       // The workbench change listener unlistens through this on teardown.
       window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
+      const { withBatchedRepoInvoke } = await import("./tauriMocks.ts");
       window.__TAURI_INTERNALS__ = {
-        invoke: async (cmd, args) => {
+        invoke: withBatchedRepoInvoke(async (cmd, args) => {
           if (cmd === "plugin:opener|open_url") { opened.push(args.url); return null; }
           // Kept so a check can deliver a host event, such as workbench-changed.
           if (cmd === "plugin:event|listen") { (eventHandlers[args.event] ??= []).push(args.handler); return 1; }
@@ -270,7 +271,7 @@
           if (fixtures[cmd]) return fixtures[cmd](args ?? {});
           unexpected.push(cmd);
           return null;
-        },
+        }),
         transformCallback: (cb) => cb,
       };
       const windowOpens = [];

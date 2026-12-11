@@ -475,4 +475,79 @@ describe("batched Tauri IPC lifecycle commands", () => {
     expect(baselineRefreshIpcs).toBe(7);
     expect(batchedRefreshMs).toBeLessThan(baselineRefreshMs);
   });
+
+  it("degrades malformed/null stash metadata in a composite bundle without aborting status hydration", async () => {
+    const repoPath = "/repos/malformed-stash";
+    const invoke: InvokeFn = async (cmd) => {
+      if (cmd === "cmd_resolve_repo") {
+        return { path: repoPath, name: "malformed-stash", is_bare: false, common_dir: null } as never;
+      }
+      if (cmd === "cmd_open_or_activate_repo") {
+        return {
+          resolved: null,
+          watch_path: repoPath,
+          watch_error: null,
+          snapshot: {
+            statuses: [
+              {
+                path: "src/dirty.ts",
+                old_path: null,
+                status_code: "M",
+                is_staged: false,
+                is_conflicted: false,
+                additions: 1,
+                deletions: 0,
+              },
+            ],
+            branches: [
+              {
+                name: "main",
+                is_current: true,
+                is_remote: false,
+                remote_name: null,
+                tip_commit_id: "abc1234",
+                ahead_count: 0,
+                behind_count: 0,
+                upstream: null,
+                is_gone: false,
+                is_default: true,
+                last_commit_timestamp: 1_700_000_000,
+                last_author: "Alice",
+                last_summary: "init",
+              },
+            ],
+            metadata: {
+              tags: null,
+              tags_failed: false,
+              operation: null,
+              operation_probe_failed: false,
+              stash: null,
+              stash_failed: false,
+              fetched_at: null,
+            },
+          },
+        } as never;
+      }
+      if (cmd === "cmd_get_commit_graph") {
+        return { nodes: [], edges: [], total_commits: 0, truncated: false } as never;
+      }
+      return null as never;
+    };
+
+    const store = createRepoStore({
+      invoke,
+      storage: memoryStorage(),
+      caseInsensitive: true,
+      graph: createGraphStore({ invoke }),
+      filter: makeFilter(),
+    });
+
+    await store.openRepo(repoPath);
+    const snap = get(store);
+    expect(snap.statuses).toHaveLength(1);
+    expect(snap.statuses[0]?.path).toBe("src/dirty.ts");
+    expect(snap.branches).toHaveLength(1);
+    expect(snap.stashFailed).toBe(true);
+    expect(snap.tagsFailed).toBe(true);
+  });
 });
