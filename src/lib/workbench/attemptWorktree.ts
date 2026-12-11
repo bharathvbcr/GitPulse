@@ -409,6 +409,7 @@ export interface WorktreeMergeBatchOutcome {
   error: string | null;
   conflict_paths: string[];
   held_reason: HeldReason | null;
+  proposal_ref?: string | null;
 }
 
 export interface WorktreeMergeBatchResult {

@@ -2281,28 +2281,28 @@ tool_args! {
     }
 }
 
-const LAND_PROPOSAL_ACTIONS: &[&str] = &["list", "read", "decide", "drop"];
+const LAND_PROPOSAL_ACTIONS: &[&str] = &["list", "read", "decide", "drop", "land", "train_status"];
 const LAND_PROPOSAL_ORIGINS: &[&str] = &["human", "model", "cache"];
 
 tool_args! {
     struct LandProposalsArgs {
         repo_path: String = repo_spec(),
         action: String = Spec::one_of(
-            "Action to perform: 'list' proposals, 'read' a proposal package, 'decide' auto-land eligibility, or 'drop' a proposal ref via CAS",
+            "Action to perform: 'list' proposals, 'read' a proposal package, 'decide' auto-land eligibility, 'drop' a proposal ref via CAS, 'land' a resolved proposal tree via CAS, or 'train_status' for persistent merge-train state",
             LAND_PROPOSAL_ACTIONS,
         ),
         branch: Option<String> = Spec::bytes(
-            "Optional branch filter (for list) or branch name (with source_oid for read/drop)",
+            "Optional branch filter (for list) or branch name (with source_oid for read/drop/land)",
             1,
             256,
         ),
         source_oid: Option<String> = Spec::bytes(
-            "40-character commit OID for read/drop when ref_name is omitted",
+            "40-character commit OID for read/drop/land when ref_name is omitted or source commit for land",
             1,
             64,
         ),
         ref_name: Option<String> = Spec::bytes(
-            "Exact proposal ref (refs/gitpulse/proposals/<hash16>/<oid>) for read/drop",
+            "Exact proposal ref (refs/gitpulse/proposals/<hash16>/<oid>) for read/drop/land",
             1,
             256,
         ),
@@ -2328,6 +2328,35 @@ tool_args! {
         ),
         policy_allows_auto_land: Option<bool> = Spec::flag(
             "Whether repository policy permits auto-landing without explicit verification for action 'decide' (default false)",
+        ),
+        target_branch: Option<String> = Spec::bytes(
+            "Target branch name for action 'land'",
+            1,
+            256,
+        ),
+        tree_oid: Option<String> = Spec::bytes(
+            "Resolved Git tree OID (40-char lowercase hex) for action 'land'",
+            1,
+            64,
+        ),
+        expected_target_tip_oid: Option<String> = Spec::bytes(
+            "Expected target branch tip OID (40-char lowercase hex) for CAS guard in action 'land'",
+            1,
+            64,
+        ),
+        commit_message: Option<String> = Spec::bytes(
+            "Optional commit message for action 'land'",
+            1,
+            4096,
+        ),
+        verify_in_scratch: Option<bool> = Spec::flag(
+            "Verify candidate commit in an isolated scratch worktree before CAS ref update for action 'land' (default false)",
+        ),
+        drop_proposal: Option<bool> = Spec::flag(
+            "Drop the proposal ref after CAS landing succeeds for action 'land' (default true)",
+        ),
+        refresh_collisions: Option<bool> = Spec::flag(
+            "Refresh live cross-worktree collision risk preflight for action 'train_status' (default false)",
         ),
     }
 }
@@ -8360,6 +8389,96 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
                 "action": "drop",
                 "repo_path": a.repo_path,
                 "dropped": dropped,
+            }))
+        }
+        "land" => {
+            let exact_ref = if let Some(ref ref_name) = a.ref_name {
+                lp::validate_proposal_ref(ref_name).map_err(CommandError::into_message)?;
+                ref_name.clone()
+            } else {
+                let branch = a
+                    .branch
+                    .as_deref()
+                    .or(a.target_branch.as_deref())
+                    .ok_or("action 'land' requires ref_name or both branch and source_oid")?;
+                let oid = a
+                    .source_oid
+                    .as_deref()
+                    .ok_or("action 'land' requires ref_name or both branch and source_oid")?;
+                lp::proposal_ref_name(branch, oid).map_err(CommandError::into_message)?
+            };
+            let target_branch = a
+                .target_branch
+                .as_deref()
+                .or(a.branch.as_deref())
+                .ok_or("action 'land' requires target_branch")?;
+            let tree_oid = a
+                .tree_oid
+                .as_deref()
+                .or(a.candidate_tree_oid.as_deref())
+                .ok_or("action 'land' requires tree_oid")?;
+            let expected_tip = a
+                .expected_target_tip_oid
+                .as_deref()
+                .ok_or("action 'land' requires expected_target_tip_oid")?;
+            let source_oid = a
+                .source_oid
+                .as_deref()
+                .ok_or("action 'land' requires source_oid")?;
+            let target_ref = format!("refs/heads/{target_branch}");
+            crate::harness::guard_command(
+                &a.repo_path,
+                &[
+                    "git",
+                    "update-ref",
+                    "--no-deref",
+                    &target_ref,
+                    tree_oid,
+                    expected_tip,
+                ],
+            )?;
+            let outcome = crate::diff::conflict_session::land_resolved_proposal_tree(
+                &a.repo_path,
+                &crate::diff::conflict_session::LandResolvedProposalTreeRequest {
+                    proposal_ref: exact_ref,
+                    target_branch: target_branch.to_string(),
+                    tree_oid: tree_oid.to_string(),
+                    expected_target_tip_oid: expected_tip.to_string(),
+                    source_commit_oid: source_oid.to_string(),
+                    commit_message: a.commit_message,
+                    verify_in_scratch: a.verify_in_scratch.unwrap_or(false),
+                    drop_proposal: a.drop_proposal.unwrap_or(true),
+                },
+            )
+            .map_err(CommandError::into_message)?;
+            if let Ok(Some(store)) = open_task_profile(false) {
+                let _ = crate::workbench::merge_train::mark_proposal_landed_in_store(
+                    &store,
+                    &a.repo_path,
+                    &outcome.proposal_ref,
+                    &outcome.source_commit_oid,
+                );
+            }
+            Ok(json!({
+                "ok": true,
+                "action": "land",
+                "repo_path": a.repo_path,
+                "outcome": outcome,
+            }))
+        }
+        "train_status" => {
+            let store = open_task_profile_readonly().ok().flatten();
+            let snapshot = crate::workbench::merge_train::load_snapshot_readonly(
+                store.as_ref(),
+                &a.repo_path,
+                a.refresh_collisions.unwrap_or(false),
+            )
+            .map_err(CommandError::into_message)?;
+            Ok(json!({
+                "ok": true,
+                "action": "train_status",
+                "repo_path": a.repo_path,
+                "train": snapshot,
             }))
         }
         other => Err(format!("unsupported land_proposals action {other:?}")),

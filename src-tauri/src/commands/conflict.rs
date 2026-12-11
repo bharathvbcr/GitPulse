@@ -125,6 +125,62 @@ pub async fn cmd_build_resolved_proposal_tree(
     .await
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LandProposalTreeInput {
+    pub proposal_ref: String,
+    pub target_branch: String,
+    pub tree_oid: String,
+    pub expected_target_tip_oid: String,
+    pub source_commit_oid: String,
+    pub commit_message: Option<String>,
+    pub verify_in_scratch: Option<bool>,
+    pub drop_proposal: Option<bool>,
+}
+
+#[tauri::command(async)]
+pub async fn cmd_land_resolved_proposal_tree(
+    repo_path: String,
+    request: LandProposalTreeInput,
+    workbench: State<'_, crate::workbench::WorkbenchState>,
+) -> Result<Guarded<conflict_session::LandResolvedProposalTreeOutcome>, IpcError> {
+    let workbench = workbench.inner().clone();
+    off_thread(move || {
+        crate::engine::process::mark_user_action(&repo_path);
+        let target_branch = request.target_branch.trim().to_string();
+        let target_ref = format!("refs/heads/{target_branch}");
+        let policy = guard(
+            &repo_path,
+            &[
+                "git",
+                "update-ref",
+                "--no-deref",
+                &target_ref,
+                &request.tree_oid,
+                &request.expected_target_tip_oid,
+            ],
+        )?;
+        let engine_req = conflict_session::LandResolvedProposalTreeRequest {
+            proposal_ref: request.proposal_ref.clone(),
+            target_branch,
+            tree_oid: request.tree_oid,
+            expected_target_tip_oid: request.expected_target_tip_oid,
+            source_commit_oid: request.source_commit_oid.clone(),
+            commit_message: request.commit_message,
+            verify_in_scratch: request.verify_in_scratch.unwrap_or(false),
+            drop_proposal: request.drop_proposal.unwrap_or(true),
+        };
+        let output = conflict_session::land_resolved_proposal_tree(&repo_path, &engine_req)?;
+        crate::workbench::merge_train::mark_proposal_landed_best_effort(
+            &workbench,
+            &repo_path,
+            &output.proposal_ref,
+            &output.source_commit_oid,
+        );
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
 #[cfg(test)]
 #[path = "conflict_tests.rs"]
 mod tests;

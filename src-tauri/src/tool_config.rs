@@ -2140,6 +2140,10 @@ pub struct ToolConfig {
         skip_serializing_if = "crate::desktop::awake::model::AwakeConfig::is_default"
     )]
     pub awake: crate::desktop::awake::model::AwakeConfig,
+    /// Optional branch ref prefixes watched by `ci_watch` (defaults to
+    /// `refs/heads/gitpulse/` and `refs/heads/mavi/`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ci_watch_attempt_prefixes: Vec<String>,
     /// Top-level keys this build does not know, written back as they were
     /// read. Without this, saving any setting here would delete what a newer
     /// build stored, so moving between versions would quietly cost settings.
@@ -2246,8 +2250,53 @@ impl Default for ToolConfig {
             notifications: NotificationPreferences::default(),
             mcp: McpFamilySettings::default(),
             awake: crate::desktop::awake::model::AwakeConfig::default(),
+            ci_watch_attempt_prefixes: Vec::new(),
             unknown: serde_json::Map::new(),
         }
+    }
+}
+
+/// Default branch ref prefixes tracked by `ci_watch`.
+pub const DEFAULT_CI_WATCH_ATTEMPT_PREFIXES: [&str; 2] =
+    ["refs/heads/gitpulse/", "refs/heads/mavi/"];
+
+/// Normalizes a configured CI watch attempt prefix into `refs/heads/<prefix>/`.
+pub fn normalize_attempt_prefix(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains("..") || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let with_heads = if trimmed.starts_with("refs/heads/") {
+        trimmed.to_string()
+    } else {
+        format!("refs/heads/{}", trimmed.trim_start_matches('/'))
+    };
+    let normalized = if with_heads.ends_with('/') {
+        with_heads
+    } else {
+        format!("{with_heads}/")
+    };
+    (normalized.len() > "refs/heads/".len()).then_some(normalized)
+}
+
+/// Returns the configured CI watch attempt ref prefixes, defaulting to
+/// `["refs/heads/gitpulse/", "refs/heads/mavi/"]`.
+pub fn ci_watch_attempt_prefixes() -> Vec<String> {
+    let configured: Vec<String> = load()
+        .map(|cfg| {
+            cfg.ci_watch_attempt_prefixes
+                .iter()
+                .filter_map(|raw| normalize_attempt_prefix(raw))
+                .collect()
+        })
+        .unwrap_or_default();
+    if configured.is_empty() {
+        DEFAULT_CI_WATCH_ATTEMPT_PREFIXES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect()
+    } else {
+        configured
     }
 }
 

@@ -36,6 +36,12 @@
   import { crossfade } from "svelte/transition";
   import { isMacOS } from "../../platform";
   import { liquidSelection } from "../../ui/transitions";
+  import {
+    dequeueMergeTrainLane,
+    enqueueMergeTrainLanes,
+    getMergeTrainStatus,
+  } from "../../mergeTrain/client";
+  import type { MergeTrainSnapshot } from "../../mergeTrain/types";
 
   const macos = isMacOS();
   const [sendSelection, receiveSelection] = crossfade(liquidSelection());
@@ -78,6 +84,19 @@
   let mergeMethod = $state<PrMergeMethod>("squash");
   let deleteBranch = $state(false);
   let inflight: AsyncGuard | null = null;
+  let trainSnapshot = $state<MergeTrainSnapshot | null>(null);
+  let trainBusy = $state(false);
+  let trainError = $state<string | null>(null);
+
+  async function loadTrainStatus() {
+    if (!repoPath) return;
+    try {
+      trainSnapshot = await getMergeTrainStatus(repoPath, false);
+      trainError = null;
+    } catch {
+      // Best-effort: standard GitHub PR controls remain usable even if local train status is unavailable.
+    }
+  }
 
   /** "Couldn't <verb> <object>. <Reason>" for an error line. */
   function failure(verb: string, object: string, cause: unknown): string {
@@ -105,11 +124,65 @@
 
   $effect(() => {
     void number;
+    void repoPath;
     void load();
+    void loadTrainStatus();
     return () => inflight?.cancel();
   });
 
   const open = $derived(detail?.state === "OPEN");
+  const prTrainLane = $derived(
+    detail && trainSnapshot
+      ? trainSnapshot.lanes.find((l) => l.branch === detail!.head_ref) ?? null
+      : null,
+  );
+  const prCollidingLanes = $derived.by(() => {
+    if (!trainSnapshot) return [] as string[];
+    const branches = new Set<string>();
+    for (const item of trainSnapshot.collisions?.items ?? []) {
+      for (const wt of item.worktrees) {
+        if (wt.branch) branches.add(wt.branch);
+      }
+    }
+    return Array.from(branches);
+  });
+  const prPendingProposals = $derived(trainSnapshot?.proposals ?? []);
+
+  async function queuePrInTrain() {
+    if (!detail || trainBusy) return;
+    trainBusy = true;
+    trainError = null;
+    try {
+      trainSnapshot = await enqueueMergeTrainLanes(repoPath, {
+        lanes: [
+          {
+            branch: detail.head_ref,
+            source_oid: detail.head_oid || null,
+            pr_number: detail.number,
+          },
+        ],
+      });
+      toastStore.success(`Queued ${detail.head_ref} in Merge Train (${trainSnapshot.target_branch}).`);
+    } catch (error) {
+      trainError = failure("queue", detail.head_ref, error);
+    } finally {
+      trainBusy = false;
+    }
+  }
+
+  async function removePrFromTrain() {
+    if (!detail || trainBusy) return;
+    trainBusy = true;
+    trainError = null;
+    try {
+      trainSnapshot = await dequeueMergeTrainLane(repoPath, detail.head_ref);
+      toastStore.info(`Removed ${detail.head_ref} from Merge Train.`);
+    } catch (error) {
+      trainError = failure("remove", detail.head_ref, error);
+    } finally {
+      trainBusy = false;
+    }
+  }
 
   async function run(action: Parameters<typeof confirmAndRunPrAction>[1], done: string) {
     if (busy) return;
@@ -415,6 +488,66 @@
           <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked || !reviewBody.trim()} onclick={() => review("request_changes")}>Request changes…</button>
         </div>
       </div>
+      {#if trainSnapshot}
+        <div
+          class="rounded-xl border border-edge-soft bg-surface/60 px-2.5 py-2 space-y-1.5 text-micro"
+          data-testid="pr-merge-train-card"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex flex-wrap items-center gap-1.5">
+              <span class="font-medium text-textPrimary">Merge Train</span>
+              <span class="font-mono text-textMuted">target {trainSnapshot.target_branch}</span>
+              {#if detail.base_ref !== trainSnapshot.target_branch}
+                <span class="text-warn">(PR base: {detail.base_ref})</span>
+              {/if}
+              {#if prTrainLane}
+                <span class="rounded-full bg-accent/15 px-1.5 py-0.5 font-mono text-accent">
+                  {prTrainLane.status}
+                </span>
+              {/if}
+            </div>
+            <div class="flex items-center gap-1.5">
+              {#if prTrainLane}
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-size="sm"
+                  data-variant="ghost"
+                  data-testid="pr-dequeue-train-btn"
+                  disabled={trainBusy || busy || locked}
+                  onclick={() => void removePrFromTrain()}
+                >{trainBusy ? "Updating…" : "Remove from train"}</button>
+              {:else}
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-size="sm"
+                  data-testid="pr-enqueue-train-btn"
+                  disabled={trainBusy || busy || locked || detail.is_draft}
+                  title={detail.is_draft ? "Draft pull requests cannot join the merge train" : `Queue ${detail.head_ref} into local Merge Train`}
+                  onclick={() => void queuePrInTrain()}
+                >{trainBusy ? "Queueing…" : "Queue PR branch"}</button>
+              {/if}
+            </div>
+          </div>
+          <div class="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-textMuted">
+            <span>{trainSnapshot.lanes.length} queued worktree{trainSnapshot.lanes.length === 1 ? "" : "s"}</span>
+            {#if prCollidingLanes.length > 0}
+              <span class="text-warn" data-testid="pr-train-collisions">
+                {prCollidingLanes.length} colliding local worktree{prCollidingLanes.length === 1 ? "" : "s"}: {prCollidingLanes.slice(0, 3).join(", ")}
+              </span>
+            {/if}
+            {#if prPendingProposals.length > 0}
+              <span class="text-accent" data-testid="pr-train-proposals">
+                {prPendingProposals.length} pending conflict proposal{prPendingProposals.length === 1 ? "" : "s"}
+              </span>
+            {/if}
+          </div>
+          {#if trainError}
+            <div class="text-danger" role="alert">{trainError}</div>
+          {/if}
+        </div>
+      {/if}
       <div class="flex flex-wrap items-center gap-2 pt-3">
         <label class="flex items-center gap-1.5 text-meta text-textMuted">
           Merge as
