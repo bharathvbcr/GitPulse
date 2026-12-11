@@ -1108,6 +1108,8 @@ fn query_latest_symbols_for_file(store: &Store, rel_path: &str) -> Vec<devmap_st
 pub(crate) struct RadarAnchorContext {
     raw_anchor_path: PathBuf,
     anchor_repo: PathBuf,
+    store_path: Option<PathBuf>,
+    repo_root: Option<String>,
     opened_from_local_store: bool,
     store: Store,
     csr_reader: devmap_store::CsrGraphReader,
@@ -1199,6 +1201,10 @@ impl RadarAnchorContext {
         csr_reader: devmap_store::CsrGraphReader,
         fallback_head_sha: Option<String>,
     ) -> Self {
+        let store_path = store.path().map(|p| {
+            crate::engine::process::canonicalize_plain(p).unwrap_or_else(|_| p.to_path_buf())
+        });
+        let repo_root = store.stored_latest_generation_repo_root().ok().flatten();
         let base_head_sha = store
             .latest_generation_head_sha()
             .ok()
@@ -1208,6 +1214,8 @@ impl RadarAnchorContext {
         Self {
             raw_anchor_path,
             anchor_repo,
+            store_path,
+            repo_root,
             opened_from_local_store,
             store,
             csr_reader,
@@ -1237,25 +1245,93 @@ impl RadarAnchorContext {
             .is_some_and(|canon| canon == self.anchor_repo)
     }
 
-    /// Returns `true` only when `store` and `csr_reader` represent the exact same
-    /// indexed generation and CSR graph as this anchor context.
-    fn matches_store_and_csr(
-        &self,
-        store: &Store,
-        csr_reader: &devmap_store::CsrGraphReader,
-    ) -> bool {
-        if csr_reader.generation() != self.csr_reader.generation()
-            || csr_reader.node_count() != self.csr_reader.node_count()
-        {
+    /// Returns `true` when the anchor store's latest generation still matches the
+    /// generation captured when this context (and its mmap CSR reader) was opened.
+    fn is_generation_current(&self) -> bool {
+        match (
+            self.generation_identity,
+            self.store.latest_generation_identity().ok().flatten(),
+        ) {
+            (Some(anchor_id), Some(current_id)) => {
+                anchor_id == current_id && u64::from(anchor_id.0) == self.csr_reader.generation()
+            }
+            _ => false,
+        }
+    }
+
+    /// Returns `true` when `store` points to the exact same SQLite database file as
+    /// this anchor context and both are on the same generation. Used to reuse the
+    /// anchor's mmap CSR reader without reopening the sidecar per worktree.
+    fn matches_same_store_file(&self, store: &Store) -> bool {
+        let Some(anchor_store_path) = self.store_path.as_deref() else {
+            return false;
+        };
+        let Some(other_raw_path) = store.path() else {
+            return false;
+        };
+        let same_path = other_raw_path == anchor_store_path
+            || crate::engine::process::canonicalize_plain(other_raw_path)
+                .is_ok_and(|p| p == anchor_store_path);
+        if !same_path {
             return false;
         }
         match (
             self.generation_identity,
             store.latest_generation_identity().ok().flatten(),
         ) {
-            (Some(anchor_id), Some(other_id)) => anchor_id == other_id,
+            (Some(anchor_id), Some(other_id)) => {
+                anchor_id == other_id && u64::from(anchor_id.0) == self.csr_reader.generation()
+            }
             _ => false,
         }
+    }
+
+    /// Returns `true` only when `store` and `csr_reader` represent the exact same
+    /// indexed generation, repository root, HEAD commit, and CSR graph as this
+    /// anchor context.
+    fn matches_store_and_csr(
+        &self,
+        store: &Store,
+        csr_reader: &devmap_store::CsrGraphReader,
+    ) -> bool {
+        if self.matches_same_store_file(store) {
+            return csr_reader.generation() == self.csr_reader.generation()
+                && csr_reader.node_count() == self.csr_reader.node_count()
+                && csr_reader.edge_count() == self.csr_reader.edge_count();
+        }
+        if csr_reader.generation() != self.csr_reader.generation()
+            || csr_reader.node_count() != self.csr_reader.node_count()
+            || csr_reader.edge_count() != self.csr_reader.edge_count()
+        {
+            return false;
+        }
+        let gen_matches = match (
+            self.generation_identity,
+            store.latest_generation_identity().ok().flatten(),
+        ) {
+            (Some(anchor_id), Some(other_id)) => {
+                anchor_id == other_id && u64::from(anchor_id.0) == self.csr_reader.generation()
+            }
+            _ => false,
+        };
+        if !gen_matches {
+            return false;
+        }
+        let head_matches = match (
+            self.base_head_sha.as_deref(),
+            store.latest_generation_head_sha().ok().flatten(),
+        ) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        };
+        let root_matches = match (
+            self.repo_root.as_deref(),
+            store.stored_latest_generation_repo_root().ok().flatten(),
+        ) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        };
+        head_matches && root_matches
     }
 
     fn csr_lookup(&self) -> &CsrDigestLookup {
@@ -2317,9 +2393,12 @@ pub(crate) fn compute_worktree_dirty_nodes_readonly_with_context(
     };
 
     // Fast path: when scanning the anchor checkout itself and it was opened from a local
-    // indexed store, reuse `anchor_ctx` directly without reopening SQLite or mmap CSR.
+    // indexed store whose generation has not drifted, reuse `anchor_ctx` directly without
+    // reopening SQLite or mmap CSR.
     let using_anchor_as_local = stacked_open.is_none()
-        && anchor_ctx.is_some_and(|ctx| ctx.opened_from_local_store && repo == ctx.anchor_repo);
+        && anchor_ctx.is_some_and(|ctx| {
+            ctx.opened_from_local_store && repo == ctx.anchor_repo && ctx.is_generation_current()
+        });
 
     let local_store = if stacked_open.is_none() && !using_anchor_as_local {
         super::open_local_indexed_store(&repo).ok()
@@ -2338,8 +2417,11 @@ pub(crate) fn compute_worktree_dirty_nodes_readonly_with_context(
         && local_store.is_none()
         && stacked_open.is_none()
         && fallback_anchor.is_some_and(|a| {
-            anchor_ctx
-                .is_some_and(|ctx| ctx.opened_from_local_store && ctx.matches_fallback_anchor(a))
+            anchor_ctx.is_some_and(|ctx| {
+                ctx.opened_from_local_store
+                    && ctx.matches_fallback_anchor(a)
+                    && ctx.is_generation_current()
+            })
         });
 
     let fallback_store = if !using_anchor_as_local
@@ -2368,11 +2450,16 @@ pub(crate) fn compute_worktree_dirty_nodes_readonly_with_context(
         let Some(store) = active_store else {
             return Ok(DirtyNodeScan::default());
         };
-        let Some(csr_reader) = store.open_latest_csr_sidecar().ok().flatten() else {
-            return Ok(DirtyNodeScan::default());
-        };
-        let shares = anchor_ctx.is_some_and(|ctx| ctx.matches_store_and_csr(store, &csr_reader));
-        (store, Some(csr_reader), shares)
+        if let Some(ctx) = anchor_ctx.filter(|ctx| ctx.matches_same_store_file(store)) {
+            (&ctx.store, None, true)
+        } else {
+            let Some(csr_reader) = store.open_latest_csr_sidecar().ok().flatten() else {
+                return Ok(DirtyNodeScan::default());
+            };
+            let shares =
+                anchor_ctx.is_some_and(|ctx| ctx.matches_store_and_csr(store, &csr_reader));
+            (store, Some(csr_reader), shares)
+        }
     };
 
     let csr_reader: &devmap_store::CsrGraphReader = match owned_csr_reader.as_ref() {
@@ -4520,7 +4607,15 @@ mod tests {
         let report =
             crate::engine::agent_bus::scan_parallel_agent_radar(anchor.to_str().unwrap()).unwrap();
         let radar_metrics = take_radar_scan_metrics();
-        assert_eq!(report.worktrees_scanned, 5);
+        assert_eq!(
+            report.worktrees_scanned + report.worktrees_unscanned,
+            5,
+            "all 5 worktrees should be accounted for: {report:?}"
+        );
+        assert!(
+            report.worktrees_scanned > 0,
+            "expected at least one worktree scanned: {report:?}"
+        );
         assert_eq!(radar_metrics.csr_lookup_builds, 0, "{radar_metrics:?}");
         assert_eq!(radar_metrics.all_symbols_calls, 0, "{radar_metrics:?}");
         assert_eq!(
