@@ -1100,6 +1100,9 @@ pub struct ProposalFileResolution {
     pub file_path: String,
     pub revision: Option<String>,
     pub choice: ProposalResolutionChoice,
+    /// Optional hold reason (e.g. dual-model disagreement); non-empty holds
+    /// fail closed via [`land_proposals::decide_land`].
+    pub hold_reason: Option<String>,
 }
 
 /// Request to build a resolved Git tree OID from an ODB proposal ref without
@@ -1113,6 +1116,10 @@ pub struct BuildProposalTreeRequest {
     /// is unchanged relative to the proposal's recorded `tip_oid`.
     pub target_tip_oid: Option<String>,
     pub resolutions: Vec<ProposalFileResolution>,
+    /// Exact tree OID that passed verification, enforced by [`land_proposals::decide_land`].
+    pub verified_tree_oid: Option<String>,
+    /// Whether `decide_land` requires `verified_tree_oid` even for rule/human choices.
+    pub verify_required: bool,
 }
 
 /// Resulting resolved Git tree OID ready for verification/landing.
@@ -1395,6 +1402,12 @@ pub fn build_resolved_proposal_tree(
     }
     let mut prepared = Vec::with_capacity(inspection.conflicts.len());
     let mut keys = Vec::with_capacity(inspection.conflicts.len());
+    let mut verdicts = Vec::with_capacity(inspection.conflicts.len());
+
+    let resolver_is_rule = matches!(
+        pkg.summary.resolver.trim().to_ascii_lowercase().as_str(),
+        "rule" | "human" | "cache"
+    );
 
     for conflict in &inspection.conflicts {
         let path = &conflict.key.path;
@@ -1402,6 +1415,37 @@ pub fn build_resolved_proposal_tree(
         let res = res_by_path
             .remove(path.as_str())
             .ok_or_else(|| format!("Missing resolution for conflicted file {path}"))?;
+
+        let verdict = if let Some(hold) = res
+            .hold_reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+        {
+            let origin = match &res.choice {
+                ProposalResolutionChoice::AcceptProposal if !resolver_is_rule => {
+                    land_proposals::ResolutionOrigin::Model
+                }
+                _ => land_proposals::ResolutionOrigin::Rule,
+            };
+            land_proposals::FileResolutionVerdict::held(conflict.key.clone(), origin, hold)
+        } else {
+            match &res.choice {
+                ProposalResolutionChoice::AcceptProposal if !resolver_is_rule => {
+                    land_proposals::FileResolutionVerdict::proposed_by_model(
+                        conflict.key.clone(),
+                        None,
+                        None,
+                    )
+                }
+                _ => land_proposals::FileResolutionVerdict::resolved_by_rule(
+                    conflict.key.clone(),
+                    None,
+                    None,
+                ),
+            }
+        };
+        verdicts.push(verdict);
 
         let proposed = pkg.files.iter().find(|f| f.path == *path);
         if let Some(expected_rev) = &res.revision {
@@ -1649,6 +1693,20 @@ pub fn build_resolved_proposal_tree(
     let tree_oid = String::from_utf8_lossy(&tree_bytes).trim().to_string();
     if !land_proposals::is_full_lowercase_oid(&tree_oid) {
         return Err(format!("write-tree returned invalid tree OID {tree_oid:?}").into());
+    }
+
+    let answer = land_proposals::LandAnswer { files: verdicts };
+    let decision = land_proposals::decide_land(&land_proposals::LandDecisionInput {
+        answer: Some(&answer),
+        candidate_tree_oid: &tree_oid,
+        verified_tree_oid: request.verified_tree_oid.as_deref(),
+        verify_required: request.verify_required,
+    });
+    if !decision.allowed {
+        let reason = decision
+            .reason_message()
+            .unwrap_or_else(|| "proposal resolution blocked by decide_land".to_string());
+        return Err(format!("Proposal tree refused by decide_land: {reason}").into());
     }
 
     Ok(ResolvedProposalTree {
@@ -2254,7 +2312,10 @@ mod tests {
                     choice: ProposalResolutionChoice::SessionChoice(ConflictFileChoice::Chunks(
                         vec![ConflictResolutionChoice::AcceptBothOursFirst],
                     )),
+                    hold_reason: None,
                 }],
+                verified_tree_oid: None,
+                verify_required: false,
             },
         )
         .unwrap();
@@ -2289,8 +2350,8 @@ mod tests {
         .unwrap();
         assert_eq!(resolved_main, "from main\n");
 
-        // Build resolved tree accepting the ODB proposal blob directly.
-        let accepted_tree = build_resolved_proposal_tree(
+        // Accepting a model-originated proposal without verified_tree_oid fails closed via decide_land.
+        let unverified_err = build_resolved_proposal_tree(
             repo_str,
             &BuildProposalTreeRequest {
                 proposal_ref: summary.ref_name.clone(),
@@ -2300,20 +2361,42 @@ mod tests {
                     file_path: "shared.txt".to_string(),
                     revision: Some(file.snapshot.revision.clone()),
                     choice: ProposalResolutionChoice::AcceptProposal,
+                    hold_reason: None,
                 }],
+                verified_tree_oid: None,
+                verify_required: false,
             },
         )
-        .unwrap();
-        let accepted_shared = git_text(
-            &repo,
-            &[
-                "cat-file",
-                "blob",
-                &format!("{}:shared.txt", accepted_tree.tree_oid),
-            ],
+        .unwrap_err();
+        assert!(
+            unverified_err.message().contains("decide_land"),
+            "expected decide_land refusal, got: {}",
+            unverified_err.message()
+        );
+
+        // Held disagreement fails closed even when verify_required is false.
+        let held_err = build_resolved_proposal_tree(
+            repo_str,
+            &BuildProposalTreeRequest {
+                proposal_ref: summary.ref_name.clone(),
+                expected_proposal_commit_oid: Some(summary.proposal_commit_oid.clone()),
+                target_tip_oid: None,
+                resolutions: vec![ProposalFileResolution {
+                    file_path: "shared.txt".to_string(),
+                    revision: Some(file.snapshot.revision.clone()),
+                    choice: ProposalResolutionChoice::SessionChoice(ConflictFileChoice::Ours),
+                    hold_reason: Some("dual-model disagreement".to_string()),
+                }],
+                verified_tree_oid: None,
+                verify_required: false,
+            },
         )
-        .unwrap();
-        assert_eq!(accepted_shared, "top\nproposed-merge\nbottom\n");
+        .unwrap_err();
+        assert!(
+            held_err.message().contains("resolution held"),
+            "expected held refusal, got: {}",
+            held_err.message()
+        );
 
         // WorkingTree choice is refused in ODB-only proposal mode.
         assert!(build_resolved_proposal_tree(
@@ -2328,7 +2411,10 @@ mod tests {
                     choice: ProposalResolutionChoice::SessionChoice(
                         ConflictFileChoice::WorkingTree
                     ),
+                    hold_reason: None,
                 }],
+                verified_tree_oid: None,
+                verify_required: false,
             },
         )
         .is_err());
@@ -2341,11 +2427,12 @@ mod tests {
                 Some(b"top\nproposed-merge\nbottom\n".to_vec()),
             )],
         };
+        let wrong_tree = "a".repeat(40);
         assert!(
             !decide_land(&LandDecisionInput {
                 answer: Some(&answer),
-                candidate_tree_oid: &accepted_tree.tree_oid,
-                verified_tree_oid: Some(&chunk_tree.tree_oid),
+                candidate_tree_oid: &chunk_tree.tree_oid,
+                verified_tree_oid: Some(&wrong_tree),
                 verify_required: false,
             })
             .allowed
@@ -2353,8 +2440,8 @@ mod tests {
         assert!(
             decide_land(&LandDecisionInput {
                 answer: Some(&answer),
-                candidate_tree_oid: &accepted_tree.tree_oid,
-                verified_tree_oid: Some(&accepted_tree.tree_oid),
+                candidate_tree_oid: &chunk_tree.tree_oid,
+                verified_tree_oid: Some(&chunk_tree.tree_oid),
                 verify_required: false,
             })
             .allowed

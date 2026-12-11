@@ -61,6 +61,72 @@ fn proposal_commands_load_and_build_resolved_tree() {
     assert_eq!(snapshot.files[0].file_path, "shared.txt");
     assert!(snapshot.files[0].proposed_marker_free);
 
+    // Model-originated proposal without verified_tree_oid fails closed via decide_land.
+    let unverified = tauri::async_runtime::block_on(cmd_build_resolved_proposal_tree(
+        repo_str.clone(),
+        BuildProposalTreeInput {
+            proposal_ref: summary.ref_name.clone(),
+            expected_proposal_commit_oid: Some(summary.proposal_commit_oid.clone()),
+            target_tip_oid: None,
+            resolutions: vec![ProposalFileResolutionInput {
+                file_path: "shared.txt".to_string(),
+                revision: Some(snapshot.files[0].snapshot.revision.clone()),
+                choice: ProposalResolutionChoiceInput::AcceptProposal,
+                hold_reason: None,
+            }],
+            verified_tree_oid: None,
+            verify_required: None,
+        },
+    ));
+    assert!(
+        unverified.is_err(),
+        "model proposal without verified_tree_oid must fail closed"
+    );
+
+    // Mismatched verified_tree_oid fails closed via decide_land.
+    let mismatched = tauri::async_runtime::block_on(cmd_build_resolved_proposal_tree(
+        repo_str.clone(),
+        BuildProposalTreeInput {
+            proposal_ref: summary.ref_name.clone(),
+            expected_proposal_commit_oid: Some(summary.proposal_commit_oid.clone()),
+            target_tip_oid: None,
+            resolutions: vec![ProposalFileResolutionInput {
+                file_path: "shared.txt".to_string(),
+                revision: Some(snapshot.files[0].snapshot.revision.clone()),
+                choice: ProposalResolutionChoiceInput::AcceptProposal,
+                hold_reason: None,
+            }],
+            verified_tree_oid: Some("a".repeat(40)),
+            verify_required: Some(true),
+        },
+    ));
+    assert!(
+        mismatched.is_err(),
+        "mismatched verified_tree_oid must fail closed"
+    );
+
+    // Held disagreement fails closed even on explicit session choice.
+    let held = tauri::async_runtime::block_on(cmd_build_resolved_proposal_tree(
+        repo_str.clone(),
+        BuildProposalTreeInput {
+            proposal_ref: summary.ref_name.clone(),
+            expected_proposal_commit_oid: Some(summary.proposal_commit_oid.clone()),
+            target_tip_oid: None,
+            resolutions: vec![ProposalFileResolutionInput {
+                file_path: "shared.txt".to_string(),
+                revision: Some(snapshot.files[0].snapshot.revision.clone()),
+                choice: ProposalResolutionChoiceInput::SessionChoice(
+                    crate::diff::conflict_session::ConflictFileChoice::Ours,
+                ),
+                hold_reason: Some("dual-model disagreement".to_string()),
+            }],
+            verified_tree_oid: None,
+            verify_required: None,
+        },
+    ));
+    assert!(held.is_err(), "held disagreement must fail closed");
+
+    // Explicit human session choice without holds succeeds.
     let built = tauri::async_runtime::block_on(cmd_build_resolved_proposal_tree(
         repo_str,
         BuildProposalTreeInput {
@@ -70,8 +136,13 @@ fn proposal_commands_load_and_build_resolved_tree() {
             resolutions: vec![ProposalFileResolutionInput {
                 file_path: "shared.txt".to_string(),
                 revision: Some(snapshot.files[0].snapshot.revision.clone()),
-                choice: ProposalResolutionChoiceInput::AcceptProposal,
+                choice: ProposalResolutionChoiceInput::SessionChoice(
+                    crate::diff::conflict_session::ConflictFileChoice::Ours,
+                ),
+                hold_reason: None,
             }],
+            verified_tree_oid: None,
+            verify_required: None,
         },
     ))
     .expect("cmd_build_resolved_proposal_tree");

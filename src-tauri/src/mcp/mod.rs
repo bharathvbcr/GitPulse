@@ -2256,7 +2256,27 @@ tool_args! {
             512,
         ),
         verify_in_scratch: Option<bool> = Spec::flag(
-            "Check the candidate out in a pooled scratch worktree and run the repository's CI steps against it before advancing target_branch. A failing check, or one with no steps to run, refuses the landing; a passing one records it as verified and advances refs/gitpulse/green. The check can take as long as the repository's gate (default false)",
+            "Check the candidate out in a pooled scratch worktree and run the repository's CI steps against it before advancing target_branch. A failing check, or one with no steps to run, refuses the landing; a passing one records it as verified and advances refs/gitpulse/green. The check can take as long as the repository's gate (default true)",
+        ),
+        task_id: Option<String> = Spec::bytes(
+            "Optional Workbench task ID linked to this lane (requires a settled passing work.verify.task verdict covering source_oid)",
+            1,
+            128,
+        ),
+        proposal_ref: Option<String> = Spec::bytes(
+            "Optional refs/gitpulse/proposals/... ref backing this lane (evaluated via decide_land before landing)",
+            1,
+            512,
+        ),
+        verified_tree_oid: Option<String> = Spec::bytes(
+            "Optional 40-char tree OID verified for proposal_ref",
+            1,
+            64,
+        ),
+        break_glass_reason: Option<String> = Spec::chars(
+            "Optional audited break-glass justification when target_branch policy profile is break_glass_allowed",
+            1,
+            1024,
         ),
     }
 }
@@ -4849,6 +4869,7 @@ fn build_tools() -> Vec<Value> {
                 "properties": {
                     "ok": { "type": "boolean" },
                     "target_branch": { "type": "string" },
+                    "landing_policy": { "type": ["string", "null"] },
                     "before_oid": { "type": ["string", "null"] },
                     "after_oid": { "type": ["string", "null"] },
                     "landed_count": { "type": "integer", "minimum": 0 },
@@ -4862,6 +4883,9 @@ fn build_tools() -> Vec<Value> {
                                 "status": { "type": "string" },
                                 "source_oid": { "type": ["string", "null"] },
                                 "landed_oid": { "type": ["string", "null"] },
+                                "policy_profile": { "type": ["string", "null"] },
+                                "staging_ref_oid": { "type": ["string", "null"] },
+                                "promotion_status": { "type": ["string", "null"] },
                                 "already_landed": { "type": "boolean" },
                                 "reverted_by": { "type": ["string", "null"] },
                                 "worktree_removed": { "type": "boolean" },
@@ -7898,6 +7922,9 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
     };
 
     let target_ref = format!("refs/heads/{target}");
+    let policy_str = crate::engine::land_policy::resolve_landing_policy(&repo, &target)
+        .ok()
+        .map(|p| p.profile.as_str());
     let before_oid =
         crate::engine::git_cli::git_text(&repo, &["rev-parse", "--verify", &target_ref])
             .ok()
@@ -7917,6 +7944,9 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                 "status": "invalid_argument",
                 "source_oid": lane.source_oid,
                 "landed_oid": Value::Null,
+                "policy_profile": policy_str,
+                "staging_ref_oid": Value::Null,
+                "promotion_status": "rejected",
                 "already_landed": false,
                 "reverted_by": Value::Null,
                 "worktree_removed": false,
@@ -7933,6 +7963,9 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                 "status": "invalid_argument",
                 "source_oid": lane.source_oid,
                 "landed_oid": Value::Null,
+                "policy_profile": policy_str,
+                "staging_ref_oid": Value::Null,
+                "promotion_status": "rejected",
                 "already_landed": false,
                 "reverted_by": Value::Null,
                 "worktree_removed": false,
@@ -7955,6 +7988,9 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                     "status": "invalid_argument",
                     "source_oid": lane.source_oid,
                     "landed_oid": Value::Null,
+                    "policy_profile": policy_str,
+                    "staging_ref_oid": Value::Null,
+                    "promotion_status": "rejected",
                     "already_landed": false,
                     "reverted_by": Value::Null,
                     "worktree_removed": false,
@@ -7978,6 +8014,9 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                     "status": "moved",
                     "source_oid": resolved_oid,
                     "landed_oid": Value::Null,
+                    "policy_profile": policy_str,
+                    "staging_ref_oid": Value::Null,
+                    "promotion_status": "rejected",
                     "already_landed": false,
                     "reverted_by": Value::Null,
                     "worktree_removed": false,
@@ -8002,7 +8041,11 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
         req.squash = squash;
         req.commit_message = lane.commit_message.clone();
         req.hot_files = lane.hot_files.clone().unwrap_or_default();
-        req.verify_in_scratch = lane.verify_in_scratch.unwrap_or(false);
+        req.verify_in_scratch = lane.verify_in_scratch.unwrap_or(true);
+        req.task_id = lane.task_id.clone();
+        req.proposal_ref = lane.proposal_ref.clone();
+        req.verified_tree_oid = lane.verified_tree_oid.clone();
+        req.break_glass_reason = lane.break_glass_reason.clone();
         queued_indices.push(idx);
         requests.push(req);
     }
@@ -8019,6 +8062,9 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                     "status": "reverted_previously",
                     "source_oid": landed.source_oid,
                     "landed_oid": landed.landed_oid,
+                    "policy_profile": landed.policy_profile.as_str(),
+                    "staging_ref_oid": landed.staging_ref_oid,
+                    "promotion_status": "rejected",
                     "already_landed": true,
                     "reverted_by": landed.reverted_by,
                     "worktree_removed": false,
@@ -8037,8 +8083,10 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                     let mut branch_deleted = false;
                     let mut backup_ref: Option<String> = None;
                     let mut note: Option<String> = None;
+                    let is_staged_pending = landed.promotion_status
+                        == crate::engine::land_queue::LandPromotionStatus::StagedPending;
 
-                    if remove_worktrees {
+                    if remove_worktrees && !is_staged_pending {
                         let mut safe_to_delete_branch = true;
                         if let Some(wt_path) = lane
                             .worktree_path
@@ -8136,11 +8184,21 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                         }
                     }
 
+                    let status_str = if is_staged_pending {
+                        "staged_pending"
+                    } else if landed.already_landed {
+                        "already_landed"
+                    } else {
+                        "landed"
+                    };
                     json!({
                         "branch": branch,
-                        "status": if landed.already_landed { "already_landed" } else { "landed" },
+                        "status": status_str,
                         "source_oid": landed.source_oid,
                         "landed_oid": landed.landed_oid,
+                        "policy_profile": landed.policy_profile.as_str(),
+                        "staging_ref_oid": landed.staging_ref_oid,
+                        "promotion_status": landed.promotion_status,
                         "already_landed": landed.already_landed,
                         "reverted_by": Value::Null,
                         "worktree_removed": worktree_removed,
@@ -8156,6 +8214,9 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                         "status": "conflict",
                         "source_oid": lane.source_oid,
                         "landed_oid": Value::Null,
+                        "policy_profile": policy_str,
+                        "staging_ref_oid": Value::Null,
+                        "promotion_status": "rejected",
                         "already_landed": false,
                         "reverted_by": Value::Null,
                         "worktree_removed": false,
@@ -8189,6 +8250,9 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                         "status": status,
                         "source_oid": lane.source_oid,
                         "landed_oid": Value::Null,
+                        "policy_profile": policy_str,
+                        "staging_ref_oid": Value::Null,
+                        "promotion_status": "rejected",
                         "already_landed": false,
                         "reverted_by": Value::Null,
                         "worktree_removed": false,
@@ -8205,7 +8269,12 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
     let final_outcomes: Vec<Value> = outcomes.into_iter().flatten().collect();
     let landed_count = final_outcomes
         .iter()
-        .filter(|o| matches!(o["status"].as_str(), Some("landed" | "already_landed")))
+        .filter(|o| {
+            matches!(
+                o["status"].as_str(),
+                Some("landed" | "already_landed" | "staged_pending")
+            )
+        })
         .count();
     let failed_count = final_outcomes.len().saturating_sub(landed_count);
     let after_oid =
@@ -8217,6 +8286,7 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
     Ok(json!({
         "ok": failed_count == 0,
         "target_branch": target,
+        "landing_policy": policy_str,
         "before_oid": before_oid,
         "after_oid": after_oid,
         "landed_count": landed_count,

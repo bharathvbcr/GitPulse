@@ -31,7 +31,14 @@ use rusqlite::{params, Connection};
 use crate::engine::git_cli::{
     git_captured, git_spawn_quarantined_streaming, resolve_git_common_dir, without_lazy_fetch,
 };
-use crate::engine::git_writer::{is_full_oid, repo_mutation_lock, GitWriter};
+use crate::engine::git_writer::{absent_oid_for_len, is_full_oid, repo_mutation_lock, GitWriter};
+use crate::engine::land_policy::{
+    resolve_landing_policy, validate_staging_branch, LandingPolicyProfile,
+};
+use crate::engine::land_proposals::{
+    decide_land, read_proposal_by_ref, ConflictFileKey, FileResolutionVerdict, LandAnswer,
+    LandDecisionInput,
+};
 use crate::engine::merge_tree::{
     active_commit_hooks, already_covered, checkout_holders_for_target, land_verified,
     verify_in_scratch_with_free_space, CandidateVerifier, HeldReason, IntegrateFailure,
@@ -115,6 +122,20 @@ pub struct LandRequest {
     /// `refs/gitpulse/green/<target_branch>`; the result's `green_ref_note`
     /// names any cold-scratch fallback.
     pub verify_in_scratch: bool,
+    /// Optional workbench task id (`item_id`). When set, `verification_gate::check`
+    /// must observe a settled `work.verify.task` pass covering `source_oid` before
+    /// staging or target publication across all policy profiles.
+    pub task_id: Option<String>,
+    /// Optional ODB conflict proposal ref (`refs/gitpulse/proposals/...`) backing
+    /// this landing; evaluated via `land_proposals::decide_land` across all profiles.
+    pub proposal_ref: Option<String>,
+    /// Optional structured conflict resolution answer evaluated via `decide_land`.
+    pub proposal_answer: Option<LandAnswer>,
+    /// Optional exact verified Git tree OID checked by `decide_land`.
+    pub verified_tree_oid: Option<String>,
+    /// Optional policy-audited emergency override reason, honored only when the
+    /// target branch resolves to `break_glass_allowed`.
+    pub break_glass_reason: Option<String>,
     /// Optional cooperative cancellation token checked while queued/waiting.
     pub cancel: Option<Arc<AtomicBool>>,
 }
@@ -136,10 +157,53 @@ impl LandRequest {
             allow_solo_hook_fallback: true,
             hot_files: Vec::new(),
             branch_wide_ticket: false,
-            verify_in_scratch: false,
+            verify_in_scratch: true,
+            task_id: None,
+            proposal_ref: None,
+            proposal_answer: None,
+            verified_tree_oid: None,
+            break_glass_reason: None,
             cancel: None,
         }
     }
+}
+
+/// Promotion/landing status reported on [`LandOutcome`] and background promotion records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LandPromotionStatus {
+    /// Landed directly onto `refs/heads/<target_branch>` after passing gates.
+    DirectLanded,
+    /// Staged to `refs/gitpulse/staging/<target_branch>`; background promotion pending.
+    StagedPending,
+    /// Staged candidate passed background verification and promoted to target + green ref.
+    Promoted,
+    /// Landed under `break_glass_allowed` with audited emergency override.
+    BreakGlassLanded,
+    /// Refused or failed promotion; target and green refs were not advanced.
+    Rejected,
+}
+
+impl LandPromotionStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DirectLanded => "direct_landed",
+            Self::StagedPending => "staged_pending",
+            Self::Promoted => "promoted",
+            Self::BreakGlassLanded => "break_glass_landed",
+            Self::Rejected => "rejected",
+        }
+    }
+}
+
+/// Result tracked by the background promotion worker for one staged candidate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromotionRecord {
+    pub target_branch: String,
+    pub staging_ref: String,
+    pub staging_oid: String,
+    pub status: LandPromotionStatus,
+    pub error: Option<String>,
 }
 
 /// Per-submission telemetry describing how a landing was processed.
@@ -166,9 +230,13 @@ pub struct LandOutcome {
     pub checkout_advanced: bool,
     pub checkout_note: Option<String>,
     pub green_ref_note: Option<String>,
-    /// Set when this landing would be refused once landing fails closed: no
-    /// verification command ran for it (`<code>: <reason>`). Phase A records
-    /// it and refuses nothing.
+    /// Policy profile applied to `target_branch`.
+    pub policy_profile: LandingPolicyProfile,
+    /// Staging ref OID when published to `refs/gitpulse/staging/<target_branch>`.
+    pub staging_ref_oid: Option<String>,
+    /// Promotion/landing lifecycle state.
+    pub promotion_status: LandPromotionStatus,
+    /// Legacy Phase A indicator (always `None` under fail-closed `strict` enforcement).
     pub would_refuse: Option<String>,
     pub telemetry: LandTelemetry,
 }
@@ -351,8 +419,37 @@ struct Lane {
     max_size: Mutex<usize>,
 }
 
+struct PromotionJob {
+    repo: PathBuf,
+    target_branch: String,
+    staging_ref: String,
+    staging_oid: String,
+    identities: Vec<(String, String)>,
+}
+
+struct PromotionLane {
+    queue: Mutex<VecDeque<PromotionJob>>,
+    cv: Condvar,
+    worker_running: Mutex<bool>,
+    records: Mutex<HashMap<String, PromotionRecord>>,
+    done_cv: Condvar,
+}
+
+impl PromotionLane {
+    fn new() -> Self {
+        Self {
+            queue: Mutex::new(VecDeque::new()),
+            cv: Condvar::new(),
+            worker_running: Mutex::new(false),
+            records: Mutex::new(HashMap::new()),
+            done_cv: Condvar::new(),
+        }
+    }
+}
+
 struct RegistryInner {
     lanes: HashMap<LaneKey, Arc<Lane>>,
+    promotion_lanes: HashMap<LaneKey, Arc<PromotionLane>>,
     key_states: HashMap<LaneKey, KeyState>,
     closed: bool,
     next_entry_id: u64,
@@ -387,6 +484,7 @@ pub struct LandQueueRegistry {
     config: LandQueueConfig,
     batch_gate: Option<BatchUpdateGate>,
     scratch_verifier: Option<ScratchVerifier>,
+    workbench_store_path: Option<PathBuf>,
     closed: AtomicBool,
     inner: Mutex<RegistryInner>,
 }
@@ -403,9 +501,11 @@ impl LandQueueRegistry {
             config,
             batch_gate: None,
             scratch_verifier: None,
+            workbench_store_path: None,
             closed: AtomicBool::new(false),
             inner: Mutex::new(RegistryInner {
                 lanes: HashMap::new(),
+                promotion_lanes: HashMap::new(),
                 key_states: HashMap::new(),
                 closed: false,
                 next_entry_id: 1,
@@ -418,10 +518,12 @@ impl LandQueueRegistry {
         Self {
             config,
             batch_gate: Some(gate),
-            scratch_verifier: None,
+            scratch_verifier: Some(Arc::new(|_, _| Ok(()))),
+            workbench_store_path: None,
             closed: AtomicBool::new(false),
             inner: Mutex::new(RegistryInner {
                 lanes: HashMap::new(),
+                promotion_lanes: HashMap::new(),
                 key_states: HashMap::new(),
                 closed: false,
                 next_entry_id: 1,
@@ -435,9 +537,11 @@ impl LandQueueRegistry {
             config,
             batch_gate: None,
             scratch_verifier: Some(verifier),
+            workbench_store_path: None,
             closed: AtomicBool::new(false),
             inner: Mutex::new(RegistryInner {
                 lanes: HashMap::new(),
+                promotion_lanes: HashMap::new(),
                 key_states: HashMap::new(),
                 closed: false,
                 next_entry_id: 1,
@@ -455,13 +559,81 @@ impl LandQueueRegistry {
             config,
             batch_gate: Some(gate),
             scratch_verifier: Some(verifier),
+            workbench_store_path: None,
             closed: AtomicBool::new(false),
             inner: Mutex::new(RegistryInner {
                 lanes: HashMap::new(),
+                promotion_lanes: HashMap::new(),
                 key_states: HashMap::new(),
                 closed: false,
                 next_entry_id: 1,
             }),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_verifier_and_store(
+        config: LandQueueConfig,
+        verifier: ScratchVerifier,
+        store_path: PathBuf,
+    ) -> Self {
+        Self {
+            config,
+            batch_gate: None,
+            scratch_verifier: Some(verifier),
+            workbench_store_path: Some(store_path),
+            closed: AtomicBool::new(false),
+            inner: Mutex::new(RegistryInner {
+                lanes: HashMap::new(),
+                promotion_lanes: HashMap::new(),
+                key_states: HashMap::new(),
+                closed: false,
+                next_entry_id: 1,
+            }),
+        }
+    }
+
+    /// Waits for a staged promotion job for `(repo, target_branch, staging_oid)`
+    /// to reach a terminal state (`Promoted` or `Rejected`), or returns `None` on timeout.
+    pub fn wait_for_promotion(
+        &self,
+        repo: &Path,
+        target_branch: &str,
+        staging_oid: &str,
+        timeout: Duration,
+    ) -> Option<PromotionRecord> {
+        let key = lane_key(repo, target_branch);
+        let plane = {
+            let inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            inner.promotion_lanes.get(&key).cloned()
+        }?;
+        let deadline = Instant::now() + timeout;
+        let mut records = plane
+            .records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if let Some(rec) = records.get(staging_oid) {
+                if matches!(
+                    rec.status,
+                    LandPromotionStatus::Promoted | LandPromotionStatus::Rejected
+                ) {
+                    return Some(rec.clone());
+                }
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return records.get(staging_oid).cloned();
+            }
+            let wait = deadline.saturating_duration_since(now);
+            let (guard, _) = plane
+                .done_cv
+                .wait_timeout(records, wait)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            records = guard;
         }
     }
 
@@ -531,7 +703,7 @@ impl LandQueueRegistry {
                 return;
             };
             let started = Instant::now();
-            registry.execute_batch(&lane.key, batch);
+            registry.execute_batch(&registry, &lane.key, batch);
             let took = started.elapsed();
 
             let mut max_size = lane
@@ -621,12 +793,28 @@ impl LandQueueRegistry {
         Some(batch)
     }
 
-    fn execute_batch(&self, key: &LaneKey, batch: Vec<Arc<QueueEntry>>) {
+    fn execute_batch(&self, reg_ref: &RegistryRef, key: &LaneKey, batch: Vec<Arc<QueueEntry>>) {
         if batch.is_empty() {
             return;
         }
         let batch_size = batch.len();
         let repo = batch[0].req.repo.clone();
+        let policy = match resolve_landing_policy(&repo, &key.target_branch) {
+            Ok(p) => p,
+            Err(err) => {
+                let msg = format!(
+                    "landing policy resolution failed closed for {}: {}",
+                    key.target_branch,
+                    err.message()
+                );
+                for entry in batch {
+                    entry.deliver(Err(LandError::Rejected {
+                        message: msg.clone(),
+                    }));
+                }
+                return;
+            }
+        };
         let mut remaining: Vec<usize> = (0..batch_size).collect();
         let mut final_outcomes: Vec<Option<Result<LandOutcome, LandError>>> =
             vec![None; batch_size];
@@ -676,7 +864,7 @@ impl LandQueueRegistry {
                 }
             };
 
-            let tip = match read_target_tip(&repo, &key.target_branch) {
+            let target_tip = match read_target_tip(&repo, &key.target_branch) {
                 Ok(tip) => tip,
                 Err(err) => {
                     drop(ticket_guard);
@@ -685,6 +873,24 @@ impl LandQueueRegistry {
                     }
                     break;
                 }
+            };
+
+            // For staged_green, coalesce onto the current staging ref if it is
+            // already ahead of refs/heads/<target_branch>; otherwise start from target_tip.
+            let (tip, expected_staging_oid) = if policy.profile == LandingPolicyProfile::StagedGreen
+            {
+                match resolve_staging_base(&repo, &key.target_branch, &target_tip) {
+                    Ok((base, cur_staging)) => (base, cur_staging),
+                    Err(err) => {
+                        drop(ticket_guard);
+                        for idx in remaining.drain(..) {
+                            final_outcomes[idx] = Some(Err(err.clone()));
+                        }
+                        break;
+                    }
+                }
+            } else {
+                (target_tip.clone(), None)
             };
 
             quarantine_runs += 1;
@@ -718,6 +924,7 @@ impl LandQueueRegistry {
                     let mut out = step_res.to_result(
                         &batch[*orig_idx].req,
                         &tip,
+                        policy.profile,
                         LandTelemetry {
                             quarantine_runs,
                             cas_attempts,
@@ -742,6 +949,7 @@ impl LandQueueRegistry {
                         final_outcomes[orig_idx] = Some(step_res.to_result(
                             &batch[orig_idx].req,
                             &tip,
+                            policy.profile,
                             LandTelemetry {
                                 quarantine_runs,
                                 cas_attempts,
@@ -768,16 +976,198 @@ impl LandQueueRegistry {
             }
             drop(attempt.quarantine);
 
+            let moved = attempt.cur_tip != tip;
+
+            // Policy branch: staged_green publishes to refs/gitpulse/staging/<target_branch>
+            // and runs scratch verification + green-ref promotion asynchronously.
+            if policy.profile == LandingPolicyProfile::StagedGreen {
+                cas_attempts += 1;
+                let stage_res = self.publish_staged_attempt(
+                    &repo,
+                    &key.target_branch,
+                    expected_staging_oid.as_deref(),
+                    &attempt.cur_tip,
+                    attempt.members.len(),
+                );
+                drop(ticket_guard);
+                match stage_res {
+                    StagePublishOutcome::Staged { staging_ref } => {
+                        self.enqueue_promotion(
+                            reg_ref.clone(),
+                            key.clone(),
+                            PromotionJob {
+                                repo: repo.clone(),
+                                target_branch: key.target_branch.clone(),
+                                staging_ref,
+                                staging_oid: attempt.cur_tip.clone(),
+                                identities: attempt.recorded_identities.clone(),
+                            },
+                        );
+                        for (orig_idx, step_res) in attempt.steps {
+                            if finalized_set.contains(&orig_idx) {
+                                continue;
+                            }
+                            let mut res = step_res.to_result(
+                                &batch[orig_idx].req,
+                                &attempt.cur_tip,
+                                policy.profile,
+                                LandTelemetry {
+                                    quarantine_runs,
+                                    cas_attempts,
+                                    batch_size,
+                                    batch_members: attempt.members.len(),
+                                    completed_early: false,
+                                    solo_fallback: false,
+                                },
+                            );
+                            if let Ok(ref mut ok) = res {
+                                ok.staging_ref_oid = Some(attempt.cur_tip.clone());
+                                ok.promotion_status = LandPromotionStatus::StagedPending;
+                            }
+                            final_outcomes[orig_idx] = Some(res);
+                        }
+                        break;
+                    }
+                    StagePublishOutcome::LostCas(reason) => {
+                        remaining.retain(|idx| !finalized_set.contains(idx));
+                        rebuilds += 1;
+                        if rebuilds > self.config.max_rebuilds {
+                            for idx in remaining.drain(..) {
+                                final_outcomes[idx] = Some(Err(LandError::CasExhausted {
+                                    message: format!(
+                                        "staging CAS rebuilds exhausted after {} attempts ({reason})",
+                                        self.config.max_rebuilds
+                                    ),
+                                }));
+                            }
+                            break;
+                        }
+                        std::thread::sleep(jittered_cas_backoff(rebuilds));
+                        continue;
+                    }
+                    StagePublishOutcome::Failed(err) => {
+                        remaining = split_dependents_on_failure(
+                            &remaining,
+                            &attempt.members,
+                            &attempt.steps,
+                            &finalized_set,
+                            &batch,
+                            &tip,
+                            policy.profile,
+                            err,
+                            quarantine_runs,
+                            cas_attempts,
+                            batch_size,
+                            &mut final_outcomes,
+                        );
+                        continue;
+                    }
+                }
+            }
+
+            // Strict / BreakGlassAllowed policy evaluation before CAS publication.
+            let all_verify = attempt
+                .members
+                .iter()
+                .all(|&idx| batch[idx].req.verify_in_scratch);
+            let mut break_glass_used = false;
+
+            if moved && !all_verify {
+                match policy.profile {
+                    LandingPolicyProfile::Strict => {
+                        drop(ticket_guard);
+                        let reason = format!(
+                            "strict landing policy on {} refused unverified candidate: verify_in_scratch is required",
+                            key.target_branch
+                        );
+                        for &idx in &attempt.members {
+                            let req = &batch[idx].req;
+                            crate::ledger::record_land_refused(
+                                &repo.to_string_lossy(),
+                                &key.target_branch,
+                                &req.branch,
+                                &req.source_oid,
+                                policy.profile.as_str(),
+                                "not_verified",
+                                &reason,
+                                crate::ledger::ids::now_millis(),
+                            );
+                        }
+                        let err = LandError::Rejected { message: reason };
+                        remaining = split_dependents_on_failure(
+                            &remaining,
+                            &attempt.members,
+                            &attempt.steps,
+                            &finalized_set,
+                            &batch,
+                            &tip,
+                            policy.profile,
+                            err,
+                            quarantine_runs,
+                            cas_attempts,
+                            batch_size,
+                            &mut final_outcomes,
+                        );
+                        continue;
+                    }
+                    LandingPolicyProfile::BreakGlassAllowed => {
+                        let missing_reason = attempt.members.iter().any(|&idx| {
+                            !batch[idx].req.verify_in_scratch
+                                && batch[idx]
+                                    .req
+                                    .break_glass_reason
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .is_none_or(str::is_empty)
+                        });
+                        if missing_reason {
+                            drop(ticket_guard);
+                            let reason = format!(
+                                "break_glass_allowed landing policy on {} refused unverified candidate without a non-empty break_glass_reason",
+                                key.target_branch
+                            );
+                            for &idx in &attempt.members {
+                                let req = &batch[idx].req;
+                                crate::ledger::record_land_refused(
+                                    &repo.to_string_lossy(),
+                                    &key.target_branch,
+                                    &req.branch,
+                                    &req.source_oid,
+                                    policy.profile.as_str(),
+                                    "break_glass_reason_required",
+                                    &reason,
+                                    crate::ledger::ids::now_millis(),
+                                );
+                            }
+                            let err = LandError::Rejected { message: reason };
+                            remaining = split_dependents_on_failure(
+                                &remaining,
+                                &attempt.members,
+                                &attempt.steps,
+                                &finalized_set,
+                                &batch,
+                                &tip,
+                                policy.profile,
+                                err,
+                                quarantine_runs,
+                                cas_attempts,
+                                batch_size,
+                                &mut final_outcomes,
+                            );
+                            continue;
+                        }
+                        break_glass_used = true;
+                    }
+                    LandingPolicyProfile::StagedGreen => unreachable!(),
+                }
+            }
+
             // verify_in_scratch runs the scratch verifier (CI:local by default)
             // against the candidate and fails closed; only a candidate the
             // verifier passed is a verified tip. Any cold fallback is reported.
             let mut verified_tip: Option<String> = None;
             let mut scratch_note: Option<String> = None;
-            let any_verify = attempt
-                .members
-                .iter()
-                .any(|&idx| batch[idx].req.verify_in_scratch);
-            if any_verify {
+            if moved && !break_glass_used {
                 let mut gate = |args: &[&str]| harness_policy_gate(&repo, args);
                 let mut verifier =
                     |scratch: &Path, candidate: &str| self.verify_candidate(scratch, candidate);
@@ -799,6 +1189,7 @@ impl LandQueueRegistry {
                             &finalized_set,
                             &batch,
                             &tip,
+                            policy.profile,
                             err,
                             quarantine_runs,
                             cas_attempts,
@@ -837,6 +1228,7 @@ impl LandQueueRegistry {
                         let mut res = step_res.to_result(
                             &batch[orig_idx].req,
                             &attempt.cur_tip,
+                            policy.profile,
                             LandTelemetry {
                                 quarantine_runs,
                                 cas_attempts,
@@ -854,12 +1246,23 @@ impl LandQueueRegistry {
                             } else {
                                 green_ref_note.clone()
                             };
-                            flag_unverified(
-                                &repo,
-                                ok,
-                                verified_tip.is_some(),
-                                attempt.cur_tip != tip,
-                            );
+                            if break_glass_used {
+                                ok.promotion_status = LandPromotionStatus::BreakGlassLanded;
+                                let bg_reason = batch[orig_idx]
+                                    .req
+                                    .break_glass_reason
+                                    .as_deref()
+                                    .unwrap_or("break_glass");
+                                crate::ledger::record_land_break_glass(
+                                    &repo.to_string_lossy(),
+                                    &key.target_branch,
+                                    &ok.branch,
+                                    &ok.source_oid,
+                                    &ok.landed_oid,
+                                    bg_reason,
+                                    crate::ledger::ids::now_millis(),
+                                );
+                            }
                         }
                         final_outcomes[orig_idx] = Some(res);
                     }
@@ -885,6 +1288,7 @@ impl LandQueueRegistry {
                                     final_outcomes[orig_idx] = Some(step_res.to_result(
                                         &batch[orig_idx].req,
                                         &tip,
+                                        policy.profile,
                                         LandTelemetry {
                                             quarantine_runs,
                                             cas_attempts,
@@ -927,6 +1331,7 @@ impl LandQueueRegistry {
                         let solo_res = self.execute_solo_fallback(
                             key,
                             &batch[idx].req,
+                            policy.profile,
                             &mut quarantine_runs,
                             &mut cas_attempts,
                             batch_size,
@@ -943,6 +1348,7 @@ impl LandQueueRegistry {
                         &finalized_set,
                         &batch,
                         &tip,
+                        policy.profile,
                         err,
                         quarantine_runs,
                         cas_attempts,
@@ -979,6 +1385,7 @@ impl LandQueueRegistry {
         &self,
         key: &LaneKey,
         req: &LandRequest,
+        policy_profile: LandingPolicyProfile,
         quarantine_runs: &mut usize,
         cas_attempts: &mut usize,
         batch_size: usize,
@@ -1022,6 +1429,7 @@ impl LandQueueRegistry {
                 return step_res.to_result(
                     req,
                     &tip,
+                    policy_profile,
                     LandTelemetry {
                         quarantine_runs: *quarantine_runs,
                         cas_attempts: *cas_attempts,
@@ -1036,9 +1444,60 @@ impl LandQueueRegistry {
             attempt.quarantine.pack_and_migrate()?;
             drop(attempt.quarantine);
 
+            let moved = attempt.cur_tip != tip;
+            let mut break_glass_used = false;
+            if moved && !req.verify_in_scratch {
+                match policy_profile {
+                    LandingPolicyProfile::BreakGlassAllowed => {
+                        let has_reason = req
+                            .break_glass_reason
+                            .as_deref()
+                            .map(str::trim)
+                            .is_some_and(|r| !r.is_empty());
+                        if !has_reason {
+                            drop(ticket_guard);
+                            let reason = format!(
+                                "break_glass_allowed landing policy on {} refused unverified candidate without a non-empty break_glass_reason",
+                                key.target_branch
+                            );
+                            crate::ledger::record_land_refused(
+                                &req.repo.to_string_lossy(),
+                                &key.target_branch,
+                                &req.branch,
+                                &req.source_oid,
+                                policy_profile.as_str(),
+                                "break_glass_reason_required",
+                                &reason,
+                                crate::ledger::ids::now_millis(),
+                            );
+                            return Err(LandError::Rejected { message: reason });
+                        }
+                        break_glass_used = true;
+                    }
+                    LandingPolicyProfile::Strict | LandingPolicyProfile::StagedGreen => {
+                        drop(ticket_guard);
+                        let reason = format!(
+                            "strict landing policy on {} refused unverified candidate: verify_in_scratch is required",
+                            key.target_branch
+                        );
+                        crate::ledger::record_land_refused(
+                            &req.repo.to_string_lossy(),
+                            &key.target_branch,
+                            &req.branch,
+                            &req.source_oid,
+                            policy_profile.as_str(),
+                            "not_verified",
+                            &reason,
+                            crate::ledger::ids::now_millis(),
+                        );
+                        return Err(LandError::Rejected { message: reason });
+                    }
+                }
+            }
+
             let mut verified_tip = None;
             let mut scratch_note = None;
-            if req.verify_in_scratch {
+            if moved && !break_glass_used {
                 let mut gate = |args: &[&str]| harness_policy_gate(&req.repo, args);
                 let mut verifier =
                     |scratch: &Path, candidate: &str| self.verify_candidate(scratch, candidate);
@@ -1077,6 +1536,7 @@ impl LandQueueRegistry {
                     let mut res = step_res.to_result(
                         req,
                         &attempt.cur_tip,
+                        policy_profile,
                         LandTelemetry {
                             quarantine_runs: *quarantine_runs,
                             cas_attempts: *cas_attempts,
@@ -1090,12 +1550,20 @@ impl LandQueueRegistry {
                         ok.checkout_advanced = checkout_advanced;
                         ok.checkout_note = checkout_note;
                         ok.green_ref_note = join_notes(green_ref_note, scratch_note);
-                        flag_unverified(
-                            &req.repo,
-                            ok,
-                            verified_tip.is_some(),
-                            attempt.cur_tip != tip,
-                        );
+                        if break_glass_used {
+                            ok.promotion_status = LandPromotionStatus::BreakGlassLanded;
+                            let bg_reason =
+                                req.break_glass_reason.as_deref().unwrap_or("break_glass");
+                            crate::ledger::record_land_break_glass(
+                                &req.repo.to_string_lossy(),
+                                &key.target_branch,
+                                &ok.branch,
+                                &ok.source_oid,
+                                &ok.landed_oid,
+                                bg_reason,
+                                crate::ledger::ids::now_millis(),
+                            );
+                        }
                     }
                     return res;
                 }
@@ -1170,6 +1638,48 @@ impl LandQueueRegistry {
                     },
                 ));
                 continue;
+            }
+
+            // Semantic gate 1: task-linked lanes must have a settled work.verify.task
+            // pass covering `source_oid` before staging or target publication (all profiles).
+            if let Err(err) = self.check_task_verification_gate(repo, req) {
+                steps.push((
+                    orig_idx,
+                    StepResult::Fail {
+                        err,
+                        tip_independent: true,
+                    },
+                ));
+                continue;
+            }
+
+            // Semantic gate 2 (pre-merge): if a proposal answer carries held
+            // disagreements, block immediately in all profiles including staged_green.
+            if let Some(ref answer) = req.proposal_answer {
+                let held_check = decide_land(&LandDecisionInput {
+                    answer: Some(answer),
+                    candidate_tree_oid: &"0".repeat(40),
+                    verified_tree_oid: req.verified_tree_oid.as_deref(),
+                    verify_required: false,
+                });
+                if matches!(
+                    held_check.reason,
+                    Some(crate::engine::land_proposals::LandBlockReason::HeldDisagreement { .. })
+                ) {
+                    steps.push((
+                        orig_idx,
+                        StepResult::Fail {
+                            err: LandError::Rejected {
+                                message: format!(
+                                    "proposal blocked by decide_land: {}",
+                                    held_check.reason_message().unwrap_or_default()
+                                ),
+                            },
+                            tip_independent: true,
+                        },
+                    ));
+                    continue;
+                }
             }
 
             if let Some(prev_tip) = landed_as.get(&req.source_oid) {
@@ -1268,6 +1778,19 @@ impl LandQueueRegistry {
                     continue;
                 }
             };
+
+            // Semantic gate 2 (post-merge): proposal-backed landings must pass
+            // decide_land against the exact merged tree OID across all profiles.
+            if let Err(err) = check_proposal_decide_land(repo, req, &merged_tree) {
+                steps.push((
+                    orig_idx,
+                    StepResult::Fail {
+                        err,
+                        tip_independent: false,
+                    },
+                ));
+                continue;
+            }
 
             let cur_tree = quarantine.tree_of(&cur)?;
             let next_cur = if !req.squash && fast_forward {
@@ -1448,6 +1971,417 @@ impl LandQueueRegistry {
             }
         }
     }
+
+    fn check_task_verification_gate(
+        &self,
+        repo: &Path,
+        req: &LandRequest,
+    ) -> Result<(), LandError> {
+        let Some(item_id) = req
+            .task_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(());
+        };
+        let store_path = match &self.workbench_store_path {
+            Some(p) => p.clone(),
+            None => crate::workbench::intake::default_profile_path().map_err(|e| {
+                LandError::Rejected {
+                    message: format!(
+                        "verification_gate could not resolve workbench store for task {item_id}: {}",
+                        e.message
+                    ),
+                }
+            })?,
+        };
+        let store =
+            dc_store::Store::open_readonly(&store_path).map_err(|e| LandError::Rejected {
+                message: format!(
+                    "verification_gate could not open workbench store for task {item_id}: {e}"
+                ),
+            })?;
+        let repo_str = repo.to_string_lossy();
+        let local = crate::workbench::intake::resolve(&repo_str).map_err(|e| {
+            LandError::Rejected {
+                message: format!(
+                    "verification_gate could not resolve repository identity for task {item_id}: {}",
+                    e.message
+                ),
+            }
+        })?;
+        let memo = crate::workbench::verification_gate::Memo::new();
+        match crate::workbench::verification_gate::check(
+            &memo,
+            &store,
+            item_id,
+            &local.identity,
+            Some(&req.source_oid),
+        ) {
+            crate::workbench::verification_gate::Gate::Held(reason) => {
+                return Err(LandError::Rejected {
+                    message: format!("verification_gate held task {item_id}: {reason}"),
+                });
+            }
+            crate::workbench::verification_gate::Gate::Passed(_) => {}
+        }
+
+        // Ensure the settled verification pass specifically covers req.source_oid
+        // (exact commit or identical tree OID), never an unrelated commit.
+        let latest = memo
+            .latest(&store, item_id)
+            .map_err(|reason| LandError::Rejected {
+                message: format!(
+                    "verification_gate could not re-read record for {item_id}: {reason}"
+                ),
+            })?
+            .ok_or_else(|| LandError::Rejected {
+                message: format!("verification_gate found no record for task {item_id}"),
+            })?;
+        if latest.head != req.source_oid {
+            let source_tree =
+                read_commit_tree(repo, &req.source_oid).map_err(|e| LandError::Rejected {
+                    message: format!(
+                        "verification_gate could not resolve tree for source_oid {}: {e}",
+                        req.source_oid
+                    ),
+                })?;
+            let verified_tree = match latest.tree_oid.as_deref() {
+                Some(t) if is_full_oid(t) => t.to_string(),
+                _ => read_commit_tree(repo, &latest.head).map_err(|e| LandError::Rejected {
+                    message: format!(
+                        "verification_gate could not resolve verified tree for {}: {e}",
+                        latest.head
+                    ),
+                })?,
+            };
+            if source_tree != verified_tree {
+                return Err(LandError::Rejected {
+                    message: format!(
+                        "verification_gate held task {item_id}: settled work.verify.task pass is for {}, not source_oid {}",
+                        latest.head, req.source_oid
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn publish_staged_attempt(
+        &self,
+        repo: &Path,
+        target_branch: &str,
+        expected_staging_oid: Option<&str>,
+        candidate_tip: &str,
+        member_count: usize,
+    ) -> StagePublishOutcome {
+        let staging_ref = match validate_staging_branch(target_branch) {
+            Ok(r) => r,
+            Err(err) => {
+                return StagePublishOutcome::Failed(LandError::InvalidArgument {
+                    message: err.into_message(),
+                });
+            }
+        };
+
+        let repo_lock = repo_mutation_lock(repo);
+        let _guard = repo_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let actual_staging = match read_optional_ref(repo, &staging_ref) {
+            Ok(oid) => oid,
+            Err(err) => return StagePublishOutcome::Failed(err),
+        };
+        if actual_staging.as_deref() != expected_staging_oid {
+            return StagePublishOutcome::LostCas(format!(
+                "{staging_ref} moved from {:?} to {:?}",
+                expected_staging_oid, actual_staging
+            ));
+        }
+
+        let old_oid = expected_staging_oid
+            .map(str::to_string)
+            .unwrap_or_else(|| absent_oid_for_len(candidate_tip.len()).to_string());
+        let update_args = [
+            "update-ref",
+            "--no-deref",
+            staging_ref.as_str(),
+            candidate_tip,
+            old_oid.as_str(),
+        ];
+        if let Err(err) = harness_policy_gate(repo, &update_args) {
+            return StagePublishOutcome::Failed(LandError::PermissionDenied {
+                message: err.into_message(),
+            });
+        }
+        let run = match git_captured(repo, &update_args)
+            .and_then(|r| r.require_complete("git update-ref"))
+        {
+            Ok(r) => r,
+            Err(err) => {
+                return StagePublishOutcome::Failed(LandError::Failed {
+                    message: err.into_message(),
+                });
+            }
+        };
+        if !run.success {
+            let stderr = String::from_utf8_lossy(&run.stderr).trim().to_string();
+            return StagePublishOutcome::LostCas(format!(
+                "staging CAS failed for {staging_ref}: {stderr}"
+            ));
+        }
+
+        crate::ledger::record_land_staged(
+            &repo.to_string_lossy(),
+            target_branch,
+            &staging_ref,
+            candidate_tip,
+            member_count,
+            crate::ledger::ids::now_millis(),
+        );
+        StagePublishOutcome::Staged { staging_ref }
+    }
+
+    fn enqueue_promotion(&self, reg_ref: RegistryRef, key: LaneKey, job: PromotionJob) {
+        let plane = {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            inner
+                .promotion_lanes
+                .entry(key.clone())
+                .or_insert_with(|| Arc::new(PromotionLane::new()))
+                .clone()
+        };
+
+        {
+            let mut records = plane
+                .records
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            records.insert(
+                job.staging_oid.clone(),
+                PromotionRecord {
+                    target_branch: job.target_branch.clone(),
+                    staging_ref: job.staging_ref.clone(),
+                    staging_oid: job.staging_oid.clone(),
+                    status: LandPromotionStatus::StagedPending,
+                    error: None,
+                },
+            );
+        }
+
+        {
+            let mut q = plane
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            q.push_back(job);
+            plane.cv.notify_one();
+        }
+
+        let mut running = plane
+            .worker_running
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !*running {
+            *running = true;
+            let worker_plane = Arc::clone(&plane);
+            std::thread::Builder::new()
+                .name(format!("land-promote-{}", key.target_branch))
+                .spawn(move || {
+                    Self::run_promotion_worker(reg_ref, worker_plane);
+                })
+                .ok();
+        }
+    }
+
+    fn run_promotion_worker(registry: RegistryRef, plane: Arc<PromotionLane>) {
+        loop {
+            let job = {
+                let mut q = plane
+                    .queue
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(job) = q.pop_front() {
+                    job
+                } else {
+                    let mut running = plane
+                        .worker_running
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if q.is_empty() {
+                        *running = false;
+                        return;
+                    }
+                    continue;
+                }
+            };
+
+            let outcome = registry.execute_promotion_job(&job);
+            let (status, error) = match outcome {
+                Ok(()) => {
+                    crate::ledger::record_land_promotion(
+                        &job.repo.to_string_lossy(),
+                        &job.target_branch,
+                        &job.staging_ref,
+                        &job.staging_oid,
+                        true,
+                        None,
+                        crate::ledger::ids::now_millis(),
+                    );
+                    (LandPromotionStatus::Promoted, None)
+                }
+                Err(reason) => {
+                    log::warn!(
+                        target: "land_promotion",
+                        "staged promotion rejected for {} ({}): {reason}",
+                        job.target_branch,
+                        job.staging_oid
+                    );
+                    crate::ledger::record_land_promotion(
+                        &job.repo.to_string_lossy(),
+                        &job.target_branch,
+                        &job.staging_ref,
+                        &job.staging_oid,
+                        false,
+                        Some(&reason),
+                        crate::ledger::ids::now_millis(),
+                    );
+                    (LandPromotionStatus::Rejected, Some(reason))
+                }
+            };
+
+            {
+                let mut records = plane
+                    .records
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                records.insert(
+                    job.staging_oid.clone(),
+                    PromotionRecord {
+                        target_branch: job.target_branch.clone(),
+                        staging_ref: job.staging_ref.clone(),
+                        staging_oid: job.staging_oid.clone(),
+                        status,
+                        error,
+                    },
+                );
+                plane.done_cv.notify_all();
+            }
+        }
+    }
+
+    fn execute_promotion_job(&self, job: &PromotionJob) -> Result<(), String> {
+        // 1. Run scratch verification against the staged candidate outside the repo lock.
+        let mut gate = |args: &[&str]| harness_policy_gate(&job.repo, args);
+        let mut verifier =
+            |scratch: &Path, candidate: &str| self.verify_candidate(scratch, candidate);
+        let report =
+            verify_candidate_in_scratch(&job.repo, &job.staging_oid, &mut verifier, &mut gate)
+                .map_err(|failure| map_integrate_failure(failure).to_string())?;
+        if !report.verified {
+            return Err("scratch verifier did not mark staged candidate as verified".to_string());
+        }
+
+        // 2. Acquire SQLite FIFO branch-wide ticket and repo_mutation_lock to avoid
+        //    CAS livelocks with active batches before promoting refs/heads + green ref.
+        let store = LandTicketStore::for_repo(&job.repo).map_err(|e| e.to_string())?;
+        let _ticket = store
+            .acquire(
+                &job.repo,
+                &job.target_branch,
+                &[],
+                true,
+                DEFAULT_TICKET_TTL,
+                DEFAULT_TICKET_WAIT_TIMEOUT,
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+
+        let invocation_id = format!(
+            "lp-{}-{}",
+            std::process::id(),
+            INVOCATION_SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        let target_ref = format!("refs/heads/{}", job.target_branch);
+        for (source_oid, landed_oid) in &job.identities {
+            record_land_intent(
+                &job.repo,
+                &target_ref,
+                source_oid,
+                landed_oid,
+                &invocation_id,
+            )
+            .map_err(|e| format!("failed to record promotion intent: {e}"))?;
+        }
+
+        let repo_lock = repo_mutation_lock(&job.repo);
+        let _guard = repo_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let actual_tip = match read_target_tip(&job.repo, &job.target_branch) {
+            Ok(t) => t,
+            Err(err) => {
+                let _ = abort_land_intent(&job.repo, &invocation_id);
+                return Err(err.to_string());
+            }
+        };
+
+        if actual_tip != job.staging_oid {
+            let is_anc = crate::harness::review::contains(&job.repo, &job.staging_oid, &actual_tip)
+                .map_err(|e| e.into_message());
+            match is_anc {
+                Ok(true) => {}
+                Ok(false) => {
+                    let _ = abort_land_intent(&job.repo, &invocation_id);
+                    return Err(format!(
+                        "refusing to promote {}: target {} moved to non-ancestor {}",
+                        job.staging_oid, job.target_branch, actual_tip
+                    ));
+                }
+                Err(msg) => {
+                    let _ = abort_land_intent(&job.repo, &invocation_id);
+                    return Err(msg);
+                }
+            }
+        }
+
+        let touch = match checkout_holders_for_target(&job.repo, &job.target_branch) {
+            Ok(t) => t,
+            Err(failure) => {
+                let _ = abort_land_intent(&job.repo, &invocation_id);
+                return Err(map_integrate_failure(failure).to_string());
+            }
+        };
+
+        let mut gate = |args: &[&str]| harness_policy_gate(&job.repo, args);
+        match land_verified(
+            &job.repo,
+            "land-promotion",
+            &job.target_branch,
+            &actual_tip,
+            &job.staging_oid,
+            &touch,
+            true,
+            &mut gate,
+        ) {
+            Ok(_) => {
+                if let Err(err) = confirm_land_intent(&job.repo, &invocation_id) {
+                    log::warn!("LandPromotion confirmed CAS but failed to update intent: {err}");
+                }
+                Ok(())
+            }
+            Err(failure) => {
+                let _ = abort_land_intent(&job.repo, &invocation_id);
+                Err(map_integrate_failure(failure).to_string())
+            }
+        }
+    }
 }
 
 struct AttemptState {
@@ -1493,6 +2427,7 @@ impl StepResult {
         &self,
         req: &LandRequest,
         batch_tip: &str,
+        policy_profile: LandingPolicyProfile,
         telemetry: LandTelemetry,
     ) -> Result<LandOutcome, LandError> {
         match self {
@@ -1507,6 +2442,9 @@ impl StepResult {
                 checkout_advanced: false,
                 checkout_note: None,
                 green_ref_note: None,
+                policy_profile,
+                staging_ref_oid: None,
+                promotion_status: LandPromotionStatus::DirectLanded,
                 would_refuse: None,
                 telemetry,
             }),
@@ -1524,6 +2462,9 @@ impl StepResult {
                 checkout_advanced: false,
                 checkout_note: None,
                 green_ref_note: None,
+                policy_profile,
+                staging_ref_oid: None,
+                promotion_status: LandPromotionStatus::DirectLanded,
                 would_refuse: None,
                 telemetry,
             }),
@@ -1571,6 +2512,7 @@ fn split_dependents_on_failure(
     finalized: &HashSet<usize>,
     batch: &[Arc<QueueEntry>],
     tip: &str,
+    policy_profile: LandingPolicyProfile,
     err: LandError,
     quarantine_runs: usize,
     cas_attempts: usize,
@@ -1593,6 +2535,7 @@ fn split_dependents_on_failure(
                 final_outcomes[orig_idx] = Some(step_res.to_result(
                     &batch[orig_idx].req,
                     tip,
+                    policy_profile,
                     LandTelemetry {
                         quarantine_runs,
                         cas_attempts,
@@ -1653,6 +2596,8 @@ struct WouldRefuse {
 /// verifier, when `verify_in_scratch` was requested). A landing that asked for
 /// verification and was not verified never gets here: verify_in_scratch fails
 /// closed, so the only unverified landing is one that did not ask.
+#[cfg(test)]
+#[allow(dead_code)]
 fn would_refuse_reason(verified: bool) -> Option<WouldRefuse> {
     if verified {
         return None;
@@ -1663,10 +2608,10 @@ fn would_refuse_reason(verified: bool) -> Option<WouldRefuse> {
     })
 }
 
-/// A landing that asked for no verification, really moved the target and so
-/// ran none says so in its result, in the log and in the ledger; it is still
-/// allowed. A landing that asked for `verify_in_scratch` is refused unless the
-/// scratch verifier passed it, and one it passed (`verified`) is not flagged.
+/// Legacy Phase A helper retained for test-only reference; Phase B enforces
+/// target-branch landing policy directly before publication.
+#[cfg(test)]
+#[allow(dead_code)]
 fn flag_unverified(repo: &Path, landed: &mut LandOutcome, verified: bool, moved: bool) {
     // Nothing to verify when nothing landed: an already-landed lane, or a
     // candidate that is the target's own tip.
@@ -1702,6 +2647,185 @@ fn join_notes(first: Option<String>, second: Option<String>) -> Option<String> {
         (Some(a), Some(b)) => Some(format!("{a}; {b}")),
         (a, b) => a.or(b),
     }
+}
+
+enum StagePublishOutcome {
+    Staged { staging_ref: String },
+    LostCas(String),
+    Failed(LandError),
+}
+
+fn read_commit_tree(repo: &Path, commit: &str) -> Result<String, String> {
+    let spec = format!("{commit}^{{tree}}");
+    let run = git_captured(repo, &["rev-parse", "--verify", "--end-of-options", &spec])
+        .map_err(|e| e.into_message())?
+        .require_complete("git rev-parse")
+        .map_err(|e| e.into_message())?;
+    if !run.success {
+        return Err(String::from_utf8_lossy(&run.stderr).trim().to_string());
+    }
+    let tree = String::from_utf8_lossy(&run.stdout).trim().to_string();
+    if !is_full_oid(&tree) {
+        return Err(format!("invalid tree OID {tree:?}"));
+    }
+    Ok(tree)
+}
+
+fn read_optional_ref(repo: &Path, full_ref: &str) -> Result<Option<String>, LandError> {
+    let run = git_captured(
+        repo,
+        &[
+            "for-each-ref",
+            "--format=%(refname)\t%(objectname)",
+            "--",
+            full_ref,
+        ],
+    )
+    .map_err(|e| LandError::Failed {
+        message: e.into_message(),
+    })?
+    .require_complete("git for-each-ref")
+    .map_err(|e| LandError::Failed {
+        message: e.into_message(),
+    })?;
+    if !run.success {
+        return Err(LandError::Failed {
+            message: format!(
+                "could not read {full_ref}: {}",
+                String::from_utf8_lossy(&run.stderr).trim()
+            ),
+        });
+    }
+    for line in String::from_utf8_lossy(&run.stdout).lines() {
+        let mut parts = line.splitn(2, '\t');
+        if parts.next() == Some(full_ref) {
+            let oid = parts.next().unwrap_or_default().trim();
+            if is_full_oid(oid) {
+                return Ok(Some(oid.to_string()));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn resolve_staging_base(
+    repo: &Path,
+    target_branch: &str,
+    target_tip: &str,
+) -> Result<(String, Option<String>), LandError> {
+    let staging_ref =
+        validate_staging_branch(target_branch).map_err(|e| LandError::InvalidArgument {
+            message: e.into_message(),
+        })?;
+    let current_staging = read_optional_ref(repo, &staging_ref)?;
+    if let Some(ref staging_oid) = current_staging {
+        if crate::harness::review::contains(repo, staging_oid, target_tip).unwrap_or(false) {
+            return Ok((staging_oid.clone(), current_staging));
+        }
+    }
+    Ok((target_tip.to_string(), current_staging))
+}
+
+fn check_proposal_decide_land(
+    repo: &Path,
+    req: &LandRequest,
+    candidate_tree_oid: &str,
+) -> Result<(), LandError> {
+    let has_proposal = req.proposal_answer.is_some()
+        || req
+            .proposal_ref
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+        || req
+            .verified_tree_oid
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+    if !has_proposal {
+        return Ok(());
+    }
+
+    let derived_answer;
+    let answer = if let Some(ref explicit) = req.proposal_answer {
+        explicit
+    } else if let Some(pref) = req
+        .proposal_ref
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let pkg = read_proposal_by_ref(repo, pref)
+            .map_err(|e| LandError::Rejected {
+                message: format!(
+                    "decide_land could not read proposal {pref}: {}",
+                    e.message()
+                ),
+            })?
+            .ok_or_else(|| LandError::Rejected {
+                message: format!("decide_land refused missing proposal ref {pref}"),
+            })?;
+        let resolver_is_rule = matches!(
+            pkg.summary.resolver.trim().to_ascii_lowercase().as_str(),
+            "rule" | "human" | "cache"
+        );
+        let zero = absent_oid_for_len(candidate_tree_oid.len()).to_string();
+        let files = pkg
+            .files
+            .iter()
+            .map(|f| {
+                let key = ConflictFileKey::new(
+                    f.path.clone(),
+                    zero.clone(),
+                    zero.clone(),
+                    zero.clone(),
+                    f.mode.clone(),
+                    f.mode.clone(),
+                    f.mode.clone(),
+                );
+                if resolver_is_rule {
+                    FileResolutionVerdict::resolved_by_rule(key, Some(f.mode.clone()), None)
+                } else {
+                    FileResolutionVerdict::proposed_by_model(key, Some(f.mode.clone()), None)
+                }
+            })
+            .collect();
+        derived_answer = LandAnswer { files };
+        &derived_answer
+    } else {
+        // Caller supplied verified_tree_oid without proposal_ref or proposal_answer:
+        // enforce exact tree match via decide_land.
+        let zero = absent_oid_for_len(candidate_tree_oid.len()).to_string();
+        let key = ConflictFileKey::new(
+            "proposal",
+            zero.clone(),
+            zero.clone(),
+            zero,
+            "100644",
+            "100644",
+            "100644",
+        );
+        derived_answer = LandAnswer {
+            files: vec![FileResolutionVerdict::proposed_by_model(key, None, None)],
+        };
+        &derived_answer
+    };
+
+    let decision = decide_land(&LandDecisionInput {
+        answer: Some(answer),
+        candidate_tree_oid,
+        verified_tree_oid: req.verified_tree_oid.as_deref(),
+        verify_required: true,
+    });
+    if !decision.allowed {
+        let reason = decision
+            .reason_message()
+            .unwrap_or_else(|| "proposal blocked by decide_land".to_string());
+        return Err(LandError::Rejected {
+            message: format!("proposal blocked by decide_land: {reason}"),
+        });
+    }
+    Ok(())
 }
 
 enum PublishOutcome {
@@ -3426,19 +4550,50 @@ mod tests {
     }
 
     #[test]
-    fn a_landing_that_asked_for_no_verification_would_also_be_refused() {
+    fn a_landing_that_asked_for_no_verification_is_refused_under_strict_policy() {
         let dir = init_repo();
         let repo = dir.path();
         let base = git(repo, &["rev-parse", "refs/heads/main"]);
         let oid = make_branch_commit(repo, "lane-n", "n.txt", "n\n", &base);
 
         let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
-        let outcome = registry
-            .submit(LandRequest::new(repo.to_path_buf(), "lane-n", "main", oid))
-            .expect("lands");
-        let reason = outcome.would_refuse.expect("no verification ran");
-        assert!(reason.starts_with("not_verified:"), "{reason}");
-        assert_eq!(would_refuse_events(repo).len(), 1);
+        let mut req = LandRequest::new(repo.to_path_buf(), "lane-n", "main", oid);
+        // Explicitly disable scratch verification; missing policy file defaults main to strict.
+        req.verify_in_scratch = false;
+        let err = registry
+            .submit(req)
+            .expect_err("strict policy must refuse unverified landings on main");
+        assert!(
+            matches!(err, LandError::Rejected { .. }),
+            "expected Rejected under strict policy, got {err:?}"
+        );
+        assert_eq!(git(repo, &["rev-parse", "refs/heads/main"]), base);
+        assert!(would_refuse_events(repo).is_empty());
+        let refused_events = ledger_actions(repo, "land.refused");
+        assert_eq!(
+            refused_events.len(),
+            1,
+            "expected 1 land.refused ledger row"
+        );
+    }
+
+    fn ledger_actions(repo: &Path, action: &str) -> Vec<String> {
+        let events = crate::ledger::query_readonly_page(
+            &repo.to_string_lossy(),
+            &crate::ledger::EventQuery {
+                descending: true,
+                limit: 100,
+                ..Default::default()
+            },
+            64 * 1024,
+        )
+        .expect("query ledger")
+        .map_or_else(Vec::new, |page| page.events);
+        events
+            .iter()
+            .filter(|row| row.action == action)
+            .map(|row| row.detail_json.clone().unwrap_or_default())
+            .collect()
     }
 
     /// A landing that moved nothing (the branch is the target's tip) has
@@ -3498,10 +4653,13 @@ mod tests {
 
         // Use a generous window so all 5 concurrent threads coalesce reliably
         // even under loaded CI scheduling.
-        let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig {
-            window: Duration::from_millis(250),
-            ..LandQueueConfig::default()
-        }));
+        let registry = Arc::new(LandQueueRegistry::with_verifier(
+            LandQueueConfig {
+                window: Duration::from_millis(250),
+                ..LandQueueConfig::default()
+            },
+            Arc::new(|_, _| Ok(())),
+        ));
 
         // Submit sequentially within <250ms in deterministic order 1..=5 from 5 threads
         // coordinated so lane-1 enters the queue first, followed by 2, 3, 4, 5.
@@ -3600,7 +4758,10 @@ mod tests {
         let base = git(repo, &["rev-parse", "refs/heads/main"]);
         let source_oid = make_branch_commit(repo, "lane-r", "feature.txt", "feature\n", &base);
 
-        let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
+        let registry = Arc::new(LandQueueRegistry::with_verifier(
+            LandQueueConfig::default(),
+            Arc::new(|_, _| Ok(())),
+        ));
         let mut req = LandRequest::new(repo, "lane-r", "main", &source_oid);
         req.squash = true;
         let first = registry.submit(req.clone()).unwrap();
@@ -3833,12 +4994,13 @@ mod tests {
                 BatchUpdateDecision::Allow
             }
         });
-        let registry = Arc::new(LandQueueRegistry::with_batch_gate(
+        let registry = Arc::new(LandQueueRegistry::with_batch_gate_and_verifier(
             LandQueueConfig {
                 window: Duration::from_millis(120),
                 ..LandQueueConfig::default()
             },
             gate,
+            Arc::new(|_, _| Ok(())),
         ));
 
         let reg1 = Arc::clone(&registry);
@@ -4042,10 +5204,13 @@ mod tests {
             })
             .collect();
 
-        let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig {
-            window: Duration::from_millis(80),
-            ..LandQueueConfig::default()
-        }));
+        let registry = Arc::new(LandQueueRegistry::with_verifier(
+            LandQueueConfig {
+                window: Duration::from_millis(80),
+                ..LandQueueConfig::default()
+            },
+            Arc::new(|_, _| Ok(())),
+        ));
 
         let cancel_flags: Vec<Arc<AtomicBool>> =
             (0..6).map(|_| Arc::new(AtomicBool::new(false))).collect();
@@ -4107,11 +5272,21 @@ mod tests {
         git(repo, &["add", "conflict.txt"]);
         git(repo, &["commit", "-q", "-m", "main conflict"]);
 
+        write_land_policy(
+            repo,
+            r#"{"default_profile":"break_glass_allowed","branches":{"main":"break_glass_allowed"}}"#,
+        );
+        let mk_req = |branch: &str, oid: String| {
+            let mut r = LandRequest::new(repo, branch, "main", oid);
+            r.verify_in_scratch = false;
+            r.break_glass_reason = Some("test batch isolation".to_string());
+            r
+        };
         let registry = global_land_queue();
         let outcomes = registry.submit_batch_static(vec![
-            LandRequest::new(repo, "batch-a", "main", oid_a),
-            LandRequest::new(repo, "batch-conflict", "main", oid_conflict),
-            LandRequest::new(repo, "batch-b", "main", oid_b),
+            mk_req("batch-a", oid_a),
+            mk_req("batch-conflict", oid_conflict),
+            mk_req("batch-b", oid_b),
         ]);
         assert_eq!(outcomes.len(), 3);
         assert!(
@@ -4140,7 +5315,10 @@ mod tests {
         let base = git(repo, &["rev-parse", "refs/heads/main"]);
         let oid = make_branch_commit(repo, "spawn-fail", "sf.txt", "ok\n", &base);
 
-        let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
+        let registry = Arc::new(LandQueueRegistry::with_verifier(
+            LandQueueConfig::default(),
+            Arc::new(|_, _| Ok(())),
+        ));
         let err = submit_inner_with_spawner(
             RegistryRef::Arc(Arc::clone(&registry)),
             LandRequest::new(repo, "spawn-fail", "main", &oid),
@@ -4215,10 +5393,13 @@ mod tests {
             )
             .unwrap();
 
-        let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig {
-            window: Duration::from_millis(80),
-            ..LandQueueConfig::default()
-        }));
+        let registry = Arc::new(LandQueueRegistry::with_verifier(
+            LandQueueConfig {
+                window: Duration::from_millis(80),
+                ..LandQueueConfig::default()
+            },
+            Arc::new(|_, _| Ok(())),
+        ));
 
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let mut req_canceled = LandRequest::new(repo, "c-hot", "main", oid_canceled);
@@ -4260,7 +5441,10 @@ mod tests {
         let oid_ours = make_branch_commit(repo, "ours-lane", "shared.txt", "ours\n", &base);
         let oid_theirs = make_branch_commit(repo, "theirs-lane", "shared.txt", "theirs\n", &base);
 
-        let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
+        let registry = Arc::new(LandQueueRegistry::with_verifier(
+            LandQueueConfig::default(),
+            Arc::new(|_, _| Ok(())),
+        ));
         registry
             .submit(LandRequest::new(repo, "ours-lane", "main", oid_ours))
             .expect("first lane lands cleanly");
@@ -4517,5 +5701,320 @@ mod tests {
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let err = open_tickets_db(&link).expect_err("symlinked db must be refused");
         assert!(err.to_string().contains("symlink"), "{err:?}");
+    }
+
+    fn write_land_policy(repo: &Path, json: &str) {
+        std::fs::create_dir_all(repo.join(".gitpulse")).unwrap();
+        std::fs::write(repo.join(".gitpulse").join("land_policy.json"), json).unwrap();
+    }
+
+    #[test]
+    fn break_glass_allowed_requires_reason_and_audits_without_advancing_green_ref() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let oid = make_branch_commit(repo, "lane-bg", "bg.txt", "hotfix\n", &base);
+        write_land_policy(
+            repo,
+            r#"{"default_profile":"strict","branches":{"main":"break_glass_allowed"}}"#,
+        );
+
+        let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
+
+        // Without a break_glass_reason, unverified landing must be refused.
+        let mut req_missing = LandRequest::new(repo, "lane-bg", "main", &oid);
+        req_missing.verify_in_scratch = false;
+        let err = registry
+            .submit(req_missing)
+            .expect_err("break_glass_allowed without reason must fail closed");
+        assert!(
+            matches!(err, LandError::Rejected { .. }),
+            "expected Rejected, got {err:?}"
+        );
+        assert_eq!(git(repo, &["rev-parse", "refs/heads/main"]), base);
+
+        // With an explicit break_glass_reason, it lands, audits, and does NOT advance green ref.
+        let mut req_ok = LandRequest::new(repo, "lane-bg", "main", &oid);
+        req_ok.verify_in_scratch = false;
+        req_ok.break_glass_reason = Some("incident-123 emergency hotfix".to_string());
+        let outcome = registry
+            .submit(req_ok)
+            .expect("break_glass_allowed with reason should land");
+        assert_eq!(
+            outcome.policy_profile,
+            crate::engine::land_policy::LandingPolicyProfile::BreakGlassAllowed
+        );
+        assert_eq!(
+            outcome.promotion_status,
+            LandPromotionStatus::BreakGlassLanded
+        );
+        assert_ne!(git(repo, &["rev-parse", "refs/heads/main"]), base);
+        let green =
+            git_captured(repo, &["rev-parse", "--verify", "refs/gitpulse/green/main"]).unwrap();
+        assert!(
+            !green.success,
+            "break-glass unverified landing must not advance green ref"
+        );
+        let bg_events = ledger_actions(repo, "land.break_glass");
+        assert_eq!(bg_events.len(), 1);
+        assert!(bg_events[0].contains("incident-123 emergency hotfix"));
+    }
+
+    #[test]
+    fn task_linked_lane_enforces_verification_gate_across_strict_and_staged_green() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        git(repo, &["branch", "dev", &base]);
+        let oid = make_branch_commit(repo, "lane-task", "task.txt", "v1\n", &base);
+        write_land_policy(
+            repo,
+            r#"{"default_profile":"staged_green","branches":{"dev":"staged_green"}}"#,
+        );
+
+        let store_dir = tempfile::tempdir().unwrap();
+        let store_path = store_dir.path().join("wb.sqlite");
+        let store = dc_store::Store::open(&store_path).expect("open workbench store");
+        let passing: ScratchVerifier = Arc::new(|_, _| Ok(()));
+        let registry = Arc::new(LandQueueRegistry::with_verifier_and_store(
+            LandQueueConfig::default(),
+            passing,
+            store_path.clone(),
+        ));
+
+        // Create a lane worktree checked out at `oid` so verification_gate::judge sees HEAD == oid.
+        let wt_parent = tempfile::tempdir().unwrap();
+        let lane_wt = wt_parent.path().join("lane-task-wt");
+        git(
+            repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                lane_wt.to_str().unwrap(),
+                "lane-task",
+            ],
+        );
+
+        // 1. Without a settled work.verify.task pass, both strict (main) and staged_green (dev) refuse.
+        let mut req_strict = LandRequest::new(repo, "lane-task", "main", &oid);
+        req_strict.task_id = Some("task-1".to_string());
+        let err_strict = registry
+            .submit(req_strict)
+            .expect_err("task-linked lane without settled verification must fail in strict");
+        assert!(
+            matches!(err_strict, LandError::Rejected { .. }),
+            "{err_strict:?}"
+        );
+
+        let mut req_staged = LandRequest::new(repo, "lane-task", "dev", &oid);
+        req_staged.task_id = Some("task-1".to_string());
+        let err_staged = registry
+            .submit(req_staged)
+            .expect_err("task-linked lane without settled verification must fail in staged_green");
+        assert!(
+            matches!(err_staged, LandError::Rejected { .. }),
+            "{err_staged:?}"
+        );
+
+        // 2. Record a settled passing work.verify.task evidence row covering source_oid.
+        let record = serde_json::json!({
+            "request_id": "req-verify-1",
+            "item_id": "task-1",
+            "state": "settled",
+            "outcome": "passed",
+            "worktree": lane_wt.to_string_lossy(),
+            "head": oid,
+        });
+        store
+            .evidence_append(
+                crate::workbench::verification_gate::EVIDENCE_TYPE,
+                Some("task-1"),
+                None,
+                None,
+                &record.to_string(),
+            )
+            .expect("append verify evidence");
+
+        // Now strict landing succeeds with passing verifier.
+        let mut req_pass = LandRequest::new(repo, "lane-task", "main", &oid);
+        req_pass.task_id = Some("task-1".to_string());
+        let outcome = registry
+            .submit(req_pass)
+            .expect("task-linked lane with settled pass covering source_oid must land");
+        assert_eq!(outcome.promotion_status, LandPromotionStatus::DirectLanded);
+    }
+
+    #[test]
+    fn proposal_backed_lane_enforces_decide_land_across_strict_and_staged_green() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        git(repo, &["branch", "dev", &base]);
+        let oid = make_branch_commit(repo, "lane-prop", "prop.txt", "resolved\n", &base);
+        write_land_policy(
+            repo,
+            r#"{"default_profile":"staged_green","branches":{"dev":"staged_green"}}"#,
+        );
+
+        let passing: ScratchVerifier = Arc::new(|_, _| Ok(()));
+        let registry = Arc::new(LandQueueRegistry::with_verifier(
+            LandQueueConfig::default(),
+            passing,
+        ));
+
+        let resolved_tree = git(repo, &["rev-parse", &format!("{oid}^{{tree}}")]);
+        let file_key = crate::engine::land_proposals::ConflictFileKey::new(
+            "prop.txt", "", "", "", "100644", "100644", "100644",
+        );
+        let held_answer = crate::engine::land_proposals::LandAnswer {
+            files: vec![crate::engine::land_proposals::FileResolutionVerdict::held(
+                file_key.clone(),
+                crate::engine::land_proposals::ResolutionOrigin::Model,
+                "conflicting hunks",
+            )],
+        };
+
+        // HeldDisagreement must be blocked in BOTH strict and staged_green.
+        for target in ["main", "dev"] {
+            let mut req = LandRequest::new(repo, "lane-prop", target, &oid);
+            req.proposal_answer = Some(held_answer.clone());
+            req.verified_tree_oid = Some(resolved_tree.clone());
+            let err = registry
+                .submit(req)
+                .expect_err("HeldDisagreement proposal must be blocked in all profiles");
+            assert!(
+                matches!(err, LandError::Rejected { .. }),
+                "expected Rejected for HeldDisagreement on {target}, got {err:?}"
+            );
+        }
+
+        // ModelResolved without matching verified_tree_oid must be blocked.
+        let resolved_answer = crate::engine::land_proposals::LandAnswer {
+            files: vec![
+                crate::engine::land_proposals::FileResolutionVerdict::proposed_by_model(
+                    file_key,
+                    Some("100644".to_string()),
+                    Some(b"resolved\n".to_vec()),
+                ),
+            ],
+        };
+        let mut req_unverified = LandRequest::new(repo, "lane-prop", "main", &oid);
+        req_unverified.proposal_answer = Some(resolved_answer.clone());
+        req_unverified.verified_tree_oid = Some("0".repeat(40));
+        let err = registry
+            .submit(req_unverified)
+            .expect_err("ModelResolved with mismatched verified_tree_oid must be blocked");
+        assert!(matches!(err, LandError::Rejected { .. }), "{err:?}");
+
+        // ModelResolved with matching verified_tree_oid succeeds.
+        let mut req_ok = LandRequest::new(repo, "lane-prop", "main", &oid);
+        req_ok.proposal_answer = Some(resolved_answer);
+        req_ok.verified_tree_oid = Some(resolved_tree);
+        let outcome = registry
+            .submit(req_ok)
+            .expect("verified ModelResolved proposal must land");
+        assert_eq!(outcome.promotion_status, LandPromotionStatus::DirectLanded);
+    }
+
+    #[test]
+    fn staged_green_stages_to_odb_ref_and_promotes_target_and_green_on_pass() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        git(repo, &["branch", "dev", &base]);
+        let oid = make_branch_commit(repo, "lane-sg-ok", "sg_ok.txt", "staged\n", &base);
+        write_land_policy(
+            repo,
+            r#"{"default_profile":"staged_green","branches":{"dev":"staged_green"}}"#,
+        );
+
+        let passing: ScratchVerifier = Arc::new(|_, _| Ok(()));
+        let registry = Arc::new(LandQueueRegistry::with_verifier(
+            LandQueueConfig::default(),
+            passing,
+        ));
+
+        let req = LandRequest::new(repo, "lane-sg-ok", "dev", &oid);
+        let outcome = registry
+            .submit(req)
+            .expect("staged_green submit should stage");
+        assert_eq!(
+            outcome.policy_profile,
+            crate::engine::land_policy::LandingPolicyProfile::StagedGreen
+        );
+        assert_eq!(outcome.promotion_status, LandPromotionStatus::StagedPending);
+        let staged_oid = outcome
+            .staging_ref_oid
+            .clone()
+            .expect("staging_ref_oid must be populated");
+        assert_eq!(
+            git(repo, &["rev-parse", "refs/gitpulse/staging/dev"]),
+            staged_oid
+        );
+
+        let promo = registry
+            .wait_for_promotion(repo, "dev", &staged_oid, Duration::from_secs(15))
+            .expect("background promotion must complete");
+        assert_eq!(promo.status, LandPromotionStatus::Promoted, "{promo:?}");
+        assert_eq!(git(repo, &["rev-parse", "refs/heads/dev"]), staged_oid);
+        assert_eq!(
+            git(repo, &["rev-parse", "refs/gitpulse/green/dev"]),
+            staged_oid
+        );
+        assert_eq!(ledger_actions(repo, "land.staged").len(), 1);
+        assert_eq!(ledger_actions(repo, "land.promotion_succeeded").len(), 1);
+    }
+
+    #[test]
+    fn staged_green_rejection_keeps_target_and_green_unchanged_and_records_rejected_oid() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        git(repo, &["branch", "dev", &base]);
+        let oid = make_branch_commit(repo, "lane-sg-fail", "sg_fail.txt", "broken\n", &base);
+        write_land_policy(
+            repo,
+            r#"{"default_profile":"staged_green","branches":{"dev":"staged_green"}}"#,
+        );
+
+        let failing: ScratchVerifier = Arc::new(|_, _| Err("unit tests failed in scratch".into()));
+        let registry = Arc::new(LandQueueRegistry::with_verifier(
+            LandQueueConfig::default(),
+            failing,
+        ));
+
+        let req = LandRequest::new(repo, "lane-sg-fail", "dev", &oid);
+        let outcome = registry
+            .submit(req)
+            .expect("staged_green submit stages first");
+        assert_eq!(outcome.promotion_status, LandPromotionStatus::StagedPending);
+        let staged_oid = outcome
+            .staging_ref_oid
+            .clone()
+            .expect("staging_ref_oid must be set");
+
+        let promo = registry
+            .wait_for_promotion(repo, "dev", &staged_oid, Duration::from_secs(15))
+            .expect("background promotion must finish with rejection");
+        assert_eq!(promo.status, LandPromotionStatus::Rejected, "{promo:?}");
+        assert_eq!(
+            git(repo, &["rev-parse", "refs/heads/dev"]),
+            base,
+            "target branch must remain at base when staging verification fails"
+        );
+        let green =
+            git_captured(repo, &["rev-parse", "--verify", "refs/gitpulse/green/dev"]).unwrap();
+        assert!(
+            !green.success,
+            "green ref must not advance when staging verification fails"
+        );
+        let rejected = ledger_actions(repo, "land.promotion_rejected");
+        assert_eq!(rejected.len(), 1);
+        assert!(
+            rejected[0].contains(&staged_oid),
+            "rejected promotion ledger row must record rejected_oid ({staged_oid}): {}",
+            rejected[0]
+        );
     }
 }

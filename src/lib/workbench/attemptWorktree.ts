@@ -377,6 +377,15 @@ function mergedSentence(merged: MergeTeardownResult, squash: boolean): string {
 /** What an unattended merge did: the commit it merged and the line the board shows. */
 export interface VerifiedMerge { head: string; message: string; beforeOid: string; afterOid: string | null }
 
+export type LandingPolicyProfile = "strict" | "staged_green" | "break_glass_allowed";
+
+export type LandPromotionStatus =
+  | "direct_landed"
+  | "staged_pending"
+  | "promoted"
+  | "break_glass_landed"
+  | "rejected";
+
 export interface WorktreeMergeBatchLane {
   worktree_path: string | null;
   branch: string;
@@ -385,6 +394,10 @@ export interface WorktreeMergeBatchLane {
   commit_message: string | null;
   hot_files: string[] | null;
   verify_in_scratch: boolean | null;
+  task_id?: string | null;
+  proposal_ref?: string | null;
+  verified_tree_oid?: string | null;
+  break_glass_reason?: string | null;
 }
 
 export interface WorktreeMergeBatchOutcome {
@@ -401,6 +414,9 @@ export interface WorktreeMergeBatchOutcome {
   green_ref_note: string | null;
   /** Set when the landing ran no verification and would be refused once landing fails closed. */
   would_refuse?: string | null;
+  policy_profile?: LandingPolicyProfile | null;
+  staging_ref_oid?: string | null;
+  promotion_status?: LandPromotionStatus | null;
   worktree_removed: boolean;
   removal_error: string | null;
   branch_deleted: boolean;
@@ -416,6 +432,7 @@ export interface WorktreeMergeBatchResult {
   before_oid: string | null;
   after_oid: string | null;
   policy: PolicyVerdict;
+  landing_policy?: LandingPolicyProfile | null;
   outcomes: WorktreeMergeBatchOutcome[];
 }
 
@@ -468,6 +485,10 @@ function batchOutcomeFailure(outcome: WorktreeMergeBatchOutcome): unknown {
 }
 
 function formatBatchOutcomeSentence(outcome: WorktreeMergeBatchOutcome, targetBranch: string): string {
+  if (outcome.promotion_status === "staged_pending") {
+    const stagedShort = outcome.staging_ref_oid ? ` (${outcome.staging_ref_oid.slice(0, 8)})` : "";
+    return `Staged ${outcome.branch} for ${targetBranch}${stagedShort}; promotion pending background verification.`;
+  }
   const landed = outcome.already_landed
     ? `${outcome.branch} was already landed into ${targetBranch}`
     : `Merged ${outcome.branch} into ${targetBranch}`;
@@ -558,6 +579,7 @@ export async function mergeVerifiedAttemptBatch(
         commit_message: null,
         hot_files: null,
         verify_in_scratch: options.verifyInScratch ?? true,
+        task_id: item.taskId ?? null,
       });
     } catch (cause) {
       preflightErrors.set(idx, cause);

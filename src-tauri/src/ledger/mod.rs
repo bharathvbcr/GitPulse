@@ -6584,6 +6584,165 @@ pub fn record_land_would_refuse(
     })
 }
 
+/// Appends a ledger row when a landing policy refuses a candidate before CAS.
+#[allow(clippy::too_many_arguments)]
+pub fn record_land_refused(
+    repo_path: &str,
+    target_branch: &str,
+    branch: &str,
+    source_oid: &str,
+    profile: &str,
+    code: &str,
+    reason: &str,
+    now_ms: u64,
+) -> Option<i64> {
+    let (anchor, worktree, task_id, stamp) = op_log_context(repo_path, None, now_ms);
+    let detail = serde_json::json!({
+        "source": "land_queue",
+        "policy_profile": profile,
+        "code": code,
+        "reason": reason,
+        "target_branch": target_branch,
+        "branch": branch,
+        "source_oid": source_oid,
+    });
+    record(Draft {
+        repo_path: anchor,
+        worktree_path: worktree,
+        actor_kind: Some(ActorKind::System),
+        actor_id: Some("land-queue".to_string()),
+        task_id,
+        action: "land.refused".to_string(),
+        object: Some(branch.to_string()),
+        outcome: Some(Outcome::Blocked),
+        detail_json: serde_json::to_string(&detail).ok(),
+        event_stamp: Some(stamp),
+        ..Default::default()
+    })
+}
+
+/// Appends an audited ledger row for a `break_glass_allowed` emergency override.
+#[allow(clippy::too_many_arguments)]
+pub fn record_land_break_glass(
+    repo_path: &str,
+    target_branch: &str,
+    branch: &str,
+    source_oid: &str,
+    landed_oid: &str,
+    reason: &str,
+    now_ms: u64,
+) -> Option<i64> {
+    let (anchor, worktree, task_id, stamp) = op_log_context(repo_path, None, now_ms);
+    let detail = serde_json::json!({
+        "source": "land_queue",
+        "policy_profile": "break_glass_allowed",
+        "break_glass_reason": reason,
+        "target_branch": target_branch,
+        "branch": branch,
+        "source_oid": source_oid,
+        "landed_oid": landed_oid,
+    });
+    record(Draft {
+        repo_path: anchor,
+        worktree_path: worktree,
+        actor_kind: Some(ActorKind::System),
+        actor_id: Some("land-queue".to_string()),
+        task_id,
+        action: "land.break_glass".to_string(),
+        object: Some(branch.to_string()),
+        outcome: Some(Outcome::Ok),
+        after_ref: Some(landed_oid.to_string()),
+        detail_json: serde_json::to_string(&detail).ok(),
+        event_stamp: Some(stamp),
+        ..Default::default()
+    })
+}
+
+/// Appends a ledger row when a `staged_green` candidate is published to
+/// `refs/gitpulse/staging/<target_branch>`.
+#[allow(clippy::too_many_arguments)]
+pub fn record_land_staged(
+    repo_path: &str,
+    target_branch: &str,
+    staging_ref: &str,
+    staging_oid: &str,
+    member_count: usize,
+    now_ms: u64,
+) -> Option<i64> {
+    let (anchor, worktree, task_id, stamp) = op_log_context(repo_path, None, now_ms);
+    let detail = serde_json::json!({
+        "source": "land_queue",
+        "policy_profile": "staged_green",
+        "target_branch": target_branch,
+        "staging_ref": staging_ref,
+        "staging_oid": staging_oid,
+        "member_count": member_count,
+    });
+    record(Draft {
+        repo_path: anchor,
+        worktree_path: worktree,
+        actor_kind: Some(ActorKind::System),
+        actor_id: Some("land-queue".to_string()),
+        task_id,
+        action: "land.staged".to_string(),
+        object: Some(target_branch.to_string()),
+        outcome: Some(Outcome::Ok),
+        after_ref: Some(staging_oid.to_string()),
+        detail_json: serde_json::to_string(&detail).ok(),
+        event_stamp: Some(stamp),
+        ..Default::default()
+    })
+}
+
+/// Appends a ledger row when a background promotion worker either promotes a
+/// staged candidate to `refs/heads/<target_branch>` + `refs/gitpulse/green/<target_branch>`
+/// or rejects it (preserving rollback visibility of the rejected staging OID).
+#[allow(clippy::too_many_arguments)]
+pub fn record_land_promotion(
+    repo_path: &str,
+    target_branch: &str,
+    staging_ref: &str,
+    staging_oid: &str,
+    promoted: bool,
+    reason: Option<&str>,
+    now_ms: u64,
+) -> Option<i64> {
+    let (anchor, worktree, task_id, stamp) = op_log_context(repo_path, None, now_ms);
+    let action = if promoted {
+        "land.promotion_succeeded"
+    } else {
+        "land.promotion_rejected"
+    };
+    let detail = serde_json::json!({
+        "source": "land_promotion",
+        "policy_profile": "staged_green",
+        "target_branch": target_branch,
+        "staging_ref": staging_ref,
+        "staging_oid": staging_oid,
+        "rejected_oid": if promoted { serde_json::Value::Null } else { serde_json::Value::String(staging_oid.to_string()) },
+        "promoted": promoted,
+        "reason": reason,
+    });
+    record(Draft {
+        repo_path: anchor,
+        worktree_path: worktree,
+        actor_kind: Some(ActorKind::System),
+        actor_id: Some("land-promotion".to_string()),
+        task_id,
+        action: action.to_string(),
+        object: Some(target_branch.to_string()),
+        outcome: Some(if promoted {
+            Outcome::Ok
+        } else {
+            Outcome::Failed
+        }),
+        after_ref: Some(staging_oid.to_string()),
+        detail_json: serde_json::to_string(&detail).ok(),
+        event_stamp: Some(stamp),
+        ..Default::default()
+    })
+}
+
 /// Appends the command's ledger row when taking the pre-op snapshot failed or
 /// could not reach the app recorder, recording `"unsnapshotted"` so the loss
 /// is never silent. `request_id` is the mailbox request's id, shared by the

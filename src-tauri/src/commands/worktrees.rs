@@ -483,6 +483,14 @@ pub struct WorktreeMergeBatchLane {
     pub commit_message: Option<String>,
     pub hot_files: Option<Vec<String>>,
     pub verify_in_scratch: Option<bool>,
+    #[serde(default)]
+    pub task_id: Option<String>,
+    #[serde(default)]
+    pub proposal_ref: Option<String>,
+    #[serde(default)]
+    pub verified_tree_oid: Option<String>,
+    #[serde(default)]
+    pub break_glass_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -502,6 +510,12 @@ pub struct WorktreeMergeBatchOutcome {
     /// landing fails closed (phase A: recorded, nothing refused yet).
     #[serde(default)]
     pub would_refuse: Option<String>,
+    #[serde(default)]
+    pub policy_profile: Option<crate::engine::land_policy::LandingPolicyProfile>,
+    #[serde(default)]
+    pub staging_ref_oid: Option<String>,
+    #[serde(default)]
+    pub promotion_status: Option<crate::engine::land_queue::LandPromotionStatus>,
     pub worktree_removed: bool,
     pub removal_error: Option<String>,
     pub branch_deleted: bool,
@@ -518,6 +532,8 @@ pub struct WorktreeMergeBatchResult {
     pub before_oid: Option<String>,
     pub after_oid: Option<String>,
     pub policy: crate::harness::PolicyVerdict,
+    #[serde(default)]
+    pub landing_policy: Option<crate::engine::land_policy::LandingPolicyProfile>,
     pub outcomes: Vec<WorktreeMergeBatchOutcome>,
 }
 
@@ -563,6 +579,7 @@ fn failed_batch_outcome(
     message: String,
     conflict_paths: Vec<String>,
     held_reason: Option<crate::engine::merge_tree::HeldReason>,
+    policy_profile: Option<crate::engine::land_policy::LandingPolicyProfile>,
 ) -> WorktreeMergeBatchOutcome {
     WorktreeMergeBatchOutcome {
         branch: lane.branch.clone(),
@@ -577,6 +594,9 @@ fn failed_batch_outcome(
         checkout_note: None,
         green_ref_note: None,
         would_refuse: None,
+        policy_profile,
+        staging_ref_oid: None,
+        promotion_status: Some(crate::engine::land_queue::LandPromotionStatus::Rejected),
         worktree_removed: false,
         removal_error: None,
         branch_deleted: false,
@@ -638,6 +658,9 @@ pub(crate) fn worktree_merge_batch_guarded(
     };
 
     let target_ref = format!("refs/heads/{target}");
+    let policy_profile = crate::engine::land_policy::resolve_landing_policy(&repo, &target)
+        .ok()
+        .map(|p| p.profile);
     let before_oid = git_text(&repo, &["rev-parse", "--verify", &target_ref])
         .ok()
         .map(|s| s.trim().to_string())
@@ -659,6 +682,7 @@ pub(crate) fn worktree_merge_batch_guarded(
                 format!("Invalid branch name {:?}", lane.branch),
                 Vec::new(),
                 None,
+                policy_profile,
             ));
             continue;
         }
@@ -671,6 +695,7 @@ pub(crate) fn worktree_merge_batch_guarded(
                 format!("Cannot merge branch {branch:?} into itself"),
                 Vec::new(),
                 None,
+                policy_profile,
             ));
             continue;
         }
@@ -689,6 +714,7 @@ pub(crate) fn worktree_merge_batch_guarded(
                     err,
                     Vec::new(),
                     None,
+                    policy_profile,
                 ));
                 continue;
             }
@@ -709,6 +735,7 @@ pub(crate) fn worktree_merge_batch_guarded(
                     format!("Branch {branch:?} could not be resolved: {}", err.message()),
                     Vec::new(),
                     None,
+                    policy_profile,
                 ));
                 continue;
             }
@@ -733,6 +760,7 @@ pub(crate) fn worktree_merge_batch_guarded(
                     ),
                     Vec::new(),
                     None,
+                    policy_profile,
                 ));
                 continue;
             }
@@ -747,7 +775,11 @@ pub(crate) fn worktree_merge_batch_guarded(
         req.squash = squash;
         req.commit_message = lane.commit_message.clone();
         req.hot_files = lane.hot_files.clone().unwrap_or_default();
-        req.verify_in_scratch = lane.verify_in_scratch.unwrap_or(false);
+        req.verify_in_scratch = lane.verify_in_scratch.unwrap_or(true);
+        req.task_id = lane.task_id.clone();
+        req.proposal_ref = lane.proposal_ref.clone();
+        req.verified_tree_oid = lane.verified_tree_oid.clone();
+        req.break_glass_reason = lane.break_glass_reason.clone();
         queued_indices.push(idx);
         requests.push(req);
     }
@@ -772,14 +804,17 @@ pub(crate) fn worktree_merge_batch_guarded(
                     ),
                     Vec::new(),
                     None,
+                    Some(landed.policy_profile),
                 ),
                 Ok(landed) => {
                     let mut worktree_removed = false;
                     let mut removal_error = None;
                     let mut branch_deleted = false;
                     let mut branch_error = None;
+                    let is_staged_pending = landed.promotion_status
+                        == crate::engine::land_queue::LandPromotionStatus::StagedPending;
 
-                    if remove_worktrees {
+                    if remove_worktrees && !is_staged_pending {
                         let mut safe_to_delete_branch = true;
                         if let Some(wt_path) = lane
                             .worktree_path
@@ -863,6 +898,9 @@ pub(crate) fn worktree_merge_batch_guarded(
                         checkout_note: landed.checkout_note,
                         green_ref_note: landed.green_ref_note,
                         would_refuse: landed.would_refuse,
+                        policy_profile: Some(landed.policy_profile),
+                        staging_ref_oid: landed.staging_ref_oid,
+                        promotion_status: Some(landed.promotion_status),
                         worktree_removed,
                         removal_error,
                         branch_deleted,
@@ -883,6 +921,7 @@ pub(crate) fn worktree_merge_batch_guarded(
                         message,
                         conflict_paths,
                         held_reason,
+                        policy_profile,
                     )
                 }
             });
@@ -907,6 +946,7 @@ pub(crate) fn worktree_merge_batch_guarded(
                     "batch merge produced no outcome".to_string(),
                     Vec::new(),
                     None,
+                    policy_profile,
                 )
             })
         })
@@ -917,6 +957,7 @@ pub(crate) fn worktree_merge_batch_guarded(
         before_oid,
         after_oid,
         policy: fold.finish().unwrap_or_else(no_git_verdict),
+        landing_policy: policy_profile,
         outcomes: final_outcomes,
     })
 }
@@ -1969,6 +2010,14 @@ mod tests {
         crate::test_support::git_in(repo, &["add", "shared.txt"]);
         crate::test_support::git_in(repo, &["commit", "-q", "-m", "advance main"]);
         crate::test_support::trust_repo(repo);
+        // Configure break_glass_allowed policy for this test repo so batch conflict isolation
+        // can be tested without external CI runner manifests.
+        std::fs::create_dir_all(repo.join(".gitpulse")).unwrap();
+        std::fs::write(
+            repo.join(".gitpulse").join("land_policy.json"),
+            r#"{"default_profile":"break_glass_allowed","branches":{"main":"break_glass_allowed"}}"#,
+        )
+        .unwrap();
 
         let workbench = crate::workbench::WorkbenchState::default();
         let res = worktree_merge_batch_guarded(
@@ -1983,7 +2032,11 @@ mod tests {
                     squash: Some(true),
                     commit_message: None,
                     hot_files: None,
-                    verify_in_scratch: None,
+                    verify_in_scratch: Some(false),
+                    task_id: None,
+                    proposal_ref: None,
+                    verified_tree_oid: None,
+                    break_glass_reason: Some("test batch conflict isolation".to_string()),
                 },
                 WorktreeMergeBatchLane {
                     worktree_path: None,
@@ -1992,7 +2045,11 @@ mod tests {
                     squash: Some(true),
                     commit_message: None,
                     hot_files: None,
-                    verify_in_scratch: None,
+                    verify_in_scratch: Some(false),
+                    task_id: None,
+                    proposal_ref: None,
+                    verified_tree_oid: None,
+                    break_glass_reason: Some("test batch conflict isolation".to_string()),
                 },
                 WorktreeMergeBatchLane {
                     worktree_path: None,
@@ -2001,7 +2058,11 @@ mod tests {
                     squash: Some(true),
                     commit_message: None,
                     hot_files: None,
-                    verify_in_scratch: None,
+                    verify_in_scratch: Some(false),
+                    task_id: None,
+                    proposal_ref: None,
+                    verified_tree_oid: None,
+                    break_glass_reason: Some("test batch conflict isolation".to_string()),
                 },
             ],
             false,
@@ -2066,6 +2127,12 @@ mod tests {
             .to_string();
         crate::test_support::git_in(repo, &["checkout", "-q", "main"]);
         crate::test_support::trust_repo(repo);
+        std::fs::create_dir_all(repo.join(".gitpulse")).unwrap();
+        std::fs::write(
+            repo.join(".gitpulse").join("land_policy.json"),
+            r#"{"default_profile":"break_glass_allowed","branches":{"main":"break_glass_allowed"}}"#,
+        )
+        .unwrap();
 
         let workbench = crate::workbench::WorkbenchState::default();
         let lane = WorktreeMergeBatchLane {
@@ -2075,7 +2142,11 @@ mod tests {
             squash: Some(true),
             commit_message: None,
             hot_files: None,
-            verify_in_scratch: None,
+            verify_in_scratch: Some(false),
+            task_id: None,
+            proposal_ref: None,
+            verified_tree_oid: None,
+            break_glass_reason: Some("test revert refusal".to_string()),
         };
 
         // First land succeeds without removing the branch.
@@ -2129,5 +2200,77 @@ mod tests {
             .is_ok(),
             "branch lane/reverted must still exist"
         );
+    }
+
+    #[test]
+    fn worktree_merge_batch_guarded_defaults_strict_and_populates_policy_outcome_fields() {
+        let dir = tempfile::tempdir().expect("temp repo");
+        let repo = dir.path();
+        crate::test_support::git_in(repo, &["init", "-b", "main", "."]);
+        crate::test_support::git_in(repo, &["config", "user.name", "Tester"]);
+        crate::test_support::git_in(repo, &["config", "user.email", "test@example.com"]);
+        std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "base.txt"]);
+        crate::test_support::git_in(repo, &["commit", "-m", "init"]);
+        let base_oid = crate::engine::git_cli::git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        crate::test_support::git_in(
+            repo,
+            &["checkout", "-q", "-b", "lane/unverified", &base_oid],
+        );
+        std::fs::write(repo.join("u.txt"), "unverified\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "u.txt"]);
+        crate::test_support::git_in(repo, &["commit", "-q", "-m", "unverified"]);
+        let oid = crate::engine::git_cli::git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        crate::test_support::git_in(repo, &["checkout", "-q", "main"]);
+        crate::test_support::trust_repo(repo);
+
+        let workbench = crate::workbench::WorkbenchState::default();
+        let res = worktree_merge_batch_guarded(
+            &workbench,
+            repo.to_str().unwrap(),
+            Some("main"),
+            &[WorktreeMergeBatchLane {
+                worktree_path: None,
+                branch: "lane/unverified".to_string(),
+                source_oid: Some(oid),
+                squash: Some(true),
+                commit_message: None,
+                hot_files: None,
+                verify_in_scratch: None,
+                task_id: None,
+                proposal_ref: None,
+                verified_tree_oid: None,
+                break_glass_reason: None,
+            }],
+            false,
+            &|r, argv| crate::harness::guard_command(r, argv),
+        )
+        .expect("returns structured batch result");
+
+        assert_eq!(
+            res.landing_policy,
+            Some(crate::engine::land_policy::LandingPolicyProfile::Strict)
+        );
+        assert_eq!(res.outcomes.len(), 1);
+        assert!(
+            !res.outcomes[0].ok,
+            "strict default without CI must fail closed"
+        );
+        assert_eq!(
+            res.outcomes[0].policy_profile,
+            Some(crate::engine::land_policy::LandingPolicyProfile::Strict)
+        );
+        assert_eq!(
+            res.outcomes[0].promotion_status,
+            Some(crate::engine::land_queue::LandPromotionStatus::Rejected)
+        );
+        assert_eq!(res.before_oid, res.after_oid);
     }
 }

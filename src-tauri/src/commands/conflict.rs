@@ -81,6 +81,8 @@ pub struct ProposalFileResolutionInput {
     pub file_path: String,
     pub revision: Option<String>,
     pub choice: ProposalResolutionChoiceInput,
+    #[serde(default)]
+    pub hold_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -89,6 +91,10 @@ pub struct BuildProposalTreeInput {
     pub expected_proposal_commit_oid: Option<String>,
     pub target_tip_oid: Option<String>,
     pub resolutions: Vec<ProposalFileResolutionInput>,
+    #[serde(default)]
+    pub verified_tree_oid: Option<String>,
+    #[serde(default)]
+    pub verify_required: Option<bool>,
 }
 
 #[tauri::command(async)]
@@ -117,8 +123,11 @@ pub async fn cmd_build_resolved_proposal_tree(
                     file_path: r.file_path,
                     revision: r.revision,
                     choice: r.choice.into(),
+                    hold_reason: r.hold_reason,
                 })
                 .collect(),
+            verified_tree_oid: request.verified_tree_oid,
+            verify_required: request.verify_required.unwrap_or(false),
         };
         conflict_session::build_resolved_proposal_tree(&repo_path, &engine_req)
     })
