@@ -17,6 +17,7 @@ pub mod hosted;
 pub(crate) mod login_keychain;
 pub mod manvi_use;
 pub mod policy;
+pub mod pr;
 pub mod protocol;
 pub(crate) mod review;
 mod scratch;

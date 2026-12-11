@@ -372,6 +372,25 @@ enum Subcommand {
     RefInventory {
         repo: String,
     },
+    Pr(Box<PrArgs>),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct PrArgs {
+    action: String,
+    repo: String,
+    remote: Option<String>,
+    limit: Option<u32>,
+    fetch_refs: Option<bool>,
+    state: Option<String>,
+    bucket: Option<String>,
+    base_ref: Option<String>,
+    method: Option<String>,
+    plan_id: Option<String>,
+    plan_digest: Option<String>,
+    decision_id: Option<String>,
+    job_id: Option<String>,
+    rate_limit_ms: Option<u64>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1184,6 +1203,99 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
             Subcommand::RefInventory {
                 repo: require_flag(repo, "--repo", "ref-inventory").map_err(map_err)?,
             }
+        }
+        "pr" => {
+            if rest.is_empty() {
+                return Err((
+                    json_mode,
+                    "missing pr subcommand (expected one of: sync, list, cluster, plan, execute, status)".to_string(),
+                ));
+            }
+            let action = rest[0].clone();
+            if !matches!(
+                action.as_str(),
+                "sync" | "list" | "cluster" | "plan" | "execute" | "status"
+            ) {
+                return Err((
+                    json_mode,
+                    format!("unknown pr action {action:?} (expected sync, list, cluster, plan, execute, or status)"),
+                ));
+            }
+            let mut repo = None;
+            let mut remote = None;
+            let mut limit = None;
+            let mut fetch_refs = None;
+            let mut state = None;
+            let mut bucket = None;
+            let mut base_ref = None;
+            let mut method = None;
+            let mut plan_id = None;
+            let mut plan_digest = None;
+            let mut decision_id = None;
+            let mut job_id = None;
+            let mut rate_limit_ms = None;
+            let mut i = 1;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--repo" => repo = Some(take_val(rest, &mut i, "--repo").map_err(map_err)?),
+                    "--remote" => remote = Some(take_val(rest, &mut i, "--remote").map_err(map_err)?),
+                    "--limit" => {
+                        let raw = take_val(rest, &mut i, "--limit").map_err(map_err)?;
+                        limit = Some(raw.parse::<u32>().map_err(|_| {
+                            (json_mode, format!("invalid --limit integer: {raw}"))
+                        })?);
+                    }
+                    "--no-fetch" => fetch_refs = Some(false),
+                    "--state" => state = Some(take_val(rest, &mut i, "--state").map_err(map_err)?),
+                    "--bucket" => bucket = Some(take_val(rest, &mut i, "--bucket").map_err(map_err)?),
+                    "--base" | "--base-ref" => {
+                        base_ref = Some(take_val(rest, &mut i, "--base").map_err(map_err)?)
+                    }
+                    "--method" => method = Some(take_val(rest, &mut i, "--method").map_err(map_err)?),
+                    "--plan-id" => plan_id = Some(take_val(rest, &mut i, "--plan-id").map_err(map_err)?),
+                    "--plan-digest" => {
+                        plan_digest = Some(take_val(rest, &mut i, "--plan-digest").map_err(map_err)?)
+                    }
+                    "--decision-id" => {
+                        decision_id = Some(take_val(rest, &mut i, "--decision-id").map_err(map_err)?)
+                    }
+                    "--job-id" => job_id = Some(take_val(rest, &mut i, "--job-id").map_err(map_err)?),
+                    "--rate-limit-ms" => {
+                        let raw = take_val(rest, &mut i, "--rate-limit-ms").map_err(map_err)?;
+                        rate_limit_ms = Some(raw.parse::<u64>().map_err(|_| {
+                            (json_mode, format!("invalid --rate-limit-ms integer: {raw}"))
+                        })?);
+                    }
+                    other => {
+                        return Err((
+                            json_mode,
+                            format!("unknown flag for pr {action}: {other}"),
+                        ))
+                    }
+                }
+                i += 1;
+            }
+            if action == "execute" {
+                require_flag(plan_id.clone(), "--plan-id", "pr execute").map_err(map_err)?;
+                require_flag(plan_digest.clone(), "--plan-digest", "pr execute").map_err(map_err)?;
+                require_flag(decision_id.clone(), "--decision-id", "pr execute").map_err(map_err)?;
+            }
+            Subcommand::Pr(Box::new(PrArgs {
+                action,
+                repo: require_flag(repo, "--repo", "pr").map_err(map_err)?,
+                remote,
+                limit,
+                fetch_refs,
+                state,
+                bucket,
+                base_ref,
+                method,
+                plan_id,
+                plan_digest,
+                decision_id,
+                job_id,
+                rate_limit_ms,
+            }))
         }
         other => {
             return Err((
@@ -2517,6 +2629,48 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                 "inventory": inventory,
             }))
         }
+        Subcommand::Pr(args) => {
+            let repo_abs = std::fs::canonicalize(&args.repo)
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|_| args.repo.clone());
+            match args.action.as_str() {
+                "sync" => waylode_lib::harness::pr::sync(
+                    &repo_abs,
+                    args.remote.as_deref(),
+                    args.limit,
+                    args.fetch_refs,
+                ),
+                "list" => waylode_lib::harness::pr::list(
+                    &repo_abs,
+                    args.state.as_deref(),
+                    args.bucket.as_deref(),
+                ),
+                "cluster" => waylode_lib::harness::pr::cluster(
+                    &repo_abs,
+                    args.base_ref.as_deref(),
+                    None,
+                ),
+                "plan" => waylode_lib::harness::pr::plan(
+                    &repo_abs,
+                    args.base_ref.as_deref(),
+                    args.method.as_deref(),
+                    None,
+                ),
+                "execute" => waylode_lib::harness::pr::execute(
+                    &repo_abs,
+                    args.plan_id.as_deref().unwrap_or(""),
+                    args.plan_digest.as_deref().unwrap_or(""),
+                    args.decision_id.as_deref().unwrap_or(""),
+                    args.rate_limit_ms,
+                ),
+                "status" => waylode_lib::harness::pr::status(
+                    &repo_abs,
+                    args.job_id.as_deref(),
+                    args.plan_id.as_deref(),
+                ),
+                other => Err(format!("unsupported pr action: {other}")),
+            }
+        }
     }
 }
 
@@ -3332,5 +3486,68 @@ mod tests {
         assert_eq!(batch["outcomes"][2]["ok"], json!(true));
         assert_eq!(run_git(repo, &["show", "main:one.txt"]), "one");
         assert_eq!(run_git(repo, &["show", "main:two.txt"]), "two");
+    }
+
+    #[test]
+    fn parse_cli_handles_pr_subcommands() {
+        let sync = parse_cli(&vec_str(&[
+            "pr",
+            "sync",
+            "--repo",
+            "/tmp/repo",
+            "--remote",
+            "upstream",
+            "--limit",
+            "50",
+            "--no-fetch",
+            "--json",
+        ]))
+        .expect("parse pr sync");
+        match sync {
+            Invocation::Command {
+                json: true,
+                cmd: Subcommand::Pr(args),
+            } => {
+                assert_eq!(args.action, "sync");
+                assert_eq!(args.repo, "/tmp/repo");
+                assert_eq!(args.remote.as_deref(), Some("upstream"));
+                assert_eq!(args.limit, Some(50));
+                assert_eq!(args.fetch_refs, Some(false));
+            }
+            other => panic!("unexpected invocation: {other:?}"),
+        }
+
+        let digest = "a".repeat(64);
+        let exec = parse_cli(&vec_str(&[
+            "pr",
+            "execute",
+            "--repo",
+            "/tmp/repo",
+            "--plan-id",
+            "plan-1",
+            "--plan-digest",
+            &digest,
+            "--decision-id",
+            "dec-1",
+            "--rate-limit-ms",
+            "250",
+        ]))
+        .expect("parse pr execute");
+        match exec {
+            Invocation::Command {
+                cmd: Subcommand::Pr(args),
+                ..
+            } => {
+                assert_eq!(args.action, "execute");
+                assert_eq!(args.plan_id.as_deref(), Some("plan-1"));
+                assert_eq!(args.plan_digest.as_deref(), Some(digest.as_str()));
+                assert_eq!(args.decision_id.as_deref(), Some("dec-1"));
+                assert_eq!(args.rate_limit_ms, Some(250));
+            }
+            other => panic!("unexpected invocation: {other:?}"),
+        }
+
+        let bad = parse_cli(&vec_str(&["pr", "execute", "--repo", "/tmp/repo"]));
+        assert!(bad.is_err(), "execute without required flags must fail");
     }
 }

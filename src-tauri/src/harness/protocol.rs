@@ -24,6 +24,13 @@ pub const OP_CHAT_FORGET: &str = "chat.forget";
 pub const OP_SERVE_STATUS: &str = "serve.status";
 /// Ends every run a hosted server holds, waiting a bounded time (`wait_ms`).
 pub const OP_SERVE_STOP_ALL: &str = "serve.stop_all";
+/// PR orchestration daemon operations hosted by `manvi serve`.
+pub const OP_PR_SYNC: &str = "pr.sync";
+pub const OP_PR_LIST: &str = "pr.list";
+pub const OP_PR_CLUSTER: &str = "pr.cluster";
+pub const OP_PR_PLAN: &str = "pr.plan";
+pub const OP_PR_EXECUTE: &str = "pr.execute";
+pub const OP_PR_STATUS: &str = "pr.status";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Request {
