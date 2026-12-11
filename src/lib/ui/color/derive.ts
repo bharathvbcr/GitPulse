@@ -14,7 +14,7 @@
  * through `ensureContrast` against the worst surface. A colour the guard
  * refuses is reported by key; it is never returned as if it had passed.
  */
-import { TEXT_MIN, ensureContrast } from "./guard";
+import { NON_TEXT_MIN, TEXT_MIN, ensureContrast } from "./guard";
 import {
   clampToGamut,
   contrastRatio,
@@ -35,6 +35,7 @@ export const TOKEN_KEYS = [
   "--c-surface",
   "--c-surface-hover",
   "--c-border",
+  "--c-control-border",
   "--c-text",
   "--c-text-muted",
   "--c-text-faint",
@@ -379,6 +380,19 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
     return result.color;
   };
 
+  // Control border: interactive control outlines held to WCAG 1.4.11 (3:1)
+  // against every surface, while --c-border stays soft for structural dividers.
+  // When a custom palette pairs a light base with dark offsets (or vice versa),
+  // `border` can clamp toward the same extreme as the base; in that case seed
+  // the search on the opposite side of `anchor` so `ensureContrast` has room.
+  const borderGuard = ensureContrast(border, worstSurface(border, surfaces), NON_TEXT_MIN);
+  const borderClearsAll =
+    borderGuard.ok && surfaces.every((surfaceRgb) => contrastRatio(borderGuard.color, surfaceRgb) >= NON_TEXT_MIN);
+  const controlBorderSeed = borderClearsAll
+    ? border
+    : oklchToRgb(placeAt(anchor, { dl: -offsets.border.dl, dc: offsets.border.dc, dh: offsets.border.dh }, scale));
+  guard("--c-control-border", controlBorderSeed, surfaces, NON_TEXT_MIN);
+
   // Ink.
   const mutedPlaced = placeAt(anchor, offsets.textMuted, scale);
   const faintDirection = appearance === "dark" ? -1 : 1;
@@ -461,6 +475,7 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
     "--c-surface": pick("--c-surface"),
     "--c-surface-hover": pick("--c-surface-hover"),
     "--c-border": pick("--c-border"),
+    "--c-control-border": pick("--c-control-border"),
     "--c-text": pick("--c-text"),
     "--c-text-muted": pick("--c-text-muted"),
     "--c-text-faint": pick("--c-text-faint"),

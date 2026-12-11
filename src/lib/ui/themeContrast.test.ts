@@ -2,7 +2,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { tokenClass } from "../files/syntaxHighlight";
 import { ACCENTS } from "./accents";
-import { TEXT_MIN } from "./color/guard";
+import { NON_TEXT_MIN, TEXT_MIN } from "./color/guard";
 import { SHIPPED_BASE_HEX, SHIPPED_CONTRAST, deriveTokens, type TokenKey } from "./color/derive";
 import { contrastRatio, formatHex, inSrgbGamut, oklchToRgb, type Rgb } from "./color/oklch";
 
@@ -225,6 +225,29 @@ describe("foundation color roles meet the contrast guard in both themes", () => 
       }
     });
 
+    it("keeps --c-control-border at 3:1 (WCAG 1.4.11) on every surface", () => {
+      const controlBorder = triplet(theme, "c-control-border");
+      for (const surface of surfaces) {
+        expect(contrastRatio(controlBorder, surface)).toBeGreaterThanOrEqual(NON_TEXT_MIN);
+      }
+    });
+
+    it("keeps the dual-ring focus indicator at 3:1 against its inner --c-bg separator and every surface for all accent presets", () => {
+      const bg = triplet(theme, "c-bg");
+      for (const preset of ACCENTS) {
+        const accent = preset.rgb[theme];
+        expect(contrastRatio(accent, bg), `${preset.id} (${theme}) vs --c-bg separator`).toBeGreaterThanOrEqual(NON_TEXT_MIN);
+        for (const surface of surfaces) {
+          expect(contrastRatio(accent, surface), `${preset.id} (${theme}) vs surface`).toBeGreaterThanOrEqual(NON_TEXT_MIN);
+        }
+      }
+    });
+
+    it("declares opaque --field-focus-edge and two-color --ring-focus tokens", () => {
+      expect(blocks[theme]).toMatch(/--field-focus-edge:\s*rgb\(var\(--c-accent\)\);/);
+      expect(blocks[theme]).toMatch(/--ring-focus:\s*0 0 0 2px rgb\(var\(--c-bg\)\),\s*0 0 0 4px rgb\(var\(--c-accent\)\);/);
+    });
+
     it("is what deriveTokens produces for the shipped base (the CSS has not drifted from the derivation)", () => {
       const result = deriveTokens(
         { base: SHIPPED_BASE_HEX[theme], accent: formatHex(triplet(theme, "c-accent")), contrast: SHIPPED_CONTRAST },
@@ -232,7 +255,7 @@ describe("foundation color roles meet the contrast guard in both themes", () => 
       );
       expect(result.ok).toBe(true);
       if (!result.ok) return;
-      const names = ["c-text-faint", "c-on-accent", ...ROLES.flatMap((role) => [`c-${role}`, `c-on-${role}`])];
+      const names = ["c-control-border", "c-text-faint", "c-on-accent", ...ROLES.flatMap((role) => [`c-${role}`, `c-on-${role}`])];
       for (const name of names) {
         // The key is built from a name this test wrote, so a typo fails as undefined.
         expect(triplet(theme, name).join(" "), `--${name}`).toBe(result.tokens[`--${name}` as TokenKey]);

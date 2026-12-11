@@ -172,10 +172,28 @@ describe("gp-field-multi", () => {
     expect(code(field)).not.toMatch(/--ring-focus|--field-focus-edge/);
   });
 
-  it("derives the field's focus edge from the accent in both themes, so a user-picked accent carries", () => {
+  it("derives the field's focus edge as opaque accent in both themes, so a user-picked accent carries at 3:1+", () => {
     for (const theme of ["html.dark {", "html.light {"]) {
-      expect(blockOf(theme)).toMatch(/--field-focus-edge:\s*rgb\(var\(--c-accent\) \/ 0\.\d+\);/);
+      expect(blockOf(theme)).toMatch(/--field-focus-edge:\s*rgb\(var\(--c-accent\)\);/);
     }
+  });
+
+  it("binds interactive control borders to --c-control-border so they meet WCAG 1.4.11 (3:1)", () => {
+    for (const name of ["gp-btn", "gp-field", "gp-select", "gp-segmented", "gp-scroll-cue-pill"]) {
+      expect(blockOf(`@utility ${name} {`), name).toContain("border-color: rgb(var(--c-control-border));");
+    }
+  });
+
+  it("applies the dual-ring focus indicator to text inputs and fields on :focus-visible", () => {
+    const start = css.indexOf("  button:focus-visible,");
+    const open = css.indexOf("{", start);
+    const selectors = css.slice(start, open);
+    const focusRule = blockOf("  button:focus-visible,");
+    expect(focusRule).toContain("@apply gp-focus-ring;");
+    expect(selectors).toContain("input:focus-visible");
+    expect(selectors).toContain("textarea:focus-visible");
+    expect(selectors).toContain(".gp-field:focus-visible");
+    expect(selectors).toContain(".gp-field-multi:focus-visible");
   });
 
   it("is not restated by a component: no field-like box draws the old halo or the full-accent edge on focus", () => {
