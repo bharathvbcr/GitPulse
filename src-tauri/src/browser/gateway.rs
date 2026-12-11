@@ -148,9 +148,10 @@ impl Gateway {
 
         let loop_sessions = sessions.clone();
         let loop_shutdown = shutdown.clone();
-        std::thread::Builder::new()
-            .name(format!("browser-csp-gw-{}", addr.port()))
-            .spawn(move || {
+        crate::supervisor::spawn_once(
+            format!("browser-csp-gw-{}", addr.port()),
+            "browser-csp-gateway",
+            move || {
                 let rt = match tokio::runtime::Builder::new_multi_thread()
                     .worker_threads(2)
                     .enable_all()
@@ -176,16 +177,27 @@ impl Gateway {
                             return;
                         }
                     };
+                    let mut tasks = tokio::task::JoinSet::new();
                     loop {
                         tokio::select! {
                             _ = loop_shutdown.notified() => break,
+                            Some(res) = tasks.join_next(), if !tasks.is_empty() => {
+                                if let Err(err) = res {
+                                    if err.is_panic() {
+                                        log::error!(
+                                            target: "browser",
+                                            "browser CSP gateway connection task panicked: {err}"
+                                        );
+                                    }
+                                }
+                            }
                             accepted = listener.accept() => {
                                 match accepted {
                                     Ok((stream, _peer)) => {
                                         let sessions = loop_sessions.clone();
                                         let client = http_client.clone();
                                         let gw_port = addr.port();
-                                        tokio::spawn(async move {
+                                        tasks.spawn(async move {
                                             handle_connection(stream, gw_port, sessions, client).await;
                                         });
                                     }
@@ -200,8 +212,9 @@ impl Gateway {
                         }
                     }
                 });
-            })
-            .map_err(|e| format!("could not spawn browser CSP gateway thread: {e}"))?;
+            },
+        )
+        .map_err(|e| format!("could not spawn browser CSP gateway thread: {e}"))?;
 
         Ok(Self {
             addr,

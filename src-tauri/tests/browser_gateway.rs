@@ -1,6 +1,8 @@
 //! Cross-platform integration tests for the loopback CSP reverse-proxy gateway
 //! (`waylode_lib::browser::gateway`).
 
+mod common;
+
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
