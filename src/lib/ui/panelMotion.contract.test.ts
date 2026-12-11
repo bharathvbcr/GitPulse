@@ -51,6 +51,18 @@ describe("lane D motion vocabulary in app.css", () => {
     // The old 8px settle is gone: docked and floating share the one slide.
     expect(css).not.toContain("@keyframes gp-dock-in ");
   });
+
+  it("slides the right-docked sheet horizontally on transform only", () => {
+    for (const name of ["gp-dock-slide-in-right", "gp-dock-slide-out-right"]) {
+      const frames = blockOf(`@keyframes ${name} {`);
+      expect(frames, name).not.toMatch(/\b(width|height|margin|padding|top|left|bottom|right|filter|box-shadow|backdrop-filter)\s*:/);
+      expect(frames, name).toMatch(/translate3d\((?:var\(--gp-dock-from, )?100%\)?, 0, 0\)/);
+    }
+    expect(blockOf("@keyframes gp-dock-slide-in-right {")).toContain("translate3d(var(--gp-dock-from, 100%), 0, 0)");
+    expect(blockOf("@keyframes gp-dock-slide-out-right {")).toContain("translate3d(var(--gp-dock-from, 0px), 0, 0)");
+    expect(css).toContain('.gp-dock-motion[data-dock-position="right"][data-phase="slide-in"]');
+    expect(css).toContain('.gp-dock-motion[data-dock-position="right"][data-phase="slide-out"]');
+  });
 });
 
 describe("sidebar edge in light", () => {

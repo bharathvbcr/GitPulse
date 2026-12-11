@@ -48,7 +48,7 @@
   import { get } from "svelte/store";
   import { hostPlatform } from "../stores/platformStore";
   import { shortcutTextLabel } from "../ui/platformCopy";
-  import { ChevronDown, PanelBottom } from "@lucide/svelte";
+  import { ChevronDown, ChevronRight, PanelBottom } from "@lucide/svelte";
   import { interfaceStore } from "../stores/interfaceStore";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import type { MutationTarget } from "../repos/storeTypes";
@@ -62,11 +62,18 @@
   import {
     TERMINAL_DOCK_BOUNDS,
     TERMINAL_DOCK_MAX_HEIGHT,
+    TERMINAL_DOCK_MAX_WIDTH,
     TERMINAL_DOCK_MIN_HEIGHT,
+    TERMINAL_DOCK_MIN_VIEW_WIDTH,
+    TERMINAL_DOCK_MIN_WIDTH,
     TERMINAL_DOCK_RESIZE_STEP,
+    TERMINAL_DOCK_WIDTH_BOUNDS,
     clampTerminalDockHeight,
+    clampTerminalDockWidth,
     fitTerminalDockHeight,
+    fitTerminalDockWidth,
     renderedTerminalDockCssHeight,
+    renderedTerminalDockCssWidth,
   } from "../terminal/dockMetrics";
   import { nextHostedTerminals } from "../terminal/repoHosts";
   import { awaitedTabIds, taskTerminalRequests } from "../terminal/taskLaunches";
@@ -77,7 +84,12 @@
   import { requestReveal } from "../files/revealRequests";
   import { observeResize } from "../dom/observeResize";
   import { motionMs } from "../motion/tokens";
-  import { nudgedPaneHeight, startPaneDrag } from "../ui/paneHeight";
+  import {
+    nudgedPaneHeight,
+    nudgedPaneWidth,
+    startPaneDrag,
+    startPaneWidthDrag,
+  } from "../ui/paneHeight";
   import { panelModes } from "../ui/panelMode";
   import { LAYERS } from "../ui/layers";
   import { floatingPanelDismiss, isWindowDragDoubleClick, pageDoubleClickHidesPanel } from "../ui/panelDismiss";
@@ -214,6 +226,8 @@
    * and only then hidden.
    */
   let overlay = $derived($panelModes.dock === "overlay");
+  let dockPosition = $derived($interfaceStore.terminalDockPosition);
+  let isRight = $derived(dockPosition === "right");
   let leaving = $state(false);
   let leaveTimer: ReturnType<typeof setTimeout> | null = null;
   // svelte-ignore state_referenced_locally
@@ -247,7 +261,12 @@
     const el = sheet;
     if (!el || !el.getClientRects().length) return null;
     if (!el.getAnimations().some((animation) => animation.playState === "running")) return null;
-    const y = new DOMMatrixReadOnly(getComputedStyle(el).transform).m42;
+    const matrix = new DOMMatrixReadOnly(getComputedStyle(el).transform);
+    if (isRight) {
+      const x = matrix.m41;
+      return x > 0.5 && x < el.offsetWidth - 0.5 ? Math.round(x) : null;
+    }
+    const y = matrix.m42;
     return y > 0.5 && y < el.offsetHeight - 0.5 ? Math.round(y) : null;
   }
 
@@ -417,8 +436,9 @@
 
   let host: HTMLDivElement | undefined = $state();
   let dragging = $state(false);
-  /** Height of the column the dock shares with the view, for the ceiling. */
+  /** Height and width of the workspace container the dock shares with the view, for ceilings. */
   let containerHeight = $state(0);
+  let containerWidth = $state(0);
   /**
    * The height a pointer drag is asking for, held locally until the drag ends.
    *
@@ -429,6 +449,7 @@
    * Null whenever no drag is in flight; the keyboard path never uses it.
    */
   let dragHeight = $state<number | null>(null);
+  let dragWidth = $state<number | null>(null);
 
   // The stored height is a request; what renders also respects the room the
   // window actually has, so a dock sized on a large display cannot swallow
@@ -448,6 +469,20 @@
   // the layout pass, so a window resize moves its height with its width (one fit).
   let cssHeight = $derived(
     renderedTerminalDockCssHeight(expanded, dragHeight, $interfaceStore.terminalDockHeight),
+  );
+
+  let widthCeiling = $derived(
+    fitTerminalDockWidth(TERMINAL_DOCK_MAX_WIDTH, containerWidth, expanded ? 0 : TERMINAL_DOCK_MIN_VIEW_WIDTH),
+  );
+  let width = $derived(
+    expanded
+      ? fitTerminalDockWidth(TERMINAL_DOCK_MAX_WIDTH, containerWidth, 0)
+      : dragWidth !== null
+        ? fitTerminalDockWidth(dragWidth, containerWidth)
+        : fitTerminalDockWidth($interfaceStore.terminalDockWidth, containerWidth),
+  );
+  let cssWidth = $derived(
+    renderedTerminalDockCssWidth(expanded, dragWidth, $interfaceStore.terminalDockWidth),
   );
 
   /*
@@ -478,24 +513,41 @@
     if (!parent || typeof ResizeObserver === "undefined") return;
     return observeResize(parent, ([entry]) => {
       containerHeight = entry.contentRect.height;
+      containerWidth = entry.contentRect.width;
     });
   });
 
   function startDrag(event: PointerEvent) {
-    const startHeight = height;
-    // The capture, the inverted delta and the clamp are ui/paneHeight's, shared
-    // with the commit details pane; the release commits what the drag showed.
-    const started = startPaneDrag(event, startHeight, TERMINAL_DOCK_BOUNDS, {
-      onHeight: (px) => (dragHeight = px),
+    if (!isRight) {
+      const startHeight = height;
+      // The capture, the inverted delta and the clamp are ui/paneHeight's, shared
+      // with the commit details pane; the release commits what the drag showed.
+      const started = startPaneDrag(event, startHeight, TERMINAL_DOCK_BOUNDS, {
+        onHeight: (px) => (dragHeight = px),
+        onEnd: () => {
+          commitDragHeight();
+          dragging = false;
+        },
+      });
+      if (!started) return;
+      // Collapsing out of the expanded state starts the drag from what was on
+      // screen; like every other drag height, it reaches the store on release.
+      dragHeight = expanded ? clampTerminalDockHeight(startHeight) : null;
+      expanded = false;
+      dragging = true;
+      return;
+    }
+
+    const startWidth = width;
+    const started = startPaneWidthDrag(event, startWidth, TERMINAL_DOCK_WIDTH_BOUNDS, {
+      onWidth: (px) => (dragWidth = px),
       onEnd: () => {
-        commitDragHeight();
+        commitDragWidth();
         dragging = false;
       },
     });
     if (!started) return;
-    // Collapsing out of the expanded state starts the drag from what was on
-    // screen; like every other drag height, it reaches the store on release.
-    dragHeight = expanded ? clampTerminalDockHeight(startHeight) : null;
+    dragWidth = expanded ? clampTerminalDockWidth(startWidth) : null;
     expanded = false;
     dragging = true;
   }
@@ -507,7 +559,23 @@
     dragHeight = null;
   }
 
+  /** One store write per horizontal drag, not one per pointermove. */
+  function commitDragWidth() {
+    if (dragWidth === null) return;
+    interfaceStore.setTerminalDockWidth(dragWidth);
+    dragWidth = null;
+  }
+
   function handleSeparatorKey(event: KeyboardEvent) {
+    if (isRight) {
+      const currentWidth = width;
+      const next = nudgedPaneWidth(event.key, currentWidth, TERMINAL_DOCK_RESIZE_STEP);
+      if (next === null) return;
+      if (expanded) expanded = false;
+      event.preventDefault();
+      interfaceStore.setTerminalDockWidth(next);
+      return;
+    }
     const currentHeight = height;
     const next = nudgedPaneHeight(event.key, currentHeight, TERMINAL_DOCK_RESIZE_STEP);
     if (next === null) return;
@@ -518,8 +586,9 @@
 
   onDestroy(() => {
     if (leaveTimer) clearTimeout(leaveTimer);
-    // A dock torn down mid-drag still keeps the height the reader chose.
+    // A dock torn down mid-drag still keeps the size the reader chose.
     commitDragHeight();
+    commitDragWidth();
     dragging = false;
   });
 </script>
@@ -534,22 +603,23 @@
   <div
     bind:this={host}
     use:popover={dockDismissOptions}
-    class="flex flex-col {overlay ? 'absolute inset-x-0 bottom-0' : 'shrink-0'}"
-    class:h-full={!overlay && $interfaceStore.terminalDockPosition === 'right'}
-    class:gp-pane={!overlay && $interfaceStore.terminalDockPosition === 'right'}
+    class="flex flex-col {overlay ? (isRight ? 'absolute inset-y-0 right-0' : 'absolute inset-x-0 bottom-0') : 'shrink-0'}"
+    class:h-full={!overlay && isRight}
+    class:gp-pane={!overlay && isRight}
     class:hidden={!open && !leaving}
-    style="{!overlay && $interfaceStore.terminalDockPosition === 'right' ? `width: ${expanded ? '100%' : 'clamp(300px, 38vw, 720px)'}` : `height: ${cssHeight}`}; --gp-dock-exit-ms: {exitMs}ms;{overlay ? ` z-index: ${LAYERS.STICKY};` : ''}"
+    style="{isRight ? `width: ${cssWidth}` : `height: ${cssHeight}`}; --gp-dock-exit-ms: {exitMs}ms;{overlay ? ` z-index: ${LAYERS.STICKY};` : ''}"
     data-waylode-moddable="true"
     data-waylode-region="terminal-dock"
     data-terminal-dock
     data-dock-mode={overlay ? "overlay" : "docked"}
-    data-dock-position={overlay ? "overlay" : $interfaceStore.terminalDockPosition}
+    data-dock-position={dockPosition}
   >
   <div
     bind:this={sheet}
-    class="gp-dock-motion flex flex-col flex-1 min-h-0 overflow-hidden rounded-t-lg bg-surfaceHover {overlay ? 'shadow-float' : ''}"
+    class="gp-dock-motion flex {isRight ? 'flex-row rounded-l-lg' : 'flex-col rounded-t-lg'} flex-1 min-h-0 overflow-hidden bg-surfaceHover {overlay ? 'shadow-float' : ''}"
     style:--gp-dock-from={slideFrom === null ? undefined : `${slideFrom}px`}
     data-dock-sheet
+    data-dock-position={dockPosition}
     data-phase={phase}
   >
     <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
@@ -561,20 +631,21 @@
          as non-interactive. -->
     <div
       role="separator"
-      aria-orientation="horizontal"
+      aria-orientation={isRight ? "vertical" : "horizontal"}
       aria-label="Resize the dock"
-      aria-valuenow={height}
-      aria-valuemin={TERMINAL_DOCK_MIN_HEIGHT}
-      aria-valuemax={heightCeiling}
-      title="Drag to resize · ↑/↓ to nudge"
+      aria-valuenow={isRight ? width : height}
+      aria-valuemin={isRight ? TERMINAL_DOCK_MIN_WIDTH : TERMINAL_DOCK_MIN_HEIGHT}
+      aria-valuemax={isRight ? widthCeiling : heightCeiling}
+      title={isRight ? "Drag to resize · ←/→ to nudge" : "Drag to resize · ↑/↓ to nudge"}
       tabindex="0"
       onpointerdown={startDrag}
       onkeydown={handleSeparatorKey}
-      class="h-1.5 shrink-0 cursor-row-resize hover:bg-accent/40 focus-visible:bg-accent/50 focus-visible:outline-hidden transition-colors {dragging
+      class="{isRight ? 'w-1.5 cursor-col-resize' : 'h-1.5 cursor-row-resize'} shrink-0 hover:bg-accent/40 focus-visible:bg-accent/50 focus-visible:outline-hidden transition-colors {dragging
         ? 'bg-accent/50'
         : ''}"
     ></div>
 
+    <div class="flex flex-col flex-1 min-w-0 min-h-0">
     {#if hostedTabs.length === 0}
     <div class="h-7 shrink-0 px-2.5 flex items-center gap-2 select-none">
       <PanelBottom size={12} class="text-accent shrink-0" />
@@ -587,7 +658,11 @@
         title="Hide the dock ({shortcutTextLabel('⌃`', $hostPlatform.os)}) — sessions keep running"
         aria-label="Hide the dock"
       >
-        <ChevronDown size={13} />
+        {#if isRight}
+          <ChevronRight size={13} />
+        {:else}
+          <ChevronDown size={13} />
+        {/if}
       </button>
     </div>
     {/if}
@@ -612,6 +687,7 @@
               expanded,
               onToggleExpanded: () => (expanded = !expanded),
               dockMode: overlay ? "overlay" : "docked",
+              dockPosition,
               onToggleDockMode: () => panelModes.toggle("dock"),
               onGoToSession: goToSession,
               onOpenInCodeView: openInCodeView,
@@ -624,6 +700,7 @@
           />
         </div>
       {/each}
+    </div>
     </div>
   </div>
   </div>
