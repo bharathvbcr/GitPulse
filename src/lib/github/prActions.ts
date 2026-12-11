@@ -1,4 +1,4 @@
-import type { PrAction, PullRequestDetail } from "./types";
+import type { PrAction, PrMutationApproval, PullRequestDetail } from "./types";
 import { shortHash } from "../format";
 import { invoke } from "../ipc/invoke";
 import { invalidateGitHubContext } from "../ipc/githubContext";
@@ -90,6 +90,21 @@ export { withVerdict };
  * panel sends one. Resolves `null` when the person cancels; a refusal or a
  * gh failure rejects with gh's own message.
  */
+function requiresBackendApproval(action: PrAction): boolean {
+  return action.kind === "merge" || action.kind === "close" || action.kind === "bulk_merge";
+}
+
+function actionLabel(action: PrAction): string {
+  switch (action.kind) {
+    case "create":
+      return `pr create ${action.base}`;
+    case "bulk_merge":
+      return `pr bulk_merge (${action.items.length})`;
+    default:
+      return `pr ${action.kind} #${action.number}`;
+  }
+}
+
 export async function confirmAndRunPrAction(
   repoPath: string,
   action: PrAction,
@@ -99,9 +114,21 @@ export async function confirmAndRunPrAction(
   const confirmation = describePrAction(action, slug, context);
   const confirmed = await askConfirm(confirmation);
   if (!confirmed) return null;
-  const label = action.kind === "create" ? `pr create ${action.base}` : `pr ${action.kind} #${action.number}`;
+  const label = actionLabel(action);
   try {
-    const result = await invoke<Guarded<string>>("cmd_github_pr_action", { repoPath, action });
+    let approvalToken: string | undefined;
+    if (requiresBackendApproval(action)) {
+      const approval = await invoke<PrMutationApproval>("cmd_github_approve_pr_mutation", {
+        repoPath,
+        action,
+      });
+      approvalToken = approval.token;
+    }
+    const result = await invoke<Guarded<string>>("cmd_github_pr_action", {
+      repoPath,
+      action,
+      ...(approvalToken ? { approvalToken } : {}),
+    });
     harnessStore.recordVerdict(result.policy, repoPath);
     harnessStore.recordAction({ repoPath, kind: `pr-${action.kind}`, label, ok: true });
     return result;
@@ -193,6 +220,53 @@ export function describePrAction(
         message: lines.join("\n\n"),
         confirmLabel: "Merge",
         destructive: true,
+      };
+    }
+    case "close": {
+      const pr = context.pr;
+      const lines = [
+        `Close #${action.number}${pr ? ` ${pr.title}` : ""} without merging?`,
+        `Pinned to reviewed head ${shortHash(action.head_oid)}.`,
+      ];
+      if (action.comment?.trim()) {
+        lines.push(`Closing comment:\n${action.comment.trim()}`);
+      }
+      if (action.delete_branch) {
+        lines.push(
+          `The branch${pr ? ` ${pr.head_ref}` : ""} is then deleted on GitHub and locally.`,
+        );
+      }
+      lines.push(published);
+      return {
+        title: "Close Pull Request",
+        message: lines.join("\n\n"),
+        confirmLabel: "Close Pull Request",
+        destructive: true,
+      };
+    }
+    case "bulk_merge": {
+      const prList = action.items
+        .map((item) => `#${item.number} (${shortHash(item.head_oid)})`)
+        .join(", ");
+      const lines = [
+        action.dry_run
+          ? `Preview serial merge of ${action.items.length} pull request(s) as ${METHOD_LABEL[action.method]}?`
+          : `Serially merge ${action.items.length} pull request(s) as ${METHOD_LABEL[action.method]}?`,
+        `Targets: ${prList}`,
+      ];
+      if (action.delete_branch) {
+        lines.push("Each merged branch will be deleted on GitHub and locally.");
+      }
+      lines.push(
+        action.dry_run
+          ? `Dry run only — no remote changes will be made on GitHub (${slug}).`
+          : `${published} Merges run serially with rate-limit pacing and cannot be undone from here.`,
+      );
+      return {
+        title: action.dry_run ? "Preview Bulk Merge" : "Bulk Merge Pull Requests",
+        message: lines.join("\n\n"),
+        confirmLabel: action.dry_run ? "Preview" : `Merge ${action.items.length} PRs`,
+        destructive: !action.dry_run,
       };
     }
   }

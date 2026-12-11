@@ -22,6 +22,9 @@ beforeEach(() => {
   confirmed.value = true;
   invoke.mockImplementation(async (command: string) => {
     if (command === "cmd_github_context") return context;
+    if (command === "cmd_github_approve_pr_mutation") {
+      return { token: "tok-1", digest: "d".repeat(64), expires_in_secs: 300, commands: ["gh pr merge 7"] };
+    }
     if (command === "cmd_github_pr_action") return { output: "merged", policy: null };
     throw new Error(`unexpected ${command}`);
   });
@@ -40,6 +43,9 @@ describe("a pull-request action invalidates the shared GitHub context", () => {
   it("a refused or failed action invalidates too, since it may have been applied in part", async () => {
     await readGitHubContext("/repo");
     invoke.mockImplementation(async (command: string) => {
+      if (command === "cmd_github_approve_pr_mutation") {
+        return { token: "tok-2", digest: "d".repeat(64), expires_in_secs: 300, commands: ["gh pr merge 7"] };
+      }
       if (command === "cmd_github_pr_action") throw new Error("merge conflict");
       return context;
     });
