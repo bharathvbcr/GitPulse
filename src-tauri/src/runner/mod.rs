@@ -17,7 +17,8 @@ pub mod provision;
 pub mod registry;
 pub mod service;
 pub mod ssh;
-pub mod transport;
+pub(crate) mod transport;
+#[cfg(feature = "runner-transport-experimental")]
 pub mod tunnel;
 pub mod types;
 pub mod wire;

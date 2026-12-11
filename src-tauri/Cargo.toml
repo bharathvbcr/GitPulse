@@ -27,6 +27,9 @@ gui = [
     "dep:rfd",
     "dep:wry",
 ]
+# Opt-in gate for unwired remote runner transport/tunnel modules retained for
+# future integration. Off by default and enables no GUI dependencies.
+runner-transport-experimental = []
 
 [lib]
 name = "waylode_lib"

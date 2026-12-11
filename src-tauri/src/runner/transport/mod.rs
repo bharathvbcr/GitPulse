@@ -22,17 +22,27 @@
 //!   sessions carry [`RemotePosture::Ungated`] (`"Remote · Ungated"`) and
 //!   refuse unattended permission modes (`bypass`, `preapproved`, `auto_review`).
 
+#[cfg(feature = "runner-transport-experimental")]
 pub mod auth_sock;
+#[cfg(feature = "runner-transport-experimental")]
 pub mod config_parse;
+#[cfg(feature = "runner-transport-experimental")]
 pub mod remote_ops;
+#[cfg(feature = "runner-transport-experimental")]
 pub mod supervisor;
+#[cfg(feature = "runner-transport-experimental")]
 pub mod via;
 
 use super::error::{Code, RunnerRefusal};
+#[cfg(feature = "runner-transport-experimental")]
 use base64::engine::general_purpose::STANDARD_NO_PAD;
+#[cfg(feature = "runner-transport-experimental")]
 use base64::Engine as _;
+#[cfg(feature = "runner-transport-experimental")]
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+#[cfg(feature = "runner-transport-experimental")]
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
@@ -43,6 +53,7 @@ pub const UNIX_SSH_PATH: &str = "/usr/bin/ssh";
 pub const WINDOWS_OPENSSH_PATH: &str = r"C:\Windows\System32\OpenSSH\ssh.exe";
 
 /// Win32 process creation flag suppressing console window flashes on Windows.
+#[cfg(windows)]
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Hard security options carried by every OpenSSH transport invocation.
@@ -63,9 +74,11 @@ pub const KEEPALIVE_SSH_OPTIONS: [&str; 2] = ["ServerAliveInterval=15", "ServerA
 pub const DEFAULT_CONTROL_PERSIST_SECS: u32 = 10;
 
 /// Badge text displayed whenever verified remote Manvi hooks are absent.
+#[cfg(feature = "runner-transport-experimental")]
 pub const REMOTE_UNGATED_BADGE: &str = "Remote · Ungated";
 
 /// Badge text displayed when verified remote Manvi hooks are active.
+#[cfg(feature = "runner-transport-experimental")]
 pub const REMOTE_GATED_BADGE: &str = "Remote · Gated";
 
 /// Applies `CREATE_NO_WINDOW` to `cmd` on Windows; no-op on non-Windows targets.
@@ -131,6 +144,7 @@ pub fn is_ssh_binary_available(path: &Path) -> bool {
 /// Resolves a sibling OpenSSH tool (`ssh-keyscan`, `ssh-keygen`) next to `ssh`,
 /// preserving `.exe` on Windows when `ssh` has an `.exe` extension (handles
 /// both `/` and `\` separators cleanly across OSes).
+#[cfg(feature = "runner-transport-experimental")]
 pub fn sibling_ssh_tool(ssh: &Path, tool_name: &str) -> PathBuf {
     let raw = ssh.to_string_lossy();
     let is_exe = raw.to_ascii_lowercase().ends_with(".exe");
@@ -174,6 +188,7 @@ pub fn validate_host_alias(alias: &str) -> Result<(), RunnerRefusal> {
 /// Whether `host` is a valid SSH destination (`alias` or `user@host`): no
 /// leading `-`, at most one `@`, not starting/ending with `@`, at most 255
 /// bytes, drawn only from `[A-Za-z0-9._-@]`.
+#[cfg(feature = "runner-transport-experimental")]
 pub fn valid_ssh_destination(host: &str) -> bool {
     !host.is_empty()
         && host.len() <= 255
@@ -188,6 +203,7 @@ pub fn valid_ssh_destination(host: &str) -> bool {
 
 /// Whether `dir` is a safe remote POSIX directory (`/`-absolute, `~`, or `~/…`)
 /// with no NUL, CR, or LF and at most 4096 bytes.
+#[cfg(feature = "runner-transport-experimental")]
 pub fn valid_remote_dir(dir: &str) -> bool {
     !dir.is_empty()
         && dir.len() <= 4096
@@ -249,6 +265,7 @@ pub fn sh_quote_recorded(text: &str) -> Result<String, RunnerRefusal> {
 /// A remote directory as one shell word: [`sh_quote_recorded`], except that a
 /// leading `~/` stays outside the quotes so the remote shell expands it (and a
 /// bare `~` is left alone). The same rule as Mavi's `quoted_dir`.
+#[cfg(all(test, unix))]
 pub fn quote_remote_dir(dir: &str) -> Result<String, RunnerRefusal> {
     if !is_remote_text(dir) {
         return Err(refuse_remote_text(dir));
@@ -349,6 +366,7 @@ pub fn build_common_options(
 /// Builds the hardened non-interactive OpenSSH argument vector used by Mavi
 /// remote sessions (`-T`, `BatchMode=yes`, `HARD_SSH_OPTIONS`, keepalives,
 /// `--`, destination, remote command).
+#[cfg(feature = "runner-transport-experimental")]
 pub fn build_mavi_ssh_args(host: &str, remote: &str) -> Vec<String> {
     let mut args: Vec<String> = Vec::with_capacity(24);
     args.push("-T".into());
@@ -374,6 +392,7 @@ pub fn build_mavi_ssh_args(host: &str, remote: &str) -> Vec<String> {
 
 /// Validates a canonical `SHA256:<unpadded-base64>` SSH host-key fingerprint
 /// (must decode to exactly 32 SHA-256 digest bytes).
+#[cfg(feature = "runner-transport-experimental")]
 pub fn validate_host_key_fingerprint(fingerprint: &str) -> Result<String, RunnerRefusal> {
     let trimmed = fingerprint.trim();
     let Some(b64) = trimmed.strip_prefix("SHA256:") else {
@@ -400,6 +419,7 @@ pub fn validate_host_key_fingerprint(fingerprint: &str) -> Result<String, Runner
 
 /// One physical or virtual remote machine, canonically identified by its SSH
 /// host-key fingerprint rather than by transient alias or IP address.
+#[cfg(feature = "runner-transport-experimental")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MachineIdentity {
     /// Canonical `SHA256:<unpadded-b64>` host-key fingerprint.
@@ -414,6 +434,7 @@ pub struct MachineIdentity {
 
 /// Outcome of registering or merging a machine observation into
 /// [`MachineIdentityIndex`].
+#[cfg(feature = "runner-transport-experimental")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MachineMergeOutcome {
     /// First time this host-key fingerprint was observed.
@@ -430,12 +451,14 @@ pub enum MachineMergeOutcome {
 /// Deduplicates remote machines across LAN, Tailscale, and multiple SSH
 /// aliases by keying every identity on its verified SSH host-key fingerprint
 /// (`herdr-app#1282`).
+#[cfg(feature = "runner-transport-experimental")]
 #[derive(Debug, Default, Clone)]
 pub struct MachineIdentityIndex {
     by_fingerprint: BTreeMap<String, MachineIdentity>,
     alias_to_fingerprint: BTreeMap<String, String>,
 }
 
+#[cfg(feature = "runner-transport-experimental")]
 impl MachineIdentityIndex {
     pub fn new() -> Self {
         Self::default()
@@ -544,6 +567,7 @@ impl MachineIdentityIndex {
 
 /// Whether verified remote Manvi policy hooks are enforcing commands on the
 /// remote host.
+#[cfg(feature = "runner-transport-experimental")]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RemotePosture {
@@ -556,6 +580,7 @@ pub enum RemotePosture {
     Gated,
 }
 
+#[cfg(feature = "runner-transport-experimental")]
 impl RemotePosture {
     pub const fn from_verified_manvi_hooks(verified_remote_hooks_present: bool) -> Self {
         if verified_remote_hooks_present {
@@ -588,6 +613,7 @@ impl RemotePosture {
 }
 
 /// Clipboard isolation rule for remote sessions (`herdr#4833`).
+#[cfg(feature = "runner-transport-experimental")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClipboardPolicy {
@@ -598,6 +624,7 @@ pub enum ClipboardPolicy {
 
 /// Resolution rule for `file://` URIs emitted from a remote session
 /// (`herdr-app#1453`).
+#[cfg(feature = "runner-transport-experimental")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FileUriResolution {
@@ -608,6 +635,7 @@ pub enum FileUriResolution {
 
 /// A `file://` reference resolved safely onto a remote host rather than local
 /// disk.
+#[cfg(feature = "runner-transport-experimental")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteFileRef {
     pub remote_host: String,
@@ -618,6 +646,7 @@ pub struct RemoteFileRef {
 
 /// Explicit unidirectional trust boundary between the local desktop host and
 /// every remote machine (`herdr-core#121`, `herdr#4833`, `herdr-app#1453`).
+#[cfg(feature = "runner-transport-experimental")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnidirectionalTrustBoundary {
     /// Always `false`: remote processes can never invoke local RPCs.
@@ -630,6 +659,7 @@ pub struct UnidirectionalTrustBoundary {
     pub posture: RemotePosture,
 }
 
+#[cfg(feature = "runner-transport-experimental")]
 impl UnidirectionalTrustBoundary {
     /// Constructs the enforced trust boundary for a remote machine.
     pub const fn enforced(posture: RemotePosture) -> Self {
@@ -704,6 +734,7 @@ impl UnidirectionalTrustBoundary {
     }
 }
 
+#[cfg(feature = "runner-transport-experimental")]
 fn percent_decode_utf8(input: &str) -> Result<String, RunnerRefusal> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -733,6 +764,7 @@ fn percent_decode_utf8(input: &str) -> Result<String, RunnerRefusal> {
     })
 }
 
+#[cfg(feature = "runner-transport-experimental")]
 fn hex_nibble(b: u8) -> Result<u8, RunnerRefusal> {
     match b {
         b'0'..=b'9' => Ok(b - b'0'),
@@ -749,9 +781,12 @@ fn hex_nibble(b: u8) -> Result<u8, RunnerRefusal> {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "runner-transport-experimental")]
     const FP_A: &str = "SHA256:1du51XbS2iM93jG0GybHe/gSsXwq0auILyUfZ0dzeSg";
+    #[cfg(feature = "runner-transport-experimental")]
     const FP_B: &str = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
+    #[cfg(feature = "runner-transport-experimental")]
     #[test]
     fn machine_identity_deduplicates_lan_and_tailscale_aliases_by_fingerprint() {
         let mut index = MachineIdentityIndex::new();
@@ -792,6 +827,7 @@ mod tests {
         assert_eq!(err.code, Code::HostKeyChanged);
     }
 
+    #[cfg(feature = "runner-transport-experimental")]
     #[test]
     fn unidirectional_trust_boundary_enforces_rpc_clipboard_file_uri_and_ungated_posture() {
         let boundary = UnidirectionalTrustBoundary::enforced(RemotePosture::Ungated);
@@ -853,6 +889,7 @@ mod tests {
         assert_eq!(found_via_path, Some(fake_ssh));
     }
 
+    #[cfg(feature = "runner-transport-experimental")]
     #[test]
     fn sibling_ssh_tool_preserves_windows_exe_suffix() {
         assert_eq!(
@@ -868,6 +905,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "runner-transport-experimental")]
     #[test]
     fn host_key_fingerprint_validation_requires_32_byte_sha256() {
         assert_eq!(validate_host_key_fingerprint(FP_A).unwrap(), FP_A);
