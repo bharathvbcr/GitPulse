@@ -79,7 +79,10 @@ fn child_main(store: &Path) {
     let torn = std::env::var("W9R4_TORN").is_ok();
     let mut failed = 0;
     for k in 0..APPENDS {
-        let ts = T0 + 1_000_000 + (id * 10_000 + k) as u64;
+        // Keep concurrent children within the 30s wall-clock skew tolerance
+        // (matching `claims_store_stress.rs`) while keeping every `(id, k)`
+        // timestamp unique (`APPENDS = 120 < 1_000`).
+        let ts = T0 + 1_000_000 + (id * 1_000 + k) as u64;
         if k == BATCH_AT {
             let batch: Vec<FileClaim> = (0..BATCH_ROWS)
                 .map(|j| declared(id, k, j, pad, ts))
