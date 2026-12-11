@@ -53,11 +53,51 @@ export interface TerminalAgentTouchedFilePayload {
   artifact: boolean;
 }
 
+export type SupervisionEventKind =
+  | "spawn"
+  | "command"
+  | "command_result"
+  | "exit"
+  | "close";
+
+export type TerminalSupervisionEventKind = SupervisionEventKind;
+
+export interface SupervisionGateVerdict {
+  decision: string;
+  checked: boolean;
+  notice?: string;
+}
+
+export type TerminalSupervisionGateVerdict = SupervisionGateVerdict;
+
+/** Emitted by `OrchestrationAuditBroker` on `terminal-supervision-event` and replayed by `cmd_terminal_supervision_replay`. */
+export interface SupervisionEvent {
+  seq: number;
+  ts_ms: number;
+  kind: SupervisionEventKind;
+  repo_path: string;
+  parent_session_id: string;
+  child_session_id: string;
+  launcher: string;
+  title?: string;
+  child_alias?: string;
+  cwd?: string;
+  command?: string;
+  origin?: string;
+  gate_verdict?: SupervisionGateVerdict;
+  duration_ms?: number;
+  exit_code?: number;
+  outcome: string;
+}
+
+export type TerminalSupervisionEventPayload = SupervisionEvent;
+
 export interface PanelEventHandlers {
   onChildSpawned?: (payload: TerminalChildSpawnedPayload) => void;
   onChildClosed?: (payload: TerminalChildClosedPayload) => void;
   onOpenFile?: (payload: TerminalOpenFileRequestPayload) => void;
   onTouchedFile?: (payload: TerminalAgentTouchedFilePayload) => void;
+  onSupervisionEvent?: (payload: TerminalSupervisionEventPayload) => void;
 }
 
 export const MAX_CACHED_AGENT_META = 64;
@@ -191,6 +231,60 @@ function validTouchedFile(raw: unknown): TerminalAgentTouchedFilePayload | null 
   };
 }
 
+const VALID_SUPERVISION_KINDS = new Set<TerminalSupervisionEventKind>([
+  "spawn",
+  "command",
+  "command_result",
+  "exit",
+  "close",
+]);
+
+export function validSupervisionEvent(raw: unknown): TerminalSupervisionEventPayload | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  if (
+    typeof r.kind !== "string" ||
+    !VALID_SUPERVISION_KINDS.has(r.kind as TerminalSupervisionEventKind) ||
+    typeof r.repo_path !== "string" ||
+    !r.repo_path ||
+    typeof r.parent_session_id !== "string" ||
+    !r.parent_session_id ||
+    typeof r.child_session_id !== "string" ||
+    !r.child_session_id
+  ) {
+    return null;
+  }
+  let gateVerdict: SupervisionGateVerdict | undefined;
+  if (r.gate_verdict && typeof r.gate_verdict === "object") {
+    const gv = r.gate_verdict as Record<string, unknown>;
+    if (typeof gv.decision === "string" && typeof gv.checked === "boolean") {
+      gateVerdict = {
+        decision: gv.decision,
+        checked: gv.checked,
+        ...(typeof gv.notice === "string" && gv.notice.length > 0 ? { notice: gv.notice } : {}),
+      };
+    }
+  }
+  return {
+    seq: typeof r.seq === "number" && Number.isFinite(r.seq) && r.seq >= 0 ? Math.floor(r.seq) : 0,
+    ts_ms: typeof r.ts_ms === "number" && Number.isFinite(r.ts_ms) && r.ts_ms >= 0 ? Math.floor(r.ts_ms) : 0,
+    kind: r.kind as SupervisionEventKind,
+    repo_path: r.repo_path,
+    parent_session_id: r.parent_session_id,
+    child_session_id: r.child_session_id,
+    launcher: typeof r.launcher === "string" && r.launcher ? r.launcher : "shell",
+    ...(typeof r.title === "string" && r.title.length > 0 ? { title: r.title } : {}),
+    ...(typeof r.child_alias === "string" && r.child_alias.length > 0 ? { child_alias: r.child_alias } : {}),
+    ...(typeof r.cwd === "string" && r.cwd.length > 0 ? { cwd: r.cwd } : {}),
+    ...(typeof r.command === "string" && r.command.length > 0 ? { command: r.command } : {}),
+    ...(typeof r.origin === "string" && r.origin.length > 0 ? { origin: r.origin } : {}),
+    ...(gateVerdict ? { gate_verdict: gateVerdict } : {}),
+    ...(typeof r.duration_ms === "number" && Number.isFinite(r.duration_ms) ? { duration_ms: Math.floor(r.duration_ms) } : {}),
+    ...(typeof r.exit_code === "number" && Number.isInteger(r.exit_code) ? { exit_code: r.exit_code } : {}),
+    outcome: typeof r.outcome === "string" && r.outcome ? r.outcome : "ok",
+  };
+}
+
 /**
  * Shared O(1) Tauri event router for terminal agent metadata and scoped child
  * terminal orchestration events. Buffers up to `MAX_CACHED_AGENT_META` early
@@ -271,6 +365,13 @@ export function createAgentEventBus(listenFn: EventListen) {
           const parsed = validTouchedFile(event.payload);
           if (!parsed) return;
           for (const sub of panelSubscribers) sub.onTouchedFile?.(parsed);
+        }),
+      ),
+      register(
+        listenFn<unknown>("terminal-supervision-event", (event) => {
+          const parsed = validSupervisionEvent(event.payload);
+          if (!parsed) return;
+          for (const sub of panelSubscribers) sub.onSupervisionEvent?.(parsed);
         }),
       ),
     ])

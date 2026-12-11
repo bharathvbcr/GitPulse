@@ -2,10 +2,26 @@ import { displayName, identityKey, isCaseInsensitiveFs, type PathIdentityOptions
 import { launcherLabel, type TabKind } from "./tabs";
 import type { EffectiveIsolation } from "../isolation/types";
 import type { AgentOscStatus } from "./commandBlocks";
+import type { TerminalSupervisionEventPayload } from "./agentEvents";
+import type { LedgerEvent } from "../ledger/types";
 
 export interface DockAgentStatus {
   label: string;
   cls: string;
+}
+
+export interface DockAgentCommandEntry {
+  id: string;
+  command: string;
+  tsMs: number;
+  gateDecision?: string | null;
+  gateChecked?: boolean | null;
+  gateNotice?: string | null;
+  exitCode?: number | null;
+  durationMs?: number | null;
+  outcome?: string | null;
+  origin?: string | null;
+  running?: boolean;
 }
 
 export interface DockAgentRow {
@@ -30,10 +46,26 @@ export interface DockAgentRow {
   done?: boolean;
   attentionDetail?: string | null;
   lastActivityAt?: number | null;
+  /** Backend PTY session ID used to link parent/child supervision trees and child controls. */
+  backendSessionId?: string | null;
   parentSessionId?: string | null;
   childAlias?: string | null;
+  /** Currently executing or last dispatched orchestrated command, when known. */
+  currentCommand?: string | null;
+  /** Last observed exit code for an orchestrated child session. */
+  exitCode?: number | null;
+  /** Recent orchestrated commands fed by the supervision broker and workspace ledger. */
+  recentCommands?: readonly DockAgentCommandEntry[];
+  /** True when the session has ended (e.g. recently completed headless child shell). */
+  ended?: boolean;
   /** The isolation the session runs under, when it reported one; drawn only when reduced. */
   isolation?: EffectiveIsolation | null;
+}
+
+export interface DockAgentTreeNode {
+  item: DockRepoGroupItem;
+  children: DockAgentTreeNode[];
+  depth: number;
 }
 
 export type DockAgentFilter = "all" | "running" | "attention" | "done";
@@ -90,6 +122,8 @@ export function filterDockAgents(rows: readonly DockAgentRow[], query: string): 
       row.attentionDetail,
       row.status?.label,
       row.childAlias,
+      row.currentCommand,
+      ...(row.recentCommands?.map((entry) => entry.command) ?? []),
     ]
       .filter((part): part is string => typeof part === "string" && part.length > 0)
       .join("\n")
@@ -275,6 +309,194 @@ export function groupDockAgentsByRepo(
       if (byName !== 0) return byName;
       return a.key.localeCompare(b.key);
     });
+}
+
+/**
+ * Organizes a flat list of dock agent items into a parent-child supervision
+ * tree keyed by `backendSessionId` (with `row.id` fallback).
+ *
+ * - Children whose `parentSessionId` matches a present parent node are nested
+ *   under that parent in their original order.
+ * - Orphans (whose parent is absent or filtered out) remain at root depth 0
+ *   so they stay visible and inspectable.
+ * - Cycles are guarded so malformed metadata can never loop.
+ */
+export function buildDockAgentTree(items: readonly DockRepoGroupItem[]): DockAgentTreeNode[] {
+  if (items.length === 0) return [];
+  const nodes: DockAgentTreeNode[] = items.map((item) => ({
+    item,
+    children: [],
+    depth: 0,
+  }));
+  const bySessionId = new Map<string, DockAgentTreeNode>();
+  for (const node of nodes) {
+    const backendId = node.item.row.backendSessionId?.trim();
+    if (backendId && !bySessionId.has(backendId)) {
+      bySessionId.set(backendId, node);
+    }
+    if (node.item.row.id && !bySessionId.has(node.item.row.id)) {
+      bySessionId.set(node.item.row.id, node);
+    }
+  }
+
+  const parentOf = new Map<DockAgentTreeNode, DockAgentTreeNode>();
+  const createsCycle = (child: DockAgentTreeNode, candidateParent: DockAgentTreeNode): boolean => {
+    let cursor: DockAgentTreeNode | undefined = candidateParent;
+    let steps = 0;
+    while (cursor && steps <= nodes.length) {
+      if (cursor === child) return true;
+      cursor = parentOf.get(cursor);
+      steps += 1;
+    }
+    return false;
+  };
+
+  const roots: DockAgentTreeNode[] = [];
+  for (const node of nodes) {
+    const parentId = node.item.row.parentSessionId?.trim();
+    const parent = parentId ? bySessionId.get(parentId) : undefined;
+    if (parent && parent !== node && !createsCycle(node, parent)) {
+      parent.children.push(node);
+      parentOf.set(node, parent);
+    } else {
+      roots.push(node);
+    }
+  }
+
+  const assignDepth = (node: DockAgentTreeNode, depth: number) => {
+    node.depth = depth;
+    for (const child of node.children) assignDepth(child, depth + 1);
+  };
+  for (const root of roots) assignDepth(root, 0);
+  return roots;
+}
+
+const MAX_RECENT_COMMANDS_PER_CHILD = 50;
+
+/** Converts a live/replayed supervision event into a command drawer entry, if it represents a command. */
+export function supervisionEventToCommandEntry(
+  event: TerminalSupervisionEventPayload,
+): DockAgentCommandEntry | null {
+  if (event.kind !== "command" && event.kind !== "command_result") return null;
+  const command = event.command?.trim() ?? "";
+  if (!command) return null;
+  const isResult = event.kind === "command_result";
+  return {
+    id: `sup-${event.seq || event.ts_ms}-${event.kind}`,
+    command,
+    tsMs: event.ts_ms,
+    gateDecision: event.gate_verdict?.decision ?? null,
+    gateChecked: event.gate_verdict?.checked ?? null,
+    gateNotice: event.gate_verdict?.notice ?? null,
+    exitCode: event.exit_code ?? null,
+    durationMs: event.duration_ms ?? null,
+    outcome: event.outcome,
+    origin: event.origin ?? "orchestrator",
+    running: !isResult && event.outcome === "ok" && event.gate_verdict?.decision !== "denied",
+  };
+}
+
+/** Converts a persisted `.devcouncil/ledger.sqlite` `session.command` row into a command drawer entry. */
+export function ledgerEventToCommandEntry(event: LedgerEvent): DockAgentCommandEntry | null {
+  if (event.action !== "session.command") return null;
+  let detail: Record<string, unknown> = {};
+  if (event.detail_json) {
+    try {
+      const parsed = JSON.parse(event.detail_json);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        detail = parsed as Record<string, unknown>;
+      }
+    } catch {
+      /* ignore malformed detail_json */
+    }
+  }
+  const command =
+    (typeof detail.command === "string" && detail.command.trim()) ||
+    "";
+  if (!command) return null;
+  const gv =
+    detail.gate_verdict && typeof detail.gate_verdict === "object"
+      ? (detail.gate_verdict as Record<string, unknown>)
+      : null;
+  const exitCode =
+    typeof detail.exit_code === "number" && Number.isInteger(detail.exit_code)
+      ? detail.exit_code
+      : null;
+  const durationMs =
+    typeof event.duration_ms === "number" && Number.isFinite(event.duration_ms)
+      ? Math.floor(event.duration_ms)
+      : typeof detail.duration_ms === "number" && Number.isFinite(detail.duration_ms)
+        ? Math.floor(detail.duration_ms)
+        : null;
+  const parsedTs = Date.parse(event.ts_utc);
+  const tsMs = Number.isFinite(parsedTs) ? parsedTs : 0;
+  return {
+    id: `ledger-${event.id}`,
+    command,
+    tsMs,
+    gateDecision: gv && typeof gv.decision === "string" ? gv.decision : null,
+    gateChecked: gv && typeof gv.checked === "boolean" ? gv.checked : null,
+    gateNotice: gv && typeof gv.notice === "string" ? gv.notice : null,
+    exitCode,
+    durationMs,
+    outcome: event.outcome ?? null,
+    origin: typeof detail.origin === "string" ? detail.origin : "orchestrator",
+    running: false,
+  };
+}
+
+/**
+ * Merges live/replayed command entries with persisted ledger entries, updating
+ * an in-flight command when its `command_result` arrives and capping per-session
+ * history to `MAX_RECENT_COMMANDS_PER_CHILD` newest-first entries.
+ */
+export function mergeCommandEntries(
+  existing: readonly DockAgentCommandEntry[],
+  incoming: readonly DockAgentCommandEntry[],
+): DockAgentCommandEntry[] {
+  const result = [...existing];
+  for (const next of incoming) {
+    const byId = result.findIndex((item) => item.id === next.id);
+    if (byId >= 0) {
+      result[byId] = { ...result[byId], ...next };
+      continue;
+    }
+    // If a completion arrives for an in-flight command with the same text, update it in place.
+    if (!next.running) {
+      const inflight = result.findIndex(
+        (item) => item.running && item.command === next.command,
+      );
+      if (inflight >= 0) {
+        result[inflight] = {
+          ...result[inflight],
+          ...next,
+          running: false,
+        };
+        continue;
+      }
+    }
+    // Deduplicate ledger reload against already-buffered broker events by (command, close timestamp).
+    const nearDup = result.findIndex(
+      (item) =>
+        item.command === next.command &&
+        Math.abs(item.tsMs - next.tsMs) <= 2_000 &&
+        (item.exitCode ?? null) === (next.exitCode ?? null),
+    );
+    if (nearDup >= 0) {
+      result[nearDup] = {
+        ...next,
+        ...result[nearDup],
+        exitCode: result[nearDup].exitCode ?? next.exitCode,
+        durationMs: result[nearDup].durationMs ?? next.durationMs,
+        gateDecision: result[nearDup].gateDecision ?? next.gateDecision,
+        gateNotice: result[nearDup].gateNotice ?? next.gateNotice,
+      };
+      continue;
+    }
+    result.push(next);
+  }
+  result.sort((a, b) => b.tsMs - a.tsMs);
+  return result.slice(0, MAX_RECENT_COMMANDS_PER_CHILD);
 }
 
 /** The words added to an OSC 7501 status no local agent CLI was seen to send (spec 004 [T-41]). */

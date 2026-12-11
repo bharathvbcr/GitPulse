@@ -1,5 +1,5 @@
 <script module lang="ts">
-  export type { DockAgentRow } from "../terminal/dockAgents";
+  export type { DockAgentCommandEntry, DockAgentRow } from "../terminal/dockAgents";
 </script>
 
 <script lang="ts">
@@ -15,6 +15,8 @@
     Loader2,
     Search,
     ShieldAlert,
+    Square,
+    Terminal,
     X,
   } from "@lucide/svelte";
   import LauncherIcon from "./LauncherIcon.svelte";
@@ -22,6 +24,7 @@
   import { formatAge } from "../storage/format";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import {
+    buildDockAgentTree,
     collectDockAttentionAndDone,
     dockRowSecondary,
     filterDockAgents,
@@ -31,8 +34,10 @@
     isDockAgentRunning,
     isolationReducedBadge,
     sortDockTriageRows,
+    type DockAgentCommandEntry,
     type DockAgentFilter,
     type DockAgentRow,
+    type DockAgentTreeNode,
   } from "../terminal/dockAgents";
   import type { SessionKind } from "../terminal/tabs";
 
@@ -51,6 +56,9 @@
     onGoTo: (id: string) => void;
     onLaunch: (kind: SessionKind) => void;
     onToggleFollow: () => void;
+    onInterruptChild?: (row: DockAgentRow) => void;
+    onCloseChild?: (row: DockAgentRow) => void;
+    onLoadChildCommands?: (backendSessionId: string, repoPath: string | null) => void;
   }
 
   let {
@@ -68,6 +76,9 @@
     onGoTo,
     onLaunch,
     onToggleFollow,
+    onInterruptChild = undefined,
+    onCloseChild = undefined,
+    onLoadChildCommands = undefined,
   }: Props = $props();
 
   const ROW_SELECTOR =
@@ -81,6 +92,8 @@
   // svelte-ignore state_referenced_locally
   let groupMode = $state<"auto" | "repo" | "flat">(initialGroupMode);
   let collapsedGroupKeys = $state<Set<string>>(new Set());
+  let collapsedParentIds = $state<Set<string>>(new Set());
+  let expandedCommandRowIds = $state<Set<string>>(new Set());
   let attentionTrayCollapsed = $state(false);
   let searchInputEl = $state<HTMLInputElement | null>(null);
   let rootEl = $state<HTMLElement | null>(null);
@@ -208,6 +221,60 @@
     collapsedGroupKeys = next;
   }
 
+  function toggleParentCollapsed(id: string) {
+    const next = new Set(collapsedParentIds);
+    if (next.has(id)) next.delete(id);
+    else next.add(id);
+    collapsedParentIds = next;
+  }
+
+  function toggleCommandsDrawer(row: DockAgentRow) {
+    const next = new Set(expandedCommandRowIds);
+    const opening = !next.has(row.id);
+    if (opening) {
+      next.add(row.id);
+      if (row.backendSessionId && onLoadChildCommands) {
+        onLoadChildCommands(row.backendSessionId, row.repoPath ?? currentRepoPath ?? null);
+      }
+    } else {
+      next.delete(row.id);
+    }
+    expandedCommandRowIds = next;
+  }
+
+  function formatDuration(ms: number | null | undefined): string | null {
+    if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) return null;
+    if (ms < 1000) return `${Math.round(ms)}ms`;
+    if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`;
+    const mins = Math.floor(ms / 60_000);
+    const secs = Math.round((ms % 60_000) / 1000);
+    return `${mins}m ${secs}s`;
+  }
+
+  function gateVerdictTone(decision: string | null | undefined): "danger" | "warn" | "neutral" | "info" {
+    if (decision === "denied") return "danger";
+    if (decision === "allow_with_notice" || decision === "ungated") return "warn";
+    if (decision === "allow") return "info";
+    return "neutral";
+  }
+
+  function gateVerdictLabel(decision: string | null | undefined): string | null {
+    switch (decision) {
+      case "allow":
+        return "Allowed";
+      case "allow_with_notice":
+        return "Notice";
+      case "denied":
+        return "Denied";
+      case "ungated":
+        return "Ungated";
+      case "skipped":
+        return "Skipped";
+      default:
+        return decision ? decision : null;
+    }
+  }
+
   function trayRowContext(row: DockAgentRow, isHere: boolean): string | null {
     const repo = row.repoName?.trim() || (isHere ? currentRepoName?.trim() : "") || "";
     const checkout = dockRowSecondary(row, true);
@@ -281,13 +348,44 @@
   }
 </script>
 
-{#snippet agentRow(row: DockAgentRow, onPick: (id: string) => void, isHere: boolean, showRepoLogo: boolean, preferCheckout: boolean)}
+{#snippet agentRow(
+  row: DockAgentRow,
+  onPick: (id: string) => void,
+  isHere: boolean,
+  showRepoLogo: boolean,
+  preferCheckout: boolean,
+  childCount = 0,
+  childrenCollapsed = false,
+  onToggleChildren?: () => void,
+)}
   {@const running = isDockAgentRunning(row)}
   {@const secondary = dockRowSecondary(row, preferCheckout)}
-  <li>
+  {@const isChild = Boolean(row.parentSessionId)}
+  {@const commands = row.recentCommands ?? []}
+  {@const showCommandsToggle = isChild || commands.length > 0}
+  {@const commandsOpen = expandedCommandRowIds.has(row.id)}
+  <div class="flex min-w-0 items-center gap-0.5">
+    {#if childCount > 0 && onToggleChildren}
+      <button
+        type="button"
+        class="gp-icon-btn h-6 w-5 shrink-0 text-textMuted"
+        aria-expanded={!childrenCollapsed}
+        aria-label={childrenCollapsed ? `Expand ${childCount} child sessions` : `Collapse ${childCount} child sessions`}
+        title={childrenCollapsed ? "Expand child sessions" : "Collapse child sessions"}
+        data-testid="dock-agent-tree-toggle"
+        data-parent-id={row.id}
+        onclick={onToggleChildren}
+      >
+        {#if childrenCollapsed}
+          <ChevronRight size={12} aria-hidden="true" />
+        {:else}
+          <ChevronDown size={12} aria-hidden="true" />
+        {/if}
+      </button>
+    {/if}
     <button
       type="button"
-      class="gp-menu-item group min-w-0 focus-visible:outline-2 focus-visible:outline-accent {row.active ? 'bg-accent/10' : ''} {row.disabled ? 'opacity-50' : ''}"
+      class="gp-menu-item group min-w-0 flex-1 focus-visible:outline-2 focus-visible:outline-accent {row.active ? 'bg-accent/10' : ''} {row.disabled ? 'opacity-50' : ''}"
       data-testid="dock-agent-row"
       data-agent-id={row.id}
       aria-current={row.active ? "true" : undefined}
@@ -307,6 +405,11 @@
           <span class="truncate font-medium text-textPrimary">{row.title}</span>
           {#if row.childAlias}
             <span class="gp-chip shrink-0 font-mono" data-tone="neutral" data-kind="label">{row.childAlias}</span>
+          {/if}
+          {#if childCount > 0}
+            <span class="gp-chip shrink-0 tabular-nums" data-tone="neutral" data-kind="count" data-testid="dock-agent-child-count">
+              {childCount} {childCount === 1 ? "child" : "children"}
+            </span>
           {/if}
           {#if gatePostureBadge(row.launcher)}
             {@const gate = gatePostureBadge(row.launcher)}
@@ -335,7 +438,20 @@
           {#if row.attention}
             <span class="gp-chip shrink-0" data-tone={attentionTone(row.attention)} data-kind="label">{row.attention}</span>
           {/if}
+          {#if typeof row.exitCode === "number" && row.ended}
+            <span
+              class="gp-chip shrink-0 font-mono tabular-nums"
+              data-tone={row.exitCode === 0 ? "neutral" : "danger"}
+              data-kind="label"
+              data-testid="dock-agent-exit-code"
+            >exit {row.exitCode}</span>
+          {/if}
         </span>
+        {#if row.currentCommand}
+          <span class="truncate font-mono text-micro text-accent" data-testid="dock-agent-current-command">
+            $ {row.currentCommand}
+          </span>
+        {/if}
         {#if secondary}
           <span class="truncate font-mono text-micro text-textMuted">{secondary}</span>
         {/if}
@@ -356,17 +472,160 @@
       </span>
       <ArrowRight size={12} class="shrink-0 text-textMuted opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100" aria-hidden="true" />
     </button>
+
+    {#if showCommandsToggle || (isChild && (onInterruptChild || onCloseChild))}
+      <div class="flex shrink-0 items-center gap-0.5 pr-0.5" data-testid="dock-agent-child-controls">
+        {#if showCommandsToggle}
+          <button
+            type="button"
+            class="gp-icon-btn h-6 w-6 shrink-0 {commandsOpen ? 'bg-accent/15 text-accent' : 'text-textMuted'}"
+            aria-expanded={commandsOpen}
+            aria-label={commandsOpen ? `Hide recent commands for ${row.title}` : `Show recent commands for ${row.title}`}
+            title={commandsOpen ? "Hide recent commands" : `Recent commands${commands.length > 0 ? ` (${commands.length})` : ""}`}
+            data-testid="dock-agent-commands-toggle"
+            data-agent-id={row.id}
+            onclick={() => toggleCommandsDrawer(row)}
+          >
+            <Terminal size={12} aria-hidden="true" />
+          </button>
+        {/if}
+        {#if isChild && !row.ended && onInterruptChild}
+          <button
+            type="button"
+            class="gp-icon-btn h-6 w-6 shrink-0 text-warn hover:bg-warn/15"
+            aria-label={`Interrupt ${row.title}`}
+            title="Interrupt child session (Ctrl+C)"
+            data-testid="dock-agent-child-interrupt"
+            data-agent-id={row.id}
+            onclick={() => onInterruptChild(row)}
+          >
+            <Square size={11} aria-hidden="true" />
+          </button>
+        {/if}
+        {#if isChild && onCloseChild}
+          <button
+            type="button"
+            class="gp-icon-btn h-6 w-6 shrink-0 text-textMuted hover:bg-danger/15 hover:text-danger"
+            aria-label={`Close ${row.title}`}
+            title={row.ended ? "Dismiss ended child session" : "Close child session"}
+            data-testid="dock-agent-child-close"
+            data-agent-id={row.id}
+            onclick={() => onCloseChild(row)}
+          >
+            <X size={12} aria-hidden="true" />
+          </button>
+        {/if}
+      </div>
+    {/if}
+  </div>
+
+  {#if commandsOpen}
+    <div
+      class="mt-1 mb-1.5 ml-6 rounded-md border border-border/65 bg-surface/70 px-2.5 py-2"
+      data-testid="dock-agent-commands-drawer"
+      data-agent-id={row.id}
+    >
+      <div class="mb-1 flex items-center justify-between gap-2 text-micro text-textMuted">
+        <span class="font-medium text-textSecondary">Recent orchestrated commands</span>
+        {#if commands.length > 0}
+          <span class="tabular-nums">{commands.length}</span>
+        {/if}
+      </div>
+      {#if commands.length === 0}
+        <p class="text-micro text-textMuted" data-testid="dock-agent-commands-empty">
+          No orchestrated commands recorded yet.
+        </p>
+      {:else}
+        <ul role="list" class="flex flex-col gap-1">
+          {#each commands as entry (entry.id)}
+            {@const verdictText = gateVerdictLabel(entry.gateDecision)}
+            {@const durText = formatDuration(entry.durationMs)}
+            <li
+              class="flex min-w-0 flex-wrap items-center gap-1.5 rounded px-1.5 py-1 text-micro hover:bg-surfaceHover/60"
+              data-testid="dock-agent-command-item"
+            >
+              <code class="min-w-0 flex-1 truncate font-mono text-textPrimary" title={entry.command}>
+                $ {entry.command}
+              </code>
+              {#if verdictText}
+                <span
+                  class="gp-chip shrink-0"
+                  data-tone={gateVerdictTone(entry.gateDecision)}
+                  data-kind="label"
+                  title={entry.gateNotice ?? undefined}
+                  data-testid="dock-agent-command-gate"
+                >{verdictText}</span>
+              {/if}
+              {#if entry.running}
+                <Loader2 size={11} class="gp-agent-spinner animate-spin shrink-0 text-accent" aria-hidden="true" />
+              {:else if typeof entry.exitCode === "number"}
+                <span
+                  class="gp-chip shrink-0 font-mono tabular-nums"
+                  data-tone={entry.exitCode === 0 ? "neutral" : "danger"}
+                  data-kind="label"
+                  data-testid="dock-agent-command-exit"
+                >exit {entry.exitCode}</span>
+              {/if}
+              {#if durText}
+                <span class="shrink-0 tabular-nums text-textMuted">{durText}</span>
+              {/if}
+              {#if entry.tsMs > 0}
+                <span class="shrink-0 tabular-nums text-textMuted">{formatAge(entry.tsMs, now)}</span>
+              {/if}
+            </li>
+          {/each}
+        </ul>
+      {/if}
+    </div>
+  {/if}
+{/snippet}
+
+{#snippet treeNode(
+  node: DockAgentTreeNode,
+  onPick: ((id: string) => void) | null,
+  showRepoLogo: boolean,
+  preferCheckout: boolean,
+)}
+  {@const item = node.item}
+  {@const row = item.row}
+  {@const isHere = item.isHere}
+  {@const hasChildren = node.children.length > 0}
+  {@const isCollapsed = hasChildren && collapsedParentIds.has(row.id)}
+  <li data-testid={node.depth > 0 ? "dock-agent-tree-child" : "dock-agent-tree-root"} data-depth={node.depth}>
+    {@render agentRow(
+      row,
+      onPick ?? (item.isHere ? onSelect : onGoTo),
+      isHere,
+      showRepoLogo,
+      preferCheckout,
+      node.children.length,
+      isCollapsed,
+      hasChildren ? () => toggleParentCollapsed(row.id) : undefined,
+    )}
+    {#if hasChildren && !isCollapsed}
+      <ul
+        role="list"
+        class="mt-0.5 ml-4 flex flex-col gap-0.5 pl-1.5"
+        data-testid="dock-agent-children-list"
+        data-parent-id={row.id}
+      >
+        {#each node.children as child (child.item.row.id)}
+          {@render treeNode(child, onPick, showRepoLogo, preferCheckout)}
+        {/each}
+      </ul>
+    {/if}
   </li>
 {/snippet}
 
 {#snippet rowList(rows: DockAgentRow[], onPick: (id: string) => void, isHere: boolean, showRepoLogo = false)}
+  {@const tree = buildDockAgentTree(rows.map((row) => ({ row, isHere })))}
   <!-- Justified: the list only hosts ArrowUp/ArrowDown roving between the
        native row buttons inside it; the buttons are the controls and the
        list itself never takes focus. -->
   <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
   <ul role="list" class="flex flex-col gap-0.5" onkeydown={onListKeydown}>
-    {#each rows as row (row.id)}
-      {@render agentRow(row, onPick, isHere, showRepoLogo, false)}
+    {#each tree as node (node.item.row.id)}
+      {@render treeNode(node, onPick, showRepoLogo, false)}
     {/each}
   </ul>
 {/snippet}
@@ -714,11 +973,12 @@
               </span>
             </button>
             {#if !group.collapsed}
+              {@const groupTree = buildDockAgentTree(group.items)}
               <!-- Justified: hosts ArrowUp/ArrowDown roving between row buttons inside the group. -->
               <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
               <ul role="list" class="mt-1 flex flex-col gap-0.5 pl-2" onkeydown={onListKeydown}>
-                {#each group.items as item (item.row.id)}
-                  {@render agentRow(item.row, item.isHere ? onSelect : onGoTo, item.isHere, false, true)}
+                {#each groupTree as node (node.item.row.id)}
+                  {@render treeNode(node, null, false, true)}
                 {/each}
               </ul>
             {/if}

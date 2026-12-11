@@ -283,3 +283,52 @@ describe("pendingChildSpawns boot listener", () => {
     resetPendingChildSpawnsForTests();
   });
 });
+
+describe("terminal-supervision-event routing", () => {
+  it("validates and routes live supervision events while rejecting malformed payloads", async () => {
+    const { createAgentEventBus, validSupervisionEvent } = await import("./agentEvents");
+    const harness = makeHarness();
+    const bus = createAgentEventBus(harness.listenFn);
+    const seen: unknown[] = [];
+    const unsub = bus.subscribePanelEvents({
+      onSupervisionEvent: (payload) => seen.push(payload),
+    });
+    await Promise.resolve();
+    expect(harness.has("terminal-supervision-event")).toBe(true);
+
+    harness.emit("terminal-supervision-event", {
+      seq: 7,
+      ts_ms: 1_700_000_000_000,
+      kind: "command_result",
+      repo_path: "/repo/gitpulse",
+      parent_session_id: "term-parent",
+      child_session_id: "term-child",
+      launcher: "shell",
+      title: "worker",
+      child_alias: "tests",
+      command: "cargo test",
+      origin: "orchestrator",
+      gate_verdict: { decision: "allow", checked: true },
+      duration_ms: 420,
+      exit_code: 0,
+      outcome: "ok",
+    });
+    harness.emit("terminal-supervision-event", { kind: "unknown", repo_path: "/r", parent_session_id: "p", child_session_id: "c" });
+    harness.emit("terminal-supervision-event", null);
+
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toMatchObject({
+      seq: 7,
+      kind: "command_result",
+      parent_session_id: "term-parent",
+      child_session_id: "term-child",
+      command: "cargo test",
+      gate_verdict: { decision: "allow", checked: true },
+      duration_ms: 420,
+      exit_code: 0,
+    });
+    expect(validSupervisionEvent({ kind: "spawn", repo_path: "", parent_session_id: "p", child_session_id: "c" })).toBeNull();
+    unsub();
+    expect(harness.has("terminal-supervision-event")).toBe(false);
+  });
+});

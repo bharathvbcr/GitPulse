@@ -118,6 +118,30 @@ impl<R: tauri::Runtime> SessionEvents for AppEvents<R> {
     }
 
     fn exit(&self, ended: SessionEnded) {
+        {
+            use tauri::Manager as _;
+            if let Some(terminals) = self.app.try_state::<super::TerminalSessions>() {
+                if let Some(info) = terminals
+                    .orchestration
+                    .take_child_exit_audit(&ended.payload.id)
+                {
+                    let ui = super::orchestrate::AppOrchestrateUiSink::new(self.app.clone());
+                    terminals.audit_broker.record_exit(
+                        &terminals,
+                        Some(&ui),
+                        info.repo_path,
+                        info.parent_session_id,
+                        ended.payload.id.clone(),
+                        info.launcher,
+                        info.title,
+                        info.child_alias,
+                        Some(info.cwd),
+                        ended.payload.exit_code,
+                        Some(info.duration_ms),
+                    );
+                }
+            }
+        }
         self.session_ledger.record_lifecycle(
             "exit",
             serde_json::json!({

@@ -357,4 +357,77 @@ describe("DockAgentsSection", () => {
     expect(asked).not.toContain('data-testid="dock-agent-isolation-reduced"');
     expect(html()).not.toContain('data-testid="dock-agent-isolation-reduced"');
   });
+
+  it("renders child shells hierarchically under their parent with live command, exit code, and per-child controls", () => {
+    const parentRow: DockAgentRow = {
+      id: "tab-parent",
+      backendSessionId: "sess-parent",
+      launcher: "claude",
+      title: "Refactor auth",
+      repoPath: "/work/gitpulse",
+      repoName: "GitPulse",
+      running: true,
+      status: { label: "Working", cls: "text-accent" },
+    };
+    const runningChild: DockAgentRow = {
+      id: "tab-child-1",
+      backendSessionId: "sess-child-1",
+      parentSessionId: "sess-parent",
+      launcher: "shell",
+      title: "Test worker",
+      childAlias: "tests",
+      repoPath: "/work/gitpulse",
+      repoName: "GitPulse",
+      running: true,
+      currentCommand: "cargo test --lib",
+      status: { label: "Running", cls: "text-accent" },
+      recentCommands: [
+        {
+          id: "cmd-1",
+          command: "cargo test --lib",
+          tsMs: Date.now(),
+          gateDecision: "allow",
+          gateChecked: true,
+          running: true,
+        },
+      ],
+    };
+    const endedChild: DockAgentRow = {
+      id: "supervision:sess-child-2",
+      backendSessionId: "sess-child-2",
+      parentSessionId: "sess-parent",
+      launcher: "shell",
+      title: "Lint worker",
+      repoPath: "/work/gitpulse",
+      repoName: "GitPulse",
+      ended: true,
+      exitCode: 0,
+      done: true,
+      disabled: true,
+      status: { label: "Ended", cls: "text-textMuted" },
+    };
+
+    const body = html({
+      here: [parentRow, runningChild, endedChild],
+      elsewhere: [],
+      currentRepoPath: "/work/gitpulse",
+      currentRepoName: "GitPulse",
+      onInterruptChild: vi.fn(),
+      onCloseChild: vi.fn(),
+      onLoadChildCommands: vi.fn(),
+    });
+
+    expect(body).toContain('data-testid="dock-agent-tree-toggle"');
+    expect(body).toContain('data-testid="dock-agent-children-list"');
+    expect(body).toContain('data-testid="dock-agent-child-count"');
+    expect(body).toContain("2 children");
+    expect(body).toContain('data-testid="dock-agent-current-command"');
+    expect(body).toContain("$ cargo test --lib");
+    expect(body).toContain('data-testid="dock-agent-exit-code"');
+    expect(body).toContain("exit 0");
+    expect(body).toContain('data-testid="dock-agent-commands-toggle"');
+    // Running child gets both Interrupt and Close; ended child gets Close only (no Interrupt).
+    expect(body.match(/data-testid="dock-agent-child-interrupt"/g)?.length).toBe(1);
+    expect(body.match(/data-testid="dock-agent-child-close"/g)?.length).toBe(2);
+  });
 });

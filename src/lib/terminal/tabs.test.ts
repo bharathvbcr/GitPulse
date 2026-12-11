@@ -1026,3 +1026,18 @@ describe("createTitleCoalescer's default clock", () => {
     coalescer.dispose();
   });
 });
+
+describe("isSupervisedAgentSession", () => {
+  it("includes agent launchers and orchestrated child shells while excluding standalone human shells", async () => {
+    const { isSupervisedAgentSession } = await import("./tabs");
+    expect(isSupervisedAgentSession("claude")).toBe(true);
+    expect(isSupervisedAgentSession("codex", null)).toBe(true);
+    expect(isSupervisedAgentSession("manvi", undefined)).toBe(true);
+    expect(isSupervisedAgentSession("shell", "parent-session-1")).toBe(true);
+    expect(isSupervisedAgentSession("shell", null)).toBe(false);
+    expect(isSupervisedAgentSession("shell", "")).toBe(false);
+    expect(isSupervisedAgentSession("shell", "   ")).toBe(false);
+    expect(isSupervisedAgentSession("browser", "parent-session-1")).toBe(false);
+    expect(isSupervisedAgentSession("file", "parent-session-1")).toBe(false);
+  });
+});

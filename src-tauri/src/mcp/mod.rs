@@ -5637,7 +5637,7 @@ fn ask_app_to_orchestrate(
                 Ok(s)
             });
             let state = sessions.as_ref().map_err(Clone::clone)?;
-            let ui = crate::terminal::orchestrate::HeadlessOrchestrateUiSink;
+            let ui = crate::terminal::orchestrate::HeadlessOrchestrateUiSink::new(state.clone());
             let allow_shell_reads = crate::tool_config::agent_defaults().allows_agent_shell_reads();
             crate::terminal::orchestrate::execute_with_shell_reads(
                 state,
