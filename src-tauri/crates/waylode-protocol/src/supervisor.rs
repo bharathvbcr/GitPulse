@@ -312,8 +312,8 @@ impl EpochTracker {
 }
 
 /// Enforces fail-closed relay transport URL security:
-/// - Non-loopback endpoints MUST use `https://` or `wss://`.
-/// - Cleartext `http://` / `ws://` is permitted ONLY for strict loopback hosts
+/// - Non-loopback endpoints MUST use `https` or `wss`.
+/// - Cleartext `http` / `ws` schemes are permitted ONLY for strict loopback hosts
 ///   (`127.0.0.1`, `localhost`, `[::1]`).
 /// - Embedded credentials (`user:pass@host`) are always rejected.
 pub fn assert_secure_relay_url(raw_url: &str) -> Result<url::Url> {
