@@ -308,7 +308,7 @@ fn resolve(program: &str) -> Result<(String, Option<std::ffi::OsString>), String
     Ok((resolved, path))
 }
 
-fn command_for(program: &str, path: Option<std::ffi::OsString>) -> Command {
+fn base_command_for(program: &str, path: Option<std::ffi::OsString>) -> Command {
     let mut command = Command::new(program);
     if let Some(path) = path {
         command.env("PATH", path);
@@ -336,11 +336,25 @@ fn command_for(program: &str, path: Option<std::ffi::OsString>) -> Command {
     command
 }
 
-/// The command that runs a remote agent: [`command_for`], then the
+fn command_for(program: &str, path: Option<std::ffi::OsString>) -> Command {
+    let mut command = base_command_for(program, path);
+    crate::sysload::lease::apply_launcher_env(&mut command);
+    command
+}
+
+/// The command that runs a remote agent: [`base_command_for`], then the
 /// environment cleared to what ssh needs ([`ssh::confine_env`]), last, so no
-/// variable set or kept before it reaches the host through `SendEnv`.
+/// variable set or kept before it reaches the host through `SendEnv` and local
+/// `lease-bin` entries are never leaked to remote ssh invocations.
 fn ssh_command(program: &str, path: Option<std::ffi::OsString>) -> Command {
-    let mut command = command_for(program, path);
+    let clean_path = path.map(|p| {
+        if let Some(config) = crate::tool_config::default_config_dir() {
+            crate::sysload::lease::path_without_bin(&crate::sysload::lease::bin_dir(&config), &p)
+        } else {
+            p
+        }
+    });
+    let mut command = base_command_for(program, clean_path);
     ssh::confine_env(&mut command);
     command
 }
@@ -1072,10 +1086,43 @@ mod tests {
 
     #[test]
     fn a_remote_agent_command_carries_only_the_kept_environment() {
-        let command = ssh_command("ssh", Some("/usr/bin:/bin".into()));
+        let lease_bin = crate::tool_config::default_config_dir()
+            .map(|c| crate::sysload::lease::bin_dir(&c))
+            .unwrap_or_else(|| PathBuf::from("/tmp/lease-bin"));
+        let polluted_path = std::env::join_paths([
+            lease_bin.as_os_str(),
+            std::ffi::OsStr::new("/usr/bin"),
+            std::ffi::OsStr::new("/bin"),
+        ])
+        .unwrap();
+        let command = ssh_command("ssh", Some(polluted_path));
         let envs: Vec<_> = command.get_envs().collect();
         // Cleared last: no removal from command_for survives as an entry, and
         // every value left is one ssh needs.
+        for (name, value) in &envs {
+            assert!(
+                value.is_some(),
+                "ssh_command must not retain env_remove entries: {name:?}"
+            );
+            assert_ne!(
+                *name,
+                std::ffi::OsStr::new(crate::hooks::lease_env::BIN_ENV)
+            );
+            assert_ne!(
+                *name,
+                std::ffi::OsStr::new(crate::hooks::lease_env::LEGACY_BIN_ENV)
+            );
+            if *name == std::ffi::OsStr::new("PATH") {
+                let path = value.unwrap();
+                assert!(
+                    !std::env::split_paths(path).any(|entry| entry == lease_bin),
+                    "ssh_command PATH must omit local lease-bin: {path:?}"
+                );
+            }
+        }
+        // Keep original assertions below:
+        let command = ssh_command("ssh", Some("/usr/bin:/bin".into()));
+        let envs: Vec<_> = command.get_envs().collect();
         for (name, value) in &envs {
             assert!(
                 value.is_some(),

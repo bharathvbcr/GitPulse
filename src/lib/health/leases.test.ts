@@ -72,7 +72,7 @@ describe("lease wording", () => {
     expect(missesLine(status({ misses: 3, misses_truncated: true }))).toContain("At least 3 builds");
     expect(unleasedLine(status({ unleased_running: null, unleased_error: "the process table couldn't be read" }))).toContain("couldn't be counted");
     expect(unleasedLine(status({ unleased_running: 0 }))).toContain("Every running heavy build holds a slot");
-    expect(unleasedLine(status({ unleased_running: 3 }))).toContain("3 cargo or go builds running hold no slot");
+    expect(unleasedLine(status({ unleased_running: 3 }))).toContain("3 heavy builds running hold no slot");
   });
 
   it("shows a lock with no record as an unknown holder, and ages a holder and a waiter", () => {

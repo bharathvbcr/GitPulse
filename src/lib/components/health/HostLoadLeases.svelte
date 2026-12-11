@@ -114,7 +114,7 @@
     {/each}
     {#if leases.links_missing}
       <p class="text-warn" data-testid="host-load-lease-links">
-        The cargo and go wrappers are not in place: {leases.links_missing}
+        The build tool wrappers are not in place: {leases.links_missing}
       </p>
     {/if}
 

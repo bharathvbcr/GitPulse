@@ -29,9 +29,13 @@
 //!   and says so loudly, unless the governor refuses new work; then it keeps
 //!   waiting and gives up (exit 75, nothing built) at `wait_hard_s`.
 
-use std::ffi::{CString, OsStr, OsString};
+#[cfg(unix)]
+use std::ffi::CString;
+use std::ffi::{OsStr, OsString};
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -104,16 +108,26 @@ fn is_dev_or_watch_script(script: Option<&str>) -> bool {
     )
 }
 
+fn normalized_program_name(program: &str) -> String {
+    let base = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    let stripped = crate::fs_entry::strip_suffix_ascii_ci(base, ".exe")
+        .or_else(|| crate::fs_entry::strip_suffix_ascii_ci(base, ".cmd"))
+        .or_else(|| crate::fs_entry::strip_suffix_ascii_ci(base, ".bat"))
+        .unwrap_or(base);
+    stripped.to_ascii_lowercase()
+}
+
 /// Whether `program` invoked with `words` is a heavy build/test/check command
 /// that should take a build lease.
 pub fn is_leased_command(program: &str, words: &[String]) -> bool {
-    if matches!(program, "cargo" | "go") {
-        return leased(program, words);
+    let prog = normalized_program_name(program);
+    if matches!(prog.as_str(), "cargo" | "go") {
+        return leased(&prog, words);
     }
     if has_any_flag(words, &["--help", "-h"]) {
         return false;
     }
-    match program {
+    match prog.as_str() {
         "bun" => {
             if has_any_flag(words, &["--version", "-v", "--watch", "-w"]) {
                 return false;
@@ -744,32 +758,72 @@ pub fn resolve_program(
     own_exe: &Path,
 ) -> Option<PathBuf> {
     let own = std::fs::canonicalize(own_exe).ok();
+    #[cfg(windows)]
+    let skip_norm: Vec<String> = skip
+        .iter()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .collect();
     for dir in std::env::split_paths(path) {
-        if dir.as_os_str().is_empty() || skip.iter().any(|s| s == &dir) {
+        if dir.as_os_str().is_empty() {
             continue;
         }
-        let candidate = dir.join(name);
-        let Ok(meta) = std::fs::metadata(&candidate) else {
+        #[cfg(unix)]
+        if skip.iter().any(|s| s == &dir) {
             continue;
+        }
+        #[cfg(windows)]
+        {
+            let dir_norm = dir.to_string_lossy().to_ascii_lowercase();
+            if skip_norm.iter().any(|s| s == &dir_norm) {
+                continue;
+            }
+        }
+        #[cfg(unix)]
+        let candidates = [dir.join(name)];
+        #[cfg(windows)]
+        let candidates = {
+            let mut list = Vec::new();
+            let base = dir.join(name);
+            if base.extension().is_some() {
+                list.push(base);
+            } else {
+                let pathext =
+                    std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
+                for ext in pathext.split(';').filter(|e| !e.is_empty()) {
+                    list.push(dir.join(format!("{name}{ext}")));
+                }
+                list.push(base);
+            }
+            list
         };
-        if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
-            continue;
+        for candidate in candidates {
+            let Ok(meta) = std::fs::metadata(&candidate) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            #[cfg(unix)]
+            if meta.permissions().mode() & 0o111 == 0 {
+                continue;
+            }
+            let canonical = std::fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
+            let is_wrapper = Some(&canonical) == own.as_ref()
+                || canonical.file_name().is_some_and(|f| {
+                    let s = f.to_string_lossy().to_ascii_lowercase();
+                    s.starts_with("waylode-hook") || s.starts_with("gitpulse-hook")
+                });
+            if is_wrapper {
+                continue;
+            }
+            return Some(candidate);
         }
-        let canonical = std::fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
-        let is_wrapper = Some(&canonical) == own.as_ref()
-            || canonical.file_name().is_some_and(|f| {
-                let s = f.to_string_lossy();
-                s.starts_with("waylode-hook") || s.starts_with("gitpulse-hook")
-            });
-        if is_wrapper {
-            continue;
-        }
-        return Some(candidate);
     }
     None
 }
 
-/// Replaces this process with `program`. Returns only if that failed.
+/// Replaces this process with `program` on Unix. Returns only if that failed.
+#[cfg(unix)]
 fn exec(
     program: &Path,
     argv0: &str,
@@ -819,16 +873,140 @@ fn exec(
     std::io::Error::last_os_error()
 }
 
+/// On Windows, spawns `program` inside a kill-on-close Job Object while
+/// keeping `_grant` (the slot lock) alive until the child exits, then returns
+/// the child's exit code.
+#[cfg(windows)]
+fn run_windows_child(
+    program: &Path,
+    args: &[OsString],
+    env: Vec<(OsString, OsString)>,
+    _grant: Option<Grant>,
+) -> i32 {
+    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::process::ChildExt;
+    use std::process::Command;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    use windows_sys::Win32::System::Threading::{ResumeThread, CREATE_SUSPENDED};
+
+    struct KillOnCloseJob(HANDLE);
+    impl Drop for KillOnCloseJob {
+        fn drop(&mut self) {
+            // SAFETY: handle created by `CreateJobObjectW` and closed once here.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+
+    let mut cmd = Command::new(program);
+    cmd.args(args).env_clear().envs(env);
+    let mut child = match crate::procguard::spawn_locked_with_flags(&mut cmd, CREATE_SUSPENDED) {
+        Ok(child) => child,
+        Err(error) => return finish(error, program),
+    };
+
+    // Create a kill-on-close Job Object and attach the suspended child before
+    // resuming it so killing `waylode-hook.exe` tears down the build tree and
+    // drops the slot lock automatically.
+    let job = (|| -> Option<KillOnCloseJob> {
+        // SAFETY: null security attributes and name request an unnamed job.
+        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if handle.is_null() {
+            return None;
+        }
+        let job = KillOnCloseJob(handle);
+        // SAFETY: zeroed `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` is valid.
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // SAFETY: `limits` is live and its exact byte size is passed.
+        let ok = unsafe {
+            SetInformationJobObject(
+                job.0,
+                JobObjectExtendedLimitInformation,
+                std::ptr::addr_of!(limits).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        // SAFETY: `job.0` and `child.as_raw_handle()` are valid live handles.
+        let assigned = unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle() as HANDLE) };
+        if assigned == 0 {
+            return None;
+        }
+        Some(job)
+    })();
+
+    let thread = child.main_thread_handle().as_raw_handle() as HANDLE;
+    // SAFETY: `child` owns its live main thread handle.
+    if unsafe { ResumeThread(thread) } == u32::MAX {
+        let error = std::io::Error::last_os_error();
+        let _ = child.kill();
+        let _ = child.wait();
+        drop(job);
+        return finish(error, program);
+    }
+
+    let code = match child.wait() {
+        Ok(status) => status.code().unwrap_or(1),
+        Err(error) => finish(error, program),
+    };
+    drop(job);
+    code
+}
+
+/// Runs `program` directly, replacing this process on Unix or supervising the
+/// child on Windows while holding `grant`.
+fn execute_program(
+    program: &Path,
+    argv0: &str,
+    args: &[OsString],
+    env: Vec<(OsString, OsString)>,
+    grant: Option<Grant>,
+) -> i32 {
+    #[cfg(unix)]
+    {
+        if let Some(grant) = &grant {
+            if let Err(error) = grant.keep_for_exec() {
+                // The descriptor would close at exec and take the lock with it:
+                // the build would run holding nothing. Say so.
+                say_stderr(&format!(
+                    "waylode: did NOT keep the build slot across exec ({error}); this build runs without holding one"
+                ));
+            }
+        }
+        finish(exec(program, argv0, args, env), program)
+    }
+    #[cfg(windows)]
+    {
+        let _ = argv0;
+        run_windows_child(program, args, env, grant)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (program, argv0, args, env, grant);
+        126
+    }
+}
+
 /// `(program, args)` when this process was started as a lease wrapper:
-/// as `cargo` / `go` (a link in `lease-bin`), or as
-/// `gitpulse-hook lease [--] <program> <args>`.
+/// as `<tool>` (a link in `lease-bin`), or as
+/// `waylode-hook lease [--] <program> <args>`.
 pub fn invocation(argv: &[OsString]) -> Option<(String, Vec<OsString>)> {
-    let name = Path::new(argv.first()?)
+    let raw_name = Path::new(argv.first()?)
         .file_name()?
         .to_string_lossy()
         .into_owned();
-    if PROGRAMS.contains(&name.as_str()) {
-        return Some((name, argv[1..].to_vec()));
+    let norm = normalized_program_name(&raw_name);
+    if PROGRAMS.contains(&norm.as_str()) {
+        return Some((norm, argv[1..].to_vec()));
     }
     if argv.get(1).map(OsString::as_os_str) != Some(OsStr::new(SUBCOMMAND)) {
         return None;
@@ -839,10 +1017,10 @@ pub fn invocation(argv: &[OsString]) -> Option<(String, Vec<OsString>)> {
         _ => rest,
     };
     let program = rest.first()?.to_string_lossy().into_owned();
-    let program = Path::new(&program)
-        .file_name()?
-        .to_string_lossy()
-        .into_owned();
+    let program = normalized_program_name(&program);
+    if program.is_empty() {
+        return None;
+    }
     Some((program, rest[1..].to_vec()))
 }
 
@@ -1038,7 +1216,7 @@ fn run(program: &str, args: &[OsString]) -> i32 {
         && !booked
         && crate::harness::steward::active_throttle_for_cwd(&cwd).is_some();
     if !should_enter_wrapper(nested, booked, is_leased, settings.mode, steward_active) {
-        return finish(exec(&real, program, args, base_env()), &real);
+        return execute_program(&real, program, args, base_env(), None);
     }
 
     let label = label_of(program, args);
@@ -1175,18 +1353,8 @@ fn run(program: &str, args: &[OsString]) -> i32 {
     );
     set.push((HELD_ENV, slot.clone()));
     set.push((LEGACY_HELD_ENV, slot));
-    if let Some(grant) = &grant {
-        if let Err(error) = grant.keep_for_exec() {
-            // The descriptor would close at exec and take the lock with it:
-            // the build would run holding nothing. Say so.
-            say_stderr(&format!(
-                "waylode: did NOT keep the build slot across exec ({error}); this build runs without holding one"
-            ));
-        }
-    }
     let env = exec_env(base_env(), &set, &defaults);
-    let error = exec(&real, program, &forwarded, env);
-    finish(error, &real)
+    execute_program(&real, program, &forwarded, env, grant)
 }
 
 fn finish(error: std::io::Error, real: &Path) -> i32 {
@@ -1209,10 +1377,7 @@ fn unleased(real: &Path, program: &str, args: &[OsString], why: &str) -> i32 {
             "gitpulse: and this unleased build could NOT be counted for Health ({error}), so Health will not show it."
         ));
     }
-    finish(
-        exec(real, program, args, std::env::vars_os().collect()),
-        real,
-    )
+    execute_program(real, program, args, std::env::vars_os().collect(), None)
 }
 
 const MISS_PREFIX: &str = "leasemiss-";
@@ -1518,5 +1683,39 @@ mod universal_lease_tests {
                 "{prog} {args:?} should NOT be leased"
             );
         }
+    }
+
+    #[test]
+    fn build_is_leased_detects_all_ten_tools_with_full_paths_and_windows_extensions() {
+        for (prog, args) in [
+            ("/Users/dev/.cargo/bin/cargo", &["test"][..]),
+            ("/usr/local/go/bin/go", &["build", "./..."][..]),
+            ("/opt/homebrew/bin/bun", &["test"][..]),
+            ("C:\\Program Files\\nodejs\\npm.cmd", &["run", "build"][..]),
+            ("C:\\tools\\pnpm.CMD", &["test"][..]),
+            ("/repo/node_modules/.bin/vitest", &["run"][..]),
+            ("/repo/node_modules/.bin/tsc", &["--noEmit"][..]),
+            ("/usr/bin/pytest", &["tests/"][..]),
+            (
+                "C:\\Program Files\\CMake\\bin\\cmake.exe",
+                &["--build", "out"][..],
+            ),
+            ("/usr/bin/xcodebuild", &["-scheme", "App", "build"][..]),
+        ] {
+            assert!(
+                crate::hooks::build_is_leased(prog, &words(args)),
+                "build_is_leased should detect {prog} {args:?}"
+            );
+        }
+        assert!(!crate::hooks::build_is_leased(
+            "/opt/homebrew/bin/bun",
+            &words(&["run", "dev"])
+        ));
+        let (parsed, _) = invocation(&[
+            OsString::from(r"C:\Users\dev\.config\waylode\lease-bin\cargo.EXE"),
+            OsString::from("build"),
+        ])
+        .expect("invocation should match Windows .exe");
+        assert_eq!(parsed, "cargo");
     }
 }

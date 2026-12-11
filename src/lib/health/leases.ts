@@ -78,7 +78,7 @@ export function unleasedLine(status: LeaseStatus): string {
   const n = status.unleased_running;
   return n === 0
     ? "Every running heavy build holds a slot."
-    : `${n} cargo or go build${n === 1 ? "" : "s"} running hold${n === 1 ? "s" : ""} no slot: ${n === 1 ? "it" : "they"} never went through the lease wrapper.`;
+    : `${n} heavy build${n === 1 ? "" : "s"} running hold${n === 1 ? "s" : ""} no slot: ${n === 1 ? "it" : "they"} never went through the lease wrapper.`;
 }
 
 /** What one session's activity says, in a sentence. */

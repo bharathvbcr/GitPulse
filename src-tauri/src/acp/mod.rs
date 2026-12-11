@@ -436,12 +436,7 @@ impl Drop for AcpClient {
 }
 
 impl AcpClient {
-    /// Spawns an ACP agent child process strictly via
-    /// `crate::engine::process::build_capture_command` and `procguard::spawn`.
-    pub fn spawn(
-        config: AcpLaunchConfig,
-        permission_callback: Option<PermissionCallback>,
-    ) -> Result<Self, AcpError> {
+    fn build_spawn_command(config: &AcpLaunchConfig) -> std::process::Command {
         let arg_refs: Vec<&str> = config.args.iter().map(String::as_str).collect();
         let extra_env: Vec<(&str, &str)> = config
             .env
@@ -459,9 +454,20 @@ impl AcpClient {
             path_var.as_deref(),
             home.as_deref(),
         );
+        crate::sysload::lease::apply_launcher_env(&mut cmd);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        cmd
+    }
+
+    /// Spawns an ACP agent child process strictly via
+    /// `crate::engine::process::build_capture_command` and `procguard::spawn`.
+    pub fn spawn(
+        config: AcpLaunchConfig,
+        permission_callback: Option<PermissionCallback>,
+    ) -> Result<Self, AcpError> {
+        let mut cmd = Self::build_spawn_command(&config);
 
         let (mut child, registration) =
             procguard::spawn(&mut cmd, "acp agent", crate::procguard::Ownership::Owned)

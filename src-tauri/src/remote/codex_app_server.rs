@@ -326,15 +326,21 @@ pub struct CodexAppServerClient {
 }
 
 impl CodexAppServerClient {
-    /// Spawns `codex app-server` (or configured mock binary) with piped stdio
-    /// and starts the background NDJSON JSON-RPC reader task.
-    pub fn spawn(config: CodexLaunchConfig) -> Result<Self, CodexError> {
+    fn build_spawn_command(config: &CodexLaunchConfig) -> Command {
         let mut cmd = Command::new(&config.program);
         cmd.args(&config.args)
             .current_dir(&config.cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        crate::sysload::lease::apply_launcher_env(&mut cmd);
+        cmd
+    }
+
+    /// Spawns `codex app-server` (or configured mock binary) with piped stdio
+    /// and starts the background NDJSON JSON-RPC reader task.
+    pub fn spawn(config: CodexLaunchConfig) -> Result<Self, CodexError> {
+        let mut cmd = Self::build_spawn_command(&config);
 
         // Started through procguard, like every long-lived child: trust
         // admission, its own process group, and the quit sweep.

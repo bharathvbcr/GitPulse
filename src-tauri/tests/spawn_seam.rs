@@ -159,6 +159,13 @@ const ALLOWED: &[(&str, &str)] = &[
         "the canonical SSH seam: scrubs GITPULSE_* env vars and hands every \
          Command to process::run_bounded_capped with strict timeouts and output caps",
     ),
+    (
+        "src/hooks/lease_wrapper.rs",
+        "Windows build-lease supervisor: spawns the real build executable under \
+         `LockedSpawn::spawn_locked` inside a kill-on-close Job Object while \
+         holding the slot file lock (Unix uses `execve` instead). Not git, and a \
+         gate permit, timeout or output cap would break long-running user builds",
+    ),
 ];
 
 #[test]

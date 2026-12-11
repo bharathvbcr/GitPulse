@@ -187,7 +187,7 @@ pub(super) struct LeaseFacts {
     pub wait_hard_s: u64,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn live_lease_facts(input: &HookInput, availability: &Availability) -> LeaseFacts {
     use crate::sysload::lease::{self, capacity, Dir, Load, Own};
     let settings = crate::tool_config::host_load_leases();
@@ -246,7 +246,7 @@ fn live_lease_facts(input: &HookInput, availability: &Availability) -> LeaseFact
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn live_lease_facts(_input: &HookInput, _availability: &Availability) -> LeaseFacts {
     LeaseFacts::default()
 }

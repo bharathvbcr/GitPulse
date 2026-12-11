@@ -255,7 +255,11 @@ fn the_links_are_made_repaired_by_rename_and_refused_without_a_hook_to_point_at(
     assert_eq!(std::fs::read_link(&cargo).unwrap(), hook);
     assert_eq!(std::fs::read_link(&go).unwrap(), hook);
     let leftovers = std::fs::read_dir(bin_dir(config)).unwrap().count();
-    assert_eq!(leftovers, 2, "no temporary link is left behind");
+    assert_eq!(
+        leftovers,
+        LINKED_PROGRAMS.len(),
+        "no temporary link is left behind"
+    );
 }
 
 #[cfg(unix)]
@@ -602,11 +606,17 @@ fn a_hook_that_is_not_a_lease_wrapper_is_never_linked_and_takes_its_stale_links_
     std::fs::copy(&stale, &other).unwrap();
     let refused = ensure_links(&config, &stale).unwrap_err();
     assert!(
-        refused.contains("removed the cargo and go link(s)"),
+        refused.contains("removed the ") && refused.contains("cargo") && refused.contains("go"),
         "{refused}"
     );
-    assert!(cargo.symlink_metadata().is_err());
-    assert!(bin_dir(&config).join("go").symlink_metadata().is_err());
+    for name in LINKED_PROGRAMS {
+        assert!(
+            wrapper_entry_path(&bin_dir(&config), name)
+                .symlink_metadata()
+                .is_err(),
+            "{name} stale link should be removed"
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -671,13 +681,13 @@ fn a_hook_that_cannot_be_asked_makes_and_takes_away_no_link() {
         "a working link is not replaced by one that could not be checked: {first}"
     );
     // Links whose own target could not be asked are not taken away either.
-    for name in ["cargo", "go"] {
+    for name in LINKED_PROGRAMS {
         let link = bin_dir(&config).join(name);
         std::fs::remove_file(&link).unwrap();
         std::os::unix::fs::symlink(&silent, &link).unwrap();
     }
     let second = ensure_links(&config, &silent).unwrap_err();
-    for name in ["cargo", "go"] {
+    for name in LINKED_PROGRAMS {
         assert_eq!(
             std::fs::read_link(bin_dir(&config).join(name)).ok(),
             Some(silent.clone()),
@@ -689,4 +699,111 @@ fn a_hook_that_cannot_be_asked_makes_and_takes_away_no_link() {
     // Health and routing still say the links are not verified.
     let problem = links_problem(&bin_dir(&config), None).unwrap();
     assert!(problem.contains("not verified"), "{problem}");
+}
+
+#[test]
+fn linked_programs_matches_wrapper_programs_for_target_os() {
+    let expected: Vec<&str> = crate::hooks::lease_wrapper::PROGRAMS
+        .iter()
+        .copied()
+        .filter(|&name| cfg!(target_os = "macos") || name != "xcodebuild")
+        .collect();
+    assert_eq!(LINKED_PROGRAMS, expected.as_slice());
+    if cfg!(target_os = "macos") {
+        assert_eq!(LINKED_PROGRAMS.len(), 10);
+    } else {
+        assert_eq!(LINKED_PROGRAMS.len(), 9);
+        assert!(!LINKED_PROGRAMS.contains(&"xcodebuild"));
+    }
+}
+
+#[test]
+fn resolve_hook_binary_prefers_waylode_hook_with_gitpulse_fallback() {
+    let temp = tempfile::tempdir().unwrap();
+    let app_exe = temp.path().join("waylode");
+    let primary_name = if cfg!(windows) {
+        "waylode-hook.exe"
+    } else {
+        "waylode-hook"
+    };
+    let legacy_name = if cfg!(windows) {
+        "gitpulse-hook.exe"
+    } else {
+        "gitpulse-hook"
+    };
+    // Neither present: returns primary path so diagnostics name waylode-hook.
+    assert_eq!(
+        resolve_hook_binary(Some(&app_exe)),
+        Some(temp.path().join(primary_name))
+    );
+    // Legacy only: falls back to gitpulse-hook.
+    let legacy = temp.path().join(legacy_name);
+    std::fs::write(&legacy, b"").unwrap();
+    assert_eq!(resolve_hook_binary(Some(&app_exe)), Some(legacy));
+    // Primary present: prefers waylode-hook over gitpulse-hook.
+    let primary = temp.path().join(primary_name);
+    std::fs::write(&primary, b"").unwrap();
+    assert_eq!(resolve_hook_binary(Some(&app_exe)), Some(primary));
+}
+
+#[test]
+fn windows_cmd_shim_formats_and_parses_round_trip() {
+    let hook = Path::new(r"C:\Program Files\Waylode\waylode-hook.exe");
+    let shim = format_windows_cmd_shim(hook, "cargo").expect("valid shim");
+    assert!(shim.contains("@echo off"));
+    assert!(shim.contains("lease -- cargo %*"));
+    assert_eq!(
+        parse_windows_cmd_shim(&shim, "cargo"),
+        Some(hook.to_path_buf())
+    );
+    assert_eq!(parse_windows_cmd_shim(&shim, "npm"), None);
+    assert!(format_windows_cmd_shim(Path::new("bad\"path"), "cargo").is_err());
+}
+
+#[test]
+fn path_without_bin_strips_only_the_lease_folder() {
+    let bin = Path::new("/c/lease-bin");
+    let joined = std::env::join_paths(["/c/lease-bin", "/usr/bin", "/bin"]).unwrap();
+    let stripped = path_without_bin(bin, joined.as_os_str());
+    let parts: Vec<String> = std::env::split_paths(&stripped)
+        .map(|p| p.display().to_string())
+        .collect();
+    assert_eq!(parts, ["/usr/bin", "/bin"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn ensure_links_installs_and_verifies_every_linked_program() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path();
+    let hook = temp.path().join("waylode-hook");
+    crate::test_support::fake_lease_hook(&hook);
+    ensure_links(config, &hook).unwrap();
+    let bin = bin_dir(config);
+    for name in LINKED_PROGRAMS {
+        assert_eq!(
+            std::fs::read_link(bin.join(name)).unwrap(),
+            hook,
+            "missing link for {name}"
+        );
+    }
+    assert_eq!(links_problem(&bin, Some(&hook)), None);
+    let env = launcher_env_with(
+        Some(config),
+        Some(std::ffi::OsStr::new("/usr/bin")),
+        crate::tool_config::LeaseMode::On,
+        false,
+    );
+    let path = env
+        .iter()
+        .find_map(|(k, v)| (*k == "PATH").then(|| v.clone()).flatten())
+        .expect("PATH injected");
+    assert_eq!(std::env::split_paths(&path).next().unwrap(), bin);
+    let off = launcher_env_with(
+        Some(config),
+        Some(std::ffi::OsStr::new("/usr/bin")),
+        crate::tool_config::LeaseMode::Off,
+        false,
+    );
+    assert!(off.iter().all(|(k, v)| *k != "PATH" && v.is_none()));
 }
