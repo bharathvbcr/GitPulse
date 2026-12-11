@@ -463,6 +463,9 @@ pub(crate) fn create(input: &HookInput, gate: Gate<'_>, progress: &AtomicI32) ->
     if let Some(low) = &created.low_disk {
         notes.push(format!("build caches: {}", low.message()));
     }
+    for warning in &created.worktree_include_warnings {
+        notes.push(warning.clone());
+    }
     match &created.devmap {
         crate::engine::worktree::DevmapOutcome::Failed { error } => {
             notes.push(format!("DevMap store not seeded: {error}"))

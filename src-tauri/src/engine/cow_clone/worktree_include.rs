@@ -35,27 +35,27 @@
 //!
 //! # Secrets
 //!
-//! This can copy secrets-bearing files: `.env`, `.env.local`, `*.pem`,
-//! private keys, cloud credentials files, anything the repository's owner
-//! listed and ignored. That is the point of the convention (the documented
-//! example is `.env`), and it is acceptable because:
-//!
-//! * nothing leaves the machine or the user: the copy goes from one of the
-//!   user's checkouts to another, on the same volume, with the source's
-//!   permissions (a reflink or `fs::copy` keeps the mode bits);
-//! * the copy stays ignored in the worktree (checked above), so it cannot be
-//!   committed by accident any more easily than the original;
-//! * only what the repository lists is copied, never a guess: no
-//!   `.worktreeinclude`, no copy;
-//! * an agent running in the worktree could already read the original through
-//!   the main checkout, which shares the user's account.
-//!
-//! What is copied is logged by path, never by content.
+//! `.worktreeinclude` can list secret-bearing files (`.env`, `.env.local`,
+//! `*.pem`, private keys, cloud credentials, or innocuous files with embedded
+//! tokens). By default (`CacheSelection::allow_secret_worktree_include == false`),
+//! [`copy_included`] scans `.worktreeinclude` via
+//! [`crate::leak_scan::worktree_include::scan_worktree_include`], aborts
+//! fail-closed if `.worktreeinclude` cannot be read safely (e.g. symlink or
+//! oversized), and skips any planned file whose path matches a risky pattern,
+//! contains a `dc_redact` secret hit, exceeds the content-scan byte limit, or
+//! cannot be read for scanning. Blocked paths and categories are recorded in
+//! `CacheReport::worktree_include_warnings` without ever logging or returning
+//! secret values.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path};
 
 use super::{CacheReport, CacheSelection, STANDARD_CACHE_DIRS, VIRTUALENV_DIRS};
+use crate::leak_scan::worktree_include::{
+    classify_worktreeinclude_pattern, scan_worktree_include, SecretCopyCategory,
+    MAX_SCANNED_FILE_BYTES,
+};
+use crate::leak_scan::Tally;
 use crate::sysload::{Reading, LOW_DISK_FLOOR};
 
 /// The file, at the anchor checkout's root.
@@ -80,6 +80,29 @@ pub(super) fn copy_included(
     report: &mut CacheReport,
     skipped: &mut Vec<String>,
 ) {
+    let scan = scan_worktree_include(anchor);
+    if !scan.present {
+        return;
+    }
+    if let Some(reason) = scan.unreadable_reason {
+        let msg = format!("{REPORT_NAME}: {reason}");
+        report.failures.push(msg.clone());
+        report.worktree_include_warnings.push(msg);
+        return;
+    }
+    let mut flagged_from_scan: HashMap<String, SecretCopyCategory> = HashMap::new();
+    for warning in &scan.warnings {
+        for rel in &warning.matched_paths {
+            flagged_from_scan
+                .entry(rel.clone())
+                .and_modify(|existing| {
+                    if warning.category == SecretCopyCategory::DetectedSecret {
+                        *existing = SecretCopyCategory::DetectedSecret;
+                    }
+                })
+                .or_insert(warning.category);
+        }
+    }
     match plan(anchor, worktree) {
         Ok(None) => {}
         Ok(Some(paths)) if paths.is_empty() => {}
@@ -90,7 +113,14 @@ pub(super) fn copy_included(
                     return;
                 }
             }
-            copy_planned(anchor, worktree, &paths, selection, report);
+            copy_planned(
+                anchor,
+                worktree,
+                &paths,
+                &flagged_from_scan,
+                selection,
+                report,
+            );
         }
         Err(error) => report.failures.push(format!("{REPORT_NAME}: {error}")),
     }
@@ -162,6 +192,7 @@ fn copy_planned(
     anchor: &Path,
     worktree: &Path,
     paths: &[String],
+    flagged_from_scan: &HashMap<String, SecretCopyCategory>,
     selection: &CacheSelection,
     report: &mut CacheReport,
 ) {
@@ -186,6 +217,15 @@ fn copy_planned(
         let destination = worktree.join(relative);
         if destination.symlink_metadata().is_ok() {
             continue;
+        }
+        if !selection.allow_secret_worktree_include {
+            if let Some(warning) =
+                secret_block_warning(&source, relative, meta.len(), flagged_from_scan)
+            {
+                log::warn!("{warning}");
+                report.worktree_include_warnings.push(warning);
+                continue;
+            }
         }
         if byte_copied.saturating_add(meta.len()) > selection.caps.max_bytes {
             report.failures.push(format!(
@@ -221,6 +261,62 @@ fn copy_planned(
             report.included.join(", ")
         );
     }
+}
+
+/// Returns a warning string (without any secret values) if `relative` must be
+/// blocked from copying under default secret-safe `.worktreeinclude` rules.
+fn secret_block_warning(
+    source: &Path,
+    relative: &str,
+    file_len: u64,
+    flagged_from_scan: &HashMap<String, SecretCopyCategory>,
+) -> Option<String> {
+    if let Some(category) = flagged_from_scan
+        .get(relative)
+        .copied()
+        .or_else(|| classify_worktreeinclude_pattern(relative))
+    {
+        return Some(format!(
+            "{REPORT_NAME}: skipped `{relative}` ({}); blocked by default to avoid copying secrets across worktrees",
+            category.label()
+        ));
+    }
+    if file_len > MAX_SCANNED_FILE_BYTES {
+        return Some(format!(
+            "{REPORT_NAME}: skipped `{relative}` (exceeds {MAX_SCANNED_FILE_BYTES}-byte secret-scan limit); blocked by default"
+        ));
+    }
+    let bytes = match std::fs::read(source) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            return Some(format!(
+                "{REPORT_NAME}: skipped `{relative}` (could not read for secret scan: {e}); blocked by default"
+            ));
+        }
+    };
+    let mut tally = Tally::default();
+    tally.scan_blob(relative, &bytes);
+    if tally.hits_total > 0 {
+        let mut rules: Vec<&'static str> = Vec::new();
+        for hit in &tally.hits {
+            if !rules.contains(&hit.rule) {
+                rules.push(hit.rule);
+            }
+        }
+        let detail = if rules.is_empty() {
+            SecretCopyCategory::DetectedSecret.label().to_string()
+        } else {
+            format!(
+                "{}: {}",
+                SecretCopyCategory::DetectedSecret.label(),
+                rules.join(", ")
+            )
+        };
+        return Some(format!(
+            "{REPORT_NAME}: skipped `{relative}` ({detail}); blocked by default to avoid copying secrets across worktrees"
+        ));
+    }
+    None
 }
 
 /// Creates the directories between `root` and `relative`'s file, refusing any

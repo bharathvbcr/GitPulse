@@ -62,4 +62,14 @@ describe("what a worktree operation left undone", () => {
     expect(worktreeSetupNotices({ clone_budget: budget }, "create")).toEqual([budget]);
     expect(worktreeSetupNotices({ clone_budget: budget }, "merge")).toEqual([]);
   });
+
+  it("after a create, emits .worktreeinclude secret-scan warnings and ignores them on merge or remove", () => {
+    const warnings = [
+      ".worktreeinclude: skipped `.env` (dotenv file); blocked by default to avoid copying secrets across worktrees",
+      ".worktreeinclude: skipped `local-dev.json` (file containing detected secret: github personal access token); blocked by default to avoid copying secrets across worktrees",
+    ];
+    expect(worktreeSetupNotices({ worktree_include_warnings: warnings }, "create")).toEqual(warnings);
+    expect(worktreeSetupNotices({ worktree_include_warnings: warnings }, "merge")).toEqual([]);
+    expect(worktreeSetupNotices({ worktree_include_warnings: warnings }, "remove")).toEqual([]);
+  });
 });

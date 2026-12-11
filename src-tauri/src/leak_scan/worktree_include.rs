@@ -16,7 +16,7 @@ use std::path::{Component, Path};
 pub const WORKTREE_INCLUDE_FILE: &str = ".worktreeinclude";
 const MAX_INCLUDE_FILE_BYTES: u64 = 1 << 20;
 const MAX_MATCHED_FILES_PER_PATTERN: usize = 64;
-const MAX_SCANNED_FILE_BYTES: u64 = 1024 * 1024;
+pub const MAX_SCANNED_FILE_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
