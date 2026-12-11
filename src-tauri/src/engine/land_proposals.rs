@@ -1850,6 +1850,481 @@ pub fn extract_conflict_keys(
     Ok(inspection.conflicts.into_iter().map(|c| c.key).collect())
 }
 
+// ── Shared Proposal Verification & Landing Pipeline ──────────────────────────
+
+type RepoVerifiedTreeMap = Mutex<HashMap<PathBuf, ConflictVerdictCache>>;
+
+fn verified_tree_registry() -> &'static RepoVerifiedTreeMap {
+    static REGISTRY: OnceLock<RepoVerifiedTreeMap> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn canonical_repo_key(repo: &Path) -> PathBuf {
+    std::fs::canonicalize(repo).unwrap_or_else(|_| repo.to_path_buf())
+}
+
+/// Records that `tree_oid` passed scratch verification for `repo`.
+pub fn record_verified_proposal_tree(repo: &Path, tree_oid: &str) -> Result<(), CommandError> {
+    let key = canonical_repo_key(repo);
+    let mut map = verified_tree_registry()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    map.entry(key).or_default().mark_verified_tree(tree_oid)
+}
+
+/// Returns `true` iff `tree_oid` was previously verified in scratch for `repo`.
+pub fn is_proposal_tree_verified(repo: &Path, tree_oid: &str) -> bool {
+    let key = canonical_repo_key(repo);
+    let map = verified_tree_registry()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    map.get(&key)
+        .is_some_and(|cache| cache.is_tree_verified(tree_oid))
+}
+
+fn verify_tree_oid(repo: &Path, oid: &str, label: &str) -> Result<(), CommandError> {
+    if !is_full_lowercase_oid(oid) {
+        return Err(format!("{label} must be a full lowercase tree OID, got {oid:?}").into());
+    }
+    let obj_type = git_text(repo, &["cat-file", "-t", "--end-of-options", oid])?;
+    if obj_type.trim() != "tree" {
+        return Err(format!(
+            "{label} {oid} is a {:?}, expected \"tree\"",
+            obj_type.trim()
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Builds a quarantined commit object referencing `tree_oid` and migrates it into
+/// the repository ODB without mutating any branch ref, index, or working tree.
+fn build_quarantined_commit_from_tree(
+    repo: &Path,
+    tree_oid: &str,
+    tip_oid: &str,
+    source_commit_oid: &str,
+    squash: bool,
+    message: &str,
+) -> Result<String, CommandError> {
+    verify_tree_oid(repo, tree_oid, "tree_oid")?;
+    verify_commit_oid(repo, tip_oid, "tip_oid")?;
+    verify_commit_oid(repo, source_commit_oid, "source_commit_oid")?;
+
+    let quarantine = ObjectQuarantine::new(repo).map_err(|e| CommandError::plain(e.to_string()))?;
+    let alternates = quarantine_alternates(repo)?;
+
+    let mut commit_args: Vec<&str> = SNAPSHOT_IDENTITY_ARGS.to_vec();
+    commit_args.extend(["commit-tree", tree_oid, "-p", tip_oid]);
+    if !squash && source_commit_oid != tip_oid {
+        commit_args.extend(["-p", source_commit_oid]);
+    }
+    commit_args.extend(["-F", "-"]);
+
+    let commit_out = run_quarantined_with_stdin(
+        repo,
+        &quarantine,
+        &alternates,
+        &commit_args,
+        message.as_bytes(),
+        DEFAULT_TIMEOUT,
+    )?;
+    let commit_oid = String::from_utf8_lossy(&commit_out).trim().to_string();
+    if !is_full_lowercase_oid(&commit_oid) {
+        return Err(format!("commit-tree returned invalid OID: {commit_oid:?}").into());
+    }
+
+    let oid_list = format!("{commit_oid}\n");
+    let pack_bytes = run_quarantined_with_stdin(
+        repo,
+        &quarantine,
+        &alternates,
+        &["pack-objects", "--stdout", "-q"],
+        oid_list.as_bytes(),
+        DEFAULT_TIMEOUT,
+    )?;
+    let unpack_run = git_captured_with_stdin(repo, &["unpack-objects", "-q"], &pack_bytes)?
+        .require_complete("git unpack-objects")?;
+    if !unpack_run.success {
+        return Err(format!(
+            "Failed to migrate candidate commit from quarantine: {}",
+            String::from_utf8_lossy(&unpack_run.stderr).trim()
+        )
+        .into());
+    }
+    drop(quarantine);
+    Ok(commit_oid)
+}
+
+/// Request to verify a resolved proposal tree OID inside a pooled scratch worktree.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerifyProposalTreeRequest {
+    pub proposal_ref: String,
+    pub tree_oid: String,
+    #[serde(default)]
+    pub target_tip_oid: Option<String>,
+    #[serde(default)]
+    pub squash: bool,
+}
+
+/// Result of scratch verification for a resolved proposal tree OID.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifyProposalTreeResult {
+    pub proposal_ref: String,
+    pub tree_oid: String,
+    pub verified_tree_oid: String,
+    pub candidate_commit_oid: String,
+    pub verified: bool,
+    pub green_ref_note: Option<String>,
+}
+
+/// Builds a quarantined candidate commit from `request.tree_oid`, verifies it in
+/// a pooled scratch worktree via `verify_candidate_in_scratch`, and records the
+/// exact verified tree OID in the per-repo verification cache.
+pub fn verify_resolved_proposal_tree(
+    repo: &Path,
+    request: &VerifyProposalTreeRequest,
+    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+) -> Result<VerifyProposalTreeResult, CommandError> {
+    let pkg = read_proposal_by_ref(repo, &request.proposal_ref)?
+        .ok_or_else(|| format!("Proposal ref {} does not exist", request.proposal_ref))?;
+    let target_tip = request
+        .target_tip_oid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&pkg.summary.tip_oid);
+    let message = format!(
+        "gitpulse: verify resolved proposal {}\n\nSource-Commit: {}\n",
+        request.proposal_ref, pkg.summary.source_commit_oid
+    );
+    let candidate_commit_oid = build_quarantined_commit_from_tree(
+        repo,
+        &request.tree_oid,
+        target_tip,
+        &pkg.summary.source_commit_oid,
+        request.squash,
+        &message,
+    )?;
+
+    let (verified, green_ref_note) =
+        crate::engine::land_queue::verify_candidate_in_scratch_default(
+            repo,
+            &candidate_commit_oid,
+            gate,
+        )?;
+    if !verified {
+        return Err("Scratch verification did not verify the resolved proposal tree".into());
+    }
+    record_verified_proposal_tree(repo, &request.tree_oid)?;
+
+    Ok(VerifyProposalTreeResult {
+        proposal_ref: pkg.summary.ref_name,
+        tree_oid: request.tree_oid.clone(),
+        verified_tree_oid: request.tree_oid.clone(),
+        candidate_commit_oid,
+        verified: true,
+        green_ref_note,
+    })
+}
+
+/// Variant of [`verify_resolved_proposal_tree`] accepting a custom scratch verifier
+/// (used by tests to exercise the full quarantined commit + scratch + cache pipeline).
+#[cfg(test)]
+pub(crate) fn verify_resolved_proposal_tree_with(
+    repo: &Path,
+    request: &VerifyProposalTreeRequest,
+    verifier: &mut dyn FnMut(&Path, &str) -> Result<(), String>,
+    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+) -> Result<VerifyProposalTreeResult, CommandError> {
+    let pkg = read_proposal_by_ref(repo, &request.proposal_ref)?
+        .ok_or_else(|| format!("Proposal ref {} does not exist", request.proposal_ref))?;
+    let target_tip = request
+        .target_tip_oid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&pkg.summary.tip_oid);
+    let message = format!(
+        "gitpulse: verify resolved proposal {}\n\nSource-Commit: {}\n",
+        request.proposal_ref, pkg.summary.source_commit_oid
+    );
+    let candidate_commit_oid = build_quarantined_commit_from_tree(
+        repo,
+        &request.tree_oid,
+        target_tip,
+        &pkg.summary.source_commit_oid,
+        request.squash,
+        &message,
+    )?;
+
+    let (verified, green_ref_note) = crate::engine::land_queue::verify_candidate_in_scratch_with(
+        repo,
+        &candidate_commit_oid,
+        verifier,
+        gate,
+    )?;
+    if !verified {
+        return Err("Scratch verification did not verify the resolved proposal tree".into());
+    }
+    record_verified_proposal_tree(repo, &request.tree_oid)?;
+
+    Ok(VerifyProposalTreeResult {
+        proposal_ref: pkg.summary.ref_name,
+        tree_oid: request.tree_oid.clone(),
+        verified_tree_oid: request.tree_oid.clone(),
+        candidate_commit_oid,
+        verified: true,
+        green_ref_note,
+    })
+}
+
+/// Request to land a verified, resolved proposal tree onto `target_branch` via CAS.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LandProposalTreeRequest {
+    pub proposal_ref: String,
+    pub target_branch: String,
+    pub tree_oid: String,
+    #[serde(default)]
+    pub verified_tree_oid: Option<String>,
+    /// Resolution origin: `"human"`, `"model"`, or `"cache"` (defaults to `"model"`).
+    #[serde(default)]
+    pub origin: Option<String>,
+    /// True if any conflicted file is held for manual review / disagreement.
+    #[serde(default)]
+    pub held: bool,
+    #[serde(default)]
+    pub hold_reason: Option<String>,
+    /// Whether `decide_land` requires exact tree verification even for rule/human origins.
+    #[serde(default)]
+    pub verify_required: Option<bool>,
+    #[serde(default)]
+    pub squash: bool,
+    #[serde(default)]
+    pub commit_message: Option<String>,
+}
+
+/// Outcome of landing a resolved proposal tree onto a target branch via atomic CAS.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LandProposalTreeResult {
+    pub proposal_ref: String,
+    pub target_branch: String,
+    pub before_oid: String,
+    pub landed_oid: String,
+    pub tree_oid: String,
+    pub verified_tree_oid: Option<String>,
+    pub proposal_dropped: bool,
+    pub decision_proposes: bool,
+    pub conflict_keys_checked: usize,
+}
+
+/// Builds a real [`LandAnswer`] from the proposal's actual [`ConflictFileKey`]
+/// entries (extracted via quarantined `merge-tree`), never synthetic dummy keys.
+pub fn build_proposal_land_answer(
+    repo: &Path,
+    pkg: &ProposalPackage,
+    ours_commit: &str,
+    origin: Option<&str>,
+    held: bool,
+    hold_reason: Option<&str>,
+) -> Result<LandAnswer, CommandError> {
+    let mut keys = extract_conflict_keys(repo, ours_commit, &pkg.summary.source_commit_oid)?;
+    if keys.is_empty() && ours_commit != pkg.summary.tip_oid {
+        keys = extract_conflict_keys(repo, &pkg.summary.tip_oid, &pkg.summary.source_commit_oid)?;
+    }
+    if keys.is_empty() {
+        let zero = absent_oid_for_len(pkg.summary.source_commit_oid.len());
+        keys = pkg
+            .files
+            .iter()
+            .map(|file| {
+                ConflictFileKey::new(
+                    file.path.clone(),
+                    zero,
+                    file.blob_oid.clone(),
+                    file.blob_oid.clone(),
+                    "000000",
+                    file.mode.clone(),
+                    file.mode.clone(),
+                )
+            })
+            .collect();
+    }
+    if keys.is_empty() {
+        return Err(format!(
+            "Proposal {} contains no conflicted files",
+            pkg.summary.ref_name
+        )
+        .into());
+    }
+
+    let origin_label = origin.unwrap_or("model");
+    let hold_msg = hold_reason
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("held for manual review");
+    let files = keys
+        .into_iter()
+        .map(|key| {
+            let mut verdict = if matches!(origin_label, "human" | "cache") {
+                FileResolutionVerdict::resolved_by_rule(key, None, None)
+            } else {
+                FileResolutionVerdict::proposed_by_model(key, None, None)
+            };
+            if held {
+                verdict.hold_reason = Some(hold_msg.to_string());
+            }
+            verdict
+        })
+        .collect();
+    Ok(LandAnswer { files })
+}
+
+/// Enforces [`decide_land`] over real [`ConflictFileKey`] entries, advances
+/// `refs/heads/<target_branch>` via atomic CAS `git update-ref`, and drops the
+/// consumed proposal ref without mutating the active working tree.
+pub fn land_resolved_proposal_tree(
+    repo: &Path,
+    request: &LandProposalTreeRequest,
+    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+) -> Result<LandProposalTreeResult, CommandError> {
+    let target_branch = normalize_branch_name(&request.target_branch)?.to_string();
+    let target_ref = format!("refs/heads/{target_branch}");
+    verify_tree_oid(repo, &request.tree_oid, "tree_oid")?;
+
+    let pkg = read_proposal_by_ref(repo, &request.proposal_ref)?
+        .ok_or_else(|| format!("Proposal ref {} does not exist", request.proposal_ref))?;
+
+    let before_oid = git_text(
+        repo,
+        &[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{target_ref}^{{commit}}"),
+        ],
+    )?
+    .trim()
+    .to_string();
+    verify_commit_oid(repo, &before_oid, "target branch tip")?;
+
+    let answer = build_proposal_land_answer(
+        repo,
+        &pkg,
+        &before_oid,
+        request.origin.as_deref(),
+        request.held,
+        request.hold_reason.as_deref(),
+    )?;
+    let conflict_keys_checked = answer.files.len();
+
+    let effective_verified = request
+        .verified_tree_oid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            if is_proposal_tree_verified(repo, &request.tree_oid) {
+                Some(request.tree_oid.clone())
+            } else {
+                None
+            }
+        });
+
+    let decision = decide_land(&LandDecisionInput {
+        answer: Some(&answer),
+        candidate_tree_oid: &request.tree_oid,
+        verified_tree_oid: effective_verified.as_deref(),
+        verify_required: request.verify_required.unwrap_or(true),
+    });
+    if !decision.allowed {
+        return Err(format!(
+            "Proposal landing refused by decide_land: {}",
+            decision
+                .reason_message()
+                .unwrap_or_else(|| "decision blocked".to_string())
+        )
+        .into());
+    }
+
+    let message = request
+        .commit_message
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            format!(
+                "Land resolved proposal {} onto {target_branch}\n\nSource-Commit: {}\nProposal-Ref: {}\n",
+                &pkg.summary.source_commit_oid[..pkg.summary.source_commit_oid.len().min(12)],
+                pkg.summary.source_commit_oid,
+                pkg.summary.ref_name,
+            )
+        });
+
+    let landed_oid = build_quarantined_commit_from_tree(
+        repo,
+        &request.tree_oid,
+        &before_oid,
+        &pkg.summary.source_commit_oid,
+        request.squash,
+        &message,
+    )?;
+
+    let update_argv = [
+        "git",
+        "update-ref",
+        "--no-deref",
+        target_ref.as_str(),
+        landed_oid.as_str(),
+        before_oid.as_str(),
+    ];
+    gate(&update_argv)?;
+
+    let update_run = git_captured(
+        repo,
+        &[
+            "update-ref",
+            "--no-deref",
+            &target_ref,
+            &landed_oid,
+            &before_oid,
+        ],
+    )?
+    .require_complete("git update-ref")?;
+    if !update_run.success {
+        return Err(format!(
+            "CAS ref update failed for {target_ref} (expected {before_oid}): {}",
+            String::from_utf8_lossy(&update_run.stderr).trim()
+        )
+        .into());
+    }
+
+    let drop_argv = [
+        "git",
+        "update-ref",
+        "-d",
+        "--no-deref",
+        pkg.summary.ref_name.as_str(),
+        pkg.summary.proposal_commit_oid.as_str(),
+    ];
+    gate(&drop_argv)?;
+    let proposal_dropped = drop_proposal_by_ref(repo, &pkg.summary.ref_name)?;
+
+    Ok(LandProposalTreeResult {
+        proposal_ref: pkg.summary.ref_name,
+        target_branch,
+        before_oid,
+        landed_oid,
+        tree_oid: request.tree_oid.clone(),
+        verified_tree_oid: effective_verified,
+        proposal_dropped,
+        decision_proposes: decision.proposes,
+        conflict_keys_checked,
+    })
+}
+
 // ── Tests ────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]

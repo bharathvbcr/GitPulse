@@ -21,6 +21,7 @@ const pending = writable(false);
 const pendingReveal = writable(false);
 const panelOpen = writable(false);
 const draftProbe = writable(0);
+const pendingProposal = writable<string | null>(null);
 
 /** Read-only view for the Overview pane, which consumes requests. */
 export const conflictsFocusRequest = { subscribe: pending.subscribe };
@@ -30,6 +31,25 @@ export const conflictsPanelOpen = { subscribe: panelOpen.subscribe };
 
 /** Monotonic probe counter bumped whenever conflict drafts may have changed. */
 export const conflictDraftProbe = { subscribe: draftProbe.subscribe };
+
+/** Pending ODB proposal ref requested to be preloaded in `ConflictEditor`. */
+export const pendingProposalRef = { subscribe: pendingProposal.subscribe };
+
+/** Takes and clears the pending proposal ref so `ConflictEditor` loads it once. */
+export function takePendingProposalRef(): string | null {
+  const ref = get(pendingProposal);
+  if (ref !== null) pendingProposal.set(null);
+  return ref;
+}
+
+/** Opens `ConflictEditor` on Work → Overview with a persisted ODB proposal ref preloaded. */
+export function openConflictProposal(proposalRef: string): void {
+  const trimmed = proposalRef.trim();
+  if (trimmed) {
+    pendingProposal.set(trimmed);
+  }
+  openConflicts();
+}
 
 /** Records whether `WorkOverviewPane` currently renders `#work-conflicts`. */
 export function setConflictsPanelOpen(open: boolean): void {

@@ -125,6 +125,104 @@ pub async fn cmd_build_resolved_proposal_tree(
     .await
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerifyProposalTreeInput {
+    pub proposal_ref: String,
+    pub tree_oid: String,
+    pub target_tip_oid: Option<String>,
+    pub squash: Option<bool>,
+}
+
+/// Verifies a resolved ODB proposal tree in a pooled scratch worktree and
+/// records the exact verified tree OID for subsequent landing.
+#[tauri::command(async)]
+pub async fn cmd_verify_proposal_tree(
+    repo_path: String,
+    request: VerifyProposalTreeInput,
+) -> Result<Guarded<crate::engine::land_proposals::VerifyProposalTreeResult>, IpcError> {
+    off_thread(move || {
+        crate::engine::process::mark_user_action(&repo_path);
+        let repo = validate_repo(&repo_path)?;
+        let fold = VerdictFold::default();
+        let engine_req = crate::engine::land_proposals::VerifyProposalTreeRequest {
+            proposal_ref: request.proposal_ref,
+            tree_oid: request.tree_oid,
+            target_tip_oid: request.target_tip_oid,
+            squash: request.squash.unwrap_or(false),
+        };
+        let mut gate = |argv: &[&str]| -> Result<(), CommandError> {
+            let verdict = guard(&repo_path, argv)?;
+            fold.record(verdict);
+            Ok(())
+        };
+        let output = crate::engine::land_proposals::verify_resolved_proposal_tree(
+            &repo,
+            &engine_req,
+            &mut gate,
+        )?;
+        Ok(Guarded {
+            policy: fold.finish().unwrap_or_else(no_git_verdict),
+            output,
+        })
+    })
+    .await
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LandProposalTreeInput {
+    pub proposal_ref: String,
+    pub target_branch: String,
+    pub tree_oid: String,
+    pub verified_tree_oid: Option<String>,
+    pub origin: Option<String>,
+    pub held: Option<bool>,
+    pub hold_reason: Option<String>,
+    pub verify_required: Option<bool>,
+    pub squash: Option<bool>,
+    pub commit_message: Option<String>,
+}
+
+/// Enforces `decide_land` over real conflict keys, advances `target_branch` via
+/// atomic CAS `git update-ref`, and drops the consumed proposal ref.
+#[tauri::command(async)]
+pub async fn cmd_land_proposal_tree(
+    repo_path: String,
+    request: LandProposalTreeInput,
+) -> Result<Guarded<crate::engine::land_proposals::LandProposalTreeResult>, IpcError> {
+    off_thread(move || {
+        crate::engine::process::mark_user_action(&repo_path);
+        let repo = validate_repo(&repo_path)?;
+        let fold = VerdictFold::default();
+        let engine_req = crate::engine::land_proposals::LandProposalTreeRequest {
+            proposal_ref: request.proposal_ref,
+            target_branch: request.target_branch,
+            tree_oid: request.tree_oid,
+            verified_tree_oid: request.verified_tree_oid,
+            origin: request.origin,
+            held: request.held.unwrap_or(false),
+            hold_reason: request.hold_reason,
+            verify_required: request.verify_required,
+            squash: request.squash.unwrap_or(false),
+            commit_message: request.commit_message,
+        };
+        let mut gate = |argv: &[&str]| -> Result<(), CommandError> {
+            let verdict = guard(&repo_path, argv)?;
+            fold.record(verdict);
+            Ok(())
+        };
+        let output = crate::engine::land_proposals::land_resolved_proposal_tree(
+            &repo,
+            &engine_req,
+            &mut gate,
+        )?;
+        Ok(Guarded {
+            policy: fold.finish().unwrap_or_else(no_git_verdict),
+            output,
+        })
+    })
+    .await
+}
+
 #[cfg(test)]
 #[path = "conflict_tests.rs"]
 mod tests;

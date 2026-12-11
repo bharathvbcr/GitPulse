@@ -3040,6 +3040,8 @@ pub enum PrAction {
         delete_branch: bool,
         head_oid: String,
     },
+    /// Retargets an existing pull request onto a new base branch (`gh pr edit --base`).
+    EditBase { number: u64, base: String },
 }
 
 /// The exact argv a [`PrAction`] runs, program name included — the single
@@ -3142,6 +3144,19 @@ pub fn pr_action_argv(
             if *delete_branch {
                 args.push("--delete-branch".into());
             }
+        }
+        PrAction::EditBase { number, base } => {
+            if *number == 0 {
+                return Err("Invalid pull request number".into());
+            }
+            crate::engine::git_writer::validate_ref_name(base)
+                .map_err(|e| e.wrap(|e| format!("Base branch: {e}")))?;
+            args.extend([
+                "edit".to_string(),
+                number.to_string(),
+                "--base".to_string(),
+                base.clone(),
+            ]);
         }
     }
     args.extend(gh_repo_flags(remote));

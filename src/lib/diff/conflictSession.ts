@@ -1,4 +1,5 @@
 import { invoke } from "../ipc/invoke";
+import type { Guarded } from "../stores/harnessStore";
 import { recordEditorDrafts } from "../files/editorDraftRegistry";
 import { flushOnPageHide } from "../async/deferredWrite";
 import type { ConflictDocument, ConflictResolutionChoice } from "./conflict";
@@ -72,6 +73,61 @@ export async function buildResolvedProposalTree(
   request: BuildProposalTreeInput,
 ): Promise<ResolvedProposalTree> {
   return invoke<ResolvedProposalTree>("cmd_build_resolved_proposal_tree", { repoPath, request });
+}
+
+export interface VerifyProposalTreeInput {
+  proposal_ref: string;
+  tree_oid: string;
+  target_tip_oid: string | null;
+  squash?: boolean | null;
+}
+
+export interface VerifyProposalTreeResult {
+  proposal_ref: string;
+  tree_oid: string;
+  verified_tree_oid: string;
+  candidate_commit_oid: string;
+  verified: boolean;
+  green_ref_note: string | null;
+}
+
+export interface LandProposalTreeInput {
+  proposal_ref: string;
+  target_branch: string;
+  tree_oid: string;
+  verified_tree_oid: string | null;
+  origin?: string | null;
+  held?: boolean | null;
+  hold_reason?: string | null;
+  verify_required?: boolean | null;
+  squash?: boolean | null;
+  commit_message?: string | null;
+}
+
+export interface LandProposalTreeResult {
+  proposal_ref: string;
+  target_branch: string;
+  before_oid: string;
+  landed_oid: string;
+  tree_oid: string;
+  verified_tree_oid: string | null;
+  proposal_dropped: boolean;
+  decision_proposes: boolean;
+  conflict_keys_checked: number;
+}
+
+export async function verifyProposalTree(
+  repoPath: string,
+  request: VerifyProposalTreeInput,
+): Promise<Guarded<VerifyProposalTreeResult>> {
+  return invoke<Guarded<VerifyProposalTreeResult>>("cmd_verify_proposal_tree", { repoPath, request });
+}
+
+export async function landProposalTree(
+  repoPath: string,
+  request: LandProposalTreeInput,
+): Promise<Guarded<LandProposalTreeResult>> {
+  return invoke<Guarded<LandProposalTreeResult>>("cmd_land_proposal_tree", { repoPath, request });
 }
 
 export interface ConflictStage {

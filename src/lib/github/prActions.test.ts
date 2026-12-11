@@ -38,11 +38,23 @@ describe("describePrAction", () => {
       { kind: "create", title: "t", body: "", base: "main", draft: false } as const,
       { kind: "review", number: 7, verdict: "approve", body: "" } as const,
       { kind: "merge", number: 7, method: "squash", delete_branch: false, head_oid: pr.head_oid } as const,
+      { kind: "edit_base", number: 7, base: "release/v2" } as const,
     ]) {
       expect(describePrAction(action, "acme/gitpulse", { pr, headBranch: "feat/x" }).message).toContain(
         "published on GitHub (acme/gitpulse)",
       );
     }
+  });
+
+  it("describes edit_base retargeting without marking it destructive", () => {
+    const confirmation = describePrAction(
+      { kind: "edit_base", number: 7, base: "release/v2" },
+      "acme/gitpulse",
+      { pr },
+    );
+    expect(confirmation.destructive).toBe(false);
+    expect(confirmation.confirmLabel).toBe("Retarget Base");
+    expect(confirmation.message).toContain("Retarget pull request #7 Add search to base branch release/v2?");
   });
 
   it("names the pinned head and the branch deletion on a merge, and marks it destructive", () => {

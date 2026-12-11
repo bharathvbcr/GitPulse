@@ -95,6 +95,8 @@ fn hand_arguments(name: &str) -> Option<Value> {
             "from_peer": "agy:b", "handoff_id": "ho-probe", "status": "blocked", "summary": "probe"
         }),
         "waylode_land_proposals" => json!({ "action": "list" }),
+        "waylode_github_pr_action" => json!({ "kind": "edit_base", "number": 1, "base": "main" }),
+        "waylode_github_actions_run_action" => json!({ "action": "rerun", "run_id": 1 }),
         "waylode_merge_tasks" => json!({
             "into_task_id": "gp-into", "reason": "probe", "sources": [{ "task_id": "gp-from" }]
         }),
@@ -243,6 +245,8 @@ fn the_hand_arguments_and_declared_reads_name_real_tools() {
         "waylode_agent_handoff",
         "waylode_agent_result",
         "waylode_land_proposals",
+        "waylode_github_pr_action",
+        "waylode_github_actions_run_action",
         "waylode_merge_tasks",
         "waylode_terminal_adopt_pool",
         "waylode_worktree_merge_batch",

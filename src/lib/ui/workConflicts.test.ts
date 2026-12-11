@@ -9,11 +9,14 @@ import {
   conflictDraftProbe,
   conflictsFocusRequest,
   conflictsPanelOpen,
+  openConflictProposal,
   openConflicts,
+  pendingProposalRef,
   requestConflictsFocus,
   setConflictsPanelOpen,
   takeConflictsFocus,
   takeConflictsReveal,
+  takePendingProposalRef,
 } from "./workConflicts";
 
 const lib = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -78,6 +81,17 @@ describe("the conflict editor's door", () => {
     expect(get(conflictsPanelOpen)).toBe(true);
     setConflictsPanelOpen(false);
     expect(get(conflictsPanelOpen)).toBe(false);
+  });
+
+  it("queues a pending proposal ref and opens the conflict editor when openConflictProposal is called", () => {
+    const navigate = vi.spyOn(repoStore, "setActiveTab").mockImplementation(() => {});
+    const ref = "refs/gitpulse/proposals/0123456789abcdef/" + "a".repeat(40);
+    openConflictProposal(ref);
+    expect(navigate).toHaveBeenCalledWith("work", "overview");
+    expect(get(pendingProposalRef)).toBe(ref);
+    expect(takePendingProposalRef()).toBe(ref);
+    expect(takePendingProposalRef()).toBeNull();
+    expect(get(pendingProposalRef)).toBeNull();
   });
 
   it("is the only way the conflict doors navigate", () => {
