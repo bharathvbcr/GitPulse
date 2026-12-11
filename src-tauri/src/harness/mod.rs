@@ -1369,12 +1369,18 @@ fn components_match_protected_target(
             }
         }
     }
-    // `.mcp.json` at repository root (avoid blocking e.g. `plugins/waylode/.mcp.json`).
-    if repo_relative && parts.len() == 1 && parts[0].eq_ignore_ascii_case(".mcp.json") {
-        return Some(".mcp.json");
+    // `.mcp.json` and `conductor.json` at repository root (avoid blocking e.g. `plugins/waylode/.mcp.json`).
+    if repo_relative && parts.len() == 1 {
+        if parts[0].eq_ignore_ascii_case(".mcp.json") {
+            return Some(".mcp.json");
+        }
+        if parts[0].eq_ignore_ascii_case("conductor.json") {
+            return Some("conductor.json");
+        }
     }
     // `.waylode/ci.toml`, `.waylode/hooks.*`, `.waylode/capability-grants.json`,
-    // `.gitpulse/hooks.toml`, `.gitpulse/hooks.json`, `.devcouncil/harness-grants.json`
+    // `.gitpulse/hooks.toml`, `.gitpulse/hooks.json`, `.cursor/worktrees.json`,
+    // `.devcouncil/harness-grants.json`
     // (declarative CI / hook / grant-ledger configs must not be modified by agents).
     for win in parts.windows(2) {
         if win[0].eq_ignore_ascii_case(".waylode") {
@@ -1391,6 +1397,9 @@ fn components_match_protected_target(
             if lower == "ci.toml" || lower.starts_with("hooks.") {
                 return Some(".gitpulse/hooks.*");
             }
+        }
+        if win[0].eq_ignore_ascii_case(".cursor") && win[1].eq_ignore_ascii_case("worktrees.json") {
+            return Some(".cursor/worktrees.json");
         }
         if win[0].eq_ignore_ascii_case(".devcouncil")
             && win[1].eq_ignore_ascii_case("harness-grants.json")
@@ -3993,6 +4002,9 @@ mod security_hardening_tests {
             ".devcouncil/harness-grants.json",
             ".gitpulse/hooks.toml",
             ".gitpulse/hooks.json",
+            "conductor.json",
+            "./conductor.json",
+            ".cursor/worktrees.json",
         ] {
             match check_file_in_scope(root_str, target, "modify") {
                 FileScopeCheck::Judged(j) => {

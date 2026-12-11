@@ -62,4 +62,13 @@ describe("what a worktree operation left undone", () => {
     expect(worktreeSetupNotices({ clone_budget: budget }, "create")).toEqual([budget]);
     expect(worktreeSetupNotices({ clone_budget: budget }, "merge")).toEqual([]);
   });
+
+  it("after a removal, reports pre-remove hook errors and unapproved hook notices", () => {
+    expect(worktreeSetupNotices({ hook_error: "archive exited 7" }, "remove")).toEqual([
+      "The worktree was removed, but its pre-remove hook did not finish: archive exited 7",
+    ]);
+    expect(
+      worktreeSetupNotices({ hook_notice: "conductor.json lists pre_remove commands that have not been approved" }, "remove"),
+    ).toEqual(["conductor.json lists pre_remove commands that have not been approved"]);
+  });
 });

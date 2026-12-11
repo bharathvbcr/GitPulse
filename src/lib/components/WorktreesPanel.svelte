@@ -105,9 +105,11 @@
   let zeroCopyDevmap = $state(false);
   let sparsePathsInput = $state("");
   // Repository hooks run shell commands from a file the working tree
-  // controls, so they are off until asked for and, even then, run only when the
-  // exact file text was approved here.
+  // controls, so they run only when the exact file text was approved here.
+  // When an approved hook file is detected on form open, runHooks auto-enables
+  // unless the user explicitly toggles it.
   let runHooks = $state(false);
+  let hooksTouched = $state(false);
   let hooksPreview = $state<WorktreeHooksPreview | null>(null);
   let hooksError = $state<string | null>(null);
   let hooksBusy = $state(false);
@@ -119,13 +121,16 @@
     const epoch = tabScope.epoch;
     hooksPreview = null;
     hooksError = null;
-    if (!repo || !runHooks) return;
+    if (!repo) return;
     hooksBusy = true;
     try {
       const preview = await invoke<WorktreeHooksPreview | null>("cmd_preview_worktree_hooks", { repoPath: repo });
-      if ($repoStore.currentPath === repo) hooksPreview = preview;
+      if ($repoStore.currentPath === repo && tabScope.isCurrent(epoch)) {
+        hooksPreview = preview;
+        if (preview?.approved && !hooksTouched) runHooks = true;
+      }
     } catch (err: unknown) {
-      if ($repoStore.currentPath === repo) hooksError = reportPanelError("worktrees", err);
+      if ($repoStore.currentPath === repo && tabScope.isCurrent(epoch)) hooksError = reportPanelError("worktrees", err);
     } finally {
       if (tabScope.isCurrent(epoch)) hooksBusy = false;
     }
@@ -148,6 +153,28 @@
     }
     if (tabScope.isCurrent(epoch)) await readHooksPreview();
   }
+
+  $effect(() => {
+    if (!showAddForm) {
+      hooksTouched = false;
+      return;
+    }
+    const repo = $currentRepoPath;
+    if (!repo) return;
+    untrack(() => void readHooksPreview());
+  });
+
+  const hookCommandEntries = $derived.by(() => {
+    const cfg = hooksPreview?.config;
+    if (!cfg) return [];
+    const entries: { label: string; command: string; tone: "setup" | "teardown" | "other" }[] = [];
+    if (cfg.post_create?.length) entries.push({ label: "Setup (post_create)", command: cfg.post_create.join(" && "), tone: "setup" });
+    if (cfg.pre_remove?.length) entries.push({ label: "Teardown (pre_remove)", command: cfg.pre_remove.join(" && "), tone: "teardown" });
+    if (cfg.pre_merge?.length) entries.push({ label: "Pre-merge (pre_merge)", command: cfg.pre_merge.join(" && "), tone: "other" });
+    if (cfg.post_merge?.length) entries.push({ label: "Post-merge (post_merge)", command: cfg.post_merge.join(" && "), tone: "other" });
+    if (cfg.run?.length) entries.push({ label: "Run (run)", command: cfg.run.join(" && "), tone: "other" });
+    return entries;
+  });
   let mergeConfirmPath = $state<string | null>(null);
   let mergingPath = $state<string | null>(null);
   /** Whether the armed merge lands as one commit; set when the confirm is armed, changeable until it is pressed. */
@@ -261,9 +288,10 @@
       zeroCopyDevmap = false;
       sparsePathsInput = "";
       // The hooks consent belongs to the repository it was read for: a ticked
-      // box and a preview of that repository's `.gitpulse/hooks` must not be
+      // box and a preview of that repository's hooks file must not be
       // offered for approval under the next one.
       runHooks = false;
+      hooksTouched = false;
       hooksPreview = null;
       hooksError = null;
       hooksBusy = false;
@@ -1060,38 +1088,61 @@
         checked={zeroCopyDevmap}
         onchange={(next) => (zeroCopyDevmap = next)}
       />
-      <Checkbox
-        label="Run repository hooks (.gitpulse/hooks)"
-        checked={runHooks}
-        onchange={(next) => {
-          runHooks = next;
-          readHooksPreview();
-        }}
-      />
-      {#if runHooks}
-        <div class="rounded-xl bg-surface p-1.5 text-micro text-textMuted" data-testid="worktree-hooks-consent">
-          {#if hooksError}
-            <p class="text-danger">{hooksError}</p>
-          {:else if hooksBusy && !hooksPreview}
-            <p>Reading the hooks file…</p>
-          {:else if !hooksPreview}
-            <p>This repository has no hooks file.</p>
-          {:else}
-            <p>
-              {hooksPreview.file} runs these as shell commands in the new worktree and when merging:
-            </p>
-            <pre class="mt-1 max-h-32 overflow-auto whitespace-pre-wrap font-mono text-textPrimary">{hooksPreview.content}</pre>
-            {#if hooksPreview.approved}
-              <p class="mt-1">Approved. Editing the file asks again.</p>
-            {:else}
-              <p class="mt-1">Not approved: nothing runs until you approve exactly this text.</p>
-              <button type="button" class="gp-btn mt-1" data-variant="primary" data-size="sm" disabled={hooksBusy} onclick={approveHooks}>
-                Approve these hooks
-              </button>
-            {/if}
+      <div class="pt-1.5 space-y-1.5">
+        <div class="flex items-center justify-between gap-2">
+          <Checkbox
+            label={hooksPreview ? `Run repository hooks (${hooksPreview.file})` : "Run repository hooks"}
+            checked={runHooks}
+            onchange={(next) => {
+              runHooks = next;
+              hooksTouched = true;
+              if (next && !hooksPreview && !hooksBusy) void readHooksPreview();
+            }}
+          />
+          {#if hooksPreview}
+            <span
+              class="rounded border border-edge-soft bg-accent/15 px-1.5 py-0.5 text-micro font-semibold text-accent shrink-0"
+              data-testid="worktree-hooks-detected"
+            >
+              Auto-detected
+            </span>
           {/if}
         </div>
-      {/if}
+        {#if runHooks || hooksPreview || hooksError || hooksBusy}
+          <div class="rounded-xl bg-surface p-2 text-micro text-textMuted space-y-1.5" data-testid="worktree-hooks-consent">
+            {#if hooksError}
+              <p class="text-danger">{hooksError}</p>
+            {:else if hooksBusy && !hooksPreview}
+              <p>Reading the hooks file…</p>
+            {:else if !hooksPreview}
+              <p>This repository has no hooks file.</p>
+            {:else}
+              {#if hookCommandEntries.length > 0}
+                <div class="rounded-lg border border-edge-soft bg-surfaceAlt/80 p-2 font-mono text-micro space-y-1 overflow-x-auto">
+                  {#each hookCommandEntries as entry (entry.label)}
+                    <div class="flex items-baseline gap-1.5 whitespace-nowrap">
+                      <span class="text-textMuted">{entry.label}:</span>
+                      <span class={entry.tone === "teardown" ? "text-warning" : "text-accent"}>{entry.command}</span>
+                    </div>
+                  {/each}
+                </div>
+              {/if}
+              {#if !hooksPreview.approved}
+                <p>
+                  {hooksPreview.file} runs these as shell commands in the worktree lifecycle:
+                </p>
+                <pre class="max-h-32 overflow-auto whitespace-pre-wrap rounded-lg border border-edge-soft bg-surfaceAlt/60 p-1.5 font-mono text-textPrimary">{hooksPreview.content}</pre>
+                <p>Not approved: nothing runs until you approve exactly this text.</p>
+                <button type="button" class="gp-btn" data-variant="primary" data-size="sm" disabled={hooksBusy} onclick={approveHooks}>
+                  Approve these hooks
+                </button>
+              {:else}
+                <p>Approved for this repository. Editing the file asks again.</p>
+              {/if}
+            {/if}
+          </div>
+        {/if}
+      </div>
       <div class="flex items-center justify-between">
         <span class="text-micro text-textMuted">No branch name creates a detached checkout.</span>
         <button type="submit" disabled={isCreating || !newPath.trim()} class="gp-btn" data-variant="primary" data-size="sm">
