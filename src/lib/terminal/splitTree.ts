@@ -528,6 +528,20 @@ export function visiblePaneIds(
   return activeId ? [activeId] : [];
 }
 
+/**
+ * Returns the sibling pane IDs that should receive broadcast input originating
+ * from `sourceId`. Returns an empty array unless `sourceId` is itself a member
+ * of `targets` (and at least two targets exist), so background tabs and
+ * floating/unsplit panes never fan out input into an active split group.
+ */
+export function broadcastFanOutTargets(
+  targets: readonly string[],
+  sourceId: string,
+): string[] {
+  if (!sourceId || targets.length < 2 || !targets.includes(sourceId)) return [];
+  return targets.filter((id) => id !== sourceId);
+}
+
 /** Whether `zoomedPaneId` names a pane that is shown, so it alone fills the area. */
 function zoomApplies(root: SplitNode | null, activeId: string | null, zoomedPaneId: string | null): boolean {
   if (!zoomedPaneId) return false;
