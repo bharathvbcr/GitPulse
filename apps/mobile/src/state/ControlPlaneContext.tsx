@@ -1,4 +1,5 @@
 import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { AppState, type AppStateStatus } from "react-native";
 import {
   WaylodeCrypto,
   type DevicePublicKeys,
@@ -9,6 +10,7 @@ import {
   ControlPlaneClient,
   type ControlPlaneState,
 } from "../client/ControlPlaneClient";
+import { handleAppStateTransition } from "./appStateLifecycle";
 import {
   assertSecureRelayUrl,
   createNoiseRelayTransport,
@@ -106,7 +108,23 @@ export function ControlPlaneProvider({
       hostEpochRef.current = next.hostEpoch;
       setState(next);
     });
-    return unsub;
+    return () => {
+      unsub();
+      client.disconnect();
+    };
+  }, [client]);
+
+  // Lightweight foreground resync/reconnect on transitions to "active" (no background suspend timers).
+  useEffect(() => {
+    let currentAppState: string = AppState.currentState ?? "active";
+    const subscription = AppState.addEventListener("change", (nextAppState: AppStateStatus) => {
+      const prev = currentAppState;
+      currentAppState = nextAppState;
+      handleAppStateTransition(prev, nextAppState, client);
+    });
+    return () => {
+      subscription.remove();
+    };
   }, [client]);
 
   // Initialize hardware P-256 + Keychain/Keystore identity public keys (NEVER private bytes)
@@ -172,9 +190,13 @@ export function ControlPlaneProvider({
           input_sha256: inputSha256,
           decision,
           expires_at: expiresAt,
-        }).then((signed) => {
-          client.submitApprovalDecision(signed);
-        });
+        })
+          .then((signed) => {
+            client.submitApprovalDecision(signed);
+          })
+          .catch(() => {
+            // Relay is disconnected or signing failed; avoid unhandled rejection in background callback.
+          });
       });
       subRemove = () => subscription?.remove();
     } catch {

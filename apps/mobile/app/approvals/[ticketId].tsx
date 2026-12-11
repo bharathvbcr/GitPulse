@@ -2,6 +2,8 @@ import { useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import type { NativeApprovalSheetOutcome } from "@waylode/crypto";
+import { NotConnectedError } from "@/client/ControlPlaneClient";
+import { OfflineStatusStrip } from "@/components/OfflineStatusStrip";
 import { useControlPlane } from "@/state/ControlPlaneContext";
 import { colors, radii, spacing } from "@/theme/tokens";
 
@@ -20,30 +22,54 @@ export default function ApprovalTicketScreen() {
   const router = useRouter();
   const { state, launchNativeApprovalSheet } = useControlPlane();
   const [outcome, setOutcome] = useState<NativeApprovalSheetOutcome | null>(null);
+  const [dispatchError, setDispatchError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
+  const isConnected = state.connectionState === "connected";
   const ticket = state.openTickets.find((t) => t.ticket_id === ticketId);
 
   if (!ticket) {
     return (
-      <View style={styles.emptyWrap}>
-        <Text style={styles.emptyTitle}>Ticket No Longer Pending</Text>
-        <Text style={styles.emptyBody}>
-          This approval request was already resolved locally on desktop, cancelled (user returned
-          or pressed Esc/Ctrl-C), or expired.
-        </Text>
-        <Pressable style={styles.backBtn} onPress={() => router.back()}>
-          <Text style={styles.btnText}>Return to Inbox</Text>
-        </Pressable>
+      <View style={styles.screen}>
+        <OfflineStatusStrip
+          connectionState={state.connectionState}
+          lastSyncedAtMs={state.lastSyncedAtMs}
+        />
+        <View style={styles.emptyWrap}>
+          <Text style={styles.emptyTitle}>Ticket No Longer Pending</Text>
+          <Text style={styles.emptyBody}>
+            This approval request was already resolved locally on desktop, cancelled (user returned
+            or pressed Esc/Ctrl-C), or expired.
+          </Text>
+          <Pressable style={styles.backBtn} onPress={() => router.back()}>
+            <Text style={styles.btnText}>Return to Inbox</Text>
+          </Pressable>
+        </View>
       </View>
     );
   }
 
   const handleOpenNativeSheet = async () => {
+    if (!isConnected) {
+      setOutcome(null);
+      setDispatchError("Not sent: relay is disconnected.");
+      return;
+    }
     setBusy(true);
+    setDispatchError(null);
+    setOutcome(null);
     try {
       const result = await launchNativeApprovalSheet(ticket);
       setOutcome(result);
+    } catch (err) {
+      setOutcome(null);
+      setDispatchError(
+        err instanceof NotConnectedError
+          ? "Not sent: relay is disconnected."
+          : err instanceof Error
+            ? err.message
+            : String(err),
+      );
     } finally {
       setBusy(false);
     }
@@ -52,74 +78,91 @@ export default function ApprovalTicketScreen() {
   const expiresInSec = Math.max(0, ticket.expires_at - Math.floor(Date.now() / 1000));
 
   return (
-    <ScrollView style={styles.screen} contentContainerStyle={styles.content}>
-      <View style={styles.card}>
-        <Text style={styles.kicker}>
-          {ticket.harness.toUpperCase()} • {ticket.channel}
-        </Text>
-        <Text style={styles.toolName}>{ticket.tool_name}</Text>
-
-        {ticket.summary && <Text style={styles.summary}>{ticket.summary}</Text>}
-
-        <View style={styles.metaBlock}>
-          <Text style={styles.metaRow}>Repo: {ticket.repo_label ?? ticket.cwd}</Text>
-          <Text style={styles.metaRow}>CWD: {ticket.cwd}</Text>
-          <Text style={styles.metaRow}>Dedup Key: {ticket.dedup_key}</Text>
-          <Text style={styles.metaRow}>
-            input_sha256: {ticket.input_sha256.slice(0, 20)}…
+    <View style={styles.screen}>
+      <OfflineStatusStrip
+        connectionState={state.connectionState}
+        lastSyncedAtMs={state.lastSyncedAtMs}
+      />
+      <ScrollView style={styles.scroll} contentContainerStyle={styles.content}>
+        <View style={styles.card}>
+          <Text style={styles.kicker}>
+            {ticket.harness.toUpperCase()} • {ticket.channel}
           </Text>
-          <Text style={styles.metaRow}>Expires in: {expiresInSec}s</Text>
-        </View>
+          <Text style={styles.toolName}>{ticket.tool_name}</Text>
 
-        <View style={styles.securityNotice}>
-          <Text style={styles.securityTitle}>Hardware-Signed Full-Bytes Verification</Text>
-          <Text style={styles.securityText}>
-            Tapping below opens the native OS confirmation sheet. Rust recomputes{" "}
-            `input_sha256` from the exact canonical bytes rendered on screen before your Secure
-            Enclave / StrongBox P-256 key signs `allow_once`, `deny`, or `deny_and_interrupt`.
-            Parameter overrides (`updatedInput` / `updatedPermissions`) are disabled by protocol.
-          </Text>
-        </View>
+          {ticket.summary && <Text style={styles.summary}>{ticket.summary}</Text>}
 
-        <Pressable
-          style={[styles.launchBtn, busy && styles.disabled]}
-          disabled={busy}
-          onPress={handleOpenNativeSheet}
-        >
-          <Text style={styles.btnText}>
-            {busy
-              ? "Waiting for Biometric Signature..."
-              : "Inspect Full Payload & Decide (Native Sheet)"}
-          </Text>
-        </Pressable>
-
-        {outcome && (
-          <View style={styles.outcomeBox}>
-            <Text style={styles.outcomeTitle}>Outcome: {outcome.status.toUpperCase()}</Text>
-            {outcome.signed_decision && (
-              <Text style={styles.outcomeText}>
-                Signed `{outcome.signed_decision.decision}` with hardware P-256 key and
-                dispatched to host `{outcome.signed_decision.host_id}`.
-              </Text>
-            )}
-            {outcome.status === "hash_mismatch" && (
-              <Text style={styles.errorText}>
-                Canonical payload verification failed (hash mismatch or non-canonical numeric
-                value). Signing refused — approve at desktop only.
-              </Text>
-            )}
-            {outcome.error_message && (
-              <Text style={styles.errorText}>{outcome.error_message}</Text>
-            )}
+          <View style={styles.metaBlock}>
+            <Text style={styles.metaRow}>Repo: {ticket.repo_label ?? ticket.cwd}</Text>
+            <Text style={styles.metaRow}>CWD: {ticket.cwd}</Text>
+            <Text style={styles.metaRow}>Dedup Key: {ticket.dedup_key}</Text>
+            <Text style={styles.metaRow}>
+              input_sha256: {ticket.input_sha256.slice(0, 20)}…
+            </Text>
+            <Text style={styles.metaRow}>Expires in: {expiresInSec}s</Text>
           </View>
-        )}
-      </View>
-    </ScrollView>
+
+          <View style={styles.securityNotice}>
+            <Text style={styles.securityTitle}>Hardware-Signed Full-Bytes Verification</Text>
+            <Text style={styles.securityText}>
+              Tapping below opens the native OS confirmation sheet. Rust recomputes{" "}
+              `input_sha256` from the exact canonical bytes rendered on screen before your Secure
+              Enclave / StrongBox P-256 key signs `allow_once`, `deny`, or `deny_and_interrupt`.
+              Parameter overrides (`updatedInput` / `updatedPermissions`) are disabled by protocol.
+            </Text>
+          </View>
+
+          <Pressable
+            style={[
+              styles.launchBtn,
+              !isConnected && styles.launchBtnOffline,
+              (busy || !isConnected) && styles.disabled,
+            ]}
+            disabled={busy || !isConnected}
+            onPress={handleOpenNativeSheet}
+          >
+            <Text style={[styles.btnText, !isConnected && styles.btnTextOffline]}>
+              {busy
+                ? "Waiting for Biometric Signature..."
+                : "Inspect Full Payload & Decide (Native Sheet)"}
+            </Text>
+          </Pressable>
+
+          {(dispatchError || !isConnected) && (
+            <Text style={styles.disconnectedCaption}>
+              {dispatchError ?? "Not sent: relay is disconnected."}
+            </Text>
+          )}
+
+          {outcome && !dispatchError && (
+            <View style={styles.outcomeBox}>
+              <Text style={styles.outcomeTitle}>Outcome: {outcome.status.toUpperCase()}</Text>
+              {outcome.status === "signed" && outcome.signed_decision && isConnected && (
+                <Text style={styles.outcomeText}>
+                  Signed `{outcome.signed_decision.decision}` with hardware P-256 key and
+                  dispatched to host `{outcome.signed_decision.host_id}`.
+                </Text>
+              )}
+              {outcome.status === "hash_mismatch" && (
+                <Text style={styles.errorText}>
+                  Canonical payload verification failed (hash mismatch or non-canonical numeric
+                  value). Signing refused — approve at desktop only.
+                </Text>
+              )}
+              {outcome.error_message && (
+                <Text style={styles.errorText}>{outcome.error_message}</Text>
+              )}
+            </View>
+          )}
+        </View>
+      </ScrollView>
+    </View>
   );
 }
 
 const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: colors.bg },
+  scroll: { flex: 1 },
   content: { padding: spacing.lg },
   emptyWrap: {
     flex: 1,
@@ -170,8 +213,20 @@ const styles = StyleSheet.create({
     borderRadius: radii.md,
     alignItems: "center",
   },
-  disabled: { opacity: 0.5 },
+  launchBtnOffline: {
+    backgroundColor: colors.surfaceElevated,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  disabled: { opacity: 0.6 },
   btnText: { color: colors.text, fontWeight: "800", fontSize: 15 },
+  btnTextOffline: { color: colors.textMuted, fontWeight: "600", fontSize: 13 },
+  disconnectedCaption: {
+    marginTop: spacing.sm,
+    color: "#FFB4AB",
+    fontSize: 13,
+    textAlign: "center",
+  },
   outcomeBox: {
     marginTop: spacing.md,
     backgroundColor: colors.surfaceElevated,

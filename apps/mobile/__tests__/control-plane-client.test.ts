@@ -2,6 +2,9 @@ import { describe, expect, it } from "vitest";
 import {
   computeReconnectDelayMs,
   ControlPlaneClient,
+  KEEPALIVE_INTERVAL_MS,
+  KEEPALIVE_TIMEOUT_MS,
+  NotConnectedError,
   RECONNECT_MAX_MS,
   RECONNECT_MIN_MS,
   RELAY_CLOSE_REVOKED_OR_DOWNGRADED,
@@ -574,5 +577,273 @@ describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcemen
     await new Promise((r) => setTimeout(r, 20));
     expect(rawSocketOpened).toBe(false);
     expect(closeReasons[0]).toBe("relay_auth_sign_failed");
+  });
+});
+
+describe("Fail-fast offline guards, keepalive ping/pong, and lastSyncedAtMs", () => {
+  function createTimerControlledHarness(initialNow = 1_700_000_000_000) {
+    const sent: Array<Record<string, unknown>> = [];
+    const closedSockets: Array<{ code?: number; reason?: string }> = [];
+    let currentNow = initialNow;
+    let activeSocket: EncryptedTunnelSocket | null = null;
+    let nextTimerId = 1;
+    const timers = new Map<number, { fn: () => void; ms: number }>();
+
+    const client = new ControlPlaneClient({
+      relayWsBaseUrl: "wss://relay.gitpulse.dev/v1/tunnel/ws",
+      deviceId: "ios-device-1",
+      now: () => currentNow,
+      random: () => 0.5,
+      scheduleTimer: (fn, ms) => {
+        const id = nextTimerId++;
+        timers.set(id, { fn, ms });
+        return id as unknown as ReturnType<typeof setTimeout>;
+      },
+      clearTimer: (id) => {
+        timers.delete(id as unknown as number);
+      },
+      transport: {
+        protocol: "noise_ik_gptf_v1",
+        connectEncrypted() {
+          const ws: EncryptedTunnelSocket = {
+            sendEncryptedEvent(payload) {
+              sent.push(payload);
+            },
+            close(code, reason) {
+              closedSockets.push({ code, reason });
+            },
+            onopen: null,
+            onmessage: null,
+            onclose: null,
+            onerror: null,
+          };
+          activeSocket = ws;
+          return ws;
+        },
+      },
+    });
+
+    return {
+      client,
+      sent,
+      closedSockets,
+      timers,
+      advanceNow: (deltaMs: number) => {
+        currentNow += deltaMs;
+      },
+      getSocket: () => activeSocket!,
+      fireTimerByMs: (ms: number) => {
+        for (const [id, entry] of timers.entries()) {
+          if (entry.ms === ms) {
+            timers.delete(id);
+            entry.fn();
+            return true;
+          }
+        }
+        return false;
+      },
+    };
+  }
+
+  it("throws NotConnectedError for outbound control frames when disconnected or connecting", async () => {
+    const { client, sent } = createTimerControlledHarness();
+
+    const validDecision = {
+      host_id: "host-1",
+      ticket_id: "tkt-1",
+      input_sha256: "a".repeat(64),
+      decision: "allow_once" as const,
+      nonce: "nonce-1",
+      issued_at: 1_700_000_000,
+      expires_at: 1_700_001_800,
+      device_id: "ios-device-1",
+      sig_p256_der_b64: "MEUCIQDfake==",
+    };
+
+    // Disconnected: submitApprovalDecision throws NotConnectedError
+    expect(() => client.submitApprovalDecision(validDecision)).toThrow(NotConnectedError);
+
+    // Disconnected: confirmSteering throws NotConnectedError
+    await expect(
+      client.confirmSteering({
+        request_id: "req-1",
+        session_key: "agy:repo:1",
+        expect_route: "queued_next_turn",
+        text: "hello",
+        signed: {
+          host_id: "host-1",
+          session_key: "agy:repo:1",
+          request_id: "req-1",
+          expect_route: "queued_next_turn",
+          text_sha256: "b".repeat(64),
+          issued_at: 1_700_000_000,
+          expires_at: 1_700_000_300,
+          nonce: "n-1",
+          device_id: "ios-device-1",
+          sig_p256_der_b64: "MEUCIQDsteer==",
+        },
+      }),
+    ).rejects.toThrow(NotConnectedError);
+
+    // Disconnected: revokeDevice throws NotConnectedError and does not mutate local state
+    await expect(client.revokeDevice("dev-2")).rejects.toThrow(NotConnectedError);
+
+    // Connecting (handshake not yet open): still throws NotConnectedError
+    client.connect();
+    expect(client.getState().connectionState).toBe("connecting");
+    expect(() => client.submitApprovalDecision(validDecision)).toThrow(NotConnectedError);
+
+    // Disconnected: sendPtyInput with valid grant & biometric still fails fast with NotConnectedError
+    client.applyEvent({
+      type: "pty_consent_granted",
+      host_epoch: 1,
+      seq: 1,
+      grant: {
+        session_key: "sess-1",
+        host_id: "host-1",
+        device_id: "ios-device-1",
+        scope: "pty.input",
+        granted_at_ms: 1_699_999_999_000,
+        expires_at_ms: 1_700_000_060_000,
+        audit_id: "aud-1",
+      },
+    });
+    expect(() => client.sendPtyInput("sess-1", "aGk=", 1_700_000_000_000)).toThrow(
+      NotConnectedError,
+    );
+    expect(sent).toHaveLength(0);
+  });
+
+  it("guards requestInboxSnapshot when offline so resyncing remains false", () => {
+    const { client, sent } = createTimerControlledHarness();
+
+    expect(client.getState().resyncing).toBe(false);
+    client.requestInboxSnapshot();
+    expect(client.getState().resyncing).toBe(false);
+    expect(sent).toHaveLength(0);
+
+    client.connect();
+    expect(client.getState().connectionState).toBe("connecting");
+    client.requestInboxSnapshot();
+    expect(client.getState().resyncing).toBe(false);
+    expect(sent).toHaveLength(0);
+  });
+
+  it("echoes inbound ping with pong, sends 25s keepalive pings, and resets timeout on pong or traffic", () => {
+    const { client, sent, timers, advanceNow, getSocket, fireTimerByMs } =
+      createTimerControlledHarness(1_700_000_000_000);
+
+    client.connect();
+    getSocket().onopen?.();
+    sent.length = 0;
+
+    // Inbound ping receives pong echo with identical ts_ms
+    getSocket().onmessage?.({
+      data: JSON.stringify({ type: "ping", ts_ms: 1_700_000_012_345 }),
+    });
+    expect(sent).toContainEqual({ type: "pong", ts_ms: 1_700_000_012_345 });
+    sent.length = 0;
+
+    // 25s interval fires -> sends ping and arms 10s timeout
+    advanceNow(KEEPALIVE_INTERVAL_MS);
+    expect(fireTimerByMs(KEEPALIVE_INTERVAL_MS)).toBe(true);
+    expect(sent).toContainEqual({
+      type: "ping",
+      ts_ms: 1_700_000_025_000,
+    });
+    expect(Array.from(timers.values()).some((t) => t.ms === KEEPALIVE_TIMEOUT_MS)).toBe(true);
+
+    // Inbound pong clears 10s timeout and reschedules next 25s ping
+    getSocket().onmessage?.({
+      data: JSON.stringify({ type: "pong", ts_ms: 1_700_000_025_000 }),
+    });
+    expect(Array.from(timers.values()).some((t) => t.ms === KEEPALIVE_TIMEOUT_MS)).toBe(false);
+    expect(Array.from(timers.values()).some((t) => t.ms === KEEPALIVE_INTERVAL_MS)).toBe(true);
+    expect(client.getState().connectionState).toBe("connected");
+
+    // Next 25s ping -> any inbound delta event also cancels the 10s timeout
+    advanceNow(KEEPALIVE_INTERVAL_MS);
+    expect(fireTimerByMs(KEEPALIVE_INTERVAL_MS)).toBe(true);
+    expect(Array.from(timers.values()).some((t) => t.ms === KEEPALIVE_TIMEOUT_MS)).toBe(true);
+
+    getSocket().onmessage?.({
+      data: JSON.stringify({
+        type: "session_delta",
+        host_epoch: 1,
+        seq: 2,
+        session: makeAntigravityIdleSession(),
+      }),
+    });
+    expect(Array.from(timers.values()).some((t) => t.ms === KEEPALIVE_TIMEOUT_MS)).toBe(false);
+    expect(client.getState().connectionState).toBe("connected");
+  });
+
+  it("closes half-open socket after 10s keepalive timeout and schedules reconnect backoff", () => {
+    const { client, closedSockets, timers, advanceNow, getSocket, fireTimerByMs } =
+      createTimerControlledHarness();
+
+    client.connect();
+    getSocket().onopen?.();
+
+    // 25s ping fires
+    advanceNow(KEEPALIVE_INTERVAL_MS);
+    expect(fireTimerByMs(KEEPALIVE_INTERVAL_MS)).toBe(true);
+
+    // No pong arrives within 10s -> socket closes and reconnect backoff is scheduled
+    advanceNow(KEEPALIVE_TIMEOUT_MS);
+    expect(fireTimerByMs(KEEPALIVE_TIMEOUT_MS)).toBe(true);
+
+    expect(closedSockets).toContainEqual({ code: 4000, reason: "keepalive_timeout" });
+    expect(client.getState().connectionState).toBe("disconnected");
+    expect(timers.size).toBe(1);
+    const reconnectDelay = Array.from(timers.values())[0]!.ms;
+    expect(reconnectDelay).toBeGreaterThanOrEqual(RECONNECT_MIN_MS);
+    expect(reconnectDelay).toBeLessThanOrEqual(RECONNECT_MAX_MS);
+  });
+
+  it("cleans up all keepalive and reconnect timers on disconnect()", () => {
+    const { client, timers, getSocket } = createTimerControlledHarness();
+
+    client.connect();
+    getSocket().onopen?.();
+    expect(timers.size).toBe(1);
+
+    client.disconnect();
+    expect(timers.size).toBe(0);
+    expect(client.getState().connectionState).toBe("disconnected");
+  });
+
+  it("tracks lastSyncedAtMs on inbox_snapshot and delta events and preserves it across disconnect", () => {
+    const { client, advanceNow, getSocket } = createTimerControlledHarness(1_700_000_000_000);
+
+    expect(client.getState().lastSyncedAtMs).toBeNull();
+
+    client.connect();
+    getSocket().onopen?.();
+
+    advanceNow(5_000);
+    client.applyEvent({
+      type: "inbox_snapshot",
+      host_epoch: 1,
+      seq: 1,
+      sessions: [makeAntigravityIdleSession()],
+      open_tickets: [],
+      probe_gaps: [],
+    });
+    expect(client.getState().lastSyncedAtMs).toBe(1_700_000_005_000);
+
+    advanceNow(12_000);
+    client.applyEvent({
+      type: "approval_created",
+      host_epoch: 1,
+      seq: 2,
+      ticket: makeTicket("tkt-sync"),
+    });
+    expect(client.getState().lastSyncedAtMs).toBe(1_700_000_017_000);
+
+    // Disconnect preserves lastSyncedAtMs so offline strip can display stale timestamp
+    getSocket().onclose?.({ code: 1006, reason: "network_lost" });
+    expect(client.getState().connectionState).toBe("disconnected");
+    expect(client.getState().lastSyncedAtMs).toBe(1_700_000_017_000);
   });
 });

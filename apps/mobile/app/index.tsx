@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { useRouter } from "expo-router";
 import { CapabilityBadge } from "@/components/CapabilityBadge";
+import { OfflineStatusStrip } from "@/components/OfflineStatusStrip";
 import { ProbeGapCard } from "@/components/ProbeGapCard";
 import { SubagentTree } from "@/components/SubagentTree";
 import {
@@ -43,31 +44,42 @@ export default function UnifiedInboxScreen() {
     return state.sessions.filter((s) => s.harness === filter);
   }, [state.sessions, filter]);
 
+  const isConnected = state.connectionState === "connected";
+
   return (
-    <ScrollView style={styles.screen} contentContainerStyle={styles.content}>
-      {/* Connection & Header Bar */}
-      <View style={styles.topBar}>
-        <View>
-          <Text style={styles.connStatus}>
-            Relay: {state.connectionState.toUpperCase()}
-            {state.resyncing ? " • RESYNCING" : ""}
-          </Text>
-          <Text style={styles.epochMeta}>
-            epoch {state.hostEpoch} • seq {state.lastSeq}
-          </Text>
+    <View style={styles.screen}>
+      <OfflineStatusStrip
+        connectionState={state.connectionState}
+        lastSyncedAtMs={state.lastSyncedAtMs}
+      />
+      <ScrollView style={styles.scroll} contentContainerStyle={styles.content}>
+        {/* Connection & Header Bar */}
+        <View style={styles.topBar}>
+          <View>
+            <Text style={styles.connStatus}>
+              Relay: {state.connectionState.toUpperCase()}
+              {state.resyncing ? " • RESYNCING" : ""}
+            </Text>
+            <Text style={styles.epochMeta}>
+              epoch {state.hostEpoch} • seq {state.lastSeq}
+            </Text>
+          </View>
+          <View style={styles.topActions}>
+            <Pressable
+              style={[styles.smallBtn, (!isConnected || state.resyncing) && styles.smallBtnDisabled]}
+              disabled={!isConnected || state.resyncing}
+              onPress={resyncNow}
+            >
+              <Text style={styles.smallBtnText}>Resync</Text>
+            </Pressable>
+            <Pressable
+              style={[styles.smallBtn, styles.accentBtn]}
+              onPress={() => router.push("/pair")}
+            >
+              <Text style={styles.smallBtnText}>Pair / Devices</Text>
+            </Pressable>
+          </View>
         </View>
-        <View style={styles.topActions}>
-          <Pressable style={styles.smallBtn} onPress={resyncNow}>
-            <Text style={styles.smallBtnText}>Resync</Text>
-          </Pressable>
-          <Pressable
-            style={[styles.smallBtn, styles.accentBtn]}
-            onPress={() => router.push("/pair")}
-          >
-            <Text style={styles.smallBtnText}>Pair / Devices</Text>
-          </Pressable>
-        </View>
-      </View>
 
       {/* Banners (not_applied late decisions, steering_expired, cursor_gap, revoked) */}
       {state.banners.map((banner) => (
@@ -212,12 +224,14 @@ export default function UnifiedInboxScreen() {
           })
         )}
       </View>
-    </ScrollView>
+      </ScrollView>
+    </View>
   );
 }
 
 const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: colors.bg },
+  scroll: { flex: 1 },
   content: { padding: spacing.lg, paddingBottom: 48 },
   topBar: {
     flexDirection: "row",
@@ -236,6 +250,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: spacing.md,
     paddingVertical: spacing.xs + 2,
   },
+  smallBtnDisabled: { opacity: 0.45 },
   accentBtn: { borderColor: colors.accent },
   smallBtnText: { color: colors.text, fontSize: 12, fontWeight: "700" },
   banner: {
