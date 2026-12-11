@@ -28,6 +28,7 @@ pub mod provenance;
 pub mod ref_cache;
 pub mod remotes;
 pub mod repo_op;
+pub mod shadow_mirror;
 pub mod sqlite_wal;
 pub mod stash;
 pub mod submodules;
