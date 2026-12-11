@@ -153,6 +153,11 @@
       resize: true,
       escape: "bubble" as const,
     },
+    focus: {
+      entry: "first" as const,
+      trap: true,
+      restoreTo: () => triggerEl ?? null,
+    },
     onDismiss: close,
   });
 </script>
@@ -209,6 +214,7 @@
     data-language-panel
     role="dialog"
     aria-label="Language breakdown"
+    tabindex="-1"
     class="fixed w-72 gp-menu gp-pop p-3 text-xs text-textPrimary"
     style="z-index: {LAYERS.MENU}"
   >

@@ -360,4 +360,59 @@ describe("Dialog trap behavior through trapFocus", () => {
     action.destroy();
     expect(active()).toBe(field);
   });
+
+  it("traps Tab at the document level even if focus sits outside the card, and stacks nested dialogs LIFO", () => {
+    g.HTMLElement = Fake;
+    const opener = new Fake("opener");
+    const docListeners = new Map<string, Array<(e: unknown) => void>>();
+    const doc = {
+      activeElement: opener as unknown,
+      addEventListener(type: string, fn: (e: unknown) => void) {
+        const list = docListeners.get(type) ?? [];
+        list.push(fn);
+        docListeners.set(type, list);
+      },
+      removeEventListener(type: string, fn: (e: unknown) => void) {
+        const list = docListeners.get(type) ?? [];
+        const i = list.indexOf(fn);
+        if (i >= 0) list.splice(i, 1);
+      },
+    };
+    g.document = doc;
+
+    const dispatchTab = (shiftKey = false) => {
+      for (const fn of [...(docListeners.get("keydown") ?? [])]) {
+        fn({ key: "Tab", shiftKey, preventDefault() {} });
+      }
+    };
+
+    const outerCard = new Fake("outer-card", { tabindex: "-1" });
+    const outerA = new Fake("outer-a");
+    const outerB = new Fake("outer-b");
+    outerCard.children = [outerA, outerB];
+
+    const innerCard = new Fake("inner-card", { tabindex: "-1" });
+    const innerA = new Fake("inner-a");
+    const innerB = new Fake("inner-b");
+    innerCard.children = [innerA, innerB];
+
+    const outer = trapFocus(outerCard as unknown as HTMLElement, { initial: () => outerA as unknown as HTMLElement });
+    // Even if focus briefly leaves to opener, document-level Tab pulls it back inside outerCard.
+    doc.activeElement = opener;
+    dispatchTab(false);
+    expect(active()).toBe(outerA);
+
+    const inner = trapFocus(innerCard as unknown as HTMLElement, { initial: () => innerA as unknown as HTMLElement });
+    expect(active()).toBe(innerA);
+    dispatchTab(false);
+    expect(active()).toBe(innerB);
+
+    inner.destroy();
+    expect(active()).toBe(outerA);
+    dispatchTab(false);
+    expect(active()).toBe(outerB);
+
+    outer.destroy();
+    expect(active()).toBe(opener);
+  });
 });

@@ -7,7 +7,7 @@
   import { portal } from "../../dom/portal";
   import { LAYERS } from "../../ui/layers";
   import { popupEnter } from "../../ui/headerMotion";
-  import { popover, popoverExit, restoreFocusTo, type PopoverOptions } from "../../ui/popover";
+  import { popover, popoverExit, type PopoverOptions } from "../../ui/popover";
   import { shortcutTextLabel } from "../../ui/platformCopy";
   import { hostPlatform } from "../../stores/platformStore";
   import {
@@ -34,9 +34,13 @@
       escape: "capture",
       resize: true,
     },
-    onDismiss: (reason) => {
+    focus: {
+      entry: "first",
+      trap: true,
+      restoreTo: () => triggerEl ?? null,
+    },
+    onDismiss: () => {
       open = false;
-      if (reason === "escape") restoreFocusTo(triggerEl);
     },
   });
 
@@ -104,6 +108,7 @@
       style:z-index={LAYERS.MENU}
       role="dialog"
       aria-label="Customize Mavi"
+      tabindex="-1"
     >
       <div class="p-2.5 flex flex-col gap-3">
         <div class="flex items-center justify-between gap-2">

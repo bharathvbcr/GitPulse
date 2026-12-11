@@ -18,11 +18,13 @@
     ShieldQuestion,
     Sparkles,
   } from "@lucide/svelte";
+  import { tick } from "svelte";
   import { MAVI_MODES, MAVI_SSH_MODE_NOTE, maviModesFor, type MaviModeId } from "../../mavi/client";
   import { portal } from "../../dom/portal";
   import { LAYERS } from "../../ui/layers";
   import { popupEnter } from "../../ui/headerMotion";
-  import { popover, popoverExit, restoreFocusTo, type PopoverOptions } from "../../ui/popover";
+  import { enumerateFocusables } from "../../ui/focusTrap";
+  import { popover, popoverExit, type PopoverOptions } from "../../ui/popover";
   import Checkbox from "../Checkbox.svelte";
 
   const MODE_ICONS: Record<MaviModeId, typeof Eye> = {
@@ -59,6 +61,7 @@
 
   let open = $state(false);
   let triggerEl: HTMLButtonElement | undefined = $state();
+  let panelEl: HTMLDivElement | undefined = $state();
   let confirmingBypass = $state(false);
   let bypassAck = $state(false);
   let submitting = $state(false);
@@ -78,10 +81,14 @@
       escape: "capture",
       resize: true,
     },
-    onDismiss: (reason) => {
+    focus: {
+      entry: "first",
+      trap: true,
+      restoreTo: () => triggerEl ?? null,
+    },
+    onDismiss: () => {
       if (isBusy) return;
       close();
-      if (reason === "escape") restoreFocusTo(triggerEl);
     },
   });
 
@@ -108,21 +115,28 @@
     }
   }
 
+  async function focusFirstInPanel() {
+    await tick();
+    if (!panelEl) return;
+    const first = enumerateFocusables<HTMLElement>(panelEl)[0];
+    if (first) first.focus();
+    else panelEl.focus();
+  }
+
   async function pick(next: MaviModeId) {
     if (disabled || isBusy) return;
     if (next === mode) {
       close();
-      restoreFocusTo(triggerEl);
       return;
     }
     if (next === "bypass" && requireBypassAck) {
       confirmingBypass = true;
       bypassAck = false;
       localError = null;
+      void focusFirstInPanel();
       return;
     }
     close();
-    restoreFocusTo(triggerEl);
     submitting = true;
     try {
       await onSelect(next, false);
@@ -140,7 +154,6 @@
     try {
       await onSelect("bypass", true);
       close();
-      restoreFocusTo(triggerEl);
     } catch (e) {
       localError = e instanceof Error ? e.message : String(e);
     } finally {
@@ -174,6 +187,7 @@
 
   {#if open}
     <div
+      bind:this={panelEl}
       use:portal={"body"}
       use:popover={popoverOptions}
       in:popupEnter
@@ -183,6 +197,7 @@
       style:z-index={LAYERS.MENU}
       role="dialog"
       aria-label="Permission mode"
+      tabindex="-1"
     >
       {#if confirmingBypass}
         <div class="p-2.5 flex flex-col gap-2.5">
@@ -212,6 +227,7 @@
                 confirmingBypass = false;
                 bypassAck = false;
                 localError = null;
+                void focusFirstInPanel();
               }}
             >
               Cancel
