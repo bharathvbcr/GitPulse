@@ -15,8 +15,8 @@
 use crate::engine::git_cli::git_captured_with_stdin_timeout;
 use crate::engine::git_writer::is_full_oid;
 use crate::github::check_runs::{
-    build_collision_check_run, CheckRunConclusion, CheckRunPublisher, CheckRunResponse,
-    CreateCheckRunRequest, UpdateCheckRunRequest, DEFAULT_CHECK_RUN_NAME,
+    build_collision_check_run, CheckRunPublisher, CheckRunResponse, CreateCheckRunRequest,
+    UpdateCheckRunRequest, DEFAULT_CHECK_RUN_NAME,
 };
 use crate::github::presence_join::{
     github_repo_identity, hex_encode, hmac_sha256, join_pr_with_relay_snapshot, PresenceJoinReport,
@@ -30,7 +30,7 @@ use crate::procguard::LockedSpawn;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

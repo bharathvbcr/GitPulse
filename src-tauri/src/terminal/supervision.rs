@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Tauri event name carrying live [`SupervisionEvent`] records to the desktop UI.
@@ -314,7 +314,7 @@ pub struct OrchestrationAuditBroker {
     queue_capacity: usize,
     dropped: AtomicU64,
     #[cfg(test)]
-    block_worker: Arc<Mutex<Option<mpsc::Receiver<()>>>>,
+    block_worker: std::sync::Arc<Mutex<Option<mpsc::Receiver<()>>>>,
 }
 
 impl Default for OrchestrationAuditBroker {
@@ -334,7 +334,7 @@ impl OrchestrationAuditBroker {
             queue_capacity: queue_capacity.max(1),
             dropped: AtomicU64::new(0),
             #[cfg(test)]
-            block_worker: Arc::new(Mutex::new(None)),
+            block_worker: std::sync::Arc::new(Mutex::new(None)),
         }
     }
 

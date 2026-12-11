@@ -16,10 +16,12 @@ use serde_json::Value;
 
 use super::MAX_FRAME_BYTES;
 
-pub(super) use devmap_wire_budget::{
-    escaped_len, escaped_prefix, fit, fit_for_tool, Fitted, ENVELOPE_RESERVE_BYTES,
-    TEXT_MIRROR_BYTES, TRUNCATION_KEY,
-};
+pub(super) use devmap_wire_budget::{escaped_len, escaped_prefix, fit_for_tool, TRUNCATION_KEY};
+// The bare fitter and its sizing constants are what the budget tests (here and
+// in the MCP adversarial suites) drive directly; tool results go through
+// `fit_for_tool`.
+#[cfg(test)]
+pub(super) use devmap_wire_budget::{fit, Fitted, ENVELOPE_RESERVE_BYTES, TEXT_MIRROR_BYTES};
 
 /// What a response with this request id may spend on one tool result.
 pub(super) fn tool_budget(id: &Value) -> usize {

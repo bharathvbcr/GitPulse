@@ -6,7 +6,6 @@
 //! `name-desc`, `status`, `churn`), collapse state, and `available_exts` all
 //! execute natively in Rust; the frontend fetches only the visible viewport slice.
 
-use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::path::{Component, Path};

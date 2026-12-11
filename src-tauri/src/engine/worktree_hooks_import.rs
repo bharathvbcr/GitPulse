@@ -8,8 +8,10 @@
 //! `.waylode/hooks.json` (refusing to overwrite an existing file unless
 //! explicitly confirmed) and optionally records byte-for-byte approval.
 
+#[cfg(test)]
+use crate::engine::worktree_hooks::save_in;
 use crate::engine::worktree_hooks::{
-    parse_toml_strings, save_in, save_worktree_hooks, WorktreeHooksConfig, WorktreeHooksPreview,
+    parse_toml_strings, save_worktree_hooks, WorktreeHooksConfig, WorktreeHooksPreview,
     CANONICAL_HOOKS_REL, MAX_HOOKS_FILE_BYTES,
 };
 use crate::ipc_error::CommandError;

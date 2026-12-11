@@ -25,7 +25,7 @@ use waylode_protocol::crypto::verify_agent_lifecycle;
 use waylode_protocol::wire::{
     AgentLifecycleAction, AgentLifecycleReq, AgentLifecycleResp, AgentLifecycleStatus,
     BlastRadiusSummary, DeviceCertificate, DiffHunkFile, SessionDiffReq, SessionDiffResp,
-    SignedAgentLifecycle, WorkspaceFileSummary, WorkspaceSummary, MAX_SESSION_DIFF_RESP_BYTES,
+    WorkspaceFileSummary, WorkspaceSummary, MAX_SESSION_DIFF_RESP_BYTES,
     MAX_WORKSPACE_SUMMARY_BYTES,
 };
 use waylode_protocol::ProtocolError;
