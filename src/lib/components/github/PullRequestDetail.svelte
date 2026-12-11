@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from "svelte";
   import Checkbox from "../Checkbox.svelte";
   /**
    * One pull request, read with `gh pr view`, and the things a reader does
@@ -100,7 +101,7 @@
   let inflight: AsyncGuard | null = null;
 
   $effect(() => {
-    if (mergeMethod === "rebase" && !caps.supports_rebase_merge) {
+    if (!caps.supports_rebase_merge && untrack(() => mergeMethod) === "rebase") {
       mergeMethod = "squash";
     }
   });

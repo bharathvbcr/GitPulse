@@ -89,6 +89,7 @@
     repoStore.setViewSection("work", "tasks");
   }
 
+  const branches = repoStore.branches;
   const activeForge = $derived(
     $activeForgeStore && $activeForgeStore.repoPath === $repoStore.currentPath
       ? $activeForgeStore.forge
@@ -110,7 +111,7 @@
           slug: nonGitHubForge.full_path,
           title,
           labels,
-          headSha: $repoStore.branches.find((b) => b.is_current)?.tip_commit_id ?? null,
+          headSha: $branches.find((b) => b.is_current)?.tip_commit_id ?? null,
         }),
       );
       if (!confirmed || $repoStore.currentPath !== repo) return;
