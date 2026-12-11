@@ -2081,19 +2081,26 @@ mod readonly_tests {
 
     /// The shortcut is a necessary condition, never a verdict on its own: a
     /// ledger anywhere in the family — here only in a linked sibling — sends
-    /// the lookup on to Git.
+    /// the lookup on to the worktree listing (in-process `gix` or `git`).
     #[test]
     fn a_ledger_in_any_checkout_is_not_shortcut() {
+        use crate::engine::worktree::worktree_list_reads::{self, ReadBackend};
         let dir = fresh_repo();
         let repo = canonical(dir.path());
         let (_parent, worktree) = linked(dir.path());
         record(&worktree);
 
+        let before_gix = worktree_list_reads::in_dir(std::path::Path::new(&repo)).len();
         let (_, spawned) = spawned_by(&repo, || resolve_binding_readonly(&repo, &repo));
+        let cli_listed = spawned
+            .iter()
+            .any(|argv| argv.iter().any(|arg| arg == "worktree"));
+        let gix_listed = worktree_list_reads::in_dir(std::path::Path::new(&repo))
+            .into_iter()
+            .skip(before_gix)
+            .any(|backend| backend == ReadBackend::Gix);
         assert!(
-            spawned
-                .iter()
-                .any(|argv| argv.iter().any(|arg| arg == "worktree")),
+            cli_listed || gix_listed,
             "a sibling's ledger must not be answered from metadata: {spawned:?}"
         );
     }

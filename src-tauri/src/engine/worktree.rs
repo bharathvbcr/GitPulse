@@ -845,7 +845,7 @@ fn gix_worktree_head(repo: &gix::Repository) -> Option<(String, Option<String>, 
 /// or `gix` error (signalling fallback to `git worktree list --porcelain -z`),
 /// and `Err` on trust or host-load admission refusal.
 fn read_worktree_entries_gix(repo: &Path) -> Result<Option<Vec<ParsedWorktree>>, CommandError> {
-    let Some(gix_repo) = crate::engine::gix_pool::open(repo, "git worktree list")? else {
+    let Some(gix_repo) = crate::engine::gix_pool::open(repo, "git worktree")? else {
         return Ok(None);
     };
 
@@ -947,8 +947,12 @@ fn read_worktree_entries_gix(repo: &Path) -> Result<Option<Vec<ParsedWorktree>>,
 /// was trimmed into a different directory.
 pub(crate) fn read_worktree_entries(repo: &Path) -> Result<Vec<ParsedWorktree>, CommandError> {
     if let Some(entries) = read_worktree_entries_gix(repo)? {
+        #[cfg(test)]
+        worktree_list_reads::record(repo, worktree_list_reads::ReadBackend::Gix);
         return Ok(entries);
     }
+    #[cfg(test)]
+    worktree_list_reads::record(repo, worktree_list_reads::ReadBackend::GitCli);
     read_worktree_entries_cli(repo)
 }
 
@@ -2018,6 +2022,41 @@ pub(crate) mod status_reads {
             .get(&key(dir))
             .copied()
             .unwrap_or(0)
+    }
+}
+
+/// Test seam: records each worktree listing executed by [`read_worktree_entries`]
+/// along with its backend (`Gix` vs `GitCli`), keyed by canonical checkout path.
+#[cfg(test)]
+pub(crate) mod worktree_list_reads {
+    use crate::engine::process::canonicalize_plain;
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, OnceLock, PoisonError};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum ReadBackend {
+        Gix,
+        GitCli,
+    }
+
+    fn log() -> &'static Mutex<HashMap<PathBuf, Vec<ReadBackend>>> {
+        static LOG: OnceLock<Mutex<HashMap<PathBuf, Vec<ReadBackend>>>> = OnceLock::new();
+        LOG.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn key(dir: &Path) -> PathBuf {
+        canonicalize_plain(dir).unwrap_or_else(|_| dir.to_path_buf())
+    }
+
+    pub(super) fn record(dir: &Path, backend: ReadBackend) {
+        let mut guard = log().lock().unwrap_or_else(PoisonError::into_inner);
+        guard.entry(key(dir)).or_default().push(backend);
+    }
+
+    pub(crate) fn in_dir(dir: &Path) -> Vec<ReadBackend> {
+        let guard = log().lock().unwrap_or_else(PoisonError::into_inner);
+        guard.get(&key(dir)).cloned().unwrap_or_default()
     }
 }
 

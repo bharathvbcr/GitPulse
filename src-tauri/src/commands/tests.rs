@@ -790,10 +790,16 @@ fn many_task_scopes_authenticate_the_repository_once() {
         crate::tasks::plant_task::plant(&store, id, "in_progress", "{}");
     }
     let listings = || {
-        crate::engine::process::spawn_log::spawns_in(&repo)
+        use crate::engine::worktree::worktree_list_reads::{self, ReadBackend};
+        let cli = crate::engine::process::spawn_log::spawns_in(&repo)
             .iter()
             .filter(|argv| argv.iter().any(|arg| arg == "worktree"))
-            .count()
+            .count();
+        let gix = worktree_list_reads::in_dir(&repo)
+            .into_iter()
+            .filter(|backend| *backend == ReadBackend::Gix)
+            .count();
+        cli + gix
     };
     let ids: Vec<String> = ["T1", "T2", "T3", "T2", "MISSING"]
         .iter()

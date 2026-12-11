@@ -1289,10 +1289,12 @@ mod tests {
                 })
                 .count()
         };
-        assert_eq!(exact(&["rev-parse", "HEAD"]), 1, "head id");
+        // `head_id` and `head_branch_cached` now resolve in-process via
+        // `engine::gix_pool`, so neither spawns a `git` child on a standard repo.
+        assert_eq!(exact(&["rev-parse", "HEAD"]), 0, "head id");
         assert_eq!(
             exact(&["symbolic-ref", "--quiet", "HEAD"]),
-            1,
+            0,
             "current branch"
         );
         assert_eq!(count("--max-count="), 1, "hidden-history probe");

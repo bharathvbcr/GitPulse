@@ -2552,21 +2552,29 @@ mod scope_tests {
         }))
     }
 
-    /// `git worktree list` children spawned in `cwd` while `f` ran.
+    /// Worktree listings (either `git worktree list` children or in-process
+    /// `gix` listings) run in `cwd` while `f` ran.
     #[cfg(unix)]
     fn family_resolutions<T>(cwd: &str, f: impl FnOnce() -> T) -> (T, usize) {
+        use crate::engine::worktree::worktree_list_reads::{self, ReadBackend};
         let cwd = std::path::Path::new(cwd);
-        let before = crate::engine::process::spawn_log::spawns_in(cwd).len();
+        let before_spawns = crate::engine::process::spawn_log::spawns_in(cwd).len();
+        let before_gix = worktree_list_reads::in_dir(cwd).len();
         let value = f();
-        let count = crate::engine::process::spawn_log::spawns_in(cwd)
+        let cli_count = crate::engine::process::spawn_log::spawns_in(cwd)
             .into_iter()
-            .skip(before)
+            .skip(before_spawns)
             .filter(|argv| {
                 argv.windows(2)
                     .any(|w| w[0] == "worktree" && w[1] == "list")
             })
             .count();
-        (value, count)
+        let gix_count = worktree_list_reads::in_dir(cwd)
+            .into_iter()
+            .skip(before_gix)
+            .filter(|backend| *backend == ReadBackend::Gix)
+            .count();
+        (value, cli_count + gix_count)
     }
 
     /// One gated action resolves its worktree family once. The scope lookup
