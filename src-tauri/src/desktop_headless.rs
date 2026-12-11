@@ -16,8 +16,9 @@ pub mod actions;
 pub mod awake;
 #[path = "desktop/identity_migration.rs"]
 pub mod identity_migration;
-#[cfg(target_os = "macos")]
 #[path = "desktop/instance.rs"]
 pub mod instance;
 #[path = "desktop/launch_agent.rs"]
 pub mod launch_agent;
+#[path = "desktop/local_broker.rs"]
+pub mod local_broker;

@@ -11,6 +11,12 @@
         "command": "waylode-hook peer-inbox",
         "timeout": 5
       }
+    ],
+    "stop": [
+      {
+        "command": "waylode-hook deliver",
+        "timeout": 1800
+      }
     ]
   }
 }

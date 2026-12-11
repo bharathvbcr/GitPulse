@@ -4,10 +4,11 @@
 #[cfg(unix)]
 use super::protocol::LegacyPtydSummary;
 use super::protocol::{
-    clamp_timeout_ms, CodeintelImpactParams, CodeintelSearchParams, DaemonCapabilities,
-    HandshakeParams, HandshakeResult, HostPressureSummary, PingResult, PtydAvailability,
-    PtydSessionsResult, RepoParams, RpcError, RpcRequest, RpcResponse, ToolAvailability,
-    WorktreesResult, PROTOCOL_VERSION, SUPPORTED_METHODS,
+    clamp_timeout_ms, A2aDeliverParams, A2aKickoffParams, CodeintelImpactParams,
+    CodeintelSearchParams, DaemonCapabilities, HandshakeParams, HandshakeResult,
+    HostPressureSummary, PingResult, PtydAvailability, PtydSessionsResult, RepoParams, RpcError,
+    RpcRequest, RpcResponse, TerminalOrchestrateParams, ToolAvailability, WorktreesResult,
+    PROTOCOL_VERSION, SUPPORTED_METHODS,
 };
 use super::DaemonConfig;
 use crate::codeintel::{self, NameQueryOptions, WalkBounds};
@@ -61,6 +62,9 @@ pub(crate) fn dispatch_request(
         "codeintel.search" => handle_codeintel_search(req.params, config),
         "codeintel.impact" => handle_codeintel_impact(req.params, config, timeout),
         "ptyd.list_sessions" => handle_ptyd_list_sessions(config, timeout),
+        "a2a.deliver" => handle_a2a_deliver(req.params, config),
+        "a2a.kickoff" => handle_a2a_kickoff(req.params, config),
+        "terminal.orchestrate" => handle_terminal_orchestrate(req.params, config),
         other => Err(RpcError::method_not_found(other)),
     };
 
@@ -426,6 +430,162 @@ fn handle_ptyd_list_sessions(
         note: Some("waylode-ptyd Unix socket host is not used on this platform".to_string()),
     };
     serde_json::to_value(reply).map_err(|e| RpcError::internal(e.to_string()))
+}
+
+fn daemon_terminal_sessions() -> &'static crate::terminal::TerminalSessions {
+    static SESSIONS: std::sync::OnceLock<crate::terminal::TerminalSessions> =
+        std::sync::OnceLock::new();
+    SESSIONS.get_or_init(crate::terminal::TerminalSessions::from_settings)
+}
+
+fn handle_a2a_deliver(params: Value, config: &DaemonConfig) -> Result<Value, RpcError> {
+    let req: A2aDeliverParams = parse_required_params(params)?;
+    let canonical = resolve_trusted_repo(req.repo_path.as_deref(), config.default_repo.as_deref())?;
+    let repo_str = canonical.to_string_lossy().into_owned();
+    let peer_id = req.peer_id.trim();
+    let msg_id = req.msg_id.trim();
+    if peer_id.is_empty() || msg_id.is_empty() {
+        return Err(RpcError::invalid_params(
+            "a2a.deliver requires non-empty 'peer_id' and 'msg_id'",
+        ));
+    }
+
+    let peers =
+        crate::engine::agent_bus::list_reconciled_peers(&repo_str).map_err(command_error_to_rpc)?;
+    let Some(peer) = peers.into_iter().find(|p| p.record.peer_id == peer_id) else {
+        return Ok(json!({
+            "ok": true,
+            "delivery_outcome": "queued_for_hook_boundary",
+            "channel": "mailbox",
+        }));
+    };
+
+    let msg = crate::engine::agent_bus::get_message_by_id(&repo_str, msg_id)
+        .ok()
+        .flatten();
+    if msg
+        .as_ref()
+        .is_some_and(|m| m.hop.unwrap_or(0) >= m.max_hops.unwrap_or(6))
+    {
+        return Ok(json!({
+            "ok": true,
+            "delivery_outcome": "paused_hop_limit",
+            "channel": "mailbox",
+        }));
+    }
+
+    if peer.liveness != "live" {
+        let outcome = crate::mcp::a2a::deposit_outcome_for_liveness(&peer.liveness);
+        return Ok(json!({
+            "ok": true,
+            "delivery_outcome": outcome,
+            "channel": "mailbox",
+        }));
+    }
+
+    if (peer.record.surface == "acp" || peer.record.provider == "acp")
+        && peer.record.turn_state != "working"
+        && matches!(crate::acp::wake_registered_peer(peer_id), Ok(true))
+    {
+        return Ok(json!({
+            "ok": true,
+            "delivery_outcome": "woken_immediately",
+            "channel": "acp",
+        }));
+    }
+
+    if let Some(sid) = peer.record.provider_session_id.as_deref() {
+        let listening = crate::agent_mailbox::Mailbox::at_default()
+            .ok()
+            .is_some_and(|mb| mb.listening(sid, SystemTime::now()));
+        if listening {
+            return Ok(json!({
+                "ok": true,
+                "delivery_outcome": "woken_immediately",
+                "channel": "mailbox",
+            }));
+        }
+    }
+
+    Ok(json!({
+        "ok": true,
+        "delivery_outcome": "queued_for_hook_boundary",
+        "channel": "mailbox",
+    }))
+}
+
+fn handle_a2a_kickoff(params: Value, config: &DaemonConfig) -> Result<Value, RpcError> {
+    let req: A2aKickoffParams = parse_required_params(params)?;
+    let canonical = resolve_trusted_repo(req.repo_path.as_deref(), config.default_repo.as_deref())?;
+    let repo_str = canonical.to_string_lossy().into_owned();
+    let prompt = req.prompt.trim();
+    if prompt.is_empty() {
+        return Err(RpcError::invalid_params(
+            "a2a.kickoff requires a non-empty 'prompt'",
+        ));
+    }
+    let chosen_provider = req.provider.as_deref().unwrap_or("claude");
+    if !matches!(chosen_provider, "claude" | "agy" | "codex" | "cursor") {
+        return Err(RpcError::invalid_params(format!(
+            "unsupported kickoff provider '{chosen_provider}'"
+        )));
+    }
+
+    let call = crate::terminal::orchestrate::OrchestrateCall::Spawn {
+        repo_path: repo_str.clone(),
+        caller_session_id: None,
+        caller_token: None,
+        external_caller_id: Some(
+            req.external_caller_id
+                .unwrap_or_else(|| "wayloded:kickoff".to_string()),
+        ),
+        launcher: Some(chosen_provider.to_string()),
+        cwd: Some(repo_str.clone()),
+        command: req.command,
+        prompt: Some(prompt.to_string()),
+        title: req.title,
+        split: Some(false),
+        rows: None,
+        cols: None,
+        agent: None,
+        name: None,
+        labels: None,
+        outlive_parent: Some(true),
+        isolate_worktree: Some(req.branch.is_some()),
+        worktree_branch: req.branch.clone(),
+        pool_id: None,
+    };
+    call.validate().map_err(RpcError::invalid_params)?;
+    let ui = crate::terminal::orchestrate::HeadlessOrchestrateUiSink;
+    let res = crate::terminal::orchestrate::execute(daemon_terminal_sessions(), &ui, call)
+        .map_err(RpcError::internal)?;
+    Ok(json!({
+        "ok": true,
+        "spawn": "terminal",
+        "provider": chosen_provider,
+        "worktree_path": repo_str,
+        "branch": req.branch,
+        "delivery_outcome": "spawn_requested",
+        "session": res,
+    }))
+}
+
+fn handle_terminal_orchestrate(params: Value, config: &DaemonConfig) -> Result<Value, RpcError> {
+    let call_repo = params
+        .get("call")
+        .and_then(|c| c.get("repo_path"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let req: TerminalOrchestrateParams = parse_required_params(params)?;
+    let requested_repo = req.repo_path.as_deref().or(call_repo.as_deref());
+    let _canonical = resolve_trusted_repo(requested_repo, config.default_repo.as_deref())?;
+    if let Some(ref inner_repo) = call_repo {
+        let _ = resolve_trusted_repo(Some(inner_repo.as_str()), config.default_repo.as_deref())?;
+    }
+    req.call.validate().map_err(RpcError::invalid_params)?;
+    let ui = crate::terminal::orchestrate::HeadlessOrchestrateUiSink;
+    crate::terminal::orchestrate::execute(daemon_terminal_sessions(), &ui, req.call)
+        .map_err(RpcError::internal)
 }
 
 /// Collects host platform, pressure summary, and companion tool availability.

@@ -10,6 +10,7 @@ use crate::procguard::LockedSpawn as _;
 use crate::test_support::{coverage_relaxed, isolated_libtest_command};
 use std::collections::BTreeSet;
 use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::{Child, Stdio};
 use std::sync::mpsc;
 
@@ -262,6 +263,8 @@ fn requests_are_bounded_before_anything_acts_on_them() {
 /// What `gitpulse_browser_open` sends reaches the owner's sink as is, and an
 /// owner that does not know the request (a GitPulse built before browser
 /// sessions) refuses it with a reason rather than accepting it silently.
+/// Browser sessions (`crate::browser`) are macOS-only for now.
+#[cfg(target_os = "macos")]
 #[test]
 fn a_browse_request_reaches_the_owner_and_an_older_owner_refuses_it() {
     let dir = profile();
@@ -300,6 +303,7 @@ fn a_browse_request_reaches_the_owner_and_an_older_owner_refuses_it() {
     drop(owner);
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn a_browse_request_with_no_app_running_says_so() {
     let dir = profile();

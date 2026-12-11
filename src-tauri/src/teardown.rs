@@ -45,6 +45,8 @@ pub(crate) fn steps(terminals: &TerminalSessions, deadline: Duration, sweep: imp
     // take over, not hand its request to one that is leaving.
     #[cfg(all(target_os = "macos", feature = "gui"))]
     crate::desktop::launch::shutdown();
+    #[cfg(all(not(target_os = "macos"), feature = "gui"))]
+    crate::desktop::shutdown_local_broker();
     // Before anything that can stall, so a hung terminal shutdown cannot lose it.
     crate::logging::performance::flush();
     // Anything the pressure relief stopped or slowed is continued and put back

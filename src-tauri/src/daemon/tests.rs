@@ -326,3 +326,202 @@ fn refuses_path_traversal_relative_paths_and_untrusted_repositories() {
         "path_traversal_refused"
     );
 }
+
+#[test]
+fn wayloded_a2a_and_terminal_orchestrate_enforce_trust_and_hop_limits() {
+    let serial = crate::test_support::env::env_serial();
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let _env = crate::test_support::env::bind_env(&serial)
+        .set("HOME", &home)
+        .set("XDG_CONFIG_HOME", home.join(".config"));
+
+    let trusted_dir = tmp.path().join("trusted");
+    let untrusted_dir = tmp.path().join("untrusted");
+    std::fs::create_dir_all(&trusted_dir).unwrap();
+    std::fs::create_dir_all(&untrusted_dir).unwrap();
+    init_git_repo(&trusted_dir);
+    init_git_repo(&untrusted_dir);
+    let trusted = trust_repo(&trusted_dir);
+    let untrusted = untrusted_dir
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    // Register a live Codex peer with deterministic non-UUID session key.
+    let self_pid = std::process::id();
+    let self_stamp = crate::workbench::process_birth::stamp(self_pid);
+    let sid = "codex-daemon-session-1";
+    crate::engine::agent_bus::upsert_peer(
+        &trusted,
+        crate::engine::agent_bus::PeerUpsert {
+            peer_id: Some("codex:worker".into()),
+            provider: "codex".into(),
+            surface: "terminal".into(),
+            provider_session_id: Some(sid.into()),
+            worktree_path: trusted.clone(),
+            branch: Some("main".into()),
+            turn_state: Some("idle".into()),
+            auto_wake: Some(true),
+            pid: Some(self_pid),
+            proc_start_ns: self_stamp.as_ref().map(|s| s.start_ns),
+            proc_identity: self_stamp.map(|s| s.identity),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Post a message at hop == max_hops to verify hop-limit enforcement.
+    crate::engine::agent_bus::post_peer_message_in_reply_to(
+        &trusted,
+        crate::engine::agent_bus::MessageOrigin::Agent,
+        "claude:lead",
+        Some("codex:worker"),
+        Some("thr-hop"),
+        "note",
+        "at hop limit",
+        Some("main"),
+        Some("msg-hop-max"),
+        None,
+        6,
+        6,
+    )
+    .unwrap();
+
+    // Post a normal message (hop 1 < max_hops 6) with an active mailbox waiter.
+    crate::engine::agent_bus::post_peer_message_in_reply_to(
+        &trusted,
+        crate::engine::agent_bus::MessageOrigin::Agent,
+        "claude:lead",
+        Some("codex:worker"),
+        Some("thr-ok"),
+        "note",
+        "wake up",
+        Some("main"),
+        Some("msg-ok"),
+        None,
+        1,
+        6,
+    )
+    .unwrap();
+    let mailbox = crate::agent_mailbox::Mailbox::at_default().unwrap();
+    let mb_for_thread = crate::agent_mailbox::Mailbox::at_default().unwrap();
+    let sid_owned = sid.to_owned();
+    let waiter_thread = std::thread::spawn(move || {
+        let _ = mb_for_thread.wait(&sid_owned, std::time::Duration::from_secs(5));
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !mailbox.listening(sid, std::time::SystemTime::now())
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    assert!(mailbox.listening(sid, std::time::SystemTime::now()));
+
+    let cfg = DaemonConfig::default();
+    let lines = vec![
+        serde_json::json!({ "id": 1, "method": "daemon.capabilities" }).to_string(),
+        serde_json::json!({
+            "id": 2,
+            "method": "a2a.deliver",
+            "params": { "repo_path": untrusted, "peer_id": "codex:worker", "msg_id": "msg-ok" }
+        })
+        .to_string(),
+        serde_json::json!({
+            "id": 3,
+            "method": "a2a.deliver",
+            "params": { "repo_path": trusted, "peer_id": "codex:worker", "msg_id": "msg-hop-max" }
+        })
+        .to_string(),
+        serde_json::json!({
+            "id": 4,
+            "method": "a2a.deliver",
+            "params": { "repo_path": trusted, "peer_id": "codex:worker", "msg_id": "msg-ok" }
+        })
+        .to_string(),
+        serde_json::json!({
+            "id": 5,
+            "method": "a2a.kickoff",
+            "params": { "repo_path": untrusted, "prompt": "do work" }
+        })
+        .to_string(),
+        serde_json::json!({
+            "id": 6,
+            "method": "a2a.kickoff",
+            "params": { "repo_path": trusted, "prompt": "   " }
+        })
+        .to_string(),
+        serde_json::json!({
+            "id": 7,
+            "method": "terminal.orchestrate",
+            "params": {
+                "repo_path": untrusted,
+                "call": { "op": "list", "repo_path": untrusted }
+            }
+        })
+        .to_string(),
+        serde_json::json!({
+            "id": 8,
+            "method": "terminal.orchestrate",
+            "params": {
+                "repo_path": format!("{trusted}/../untrusted"),
+                "call": { "op": "list", "repo_path": trusted }
+            }
+        })
+        .to_string(),
+    ];
+
+    let responses = round_trip_lines(&lines, &cfg);
+    assert_eq!(responses.len(), 8);
+
+    // 1. Capabilities advertise the 3 new methods.
+    let methods: Vec<String> =
+        serde_json::from_value(responses[0].result.as_ref().unwrap()["methods"].clone()).unwrap();
+    for m in ["a2a.deliver", "a2a.kickoff", "terminal.orchestrate"] {
+        assert!(methods.iter().any(|x| x == m), "missing {m} in {methods:?}");
+    }
+
+    // 2. a2a.deliver refuses untrusted repo.
+    assert_eq!(
+        responses[1].error.as_ref().unwrap().kind,
+        "repository_trust_required"
+    );
+
+    // 3. a2a.deliver enforces max_hops.
+    assert_eq!(
+        responses[2].result.as_ref().unwrap()["delivery_outcome"],
+        "paused_hop_limit"
+    );
+
+    // 4. a2a.deliver wakes peer with active mailbox waiter.
+    assert_eq!(
+        responses[3].result.as_ref().unwrap()["delivery_outcome"],
+        "woken_immediately"
+    );
+
+    // 5. a2a.kickoff refuses untrusted repo.
+    assert_eq!(
+        responses[4].error.as_ref().unwrap().kind,
+        "repository_trust_required"
+    );
+
+    // 6. a2a.kickoff refuses empty prompt.
+    assert_eq!(responses[5].error.as_ref().unwrap().kind, "invalid_params");
+
+    // 7. terminal.orchestrate refuses untrusted repo.
+    assert_eq!(
+        responses[6].error.as_ref().unwrap().kind,
+        "repository_trust_required"
+    );
+
+    // 8. terminal.orchestrate refuses path traversal.
+    assert_eq!(
+        responses[7].error.as_ref().unwrap().kind,
+        "path_traversal_refused"
+    );
+
+    let _ = mailbox.deposit(sid, "wake-done", "done", std::time::SystemTime::now());
+    let _ = waiter_thread.join();
+}

@@ -72,7 +72,44 @@ pub enum MaviBackend {
     Acp,
 }
 
-/// Where the agent runs.
+impl MaviBackend {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Acp => "acp",
+        }
+    }
+}
+
+/// Sanitizes an arbitrary identifier into a deterministic mailbox session key
+/// guaranteed to satisfy `crate::agent_mailbox::is_valid_session_key`.
+pub(crate) fn sanitize_session_key(prefix: &str, raw: &str) -> String {
+    let mut out = String::with_capacity(prefix.len() + 1 + raw.len().min(96));
+    out.push_str(prefix);
+    out.push('-');
+    let mut prev_dot = false;
+    for ch in raw.chars() {
+        let mapped = if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-') {
+            prev_dot = false;
+            ch.to_ascii_lowercase()
+        } else if ch == '.' && !prev_dot {
+            prev_dot = true;
+            '.'
+        } else {
+            prev_dot = false;
+            '_'
+        };
+        if out.len() >= crate::agent_mailbox::MAX_SESSION_KEY_BYTES {
+            break;
+        }
+        out.push(mapped);
+    }
+    if out.ends_with('-') {
+        out.push('0');
+    }
+    out
+}
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum MaviTarget {
@@ -388,6 +425,7 @@ impl Session {
             processor.process(rx)
         })
         .map_err(|e| e.to_string())?;
+        session.register_on_agent_bus();
         Ok(session)
     }
 
@@ -508,6 +546,7 @@ impl Session {
             processor.process(rx)
         })
         .map_err(|e| e.to_string())?;
+        session.register_on_agent_bus();
         Ok((session, tx))
     }
 
@@ -846,6 +885,93 @@ impl Session {
                 .map_err(|_| "The agent backend has ended.".to_string()),
             None => Err("The agent has ended.".into()),
         }
+    }
+
+    /// Stable `agent_bus` peer identifier for this Mavi thread.
+    pub(crate) fn peer_id(&self) -> String {
+        format!("mavi:{}", self.id)
+    }
+
+    /// Deterministic mailbox session key strictly satisfying
+    /// `crate::agent_mailbox::is_valid_session_key`.
+    pub(crate) fn mailbox_session_key(&self) -> String {
+        sanitize_session_key(&format!("mavi-{}", self.backend.as_str()), &self.id)
+    }
+
+    fn local_repo_root(&self) -> Option<&str> {
+        match &self.target {
+            MaviTarget::Local { root } => Some(root.as_str()),
+            MaviTarget::Ssh { .. } => None,
+        }
+    }
+
+    /// Registers this live local Mavi thread on `agent_bus` when its repository
+    /// is trusted. Remote SSH targets and untrusted repositories are skipped.
+    pub(crate) fn register_on_agent_bus(&self) {
+        let Some(root) = self.local_repo_root() else {
+            return;
+        };
+        if crate::repository_trust::require(std::path::Path::new(root)).is_err() {
+            return;
+        }
+        let session_key = self.mailbox_session_key();
+        let peer_id = self.peer_id();
+        let _ = crate::engine::agent_bus::upsert_peer(
+            root,
+            crate::engine::agent_bus::PeerUpsert {
+                peer_id: Some(peer_id),
+                provider: self.backend.as_str().to_owned(),
+                surface: "mavi".to_owned(),
+                worktree_path: root.to_owned(),
+                provider_session_id: Some(session_key),
+                turn_state: Some("idle".to_owned()),
+                auto_wake: Some(true),
+                ..Default::default()
+            },
+        );
+    }
+
+    /// Deregisters this Mavi thread from `agent_bus` when the session ends.
+    pub(crate) fn deregister_from_agent_bus(&self) {
+        let Some(root) = self.local_repo_root() else {
+            return;
+        };
+        if crate::repository_trust::require(std::path::Path::new(root)).is_err() {
+            return;
+        }
+        let _ = crate::engine::agent_bus::deregister_peer(root, &self.peer_id());
+    }
+
+    /// Claims the next wakeable mailbox envelope for this Mavi thread and
+    /// injects it through the writer channel ONLY when the session phase is
+    /// `Ready` or `Idle` (never interrupting `Working` or `Approval`).
+    pub(crate) fn try_inject_mailbox_wake(&self) -> Result<Option<u64>, String> {
+        {
+            let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if !matches!(core.phase, MaviPhase::Ready | MaviPhase::Idle) || core.reconnecting {
+                return Ok(None);
+            }
+        }
+        let mailbox = crate::agent_mailbox::Mailbox::at_default().map_err(|e| e.to_string())?;
+        let sid = self.mailbox_session_key();
+        let Some(envelope) = mailbox
+            .try_claim_batch_filtered(
+                &sid,
+                1,
+                std::time::SystemTime::now(),
+                crate::hooks::deliver::wake_filter,
+            )
+            .map_err(|e| e.to_string())?
+            .pop()
+        else {
+            return Ok(None);
+        };
+        let repo_root = self.local_repo_root().map(std::path::Path::new);
+        let peer_id = self.peer_id();
+        let formatted = crate::hooks::deliver::render_message(&envelope, repo_root, Some(&peer_id));
+        let turn = self.send(&formatted)?;
+        crate::hooks::deliver::acknowledge_read(&envelope, repo_root, Some(&peer_id));
+        Ok(Some(turn))
     }
 
     /// Sends one user turn. The turn's baseline fingerprint is taken first, so
@@ -1351,6 +1477,7 @@ impl Session {
                     // Nothing follows an exit: later notes (the unfinished
                     // turn's files) are pushed and emitted by their sender.
                     self.events.lock().unwrap_or_else(|p| p.into_inner()).take();
+                    self.deregister_from_agent_bus();
                     self.flush(&mut batch, &mut status_dirty);
                     break;
                 }
@@ -3326,5 +3453,182 @@ done
             Duration::from_secs(5),
             || { session.summary().phase == MaviPhase::Ended }
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mavi_session_registers_on_agent_bus_and_wakes_only_when_idle() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let serial = crate::test_support::env::env_serial();
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("HOME", &home)
+            .set("XDG_CONFIG_HOME", home.join(".config"));
+
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&root)
+            .status_locked()
+            .unwrap()
+            .success());
+        let root_str = root.to_string_lossy().into_owned();
+        let preview = crate::repository_trust::inspect(&root_str).unwrap();
+        crate::repository_trust::grant(&root_str, &preview.identity, false).unwrap();
+        let script = root.join("mock-codex-wake.sh");
+        let turn_log = root.join("turns.log");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+turn=0
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":1,"result":{{"serverInfo":{{"name":"mock-codex"}}}}}}\n'
+      ;;
+    *'"method":"thread/start"'*)
+      printf '{{"jsonrpc":"2.0","id":2,"result":{{"threadId":"thr-codex-wake"}}}}\n'
+      ;;
+    *'"method":"turn/start"'*)
+      turn=$((turn + 1))
+      printf '%s\n' "$line" >> "{}"
+      if [ "$turn" -eq 1 ]; then
+        printf '{{"jsonrpc":"2.0","id":3,"result":{{"turnId":"turn-1"}}}}\n'
+        printf '{{"jsonrpc":"2.0","method":"turn/started","params":{{"turnId":"turn-1"}}}}\n'
+        printf '{{"jsonrpc":"2.0","id":88,"method":"item/commandExecution/requestApproval","params":{{"itemId":"cmd-88","threadId":"thr-codex-wake","turnId":"turn-1","command":"echo hold"}}}}\n'
+        IFS= read -r _resp
+        printf '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"status":"completed"}}}}\n'
+      else
+        printf '{{"jsonrpc":"2.0","id":4,"result":{{"turnId":"turn-2"}}}}\n'
+        printf '{{"jsonrpc":"2.0","method":"turn/started","params":{{"turnId":"turn-2"}}}}\n'
+        printf '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"status":"completed"}}}}\n'
+      fi
+      ;;
+  esac
+done
+"#,
+                turn_log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cfg = CodexLaunchConfig {
+            program: script,
+            args: vec![],
+            cwd: root.clone(),
+            approval_policy: CodexApprovalPolicy::OnRequest,
+            sandbox_mode: CodexSandboxMode::WorkspaceWrite,
+            rpc_timeout: Duration::from_secs(5),
+        };
+        let (emit, _seen) = collector();
+        let session = Session::spawn_codex(
+            "mavi-codex-wake".into(),
+            MaviTarget::Local {
+                root: root_str.clone(),
+            },
+            "ask".into(),
+            Some("gpt-5-codex".into()),
+            cfg,
+            emit,
+            None,
+        )
+        .unwrap();
+
+        let peer_id = session.peer_id();
+        let session_key = session.mailbox_session_key();
+        assert!(crate::agent_mailbox::is_valid_session_key(&session_key));
+
+        // 1. Registered automatically on agent_bus.
+        let peers = crate::engine::agent_bus::list_reconciled_peers(&root_str).unwrap();
+        let rec = peers
+            .iter()
+            .find(|p| p.record.peer_id == peer_id)
+            .expect("Mavi thread should register on agent_bus");
+        assert_eq!(rec.record.surface, "mavi");
+        assert_eq!(rec.record.provider, "codex");
+        assert_eq!(
+            rec.record.provider_session_id.as_deref(),
+            Some(session_key.as_str())
+        );
+
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || { session.summary().conversation_id.as_deref() == Some("thr-codex-wake") }
+        ));
+
+        // 2. Deposit a peer message into the Mavi session mailbox.
+        let mb = crate::agent_mailbox::Mailbox::at_default().unwrap();
+        let prov = crate::agent_mailbox::EnvelopeProvenance::PeerAgent {
+            msg_id: "msg-mavi-wake-1".into(),
+            from_peer: "claude:sender".into(),
+            provider: "claude".into(),
+            branch: "main".into(),
+            thread_key: "thr-1".into(),
+            hop: 1,
+            max_hops: 6,
+            truncated_in_bus: false,
+            repo_root: root_str.clone(),
+        };
+        let dep = mb
+            .deposit_peer_or_overflow(
+                &session_key,
+                "msg-mavi-wake-1",
+                "please review the diff",
+                prov,
+                std::time::SystemTime::now(),
+            )
+            .unwrap();
+        assert!(matches!(
+            dep,
+            crate::agent_mailbox::PeerDeposit::Deposited(_)
+        ));
+
+        // 3. Start a turn so session enters Approval; wake must NOT interrupt!
+        session.send("start initial turn").unwrap();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || { session.summary().phase == MaviPhase::Approval }
+        ));
+        assert_eq!(session.try_inject_mailbox_wake().unwrap(), None);
+
+        // 4. Approve and wait until session returns to Idle.
+        session
+            .answer("cmd-88", wire::Decision::Allow, None)
+            .unwrap();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || { session.summary().phase == MaviPhase::Idle && session.summary().turns == 1 }
+        ));
+
+        // 5. Now idle: try_inject_mailbox_wake claims and injects the wake message.
+        let woken_turn = session.try_inject_mailbox_wake().unwrap();
+        assert_eq!(woken_turn, Some(2));
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || { session.summary().phase == MaviPhase::Idle && session.summary().turns == 2 }
+        ));
+        let logged = std::fs::read_to_string(&turn_log).unwrap();
+        assert!(
+            logged.contains("please review the diff"),
+            "expected injected wake message in turn log: {logged}"
+        );
+
+        // 6. Stopping the session deregisters it from agent_bus.
+        session.stop();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || { session.summary().phase == MaviPhase::Ended }
+        ));
+        let after = crate::engine::agent_bus::list_reconciled_peers(&root_str).unwrap();
+        assert!(
+            !after.iter().any(|p| p.record.peer_id == peer_id),
+            "Mavi thread should deregister from agent_bus on exit"
+        );
     }
 }

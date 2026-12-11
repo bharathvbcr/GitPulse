@@ -4310,8 +4310,17 @@ fn upsert_peer_checked(
         .provider_session_id
         .as_deref()
         .map(str::trim)
-        .filter(|s| crate::workbench::terminal_command::is_canonical_uuid(s))
-        .map(|s| s.to_ascii_lowercase());
+        .filter(|s| {
+            crate::workbench::terminal_command::is_canonical_uuid(s)
+                || crate::agent_mailbox::is_valid_session_key(s)
+        })
+        .map(|s| {
+            if crate::workbench::terminal_command::is_canonical_uuid(s) {
+                s.to_ascii_lowercase()
+            } else {
+                s.to_string()
+            }
+        });
     let term_sid = update
         .terminal_session_id
         .as_deref()

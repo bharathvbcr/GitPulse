@@ -32,6 +32,9 @@ pub const SUPPORTED_METHODS: &[&str] = &[
     "codeintel.search",
     "codeintel.impact",
     "ptyd.list_sessions",
+    "a2a.deliver",
+    "a2a.kickoff",
+    "terminal.orchestrate",
 ];
 
 /// Inbound NDJSON JSON-RPC request frame.
@@ -336,6 +339,41 @@ pub struct PtydSessionsResult {
     pub legacy_hosts: Vec<LegacyPtydSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+}
+
+/// Parameters for `a2a.deliver`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct A2aDeliverParams {
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    pub peer_id: String,
+    pub msg_id: String,
+}
+
+/// Parameters for `a2a.kickoff`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct A2aKickoffParams {
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub branch: Option<String>,
+    pub prompt: String,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub external_caller_id: Option<String>,
+}
+
+/// Parameters for `terminal.orchestrate`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TerminalOrchestrateParams {
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    pub call: crate::terminal::orchestrate::OrchestrateCall,
 }
 
 /// Clamps caller-supplied `timeout_ms` into `[MIN_TIMEOUT_MS, MAX_TIMEOUT_MS]`.

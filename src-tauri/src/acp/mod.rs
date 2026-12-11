@@ -27,12 +27,12 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
 use std::io::{BufRead, BufReader, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Child, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::process::ChildStdin;
 use tokio::sync::{mpsc, oneshot};
@@ -190,6 +190,55 @@ impl PendingPermissions {
     }
 }
 
+/// Lifecycle phase of an ACP session for safe peer wake injection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcpSessionPhase {
+    Ready,
+    Idle,
+    Working,
+    Approval,
+    Ended,
+}
+
+#[derive(Debug, Clone)]
+struct AcpBusRegistration {
+    peer_id: String,
+    session_id: String,
+    session_key: String,
+    repo_root: Option<PathBuf>,
+}
+
+static ACP_SESSION_REGISTRY: OnceLock<Mutex<HashMap<String, Weak<AcpShared>>>> = OnceLock::new();
+
+fn acp_registry() -> &'static Mutex<HashMap<String, Weak<AcpShared>>> {
+    ACP_SESSION_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Derives a deterministic, mailbox-safe session key (`[A-Za-z0-9._-]`, 1..=128
+/// bytes, no leading `.` or `..`) for an ACP session id.
+pub fn sanitize_acp_session_key(session_id: &str) -> String {
+    let mut out = String::from("acp-");
+    for ch in session_id.chars() {
+        if out.len() >= 128 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.len() <= 4 {
+        out.push_str("session");
+    }
+    out
+}
+
+/// Returns the canonical `agent_bus` peer id for an ACP session.
+pub fn peer_id_for_session(session_id: &str) -> String {
+    format!("acp:{session_id}")
+}
+
 type BoxedWriter = Pin<Box<dyn AsyncWrite + Send>>;
 
 struct AcpShared {
@@ -202,9 +251,72 @@ struct AcpShared {
     events_tx: mpsc::Sender<AcpEvent>,
     permission_callback: Mutex<Option<PermissionCallback>>,
     stderr_tail: Mutex<VecDeque<String>>,
+    phase: Mutex<AcpSessionPhase>,
+    active_prompts: AtomicUsize,
+    bus_registration: Mutex<Option<AcpBusRegistration>>,
+    runtime_handle: Option<tokio::runtime::Handle>,
 }
 
 impl AcpShared {
+    fn set_phase(&self, next: AcpSessionPhase) {
+        let mut phase = self
+            .phase
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *phase == AcpSessionPhase::Ended && next != AcpSessionPhase::Ended {
+            return;
+        }
+        *phase = next;
+    }
+
+    fn current_phase(&self) -> AcpSessionPhase {
+        *self
+            .phase
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn deregister_bus(&self) {
+        let reg = self
+            .bus_registration
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let Some(reg) = reg else {
+            return;
+        };
+        if let Ok(mut map) = acp_registry().lock() {
+            map.remove(&reg.peer_id);
+        }
+        if let Some(root) = reg.repo_root.as_deref() {
+            if crate::repository_trust::require(root).is_ok() {
+                let _ = crate::engine::agent_bus::deregister_peer(
+                    &root.to_string_lossy(),
+                    &reg.peer_id,
+                );
+            }
+        }
+    }
+
+    fn restore_phase_after_approval(&self) {
+        if self.closed.load(Ordering::Acquire) {
+            self.set_phase(AcpSessionPhase::Ended);
+            return;
+        }
+        let has_pending = !self
+            .pending_permissions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .is_empty();
+        if has_pending {
+            self.set_phase(AcpSessionPhase::Approval);
+        } else if self.active_prompts.load(Ordering::Acquire) > 0 {
+            self.set_phase(AcpSessionPhase::Working);
+        } else {
+            self.set_phase(AcpSessionPhase::Idle);
+        }
+    }
     async fn send_json(&self, value: &Value) -> Result<(), AcpError> {
         if self.closed.load(Ordering::Acquire) {
             return Err(AcpError::Closed);
@@ -348,6 +460,7 @@ impl AcpShared {
                         let options = parsed.options.clone();
                         let fut = cb(parsed);
                         if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                            self.set_phase(AcpSessionPhase::Approval);
                             handle.spawn(async move {
                                 let outcome = match tokio::time::timeout(timeout, fut).await {
                                     Ok(decision) => decision.into_outcome(&options),
@@ -356,9 +469,11 @@ impl AcpShared {
                                 };
                                 let frame = encode_response(&id, json!({ "outcome": outcome }));
                                 let _ = me.send_json(&frame).await;
+                                me.restore_phase_after_approval();
                             });
                         } else {
                             // No runtime available: fail closed immediately.
+                            self.set_phase(AcpSessionPhase::Approval);
                             self.pending_permissions
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -368,6 +483,7 @@ impl AcpShared {
                                 .try_send(AcpEvent::PermissionRequest(pending));
                         }
                     } else {
+                        self.set_phase(AcpSessionPhase::Approval);
                         self.pending_permissions
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -396,6 +512,8 @@ impl AcpShared {
 
     fn finish_eof(self: &Arc<Self>) {
         self.closed.store(true, Ordering::Release);
+        self.set_phase(AcpSessionPhase::Ended);
+        self.deregister_bus();
         let calls: Vec<_> = self
             .pending_calls
             .lock()
@@ -424,6 +542,8 @@ pub struct AcpClient {
 impl Drop for AcpClient {
     fn drop(&mut self) {
         self.shared.closed.store(true, Ordering::Release);
+        self.shared.set_phase(AcpSessionPhase::Ended);
+        self.shared.deregister_bus();
         let child = self
             .child
             .get_mut()
@@ -486,6 +606,7 @@ impl AcpClient {
         };
 
         let (events_tx, events_rx) = mpsc::channel(256);
+        let runtime_handle = tokio::runtime::Handle::try_current().ok();
         let shared = Arc::new(AcpShared {
             config,
             writer: Arc::new(tokio::sync::Mutex::new(Box::pin(stdin))),
@@ -496,10 +617,13 @@ impl AcpClient {
             events_tx,
             permission_callback: Mutex::new(permission_callback),
             stderr_tail: Mutex::new(VecDeque::new()),
+            phase: Mutex::new(AcpSessionPhase::Ready),
+            active_prompts: AtomicUsize::new(0),
+            bus_registration: Mutex::new(None),
+            runtime_handle: runtime_handle.clone(),
         });
 
         let out_shared = Arc::clone(&shared);
-        let runtime_handle = tokio::runtime::Handle::try_current().ok();
         if let Err(e) = crate::supervisor::spawn_one_of_many("acp-stdout", "acp", move || {
             let _guard = runtime_handle.as_ref().map(|h| h.enter());
             read_bounded_sync_lines(stdout, MAX_ACP_LINE_BYTES, |line| {
@@ -553,14 +677,16 @@ impl AcpClient {
             .map_err(|e| AcpError::InvalidFrame(format!("initialize result: {e}")))
     }
 
-    /// Opens a new ACP session in `cwd` (`session/new`).
+    /// Opens a new ACP session in `cwd` (`session/new`) and registers the live
+    /// thread on `agent_bus` when `cwd` belongs to a trusted git repository.
     pub async fn new_session(
         &self,
         cwd: impl Into<String>,
         mcp_servers: Vec<AcpMcpServer>,
     ) -> Result<NewSessionResult, AcpError> {
+        let cwd_str = cwd.into();
         let params = NewSessionParams {
-            cwd: cwd.into(),
+            cwd: cwd_str.clone(),
             mcp_servers,
         };
         let params_val =
@@ -569,8 +695,59 @@ impl AcpClient {
             .shared
             .call("session/new", params_val, self.shared.config.rpc_timeout)
             .await?;
-        serde_json::from_value::<NewSessionResult>(raw)
-            .map_err(|e| AcpError::InvalidFrame(format!("session/new result: {e}")))
+        let res = serde_json::from_value::<NewSessionResult>(raw)
+            .map_err(|e| AcpError::InvalidFrame(format!("session/new result: {e}")))?;
+
+        self.register_session_on_bus(&res.session_id, &cwd_str);
+        Ok(res)
+    }
+
+    fn register_session_on_bus(&self, session_id: &str, cwd: &str) {
+        let peer_id = peer_id_for_session(session_id);
+        let session_key = sanitize_acp_session_key(session_id);
+        let repo_root = crate::engine::find_git_root(Path::new(cwd));
+
+        if let Some(root) = repo_root.as_deref() {
+            if crate::repository_trust::require(root).is_ok() {
+                let root_str = root.to_string_lossy().into_owned();
+                let _ = crate::engine::agent_bus::upsert_peer(
+                    &root_str,
+                    crate::engine::agent_bus::PeerUpsert {
+                        peer_id: Some(peer_id.clone()),
+                        provider: "acp".to_owned(),
+                        surface: "acp".to_owned(),
+                        worktree_path: root_str.clone(),
+                        provider_session_id: Some(session_key.clone()),
+                        turn_state: Some("idle".to_owned()),
+                        auto_wake: Some(true),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+
+        // Replace any prior registration on this client cleanly.
+        self.shared.deregister_bus();
+        *self
+            .shared
+            .bus_registration
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(AcpBusRegistration {
+            peer_id: peer_id.clone(),
+            session_id: session_id.to_owned(),
+            session_key,
+            repo_root,
+        });
+        if let Ok(mut map) = acp_registry().lock() {
+            map.retain(|_, w| w.strong_count() > 0);
+            map.insert(peer_id, Arc::downgrade(&self.shared));
+        }
+        self.shared.set_phase(AcpSessionPhase::Idle);
+    }
+
+    /// Returns the current lifecycle phase of this ACP session.
+    pub fn phase(&self) -> AcpSessionPhase {
+        self.shared.current_phase()
     }
 
     /// Sends a structured `session/prompt` turn and awaits its completion.
@@ -579,6 +756,20 @@ impl AcpClient {
         session_id: impl Into<String>,
         prompt: Vec<ContentBlock>,
     ) -> Result<PromptResult, AcpError> {
+        struct PromptPhaseGuard(Arc<AcpShared>);
+        impl Drop for PromptPhaseGuard {
+            fn drop(&mut self) {
+                let prev = self.0.active_prompts.fetch_sub(1, Ordering::AcqRel);
+                if prev <= 1 {
+                    self.0.restore_phase_after_approval();
+                }
+            }
+        }
+
+        self.shared.active_prompts.fetch_add(1, Ordering::AcqRel);
+        self.shared.set_phase(AcpSessionPhase::Working);
+        let _guard = PromptPhaseGuard(Arc::clone(&self.shared));
+
         let params = PromptParams {
             session_id: session_id.into(),
             prompt,
@@ -640,6 +831,7 @@ impl AcpClient {
         let outcome = decision.into_outcome(&req.params.options);
         let frame = encode_response(&req.rpc_id, json!({ "outcome": outcome }));
         self.shared.send_json(&frame).await?;
+        self.shared.restore_phase_after_approval();
         Ok(outcome)
     }
 
@@ -694,6 +886,119 @@ impl AcpClient {
         }
         self.shared.finish_eof();
     }
+}
+
+/// Claims the next wakeable mailbox envelope for a registered live ACP session
+/// and injects it via `session/prompt` ONLY when the session phase is `Ready`
+/// or `Idle` (never interrupting `Working` or `Approval`).
+///
+/// Returns `Ok(true)` if an envelope was claimed and dispatched, `Ok(false)` if
+/// the peer is not registered, busy (`Working`/`Approval`), closed, or has no
+/// wakeable pending envelope.
+pub fn wake_registered_peer(peer_id: &str) -> Result<bool, String> {
+    let mailbox = crate::agent_mailbox::Mailbox::at_default().map_err(|e| e.to_string())?;
+    wake_registered_peer_with_mailbox(peer_id, &mailbox)
+}
+
+/// Variant of [`wake_registered_peer`] accepting an explicit [`crate::agent_mailbox::Mailbox`]
+/// (used by tests and callers with a custom mailbox root).
+pub(crate) fn wake_registered_peer_with_mailbox(
+    peer_id: &str,
+    mailbox: &crate::agent_mailbox::Mailbox,
+) -> Result<bool, String> {
+    let shared = {
+        let mut map = acp_registry()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.retain(|_, w| w.strong_count() > 0);
+        let Some(weak) = map.get(peer_id) else {
+            return Ok(false);
+        };
+        let Some(arc) = weak.upgrade() else {
+            map.remove(peer_id);
+            return Ok(false);
+        };
+        arc
+    };
+
+    if shared.closed.load(Ordering::Acquire) {
+        return Ok(false);
+    }
+
+    // Enforce idle/ready guardrail: never interrupt Working, Approval, or Ended.
+    {
+        let phase = shared.current_phase();
+        let has_pending_perm = !shared
+            .pending_permissions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .is_empty();
+        if !matches!(phase, AcpSessionPhase::Ready | AcpSessionPhase::Idle)
+            || has_pending_perm
+            || shared.active_prompts.load(Ordering::Acquire) > 0
+        {
+            return Ok(false);
+        }
+    }
+
+    let reg = shared
+        .bus_registration
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let Some(reg) = reg else {
+        return Ok(false);
+    };
+
+    let Some(handle) = shared
+        .runtime_handle
+        .clone()
+        .or_else(|| tokio::runtime::Handle::try_current().ok())
+    else {
+        return Err("no Tokio runtime handle available for ACP wake".into());
+    };
+
+    let Some(envelope) = mailbox
+        .try_claim_batch_filtered(
+            &reg.session_key,
+            1,
+            SystemTime::now(),
+            crate::hooks::deliver::wake_filter,
+        )
+        .map_err(|e| e.to_string())?
+        .pop()
+    else {
+        return Ok(false);
+    };
+
+    let formatted =
+        crate::hooks::deliver::render_message(&envelope, reg.repo_root.as_deref(), Some(peer_id));
+    let params = PromptParams {
+        session_id: reg.session_id.clone(),
+        prompt: vec![ContentBlock::text(formatted)],
+    };
+    let params_val =
+        serde_json::to_value(params).map_err(|e| format!("encode ACP wake prompt: {e}"))?;
+
+    // Mark Working synchronously before spawning so concurrent wakes cannot double-inject.
+    shared.active_prompts.fetch_add(1, Ordering::AcqRel);
+    shared.set_phase(AcpSessionPhase::Working);
+    crate::hooks::deliver::acknowledge_read(&envelope, reg.repo_root.as_deref(), Some(peer_id));
+
+    let wake_shared = Arc::clone(&shared);
+    handle.spawn(async move {
+        let timeout = wake_shared.config.prompt_timeout;
+        let _ = wake_shared
+            .call("session/prompt", params_val, timeout)
+            .await;
+        let prev = wake_shared.active_prompts.fetch_sub(1, Ordering::AcqRel);
+        if prev <= 1 {
+            wake_shared.restore_phase_after_approval();
+        }
+    });
+
+    Ok(true)
 }
 
 /// Reads newline-delimited frames synchronously with a strict per-line byte ceiling.
@@ -812,6 +1117,7 @@ mod tests {
             W: AsyncWrite + Unpin + Send + 'static,
         {
             let (events_tx, events_rx) = mpsc::channel(256);
+            let runtime_handle = tokio::runtime::Handle::try_current().ok();
             let shared = Arc::new(AcpShared {
                 config,
                 writer: Arc::new(tokio::sync::Mutex::new(Box::pin(writer))),
@@ -822,6 +1128,10 @@ mod tests {
                 events_tx,
                 permission_callback: Mutex::new(permission_callback),
                 stderr_tail: Mutex::new(VecDeque::new()),
+                phase: Mutex::new(AcpSessionPhase::Ready),
+                active_prompts: AtomicUsize::new(0),
+                bus_registration: Mutex::new(None),
+                runtime_handle,
             });
 
             let task_shared = Arc::clone(&shared);
@@ -1185,5 +1495,143 @@ done
             .expect("prompt");
         assert_eq!(res.stop_reason, StopReason::EndTurn);
         client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn acp_session_registers_on_bus_wakes_only_when_idle_and_deregisters_on_drop() {
+        let repo_dir = crate::codeintel::tests::repo_with_one_generation();
+        let repo = repo_dir.path().to_string_lossy().into_owned();
+        crate::test_support::trust_repo(repo_dir.path());
+
+        let mb_dir = tempfile::tempdir().unwrap();
+        let mailbox = crate::agent_mailbox::Mailbox::new(mb_dir.path().join("mailbox"));
+
+        let (client_to_server, server_from_client) = tokio::io::duplex(16 * 1024);
+        let (mut server_to_client, client_from_server) = tokio::io::duplex(16 * 1024);
+        let mut server_lines = BufReader::new(server_from_client).lines();
+
+        let client = AcpClient::from_io(client_from_server, client_to_server, test_config(), None);
+
+        let session_id = "acp-live-42";
+        let peer_id = peer_id_for_session(session_id);
+        let session_key = sanitize_acp_session_key(session_id);
+        assert!(crate::agent_mailbox::is_valid_session_key(&session_key));
+
+        let repo_for_new = repo.clone();
+        let new_fut = client.new_session(repo_for_new, vec![]);
+        let server_new = async {
+            let line = server_lines.next_line().await.unwrap().unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(req["method"], "session/new");
+            let resp = encode_response(&req["id"], json!({ "sessionId": session_id }));
+            server_to_client
+                .write_all(format!("{resp}\n").as_bytes())
+                .await
+                .unwrap();
+        };
+        let (sess_res, ()) = tokio::join!(new_fut, server_new);
+        assert_eq!(sess_res.unwrap().session_id, session_id);
+        assert_eq!(client.phase(), AcpSessionPhase::Idle);
+
+        // Verify agent_bus registration exists.
+        let peers = crate::engine::agent_bus::list_stored_peers(&repo).unwrap();
+        assert!(
+            peers.iter().any(|p| p.peer_id == peer_id
+                && p.provider == "acp"
+                && p.provider_session_id.as_deref() == Some(session_key.as_str())),
+            "expected ACP peer {peer_id} on agent_bus, got {peers:?}"
+        );
+
+        // Deposit a wakeable peer envelope into the ACP session mailbox.
+        mailbox
+            .deposit_with_provenance(
+                &session_key,
+                "acp-wake-1",
+                "check build logs",
+                crate::agent_mailbox::EnvelopeProvenance::PeerAgent {
+                    msg_id: "acp-wake-1".into(),
+                    from_peer: "claude:lead".into(),
+                    provider: "claude".into(),
+                    branch: "main".into(),
+                    thread_key: "thr-acp".into(),
+                    hop: 1,
+                    max_hops: 6,
+                    truncated_in_bus: false,
+                    repo_root: repo.clone(),
+                },
+                SystemTime::now(),
+            )
+            .unwrap();
+
+        // While in Approval phase (pending permission), wake MUST NOT interrupt.
+        let perm_req = json!({
+            "jsonrpc": "2.0",
+            "id": 77,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": session_id,
+                "toolCall": { "toolCallId": "tc-approval", "title": "Run tool" },
+                "options": [{ "optionId": "allow", "name": "Allow", "kind": "allow_once" }]
+            }
+        });
+        server_to_client
+            .write_all(format!("{perm_req}\n").as_bytes())
+            .await
+            .unwrap();
+        let ev = tokio::time::timeout(Duration::from_secs(2), client.next_event())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(ev, AcpEvent::PermissionRequest(_)));
+        assert_eq!(client.phase(), AcpSessionPhase::Approval);
+        assert_eq!(
+            wake_registered_peer_with_mailbox(&peer_id, &mailbox).unwrap(),
+            false,
+            "ACP wake must never interrupt Approval phase"
+        );
+        assert_eq!(mailbox.pending(&session_key), 1);
+
+        // Resolve permission -> returns to Idle.
+        client
+            .resolve_permission("tc-approval", AcpPermissionDecision::Cancel)
+            .await
+            .unwrap();
+        let _perm_reply = server_lines.next_line().await.unwrap().unwrap();
+        assert_eq!(client.phase(), AcpSessionPhase::Idle);
+
+        // Now wake injects session/prompt over ACP stdio.
+        assert_eq!(
+            wake_registered_peer_with_mailbox(&peer_id, &mailbox).unwrap(),
+            true
+        );
+        assert_eq!(client.phase(), AcpSessionPhase::Working);
+        let prompt_line = tokio::time::timeout(Duration::from_secs(2), server_lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let prompt_req: Value = serde_json::from_str(&prompt_line).unwrap();
+        assert_eq!(prompt_req["method"], "session/prompt");
+        assert_eq!(prompt_req["params"]["sessionId"], session_id);
+        let injected_text = prompt_req["params"]["prompt"][0]["text"].as_str().unwrap();
+        assert!(
+            injected_text.contains("check build logs"),
+            "expected injected prompt to contain envelope body, got {injected_text}"
+        );
+
+        // While Working, a second wake MUST NOT interrupt.
+        assert_eq!(
+            wake_registered_peer_with_mailbox(&peer_id, &mailbox).unwrap(),
+            false,
+            "ACP wake must never interrupt Working phase"
+        );
+
+        // Dropping client deregisters peer from agent_bus.
+        drop(client);
+        let remaining = crate::engine::agent_bus::list_stored_peers(&repo).unwrap();
+        assert!(
+            !remaining.iter().any(|p| p.peer_id == peer_id),
+            "expected ACP peer {peer_id} to be deregistered on drop"
+        );
     }
 }

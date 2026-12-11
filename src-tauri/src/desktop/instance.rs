@@ -29,11 +29,8 @@
 //! never answers is reported as [`Claim::Blocked`] and the launch gives up.
 
 use std::collections::VecDeque;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::os::unix::io::AsRawFd;
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -41,7 +38,10 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::local_socket::Wake;
+use super::local_broker::{
+    self, BrokerListener, BrokerStream, BrokerStreamExt as _, BrokerWake, LocalBroker,
+    PlatformBroker,
+};
 
 pub const LOCK_FILE: &str = "instance.lock";
 pub const SOCKET_FILE: &str = "instance.sock";
@@ -687,7 +687,7 @@ impl Paths {
     /// A socket path the kernel would truncate cannot be bound or reached. The
     /// lock still decides ownership; only forwarding is lost.
     fn socket_fits(&self) -> bool {
-        self.socket.as_os_str().len() <= crate::local_socket::max_path_bytes()
+        self.socket.as_os_str().len() <= PlatformBroker::max_endpoint_bytes()
     }
 }
 
@@ -802,39 +802,16 @@ pub fn claim(dir: &Path, deadline: Duration) -> Claim {
 }
 
 fn open_lock(path: &Path) -> std::io::Result<File> {
-    // `std` opens with O_CLOEXEC, so the lock never leaks into a git child
-    // that could outlive this process and keep the profile "owned".
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(path)
+    local_broker::open_lock(path)
 }
 
 /// `Ok(true)` locked, `Ok(false)` held elsewhere.
 fn try_lock(file: &File) -> std::io::Result<bool> {
-    loop {
-        // SAFETY: a valid descriptor owned by `file` for the whole call.
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if rc == 0 {
-            return Ok(true);
-        }
-        let error = std::io::Error::last_os_error();
-        match error.kind() {
-            ErrorKind::WouldBlock => return Ok(false),
-            ErrorKind::Interrupted => continue,
-            _ => return Err(error),
-        }
-    }
+    local_broker::try_lock(file)
 }
 
 fn same_file(file: &File, path: &Path) -> bool {
-    match (file.metadata(), std::fs::metadata(path)) {
-        (Ok(held), Ok(named)) => held.dev() == named.dev() && held.ino() == named.ino(),
-        _ => false,
-    }
+    local_broker::same_file(file, path)
 }
 
 fn read_pid(lock: &Path) -> Option<u32> {
@@ -870,7 +847,7 @@ fn read_frame(reader: &mut impl BufRead) -> Result<Option<String>, String> {
         .map_err(|_| "frame is not UTF-8".into())
 }
 
-fn write_frame(stream: &mut UnixStream, value: &impl Serialize) -> Result<(), String> {
+fn write_frame(stream: &mut BrokerStream, value: &impl Serialize) -> Result<(), String> {
     let mut bytes = serde_json::to_vec(value).map_err(|error| error.to_string())?;
     bytes.push(b'\n');
     stream
@@ -903,8 +880,8 @@ enum Reach {
 
 /// A launch that found an owner answering, with the connection still open.
 pub struct Secondary {
-    stream: UnixStream,
-    reader: BufReader<UnixStream>,
+    stream: BrokerStream,
+    reader: BufReader<BrokerStream>,
     pid: u32,
 }
 
@@ -919,11 +896,10 @@ impl Secondary {
     /// and either way nothing may be handed to it.
     fn connect_within(socket: &Path, hello: Duration) -> Result<Self, Reach> {
         let unreachable = |error: String| Reach::Unreachable(error);
-        let stream = UnixStream::connect(socket)
+        let stream = PlatformBroker::connect(socket)
             .map_err(|error| unreachable(format!("connect: {error}")))?;
-        // SAFETY: `getuid` reads this process's real user id and cannot fail.
-        let own_uid = unsafe { libc::getuid() };
-        let peer = crate::local_socket::peer_uid(&stream);
+        let own_uid = local_broker::own_uid();
+        let peer = stream.peer_uid();
         if !peer_allowed(peer, own_uid) {
             return Err(unreachable(format!(
                 "the owner is uid {peer:?}, not this user"
@@ -1331,7 +1307,7 @@ pub struct Primary {
     mailbox_error: Option<String>,
     /// What [`Self::shutdown`] writes to so the accept thread, which waits
     /// with no timeout, looks at `closing`.
-    wake: Option<Arc<Wake>>,
+    wake: Option<Arc<BrokerWake>>,
 }
 
 impl Primary {
@@ -1346,11 +1322,7 @@ impl Primary {
             .set_len(0)
             .and_then(|()| write!(lock, "{}", std::process::id()))
             .and_then(|()| lock.flush());
-        let shared = Arc::new(Shared::new(
-            // SAFETY: `getuid` reads this process's real user id and cannot
-            // fail — the same id the hook bridge compares peers against.
-            unsafe { libc::getuid() },
-        ));
+        let shared = Arc::new(Shared::new(local_broker::own_uid()));
         let mut primary = Self {
             _lock: lock,
             paths,
@@ -1369,15 +1341,13 @@ impl Primary {
         // Before the socket, so a mailbox is never bound that cannot be told
         // to stop.
         let wake = Arc::new(
-            Wake::new().map_err(|error| format!("cannot create the mailbox wake pipe: {error}"))?,
+            BrokerWake::new()
+                .map_err(|error| format!("cannot create the mailbox wake pipe: {error}"))?,
         );
         // We hold the lock, so a socket at this path is a dead owner's, which
         // this replaces; anything else there is left alone and reported.
-        let listener =
-            crate::local_socket::bind_private(&self.paths.socket, "single-instance mailbox")?;
-        let meta = std::fs::metadata(&self.paths.socket)
-            .map_err(|error| format!("mailbox vanished: {error}"))?;
-        self.socket_identity = Some((meta.dev(), meta.ino()));
+        let listener = PlatformBroker::bind(&self.paths.socket, "single-instance mailbox")?;
+        self.socket_identity = local_broker::endpoint_identity(&self.paths.socket);
         let shared = self.shared.clone();
         let accept_wake = wake.clone();
         crate::supervisor::spawn_once("instance-mailbox", "single-instance mailbox", move || {
@@ -1515,12 +1485,7 @@ impl Primary {
         if let Some(wake) = &self.wake {
             wake.notify();
         }
-        let ours = std::fs::symlink_metadata(&self.paths.socket)
-            .ok()
-            .map(|meta| (meta.dev(), meta.ino()));
-        if ours.is_some() && ours == self.socket_identity {
-            let _ = std::fs::remove_file(&self.paths.socket);
-        }
+        local_broker::remove_owned_endpoint(&self.paths.socket, self.socket_identity);
     }
 }
 
@@ -1646,7 +1611,7 @@ impl HandlerPool {
     }
 }
 
-fn accept_loop(listener: UnixListener, shared: Arc<Shared>, wake: &Wake) {
+fn accept_loop(listener: BrokerListener, shared: Arc<Shared>, wake: &BrokerWake) {
     let pool = HandlerPool::new(shared.clone());
     let _exited = std::mem::DropGuard::new((shared.clone(), pool.clone()), |(shared, pool)| {
         pool.close();
@@ -1655,8 +1620,7 @@ fn accept_loop(listener: UnixListener, shared: Arc<Shared>, wake: &Wake) {
     while !shared.closing.load(Ordering::Acquire) {
         // No timeout: nothing here needs to run unless a connection arrives or
         // `Primary::shutdown` writes to the wake pipe.
-        let ready =
-            crate::local_socket::wait_readable_or_woken(listener.as_raw_fd(), wake.reader_fd());
+        let ready = listener.wait_readable_or_woken(wake);
         shared.accept_wakes.fetch_add(1, Ordering::Relaxed);
         if ready.woken {
             wake.drain();
@@ -1664,13 +1628,8 @@ fn accept_loop(listener: UnixListener, shared: Arc<Shared>, wake: &Wake) {
         if !ready.listener {
             continue;
         }
-        // Accepting creates a descriptor that is made close-on-exec only
-        // afterwards; the inheritance lock keeps a concurrent git spawn from
-        // copying it in between. The listener is non-blocking, so the lock is
-        // held for one syscall, never across a wait.
-        let accepted = crate::procguard::with_inheritance_lock(|| listener.accept());
-        let stream = match accepted {
-            Ok((stream, _)) => stream,
+        let stream = match listener.accept() {
+            Ok(stream) => stream,
             Err(error)
                 if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
             {
@@ -1708,7 +1667,7 @@ impl Drop for HandlerSlot {
     }
 }
 
-fn handle(mut stream: UnixStream, shared: &Shared) {
+fn handle(mut stream: BrokerStream, shared: &Shared) {
     if let Err(ended) = answer(&mut stream, shared) {
         let (level, line) = ended.log_line();
         log::log!(target: "desktop", level, "{line}");
@@ -1757,14 +1716,14 @@ impl Ended {
     ///
     /// [`Unheard`]: Ended::Unheard
     fn after_ask(
-        stream: &UnixStream,
+        stream: &BrokerStream,
         what: &str,
         read_only: bool,
         started: Instant,
         reason: String,
     ) -> Self {
         let ms = started.elapsed().as_millis();
-        if read_only && crate::local_socket::peer_hung_up_silently(stream) {
+        if read_only && stream.peer_hung_up_silently() {
             Self::Unheard(format!(
                 "the asker of {what} left before its answer, {ms} ms after asking: {reason}"
             ))
@@ -1787,9 +1746,9 @@ impl Ended {
     /// error on a peer that is still connected stays a refusal.
     ///
     /// [`Unheard`]: Ended::Unheard
-    fn after_op_record(stream: &UnixStream, started: Instant, reason: String) -> Self {
+    fn after_op_record(stream: &BrokerStream, started: Instant, reason: String) -> Self {
         let ms = started.elapsed().as_millis();
-        if write_says_peer_left(&reason) && crate::local_socket::peer_hung_up_silently(stream) {
+        if write_says_peer_left(&reason) && stream.peer_hung_up_silently() {
             Self::Unheard(format!(
                 "the asker of the op log left before its answer, {ms} ms after asking: {reason}"
             ))
@@ -1803,8 +1762,8 @@ impl Ended {
     /// established it is a refusal, so an unexplained failure stays loud.
     ///
     /// [`Probe`]: Ended::Probe
-    fn before_first_frame(stream: &UnixStream, reason: String) -> Self {
-        if crate::local_socket::peer_hung_up_silently(stream) {
+    fn before_first_frame(stream: &BrokerStream, reason: String) -> Self {
+        if stream.peer_hung_up_silently() {
             Self::Probe(reason)
         } else {
             Self::Refused(reason)
@@ -1818,11 +1777,7 @@ impl Ended {
 /// which differs between macOS and Linux. A timeout is a peer that is still
 /// there and slow, and anything else is ours, so those are not this.
 fn write_says_peer_left(reason: &str) -> bool {
-    let code = reason
-        .strip_suffix(')')
-        .and_then(|rest| rest.rsplit_once("(os error "))
-        .and_then(|(_, number)| number.parse::<i32>().ok());
-    matches!(code, Some(libc::EPIPE | libc::ECONNRESET | libc::ENOTCONN))
+    local_broker::write_says_peer_left(reason)
 }
 
 impl From<String> for Ended {
@@ -1831,7 +1786,7 @@ impl From<String> for Ended {
     }
 }
 
-fn answer(stream: &mut UnixStream, shared: &Shared) -> Result<(), Ended> {
+fn answer(stream: &mut BrokerStream, shared: &Shared) -> Result<(), Ended> {
     // Inherited from the non-blocking listener on the BSDs.
     if let Err(error) = stream
         .set_nonblocking(false)
@@ -1843,7 +1798,7 @@ fn answer(stream: &mut UnixStream, shared: &Shared) -> Result<(), Ended> {
             format!("socket setup: {error}"),
         ));
     }
-    let uid = crate::local_socket::peer_uid(stream);
+    let uid = stream.peer_uid();
     if !peer_allowed(uid, shared.own_uid) {
         return Err(Ended::Refused(format!("connection from uid {uid:?}")));
     }
@@ -1961,7 +1916,7 @@ fn answer(stream: &mut UnixStream, shared: &Shared) -> Result<(), Ended> {
 /// error is a refusal, not a verdict: the hook reads it as "judge this
 /// yourself", which is the path that has always decided.
 fn answer_gate(
-    stream: &mut UnixStream,
+    stream: &mut BrokerStream,
     shared: &Shared,
     id: &str,
     cwd: &str,
@@ -1977,7 +1932,7 @@ fn answer_gate(
 /// an answer. Counted against the same [`MAX_GATE_HANDLERS`], so hook traffic
 /// of either kind cannot use up the handlers a relaunch needs.
 fn answer_scan(
-    stream: &mut UnixStream,
+    stream: &mut BrokerStream,
     shared: &Shared,
     id: &str,
     repo: &str,
@@ -1994,7 +1949,7 @@ fn answer_scan(
 /// agent sessions cannot fill the [`MAX_GATE_HANDLERS`] slots the edit hooks
 /// need. One past it is answered "busy" and its asker reads for itself.
 fn answer_insights(
-    stream: &mut UnixStream,
+    stream: &mut BrokerStream,
     shared: &Shared,
     id: &str,
     repo: &str,
@@ -2009,7 +1964,7 @@ fn answer_insights(
 }
 
 fn answer_agent_deliver(
-    stream: &mut UnixStream,
+    stream: &mut BrokerStream,
     shared: &Shared,
     id: &str,
     request: &Request,
@@ -2024,7 +1979,7 @@ fn answer_agent_deliver(
 }
 
 fn answer_op_record(
-    stream: &mut UnixStream,
+    stream: &mut BrokerStream,
     shared: &Shared,
     id: &str,
     request: &Request,
@@ -2036,7 +1991,7 @@ fn answer_op_record(
 }
 
 fn answer_turn_checkpoint(
-    stream: &mut UnixStream,
+    stream: &mut BrokerStream,
     shared: &Shared,
     id: &str,
     request: &Request,
@@ -2050,14 +2005,14 @@ fn answer_turn_checkpoint(
     })
 }
 
-fn answer_awake_status(stream: &mut UnixStream, shared: &Shared, id: &str) -> Result<(), String> {
+fn answer_awake_status(stream: &mut BrokerStream, shared: &Shared, id: &str) -> Result<(), String> {
     answer_asked(stream, shared, id, "the awake status read", true, || {
         attached(&shared.awake_status, "the awake status read")?()
     })
 }
 
 fn answer_awake_session(
-    stream: &mut UnixStream,
+    stream: &mut BrokerStream,
     shared: &Shared,
     id: &str,
     request: &Request,
@@ -2150,7 +2105,7 @@ thread_local! {
 ///
 /// [`read_cancel`]: crate::engine::process::read_cancel
 fn call_while_asker_stays(
-    stream: &UnixStream,
+    stream: &BrokerStream,
     call: impl FnOnce() -> Result<serde_json::Value, String>,
 ) -> Result<serde_json::Value, String> {
     use crate::engine::process::read_cancel;
@@ -2173,7 +2128,7 @@ fn call_while_asker_stays(
                 if let Some(looks) = &looks {
                     looks.fetch_add(1, Ordering::Release);
                 }
-                if crate::local_socket::peer_hung_up_silently(&watched) {
+                if watched.peer_hung_up_silently() {
                     cancel.cancel();
                     return;
                 }
@@ -2212,7 +2167,7 @@ fn call_while_asker_stays(
 /// as it always did. An ask that acts for the world (a delivery, an op record,
 /// a checkpoint) is never abandonable: its work is not for the asker's ears.
 fn answer_asked(
-    stream: &mut UnixStream,
+    stream: &mut BrokerStream,
     shared: &Shared,
     id: &str,
     name: &str,
@@ -2224,7 +2179,7 @@ fn answer_asked(
         Err("Waylode is quitting".to_string())
     } else if slot.is_none() {
         Err(format!("{name} is busy"))
-    } else if abandonable && crate::local_socket::peer_hung_up_silently(stream) {
+    } else if abandonable && stream.peer_hung_up_silently() {
         return Err(ASKER_GONE.to_string());
     } else if abandonable {
         call_while_asker_stays(stream, call)
@@ -2310,7 +2265,7 @@ impl Drop for GateSlot<'_> {
 }
 
 fn answer_orchestrate(
-    stream: &mut UnixStream,
+    stream: &mut BrokerStream,
     shared: &Shared,
     id: &str,
     call: crate::terminal::orchestrate::OrchestrateCall,
@@ -2331,7 +2286,7 @@ fn answer_orchestrate(
         Err("Waylode is quitting".to_string())
     } else if slot.is_none() {
         Err("terminal orchestration is busy".to_string())
-    } else if abandonable && crate::local_socket::peer_hung_up_silently(stream) {
+    } else if abandonable && stream.peer_hung_up_silently() {
         return Err(ASKER_GONE.to_string());
     } else {
         match sink {
@@ -2412,6 +2367,6 @@ fn admit(shared: &Shared, request: Request) -> Result<Option<(Sink, Request)>, S
     Ok(None)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "instance_tests.rs"]
 mod tests;

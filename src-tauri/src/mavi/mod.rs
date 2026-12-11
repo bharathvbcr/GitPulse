@@ -118,6 +118,19 @@ impl MaviState {
             .cloned()
             .collect()
     }
+
+    /// Attempts to wake a live idle/ready Mavi thread matching `peer_id` (either
+    /// `"mavi:<id>"` or raw `<id>`) by claiming its next mailbox envelope.
+    pub fn wake_peer(&self, peer_id: &str) -> Result<Option<u64>, String> {
+        let target = self
+            .all()
+            .into_iter()
+            .find(|s| s.is_live() && (s.peer_id() == peer_id || s.id == peer_id));
+        match target {
+            Some(session) => session.try_inject_mailbox_wake(),
+            None => Ok(None),
+        }
+    }
 }
 
 /// Stops every agent. Called when the app exits, so no agent outlives it:

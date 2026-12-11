@@ -421,18 +421,15 @@ impl<R: tauri::Runtime> OrchestrateUiSink for AppOrchestrateUiSink<R> {
     }
 }
 
-/// Headless [`OrchestrateUiSink`] used when MCP calls `orchestrate` without a
-/// running desktop GUI (backed directly by `waylode-ptyd`).
-#[cfg(all(target_os = "macos", not(test)))]
+/// Headless [`OrchestrateUiSink`] used when MCP or `wayloded` calls
+/// `orchestrate` without a running desktop GUI (backed directly by `waylode-ptyd`).
 pub(crate) struct HeadlessOrchestrateUiSink;
 
-#[cfg(all(target_os = "macos", not(test)))]
 struct HeadlessSessionEvents {
     orchestration: Arc<OrchestrationRegistry>,
     session_ledger: Arc<crate::terminal::session_ledger::SessionLedger>,
 }
 
-#[cfg(all(target_os = "macos", not(test)))]
 impl SessionEvents for HeadlessSessionEvents {
     fn loss(&self, _payload: crate::terminal::TerminalLossPayload) {}
 
@@ -458,7 +455,6 @@ impl SessionEvents for HeadlessSessionEvents {
     }
 }
 
-#[cfg(all(target_os = "macos", not(test)))]
 impl OrchestrateUiSink for HeadlessOrchestrateUiSink {
     fn child_spawned(&self, _payload: TerminalChildSpawnedPayload) {}
 
