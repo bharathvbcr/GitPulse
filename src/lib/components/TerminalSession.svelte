@@ -2058,7 +2058,7 @@
           // would leave the PTY at a grid the emulator has already left. Only a pane with a box is fitted to
           // it; a hidden start measures the 24x80 fallback while the emulator keeps the grid it was last
           // fitted to, so the queued size IS the emulator's grid and must still be sent.
-          if (boxed && !attachSpawnedPending) lifecycle?.startedAt(rows, cols);
+          if (boxed) lifecycle?.startedAt(rows, cols);
           // The emulator holds the grid the PTY is started or taken over at. A pane warmed hidden is laid out
           // but unattended, so the renderer it took for this measurement (WebGL floors the cell, DOM does not)
           // never refitted it; the replay was then parsed at the old grid and reflowed on the first visible frame.
