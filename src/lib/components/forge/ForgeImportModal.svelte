@@ -3,6 +3,7 @@
   import { Check, ExternalLink, GitPullRequest, Import, LoaderCircle, MessageSquarePlus, RefreshCw, X } from "@lucide/svelte";
   import {
     discoverForgeRemote,
+    fetchPullRequestsPage,
     forgeKindLabel,
     forgePrNoun,
     importJiraIssues,
@@ -15,6 +16,13 @@
     type ForgeRepoRef,
     type WorkbenchImportedTask,
   } from "../../forge/client";
+  import {
+    DEFAULT_PR_PAGE_SIZE,
+    formatRateBudgetLabel,
+    formatResetCountdown,
+    formatShowAllLabel,
+    mergePullRequestPage,
+  } from "../../github/prPagination";
   import type { GitHubContext } from "../../github/types";
   import { newID, putTask, type Task } from "../../workbench/client";
   import { currentRepoPath } from "../../stores/repoStore";
@@ -51,6 +59,9 @@
   let manualHost = $state("gitlab.com");
   let manualFullPath = $state("");
   let forgeContext = $state<GitHubContext | null>(null);
+  let forgePaging = $state(false);
+  let forgeLoadingAll = $state(false);
+  let forgePagingNotice = $state<string | null>(null);
   let selectedPrNumber = $state<number | null>(null);
   let noteBody = $state("");
   let lastReceipt = $state<ForgeNoteReceipt | null>(null);
@@ -123,14 +134,79 @@
     busy = true;
     error = null;
     notice = null;
+    forgePagingNotice = null;
     try {
       forgeContext = await loadForgeContext(ref);
       selectedPrNumber = forgeContext.pull_requests[0]?.number ?? null;
-      notice = `Loaded ${forgeContext.pull_requests.length} ${forgePrNoun(ref.kind)}(s) and ${forgeContext.workflow_runs.length} pipeline(s) from ${forgeKindLabel(ref.kind)}.`;
+      const totalSuffix =
+        forgeContext.prs_total_count != null ? ` of ${forgeContext.prs_total_count}` : "";
+      notice = `Loaded ${forgeContext.pull_requests.length}${totalSuffix} ${forgePrNoun(ref.kind)}(s) and ${forgeContext.workflow_runs.length} pipeline(s) from ${forgeKindLabel(ref.kind)}.`;
     } catch (err) {
       error = formatError(err);
     } finally {
       busy = false;
+    }
+  }
+
+  async function handleLoadNextForgePage() {
+    const ref = currentForgeRef();
+    if (!ref || !forgeContext || !forgeContext.prs_next_cursor || forgePaging) return;
+    forgePaging = true;
+    error = null;
+    forgePagingNotice = null;
+    try {
+      const page = await fetchPullRequestsPage({
+        forgeRepo: ref,
+        cursor: forgeContext.prs_next_cursor,
+        pageSize: DEFAULT_PR_PAGE_SIZE,
+        autoPaging: false,
+      });
+      if (!forgeContext) return;
+      const { next } = mergePullRequestPage(forgeContext, page);
+      forgeContext = next;
+      if (page.paused_reason) forgePagingNotice = page.paused_reason;
+    } catch (err) {
+      error = formatError(err);
+    } finally {
+      forgePaging = false;
+    }
+  }
+
+  async function handleLoadAllForgePages() {
+    const ref = currentForgeRef();
+    if (!ref || !forgeContext || !forgeContext.prs_next_cursor || forgePaging) return;
+    forgePaging = true;
+    forgeLoadingAll = true;
+    error = null;
+    forgePagingNotice = null;
+    try {
+      while (forgeLoadingAll && forgeContext && forgeContext.prs_truncated && forgeContext.prs_next_cursor) {
+        const page = await fetchPullRequestsPage({
+          forgeRepo: ref,
+          cursor: forgeContext.prs_next_cursor,
+          pageSize: DEFAULT_PR_PAGE_SIZE,
+          autoPaging: true,
+        });
+        if (!forgeContext) return;
+        const { next } = mergePullRequestPage(forgeContext, page);
+        forgeContext = next;
+        if (page.paused_reason) {
+          forgePagingNotice = page.paused_reason;
+          break;
+        }
+        if (page.rate_budget?.low_budget && next.prs_truncated) {
+          const resetText = formatResetCountdown(page.rate_budget);
+          forgePagingNotice = resetText
+            ? `Paused loading remaining items to preserve API quota (${resetText}).`
+            : "Paused loading remaining items to preserve API quota.";
+          break;
+        }
+      }
+    } catch (err) {
+      error = formatError(err);
+    } finally {
+      forgePaging = false;
+      forgeLoadingAll = false;
     }
   }
 
@@ -314,7 +390,7 @@
           {#if forgeContext}
             <div class="flex flex-col gap-3" data-testid="forge-context-view">
               <div class="text-meta text-textMuted">
-                {forgeContext.owner}/{forgeContext.repo} · {forgeContext.pull_requests.length} open · {forgeContext.issues.length} issue(s) · {forgeContext.workflow_runs.length} pipeline(s)
+                {forgeContext.owner}/{forgeContext.repo} · {forgeContext.pull_requests.length}{#if forgeContext.prs_total_count != null} of {forgeContext.prs_total_count}{/if} open · {forgeContext.issues.length} issue(s) · {forgeContext.workflow_runs.length} pipeline(s)
               </div>
 
               {#if forgeContext.pull_requests.length > 0}
@@ -341,6 +417,60 @@
                     </li>
                   {/each}
                 </ul>
+              {/if}
+
+              {#if forgeContext.prs_truncated || forgeContext.rate_budget || forgePagingNotice}
+                <div class="gp-card p-2.5 bg-background/60 flex flex-col gap-2" data-testid="forge-pagination-footer">
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <div class="text-micro font-mono text-textMuted">
+                      {#if formatRateBudgetLabel(forgeContext.rate_budget)}
+                        <span class={forgeContext.rate_budget?.low_budget ? "text-warn" : ""}>
+                          {formatRateBudgetLabel(forgeContext.rate_budget)}
+                        </span>
+                      {/if}
+                    </div>
+                    {#if forgeContext.prs_truncated && forgeContext.prs_next_cursor}
+                      <div class="flex items-center gap-2">
+                        <button
+                          type="button"
+                          class="gp-btn"
+                          data-size="sm"
+                          disabled={forgePaging}
+                          onclick={() => void handleLoadNextForgePage()}
+                          data-testid="forge-load-next-btn"
+                        >
+                          {forgePaging && !forgeLoadingAll ? "Loading…" : `Load next ${DEFAULT_PR_PAGE_SIZE}`}
+                        </button>
+                        {#if forgeLoadingAll}
+                          <button
+                            type="button"
+                            class="gp-btn"
+                            data-size="sm"
+                            onclick={() => (forgeLoadingAll = false)}
+                          >
+                            Stop
+                          </button>
+                        {:else}
+                          <button
+                            type="button"
+                            class="gp-btn"
+                            data-size="sm"
+                            disabled={forgePaging || Boolean(forgeContext.rate_budget?.low_budget)}
+                            onclick={() => void handleLoadAllForgePages()}
+                            data-testid="forge-show-all-btn"
+                          >
+                            {formatShowAllLabel(forgeContext.prs_total_count)}
+                          </button>
+                        {/if}
+                      </div>
+                    {/if}
+                  </div>
+                  {#if forgePagingNotice}
+                    <div class="gp-notice text-meta" data-tone="warn" role="status">
+                      {forgePagingNotice}
+                    </div>
+                  {/if}
+                </div>
               {/if}
 
               <form class="gp-card p-3 bg-background/60 flex flex-col gap-2" onsubmit={handlePostNote}>

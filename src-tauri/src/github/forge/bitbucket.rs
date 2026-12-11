@@ -4,10 +4,12 @@
 //! (`com.gitpulse.desktop.forge.bitbucket`) with `BITBUCKET_TOKEN` / `BITBUCKET_APP_PASSWORD` fallback.
 
 use super::{
-    forge_http_request, lookup_forge_token, validate_https_api_base, ForgeIssue, ForgeKind,
-    ForgeNoteReceipt, ForgePipelineRun, ForgeProvider, ForgePullRequest, ForgeRepoRef,
+    forge_host_rate_key, forge_http_request, lookup_forge_token, validate_https_api_base,
+    ForgeHttpResponse, ForgeIssue, ForgeKind, ForgeNoteReceipt, ForgePage, ForgePipelineRun,
+    ForgeProvider, ForgePullRequest, ForgeRepoRef, MAX_FORGE_PAGE_SIZE,
 };
 use crate::ipc_error::CommandError;
+use crate::workbench::rate_governor::RateGovernor;
 use base64::Engine;
 use http::Method;
 use serde::{Deserialize, Serialize};
@@ -54,8 +56,11 @@ impl BitbucketProvider {
         }
     }
 
-    fn get_json(&self, repo: &ForgeRepoRef, suffix: &str) -> Result<Vec<u8>, CommandError> {
-        let url = Self::repo_endpoint(repo, suffix)?;
+    fn get_response_url(
+        &self,
+        repo: &ForgeRepoRef,
+        url: Url,
+    ) -> Result<ForgeHttpResponse, CommandError> {
         let auth = Self::auth_header_value(&repo.host);
         let mut headers = Vec::new();
         if let Some(ref value) = auth {
@@ -76,7 +81,26 @@ impl BitbucketProvider {
                 repo.slug()
             )));
         }
-        Ok(resp.body)
+        Ok(resp)
+    }
+
+    fn get_json(&self, repo: &ForgeRepoRef, suffix: &str) -> Result<Vec<u8>, CommandError> {
+        let url = Self::repo_endpoint(repo, suffix)?;
+        self.get_response_url(repo, url).map(|resp| resp.body)
+    }
+
+    /// Validates a Bitbucket `next` pagination URL against SSRF and host-confusion attacks.
+    pub fn validate_next_url(raw_next: &str) -> Result<Url, CommandError> {
+        let url = validate_https_api_base(raw_next)?;
+        let Some(host) = url.host_str() else {
+            return Err(CommandError::from("Bitbucket pagination URL missing host"));
+        };
+        if !host.eq_ignore_ascii_case("api.bitbucket.org") {
+            return Err(CommandError::from(format!(
+                "Refusing untrusted Bitbucket pagination host '{host}'"
+            )));
+        }
+        Ok(url)
     }
 
     /// Fetches per-file diffstat for a Bitbucket pull request.
@@ -98,9 +122,17 @@ impl ForgeProvider for BitbucketProvider {
     fn list_pull_requests(
         &self,
         repo: &ForgeRepoRef,
-    ) -> Result<Vec<ForgePullRequest>, CommandError> {
-        let body = self.get_json(repo, "pullrequests?state=OPEN&pagelen=30")?;
-        parse_bitbucket_prs(&body)
+        cursor: Option<&str>,
+        page_size: usize,
+    ) -> Result<ForgePage<ForgePullRequest>, CommandError> {
+        let url = if let Some(raw_next) = cursor.filter(|c| !c.trim().is_empty()) {
+            Self::validate_next_url(raw_next)?
+        } else {
+            let pagelen = page_size.clamp(1, MAX_FORGE_PAGE_SIZE);
+            Self::repo_endpoint(repo, &format!("pullrequests?state=OPEN&pagelen={pagelen}"))?
+        };
+        let resp = self.get_response_url(repo, url)?;
+        parse_bitbucket_pr_page(&resp)
     }
 
     fn list_pipelines(&self, repo: &ForgeRepoRef) -> Result<Vec<ForgePipelineRun>, CommandError> {
@@ -146,6 +178,10 @@ impl ForgeProvider for BitbucketProvider {
 struct BbPage<T> {
     #[serde(default = "Vec::new")]
     values: Vec<T>,
+    #[serde(default)]
+    size: Option<u64>,
+    #[serde(default)]
+    next: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -298,9 +334,28 @@ struct BbCommentRaw {
 }
 
 pub fn parse_bitbucket_prs(bytes: &[u8]) -> Result<Vec<ForgePullRequest>, CommandError> {
+    parse_bitbucket_pr_page_bytes(bytes).map(|page| page.items)
+}
+
+pub fn parse_bitbucket_pr_page_bytes(
+    bytes: &[u8],
+) -> Result<ForgePage<ForgePullRequest>, CommandError> {
     let page: BbPage<BbPrRaw> = serde_json::from_slice(bytes)
         .map_err(|e| CommandError::from(format!("Invalid Bitbucket PR JSON: {e}")))?;
-    Ok(page
+    let next_cursor = match page
+        .next
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw_next) => {
+            let validated = BitbucketProvider::validate_next_url(raw_next)?;
+            Some(validated.to_string())
+        }
+        None => None,
+    };
+    let truncated = next_cursor.is_some();
+    let items = page
         .values
         .into_iter()
         .map(|pr| {
@@ -340,7 +395,29 @@ pub fn parse_bitbucket_prs(bytes: &[u8]) -> Result<Vec<ForgePullRequest>, Comman
                 author,
             }
         })
-        .collect())
+        .collect();
+    Ok(ForgePage {
+        items,
+        total_count: page.size,
+        next_cursor,
+        truncated,
+        rate_budget: None,
+    })
+}
+
+pub(crate) fn parse_bitbucket_pr_page(
+    resp: &ForgeHttpResponse,
+) -> Result<ForgePage<ForgePullRequest>, CommandError> {
+    let mut page = parse_bitbucket_pr_page_bytes(&resp.body)?;
+    let host_key = forge_host_rate_key("api.bitbucket.org");
+    page.rate_budget = resp
+        .record_rate_budget_on(RateGovernor::shared(), &host_key)
+        .or_else(|| {
+            RateGovernor::shared()
+                .quota_budget(&host_key)
+                .map(Into::into)
+        });
+    Ok(page)
 }
 
 pub fn parse_bitbucket_diffstat(bytes: &[u8]) -> Result<Vec<BitbucketDiffStatEntry>, CommandError> {
@@ -513,5 +590,38 @@ mod tests {
         .unwrap();
         assert_eq!(comment.id, "77");
         assert_eq!(comment.body, "Looks solid");
+    }
+
+    #[test]
+    fn parses_bitbucket_pagination_size_and_ssrf_validates_next_url() {
+        let valid_page = parse_bitbucket_pr_page_bytes(
+            br#"{
+                "size": 533,
+                "next": "https://api.bitbucket.org/2.0/repositories/acme/app/pullrequests?state=OPEN&pagelen=50&page=2",
+                "values": [{"id": 1, "title": "PR 1", "state": "OPEN"}]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(valid_page.total_count, Some(533));
+        assert!(valid_page.truncated);
+        assert_eq!(
+            valid_page.next_cursor.as_deref(),
+            Some("https://api.bitbucket.org/2.0/repositories/acme/app/pullrequests?state=OPEN&pagelen=50&page=2")
+        );
+
+        // Untrusted / SSRF `next` links must be rejected.
+        for bad_next in [
+            "http://api.bitbucket.org/2.0/repositories/acme/app/pullrequests?page=2",
+            "https://169.254.169.254/latest/meta-data",
+            "https://127.0.0.1/2.0/repositories/acme/app/pullrequests?page=2",
+            "https://evil.example.com/2.0/repositories/acme/app/pullrequests?page=2",
+            "https://user:pass@api.bitbucket.org/2.0/repositories/acme/app/pullrequests?page=2",
+        ] {
+            let payload = format!(r#"{{"size": 100, "next": "{bad_next}", "values": []}}"#);
+            assert!(
+                parse_bitbucket_pr_page_bytes(payload.as_bytes()).is_err(),
+                "must reject SSRF/untrusted next link: {bad_next}"
+            );
+        }
     }
 }

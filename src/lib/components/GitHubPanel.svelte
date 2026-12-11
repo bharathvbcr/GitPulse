@@ -113,7 +113,20 @@
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import type { GitHubRunsReport } from "../github/types";
   import LazyMount from "./LazyMount.svelte";
-  import { discoverForgeRemote, forgeKindLabel, type ForgeRepoRef } from "../forge/client";
+  import {
+    discoverForgeRemote,
+    fetchPullRequestsPage,
+    forgeKindLabel,
+    type ForgeRepoRef,
+  } from "../forge/client";
+  import {
+    DEFAULT_PR_PAGE_SIZE,
+    formatPrHeaderCount,
+    formatRateBudgetLabel,
+    formatResetCountdown,
+    formatShowAllLabel,
+    mergePullRequestPage,
+  } from "../github/prPagination";
 
   const loadForgeImportModal = () => import("./forge/ForgeImportModal.svelte");
   let forgeModalOpen = $state(false);
@@ -182,6 +195,11 @@
   let detailBusy = $state(false);
   const prActionsLocked = $derived(checkingOut.size > 0 || openingWorktree.size > 0 || detailBusy);
   let inflight: AsyncGuard | null = null;
+  let prPaging = $state(false);
+  let prLoadingAll = $state(false);
+  let prPagingNotice = $state<string | null>(null);
+  let prPagingError = $state<string | null>(null);
+  let prPagingGuard: AsyncGuard | null = null;
 
   // --- Actions workflows (CI/CD) ---
   let workflows = $state<WorkflowsReport | null>(null);
@@ -242,6 +260,19 @@
 
   const prCounts = $derived(prFacetCounts(ctx?.pull_requests ?? []));
   const visiblePrs = $derived(filterPullRequests(ctx?.pull_requests ?? [], prFacet, prQuery));
+  const prHeaderCount = $derived(
+    ctx
+      ? formatPrHeaderCount(
+          ctx.pull_requests.length,
+          visiblePrs.length,
+          ctx.prs_total_count,
+          prFacet !== "all" || prQuery.trim().length > 0,
+        )
+      : null,
+  );
+  const prRateBudgetLabel = $derived(formatRateBudgetLabel(ctx?.rate_budget));
+  const prResetCountdown = $derived(formatResetCountdown(ctx?.rate_budget, velocityNow));
+  const prShowAllLabel = $derived(formatShowAllLabel(ctx?.prs_total_count));
   const visibleIssues = $derived(filterIssues(ctx?.issues ?? [], issueQuery));
   /**
    * The canonical run list for everything on screen.
@@ -457,6 +488,11 @@
   /** `force` is every refresh a person or an action asked for; only the mount read may reuse a fresh one. */
   async function loadFor(repo: string, force = true) {
     inflight?.cancel();
+    prPagingGuard?.cancel();
+    prPaging = false;
+    prLoadingAll = false;
+    prPagingNotice = null;
+    prPagingError = null;
     const guard = createAsyncGuard();
     inflight = guard;
     loading = true;
@@ -507,8 +543,96 @@
    * keeps what is on screen and says so beside the fetched stamp. It does not
    * revive the run poll; only an explicit Refresh does that.
    */
+  async function loadNextPrPage() {
+    const repo = $repoStore.currentPath;
+    if (!repo || !ctx || !ctx.prs_next_cursor || prPaging) return;
+    prPagingGuard?.cancel();
+    const guard = createAsyncGuard();
+    prPagingGuard = guard;
+    prPaging = true;
+    prPagingError = null;
+    prPagingNotice = null;
+    try {
+      const page = await fetchPullRequestsPage({
+        repoPath: repo,
+        forgeRepo: discoveredForge && discoveredForge.kind !== "git_hub" ? discoveredForge : null,
+        cursor: ctx.prs_next_cursor,
+        pageSize: DEFAULT_PR_PAGE_SIZE,
+        autoPaging: false,
+      });
+      if (!guard.isLive() || !ctx || $repoStore.currentPath !== repo) return;
+      const { next } = mergePullRequestPage(ctx, page);
+      ctx = next;
+      velocityNow = Date.now();
+      notePullRequests(repo, next);
+      ctxCache.set(repo, next);
+      if (page.paused_reason) {
+        prPagingNotice = page.paused_reason;
+      }
+    } catch (err) {
+      if (!guard.isLive()) return;
+      prPagingError = formatError(err);
+    } finally {
+      if (guard.isLive()) prPaging = false;
+    }
+  }
+
+  async function loadAllRemainingPrs() {
+    const repo = $repoStore.currentPath;
+    if (!repo || !ctx || !ctx.prs_next_cursor || prPaging) return;
+    prPagingGuard?.cancel();
+    const guard = createAsyncGuard();
+    prPagingGuard = guard;
+    prPaging = true;
+    prLoadingAll = true;
+    prPagingError = null;
+    prPagingNotice = null;
+    try {
+      while (guard.isLive() && ctx && ctx.prs_truncated && ctx.prs_next_cursor && $repoStore.currentPath === repo) {
+        const page = await fetchPullRequestsPage({
+          repoPath: repo,
+          forgeRepo: discoveredForge && discoveredForge.kind !== "git_hub" ? discoveredForge : null,
+          cursor: ctx.prs_next_cursor,
+          pageSize: DEFAULT_PR_PAGE_SIZE,
+          autoPaging: true,
+        });
+        if (!guard.isLive() || !ctx || $repoStore.currentPath !== repo) return;
+        const { next } = mergePullRequestPage(ctx, page);
+        ctx = next;
+        velocityNow = Date.now();
+        notePullRequests(repo, next);
+        ctxCache.set(repo, next);
+        if (page.paused_reason) {
+          prPagingNotice = page.paused_reason;
+          break;
+        }
+        if (page.rate_budget?.low_budget && next.prs_truncated) {
+          const resetText = formatResetCountdown(page.rate_budget);
+          prPagingNotice = resetText
+            ? `Paused loading remaining pull requests to preserve API quota (${resetText}).`
+            : "Paused loading remaining pull requests to preserve API quota.";
+          break;
+        }
+      }
+    } catch (err) {
+      if (!guard.isLive()) return;
+      prPagingError = formatError(err);
+    } finally {
+      if (guard.isLive()) {
+        prPaging = false;
+        prLoadingAll = false;
+      }
+    }
+  }
+
+  function stopLoadingAllPrs() {
+    prPagingGuard?.cancel();
+    prPaging = false;
+    prLoadingAll = false;
+  }
+
   async function refreshQuietly(repo: string) {
-    if (quietRefreshing || loading || $repoStore.currentPath !== repo) return;
+    if (quietRefreshing || loading || prPaging || prLoadingAll || $repoStore.currentPath !== repo) return;
     quietRefreshing = true;
     try {
       const next = await readGitHubContext<GitHubContext>(repo, { force: false });
@@ -1173,9 +1297,9 @@
           <div class="flex items-center justify-between gap-3 mb-2">
             <h3 class="gp-label">Open pull requests</h3>
             <div class="flex items-center gap-2">
-              {#if prFilterOn}
-                <span class="text-meta text-textMuted font-mono">
-                  {visiblePrs.length} of {ctx.pull_requests.length}
+              {#if prHeaderCount}
+                <span class="text-meta text-textMuted font-mono" data-testid="pr-header-count">
+                  {prHeaderCount}
                 </span>
               {/if}
               <button
@@ -1361,8 +1485,78 @@
                 {/each}
               </div>
             {/if}
-            {#if ctx.prs_truncated}
-              <div class="mt-2 text-warn text-meta">Showing {ctx.pull_requests.length} pull requests; more open PRs exist. This is not complete coverage.</div>
+            {#if ctx.prs_truncated || prRateBudgetLabel || prPagingNotice || prPagingError}
+              <div
+                class="mt-3 gp-card p-3 flex flex-col gap-2"
+                data-testid="pr-pagination-footer"
+              >
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="flex flex-wrap items-center gap-2 text-meta font-mono">
+                    {#if prRateBudgetLabel}
+                      <span class={ctx.rate_budget?.low_budget ? "text-warn" : "text-textMuted"}>
+                        {prRateBudgetLabel}
+                      </span>
+                    {/if}
+                    {#if ctx.rate_budget?.low_budget && prResetCountdown}
+                      <span class="gp-chip" data-tone="warn">
+                        Low budget · {prResetCountdown}
+                      </span>
+                    {/if}
+                  </div>
+                  {#if ctx.prs_truncated && ctx.prs_next_cursor}
+                    <div class="flex items-center gap-2">
+                      <button
+                        type="button"
+                        class="gp-btn"
+                        data-size="sm"
+                        disabled={prPaging}
+                        onclick={() => void loadNextPrPage()}
+                        data-testid="pr-load-next-btn"
+                      >
+                        {#if prPaging && !prLoadingAll}
+                          <LoaderCircle size={12} class="animate-spin" />
+                          <span>Loading…</span>
+                        {:else}
+                          <span>Load next {DEFAULT_PR_PAGE_SIZE}</span>
+                        {/if}
+                      </button>
+                      {#if prLoadingAll}
+                        <button
+                          type="button"
+                          class="gp-btn"
+                          data-size="sm"
+                          onclick={stopLoadingAllPrs}
+                          data-testid="pr-stop-all-btn"
+                        >
+                          <Square size={11} />
+                          <span>Stop</span>
+                        </button>
+                      {:else}
+                        <button
+                          type="button"
+                          class="gp-btn"
+                          data-size="sm"
+                          disabled={prPaging || Boolean(ctx.rate_budget?.low_budget)}
+                          onclick={() => void loadAllRemainingPrs()}
+                          data-testid="pr-show-all-btn"
+                        >
+                          {prShowAllLabel}
+                        </button>
+                      {/if}
+                    </div>
+                  {/if}
+                </div>
+                {#if prPagingNotice}
+                  <div class="gp-notice text-meta" data-tone="warn" role="status">
+                    {prPagingNotice}
+                  </div>
+                {/if}
+                {#if prPagingError}
+                  <div class="gp-notice text-meta" data-tone="danger" role="alert">
+                    Couldn't load next pull-request page: {prPagingError}
+                  </div>
+                {/if}
+              </div>
             {/if}
           {/if}
         </section>

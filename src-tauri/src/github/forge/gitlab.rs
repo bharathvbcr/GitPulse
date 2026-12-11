@@ -4,10 +4,12 @@
 //! with `GITLAB_TOKEN` / `GL_TOKEN` environment fallback. Zero proxy/relay coupling.
 
 use super::{
-    forge_http_request, lookup_forge_token, validate_https_api_base, ForgeIssue, ForgeKind,
-    ForgeNoteReceipt, ForgePipelineRun, ForgeProvider, ForgePullRequest, ForgeRepoRef,
+    forge_host_rate_key, forge_http_request, lookup_forge_token, validate_https_api_base,
+    ForgeHttpResponse, ForgeIssue, ForgeKind, ForgeNoteReceipt, ForgePage, ForgePipelineRun,
+    ForgeProvider, ForgePullRequest, ForgeRepoRef, MAX_FORGE_PAGE_SIZE,
 };
 use crate::ipc_error::CommandError;
+use crate::workbench::rate_governor::RateGovernor;
 use http::Method;
 use serde::Deserialize;
 use url::Url;
@@ -52,7 +54,11 @@ impl GitLabProvider {
         lookup_forge_token(GITLAB_KEYCHAIN_SERVICE, host, GITLAB_TOKEN_ENVS)
     }
 
-    fn get_json(&self, repo: &ForgeRepoRef, suffix: &str) -> Result<Vec<u8>, CommandError> {
+    fn get_response(
+        &self,
+        repo: &ForgeRepoRef,
+        suffix: &str,
+    ) -> Result<ForgeHttpResponse, CommandError> {
         let url = Self::project_endpoint(repo, suffix)?;
         let token = Self::auth_token(&repo.host);
         let mut headers = Vec::new();
@@ -72,8 +78,23 @@ impl GitLabProvider {
                 resp.status, repo.full_path
             )));
         }
-        Ok(resp.body)
+        Ok(resp)
     }
+
+    fn get_json(&self, repo: &ForgeRepoRef, suffix: &str) -> Result<Vec<u8>, CommandError> {
+        self.get_response(repo, suffix).map(|resp| resp.body)
+    }
+}
+
+/// Validates a GitLab numeric page cursor (must be a positive integer).
+pub(crate) fn validate_gitlab_page_cursor(cursor: &str) -> Result<u64, CommandError> {
+    let trimmed = cursor.trim();
+    let page = trimmed
+        .parse::<u64>()
+        .ok()
+        .filter(|&n| n > 0)
+        .ok_or_else(|| CommandError::from("Invalid GitLab pagination cursor"))?;
+    Ok(page)
 }
 
 impl ForgeProvider for GitLabProvider {
@@ -84,9 +105,18 @@ impl ForgeProvider for GitLabProvider {
     fn list_pull_requests(
         &self,
         repo: &ForgeRepoRef,
-    ) -> Result<Vec<ForgePullRequest>, CommandError> {
-        let body = self.get_json(repo, "merge_requests?state=opened&per_page=30")?;
-        parse_gitlab_mrs(&body)
+        cursor: Option<&str>,
+        page_size: usize,
+    ) -> Result<ForgePage<ForgePullRequest>, CommandError> {
+        let per_page = page_size.clamp(1, MAX_FORGE_PAGE_SIZE);
+        let suffix = if let Some(raw_cursor) = cursor.filter(|c| !c.trim().is_empty()) {
+            let page = validate_gitlab_page_cursor(raw_cursor)?;
+            format!("merge_requests?state=opened&per_page={per_page}&page={page}")
+        } else {
+            format!("merge_requests?state=opened&per_page={per_page}")
+        };
+        let resp = self.get_response(repo, &suffix)?;
+        parse_gitlab_mr_page(&resp, &repo.host)
     }
 
     fn list_pipelines(&self, repo: &ForgeRepoRef) -> Result<Vec<ForgePipelineRun>, CommandError> {
@@ -222,6 +252,35 @@ pub fn parse_gitlab_mrs(bytes: &[u8]) -> Result<Vec<ForgePullRequest>, CommandEr
             author: mr.author.map(|u| u.username).unwrap_or_default(),
         })
         .collect())
+}
+
+pub(crate) fn parse_gitlab_mr_page(
+    resp: &ForgeHttpResponse,
+    host: &str,
+) -> Result<ForgePage<ForgePullRequest>, CommandError> {
+    let items = parse_gitlab_mrs(&resp.body)?;
+    let total_count = resp.header_u64("x-total");
+    let next_cursor = resp
+        .header_str("x-next-page")
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .map(|n| n.to_string());
+    let truncated = next_cursor.is_some();
+    let host_key = forge_host_rate_key(host);
+    let rate_budget = resp
+        .record_rate_budget_on(RateGovernor::shared(), &host_key)
+        .or_else(|| {
+            RateGovernor::shared()
+                .quota_budget(&host_key)
+                .map(Into::into)
+        });
+    Ok(ForgePage {
+        items,
+        total_count,
+        next_cursor,
+        truncated,
+        rate_budget,
+    })
 }
 
 pub fn parse_gitlab_pipelines(bytes: &[u8]) -> Result<Vec<ForgePipelineRun>, CommandError> {
@@ -381,5 +440,49 @@ mod tests {
         let note = parse_gitlab_note(br#"{"id": 555, "body": "LGTM"}"#).unwrap();
         assert_eq!(note.id, "555");
         assert_eq!(note.body, "LGTM");
+    }
+
+    #[test]
+    fn parses_gitlab_mr_page_headers_for_pagination_and_total() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert("x-next-page", http::HeaderValue::from_static("2"));
+        headers.insert("x-total", http::HeaderValue::from_static("533"));
+        headers.insert("ratelimit-limit", http::HeaderValue::from_static("2000"));
+        headers.insert(
+            "ratelimit-remaining",
+            http::HeaderValue::from_static("1940"),
+        );
+        let resp = ForgeHttpResponse {
+            status: 200,
+            headers,
+            body: br#"[{"iid": 101, "title": "MR 101", "state": "opened"}]"#.to_vec(),
+        };
+        let page = parse_gitlab_mr_page(&resp, "gitlab.example.test").unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.total_count, Some(533));
+        assert_eq!(page.next_cursor.as_deref(), Some("2"));
+        assert!(page.truncated);
+        let budget = page.rate_budget.expect("rate budget populated");
+        assert_eq!(budget.limit, 2000);
+        assert_eq!(budget.remaining, 1940);
+        assert!(!budget.low_budget);
+
+        // Final page has empty X-Next-Page -> truncated = false.
+        let mut last_headers = http::HeaderMap::new();
+        last_headers.insert("x-next-page", http::HeaderValue::from_static(""));
+        last_headers.insert("x-total", http::HeaderValue::from_static("1"));
+        let last_resp = ForgeHttpResponse {
+            status: 200,
+            headers: last_headers,
+            body: br#"[{"iid": 102, "title": "MR 102", "state": "opened"}]"#.to_vec(),
+        };
+        let last_page = parse_gitlab_mr_page(&last_resp, "gitlab.example.test").unwrap();
+        assert_eq!(last_page.next_cursor, None);
+        assert!(!last_page.truncated);
+
+        // Cursor validator rejects injection or zero.
+        assert_eq!(validate_gitlab_page_cursor("3").unwrap(), 3);
+        assert!(validate_gitlab_page_cursor("0").is_err());
+        assert!(validate_gitlab_page_cursor("2&private_token=evil").is_err());
     }
 }

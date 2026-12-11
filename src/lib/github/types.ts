@@ -244,6 +244,25 @@ export type PrAction =
   | { kind: "review"; number: number; verdict: PrReviewVerdict; body: string }
   | { kind: "merge"; number: number; method: PrMergeMethod; delete_branch: boolean; head_oid: string };
 
+/** Mirrors `ForgeRateBudget` in src-tauri/src/github/forge/mod.rs. */
+export interface ForgeRateBudget {
+  limit: number;
+  remaining: number;
+  reset_at?: string | null;
+  reset_epoch_secs?: number | null;
+  low_budget: boolean;
+}
+
+/** Mirrors `PullRequestsPage` in src-tauri/src/github/mod.rs. */
+export interface PullRequestsPage {
+  items: PullRequestInfo[];
+  total_count?: number | null;
+  next_cursor?: string | null;
+  truncated: boolean;
+  rate_budget?: ForgeRateBudget | null;
+  paused_reason?: string | null;
+}
+
 /**
  * The full context payload. Declared inside GitHubPanel until `check:types`
  * grew `extends` resolution and could read it here, next to the base whose
@@ -256,8 +275,14 @@ export interface GitHubContext extends GitHubContextBase {
   pull_requests: PullRequestInfo[];
   /** True when more open PRs exist than the display cap kept. */
   prs_truncated?: boolean;
+  /** Total open PR count reported by the forge, when known. */
+  prs_total_count?: number;
+  /** Opaque cursor for fetching the next page of open pull requests. */
+  prs_next_cursor?: string;
   /** Set when the pull-request listing could not run or be parsed. */
   prs_error?: string | null;
+  /** Latest API quota budget observed for this forge host. */
+  rate_budget?: ForgeRateBudget;
   issues: IssueInfo[];
   /** True when more open issues exist than the display cap kept. */
   issues_truncated: boolean;

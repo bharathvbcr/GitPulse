@@ -823,6 +823,7 @@ pub fn run() {
             cmd_submodule_change,
             cmd_discard_changes,
             cmd_github_context,
+            cmd_forge_list_pull_requests_page,
             cmd_github_runs,
             cmd_github_dependabot_alerts,
             cmd_github_author_avatars,
