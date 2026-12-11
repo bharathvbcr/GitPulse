@@ -867,11 +867,7 @@ fn diff_output_is_bounded_and_redacted() {
     let rig = rig(40_000_000);
     let big: String = (0..40_000).map(|i| format!("line number {i}\n")).collect();
     assert!(big.len() > MAX_DIFF_BYTES);
-    std::fs::write(
-        dir.path().join("tracked.txt"),
-        format!("{big}key = {}\n", secret()),
-    )
-    .unwrap();
+    std::fs::write(dir.path().join("tracked.txt"), &big).unwrap();
     let taken = take(&dir, &rig.cfg);
     let diff = diff_turn_checkpoint(&path_of(&dir), &taken.id.unwrap(), None).unwrap();
     assert!(diff.truncated);
@@ -881,14 +877,58 @@ fn diff_output_is_bounded_and_redacted() {
         diff.patch.len()
     );
 
+    // Pre-write scanning now prevents capturing new checkpoints with secrets, so
+    // plant a legacy checkpoint ref directly to verify diff redaction still holds.
     let dir2 = init();
-    std::fs::write(
-        dir2.path().join("tracked.txt"),
-        format!("key = {}\n", secret()),
-    )
-    .unwrap();
-    let taken = take(&dir2, &rig.cfg);
-    let diff = diff_turn_checkpoint(&path_of(&dir2), &taken.id.unwrap(), None).unwrap();
+    let root2 = dir2.path();
+    let head = git_ok(root2, &["rev-parse", "HEAD"]);
+    let line = resolve_line(root2).unwrap();
+    let blob_oid = {
+        let out = crate::engine::git_cli::git_captured_with_stdin(
+            root2,
+            &["hash-object", "-w", "--stdin"],
+            format!("key = {}\n", secret()).as_bytes(),
+        )
+        .unwrap();
+        assert!(out.success);
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let tree_oid = {
+        let entry = format!("100644 blob {blob_oid}\ttracked.txt\n");
+        let out =
+            crate::engine::git_cli::git_captured_with_stdin(root2, &["mktree"], entry.as_bytes())
+                .unwrap();
+        assert!(out.success);
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let commit_oid = {
+        let out = crate::engine::git_cli::git_captured_with_stdin(
+            root2,
+            &[
+                "-c",
+                "user.name=Waylode",
+                "-c",
+                "user.email=waylode@local",
+                "-c",
+                "commit.gpgsign=false",
+                "commit-tree",
+                &tree_oid,
+                "-p",
+                &head,
+                "-F",
+                "-",
+            ],
+            b"turn checkpoint (turn_end)\n",
+        )
+        .unwrap();
+        assert!(out.success);
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let stamp = "0000000000000001";
+    let legacy_ref = format!("{TURN_REF_PREFIX}{}/{stamp}", line.key);
+    git_ok(root2, &["update-ref", &legacy_ref, &commit_oid]);
+
+    let diff = diff_turn_checkpoint(&path_of(&dir2), stamp, None).unwrap();
     assert!(diff.redacted);
     assert!(!diff.patch.contains(&secret()));
 }
@@ -1444,5 +1484,95 @@ fn restore_turn_checkpoint_works_for_linked_worktree_without_detaching_head() {
     assert_eq!(
         git_ok(&wt, &["symbolic-ref", "-q", "HEAD"]),
         "refs/heads/other"
+    );
+}
+
+#[test]
+fn capture_skips_when_tracked_or_staged_file_contains_secret() {
+    let dir = init();
+    let root = dir.path();
+    let secret = format!("{}{}", "ghp_", "c".repeat(36));
+
+    // 1. Modified tracked file containing a secret -> CaptureOutcome::Skipped.
+    std::fs::write(root.join("tracked.txt"), format!("token = \"{secret}\"\n")).unwrap();
+    let rig = rig(5_000_000);
+    let result = take(&dir, &rig.cfg);
+    assert_eq!(result.outcome, CaptureOutcome::Skipped);
+    assert!(result.ref_name.is_none());
+    let reason = result.reason.as_deref().unwrap_or("");
+    assert!(reason.contains("secret scan"));
+    assert!(!reason.contains(&secret));
+    assert!(refs_under(root, TURN_REF_PREFIX).is_empty());
+
+    // 2. Newly staged file containing a secret (even if reverted on disk) -> Skipped.
+    std::fs::write(root.join("tracked.txt"), "base\n").unwrap();
+    std::fs::write(root.join("staged_new.txt"), format!("key = \"{secret}\"\n")).unwrap();
+    git_ok(root, &["add", "staged_new.txt"]);
+    std::fs::write(root.join("staged_new.txt"), "clean-on-disk\n").unwrap();
+    let result2 = take(&dir, &rig.cfg);
+    assert_eq!(result2.outcome, CaptureOutcome::Skipped);
+    assert!(result2.ref_name.is_none());
+    assert!(refs_under(root, TURN_REF_PREFIX).is_empty());
+}
+
+#[test]
+fn restore_turn_checkpoint_blocks_legacy_checkpoint_containing_secret() {
+    let dir = init();
+    let root = dir.path();
+    let head = git_ok(root, &["rev-parse", "HEAD"]);
+    let secret = format!("{}{}", "ghp_", "d".repeat(36));
+
+    // Plant a legacy turn checkpoint commit whose tree contains a secret.
+    let blob_oid = {
+        let out = crate::engine::git_cli::git_captured_with_stdin(
+            root,
+            &["hash-object", "-w", "--stdin"],
+            format!("secret = \"{secret}\"\n").as_bytes(),
+        )
+        .unwrap();
+        assert!(out.success);
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let tree_oid = {
+        let entry = format!("100644 blob {blob_oid}\ttracked.txt\n");
+        let out =
+            crate::engine::git_cli::git_captured_with_stdin(root, &["mktree"], entry.as_bytes())
+                .unwrap();
+        assert!(out.success);
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let commit_oid = {
+        let out = crate::engine::git_cli::git_captured_with_stdin(
+            root,
+            &[
+                "-c",
+                "user.name=Waylode",
+                "-c",
+                "user.email=waylode@local",
+                "-c",
+                "commit.gpgsign=false",
+                "commit-tree",
+                &tree_oid,
+                "-p",
+                &head,
+                "-F",
+                "-",
+            ],
+            b"turn checkpoint (turn_end)\n",
+        )
+        .unwrap();
+        assert!(out.success);
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let legacy_ref = "refs/gitpulse/turns/0123456789abcdef/0000000000000001";
+    git_ok(root, &["update-ref", legacy_ref, &commit_oid]);
+
+    let err = restore_turn_checkpoint(root, root, legacy_ref, false)
+        .expect_err("legacy checkpoint with secret must be blocked");
+    assert!(err.contains("secret scan"));
+    assert!(!err.contains(&secret));
+    assert_eq!(
+        std::fs::read_to_string(root.join("tracked.txt")).unwrap(),
+        "base\n"
     );
 }

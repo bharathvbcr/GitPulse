@@ -37,12 +37,11 @@
 //!   directory. The ref is created with an expected-absent old value, so a
 //!   racing writer is never overwritten; pruning deletes with the expected old
 //!   value.
-//! - Secrets, fail closed: files Git already tracks are captured as they are
-//!   in the worktree now, WITHOUT a credential scan: that includes uncommitted
-//!   edits to tracked files and newly staged files, so a checkpoint can hold a
-//!   secret the person typed into a tracked file and has not committed. It
-//!   stays in the repository's own object store, under a ref no UI lists, and
-//!   is bounded by retention (50 per worktree, 7 days). An untracked file is
+//! - Secrets, fail closed: modified tracked files and staged index entries are
+//!   scanned with `dc_redact::find_secret` (via `leak_scan::snapshot`) under
+//!   strict file-size, byte, and time caps before `git add -u` runs; any hit,
+//!   limit skip, or scan error causes capture to return `CaptureOutcome::Skipped`
+//!   without writing blobs. An untracked file is
 //!   admitted only if its leaf name does not start with `.env` (so `.env`,
 //!   `.env.local`, `.envrc`, `.env-local` and `.env_prod` are all omitted) and
 //!   `dc_redact` (the one detector the commit-path leak scan and
@@ -1025,6 +1024,30 @@ fn capture_inner(
         ));
     }
 
+    // Scan modified tracked and staged files before staging anything into the
+    // object store; fail closed to `Skipped` on any detected secret or limit.
+    let tracked_limits = crate::leak_scan::snapshot::SnapshotScanLimits {
+        file_bytes: MAX_SCAN_FILE_BYTES,
+        total_bytes: cfg
+            .max_untracked_bytes
+            .min(crate::leak_scan::snapshot::SnapshotScanLimits::TURN_CHECKPOINT.total_bytes),
+        time: cfg.scan_budget,
+    };
+    match crate::leak_scan::snapshot::scan_tracked_and_staged(repo, tracked_limits) {
+        Ok(tally) if tally.is_clean() => {}
+        Ok(tally) => {
+            return Err(Stop::Skip(format!(
+                "tracked or staged changes blocked by secret scan: {}",
+                crate::leak_scan::snapshot::format_tally_reason(&tally)
+            )));
+        }
+        Err(err) => {
+            return Err(Stop::Skip(format!(
+                "tracked or staged secret scan failed: {err}"
+            )));
+        }
+    }
+
     let mut args: Vec<&str> = STAGING_FLAGS.to_vec();
     args.extend(["add", "-u"]);
     git_with_index(repo, &temp.path, &args, b"")
@@ -1616,12 +1639,24 @@ pub fn restore_turn_checkpoint(
 
     // Preflight checks before recording an op snapshot so refused calls do not
     // pollute `refs/gitpulse/ops/*`.
-    let _ = resolve_exact_turn_ref(&repo_canon, checkpoint_ref)?;
+    let preflight_commit = resolve_exact_turn_ref(&repo_canon, checkpoint_ref)?;
     ensure_no_parked_op(&wt_canon)?;
     if !force && working_tree_has_user_changes(&wt_canon)? {
         return Err(
             "working tree has uncommitted changes; pass force=true to overwrite them".into(),
         );
+    }
+    let preflight_tally = crate::leak_scan::snapshot::scan_diff_against_head(
+        &wt_canon,
+        &preflight_commit,
+        crate::leak_scan::snapshot::SnapshotScanLimits::RESTORE,
+    )
+    .map_err(|e| format!("checkpoint restore blocked: secret scan failed ({e})"))?;
+    if !preflight_tally.is_clean() {
+        return Err(format!(
+            "checkpoint restore blocked by secret scan: {}",
+            crate::leak_scan::snapshot::format_tally_reason(&preflight_tally)
+        ));
     }
 
     // `record_op_snapshot_with_limits` acquires `repo_mutation_lock` itself, so
@@ -1653,6 +1688,20 @@ pub fn restore_turn_checkpoint(
         );
     }
     let commit = resolve_exact_turn_ref(&repo_canon, checkpoint_ref)?;
+    if commit != preflight_commit {
+        let locked_tally = crate::leak_scan::snapshot::scan_diff_against_head(
+            &wt_canon,
+            &commit,
+            crate::leak_scan::snapshot::SnapshotScanLimits::RESTORE,
+        )
+        .map_err(|e| format!("checkpoint restore blocked: secret scan failed ({e})"))?;
+        if !locked_tally.is_clean() {
+            return Err(format!(
+                "checkpoint restore blocked by secret scan: {}",
+                crate::leak_scan::snapshot::format_tally_reason(&locked_tally)
+            ));
+        }
+    }
     let (tree, _) = commit_tree_and_parent(&repo_canon, &commit)?;
     validate_oid(&tree).map_err(|e| e.message().to_string())?;
 

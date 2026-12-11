@@ -360,6 +360,27 @@ pub async fn cmd_non_standard_ref_inventory(
     off_thread(move || crate::ops::non_standard_ref_inventory(&repo_path)).await
 }
 
+/// Explicitly deletes all hidden Waylode/GitPulse snapshot refs
+/// (`refs/gitpulse/*` and `refs/waylode/*`) under `repo_mutation_lock` and
+/// runs `git prune --expire=now` to immediately reclaim unreachable blobs.
+#[tauri::command(async)]
+pub async fn cmd_purge_hidden_snapshot_refs(
+    repo_path: String,
+) -> Result<Guarded<crate::engine::HiddenSnapshotPurgeResult>, IpcError> {
+    off_thread(move || {
+        let fold = VerdictFold::default();
+        let output = GitWriter::purge_hidden_snapshot_refs_with_gate(&repo_path, &mut |argv| {
+            fold.record(guard(&repo_path, argv)?);
+            Ok(())
+        })?;
+        Ok(Guarded {
+            policy: fold.finish().unwrap_or_else(no_git_verdict),
+            output,
+        })
+    })
+    .await
+}
+
 #[cfg(test)]
 #[path = "refs_tests.rs"]
 mod tests;

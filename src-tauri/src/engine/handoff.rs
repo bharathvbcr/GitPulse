@@ -557,6 +557,18 @@ fn vet_snapshot_files(repo: &Path, files: &[String], force_ignored: bool) -> Res
             "the snapshot would carry {bytes} bytes, over the limit of {MAX_SNAPSHOT_BYTES}"
         ));
     }
+    let paths: Vec<String> = all.into_iter().collect();
+    let tally = crate::leak_scan::snapshot::scan_paths_on_disk(
+        repo,
+        &paths,
+        crate::leak_scan::snapshot::SnapshotScanLimits::HANDOFF,
+    );
+    if !tally.is_clean() {
+        return Err(format!(
+            "handoff snapshot refused by secret scan: {}",
+            crate::leak_scan::snapshot::format_tally_reason(&tally)
+        ));
+    }
     Ok(())
 }
 
@@ -1502,5 +1514,53 @@ mod tests {
             }
         );
         assert!(!spawn_report(true, None).started);
+    }
+
+    #[test]
+    fn snapshot_work_refuses_tracked_or_named_file_containing_secret() {
+        let (dir, _repo_str) = repo_with_commit();
+        let repo = dir.path();
+        let secret = format!("{}{}", "ghp_", "e".repeat(36));
+
+        // 1. Tracked file modified with a secret -> refused fail-closed.
+        std::fs::write(repo.join("tracked.txt"), format!("token = \"{secret}\"\n")).unwrap();
+        let err = snapshot_work(repo, "h-secret-tracked", &[], false)
+            .expect_err("tracked file with secret must be refused");
+        assert!(err.contains("secret scan"));
+        assert!(!err.contains(&secret));
+        assert!(
+            !git_captured(
+                repo,
+                &[
+                    "show-ref",
+                    "--verify",
+                    "--quiet",
+                    &work_ref_name("h-secret-tracked")
+                ]
+            )
+            .unwrap()
+            .success
+        );
+
+        // 2. Named untracked file containing a secret -> refused fail-closed.
+        let _ = git_captured(repo, &["checkout", "--", "tracked.txt"]);
+        std::fs::write(repo.join("notes.txt"), format!("api_key = \"{secret}\"\n")).unwrap();
+        let err2 = snapshot_work(repo, "h-secret-named", &["notes.txt".to_string()], false)
+            .expect_err("named file with secret must be refused");
+        assert!(err2.contains("secret scan"));
+        assert!(!err2.contains(&secret));
+        assert!(
+            !git_captured(
+                repo,
+                &[
+                    "show-ref",
+                    "--verify",
+                    "--quiet",
+                    &work_ref_name("h-secret-named")
+                ]
+            )
+            .unwrap()
+            .success
+        );
     }
 }

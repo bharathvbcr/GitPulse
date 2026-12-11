@@ -1,5 +1,5 @@
 import { invoke } from "../ipc/invoke";
-import type { PolicyVerdict } from "../stores/harnessStore";
+import type { Guarded, PolicyVerdict } from "../stores/harnessStore";
 
 export interface BranchCleanupCandidate {
   name: string;
@@ -269,6 +269,18 @@ export interface NonStandardRefInventory {
   namespaces: NonStandardRefNamespaceSummary[];
 }
 
+export interface HiddenSnapshotPurgeResult {
+  deleted_refs: string[];
+  deleted_count: number;
+  pruned: boolean;
+}
+
 export async function nonStandardRefInventory(repoPath: string): Promise<NonStandardRefInventory> {
   return invoke<NonStandardRefInventory>("cmd_non_standard_ref_inventory", { repoPath });
+}
+
+export async function purgeHiddenSnapshotRefs(
+  repoPath: string,
+): Promise<Guarded<HiddenSnapshotPurgeResult>> {
+  return invoke<Guarded<HiddenSnapshotPurgeResult>>("cmd_purge_hidden_snapshot_refs", { repoPath });
 }

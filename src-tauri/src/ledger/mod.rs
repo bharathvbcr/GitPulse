@@ -6498,6 +6498,7 @@ pub fn record_op_snapshot_event(
     op_ref: &str,
     seq: u64,
     stash_oid: Option<&str>,
+    stash_skipped_reason: Option<&str>,
     ref_count: usize,
     prune_error: Option<&str>,
     request_id: Option<&str>,
@@ -6512,6 +6513,9 @@ pub fn record_op_snapshot_event(
         "stash_oid": stash_oid,
         "ref_count": ref_count,
     });
+    if let (Some(reason), Some(fields)) = (stash_skipped_reason, detail.as_object_mut()) {
+        fields.insert("stash_skipped_reason".to_string(), reason.into());
+    }
     // The snapshot is real; only retention failed. Present only when it did.
     if let (Some(error), Some(fields)) = (prune_error, detail.as_object_mut()) {
         fields.insert("prune_error".to_string(), error.into());
