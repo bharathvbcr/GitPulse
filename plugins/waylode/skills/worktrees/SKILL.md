@@ -24,6 +24,7 @@ Use Waylode's worktree tools instead of raw `git worktree` / `git rebase` plumbi
 | `waylode_worktree_commit` | write | Scoped, secret-gated commit inside a worktree without shelling out to raw git |
 | `waylode_worktree_prune` | write, destructive | 6-point verified worktree removal (`dry_run: true` first; honours locks, claims, and live sessions) |
 | `waylode_turn_checkpoints` | read | List per-turn worktree snapshots or read a bounded patch by `id` |
+| `waylode_checkpoint_record` | write | Capture a turn-boundary (`turn_start` / `turn_end`) checkpoint via the local checkpoint daemon |
 | `waylode_checkpoint_restore` | write, destructive | Restore a worktree from a turn checkpoint or list/undo pre-op git snapshots |
 | `waylode_merge_conflicts` | read | Pairwise ODB-quarantined merge-conflict matrix across all worktrees |
 | `waylode_provenance` | read | Verification freshness (`verified`, `confidence`, `verification.verdict`) and base relation |
@@ -55,9 +56,11 @@ Prefer `waylode_worktree_commit` over raw `git add`/`git commit`:
 
 ## 3. Turn checkpoints and pre-op undo
 
-1. **Inspect checkpoints (`waylode_turn_checkpoints`):**
+1. **Record a checkpoint (`waylode_checkpoint_record`):**
+   - Pass `repo_path`, `event` (`"turn_start"` or `"turn_end"`), and optional `session_id` / `label` to capture a turn-boundary snapshot through the standalone local checkpoint daemon (useful for agents like Codex that mark turns over MCP rather than shell hooks). Enforces repository trust and `turn_checkpoints.enabled`.
+2. **Inspect checkpoints (`waylode_turn_checkpoints`):**
    - Read-only. Lists captured turn snapshots for a worktree (or pass `id` for a bounded patch). If `omissions.untracked_omitted > 0`, the snapshot is partial — report that before restoring.
-2. **Restore or undo (`waylode_checkpoint_restore`, destructive):**
+3. **Restore or undo (`waylode_checkpoint_restore`, destructive):**
    - **List pre-op git snapshots:** call with `list_op_snapshots: true` first to inspect available `refs/gitpulse/ops/*` snapshots.
    - **Undo a git mutation:** pass `op_snapshot_ref` (and optional `worktree_path`).
    - **Restore a turn checkpoint:** pass `checkpoint_ref` and `worktree_path`. Never pass `force: true` without telling the user what dirty edits will be overwritten and getting their confirmation.
