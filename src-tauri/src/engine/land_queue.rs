@@ -67,6 +67,32 @@ static INVOCATION_SEQ: AtomicU64 = AtomicU64::new(1);
 static HOLDER_SEQ: AtomicU64 = AtomicU64::new(1);
 static PACK_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Policy governing how `land_queue` handles a narrowed (`"passed-affected"`)
+/// CI:local scratch verification run.
+///
+/// A narrowed run only exercises the pre-resolved affected test manifest and
+/// records a `"passed-affected"` verification note, which `provenance.rs` keeps
+/// outside `PASS_VERDICTS` (never full-suite green). Policy must therefore
+/// state explicitly whether a narrowed pass satisfies scratch verification,
+/// promotes to a full-suite run, or is rejected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScratchVerificationPolicy {
+    /// Require a full-suite green pass (`"passed"`). A narrowed
+    /// `"passed-affected"` verdict is rejected so it never satisfies green
+    /// verification on protected target branches.
+    RequireFullSuite,
+    /// Accept a narrowed `"passed-affected"` manifest run as satisfying
+    /// scratch verification. The landed commit keeps its `"passed-affected"`
+    /// note (excluded from `PASS_VERDICTS` in `provenance.rs`) and does not
+    /// advance `refs/gitpulse/green/<target_branch>`.
+    AcceptNarrowed,
+    /// Run the pre-resolved affected test manifest first for fast regression
+    /// screening; if it passes narrowed (`"passed-affected"`), immediately
+    /// promote to a full-suite run in the same scratch checkout so only a
+    /// full-suite `"passed"` verdict lands and advances the green ref.
+    PromoteToFullSuite,
+}
+
 /// Configuration knobs for [`LandQueueRegistry`].
 #[derive(Debug, Clone)]
 pub struct LandQueueConfig {
@@ -76,6 +102,12 @@ pub struct LandQueueConfig {
     pub target_latency: Duration,
     pub key_state_ttl: Duration,
     pub max_rebuilds: usize,
+    /// Default policy for narrowed `"passed-affected"` scratch verification
+    /// runs when no target-branch override is configured.
+    pub scratch_verification_policy: ScratchVerificationPolicy,
+    /// Optional per-target-branch scratch verification policy overrides
+    /// (keyed by target branch name, e.g. `"main"`).
+    pub target_branch_policies: HashMap<String, ScratchVerificationPolicy>,
 }
 
 impl Default for LandQueueConfig {
@@ -87,7 +119,19 @@ impl Default for LandQueueConfig {
             target_latency: DEFAULT_TARGET_LATENCY,
             key_state_ttl: DEFAULT_KEY_STATE_TTL,
             max_rebuilds: DEFAULT_MAX_REBUILDS,
+            scratch_verification_policy: ScratchVerificationPolicy::RequireFullSuite,
+            target_branch_policies: HashMap::new(),
         }
+    }
+}
+
+impl LandQueueConfig {
+    /// Returns the effective [`ScratchVerificationPolicy`] for `target_branch`.
+    pub fn scratch_policy_for(&self, target_branch: &str) -> ScratchVerificationPolicy {
+        self.target_branch_policies
+            .get(target_branch)
+            .copied()
+            .unwrap_or(self.scratch_verification_policy)
     }
 }
 
@@ -261,35 +305,219 @@ pub(crate) type BatchUpdateGate =
 
 pub(crate) type ScratchVerifier = Arc<dyn Fn(&Path, &str) -> Result<(), String> + Send + Sync>;
 
+#[cfg(test)]
+pub(crate) type ManifestScratchVerifier = Arc<
+    dyn Fn(
+            &Path,
+            &str,
+            &crate::ci_local::PreResolvedTestManifest,
+            ScratchVerificationPolicy,
+        ) -> Result<ScratchVerifyOutcome, String>
+        + Send
+        + Sync,
+>;
+
+/// Outcome of a passing scratch verification run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScratchVerifyOutcome {
+    /// Every step passed across the full test suite (`"passed"`).
+    FullSuitePassed,
+    /// Every step passed for the pre-resolved affected test manifest
+    /// (`"passed-affected"`), accepted by policy.
+    NarrowedPassed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReportPolicyAction {
+    Accept(ScratchVerifyOutcome),
+    PromoteToFullSuite,
+}
+
+fn format_ci_failure_detail(candidate: &str, report: &crate::ci_local::CiLocalReport) -> String {
+    let detail = report
+        .steps
+        .iter()
+        .find(|s| s.status == "failed")
+        .map(|s| {
+            if s.detail.trim().is_empty() {
+                format!("{} ({}) failed", s.name, s.command)
+            } else {
+                format!("{} ({}) failed: {}", s.name, s.command, s.detail)
+            }
+        })
+        .unwrap_or_else(|| "no verification steps executed".to_string());
+    format!("CI:local verification failed for candidate {candidate}: {detail}")
+}
+
+fn evaluate_ci_report(
+    candidate: &str,
+    report: &crate::ci_local::CiLocalReport,
+    policy: ScratchVerificationPolicy,
+) -> Result<ReportPolicyAction, String> {
+    let verdict = crate::ci_local::run_verdict(report);
+    if report.steps.is_empty() || report.failed > 0 || verdict == "failed" {
+        return Err(format_ci_failure_detail(candidate, report));
+    }
+    match verdict {
+        "passed" => Ok(ReportPolicyAction::Accept(
+            ScratchVerifyOutcome::FullSuitePassed,
+        )),
+        "passed-affected" => match policy {
+            ScratchVerificationPolicy::AcceptNarrowed => Ok(ReportPolicyAction::Accept(
+                ScratchVerifyOutcome::NarrowedPassed,
+            )),
+            ScratchVerificationPolicy::RequireFullSuite => Err(format!(
+                "CI:local verification for candidate {candidate} ran only a narrowed \
+                 affected-test manifest (verdict \"passed-affected\"), which target branch \
+                 policy rejects because full-suite green verification is required"
+            )),
+            ScratchVerificationPolicy::PromoteToFullSuite => {
+                Ok(ReportPolicyAction::PromoteToFullSuite)
+            }
+        },
+        other => Err(format!(
+            "CI:local verification for candidate {candidate} produced unrecognised verdict {other:?}"
+        )),
+    }
+}
+
+/// Computes changed file paths between `base_tip` and `candidate_tip` on the
+/// main repository. Uses `--no-renames -z` so renamed files contribute both
+/// old and new paths as seeds without shell-quoting ambiguity.
+fn changed_paths_between(
+    repo: &Path,
+    base_tip: &str,
+    candidate_tip: &str,
+) -> Result<Vec<String>, String> {
+    let run = git_captured(
+        repo,
+        &[
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            base_tip,
+            candidate_tip,
+        ],
+    )
+    .map_err(|e| {
+        format!(
+            "could not diff {base_tip}..{candidate_tip} to seed affected tests: {}",
+            e.message()
+        )
+    })?
+    .require_complete("git diff --name-only")
+    .map_err(|e| {
+        format!(
+            "incomplete git diff output for {base_tip}..{candidate_tip}: {}",
+            e.message()
+        )
+    })?;
+    if !run.success {
+        return Err(format!(
+            "git diff {base_tip}..{candidate_tip} failed: {}",
+            String::from_utf8_lossy(&run.stderr).trim()
+        ));
+    }
+    let mut paths: Vec<String> = run
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).replace('\\', "/"))
+        .collect();
+    paths.sort();
+    paths.dedup();
+    Ok(paths)
+}
+
+/// Pre-resolves the DevMap affected-test manifest on the main repository before
+/// creating or resetting a clean scratch checkout.
+///
+/// Fails closed (returning a manifest with `fail_closed: true`) whenever the
+/// commit diff cannot be read, yields no changed files, or DevMap reports
+/// `fail_closed: true`.
+pub(crate) fn pre_resolve_affected_manifest(
+    repo: &Path,
+    base_tip: &str,
+    candidate_tip: &str,
+) -> crate::ci_local::PreResolvedTestManifest {
+    let seed_paths = match changed_paths_between(repo, base_tip, candidate_tip) {
+        Ok(paths) => paths,
+        Err(reason) => {
+            return crate::ci_local::PreResolvedTestManifest::fail_closed(Vec::new(), reason);
+        }
+    };
+    if seed_paths.is_empty() {
+        return crate::ci_local::PreResolvedTestManifest::fail_closed(
+            Vec::new(),
+            "no changed files between target tip and candidate commit",
+        );
+    }
+    let repo_str = repo.to_string_lossy();
+    let affected = crate::codeintel::affected_tests(
+        &repo_str,
+        &seed_paths,
+        None,
+        crate::codeintel::WalkBounds::default(),
+    );
+    crate::ci_local::PreResolvedTestManifest::from_affected(seed_paths, &affected)
+}
+
 /// Default production scratch verifier backed by `ci_local::run_ci_local`.
 /// Fails closed if `ci_local` returns an error (including missing CI manifests),
 /// executes zero steps, or reports any failed step.
 pub(crate) fn run_ci_local_verifier(scratch: &Path, candidate: &str) -> Result<(), String> {
+    run_ci_local_verifier_with_manifest(
+        scratch,
+        candidate,
+        None,
+        ScratchVerificationPolicy::RequireFullSuite,
+    )
+    .map(|_| ())
+}
+
+/// Runs CI:local against a clean scratch checkout using an optional
+/// pre-resolved affected-test manifest and enforces `policy` on narrowed
+/// `"passed-affected"` verdicts.
+pub(crate) fn run_ci_local_verifier_with_manifest(
+    scratch: &Path,
+    candidate: &str,
+    manifest: Option<&crate::ci_local::PreResolvedTestManifest>,
+    policy: ScratchVerificationPolicy,
+) -> Result<ScratchVerifyOutcome, String> {
     let scratch_str = scratch
         .to_str()
         .ok_or_else(|| "scratch checkout path is not valid UTF-8".to_string())?;
-    let report = crate::ci_local::run_ci_local(scratch_str).map_err(|e| e.into_message())?;
-    if report.steps.is_empty()
-        || report.failed > 0
-        || crate::ci_local::run_verdict(&report) == "failed"
-    {
-        let detail = report
-            .steps
-            .iter()
-            .find(|s| s.status == "failed")
-            .map(|s| {
-                if s.detail.trim().is_empty() {
-                    format!("{} ({}) failed", s.name, s.command)
-                } else {
-                    format!("{} ({}) failed: {}", s.name, s.command, s.detail)
+    let report = match manifest {
+        Some(m) => crate::ci_local::run_ci_local_with_manifest(scratch_str, m, None)
+            .map_err(|e| e.into_message())?,
+        None => crate::ci_local::run_ci_local(scratch_str).map_err(|e| e.into_message())?,
+    };
+    match evaluate_ci_report(candidate, &report, policy)? {
+        ReportPolicyAction::Accept(outcome) => Ok(outcome),
+        ReportPolicyAction::PromoteToFullSuite => {
+            let seeds = manifest.map(|m| m.seed_paths.clone()).unwrap_or_default();
+            let promotion_manifest = crate::ci_local::PreResolvedTestManifest::fail_closed(
+                seeds,
+                "full-suite promotion required by land_queue policy after narrowed pass",
+            );
+            let full_report =
+                crate::ci_local::run_ci_local_with_manifest(scratch_str, &promotion_manifest, None)
+                    .map_err(|e| e.into_message())?;
+            match evaluate_ci_report(
+                candidate,
+                &full_report,
+                ScratchVerificationPolicy::RequireFullSuite,
+            )? {
+                ReportPolicyAction::Accept(ScratchVerifyOutcome::FullSuitePassed) => {
+                    Ok(ScratchVerifyOutcome::FullSuitePassed)
                 }
-            })
-            .unwrap_or_else(|| "no verification steps executed".to_string());
-        return Err(format!(
-            "CI:local verification failed for candidate {candidate}: {detail}"
-        ));
+                _ => Err(format!(
+                    "CI:local full-suite promotion for candidate {candidate} did not produce a full-suite pass"
+                )),
+            }
+        }
     }
-    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -387,6 +615,8 @@ pub struct LandQueueRegistry {
     config: LandQueueConfig,
     batch_gate: Option<BatchUpdateGate>,
     scratch_verifier: Option<ScratchVerifier>,
+    #[cfg(test)]
+    manifest_verifier: Option<ManifestScratchVerifier>,
     closed: AtomicBool,
     inner: Mutex<RegistryInner>,
 }
@@ -403,6 +633,8 @@ impl LandQueueRegistry {
             config,
             batch_gate: None,
             scratch_verifier: None,
+            #[cfg(test)]
+            manifest_verifier: None,
             closed: AtomicBool::new(false),
             inner: Mutex::new(RegistryInner {
                 lanes: HashMap::new(),
@@ -419,6 +651,7 @@ impl LandQueueRegistry {
             config,
             batch_gate: Some(gate),
             scratch_verifier: None,
+            manifest_verifier: None,
             closed: AtomicBool::new(false),
             inner: Mutex::new(RegistryInner {
                 lanes: HashMap::new(),
@@ -435,6 +668,27 @@ impl LandQueueRegistry {
             config,
             batch_gate: None,
             scratch_verifier: Some(verifier),
+            manifest_verifier: None,
+            closed: AtomicBool::new(false),
+            inner: Mutex::new(RegistryInner {
+                lanes: HashMap::new(),
+                key_states: HashMap::new(),
+                closed: false,
+                next_entry_id: 1,
+            }),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_manifest_verifier(
+        config: LandQueueConfig,
+        verifier: ManifestScratchVerifier,
+    ) -> Self {
+        Self {
+            config,
+            batch_gate: None,
+            scratch_verifier: None,
+            manifest_verifier: Some(verifier),
             closed: AtomicBool::new(false),
             inner: Mutex::new(RegistryInner {
                 lanes: HashMap::new(),
@@ -455,6 +709,7 @@ impl LandQueueRegistry {
             config,
             batch_gate: Some(gate),
             scratch_verifier: Some(verifier),
+            manifest_verifier: None,
             closed: AtomicBool::new(false),
             inner: Mutex::new(RegistryInner {
                 lanes: HashMap::new(),
@@ -465,11 +720,22 @@ impl LandQueueRegistry {
         }
     }
 
-    fn verify_candidate(&self, scratch: &Path, candidate: &str) -> Result<(), String> {
+    fn verify_candidate_with_manifest(
+        &self,
+        scratch: &Path,
+        candidate: &str,
+        manifest: &crate::ci_local::PreResolvedTestManifest,
+        policy: ScratchVerificationPolicy,
+    ) -> Result<ScratchVerifyOutcome, String> {
+        #[cfg(test)]
+        if let Some(ref verifier) = self.manifest_verifier {
+            return verifier(scratch, candidate, manifest, policy);
+        }
         if let Some(ref verifier) = self.scratch_verifier {
-            verifier(scratch, candidate)
+            verifier(scratch, candidate)?;
+            Ok(ScratchVerifyOutcome::FullSuitePassed)
         } else {
-            run_ci_local_verifier(scratch, candidate)
+            run_ci_local_verifier_with_manifest(scratch, candidate, Some(manifest), policy)
         }
     }
 
@@ -768,24 +1034,37 @@ impl LandQueueRegistry {
             }
             drop(attempt.quarantine);
 
-            // verify_in_scratch runs the scratch verifier (CI:local by default)
-            // against the candidate and fails closed; only a candidate the
-            // verifier passed is a verified tip. Any cold fallback is reported.
+            // verify_in_scratch pre-resolves DevMap affected tests on the main
+            // repository before creating/resetting the clean scratch checkout,
+            // then runs the scratch verifier (CI:local by default) against the
+            // candidate and fails closed. Only a full-suite pass advances
+            // `refs/gitpulse/green/<target_branch>`.
             let mut verified_tip: Option<String> = None;
+            let mut scratch_verified = false;
             let mut scratch_note: Option<String> = None;
             let any_verify = attempt
                 .members
                 .iter()
                 .any(|&idx| batch[idx].req.verify_in_scratch);
             if any_verify {
+                let policy = self.config.scratch_policy_for(&key.target_branch);
+                let manifest = pre_resolve_affected_manifest(&repo, &tip, &attempt.cur_tip);
+                let mut verify_outcome: Option<ScratchVerifyOutcome> = None;
                 let mut gate = |args: &[&str]| harness_policy_gate(&repo, args);
-                let mut verifier =
-                    |scratch: &Path, candidate: &str| self.verify_candidate(scratch, candidate);
+                let mut verifier = |scratch: &Path, candidate: &str| {
+                    let outcome =
+                        self.verify_candidate_with_manifest(scratch, candidate, &manifest, policy)?;
+                    verify_outcome = Some(outcome);
+                    Ok(())
+                };
                 match verify_candidate_in_scratch(&repo, &attempt.cur_tip, &mut verifier, &mut gate)
                 {
                     Ok(report) => {
                         if report.verified {
-                            verified_tip = Some(attempt.cur_tip.clone());
+                            scratch_verified = true;
+                            if verify_outcome == Some(ScratchVerifyOutcome::FullSuitePassed) {
+                                verified_tip = Some(attempt.cur_tip.clone());
+                            }
                         }
                         scratch_note = scratch_report_note(report);
                     }
@@ -854,12 +1133,7 @@ impl LandQueueRegistry {
                             } else {
                                 green_ref_note.clone()
                             };
-                            flag_unverified(
-                                &repo,
-                                ok,
-                                verified_tip.is_some(),
-                                attempt.cur_tip != tip,
-                            );
+                            flag_unverified(&repo, ok, scratch_verified, attempt.cur_tip != tip);
                         }
                         final_outcomes[orig_idx] = Some(res);
                     }
@@ -1037,11 +1311,19 @@ impl LandQueueRegistry {
             drop(attempt.quarantine);
 
             let mut verified_tip = None;
+            let mut scratch_verified = false;
             let mut scratch_note = None;
             if req.verify_in_scratch {
+                let policy = self.config.scratch_policy_for(&key.target_branch);
+                let manifest = pre_resolve_affected_manifest(&req.repo, &tip, &attempt.cur_tip);
+                let mut verify_outcome: Option<ScratchVerifyOutcome> = None;
                 let mut gate = |args: &[&str]| harness_policy_gate(&req.repo, args);
-                let mut verifier =
-                    |scratch: &Path, candidate: &str| self.verify_candidate(scratch, candidate);
+                let mut verifier = |scratch: &Path, candidate: &str| {
+                    let outcome =
+                        self.verify_candidate_with_manifest(scratch, candidate, &manifest, policy)?;
+                    verify_outcome = Some(outcome);
+                    Ok(())
+                };
                 let report = verify_candidate_in_scratch(
                     &req.repo,
                     &attempt.cur_tip,
@@ -1050,7 +1332,10 @@ impl LandQueueRegistry {
                 )
                 .map_err(map_integrate_failure)?;
                 if report.verified {
-                    verified_tip = Some(attempt.cur_tip.clone());
+                    scratch_verified = true;
+                    if verify_outcome == Some(ScratchVerifyOutcome::FullSuitePassed) {
+                        verified_tip = Some(attempt.cur_tip.clone());
+                    }
                 }
                 scratch_note = scratch_report_note(report);
             }
@@ -1090,12 +1375,7 @@ impl LandQueueRegistry {
                         ok.checkout_advanced = checkout_advanced;
                         ok.checkout_note = checkout_note;
                         ok.green_ref_note = join_notes(green_ref_note, scratch_note);
-                        flag_unverified(
-                            &req.repo,
-                            ok,
-                            verified_tip.is_some(),
-                            attempt.cur_tip != tip,
-                        );
+                        flag_unverified(&req.repo, ok, scratch_verified, attempt.cur_tip != tip);
                     }
                     return res;
                 }
@@ -4517,5 +4797,257 @@ mod tests {
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let err = open_tickets_db(&link).expect_err("symlinked db must be refused");
         assert!(err.to_string().contains("symlink"), "{err:?}");
+    }
+
+    fn synthetic_ci_report(narrowed: bool, failed: bool) -> crate::ci_local::CiLocalReport {
+        let status = if failed { "failed" } else { "passed" };
+        let test_scope = if narrowed {
+            crate::ci_local::CiTestScope {
+                mode: "affected".into(),
+                reason: "running 1 test file(s) reached by the changed-file set".into(),
+                seeds: vec!["src/lib/foo.ts".into()],
+                test_files: vec!["src/lib/foo.test.ts".into()],
+                fail_closed: false,
+            }
+        } else {
+            crate::ci_local::CiTestScope {
+                mode: "full_suite".into(),
+                reason: "full suite".into(),
+                seeds: vec!["src/lib/foo.ts".into()],
+                test_files: Vec::new(),
+                fail_closed: true,
+            }
+        };
+        crate::ci_local::CiLocalReport {
+            steps: vec![crate::ci_local::CiStepResult {
+                name: "Frontend unit tests".into(),
+                command: "npm test".into(),
+                status: status.into(),
+                detail: if failed {
+                    "1 failed".into()
+                } else {
+                    String::new()
+                },
+                duration_ms: 10,
+            }],
+            passed: usize::from(!failed),
+            failed: usize::from(failed),
+            skipped: 0,
+            total_duration_ms: 10,
+            recorded_commit: String::new(),
+            not_recorded_reason: String::new(),
+            signal_error: String::new(),
+            test_scope,
+        }
+    }
+
+    #[test]
+    fn evaluate_ci_report_enforces_scratch_verification_policy() {
+        let narrowed_pass = synthetic_ci_report(true, false);
+        assert_eq!(
+            crate::ci_local::run_verdict(&narrowed_pass),
+            "passed-affected"
+        );
+
+        let err = evaluate_ci_report(
+            "deadbeef",
+            &narrowed_pass,
+            ScratchVerificationPolicy::RequireFullSuite,
+        )
+        .expect_err("RequireFullSuite must reject narrowed passed-affected verdict");
+        assert!(
+            err.contains("passed-affected") && err.contains("full-suite"),
+            "unexpected error: {err}"
+        );
+
+        assert_eq!(
+            evaluate_ci_report(
+                "deadbeef",
+                &narrowed_pass,
+                ScratchVerificationPolicy::AcceptNarrowed,
+            ),
+            Ok(ReportPolicyAction::Accept(
+                ScratchVerifyOutcome::NarrowedPassed
+            ))
+        );
+
+        assert_eq!(
+            evaluate_ci_report(
+                "deadbeef",
+                &narrowed_pass,
+                ScratchVerificationPolicy::PromoteToFullSuite,
+            ),
+            Ok(ReportPolicyAction::PromoteToFullSuite)
+        );
+
+        let full_pass = synthetic_ci_report(false, false);
+        assert_eq!(crate::ci_local::run_verdict(&full_pass), "passed");
+        for policy in [
+            ScratchVerificationPolicy::RequireFullSuite,
+            ScratchVerificationPolicy::AcceptNarrowed,
+            ScratchVerificationPolicy::PromoteToFullSuite,
+        ] {
+            assert_eq!(
+                evaluate_ci_report("deadbeef", &full_pass, policy),
+                Ok(ReportPolicyAction::Accept(
+                    ScratchVerifyOutcome::FullSuitePassed
+                ))
+            );
+        }
+
+        let failed_run = synthetic_ci_report(true, true);
+        assert!(evaluate_ci_report(
+            "deadbeef",
+            &failed_run,
+            ScratchVerificationPolicy::AcceptNarrowed,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn pre_resolve_affected_manifest_collects_changed_seeds_and_fails_closed_without_index() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let oid = make_branch_commit(
+            repo,
+            "seed-branch",
+            "changed.ts",
+            "export const x = 1;\n",
+            &base,
+        );
+
+        let manifest = pre_resolve_affected_manifest(repo, &base, &oid);
+        assert_eq!(manifest.seed_paths, vec!["changed.ts".to_string()]);
+        assert!(
+            manifest.fail_closed,
+            "without a DevMap index pre-resolution must fail closed"
+        );
+        assert!(manifest.fail_closed_reason.is_some());
+    }
+
+    #[test]
+    fn verify_in_scratch_pre_resolves_manifest_and_respects_target_branch_policy() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let oid_reject = make_branch_commit(
+            repo,
+            "narrow-reject",
+            "a.ts",
+            "export const a = 1;\n",
+            &base,
+        );
+
+        // 1. Target branch policy = RequireFullSuite: rejects narrowed pass and blocks landing.
+        let seen_seeds: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_ref = Arc::clone(&seen_seeds);
+        let mut cfg_strict = LandQueueConfig::default();
+        cfg_strict
+            .target_branch_policies
+            .insert("main".into(), ScratchVerificationPolicy::RequireFullSuite);
+        let strict_registry = Arc::new(LandQueueRegistry::with_manifest_verifier(
+            cfg_strict,
+            Arc::new(move |_scratch, candidate, manifest, policy| {
+                *seen_ref.lock().unwrap() = manifest.seed_paths.clone();
+                let report = synthetic_ci_report(true, false);
+                match evaluate_ci_report(candidate, &report, policy)? {
+                    ReportPolicyAction::Accept(outcome) => Ok(outcome),
+                    ReportPolicyAction::PromoteToFullSuite => {
+                        Ok(ScratchVerifyOutcome::FullSuitePassed)
+                    }
+                }
+            }),
+        ));
+
+        let mut req_reject = LandRequest::new(repo, "narrow-reject", "main", &oid_reject);
+        req_reject.verify_in_scratch = true;
+        let err = strict_registry
+            .submit(req_reject)
+            .expect_err("RequireFullSuite target policy must reject narrowed pass");
+        assert!(matches!(err, LandError::Failed { .. }), "got {err:?}");
+        assert_eq!(
+            *seen_seeds.lock().unwrap(),
+            vec!["a.ts".to_string()],
+            "land_queue must pre-resolve changed paths before calling scratch verifier"
+        );
+        assert_eq!(git(repo, &["rev-parse", "refs/heads/main"]), base);
+        let green =
+            git_captured(repo, &["rev-parse", "--verify", "refs/gitpulse/green/main"]).unwrap();
+        assert!(!green.success);
+
+        // 2. Target branch policy = AcceptNarrowed: lands commit, does NOT advance green ref.
+        let mut cfg_narrow = LandQueueConfig::default();
+        cfg_narrow
+            .target_branch_policies
+            .insert("main".into(), ScratchVerificationPolicy::AcceptNarrowed);
+        let narrow_registry = Arc::new(LandQueueRegistry::with_manifest_verifier(
+            cfg_narrow,
+            Arc::new(|_scratch, candidate, _manifest, policy| {
+                let report = synthetic_ci_report(true, false);
+                match evaluate_ci_report(candidate, &report, policy)? {
+                    ReportPolicyAction::Accept(outcome) => Ok(outcome),
+                    ReportPolicyAction::PromoteToFullSuite => {
+                        Ok(ScratchVerifyOutcome::FullSuitePassed)
+                    }
+                }
+            }),
+        ));
+
+        let mut req_narrow = LandRequest::new(repo, "narrow-reject", "main", &oid_reject);
+        req_narrow.verify_in_scratch = true;
+        let outcome = narrow_registry
+            .submit(req_narrow)
+            .expect("AcceptNarrowed policy must allow narrowed pass to land");
+        assert!(
+            outcome.would_refuse.is_none(),
+            "accepted narrowed scratch verification must not be flagged as unrequested"
+        );
+        assert_eq!(
+            git(repo, &["rev-parse", "refs/heads/main"]),
+            outcome.landed_oid
+        );
+        let green_after_narrow =
+            git_captured(repo, &["rev-parse", "--verify", "refs/gitpulse/green/main"]).unwrap();
+        assert!(
+            !green_after_narrow.success,
+            "narrowed pass must NOT advance refs/gitpulse/green/main"
+        );
+
+        // 3. Target branch policy = PromoteToFullSuite: promotes and advances green ref.
+        let tip2 = git(repo, &["rev-parse", "refs/heads/main"]);
+        let oid_promote =
+            make_branch_commit(repo, "promote-lane", "b.ts", "export const b = 2;\n", &tip2);
+        let promoted = Arc::new(AtomicBool::new(false));
+        let promoted_ref = Arc::clone(&promoted);
+        let mut cfg_promote = LandQueueConfig::default();
+        cfg_promote
+            .target_branch_policies
+            .insert("main".into(), ScratchVerificationPolicy::PromoteToFullSuite);
+        let promote_registry = Arc::new(LandQueueRegistry::with_manifest_verifier(
+            cfg_promote,
+            Arc::new(move |_scratch, candidate, _manifest, policy| {
+                let report = synthetic_ci_report(true, false);
+                match evaluate_ci_report(candidate, &report, policy)? {
+                    ReportPolicyAction::Accept(outcome) => Ok(outcome),
+                    ReportPolicyAction::PromoteToFullSuite => {
+                        promoted_ref.store(true, Ordering::SeqCst);
+                        Ok(ScratchVerifyOutcome::FullSuitePassed)
+                    }
+                }
+            }),
+        ));
+
+        let mut req_promote = LandRequest::new(repo, "promote-lane", "main", &oid_promote);
+        req_promote.verify_in_scratch = true;
+        let outcome2 = promote_registry
+            .submit(req_promote)
+            .expect("PromoteToFullSuite must land after full-suite promotion");
+        assert!(promoted.load(Ordering::SeqCst));
+        assert_eq!(
+            git(repo, &["rev-parse", "refs/gitpulse/green/main"]),
+            outcome2.landed_oid,
+            "full-suite promotion pass must advance refs/gitpulse/green/main"
+        );
     }
 }
