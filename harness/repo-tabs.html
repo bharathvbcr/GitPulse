@@ -347,13 +347,23 @@
           // Repository tabs only: Fleet, Agents and Tasks are chips in the same tablist.
           const drawnTabs = () => $$('[role="tab"]', strip()).filter((el) => !/^(Fleet|Agents|Tasks)\b/.test(el.getAttribute("aria-label") ?? ""));
           const selectedTab = () => drawnTabs().find((el) => el.getAttribute("aria-selected") === "true");
-          // This page mocks Tauri, so the webview stands down for these chords as
-          // it does in the app: the native menu owns them. The webview path
-          // (browser builds) is exercised with the Tauri marker hidden.
+          // This page mocks Tauri. On macOS the native menu owns Cmd+digit so
+          // the webview stands down; off macOS native menus are display-only so
+          // the webview owns Ctrl+digit directly. The browser-build path is
+          // exercised below with the Tauri marker hidden.
           const beforeTauri = selectedTab();
+          const beforeTauriId = get(repoStore).activeTabId;
           if ("__TAURI_INTERNALS__" in window) {
             digitKey(3); await settle(); await wait(100);
-            check("under Tauri the webview leaves Cmd/Ctrl+digit to the native menu (no double jump)", () => selectedTab() === beforeTauri);
+            if (hostMac) {
+              check("under Tauri on macOS the webview leaves Cmd+digit to the native menu (no double jump)", () => selectedTab() === beforeTauri);
+            } else {
+              check("under Tauri off macOS the webview owns Ctrl+digit (native menu is display-only)", () => selectedTab() === drawnTabs()[2]);
+              if (beforeTauriId) {
+                await repoStore.activateTab(beforeTauriId);
+                await settle();
+              }
+            }
           }
           const asBrowser = async (fn) => {
             const held = window.__TAURI_INTERNALS__;

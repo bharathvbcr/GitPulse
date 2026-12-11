@@ -203,7 +203,7 @@
     maybeNotifyGithubAlerts,
   } from "./lib/health/githubAlerts";
   import { openExternal } from "./lib/desktop/openExternal";
-  import { dispatchNativeMenu } from "./lib/desktop/nativeActions";
+  import { dispatchNativeMenu, type NativeEvent } from "./lib/desktop/nativeActions";
   import { isTerminalKeyTarget, shellOwnsKey } from "./lib/keyboard/terminalFocus";
   import { shouldSkipWebviewShortcut } from "./lib/ui/webviewShortcuts";
   import { applyUiScale, nativeZoomSetter } from "./lib/ui/uiScale";
@@ -990,23 +990,23 @@
           interfaceStore.resetZoom();
           return true;
         case "repo.open":
-          return dispatchNativeMenu({ id: "open" }, shellHandlers);
+          return dispatchMenuAction("open");
         case "repo.clone":
-          return dispatchNativeMenu({ id: "clone" }, shellHandlers);
+          return dispatchMenuAction("clone");
         case "repo.close_tab":
-          return dispatchNativeMenu({ id: "close-tab" }, shellHandlers);
+          return dispatchMenuAction("close-tab");
         case "repo.reopen_tab":
-          return dispatchNativeMenu({ id: "reopen-repo-tab" }, shellHandlers);
+          return dispatchMenuAction("reopen-repo-tab");
         case "repo.refresh":
-          return dispatchNativeMenu({ id: "refresh" }, shellHandlers);
+          return dispatchMenuAction("refresh");
         case "repo.fetch":
-          return dispatchNativeMenu({ id: "fetch" }, shellHandlers);
+          return dispatchMenuAction("fetch");
         case "repo.pull":
-          return dispatchNativeMenu({ id: "pull" }, shellHandlers);
+          return dispatchMenuAction("pull");
         case "repo.push":
-          return dispatchNativeMenu({ id: "push" }, shellHandlers);
+          return dispatchMenuAction("push");
         case "theme.toggle":
-          return dispatchNativeMenu({ id: "toggle-theme" }, shellHandlers);
+          return dispatchMenuAction("toggle-theme");
         default:
           return false;
       }
@@ -1446,9 +1446,19 @@
         routeRepoChange(repo, polled, blocked, { ...fileDerivedTargets, repoState: () => {} });
       }),
     );
+    let dispatchShellMenu: (event: NativeEvent) => boolean = () => false;
+    const dispatchMenuAction = (id: string) =>
+      dispatchShellMenu({ id, repo_path: get(repoStore).currentPath });
+
     const bootPromise = runBootSequence(
       {
-        subscribeNativeShell,
+        subscribeNativeShell: (handlers) => {
+          dispatchShellMenu = (event) => dispatchNativeMenu(event, handlers);
+          track(() => {
+            dispatchShellMenu = () => false;
+          });
+          return subscribeNativeShell(handlers);
+        },
         takePendingOpen,
         restoreWorkspace: () => repoStore.restoreWorkspace(),
         safeMode: async () => (await crashDeps.safeMode()).active,
