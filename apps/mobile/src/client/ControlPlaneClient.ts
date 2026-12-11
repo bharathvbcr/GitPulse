@@ -642,10 +642,14 @@ export class ControlPlaneClient {
       case "ping": {
         this.noteInboundActivity();
         if (this.tunnel && this.state.connectionState === "connected") {
-          this.tunnel.sendEncryptedEvent({
-            type: "pong",
-            ts_ms: event.ts_ms,
-          });
+          try {
+            this.tunnel.sendEncryptedEvent({
+              type: "pong",
+              ts_ms: event.ts_ms,
+            });
+          } catch {
+            this.handleKeepaliveFailure("pong_send_failed");
+          }
         }
         break;
       }
@@ -738,10 +742,15 @@ export class ControlPlaneClient {
       if (this.state.connectionState !== "connected" || !this.tunnel) {
         return;
       }
-      this.tunnel.sendEncryptedEvent({
-        type: "ping",
-        ts_ms: this.now(),
-      });
+      try {
+        this.tunnel.sendEncryptedEvent({
+          type: "ping",
+          ts_ms: this.now(),
+        });
+      } catch {
+        this.handleKeepaliveFailure("keepalive_send_failed");
+        return;
+      }
       this.armKeepaliveTimeout();
     }, this.keepaliveIntervalMs);
   }
@@ -750,22 +759,30 @@ export class ControlPlaneClient {
     this.clearKeepaliveTimeoutTimer();
     this.keepaliveTimeoutTimer = this.scheduleTimer(() => {
       this.keepaliveTimeoutTimer = null;
-      if (this.state.connectionState !== "connected" || !this.tunnel) {
-        return;
-      }
-      this.clearKeepaliveTimers();
-      const staleSocket = this.tunnel;
-      this.tunnel = null;
-      staleSocket.onopen = null;
-      staleSocket.onmessage = null;
-      staleSocket.onclose = null;
-      staleSocket.onerror = null;
-      staleSocket.close(4000, "keepalive_timeout");
-      this.setState({ connectionState: "disconnected", resyncing: false });
-      if (!this.closedByUser) {
-        this.scheduleReconnect();
-      }
+      this.handleKeepaliveFailure("keepalive_timeout");
     }, this.keepaliveTimeoutMs);
+  }
+
+  private handleKeepaliveFailure(reason: string): void {
+    if (this.state.connectionState !== "connected" || !this.tunnel) {
+      return;
+    }
+    this.clearKeepaliveTimers();
+    const staleSocket = this.tunnel;
+    this.tunnel = null;
+    staleSocket.onopen = null;
+    staleSocket.onmessage = null;
+    staleSocket.onclose = null;
+    staleSocket.onerror = null;
+    try {
+      staleSocket.close(4000, reason);
+    } catch {
+      // Ignore close errors on already-broken sockets
+    }
+    this.setState({ connectionState: "disconnected", resyncing: false });
+    if (!this.closedByUser) {
+      this.scheduleReconnect();
+    }
   }
 
   private clearKeepalivePingTimer(): void {

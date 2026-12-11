@@ -444,10 +444,51 @@ describe("AppState 5s background suspend/resume lifecycle", () => {
     controller.dispose();
     expect(timers.size).toBe(0);
   });
+
+  it("does not reconnect on resume when unpaired and handles OS-suspended timers via wall-clock elapsed time", () => {
+    let connState: "connected" | "disconnected" | "revoked" = "connected";
+    let nowMs = 1_700_000_000_000;
+    let paired = false;
+    const connect = vi.fn(() => {
+      connState = "connected";
+    });
+    const disconnect = vi.fn(() => {
+      connState = "disconnected";
+    });
+    const requestInboxSnapshot = vi.fn();
+
+    const controller = createAppStateLifecycleHandler({
+      client: {
+        getState: () => ({ connectionState: connState }) as never,
+        connect,
+        disconnect,
+        requestInboxSnapshot,
+      },
+      hasPairedHost: () => paired,
+      now: () => nowMs,
+      scheduleTimer: () => 1 as unknown as ReturnType<typeof setTimeout>,
+      clearTimer: () => {},
+    });
+
+    // Unpaired: background past grace -> active must NOT call connect()
+    controller.handleAppStateChange("background");
+    nowMs += DEFAULT_BACKGROUND_SUSPEND_GRACE_MS + 1_000;
+    controller.handleAppStateChange("active");
+    expect(connect).not.toHaveBeenCalled();
+
+    // Paired: background -> OS freezes JS so timer never fires, wall clock advances >= graceMs -> active disconnects stale socket and reconnects
+    paired = true;
+    connState = "connected";
+    controller.handleAppStateChange("background");
+    nowMs += DEFAULT_BACKGROUND_SUSPEND_GRACE_MS + 500;
+    controller.handleAppStateChange("active");
+    expect(disconnect).toHaveBeenCalledTimes(1);
+    expect(connect).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("Network reachability failover (handleNetworkChangeFailover)", () => {
-  it("disconnects and reconnects on Wi-Fi to cellular switch", () => {
+  it("disconnects and reconnects on Wi-Fi to cellular switch and normalizes mixed-case interface names", () => {
     const client = {
       connect: vi.fn(),
       disconnect: vi.fn(),
@@ -462,18 +503,55 @@ describe("Network reachability failover (handleNetworkChangeFailover)", () => {
       client,
     });
 
-    expect(next).toEqual({ isConnected: true, interfaceType: "CELLULAR" });
+    expect(next).toEqual({ isConnected: true, interfaceType: "cellular" });
     expect(client.disconnect).toHaveBeenCalledTimes(1);
     expect(client.connect).toHaveBeenCalledTimes(1);
+
+    // Equivalent mixed-case report from a second provider must not interrupt connecting setup
+    client.disconnect.mockClear();
+    client.connect.mockClear();
+    handleNetworkChangeFailover({
+      previous: { isConnected: true, interfaceType: "WIFI" },
+      next: { isConnected: true, interfaceType: "wifi" },
+      hasPairedHost: true,
+      currentConnection: "connecting",
+      client,
+    });
+    expect(client.disconnect).not.toHaveBeenCalled();
+    expect(client.connect).not.toHaveBeenCalled();
   });
 
-  it("reconnects when network returns from offline and never reconnects when revoked", () => {
+  it("disconnects immediately when network drops offline and never reconnects while backgrounded or revoked", () => {
     const client = {
       connect: vi.fn(),
       disconnect: vi.fn(),
       requestInboxSnapshot: vi.fn(),
     };
 
+    // Network drops offline -> tears down active socket so offline write guards activate immediately
+    handleNetworkChangeFailover({
+      previous: { isConnected: true, interfaceType: "wifi" },
+      next: { isConnected: false, interfaceType: "none" },
+      hasPairedHost: true,
+      currentConnection: "connected",
+      client,
+    });
+    expect(client.disconnect).toHaveBeenCalledTimes(1);
+    expect(client.connect).not.toHaveBeenCalled();
+
+    // Backgrounded app must not reopen relay on network change
+    client.disconnect.mockClear();
+    handleNetworkChangeFailover({
+      previous: { isConnected: false, interfaceType: "none" },
+      next: { isConnected: true, interfaceType: "cellular" },
+      hasPairedHost: true,
+      currentConnection: "disconnected",
+      isBackgrounded: true,
+      client,
+    });
+    expect(client.connect).not.toHaveBeenCalled();
+
+    // Active app reconnects when network returns from offline
     handleNetworkChangeFailover({
       previous: { isConnected: false, interfaceType: "NONE" },
       next: { isConnected: true, interfaceType: "CELLULAR" },
@@ -483,6 +561,7 @@ describe("Network reachability failover (handleNetworkChangeFailover)", () => {
     });
     expect(client.connect).toHaveBeenCalledTimes(1);
 
+    // Revoked device never reconnects
     client.connect.mockClear();
     handleNetworkChangeFailover({
       previous: { isConnected: false, interfaceType: "NONE" },
@@ -492,6 +571,63 @@ describe("Network reachability failover (handleNetworkChangeFailover)", () => {
       client,
     });
     expect(client.connect).not.toHaveBeenCalled();
+  });
+});
+
+describe("Keepalive send-failure recovery", () => {
+  it("closes stale socket and schedules reconnect if sending ping throws", () => {
+    let nextTimerId = 1;
+    const timers = new Map<number, { fn: () => void; ms: number }>();
+    const closeCalls: Array<{ code?: number; reason?: string }> = [];
+    let socket: EncryptedTunnelSocket | null = null;
+
+    const client = new ControlPlaneClient({
+      relayWsBaseUrl: "wss://relay.gitpulse.dev/v1/tunnel/ws",
+      deviceId: "ios-device-1",
+      random: () => 0.5,
+      scheduleTimer: (fn, ms) => {
+        const id = nextTimerId++;
+        timers.set(id, { fn, ms });
+        return id as unknown as ReturnType<typeof setTimeout>;
+      },
+      clearTimer: (rawId) => {
+        timers.delete(rawId as unknown as number);
+      },
+      transport: {
+        protocol: "noise_ik_gptf_v1",
+        connectEncrypted() {
+          const ws: EncryptedTunnelSocket = {
+            sendEncryptedEvent(payload) {
+              if (payload.type === "ping") {
+                throw new Error("socket already closed");
+              }
+            },
+            close(code, reason) {
+              closeCalls.push({ code, reason });
+            },
+            onopen: null,
+            onmessage: null,
+            onclose: null,
+            onerror: null,
+          };
+          socket = ws;
+          return ws;
+        },
+      },
+    });
+
+    client.connect();
+    socket!.onopen?.();
+    expect(client.getState().connectionState).toBe("connected");
+
+    const pingEntry = [...timers.entries()].find(([, t]) => t.ms === KEEPALIVE_INTERVAL_MS);
+    expect(pingEntry).toBeDefined();
+    timers.delete(pingEntry![0]);
+    pingEntry![1].fn();
+
+    expect(closeCalls).toEqual([{ code: 4000, reason: "keepalive_send_failed" }]);
+    expect(client.getState().connectionState).toBe("disconnected");
+    expect(timers.size).toBe(1);
   });
 });
 

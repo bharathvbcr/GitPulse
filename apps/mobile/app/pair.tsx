@@ -5,6 +5,7 @@ import {
   parsePairingQrPayload,
   type PairingQrPayload,
 } from "@/protocol/types";
+import { ConnectionStatusBanner } from "@/components/ConnectionStatusBanner";
 import { useControlPlane } from "@/state/ControlPlaneContext";
 import { colors, radii, spacing } from "@/theme/tokens";
 
@@ -16,6 +17,7 @@ export default function PairAndDevicesScreen() {
   const [pendingPair, setPendingPair] = useState<PairingQrPayload | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const isConnected = state.connectionState === "connected";
 
   const handleParsedQr = (raw: string) => {
     setError(null);
@@ -28,8 +30,24 @@ export default function PairAndDevicesScreen() {
     }
   };
 
+  const handleRevoke = async (deviceId: string) => {
+    setError(null);
+    setStatusMessage(null);
+    if (!isConnected) {
+      setError("Relay offline — reconnect before revoking paired devices.");
+      return;
+    }
+    try {
+      await revokeDevice(deviceId);
+      setStatusMessage(`Revocation request sent for device ${deviceId}.`);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
   return (
     <ScrollView style={styles.screen} contentContainerStyle={styles.content}>
+      <ConnectionStatusBanner />
       {/* Hardware Key Identity Status (Public-Only — Opus M2) */}
       <View style={styles.card}>
         <Text style={styles.sectionTitle}>This Device Hardware Keys (Public Only)</Text>
@@ -146,8 +164,9 @@ export default function PairAndDevicesScreen() {
               </View>
               {!device.revoked && (
                 <Pressable
-                  style={styles.revokeBtn}
-                  onPress={() => void revokeDevice(device.device_id)}
+                  style={[styles.revokeBtn, !isConnected && styles.revokeBtnDisabled]}
+                  onPress={() => void handleRevoke(device.device_id)}
+                  disabled={!isConnected}
                 >
                   <Text style={styles.revokeText}>Revoke</Text>
                 </Pressable>
@@ -258,6 +277,9 @@ const styles = StyleSheet.create({
     borderRadius: radii.sm,
     paddingHorizontal: spacing.md,
     paddingVertical: spacing.xs + 2,
+  },
+  revokeBtnDisabled: {
+    opacity: 0.45,
   },
   revokeText: { color: colors.danger, fontWeight: "800", fontSize: 12 },
 });
