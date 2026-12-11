@@ -293,6 +293,11 @@ struct CodexParserState {
     thread: String,
     cwd: String,
     version: String,
+    /// The model last named by `session_meta` / `turn_context`, so a resumed
+    /// read keeps attributing usage to it. Absent in states saved before model
+    /// attribution, and omitted while no model is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
     lost: bool,
 }
 
@@ -363,6 +368,7 @@ impl RecordParser for CodexParser {
             thread: self.thread.clone(),
             cwd: self.cwd.clone(),
             version: self.version.clone(),
+            model: self.model.clone(),
             lost: self.lost,
         })
         .ok()
@@ -383,6 +389,7 @@ impl CodexParser {
             thread: state.thread,
             cwd: state.cwd,
             version: state.version,
+            model: state.model,
             lost: state.lost,
         })
     }
