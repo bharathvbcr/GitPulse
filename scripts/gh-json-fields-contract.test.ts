@@ -35,12 +35,10 @@ const GH_FIELDS: Record<string, string[]> = {
   pr: "additions assignees author autoMergeRequest baseRefName baseRefOid body changedFiles closed closedAt closingIssuesReferences comments commits createdAt deletions files fullDatabaseId headRefName headRefOid headRepository headRepositoryOwner id isCrossRepository isDraft labels latestReviews maintainerCanModify mergeCommit mergeStateStatus mergeable mergedAt mergedBy milestone number potentialMergeCommit projectCards projectItems reactionGroups reviewDecision reviewRequests reviews state statusCheckRollup title updatedAt url".split(" "),
 };
 
-/** Each listing: where its argv is built, and the struct that parses the reply. */
+/** Each `gh ... --json` listing: where its argv is built, and the struct that parses the reply. */
 const LISTINGS = [
-  { subcommand: "issue", fn: "list_issues", source: "github/mod.rs", struct: "GhIssue" },
   { subcommand: "issue", fn: "issue_view_leading_args", source: "github/mod.rs", struct: "GhIssueDetail" },
   { subcommand: "issue", fn: "issue_search_leading_args", source: "github/mod.rs", struct: "GhIssueDetail" },
-  { subcommand: "run", fn: "list_workflow_runs", source: "github/mod.rs", struct: "GhWorkflowRun" },
   {
     subcommand: "workflow",
     fn: "workflow_list_leading_args",
@@ -112,5 +110,21 @@ describe("gh --json field lists match both gh and the structs that parse them", 
     for (const [subcommand, fields] of Object.entries(GH_FIELDS)) {
       expect(fields.length, `${subcommand} vocabulary`).toBeGreaterThan(3);
     }
+  });
+
+  it("issue GraphQL listing asks for every field GhGraphQlIssueNode reads", () => {
+    const source = read("github/mod.rs");
+    const queryStart = source.indexOf("const GH_OPEN_ISSUES_GRAPHQL");
+    expect(queryStart, "GH_OPEN_ISSUES_GRAPHQL must exist").toBeGreaterThanOrEqual(0);
+    const queryEnd = source.indexOf("\";", queryStart);
+    expect(queryEnd, "GH_OPEN_ISSUES_GRAPHQL must be terminated").toBeGreaterThan(queryStart);
+    const query = source.slice(queryStart, queryEnd);
+    const expected = structWireKeys(source, "GhGraphQlIssueNode");
+    expect(expected.length).toBeGreaterThan(0);
+    const missing = expected.filter((key) => !new RegExp(`\\b${key}\\b`).test(query));
+    expect(
+      missing,
+      "GhGraphQlIssueNode reads these but GH_OPEN_ISSUES_GRAPHQL does not request them",
+    ).toEqual([]);
   });
 });

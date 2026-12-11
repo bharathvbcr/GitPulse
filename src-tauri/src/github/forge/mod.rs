@@ -206,11 +206,11 @@ pub struct ForgePage<T> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ForgeListSection {
-    #[serde(rename = "prs", alias = "pull_requests")]
-    PullRequests,
+    #[serde(alias = "pull_requests")]
+    Prs,
     Issues,
-    #[serde(rename = "runs", alias = "pipelines")]
-    Pipelines,
+    #[serde(alias = "pipelines")]
+    Runs,
 }
 
 /// One on-demand page returned by `cmd_forge_list_page` for GitLab or Bitbucket.
@@ -577,7 +577,7 @@ pub fn load_forge_list_page(
         }
     };
     let default_size = match section {
-        ForgeListSection::Pipelines => 20,
+        ForgeListSection::Runs => 20,
         _ => 50,
     };
     let cap = page_size.unwrap_or(default_size).clamp(1, 100);
@@ -591,7 +591,7 @@ pub fn load_forge_list_page(
         next_cursor: None,
     };
     match section {
-        ForgeListSection::PullRequests => {
+        ForgeListSection::Prs => {
             let page = provider.list_pull_requests(repo, cursor, cap)?;
             out.pull_requests = page.items.into_iter().map(PullRequestInfo::from).collect();
             out.total_count = page.total_count;
@@ -605,7 +605,7 @@ pub fn load_forge_list_page(
             out.has_more = page.has_more;
             out.next_cursor = page.next_cursor;
         }
-        ForgeListSection::Pipelines => {
+        ForgeListSection::Runs => {
             let page = provider.list_pipelines(repo, cursor, cap)?;
             out.workflow_runs = page.items.into_iter().map(WorkflowRunInfo::from).collect();
             out.total_count = page.total_count;
@@ -936,26 +936,26 @@ origin\thttps://github.com/attacker/fake.git (push)
     fn forge_list_section_deserializes_frontend_and_canonical_names() {
         assert_eq!(
             serde_json::from_str::<ForgeListSection>("\"prs\"").unwrap(),
-            ForgeListSection::PullRequests
+            ForgeListSection::Prs
         );
         assert_eq!(
             serde_json::from_str::<ForgeListSection>("\"pull_requests\"").unwrap(),
-            ForgeListSection::PullRequests
+            ForgeListSection::Prs
         );
         assert_eq!(
             serde_json::from_str::<ForgeListSection>("\"runs\"").unwrap(),
-            ForgeListSection::Pipelines
+            ForgeListSection::Runs
         );
         assert_eq!(
             serde_json::from_str::<ForgeListSection>("\"pipelines\"").unwrap(),
-            ForgeListSection::Pipelines
+            ForgeListSection::Runs
         );
         assert_eq!(
-            serde_json::to_string(&ForgeListSection::PullRequests).unwrap(),
+            serde_json::to_string(&ForgeListSection::Prs).unwrap(),
             "\"prs\""
         );
         assert_eq!(
-            serde_json::to_string(&ForgeListSection::Pipelines).unwrap(),
+            serde_json::to_string(&ForgeListSection::Runs).unwrap(),
             "\"runs\""
         );
     }

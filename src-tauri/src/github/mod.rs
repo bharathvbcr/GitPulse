@@ -245,11 +245,11 @@ pub struct GitHubRunsReport {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GitHubListSection {
-    #[serde(rename = "prs", alias = "pull_requests")]
-    PullRequests,
+    #[serde(alias = "pull_requests")]
+    Prs,
     Issues,
-    #[serde(rename = "runs", alias = "workflow_runs")]
-    WorkflowRuns,
+    #[serde(alias = "workflow_runs")]
+    Runs,
     Releases,
     Workflows,
 }
@@ -1993,7 +1993,7 @@ pub fn load_github_list_page(
         return Err(CommandError::from(reason));
     }
     let default_size = match section {
-        GitHubListSection::WorkflowRuns => RUN_DISPLAY_LIMIT,
+        GitHubListSection::Runs => RUN_DISPLAY_LIMIT,
         _ => PR_DISPLAY_LIMIT,
     };
     let cap = page_size.unwrap_or(default_size).clamp(1, 100);
@@ -2009,7 +2009,7 @@ pub fn load_github_list_page(
         next_cursor: None,
     };
     match section {
-        GitHubListSection::PullRequests => {
+        GitHubListSection::Prs => {
             let p = list_pull_requests_page(&remote, cursor, cap)?;
             page.pull_requests = p.items;
             page.total_count = p.total_count;
@@ -2023,7 +2023,7 @@ pub fn load_github_list_page(
             page.has_more = p.truncated;
             page.next_cursor = p.next_cursor;
         }
-        GitHubListSection::WorkflowRuns => {
+        GitHubListSection::Runs => {
             let p = list_workflow_runs_page(&remote, cursor, cap)?;
             page.workflow_runs = p.items;
             page.total_count = p.total_count;
@@ -4430,26 +4430,26 @@ mod tests {
     fn github_list_section_deserializes_frontend_and_canonical_names() {
         assert_eq!(
             serde_json::from_str::<GitHubListSection>("\"prs\"").unwrap(),
-            GitHubListSection::PullRequests
+            GitHubListSection::Prs
         );
         assert_eq!(
             serde_json::from_str::<GitHubListSection>("\"pull_requests\"").unwrap(),
-            GitHubListSection::PullRequests
+            GitHubListSection::Prs
         );
         assert_eq!(
             serde_json::from_str::<GitHubListSection>("\"runs\"").unwrap(),
-            GitHubListSection::WorkflowRuns
+            GitHubListSection::Runs
         );
         assert_eq!(
             serde_json::from_str::<GitHubListSection>("\"workflow_runs\"").unwrap(),
-            GitHubListSection::WorkflowRuns
+            GitHubListSection::Runs
         );
         assert_eq!(
-            serde_json::to_string(&GitHubListSection::PullRequests).unwrap(),
+            serde_json::to_string(&GitHubListSection::Prs).unwrap(),
             "\"prs\""
         );
         assert_eq!(
-            serde_json::to_string(&GitHubListSection::WorkflowRuns).unwrap(),
+            serde_json::to_string(&GitHubListSection::Runs).unwrap(),
             "\"runs\""
         );
     }
