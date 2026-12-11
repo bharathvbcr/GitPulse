@@ -1,12 +1,15 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   ancestorsOf,
   buildFileTree,
+  buildLazyDirNode,
   flattenFileTree,
+  flattenLazyFileTree,
   isValidRelativePath,
   joinWorktreePath,
   parentDirectoryRowIndex,
   type FileRow,
+  type LazyDirNode,
 } from "./fileTree";
 
 const rowsOf = (paths: string[], collapsed: (p: string) => boolean = () => false): FileRow[] =>
@@ -113,6 +116,71 @@ describe("flattenFileTree", () => {
     const rows = rowsOf(["m/alpha/x.txt", "beta.txt", "m/zeta.txt"]);
     // Root level: beta.txt < m. Inside m: alpha(dir) < zeta.txt(file).
     expect(rows.map((r) => r.name)).toEqual(["beta.txt", "m", "alpha", "x.txt", "zeta.txt"]);
+  });
+
+  it("traverses pre-sorted children on folder toggles without calling Intl.Collator.compare", () => {
+    const paths = Array.from({ length: 2_000 }, (_, i) => `dir${i % 40}/sub${i % 10}/file${i}.ts`);
+    const tree = buildFileTree(paths);
+    const compareSpy = vi.spyOn(Intl.Collator.prototype, "compare", "get");
+    try {
+      const collapsed = new Set<string>(["dir0", "dir1"]);
+      const rows1 = flattenFileTree(tree, (p) => collapsed.has(p));
+      collapsed.delete("dir0");
+      const rows2 = flattenFileTree(tree, (p) => collapsed.has(p));
+      expect(rows2.length).toBeGreaterThan(rows1.length);
+      expect(compareSpy).toHaveBeenCalledTimes(0);
+    } finally {
+      compareSpy.mockRestore();
+    }
+  });
+});
+
+describe("flattenLazyFileTree", () => {
+  it("flattens lazily loaded directory nodes in pre-sorted order without re-sorting", () => {
+    const dirMap = new Map<string, LazyDirNode>([
+      [
+        "",
+        buildLazyDirNode(
+          [
+            { name: "src", path: "src" },
+            { name: "docs", path: "docs" },
+          ],
+          ["README.md", "a.txt"],
+        ),
+      ],
+      [
+        "src",
+        buildLazyDirNode([{ name: "lib", path: "src/lib" }], ["src/main.ts", "src/app.ts"]),
+      ],
+    ]);
+
+    const compareSpy = vi.spyOn(Intl.Collator.prototype, "compare", "get");
+    try {
+      const collapsedRows = flattenLazyFileTree(dirMap, () => false);
+      expect(collapsedRows.map((r) => r.path)).toEqual(["a.txt", "docs", "README.md", "src"]);
+
+      const expandedRows = flattenLazyFileTree(dirMap, (p) => p === "src");
+      expect(expandedRows.map((r) => [r.path, r.depth])).toEqual([
+        ["a.txt", 0],
+        ["docs", 0],
+        ["README.md", 0],
+        ["src", 0],
+        ["src/app.ts", 1],
+        ["src/lib", 1],
+        ["src/main.ts", 1],
+      ]);
+      expect(compareSpy).toHaveBeenCalledTimes(0);
+    } finally {
+      compareSpy.mockRestore();
+    }
+  });
+
+  it("rejects traversal paths in buildLazyDirNode", () => {
+    const node = buildLazyDirNode(
+      [{ name: "..", path: "../escape" }, { name: "ok", path: "ok" }],
+      ["/etc/passwd", "valid.ts"],
+    );
+    expect(node.children?.map((c) => c.path)).toEqual(["ok", "valid.ts"]);
   });
 });
 

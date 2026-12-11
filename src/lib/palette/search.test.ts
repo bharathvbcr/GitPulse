@@ -81,6 +81,45 @@ describe("palette search lifecycle", () => {
     scheduleSearch({ ...request, mode: "files" }, publish, deps); await vi.runAllTimersAsync();
     expect(publish.mock.lastCall?.[0]).toMatchObject({ failed: true, files: [], note: "Couldn't search: File count limit" });
   });
+  it("falls back to cancellable backend search when a repository exceeds the full-list cap", async () => {
+    vi.useFakeTimers();
+    const searchFiles = vi.fn<typeof searchDependencies.searchFiles>().mockResolvedValue({
+      paths: ["src/big/match.ts"],
+      total_files: 250_000,
+      matched_count: 1,
+      truncated: true,
+      truncation_reason: "Showing first 200 matches",
+      cancelled: false,
+      top_extensions: [],
+    });
+    const cancelFileSearch = vi.fn<typeof searchDependencies.cancelFileSearch>();
+    const deps = {
+      ...dependencies(),
+      isLazyRepo: () => false,
+      markLazyRepo: vi.fn(),
+      searchFiles,
+      cancelFileSearch,
+    };
+    const { IpcError } = await import("../ipc/invoke");
+    deps.files.mockRejectedValueOnce(
+      new IpcError("repo_file_limit_exceeded", "File explorer unavailable: this repository contains more than 200000 files"),
+    );
+    const publish = vi.fn();
+    const stop = scheduleSearch({ ...request, mode: "files", text: "match" }, publish, deps);
+    await vi.runAllTimersAsync();
+    expect(deps.markLazyRepo).toHaveBeenCalledWith("/repo");
+    expect(searchFiles).toHaveBeenCalledWith(
+      "/repo",
+      "match",
+      expect.any(String),
+    );
+    expect(publish.mock.lastCall?.[0]).toMatchObject({
+      failed: false,
+      files: ["src/big/match.ts"],
+      note: "Showing first 200 matches",
+    });
+    stop();
+  });
   it("retains workspace partial coverage and TF-IDF semantics even with no hits", async () => {
     vi.useFakeTimers(); const deps = dependencies(); const publish = vi.fn();
     deps.workspace.mockResolvedValueOnce({ ...workspace, unavailable: [{ repo: "other", reason: "Missing index" }], truncated: true, total: 10 });

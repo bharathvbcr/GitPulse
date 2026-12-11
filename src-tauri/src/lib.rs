@@ -752,6 +752,8 @@ pub fn run() {
             cmd_detect_language,
             cmd_get_file_blame,
             cmd_list_repo_files,
+            cmd_list_repo_dir,
+            cmd_search_repo_files,
             cmd_resolve_path_target,
             cmd_list_folder_files,
             cmd_get_folder_file_blob,

@@ -15,7 +15,16 @@
   import { hostPlatform } from "../../stores/platformStore";
   import { isTauri } from "../../platform";
   import { shortcutTextLabel } from "../../ui/platformCopy";
-  import { listRepoFiles, peekRepoListing } from "../../files/repoListing";
+  import {
+    cancelRepoFileSearch,
+    isLazyRepo,
+    isOverRepoFileLimitError,
+    listRepoFiles,
+    markLazyRepo,
+    nextRepoFileSearchToken,
+    peekRepoListing,
+    searchRepoFiles,
+  } from "../../files/repoListing";
   import { agentModelCatalogs, loadAgentModels } from "../../terminal/agentModelCatalog";
   import { terminalDropZones } from "../../terminal/dropZoneRegistry";
   import { extractClipboardImageFiles } from "../../mavi/attachments";
@@ -120,6 +129,8 @@
   let repoFiles = $state<readonly string[]>([]);
   let filesLoading = $state(false);
   let loadedRepoPath = "";
+  let lazyModeVersion = $state(0);
+  let activeMentionSearchToken: string | null = null;
   let modelsRequested = false;
 
   let textClass = $derived(textSize === "sm" ? "text-xs" : textSize === "lg" ? "text-base" : "text-sm");
@@ -192,26 +203,73 @@
     if (!rawTrigger) dismissedKey = null;
   });
 
+  function ensureRepoFiles(path: string) {
+    if (loadedRepoPath === path) return;
+    loadedRepoPath = path;
+    filesLoading = true;
+    void listRepoFiles(path)
+      .then((files) => {
+        if (repoPath === path) repoFiles = files;
+      })
+      .catch((err: unknown) => {
+        if (repoPath === path && isOverRepoFileLimitError(err)) {
+          markLazyRepo(path);
+          lazyModeVersion += 1;
+        }
+        /* keep whatever listing is already held */
+      })
+      .finally(() => {
+        if (repoPath === path && !isLazyRepo(path)) filesLoading = false;
+      });
+  }
+
   $effect(() => {
+    void lazyModeVersion;
     const path = repoPath;
+    const triggerKind = activeTrigger?.kind;
+    const mentionQuery = triggerKind === "@" ? activeTrigger.query : "";
     if (path !== loadedRepoPath) {
       loadedRepoPath = "";
       repoFiles = path ? (peekRepoListing(path) ?? []) : [];
     }
-    if (activeTrigger?.kind === "@" && path && loadedRepoPath !== path) {
-      loadedRepoPath = path;
+    if (triggerKind !== "@" || !path) return;
+
+    if (isLazyRepo(path)) {
       filesLoading = true;
-      void listRepoFiles(path)
-        .then((files) => {
-          if (repoPath === path) repoFiles = files;
-        })
-        .catch(() => {
-          /* keep whatever listing is already held */
-        })
-        .finally(() => {
-          if (repoPath === path) filesLoading = false;
-        });
+      const token = nextRepoFileSearchToken("mavi-composer");
+      if (activeMentionSearchToken) void cancelRepoFileSearch(activeMentionSearchToken);
+      activeMentionSearchToken = token;
+      const timer = setTimeout(() => {
+        void searchRepoFiles(
+          path,
+          { query: mentionQuery, mode: mentionQuery.trim() ? "fuzzy" : "all", limit: 120 },
+          token,
+        )
+          .then((res) => {
+            if (repoPath === path && activeMentionSearchToken === token && !res.cancelled) {
+              repoFiles = res.paths;
+            }
+          })
+          .catch(() => {
+            /* keep whatever listing is already held */
+          })
+          .finally(() => {
+            if (activeMentionSearchToken === token) {
+              activeMentionSearchToken = null;
+              if (repoPath === path) filesLoading = false;
+            }
+          });
+      }, 120);
+      return () => {
+        clearTimeout(timer);
+        if (activeMentionSearchToken === token) {
+          void cancelRepoFileSearch(token);
+          activeMentionSearchToken = null;
+        }
+      };
     }
+
+    ensureRepoFiles(path);
   });
 
   $effect(() => {

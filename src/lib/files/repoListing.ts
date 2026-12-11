@@ -1,5 +1,5 @@
 import { get, type Readable } from "svelte/store";
-import { invoke } from "../ipc/invoke";
+import { invoke, ipcErrorKind } from "../ipc/invoke";
 import { currentHeadTip } from "../stores/headTip";
 import { currentRepoPath, repoStore } from "../stores/repoStore";
 import type { FolderFileListing } from "./explorerFolder";
@@ -116,23 +116,142 @@ export function releaseListingsOfClosedTabs(
   });
 }
 
+export interface ExtensionCount {
+  ext: string;
+  count: number;
+}
+
+export interface RepoDirEntry {
+  name: string;
+  path: string;
+}
+
+export interface RepoDirListing {
+  dir_path: string;
+  dirs: RepoDirEntry[];
+  files: string[];
+  total_files: number;
+  top_extensions: ExtensionCount[];
+}
+
+export type RepoFileSearchMode = "all" | "substring" | "glob" | "regex" | "fuzzy";
+
+export interface RepoFileSearchRequest {
+  query?: string;
+  mode?: RepoFileSearchMode;
+  regex_flags?: string | null;
+  status?: string | null;
+  status_paths?: string[] | null;
+  ext?: string | null;
+  limit?: number | null;
+  cache_key?: string | null;
+  force?: boolean | null;
+}
+
+export interface RepoFileSearchResult {
+  paths: string[];
+  total_files: number;
+  matched_count: number;
+  truncated: boolean;
+  truncation_reason?: string;
+  cancelled: boolean;
+  top_extensions: ExtensionCount[];
+  error?: string;
+}
+
+/** True when `error` is the backend's `MAX_REPO_FILES` refusal from `cmd_list_repo_files`. */
+export function isOverRepoFileLimitError(error: unknown): boolean {
+  return ipcErrorKind(error) === "repo_file_limit_exceeded";
+}
+
+const lazyRepos = new Set<string>();
+
+/** True when `repoPath` exceeded `MAX_REPO_FILES` and uses lazy directory loading + backend search. */
+export function isLazyRepo(repoPath: string): boolean {
+  return lazyRepos.has(repoPath);
+}
+
+/** Marks `repoPath` as using lazy directory loading + backend search. */
+export function markLazyRepo(repoPath: string): void {
+  lazyRepos.add(repoPath);
+}
+
+/** Clears the lazy-mode marker for one repository (or all). */
+export function clearLazyRepo(repoPath?: string): void {
+  if (repoPath === undefined) lazyRepos.clear();
+  else lazyRepos.delete(repoPath);
+}
+
+function repoListingCacheKey(repoPath: string): string | null {
+  if (get(currentRepoPath) !== repoPath) return null;
+  return [
+    get(currentHeadTip),
+    get(repoStore.contentRevisions)[repoPath] ?? "",
+    statusPathKey(get(repoStore).statuses),
+  ].join("\u0000");
+}
+
 const repoListing = createRepoListing({
   fetch: (repoPath) => invoke<string[]>("cmd_list_repo_files", { repoPath }),
-  keyFor: (repoPath) => {
-    if (get(currentRepoPath) !== repoPath) return null;
-    return [
-      get(currentHeadTip),
-      get(repoStore.contentRevisions)[repoPath] ?? "",
-      statusPathKey(get(repoStore).statuses),
-    ].join("\u0000");
-  },
+  keyFor: repoListingCacheKey,
 });
 
-releaseListingsOfClosedTabs(repoListing, repoStore);
+releaseListingsOfClosedTabs(
+  {
+    retainOnly(open) {
+      repoListing.retainOnly(open);
+      for (const path of [...lazyRepos]) if (!open.has(path)) lazyRepos.delete(path);
+    },
+  },
+  repoStore,
+);
 
 export const listRepoFiles = repoListing.list;
 export const peekRepoListing = repoListing.peek;
 export const invalidateRepoListing = repoListing.invalidate;
+
+/** Lists direct child directories and files for one folder via the backend path index. */
+export function listRepoDir(
+  repoPath: string,
+  dirPath: string,
+  options: { force?: boolean } = {},
+): Promise<RepoDirListing> {
+  return invoke<RepoDirListing>("cmd_list_repo_dir", {
+    repoPath,
+    dirPath,
+    cacheKey: repoListingCacheKey(repoPath),
+    force: options.force ?? false,
+  });
+}
+
+let searchTokenSeq = 0;
+
+/** Allocates a unique cancellation token for `cmd_search_repo_files`. */
+export function nextRepoFileSearchToken(prefix = "repo-files"): string {
+  searchTokenSeq += 1;
+  return `${prefix}-${Date.now()}-${searchTokenSeq}`;
+}
+
+/** Evaluates path filters off-thread over the backend repository path index. */
+export function searchRepoFiles(
+  repoPath: string,
+  query: RepoFileSearchRequest,
+  cancelToken?: string,
+): Promise<RepoFileSearchResult> {
+  return invoke<RepoFileSearchResult>("cmd_search_repo_files", {
+    repoPath,
+    query: {
+      ...query,
+      cache_key: query.cache_key ?? repoListingCacheKey(repoPath),
+    },
+    cancelToken: cancelToken ?? null,
+  });
+}
+
+/** Cancels an in-flight `cmd_search_repo_files` query through the shared registry. */
+export function cancelRepoFileSearch(token: string): Promise<void> {
+  return invoke<void>("cmd_codeintel_cancel", { cancelToken: token }).catch(() => undefined);
+}
 
 /** Lists files inside a non-git folder through the bounded read-only backend command. */
 export function listFolderFiles(folderPath: string): Promise<FolderFileListing> {

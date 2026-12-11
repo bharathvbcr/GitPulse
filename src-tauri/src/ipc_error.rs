@@ -90,12 +90,15 @@ pub enum IpcErrorKind {
     /// none of the supported ones for `Auto`. `detail.editor` is the choice
     /// that was asked for; the frontend points at the editor setting.
     EditorNotFound,
+    /// `cmd_list_repo_files` refused a repository exceeding `MAX_REPO_FILES`;
+    /// the frontend switches to lazy directory loading and backend path search.
+    RepoFileLimitExceeded,
 }
 
 impl IpcErrorKind {
     /// Every kind, in wire spelling order. The round-trip tests walk this so a
     /// new kind cannot be added without being serialised and read back.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Unclassified,
         Self::DeferredUnderLoad,
         Self::RepositoryTrustRequired,
@@ -107,6 +110,7 @@ impl IpcErrorKind {
         Self::ReadCancelled,
         Self::SecretScanBlocked,
         Self::EditorNotFound,
+        Self::RepoFileLimitExceeded,
     ];
 }
 
@@ -378,11 +382,13 @@ pub(crate) const REPLAY_SAFE_READS: &[&str] = &[
     "cmd_last_fetch_at",
     "cmd_list_branches",
     "cmd_list_remotes",
+    "cmd_list_repo_dir",
     "cmd_list_repo_files",
     "cmd_list_submodules",
     "cmd_list_tags",
     "cmd_repo_operation",
     "cmd_reset_preview",
+    "cmd_search_repo_files",
     "cmd_stash_list",
     "cmd_stash_show",
 ];

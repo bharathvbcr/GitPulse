@@ -344,6 +344,46 @@ pub async fn cmd_list_repo_files(repo_path: String) -> Result<Vec<String>, IpcEr
     off_thread(move || GitReader::list_repo_files(&repo_path)).await
 }
 
+/// Lists direct child directories and files for one folder inside a repository
+/// using the streaming cached path index, supporting repositories with >200,000 files.
+#[tauri::command(async)]
+pub async fn cmd_list_repo_dir(
+    repo_path: String,
+    dir_path: String,
+    cache_key: Option<String>,
+    force: Option<bool>,
+) -> Result<crate::engine::repo_index::RepoDirListing, IpcError> {
+    off_thread(move || {
+        crate::engine::repo_index::list_repo_dir(
+            &repo_path,
+            &dir_path,
+            cache_key.as_deref(),
+            force.unwrap_or(false),
+        )
+    })
+    .await
+}
+
+/// Evaluates substring, glob, regex, fuzzy, status, and extension filters over
+/// the cached repository path index off-thread. Joins the shared cancellation
+/// registry so `cmd_codeintel_cancel` stops stale queries immediately.
+#[tauri::command(async)]
+pub async fn cmd_search_repo_files(
+    repo_path: String,
+    query: crate::engine::repo_index::RepoFileSearchRequest,
+    cancel_token: Option<String>,
+) -> Result<crate::engine::repo_index::RepoFileSearchResult, IpcError> {
+    off_thread(move || {
+        let cancel = crate::codeintel::begin_cancellable_query(cancel_token.as_deref());
+        let result = crate::engine::repo_index::search_repo_files(&repo_path, &query, &|| {
+            cancel.is_cancelled()
+        });
+        crate::codeintel::finish_cancellable_query(cancel_token.as_deref());
+        result
+    })
+    .await
+}
+
 #[tauri::command(async)]
 pub async fn cmd_resolve_path_target(
     path: String,

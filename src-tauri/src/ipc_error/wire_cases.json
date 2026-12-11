@@ -54,5 +54,9 @@
     "kind": "editor_not_found",
     "message": "Cursor is not installed: no `cursor` command was found. Install it, or choose another editor in Settings.",
     "detail": { "editor": "cursor" }
+  },
+  {
+    "kind": "repo_file_limit_exceeded",
+    "message": "File explorer unavailable: this repository contains more than 200000 files"
   }
 ]

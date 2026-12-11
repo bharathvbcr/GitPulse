@@ -2,8 +2,12 @@
   import type { Snippet } from "svelte";
   import {
     clampScrollTop,
+    computeVirtualScrollMetrics,
     computeWindow,
     ensureNonEmptyWindow,
+    rowTranslateY,
+    spacerScrollToVirtualScroll,
+    virtualScrollToSpacerScroll,
   } from "../dom/virtualWindow";
   import { observeResize } from "../dom/observeResize";
   import ScrollCue from "./ScrollCue.svelte";
@@ -81,15 +85,17 @@
   let viewportHeight = $state(0);
 
   let total = $derived(itemCount ?? items?.length ?? 0);
+  let metrics = $derived(computeVirtualScrollMetrics(total, rowHeight, viewportHeight));
   // Render from the clamped anchor: when the list shrinks under a deep
   // scroll (whitespace collapse, file switch), the raw bindable sits past
   // the content for a frame until the browser's async clamp round-trips.
   // Window AND translate both derive from the clamped value so the tail
   // paints immediately, and ensureNonEmptyWindow absorbs the residual float
-  // edge where the clamped cap rounds past the last row. The spacer below
-  // stays at total * rowHeight, so the scrollbar keeps telling the truth and
-  // the 0.5px sync guard lets the bindable converge on its own.
+  // edge where the clamped cap rounds past the last row. When total * rowHeight
+  // exceeds MAX_SPACER_HEIGHT, the DOM spacer stays within safe browser limits
+  // and scroll ratios map cleanly across all rows through the final line.
   let effectiveScrollTop = $derived(clampScrollTop(scrollTop, total, rowHeight, viewportHeight));
+  let spacerScrollTop = $derived(virtualScrollToSpacerScroll(effectiveScrollTop, metrics));
   let win = $derived(
     ensureNonEmptyWindow(
       computeWindow(effectiveScrollTop, viewportHeight, total, rowHeight, overscan),
@@ -97,6 +103,9 @@
       rowHeight,
       viewportHeight
     )
+  );
+  let translateY = $derived(
+    rowTranslateY(win.start, rowHeight, effectiveScrollTop, spacerScrollTop, metrics)
   );
 
   let keyedRows = $derived(
@@ -106,7 +115,8 @@
   );
 
   function handleScroll(event: Event) {
-    scrollTop = (event.target as HTMLDivElement).scrollTop;
+    const domScrollTop = (event.target as HTMLDivElement).scrollTop;
+    scrollTop = spacerScrollToVirtualScroll(domScrollTop, metrics);
   }
 
   $effect(() => {
@@ -121,22 +131,23 @@
     });
   });
 
-  // Honor an externally written scroll position (split-pane sync). The guard
-  // breaks the feedback loop with our own scroll events.
+  // Honor an externally written scroll position (split-pane sync or scrollToLine).
+  // The guard breaks the feedback loop with our own scroll events.
   $effect(() => {
     const el = scroller;
-    if (el && Math.abs(el.scrollTop - scrollTop) > 0.5) {
-      el.scrollTop = scrollTop;
+    const targetDomScroll = virtualScrollToSpacerScroll(effectiveScrollTop, metrics);
+    if (el && Math.abs(el.scrollTop - targetDomScroll) > 0.5) {
+      el.scrollTop = targetDomScroll;
     }
   });
 </script>
 
 {#snippet body()}
   {#if virtualize}
-    <div style="height: {total * rowHeight}px; position: relative;">
+    <div style="height: {metrics.spacerHeight}px; position: relative;">
       <div
         class="absolute top-0 {contentWidth ? 'left-0 w-max min-w-full' : 'inset-x-0'}"
-        style="transform: translate3d(0, {win.start * rowHeight}px, 0);"
+        style="transform: translate3d(0, {translateY}px, 0);"
       >
         {#if key && keyedRows}
           {#each keyedRows as r (key(r.item, r.index))}

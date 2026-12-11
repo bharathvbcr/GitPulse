@@ -1,6 +1,15 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { clampScrollTop, computeWindow, ensureNonEmptyWindow } from "./virtualWindow";
+import {
+  clampScrollTop,
+  computeVirtualScrollMetrics,
+  computeWindow,
+  ensureNonEmptyWindow,
+  MAX_SPACER_HEIGHT,
+  rowTranslateY,
+  spacerScrollToVirtualScroll,
+  virtualScrollToSpacerScroll,
+} from "./virtualWindow";
 
 describe("computeWindow", () => {
   it("returns an empty window for an empty list", () => {
@@ -281,5 +290,51 @@ describe("every fixed-row list windows through this owner", () => {
       ).toBe(true);
       expect(fixed && variable, `${name} mixes both windowing owners`).toBe(false);
     }
+  });
+});
+
+describe("virtual scroll height scaling for 120k+ rows", () => {
+  it("keeps spacerHeight within MAX_SPACER_HEIGHT and maps scroll ratios accurately through the final row", () => {
+    const totalRows = 120_000;
+    const rowHeight = 20; // 2,400,000 px > MAX_SPACER_HEIGHT (1,500,000 px)
+    const viewportHeight = 600;
+    const metrics = computeVirtualScrollMetrics(totalRows, rowHeight, viewportHeight);
+    expect(metrics.totalHeight).toBe(2_400_000);
+    expect(metrics.spacerHeight).toBe(MAX_SPACER_HEIGHT);
+    expect(metrics.scaled).toBe(true);
+    expect(metrics.maxVirtualScroll).toBe(2_400_000 - 600);
+    expect(metrics.maxSpacerScroll).toBe(MAX_SPACER_HEIGHT - 600);
+
+    // Top of file maps 0 -> 0
+    expect(spacerScrollToVirtualScroll(0, metrics)).toBe(0);
+    expect(virtualScrollToSpacerScroll(0, metrics)).toBe(0);
+
+    // Bottom of spacer maps to exact maxVirtualScroll so the final line is visible
+    const bottomVirtual = spacerScrollToVirtualScroll(metrics.maxSpacerScroll, metrics);
+    expect(bottomVirtual).toBeCloseTo(metrics.maxVirtualScroll, 5);
+    const win = computeWindow(bottomVirtual, viewportHeight, totalRows, rowHeight, 10);
+    expect(win.end).toBe(totalRows);
+
+    // Round-trip at the midpoint
+    const midVirtual = metrics.maxVirtualScroll / 2;
+    const midSpacer = virtualScrollToSpacerScroll(midVirtual, metrics);
+    expect(spacerScrollToVirtualScroll(midSpacer, metrics)).toBeCloseTo(midVirtual, 3);
+
+    // Row translateY places the visible slice directly inside the scrolled viewport
+    const translate = rowTranslateY(win.start, rowHeight, bottomVirtual, metrics.maxSpacerScroll, metrics);
+    // At bottom scroll, row win.start is positioned just above/within the viewport at spacerScroll
+    expect(translate).toBeCloseTo(
+      metrics.maxSpacerScroll - (bottomVirtual - win.start * rowHeight),
+      5,
+    );
+  });
+
+  it("leaves lists below MAX_SPACER_HEIGHT unscaled (1:1 geometry)", () => {
+    const metrics = computeVirtualScrollMetrics(1_000, 20, 600);
+    expect(metrics.scaled).toBe(false);
+    expect(metrics.spacerHeight).toBe(20_000);
+    expect(spacerScrollToVirtualScroll(5_000, metrics)).toBe(5_000);
+    expect(virtualScrollToSpacerScroll(5_000, metrics)).toBe(5_000);
+    expect(rowTranslateY(240, 20, 5_000, 5_000, metrics)).toBe(4_800);
   });
 });

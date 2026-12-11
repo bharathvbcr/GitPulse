@@ -52,7 +52,15 @@
   import { effectiveMode, modelChoiceOf } from "../../terminal/agentDefaults";
   import { agentModelCatalogs, loadAgentModels } from "../../terminal/agentModelCatalog";
   import { terminalLaunchRequests } from "../../terminal/launchRequests";
-  import { listRepoFiles } from "../../files/repoListing";
+  import {
+    cancelRepoFileSearch,
+    isLazyRepo,
+    isOverRepoFileLimitError,
+    listRepoFiles,
+    markLazyRepo,
+    nextRepoFileSearchToken,
+    searchRepoFiles,
+  } from "../../files/repoListing";
   import { planWorktree, slugFromMessage } from "../../mavi/worktreeStart";
   import { reportFailure } from "../../stores/mutationOutcome";
   import { worktreeSetupNotices } from "../../branches/types";
@@ -197,10 +205,14 @@
   let repoFiles = $state<readonly string[]>([]);
   let repoFilesLoading = $state(false);
   let loadedRepoFor = "";
+  let lazyModeVersion = $state(0);
+  let activeMentionSearchToken: string | null = null;
 
   function ensureRepoFiles() {
     const repo = $currentRepoPath;
-    if (!repo || (loadedRepoFor === repo && repoFiles.length > 0)) return;
+    if (!repo) return;
+    if (isLazyRepo(repo)) return;
+    if (loadedRepoFor === repo && repoFiles.length > 0) return;
     if (repoFilesLoading && loadedRepoFor === repo) return;
     loadedRepoFor = repo;
     repoFilesLoading = true;
@@ -208,11 +220,18 @@
       .then((list) => {
         if (loadedRepoFor === repo) repoFiles = list;
       })
-      .catch(() => {
-        if (loadedRepoFor === repo) repoFiles = [];
+      .catch((err: unknown) => {
+        if (loadedRepoFor === repo) {
+          if (isOverRepoFileLimitError(err)) {
+            markLazyRepo(repo);
+            lazyModeVersion += 1;
+          } else {
+            repoFiles = [];
+          }
+        }
       })
       .finally(() => {
-        if (loadedRepoFor === repo) repoFilesLoading = false;
+        if (loadedRepoFor === repo && !isLazyRepo(repo)) repoFilesLoading = false;
       });
   }
 
@@ -257,9 +276,49 @@
 
   let activeTrigger = $derived(triggerSuppressed ? null : rawTrigger);
   $effect(() => {
+    void lazyModeVersion;
+    const repo = $currentRepoPath;
     if (!activeTrigger) return;
-    if (activeTrigger.kind === "@") ensureRepoFiles();
-    else if (activeTrigger.kind === "&") ensureAgentCatalogs();
+    if (activeTrigger.kind === "@") {
+      if (repo && isLazyRepo(repo)) {
+        const mentionQuery = activeTrigger.query;
+        repoFilesLoading = true;
+        const token = nextRepoFileSearchToken("mavi-new-thread");
+        if (activeMentionSearchToken) void cancelRepoFileSearch(activeMentionSearchToken);
+        activeMentionSearchToken = token;
+        const timer = setTimeout(() => {
+          void searchRepoFiles(
+            repo,
+            { query: mentionQuery, mode: mentionQuery.trim() ? "fuzzy" : "all", limit: 120 },
+            token,
+          )
+            .then((res) => {
+              if ($currentRepoPath === repo && activeMentionSearchToken === token && !res.cancelled) {
+                repoFiles = res.paths;
+              }
+            })
+            .catch(() => {
+              /* keep existing results */
+            })
+            .finally(() => {
+              if (activeMentionSearchToken === token) {
+                activeMentionSearchToken = null;
+                if ($currentRepoPath === repo) repoFilesLoading = false;
+              }
+            });
+        }, 120);
+        return () => {
+          clearTimeout(timer);
+          if (activeMentionSearchToken === token) {
+            void cancelRepoFileSearch(token);
+            activeMentionSearchToken = null;
+          }
+        };
+      }
+      ensureRepoFiles();
+    } else if (activeTrigger.kind === "&") {
+      ensureAgentCatalogs();
+    }
   });
 
   let slashCommands = $derived(

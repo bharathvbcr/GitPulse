@@ -1592,9 +1592,12 @@ impl GitReader {
         )?;
         let files = parse_ls_files_entries(&stdout);
         if files.len() > MAX_REPO_FILES {
-            return Err(format!(
-                "File explorer unavailable: this repository contains more than {MAX_REPO_FILES} files"
-            ).into());
+            return Err(CommandError::typed(
+                crate::ipc_error::IpcErrorKind::RepoFileLimitExceeded,
+                format!(
+                    "File explorer unavailable: this repository contains more than {MAX_REPO_FILES} files"
+                ),
+            ));
         }
         Ok(files)
     }
@@ -6416,22 +6419,30 @@ pub(crate) fn read_working_tree_file(path: &Path, max_bytes: u64) -> Result<Vec<
 /// byte-sorted so callers get deterministic order. No other normalization:
 /// git always emits forward slashes, and entries cannot contain `\0` once
 /// split on `\0`.
+/// Returns true when `entry` (after trimming a trailing `/`) is a safe
+/// repo-relative path with no empty, `.`, `..`, absolute, drive, or `.git`
+/// metadata segments. Shared by [`sanitize_repo_file_entries`] and the lazy
+/// repository path index so traversal escapes can never appear in the tree.
+pub(crate) fn is_safe_repo_relative_path(raw: &str) -> bool {
+    let repo_sentinel = Path::new(".");
+    let entry = raw.trim_suffix('/');
+    !(entry.is_empty()
+        || entry
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        || !Path::new(entry)
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+        || super::git_cli::sandbox_join(repo_sentinel, entry).is_err())
+}
+
 pub(crate) fn sanitize_repo_file_entries<'a>(
     entries: impl IntoIterator<Item = &'a str>,
 ) -> Vec<String> {
-    let repo_sentinel = Path::new(".");
     let mut unique: HashSet<&str> = HashSet::new();
     for entry in entries {
         let entry = entry.trim_suffix('/');
-        if entry.is_empty()
-            || entry
-                .split('/')
-                .any(|seg| seg.is_empty() || seg == "." || seg == "..")
-            || !Path::new(entry)
-                .components()
-                .all(|c| matches!(c, std::path::Component::Normal(_)))
-            || super::git_cli::sandbox_join(repo_sentinel, entry).is_err()
-        {
+        if !is_safe_repo_relative_path(entry) {
             continue;
         }
         unique.insert(entry);
