@@ -30,6 +30,7 @@ import {
 export const RECONNECT_MIN_MS = 250;
 export const RECONNECT_MAX_MS = 15_000;
 export const WS_CLOSE_REVOKED = 4003;
+export const WS_CLOSE_CERT_EXPIRED = 4004;
 export const WS_CLOSE_GOING_AWAY = 1001;
 
 export type ConnectionState =
@@ -38,7 +39,8 @@ export type ConnectionState =
   | "connected"
   | "reconnecting"
   | "resyncing"
-  | "revoked";
+  | "revoked"
+  | "cert_expired";
 
 export interface CursorPosition {
   after_epoch: number;
@@ -104,6 +106,7 @@ export interface ControlPlaneClientCallbacks {
     expired_at: number;
   }) => void;
   onRevoked?: (reason: string) => void;
+  onCertExpired?: (reason: string) => void;
 }
 
 export interface ControlPlaneClientOptions {
@@ -235,7 +238,7 @@ export class ControlPlaneClient {
   }
 
   public connect(): void {
-    if (this.connection === "revoked") return;
+    if (this.connection === "revoked" || this.connection === "cert_expired") return;
     this.manuallyStopped = false;
     this.clearReconnectTimer();
     this.openSocket();
@@ -447,6 +450,19 @@ export class ControlPlaneClient {
         return;
       }
 
+      if (code === WS_CLOSE_CERT_EXPIRED || reason === "cert_expired") {
+        // Device certificate expired (30-day ceiling) — stop reconnect loop until re-paired.
+        this.connection = "cert_expired";
+        this.lastError =
+          reason && reason !== "cert_expired"
+            ? reason
+            : "Device certificate expired; re-pair device to reconnect.";
+        this.clearReconnectTimer();
+        this.callbacks.onCertExpired?.(this.lastError);
+        this.emitState();
+        return;
+      }
+
       if (this.manuallyStopped) {
         this.connection = "disconnected";
         this.emitState();
@@ -468,7 +484,11 @@ export class ControlPlaneClient {
     this.emitState();
     this.reconnectTimer = this.timers.setTimeout(() => {
       this.reconnectTimer = null;
-      if (!this.manuallyStopped && this.connection !== "revoked") {
+      if (
+        !this.manuallyStopped &&
+        this.connection !== "revoked" &&
+        this.connection !== "cert_expired"
+      ) {
         this.openSocket();
       }
     }, delayMs);

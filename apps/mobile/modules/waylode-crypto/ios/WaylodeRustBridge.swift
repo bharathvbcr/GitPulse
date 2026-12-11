@@ -156,6 +156,46 @@ final class WaylodeRustBridge {
         #endif
     }
 
+    func openPreviewWithGraceKey(
+        sealedBytes: Data,
+        activeX25519Secret: Data,
+        previousX25519Secret: Data?,
+        senderEd25519Pub: Data,
+        expectedSenderDeviceId: String
+    ) throws -> Data {
+        #if canImport(WaylodeProtocol)
+        return try WaylodeProtocol.openPreviewWithGraceKey(
+            sealedBytes: sealedBytes,
+            activeX25519Secret: activeX25519Secret,
+            previousX25519Secret: previousX25519Secret,
+            senderEd25519Pub: senderEd25519Pub,
+            expectedSenderDeviceId: expectedSenderDeviceId
+        )
+        #else
+        throw BridgeError.frameworkUnavailable("open_preview_with_grace_key")
+        #endif
+    }
+
+    func signKeyRotationProofEd25519(
+        deviceEd25519Seed: Data,
+        requestId: String,
+        deviceId: String,
+        oldX25519Pub: Data,
+        newX25519Pub: Data
+    ) throws -> String {
+        #if canImport(WaylodeProtocol)
+        return try WaylodeProtocol.signKeyRotationProofEd25519(
+            deviceEd25519Seed: deviceEd25519Seed,
+            requestId: requestId,
+            deviceId: deviceId,
+            oldX25519Pub: oldX25519Pub,
+            newX25519Pub: newX25519Pub
+        )
+        #else
+        throw BridgeError.frameworkUnavailable("sign_key_rotation_proof_ed25519")
+        #endif
+    }
+
     func signRelayRequest(
         deviceId: String,
         ed25519Seed: Data,

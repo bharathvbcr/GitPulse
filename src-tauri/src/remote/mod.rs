@@ -16,14 +16,278 @@ pub mod tunnel;
 #[cfg(test)]
 mod tests;
 
+use base64::Engine as _;
 use config::{
     acquire_relay_lock, discover_trusted_repositories, evaluate_relay_gate, EffectiveRelayConfig,
     KeychainStatus, RemoteControlConfig, EXIT_CODE_FREE_OR_DISABLED,
 };
-use revocations::{PlatformTrustAnchor, TrustAnchorError, TrustAnchorProvider};
+use revocations::{PlatformTrustAnchor, RevocationCache, TrustAnchorError, TrustAnchorProvider};
 use serde::Serialize;
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use tunnel::{now_unix_ms, now_unix_secs, write_remote_approval_state, RemoteApprovalState};
+use waylode_protocol::crypto::{
+    issue_device_certificate, sign_cert_renew_proof, verify_device_certificate,
+    verify_key_rotation_proof,
+};
+use waylode_protocol::wire::{
+    ControlPlaneEvent, DeviceCertificate, KeyRotationProofKind, MAX_CERT_TTL_SECS,
+};
+use zeroize::Zeroizing;
+
+/// Thread-safe registry of paired mobile/peer [`DeviceCertificate`] v2 records on the desktop host.
+///
+/// Updated atomically when a paired mobile device completes in-tunnel certificate renewal with
+/// X25519 static key rotation so subsequent Noise `IK` handshakes and wake-push preview sealing
+/// pin to the newly rotated X25519 public key. Desktop's own static key is never rotated here.
+#[derive(Debug, Default)]
+pub struct PairedPeerRegistry {
+    peers: Mutex<HashMap<String, DeviceCertificate>>,
+}
+
+impl PairedPeerRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn upsert(&self, cert: DeviceCertificate) {
+        let mut guard = self
+            .peers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.insert(cert.device_id.clone(), cert);
+    }
+
+    pub fn get(&self, device_id: &str) -> Option<DeviceCertificate> {
+        let guard = self
+            .peers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.get(device_id).cloned()
+    }
+
+    pub fn remove(&self, device_id: &str) -> Option<DeviceCertificate> {
+        let mut guard = self
+            .peers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.remove(device_id)
+    }
+
+    pub fn list(&self) -> Vec<DeviceCertificate> {
+        let guard = self
+            .peers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.values().cloned().collect()
+    }
+}
+
+/// Runtime context for fail-closed in-tunnel `DeviceCertificate` v2 renewal with X25519 key rotation.
+pub struct CertRenewExecutorContext {
+    /// Account `IdentityKey` Ed25519 signing seed used to co-sign renewed certificates and proofs.
+    pub identity_ed25519_seed: Zeroizing<[u8; 32]>,
+    /// Freshness-enforced revocation list cache.
+    pub revocations: Arc<Mutex<RevocationCache>>,
+    /// Host registry of paired peer certificates updated upon successful renewal.
+    pub peer_registry: Arc<PairedPeerRegistry>,
+}
+
+fn cert_renew_error_resp(
+    request_id: &str,
+    device_id: &str,
+    error: impl Into<String>,
+) -> ControlPlaneEvent {
+    ControlPlaneEvent::CertRenewResp {
+        request_id: request_id.to_string(),
+        device_id: device_id.to_string(),
+        ok: false,
+        certificate_b64: None,
+        issued_at: None,
+        expires_at: None,
+        identity_sig_b64: None,
+        error: Some(error.into()),
+    }
+}
+
+/// Handles an inbound [`ControlPlaneEvent::CertRenewReq`] fail-closed on the desktop host:
+/// 1. Ensures `device_id` matches the authenticated Noise `IK` tunnel peer (`from_device`).
+/// 2. Enforces a fresh `SignedRevocationList` and rejects revoked devices.
+/// 3. Verifies the peer's existing [`DeviceCertificate`] in [`PairedPeerRegistry`].
+/// 4. Verifies the device-signed X25519 key-rotation possession proof (Ed25519 or hardware P-256),
+///    enforcing that `new_x25519_pub_b64` is distinct from the existing static X25519 key.
+/// 5. Issues a new 30-day (`MAX_CERT_TTL_SECS`) `DeviceCertificate` v2 bound to the rotated X25519
+///    public key and co-signs `cert_renew_signing_bytes` for `POST /v1/devices/me/cert-renew`.
+/// 6. Updates [`PairedPeerRegistry`] with the renewed certificate without rotating desktop's own key.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_cert_renew_request(
+    ctx: &CertRenewExecutorContext,
+    from_device: &str,
+    request_id: &str,
+    device_id: &str,
+    new_x25519_pub_b64: &str,
+    proof_kind: KeyRotationProofKind,
+    key_rotation_proof_b64: &str,
+    now_secs: i64,
+) -> ControlPlaneEvent {
+    if request_id.trim().is_empty() {
+        return cert_renew_error_resp(request_id, from_device, "missing_request_id");
+    }
+    if device_id != from_device {
+        return cert_renew_error_resp(request_id, from_device, "device_id_mismatch");
+    }
+
+    let existing_cert = match ctx.peer_registry.get(from_device) {
+        Some(cert) => cert,
+        None => return cert_renew_error_resp(request_id, from_device, "unknown_device"),
+    };
+
+    // Enforce fresh SignedRevocationList and verify existing certificate under it.
+    {
+        let rev_guard = ctx
+            .revocations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if rev_guard.should_bypass_remote_holds(now_secs) {
+            return cert_renew_error_resp(request_id, from_device, "revocation_list_stale");
+        }
+        if rev_guard.is_revoked(from_device) {
+            return cert_renew_error_resp(request_id, from_device, "device_revoked");
+        }
+        let policy = match rev_guard.enforced_policy(now_secs) {
+            Ok(policy) => policy,
+            Err(_) => {
+                return cert_renew_error_resp(request_id, from_device, "revocation_list_stale");
+            }
+        };
+        if let Err(err) = verify_device_certificate(
+            &existing_cert,
+            rev_guard.identity_pub_ed25519(),
+            policy,
+            now_secs,
+        ) {
+            return cert_renew_error_resp(
+                request_id,
+                from_device,
+                format!("existing_cert_invalid: {err}"),
+            );
+        }
+    }
+
+    // Verify device possession proof & enforce non-zero, strictly rotated X25519 public key.
+    let new_x25519_pub = match verify_key_rotation_proof(
+        &existing_cert,
+        request_id,
+        new_x25519_pub_b64,
+        proof_kind,
+        key_rotation_proof_b64,
+    ) {
+        Ok(pk) => pk,
+        Err(err) => {
+            return cert_renew_error_resp(
+                request_id,
+                from_device,
+                format!("invalid_key_rotation_proof: {err}"),
+            );
+        }
+    };
+
+    let ed_pub_vec = match base64::engine::general_purpose::STANDARD
+        .decode(existing_cert.ed25519_pub_b64.trim())
+    {
+        Ok(v) if v.len() == 32 => v,
+        _ => {
+            return cert_renew_error_resp(
+                request_id,
+                from_device,
+                "stored_cert_invalid_ed25519_pub",
+            );
+        }
+    };
+    let mut ed_pub = [0u8; 32];
+    ed_pub.copy_from_slice(&ed_pub_vec);
+
+    let p256_sec1 = match existing_cert.approval_pub_p256_b64.as_deref() {
+        Some(b64) if !b64.trim().is_empty() => {
+            match base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
+                Ok(v) => Some(v),
+                Err(_) => {
+                    return cert_renew_error_resp(
+                        request_id,
+                        from_device,
+                        "stored_cert_invalid_p256_pub",
+                    );
+                }
+            }
+        }
+        _ => None,
+    };
+
+    let issued_at = now_secs;
+    let expires_at = issued_at.saturating_add(MAX_CERT_TTL_SECS);
+    let renewed_cert = match issue_device_certificate(
+        &ctx.identity_ed25519_seed,
+        &existing_cert.device_id,
+        existing_cert.kind,
+        &existing_cert.name,
+        &ed_pub,
+        &new_x25519_pub,
+        p256_sec1.as_deref(),
+        issued_at,
+        expires_at,
+    ) {
+        Ok(cert) => cert,
+        Err(err) => {
+            return cert_renew_error_resp(
+                request_id,
+                from_device,
+                format!("cert_issue_failed: {err}"),
+            );
+        }
+    };
+
+    let cert_json = match serde_json::to_vec(&renewed_cert) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            return cert_renew_error_resp(
+                request_id,
+                from_device,
+                format!("cert_encode_failed: {err}"),
+            );
+        }
+    };
+    let identity_sig_b64 = match sign_cert_renew_proof(
+        &ctx.identity_ed25519_seed,
+        &existing_cert.device_id,
+        &cert_json,
+        issued_at,
+        expires_at,
+    ) {
+        Ok(sig) => sig,
+        Err(err) => {
+            return cert_renew_error_resp(
+                request_id,
+                from_device,
+                format!("cert_renew_sign_failed: {err}"),
+            );
+        }
+    };
+
+    // Update host peer registry with the rotated X25519 certificate.
+    ctx.peer_registry.upsert(renewed_cert);
+
+    ControlPlaneEvent::CertRenewResp {
+        request_id: request_id.to_string(),
+        device_id: existing_cert.device_id,
+        ok: true,
+        certificate_b64: Some(base64::engine::general_purpose::STANDARD.encode(&cert_json)),
+        issued_at: Some(issued_at),
+        expires_at: Some(expires_at),
+        identity_sig_b64: Some(identity_sig_b64),
+        error: None,
+    }
+}
 
 /// Structured NDJSON status report emitted by `wayloded --relay` on startup
 /// or `--once` health probe.

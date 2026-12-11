@@ -9,13 +9,20 @@ import { useControlPlane } from "@/state/ControlPlaneContext";
 import { colors, radii, spacing } from "@/theme/tokens";
 
 export default function PairAndDevicesScreen() {
-  const { state, deviceKeys, revokeDevice } = useControlPlane();
+  const { state, deviceKeys, certRenewal, certExpiresAt, revokeDevice } = useControlPlane();
   const [permission, requestPermission] = useCameraPermissions();
   const [scannerOpen, setScannerOpen] = useState(false);
   const [manualInput, setManualInput] = useState("");
   const [pendingPair, setPendingPair] = useState<PairingQrPayload | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const certDaysLeft =
+    certExpiresAt !== null ? Math.ceil((certExpiresAt - nowSec) / 86_400) : null;
+  const certIsExpired =
+    state.connectionState === "cert_expired" ||
+    (certExpiresAt !== null && nowSec >= certExpiresAt);
 
   const handleParsedQr = (raw: string) => {
     setError(null);
@@ -45,6 +52,19 @@ export default function PairAndDevicesScreen() {
             </Text>
             <Text style={styles.mono}>
               Ed25519 Identity Pub: {deviceKeys.ed25519_pub_b64.slice(0, 24)}…
+            </Text>
+            <Text style={styles.mono}>
+              X25519 Static Pub: {deviceKeys.x25519_pub_b64.slice(0, 24)}…
+            </Text>
+            <Text style={certIsExpired ? styles.error : styles.mono}>
+              Certificate:{" "}
+              {certIsExpired
+                ? "EXPIRED — Scan a fresh Desktop QR code to re-pair"
+                : certRenewal.status !== "idle" && certRenewal.status !== "completed"
+                  ? `Rotating X25519 key (${certRenewal.stepLabel})`
+                  : certDaysLeft !== null
+                    ? `Valid (${certDaysLeft}d remaining • auto-rotates at <7d)`
+                    : "Not yet enrolled"}
             </Text>
             <Text style={styles.hint}>
               Private keys remain locked inside Secure Enclave / StrongBox & Keychain/Keystore
@@ -141,7 +161,11 @@ export default function PairAndDevicesScreen() {
                 </Text>
                 <Text style={styles.mono}>{device.device_id}</Text>
                 <Text style={styles.hint}>
-                  {device.revoked ? "REVOKED" : device.hardware_backed ? "Hardware P-256" : "Software/TEE"}
+                  {device.revoked
+                    ? "REVOKED"
+                    : nowSec >= device.expires_at
+                      ? "CERT EXPIRED — Re-pair required"
+                      : `${device.hardware_backed ? "Hardware P-256" : "Software/TEE"} • Cert ${Math.max(1, Math.ceil((device.expires_at - nowSec) / 86_400))}d left`}
                 </Text>
               </View>
               {!device.revoked && (

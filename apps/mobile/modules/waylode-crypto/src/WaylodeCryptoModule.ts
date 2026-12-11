@@ -2,8 +2,11 @@ import {
   assertNoRawKeyMaterial,
   assertValidSignedApprovalDecision,
   assertValidSignedSteeringConfirm,
+  DEFAULT_X25519_GRACE_WINDOW_SECS,
+  MAX_X25519_GRACE_WINDOW_SECS,
   type ApprovalDecisionKind,
   type BiometricStepUpResult,
+  type CommittedX25519KeyRotation,
   type DecryptedPushPreview,
   type DenyOnlySignRequest,
   type DevicePublicKeys,
@@ -14,6 +17,7 @@ import {
   type NativeSteeringSheetRequest,
   type RelayAuthHeaders,
   type SignedApprovalDecision,
+  type StagedX25519KeyRotation,
   type TunnelInitiatorParams,
   type VerifyApprovalDecisionParams,
 } from "./WaylodeCrypto.types";
@@ -256,5 +260,80 @@ export const WaylodeCrypto = {
     const result = await resolveNativeBinding().authenticateBiometricStepUp(reason);
     assertNoRawKeyMaterial(result, "authenticateBiometricStepUp");
     return result;
+  },
+
+  /**
+   * Generates a staged X25519 static keypair inside native Keychain/Keystore without
+   * overwriting the active X25519 keypair, and returns ONLY the new public key + possession
+   * proof signed by the device's Ed25519 or hardware P-256 key.
+   */
+  async stageX25519KeyRotation(requestId: string): Promise<StagedX25519KeyRotation> {
+    if (!requestId || requestId.trim().length === 0) {
+      throw new Error("stageX25519KeyRotation requires a non-empty requestId.");
+    }
+    const binding = resolveNativeBinding();
+    if (typeof binding.stageX25519KeyRotation !== "function") {
+      throw new Error(
+        "Fail-closed: Native stageX25519KeyRotation unavailable in this build.",
+      );
+    }
+    const staged = await binding.stageX25519KeyRotation(requestId);
+    assertNoRawKeyMaterial(staged, "stageX25519KeyRotation");
+    return staged;
+  },
+
+  /**
+   * Atomically promotes the staged X25519 keypair to active inside native Keychain/Keystore
+   * after receiving a valid `CertRenewResp` and relay acknowledgement, while retaining the
+   * previous X25519 private key for a bounded grace window (default & max 15 minutes) so
+   * in-flight APNs/FCM `preview_ct` wake notifications decrypt cleanly.
+   */
+  async commitStagedX25519KeyRotation(
+    expectedNewX25519PubB64: string,
+    gracePeriodSecs: number = DEFAULT_X25519_GRACE_WINDOW_SECS,
+  ): Promise<CommittedX25519KeyRotation> {
+    if (!expectedNewX25519PubB64 || expectedNewX25519PubB64.trim().length === 0) {
+      throw new Error(
+        "commitStagedX25519KeyRotation requires non-empty expectedNewX25519PubB64.",
+      );
+    }
+    const boundedGrace = Math.max(
+      1,
+      Math.min(Math.floor(gracePeriodSecs), MAX_X25519_GRACE_WINDOW_SECS),
+    );
+    const binding = resolveNativeBinding();
+    if (typeof binding.commitStagedX25519KeyRotation !== "function") {
+      throw new Error(
+        "Fail-closed: Native commitStagedX25519KeyRotation unavailable in this build.",
+      );
+    }
+    const committed = await binding.commitStagedX25519KeyRotation(
+      expectedNewX25519PubB64,
+      boundedGrace,
+    );
+    assertNoRawKeyMaterial(committed, "commitStagedX25519KeyRotation");
+    return committed;
+  },
+
+  /**
+   * Discards and zeroizes any staged X25519 keypair without modifying the active keypair.
+   * Called on mid-flight renewal failures before relay acknowledgement.
+   */
+  async discardStagedX25519KeyRotation(): Promise<void> {
+    const binding = resolveNativeBinding();
+    if (typeof binding.discardStagedX25519KeyRotation === "function") {
+      await binding.discardStagedX25519KeyRotation();
+    }
+  },
+
+  /**
+   * Zeroizes and deletes the previous X25519 private key if its bounded grace window has expired.
+   */
+  async purgeExpiredPreviousX25519Key(): Promise<boolean> {
+    const binding = resolveNativeBinding();
+    if (typeof binding.purgeExpiredPreviousX25519Key !== "function") {
+      return false;
+    }
+    return binding.purgeExpiredPreviousX25519Key();
   },
 };

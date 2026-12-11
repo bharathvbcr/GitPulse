@@ -25,9 +25,9 @@ use crate::canonical::{
 };
 use crate::error::{ProtocolError, Result};
 use crate::wire::{
-    ApprovalDecisionKind, DeviceCertificate, DeviceKind, SignedApprovalDecision,
-    SignedRevocationList, SignedSteeringConfirm, CLOCK_SKEW_SECS, MAX_CERT_TTL_SECS,
-    MAX_PREVIEW_CT_BYTES,
+    ApprovalDecisionKind, DeviceCertificate, DeviceKind, KeyRotationProofKind,
+    SignedApprovalDecision, SignedRevocationList, SignedSteeringConfirm, CLOCK_SKEW_SECS,
+    MAX_CERT_TTL_SECS, MAX_PREVIEW_CT_BYTES,
 };
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -55,6 +55,12 @@ const DOMAIN_DEVICE_CERT_V2: &[u8] = b"gitpulse-protocol/v2/device-cert\0";
 
 /// Domain prefix for `SignedRevocationList` IdentityKey signatures.
 pub const DOMAIN_REVOCATION_LIST: &[u8] = b"gitpulse-protocol/v1/revocation-list\0";
+
+/// Domain prefix for `POST /v1/devices/me/cert-renew` Account `IdentityKey` co-signatures.
+pub const DOMAIN_CERT_RENEW: &[u8] = b"gitpulse-protocol/v1/cert-renew\0";
+
+/// Domain prefix for device-signed X25519 key-rotation proofs inside `CertRenewReq`.
+pub const DOMAIN_KEY_ROTATION_PROOF: &[u8] = b"gitpulse-protocol/v1/x25519-rotation-proof\0";
 
 /// Domain prefix + magic for `<= 2 KiB` NSE wake `preview_ct` blobs.
 const PREVIEW_MAGIC: &[u8; 4] = b"GPPV";
@@ -309,6 +315,209 @@ pub fn issue_device_certificate(
     let msg = cert_signed_bytes(&cert)?;
     cert.identity_sig_b64 = STANDARD.encode(signing.sign(&msg).to_bytes());
     Ok(cert)
+}
+
+/// Builds the canonical `CertRenewSigningBytes` preimage signed by the Account
+/// `IdentityKey` for `POST /v1/devices/me/cert-renew`:
+/// `"gitpulse-protocol/v1/cert-renew\0" || u16be(len(device_id)) || device_id || u16be(len(cert)) || cert || i64be(issued_at) || i64be(expires_at)`.
+pub fn cert_renew_signing_bytes(
+    device_id: &str,
+    cert_json: &[u8],
+    issued_at: i64,
+    expires_at: i64,
+) -> Result<Vec<u8>> {
+    validate_non_empty_id(device_id, "device_id", 64)?;
+    if cert_json.is_empty() || cert_json.len() > usize::from(u16::MAX) {
+        return Err(ProtocolError::InvalidInput(
+            "renewed certificate JSON bytes must be 1..=65535 bytes".to_string(),
+        ));
+    }
+    if expires_at <= issued_at {
+        return Err(ProtocolError::InvalidInput(
+            "cert-renew expires_at must be > issued_at".to_string(),
+        ));
+    }
+    if expires_at.saturating_sub(issued_at) > MAX_CERT_TTL_SECS {
+        return Err(ProtocolError::CertTtlExceeded);
+    }
+    let mut out = Vec::with_capacity(
+        DOMAIN_CERT_RENEW.len() + 2 + device_id.len() + 2 + cert_json.len() + 16,
+    );
+    out.extend_from_slice(DOMAIN_CERT_RENEW);
+    put_u16_bytes(&mut out, device_id.as_bytes());
+    put_u16_bytes(&mut out, cert_json);
+    out.extend_from_slice(&issued_at.to_be_bytes());
+    out.extend_from_slice(&expires_at.to_be_bytes());
+    Ok(out)
+}
+
+/// Signs a `POST /v1/devices/me/cert-renew` co-signature proof using the Account `IdentityKey`.
+pub fn sign_cert_renew_proof(
+    identity_ed25519_seed: &[u8; 32],
+    device_id: &str,
+    cert_json: &[u8],
+    issued_at: i64,
+    expires_at: i64,
+) -> Result<String> {
+    let msg = cert_renew_signing_bytes(device_id, cert_json, issued_at, expires_at)?;
+    let signing = EdSigningKey::from_bytes(identity_ed25519_seed);
+    Ok(STANDARD.encode(signing.sign(&msg).to_bytes()))
+}
+
+/// Verifies a `POST /v1/devices/me/cert-renew` `identity_sig_b64` proof against `identity_ed25519_pub`.
+pub fn verify_cert_renew_proof(
+    identity_ed25519_pub: &[u8; 32],
+    device_id: &str,
+    cert_json: &[u8],
+    issued_at: i64,
+    expires_at: i64,
+    sig_b64: &str,
+) -> Result<()> {
+    let sig_arr = decode_fixed_b64::<64>(sig_b64, "identity_sig_b64")?;
+    let vk = EdVerifyingKey::from_bytes(identity_ed25519_pub).map_err(|_| {
+        ProtocolError::InvalidInput("invalid IdentityKey Ed25519 pubkey".to_string())
+    })?;
+    let msg = cert_renew_signing_bytes(device_id, cert_json, issued_at, expires_at)?;
+    vk.verify_strict(&msg, &EdSignature::from_bytes(&sig_arr))
+        .map_err(|_| ProtocolError::BadSignature("cert-renew identity_sig_b64".to_string()))
+}
+
+/// Builds the canonical domain-separated preimage signed by a mobile device's Ed25519 or
+/// hardware P-256 key to prove possession and authorize X25519 static key rotation:
+/// `"gitpulse-protocol/v1/x25519-rotation-proof\0" || u16be(len(request_id)) || request_id || u16be(len(device_id)) || device_id || old_x25519_pub(32) || new_x25519_pub(32)`.
+///
+/// Enforces that `new_x25519_pub` is non-zero and strictly distinct from `old_x25519_pub`.
+pub fn key_rotation_proof_signing_bytes(
+    request_id: &str,
+    device_id: &str,
+    old_x25519_pub: &[u8; 32],
+    new_x25519_pub: &[u8; 32],
+) -> Result<Vec<u8>> {
+    validate_non_empty_id(request_id, "request_id", 128)?;
+    validate_non_empty_id(device_id, "device_id", 64)?;
+    if old_x25519_pub.iter().all(|&b| b == 0) {
+        return Err(ProtocolError::InvalidInput(
+            "all-zero existing X25519 public key".to_string(),
+        ));
+    }
+    if new_x25519_pub.iter().all(|&b| b == 0) {
+        return Err(ProtocolError::InvalidInput(
+            "all-zero new X25519 public key".to_string(),
+        ));
+    }
+    if new_x25519_pub == old_x25519_pub {
+        return Err(ProtocolError::InvalidInput(
+            "new X25519 public key must differ from existing X25519 public key".to_string(),
+        ));
+    }
+    let mut out = Vec::with_capacity(
+        DOMAIN_KEY_ROTATION_PROOF.len() + 2 + request_id.len() + 2 + device_id.len() + 64,
+    );
+    out.extend_from_slice(DOMAIN_KEY_ROTATION_PROOF);
+    put_u16_bytes(&mut out, request_id.as_bytes());
+    put_u16_bytes(&mut out, device_id.as_bytes());
+    out.extend_from_slice(old_x25519_pub);
+    out.extend_from_slice(new_x25519_pub);
+    Ok(out)
+}
+
+/// Signs an X25519 key-rotation proof using the device's enrolled Ed25519 signing seed.
+pub fn sign_key_rotation_proof_ed25519(
+    device_ed25519_seed: &[u8; 32],
+    request_id: &str,
+    device_id: &str,
+    old_x25519_pub: &[u8; 32],
+    new_x25519_pub: &[u8; 32],
+) -> Result<String> {
+    let msg =
+        key_rotation_proof_signing_bytes(request_id, device_id, old_x25519_pub, new_x25519_pub)?;
+    let signing = EdSigningKey::from_bytes(device_ed25519_seed);
+    Ok(STANDARD.encode(signing.sign(&msg).to_bytes()))
+}
+
+/// Software P-256 signer for Known-Answer Tests and host verification tests of hardware
+/// P-256 X25519 key-rotation proofs. Production mobile signing runs inside Secure Enclave / StrongBox.
+pub fn sign_key_rotation_proof_p256_software(
+    p256_secret_scalar: &[u8; 32],
+    request_id: &str,
+    device_id: &str,
+    old_x25519_pub: &[u8; 32],
+    new_x25519_pub: &[u8; 32],
+) -> Result<String> {
+    use p256::ecdsa::signature::Signer as P256Signer;
+    use p256::ecdsa::SigningKey as P256SigningKey;
+
+    let msg =
+        key_rotation_proof_signing_bytes(request_id, device_id, old_x25519_pub, new_x25519_pub)?;
+    let sk = P256SigningKey::from_bytes(p256_secret_scalar.into())
+        .map_err(|_| ProtocolError::InvalidInput("invalid P-256 secret scalar".to_string()))?;
+    let sig: DerSignature = sk.sign(&msg);
+    Ok(STANDARD.encode(sig.as_bytes()))
+}
+
+/// Verifies a device's X25519 key-rotation possession proof against `existing_cert` and
+/// returns the validated 32-byte rotated X25519 public key.
+///
+/// Fails closed if `new_x25519_pub_b64` is malformed, all-zero, identical to the existing
+/// X25519 public key, or fails cryptographic verification against `existing_cert`'s
+/// enrolled Ed25519 or hardware P-256 public key.
+pub fn verify_key_rotation_proof(
+    existing_cert: &DeviceCertificate,
+    request_id: &str,
+    new_x25519_pub_b64: &str,
+    proof_kind: KeyRotationProofKind,
+    proof_sig_b64: &str,
+) -> Result<[u8; 32]> {
+    let old_x25519_pub = decode_fixed_b64::<32>(&existing_cert.x25519_pub_b64, "x25519_pub_b64")?;
+    let new_x25519_pub = decode_fixed_b64::<32>(new_x25519_pub_b64, "new_x25519_pub_b64")?;
+    let msg = key_rotation_proof_signing_bytes(
+        request_id,
+        &existing_cert.device_id,
+        &old_x25519_pub,
+        &new_x25519_pub,
+    )?;
+
+    match proof_kind {
+        KeyRotationProofKind::Ed25519 => {
+            let ed_pub = decode_fixed_b64::<32>(&existing_cert.ed25519_pub_b64, "ed25519_pub_b64")?;
+            let sig_arr = decode_fixed_b64::<64>(proof_sig_b64, "key_rotation_proof_b64")?;
+            let vk = EdVerifyingKey::from_bytes(&ed_pub).map_err(|_| {
+                ProtocolError::InvalidInput("invalid device Ed25519 pubkey".to_string())
+            })?;
+            vk.verify_strict(&msg, &EdSignature::from_bytes(&sig_arr))
+                .map_err(|_| {
+                    ProtocolError::BadSignature("x25519 key rotation ed25519 proof".to_string())
+                })?;
+        }
+        KeyRotationProofKind::P256 => {
+            use p256::ecdsa::signature::Verifier as P256Verifier;
+
+            let p256_b64 = existing_cert
+                .approval_pub_p256_b64
+                .as_deref()
+                .ok_or_else(|| {
+                    ProtocolError::InvalidInput(
+                        "device certificate has no enrolled P-256 key".to_string(),
+                    )
+                })?;
+            let sec1 = STANDARD
+                .decode(p256_b64.trim())
+                .map_err(|e| ProtocolError::Malformed(format!("approval_pub_p256_b64: {e}")))?;
+            let vk = P256VerifyingKey::from_sec1_bytes(&sec1)
+                .map_err(|_| ProtocolError::Malformed("invalid SEC1 P-256 key".to_string()))?;
+            let der = STANDARD
+                .decode(proof_sig_b64.trim())
+                .map_err(|e| ProtocolError::Malformed(format!("key_rotation_proof_b64: {e}")))?;
+            let sig = DerSignature::from_bytes(&der).map_err(|_| {
+                ProtocolError::Malformed("invalid DER P-256 rotation proof".to_string())
+            })?;
+            vk.verify(&msg, &sig).map_err(|_| {
+                ProtocolError::BadSignature("x25519 key rotation p256 proof".to_string())
+            })?;
+        }
+    }
+
+    Ok(new_x25519_pub)
 }
 
 /// Verifies a [`DeviceCertificate`] against a Keychain-pinned Account `IdentityKey` Ed25519
@@ -931,6 +1140,41 @@ pub fn open_preview(
         .decrypt_in_place(&Nonce::from(nonce), &aad, &mut *buf)
         .map_err(|_| ProtocolError::Aead("preview decryption failed".to_string()))?;
     Ok(buf)
+}
+
+/// Opens a `<= 2 KiB` `preview_ct` blob using the active X25519 static secret, falling back
+/// to an optional bounded-grace previous X25519 secret ONLY when AEAD decryption fails with
+/// the active key (for in-flight APNs/FCM wake pushes sealed right before key rollover).
+///
+/// Signature, sender-ID, and wire-format errors always fail closed immediately without fallback.
+pub fn open_preview_with_grace_key(
+    sealed_bytes: &[u8],
+    active_x25519_secret: &[u8; 32],
+    previous_x25519_secret: Option<&[u8; 32]>,
+    sender_ed25519_pub: &[u8; 32],
+    expected_sender_device_id: &str,
+) -> Result<Zeroizing<Vec<u8>>> {
+    match open_preview(
+        sealed_bytes,
+        active_x25519_secret,
+        sender_ed25519_pub,
+        expected_sender_device_id,
+    ) {
+        Ok(plain) => Ok(plain),
+        Err(ProtocolError::Aead(_)) => {
+            if let Some(prev_secret) = previous_x25519_secret {
+                open_preview(
+                    sealed_bytes,
+                    prev_secret,
+                    sender_ed25519_pub,
+                    expected_sender_device_id,
+                )
+            } else {
+                Err(ProtocolError::Aead("preview decryption failed".to_string()))
+            }
+        }
+        Err(err) => Err(err),
+    }
 }
 
 fn derive_preview_key_nonce(

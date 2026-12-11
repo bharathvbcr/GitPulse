@@ -2,6 +2,7 @@ import {
   computeReconnectDelayMs as coreComputeReconnectDelayMs,
   RECONNECT_MAX_MS,
   RECONNECT_MIN_MS,
+  WS_CLOSE_CERT_EXPIRED,
   WS_CLOSE_REVOKED,
 } from "@waylode/core/client";
 import {
@@ -9,6 +10,8 @@ import {
   assertValidSignedSteeringConfirm,
   type ApprovalTicket,
   type BannerAlert,
+  type CertRenewReqEvent,
+  type CertRenewRespEvent,
   type ControlPlaneEvent,
   type PairedDeviceInfo,
   type ProbeGap,
@@ -24,13 +27,15 @@ import { assertSecureRelayUrl } from "./noiseRelayTransport";
 
 export { RECONNECT_MIN_MS, RECONNECT_MAX_MS };
 export const RELAY_CLOSE_REVOKED_OR_DOWNGRADED = WS_CLOSE_REVOKED;
+export const RELAY_CLOSE_CERT_EXPIRED = WS_CLOSE_CERT_EXPIRED;
 
 export type ConnectionState =
   | "disconnected"
   | "connecting"
   | "handshaking"
   | "connected"
-  | "revoked";
+  | "revoked"
+  | "cert_expired";
 
 export interface ControlPlaneState {
   readonly connectionState: ConnectionState;
@@ -147,6 +152,14 @@ export class ControlPlaneClient {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private closedByUser = false;
   private bannerCounter = 0;
+  private pendingCertRenews = new Map<
+    string,
+    {
+      resolve: (resp: CertRenewRespEvent) => void;
+      reject: (err: Error) => void;
+      timer: ReturnType<typeof setTimeout>;
+    }
+  >();
 
   private readonly now: () => number;
   private readonly random: () => number;
@@ -189,7 +202,10 @@ export class ControlPlaneClient {
   }
 
   connect(): void {
-    if (this.state.connectionState === "revoked") {
+    if (
+      this.state.connectionState === "revoked" ||
+      this.state.connectionState === "cert_expired"
+    ) {
       return;
     }
     assertSecureRelayUrl(this.options.relayWsBaseUrl);
@@ -219,9 +235,16 @@ export class ControlPlaneClient {
 
     socket.onclose = (event) => {
       this.tunnel = null;
+      this.rejectPendingCertRenews("Tunnel closed before certificate renewal completed.");
       if (event.code === RELAY_CLOSE_REVOKED_OR_DOWNGRADED) {
         this.handleRevocationOrDowngrade(
           event.reason || "Device revoked or remote_control entitlement downgraded (close 4003).",
+        );
+        return;
+      }
+      if (event.code === RELAY_CLOSE_CERT_EXPIRED || event.reason === "cert_expired") {
+        this.handleCertExpired(
+          "Device certificate expired (30-day limit). Re-pair this device from Desktop to restore remote access.",
         );
         return;
       }
@@ -239,11 +262,45 @@ export class ControlPlaneClient {
   disconnect(): void {
     this.closedByUser = true;
     this.clearReconnectTimer();
+    this.rejectPendingCertRenews("Disconnected before certificate renewal completed.");
     this.tunnel?.close(1000, "client_disconnect");
     this.tunnel = null;
-    if (this.state.connectionState !== "revoked") {
+    if (
+      this.state.connectionState !== "revoked" &&
+      this.state.connectionState !== "cert_expired"
+    ) {
       this.setState({ connectionState: "disconnected", resyncing: false });
     }
+  }
+
+  /**
+   * Sends a `cert_renew_req` carrying a newly staged X25519 public key and possession proof
+   * over the active Noise `IK` tunnel and resolves when the matching `cert_renew_resp` arrives.
+   */
+  requestCertRenew(
+    req: Omit<CertRenewReqEvent, "type">,
+    timeoutMs: number = 15_000,
+  ): Promise<CertRenewRespEvent> {
+    if (!this.tunnel || this.state.connectionState !== "connected") {
+      return Promise.reject(
+        new Error("Cannot request certificate renewal while tunnel is not connected."),
+      );
+    }
+    return new Promise<CertRenewRespEvent>((resolve, reject) => {
+      const timer = this.scheduleTimer(() => {
+        this.pendingCertRenews.delete(req.request_id);
+        reject(new Error("Timed out waiting for desktop CertRenewResp."));
+      }, timeoutMs);
+      this.pendingCertRenews.set(req.request_id, { resolve, reject, timer });
+      this.sendControlFrame({
+        type: "cert_renew_req",
+        request_id: req.request_id,
+        device_id: req.device_id,
+        new_x25519_pub_b64: req.new_x25519_pub_b64,
+        proof_kind: req.proof_kind,
+        key_rotation_proof_b64: req.key_rotation_proof_b64,
+      });
+    });
   }
 
   requestInboxSnapshot(): void {
@@ -570,6 +627,17 @@ export class ControlPlaneClient {
         break;
       }
 
+      case "cert_renew_resp": {
+        const waiter = this.pendingCertRenews.get(event.request_id);
+        if (waiter) {
+          this.clearTimer(waiter.timer);
+          this.pendingCertRenews.delete(event.request_id);
+          waiter.resolve(event);
+        }
+        break;
+      }
+
+      case "cert_renew_req":
       case "approval_decide":
       case "steering_preview_resp":
       case "steering_confirm_resp":
@@ -595,6 +663,7 @@ export class ControlPlaneClient {
   private handleRevocationOrDowngrade(reason: string): void {
     this.closedByUser = true;
     this.clearReconnectTimer();
+    this.rejectPendingCertRenews(reason);
     this.tunnel?.close(1000, "revoked");
     this.tunnel = null;
     this.setState({
@@ -609,6 +678,36 @@ export class ControlPlaneClient {
       title: "Remote Control Disconnected",
       message: reason,
     });
+  }
+
+  private handleCertExpired(reason: string): void {
+    this.closedByUser = true;
+    this.clearReconnectTimer();
+    this.rejectPendingCertRenews(reason);
+    this.tunnel?.close(1000, "cert_expired");
+    this.tunnel = null;
+    this.setState({
+      connectionState: "cert_expired",
+      resyncing: false,
+      openTickets: [],
+      ptyGrants: {},
+    });
+    this.pushBanner({
+      severity: "error",
+      kind: "cert_expired",
+      title: "Device Certificate Expired",
+      message: reason,
+    });
+  }
+
+  private rejectPendingCertRenews(reason: string): void {
+    if (this.pendingCertRenews.size === 0) return;
+    const err = new Error(reason);
+    for (const [reqId, waiter] of this.pendingCertRenews) {
+      this.clearTimer(waiter.timer);
+      this.pendingCertRenews.delete(reqId);
+      waiter.reject(err);
+    }
   }
 
   private sendControlFrame(payload: Record<string, unknown>): void {

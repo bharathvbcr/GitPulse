@@ -10,6 +10,24 @@ import type {
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
 
+/** WS close code emitted when the local device or paired host DeviceCertificate v2 has expired. */
+export const WS_CLOSE_CERT_EXPIRED = 4004;
+
+function isCertificateJsonExpired(certJson: string | undefined, nowSec: number): boolean {
+  if (!certJson) return false;
+  try {
+    const parsed = JSON.parse(certJson) as { expires_at?: unknown };
+    return typeof parsed.expires_at === "number" && Number.isFinite(parsed.expires_at) && nowSec >= parsed.expires_at;
+  } catch {
+    return false;
+  }
+}
+
+function isExpiredCertError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /\bcert_expired\b|\bexpired\b/i.test(msg);
+}
+
 export interface RawCarrierSocketLike {
   send(data: string): void;
   close(code?: number, reason?: string): void;
@@ -420,6 +438,21 @@ export function createNoiseRelayTransport(
           return;
         }
 
+        const preflightNowSec = Math.floor(now() / 1000);
+        if (
+          isCertificateJsonExpired(pairedHost.deviceCertJson, preflightNowSec) ||
+          isCertificateJsonExpired(pairedHost.remoteCertJson, preflightNowSec)
+        ) {
+          failClosedClose(
+            WS_CLOSE_CERT_EXPIRED,
+            "cert_expired",
+            new Error(
+              "cert_expired: DeviceCertificate v2 has expired (30-day limit); re-pair required.",
+            ),
+          );
+          return;
+        }
+
         let requestUri: string;
         let fullUrl: string;
         try {
@@ -472,13 +505,23 @@ export function createNoiseRelayTransport(
               );
             }
 
+            const nowSec = Math.floor(now() / 1000);
+            if (
+              isCertificateJsonExpired(activeHost.deviceCertJson, nowSec) ||
+              isCertificateJsonExpired(activeHost.remoteCertJson, nowSec)
+            ) {
+              throw new Error(
+                "cert_expired: DeviceCertificate v2 has expired (30-day limit); re-pair required.",
+              );
+            }
+
             const hostEpoch = options.getHostEpoch();
             const streamId = `${activeHost.hostId}:${hostEpoch}`;
             const init = await crypto.tunnelInitiatorNew({
               remote_cert_json: activeHost.remoteCertJson,
               revocations_json: JSON.stringify(revocations),
               min_revocation_version: revocations.version,
-              now_sec: Math.floor(now() / 1000),
+              now_sec: nowSec,
               stream_id: streamId,
               host_epoch: hostEpoch,
             });
@@ -504,7 +547,11 @@ export function createNoiseRelayTransport(
           };
 
           void setupTunnel().catch((err) => {
-            failClosedClose(1011, "noise_ik_handshake_failed", err);
+            if (isExpiredCertError(err)) {
+              failClosedClose(WS_CLOSE_CERT_EXPIRED, "cert_expired", err);
+            } else {
+              failClosedClose(1011, "noise_ik_handshake_failed", err);
+            }
           });
         };
 

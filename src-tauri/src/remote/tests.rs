@@ -1891,3 +1891,251 @@ fn approval_state_write_does_not_follow_a_planted_temp_symlink_and_is_private() 
     assert_eq!(mode(dir.path()), 0o700);
     assert!(!tmp.exists(), "the temp name is gone after the rename");
 }
+
+#[test]
+fn desktop_cert_renew_rotates_x25519_updates_peer_registry_and_enforces_revocations_and_proofs() {
+    use super::{execute_cert_renew_request, CertRenewExecutorContext, PairedPeerRegistry};
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine as _;
+    use std::sync::{Arc, Mutex};
+    use waylode_protocol::crypto::{
+        ed25519_public_from_secret, issue_device_certificate, issue_revocation_list,
+        sign_key_rotation_proof_ed25519, sign_key_rotation_proof_p256_software,
+        verify_cert_renew_proof, verify_device_certificate, x25519_public_from_secret,
+        NoiseHandshake, RevocationPolicy,
+    };
+    use waylode_protocol::wire::{
+        DeviceCertificate, DeviceKind, KeyRotationProofKind, MAX_CERT_TTL_SECS,
+    };
+    use zeroize::Zeroizing;
+
+    let now: i64 = 1_750_000_000;
+    let id_seed = [0x11u8; 32];
+    let id_pub = ed25519_public_from_secret(&id_seed);
+    let host_x_secret = [0x22u8; 32];
+    let host_x_pub = x25519_public_from_secret(&host_x_secret);
+    let host_ed_pub = ed25519_public_from_secret(&[0x23u8; 32]);
+
+    let mobile_ed_seed = [0x31u8; 32];
+    let mobile_ed_pub = ed25519_public_from_secret(&mobile_ed_seed);
+    let mobile_old_x_secret = [0x32u8; 32];
+    let mobile_old_x_pub = x25519_public_from_secret(&mobile_old_x_secret);
+    let mobile_new_x_secret = [0x33u8; 32];
+    let mobile_new_x_pub = x25519_public_from_secret(&mobile_new_x_secret);
+    let mobile_new_x_pub_b64 = STANDARD.encode(mobile_new_x_pub);
+
+    let (mobile_p256_secret, mobile_p256_pub) = kat_p256_keypair();
+
+    let host_cert = issue_device_certificate(
+        &id_seed,
+        "dev_host_1",
+        DeviceKind::Desktop,
+        "MacBook Pro",
+        &host_ed_pub,
+        &host_x_pub,
+        None,
+        now - 3600,
+        now + MAX_CERT_TTL_SECS - 3600,
+    )
+    .unwrap();
+
+    let initial_mobile_cert = issue_device_certificate(
+        &id_seed,
+        "dev_mob_1",
+        DeviceKind::Mobile,
+        "iPhone",
+        &mobile_ed_pub,
+        &mobile_old_x_pub,
+        Some(&mobile_p256_pub),
+        now - 25 * 86_400,
+        now + 5 * 86_400,
+    )
+    .unwrap();
+
+    let srl = issue_revocation_list(&id_seed, 1, now - 60, now + 3600, vec![]).unwrap();
+    let mut rev_cache = RevocationCache::new(id_pub, std::time::Duration::from_secs(900));
+    rev_cache.update(srl.clone(), now).unwrap();
+
+    let registry = Arc::new(PairedPeerRegistry::new());
+    registry.upsert(initial_mobile_cert.clone());
+
+    let ctx = CertRenewExecutorContext {
+        identity_ed25519_seed: Zeroizing::new(id_seed),
+        revocations: Arc::new(Mutex::new(rev_cache)),
+        peer_registry: Arc::clone(&registry),
+    };
+
+    // 1. Reusing the old X25519 key is refused.
+    let bad_same_key = execute_cert_renew_request(
+        &ctx,
+        "dev_mob_1",
+        "req-same",
+        "dev_mob_1",
+        &initial_mobile_cert.x25519_pub_b64,
+        KeyRotationProofKind::Ed25519,
+        &STANDARD.encode([0u8; 64]),
+        now,
+    );
+    assert!(matches!(
+        bad_same_key,
+        ControlPlaneEvent::CertRenewResp { ok: false, .. }
+    ));
+
+    // 2. Valid P-256 key-rotation proof succeeds, issues a 30-day cert bound to new_x25519_pub,
+    //    and updates the host peer registry.
+    let p256_proof = sign_key_rotation_proof_p256_software(
+        &mobile_p256_secret,
+        "req-rot-p256",
+        "dev_mob_1",
+        &mobile_old_x_pub,
+        &mobile_new_x_pub,
+    )
+    .unwrap();
+    let resp = execute_cert_renew_request(
+        &ctx,
+        "dev_mob_1",
+        "req-rot-p256",
+        "dev_mob_1",
+        &mobile_new_x_pub_b64,
+        KeyRotationProofKind::P256,
+        &p256_proof,
+        now,
+    );
+
+    let (cert_b64, issued_at, expires_at, id_sig) = match resp {
+        ControlPlaneEvent::CertRenewResp {
+            ok: true,
+            certificate_b64: Some(c),
+            issued_at: Some(i),
+            expires_at: Some(e),
+            identity_sig_b64: Some(s),
+            ..
+        } => (c, i, e, s),
+        other => panic!("expected ok CertRenewResp, got {other:?}"),
+    };
+    assert_eq!(issued_at, now);
+    assert_eq!(expires_at, now + MAX_CERT_TTL_SECS);
+    let cert_bytes = STANDARD.decode(&cert_b64).unwrap();
+    verify_cert_renew_proof(
+        &id_pub,
+        "dev_mob_1",
+        &cert_bytes,
+        issued_at,
+        expires_at,
+        &id_sig,
+    )
+    .unwrap();
+    let renewed_cert: DeviceCertificate = serde_json::from_slice(&cert_bytes).unwrap();
+    assert_eq!(renewed_cert.x25519_pub_b64, mobile_new_x_pub_b64);
+    verify_device_certificate(
+        &renewed_cert,
+        &id_pub,
+        RevocationPolicy::Enforced {
+            list: &srl,
+            min_version: 1,
+        },
+        now,
+    )
+    .unwrap();
+
+    // Host peer registry now stores the rotated certificate.
+    let stored = registry.get("dev_mob_1").unwrap();
+    assert_eq!(stored.x25519_pub_b64, mobile_new_x_pub_b64);
+
+    // 3. New Noise IK handshake succeeds with the rotated mobile X25519 key against the updated cert.
+    let mut noise_mgr = HostNoiseManager::new("dev_host_1", 1);
+    let mut init_hs = NoiseHandshake::new_initiator(
+        &mobile_new_x_secret,
+        &host_cert,
+        &id_pub,
+        RevocationPolicy::Enforced {
+            list: &srl,
+            min_version: 1,
+        },
+        now,
+        "dev_host_1:1",
+        1,
+    )
+    .unwrap();
+    let msg1 = init_hs.write_message(&[]).unwrap();
+    let msg2 = {
+        let rev_guard = ctx.revocations.lock().unwrap();
+        noise_mgr
+            .accept_mobile(&host_x_secret, &stored, &rev_guard, &msg1, now)
+            .unwrap()
+    };
+    init_hs.read_message(&msg2).unwrap();
+    let mut mobile_sess = init_hs.into_transport().unwrap();
+    let ping_frame = noise_mgr
+        .send_to_peer(
+            "dev_mob_1",
+            FrameClass::Control,
+            60,
+            &ControlPlaneEvent::Ping { ts_ms: 42 },
+        )
+        .unwrap();
+    let decrypted = mobile_sess
+        .decrypt(&STANDARD.decode(&ping_frame.ciphertext_b64).unwrap())
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<ControlPlaneEvent>(&decrypted).unwrap(),
+        ControlPlaneEvent::Ping { ts_ms: 42 }
+    );
+
+    // 4. Stale revocation list fails closed.
+    let stale_now = now + 4000;
+    let mobile_third_x_pub = x25519_public_from_secret(&[0x34u8; 32]);
+    let ed_proof = sign_key_rotation_proof_ed25519(
+        &mobile_ed_seed,
+        "req-stale",
+        "dev_mob_1",
+        &mobile_new_x_pub,
+        &mobile_third_x_pub,
+    )
+    .unwrap();
+    let stale_resp = execute_cert_renew_request(
+        &ctx,
+        "dev_mob_1",
+        "req-stale",
+        "dev_mob_1",
+        &STANDARD.encode(mobile_third_x_pub),
+        KeyRotationProofKind::Ed25519,
+        &ed_proof,
+        stale_now,
+    );
+    assert!(matches!(
+        stale_resp,
+        ControlPlaneEvent::CertRenewResp {
+            ok: false,
+            error: Some(ref e),
+            ..
+        } if e == "revocation_list_stale"
+    ));
+
+    // 5. Revoked device fails closed.
+    let revoked_srl =
+        issue_revocation_list(&id_seed, 2, now, now + 7200, vec!["dev_mob_1".to_string()]).unwrap();
+    ctx.revocations
+        .lock()
+        .unwrap()
+        .update(revoked_srl, now)
+        .unwrap();
+    let revoked_resp = execute_cert_renew_request(
+        &ctx,
+        "dev_mob_1",
+        "req-revoked",
+        "dev_mob_1",
+        &STANDARD.encode(mobile_third_x_pub),
+        KeyRotationProofKind::Ed25519,
+        &ed_proof,
+        now,
+    );
+    assert!(matches!(
+        revoked_resp,
+        ControlPlaneEvent::CertRenewResp {
+            ok: false,
+            error: Some(ref e),
+            ..
+        } if e == "device_revoked"
+    ));
+}

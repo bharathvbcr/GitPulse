@@ -213,6 +213,58 @@ pub fn open_preview(
     Ok(opened.to_vec())
 }
 
+/// Opens a `<= 2 KiB` NSE/FCM wake push `preview_ct` blob using the active X25519 secret,
+/// falling back to an optional unexpired previous X25519 secret during key rollover.
+pub fn open_preview_with_grace_key(
+    sealed_bytes: &[u8],
+    active_x25519_secret: &[u8],
+    previous_x25519_secret: Option<&[u8]>,
+    sender_ed25519_pub: &[u8],
+    expected_sender_device_id: &str,
+) -> Result<Vec<u8>> {
+    let active = slice_to_array32(active_x25519_secret, "active_x25519_secret")?;
+    let prev = match previous_x25519_secret {
+        Some(bytes) => Some(slice_to_array32(bytes, "previous_x25519_secret")?),
+        None => None,
+    };
+    let sender_pub = slice_to_array32(sender_ed25519_pub, "sender_ed25519_pub")?;
+    let opened = crypto::open_preview_with_grace_key(
+        sealed_bytes,
+        &active,
+        prev.as_ref(),
+        &sender_pub,
+        expected_sender_device_id,
+    )?;
+    Ok(opened.to_vec())
+}
+
+/// Builds the domain-separated bytes signed by the mobile device's hardware P-256 or Ed25519
+/// key to authorize X25519 static key rotation during certificate renewal.
+pub fn build_key_rotation_proof_signing_bytes(
+    request_id: &str,
+    device_id: &str,
+    old_x25519_pub: &[u8],
+    new_x25519_pub: &[u8],
+) -> Result<Vec<u8>> {
+    let old_pub = slice_to_array32(old_x25519_pub, "old_x25519_pub")?;
+    let new_pub = slice_to_array32(new_x25519_pub, "new_x25519_pub")?;
+    crypto::key_rotation_proof_signing_bytes(request_id, device_id, &old_pub, &new_pub)
+}
+
+/// Signs an X25519 key-rotation proof using the mobile device's Ed25519 signing seed.
+pub fn sign_key_rotation_proof_ed25519(
+    device_ed25519_seed: &[u8],
+    request_id: &str,
+    device_id: &str,
+    old_x25519_pub: &[u8],
+    new_x25519_pub: &[u8],
+) -> Result<String> {
+    let seed = slice_to_array32(device_ed25519_seed, "device_ed25519_seed")?;
+    let old_pub = slice_to_array32(old_x25519_pub, "old_x25519_pub")?;
+    let new_pub = slice_to_array32(new_x25519_pub, "new_x25519_pub")?;
+    crypto::sign_key_rotation_proof_ed25519(&seed, request_id, device_id, &old_pub, &new_pub)
+}
+
 /// Signs an HTTP or WebSocket upgrade request for `gitpulse-relay`.
 pub fn sign_relay_request(
     device_id: &str,
