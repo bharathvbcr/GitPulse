@@ -19,6 +19,8 @@ export interface SessionSpendRow {
   cost_usd: number;
   cost_nano_usd: number;
   tripped: boolean;
+  is_lower_bound?: boolean;
+  unpriced_steps?: number;
 }
 
 export interface SpendBreakerStatus {
@@ -44,6 +46,8 @@ export interface SpendSummary {
   sessions: SessionSpendRow[];
   breakers: SpendBreakerConfig;
   breaker_status: SpendBreakerStatus;
+  is_lower_bound?: boolean;
+  unpriced_steps?: number;
 }
 
 export type BudgetAlertLevel = "ok" | "warn" | "tripped";
