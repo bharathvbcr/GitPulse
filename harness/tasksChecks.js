@@ -1331,10 +1331,10 @@ if (params.has("check")) {
     card("task-2").click(); await wait(() => root.querySelectorAll('[aria-label="Open tasks"] [role="tab"]').length === 2);
     check("opening a second task keeps both in the tab strip", root.querySelectorAll('[aria-label="Open tasks"] [role="tab"]').length === 2 && Boolean(card("task-1")?.hasAttribute("data-open-task")) && Boolean(card("task-2")?.hasAttribute("data-open-task")));
     const activeTab = [...root.querySelectorAll('[aria-label="Open tasks"] [role="tab"]')].find(tab => tab.getAttribute("aria-selected") === "true");
-    activeTab?.parentElement?.querySelector('[data-testid="task-tab-close"]')?.click();
+    if (activeTab) root.querySelector('.task-tabs [data-testid="task-tab-close"]')?.click();
     await wait(() => field("Title")?.value === "Saved task title");
     check("closing the active tab activates its neighbor", Boolean(editor()) && field("Title")?.value === "Saved task title");
-    root.querySelector('[aria-label="Open tasks"] [data-testid="task-tab-close"]')?.click();
+    root.querySelector('.task-tabs [data-testid="task-tab-close"]')?.click();
     await wait(() => !editor());
     check("closing the last open task removes the editor", !editor() && !root.querySelector('[aria-label="Open tasks"]'));
 
@@ -3480,7 +3480,12 @@ if (params.has("check")) {
       await wait(() => root.querySelector('[data-task-tab="task-1"][aria-selected="true"]') && editor() && !revisedTitle());
       check("Discard edits on that prompt leaves for the task asked for", confirmations === 1 && !revisedTitle());
       await click("Close task details"); await settle(100);
-      for (const tab of [...root.querySelectorAll('[data-testid="task-tab-close"]')]) { tab.click(); await settle(80); }
+      for (let i = 0; i < 20; i += 1) {
+        const closeBtn = root.querySelector('.task-tabs [data-testid="task-tab-close"]');
+        if (!closeBtn) break;
+        closeBtn.click();
+        await settle(80);
+      }
 
       // The same edits in Quick Enhance, which hosts the same assist.
       guardStep = "quick enhance";
@@ -3537,7 +3542,7 @@ if (params.has("check")) {
       proposals.set("paged-live", { ...proposals.get("paged-live"), state: "dismissed", revision: 2 });
       await settle(1200);
       await click("Close task details"); await settle(100);
-      for (const tab of [...root.querySelectorAll('[data-testid="task-tab-close"]')]) { tab.click(); await settle(80); }
+      for (let i = 0; i < 20 && root.querySelector('.task-tabs [data-testid="task-tab-close"]'); i++) { root.querySelector('.task-tabs [data-testid="task-tab-close"]')?.click(); await settle(80); }
       for (const id of [...proposals.keys()]) if (id.startsWith("paged-")) proposals.delete(id);
     } catch (error) { check(`the paged suggestion history checks ran to the end (${error.message} at ${guardStep})`, false); }
 

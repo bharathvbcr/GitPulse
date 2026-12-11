@@ -206,10 +206,11 @@ describe("RepoTabBar", () => {
     expect(fleet).toContain("onselect: () => interfaceStore.toggleFleet()");
     expect(fleet).toContain("onclose: () => interfaceStore.setFleetOpen(false)");
     const snippet = source.slice(source.indexOf("{#snippet surfaceTab"), source.indexOf("{#snippet groupHead"));
-    expect(snippet.indexOf("onclick={spec.onselect}")).toBeLessThan(snippet.indexOf('data-testid="{spec.id}-tab-close"'));
-    expect(snippet).toContain("{#if spec.open}");
-    expect(snippet).toContain("event.stopPropagation()");
-    expect(snippet).toContain("spec.onclose()");
+    expect(snippet).toContain("onclick={spec.onselect}");
+    expect(snippet).not.toContain('data-testid="{spec.id}-tab-close"');
+    const toolbar = source.slice(source.indexOf('data-testid="workspace-tab-toolbar"'), source.indexOf('data-drag-zone'));
+    expect(toolbar).toContain('data-testid="{activeSurfaceClose.surface}-tab-close"');
+    expect(toolbar).toContain("activeSurfaceClose.onclose()");
   });
 
   it("renders tab bar when tabs are open", async () => {

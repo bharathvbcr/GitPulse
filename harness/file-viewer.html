@@ -879,7 +879,7 @@ const type = async value => { const area = textarea(); area.value = value; area.
 
     // Closing the Code page's tab while the split shows the file: the draft is
     // the split's now, so nothing is asked and nothing is lost.
-    splitTab().querySelector('button[aria-label^="Close"]').click();
+    host.querySelector('[data-testid="file-tab-close"]').click();
     await settle();
     check("closing the Code tab asks nothing while a split shows the file", () => get(promptState) === null && !splitTab());
     if (get(promptState)) completePrompt(false);
