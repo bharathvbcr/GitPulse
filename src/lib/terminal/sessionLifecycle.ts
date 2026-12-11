@@ -264,6 +264,36 @@ export function createSessionLifecycle(options: {
     await closeCurrent(origin);
   }
   /**
+   * Explicitly detaches the live PTY (`cmd_terminal_detach`) and releases this
+   * lifecycle's ownership so another window can attach to the same session
+   * without an unmount killing an idle shell or racing a second detach.
+   */
+  async function detach(): Promise<boolean> {
+    if (starting) await starting;
+    if (closing) { await closing; return false; }
+    const target = id;
+    if (!target) { release(); return false; }
+    input?.dispose();
+    input = null;
+    try {
+      const detached = await terminalDeadline(
+        transport.detach(target),
+        CONTROL_QUICK_MS,
+        "Detaching terminal",
+        { clock: options.clock, pauseWhileHidden: true },
+      );
+      if (id === target) {
+        release();
+      }
+      return detached;
+    } catch (error) {
+      if (id === target && !disposed) {
+        input = openInput(target);
+      }
+      throw error;
+    }
+  }
+  /**
    * The view is going away and nobody asked to close it: an unmount from a
    * repository tab closing, a pane that crashed, the dock re-hosting its
    * panels. None of those is a reason to end an agent's work. The process is
@@ -549,6 +579,8 @@ export function createSessionLifecycle(options: {
     },
     /** The user's Close: ends the process. A view going away uses `dispose`. */
     close,
+    /** Explicit PTY handoff: detaches the process and releases this lifecycle's slot. */
+    detach,
     isCurrent: (sessionId: string) => !disposed && id === sessionId,
     dispose() {
       disposed = true;

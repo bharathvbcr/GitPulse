@@ -248,6 +248,9 @@
     offeredDockTabKind,
     sessionTypesFor,
     canOpenTab,
+    cleanTabName,
+    createTab,
+    LAUNCHERS,
     MAX_STRIP_TABS,
     closeTab,
     cycleTab,
@@ -326,6 +329,10 @@
     onOpenExplorerPage,
     onCreateAgentWorktree,
     checkouts = [],
+    popoutMode = false,
+    initialAttachSessionId = null,
+    initialLauncher = null,
+    initialTitle = null,
   }: {
     repoPath?: string | null;
     /** False while another repository's panel (or a closed dock) is showing. */
@@ -381,6 +388,14 @@
      * only requests for its own checkout.
      */
     checkouts?: readonly (CheckoutTab & HostCandidate)[];
+    /** True when mounted inside a detached popout window. Isolates storage and skips reload-restore. */
+    popoutMode?: boolean;
+    /** Backend PTY session ID to attach to immediately in popout mode. */
+    initialAttachSessionId?: string | null;
+    /** Optional launcher kind forwarded from the main window when popping out. */
+    initialLauncher?: LauncherKind | null;
+    /** Optional tab title forwarded from the main window when popping out. */
+    initialTitle?: string | null;
   } = $props();
 
   type ExecutionEntry = ConsoleExecutionEntry;
@@ -452,11 +467,12 @@
     // The session limit is an agent default; read it before the first
     // session so the panel stops where the backend does.
     void loadAgentDefaults().catch(() => {});
-    const adoptionFallbackTimer = isTauri()
-      ? setTimeout(() => {
-          adoptionTimedOut = true;
-        }, 1500)
-      : null;
+    const adoptionFallbackTimer =
+      !popoutMode && isTauri()
+        ? setTimeout(() => {
+            adoptionTimedOut = true;
+          }, 1500)
+        : null;
     const unsubAgentPanel = agentEvents.subscribePanelEvents({
       onChildSpawned: handleChildSpawned,
       onChildClosed: handleChildClosed,
@@ -464,7 +480,7 @@
       onTouchedFile: handleAgentTouchedFile,
     });
     const unsubSessionLedger = subscribeSessionLedger();
-    if (repoPath) {
+    if (!popoutMode && repoPath) {
       for (const pending of consumePendingChildSpawns(repoPath, pathOpts)) {
         handleChildSpawned(pending);
       }
@@ -499,10 +515,15 @@
           .catch(() => {});
       }
     }
-    window.addEventListener("pagehide", flushPendingSplitPersist);
-    return () => {
-      window.removeEventListener("pagehide", flushPendingSplitPersist);
+    const onPageHide = () => {
       flushPendingSplitPersist();
+      if (popoutMode) detachLiveSessionsOnPopoutClose();
+    };
+    window.addEventListener("pagehide", onPageHide);
+    return () => {
+      window.removeEventListener("pagehide", onPageHide);
+      flushPendingSplitPersist();
+      if (popoutMode) detachLiveSessionsOnPopoutClose();
       releaseLastSurface();
       unsubAgentPanel();
       unsubSessionLedger();
@@ -539,6 +560,7 @@
    * Explorer showing.
    */
   let section = $state<DockSection>(untrack(() => {
+    if (popoutMode) return "shell";
     const saved = get(dockSection);
     if (saved !== "files") return saved;
     terminalExplorerSidebar.setOpen(true);
@@ -558,7 +580,7 @@
       return;
     }
     section = next;
-    dockSection.set(next);
+    if (!popoutMode) dockSection.set(next);
   }
   /** Bring the panes back on screen. */
   function showShell() {
@@ -581,6 +603,22 @@
     return Boolean(requestFor(get(taskTerminalRequests), repoPath, pathOpts, checkouts));
   }
   function initialTabs(): TabState {
+    if (popoutMode) {
+      const launcher: LauncherKind =
+        LAUNCHERS.find((entry) => entry.kind === initialLauncher)?.kind ?? "shell";
+      const attachId = initialAttachSessionId?.trim();
+      if (attachId) {
+        const tab = createTab(launcher);
+        tab.attachSessionId = attachId;
+        const cleanedTitle = initialTitle ? cleanTabName(initialTitle, 120) : "";
+        if (cleanedTitle) {
+          tab.name = cleanedTitle;
+          tab.launchName = cleanedTitle;
+        }
+        return { tabs: [tab], activeId: tab.id };
+      }
+      return initialState(launcher);
+    }
     if (requestWillOpenFirstTab()) return { tabs: [], activeId: null };
     // A reload leaves this repository's tabs saved by session id. Starting with
     // a fresh shell would hide them in Sessions; start empty and let the
@@ -590,7 +628,7 @@
   }
   /** The tab strip a reload left saved for this repository, if the host can still hold its sessions. */
   function savedStripToRestore() {
-    if (!isTauri()) return null;
+    if (popoutMode || !isTauri()) return null;
     const key = splitStorageKey(repoPath);
     if (!key) return null;
     try {
@@ -1125,6 +1163,7 @@
   });
 
   function splitStorageKey(path: string | null | undefined): string | null {
+    if (popoutMode) return null;
     return path ? `gitpulse.terminal.splitLayout:${path}` : null;
   }
 
@@ -1182,6 +1221,7 @@
    * Nothing restorable (every session ended) falls back to today's fresh shell.
    */
   $effect(() => {
+    if (popoutMode) return;
     if (!stripRestorePending) return;
     const key = splitStorageKey(repoPath);
     if (!key) return;
@@ -2900,6 +2940,118 @@
       await closeWithConfirmation(session, "sessions_list_stop");
     } catch (error: unknown) {
       sessionError = describeError(error, "terminal");
+    }
+  }
+
+  const detachedOnPopoutClose = new Set<string>();
+  function detachLiveSessionsOnPopoutClose() {
+    if (!isTauri()) return;
+    for (const tab of tabState.tabs) {
+      if (tab.launcher === "browser" || tab.launcher === "file") continue;
+      if (tabStatuses[tab.id] === "exited") continue;
+      const backendId =
+        sessions[tab.id]?.backendSessionId?.() ||
+        backendSessionIdByTabId[tab.id] ||
+        tab.attachSessionId;
+      if (!backendId || detachedOnPopoutClose.has(backendId)) continue;
+      detachedOnPopoutClose.add(backendId);
+      void invoke<boolean>("cmd_terminal_detach", { sessionId: backendId }).catch(() => {});
+    }
+  }
+
+  let poppingOut = false;
+  async function handlePopoutTerminal() {
+    if (poppingOut) return;
+    poppingOut = true;
+    try {
+      const tab = activeTab;
+      const isProcessTab =
+        tab !== undefined && tab.launcher !== "browser" && tab.launcher !== "file";
+      const launcher: LauncherKind | undefined = isProcessTab
+        ? (LAUNCHERS.find((entry) => entry.kind === tab.launcher)?.kind ?? "shell")
+        : undefined;
+      const popoutTitle = tab
+        ? (effectiveSessionTitle(tab, effectiveAgentStatuses[tab.id]) ?? tabLabel(tab))
+        : undefined;
+      const liveBackendId =
+        isProcessTab && tabStatuses[tab.id] !== "exited"
+          ? (sessions[tab.id]?.backendSessionId?.() || backendSessionIdByTabId[tab.id] || null)
+          : null;
+
+      if (!liveBackendId || !tab || !isProcessTab) {
+        await openPopoutWindow("terminal", repoPath, {
+          ...(launcher ? { launcher } : {}),
+          ...(popoutTitle ? { title: popoutTitle } : {}),
+        });
+        return;
+      }
+
+      const snapshot = {
+        launcher: launcher ?? "shell",
+        name: tab.name,
+        launchName: tab.launchName,
+        userNamed: tab.userNamed,
+        title: tab.title,
+        checkout: tab.checkout,
+        startDir: tab.startDir,
+        taskRunId: tab.taskRunId,
+        parentSessionId: tab.parentSessionId,
+        childAlias: tab.childAlias,
+      };
+
+      let detached = false;
+      try {
+        if (deferredTabs.has(tab.id)) {
+          reclaimAdoptedSession(liveBackendId);
+          detached = await invoke<boolean>("cmd_terminal_detach", { sessionId: liveBackendId });
+        } else if (sessions[tab.id]) {
+          detached = await sessions[tab.id]!.detach();
+        } else {
+          detached = await invoke<boolean>("cmd_terminal_detach", { sessionId: liveBackendId });
+        }
+      } catch (error: unknown) {
+        sessionError = describeError(error, "terminal");
+        return;
+      }
+
+      if (!detached) {
+        await openPopoutWindow("terminal", repoPath, {
+          launcher: snapshot.launcher,
+          ...(popoutTitle ? { title: popoutTitle } : {}),
+        });
+        return;
+      }
+
+      if (tabState.tabs.some((candidate) => candidate.id === tab.id)) {
+        dropTab(tab.id);
+      }
+
+      const result = await openPopoutWindow("terminal", repoPath, {
+        sessionId: liveBackendId,
+        launcher: snapshot.launcher,
+        ...(popoutTitle ? { title: popoutTitle } : {}),
+      });
+
+      if (!result.opened) {
+        const restored = createTab(snapshot.launcher);
+        restored.attachSessionId = liveBackendId;
+        if (snapshot.name) restored.name = snapshot.name;
+        if (snapshot.launchName) restored.launchName = snapshot.launchName;
+        if (snapshot.userNamed) restored.userNamed = true;
+        if (snapshot.title) restored.title = snapshot.title;
+        if (snapshot.checkout) restored.checkout = snapshot.checkout;
+        if (snapshot.startDir) restored.startDir = snapshot.startDir;
+        if (snapshot.taskRunId) restored.taskRunId = snapshot.taskRunId;
+        if (snapshot.parentSessionId) restored.parentSessionId = snapshot.parentSessionId;
+        if (snapshot.childAlias) restored.childAlias = snapshot.childAlias;
+        tabState = {
+          tabs: [...tabState.tabs, restored],
+          activeId: restored.id,
+        };
+        if (result.reason) sessionError = result.reason;
+      }
+    } finally {
+      poppingOut = false;
     }
   }
 
@@ -5285,7 +5437,7 @@
     onFindSession={() => (sessionSearchOpen ? closeChrome() : openSessionSearch())}
     {expanded}
     {onToggleExpanded}
-    onPopout={() => void openPopoutWindow("terminal", repoPath)}
+    onPopout={() => void handlePopoutTerminal()}
     {onClose}
     bind:overflowEl={sessionListTrigger}
     bind:menuOpen={dockMenuOpen}
@@ -8227,6 +8379,7 @@
               taskRunId={tab.taskRunId}
               resume={tab.resume}
               attachSessionId={tab.attachSessionId}
+              popoutMode={popoutMode}
               bind:this={sessions[tab.id]}
               warming={warming.has(tab.id)}
               repoPath={repoPath}
