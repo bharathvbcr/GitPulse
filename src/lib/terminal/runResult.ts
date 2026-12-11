@@ -73,10 +73,15 @@ export function formatRunSummary(res: TerminalRunResult): string {
 }
 
 const MAX_SUMMARY_CHARS = 400;
-const ANSI_ESCAPE = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
+const ANSI_ESCAPE = /\u001b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\))/g;
+
+/** Removes ANSI CSI/OSC escape sequences and normalizes PTY CRLF line endings. */
+export function stripAnsi(text: string): string {
+  return text.replace(ANSI_ESCAPE, "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+}
 
 function lines(text: string): string[] {
-  return text.replace(ANSI_ESCAPE, "").split(/\r?\n/);
+  return stripAnsi(text).split("\n");
 }
 
 function clampLine(line: string): string {
@@ -166,8 +171,8 @@ function failureLine(err: string, out: string): string {
  * Both streams are now kept in that case too.
  */
 export function formatRunDetail(res: TerminalRunResult): string {
-  const out = stream(res.stdout_tail);
-  const err = stream(res.stderr_tail);
+  const out = stripAnsi(stream(res.stdout_tail)).trim();
+  const err = stripAnsi(stream(res.stderr_tail)).trim();
   const parts: string[] = [];
 
   if (res.timed_out) parts.push(formatRunSummary(res));
@@ -203,6 +208,17 @@ export interface TerminalSpawned {
   cwd: string;
   /** The isolation the session runs under; absent for a session started without any. */
   isolation?: EffectiveIsolation;
+}
+
+/** Spawn acknowledgement for an allowlist-gated coverage PTY session (`cmd_coverage_pty_start`). */
+export interface CoveragePtyStarted {
+  id: string;
+  run_id: string;
+  shell: string;
+  cwd: string;
+  command: string;
+  gated: boolean;
+  policy?: PolicyVerdict | null;
 }
 
 /**

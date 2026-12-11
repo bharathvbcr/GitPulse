@@ -21,10 +21,16 @@
 </script>
 
 <script lang="ts">
-  import { untrack } from "svelte";
+  import { tick, untrack } from "svelte";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { invoke } from "../ipc/invoke";
-  import { runManviAction } from "../terminal/manviAction";
+  import {
+    startCoveragePtyAction,
+    type CoveragePtySessionHandle,
+  } from "../terminal/manviAction";
+  import CoverageTerminalPane, {
+    type CoverageTerminalStatus,
+  } from "./CoverageTerminalPane.svelte";
   import {
     Percent,
     RefreshCw,
@@ -398,6 +404,14 @@
   let issueNotice = $state<string | null>(null);
   let issueError = $state<string | null>(null);
   let issueUrl = $state<string | null>(null);
+  let activeCoveragePty = $state<CoveragePtySessionHandle | null>(null);
+  let coverageTerminalVisible = $state(false);
+  let coverageTerminalCollapsed = $state(false);
+  let coverageTerminalCommand = $state("");
+  let coverageTerminalStatus = $state<CoverageTerminalStatus>("running");
+  let coverageTerminalNotice = $state<string | null>(null);
+  let coverageTerminalDiagnostics = $state("");
+  let coverageTerminalPane = $state<ReturnType<typeof CoverageTerminalPane> | null>(null);
 
   let aiReady = $derived($aiReadiness.ready);
   let aiTarget = $derived(describeAiTarget($aiReadiness));
@@ -498,7 +512,18 @@
     return buildRunnablePlanSteps(aiGeneration.text);
   });
 
+  /** Terminates any active coverage PTY session unless it was handed off to the dock Console. */
+  function terminateUnpinnedCoveragePty() {
+    const active = activeCoveragePty;
+    if (!active || active.handedOff) return;
+    activeCoveragePty = null;
+    void active.stop().catch(() => {
+      // Already exited or reaped.
+    });
+  }
+
   function beginOps(): AsyncGuard {
+    terminateUnpinnedCoveragePty();
     opsInflight?.cancel();
     const guard = createAsyncGuard();
     opsInflight = guard;
@@ -507,6 +532,11 @@
 
   /** Drops all MANVI state; called on repo switch so stale output never leaks across repos. */
   function resetManvi() {
+    terminateUnpinnedCoveragePty();
+    coverageTerminalVisible = false;
+    coverageTerminalCommand = "";
+    coverageTerminalNotice = null;
+    coverageTerminalDiagnostics = "";
     generationInflight?.cancel();
     generationInflight = null;
     opsInflight?.cancel();
@@ -746,7 +776,7 @@
     let passed = false;
     const actionLabel = step.command ?? step.text;
     try {
-      const res = await runManviAction({
+      const res = await runCoverageInPty({
         repoPath,
         argv,
         actionKind: "coverage",
@@ -904,6 +934,85 @@
   }
 
   /**
+   * Executes one coverage command or coverage plan step inside a managed PTY
+   * session, streaming live ANSI output into `CoverageTerminalPane` and
+   * returning the finalized `TerminalRunResult` on completion, stop, or timeout.
+   */
+  async function runCoverageInPty(params: {
+    repoPath: string;
+    argv: string[];
+    actionKind: "coverage" | "coverage_generator";
+    journalKind: string;
+    label: string;
+  }): Promise<TerminalRunResult> {
+    coverageTerminalVisible = true;
+    coverageTerminalCollapsed = false;
+    coverageTerminalCommand = params.label;
+    coverageTerminalStatus = "running";
+    coverageTerminalNotice = null;
+    coverageTerminalDiagnostics = "";
+    await tick();
+    coverageTerminalPane?.reset();
+
+    const handle = await startCoveragePtyAction({
+      ...params,
+      onOutput(bytes) {
+        coverageTerminalPane?.writeBytes(bytes);
+      },
+      onNotice(message) {
+        coverageTerminalNotice = message;
+      },
+    });
+    activeCoveragePty = handle;
+    coverageTerminalCommand = handle.command || params.label;
+
+    try {
+      const res = await handle.result;
+      const detail = formatRunDetail(res);
+      coverageTerminalDiagnostics = detail;
+      if (handle.handedOff) {
+        coverageTerminalStatus = "handed_off";
+      } else if (res.timed_out) {
+        coverageTerminalStatus = "timed_out";
+      } else if (coverageTerminalStatus === "stopping" || handle.lastExit?.ended_by_gitpulse) {
+        coverageTerminalStatus = "stopped";
+      } else {
+        coverageTerminalStatus = runPassed(res) ? "passed" : "failed";
+      }
+      return res;
+    } finally {
+      if (activeCoveragePty?.sessionId === handle.sessionId) {
+        activeCoveragePty = null;
+      }
+    }
+  }
+
+  async function stopActiveCoveragePty() {
+    const active = activeCoveragePty;
+    if (!active || active.handedOff) return;
+    coverageTerminalStatus = "stopping";
+    try {
+      const res = await active.stop();
+      coverageTerminalDiagnostics = formatRunDetail(res);
+      coverageTerminalStatus = "stopped";
+    } catch (err) {
+      coverageTerminalNotice = formatError(err);
+    }
+  }
+
+  async function openActiveCoverageInConsole() {
+    const active = activeCoveragePty;
+    if (!active || active.handedOff) return;
+    try {
+      await active.handoffToConsole();
+      coverageTerminalStatus = "handed_off";
+      coverageTerminalNotice = "Session handed off to the dock Console. Navigating away will keep it running.";
+    } catch (err) {
+      coverageTerminalNotice = formatError(err);
+    }
+  }
+
+  /**
    * The single place a coverage command crosses IPC. The first attempt and an
    * automatic retry go through here identically, so a retry can never reach
    * the backend under looser terms than the command it replaces.
@@ -913,7 +1022,7 @@
     repoPath: string,
     actionLabel: string,
   ): Promise<TerminalRunResult> {
-    return runManviAction({
+    return runCoverageInPty({
       repoPath,
       argv,
       actionKind: "coverage_generator",
@@ -1222,6 +1331,7 @@
 
   $effect(() => {
     return () => {
+      terminateUnpinnedCoveragePty();
       scanInflight?.cancel();
       generationInflight?.cancel();
       opsInflight?.cancel();
@@ -1655,6 +1765,21 @@
         </div>
       {/if}
     </div>
+  {/if}
+
+  {#if coverageTerminalVisible}
+    <CoverageTerminalPane
+      bind:this={coverageTerminalPane}
+      bind:collapsed={coverageTerminalCollapsed}
+      command={coverageTerminalCommand}
+      status={coverageTerminalStatus}
+      notice={coverageTerminalNotice}
+      diagnosticsText={coverageTerminalDiagnostics}
+      onStop={() => void stopActiveCoveragePty()}
+      onOpenInConsole={() => void openActiveCoverageInConsole()}
+      onResize={(rows, cols) => void activeCoveragePty?.resize(rows, cols)}
+      onDismiss={() => (coverageTerminalVisible = false)}
+    />
   {/if}
 
   <!-- Only the families that still need something. A row per family saying

@@ -74,7 +74,9 @@ interface LaunchRequest {
    * request, open a tab and report capacity refusals, and `agentPromptArgs`
    * already returns "no arguments" for a promptless launch of any kind.
    */
-  launcher: TabKind | "reference";
+  launcher: TabKind | "reference" | "attach";
+  /** Existing backend PTY session ID to attach to in the dock Console (`requestAttach`). */
+  attachSessionId?: string;
   /**
    * Text to type into the panel's recipient session (`requestReference`), not
    * a session to open. The panel's own checkout is `repoPath`; `referenceCheckout`
@@ -306,6 +308,30 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
         "The terminal did not take the text in time. Open a terminal session and send it again.",
       );
     },
+    /**
+     * Hands an already-running managed PTY session (such as an active coverage
+     * run) into the dock Console without interrupting the running process.
+     */
+    async requestAttach(
+      repoPath: string,
+      sessionId: string,
+      options?: { name?: string },
+      signal?: AbortSignal,
+    ): Promise<void> {
+      const cleanId = sessionId.trim();
+      if (!cleanId) throw new Error("A terminal attach request needs a session id");
+      const trimmedName = options?.name?.trim();
+      return enqueue(
+        {
+          repoPath,
+          launcher: "attach",
+          attachSessionId: cleanId,
+          ...(trimmedName ? { name: trimmedName } : {}),
+        },
+        signal,
+        "The dock Console did not open in time to attach this session.",
+      );
+    },
     /** Whether a launch is waiting to be claimed; a caller with its own queue waits for this. */
     get busy(): boolean {
       return busy;
@@ -389,6 +415,20 @@ export function claimedReference(
 ): { text: string; checkout: string } | null {
   if (request.launcher !== "reference" || !request.reference) return null;
   return { text: request.reference, checkout: request.referenceCheckout ?? "" };
+}
+
+/**
+ * The session id and optional tab title of a claimed `requestAttach` request,
+ * or null for any other launch request.
+ */
+export function claimedAttach(
+  request: Pick<LaunchRequest, "launcher" | "attachSessionId" | "name">,
+): { sessionId: string; name?: string } | null {
+  if (request.launcher !== "attach" || !request.attachSessionId) return null;
+  return {
+    sessionId: request.attachSessionId,
+    ...(request.name ? { name: request.name } : {}),
+  };
 }
 
 export const AGENT_KICKOFF_EVENT = "gitpulse-agent-kickoff";

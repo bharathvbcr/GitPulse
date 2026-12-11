@@ -38,6 +38,7 @@ pub type OutputChannel = Channel<InvokeResponseBody>;
 pub const END_OF_OUTPUT: &str = "\"end\"";
 
 type SendFn = dyn Fn(&str, Frame<'_>) -> Result<(), String> + Send + Sync;
+pub(super) type ByteTap = Arc<dyn Fn(&[u8]) + Send + Sync>;
 
 enum Frame<'a> {
     Bytes(&'a [u8]),
@@ -127,6 +128,23 @@ impl OutputSink {
     /// Whether a view behind this sink answers the program's queries.
     pub(super) fn answers_queries(&self) -> bool {
         self.answers_queries
+    }
+
+    /// Mirrors every byte chunk into `on_bytes` before forwarding to `self`.
+    /// Used by managed coverage PTY sessions so a bounded in-memory tail is
+    /// still available on platforms without `gitpulse-ptyd` transcripts.
+    pub(super) fn tee(self, on_bytes: ByteTap) -> Self {
+        let inner = self.send;
+        let answers_queries = self.answers_queries;
+        Self {
+            send: Arc::new(move |id, frame| {
+                if let Frame::Bytes(data) = frame {
+                    on_bytes(data);
+                }
+                (inner)(id, frame)
+            }),
+            answers_queries,
+        }
     }
 
     /// Delivers `data`, one message. `Err` is the transport's: the page is gone
