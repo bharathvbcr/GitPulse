@@ -102,6 +102,7 @@ fn hand_arguments(name: &str) -> Option<Value> {
             "pool_id": "pool-probe", "pool_token": "gpst_probe_0123456789abcdef"
         }),
         "waylode_worktree_merge_batch" => json!({ "lanes": [{ "branch": "feat/untrusted" }] }),
+        "waylode_pr_orchestrate" => json!({ "action": "plan", "head_branch": "feat/untrusted" }),
         _ => return None,
     })
 }
@@ -246,6 +247,7 @@ fn the_hand_arguments_and_declared_reads_name_real_tools() {
         "waylode_merge_tasks",
         "waylode_terminal_adopt_pool",
         "waylode_worktree_merge_batch",
+        "waylode_pr_orchestrate",
     ] {
         assert!(
             names.iter().any(|name| name == stale),
