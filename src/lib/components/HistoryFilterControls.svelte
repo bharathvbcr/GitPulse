@@ -14,14 +14,17 @@
     formatLocalIsoDate,
     readFilterTokens,
     upsertFilterToken,
-    type MergeFilterValue,
-    type SignedFilterValue,
+    type MergeFilter,
+    type SignedFilter,
   } from "../filter/queryTokens";
   import { portal } from "../dom/portal";
+  import { foldTarget } from "../ui/headerSlots";
   import { popover, popoverExit, restoreFocusTo } from "../ui/popover";
   import { LAYERS } from "../ui/layers";
 
   type OpenMenu = "date" | "topology" | "more" | null;
+
+  const folded = $derived($foldTarget !== null);
 
   let openMenu = $state<OpenMenu>(null);
   let dateBtn: HTMLButtonElement | undefined = $state();
@@ -55,11 +58,11 @@
     filterStore.setSearch(next);
   }
 
-  function setMerges(value: MergeFilterValue | null) {
+  function setMerges(value: MergeFilter | null) {
     setToken("merges", value);
   }
 
-  function setSigned(value: SignedFilterValue | null) {
+  function setSigned(value: SignedFilter | null) {
     setToken("signed", value);
   }
 
@@ -101,53 +104,56 @@
   {/if}
 {/snippet}
 
-<div class="flex items-center gap-1.5" data-history-filter-menu>
+<div class="flex items-center {folded ? 'gap-1' : 'gap-1.5'}" data-history-filter-menu>
   <button
     type="button"
     bind:this={dateBtn}
-    class="gp-btn"
+    class="gp-btn {folded ? 'px-1.5!' : ''}"
     data-size="sm"
     data-active={dateActive || openMenu === "date"}
     data-history-filter-trigger="date"
+    aria-label="Date"
     aria-expanded={openMenu === "date"}
     aria-haspopup="true"
     onclick={() => toggleMenu("date")}
     title="Filter commits by date or date range (date:, since:, until:)"
   >
     <Calendar size={12} aria-hidden="true" />
-    <span>Date</span>
+    {#if !folded}<span>Date</span>{/if}
   </button>
 
   <button
     type="button"
     bind:this={topologyBtn}
-    class="gp-btn"
+    class="gp-btn {folded ? 'px-1.5!' : ''}"
     data-size="sm"
     data-active={topologyActive || openMenu === "topology"}
     data-history-filter-trigger="topology"
+    aria-label="Topology"
     aria-expanded={openMenu === "topology"}
     aria-haspopup="true"
     onclick={() => toggleMenu("topology")}
     title="Filter commits by merge topology (first-parent:true, merges:no, merges:only)"
   >
     <GitMerge size={12} aria-hidden="true" />
-    <span>Topology</span>
+    {#if !folded}<span>Topology</span>{/if}
   </button>
 
   <button
     type="button"
     bind:this={moreBtn}
-    class="gp-btn"
+    class="gp-btn {folded ? 'px-1.5!' : ''}"
     data-size="sm"
     data-active={moreActive || openMenu === "more"}
     data-history-filter-trigger="more"
+    aria-label="More"
     aria-expanded={openMenu === "more"}
     aria-haspopup="true"
     onclick={() => toggleMenu("more")}
     title="Filter commits by body, pickaxe (-S), diff regex (-G), or signature (signed:)"
   >
     <SlidersHorizontal size={12} aria-hidden="true" />
-    <span>More</span>
+    {#if !folded}<span>More</span>{/if}
   </button>
 </div>
 
@@ -332,7 +338,7 @@
             data-active={parsed.signed === opt.value}
             role="radio"
             aria-checked={parsed.signed === opt.value}
-            onclick={() => setSigned(opt.value as SignedFilterValue | null)}
+            onclick={() => setSigned(opt.value as SignedFilter | null)}
           >
             {opt.label}
           </button>

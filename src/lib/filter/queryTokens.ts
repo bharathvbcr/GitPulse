@@ -7,20 +7,20 @@
  * can type, copy, and edit every filter directly.
  */
 
-export type MergeFilterValue = "only" | "no";
-export type SignedFilterValue = "good" | "bad" | "unsigned";
+export type MergeFilter = "only" | "no";
+export type SignedFilter = "good" | "bad" | "unsigned";
 
 export interface ParsedFilterState {
   since: string;
   until: string;
   date: string;
-  merges: MergeFilterValue | null;
+  merges: MergeFilter | null;
   firstParent: boolean;
   grep: string;
   body: string;
   pickaxe: string;
   diffRegex: string;
-  signed: SignedFilterValue | null;
+  signed: SignedFilter | null;
   regex: boolean;
   caseSensitive: boolean;
 }
