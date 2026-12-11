@@ -8349,6 +8349,7 @@ fn run_notify_direct(argument: Option<&str>, input: &HookInput) -> Result<HookOu
     }
     let out = run_notify_direct_within(argument, input, &notify_drops::PROCESS_DROPS, None);
     if argument == Some("tool_finished") {
+        record_post_tool_claim(input);
         report_agent_touched_file(input);
     }
     out
