@@ -13,7 +13,7 @@
   import { untrack } from "svelte";
   import { barWidthPct, formatDuration } from "../delivery/timeline";
   import { formatRelativeTime } from "../format";
-  import { readRunRows, runWindowOf, RUN_ACTIVITY_ROWS } from "../ledger/runActivity";
+  import { readRunRows, runSessionIds, runWindowOf, RUN_ACTIVITY_ROWS } from "../ledger/runActivity";
   import {
     SEGMENT_LABELS,
     formatTokens,
@@ -24,7 +24,6 @@
     type RunTimeline,
   } from "../ledger/runTimeline";
   import type { TaskRun } from "../workbench/client";
-  import { currentRepoPath } from "../stores/repoStore";
   import { describeFailure } from "../ui/copy/describeFailure";
   import Skeleton from "./Skeleton.svelte";
   import LiveSpendHud from "./LiveSpendHud.svelte";
@@ -118,7 +117,15 @@
         {/if}
         {#if timeline.lastActivityMs !== null} · last activity {formatRelativeTime(Math.floor(timeline.lastActivityMs / 1000), Math.floor((readAt || now) / 1000))}{/if}
       </span>
-      <LiveSpendHud variant="run" repoPath={$currentRepoPath} runTokens={timeline.tokens} />
+      <LiveSpendHud
+        variant="run"
+        repoPath={run.cwd}
+        sessionIds={runSessionIds(run)}
+        runTokens={timeline.tokens}
+        model={run.model_choice?.model ?? null}
+        active={open && active}
+        refreshKey={run.revision}
+      />
     </p>
 
     {#if timeline.capped}<p class="meta" data-testid="agent-activity-capped">Showing the newest {RUN_ACTIVITY_ROWS} rows; earlier activity is not shown, so the totals above cover only what is.</p>{/if}

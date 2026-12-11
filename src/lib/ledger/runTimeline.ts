@@ -119,6 +119,8 @@ export interface TokenTotals {
   total: number;
   /** Responses counted. */
   responses: number;
+  /** Latest response's input + cache_read + cache_creation tokens for context-fill fallback. */
+  lastTurnContextTokens?: number;
 }
 
 export interface RunTimeline {
@@ -392,6 +394,9 @@ export function projectRunTimeline(
   let cacheRead = 0;
   let cacheCreation = 0;
   let responses = 0;
+  let lastUsageAtMs: number | null = null;
+  let lastUsageId = Number.NEGATIVE_INFINITY;
+  let lastTurnContextTokens = 0;
   let last: number | null = null;
   const touch = (at: number | null) => {
     if (at !== null && (last === null || at > last)) last = at;
@@ -420,15 +425,31 @@ export function projectRunTimeline(
         const usage = detail?.usage;
         if (usage === null || typeof usage !== "object") break;
         const counts = usage as Record<string, unknown>;
-        const parts = [counts.input, counts.output, counts.cache_read, counts.cache_creation].map(count);
-        // A response whose counts are not all numbers is not summed in part.
-        if (parts.some((part) => part === null)) break;
-        input += parts[0] as number;
-        output += parts[1] as number;
-        cacheRead += parts[2] as number;
-        cacheCreation += parts[3] as number;
+        const rowInput = count(counts.input);
+        const rowOutput = count(counts.output);
+        const rowCacheRead =
+          counts.cache_read === undefined || counts.cache_read === null ? 0 : count(counts.cache_read);
+        const rowCacheCreation =
+          counts.cache_creation === undefined || counts.cache_creation === null ? 0 : count(counts.cache_creation);
+        // A response whose required or provided counts are not valid numbers is not summed in part.
+        if (rowInput === null || rowOutput === null || rowCacheRead === null || rowCacheCreation === null) break;
+        const rowAtMs = finiteTime(row);
+        const turnContext = rowInput + rowCacheRead + rowCacheCreation;
+        const isNewer =
+          responses === 0 ||
+          (rowAtMs !== null && (lastUsageAtMs === null || rowAtMs > lastUsageAtMs)) ||
+          (rowAtMs === lastUsageAtMs && row.id >= lastUsageId);
+        if (isNewer) {
+          lastUsageAtMs = rowAtMs;
+          lastUsageId = row.id;
+          lastTurnContextTokens = turnContext;
+        }
+        input += rowInput;
+        output += rowOutput;
+        cacheRead += rowCacheRead;
+        cacheCreation += rowCacheCreation;
         responses += 1;
-        touch(finiteTime(row));
+        touch(rowAtMs);
         break;
       }
       default:
@@ -456,6 +477,7 @@ export function projectRunTimeline(
             cacheCreation,
             total: input + output + cacheRead + cacheCreation,
             responses,
+            lastTurnContextTokens,
           },
     lastActivityMs: last,
     capped: rows.length >= rowLimit,

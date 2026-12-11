@@ -13,11 +13,12 @@ const here = dirname(fileURLToPath(import.meta.url));
 const read = (rel: string) => readFileSync(join(here, rel), "utf8");
 
 describe("Wave-2 Power Ergonomics UI wiring", () => {
-  it("renders LiveSpendHud with tokens, spend, and context formatting", () => {
+  it("renders LiveSpendHud with tokens, spend, and latest-turn context formatting", () => {
     const { body } = render(LiveSpendHud, {
       props: {
         variant: "run",
         repoPath: "/repo",
+        sessionIds: ["run-1"],
         runTokens: {
           input: 100_000,
           output: 20_000,
@@ -25,6 +26,7 @@ describe("Wave-2 Power Ergonomics UI wiring", () => {
           cacheCreation: 10_000,
           total: 190_000,
           responses: 4,
+          lastTurnContextTokens: 170_000,
         },
         model: "claude-sonnet-4",
       },
@@ -35,11 +37,16 @@ describe("Wave-2 Power Ergonomics UI wiring", () => {
     expect(body).toContain('data-tone="warn"');
   });
 
-  it("mounts LiveSpendHud in StatusBar, TerminalPanel, and RunActivity", () => {
+  it("mounts LiveSpendHud in StatusBar, TerminalPanel, and RunActivity with scoped run props", () => {
     const statusBody = render(StatusBar, { props: {} }).body;
     expect(statusBody).toContain('data-testid="statusbar-spend-hud"');
     expect(read("TerminalPanel.svelte")).toContain('<LiveSpendHud variant="terminal"');
-    expect(read("RunActivity.svelte")).toContain('<LiveSpendHud variant="run"');
+    const runActivity = read("RunActivity.svelte");
+    expect(runActivity).toContain('variant="run"');
+    expect(runActivity).toContain("repoPath={run.cwd}");
+    expect(runActivity).toContain("sessionIds={runSessionIds(run)}");
+    expect(runActivity).toContain("active={open && active}");
+    expect(runActivity).toContain("refreshKey={run.revision}");
   });
 
   it("renders Policy dry-run simulator and grant modal trigger in PolicyActivity", () => {

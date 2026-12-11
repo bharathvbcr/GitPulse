@@ -6,6 +6,7 @@
     formatCompactTokens,
     formatUsd,
     spendApi,
+    startSpendPolling,
     type SpendSummary,
   } from "../insights/spendHud";
   import type { TokenTotals } from "../ledger/runTimeline";
@@ -16,16 +17,25 @@
   let {
     variant = "statusbar",
     repoPath = null,
+    sessionIds = undefined,
     runTokens = null,
     model = null,
+    active = true,
+    refreshKey = 0,
+    pollIntervalMs = 10_000,
   }: {
     variant?: "statusbar" | "terminal" | "run";
     repoPath?: string | null;
+    sessionIds?: readonly string[];
     runTokens?: TokenTotals | null;
     model?: string | null;
+    active?: boolean;
+    refreshKey?: number | string;
+    pollIntervalMs?: number;
   } = $props();
 
   let summary = $state<SpendSummary | null>(null);
+  let lastRepo = "";
   let fetchSeq = 0;
 
   async function refreshSpend(repo: string) {
@@ -42,12 +52,26 @@
 
   $effect(() => {
     const repo = repoPath;
+    const isActive = active;
+    const _refresh = refreshKey;
+    void _refresh;
     if (!repo) {
+      lastRepo = "";
       summary = null;
       return;
     }
-    untrack(() => {
-      void refreshSpend(repo);
+    if (repo !== lastRepo) {
+      lastRepo = repo;
+      summary = null;
+    }
+    return startSpendPolling({
+      enabled: isTauri() && isActive,
+      intervalMs: pollIntervalMs,
+      onRefresh: () => {
+        untrack(() => {
+          void refreshSpend(repo);
+        });
+      },
     });
   });
 
@@ -59,8 +83,10 @@
 
   const hud = $derived(
     computeLiveSpendHud({
+      variant,
+      sessionIds,
       summary,
-      maviSummaries,
+      maviSummaries: variant === "run" ? [] : maviSummaries,
       runTokens,
       model,
     }),
