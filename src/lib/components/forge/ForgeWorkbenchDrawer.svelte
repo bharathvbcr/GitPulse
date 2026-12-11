@@ -32,8 +32,11 @@
   import { formatError } from "../../ui/formatError";
   import { openExternal } from "../../desktop/openExternal";
   import { askConfirm } from "../../stores/modalStore";
+  import { isMacOS } from "../../platform";
   import Checkbox from "../Checkbox.svelte";
   import UnifiedPatchView from "../UnifiedPatchView.svelte";
+
+  const macos = isMacOS();
 
   let {
     isOpen = false,
@@ -377,7 +380,7 @@
               </div>
 
               <div class="flex items-center justify-between gap-2 flex-wrap">
-                <div class="gp-segmented" role="tablist" aria-label="Pull request diff views">
+                <div class="gp-segmented" class:gp-liquid-tabs={macos} role="tablist" aria-label="Pull request diff views">
                   <button
                     type="button"
                     role="tab"

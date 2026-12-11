@@ -128,6 +128,7 @@
   let bitbucketDrawerOpen = $state(false);
   let bitbucketDrawerMounted = $state(false);
   let discoveredForge = $state<ForgeRepoRef | null>(null);
+  let lastDiscoveredKind: ForgeRepoRef["kind"] | null = null;
   let gitlabReadOnly = $state(false);
   let gitlabSetupNotice = $state<string | null>(null);
   const isGitLab = $derived(discoveredForge?.kind === "git_lab");
@@ -142,6 +143,7 @@
   $effect(() => {
     const repo = $currentRepoPath;
     if (!repo) {
+      lastDiscoveredKind = null;
       discoveredForge = null;
       gitlabReadOnly = false;
       gitlabSetupNotice = null;
@@ -150,8 +152,13 @@
     void discoverForgeRemote(repo).then(
       (ref) => {
         if ($currentRepoPath !== repo) return;
-        const prevKind = discoveredForge?.kind ?? null;
+        const prevKind = lastDiscoveredKind;
+        lastDiscoveredKind = ref?.kind ?? null;
         discoveredForge = ref;
+        if (ref?.kind === "git_lab" || ref?.kind === "bitbucket") {
+          workflowsInflight?.cancel();
+          workflowsLoading = false;
+        }
         if (ref?.kind === "git_lab" && prevKind !== "git_lab") {
           void loadFor(repo, true);
         }
@@ -1220,7 +1227,14 @@
        with gh missing, signed out or rate limited. -->
   <OutgoingCommitReview />
 
-  {#if isBitbucket}
+  {#if (loading && !ctx) || (workflowsLoading && !workflows)}
+    <div class="space-y-4">
+      <Skeleton variant="card" count={2} />
+      <div class="space-y-2 pt-2">
+        <Skeleton variant="text" count={4} height="2.5rem" />
+      </div>
+    </div>
+  {:else if isBitbucket}
     <div class="gp-card p-4 flex items-center justify-between gap-3 bg-surface">
       <div class="min-w-0">
         <div class="text-sm font-medium text-textPrimary">Bitbucket Pull Requests</div>
@@ -1237,13 +1251,6 @@
       >
         Open Bitbucket Drawer
       </button>
-    </div>
-  {:else if (loading && !ctx) || (!isGitLab && workflowsLoading && !workflows)}
-    <div class="space-y-4">
-      <Skeleton variant="card" count={2} />
-      <div class="space-y-2 pt-2">
-        <Skeleton variant="text" count={4} height="2.5rem" />
-      </div>
     </div>
   {:else if ctx?.error}
     <div class="gp-notice" data-tone="unknown" role="status">

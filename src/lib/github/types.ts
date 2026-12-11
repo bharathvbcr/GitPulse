@@ -263,3 +263,10 @@ export interface GitHubContext extends GitHubContextBase {
   issues_truncated: boolean;
   issues_error?: string | null;
 }
+
+/** Mirrors Rust `GitLabContext` (`#[serde(flatten)]` over `GitHubContext`). */
+export interface GitLabContext extends GitHubContextBase, GitHubContext {
+  cli_authenticated: boolean;
+  read_only_fallback: boolean;
+  setup_notice: string | null;
+}

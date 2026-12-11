@@ -1,7 +1,9 @@
 import { invoke } from "../ipc/invoke";
-import type { GitHubContext, PullRequestDetail, PullRequestDiff } from "../github/types";
+import type { GitHubContext, GitLabContext, PullRequestDetail, PullRequestDiff } from "../github/types";
 import type { Guarded } from "../stores/harnessStore";
 import { taskWrite, type Task, type TaskDraft, type TaskStatus } from "../workbench/client";
+
+export type { GitLabContext };
 
 /** Mirrors Rust `ForgeKind` (`#[serde(rename_all = "snake_case")]`). */
 export type ForgeKind = "git_hub" | "git_lab" | "bitbucket";
@@ -18,13 +20,6 @@ export interface ForgeNoteReceipt {
   id: string;
   url: string | null;
   body: string;
-}
-
-/** Mirrors Rust `GitLabContext` (`#[serde(flatten)]` over `GitHubContext`). */
-export interface GitLabContext extends GitHubContext {
-  cli_authenticated: boolean;
-  read_only_fallback: boolean;
-  setup_notice: string | null;
 }
 
 /** Mirrors Rust `GitLabPrAction` (`#[serde(tag = "kind", rename_all = "snake_case")]`). */
