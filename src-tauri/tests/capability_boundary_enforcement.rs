@@ -1,5 +1,7 @@
 #![cfg(unix)]
 
+mod common;
+
 use serde_json::json;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
@@ -59,7 +61,7 @@ fn wait_for_file(path: &Path, timeout: Duration) {
         if path.exists() {
             return;
         }
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(100));
     }
     panic!("timed out waiting for {}", path.display());
 }
