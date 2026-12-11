@@ -54,7 +54,7 @@ const NOT_A_CLASSIFIER: readonly Entry[] = [
   { file: "lib/repos/gitPreflight.ts", line: "if (e.length > 320 || /[\\s<>\\u0000-\\u001f\\u007f]/.test(e) || at <= 0 || at === e.length - 1) {", why: "validates an email address the user typed (`e` is the email)" },
   { file: "lib/repos/paths.ts", line: "if (/Mac|Macintosh|Win/i.test(platform) || /Mac OS X|Windows/i.test(ua)) {", why: "reads the browser's platform and user agent, not an error" },
   { file: "lib/stores/mutationScan.ts", line: "if (isRange(inner) && !templateType.test(String((inner as { type?: unknown }).type))) {", why: "tests a syntax-tree node's type name in a source scan" },
-  { file: "lib/stores/repoStore.ts", line: "runMutating(\"commit\", message.split(\"\\n\")[0].slice(0, 80), (path) =>", count: 2, why: "takes the first line of the commit message the user typed, for the activity label" },
+  { file: "lib/stores/repoStore.ts", line: "message.split(\"\\n\")[0].slice(0, 80),", count: 2, why: "takes the first line of the commit message the user typed, for the activity label" },
   { file: "lib/stores/sourceScan.ts", line: "const next = rest.search(/\\n  (?:async )?function \\w+\\(|\\n<\\/script>/);", why: "searches source text for the next function, in a source scan" },
   { file: "lib/terminal/xtermLogger.ts", line: "return trimmed === \"\" || trimmed === \"null\" || trimmed === \"undefined\";", count: 2, why: "recognises the empty shader/program info log that @xterm/addon-webgl hands its logger on a lost WebGL context (`null` coerced to text); a third-party renderer's log message, not a backend error" },
 ];
