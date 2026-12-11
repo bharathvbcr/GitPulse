@@ -38,7 +38,7 @@
 
 {#if visible && primary}
   <div
-    class="rg-bar shrink-0 flex items-center gap-3 px-3 py-1.5 border-b border-warn/30 bg-warn/10 text-xs select-none"
+    class="rg-bar shrink-0 flex items-center gap-3 px-3 py-1.5 bg-warn/10 text-xs select-none"
     role="status"
     aria-live="polite"
     data-testid="rate-governor-bar"

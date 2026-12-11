@@ -4070,7 +4070,7 @@
     {@const remaining = rateGovernorStore.remainingForItemMs(queuedRecovery.item)}
     {@const busy = rateGovernorStore.busySessions.has(queuedRecovery.item.sessionId)}
     <div
-      class="shrink-0 flex items-center justify-between gap-2 px-3 py-1 border-t border-warn/35 bg-warn/10 text-micro"
+      class="shrink-0 flex items-center justify-between gap-2 px-3 py-1 bg-warn/10 text-micro"
       role="status"
       data-testid="terminal-rate-limit-banner"
     >

@@ -1,6 +1,7 @@
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke } from "../ipc/invoke";
 import { isTauri } from "../platform";
+import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
 import { toastStore } from "./toastStore";
 
 export type RecoverySessionKind = "mavi" | "terminal";
@@ -32,12 +33,12 @@ export interface ProviderRecoverySnapshot {
   readonly resetAtMs: number | null;
   readonly autoResumeEnabled: boolean;
   readonly lastReason: string | null;
-  readonly queued: readonly QueuedRecovery[];
+  readonly queued: QueuedRecovery[];
 }
 
 export interface RateGovernorSnapshot {
   readonly generatedAtMs: number;
-  readonly providers: readonly ProviderRecoverySnapshot[];
+  readonly providers: ProviderRecoverySnapshot[];
 }
 
 export interface RateGovernorNotice {
@@ -118,7 +119,7 @@ class RateGovernorStore {
 
   private refCount = 0;
   private unlisteners: UnlistenFn[] = [];
-  private tickHandle: ReturnType<typeof setInterval> | null = null;
+  private stopTicker: (() => void) | null = null;
 
   get providers(): readonly ProviderRecoverySnapshot[] {
     return this.snapshot.providers;
@@ -200,7 +201,7 @@ class RateGovernorStore {
   start(): () => void {
     this.refCount += 1;
     if (this.refCount === 1) {
-      this.tickHandle = setInterval(() => {
+      this.stopTicker = createAdaptiveTimer(() => {
         if (this.snapshot.providers.length > 0 || this.drawerOpen) {
           this.nowMs = Date.now();
         }
@@ -213,9 +214,9 @@ class RateGovernorStore {
     return () => {
       this.refCount = Math.max(0, this.refCount - 1);
       if (this.refCount === 0) {
-        if (this.tickHandle !== null) {
-          clearInterval(this.tickHandle);
-          this.tickHandle = null;
+        if (this.stopTicker !== null) {
+          this.stopTicker();
+          this.stopTicker = null;
         }
         for (const unlisten of this.unlisteners) {
           try {
@@ -289,7 +290,7 @@ class RateGovernorStore {
       }
     } catch (err) {
       toastStore.error(
-        `Could not resume session: ${err instanceof Error ? err.message : String(err)}`,
+        `Couldn't resume session: ${err instanceof Error ? err.message : String(err)}`,
       );
     } finally {
       this.setBusy(sessionId, false);
@@ -307,7 +308,7 @@ class RateGovernorStore {
       }
     } catch (err) {
       toastStore.error(
-        `Could not remove session from recovery queue: ${err instanceof Error ? err.message : String(err)}`,
+        `Couldn't remove session from recovery queue: ${err instanceof Error ? err.message : String(err)}`,
       );
     } finally {
       this.setBusy(sessionId, false);
@@ -326,7 +327,7 @@ class RateGovernorStore {
       }
     } catch (err) {
       toastStore.error(
-        `Could not update auto-resume: ${err instanceof Error ? err.message : String(err)}`,
+        `Couldn't update auto-resume: ${err instanceof Error ? err.message : String(err)}`,
       );
     } finally {
       this.setBusy(sessionId, false);
@@ -344,7 +345,7 @@ class RateGovernorStore {
       }
     } catch (err) {
       toastStore.error(
-        `Could not update provider auto-resume: ${err instanceof Error ? err.message : String(err)}`,
+        `Couldn't update provider auto-resume: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
   }
@@ -361,7 +362,7 @@ class RateGovernorStore {
       }
     } catch (err) {
       toastStore.error(
-        `Could not reorder recovery queue: ${err instanceof Error ? err.message : String(err)}`,
+        `Couldn't reorder recovery queue: ${err instanceof Error ? err.message : String(err)}`,
       );
     } finally {
       this.setBusy(sessionId, false);

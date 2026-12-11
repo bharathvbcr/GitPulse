@@ -75,21 +75,21 @@
 
 {#if isOpen}
   <div
-    class="fixed inset-0 bg-black/25"
+    class="gp-scrim bg-black/25"
     style:z-index={LAYERS.MODAL - 1}
     aria-hidden="true"
     onclick={onClose}
   ></div>
 
   <div
-    class="rg-drawer fixed top-0 right-0 bottom-0 w-80 max-w-[calc(100vw-20px)] flex flex-col bg-surface border-l border-edge shadow-float text-textPrimary"
+    class="rg-drawer fixed top-0 right-0 bottom-0 w-80 max-w-[calc(100vw-20px)] flex flex-col bg-surface shadow-float text-textPrimary"
     style:z-index={LAYERS.MODAL}
     role="dialog"
     aria-modal="true"
     aria-label="Recovery Queue"
     data-testid="rate-governor-drawer"
   >
-    <header class="flex items-start justify-between gap-2 px-3.5 py-3 border-b border-edge">
+    <header class="flex items-start justify-between gap-2 px-3.5 py-3">
       <div class="min-w-0">
         <div class="flex items-center gap-2">
           <h2 class="text-xs font-semibold text-textPrimary">Recovery Queue</h2>
@@ -113,7 +113,7 @@
     </header>
 
     {#if providers.length > 0}
-      <div class="flex items-center gap-1.5 px-3.5 py-2 border-b border-edge/70 overflow-x-auto">
+      <div class="flex items-center gap-1.5 px-3.5 py-2 bg-surfaceElevated/40 overflow-x-auto">
         <button
           type="button"
           class="gp-btn"
