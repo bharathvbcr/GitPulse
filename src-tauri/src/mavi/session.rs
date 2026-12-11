@@ -15,7 +15,7 @@
 
 use super::wire::{self, Signal};
 use super::worktree::{self, Fingerprint};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -62,16 +62,6 @@ const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 /// collector in tests.
 pub(crate) type Emit = Arc<dyn Fn(&'static str, Value) + Send + Sync>;
 
-/// Backend agent runtime powering a Mavi thread.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum MaviBackend {
-    #[default]
-    Claude,
-    Codex,
-    Acp,
-}
-
 /// Where the agent runs.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case", tag = "kind")]
@@ -98,8 +88,6 @@ pub enum MaviPhase {
 #[derive(Debug, Clone, Serialize)]
 pub struct MaviSummary {
     pub id: String,
-    #[serde(default)]
-    pub backend: MaviBackend,
     pub target: MaviTarget,
     pub mode: String,
     pub model: Option<String>,
@@ -208,7 +196,6 @@ pub(crate) struct ReconnectPolicy {
 
 pub(crate) struct Session {
     pub id: String,
-    pub backend: MaviBackend,
     pub target: MaviTarget,
     pub model: Option<String>,
     pub started_at_ms: u64,
@@ -228,7 +215,6 @@ pub(crate) struct Session {
     pub resumed: Option<String>,
     events: Mutex<Option<mpsc::Sender<Msg>>>,
     stdin: Arc<Mutex<Option<mpsc::Sender<String>>>>,
-    backend_ctrl: Mutex<Option<tokio::sync::mpsc::UnboundedSender<super::codex::BackendControl>>>,
     core: Mutex<Core>,
     /// What this thread last told the notification hub it stands asking for
     /// (`super::alerts`). Its own lock, taken before `core` and held while
@@ -317,7 +303,6 @@ impl Session {
         let reg_arc = Arc::new(registration);
         let session = Arc::new(Session {
             id,
-            backend: MaviBackend::Claude,
             target,
             model,
             started_at_ms: now,
@@ -328,7 +313,6 @@ impl Session {
             resumed,
             events: Mutex::new(None),
             stdin: Arc::new(Mutex::new(Some(stdin_tx))),
-            backend_ctrl: Mutex::new(None),
             core: Mutex::new(Core {
                 mode,
                 ring: VecDeque::new(),
@@ -389,126 +373,6 @@ impl Session {
         })
         .map_err(|e| e.to_string())?;
         Ok(session)
-    }
-
-    /// Starts a Mavi session backed by `CodexAppServerClient` (`MaviBackend::Codex`).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn spawn_codex(
-        id: String,
-        target: MaviTarget,
-        mode: String,
-        model: Option<String>,
-        config: crate::remote::codex_app_server::CodexLaunchConfig,
-        emit: Emit,
-        resumed: Option<String>,
-    ) -> Result<Arc<Session>, String> {
-        let (ctrl_tx, ctrl_rx) =
-            tokio::sync::mpsc::unbounded_channel::<super::codex::BackendControl>();
-        let (session, msg_tx) = Self::new_backend_session(
-            id,
-            MaviBackend::Codex,
-            target,
-            mode,
-            model.clone(),
-            emit,
-            resumed.clone(),
-            ctrl_tx,
-        )?;
-        super::codex::spawn_codex_driver(config, model, resumed, msg_tx, ctrl_rx)?;
-        Ok(session)
-    }
-
-    /// Starts a Mavi session backed by `AcpClient` (`MaviBackend::Acp`).
-    pub(crate) fn spawn_acp(
-        id: String,
-        target: MaviTarget,
-        mode: String,
-        model: Option<String>,
-        config: crate::acp::AcpLaunchConfig,
-        cwd: String,
-        emit: Emit,
-    ) -> Result<Arc<Session>, String> {
-        let (ctrl_tx, ctrl_rx) =
-            tokio::sync::mpsc::unbounded_channel::<super::codex::BackendControl>();
-        let (session, msg_tx) = Self::new_backend_session(
-            id,
-            MaviBackend::Acp,
-            target,
-            mode,
-            model.clone(),
-            emit,
-            None,
-            ctrl_tx,
-        )?;
-        super::codex::spawn_acp_driver(config, cwd, model, msg_tx, ctrl_rx)?;
-        Ok(session)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn new_backend_session(
-        id: String,
-        backend: MaviBackend,
-        target: MaviTarget,
-        mode: String,
-        model: Option<String>,
-        emit: Emit,
-        resumed: Option<String>,
-        ctrl_tx: tokio::sync::mpsc::UnboundedSender<super::codex::BackendControl>,
-    ) -> Result<(Arc<Session>, mpsc::Sender<Msg>), String> {
-        let now = now_ms();
-        let session = Arc::new(Session {
-            id,
-            backend,
-            target,
-            model,
-            started_at_ms: now,
-            child: Arc::new(Mutex::new(None)),
-            registration: Arc::new(Mutex::new(None)),
-            stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            exited: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            resumed,
-            events: Mutex::new(None),
-            stdin: Arc::new(Mutex::new(None)),
-            backend_ctrl: Mutex::new(Some(ctrl_tx)),
-            core: Mutex::new(Core {
-                mode,
-                ring: VecDeque::new(),
-                ring_bytes: 0,
-                next_seq: 1,
-                pending: wire::Pending::default(),
-                phase: MaviPhase::Ready,
-                conversation_id: None,
-                turns: 0,
-                cost_usd: 0.0,
-                touched: Vec::new(),
-                background: HashSet::new(),
-                baseline: None,
-                no_repo: false,
-                last_activity_ms: now,
-                exit: None,
-                stderr_tail: VecDeque::new(),
-                interrupts: 0,
-                mode_requests: 0,
-                pending_mode_switch: None,
-                stopped: false,
-                exit_ok: false,
-                interrupting: false,
-                finishing: false,
-                reconnecting: false,
-                last_turn: None,
-                turn_ends: 0,
-            }),
-            alert: Mutex::new(super::alerts::Tracker::default()),
-            emit,
-        });
-        let (tx, rx) = mpsc::channel::<Msg>();
-        *session.events.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx.clone());
-        let processor = Arc::clone(&session);
-        crate::supervisor::spawn_one_of_many("mavi-events", SUBSYSTEM, move || {
-            processor.process(rx)
-        })
-        .map_err(|e| e.to_string())?;
-        Ok((session, tx))
     }
 
     fn attach_pipes(
@@ -713,7 +577,6 @@ impl Session {
     fn summary_of(&self, core: &Core) -> MaviSummary {
         MaviSummary {
             id: self.id.clone(),
-            backend: self.backend,
             target: self.target.clone(),
             mode: core.mode.clone(),
             model: self.model.clone(),
@@ -834,20 +697,6 @@ impl Session {
         }
     }
 
-    fn has_backend_ctrl(&self) -> bool {
-        self.backend != MaviBackend::Claude
-    }
-
-    fn send_backend(&self, cmd: super::codex::BackendControl) -> Result<(), String> {
-        let guard = self.backend_ctrl.lock().unwrap_or_else(|p| p.into_inner());
-        match guard.as_ref() {
-            Some(tx) => tx
-                .send(cmd)
-                .map_err(|_| "The agent backend has ended.".to_string()),
-            None => Err("The agent has ended.".into()),
-        }
-    }
-
     /// Sends one user turn. The turn's baseline fingerprint is taken first, so
     /// it describes the worktree before the agent could touch it.
     #[allow(dead_code)]
@@ -861,14 +710,6 @@ impl Session {
         text: &str,
         attachments: &[wire::MaviAttachmentInput],
     ) -> Result<u64, String> {
-        // A Codex or ACP backend takes a turn as text only: refuse attachments
-        // rather than send the turn without them.
-        if self.has_backend_ctrl() && !attachments.is_empty() {
-            return Err(
-                "Attachments reach only Claude threads; this thread's agent cannot receive them."
-                    .into(),
-            );
-        }
         let local_root = match &self.target {
             MaviTarget::Local { root } => Some(root.as_str()),
             MaviTarget::Ssh { .. } => None,
@@ -926,14 +767,7 @@ impl Session {
             note["attachments"] = json!(timeline_attachments);
         }
         self.note("mavi_user", note);
-        let deliver = if self.has_backend_ctrl() {
-            self.send_backend(super::codex::BackendControl::SendTurn {
-                text: text.trim_end().to_owned(),
-            })
-        } else {
-            self.write(line)
-        };
-        if let Err(e) = deliver {
+        if let Err(e) = self.write(line) {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
             // Only a turn this call started goes back to idle; an exit that
             // landed meanwhile stays ended.
@@ -970,15 +804,7 @@ impl Session {
             }
             (line, tool, input)
         };
-        let deliver = if self.has_backend_ctrl() {
-            self.send_backend(super::codex::BackendControl::Answer {
-                request_id: request_id.to_owned(),
-                decision,
-            })
-        } else {
-            self.write(line)
-        };
-        if let Err(e) = deliver {
+        if let Err(e) = self.write(line) {
             // Not delivered: the request is still open, and still answerable.
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
             core.pending.restore(request_id, tool, input);
@@ -1012,12 +838,7 @@ impl Session {
             core.pending.clear();
             format!("mavi-interrupt-{}", core.interrupts)
         };
-        let deliver = if self.has_backend_ctrl() {
-            self.send_backend(super::codex::BackendControl::Interrupt)
-        } else {
-            self.write(wire::interrupt(&request_id))
-        };
-        if let Err(e) = deliver {
+        if let Err(e) = self.write(wire::interrupt(&request_id)) {
             self.core
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -1045,14 +866,6 @@ impl Session {
         wire_mode: &'static str,
         timeout: Duration,
     ) -> Result<MaviSummary, String> {
-        // `set_permission_mode` is a Claude Code control request; a Codex or
-        // ACP backend has no live switch, so its mode is chosen at start.
-        if self.has_backend_ctrl() {
-            return Err(
-                "This thread's agent cannot change mode while running. Stop it and resume in the new mode."
-                    .into(),
-            );
-        }
         let (request_id, rx) = {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
             if core.phase == MaviPhase::Ended {
@@ -1108,21 +921,10 @@ impl Session {
         self.stopped
             .store(true, std::sync::atomic::Ordering::Release);
         self.stdin.lock().unwrap_or_else(|p| p.into_inner()).take();
-        if let Some(tx) = self
-            .backend_ctrl
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take()
-        {
-            let _ = tx.send(super::codex::BackendControl::Stop);
-        }
         if self.has_exited() {
             return;
         }
         self.core.lock().unwrap_or_else(|p| p.into_inner()).stopped = true;
-        if self.has_backend_ctrl() {
-            return;
-        }
         self.ask_to_stop();
         let me = Arc::clone(self);
         let _ = crate::supervisor::spawn_one_of_many("mavi-stop", SUBSYSTEM, move || {
@@ -1159,17 +961,6 @@ impl Session {
     /// Kills the process group now, unless the process has been reaped. For
     /// the app's exit, which cannot wait for [`Session::stop`]'s grace thread.
     pub(crate) fn kill_now(&self) {
-        if self.has_backend_ctrl() {
-            if let Some(tx) = self
-                .backend_ctrl
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .take()
-            {
-                let _ = tx.send(super::codex::BackendControl::Stop);
-            }
-            return;
-        }
         let mut held = self.child.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(child) = held.as_mut() {
             let reg = self.registration.lock().unwrap_or_else(|p| p.into_inner());
@@ -1344,10 +1135,6 @@ impl Session {
                     batch.push(entry);
                     status_dirty = true;
                     self.stdin.lock().unwrap_or_else(|p| p.into_inner()).take();
-                    self.backend_ctrl
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .take();
                     // Nothing follows an exit: later notes (the unfinished
                     // turn's files) are pushed and emitted by their sender.
                     self.events.lock().unwrap_or_else(|p| p.into_inner()).take();
@@ -1619,27 +1406,6 @@ impl Session {
             Some("user") if core.phase == MaviPhase::Approval && core.pending.len() == 0 => {
                 core.phase = MaviPhase::Working;
                 dirty = true;
-            }
-            Some("mavi_codex_diff") => {
-                for path in value
-                    .get("files")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                {
-                    let shown = self.relative(path);
-                    if !core.touched.contains(&shown) && core.touched.len() < MAX_TOUCHED {
-                        core.touched.push(shown);
-                        dirty = true;
-                    }
-                }
-            }
-            Some("mavi_codex_usage") => {
-                if let Some(cost) = value.get("cost_usd").and_then(Value::as_f64) {
-                    core.cost_usd = cost;
-                    dirty = true;
-                }
             }
             _ => {}
         }
@@ -3147,184 +2913,5 @@ mod live_resume {
             "the resumed agent remembers the conversation: {answer}"
         );
         session.stop();
-    }
-}
-
-#[cfg(all(test, unix))]
-mod codex_session_tests {
-    use super::*;
-    use crate::procguard::LockedSpawn;
-    use crate::remote::codex_app_server::{
-        CodexApprovalPolicy, CodexLaunchConfig, CodexSandboxMode,
-    };
-    use std::os::unix::fs::PermissionsExt;
-
-    type Seen = Arc<Mutex<Vec<(&'static str, Value)>>>;
-
-    fn collector() -> (Emit, Seen) {
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let sink = Arc::clone(&seen);
-        (
-            Arc::new(move |name, value| sink.lock().unwrap().push((name, value))),
-            seen,
-        )
-    }
-
-    #[test]
-    fn codex_session_streams_approves_tracks_diff_and_cost() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(dir.path()).unwrap();
-        let mut git = Command::new("git");
-        assert!(crate::test_support::pin_git(&mut git)
-            .args([
-                "-c",
-                "user.email=t@t",
-                "-c",
-                "user.name=t",
-                "-c",
-                "commit.gpgsign=false",
-                "init",
-                "-q"
-            ])
-            .current_dir(&root)
-            .status_locked()
-            .unwrap()
-            .success());
-        crate::test_support::trust_repo(&root);
-        std::fs::write(root.join("app.rs"), "fn main() {}\n").unwrap();
-        let mut add = Command::new("git");
-        assert!(crate::test_support::pin_git(&mut add)
-            .args(["add", "."])
-            .current_dir(&root)
-            .status_locked()
-            .unwrap()
-            .success());
-        let mut commit = Command::new("git");
-        assert!(crate::test_support::pin_git(&mut commit)
-            .args([
-                "-c",
-                "user.email=t@t",
-                "-c",
-                "user.name=t",
-                "-c",
-                "commit.gpgsign=false",
-                "commit",
-                "-qm",
-                "init"
-            ])
-            .current_dir(&root)
-            .status_locked()
-            .unwrap()
-            .success());
-
-        let script = root.join("mock-codex.sh");
-        let answer_file = root.join("codex-answer.json");
-        std::fs::write(
-            &script,
-            format!(
-                r#"#!/bin/sh
-while IFS= read -r line; do
-  case "$line" in
-    *'"method":"initialize"'*)
-      printf '{{"jsonrpc":"2.0","id":1,"result":{{"serverInfo":{{"name":"mock-codex"}}}}}}\n'
-      ;;
-    *'"method":"thread/start"'*)
-      printf '{{"jsonrpc":"2.0","id":2,"result":{{"threadId":"thr-codex-99"}}}}\n'
-      ;;
-    *'"method":"turn/start"'*)
-      printf '{{"jsonrpc":"2.0","id":3,"result":{{"turnId":"turn-1"}}}}\n'
-      printf '{{"jsonrpc":"2.0","method":"turn/started","params":{{"turnId":"turn-1"}}}}\n'
-      printf '{{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{{"delta":"Editing app.rs"}}}}\n'
-      printf '{{"jsonrpc":"2.0","id":77,"method":"item/commandExecution/requestApproval","params":{{"itemId":"cmd-77","threadId":"thr-codex-99","turnId":"turn-1","command":"echo hi"}}}}\n'
-      IFS= read -r resp
-      printf '%s\n' "$resp" > "{}"
-      printf 'fn main() {{ println!("ok"); }}\n' > "{}/app.rs"
-      printf '{{"jsonrpc":"2.0","method":"item/completed","params":{{"item":{{"id":"fc-1","type":"fileChange","changes":[{{"path":"app.rs"}}],"diff":"+println"}}}}}}\n'
-      printf '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"status":"completed","totalCostUsd":0.08}}}}\n'
-      ;;
-  esac
-done
-"#,
-                answer_file.display(),
-                root.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let cfg = CodexLaunchConfig {
-            program: script,
-            args: vec![],
-            cwd: root.clone(),
-            approval_policy: CodexApprovalPolicy::OnRequest,
-            sandbox_mode: CodexSandboxMode::WorkspaceWrite,
-            rpc_timeout: Duration::from_secs(5),
-        };
-        let (emit, seen) = collector();
-        let session = Session::spawn_codex(
-            "mavi-codex-test".into(),
-            MaviTarget::Local {
-                root: root.to_string_lossy().into_owned(),
-            },
-            "ask".into(),
-            Some("gpt-5-codex".into()),
-            cfg,
-            emit,
-            None,
-        )
-        .unwrap();
-
-        assert!(crate::test_support::wait_until(
-            Duration::from_secs(5),
-            || { session.summary().conversation_id.as_deref() == Some("thr-codex-99") }
-        ));
-        assert_eq!(session.summary().backend, MaviBackend::Codex);
-
-        session.send("Update app.rs").unwrap();
-        assert!(crate::test_support::wait_until(
-            Duration::from_secs(5),
-            || { session.summary().phase == MaviPhase::Approval }
-        ));
-        session
-            .answer("cmd-77", wire::Decision::Allow, None)
-            .unwrap();
-
-        assert!(crate::test_support::wait_until(
-            Duration::from_secs(5),
-            || {
-                let s = session.summary();
-                s.phase == MaviPhase::Idle && s.turns == 1 && !s.touched.is_empty()
-            }
-        ));
-
-        let summary = session.summary();
-        assert_eq!(summary.last_turn.as_deref(), Some("ok"));
-        assert!((summary.cost_usd - 0.08).abs() < 1e-6);
-        assert!(summary.touched.contains(&"app.rs".to_string()));
-
-        let recorded_answer: Value =
-            serde_json::from_str(&std::fs::read_to_string(&answer_file).unwrap()).unwrap();
-        assert_eq!(recorded_answer["id"], 77);
-        assert_eq!(recorded_answer["result"]["decision"], "accept");
-
-        let has_turn_files = crate::test_support::wait_until(Duration::from_secs(5), || {
-            seen.lock()
-                .unwrap()
-                .iter()
-                .filter(|(n, _)| *n == EVENT)
-                .flat_map(|(_, v)| v["entries"].as_array().cloned().unwrap_or_default())
-                .any(|e| {
-                    e["line"]
-                        .as_str()
-                        .is_some_and(|l| l.contains("mavi_turn_files"))
-                })
-        });
-        assert!(has_turn_files);
-
-        session.stop();
-        assert!(crate::test_support::wait_until(
-            Duration::from_secs(5),
-            || { session.summary().phase == MaviPhase::Ended }
-        ));
     }
 }

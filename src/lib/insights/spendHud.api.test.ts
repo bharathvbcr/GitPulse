@@ -9,7 +9,6 @@ import { computeLiveSpendHud, spendApi, type SpendBreakerConfig } from "./spendH
 function mavi(overrides: Partial<MaviSummary>): MaviSummary {
   return {
     id: "m1",
-    backend: "claude",
     target: { kind: "local", root: "/repo" },
     mode: "edit",
     model: null,
