@@ -77,6 +77,7 @@
   import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
   import { keyedList } from "../../ui/eachKeys";
   import { LIST_PREVIEW_ROWS, previewSlice } from "../../ui/previewList";
+  import Checkbox from "../Checkbox.svelte";
   import EmptyState from "../EmptyState.svelte";
   import HealthSection from "./HealthSection.svelte";
   import ListPreviewToggle from "../ListPreviewToggle.svelte";
@@ -426,30 +427,30 @@
           Fix with agent
         </button>
       {/if}
-      <label
-        class="inline-flex items-center gap-1 text-meta text-textMuted cursor-pointer select-none"
-        title="Also scan local Git commit history (HEAD, branches, tags) on Rescan"
-      >
-        <input
-          type="checkbox"
-          bind:checked={includeHistory}
+      <span title="Also scan local Git commit history (HEAD, branches, tags) on Rescan">
+        <Checkbox
+          label="History"
+          checked={includeHistory}
           disabled={loading || !$repoStore.currentPath}
-          data-testid="secrets-opt-history"
+          testId="secrets-opt-history"
+          onchange={(next) => {
+            includeHistory = next;
+          }}
         />
-        <span>History</span>
-      </label>
-      <label
-        class="inline-flex items-center gap-1 text-meta text-textMuted cursor-pointer select-none"
-        title="Also scan non-bulk gitignored files (such as .env) on Rescan, skipping node_modules, target, and tmp"
+      </span>
+      <span
+        title="Also scan non-bulk gitignored files (such as .env) on Rescan, skipping bulk build and dependency folders"
       >
-        <input
-          type="checkbox"
-          bind:checked={includeIgnored}
+        <Checkbox
+          label="Ignored files"
+          checked={includeIgnored}
           disabled={loading || !$repoStore.currentPath}
-          data-testid="secrets-opt-ignored"
+          testId="secrets-opt-ignored"
+          onchange={(next) => {
+            includeIgnored = next;
+          }}
         />
-        <span>Ignored files</span>
-      </label>
+      </span>
       <button
         type="button"
         class="gp-btn"
