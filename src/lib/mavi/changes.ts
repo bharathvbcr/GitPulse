@@ -94,6 +94,18 @@ export function hunksFromInput(tool: Pick<ToolItem, "name" | "input">): MaviHunk
   if (tool.name === "Edit" && typeof input.new_string === "string") {
     return [one(typeof input.old_string === "string" ? input.old_string : "", input.new_string)];
   }
+  if (tool.name === "Edit") {
+    const rawDiff =
+      typeof input.diff === "string"
+        ? input.diff
+        : typeof input.patch === "string"
+          ? input.patch
+          : null;
+    if (rawDiff) {
+      const parsed = parsePatch(rawDiff);
+      if (parsed.hunks.length > 0) return parsed.hunks;
+    }
+  }
   if (tool.name === "MultiEdit" && Array.isArray(input.edits)) {
     return input.edits
       .map((e) => (e && typeof e === "object" ? (e as Record<string, unknown>) : null))
@@ -316,4 +328,88 @@ export function parsePatch(patch: string): { hunks: MaviHunk[]; binary: boolean 
     else if (line.startsWith("\\")) continue;
   }
   return { hunks, binary };
+}
+
+function cleanDiffPath(raw: string): string | null {
+  const trimmed = raw.trim().replace(/^"(.*)"$/, "$1").split("\t")[0]?.trim() ?? "";
+  if (!trimmed || trimmed === "/dev/null") return null;
+  return trimmed.replace(/^[ab]\//, "");
+}
+
+/**
+ * Parses a single-file or multi-file unified diff (such as Codex's
+ * `mavi_codex_diff` payload) into per-file `MaviHunk` arrays.
+ */
+export function parseUnifiedDiffByFile(
+  diff: string,
+  fallbackFiles: readonly string[] = [],
+): Map<string, MaviHunk[]> {
+  const byFile = new Map<string, MaviHunk[]>();
+  if (!diff.trim()) return byFile;
+
+  const lines = diff.replace(/\r\n/g, "\n").split("\n");
+  let currentPath: string | null = null;
+  let currentHunk: {
+    oldStart: number;
+    oldLines: number;
+    newStart: number;
+    newLines: number;
+    lines: string[];
+  } | null = null;
+
+  const ensureBucket = (path: string): MaviHunk[] => {
+    let list = byFile.get(path);
+    if (!list) {
+      list = [];
+      byFile.set(path, list);
+    }
+    return list;
+  };
+
+  for (const line of lines) {
+    const gitHeader = /^diff --git (?:"?a\/(.+?)"?|a\/(\S+)) (?:"?b\/(.+?)"?|b\/(\S+))$/.exec(line);
+    if (gitHeader) {
+      currentPath = cleanDiffPath(gitHeader[3] ?? gitHeader[4] ?? gitHeader[1] ?? gitHeader[2] ?? "");
+      currentHunk = null;
+      continue;
+    }
+    if (line.startsWith("+++ ")) {
+      const next = cleanDiffPath(line.slice(4));
+      if (next) currentPath = next;
+      currentHunk = null;
+      continue;
+    }
+    if (line.startsWith("--- ")) {
+      if (!currentPath) {
+        const oldPath = cleanDiffPath(line.slice(4));
+        if (oldPath) currentPath = oldPath;
+      }
+      continue;
+    }
+    const header = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
+    if (header) {
+      const target = currentPath ?? (fallbackFiles.length === 1 ? fallbackFiles[0]! : null);
+      if (!target) {
+        currentHunk = null;
+        continue;
+      }
+      currentHunk = {
+        oldStart: Number(header[1]),
+        oldLines: header[2] === undefined ? 1 : Number(header[2]),
+        newStart: Number(header[3]),
+        newLines: header[4] === undefined ? 1 : Number(header[4]),
+        lines: [],
+      };
+      ensureBucket(target).push(currentHunk);
+      continue;
+    }
+    if (!currentHunk) continue;
+    if (line.startsWith("+") || line.startsWith("-") || line.startsWith(" ")) {
+      currentHunk.lines.push(line);
+    } else if (line.startsWith("\\")) {
+      continue;
+    }
+  }
+
+  return byFile;
 }

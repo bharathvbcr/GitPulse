@@ -35,6 +35,7 @@ mod limits;
 pub mod policy;
 pub mod scan;
 pub mod text;
+pub mod touched_ipc;
 
 pub use intake::Offer;
 use intake::{Intake, LowGate};

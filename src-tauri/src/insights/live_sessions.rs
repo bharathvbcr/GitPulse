@@ -71,6 +71,10 @@ const UNOBSERVABLE_KINDS: &[(&str, &str)] = &[
         "manvi",
         "Manvi keeps no registry of running sessions that GitPulse can read, so its live sessions cannot be counted",
     ),
+    (
+        "cursor",
+        "Cursor keeps no registry of running sessions that GitPulse can read, so its live sessions cannot be counted",
+    ),
 ];
 
 /// What one detector saw, before attribution to any repository.
@@ -297,12 +301,260 @@ fn push_unique_paths(target: &mut Vec<String>, paths: impl IntoIterator<Item = S
     }
 }
 
+/// Maximum recent rollout or run entries examined per session-ID probe.
+const MAX_LOCAL_SESSION_CANDIDATES: usize = 64;
+/// Maximum bytes read from the first line of a Codex rollout JSONL file.
+const MAX_CODEX_META_LINE_BYTES: u64 = 64 * 1024;
+
+/// Resolves Codex's sessions root (`GITPULSE_CODEX_TRANSCRIPT_ROOT`, else
+/// `$CODEX_HOME/sessions`, else `~/.codex/sessions` outside tests).
+fn default_codex_sessions_dir() -> Option<PathBuf> {
+    if let Some(root) = std::env::var_os("GITPULSE_CODEX_TRANSCRIPT_ROOT").filter(|p| !p.is_empty())
+    {
+        return Some(PathBuf::from(root));
+    }
+    if let Some(home) = std::env::var_os("CODEX_HOME").filter(|p| !p.is_empty()) {
+        return Some(PathBuf::from(home).join("sessions"));
+    }
+    #[cfg(test)]
+    {
+        None
+    }
+    #[cfg(not(test))]
+    {
+        std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .filter(|h| !h.is_empty())
+            .map(|h| PathBuf::from(h).join(".codex").join("sessions"))
+    }
+}
+
+#[derive(Deserialize)]
+struct CodexRolloutLine {
+    #[serde(rename = "type", default)]
+    kind: String,
+    #[serde(default)]
+    payload: CodexSessionMetaPayload,
+}
+
+#[derive(Default, Deserialize)]
+struct CodexSessionMetaPayload {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    cwd: String,
+}
+
+fn read_codex_rollout_meta(path: &Path) -> Option<(String, String)> {
+    use std::io::{BufRead, BufReader, Read};
+    let file = std::fs::File::open(path).ok()?;
+    let mut reader = BufReader::new(file.take(MAX_CODEX_META_LINE_BYTES));
+    let mut first_line = String::new();
+    let n = reader.read_line(&mut first_line).ok()?;
+    if n == 0 {
+        return None;
+    }
+    let parsed: CodexRolloutLine = serde_json::from_str(first_line.trim()).ok()?;
+    if parsed.kind != "session_meta" {
+        return None;
+    }
+    let id = nonempty(&parsed.payload.id)?;
+    let cwd = nonempty(&parsed.payload.cwd)?;
+    Some((id, cwd))
+}
+
+fn collect_recent_codex_rollouts(dir: &Path, depth: usize, out: &mut Vec<(u64, PathBuf)>) {
+    if depth > 4 || out.len() >= MAX_LOCAL_SESSION_CANDIDATES {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut subdirs: Vec<PathBuf> = Vec::new();
+    for entry in entries.flatten().take(MAX_LOCAL_SESSION_CANDIDATES) {
+        let path = entry.path();
+        if path.is_dir() {
+            subdirs.push(path);
+        } else if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("rollout-") && n.ends_with(".jsonl"))
+        {
+            let mtime_ms = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+                .unwrap_or(0);
+            out.push((mtime_ms, path));
+        }
+    }
+    subdirs.sort_by(|a, b| b.cmp(a));
+    for sub in subdirs {
+        collect_recent_codex_rollouts(&sub, depth + 1, out);
+        if out.len() >= MAX_LOCAL_SESSION_CANDIDATES {
+            break;
+        }
+    }
+}
+
+fn resolve_codex_session_id(
+    session: &crate::sysload::AgentSession,
+    cwd: &str,
+    codex_sessions_dir: Option<&Path>,
+    claimed_sids: &mut HashSet<String>,
+) -> Option<String> {
+    if let Some(id) = session.run_id.as_deref().and_then(nonempty) {
+        return Some(id);
+    }
+    if let Some(id) = session.terminal_session_id.as_deref().and_then(nonempty) {
+        return Some(id);
+    }
+    let root = codex_sessions_dir?;
+    if !root.is_dir() {
+        return None;
+    }
+    let mut rollouts = Vec::new();
+    collect_recent_codex_rollouts(root, 0, &mut rollouts);
+    rollouts.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let target_cwd = comparable(cwd);
+    let start_ms = session.start_us / 1_000;
+    let mut matches: Vec<String> = Vec::new();
+    for (mtime_ms, path) in rollouts {
+        if start_ms > 0 && mtime_ms + 5_000 < start_ms {
+            continue;
+        }
+        let Some((id, meta_cwd)) = read_codex_rollout_meta(&path) else {
+            continue;
+        };
+        if claimed_sids.contains(&id) {
+            continue;
+        }
+        let meta_comp = comparable(&meta_cwd);
+        if meta_comp == target_cwd
+            || target_cwd.starts_with(&meta_comp)
+            || meta_comp.starts_with(&target_cwd)
+        {
+            matches.push(id);
+            if matches.len() > 1 {
+                return None;
+            }
+        }
+    }
+    if matches.len() == 1 {
+        let id = matches.remove(0);
+        claimed_sids.insert(id.clone());
+        Some(id)
+    } else {
+        None
+    }
+}
+
+fn resolve_cursor_session_id(
+    session: &crate::sysload::AgentSession,
+    cwd: &str,
+    claimed_sids: &mut HashSet<String>,
+) -> Option<String> {
+    if let Some(id) = session.run_id.as_deref().and_then(nonempty) {
+        return Some(id);
+    }
+    if let Some(id) = session.terminal_session_id.as_deref().and_then(nonempty) {
+        return Some(id);
+    }
+    let marker = Path::new(cwd).join(".cursor").join("session-id");
+    if let Ok(raw) = std::fs::read_to_string(&marker) {
+        if let Some(id) = nonempty(&raw) {
+            if !claimed_sids.contains(&id) {
+                claimed_sids.insert(id.clone());
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_devcouncil_session_id(
+    session: &crate::sysload::AgentSession,
+    cwd: &str,
+    claimed_sids: &mut HashSet<String>,
+) -> Option<String> {
+    if let Some(id) = session.run_id.as_deref().and_then(nonempty) {
+        return Some(id);
+    }
+    let runs_dir = Path::new(cwd).join(".devcouncil").join("runs");
+    if runs_dir.is_dir() {
+        let start_ms = session.start_us / 1_000;
+        let mut matches: Vec<String> = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&runs_dir) {
+            for entry in entries.flatten().take(MAX_LOCAL_SESSION_CANDIDATES) {
+                if !entry.path().is_dir() {
+                    continue;
+                }
+                let Some(name) = entry.file_name().to_str().and_then(nonempty) else {
+                    continue;
+                };
+                if claimed_sids.contains(&name) {
+                    continue;
+                }
+                let mtime_ms = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+                    .unwrap_or(0);
+                if start_ms > 0 && mtime_ms + 5_000 < start_ms {
+                    continue;
+                }
+                matches.push(name);
+                if matches.len() > 1 {
+                    break;
+                }
+            }
+        }
+        if matches.len() == 1 {
+            let id = matches.remove(0);
+            claimed_sids.insert(id.clone());
+            return Some(id);
+        }
+    }
+    session.terminal_session_id.as_deref().and_then(nonempty)
+}
+
+fn resolve_manvi_session_id(session: &crate::sysload::AgentSession) -> Option<String> {
+    session
+        .run_id
+        .as_deref()
+        .and_then(nonempty)
+        .or_else(|| session.terminal_session_id.as_deref().and_then(nonempty))
+}
+
 fn from_scan_snapshot_with(
     sessions: &[crate::sysload::AgentSession],
     caller: Option<crate::sysload::CallerIdentity>,
     reg: &ClaudeRegistrySnapshot,
     agy_snap: &crate::workbench::conversation::AntigravityDiscoverySnapshot,
     proc_workspace_roots: &HashMap<i32, Vec<PathBuf>>,
+) -> Observation {
+    let codex_dir = default_codex_sessions_dir();
+    from_scan_snapshot_with_codex(
+        sessions,
+        caller,
+        reg,
+        agy_snap,
+        proc_workspace_roots,
+        codex_dir.as_deref(),
+    )
+}
+
+fn from_scan_snapshot_with_codex(
+    sessions: &[crate::sysload::AgentSession],
+    caller: Option<crate::sysload::CallerIdentity>,
+    reg: &ClaudeRegistrySnapshot,
+    agy_snap: &crate::workbench::conversation::AntigravityDiscoverySnapshot,
+    proc_workspace_roots: &HashMap<i32, Vec<PathBuf>>,
+    codex_sessions_dir: Option<&Path>,
 ) -> Observation {
     use crate::sysload::AgentKind;
     use crate::workbench::conversation::DiscoveredAntigravitySession;
@@ -453,10 +705,23 @@ fn from_scan_snapshot_with(
         let agy_brain_sid = (session.kind == AgentKind::Antigravity)
             .then(|| agy_brain_matched.get(&session.pid).copied())
             .flatten();
-        let session_id = entry
-            .and_then(|e| nonempty(&e.session_id))
-            .or_else(|| agy_match.map(|m| m.session_id.clone()))
-            .or_else(|| agy_brain_sid.map(str::to_string));
+        let session_id = match session.kind {
+            AgentKind::Claude => entry.and_then(|e| nonempty(&e.session_id)),
+            AgentKind::Antigravity => agy_match
+                .map(|m| m.session_id.clone())
+                .or_else(|| agy_brain_sid.map(str::to_string)),
+            AgentKind::Codex => {
+                resolve_codex_session_id(session, cwd, codex_sessions_dir, &mut claimed_sids)
+            }
+            AgentKind::Cursor => resolve_cursor_session_id(session, cwd, &mut claimed_sids),
+            AgentKind::DevCouncil => resolve_devcouncil_session_id(session, cwd, &mut claimed_sids),
+            AgentKind::Manvi => resolve_manvi_session_id(session),
+            _ => session
+                .run_id
+                .as_deref()
+                .and_then(nonempty)
+                .or_else(|| session.terminal_session_id.as_deref().and_then(nonempty)),
+        };
         let registry_cwd = entry.map(|e| e.cwd.clone()).or_else(|| {
             agy_match.and_then(|m| m.cwd.clone().or_else(|| m.workspace_paths.first().cloned()))
         });
@@ -470,7 +735,7 @@ fn from_scan_snapshot_with(
                     "cli".into()
                 }
             })
-        } else if session.kind == AgentKind::Antigravity {
+        } else if matches!(session.kind, AgentKind::Antigravity | AgentKind::Cursor) {
             if session.ide_hosted {
                 "ide".into()
             } else {
@@ -965,6 +1230,7 @@ fn enrich_agy_placeholder(
     entrypoint: &str,
     registry_cwd: Option<&str>,
     start_us: Option<u64>,
+    status: Option<&str>,
 ) -> bool {
     if pid == 0 {
         return false;
@@ -981,6 +1247,11 @@ fn enrich_agy_placeholder(
                 }
                 if s.start_us.is_none() {
                     s.start_us = start_us;
+                }
+                if s.status.is_empty() {
+                    if let Some(st) = status.map(str::trim).filter(|st| !st.is_empty()) {
+                        s.status = st.to_string();
+                    }
                 }
                 return true;
             }
@@ -1113,6 +1384,8 @@ pub(crate) fn augment_ide_peers_with(
                 }
                 existing_sids.insert(sid.clone());
                 if let Some(pid) = peer.pid.filter(|&p| p > 0) {
+                    let peer_status =
+                        (!peer.turn_state.trim().is_empty()).then_some(peer.turn_state.as_str());
                     if enrich_agy_placeholder(
                         facet,
                         pid,
@@ -1120,6 +1393,7 @@ pub(crate) fn augment_ide_peers_with(
                         "ide",
                         reg_cwd.as_deref(),
                         peer_start_us,
+                        peer_status,
                     ) {
                         continue;
                     }
@@ -1235,6 +1509,7 @@ pub(crate) fn augment_ide_peers_with(
                 &entrypoint,
                 reg_cwd,
                 disc_start_us,
+                Some("idle"),
             ) {
                 continue;
             }
@@ -2182,6 +2457,17 @@ fn resolve_session_state(
         }
         if reg.has_corruption_for(live.pid) {
             return ("unknown".into(), "unknown".into(), None);
+        }
+    }
+    if !live.status.trim().is_empty() {
+        let state = normalize_registry_status(&live.status);
+        if state != "unknown" {
+            let source = if live.kind == "antigravity" {
+                "peers"
+            } else {
+                "adapter"
+            };
+            return (state.to_owned(), source.into(), None);
         }
     }
     ("unknown".into(), "none".into(), None)
@@ -3787,5 +4073,179 @@ mod fixture_tests {
         let seen = fixture_observation(&path);
         assert_eq!(seen.len(), 1, "{seen:?}");
         assert!(seen[0].ok && seen[0].kind == "manvi" && seen[0].unverified == vec![None]);
+    }
+}
+
+#[cfg(test)]
+mod unified_telemetry_tests {
+    use super::*;
+    use crate::sysload::{AgentKind, AgentSession, Reading};
+    use crate::workbench::conversation::{
+        AntigravityDiscoverySnapshot, DiscoveredAntigravitySession,
+    };
+
+    fn base_session(kind: AgentKind, pid: i32, cwd: &Path) -> AgentSession {
+        AgentSession {
+            kind,
+            pid,
+            start_us: 1_000_000,
+            cwd: Some(cwd.to_string_lossy().into_owned()),
+            tree: None,
+            run_id: None,
+            parent_pid: None,
+            cpu_rate: Reading::Unavailable("test".into()),
+            footprint: Reading::Unavailable("test".into()),
+            io_write_rate: Reading::Unavailable("test".into()),
+            ide_hosted: false,
+            terminal_session_id: None,
+        }
+    }
+
+    #[test]
+    fn unobservable_kinds_includes_cursor() {
+        assert!(
+            UNOBSERVABLE_KINDS.iter().any(|(kind, _)| *kind == "cursor"),
+            "cursor must be listed in UNOBSERVABLE_KINDS"
+        );
+    }
+
+    #[test]
+    fn from_scan_resolves_session_id_for_all_six_scanned_kinds() {
+        let repo = tempfile::tempdir().unwrap();
+        let codex_home = tempfile::tempdir().unwrap();
+        let rollout_dir = codex_home.path().join("2026").join("12").join("11");
+        std::fs::create_dir_all(&rollout_dir).unwrap();
+        std::fs::write(
+            rollout_dir.join("rollout-2026-12-11-codex-thread-99.jsonl"),
+            format!(
+                "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"codex-thread-99\",\"cwd\":{}}}}}\n",
+                serde_json::to_string(&repo.path().to_string_lossy()).unwrap()
+            ),
+        )
+        .unwrap();
+
+        let dc_run_dir = repo
+            .path()
+            .join(".devcouncil")
+            .join("runs")
+            .join("dc-run-42");
+        std::fs::create_dir_all(&dc_run_dir).unwrap();
+
+        let claude_reg_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            claude_reg_dir.path().join("101.json"),
+            serde_json::json!({
+                "pid": 101,
+                "cwd": repo.path(),
+                "startedAt": 2_000,
+                "entrypoint": "cli",
+                "status": "busy",
+                "sessionId": "claude-sid-1"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let reg = read_claude_registry_snapshot(&[claude_reg_dir.path().to_path_buf()], None);
+
+        let agy_snap = AntigravityDiscoverySnapshot {
+            sessions: vec![DiscoveredAntigravitySession {
+                session_id: "11111111-1111-4111-8111-111111111111".into(),
+                agy_home: None,
+                presence_locked: true,
+                has_brain_dir: true,
+                has_transcript: false,
+                is_cli_home: false,
+                workspace_paths: vec![repo.path().to_string_lossy().into_owned()],
+                cwd: Some(repo.path().to_string_lossy().into_owned()),
+                pid: Some(103),
+                proc_start_ns: Some(1_000_000_000),
+                proc_identity: None,
+                surface: Some("ide".into()),
+                lock_mtime_ms: Some(2_000),
+                updated_at_ms: Some(2_000),
+            }],
+            ..AntigravityDiscoverySnapshot::default()
+        };
+
+        let claude = base_session(AgentKind::Claude, 101, repo.path());
+        let codex = base_session(AgentKind::Codex, 102, repo.path());
+        let mut agy = base_session(AgentKind::Antigravity, 103, repo.path());
+        agy.ide_hosted = true;
+        let devcouncil = base_session(AgentKind::DevCouncil, 104, repo.path());
+        let mut manvi = base_session(AgentKind::Manvi, 105, repo.path());
+        manvi.run_id = Some("manvi-run-77".into());
+        let mut cursor = base_session(AgentKind::Cursor, 106, repo.path());
+        cursor.ide_hosted = true;
+        cursor.terminal_session_id = Some("cursor-term-88".into());
+
+        let obs = from_scan_snapshot_with_codex(
+            &[claude, codex, agy, devcouncil, manvi, cursor],
+            None,
+            &reg,
+            &agy_snap,
+            &HashMap::new(),
+            Some(codex_home.path()),
+        );
+
+        let sid_for = |kind: &str| -> Option<String> {
+            obs.iter()
+                .find(|k| k.kind == kind)
+                .and_then(|k| k.live.first())
+                .and_then(|s| s.session_id.clone())
+        };
+
+        assert_eq!(sid_for("claude").as_deref(), Some("claude-sid-1"));
+        assert_eq!(sid_for("codex").as_deref(), Some("codex-thread-99"));
+        assert_eq!(
+            sid_for("antigravity").as_deref(),
+            Some("11111111-1111-4111-8111-111111111111")
+        );
+        assert_eq!(sid_for("devcouncil").as_deref(), Some("dc-run-42"));
+        assert_eq!(sid_for("manvi").as_deref(), Some("manvi-run-77"));
+        assert_eq!(sid_for("cursor").as_deref(), Some("cursor-term-88"));
+    }
+
+    #[test]
+    fn resolve_session_state_reads_antigravity_peers_and_adapter_turn_states() {
+        let reg = ClaudeRegistrySnapshot::default();
+        let agy_live = LiveSession {
+            kind: "antigravity".into(),
+            pid: 500,
+            entrypoint: "ide".into(),
+            status: "working".into(),
+            cwd: "/tmp/repo".into(),
+            tree: None,
+            run_id: None,
+            parent_pid: None,
+            session_id: Some("11111111-1111-4111-8111-111111111111".into()),
+            proc_start: None,
+            registry_cwd: None,
+            start_us: Some(1_000_000),
+            is_caller: false,
+            ide_hosted: true,
+            terminal_session_id: None,
+        };
+        let (state, source, age) = resolve_session_state(&agy_live, &reg, None, 10_000);
+        assert_eq!(state, "working");
+        assert_eq!(source, "peers");
+        assert_eq!(age, None);
+
+        let codex_live = LiveSession {
+            kind: "codex".into(),
+            status: "waiting".into(),
+            ..agy_live.clone()
+        };
+        let (c_state, c_source, _) = resolve_session_state(&codex_live, &reg, None, 10_000);
+        assert_eq!(c_state, "blocked");
+        assert_eq!(c_source, "adapter");
+
+        let empty_live = LiveSession {
+            kind: "codex".into(),
+            status: String::new(),
+            ..agy_live
+        };
+        let (e_state, e_source, _) = resolve_session_state(&empty_live, &reg, None, 10_000);
+        assert_eq!(e_state, "unknown");
+        assert_eq!(e_source, "none");
     }
 }

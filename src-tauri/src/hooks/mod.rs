@@ -3260,18 +3260,18 @@ fn scanned_by_app(root: &str, target: &str) -> Result<CollisionRisk, String> {
 /// Under test it is the one a test registered for exactly this repository, and
 /// otherwise none: a test of the hook must not reach a GitPulse the developer
 /// has running, and parallel tests must not reach each other's.
-#[cfg(all(target_os = "macos", not(test)))]
+#[cfg(not(test))]
 fn scan_profile(_root: &str) -> Option<PathBuf> {
     crate::tool_config::default_config_dir()
 }
 
-#[cfg(all(target_os = "macos", test))]
+#[cfg(test)]
 fn scan_profile(root: &str) -> Option<PathBuf> {
     test_apps::profile_for(root)
 }
 
-/// Which temporary profile answers collision scans for which repository.
-#[cfg(all(target_os = "macos", test))]
+/// Which temporary profile answers collision scans and touched-file reports for which repository.
+#[cfg(test)]
 mod test_apps {
     use std::path::{Path, PathBuf};
     use std::sync::{Mutex, PoisonError};
@@ -5497,12 +5497,8 @@ fn report_agent_session_meta(repo_root: &str, input: &HookInput) {
 fn report_agent_session_meta(_repo_root: &str, _input: &HookInput) {}
 
 /// Repo-relative edit or Antigravity plan artifact extracted from a successful
-/// file-modifying `PostToolUse` hook payload for live "Follow Agent" split panes.
-///
-/// Only `report_agent_touched_file` (macOS) sends it, and the tests read it on
-/// every host, so it exists on macOS and under `cfg(test)`.
-#[cfg(unix)]
-#[cfg(any(target_os = "macos", test))]
+/// file-modifying `PostToolUse` hook payload for live "Follow Agent" split panes
+/// and per-agent touched-file tracking across macOS, Linux, and Windows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TouchedFileReport {
     pub repo: String,
@@ -5510,8 +5506,6 @@ pub(crate) struct TouchedFileReport {
     pub artifact: bool,
 }
 
-#[cfg(unix)]
-#[cfg(any(target_os = "macos", test))]
 fn normalize_normal_relative(rel: &Path) -> Option<String> {
     let mut parts = Vec::new();
     for component in rel.components() {
@@ -5533,8 +5527,6 @@ fn normalize_normal_relative(rel: &Path) -> Option<String> {
     }
 }
 
-#[cfg(unix)]
-#[cfg(any(target_os = "macos", test))]
 pub(crate) fn extract_touched_file_report(input: &HookInput) -> Option<TouchedFileReport> {
     if input.incoming.is_none()
         || input.hook_event_name == "PostToolUseFailure"
@@ -5593,10 +5585,7 @@ pub(crate) fn extract_touched_file_report(input: &HookInput) -> Option<TouchedFi
     }
 }
 
-#[cfg(target_os = "macos")]
 fn report_agent_touched_file(input: &HookInput) {
-    use crate::desktop::instance::{reach_owner, Request};
-
     let Some(terminal_id) = session_env() else {
         return;
     };
@@ -5609,24 +5598,34 @@ fn report_agent_touched_file(input: &HookInput) {
     let Some(dir) = scan_profile(&report.repo) else {
         return;
     };
-    let request = Request::AgentTouchedFile {
-        terminal_id,
-        repo: report.repo,
-        path: report.path,
-        artifact: report.artifact,
-    };
-    if request.validate().is_err() {
-        return;
-    }
     let _ = within_budget(Duration::from_millis(250), move || {
-        if let Some(owner) = reach_owner(&dir, Duration::from_millis(200)) {
-            let _ = owner.forward(&request);
+        #[cfg(target_os = "macos")]
+        {
+            use crate::desktop::instance::{reach_owner, Request};
+            let request = Request::AgentTouchedFile {
+                terminal_id: terminal_id.clone(),
+                repo: report.repo.clone(),
+                path: report.path.clone(),
+                artifact: report.artifact,
+            };
+            if request.validate().is_ok() {
+                if let Some(owner) = reach_owner(&dir, Duration::from_millis(200)) {
+                    if owner.forward(&request).is_ok() {
+                        return;
+                    }
+                }
+            }
         }
+        let _ = crate::alerts::touched_ipc::send_touched_file(
+            &dir,
+            &terminal_id,
+            &report.repo,
+            &report.path,
+            report.artifact,
+            Duration::from_millis(200),
+        );
     });
 }
-
-#[cfg(not(target_os = "macos"))]
-fn report_agent_touched_file(_input: &HookInput) {}
 
 /* ── Dispatch ─────────────────────────────────────────────────────────────── */
 
@@ -14257,6 +14256,48 @@ done
                 }
             }));
             assert_eq!(extract_touched_file_report(&failed_edit), None);
+        }
+
+        #[test]
+        fn report_agent_touched_file_forwards_cross_platform_within_budget() {
+            let _env = crate::test_support::EnvGuard::new()
+                .set(crate::alerts::bridge::SESSION_ENV, "term-77-beef");
+            let dir = tempfile::tempdir().unwrap();
+            let repo = dir.path().join("repo");
+            std::fs::create_dir_all(repo.join("src/lib")).unwrap();
+            crate::test_support::git_in(&repo, &["init", "-b", "main"]);
+            let canon_repo = repo.canonicalize().unwrap();
+            let file_path = canon_repo.join("src/lib/app.ts");
+            std::fs::write(&file_path, "export const x = 1;\n").unwrap();
+
+            let profile = tempfile::tempdir().unwrap();
+            let _reg = test_apps::register(&canon_repo, profile.path());
+            let (tx, rx) = std::sync::mpsc::channel();
+            let _server =
+                crate::alerts::touched_ipc::TouchedIpcServer::start(profile.path(), move |frame| {
+                    let _ = tx.send(frame);
+                })
+                .expect("start touched ipc server");
+
+            let edit_input = HookInput::from_value(&json!({
+                "hook_event_name": "PostToolUse",
+                "cwd": canon_repo.to_string_lossy(),
+                "tool_name": "Edit",
+                "tool_input": {
+                    "file_path": file_path.to_string_lossy(),
+                    "old_string": "1",
+                    "new_string": "2"
+                }
+            }));
+
+            report_agent_touched_file(&edit_input);
+
+            let received = rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("touched-file report forwarded over cross-platform IPC");
+            assert_eq!(received.terminal_id, "term-77-beef");
+            assert_eq!(received.path, "src/lib/app.ts");
+            assert!(!received.artifact);
         }
     }
 

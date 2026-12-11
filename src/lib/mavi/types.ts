@@ -259,6 +259,18 @@ export interface TurnFiles {
   readonly reason: string | null;
 }
 
+/** Status of one step in an agent's live execution plan. */
+export type PlanStepStatus = "pending" | "in_progress" | "completed";
+
+/** One normalized execution-plan step across Claude, Codex, and ACP backends. */
+export interface PlanStep {
+  readonly id: string;
+  readonly content: string;
+  readonly status: PlanStepStatus;
+  readonly activeForm?: string | null;
+  readonly priority?: string | null;
+}
+
 export interface ThreadState {
   items: TimelineItem[];
   /** The newest turn number seen. */
@@ -274,6 +286,8 @@ export interface ThreadState {
   costUsd: number;
   /** What Claude Code last listed as running in the background (`background_tasks_changed`). */
   backgroundTasks: BackgroundTask[];
+  /** Active execution-plan steps normalized across Claude, Codex, and ACP. */
+  plan: PlanStep[];
   /** The host's receive time of the line being applied; null when unknown. Read while applying only. */
   lineAt: number | null;
   turnFiles: Record<number, TurnFiles>;

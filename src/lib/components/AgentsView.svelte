@@ -60,6 +60,7 @@
   import { isCaseInsensitiveFs } from "../repos/paths";
   import { terminalSessions } from "../terminal/sessionRegistry";
   import { sessionActivity } from "../terminal/sessionActivity";
+  import { touchedFilesBySession } from "../terminal/agentEvents";
   import { focusTerminalSession } from "../terminal/sessionFocus";
   import { attemptNotices, taskTerminalRequests } from "../terminal/taskLaunches";
   import { terminalSessionLimit } from "../terminal/sessionLimit";
@@ -188,6 +189,7 @@
     terminals,
     tasks: taskProbe,
     paths: pathOpts,
+    touchedFilesBySession: $touchedFilesBySession,
   }));
   // The plane is a tree: a terminal that continues an attempt, and a child
   // agent process, sit under the row they came from. The scope and the filter
@@ -196,6 +198,7 @@
   // nested row is never a row the filter quietly hid.
   let collapsed = $state<ReadonlySet<string>>(new Set());
   let collapsedRepos = $state<ReadonlySet<string>>(new Set());
+  let expandedFiles = $state<ReadonlySet<string>>(new Set());
   let focusedId = $state<string | null>(null);
   let treegrid = $state<HTMLTableElement | null>(null);
   let searchQuery = $state("");
@@ -559,6 +562,25 @@
       interfaceStore.setGlobalSurface("repository");
     } catch (cause) {
       toastStore.error(failure("open", "the changes", cause));
+    }
+  }
+
+  function toggleFilesExpanded(id: string) {
+    const next = new Set(expandedFiles);
+    if (next.has(id)) next.delete(id);
+    else next.add(id);
+    expandedFiles = next;
+  }
+
+  async function openTouchedFileDiff(row: AgentRow, filePath: string) {
+    const targetPath = row.checkoutPath || row.repoPath;
+    if (!targetPath) return;
+    try {
+      await repoStore.previewUncommitted(targetPath);
+      await repoStore.selectFileDiff(filePath);
+      interfaceStore.setGlobalSurface("repository");
+    } catch (cause) {
+      toastStore.error(failure("open", `the diff for ${filePath}`, cause));
     }
   }
 
@@ -1610,10 +1632,66 @@
               {/if}
               {#if columnVisible("changes")}
                 <td class="px-3 py-2 align-top tabular-nums">
-                  {row.dirtyKnown ? row.dirtyFiles : "Not read"}
+                  {#if row.touchedFiles.length > 0}
+                    {@const filesOpen = expandedFiles.has(row.id)}
+                    <button
+                      type="button"
+                      class="gp-btn font-medium tabular-nums"
+                      data-size="sm"
+                      data-testid="agents-touched-files-toggle"
+                      aria-expanded={filesOpen}
+                      aria-label="{filesOpen ? 'Hide' : 'Show'} {plural(row.touchedFiles.length, 'touched file', 'touched files')} for {row.session}"
+                      title="{filesOpen ? 'Collapse' : 'Expand'} files touched by this agent"
+                      onclick={(event) => {
+                        event.stopPropagation();
+                        toggleFilesExpanded(row.id);
+                      }}
+                    >
+                      {#if filesOpen}<ChevronDown size={11} aria-hidden="true" />{:else}<ChevronRight size={11} aria-hidden="true" />{/if}
+                      <span>{plural(row.touchedFiles.length, "file", "files")}</span>
+                    </button>
+                  {:else}
+                    {row.dirtyKnown ? row.dirtyFiles : "Not read"}
+                  {/if}
                 </td>
               {/if}
             </tr>
+            {#if row.touchedFiles.length > 0 && expandedFiles.has(row.id)}
+              <tr
+                class="bg-surface/40 border-b border-border/40"
+                data-testid="agents-touched-files-detail"
+                data-parent-row-id={row.id}
+              >
+                <td colspan={visibleColumnCount} class="px-4 py-2">
+                  <div
+                    class="border-l border-border/80 pl-3 flex flex-col gap-1"
+                    style:margin-left="{Math.max(0, item.level - 1) * 16 + 8}px"
+                  >
+                    {#each row.touchedFiles as filePath (filePath)}
+                      <div class="flex items-center justify-between gap-3 py-0.5 min-w-0">
+                        <span class="font-mono text-meta text-textPrimary truncate" title={filePath}>{filePath}</span>
+                        {#if row.checkoutPath || row.repoPath}
+                          <button
+                            type="button"
+                            class="gp-btn shrink-0"
+                            data-size="sm"
+                            data-testid="agents-touched-file-diff"
+                            aria-label="Open diff for {filePath}"
+                            onclick={(event) => {
+                              event.stopPropagation();
+                              void openTouchedFileDiff(row, filePath);
+                            }}
+                          >
+                            <FileDiff size={11} aria-hidden="true" />
+                            <span>Diff</span>
+                          </button>
+                        {/if}
+                      </div>
+                    {/each}
+                  </div>
+                </td>
+              </tr>
+            {/if}
             {/if}
           {/each}
         </tbody>

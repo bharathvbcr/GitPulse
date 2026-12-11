@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { allTurnTotals, changedTurns, collectChanges, describeCode, hasAnyChange, parsePatch } from "./changes";
+import { allTurnTotals, changedTurns, collectChanges, describeCode, hasAnyChange, parsePatch, parseUnifiedDiffByFile } from "./changes";
 import { applyLine, emptyThread } from "./reduce";
 
 describe("parsePatch", () => {
@@ -80,5 +80,41 @@ describe("collectChanges on an SSH thread", () => {
     expect(state.items.filter((i) => i.kind === "notice")).toEqual([]);
     applyLine(state, JSON.stringify({ type: "mavi_user", text: "b", turn: 2, baseline: "unavailable" }));
     expect(state.items.filter((i) => i.kind === "notice")).toHaveLength(1);
+  });
+});
+
+describe("parseUnifiedDiffByFile and collectChanges for mavi_codex_diff", () => {
+  it("parses multi-file unified diffs and surfaces non-empty hunks with line counts", () => {
+    const diff = [
+      "diff --git a/src/a.ts b/src/a.ts",
+      "--- a/src/a.ts",
+      "+++ b/src/a.ts",
+      "@@ -1,2 +1,3 @@",
+      " export const a = 1;",
+      "-export const b = 2;",
+      "+export const b = 20;",
+      "+export const c = 30;",
+      "diff --git a/src/b.ts b/src/b.ts",
+      "--- a/src/b.ts",
+      "+++ b/src/b.ts",
+      "@@ -5,1 +5,1 @@",
+      "-old()",
+      "+new()",
+    ].join("\n");
+
+    const parsed = parseUnifiedDiffByFile(diff);
+    expect([...parsed.keys()]).toEqual(["src/a.ts", "src/b.ts"]);
+    expect(parsed.get("src/a.ts")).toHaveLength(1);
+    expect(parsed.get("src/b.ts")).toHaveLength(1);
+
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "apply codex diff", turn: 1 }), 1);
+    applyLine(state, JSON.stringify({ type: "mavi_codex_diff", diff }), 2);
+
+    const changes = collectChanges(state, null, { kind: "thread" });
+    expect(changes.map((c) => [c.path, c.added, c.removed, c.edits.flatMap((e) => e.hunks).length])).toEqual([
+      ["src/a.ts", 2, 1, 1],
+      ["src/b.ts", 1, 1, 1],
+    ]);
   });
 });

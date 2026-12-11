@@ -840,4 +840,36 @@ describe("M3b iteration 2 attention projection regressions", () => {
     expect(plane.rows[0].attentionUrgency).toBe("blocking");
     expect(plane.attention.needing).toBe(1);
   });
+
+  it("projects per-agent touchedFiles onto top-level terminals and child session rows", () => {
+    const touched = new Map<string, readonly string[]>([
+      ["s-parent", ["src-tauri/src/mavi/codex.rs", "src/lib/mavi/reduce.ts"]],
+      ["s-child", ["src/lib/components/AgentsView.svelte"]],
+    ]);
+    const plane = project({
+      terminals: [
+        terminal({
+          key: "t-parent",
+          sessionId: "s-parent",
+          cwd: "/repo/.claude/worktrees/alpha",
+          touchedFiles: ["src-tauri/src/mavi/codex.rs", "src/lib/mavi/changes.ts"],
+        }),
+        terminal({
+          key: "t-child",
+          sessionId: "s-child",
+          parentSessionId: "s-parent",
+          cwd: "/repo/.claude/worktrees/alpha",
+        }),
+      ],
+      touchedFilesBySession: touched,
+    });
+    const parent = plane.roots.find((row) => row.sessionId === "s-parent");
+    expect(parent?.touchedFiles).toEqual([
+      "src-tauri/src/mavi/codex.rs",
+      "src/lib/mavi/changes.ts",
+      "src/lib/mavi/reduce.ts",
+    ]);
+    expect(parent?.children).toHaveLength(1);
+    expect(parent?.children[0]?.touchedFiles).toEqual(["src/lib/components/AgentsView.svelte"]);
+  });
 });
