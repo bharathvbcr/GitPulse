@@ -28,8 +28,8 @@
 //!    it (`mkfifo`, mode 0600, in the session's private folder). A pipe has no
 //!    contents on disk: the bytes pass from one process to the other through the
 //!    kernel and are gone. If the Mac never writes, `start.sh` gives up after
-//!    [`super::launch::MAC_SIGNIN_WAIT_SECS`] (30) seconds and exits 1; the Mac's own
-//!    delivery gives up after 20 seconds and writes an abort line (an empty
+//!    [`super::launch::MAC_SIGNIN_WAIT_SECS`] (120) seconds and exits 1; the Mac's own
+//!    delivery gives up after 90 seconds and writes an abort line (an empty
 //!    line), which ends the wait at once.
 //! 3. The Mac writes the token to that pipe over a batch ssh call, on that call's
 //!    **stdin** (`[ -p pipe ] && cat > pipe`; the command line is a constant).

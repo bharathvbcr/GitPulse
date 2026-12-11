@@ -41,6 +41,7 @@
     probeNotice,
     removeRunnerMacSigninToken,
     revokeRunnerApproval,
+    routeAddRunnerHostKey,
     saveRunnerMacSigninToken,
     setRunnerMacSignin,
     listRunnerSessions,
@@ -170,21 +171,26 @@
       error = "Enter an ~/.ssh/config Host alias.";
       return;
     }
-    if (!isValidHostPublicKeyFormat(newHostKey)) {
-      error = "A pinned SSH host public key (<type> <base64>) is required — Waylode never trusts on first connection (no TOFU).";
+    const trimmedHostKey = newHostKey.trim();
+    if (trimmedHostKey && !isValidHostPublicKeyFormat(trimmedHostKey)) {
+      error =
+        "Enter a valid SSH host key (<type> <base64>, <host> <type> <base64>, or @cert-authority <host> <type> <base64>), or leave blank to confirm the fingerprint via ssh-keyscan (no TOFU).";
       return;
     }
+    const { hostPublicKey, hostCaLine } = routeAddRunnerHostKey(trimmedHostKey);
     busyId = "add-runner";
     error = null;
     notice = null;
     try {
-      const added = await addRunner(newAlias, newLabel || null, newHostKey);
+      const added = await addRunner(newAlias, newLabel || null, hostPublicKey, hostCaLine);
       runners = [...runners, added];
       if (!startRunnerId) startRunnerId = added.id;
       newAlias = "";
       newLabel = "";
       newHostKey = "";
-      notice = `Added SSH runner "${added.label}" with pinned host key.`;
+      notice = hostCaLine
+        ? `Added SSH runner "${added.label}" with pinned host CA.`
+        : `Added SSH runner "${added.label}" with pinned host key.`;
     } catch (err) {
       error = formatError(err);
     } finally {
@@ -532,13 +538,13 @@
         <input
           type="text"
           class="gp-field font-mono text-micro"
-          placeholder="Pinned host public key (e.g. ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA…)"
+          placeholder="Host public key or @cert-authority line (optional — leave blank to verify fingerprint)"
           bind:value={newHostKey}
-          aria-label="Pinned SSH host public key"
+          aria-label="Pinned SSH host public key or host CA line"
           data-testid="runner-hostkey-input"
         />
         <div class="flex items-center justify-between gap-2">
-          <span class="text-micro text-textMuted">Out-of-band host key required (no TOFU).</span>
+          <span class="text-micro text-textMuted">Leave blank to confirm SHA-256 fingerprint via ssh-keyscan, or paste a host key / @cert-authority line (no TOFU).</span>
           <button
             type="submit"
             class="gp-btn"

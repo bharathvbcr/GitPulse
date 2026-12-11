@@ -150,6 +150,7 @@ struct FakeTokens {
     named: Mutex<std::collections::BTreeMap<String, String>>,
     loads: std::sync::atomic::AtomicUsize,
     loaded: Mutex<Vec<Option<String>>>,
+    fail: AtomicBool,
 }
 
 impl FakeTokens {
@@ -171,6 +172,9 @@ impl super::mac_signin::TokenSource for FakeTokens {
             .lock()
             .unwrap()
             .push(account.map(str::to_string));
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(CommandError::from("keychain locked"));
+        }
         match self.held(account) {
             Some(raw) => super::mac_signin::Token::new(&raw).map(Some),
             None => Ok(None),
@@ -251,6 +255,7 @@ impl World {
             named: Mutex::new(std::collections::BTreeMap::new()),
             loads: std::sync::atomic::AtomicUsize::new(0),
             loaded: Mutex::new(Vec::new()),
+            fail: AtomicBool::new(false),
         });
         let tokens_in: Arc<dyn super::mac_signin::TokenSource> = tokens.clone();
         let service = RunnerService::new(Deps {
@@ -4583,7 +4588,7 @@ fn no_token_in_the_keychain_is_a_refusal_not_an_empty_token() {
     let before = w.log().len();
     let refused = w.start(repo.path(), &runner, &RunningTabs::new());
     let error = refused.expect_err("refused");
-    assert_eq!(error.code(), Some(Code::RunnerNotReady));
+    assert_eq!(error.code(), Some(Code::MacSigninUnavailable));
     assert!(
         error.message().contains("no Claude sign-in token"),
         "{}",
@@ -4962,7 +4967,7 @@ fn approvals_that_disagree_on_the_account_are_not_guessed_between() {
     let error = w
         .start(repo.path(), &runner, &RunningTabs::new())
         .expect_err("ambiguous");
-    assert_eq!(error.code(), Some(Code::RunnerNotReady));
+    assert_eq!(error.code(), Some(Code::MacSigninUnavailable));
     assert!(
         error
             .message()
@@ -5009,7 +5014,7 @@ fn an_account_picked_where_the_approval_does_not_hold_is_refused() {
             Some("work"),
         )
         .expect_err("expired");
-    assert_eq!(error.code(), Some(Code::RunnerNotReady));
+    assert_eq!(error.code(), Some(Code::MacSigninUnavailable));
     assert!(
         error.message().contains("the 'work' account"),
         "{}",
@@ -5037,7 +5042,7 @@ fn an_account_picked_where_the_approval_does_not_hold_is_refused() {
             Some("work"),
         )
         .expect_err("unreadable");
-    assert_eq!(error.code(), Some(Code::RunnerNotReady));
+    assert_eq!(error.code(), Some(Code::MacSigninUnavailable));
     assert_eq!(w.tokens.loads.load(Ordering::SeqCst), 0);
 }
 
@@ -5064,7 +5069,7 @@ fn picking_an_account_on_a_host_that_is_not_opted_in_is_refused() {
             Some("work"),
         )
         .expect_err("refused");
-    assert_eq!(error.code(), Some(Code::RunnerNotReady));
+    assert_eq!(error.code(), Some(Code::MacSigninUnavailable));
     assert!(
         error.message().contains("the 'work' account"),
         "{}",
@@ -5136,7 +5141,7 @@ fn a_named_account_without_a_token_is_refused_by_name() {
     let error = w
         .start(repo.path(), &runner, &RunningTabs::new())
         .expect_err("refused");
-    assert_eq!(error.code(), Some(Code::RunnerNotReady));
+    assert_eq!(error.code(), Some(Code::MacSigninUnavailable));
     assert!(
         error.message().contains("the 'work' account"),
         "{}",
@@ -5194,4 +5199,26 @@ fn turning_the_switch_off_forgets_the_account() {
     w.start(repo.path(), &runner, &tabs).unwrap();
     assert!(tabs.finish());
     assert_eq!(token_check(&w), token_proof(FAKE_TOKEN));
+}
+
+#[cfg(unix)]
+#[test]
+fn keychain_read_error_returns_mac_signin_unavailable() {
+    let (w, runner, approval) = signed_in_world();
+    w.service
+        .approval_set_mac_signin(&approval, true, None)
+        .unwrap();
+    w.tokens.fail.store(true, Ordering::SeqCst);
+    let repo = laptop();
+    let error = w
+        .start(repo.path(), &runner, &RunningTabs::new())
+        .expect_err("keychain read error");
+    assert_eq!(error.code(), Some(Code::MacSigninUnavailable));
+    assert!(
+        error
+            .message()
+            .contains("could not be read from the Keychain"),
+        "{}",
+        error.message()
+    );
 }
