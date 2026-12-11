@@ -22,6 +22,7 @@ mod merge_tree_adversarial_tests;
 #[cfg(test)]
 mod merge_tree_tests;
 pub mod object_quarantine;
+pub mod odb_prune;
 pub mod portless;
 pub mod process;
 pub mod provenance;

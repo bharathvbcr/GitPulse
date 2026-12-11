@@ -29,8 +29,9 @@
 //! with this value.
 
 use crate::engine::git_cli::{
-    git_captured, git_captured_quarantined, git_spawn_quarantined_streaming, git_text_with_timeout,
-    resolve_git_common_dir, without_lazy_fetch,
+    git_captured, git_captured_quarantined, git_captured_quarantined_with_stdin,
+    git_captured_with_stdin, git_spawn_quarantined_streaming, git_text_with_timeout,
+    git_with_index_quarantined, resolve_git_common_dir, without_lazy_fetch,
 };
 use crate::engine::process::{is_run_timeout, BoundedRun, StreamingChild, DEFAULT_TIMEOUT};
 use crate::ipc_error::CommandError;
@@ -39,7 +40,7 @@ use std::fmt;
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStderr, ChildStdin, ChildStdout};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Why a quarantined command did not produce an answer.
@@ -131,6 +132,13 @@ pub struct ObjectQuarantine {
 }
 
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_QUARANTINES: AtomicUsize = AtomicUsize::new(0);
+
+/// True while at least one [`ObjectQuarantine`] session is live in this process.
+/// Used by automatic ODB pruning to avoid racing active quarantine sessions.
+pub(crate) fn has_active_quarantines() -> bool {
+    ACTIVE_QUARANTINES.load(Ordering::Acquire) > 0
+}
 
 /// Attempts at a fresh name before giving up: a collision needs the same pid,
 /// counter and nanosecond clock, so more than one is already a broken clock.
@@ -166,10 +174,9 @@ impl ObjectQuarantine {
         // behind; the next quarantine clears the old ones. Best effort: a
         // sweep that cannot finish never stops this one from being made.
         sweep_stale(&std::env::temp_dir(), STALE_AFTER);
-        Ok(Self {
-            dir: create_private_dir()?,
-            alternates,
-        })
+        let dir = create_private_dir()?;
+        ACTIVE_QUARANTINES.fetch_add(1, Ordering::AcqRel);
+        Ok(Self { dir, alternates })
     }
 
     /// The scratch directory every object written through this quarantine
@@ -201,6 +208,173 @@ impl ObjectQuarantine {
                 }
             })?;
         run.require_complete("git").map_err(QuarantineError::Git)
+    }
+
+    /// Runs `git <args>` in `repo` with `stdin` and object writes redirected here.
+    pub(crate) fn run_with_stdin(
+        &self,
+        repo: &Path,
+        args: &[&str],
+        stdin: &[u8],
+        deadline: Instant,
+    ) -> Result<BoundedRun, QuarantineError> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(QuarantineError::DeadlineExceeded);
+        }
+        let timeout = remaining.min(DEFAULT_TIMEOUT);
+        let run = git_captured_quarantined_with_stdin(
+            repo,
+            args,
+            Some(stdin),
+            &self.dir,
+            &self.alternates,
+            timeout,
+        )
+        .map_err(|e| {
+            if is_run_timeout(e.message()) {
+                QuarantineError::DeadlineExceeded
+            } else {
+                QuarantineError::Git(e)
+            }
+        })?;
+        run.require_complete("git").map_err(QuarantineError::Git)
+    }
+
+    /// Runs `git <args>` with a private `GIT_INDEX_FILE` and object writes
+    /// redirected into this quarantine.
+    pub(crate) fn run_with_index(
+        &self,
+        repo: &Path,
+        index: &Path,
+        args: &[&str],
+        stdin: &[u8],
+        deadline: Instant,
+    ) -> Result<Vec<u8>, QuarantineError> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(QuarantineError::DeadlineExceeded);
+        }
+        let timeout = remaining.min(DEFAULT_TIMEOUT);
+        git_with_index_quarantined(
+            repo,
+            index,
+            args,
+            stdin,
+            &self.dir,
+            &self.alternates,
+            timeout,
+        )
+        .map_err(|e| {
+            if is_run_timeout(e.message()) {
+                QuarantineError::DeadlineExceeded
+            } else {
+                QuarantineError::Git(e)
+            }
+        })
+    }
+
+    /// Collects all loose object OIDs written into this quarantine directory.
+    pub(crate) fn collect_loose_oids(&self) -> Result<Vec<String>, CommandError> {
+        let mut oids = Vec::new();
+        let entries = std::fs::read_dir(&self.dir)
+            .map_err(|e| CommandError::plain(format!("failed to read quarantine dir: {e}")))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| {
+                CommandError::plain(format!("failed to read quarantine entry: {e}"))
+            })?;
+            let prefix = entry.file_name();
+            let Some(prefix_str) = prefix.to_str() else {
+                continue;
+            };
+            if prefix_str.len() != 2 || !prefix_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+                continue;
+            }
+            if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                continue;
+            }
+            let sub_entries = std::fs::read_dir(entry.path()).map_err(|e| {
+                CommandError::plain(format!("failed to read quarantine fanout dir: {e}"))
+            })?;
+            for sub in sub_entries {
+                let sub = sub.map_err(|e| {
+                    CommandError::plain(format!("failed to read quarantine object entry: {e}"))
+                })?;
+                if !sub.file_type().is_ok_and(|ft| ft.is_file()) {
+                    continue;
+                }
+                let suffix = sub.file_name();
+                let Some(suffix_str) = suffix.to_str() else {
+                    continue;
+                };
+                let full_len = prefix_str.len() + suffix_str.len();
+                if (full_len == 40 || full_len == 64)
+                    && suffix_str.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    oids.push(format!("{prefix_str}{suffix_str}").to_ascii_lowercase());
+                }
+            }
+        }
+        oids.sort_unstable();
+        oids.dedup();
+        Ok(oids)
+    }
+
+    /// Migrates `oids` from this quarantine into `repo`'s real object database
+    /// via `git pack-objects --stdout -q` and `git unpack-objects -q`.
+    pub(crate) fn migrate_oids(
+        &self,
+        repo: &Path,
+        oids: &[String],
+        deadline: Instant,
+    ) -> Result<(), CommandError> {
+        if oids.is_empty() {
+            return Ok(());
+        }
+        let mut oid_list = String::with_capacity(oids.len() * 41);
+        for oid in oids {
+            oid_list.push_str(oid);
+            oid_list.push('\n');
+        }
+        let pack_run = self
+            .run_with_stdin(
+                repo,
+                &["pack-objects", "--stdout", "-q"],
+                oid_list.as_bytes(),
+                deadline,
+            )
+            .map_err(|e| CommandError::plain(e.to_string()))?;
+        if !pack_run.success {
+            return Err(format!(
+                "Failed to pack quarantined objects for migration: {}",
+                String::from_utf8_lossy(&pack_run.stderr).trim()
+            )
+            .into());
+        }
+        let unpack_run =
+            git_captured_with_stdin(repo, &["unpack-objects", "-q"], &pack_run.stdout)?
+                .require_complete("git unpack-objects")?;
+        if !unpack_run.success {
+            return Err(format!(
+                "Failed to unpack quarantined objects into repository ODB: {}",
+                String::from_utf8_lossy(&unpack_run.stderr).trim()
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    /// Migrates every loose object written into this quarantine into `repo`'s
+    /// real object database. Returns the number of objects migrated.
+    pub(crate) fn migrate_all_objects(
+        &self,
+        repo: &Path,
+        deadline: Instant,
+    ) -> Result<usize, CommandError> {
+        let oids = self.collect_loose_oids()?;
+        let count = oids.len();
+        self.migrate_oids(repo, &oids, deadline)?;
+        Ok(count)
     }
 
     /// `git merge-tree --write-tree <ours> <theirs>`: the merge of two commits,
@@ -975,6 +1149,7 @@ pub(crate) fn is_partial_clone(repo: &Path) -> Result<bool, CommandError> {
 
 impl Drop for ObjectQuarantine {
     fn drop(&mut self) {
+        ACTIVE_QUARANTINES.fetch_sub(1, Ordering::AcqRel);
         if let Err(e) = std::fs::remove_dir_all(&self.dir) {
             if e.kind() != std::io::ErrorKind::NotFound {
                 log::warn!(

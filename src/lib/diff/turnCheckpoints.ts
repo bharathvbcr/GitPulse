@@ -85,14 +85,24 @@ export async function diffTurnCheckpoint(
 export async function restoreTurnCheckpoint(
   repoPath: string,
   checkpointRef: string,
-  options: { worktreePath?: string | null; force?: boolean } = {},
+  options: { worktreePath?: string | null; force?: boolean; allowSecrets?: boolean } = {},
 ): Promise<TurnCheckpointRestore> {
-  return invoke<TurnCheckpointRestore>("cmd_restore_turn_checkpoint", {
+  const payload: {
+    repoPath: string;
+    worktreePath: string | null;
+    checkpointRef: string;
+    force: boolean;
+    allowSecrets?: boolean;
+  } = {
     repoPath,
     worktreePath: options.worktreePath ?? null,
     checkpointRef,
     force: options.force ?? false,
-  });
+  };
+  if (options.allowSecrets !== undefined) {
+    payload.allowSecrets = options.allowSecrets;
+  }
+  return invoke<TurnCheckpointRestore>("cmd_restore_turn_checkpoint", payload);
 }
 
 export function totalOmittedFiles(omissions: Omissions): number {

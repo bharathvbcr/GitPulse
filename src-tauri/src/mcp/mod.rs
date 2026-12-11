@@ -2378,6 +2378,9 @@ tool_args! {
         list_op_snapshots: Option<bool> = Spec::flag(
             "List recent refs/gitpulse/ops/* snapshots instead of restoring (default false)",
         ),
+        allow_secrets: Option<bool> = Spec::flag(
+            "Override the pre-restore secret scan when restoring a legacy snapshot or checkpoint containing credentials (default false)",
+        ),
     }
 }
 
@@ -8521,6 +8524,7 @@ fn handle_checkpoint_restore(a: CheckpointRestoreArgs) -> Result<Value, String> 
         let mut plan = crate::engine::GitWriter::prepare_op_undo(&a.repo_path, seq)
             .map_err(CommandError::into_message)?;
         plan.confirm_dirty = a.force.unwrap_or(false);
+        plan.allow_secrets = a.allow_secrets.unwrap_or(false);
         let repo_for_gate = a.repo_path.clone();
         let outcome = crate::engine::GitWriter::undo_op_snapshot_with_gate(
             &a.repo_path,
@@ -8568,11 +8572,12 @@ fn handle_checkpoint_restore(a: CheckpointRestoreArgs) -> Result<Value, String> 
     };
 
     crate::harness::guard_command(wt_path, &["git", "read-tree", "--reset", "-u", &full_ref])?;
-    let restored = crate::engine::turn_checkpoint::restore_turn_checkpoint(
+    let restored = crate::engine::turn_checkpoint::restore_turn_checkpoint_with_override(
         std::path::Path::new(&a.repo_path),
         std::path::Path::new(wt_path),
         &full_ref,
         a.force.unwrap_or(false),
+        a.allow_secrets.unwrap_or(false),
     )?;
     Ok(json!({
         "ok": true,

@@ -305,33 +305,88 @@ fn rollback_clean_worktree(
     Ok(())
 }
 
-#[doc(hidden)]
-pub fn stash_create_in(repo: &Path) -> Result<Option<String>, CommandError> {
+/// Outcome of building a quarantined anonymous stash commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StashCreateOutcome {
+    /// No tracked modifications or unborn `HEAD`.
+    Clean,
+    /// Stash commit passed the secret gate and was migrated into `.git/objects`.
+    Created(String),
+    /// Stash commit was omitted because the secret gate detected credentials or
+    /// exceeded scan budgets; `ObjectQuarantine` was dropped with zero objects
+    /// written to `.git/objects`.
+    Omitted { summary: String },
+}
+
+/// Builds an anonymous `git stash create` commit inside [`ObjectQuarantine`],
+/// scans all captured worktree/index blobs with [`crate::leak_scan::snapshot`],
+/// and migrates objects into `.git/objects` only when the scan is clean.
+pub(crate) fn stash_create_quarantined_in(repo: &Path) -> Result<StashCreateOutcome, CommandError> {
     let head_check =
         crate::engine::git_cli::git_captured(repo, &["rev-parse", "--verify", "-q", "HEAD"])?;
     if !head_check.success {
-        return Ok(None);
+        return Ok(StashCreateOutcome::Clean);
     }
-    let out = git_text(
-        repo,
-        &[
-            "-c",
-            "user.name=GitPulse",
-            "-c",
-            "user.email=gitpulse@local",
-            "-c",
-            "commit.gpgsign=false",
-            "stash",
-            "create",
-            "gitpulse-op-snapshot",
-        ],
-    )?;
-    let oid = out.trim();
+    let quarantine = crate::engine::object_quarantine::ObjectQuarantine::new(repo)
+        .map_err(|e| CommandError::plain(e.to_string()))?;
+    let deadline = std::time::Instant::now() + crate::engine::process::DEFAULT_TIMEOUT;
+    let create_run = quarantine
+        .run(
+            repo,
+            &[
+                "-c",
+                "user.name=GitPulse",
+                "-c",
+                "user.email=gitpulse@local",
+                "-c",
+                "commit.gpgsign=false",
+                "stash",
+                "create",
+                "gitpulse-op-snapshot",
+            ],
+            deadline,
+        )
+        .map_err(|e| CommandError::plain(e.to_string()))?;
+    if !create_run.success {
+        return Err(format!(
+            "git stash create failed: {}",
+            String::from_utf8_lossy(&create_run.stderr).trim()
+        )
+        .into());
+    }
+    let oid = String::from_utf8_lossy(&create_run.stdout)
+        .trim()
+        .to_string();
     if oid.is_empty() {
-        return Ok(None);
+        return Ok(StashCreateOutcome::Clean);
     }
-    validate_oid(oid)?;
-    Ok(Some(oid.to_string()))
+    validate_oid(&oid)?;
+
+    let budget = crate::leak_scan::snapshot::SnapshotScanBudget::default();
+    match crate::leak_scan::snapshot::scan_stash_commit(repo, &oid, Some(&quarantine), &budget) {
+        Ok(report) if report.is_clean() => {
+            quarantine.migrate_all_objects(repo, deadline)?;
+            Ok(StashCreateOutcome::Created(oid))
+        }
+        Ok(report) => Ok(StashCreateOutcome::Omitted {
+            summary: report.format_refusal("op snapshot stash"),
+        }),
+        Err(reason) => Ok(StashCreateOutcome::Omitted {
+            summary: format!("op snapshot stash blocked by secret gate: {reason}"),
+        }),
+    }
+}
+
+#[doc(hidden)]
+pub fn stash_create_in(repo: &Path) -> Result<Option<String>, CommandError> {
+    match stash_create_quarantined_in(repo)? {
+        StashCreateOutcome::Clean => Ok(None),
+        StashCreateOutcome::Created(oid) => Ok(Some(oid)),
+        StashCreateOutcome::Omitted { summary } => {
+            log::warn!("{summary}");
+            Ok(None)
+        }
+    }
 }
 
 fn list_in(repo: &Path) -> Result<StashList, CommandError> {

@@ -37,24 +37,23 @@
 //!   directory. The ref is created with an expected-absent old value, so a
 //!   racing writer is never overwritten; pruning deletes with the expected old
 //!   value.
-//! - Secrets, fail closed: files Git already tracks are captured as they are
-//!   in the worktree now, WITHOUT a credential scan: that includes uncommitted
-//!   edits to tracked files and newly staged files, so a checkpoint can hold a
-//!   secret the person typed into a tracked file and has not committed. It
-//!   stays in the repository's own object store, under a ref no UI lists, and
-//!   is bounded by retention (50 per worktree, 7 days). An untracked file is
-//!   admitted only if its leaf name does not start with `.env` (so `.env`,
-//!   `.env.local`, `.envrc`, `.env-local` and `.env_prod` are all omitted) and
-//!   `dc_redact` (the one detector the commit-path leak scan and
-//!   the ledger redactor read) finds no credential shape in its bytes. A file
-//!   that cannot be read, is larger than the per-file scan limit, or is not a
-//!   regular file or symlink (a FIFO is never opened) is omitted. If the scan
-//!   errors or exceeds its time bound, or the candidates exceed the file or
-//!   byte cap, NO untracked file is admitted. Every omission is counted in the
-//!   result, the commit message and the ledger row, so a partial snapshot is
-//!   never read as a whole one. A file changed between the scan and the
-//!   staging is hashed as it then is: the scan is a gate on what was read, not
-//!   a lock.
+//! - Secrets, fail closed: uncommitted tracked edits, staged files, and
+//!   untracked files are all scanned with `dc_redact` (the one detector the
+//!   commit-path leak scan and ledger redactor read) before any object is
+//!   migrated out of [`crate::engine::object_quarantine::ObjectQuarantine`]
+//!   into `.git/objects`. Secret-flagged, oversized, or unreadable tracked
+//!   changes keep their `HEAD` version in the checkpoint tree (and newly
+//!   staged secret files are excluded) and are counted in [`Omissions`]. An
+//!   untracked file is admitted only if its leaf name does not start with
+//!   `.env` (so `.env`, `.env.local`, `.envrc`, `.env-local` and `.env_prod`
+//!   are all omitted) and `dc_redact` finds no credential shape in its bytes.
+//!   A file that cannot be read, is larger than the per-file scan limit, or is
+//!   not a regular file or symlink (a FIFO is never opened) is omitted. If the
+//!   scan errors or exceeds its time bound, or the candidates exceed the file
+//!   or byte cap, NO untracked file is admitted and uncommitted tracked changes
+//!   fail closed back to `HEAD`. Every omission is counted in the result, the
+//!   commit message and the ledger row, so a partial snapshot is never read as
+//!   a whole one.
 //! - Bounds: every Git call runs under the repository's Git runner (spawn
 //!   gate, environment scrub, output cap, 90 s deadline); a capture that hits
 //!   one is `failed`, never `captured`. List and diff output are capped and say
@@ -78,8 +77,8 @@ use sha2::{Digest, Sha256};
 #[cfg(target_os = "macos")]
 use crate::engine::git_cli::find_git_root;
 use crate::engine::git_cli::{
-    git_captured, git_captured_with_stdin, git_text_capped, git_with_index, resolve_git_common_dir,
-    validate_repo, validate_repo_git_safe,
+    git_captured, git_text_capped, git_with_index, resolve_git_common_dir, validate_repo,
+    validate_repo_git_safe,
 };
 use crate::engine::git_writer::{
     absent_oid_for_len, is_full_oid, repo_mutation_lock, validate_oid, validate_ref_name,
@@ -213,7 +212,11 @@ impl Omissions {
 
     /// True when the checkpoint holds less than the whole worktree.
     pub fn is_partial(&self) -> bool {
-        self.untracked_omitted() > 0 || self.wholesale.is_some()
+        self.untracked_omitted() > 0
+            || self.secret_flagged > 0
+            || self.too_large > 0
+            || self.unreadable_or_special > 0
+            || self.wholesale.is_some()
     }
 
     fn trailer(&self) -> String {
@@ -861,12 +864,177 @@ fn admit_untracked(repo: &Path, index: &Path, cfg: &CaptureConfig) -> Untracked 
     }
 }
 
-/// Stages `paths` (literal, NUL-separated on stdin) into the private index.
-/// A path that vanished between the scan and here is dropped and the rest
-/// retried once: an agent's temporary file must not fail a whole capture.
-fn stage_untracked(
+/// Scans uncommitted tracked and staged changes against `HEAD` using
+/// `cfg.scanner` before staging any objects. Secret-flagged, oversized, or
+/// unreadable tracked/staged paths are reset to their `HEAD` state in `index`
+/// (and counted in `omissions`); clean tracked paths are returned for staging
+/// inside [`crate::engine::object_quarantine::ObjectQuarantine`].
+fn admit_tracked_and_staged(
     repo: &Path,
     index: &Path,
+    cfg: &CaptureConfig,
+    omissions: &mut Omissions,
+) -> Result<Vec<Vec<u8>>, String> {
+    let mut cached_args: Vec<&str> = STAGING_FLAGS.to_vec();
+    cached_args.extend(["diff-index", "--cached", "--name-only", "-z", "HEAD"]);
+    let cached_out =
+        git_with_index(repo, index, &cached_args, b"").map_err(|e| e.message().to_string())?;
+
+    let mut wt_args: Vec<&str> = STAGING_FLAGS.to_vec();
+    wt_args.extend(["diff-files", "--name-only", "-z"]);
+    let wt_out = git_with_index(repo, index, &wt_args, b"").map_err(|e| e.message().to_string())?;
+
+    let mut changed_set: std::collections::BTreeSet<Vec<u8>> = std::collections::BTreeSet::new();
+    for raw in cached_out
+        .split(|b| *b == 0)
+        .chain(wt_out.split(|b| *b == 0))
+    {
+        if !raw.is_empty() {
+            changed_set.insert(raw.to_vec());
+        }
+    }
+    if changed_set.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let started = Instant::now();
+    let mut clean: Vec<Vec<u8>> = Vec::new();
+    let mut flagged: Vec<Vec<u8>> = Vec::new();
+    let mut total_bytes: u64 = 0;
+    let mut wholesale_fail: Option<(&'static str, String)> = None;
+
+    let changed: Vec<Vec<u8>> = changed_set.into_iter().collect();
+    for entry in &changed {
+        if wholesale_fail.is_some() {
+            flagged.push(entry.clone());
+            continue;
+        }
+        if started.elapsed() > cfg.scan_budget {
+            wholesale_fail = Some((
+                "scan_timeout",
+                format!("the tracked scan passed its {:?} bound", cfg.scan_budget),
+            ));
+            flagged.push(entry.clone());
+            continue;
+        }
+        let Some(relative) = path_from_bytes(entry) else {
+            omissions.unreadable_or_special += 1;
+            flagged.push(entry.clone());
+            continue;
+        };
+        let full = repo.join(&relative);
+        let meta = match std::fs::symlink_metadata(&full) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                // Deleted in worktree: staging the deletion adds no secret bytes.
+                clean.push(entry.clone());
+                continue;
+            }
+            Err(_) => {
+                omissions.unreadable_or_special += 1;
+                flagged.push(entry.clone());
+                continue;
+            }
+        };
+        let kind = meta.file_type();
+        let bytes = if kind.is_symlink() {
+            match std::fs::read_link(&full) {
+                Ok(target) => target.to_string_lossy().into_owned().into_bytes(),
+                Err(_) => {
+                    omissions.unreadable_or_special += 1;
+                    flagged.push(entry.clone());
+                    continue;
+                }
+            }
+        } else if kind.is_file() {
+            let stat_len = meta.len();
+            if stat_len > MAX_SCAN_FILE_BYTES {
+                omissions.too_large += 1;
+                flagged.push(entry.clone());
+                continue;
+            }
+            total_bytes = total_bytes.saturating_add(stat_len);
+            if total_bytes > cfg.max_untracked_bytes {
+                wholesale_fail = Some((
+                    "cap_exceeded",
+                    format!(
+                        "uncommitted tracked files hold at least {total_bytes} bytes; the cap is {}",
+                        cfg.max_untracked_bytes
+                    ),
+                ));
+                flagged.push(entry.clone());
+                continue;
+            }
+            match read_regular_bounded(&full, MAX_SCAN_FILE_BYTES) {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => {
+                    omissions.too_large += 1;
+                    flagged.push(entry.clone());
+                    continue;
+                }
+                Err(_) => {
+                    omissions.unreadable_or_special += 1;
+                    flagged.push(entry.clone());
+                    continue;
+                }
+            }
+        } else {
+            omissions.unreadable_or_special += 1;
+            flagged.push(entry.clone());
+            continue;
+        };
+
+        match (cfg.scanner)(&bytes) {
+            Ok(false) => clean.push(entry.clone()),
+            Ok(true) => {
+                omissions.secret_flagged += 1;
+                flagged.push(entry.clone());
+            }
+            Err(e) => {
+                wholesale_fail = Some(("scan_failed", e));
+                flagged.push(entry.clone());
+            }
+        }
+    }
+
+    if let Some((code, detail)) = wholesale_fail {
+        // Fail closed on all uncommitted tracked changes if the scan errored,
+        // timed out, or exceeded the byte cap.
+        flagged = changed;
+        clean.clear();
+        if omissions.wholesale.is_none() {
+            omissions.wholesale = Some(code.to_string());
+            omissions.wholesale_detail = Some(detail);
+        }
+    }
+
+    // Reset flagged tracked/staged paths back to HEAD in the private index so
+    // HEAD versions are preserved and newly staged secret files are omitted.
+    if !flagged.is_empty() {
+        for chunk in flagged.chunks(64) {
+            let specs: Vec<String> = chunk
+                .iter()
+                .map(|p| format!(":(literal){}", String::from_utf8_lossy(p)))
+                .collect();
+            let mut reset_args: Vec<&str> = STAGING_FLAGS.to_vec();
+            reset_args.extend(["reset", "-q", "HEAD", "--"]);
+            reset_args.extend(specs.iter().map(String::as_str));
+            git_with_index(repo, index, &reset_args, b"").map_err(|e| e.message().to_string())?;
+        }
+    }
+
+    Ok(clean)
+}
+
+/// Stages `paths` (literal, NUL-separated on stdin) into the private index
+/// inside `quarantine`. A path that vanished between the scan and here is
+/// dropped and the rest retried once: an agent's temporary file must not fail
+/// a whole capture.
+fn stage_untracked_quarantined(
+    repo: &Path,
+    index: &Path,
+    quarantine: &crate::engine::object_quarantine::ObjectQuarantine,
+    deadline: Instant,
     paths: &mut Vec<Vec<u8>>,
     omissions: &mut Omissions,
 ) -> Result<(), String> {
@@ -886,7 +1054,7 @@ fn stage_untracked(
             "--pathspec-from-file=-",
             "--pathspec-file-nul",
         ]);
-        match git_with_index(repo, index, &args, &stdin) {
+        match quarantine.run_with_index(repo, index, &args, &stdin, deadline) {
             Ok(_) => return Ok(()),
             Err(e) if attempt == 0 => {
                 let before = paths.len();
@@ -896,12 +1064,12 @@ fn stage_untracked(
                 });
                 let dropped = before - paths.len();
                 if dropped == 0 {
-                    return Err(e.message().to_string());
+                    return Err(e.to_string());
                 }
                 omissions.unreadable_or_special += dropped;
                 omissions.untracked_admitted = paths.len();
             }
-            Err(e) => return Err(e.message().to_string()),
+            Err(e) => return Err(e.to_string()),
         }
     }
     Err("staging untracked files did not settle".into())
@@ -1025,20 +1193,42 @@ fn capture_inner(
         ));
     }
 
-    let mut args: Vec<&str> = STAGING_FLAGS.to_vec();
-    args.extend(["add", "-u"]);
-    git_with_index(repo, &temp.path, &args, b"")
-        .map_err(|e| Stop::Fail(e.message().to_string()))?;
+    let quarantine = crate::engine::object_quarantine::ObjectQuarantine::new(repo)
+        .map_err(|e| Stop::Fail(e.to_string()))?;
+    let deadline = Instant::now() + crate::engine::process::DEFAULT_TIMEOUT;
+
+    let mut untracked = admit_untracked(repo, &temp.path, cfg);
+    let clean_tracked = admit_tracked_and_staged(repo, &temp.path, cfg, &mut untracked.omissions)?;
+
+    if !clean_tracked.is_empty() {
+        let mut stdin = Vec::new();
+        for path in &clean_tracked {
+            stdin.extend_from_slice(path);
+            stdin.push(0);
+        }
+        let mut args: Vec<&str> = STAGING_FLAGS.to_vec();
+        args.extend([
+            "--literal-pathspecs",
+            "add",
+            "-u",
+            "--pathspec-from-file=-",
+            "--pathspec-file-nul",
+        ]);
+        quarantine
+            .run_with_index(repo, &temp.path, &args, &stdin, deadline)
+            .map_err(|e| Stop::Fail(e.to_string()))?;
+    }
 
     #[cfg(test)]
     if cfg.inject_failure == Some("after_tracked") {
         return fail("injected failure after staging tracked changes");
     }
 
-    let mut untracked = admit_untracked(repo, &temp.path, cfg);
-    stage_untracked(
+    stage_untracked_quarantined(
         repo,
         &temp.path,
+        &quarantine,
+        deadline,
         &mut untracked.admitted,
         &mut untracked.omissions,
     )?;
@@ -1046,8 +1236,9 @@ fn capture_inner(
 
     let mut args: Vec<&str> = STAGING_FLAGS.to_vec();
     args.push("write-tree");
-    let tree_out = git_with_index(repo, &temp.path, &args, b"")
-        .map_err(|e| Stop::Fail(e.message().to_string()))?;
+    let tree_out = quarantine
+        .run_with_index(repo, &temp.path, &args, b"", deadline)
+        .map_err(|e| Stop::Fail(e.to_string()))?;
     let tree = String::from_utf8_lossy(&tree_out).trim().to_string();
     validate_oid(&tree).map_err(|e| Stop::Fail(e.message().to_string()))?;
     drop(temp);
@@ -1086,8 +1277,9 @@ fn capture_inner(
 
     let mut commit_args: Vec<&str> = SNAPSHOT_IDENTITY_ARGS.to_vec();
     commit_args.extend(["commit-tree", &tree, "-p", &head, "-F", "-"]);
-    let commit_run = git_captured_with_stdin(repo, &commit_args, message.as_bytes())
-        .map_err(|e| Stop::Fail(e.message().to_string()))?;
+    let commit_run = quarantine
+        .run_with_stdin(repo, &commit_args, message.as_bytes(), deadline)
+        .map_err(|e| Stop::Fail(e.to_string()))?;
     if !commit_run.success {
         return fail(format!(
             "git commit-tree failed: {}",
@@ -1098,6 +1290,11 @@ fn capture_inner(
         .trim()
         .to_string();
     validate_oid(&commit).map_err(|e| Stop::Fail(e.message().to_string()))?;
+
+    quarantine
+        .migrate_all_objects(repo, deadline)
+        .map_err(|e| Stop::Fail(e.message().to_string()))?;
+    drop(quarantine);
 
     // Stamps rise strictly within a key, so ids sort by age even if the clock
     // stepped back, and the create-only ref below cannot collide with our own.
@@ -1191,6 +1388,12 @@ fn prune(repo: &Path, key: &str, keep_ref: &str, cfg: &CaptureConfig) -> Result<
             delete_tip(repo, tip)?;
             removed += 1;
         }
+    }
+    if removed > 0 {
+        let _ = crate::engine::odb_prune::maybe_prune_odb(
+            repo,
+            i64::try_from(now_secs).unwrap_or(i64::MAX),
+        );
     }
     Ok(removed)
 }
@@ -1586,14 +1789,27 @@ fn ensure_no_parked_op(worktree: &Path) -> Result<(), String> {
 /// Restores `worktree_path`'s tracked tree and index to `checkpoint_ref` while
 /// keeping `HEAD` attached to its branch.
 ///
-/// Refuses non-`refs/gitpulse/turns/` refs, parked multi-step operations, and
-/// dirty worktrees unless `force == true`. Records a pre-restore op snapshot
-/// under `refs/gitpulse/ops/*` before mutating so the restore is undoable.
+/// Refuses non-`refs/gitpulse/turns/` refs, parked multi-step operations,
+/// secret-bearing legacy checkpoints, and dirty worktrees unless `force == true`.
+/// Records a pre-restore op snapshot under `refs/gitpulse/ops/*` before mutating
+/// so the restore is undoable.
 pub fn restore_turn_checkpoint(
     repo: &Path,
     worktree_path: &Path,
     checkpoint_ref: &str,
     force: bool,
+) -> Result<TurnCheckpointRestore, String> {
+    restore_turn_checkpoint_with_override(repo, worktree_path, checkpoint_ref, force, false)
+}
+
+/// Like [`restore_turn_checkpoint`], with an explicit `allow_secrets` override
+/// for restoring a legacy checkpoint that fails the pre-restore secret scan.
+pub fn restore_turn_checkpoint_with_override(
+    repo: &Path,
+    worktree_path: &Path,
+    checkpoint_ref: &str,
+    force: bool,
+    allow_secrets: bool,
 ) -> Result<TurnCheckpointRestore, String> {
     validate_turn_checkpoint_ref(checkpoint_ref)?;
 
@@ -1616,12 +1832,35 @@ pub fn restore_turn_checkpoint(
 
     // Preflight checks before recording an op snapshot so refused calls do not
     // pollute `refs/gitpulse/ops/*`.
-    let _ = resolve_exact_turn_ref(&repo_canon, checkpoint_ref)?;
+    let preflight_commit = resolve_exact_turn_ref(&repo_canon, checkpoint_ref)?;
     ensure_no_parked_op(&wt_canon)?;
     if !force && working_tree_has_user_changes(&wt_canon)? {
         return Err(
             "working tree has uncommitted changes; pass force=true to overwrite them".into(),
         );
+    }
+    if !allow_secrets {
+        let (preflight_tree, _) = commit_tree_and_parent(&repo_canon, &preflight_commit)?;
+        validate_oid(&preflight_tree).map_err(|e| e.message().to_string())?;
+        let budget = crate::leak_scan::snapshot::SnapshotScanBudget::default();
+        let report = crate::leak_scan::snapshot::scan_checkpoint_restore(
+            &repo_canon,
+            &wt_canon,
+            &preflight_commit,
+            &preflight_tree,
+            &budget,
+        )
+        .map_err(|reason| {
+            format!(
+                "Turn checkpoint restore blocked: pre-restore secret scan failed ({reason}). Pass allow_secrets=true to override or purge {checkpoint_ref}."
+            )
+        })?;
+        if !report.is_clean() {
+            let detail = report.format_refusal("Turn checkpoint restore");
+            return Err(format!(
+                "{detail}. Pass allow_secrets=true to override or purge {checkpoint_ref}."
+            ));
+        }
     }
 
     // `record_op_snapshot_with_limits` acquires `repo_mutation_lock` itself, so
@@ -1655,6 +1894,27 @@ pub fn restore_turn_checkpoint(
     let commit = resolve_exact_turn_ref(&repo_canon, checkpoint_ref)?;
     let (tree, _) = commit_tree_and_parent(&repo_canon, &commit)?;
     validate_oid(&tree).map_err(|e| e.message().to_string())?;
+    if !allow_secrets && commit != preflight_commit {
+        let budget = crate::leak_scan::snapshot::SnapshotScanBudget::default();
+        let report = crate::leak_scan::snapshot::scan_checkpoint_restore(
+            &repo_canon,
+            &wt_canon,
+            &commit,
+            &tree,
+            &budget,
+        )
+        .map_err(|reason| {
+            format!(
+                "Turn checkpoint restore blocked: pre-restore secret scan failed ({reason}). Pass allow_secrets=true to override or purge {checkpoint_ref}."
+            )
+        })?;
+        if !report.is_clean() {
+            let detail = report.format_refusal("Turn checkpoint restore");
+            return Err(format!(
+                "{detail}. Pass allow_secrets=true to override or purge {checkpoint_ref}."
+            ));
+        }
+    }
 
     let branch_before = resolve_branch(&wt_canon)?;
     let head_before = resolve_head(&wt_canon)?;

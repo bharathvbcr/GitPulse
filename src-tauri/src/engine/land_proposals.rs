@@ -1038,6 +1038,28 @@ pub fn create_proposal(
     }
     created_oids.push(proposal_commit_oid.clone());
 
+    // Enforce filename and content secret gate before migrating any objects out
+    // of ObjectQuarantine into `.git/objects`. On refusal, `quarantine` drops
+    // cleanly with zero new loose objects written to `.git/objects`.
+    for (file, _) in &parsed_files {
+        if let Some(reason) = crate::engine::handoff::secret_like_reason(&file.path) {
+            return Err(format!(
+                "land proposal blocked by secret gate: {} is refused ({reason})",
+                file.path
+            )
+            .into());
+        }
+    }
+    let scan_inputs: Vec<(&str, &[u8])> = parsed_files
+        .iter()
+        .map(|(file, _)| (file.path.as_str(), file.bytes.as_slice()))
+        .collect();
+    let scan_budget = crate::leak_scan::snapshot::SnapshotScanBudget::default();
+    let scan_report = crate::leak_scan::snapshot::scan_memory_files(&scan_inputs, &scan_budget);
+    if !scan_report.is_clean() {
+        return Err(scan_report.format_refusal("land proposal").into());
+    }
+
     // Migrate objects from quarantine into the repository ODB before CAS update-ref.
     let mut oid_list = String::new();
     for oid in &created_oids {
@@ -1578,7 +1600,7 @@ impl ProposalSweeper {
                 now_unix > committer_unix && (now_unix - committer_unix) as u64 > ttl_secs;
             if expired {
                 before_delete(ref_name, oid);
-                match cas_delete_proposal_ref(repo, ref_name, oid)? {
+                match cas_delete_proposal_ref(repo, ref_name, oid, now_unix)? {
                     CasDeleteOutcome::Deleted => report.deleted_expired += 1,
                     CasDeleteOutcome::AlreadyGone => report.already_gone += 1,
                     CasDeleteOutcome::Moved => report.cas_conflicts += 1,
@@ -1604,7 +1626,7 @@ impl ProposalSweeper {
         report.kept = keep_count;
         for excess in survivors.into_iter().skip(keep_count) {
             before_delete(&excess.ref_name, &excess.oid);
-            match cas_delete_proposal_ref(repo, &excess.ref_name, &excess.oid)? {
+            match cas_delete_proposal_ref(repo, &excess.ref_name, &excess.oid, now_unix)? {
                 CasDeleteOutcome::Deleted => report.deleted_excess += 1,
                 CasDeleteOutcome::AlreadyGone => report.already_gone += 1,
                 CasDeleteOutcome::Moved => report.cas_conflicts += 1,
@@ -1627,6 +1649,7 @@ fn cas_delete_proposal_ref(
     repo: &Path,
     ref_name: &str,
     observed_oid: &str,
+    now_unix: i64,
 ) -> Result<CasDeleteOutcome, CommandError> {
     let zero_oid = absent_oid_for_len(observed_oid.len());
     let stdin = format!("update {ref_name}\0{zero_oid}\0{observed_oid}\0");
@@ -1637,6 +1660,7 @@ fn cas_delete_proposal_ref(
     )?
     .require_complete("git update-ref --stdin")?;
     if run.success {
+        let _ = crate::engine::odb_prune::maybe_prune_odb(repo, now_unix);
         return Ok(CasDeleteOutcome::Deleted);
     }
     match read_exact_proposal_ref(repo, ref_name) {

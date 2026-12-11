@@ -5329,6 +5329,10 @@ pub struct OpUndoPlan {
     pub seq: u64,
     pub expected_refs: Vec<OpUndoExpectation>,
     pub confirm_dirty: bool,
+    /// Explicit override allowing restore of a legacy op snapshot whose stash
+    /// contains secret-flagged blobs (defaults to `false`, failing closed).
+    #[serde(default)]
+    pub allow_secrets: bool,
 }
 
 /// Result of restoring snapshot `seq` via atomic CAS `update-ref`.
@@ -5604,6 +5608,10 @@ fn prune_op_snapshots_locked(
             removed += 1;
             excess -= 1;
         }
+    }
+
+    if removed > 0 {
+        let _ = crate::engine::odb_prune::maybe_prune_odb_locked(repo, now_secs);
     }
 
     Ok(removed)
@@ -6262,7 +6270,14 @@ impl GitWriter {
         let head_ref = read_head_symbolic_ref(&repo)?;
         let head_oid = read_head_oid(&repo)?;
         let live_refs = read_heads_and_tags(&repo)?;
-        let stash_oid = crate::engine::stash::stash_create_in(&repo)?;
+        let stash_oid = match crate::engine::stash::stash_create_quarantined_in(&repo)? {
+            crate::engine::stash::StashCreateOutcome::Clean => None,
+            crate::engine::stash::StashCreateOutcome::Created(oid) => Some(oid),
+            crate::engine::stash::StashCreateOutcome::Omitted { summary } => {
+                log::warn!("op snapshot recording ref-only state without stash: {summary}");
+                None
+            }
+        };
         let tree_oid = resolve_snapshot_tree_oid(&repo, head_oid.as_deref())?;
         let absent_oid = repo_absent_oid(&repo, head_oid.as_deref(), &live_refs)?;
 
@@ -6557,6 +6572,7 @@ impl GitWriter {
             seq,
             expected_refs,
             confirm_dirty: false,
+            allow_secrets: false,
         })
     }
 
@@ -6667,6 +6683,26 @@ impl GitWriter {
                     plan.seq
                 )
                 .into());
+            }
+            if !plan.allow_secrets {
+                let budget = crate::leak_scan::snapshot::SnapshotScanBudget::default();
+                let report = crate::leak_scan::snapshot::scan_stash_commit(
+                    &repo, stash_oid, None, &budget,
+                )
+                .map_err(|reason| {
+                    CommandError::plain(format!(
+                        "Cannot undo op snapshot {}: pre-restore secret scan failed ({reason}). Pass allow_secrets=true to override or purge {op_ref}.",
+                        plan.seq
+                    ))
+                })?;
+                if !report.is_clean() {
+                    let detail =
+                        report.format_refusal(&format!("Op snapshot {} restore", plan.seq));
+                    return Err(format!(
+                        "{detail}. Pass allow_secrets=true to override or purge {op_ref}."
+                    )
+                    .into());
+                }
             }
             gate(&["git", "stash", "apply", "--index", stash_oid])?;
         }
@@ -13156,6 +13192,107 @@ mod move_path_leftovers {
             "{err:?}"
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), future);
+    }
+
+    #[test]
+    fn op_undo_blocks_legacy_secret_stash_unless_overridden() {
+        fn git_out(dir: &std::path::Path, args: &[&str]) -> String {
+            let run = git_captured(dir, args).expect("git_captured");
+            assert!(
+                run.success,
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&run.stderr)
+            );
+            String::from_utf8_lossy(&run.stdout).trim().to_string()
+        }
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let p = dir.path();
+        crate::test_support::git_in(p, &["init", "-q", "-b", "main"]);
+        crate::test_support::git_in(p, &["config", "user.name", "Test"]);
+        crate::test_support::git_in(p, &["config", "user.email", "test@example.com"]);
+        std::fs::write(p.join("app.rs"), "pub fn ok() {}\n").unwrap();
+        crate::test_support::git_in(p, &["add", "app.rs"]);
+        crate::test_support::git_in(p, &["commit", "-q", "-m", "init"]);
+        let head_oid = git_out(p, &["rev-parse", "HEAD"]);
+        let tree_oid = git_out(p, &["rev-parse", "HEAD^{tree}"]);
+
+        // Simulate a legacy pre-op stash containing a plaintext secret token.
+        let token = format!("{}{}", "ghp_", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8");
+        let secret_body = format!("pub const KEY: &str = \"{token}\";\n");
+        std::fs::write(p.join("app.rs"), &secret_body).unwrap();
+        let stash_oid = git_out(p, &["stash", "create", "legacy-op-stash"]);
+        assert!(!stash_oid.is_empty());
+        // Clean the worktree back to HEAD so restore would reintroduce the secret.
+        git_out(p, &["checkout", "--", "app.rs"]);
+
+        // Plant a legacy op snapshot ref pointing to `stash_oid`.
+        let payload = OpSnapshotPayload {
+            v: OP_SNAPSHOT_VERSION,
+            seq: 1,
+            created_at: 1_750_000_000,
+            command: "git reset --hard".to_string(),
+            head_ref: Some("refs/heads/main".to_string()),
+            head_oid: Some(head_oid.clone()),
+            stash_oid: Some(stash_oid.clone()),
+            refs: vec![OpSnapshotRefRecord {
+                refname: "refs/heads/main".to_string(),
+                oid: head_oid.clone(),
+            }],
+        };
+        let payload_bytes = serde_json::to_vec(&payload).unwrap();
+        let commit_run = git_captured_with_stdin(
+            p,
+            &[
+                "-c",
+                "user.name=GitPulse",
+                "-c",
+                "user.email=gitpulse@local",
+                "-c",
+                "commit.gpgsign=false",
+                "commit-tree",
+                &tree_oid,
+                "-p",
+                &head_oid,
+                "-p",
+                &stash_oid,
+                "-F",
+                "-",
+            ],
+            &payload_bytes,
+        )
+        .unwrap();
+        assert!(commit_run.success);
+        let snap_oid = String::from_utf8_lossy(&commit_run.stdout)
+            .trim()
+            .to_string();
+        git_out(p, &["update-ref", "refs/gitpulse/ops/1", &snap_oid]);
+
+        let repo_str = p.to_str().unwrap();
+        let mut plan = GitWriter::prepare_op_undo(repo_str, 1).expect("prepare_op_undo");
+        assert!(!plan.allow_secrets);
+
+        // Default undo must block without reintroducing the secret.
+        let blocked = GitWriter::undo_op_snapshot_with_gate(repo_str, &plan, &mut |_| Ok(()))
+            .expect_err("undo must block legacy secret stash by default");
+        assert!(blocked.message().contains("app.rs"));
+        assert!(blocked.message().contains("allow_secrets=true"));
+        assert!(!blocked.message().contains(&token));
+        assert_eq!(
+            std::fs::read_to_string(p.join("app.rs")).unwrap(),
+            "pub fn ok() {}\n"
+        );
+
+        // Explicit override allows the restore.
+        plan.allow_secrets = true;
+        let outcome = GitWriter::undo_op_snapshot_with_gate(repo_str, &plan, &mut |_| Ok(()))
+            .expect("explicit allow_secrets=true must allow legacy undo");
+        assert_eq!(outcome.seq, 1);
+        assert_eq!(
+            std::fs::read_to_string(p.join("app.rs")).unwrap(),
+            secret_body
+        );
     }
 }
 
