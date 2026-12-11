@@ -28,14 +28,14 @@ export interface EnvFileParity {
   relative_path: string;
   is_template: boolean;
   gitignore_status: GitIgnoreStatus;
-  gitignore_error?: string | null;
+  gitignore_error?: string;
   keys: EnvKeyEntry[];
   matched_count: number;
   missing_count: number;
   extra_count: number;
   empty_count: number;
   malformed_lines: MalformedLine[];
-  read_error?: string | null;
+  read_error?: string;
   unverified: boolean;
 }
 
@@ -53,7 +53,7 @@ export interface WorktreeEnvSummary {
   unignored_count: number;
   tracked_count: number;
   unverified_count: number;
-  scan_error?: string | null;
+  scan_error?: string;
 }
 
 export interface EnvParityReport {
