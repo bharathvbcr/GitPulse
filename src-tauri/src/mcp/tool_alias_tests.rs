@@ -221,3 +221,86 @@ fn an_unknown_alias_is_a_protocol_error_that_names_what_was_sent() {
     let message = got["error"]["message"].as_str().unwrap_or_default();
     assert!(message.contains("gitpulse_no_such_tool"), "{message}");
 }
+
+#[test]
+fn mcp_profile_core_filters_to_lean_toolset_and_unset_falls_back_to_full() {
+    let serial = crate::test_support::env::env_serial();
+
+    // Unset falls back to full (all 86 canonical tools).
+    let full_count = {
+        let _guard = crate::test_support::env::bind_env(&serial)
+            .remove(EXPOSE_LEGACY_ENV)
+            .remove(LEGACY_EXPOSE_LEGACY_ENV)
+            .remove(NO_DEVMAP_ENV)
+            .remove(LEGACY_NO_DEVMAP_ENV)
+            .remove(MCP_PROFILE_ENV)
+            .remove(LEGACY_MCP_PROFILE_ENV);
+        assert_eq!(active_mcp_profile(), McpProfile::Full);
+        listed().len()
+    };
+    assert_eq!(full_count, 74 + devmap_parity::TOOL_NAMES.len());
+
+    // core profile reduces advertised tools while keeping core insights + tasks + devmap.
+    {
+        let _guard = crate::test_support::env::bind_env(&serial)
+            .remove(EXPOSE_LEGACY_ENV)
+            .remove(LEGACY_EXPOSE_LEGACY_ENV)
+            .remove(NO_DEVMAP_ENV)
+            .remove(LEGACY_NO_DEVMAP_ENV)
+            .set(MCP_PROFILE_ENV, "core");
+        assert_eq!(active_mcp_profile(), McpProfile::Core);
+        let names = listed();
+        assert!(names.len() < full_count, "core profile should be leaner than full");
+        assert!(names.contains(&"waylode_insights".to_string()));
+        assert!(names.contains(&"waylode_collision_risk".to_string()));
+        assert!(names.contains(&"waylode_list_tasks".to_string()));
+        assert!(names.contains(&"devmap_search".to_string()));
+        assert!(!names.contains(&"waylode_terminal_spawn".to_string()));
+        assert!(!names.contains(&"waylode_awake_session".to_string()));
+    }
+
+    // core + NO_DEVMAP=1 excludes embedded devmap_* tools as well.
+    {
+        let _guard = crate::test_support::env::bind_env(&serial)
+            .remove(EXPOSE_LEGACY_ENV)
+            .remove(LEGACY_EXPOSE_LEGACY_ENV)
+            .set(NO_DEVMAP_ENV, "1")
+            .set(MCP_PROFILE_ENV, "core");
+        let names = listed();
+        assert!(names.iter().all(|n| !n.starts_with("devmap_")));
+        assert!(names.contains(&"waylode_insights".to_string()));
+    }
+
+    // worktree profile includes worktree and A2A tools.
+    {
+        let _guard = crate::test_support::env::bind_env(&serial)
+            .remove(EXPOSE_LEGACY_ENV)
+            .remove(LEGACY_EXPOSE_LEGACY_ENV)
+            .remove(NO_DEVMAP_ENV)
+            .remove(LEGACY_NO_DEVMAP_ENV)
+            .set(MCP_PROFILE_ENV, "worktree");
+        assert_eq!(active_mcp_profile(), McpProfile::Worktree);
+        let names = listed();
+        assert!(names.contains(&"waylode_insights".to_string()));
+        assert!(names.contains(&"waylode_worktree_create".to_string()));
+        assert!(names.contains(&"waylode_agent_send".to_string()));
+        assert!(!names.contains(&"waylode_browser_open".to_string()));
+    }
+
+    // review profile includes provenance, landed, ledger, and codeintel tools.
+    {
+        let _guard = crate::test_support::env::bind_env(&serial)
+            .remove(EXPOSE_LEGACY_ENV)
+            .remove(LEGACY_EXPOSE_LEGACY_ENV)
+            .remove(NO_DEVMAP_ENV)
+            .remove(LEGACY_NO_DEVMAP_ENV)
+            .set(MCP_PROFILE_ENV, "review");
+        assert_eq!(active_mcp_profile(), McpProfile::Review);
+        let names = listed();
+        assert!(names.contains(&"waylode_provenance".to_string()));
+        assert!(names.contains(&"waylode_landed".to_string()));
+        assert!(names.contains(&"waylode_codeintel_blast".to_string()));
+        assert!(!names.contains(&"waylode_worktree_create".to_string()));
+    }
+}
+

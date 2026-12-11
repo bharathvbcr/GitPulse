@@ -84,6 +84,7 @@ Use these installed DevMap skills for code navigation:
 
 Use these unified Waylode plugin skills (`plugins/waylode/skills/`, installed as `waylode:<name>` in Claude/Codex/Cursor and `waylode-<name>` in Antigravity):
 
+- On-demand skill router & MCP profiles: [plugins/waylode/skills/waylode-router/SKILL.md](plugins/waylode/skills/waylode-router/SKILL.md)
 - Repository insights & MCP reference: [plugins/waylode/skills/insights/SKILL.md](plugins/waylode/skills/insights/SKILL.md)
 - Collision detection & lane claims: [plugins/waylode/skills/collisions/SKILL.md](plugins/waylode/skills/collisions/SKILL.md)
 - Agent-to-agent (A2A) messaging & asks: [plugins/waylode/skills/a2a/SKILL.md](plugins/waylode/skills/a2a/SKILL.md)

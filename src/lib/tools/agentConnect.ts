@@ -138,7 +138,7 @@ export function buildSetupPrompt(plan: ConnectPlan, windows = false): string {
   );
   if (plan.hook_path) lines.push(`   ln -s ${sh(plan.hook_path)} ~/.local/bin/waylode-hook`);
   lines.push(
-    "2. Register the server with each agent host I have installed (Claude Code, Codex, Antigravity, Cursor), using the host's own command when available (do not overwrite existing configs). Check first, and register only what is missing:",
+    "2. Register the server with each agent host I have installed (Claude Code, Codex, Antigravity, Cursor, OpenCode, VS Code, Windsurf, Zed, JetBrains, Cline / Roo), using the host's own command when available (do not overwrite existing configs). Delegated hosts use `devmap integrate` with `WAYLODE_MCP_PROFILE=core` for a lean toolset. Check first, and register only what is missing:",
     "   - Claude Code: run `claude plugin list --json`. If an enabled plugin lists a waylode (or legacy gitpulse) server under mcpServers (Waylode's plugin), skip Claude Code: the plugin already provides the server, and a second registration would duplicate every tool.",
     "   - Antigravity: run `agy plugin list --json` (or check `~/.gemini/config/plugins/waylode/plugin.json` and `~/.gemini/config/mcp_config.json`). When Waylode syncs its Antigravity plugin bundle, it already provides `waylode` + A2A hooks.",
     "   - Cursor: check `~/.cursor/plugins/local/waylode/.cursor-plugin/plugin.json` or `~/.cursor/mcp.json` for a `waylode` entry.",

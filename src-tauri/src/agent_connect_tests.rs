@@ -867,10 +867,24 @@ fn build_plan_uses_shared_host_preflight_seam_once() {
         Some(format!("/fake/bin/{name}"))
     };
     let plan = build_plan(&env(&fx, &runner, &find));
-    assert_eq!(*probes.borrow(), vec!["claude", "cursor", "codex", "agy"]);
+    assert_eq!(
+        *probes.borrow(),
+        vec!["claude", "cursor", "codex", "agy", "devmap"]
+    );
     assert_eq!(
         plan.agents_found,
-        vec!["claude", "codex", "antigravity", "cursor"]
+        vec![
+            "claude",
+            "codex",
+            "antigravity",
+            "cursor",
+            "opencode",
+            "vscode",
+            "windsurf",
+            "zed",
+            "jetbrains",
+            "cline",
+        ]
     );
     assert_eq!(
         plan.agent_commands
@@ -895,6 +909,11 @@ fn build_plan_uses_shared_host_preflight_seam_once() {
                 IntegrationHost::Cursor.label()
             ),
             ("opencode", "OpenCode"),
+            ("vscode", "VS Code"),
+            ("windsurf", "Windsurf"),
+            ("zed", "Zed"),
+            ("jetbrains", "JetBrains"),
+            ("cline", "Cline / Roo"),
         ]
     );
 }
@@ -1352,3 +1371,173 @@ fn foreign_dangling_symlink_is_blocked_and_apply_link_rechecks_target() {
         fx.bundle.join("waylode-hook")
     );
 }
+
+#[test]
+fn expanded_devmap_integrate_hosts_emit_agent_commands_with_mcp_profile() {
+    let fx = fixture();
+    let runner = FakeRunner::new(vec![]);
+    let plan = build_plan(&env(&fx, &runner, &none));
+
+    for (host, label) in DEVMAP_INTEGRATE_HOSTS {
+        let entry = plan
+            .agent_commands
+            .iter()
+            .find(|c| c.agent == host)
+            .unwrap_or_else(|| panic!("missing agent command for {host}"));
+        assert_eq!(entry.label, label);
+        assert!(
+            entry.add.contains(&format!(
+                "devmap integrate {host} --servers-only --scope user --servers-stdin"
+            )) && !entry.add.contains("--dry-run"),
+            "{host}: {}",
+            entry.add
+        );
+        assert!(
+            entry.verify.contains(&format!(
+                "devmap integrate {host} --servers-only --scope user --servers-stdin --dry-run"
+            )),
+            "{host}: {}",
+            entry.verify
+        );
+        assert!(
+            entry.add.contains(r#""WAYLODE_MCP_PROFILE":"core""#),
+            "{host} missing WAYLODE_MCP_PROFILE in stdin spec: {}",
+            entry.add
+        );
+    }
+
+    // Verify devmap_integrate_server_spec omits `env` when None and includes it when Some.
+    let bare: serde_json::Value =
+        serde_json::from_str(&devmap_integrate_server_spec("/bin/waylode-mcp", None)).unwrap();
+    assert!(bare["servers"][0].get("env").is_none(), "{bare}");
+
+    let mut env_map = std::collections::BTreeMap::new();
+    env_map.insert("WAYLODE_MCP_PROFILE".into(), "core".into());
+    env_map.insert("WAYLODE_MCP_NO_DEVMAP".into(), "1".into());
+    let with_env: serde_json::Value =
+        serde_json::from_str(&devmap_integrate_server_spec("/bin/waylode-mcp", Some(&env_map)))
+            .unwrap();
+    assert_eq!(with_env["servers"][0]["env"]["WAYLODE_MCP_PROFILE"], "core");
+    assert_eq!(with_env["servers"][0]["env"]["WAYLODE_MCP_NO_DEVMAP"], "1");
+}
+
+#[cfg(unix)]
+#[test]
+fn mock_devmap_binary_previews_and_applies_delegated_hosts_with_graceful_degradation() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fx = fixture();
+    let bin_dir = fx.home.join(".local/bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let mock_devmap = bin_dir.join("devmap");
+    let log_file = fx._dir.path().join("devmap.log");
+    let state_dir = fx._dir.path().join("devmap-state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+HOST="$2"
+DRY=0
+for arg in "$@"; do
+  if [ "$arg" = "--dry-run" ]; then
+    DRY=1
+  fi
+done
+PAYLOAD="$(cat)"
+printf '%s|%s|%s\n' "$HOST" "$DRY" "$PAYLOAD" >> "{log}"
+case "$HOST" in
+  jetbrains)
+    echo "unsupported host: jetbrains" >&2
+    exit 1
+    ;;
+  vscode|zed)
+    if [ -f "{state}/$HOST.done" ]; then
+      echo "already configured for $HOST"
+      exit 0
+    fi
+    if [ "$DRY" = "1" ]; then
+      echo "would configure $HOST"
+      exit 0
+    fi
+    touch "{state}/$HOST.done"
+    echo "configured $HOST"
+    exit 0
+    ;;
+  *)
+    echo "already configured for $HOST"
+    exit 0
+    ;;
+esac
+"#,
+        log = log_file.display(),
+        state = state_dir.display(),
+    );
+    std::fs::write(&mock_devmap, script).unwrap();
+    std::fs::set_permissions(&mock_devmap, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let devmap_path = mock_devmap.to_string_lossy().into_owned();
+    let find = |name: &str| (name == "devmap").then(|| devmap_path.clone());
+    let runner = BoundedCliRunner;
+    let e = ConnectEnv {
+        home: fx.home.clone(),
+        antigravity_home: None,
+        cargo_bin: fx.home.join(".cargo/bin"),
+        mcp: Ok(fx.bundle.join("waylode-mcp")),
+        hook: Ok(fx.bundle.join("waylode-hook")),
+        find_tool: &find,
+        runner: &runner,
+    };
+
+    let plan = build_plan(&e);
+    assert_eq!(action(&plan, "register:vscode").state, ConnectActionState::Todo);
+    assert_eq!(action(&plan, "register:zed").state, ConnectActionState::Todo);
+    assert_eq!(action(&plan, "register:opencode").state, ConnectActionState::Done);
+    assert_eq!(action(&plan, "register:windsurf").state, ConnectActionState::Done);
+    assert_eq!(action(&plan, "register:cline").state, ConnectActionState::Done);
+
+    // Unsupported host degrades gracefully to a copyable manual setup command.
+    let jb = action(&plan, "register:jetbrains");
+    assert_eq!(jb.state, ConnectActionState::Blocked);
+    assert!(jb.detail.contains("unsupported host: jetbrains"), "{}", jb.detail);
+    assert_eq!(jb.commands.len(), 1);
+    assert!(jb.commands[0].contains("devmap integrate jetbrains"));
+    assert!(jb.commands[0].contains(r#""WAYLODE_MCP_PROFILE":"core""#));
+
+    // Apply executes devmap integrate without --dry-run for Todo hosts and reports per-host results.
+    let outcome = apply(&e);
+    for id in ["register:vscode", "register:zed", "register:opencode", "register:windsurf", "register:cline"] {
+        let res = outcome
+            .results
+            .iter()
+            .find(|r| r.id == id)
+            .unwrap_or_else(|| panic!("missing ActionResult for {id}"));
+        assert!(res.ok, "{id} failed: {}", res.message);
+    }
+    let jb_res = outcome
+        .results
+        .iter()
+        .find(|r| r.id == "register:jetbrains")
+        .expect("missing ActionResult for register:jetbrains");
+    assert!(!jb_res.ok);
+
+    // Post-apply plan sees vscode and zed as Done.
+    assert_eq!(action(&outcome.plan, "register:vscode").state, ConnectActionState::Done);
+    assert_eq!(action(&outcome.plan, "register:zed").state, ConnectActionState::Done);
+
+    // Confirm stdin payload carried WAYLODE_MCP_PROFILE=core and WAYLODE_MCP_NO_DEVMAP=1.
+    let log = std::fs::read_to_string(&log_file).unwrap();
+    assert!(
+        log.lines().any(|l| l.starts_with("vscode|0|")
+            && l.contains(r#""WAYLODE_MCP_PROFILE":"core""#)
+            && l.contains(r#""WAYLODE_MCP_NO_DEVMAP":"1""#)),
+        "expected apply call for vscode with profile + no_devmap env in log:\n{log}"
+    );
+    assert!(
+        log.lines().any(|l| l.starts_with("zed|0|")
+            && l.contains(r#""WAYLODE_MCP_PROFILE":"core""#)
+            && l.contains(r#""WAYLODE_MCP_NO_DEVMAP":"1""#)),
+        "expected apply call for zed with profile + no_devmap env in log:\n{log}"
+    );
+}
+

@@ -25,6 +25,7 @@
 use crate::devmap::{host_cli_program, probe_host_clis_with, IntegrationHost};
 use crate::engine::process;
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -129,19 +130,32 @@ pub struct CliRun {
 /// Runs an agent CLI. A trait so tests assert the exact argv without a binary.
 pub trait CliRunner {
     fn run(&self, program: &str, args: &[String]) -> Result<CliRun, String>;
+    fn run_with_stdin(
+        &self,
+        program: &str,
+        args: &[String],
+        _stdin: &[u8],
+    ) -> Result<CliRun, String> {
+        self.run(program, args)
+    }
 }
 
 /// The real runner: bounded by a deadline and an output cap.
 pub struct BoundedCliRunner;
 
-impl CliRunner for BoundedCliRunner {
-    fn run(&self, program: &str, args: &[String]) -> Result<CliRun, String> {
+impl BoundedCliRunner {
+    fn run_inner(
+        &self,
+        program: &str,
+        args: &[String],
+        stdin: Option<&[u8]>,
+    ) -> Result<CliRun, String> {
         let mut cmd = Command::new(program);
         cmd.args(args);
         // Run outside any repository, so a project-scoped `.mcp.json` in the
         // app's working directory cannot change what `mcp get` reports.
         cmd.current_dir(std::env::temp_dir());
-        let run = process::run_bounded_capped(cmd, program, CLI_DEADLINE, None, CLI_OUTPUT_CAP)
+        let run = process::run_bounded_capped(cmd, program, CLI_DEADLINE, stdin, CLI_OUTPUT_CAP)
             .map_err(|e| e.message().to_string())?
             .require_complete(program)
             .map_err(|e| e.message().to_string())?;
@@ -151,6 +165,21 @@ impl CliRunner for BoundedCliRunner {
             success: run.success,
             output,
         })
+    }
+}
+
+impl CliRunner for BoundedCliRunner {
+    fn run(&self, program: &str, args: &[String]) -> Result<CliRun, String> {
+        self.run_inner(program, args, None)
+    }
+
+    fn run_with_stdin(
+        &self,
+        program: &str,
+        args: &[String],
+        stdin: &[u8],
+    ) -> Result<CliRun, String> {
+        self.run_inner(program, args, Some(stdin))
     }
 }
 
@@ -181,7 +210,12 @@ trait AgentCliExt {
     fn key(self) -> &'static str;
     fn get_args_for(self, server_name: &str) -> Vec<String>;
     fn add_args(self, command: &str) -> Vec<String>;
-    fn add_args_with_env(self, command: &str, suppress_devmap: bool) -> Vec<String>;
+    fn add_args_with_env(
+        self,
+        command: &str,
+        suppress_devmap: bool,
+        profile: Option<&str>,
+    ) -> Vec<String>;
     fn remove_args_for(self, server_name: &str, scope: Option<&str>) -> Vec<String>;
     fn remove_line_for(self, server_name: &str, scope: Option<&str>) -> String;
     fn remove_line(self, scope: Option<&str>) -> String;
@@ -210,28 +244,39 @@ impl AgentCliExt for IntegrationHost {
     /// Claude is registered at user scope so it applies in every project;
     /// Codex and Antigravity register at user config without a scope flag.
     fn add_args(self, command: &str) -> Vec<String> {
-        self.add_args_with_env(command, false)
+        self.add_args_with_env(command, false, None)
     }
-    fn add_args_with_env(self, command: &str, suppress_devmap: bool) -> Vec<String> {
+    fn add_args_with_env(
+        self,
+        command: &str,
+        suppress_devmap: bool,
+        profile: Option<&str>,
+    ) -> Vec<String> {
         let mut args: Vec<String> = vec!["mcp".into(), "add".into()];
         if matches!(self, IntegrationHost::Claude) {
             args.extend(["--scope".into(), "user".into()]);
         }
         args.push(SERVER_NAME.into());
+        let mut env_pairs: Vec<String> = Vec::new();
         if suppress_devmap {
+            env_pairs.push("WAYLODE_MCP_NO_DEVMAP=1".into());
+        }
+        if let Some(profile) = profile.map(str::trim).filter(|p| !p.is_empty()) {
+            env_pairs.push(format!("WAYLODE_MCP_PROFILE={profile}"));
+        }
+        for pair in env_pairs {
             match self {
                 IntegrationHost::Claude => {
-                    args.extend(["-e".into(), "WAYLODE_MCP_NO_DEVMAP=1".into()]);
+                    args.extend(["-e".into(), pair]);
                 }
                 IntegrationHost::Codex => {
-                    args.extend(["--env".into(), "WAYLODE_MCP_NO_DEVMAP=1".into()]);
+                    args.extend(["--env".into(), pair]);
                 }
                 IntegrationHost::Cursor => {
                     // Cursor has no CLI `mcp add`; its `~/.cursor/mcp.json` entry
-                    // uses `"env": { "WAYLODE_MCP_NO_DEVMAP": "1" }`. Keeping this
-                    // non-empty ensures any caller inspecting Cursor's command
-                    // descriptor sees the deduplication env var.
-                    args.extend(["--env".into(), "WAYLODE_MCP_NO_DEVMAP=1".into()]);
+                    // uses `"env": { ... }`. Keeping this non-empty ensures any
+                    // caller inspecting Cursor's command descriptor sees the env vars.
+                    args.extend(["--env".into(), pair]);
                 }
                 // No confirmed `agy mcp add` env flag: Antigravity's JSON
                 // configs get the variable from the dedup pass and the JSON
@@ -483,19 +528,50 @@ fn claude_scope(output: &str) -> Option<&'static str> {
     }
 }
 
+/// Default lean MCP profile passed when delegating host registration via `devmap integrate`.
+pub const DEFAULT_DELEGATED_MCP_PROFILE: &str = "core";
+
 /// Additional MCP hosts wired via DevCouncil's canonical `devmap integrate`
 /// CLI (`OV-INTEGRATE-01`) so host config-file rewriting is never duplicated.
-const DEVMAP_INTEGRATE_HOSTS: [(&str, &str); 1] = [("opencode", "OpenCode")];
+pub const DEVMAP_INTEGRATE_HOSTS: [(&str, &str); 6] = [
+    ("opencode", "OpenCode"),
+    ("vscode", "VS Code"),
+    ("windsurf", "Windsurf"),
+    ("zed", "Zed"),
+    ("jetbrains", "JetBrains"),
+    ("cline", "Cline / Roo"),
+];
 
 /// Canonical JSON stdin payload for `devmap integrate --servers-only --servers-stdin`.
-pub fn devmap_integrate_server_spec(command: &str) -> String {
+pub fn devmap_integrate_server_spec(
+    command: &str,
+    env: Option<&BTreeMap<String, String>>,
+) -> String {
+    let mut server = serde_json::Map::new();
+    server.insert("name".into(), serde_json::Value::String(SERVER_NAME.into()));
+    server.insert("command".into(), serde_json::Value::String(command.into()));
+    if let Some(vars) = env.filter(|m| !m.is_empty()) {
+        let env_obj: serde_json::Map<String, serde_json::Value> = vars
+            .iter()
+            .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
+            .collect();
+        server.insert("env".into(), serde_json::Value::Object(env_obj));
+    }
     serde_json::json!({
-        "servers": [{
-            "name": SERVER_NAME,
-            "command": command
-        }]
+        "servers": [serde_json::Value::Object(server)]
     })
     .to_string()
+}
+
+fn devmap_integrate_env(suppress_devmap: bool, profile: Option<&str>) -> BTreeMap<String, String> {
+    let mut vars = BTreeMap::new();
+    if suppress_devmap {
+        vars.insert("WAYLODE_MCP_NO_DEVMAP".into(), "1".into());
+    }
+    if let Some(p) = profile.map(str::trim).filter(|p| !p.is_empty()) {
+        vars.insert("WAYLODE_MCP_PROFILE".into(), p.into());
+    }
+    vars
 }
 
 /// Canonical `devmap integrate` argv for wiring `waylode` at user scope.
@@ -514,10 +590,23 @@ pub fn devmap_integrate_args(host: &str, apply: bool) -> Vec<String> {
     args
 }
 
-fn devmap_integrate_shell_line(host: &str, command: &str, apply: bool) -> String {
-    let payload = devmap_integrate_server_spec(command);
+fn devmap_integrate_shell_line(
+    host: &str,
+    command: &str,
+    apply: bool,
+    env: Option<&BTreeMap<String, String>>,
+) -> String {
+    let payload = devmap_integrate_server_spec(command, env);
     let integrate = shell_words("devmap", &devmap_integrate_args(host, apply));
     format!("printf '%s\\n' {} | {integrate}", shell_quote(&payload))
+}
+
+fn devmap_dry_run_already_configured(output: &str) -> bool {
+    let lower = output.to_ascii_lowercase();
+    lower.contains("already configured")
+        || lower.contains("up to date")
+        || lower.contains("no changes")
+        || lower.contains("unchanged")
 }
 
 /// Whether an enabled Claude Code plugin already provides the server.
@@ -647,6 +736,22 @@ fn has_local_devmap_binary(env: &ConnectEnv) -> bool {
     let bin_name = devmap_bin_name();
     env.cargo_bin.join(bin_name).is_file()
         || env.home.join(".local").join("bin").join(bin_name).is_file()
+}
+
+fn find_devmap_program(env: &ConnectEnv) -> Option<String> {
+    if let Some(found) = (env.find_tool)("devmap") {
+        return Some(found);
+    }
+    let bin_name = devmap_bin_name();
+    for candidate in [
+        env.cargo_bin.join(bin_name),
+        env.home.join(".local").join("bin").join(bin_name),
+    ] {
+        if candidate.is_file() {
+            return Some(candidate.to_string_lossy().into_owned());
+        }
+    }
+    None
 }
 
 fn has_coinstalled_devmap(
@@ -2108,11 +2213,23 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                     }
                 }
                 IntegrationHost::Cursor => {
+                    let cursor_spec_env =
+                        devmap_integrate_env(false, Some(DEFAULT_DELEGATED_MCP_PROFILE));
                     plan.agent_commands.push(AgentCommand {
                         agent: "cursor".into(),
                         label: "Cursor".into(),
-                        add: devmap_integrate_shell_line("cursor", &command, true),
-                        verify: devmap_integrate_shell_line("cursor", &command, false),
+                        add: devmap_integrate_shell_line(
+                            "cursor",
+                            &command,
+                            true,
+                            Some(&cursor_spec_env),
+                        ),
+                        verify: devmap_integrate_shell_line(
+                            "cursor",
+                            &command,
+                            false,
+                            Some(&cursor_spec_env),
+                        ),
                     });
                     let cursor_program = host_cli_program(&cli_statuses, agent);
                     let cursor_dir = env.home.join(".cursor");
@@ -2194,7 +2311,12 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                                  `{found}`.",
                                 cursor_mcp_path.display()
                             ),
-                            vec![devmap_integrate_shell_line("cursor", &command, true)],
+                            vec![devmap_integrate_shell_line(
+                                "cursor",
+                                &command,
+                                true,
+                                Some(&cursor_spec_env),
+                            )],
                         ),
                         (_, PluginServer::Unknown(_) | PluginServer::Legacy { .. }) => {
                             unreachable!("cursor_local_plugin_state only returns Provided or None")
@@ -2278,7 +2400,7 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
             let plain_add = shell_words(agent.cli_program(), &agent.add_args(&command));
             let env_add = shell_words(
                 agent.cli_program(),
-                &agent.add_args_with_env(&command, true),
+                &agent.add_args_with_env(&command, true, None),
             );
             if let Some(cmd_entry) = plan
                 .agent_commands
@@ -2303,13 +2425,110 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
         inspect_antigravity_mcp(env, &mut plan.actions);
         // Additional MCP hosts delegated to DevCouncil's `devmap integrate`
         // (`OV-INTEGRATE-01`), keeping a single config-writer owner.
+        let devmap_program = find_devmap_program(env);
+        let delegated_env = devmap_integrate_env(
+            devmap_program.is_some(),
+            Some(DEFAULT_DELEGATED_MCP_PROFILE),
+        );
         for (host, label) in DEVMAP_INTEGRATE_HOSTS {
+            let add_line = devmap_integrate_shell_line(host, &command, true, Some(&delegated_env));
+            let verify_line =
+                devmap_integrate_shell_line(host, &command, false, Some(&delegated_env));
             plan.agent_commands.push(AgentCommand {
                 agent: host.to_string(),
                 label: label.to_string(),
-                add: devmap_integrate_shell_line(host, &command, true),
-                verify: devmap_integrate_shell_line(host, &command, false),
+                add: add_line.clone(),
+                verify: verify_line,
             });
+            if let Some(devmap_bin) = &devmap_program {
+                let payload = devmap_integrate_server_spec(&command, Some(&delegated_env));
+                let preview_args = devmap_integrate_args(host, false);
+                match env
+                    .runner
+                    .run_with_stdin(devmap_bin, &preview_args, payload.as_bytes())
+                {
+                    Ok(run) if run.success => {
+                        plan.agents_found.push(host.to_string());
+                        let done = devmap_dry_run_already_configured(&run.output);
+                        let preview_summary = cap(&run.output);
+                        let (state, detail) = if done {
+                            (
+                                ConnectActionState::Done,
+                                if preview_summary.is_empty() {
+                                    format!("Already registered with {label} via devmap integrate.")
+                                } else {
+                                    format!("Already registered with {label}: {preview_summary}")
+                                },
+                            )
+                        } else {
+                            (
+                                ConnectActionState::Todo,
+                                if preview_summary.is_empty() {
+                                    format!(
+                                        "Registers {SERVER_NAME} with {label} via `devmap integrate` \
+                                         (profile: {DEFAULT_DELEGATED_MCP_PROFILE})."
+                                    )
+                                } else {
+                                    format!(
+                                        "Registers {SERVER_NAME} with {label} via `devmap integrate` \
+                                         (profile: {DEFAULT_DELEGATED_MCP_PROFILE}). Preview: {preview_summary}"
+                                    )
+                                },
+                            )
+                        };
+                        plan.actions.push(ConnectAction {
+                            id: format!("register:{host}"),
+                            kind: ConnectActionKind::Register,
+                            agent: Some(host.to_string()),
+                            title: format!("Register with {label}"),
+                            target: add_line,
+                            state,
+                            detail,
+                            commands: Vec::new(),
+                        });
+                    }
+                    Ok(run) => {
+                        let reason = cap(&run.output);
+                        let detail = if reason.is_empty() {
+                            format!(
+                                "`devmap integrate {host}` could not preview {label}; run the \
+                                 command below manually once supported."
+                            )
+                        } else {
+                            format!(
+                                "`devmap integrate {host}` could not preview {label} ({reason}); \
+                                 run the command below manually."
+                            )
+                        };
+                        plan.actions.push(ConnectAction {
+                            id: format!("register:{host}"),
+                            kind: ConnectActionKind::Register,
+                            agent: Some(host.to_string()),
+                            title: format!("Register with {label}"),
+                            target: add_line.clone(),
+                            state: ConnectActionState::Blocked,
+                            detail,
+                            commands: vec![add_line],
+                        });
+                    }
+                    Err(why) => {
+                        plan.actions.push(ConnectAction {
+                            id: format!("register:{host}"),
+                            kind: ConnectActionKind::Register,
+                            agent: Some(host.to_string()),
+                            title: format!("Register with {label}"),
+                            target: add_line.clone(),
+                            state: ConnectActionState::Blocked,
+                            detail: format!(
+                                "Could not run `devmap integrate {host}` dry-run ({}); run the \
+                                 command below manually.",
+                                cap(&why)
+                            ),
+                            commands: vec![add_line],
+                        });
+                    }
+                }
+            }
         }
     }
     for note in notes {
@@ -2533,6 +2752,27 @@ fn apply_cleanup_legacy(env: &ConnectEnv, action: &ConnectAction) -> Result<(), 
 
 fn apply_register(env: &ConnectEnv, action: &ConnectAction) -> Result<(), String> {
     let key = action.agent.as_deref().unwrap_or_default();
+    if let Some(&(host, label)) = DEVMAP_INTEGRATE_HOSTS.iter().find(|(h, _)| *h == key) {
+        let mcp = env.mcp.as_ref().map_err(Clone::clone)?;
+        let mcp_str = mcp.to_string_lossy().into_owned();
+        let devmap_bin = find_devmap_program(env)
+            .ok_or_else(|| format!("devmap is no longer available to register {label}"))?;
+        let delegated_env = devmap_integrate_env(true, Some(DEFAULT_DELEGATED_MCP_PROFILE));
+        let payload = devmap_integrate_server_spec(&mcp_str, Some(&delegated_env));
+        let run = env.runner.run_with_stdin(
+            &devmap_bin,
+            &devmap_integrate_args(host, true),
+            payload.as_bytes(),
+        )?;
+        return if run.success {
+            Ok(())
+        } else {
+            Err(format!(
+                "devmap integrate {host} refused: {}",
+                run.output.trim()
+            ))
+        };
+    }
     let agent = AGENTS
         .into_iter()
         .find(|a| a.key() == key)
@@ -2574,7 +2814,7 @@ fn apply_register(env: &ConnectEnv, action: &ConnectAction) -> Result<(), String
             let suppress_devmap = has_coinstalled_devmap(env, agent, &program, None);
             let run = env.runner.run(
                 &program,
-                &agent.add_args_with_env(&mcp_str, suppress_devmap),
+                &agent.add_args_with_env(&mcp_str, suppress_devmap, None),
             )?;
             if run.success {
                 Ok(())
@@ -2673,19 +2913,39 @@ mod cursor_antigravity_tests {
 
     #[test]
     fn cursor_add_args_with_env_sets_suppress_devmap_flag() {
-        let with_env = IntegrationHost::Cursor.add_args_with_env("/bin/waylode-mcp", true);
+        let with_env = IntegrationHost::Cursor.add_args_with_env("/bin/waylode-mcp", true, None);
         assert!(
             with_env
                 .windows(2)
                 .any(|w| w == ["--env", "WAYLODE_MCP_NO_DEVMAP=1"]),
             "{with_env:?}"
         );
-        let without_env = IntegrationHost::Cursor.add_args_with_env("/bin/waylode-mcp", false);
+        let without_env =
+            IntegrationHost::Cursor.add_args_with_env("/bin/waylode-mcp", false, None);
         assert!(
             !without_env
                 .iter()
                 .any(|a| a.contains("WAYLODE_MCP_NO_DEVMAP")),
             "{without_env:?}"
+        );
+        let claude_profile =
+            IntegrationHost::Claude.add_args_with_env("/bin/waylode-mcp", false, Some("core"));
+        assert!(
+            claude_profile
+                .windows(2)
+                .any(|w| w == ["-e", "WAYLODE_MCP_PROFILE=core"]),
+            "{claude_profile:?}"
+        );
+        let codex_profile =
+            IntegrationHost::Codex.add_args_with_env("/bin/waylode-mcp", true, Some("worktree"));
+        assert!(
+            codex_profile
+                .windows(2)
+                .any(|w| w == ["--env", "WAYLODE_MCP_NO_DEVMAP=1"])
+                && codex_profile
+                    .windows(2)
+                    .any(|w| w == ["--env", "WAYLODE_MCP_PROFILE=worktree"]),
+            "{codex_profile:?}"
         );
     }
 
