@@ -488,6 +488,699 @@ pub(crate) fn unavailable(reason: &str) -> History {
     }
 }
 
+/// Maximum number of transcript files scanned when listing past conversations.
+const MAX_LISTED_TRANSCRIPTS: usize = 200;
+/// Maximum bytes scanned from the head of a file to extract a preview / metadata.
+const MAX_PREVIEW_BYTES: usize = 32 * 1024;
+/// Maximum characters in a preview snippet.
+const MAX_PREVIEW_CHARS: usize = 160;
+
+/// Summary of one past MAVI / Claude / Codex transcript on disk.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct PastTranscriptSummary {
+    pub session_id: String,
+    pub source: String,
+    pub bytes: u64,
+    pub modified_ms: u64,
+    pub preview: Option<String>,
+    pub in_checkout_project: bool,
+}
+
+/// Read-only listing of past conversation transcripts for a repository.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct PastTranscriptList {
+    pub entries: Vec<PastTranscriptSummary>,
+    pub truncated: bool,
+    pub warnings: Vec<String>,
+}
+
+/// One readable entry inside a read-only conversation transcript.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ReadOnlyTranscriptEntry {
+    pub role: String,
+    pub text: String,
+    pub tool_name: Option<String>,
+    pub is_error: bool,
+    pub timestamp: Option<String>,
+}
+
+/// Read-only view of a past conversation transcript (never spawns or resumes an agent).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ReadOnlyTranscript {
+    pub session_id: String,
+    pub source: String,
+    pub found: bool,
+    pub in_checkout_project: bool,
+    pub truncated: bool,
+    pub bytes: u64,
+    pub total_lines: usize,
+    pub entries: Vec<ReadOnlyTranscriptEntry>,
+    pub notice: Option<String>,
+}
+
+fn codex_sessions_roots() -> Vec<std::path::PathBuf> {
+    if let Some(path) = std::env::var_os(crate::ingest::codex::ROOT_ENV).filter(|p| !p.is_empty()) {
+        return vec![std::path::PathBuf::from(path)];
+    }
+    let home = std::env::var_os("CODEX_HOME")
+        .filter(|p| !p.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .filter(|p| !p.is_empty())
+                .map(|h| std::path::PathBuf::from(h).join(".codex"))
+        });
+    home.map(|h| vec![h.join("sessions")]).unwrap_or_default()
+}
+
+fn modified_ms_of(meta: &std::fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+fn clip_preview(raw: &str) -> Option<String> {
+    let redacted = crate::ledger::redact::text(raw);
+    let compact: String = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.is_empty() {
+        return None;
+    }
+    let clipped: String = compact.chars().take(MAX_PREVIEW_CHARS).collect();
+    if compact.chars().count() > MAX_PREVIEW_CHARS {
+        Some(format!("{clipped}…"))
+    } else {
+        Some(clipped)
+    }
+}
+
+fn read_head_string(path: &Path, max_bytes: usize) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::with_capacity(max_bytes.min(8192));
+    file.take(max_bytes as u64).read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn claude_preview(path: &Path) -> Option<String> {
+    let head = read_head_string(path, MAX_PREVIEW_BYTES)?;
+    for line in head.lines() {
+        let Ok(entry) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if entry.get("isSidechain").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        if entry.get("type").and_then(Value::as_str) == Some("user") {
+            if let Some(prompt) = extract_prompt(&entry) {
+                if let Some(p) = clip_preview(&prompt.text) {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn collect_codex_files(
+    dir: &Path,
+    out: &mut Vec<(std::path::PathBuf, u64, u64)>,
+    limit: usize,
+    truncated: &mut bool,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if out.len() >= limit {
+            *truncated = true;
+            return;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let path = entry.path();
+        if meta.is_dir() {
+            collect_codex_files(&path, out, limit, truncated);
+        } else if meta.is_file() && path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+            out.push((path, meta.len(), modified_ms_of(&meta)));
+        }
+    }
+}
+
+fn codex_session_meta(path: &Path) -> Option<(String, String, Option<String>)> {
+    let head = read_head_string(path, MAX_PREVIEW_BYTES)?;
+    let mut session_id: Option<String> = None;
+    let mut cwd: Option<String> = None;
+    let mut preview: Option<String> = None;
+    for line in head.lines() {
+        let Ok(entry) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let kind = entry.get("type").and_then(Value::as_str);
+        if kind == Some("session_meta") {
+            if let Some(payload) = entry.get("payload") {
+                session_id = payload.get("id").and_then(Value::as_str).map(str::to_owned);
+                cwd = payload
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+            }
+        } else if preview.is_none() && kind == Some("response_item") {
+            if let Some(payload) = entry.get("payload") {
+                if payload.get("role").and_then(Value::as_str) == Some("user") {
+                    if let Some(text) = extract_codex_message_text(payload) {
+                        preview = clip_preview(&text);
+                    }
+                }
+            }
+        }
+        if session_id.is_some() && cwd.is_some() && preview.is_some() {
+            break;
+        }
+    }
+    Some((session_id?, cwd?, preview))
+}
+
+fn extract_codex_message_text(payload: &Value) -> Option<String> {
+    if let Some(content) = payload.get("content") {
+        if let Some(s) = content.as_str() {
+            return Some(s.to_owned());
+        }
+        if let Some(arr) = content.as_array() {
+            let mut texts = Vec::new();
+            for item in arr {
+                if let Some(t) = item.get("text").and_then(Value::as_str) {
+                    texts.push(t);
+                }
+            }
+            if !texts.is_empty() {
+                return Some(texts.join("\n"));
+            }
+        }
+    }
+    None
+}
+
+fn path_matches_root(candidate_cwd: &str, root: &Path, canon_root: &Path) -> bool {
+    let cand = Path::new(candidate_cwd);
+    if cand == root || cand == canon_root || cand.starts_with(root) || cand.starts_with(canon_root)
+    {
+        return true;
+    }
+    if let Ok(canon_cand) = cand.canonicalize() {
+        return canon_cand == canon_root || canon_cand.starts_with(canon_root);
+    }
+    false
+}
+
+/// Lists past Claude Code and Codex transcripts for `root` in strictly
+/// read-only mode. Never spawns an agent process.
+pub(crate) fn list_past_transcripts(root: &Path) -> PastTranscriptList {
+    let claude_dirs = claude_config_dirs();
+    let codex_roots = codex_sessions_roots();
+    list_past_transcripts_in(root, &claude_dirs.dirs, &codex_roots)
+}
+
+pub(crate) fn list_past_transcripts_in(
+    root: &Path,
+    claude_dirs: &[std::path::PathBuf],
+    codex_roots: &[std::path::PathBuf],
+) -> PastTranscriptList {
+    let mut entries = Vec::new();
+    let mut truncated = false;
+    let mut warnings = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+
+    let canon_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let mut want_projects = Vec::new();
+    for candidate in [&canon_root, &root.to_path_buf()] {
+        let encoded = claude_project_dir_name(candidate);
+        if !encoded.is_empty() && !want_projects.contains(&encoded) {
+            want_projects.push(encoded);
+        }
+    }
+
+    for config_dir in claude_dirs {
+        for project in &want_projects {
+            let project_dir = config_dir.join("projects").join(project);
+            let read_dir = match std::fs::read_dir(&project_dir) {
+                Ok(rd) => rd,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    warnings.push(format!("{}: {e}", project_dir.display()));
+                    continue;
+                }
+            };
+            for dir_entry in read_dir.flatten() {
+                if entries.len() >= MAX_LISTED_TRANSCRIPTS {
+                    truncated = true;
+                    break;
+                }
+                let Ok(meta) = dir_entry.metadata() else {
+                    continue;
+                };
+                if !meta.is_file() {
+                    continue;
+                }
+                let path = dir_entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                    continue;
+                }
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let key = format!("claude:{stem}");
+                if !seen_ids.insert(key) {
+                    continue;
+                }
+                entries.push(PastTranscriptSummary {
+                    session_id: stem.to_owned(),
+                    source: "claude".into(),
+                    bytes: meta.len(),
+                    modified_ms: modified_ms_of(&meta),
+                    preview: claude_preview(&path),
+                    in_checkout_project: true,
+                });
+            }
+        }
+    }
+
+    let mut codex_files = Vec::new();
+    for codex_root in codex_roots {
+        collect_codex_files(
+            codex_root,
+            &mut codex_files,
+            MAX_LISTED_TRANSCRIPTS * 2,
+            &mut truncated,
+        );
+    }
+    codex_files.sort_by_key(|a| std::cmp::Reverse(a.2));
+    for (path, bytes, modified_ms) in codex_files {
+        if entries.len() >= MAX_LISTED_TRANSCRIPTS {
+            truncated = true;
+            break;
+        }
+        let Some((session_id, cwd, preview)) = codex_session_meta(&path) else {
+            continue;
+        };
+        if !path_matches_root(&cwd, root, &canon_root) {
+            continue;
+        }
+        let key = format!("codex:{session_id}");
+        if !seen_ids.insert(key) {
+            continue;
+        }
+        entries.push(PastTranscriptSummary {
+            session_id,
+            source: "codex".into(),
+            bytes,
+            modified_ms,
+            preview,
+            in_checkout_project: true,
+        });
+    }
+
+    entries.sort_by(|a, b| {
+        b.modified_ms
+            .cmp(&a.modified_ms)
+            .then_with(|| a.session_id.cmp(&b.session_id))
+    });
+
+    PastTranscriptList {
+        entries,
+        truncated,
+        warnings,
+    }
+}
+
+fn is_safe_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn find_codex_transcript_in(
+    codex_roots: &[std::path::PathBuf],
+    session_id: &str,
+) -> Option<std::path::PathBuf> {
+    let mut files = Vec::new();
+    let mut ignored = false;
+    for root in codex_roots {
+        collect_codex_files(root, &mut files, MAX_LISTED_TRANSCRIPTS * 4, &mut ignored);
+    }
+    files.sort_by_key(|a| std::cmp::Reverse(a.2));
+    for (path, _, _) in &files {
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.contains(session_id))
+        {
+            return Some(path.clone());
+        }
+    }
+    for (path, _, _) in files {
+        if let Some((meta_id, _, _)) = codex_session_meta(&path) {
+            if meta_id == session_id {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+fn history_to_readonly_entries(history: &History) -> (Vec<ReadOnlyTranscriptEntry>, bool) {
+    let mut entries = Vec::new();
+    let mut truncated = false;
+    for line in &history.lines {
+        let Ok(val) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        match val.get("type").and_then(Value::as_str) {
+            Some("mavi_history") => {
+                if val.get("truncated").and_then(Value::as_bool) == Some(true) {
+                    truncated = true;
+                }
+            }
+            Some("mavi_user") => {
+                let text = val
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                if !text.is_empty() {
+                    entries.push(ReadOnlyTranscriptEntry {
+                        role: "user".into(),
+                        text,
+                        tool_name: None,
+                        is_error: false,
+                        timestamp: val
+                            .get("at")
+                            .and_then(Value::as_u64)
+                            .map(|ms| ms.to_string()),
+                    });
+                }
+            }
+            Some("assistant") => {
+                if let Some(blocks) = val.pointer("/message/content").and_then(Value::as_array) {
+                    for block in blocks {
+                        match block.get("type").and_then(Value::as_str) {
+                            Some("text") => {
+                                let text = block
+                                    .get("text")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .trim();
+                                if !text.is_empty() {
+                                    entries.push(ReadOnlyTranscriptEntry {
+                                        role: "assistant".into(),
+                                        text: text.to_owned(),
+                                        tool_name: None,
+                                        is_error: false,
+                                        timestamp: None,
+                                    });
+                                }
+                            }
+                            Some("tool_use") => {
+                                let name = block
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("tool")
+                                    .to_owned();
+                                let input_preview = block
+                                    .get("input")
+                                    .map(|v| v.to_string())
+                                    .unwrap_or_default();
+                                entries.push(ReadOnlyTranscriptEntry {
+                                    role: "tool".into(),
+                                    text: input_preview,
+                                    tool_name: Some(name),
+                                    is_error: false,
+                                    timestamp: None,
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Some("user") => {
+                if let Some(blocks) = val.pointer("/message/content").and_then(Value::as_array) {
+                    for block in blocks {
+                        if block.get("type").and_then(Value::as_str) == Some("tool_result") {
+                            let is_error = block
+                                .get("is_error")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            let text = match block.get("content") {
+                                Some(Value::String(s)) => s.clone(),
+                                Some(other) => other.to_string(),
+                                None => String::new(),
+                            };
+                            entries.push(ReadOnlyTranscriptEntry {
+                                role: "tool".into(),
+                                text,
+                                tool_name: Some("tool_result".into()),
+                                is_error,
+                                timestamp: None,
+                            });
+                        } else if block.get("type").and_then(Value::as_str) == Some("text") {
+                            let text = block
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            if !text.is_empty() {
+                                entries.push(ReadOnlyTranscriptEntry {
+                                    role: "system".into(),
+                                    text: text.to_owned(),
+                                    tool_name: None,
+                                    is_error: false,
+                                    timestamp: None,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            Some("system")
+                if val.get("subtype").and_then(Value::as_str) == Some("compact_boundary") =>
+            {
+                entries.push(ReadOnlyTranscriptEntry {
+                    role: "system".into(),
+                    text: "Conversation compacted.".into(),
+                    tool_name: None,
+                    is_error: false,
+                    timestamp: None,
+                });
+            }
+            _ => {}
+        }
+    }
+    (entries, truncated)
+}
+
+fn parse_codex_readonly_entries(text: &str, cut: bool) -> (Vec<ReadOnlyTranscriptEntry>, bool) {
+    let mut entries = Vec::new();
+    let mut truncated = cut;
+    for line in text.lines() {
+        let Ok(val) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let ts = val
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        if val.get("type").and_then(Value::as_str) != Some("response_item") {
+            continue;
+        }
+        let Some(payload) = val.get("payload") else {
+            continue;
+        };
+        match payload.get("type").and_then(Value::as_str) {
+            Some("message") => {
+                let role = match payload.get("role").and_then(Value::as_str) {
+                    Some("user") => "user",
+                    Some("assistant") => "assistant",
+                    _ => "system",
+                };
+                if let Some(raw) = extract_codex_message_text(payload) {
+                    let redacted = crate::ledger::redact::text(&raw);
+                    if !redacted.trim().is_empty() {
+                        entries.push(ReadOnlyTranscriptEntry {
+                            role: role.into(),
+                            text: redacted,
+                            tool_name: None,
+                            is_error: false,
+                            timestamp: ts,
+                        });
+                    }
+                }
+            }
+            Some("function_call") | Some("custom_tool_call") | Some("local_shell_call") => {
+                let name = payload
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("tool")
+                    .to_owned();
+                let raw = payload
+                    .get("arguments")
+                    .or_else(|| payload.get("input"))
+                    .map(|v| match v {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    })
+                    .unwrap_or_default();
+                entries.push(ReadOnlyTranscriptEntry {
+                    role: "tool".into(),
+                    text: crate::ledger::redact::text(&raw),
+                    tool_name: Some(name),
+                    is_error: false,
+                    timestamp: ts,
+                });
+            }
+            Some("function_call_output") | Some("custom_tool_call_output") => {
+                let raw = payload
+                    .get("output")
+                    .map(|v| match v {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    })
+                    .unwrap_or_default();
+                entries.push(ReadOnlyTranscriptEntry {
+                    role: "tool".into(),
+                    text: crate::ledger::redact::text(&raw),
+                    tool_name: Some("tool_output".into()),
+                    is_error: false,
+                    timestamp: ts,
+                });
+            }
+            _ => {}
+        }
+    }
+    if entries.len() > MAX_LINES {
+        entries.drain(..entries.len() - MAX_LINES);
+        truncated = true;
+    }
+    (entries, truncated)
+}
+
+/// Loads a past Claude Code or Codex transcript in strictly read-only mode.
+/// Preserves [`MAX_READ_BYTES`], [`MAX_LINES`], and secret redaction defaults.
+pub(crate) fn read_past_transcript(
+    root: &Path,
+    session_id: &str,
+    source: Option<&str>,
+) -> Result<ReadOnlyTranscript, String> {
+    let claude_dirs = claude_config_dirs();
+    let codex_roots = codex_sessions_roots();
+    read_past_transcript_in(root, session_id, source, &claude_dirs, &codex_roots)
+}
+
+pub(crate) fn read_past_transcript_in(
+    root: &Path,
+    session_id: &str,
+    source: Option<&str>,
+    claude_dirs: &crate::workbench::conversation::ClaudeConfigDirs,
+    codex_roots: &[std::path::PathBuf],
+) -> Result<ReadOnlyTranscript, String> {
+    let trimmed = session_id.trim();
+    if !is_safe_session_id(trimmed) {
+        return Err("Invalid conversation session id.".into());
+    }
+    let prefer_codex = source.is_some_and(|s| s.eq_ignore_ascii_case("codex"));
+
+    if !prefer_codex {
+        match locate_claude_transcript_in(claude_dirs, trimmed, Some(root)) {
+            ClaudeTranscriptLocation::Found {
+                path,
+                in_checkout_project,
+            } => {
+                let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                let (text, cut) = read_tail(&path, MAX_READ_BYTES)
+                    .map_err(|e| format!("Couldn't read the transcript: {e}"))?;
+                let history = convert(&text, cut);
+                let total_lines = history.lines.len();
+                let (entries, truncated) = history_to_readonly_entries(&history);
+                let mut notices = Vec::new();
+                if !in_checkout_project {
+                    notices.push("Saved for another checkout directory; opened read-only.");
+                }
+                if truncated {
+                    notices
+                        .push("Showing the newest portion within read-only size and line bounds.");
+                }
+                let notice = if notices.is_empty() {
+                    None
+                } else {
+                    Some(notices.join(" "))
+                };
+                return Ok(ReadOnlyTranscript {
+                    session_id: trimmed.to_owned(),
+                    source: "claude".into(),
+                    found: true,
+                    in_checkout_project,
+                    truncated,
+                    bytes,
+                    total_lines,
+                    entries,
+                    notice,
+                });
+            }
+            ClaudeTranscriptLocation::Unknown(why) if source == Some("claude") => {
+                return Err(format!("Couldn't look for the transcript: {why}"));
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(path) = find_codex_transcript_in(codex_roots, trimmed) {
+        let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let canon_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let in_checkout_project = codex_session_meta(&path)
+            .is_some_and(|(_, cwd, _)| path_matches_root(&cwd, root, &canon_root));
+        let (text, cut) = read_tail(&path, MAX_READ_BYTES)
+            .map_err(|e| format!("Couldn't read the Codex transcript: {e}"))?;
+        let (entries, truncated) = parse_codex_readonly_entries(&text, cut);
+        let total_lines = entries.len();
+        let notice = if truncated {
+            Some("Showing the newest portion within read-only size and line bounds.".into())
+        } else if !in_checkout_project {
+            Some("Saved for another checkout directory; opened read-only.".into())
+        } else {
+            None
+        };
+        return Ok(ReadOnlyTranscript {
+            session_id: trimmed.to_owned(),
+            source: "codex".into(),
+            found: true,
+            in_checkout_project,
+            truncated,
+            bytes,
+            total_lines,
+            entries,
+            notice,
+        });
+    }
+
+    Ok(ReadOnlyTranscript {
+        session_id: trimmed.to_owned(),
+        source: source.unwrap_or("unknown").to_owned(),
+        found: false,
+        in_checkout_project: false,
+        truncated: false,
+        bytes: 0,
+        total_lines: 0,
+        entries: Vec::new(),
+        notice: Some(
+            "No saved Claude Code or Codex transcript file was found on disk for this session id."
+                .into(),
+        ),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -733,6 +1426,119 @@ mod tests {
         );
         assert!(parse_remote_tail(b"", 10).is_err());
         assert!(parse_remote_tail(b"no size\nx", 10).is_err());
+    }
+
+    #[test]
+    fn list_and_read_past_transcripts_covers_claude_codex_redaction_and_missing() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let claude_cfg = tmp.path().join("claude-cfg");
+        let project_name = claude_project_dir_name(&repo.canonicalize().unwrap_or(repo.clone()));
+        let claude_proj = claude_cfg.join("projects").join(&project_name);
+        std::fs::create_dir_all(&claude_proj).unwrap();
+
+        let secret = format!("{}_{}", "ghp", "abcdefghijklmnopqrstuvwxyz0123456789");
+        let claude_id = "11111111-1111-1111-1111-111111111111";
+        let claude_jsonl = [
+            json!({"type":"user","isSidechain":false,"timestamp":"2026-11-23T06:33:40.000Z","message":{"role":"user","content":format!("Inspect token {secret}")}}),
+            json!({"type":"assistant","isSidechain":false,"message":{"id":"m1","content":[{"type":"text","text":"Checked it safely."}]}}),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+        std::fs::write(claude_proj.join(format!("{claude_id}.jsonl")), claude_jsonl).unwrap();
+
+        let codex_root = tmp.path().join("codex-sessions");
+        let codex_day = codex_root.join("2026").join("11").join("23");
+        std::fs::create_dir_all(&codex_day).unwrap();
+        let codex_id = "codex-thread-42";
+        let codex_jsonl = [
+            json!({"timestamp":"2026-11-23T07:00:00Z","type":"session_meta","payload":{"id":codex_id,"cwd":repo.to_string_lossy()}}),
+            json!({"timestamp":"2026-11-23T07:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Run tests"}]}}),
+            json!({"timestamp":"2026-11-23T07:00:02Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"All green."}]}}),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+        std::fs::write(
+            codex_day.join(format!("rollout-2026-{codex_id}.jsonl")),
+            codex_jsonl,
+        )
+        .unwrap();
+
+        let list = list_past_transcripts_in(&repo, &[claude_cfg.clone()], &[codex_root.clone()]);
+        assert_eq!(list.entries.len(), 2);
+        let claude_item = list
+            .entries
+            .iter()
+            .find(|e| e.session_id == claude_id)
+            .unwrap();
+        assert_eq!(claude_item.source, "claude");
+        assert!(!claude_item
+            .preview
+            .as_deref()
+            .unwrap_or("")
+            .contains(&secret));
+
+        let codex_item = list
+            .entries
+            .iter()
+            .find(|e| e.session_id == codex_id)
+            .unwrap();
+        assert_eq!(codex_item.source, "codex");
+
+        let claude_dirs = crate::workbench::conversation::ClaudeConfigDirs {
+            dirs: vec![claude_cfg],
+            error: None,
+        };
+        let read_claude = read_past_transcript_in(
+            &repo,
+            claude_id,
+            Some("claude"),
+            &claude_dirs,
+            &[codex_root.clone()],
+        )
+        .expect("read claude");
+        assert!(read_claude.found);
+        assert_eq!(read_claude.source, "claude");
+        assert!(read_claude
+            .entries
+            .iter()
+            .all(|e| !e.text.contains(&secret)));
+        assert!(read_claude
+            .entries
+            .iter()
+            .any(|e| e.role == "assistant" && e.text.contains("Checked it safely")));
+
+        let read_codex = read_past_transcript_in(
+            &repo,
+            codex_id,
+            Some("codex"),
+            &claude_dirs,
+            &[codex_root.clone()],
+        )
+        .expect("read codex");
+        assert!(read_codex.found);
+        assert_eq!(read_codex.source, "codex");
+        assert!(read_codex
+            .entries
+            .iter()
+            .any(|e| e.role == "assistant" && e.text.contains("All green")));
+
+        let missing = read_past_transcript_in(
+            &repo,
+            "missing-session-999",
+            None,
+            &claude_dirs,
+            &[codex_root],
+        )
+        .expect("missing returns structured answer");
+        assert!(!missing.found);
+        assert!(missing.notice.is_some());
     }
 }
 

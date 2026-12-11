@@ -400,6 +400,14 @@ pub async fn cmd_mcp_inspector_recent(
     off_thread(move || Ok(McpCallInspector::global().snapshot(tool_filter.as_deref(), limit))).await
 }
 
+/// Returns aggregate latency, payload, bound, and per-tool statistics across
+/// retained `waylode-mcp` tool invocations in the live ring buffer.
+#[cfg(feature = "gui")]
+#[tauri::command(async)]
+pub async fn cmd_mcp_inspector_stats() -> Result<McpInspectorStats, IpcError> {
+    off_thread(|| Ok(McpCallInspector::global().stats())).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

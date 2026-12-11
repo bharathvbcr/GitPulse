@@ -48,9 +48,12 @@
     loadReflog,
     /** The Suspects list's loader, same contract: stable identity or LazyView remounts. */
     loadSuspects,
+    /** The Agent history pane's loader, lazy so Graph's bundle does not grow. */
+    loadAgentHistory,
   }: {
     loadReflog: ViewLoader;
     loadSuspects: ViewLoader;
+    loadAgentHistory: ViewLoader;
   } = $props();
 
   const section = $derived(activeSectionFor("history", $repoStore.viewSections));
@@ -119,6 +122,8 @@
          re-hydrate its virtual window from scratch. -->
     {#if section === "diff"}
       <DiffViewer />
+    {:else if section === "agent-history"}
+      <LazyView load={loadAgentHistory} name="agent history" />
     {:else}
       <div class="flex-1 flex flex-col min-h-0">
         <!-- What this graph is NOT drawing, above the graph it is about.

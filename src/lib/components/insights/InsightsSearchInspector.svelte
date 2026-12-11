@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { Activity, FileCode, RefreshCw, Search } from "@lucide/svelte";
+  import { Activity, ArrowUpRight, FileCode, RefreshCw, Search } from "@lucide/svelte";
+  import { openConversationInHistory } from "../../agentHistory/navigation";
   import {
     formatPayloadBytes,
     getMcpInspectorRecent,
@@ -139,7 +140,20 @@
                   </span>
                 {/if}
               </div>
-              <span class="font-mono text-textMuted shrink-0">BM25 {hit.score.toFixed(2)} · {hit.timestamp}</span>
+              <div class="flex items-center gap-2 shrink-0">
+                <span class="font-mono text-textMuted">BM25 {hit.score.toFixed(2)} · {hit.timestamp}</span>
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-variant="ghost"
+                  data-size="sm"
+                  onclick={() => openConversationInHistory(hit.session_id, hit.source_kind)}
+                  data-testid="fts-open-transcript"
+                >
+                  <span>Open transcript</span>
+                  <ArrowUpRight size={10} />
+                </button>
+              </div>
             </div>
             <p class="text-xs text-textPrimary leading-relaxed">
               {#each parseHighlightedSnippet(hit.snippet) as part, idx (`${idx}`)}

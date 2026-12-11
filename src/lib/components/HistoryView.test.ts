@@ -104,6 +104,15 @@ describe("HistoryView", () => {
     expect(app).not.toMatch(/loadSuspects(=\{|:\s*)\(\)\s*=>/);
   });
 
+  it("lazy-loads Agent history so Graph's bundle does not grow", () => {
+    expect(history).toContain("loadAgentHistory: ViewLoader");
+    expect(history).not.toContain("import AgentHistoryView");
+    expect(history).toContain('{:else if section === "agent-history"}');
+    expect(history).toContain("<LazyView load={loadAgentHistory}");
+    expect(app).toContain("const loadAgentHistoryView = () =>");
+    expect(app).toContain("loadAgentHistory: loadAgentHistoryView");
+  });
+
   it("swaps sections with {#if}, never {#key}", () => {
     // Keying would rebuild the pane on every switch, replay the entrance fade
     // and make CommitTable re-hydrate its virtual window from scratch.

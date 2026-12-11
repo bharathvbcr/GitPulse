@@ -1,5 +1,6 @@
 import {
   Activity,
+  Bot,
   Briefcase,
   ChartNoAxesCombined,
   Cloud,
@@ -53,6 +54,7 @@ export const SECTION_ICONS: Readonly<Record<ViewTab, Readonly<Record<string, Vie
   history: {
     graph: GitGraph,
     diff: FileDiff,
+    "agent-history": Bot,
   },
   insights: {
     pulse: Activity,

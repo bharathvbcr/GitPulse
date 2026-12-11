@@ -292,6 +292,8 @@
     "allow-cmd-mavi-start",
     "allow-cmd-mavi-stop",
     "allow-cmd-mavi-summarize",
+    "allow-cmd-mavi-transcript-list",
+    "allow-cmd-mavi-transcript-read",
     "allow-cmd-markdown-render",
     "allow-cmd-mcp-info",
     "allow-cmd-merge-branch",
@@ -413,6 +415,7 @@
     "allow-cmd-terminal-set-title",
     "allow-cmd-terminal-spawn",
     "allow-cmd-terminal-transcript",
+    "allow-cmd-terminal-transcripts-list",
     "allow-cmd-terminal-write",
     "allow-cmd-tool-capability-refresh",
     "allow-cmd-tool-config-get",
@@ -495,6 +498,7 @@
     "allow-cmd-campaign-export-replay",
     "allow-cmd-transcript-fts-search",
     "allow-cmd-mcp-inspector-recent",
+    "allow-cmd-mcp-inspector-stats",
     "allow-cmd-workspace-import-preview",
     "allow-cmd-export-diagnostics-bundle"
   ]

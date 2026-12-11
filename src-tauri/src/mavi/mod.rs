@@ -912,6 +912,35 @@ pub async fn cmd_mavi_conversation_check(
     .await
 }
 
+/// Lists past Claude Code and Codex transcripts for `repo_path` in strictly
+/// read-only mode without starting or resuming any agent process.
+#[tauri::command(async)]
+pub async fn cmd_mavi_transcript_list(
+    repo_path: String,
+) -> Result<history::PastTranscriptList, IpcError> {
+    off_thread(move || {
+        let root = worktree_root(&repo_path)?;
+        Ok(history::list_past_transcripts(&root))
+    })
+    .await
+}
+
+/// Reads a past Claude Code or Codex conversation transcript in strictly
+/// read-only mode without resuming or starting an agent process.
+#[tauri::command(async)]
+pub async fn cmd_mavi_transcript_read(
+    repo_path: String,
+    session_id: String,
+    source: Option<String>,
+) -> Result<history::ReadOnlyTranscript, IpcError> {
+    off_thread(move || {
+        let root = worktree_root(&repo_path)?;
+        history::read_past_transcript(&root, &session_id, source.as_deref())
+            .map_err(CommandError::plain)
+    })
+    .await
+}
+
 /// The concrete hosts in `~/.ssh/config`.
 #[tauri::command(async)]
 pub async fn cmd_mavi_ssh_hosts() -> Result<Vec<String>, IpcError> {
