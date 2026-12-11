@@ -230,6 +230,13 @@ pub struct DiffPayload {
     /// "larger than we read in one go" and "we could not read it to the end"
     /// are different facts, and the banner used to assert the first for both.
     pub truncation_reason: Option<String>,
+    /// True when `dc_redact` replaced one or more credential patterns in `text`
+    /// before crossing IPC. Defaults to `false` for backward compatibility.
+    #[serde(default)]
+    pub redacted: bool,
+    /// Number of secret spans replaced by `dc_redact` in `text`.
+    #[serde(default)]
+    pub redaction_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1599,18 +1606,46 @@ impl GitReader {
         Ok(files)
     }
 
+    /// Scrubs `text` through `dc_redact::redact_secrets_report` unless
+    /// `reveal_secrets` was explicitly requested.
+    pub(crate) fn apply_redaction(text: String, reveal_secrets: bool) -> (String, bool, usize) {
+        if reveal_secrets {
+            return (text, false, 0);
+        }
+        let report = dc_redact::redact_secrets_report(&text);
+        let redacted = report.spans > 0 || report.text != text;
+        (report.text, redacted, report.spans)
+    }
+
+    /// Applies [`Self::apply_redaction`] to an existing [`DiffPayload`].
+    fn redact_payload(mut payload: DiffPayload, reveal_secrets: bool) -> DiffPayload {
+        let (text, redacted, redaction_count) = Self::apply_redaction(payload.text, reveal_secrets);
+        payload.text = text;
+        payload.redacted = redacted;
+        payload.redaction_count = redaction_count;
+        payload
+    }
+
     /// Diff text plus whether it was cut at [`budget::MAX_DIFF_BYTES`].
     ///
     /// The flag is not decoration: the viewer disables hunk staging on a
     /// truncated diff, because staging from a prefix would silently stage less
-    /// than the rows on screen imply.
+    /// than the rows on screen imply. Secrets are scrubbed by default via
+    /// `dc_redact`.
     pub fn diff_payload(text: String) -> DiffPayload {
+        Self::diff_payload_with_reveal(text, false)
+    }
+
+    pub fn diff_payload_with_reveal(text: String, reveal_secrets: bool) -> DiffPayload {
         let (text, truncated) = budget::truncate_at_line_boundary(text, budget::MAX_DIFF_BYTES);
+        let (text, redacted, redaction_count) = Self::apply_redaction(text, reveal_secrets);
         DiffPayload {
             text,
             truncated,
             truncation_reason: truncated
                 .then(|| Incomplete::OverCap(budget::MAX_DIFF_BYTES).describe()),
+            redacted,
+            redaction_count,
         }
     }
 
@@ -1619,6 +1654,16 @@ impl GitReader {
         file_path: &str,
         is_staged: bool,
         ignore_whitespace: bool,
+    ) -> Result<DiffPayload, CommandError> {
+        Self::get_file_diff_with_reveal(repo_path, file_path, is_staged, ignore_whitespace, false)
+    }
+
+    pub fn get_file_diff_with_reveal(
+        repo_path: &str,
+        file_path: &str,
+        is_staged: bool,
+        ignore_whitespace: bool,
+        reveal_secrets: bool,
     ) -> Result<DiffPayload, CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
         if is_staged {
@@ -1631,7 +1676,7 @@ impl GitReader {
             // blank diff pane for brand-new files. Synthesize git-shaped
             // new-file output from the worktree bytes instead.
             if let Some(synthesized) = untracked_new_file_diff(&repo, file_path)? {
-                return Ok(Self::diff_payload(synthesized));
+                return Ok(Self::diff_payload_with_reveal(synthesized, reveal_secrets));
             }
         }
         // :(literal) stops `*?[` in a filename from widening the pathspec.
@@ -1645,23 +1690,32 @@ impl GitReader {
         }
         args.push("--");
         args.push(spec.as_str());
-        Self::capped_diff(&repo, &args)
+        Self::capped_diff(&repo, &args, reveal_secrets)
     }
 
-    /// Every diff read funnels here so no reader can forget the budget.
-    fn capped_diff(repo: &Path, args: &[&str]) -> Result<DiffPayload, CommandError> {
+    /// Every diff read funnels here so no reader can forget the budget or
+    /// default secret redaction.
+    fn capped_diff(
+        repo: &Path,
+        args: &[&str],
+        reveal_secrets: bool,
+    ) -> Result<DiffPayload, CommandError> {
         let (text, cut_by_engine) = git_text_capped(repo, args, budget::MAX_DIFF_BYTES)?;
         if let Some(reason) = cut_by_engine {
             // The drain stopped at a byte offset, so the last row is a
             // fragment (and, past a multi-byte character, a replacement char).
             // Drop it rather than render half a hunk line as a whole one.
+            let text = budget::drop_partial_last_line(text);
+            let (text, redacted, redaction_count) = Self::apply_redaction(text, reveal_secrets);
             return Ok(DiffPayload {
-                text: budget::drop_partial_last_line(text),
+                text,
                 truncated: true,
                 truncation_reason: Some(reason.describe()),
+                redacted,
+                redaction_count,
             });
         }
-        Ok(Self::diff_payload(text))
+        Ok(Self::diff_payload_with_reveal(text, reveal_secrets))
     }
 
     /// The argv words that make `git show` render a merge as ordinary changes
@@ -1741,11 +1795,20 @@ impl GitReader {
     }
 
     pub fn get_commit_diff(repo_path: &str, commit_id: &str) -> Result<DiffPayload, CommandError> {
+        Self::get_commit_diff_with_reveal(repo_path, commit_id, false)
+    }
+
+    pub fn get_commit_diff_with_reveal(
+        repo_path: &str,
+        commit_id: &str,
+        reveal_secrets: bool,
+    ) -> Result<DiffPayload, CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
         validate_oid(commit_id)?;
         Self::capped_diff(
             &repo,
             &Self::patch_args(PatchSource::Commit(commit_id), &[], None),
+            reveal_secrets,
         )
     }
 
@@ -1754,9 +1817,23 @@ impl GitReader {
         commit_id: &str,
         file_path: &str,
     ) -> Result<DiffPayload, CommandError> {
+        Self::get_commit_file_diff_with_reveal(repo_path, commit_id, file_path, false)
+    }
+
+    pub fn get_commit_file_diff_with_reveal(
+        repo_path: &str,
+        commit_id: &str,
+        file_path: &str,
+        reveal_secrets: bool,
+    ) -> Result<DiffPayload, CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
         validate_oid(commit_id)?;
-        Self::file_diff_paired(&repo, PatchSource::Commit(commit_id), file_path)
+        Self::file_diff_paired(
+            &repo,
+            PatchSource::Commit(commit_id),
+            file_path,
+            reveal_secrets,
+        )
     }
 
     /// The direct change from `from` to `to` (`git diff from to`, the two-dot
@@ -1770,12 +1847,22 @@ impl GitReader {
         from: &str,
         to: &str,
     ) -> Result<DiffPayload, CommandError> {
+        Self::get_compare_diff_with_reveal(repo_path, from, to, false)
+    }
+
+    pub fn get_compare_diff_with_reveal(
+        repo_path: &str,
+        from: &str,
+        to: &str,
+        reveal_secrets: bool,
+    ) -> Result<DiffPayload, CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
         validate_oid(from)?;
         validate_oid(to)?;
         Self::capped_diff(
             &repo,
             &Self::patch_args(PatchSource::Between { from, to }, &[], None),
+            reveal_secrets,
         )
     }
 
@@ -1787,10 +1874,25 @@ impl GitReader {
         to: &str,
         file_path: &str,
     ) -> Result<DiffPayload, CommandError> {
+        Self::get_compare_file_diff_with_reveal(repo_path, from, to, file_path, false)
+    }
+
+    pub fn get_compare_file_diff_with_reveal(
+        repo_path: &str,
+        from: &str,
+        to: &str,
+        file_path: &str,
+        reveal_secrets: bool,
+    ) -> Result<DiffPayload, CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
         validate_oid(from)?;
         validate_oid(to)?;
-        Self::file_diff_paired(&repo, PatchSource::Between { from, to }, file_path)
+        Self::file_diff_paired(
+            &repo,
+            PatchSource::Between { from, to },
+            file_path,
+            reveal_secrets,
+        )
     }
 
     /// The files [`Self::get_compare_diff`] changes, with their counts, capped
@@ -1907,19 +2009,26 @@ impl GitReader {
         repo: &Path,
         source: PatchSource<'_>,
         file_path: &str,
+        reveal_secrets: bool,
     ) -> Result<DiffPayload, CommandError> {
         sandbox_join(repo, file_path)?;
         let mut specs = vec![literal_pathspec(file_path)];
-        let narrowed = Self::capped_diff(repo, &Self::patch_args(source, &specs, None))?;
+        // Read raw internally while filtering sections, then redact once on the
+        // final payload so secrets in unrelated sibling files never trigger a
+        // false-positive redaction flag on `file_path`.
+        let narrowed = Self::capped_diff(repo, &Self::patch_args(source, &specs, None), true)?;
         // Only an added file can be the other end of a rename or copy, so a
         // modified or deleted one costs exactly the one `git show` above, and
         // no path costs more than three.
         if !has_new_file_section(&narrowed.text) {
-            return Ok(narrowed);
+            return Ok(Self::redact_payload(narrowed, reveal_secrets));
         }
         let (sources, list_cut) = Self::paired_sources(repo, source, file_path)?;
         if sources.is_empty() {
-            return Ok(Self::note_pairing_list_cut(narrowed, list_cut, source));
+            return Ok(Self::redact_payload(
+                Self::note_pairing_list_cut(narrowed, list_cut, source),
+                reveal_secrets,
+            ));
         }
         // A file is read as added, copied or renamed whatever happened to its
         // source, so the source's own edit is left out of the read; a
@@ -1936,14 +2045,17 @@ impl GitReader {
                 <= MAX_PAIRED_SOURCE_BYTES;
         let read = if fits {
             specs.extend(sources.iter().map(|source| literal_pathspec(source)));
-            Self::capped_diff(repo, &Self::patch_args(source, &specs, diff_filter))?
+            Self::capped_diff(repo, &Self::patch_args(source, &specs, diff_filter), true)?
         } else {
-            Self::capped_diff(repo, &Self::patch_args(source, &[], diff_filter))?
+            Self::capped_diff(repo, &Self::patch_args(source, &[], diff_filter), true)?
         };
         // The source pathspecs can pull in another file's section (an old path
         // reused by a new file), and the whole read is every file's.
         let paired = keep_payload_under(read, file_path).unwrap_or(narrowed);
-        Ok(Self::note_pairing_list_cut(paired, list_cut, source))
+        Ok(Self::redact_payload(
+            Self::note_pairing_list_cut(paired, list_cut, source),
+            reveal_secrets,
+        ))
     }
 
     /// `payload` marked incomplete when the rename list it was paired from was
@@ -1973,6 +2085,15 @@ impl GitReader {
         from: &str,
         to: &str,
     ) -> Result<DiffPayload, CommandError> {
+        Self::get_range_diff_with_reveal(repo_path, from, to, false)
+    }
+
+    pub fn get_range_diff_with_reveal(
+        repo_path: &str,
+        from: &str,
+        to: &str,
+        reveal_secrets: bool,
+    ) -> Result<DiffPayload, CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
         validate_ref_name(from)?;
         validate_ref_name(to)?;
@@ -1980,6 +2101,7 @@ impl GitReader {
         Self::capped_diff(
             &repo,
             &["-c", "core.quotepath=off", "diff", "--unified=3", &spec],
+            reveal_secrets,
         )
     }
 
@@ -7368,6 +7490,8 @@ fn keep_payload_under(raw: DiffPayload, path: &str) -> Option<DiffPayload> {
         } else {
             None
         },
+        redacted: raw.redacted,
+        redaction_count: raw.redaction_count,
     })
 }
 
@@ -10870,6 +10994,8 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
             text: patch.to_string(),
             truncated: false,
             truncation_reason: None,
+            redacted: false,
+            redaction_count: 0,
         };
         keep_payload_under(whole, path).map_or_else(String::new, |kept| kept.text)
     }
@@ -18416,6 +18542,8 @@ diff --git \"a/\\\"lead.txt\" \"b/\\\"lead.txt\"\nnew file mode 100644\nindex 0.
             text: "diff --git a/x b/x\n".to_string(),
             truncated: false,
             truncation_reason: None,
+            redacted: false,
+            redaction_count: 0,
         };
         let marked = GitReader::note_pairing_list_cut(
             whole.clone(),
@@ -18468,6 +18596,8 @@ diff --git \"a/\\\"lead.txt\" \"b/\\\"lead.txt\"\nnew file mode 100644\nindex 0.
             text,
             truncated: true,
             truncation_reason: Some("exceeded 8 MB".into()),
+            redacted: false,
+            redaction_count: 0,
         };
         // Cut inside another file before the request: nothing to show.
         assert!(keep_payload_under(cut(sec("a.txt")), "z.txt").is_none());
@@ -18492,6 +18622,8 @@ diff --git \"a/\\\"lead.txt\" \"b/\\\"lead.txt\"\nnew file mode 100644\nindex 0.
                 text: String::new(),
                 truncated: false,
                 truncation_reason: None,
+                redacted: false,
+                redaction_count: 0,
             },
             Some("exceeded 4 MB".into()),
             PatchSource::Commit("abc"),
@@ -18506,6 +18638,8 @@ diff --git \"a/\\\"lead.txt\" \"b/\\\"lead.txt\"\nnew file mode 100644\nindex 0.
                 text: String::new(),
                 truncated: false,
                 truncation_reason: None,
+                redacted: false,
+                redaction_count: 0,
             },
             Some("exceeded 4 MB".into()),
             PatchSource::Between {
@@ -20398,5 +20532,147 @@ mod relocated_cli_cycle_tests {
     ] {
         assert!(!head_is_unborn(dir.path(), err), "{err}");
     }
+    }
+
+    #[test]
+    fn diff_readers_redact_secrets_by_default_and_reveal_only_on_opt_in() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let rev_parse = |rev: &str| {
+            git_text(dir.path(), &["rev-parse", rev])
+                .expect("rev-parse")
+                .trim()
+                .to_string()
+        };
+        git_in(dir.path(), &["init", "-q", "-b", "main"]);
+        git_in(dir.path(), &["config", "user.name", "Test Dev"]);
+        git_in(dir.path(), &["config", "user.email", "test@example.com"]);
+        std::fs::write(dir.path().join("clean.txt"), "hello\n").unwrap();
+        std::fs::write(dir.path().join("secret.ts"), "export const v = 1;\n").unwrap();
+        git_in(dir.path(), &["add", "."]);
+        git_in(dir.path(), &["commit", "-q", "-m", "base"]);
+        let base_oid = rev_parse("HEAD");
+
+        let commit_secret = format!("{}{}", "AKIA", "IOSFODNN7EXAMPLE");
+        git_in(dir.path(), &["checkout", "-q", "-b", "feature"]);
+        std::fs::write(
+            dir.path().join("secret.ts"),
+            format!("export const v = 2;\nexport const key = \"{commit_secret}\";\n"),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("clean.txt"), "hello world\n").unwrap();
+        git_in(dir.path(), &["add", "."]);
+        git_in(dir.path(), &["commit", "-q", "-m", "add secret"]);
+        let tip_oid = rev_parse("HEAD");
+
+        // 1. get_commit_diff
+        let masked_commit = GitReader::get_commit_diff(path, &tip_oid).expect("commit diff");
+        assert!(masked_commit.redacted);
+        assert_eq!(masked_commit.redaction_count, 1);
+        assert!(!masked_commit.text.contains(&commit_secret));
+        assert!(!dc_redact::contains_secret(&masked_commit.text));
+        let revealed_commit = GitReader::get_commit_diff_with_reveal(path, &tip_oid, true)
+            .expect("revealed commit diff");
+        assert!(!revealed_commit.redacted);
+        assert_eq!(revealed_commit.redaction_count, 0);
+        assert!(revealed_commit.text.contains(&commit_secret));
+
+        // 2. get_commit_file_diff (secret file vs clean sibling file)
+        let masked_file =
+            GitReader::get_commit_file_diff(path, &tip_oid, "secret.ts").expect("commit file diff");
+        assert!(masked_file.redacted);
+        assert_eq!(masked_file.redaction_count, 1);
+        assert!(!masked_file.text.contains(&commit_secret));
+        let revealed_file =
+            GitReader::get_commit_file_diff_with_reveal(path, &tip_oid, "secret.ts", true)
+                .expect("revealed commit file diff");
+        assert!(!revealed_file.redacted);
+        assert_eq!(revealed_file.redaction_count, 0);
+        assert!(revealed_file.text.contains(&commit_secret));
+
+        let clean_file =
+            GitReader::get_commit_file_diff(path, &tip_oid, "clean.txt").expect("clean file diff");
+        assert!(!clean_file.redacted);
+        assert_eq!(clean_file.redaction_count, 0);
+
+        // 3. get_compare_diff & get_compare_file_diff
+        let masked_cmp = GitReader::get_compare_diff(path, &base_oid, &tip_oid).expect("cmp diff");
+        assert!(masked_cmp.redacted);
+        assert_eq!(masked_cmp.redaction_count, 1);
+        assert!(!masked_cmp.text.contains(&commit_secret));
+        let revealed_cmp = GitReader::get_compare_diff_with_reveal(path, &base_oid, &tip_oid, true)
+            .expect("revealed cmp diff");
+        assert!(!revealed_cmp.redacted);
+        assert_eq!(revealed_cmp.redaction_count, 0);
+        assert!(revealed_cmp.text.contains(&commit_secret));
+
+        let masked_cmp_file =
+            GitReader::get_compare_file_diff(path, &base_oid, &tip_oid, "secret.ts")
+                .expect("cmp file diff");
+        assert!(masked_cmp_file.redacted);
+        assert_eq!(masked_cmp_file.redaction_count, 1);
+        assert!(!masked_cmp_file.text.contains(&commit_secret));
+        let revealed_cmp_file = GitReader::get_compare_file_diff_with_reveal(
+            path,
+            &base_oid,
+            &tip_oid,
+            "secret.ts",
+            true,
+        )
+        .expect("revealed cmp file diff");
+        assert!(!revealed_cmp_file.redacted);
+        assert_eq!(revealed_cmp_file.redaction_count, 0);
+        assert!(revealed_cmp_file.text.contains(&commit_secret));
+
+        // 4. get_range_diff
+        let masked_range = GitReader::get_range_diff(path, "main", "feature").expect("range diff");
+        assert!(masked_range.redacted);
+        assert_eq!(masked_range.redaction_count, 1);
+        assert!(!masked_range.text.contains(&commit_secret));
+        let revealed_range = GitReader::get_range_diff_with_reveal(path, "main", "feature", true)
+            .expect("revealed range diff");
+        assert!(!revealed_range.redacted);
+        assert_eq!(revealed_range.redaction_count, 0);
+        assert!(revealed_range.text.contains(&commit_secret));
+
+        // 5. get_file_diff (working tree + untracked)
+        let wt_secret = format!("{}{}", "ghp_", "1234567890abcdef1234567890abcdef1234");
+        std::fs::write(
+            dir.path().join("secret.ts"),
+            format!("export const token = \"{wt_secret}\";\n"),
+        )
+        .unwrap();
+        let masked_wt =
+            GitReader::get_file_diff(path, "secret.ts", false, false).expect("wt file diff");
+        assert!(masked_wt.redacted);
+        assert_eq!(masked_wt.redaction_count, 2);
+        assert!(!masked_wt.text.contains(&wt_secret));
+        assert!(!dc_redact::contains_secret(&masked_wt.text));
+        let revealed_wt =
+            GitReader::get_file_diff_with_reveal(path, "secret.ts", false, false, true)
+                .expect("revealed wt file diff");
+        assert!(!revealed_wt.redacted);
+        assert_eq!(revealed_wt.redaction_count, 0);
+        assert!(revealed_wt.text.contains(&wt_secret));
+
+        // 6. stash::show
+        git_in(dir.path(), &["stash", "push", "-q", "-m", "secret stash"]);
+        let stash_oid = rev_parse("stash@{0}");
+        let masked_stash = crate::engine::stash::show(path, &stash_oid).expect("stash show");
+        assert!(masked_stash.redacted);
+        assert_eq!(masked_stash.redaction_count, 2);
+        assert!(!masked_stash.text.contains(&wt_secret));
+        let revealed_stash = crate::engine::stash::show_with_reveal(path, &stash_oid, true)
+            .expect("revealed stash show");
+        assert!(!revealed_stash.redacted);
+        assert_eq!(revealed_stash.redaction_count, 0);
+        assert!(revealed_stash.text.contains(&wt_secret));
+
+        // 7. Backward-compatible deserialization of DiffPayload without new fields
+        let legacy: DiffPayload =
+            serde_json::from_str(r#"{"text":"abc","truncated":false,"truncation_reason":null}"#)
+                .expect("legacy DiffPayload should deserialize");
+        assert!(!legacy.redacted);
+        assert_eq!(legacy.redaction_count, 0);
     }
 }

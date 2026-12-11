@@ -693,6 +693,33 @@ struct Turn {
     system: String,
     user: String,
     diff: prompt::BudgetedDiff,
+    /// Number of secret spans already redacted from inputs or during scrubbing.
+    redactions: usize,
+}
+
+/// Scrubs both `system` and `user` turns with `dc_redact::redact_secrets_report`
+/// before any model or harness dispatch sees them. Idempotent: a turn that was
+/// already scrubbed adds 0 additional spans.
+fn scrub_turn(turn: &mut Turn) {
+    let sys = dc_redact::redact_secrets_report(&turn.system);
+    let usr = dc_redact::redact_secrets_report(&turn.user);
+    turn.system = sys.text;
+    turn.user = usr.text;
+    turn.redactions = turn
+        .redactions
+        .saturating_add(sys.spans)
+        .saturating_add(usr.spans);
+}
+
+/// The warning for secrets redacted before leaving the machine, or `None` when
+/// no secrets were detected. Never echoes raw secret values.
+fn redaction_warning(count: usize) -> Option<String> {
+    (count > 0).then(|| {
+        format!(
+            "Redacted {count} potential {} from the prompt before sending it to the model.",
+            if count == 1 { "secret" } else { "secrets" }
+        )
+    })
 }
 
 /// Runs one feature end to end on the route the caller chose.
@@ -714,9 +741,14 @@ fn run_with(
     build: impl Fn(usize) -> Result<Turn, String>,
     sweep: impl FnOnce() -> Vec<discovery::DiscoveredEndpoint>,
 ) -> Result<AiGeneration, CommandError> {
+    let scrubbed_build = |budget: usize| -> Result<Turn, String> {
+        let mut turn = build(budget)?;
+        scrub_turn(&mut turn);
+        Ok(turn)
+    };
     match route {
-        Route::Local(selection) => run_local(feature, repo_path, selection, build, sweep),
-        Route::Manvi(cloud) => run_manvi(feature, &cloud, build),
+        Route::Local(selection) => run_local(feature, repo_path, selection, scrubbed_build, sweep),
+        Route::Manvi(cloud) => run_manvi(feature, &cloud, scrubbed_build),
     }
 }
 
@@ -836,7 +868,9 @@ fn run_manvi(
         );
     }
 
-    // 3. The call itself.
+    // 3. Scrub defensively (idempotent if already scrubbed by `run_with`),
+    //    then execute the call itself.
+    scrub_turn(&mut turn);
     let reply = assist_call(
         cloud,
         serde_json::json!({
@@ -860,12 +894,13 @@ fn run_manvi(
         warnings.push(REPLY_ENDED_IN_REASONING.into());
     }
     // Manvi returns a result only for `end_turn` and `max_tokens`; every other
-    // stop reason arrives as an error. Its `redactions` field is always 0 (no
-    // prompt-redaction owner exists there), so nothing here claims redaction.
+    // stop reason arrives as an error. Waylode owns prompt redaction via
+    // `dc_redact` before calling Manvi and surfaces any redactions below.
     let truncated = reply.truncated || reply.stop_reason == "max_tokens";
     if truncated {
         warnings.push(TRUNCATED_REPLY_WARNING.into());
     }
+    warnings.extend(redaction_warning(turn.redactions));
     warnings.extend(diff_truncation_warning(&turn.diff));
 
     Ok(AiGeneration {
@@ -1006,8 +1041,10 @@ fn run_local(
         }
     }
 
-    // 4. The request itself. The host owns this call: the harness's chat plane
-    //    is advisory and never makes it.
+    // 4. Scrub defensively before dispatch (idempotent if already scrubbed by
+    //    `run_with`), then send the request itself. The host owns this call:
+    //    the harness's chat plane is advisory and never makes it.
+    scrub_turn(&mut turn);
     let completion = complete(&selection, &turn, max_output)?;
 
     if completion.prompt_tokens > 0 {
@@ -1059,6 +1096,7 @@ fn run_local(
     if truncated {
         warnings.push(TRUNCATED_REPLY_WARNING.into());
     }
+    warnings.extend(redaction_warning(turn.redactions));
     warnings.extend(diff_truncation_warning(&turn.diff));
 
     Ok(AiGeneration {
@@ -1531,12 +1569,16 @@ fn finish_with_model(
         Route::Local(_) => "The model".to_string(),
         Route::Manvi(manvi) => manvi.destination.clone(),
     };
+    let redacted_spans = std::cell::Cell::new(0usize);
     let outcome = run(Feature::CommitMessage, repo_path, route, |budget| {
         let budgeted = prompt::budget_diff(diff, budget);
+        let scrubbed = dc_redact::redact_secrets_report(&budgeted.text);
+        redacted_spans.set(scrubbed.spans);
         Ok(Turn {
             system: prompt::commit_message_system(style),
-            user: prompt::commit_message_user(branch, &draft.brief, &budgeted.text),
+            user: prompt::commit_message_user(branch, &draft.brief, &scrubbed.text),
             diff: budgeted,
+            redactions: scrubbed.spans,
         })
     });
     match outcome {
@@ -1568,14 +1610,20 @@ fn finish_with_model(
             generation.warnings.extend(draft.warnings.iter().cloned());
             generation
         }
-        Err(error) => generation_from_patch(
-            draft,
-            started,
-            Some(&format!(
-                "{destination} could not be reached ({}). The message was written from the patch.",
-                error.message()
-            )),
-        ),
+        Err(error) => {
+            let mut generation = generation_from_patch(
+                draft,
+                started,
+                Some(&format!(
+                    "{destination} could not be reached ({}). The message was written from the patch.",
+                    error.message()
+                )),
+            );
+            if let Some(warning) = redaction_warning(redacted_spans.get()) {
+                generation.warnings.push(warning);
+            }
+            generation
+        }
     }
 }
 
@@ -1672,6 +1720,7 @@ pub fn explain_commit(
     // content. The generation's own warnings carry the fact instead.
     let diff = GitReader::get_commit_diff(repo_path, commit_id)?;
     let diff_truncation_reason = diff.truncation_reason.clone();
+    let diff_redactions = diff.redaction_count;
     let diff = diff.text;
     let subject = details.summary.clone();
     let author = format!("{} <{}>", details.author_name, details.author_email);
@@ -1680,10 +1729,12 @@ pub fn explain_commit(
 
     let mut generation = run(Feature::ExplainCommit, repo_path, route.into(), |budget| {
         let budgeted = prompt::budget_diff(&diff, budget);
+        let scrubbed = dc_redact::redact_secrets_report(&budgeted.text);
         Ok(Turn {
             system: prompt::explain_system(),
-            user: prompt::explain_user(&subject, &author, &date, &body, &budgeted.text),
+            user: prompt::explain_user(&subject, &author, &date, &body, &scrubbed.text),
             diff: budgeted,
+            redactions: diff_redactions.saturating_add(scrubbed.spans),
         })
     })?;
     generation.text = prompt::strip_think_tags(&generation.text);
@@ -1719,13 +1770,15 @@ pub fn suggest_branch_name(
     }
     let mut generation = run(Feature::BranchName, repo_path, route.into(), |budget| {
         let budgeted = prompt::budget_diff(&diff, budget.min(24_000));
+        let scrubbed = dc_redact::redact_secrets_report(&budgeted.text);
         Ok(Turn {
             system: prompt::branch_name_system(),
             user: format!(
                 "Changes in progress:\n```diff\n{}\n```\n\nSuggest one branch name.",
-                budgeted.text
+                scrubbed.text
             ),
             diff: budgeted,
+            redactions: scrubbed.spans,
         })
     })?;
     generation.text = prompt::clean_branch_name(&generation.text);
@@ -1760,6 +1813,7 @@ pub fn fix_health(
                 system,
                 user: prompt::health_fix_user(&budgeted.text),
                 diff: budgeted,
+                redactions: 0,
             })
         })
     })
@@ -1792,6 +1846,7 @@ pub fn coverage_report(
                     system,
                     user: prompt::coverage_report_user(&budgeted.text),
                     diff: budgeted,
+                    redactions: 0,
                 })
             },
         )
@@ -1857,6 +1912,7 @@ pub fn summarize_session(
             system: prompt::session_summary_system(),
             user: prompt::session_summary_user(&budgeted.text),
             diff: budgeted,
+            redactions: 0,
         })
     })?;
     generation.text = prompt::strip_think_tags(&generation.text)

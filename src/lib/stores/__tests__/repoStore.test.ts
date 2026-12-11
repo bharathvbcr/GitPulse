@@ -704,6 +704,43 @@ describe("repoStore tabs", () => {
     expect(get(store).selectedFilePath).toBeNull();
   });
 
+  it("clears cached diff and reveal state when selectFilePath switches to another file", async () => {
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_get_file_diff: async (_cmd, args) => {
+          if ((args as { revealSecrets?: boolean } | undefined)?.revealSecrets) {
+            return {
+              text: "raw secret diff",
+              truncated: false,
+              truncation_reason: null,
+              redacted: false,
+              redaction_count: 0,
+            } as never;
+          }
+          return {
+            text: "masked [REDACTED] diff",
+            truncated: false,
+            truncation_reason: null,
+            redacted: true,
+            redaction_count: 1,
+          } as never;
+        },
+      }),
+    );
+    await store.openRepo("/r/alpha");
+    await store.selectFileDiff("secret.ts", false);
+    await store.setRevealDiffSecrets(true);
+    expect(get(store).selectedDiff).toBe("raw secret diff");
+    expect(get(store).selectedDiffSecretsRevealed).toBe(true);
+
+    store.selectFilePath("other.ts");
+    expect(get(store).selectedFilePath).toBe("other.ts");
+    expect(get(store).selectedDiff).toBeNull();
+    expect(get(store).selectedDiffSecretsRevealed).toBe(false);
+    expect(get(store).selectedDiffRedacted).toBe(false);
+    expect(get(store).selectedDiffRedactionCount).toBe(0);
+  });
+
   it("remembers whether the selected worktree diff is the staged side", async () => {
     const { store } = makeStore();
     await store.openRepo("/r/dual");

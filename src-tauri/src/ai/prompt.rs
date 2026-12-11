@@ -266,8 +266,9 @@ pub fn commit_message_user(branch: &str, brief: &str, diff: &str) -> String {
         s.push_str(brief);
         s.push_str("\n\n");
     }
+    let scrubbed_diff = dc_redact::redact_secrets(diff);
     s.push_str("Staged diff:\n```diff\n");
-    s.push_str(diff);
+    s.push_str(&scrubbed_diff);
     s.push_str("\n```\n\nWrite the commit message.");
     s
 }
@@ -290,8 +291,9 @@ pub fn explain_user(subject: &str, author: &str, date: &str, body: &str, diff: &
         s.push_str(body.trim());
         s.push('\n');
     }
+    let scrubbed_diff = dc_redact::redact_secrets(diff);
     s.push_str("\nDiff:\n```diff\n");
-    s.push_str(diff);
+    s.push_str(&scrubbed_diff);
     s.push_str("\n```\n\nExplain this commit.");
     s
 }
@@ -830,5 +832,55 @@ mod tests {
         let user = session_summary_user("DIGEST BODY");
         assert!(user.contains("```\nDIGEST BODY\n```"));
         assert!(user.ends_with("Write the session summary."));
+    }
+
+    #[test]
+    fn commit_message_user_redacts_secrets_in_diff() {
+        let secret = format!("{}{}", "ghp_", "1234567890abcdef1234567890abcdef1234");
+        let diff = format!(
+            "diff --git a/env.ts b/env.ts\n+export const appName = \"waylode\";\n+const token = \"{secret}\";\n"
+        );
+        let out = commit_message_user("feat/auth", "1 file changed", &diff);
+        assert!(
+            !out.contains(&secret),
+            "commit_message_user must not retain raw secret"
+        );
+        assert!(
+            !dc_redact::contains_secret(&out),
+            "commit_message_user output must satisfy !dc_redact::contains_secret"
+        );
+        assert!(out.contains("chars)"));
+        assert!(
+            out.contains("export const appName = \"waylode\";"),
+            "commit_message_user must preserve nonsensitive diff lines"
+        );
+    }
+
+    #[test]
+    fn explain_user_redacts_secrets_in_diff() {
+        let secret = format!("{}{}", "AKIA", "IOSFODNN7EXAMPLE");
+        let diff = format!(
+            "diff --git a/aws.ts b/aws.ts\n+export const region = \"us-east-1\";\n+const key = \"{secret}\";\n"
+        );
+        let out = explain_user(
+            "add aws client",
+            "Dev <dev@example.com>",
+            "2026-01-01",
+            "",
+            &diff,
+        );
+        assert!(
+            !out.contains(&secret),
+            "explain_user must not retain raw secret"
+        );
+        assert!(
+            !dc_redact::contains_secret(&out),
+            "explain_user output must satisfy !dc_redact::contains_secret"
+        );
+        assert!(out.contains("chars)"));
+        assert!(
+            out.contains("export const region = \"us-east-1\";"),
+            "explain_user must preserve nonsensitive diff lines"
+        );
     }
 }

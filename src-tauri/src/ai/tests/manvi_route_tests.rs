@@ -55,6 +55,7 @@ fn turn(diff: &str) -> impl Fn(usize) -> Result<Turn, String> + '_ {
             system: "system".into(),
             user: format!("user\n{}", budgeted.text),
             diff: budgeted,
+            redactions: 0,
         })
     }
 }
@@ -494,4 +495,291 @@ fn the_assembled_request_passes_manvis_bytes_over_three_check() {
         estimate + 900 <= 8_192,
         "{estimate} + 900 exceeds the window"
     );
+}
+
+fn capture_manvi_route(reply_text: &str, captured: Arc<Mutex<Vec<Value>>>) -> ManviRoute {
+    let reply_text = reply_text.to_string();
+    ManviRoute {
+        model: "claude-sonnet".into(),
+        provider: "anthropic",
+        destination: DESTINATION.into(),
+        complete: Arc::new(move |params: Value| {
+            let dry_run = params.get("dry_run") == Some(&Value::Bool(true));
+            if !dry_run {
+                captured.lock().unwrap().push(params);
+            }
+            Ok(serde_json::json!({
+                "ok": true,
+                "provider": "anthropic",
+                "model": "claude-sonnet",
+                "context_window": 32_000,
+                "max_output_tokens": 512,
+                "text": reply_text,
+                "reasoning": "",
+                "stop_reason": "end_turn",
+                "truncated": false,
+                "input_tokens": 100,
+                "output_tokens": 20,
+            }))
+        }),
+    }
+}
+
+fn init_ai_test_repo() -> tempfile::TempDir {
+    let dir = tempfile::TempDir::new().unwrap();
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir.path())
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-q", "-b", "main"]);
+    run_git(&["config", "user.name", "Test Dev"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    std::fs::write(dir.path().join("app.ts"), "export const v = 1;\n").unwrap();
+    run_git(&["add", "app.ts"]);
+    run_git(&["commit", "-q", "-m", "initial commit"]);
+    crate::test_support::trust_repo(dir.path());
+    dir
+}
+
+#[test]
+fn run_manvi_scrubs_system_and_user_secrets_and_warns() {
+    let secret_sys = format!("{}{}", "ghp_", "1234567890abcdef1234567890abcdef1234");
+    let secret_usr = format!("{}{}", "AKIA", "IOSFODNN7EXAMPLE");
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let route = Route::Manvi(capture_manvi_route("clean reply", captured.clone()));
+
+    let gen = run_with(
+        Feature::ExplainCommit,
+        "/tmp/fake-repo",
+        route,
+        |_| {
+            Ok(Turn {
+                system: format!("System note with {secret_sys}"),
+                user: format!("User diff with {secret_usr}"),
+                diff: prompt::BudgetedDiff {
+                    text: String::new(),
+                    truncated: false,
+                    used_bytes: 0,
+                    total_bytes: 0,
+                    omitted_files: 0,
+                },
+                redactions: 0,
+            })
+        },
+        Vec::new,
+    )
+    .expect("run_manvi should succeed");
+
+    let sent = captured.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    let serialized = serde_json::to_string(&sent[0]).unwrap();
+    assert!(!serialized.contains(&secret_sys));
+    assert!(!serialized.contains(&secret_usr));
+    assert!(!dc_redact::contains_secret(&serialized));
+    assert!(gen
+        .warnings
+        .iter()
+        .any(|w| w.contains("Redacted 2 potential secrets")));
+    for w in &gen.warnings {
+        assert!(!w.contains(&secret_sys));
+        assert!(!w.contains(&secret_usr));
+    }
+}
+
+#[test]
+fn finish_with_model_scrubs_staged_diff_secrets_and_warns() {
+    let secret = format!("{}{}", "ghp_", "abcdef1234567890abcdef1234567890abcd");
+    let diff = format!(
+        "diff --git a/src/auth.ts b/src/auth.ts\n--- a/src/auth.ts\n+++ b/src/auth.ts\n@@ -1 +1,2 @@\n export const a = 1;\n+export const token = \"{secret}\";\n"
+    );
+    let draft = commit_brief::draft_change(
+        &diff,
+        Some(&["src/auth.ts".to_string()]),
+        None,
+        &[],
+        "feat/auth",
+        false,
+    );
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let route = Route::Manvi(capture_manvi_route(
+        "feat(auth): add token config",
+        captured.clone(),
+    ));
+
+    let gen = finish_with_model(
+        "/tmp/fake-repo",
+        route,
+        &draft,
+        "conventional",
+        "feat/auth",
+        &diff,
+        Instant::now(),
+    );
+
+    let sent = captured.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    let serialized = serde_json::to_string(&sent[0]).unwrap();
+    assert!(!serialized.contains(&secret));
+    assert!(!dc_redact::contains_secret(&serialized));
+    assert!(gen
+        .warnings
+        .iter()
+        .any(|w| w.contains("Redacted 1 potential secret")));
+    for w in &gen.warnings {
+        assert!(!w.contains(&secret));
+    }
+}
+
+#[test]
+fn finish_with_model_fallback_preserves_redaction_warning_when_route_fails() {
+    let secret = format!("{}{}", "ghp_", "abcdef1234567890abcdef1234567890abcd");
+    let diff = format!(
+        "diff --git a/src/auth.ts b/src/auth.ts\n--- a/src/auth.ts\n+++ b/src/auth.ts\n@@ -1 +1,2 @@\n export const a = 1;\n+export const token = \"{secret}\";\n"
+    );
+    let draft = commit_brief::draft_change(
+        &diff,
+        Some(&["src/auth.ts".to_string()]),
+        None,
+        &[],
+        "feat/auth",
+        false,
+    );
+    let failing_route = Route::Manvi(ManviRoute {
+        model: "claude-sonnet".into(),
+        provider: "anthropic",
+        destination: DESTINATION.into(),
+        complete: Arc::new(move |params: Value| {
+            let dry_run = params.get("dry_run") == Some(&Value::Bool(true));
+            if dry_run {
+                return Ok(serde_json::json!({
+                    "ok": true,
+                    "provider": "anthropic",
+                    "model": "claude-sonnet",
+                    "context_window": 32_000,
+                    "max_output_tokens": 512,
+                }));
+            }
+            Err(ManviError {
+                code: "E_TIMEOUT".into(),
+                message: "upstream timeout".into(),
+            })
+        }),
+    });
+
+    let gen = finish_with_model(
+        "/tmp/fake-repo",
+        failing_route,
+        &draft,
+        "conventional",
+        "feat/auth",
+        &diff,
+        Instant::now(),
+    );
+
+    assert_eq!(gen.text, draft.message);
+    assert!(
+        gen.warnings
+            .iter()
+            .any(|w| w.contains("could not be reached")),
+        "expected fallback warning, got {:?}",
+        gen.warnings
+    );
+    assert!(
+        gen.warnings
+            .iter()
+            .any(|w| w.contains("Redacted 1 potential secret")),
+        "expected redaction warning on fallback, got {:?}",
+        gen.warnings
+    );
+    for w in &gen.warnings {
+        assert!(!w.contains(&secret));
+    }
+}
+
+#[test]
+fn explain_commit_scrubs_commit_diff_secrets_and_warns() {
+    let dir = init_ai_test_repo();
+    let secret = format!("{}{}", "AKIA", "IOSFODNN7EXAMPLE");
+    std::fs::write(
+        dir.path().join("app.ts"),
+        format!("export const v = 2;\nexport const awsKey = \"{secret}\";\n"),
+    )
+    .unwrap();
+    let out = std::process::Command::new("git")
+        .args(["commit", "-qam", "add aws config"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let oid = String::from_utf8(
+        std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let route = Route::Manvi(capture_manvi_route(
+        "Adds AWS configuration.",
+        captured.clone(),
+    ));
+    let gen = explain_commit(dir.path().to_str().unwrap(), &oid, route)
+        .expect("explain_commit should succeed");
+
+    let sent = captured.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    let serialized = serde_json::to_string(&sent[0]).unwrap();
+    assert!(!serialized.contains(&secret));
+    assert!(!dc_redact::contains_secret(&serialized));
+    assert!(gen
+        .warnings
+        .iter()
+        .any(|w| w.contains("Redacted 1 potential secret")));
+    for w in &gen.warnings {
+        assert!(!w.contains(&secret));
+    }
+}
+
+#[test]
+fn suggest_branch_name_scrubs_working_diff_secrets_and_warns() {
+    let dir = init_ai_test_repo();
+    let secret = format!("{}{}", "ghp_", "9876543210abcdef9876543210abcdef9876");
+    std::fs::write(
+        dir.path().join("app.ts"),
+        format!("export const v = 2;\nexport const token = \"{secret}\";\n"),
+    )
+    .unwrap();
+
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let route = Route::Manvi(capture_manvi_route("feat/add-auth-token", captured.clone()));
+    let gen = suggest_branch_name(dir.path().to_str().unwrap(), route)
+        .expect("suggest_branch_name should succeed");
+
+    assert_eq!(gen.text, "feat/add-auth-token");
+    let sent = captured.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    let serialized = serde_json::to_string(&sent[0]).unwrap();
+    assert!(!serialized.contains(&secret));
+    assert!(!dc_redact::contains_secret(&serialized));
+    assert!(gen
+        .warnings
+        .iter()
+        .any(|w| w.contains("Redacted 1 potential secret")));
+    for w in &gen.warnings {
+        assert!(!w.contains(&secret));
+    }
 }
