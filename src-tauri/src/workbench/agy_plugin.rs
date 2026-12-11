@@ -756,6 +756,9 @@ fn write_regular_file(path: &Path, contents: &[u8], executable: bool) -> Result<
     Ok(true)
 }
 
+/// [`rewrite_agy_hooks_for_with_pre_tool_use`] without the `PreToolUse` gate,
+/// as the hook-rewrite tests pin it.
+#[cfg(test)]
 fn rewrite_agy_hooks_for(
     raw_hooks_json: &str,
     wrapper_hook_path: &Path,

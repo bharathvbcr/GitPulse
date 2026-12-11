@@ -154,7 +154,10 @@ pub(super) fn merge_second_opinion(primary: &mut SecretsReport, second: SecretsR
     };
 }
 
-/// The in-process scan, as the report the panel renders.
+/// The in-process scan, as the report the panel renders, without the history
+/// walk. The command path calls [`scan_primary_with_history`]; the tests pin
+/// the working-tree-only form through this.
+#[cfg(test)]
 pub(super) fn scan_primary(
     repo: &Path,
     limits: WorktreeLimits,

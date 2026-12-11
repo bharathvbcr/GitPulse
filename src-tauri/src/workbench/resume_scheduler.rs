@@ -396,8 +396,11 @@ impl ResumeScheduler {
         removed
     }
 
-    /// Resets the per-turn auto-resume retry counter (called after a turn
-    /// completes cleanly or the user starts a new turn).
+    /// Resets the per-turn auto-resume retry counter. Terminal sessions clear it
+    /// through [`Self::cancel`] when the next prompt is submitted; Mavi threads
+    /// keep their own bounded counter (`mavi::session`), so only the scheduler
+    /// tests call this directly.
+    #[cfg(test)]
     pub fn reset_attempts(&self, session_id: &str) {
         let mut guard = self
             .inner

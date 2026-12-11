@@ -57,8 +57,9 @@ pub struct OutputSink {
 }
 
 /// Returns the active raw-frame byte threshold below which Tauri's channel
-/// delivers via `webview.eval` instead of the fetch queue.
-#[cfg(feature = "gui")]
+/// delivers via `webview.eval` instead of the fetch queue. Read back by the
+/// tests that override it.
+#[cfg(all(feature = "gui", test))]
 pub fn raw_channel_eval_threshold() -> usize {
     tauri::ipc::raw_direct_execute_threshold()
 }

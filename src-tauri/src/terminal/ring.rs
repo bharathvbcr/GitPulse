@@ -201,7 +201,9 @@ impl Ring {
         self.detached_at.get_or_insert(self.written);
     }
 
-    /// A view takes the session over: what it is shown first.
+    /// A view takes the session over: what it is shown first. Views attach
+    /// through [`Self::attached_since`]; the ring tests pin this form.
+    #[cfg(test)]
     pub(super) fn attached(&mut self) -> Replay {
         self.attached_since(None)
     }

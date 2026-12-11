@@ -252,6 +252,9 @@ pub(super) fn discard_file_op(repo_path: &str, file_path: &str) -> &'static str 
 /// The amend argv [`crate::engine::git_writer::GitWriter::commit_inner`] runs
 /// for `(message, amend)` with default commit options. Delegates to the shared
 /// [`GitWriter::commit_argv`] builder so policy gating and execution cannot drift.
+/// The commands call `commit_argv` with the caller's options directly; this
+/// default-options form is what the lockstep test pins.
+#[cfg(test)]
 pub(super) fn commit_amend_argv(message: &str, amend: bool) -> Vec<String> {
     GitWriter::commit_argv(message, amend, &CommitOptions::default())
         .expect("default CommitOptions never fail validation")

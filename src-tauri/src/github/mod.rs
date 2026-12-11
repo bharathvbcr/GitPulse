@@ -1443,6 +1443,9 @@ pub fn apply_default_github_remote_plan(
     Ok(())
 }
 
+/// The `gh` CLI JSON row the test-only list parser reads; live lists come
+/// from the GraphQL connections.
+#[cfg(test)]
 #[derive(Debug, Deserialize)]
 struct GhPullRequest {
     number: u64,
@@ -1471,6 +1474,7 @@ struct GhPullRequest {
     reviews: Option<Vec<GhReview>>,
 }
 
+#[cfg(test)]
 #[derive(Debug, Deserialize)]
 struct GhOwner {
     #[serde(default)]
@@ -1655,6 +1659,9 @@ struct GhAuthor {
     login: String,
 }
 
+/// The `gh` CLI JSON row the test-only list parser reads; live lists come
+/// from the GraphQL connections.
+#[cfg(test)]
 #[derive(Debug, Deserialize)]
 struct GhIssue {
     number: u64,

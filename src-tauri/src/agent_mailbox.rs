@@ -2839,6 +2839,10 @@ struct Waiter {
     session_uuid: String,
     registered_epoch: u64,
     path: PathBuf,
+    /// The session directory, rescanned by the test-only
+    /// [`Waiter::displaced_reason`]; the wait loop scans it once per wake and
+    /// hands the listing to [`Waiter::displaced_reason_from_files`].
+    #[cfg(test)]
     dir: PathBuf,
     name: String,
     file: File,
@@ -2899,6 +2903,7 @@ impl Waiter {
             session_uuid: session_uuid.to_owned(),
             registered_epoch,
             path,
+            #[cfg(test)]
             dir: dir.to_path_buf(),
             name: name.clone(),
             file,

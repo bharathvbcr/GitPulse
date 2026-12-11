@@ -495,7 +495,9 @@ impl Drop for SessionTap {
 
 impl Transcripts {
     /// The store in `dir`, created private and refused if it is a link, with
-    /// what the limits no longer allow already deleted.
+    /// what the limits no longer allow already deleted. Unix sessions open the
+    /// store through [`Self::open_with_observer`] to drive the offset observer.
+    #[cfg(any(not(unix), test))]
     pub(in crate::terminal) fn open(dir: PathBuf, limits: Limits) -> Result<Self, String> {
         Self::open_with_observer(dir, limits, None)
     }

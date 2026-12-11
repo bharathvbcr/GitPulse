@@ -440,24 +440,24 @@ impl<R: tauri::Runtime> OrchestrateUiSink for AppOrchestrateUiSink<R> {
 /// supervision events into the terminal host's bounded replay buffer so a
 /// desktop window connecting later hydrates active and recently completed
 /// child shells without gaps.
-#[cfg(unix)]
+#[cfg(all(target_os = "macos", not(test)))]
 pub(crate) struct HeadlessOrchestrateUiSink {
     state: TerminalSessions,
 }
 
-#[cfg(unix)]
+#[cfg(all(target_os = "macos", not(test)))]
 impl HeadlessOrchestrateUiSink {
     pub(crate) fn new(state: TerminalSessions) -> Self {
         Self { state }
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(target_os = "macos", not(test)))]
 struct HeadlessSessionEvents {
     state: TerminalSessions,
 }
 
-#[cfg(unix)]
+#[cfg(all(target_os = "macos", not(test)))]
 impl SessionEvents for HeadlessSessionEvents {
     fn loss(&self, _payload: crate::terminal::TerminalLossPayload) {}
 
@@ -503,7 +503,7 @@ impl SessionEvents for HeadlessSessionEvents {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(target_os = "macos", not(test)))]
 impl OrchestrateUiSink for HeadlessOrchestrateUiSink {
     fn child_spawned(&self, _payload: TerminalChildSpawnedPayload) {
         // Structured `SupervisionEventKind::Spawn` is already recorded into the

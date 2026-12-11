@@ -547,6 +547,9 @@ pub fn insights_document_partial_with_options(repo: &str, include_coverage: bool
     insights_document_from_facets_with_options(repo, asking, facets, include_coverage)
 }
 
+/// [`insights_document_from_facets_with_options`] without coverage, as the
+/// facet-reuse tests drive it.
+#[cfg(test)]
 pub(crate) fn insights_document_from_facets(
     repo: &str,
     started: std::time::Instant,
