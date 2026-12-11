@@ -46,6 +46,33 @@ class WaylodeCryptoModule : Module() {
             ensureOrCreateDeviceKeys()
         }
 
+        AsyncFunction("pinAccountIdentityKey") { identityPubEd25519B64: String, options: Map<String, Any?>? ->
+            val pubBytes = Base64.decode(identityPubEd25519B64, Base64.DEFAULT)
+            val allowOverwrite = (options?.get("allowOverwrite") as? Boolean) ?: false
+            val fingerprintHex = WaylodeRustBridge.pinAccountIdentityKey(
+                context = reactContext,
+                identityPubEd25519 = pubBytes,
+                allowOverwrite = allowOverwrite,
+            )
+            mapOf(
+                "pinned" to true,
+                "fingerprint_hex" to fingerprintHex,
+            )
+        }
+
+        AsyncFunction("pinHostEd25519Pub") { hostDeviceId: String, hostEd25519PubB64: String ->
+            val pubBytes = Base64.decode(hostEd25519PubB64, Base64.DEFAULT)
+            val normalizedId = WaylodeRustBridge.pinHostEd25519Pub(
+                context = reactContext,
+                hostDeviceId = hostDeviceId,
+                hostEd25519Pub = pubBytes,
+            )
+            mapOf(
+                "pinned" to true,
+                "host_device_id" to normalizedId,
+            )
+        }
+
         AsyncFunction("hashCanonical") { toolName: String, toolInputJson: String, cwd: String ->
             WaylodeRustBridge.nativeHashCanonical(toolName, toolInputJson, cwd)
         }

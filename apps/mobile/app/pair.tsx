@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import { CameraView, useCameraPermissions } from "expo-camera";
+import { WaylodeCrypto } from "@waylode/crypto";
 import {
   parsePairingQrPayload,
   type PairingQrPayload,
@@ -109,11 +110,27 @@ export default function PairAndDevicesScreen() {
             <Text style={styles.mono}>Relay: {pendingPair.relay_url}</Text>
             <Pressable
               style={styles.confirmBtn}
-              onPress={() => {
-                setStatusMessage(
-                  `Safety code ${pendingPair.safety_code} confirmed for host ${pendingPair.host_id}. DeviceCertificate v2 enrollment queued.`,
-                );
-                setPendingPair(null);
+              onPress={async () => {
+                setError(null);
+                try {
+                  if (pendingPair.account_identity_pub_ed25519_b64) {
+                    await WaylodeCrypto.pinAccountIdentityKey(
+                      pendingPair.account_identity_pub_ed25519_b64,
+                    );
+                  }
+                  if (pendingPair.host_ed25519_pub_b64) {
+                    await WaylodeCrypto.pinHostEd25519Pub(
+                      pendingPair.host_id,
+                      pendingPair.host_ed25519_pub_b64,
+                    );
+                  }
+                  setStatusMessage(
+                    `Safety code ${pendingPair.safety_code} confirmed for host ${pendingPair.host_id}. Native identity keys pinned and DeviceCertificate v2 enrollment queued.`,
+                  );
+                  setPendingPair(null);
+                } catch (e) {
+                  setError(e instanceof Error ? e.message : String(e));
+                }
               }}
             >
               <Text style={styles.btnText}>Safety Code Matches — Complete Pairing</Text>

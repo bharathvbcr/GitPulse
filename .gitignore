@@ -263,6 +263,8 @@ opencode.json
 *.db-shm
 *.rdb
 *.pem
+# Public X.509 OTA code-signing certificate (no private key) referenced by apps/mobile/app.config.ts
+!apps/mobile/certificates/code-signing-certificate.pem
 *.key
 *.cert
 *.crt

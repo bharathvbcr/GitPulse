@@ -41,6 +41,7 @@ use p256::ecdsa::{DerSignature, VerifyingKey as P256VerifyingKey};
 use sha2::{Digest, Sha256};
 use snow::{Builder, HandshakeState, StatelessTransportState};
 use std::collections::{HashSet, VecDeque};
+use std::sync::{Arc, Mutex};
 use x25519_dalek::{x25519, X25519_BASEPOINT_BYTES};
 use zeroize::Zeroizing;
 
@@ -106,7 +107,7 @@ pub enum RevocationPolicy<'a> {
 }
 
 /// Relay HTTP/WS authentication headers produced by [`sign_relay_request`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct RelayAuthHeaders {
     /// Device identifier (`X-GitPulse-Device`).
     pub device_id: String,
@@ -1133,16 +1134,7 @@ fn tunnel_prologue(stream_id: &str, host_epoch: u64) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Noise `IK` handshake state for either initiator (mobile client) or responder (host daemon).
-///
-/// Security invariants:
-/// - Pins the peer's static X25519 key from a verified [`DeviceCertificate`].
-/// - Binds `(stream_id, host_epoch)` in the Noise prologue so each `host_epoch` requires a
-///   fresh authenticated handshake (Opus R1).
-/// - Enforces **empty handshake payloads** (`write_message(&[])`) because Noise `IK` msg1
-///   provides weak forward secrecy and is replayable; application data/secrets travel ONLY
-///   after [`Self::into_transport`] (Opus review #20).
-pub struct NoiseHandshake {
+struct NoiseHandshakeInner {
     state: HandshakeState,
     expected_remote_static: Zeroizing<[u8; 32]>,
     stream_id: String,
@@ -1153,6 +1145,126 @@ pub struct NoiseHandshake {
     /// message but not the cipher key (RUSTSEC-2026-0626), so a state that saw
     /// a tampered message must not process another one.
     failed: bool,
+}
+
+impl NoiseHandshakeInner {
+    fn refuse_after_failure(&self) -> Result<()> {
+        if self.failed {
+            return Err(ProtocolError::Noise(
+                "this Noise handshake already failed; start a new handshake".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn write_message(&mut self, payload: &[u8]) -> Result<Vec<u8>> {
+        // Refused before the Noise state is touched, so the handshake stays usable.
+        if !payload.is_empty() {
+            return Err(ProtocolError::InvalidInput(
+                "Noise IK handshake payloads must be empty (send application data only after into_transport)"
+                    .to_string(),
+            ));
+        }
+        self.refuse_after_failure()?;
+        let result = self.write_message_inner();
+        self.failed |= result.is_err();
+        result
+    }
+
+    fn write_message_inner(&mut self) -> Result<Vec<u8>> {
+        let mut out = vec![0u8; 256];
+        let n = self
+            .state
+            .write_message(&[], &mut out)
+            .map_err(|e| ProtocolError::Noise(e.to_string()))?;
+        out.truncate(n);
+        Ok(out)
+    }
+
+    fn read_message(&mut self, message: &[u8]) -> Result<Vec<u8>> {
+        // Refused before the Noise state is touched, so the handshake stays usable.
+        if message.len() > 256 {
+            return Err(ProtocolError::TooLarge(
+                "Noise IK empty-payload handshake message exceeds 256 bytes".to_string(),
+            ));
+        }
+        self.refuse_after_failure()?;
+        let result = self.read_message_inner(message);
+        self.failed |= result.is_err();
+        result
+    }
+
+    fn read_message_inner(&mut self, message: &[u8]) -> Result<Vec<u8>> {
+        let mut out = vec![0u8; message.len()];
+        let n = self
+            .state
+            .read_message(message, &mut out)
+            .map_err(|e| ProtocolError::Noise(e.to_string()))?;
+        out.truncate(n);
+
+        if !out.is_empty() {
+            return Err(ProtocolError::Malformed(
+                "unexpected non-empty Noise IK handshake payload".to_string(),
+            ));
+        }
+
+        if let Some(remote_static) = self.state.get_remote_static() {
+            if remote_static != *self.expected_remote_static {
+                return Err(ProtocolError::BadSignature(
+                    "Noise remote static X25519 key does not match pinned DeviceCertificate"
+                        .to_string(),
+                ));
+            }
+        }
+        Ok(out)
+    }
+
+    fn into_transport(self) -> Result<TunnelSession> {
+        self.refuse_after_failure()?;
+        if !self.state.is_handshake_finished() {
+            return Err(ProtocolError::Noise(
+                "cannot enter transport mode before handshake finishes".to_string(),
+            ));
+        }
+        let remote_static = self.state.get_remote_static().ok_or_else(|| {
+            ProtocolError::Noise("missing remote static key after Noise IK handshake".to_string())
+        })?;
+        if remote_static != *self.expected_remote_static {
+            return Err(ProtocolError::BadSignature(
+                "Noise remote static X25519 key mismatch".to_string(),
+            ));
+        }
+        let handshake_hash = Zeroizing::new(self.state.get_handshake_hash().to_vec());
+        let transport = self
+            .state
+            .into_stateless_transport_mode()
+            .map_err(|e| ProtocolError::Noise(e.to_string()))?;
+        Ok(TunnelSession {
+            transport,
+            stream_id: self.stream_id,
+            host_epoch: self.host_epoch,
+            is_initiator: self.is_initiator,
+            counters: Mutex::new(TunnelSessionCounters {
+                send_seq: 0,
+                recv_window: ReplayWindow::new(),
+            }),
+            handshake_hash,
+        })
+    }
+}
+
+/// Noise `IK` handshake state for either initiator (mobile client) or responder (host daemon).
+///
+/// Security invariants:
+/// - Pins the peer's static X25519 key from a verified [`DeviceCertificate`].
+/// - Binds `(stream_id, host_epoch)` in the Noise prologue so each `host_epoch` requires a
+///   fresh authenticated handshake (Opus R1).
+/// - Enforces **empty handshake payloads** (`write_message(&[])`) because Noise `IK` msg1
+///   provides weak forward secrecy and is replayable; application data/secrets travel ONLY
+///   after [`Self::into_transport`] (Opus review #20).
+#[derive(uniffi::Object)]
+pub struct NoiseHandshake {
+    inner: Mutex<Option<NoiseHandshakeInner>>,
 }
 
 impl NoiseHandshake {
@@ -1198,12 +1310,14 @@ impl NoiseHandshake {
             .build_initiator()
             .map_err(|e| ProtocolError::Noise(e.to_string()))?;
         Ok(Self {
-            state,
-            expected_remote_static: Zeroizing::new(*remote_x25519_pub),
-            stream_id: stream_id.to_string(),
-            host_epoch,
-            is_initiator: true,
-            failed: false,
+            inner: Mutex::new(Some(NoiseHandshakeInner {
+                state,
+                expected_remote_static: Zeroizing::new(*remote_x25519_pub),
+                stream_id: stream_id.to_string(),
+                host_epoch,
+                is_initiator: true,
+                failed: false,
+            })),
         })
     }
 
@@ -1248,13 +1362,21 @@ impl NoiseHandshake {
             .build_responder()
             .map_err(|e| ProtocolError::Noise(e.to_string()))?;
         Ok(Self {
-            state,
-            expected_remote_static: Zeroizing::new(*expected_initiator_x25519_pub),
-            stream_id: stream_id.to_string(),
-            host_epoch,
-            is_initiator: false,
-            failed: false,
+            inner: Mutex::new(Some(NoiseHandshakeInner {
+                state,
+                expected_remote_static: Zeroizing::new(*expected_initiator_x25519_pub),
+                stream_id: stream_id.to_string(),
+                host_epoch,
+                is_initiator: false,
+                failed: false,
+            })),
         })
+    }
+
+    fn lock_inner(&self) -> Result<std::sync::MutexGuard<'_, Option<NoiseHandshakeInner>>> {
+        self.inner
+            .lock()
+            .map_err(|_| ProtocolError::Noise("Noise handshake lock poisoned".to_string()))
     }
 
     /// Writes the next Noise `IK` handshake message (`-> e, es, s, ss` for initiator;
@@ -1263,78 +1385,33 @@ impl NoiseHandshake {
     /// Enforces `payload.is_empty()`: Noise `IK` msg1 has weak forward secrecy and is
     /// replayable, so zero application data or secrets may be placed in handshake messages.
     pub fn write_message(&mut self, payload: &[u8]) -> Result<Vec<u8>> {
-        // Refused before the Noise state is touched, so the handshake stays usable.
-        if !payload.is_empty() {
-            return Err(ProtocolError::InvalidInput(
-                "Noise IK handshake payloads must be empty (send application data only after into_transport)"
-                    .to_string(),
-            ));
-        }
-        self.refuse_after_failure()?;
-        let result = self.write_message_inner();
-        self.failed |= result.is_err();
-        result
+        self.write_message_shared(payload)
     }
 
-    fn write_message_inner(&mut self) -> Result<Vec<u8>> {
-        let mut out = vec![0u8; 256];
-        let n = self
-            .state
-            .write_message(&[], &mut out)
-            .map_err(|e| ProtocolError::Noise(e.to_string()))?;
-        out.truncate(n);
-        Ok(out)
+    pub(crate) fn write_message_shared(&self, payload: &[u8]) -> Result<Vec<u8>> {
+        let mut guard = self.lock_inner()?;
+        let inner = guard.as_mut().ok_or_else(|| {
+            ProtocolError::Noise(
+                "Noise handshake has already transitioned to transport".to_string(),
+            )
+        })?;
+        inner.write_message(payload)
     }
 
     /// Reads an incoming Noise `IK` handshake message, enforces an empty handshake payload,
     /// and verifies the remote static key pin as soon as it becomes available.
     pub fn read_message(&mut self, message: &[u8]) -> Result<Vec<u8>> {
-        // Refused before the Noise state is touched, so the handshake stays usable.
-        if message.len() > 256 {
-            return Err(ProtocolError::TooLarge(
-                "Noise IK empty-payload handshake message exceeds 256 bytes".to_string(),
-            ));
-        }
-        self.refuse_after_failure()?;
-        let result = self.read_message_inner(message);
-        self.failed |= result.is_err();
-        result
+        self.read_message_shared(message)
     }
 
-    /// A handshake that has failed once is finished: the caller starts a new
-    /// one (a fresh state and a fresh ephemeral key) instead of retrying.
-    fn refuse_after_failure(&self) -> Result<()> {
-        if self.failed {
-            return Err(ProtocolError::Noise(
-                "this Noise handshake already failed; start a new handshake".to_string(),
-            ));
-        }
-        Ok(())
-    }
-
-    fn read_message_inner(&mut self, message: &[u8]) -> Result<Vec<u8>> {
-        let mut out = vec![0u8; message.len()];
-        let n = self
-            .state
-            .read_message(message, &mut out)
-            .map_err(|e| ProtocolError::Noise(e.to_string()))?;
-        out.truncate(n);
-
-        if !out.is_empty() {
-            return Err(ProtocolError::Malformed(
-                "unexpected non-empty Noise IK handshake payload".to_string(),
-            ));
-        }
-
-        if let Some(remote_static) = self.state.get_remote_static() {
-            if remote_static != *self.expected_remote_static {
-                return Err(ProtocolError::BadSignature(
-                    "Noise remote static X25519 key does not match pinned DeviceCertificate"
-                        .to_string(),
-                ));
-            }
-        }
-        Ok(out)
+    pub(crate) fn read_message_shared(&self, message: &[u8]) -> Result<Vec<u8>> {
+        let mut guard = self.lock_inner()?;
+        let inner = guard.as_mut().ok_or_else(|| {
+            ProtocolError::Noise(
+                "Noise handshake has already transitioned to transport".to_string(),
+            )
+        })?;
+        inner.read_message(message)
     }
 
     /// Responder convenience helper that checks [`EpochHandshakeReplayGuard`] before
@@ -1344,7 +1421,18 @@ impl NoiseHandshake {
         message: &[u8],
         guard: &mut EpochHandshakeReplayGuard,
     ) -> Result<Vec<u8>> {
-        guard.check(self.host_epoch, message)?;
+        let host_epoch = {
+            let inner_guard = self.lock_inner()?;
+            inner_guard
+                .as_ref()
+                .ok_or_else(|| {
+                    ProtocolError::Noise(
+                        "Noise handshake has already transitioned to transport".to_string(),
+                    )
+                })?
+                .host_epoch
+        };
+        guard.check(host_epoch, message)?;
         let payload = self.read_message(message)?;
         guard.record(message);
         Ok(payload)
@@ -1352,41 +1440,60 @@ impl NoiseHandshake {
 
     /// True once both Noise `IK` messages have been exchanged.
     pub fn is_handshake_finished(&self) -> bool {
-        self.state.is_handshake_finished()
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|i| i.state.is_handshake_finished()))
+            .unwrap_or(false)
     }
 
     /// Transitions a completed handshake into an authenticated [`TunnelSession`] with
     /// per-direction monotonic send counters and a 1024-bit sliding replay window.
     pub fn into_transport(self) -> Result<TunnelSession> {
-        self.refuse_after_failure()?;
-        if !self.state.is_handshake_finished() {
-            return Err(ProtocolError::Noise(
-                "cannot enter transport mode before handshake finishes".to_string(),
-            ));
-        }
-        let remote_static = self.state.get_remote_static().ok_or_else(|| {
-            ProtocolError::Noise("missing remote static key after Noise IK handshake".to_string())
-        })?;
-        if remote_static != *self.expected_remote_static {
-            return Err(ProtocolError::BadSignature(
-                "Noise remote static X25519 key mismatch".to_string(),
-            ));
-        }
-        let handshake_hash = Zeroizing::new(self.state.get_handshake_hash().to_vec());
-        let transport = self
-            .state
-            .into_stateless_transport_mode()
-            .map_err(|e| ProtocolError::Noise(e.to_string()))?;
-        Ok(TunnelSession {
-            transport,
-            stream_id: self.stream_id,
-            host_epoch: self.host_epoch,
-            is_initiator: self.is_initiator,
-            send_seq: 0,
-            recv_window: ReplayWindow::new(),
-            handshake_hash,
-        })
+        self.take_into_transport()
     }
+
+    pub(crate) fn take_into_transport(&self) -> Result<TunnelSession> {
+        let mut guard = self.lock_inner()?;
+        let inner = guard.take().ok_or_else(|| {
+            ProtocolError::Noise(
+                "Noise handshake has already transitioned to transport".to_string(),
+            )
+        })?;
+        inner.into_transport()
+    }
+}
+
+#[uniffi::export]
+impl NoiseHandshake {
+    /// UniFFI binding for [`Self::write_message`].
+    #[uniffi::method(name = "write_message")]
+    pub fn uniffi_write_message(&self, payload: Vec<u8>) -> Result<Vec<u8>> {
+        self.write_message_shared(&payload)
+    }
+
+    /// UniFFI binding for [`Self::read_message`].
+    #[uniffi::method(name = "read_message")]
+    pub fn uniffi_read_message(&self, message: Vec<u8>) -> Result<Vec<u8>> {
+        self.read_message_shared(&message)
+    }
+
+    /// UniFFI binding for [`Self::is_handshake_finished`].
+    #[uniffi::method(name = "is_handshake_finished")]
+    pub fn uniffi_is_handshake_finished(&self) -> bool {
+        self.is_handshake_finished()
+    }
+
+    /// UniFFI binding for [`Self::into_transport`].
+    #[uniffi::method(name = "into_transport")]
+    pub fn uniffi_into_transport(&self) -> Result<Arc<TunnelSession>> {
+        self.take_into_transport().map(Arc::new)
+    }
+}
+
+struct TunnelSessionCounters {
+    send_seq: u64,
+    recv_window: ReplayWindow,
 }
 
 /// Authenticated Noise `IK` transport session with strict monotonic send counters
@@ -1399,13 +1506,13 @@ impl NoiseHandshake {
 ///   with [`ProtocolError::ReplayDetected`] before AEAD work.
 /// - Tampering with the 8-byte `seq` prefix fails Poly1305 verification without
 ///   advancing or polluting the replay window.
+#[derive(uniffi::Object)]
 pub struct TunnelSession {
     transport: StatelessTransportState,
     stream_id: String,
     host_epoch: u64,
     is_initiator: bool,
-    send_seq: u64,
-    recv_window: ReplayWindow,
+    counters: Mutex<TunnelSessionCounters>,
     handshake_hash: Zeroizing<Vec<u8>>,
 }
 
@@ -1427,12 +1534,15 @@ impl TunnelSession {
 
     /// Highest sequence number transmitted so far (`0` before first frame).
     pub fn send_seq(&self) -> u64 {
-        self.send_seq
+        self.counters.lock().map(|c| c.send_seq).unwrap_or(0)
     }
 
     /// Highest authenticated sequence number received so far (`0` before first frame).
     pub fn recv_high_water(&self) -> u64 {
-        self.recv_window.high_water
+        self.counters
+            .lock()
+            .map(|c| c.recv_window.high_water)
+            .unwrap_or(0)
     }
 
     /// Noise handshake hash `h` (32 bytes for SHA-256), usable as a channel binding token.
@@ -1442,12 +1552,20 @@ impl TunnelSession {
 
     /// Encrypts `plaintext` with the next monotonic sequence number (`send_seq + 1`).
     pub fn encrypt(&mut self, plaintext: &[u8]) -> Result<Vec<u8>> {
+        self.encrypt_shared(plaintext)
+    }
+
+    pub(crate) fn encrypt_shared(&self, plaintext: &[u8]) -> Result<Vec<u8>> {
         if plaintext.len() > MAX_TUNNEL_PLAINTEXT_BYTES {
             return Err(ProtocolError::TooLarge(format!(
                 "tunnel plaintext exceeds {MAX_TUNNEL_PLAINTEXT_BYTES} bytes"
             )));
         }
-        let next_seq = self
+        let mut counters = self
+            .counters
+            .lock()
+            .map_err(|_| ProtocolError::Noise("tunnel session lock poisoned".to_string()))?;
+        let next_seq = counters
             .send_seq
             .checked_add(1)
             .ok_or(ProtocolError::RekeyRequired {
@@ -1466,7 +1584,7 @@ impl TunnelSession {
             .write_message(next_seq, plaintext, &mut out[8..])
             .map_err(|e| ProtocolError::Noise(e.to_string()))?;
         out.truncate(8 + written);
-        self.send_seq = next_seq;
+        counters.send_seq = next_seq;
         Ok(out)
     }
 
@@ -1475,6 +1593,10 @@ impl TunnelSession {
     /// Rejects duplicates and below-window frames BEFORE AEAD decryption, and
     /// marks `seq` accepted in the bitmap ONLY after Poly1305 authentication succeeds.
     pub fn decrypt(&mut self, framed_ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+        self.decrypt_shared(framed_ciphertext)
+    }
+
+    pub(crate) fn decrypt_shared(&self, framed_ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
         if framed_ciphertext.len() < 8 + 16 {
             return Err(ProtocolError::Malformed(
                 "tunnel ciphertext shorter than header + tag".to_string(),
@@ -1490,7 +1612,11 @@ impl TunnelSession {
                 .try_into()
                 .map_err(|_| ProtocolError::Malformed("tunnel seq prefix".to_string()))?,
         );
-        self.recv_window.check(seq)?;
+        let mut counters = self
+            .counters
+            .lock()
+            .map_err(|_| ProtocolError::Noise("tunnel session lock poisoned".to_string()))?;
+        counters.recv_window.check(seq)?;
         if seq > MAX_FRAMES_PER_SESSION {
             return Err(ProtocolError::RekeyRequired {
                 limit: MAX_FRAMES_PER_SESSION,
@@ -1503,8 +1629,60 @@ impl TunnelSession {
             .read_message(seq, &framed_ciphertext[8..], &mut plain)
             .map_err(|_| ProtocolError::Aead("tunnel frame authentication failed".to_string()))?;
         plain.truncate(n);
-        self.recv_window.mark_accepted(seq);
+        counters.recv_window.mark_accepted(seq);
         Ok(plain)
+    }
+}
+
+#[uniffi::export]
+impl TunnelSession {
+    /// UniFFI binding for [`Self::stream_id`].
+    #[uniffi::method(name = "stream_id")]
+    pub fn uniffi_stream_id(&self) -> String {
+        self.stream_id.clone()
+    }
+
+    /// UniFFI binding for [`Self::host_epoch`].
+    #[uniffi::method(name = "host_epoch")]
+    pub fn uniffi_host_epoch(&self) -> u64 {
+        self.host_epoch
+    }
+
+    /// UniFFI binding for [`Self::is_initiator`].
+    #[uniffi::method(name = "is_initiator")]
+    pub fn uniffi_is_initiator(&self) -> bool {
+        self.is_initiator
+    }
+
+    /// UniFFI binding for [`Self::send_seq`].
+    #[uniffi::method(name = "send_seq")]
+    pub fn uniffi_send_seq(&self) -> u64 {
+        self.send_seq()
+    }
+
+    /// UniFFI binding for [`Self::recv_high_water`].
+    #[uniffi::method(name = "recv_high_water")]
+    pub fn uniffi_recv_high_water(&self) -> u64 {
+        self.recv_high_water()
+    }
+
+    /// UniFFI binding for [`Self::handshake_hash`].
+    #[uniffi::method(name = "handshake_hash")]
+    pub fn uniffi_handshake_hash(&self) -> Vec<u8> {
+        self.handshake_hash.to_vec()
+    }
+
+    /// UniFFI binding for [`Self::encrypt`].
+    #[uniffi::method(name = "encrypt")]
+    pub fn uniffi_encrypt(&self, plaintext: Vec<u8>) -> Result<Vec<u8>> {
+        self.encrypt_shared(&plaintext)
+    }
+
+    /// UniFFI binding for [`Self::decrypt`].
+    #[uniffi::method(name = "decrypt")]
+    pub fn uniffi_decrypt(&self, framed_ciphertext: Vec<u8>) -> Result<Vec<u8>> {
+        self.decrypt_shared(&framed_ciphertext)
+            .map(|plain| plain.to_vec())
     }
 }
 

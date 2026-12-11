@@ -66,6 +66,18 @@ function makeMockBinding(
         key_storage_backend: "ios_secure_enclave",
       };
     },
+    async pinAccountIdentityKey() {
+      return {
+        pinned: true,
+        fingerprint_hex: "f".repeat(64),
+      };
+    },
+    async pinHostEd25519Pub(hostDeviceId) {
+      return {
+        pinned: true,
+        host_device_id: hostDeviceId,
+      };
+    },
     async hashCanonical() {
       return "a".repeat(64);
     },
@@ -749,5 +761,198 @@ describe("Opus #23 P1: Steering authenticity via native biometric P-256 SignedSt
     expect(kotlinSheet).toContain("text = exactText");
     expect(kotlinSheet).toContain("BiometricPrompt.CryptoObject(signature)");
     expect(kotlinSheet).toContain('"text_sha256" to textSha256');
+  });
+});
+
+describe("UniFFI FFI bindings, key pinning, iOS Keychain prefixing, and OTA certificate verification", () => {
+  const valid32ByteB64 = Buffer.alloc(32, 0x2a).toString("base64");
+  const other32ByteB64 = Buffer.alloc(32, 0x3b).toString("base64");
+
+  it("pinAccountIdentityKey validates 32-byte Ed25519 pubkey, blocks silent overwrite, and never leaks private key fields", async () => {
+    let pinnedKey: string | null = null;
+    __setWaylodeCryptoBindingForTests(
+      makeMockBinding({
+        async pinAccountIdentityKey(pubB64, options) {
+          if (pinnedKey && pinnedKey !== pubB64 && !options?.allowOverwrite) {
+            throw new Error("Account IdentityKey is already pinned");
+          }
+          pinnedKey = pubB64;
+          return { pinned: true, fingerprint_hex: "e".repeat(64) };
+        },
+      }),
+    );
+
+    await expect(WaylodeCrypto.pinAccountIdentityKey("short==")).rejects.toThrow(/32 bytes/i);
+
+    const first = await WaylodeCrypto.pinAccountIdentityKey(valid32ByteB64);
+    expect(first.pinned).toBe(true);
+    expect(first.fingerprint_hex).toHaveLength(64);
+
+    // Silent overwrite with a different key is rejected by default
+    await expect(WaylodeCrypto.pinAccountIdentityKey(other32ByteB64)).rejects.toThrow(
+      /already pinned/i,
+    );
+
+    // Explicit unpair/reset override succeeds
+    const rotated = await WaylodeCrypto.pinAccountIdentityKey(other32ByteB64, {
+      allowOverwrite: true,
+    });
+    expect(rotated.pinned).toBe(true);
+  });
+
+  it("pinHostEd25519Pub validates hostDeviceId and 32-byte Ed25519 pubkey", async () => {
+    __setWaylodeCryptoBindingForTests(makeMockBinding());
+
+    await expect(WaylodeCrypto.pinHostEd25519Pub("", valid32ByteB64)).rejects.toThrow(
+      /hostDeviceId/i,
+    );
+    await expect(WaylodeCrypto.pinHostEd25519Pub("host-1", "not-32-bytes")).rejects.toThrow(
+      /32 bytes/i,
+    );
+
+    const res = await WaylodeCrypto.pinHostEd25519Pub("host-mac-1", valid32ByteB64);
+    expect(res).toEqual({ pinned: true, host_device_id: "host-mac-1" });
+  });
+
+  it("parsePairingQrPayload validates optional account_identity_pub_ed25519_b64 and host_ed25519_pub_b64", () => {
+    const nowMs = 1_700_000_000_000;
+    const basePayload = {
+      v: 1,
+      host_id: "host-mac-1",
+      relay_url: "wss://relay.example.com/ws",
+      host_x25519_pub_b64: valid32ByteB64,
+      pairing_token: "a".repeat(32),
+      safety_code: "123-456",
+      expires_at_ms: nowMs + 60_000,
+    };
+
+    const parsed = parsePairingQrPayload(
+      JSON.stringify({
+        ...basePayload,
+        account_identity_pub_ed25519_b64: valid32ByteB64,
+        host_ed25519_pub_b64: other32ByteB64,
+      }),
+      nowMs,
+    );
+    expect(parsed.account_identity_pub_ed25519_b64).toBe(valid32ByteB64);
+    expect(parsed.host_ed25519_pub_b64).toBe(other32ByteB64);
+
+    expect(() =>
+      parsePairingQrPayload(
+        JSON.stringify({ ...basePayload, account_identity_pub_ed25519_b64: "bad" }),
+        nowMs,
+      ),
+    ).toThrow(/account_identity_pub_ed25519_b64/i);
+
+    expect(() =>
+      parsePairingQrPayload(
+        JSON.stringify({ ...basePayload, host_ed25519_pub_b64: "bad" }),
+        nowMs,
+      ),
+    ).toThrow(/host_ed25519_pub_b64/i);
+  });
+
+  it("iOS Keychain access group is prefixed with resolved $(AppIdentifierPrefix) in app and NSE", () => {
+    const iosModule = fs.readFileSync(
+      path.join(MOBILE_ROOT, "modules/waylode-crypto/ios/WaylodeCryptoModule.swift"),
+      "utf8",
+    );
+    expect(iosModule).toContain("resolvedKeychainAccessGroup()");
+    expect(iosModule).toContain('Bundle.main.object(forInfoDictionaryKey: "AppIdentifierPrefix")');
+    expect(iosModule).not.toMatch(/kSecAttrAccessGroup as String:\s*Self\.appGroup\b/);
+    expect(iosModule).toContain('AsyncFunction("pinAccountIdentityKey")');
+    expect(iosModule).toContain('AsyncFunction("pinHostEd25519Pub")');
+
+    const nseSwift = fs.readFileSync(
+      path.join(MOBILE_ROOT, "plugins/templates/ios/NotificationService.swift"),
+      "utf8",
+    );
+    expect(nseSwift).toContain("resolvedKeychainAccessGroup()");
+    expect(nseSwift).not.toMatch(/kSecAttrAccessGroup as String:\s*Self\.appGroup\b/);
+
+    const nsePlist = fs.readFileSync(
+      path.join(MOBILE_ROOT, "plugins/templates/ios/Info.plist"),
+      "utf8",
+    );
+    expect(nsePlist).toContain("<key>AppIdentifierPrefix</key>");
+    expect(nsePlist).toContain("<string>$(AppIdentifierPrefix)</string>");
+
+    const cfg = buildMobileAppConfig({});
+    expect((cfg.ios?.infoPlist as Record<string, unknown>)?.AppIdentifierPrefix).toBe(
+      "$(AppIdentifierPrefix)",
+    );
+  });
+
+  it("Android WaylodeRustBridge delegates to UniFFI JNA bindings with zero JNI stubs or swallowed UnsatisfiedLinkError", () => {
+    const ktBridge = fs.readFileSync(
+      path.join(
+        MOBILE_ROOT,
+        "modules/waylode-crypto/android/src/main/java/com/gitpulse/crypto/WaylodeRustBridge.kt",
+      ),
+      "utf8",
+    );
+    expect(ktBridge).toContain("import uniffi.waylode_protocol.");
+    expect(ktBridge).not.toMatch(/\bexternal\s+fun\s+native/);
+    expect(ktBridge).not.toContain("catch (_: UnsatisfiedLinkError)");
+    expect(ktBridge).toContain("fun pinAccountIdentityKey(");
+    expect(ktBridge).toContain("fun pinHostEd25519Pub(");
+  });
+
+  it("build-rust-ffi.sh fails closed without emitting placeholder C headers", () => {
+    const buildScript = fs.readFileSync(
+      path.join(MOBILE_ROOT, "scripts/build-rust-ffi.sh"),
+      "utf8",
+    );
+    expect(buildScript).toContain("run_uniffi_bindgen");
+    expect(buildScript).toContain("verify_uniffi_symbols");
+    expect(buildScript).not.toContain("/* UniFFI generated header placeholder */");
+  });
+
+  it("validateMobileAppConfig verifies OTA certificate exists on disk, has no private key, and fails closed in production", () => {
+    const base = buildMobileAppConfig({});
+    const certPath = path.resolve(MOBILE_ROOT, base.updates.codeSigningCertificate);
+    expect(fs.existsSync(certPath)).toBe(true);
+    const certPem = fs.readFileSync(certPath, "utf8");
+    expect(certPem).toContain("-----BEGIN CERTIFICATE-----");
+    expect(certPem).not.toContain("PRIVATE KEY");
+
+    const prevAllow = process.env.WAYLODE_ALLOW_MISSING_OTA_CERT;
+    const prevNodeEnv = process.env.NODE_ENV;
+    try {
+      delete process.env.WAYLODE_ALLOW_MISSING_OTA_CERT;
+      expect(() =>
+        validateMobileAppConfig({
+          ...base,
+          updates: {
+            ...base.updates,
+            codeSigningCertificate: "./certificates/nonexistent-ota-cert.pem",
+          },
+        }),
+      ).toThrow(/not found on disk/i);
+
+      // Even with WAYLODE_ALLOW_MISSING_OTA_CERT=1, production builds MUST still fail closed
+      process.env.WAYLODE_ALLOW_MISSING_OTA_CERT = "1";
+      process.env.NODE_ENV = "production";
+      expect(() =>
+        validateMobileAppConfig({
+          ...base,
+          updates: {
+            ...base.updates,
+            codeSigningCertificate: "./certificates/nonexistent-ota-cert.pem",
+          },
+        }),
+      ).toThrow(/not found on disk/i);
+    } finally {
+      if (prevAllow === undefined) {
+        delete process.env.WAYLODE_ALLOW_MISSING_OTA_CERT;
+      } else {
+        process.env.WAYLODE_ALLOW_MISSING_OTA_CERT = prevAllow;
+      }
+      if (prevNodeEnv === undefined) {
+        delete (process.env as Record<string, string | undefined>).NODE_ENV;
+      } else {
+        process.env.NODE_ENV = prevNodeEnv;
+      }
+    }
   });
 });

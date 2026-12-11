@@ -1000,7 +1000,7 @@ fn kat_pinned_golden_digest_and_uniffi_tunnel_roundtrip() {
 
     let host_cert_json = serde_json::to_string(&host_cert).unwrap();
     let mobile_cert_json = serde_json::to_string(&mobile_cert).unwrap();
-    let mut init = uniffi_api::tunnel_initiator_new(
+    let init = uniffi_api::tunnel_initiator_new(
         &MOBILE_X_SECRET,
         &host_cert_json,
         &identity_pub,
@@ -1011,7 +1011,7 @@ fn kat_pinned_golden_digest_and_uniffi_tunnel_roundtrip() {
         9,
     )
     .unwrap();
-    let mut resp = uniffi_api::tunnel_responder_new(
+    let resp = uniffi_api::tunnel_responder_new(
         &HOST_X_SECRET,
         &mobile_cert_json,
         &identity_pub,
@@ -1022,12 +1022,14 @@ fn kat_pinned_golden_digest_and_uniffi_tunnel_roundtrip() {
         9,
     )
     .unwrap();
-    let m1 = init.write_message(&[]).unwrap();
-    resp.read_message(&m1).unwrap();
-    let m2 = resp.write_message(&[]).unwrap();
-    init.read_message(&m2).unwrap();
-    let mut client = init.into_transport().unwrap();
-    let mut host = resp.into_transport().unwrap();
+    let m1 = init.uniffi_write_message(vec![]).unwrap();
+    resp.uniffi_read_message(m1).unwrap();
+    let m2 = resp.uniffi_write_message(vec![]).unwrap();
+    init.uniffi_read_message(m2).unwrap();
+    assert!(init.uniffi_is_handshake_finished());
+    assert!(resp.uniffi_is_handshake_finished());
+    let client = init.uniffi_into_transport().unwrap();
+    let host = resp.uniffi_into_transport().unwrap();
 
     let events = vec![
         ControlPlaneEvent::InboxSnapshot {
@@ -1146,8 +1148,8 @@ fn kat_pinned_golden_digest_and_uniffi_tunnel_roundtrip() {
 
     for event in events {
         let encoded = serde_json::to_vec(&event).unwrap();
-        let ct = uniffi_api::tunnel_encrypt(&mut host, &encoded).unwrap();
-        let pt = uniffi_api::tunnel_decrypt(&mut client, &ct).unwrap();
+        let ct = uniffi_api::tunnel_encrypt(&host, &encoded).unwrap();
+        let pt = uniffi_api::tunnel_decrypt(&client, &ct).unwrap();
         let decoded: ControlPlaneEvent = serde_json::from_slice(&pt).unwrap();
         assert_eq!(decoded, event);
     }
@@ -1431,4 +1433,88 @@ fn kat_cross_language_vector_files_match_byte_for_byte() {
     )
     .unwrap();
     assert_eq!(re_signed, signed_steer);
+}
+
+#[test]
+fn kat_uniffi_key_derivation_and_object_lifecycle() {
+    let ed_pub = uniffi_api::derive_ed25519_public(&MOBILE_ED_SEED).unwrap();
+    assert_eq!(ed_pub.len(), 32);
+    assert_eq!(
+        ed_pub.as_slice(),
+        &ed25519_public_from_secret(&MOBILE_ED_SEED)
+    );
+
+    let x_pub = uniffi_api::derive_x25519_public(&MOBILE_X_SECRET).unwrap();
+    assert_eq!(x_pub.len(), 32);
+    assert_eq!(
+        x_pub.as_slice(),
+        &x25519_public_from_secret(&MOBILE_X_SECRET)
+    );
+
+    assert!(matches!(
+        uniffi_api::derive_ed25519_public(&[0u8; 31]),
+        Err(ProtocolError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        uniffi_api::derive_x25519_public(&[0u8; 33]),
+        Err(ProtocolError::InvalidInput(_))
+    ));
+
+    // Verify UniFFI NoiseHandshake -> TunnelSession object methods and fail-closed double-transition.
+    let (identity_pub, host_cert, mobile_cert) = fixture_certs();
+    let host_cert_json = serde_json::to_string(&host_cert).unwrap();
+    let mobile_cert_json = serde_json::to_string(&mobile_cert).unwrap();
+
+    let init = uniffi_api::tunnel_initiator_new(
+        &MOBILE_X_SECRET,
+        &host_cert_json,
+        &identity_pub,
+        Some(String::new()),
+        0,
+        NOW,
+        "dev_host_01:12",
+        12,
+    )
+    .unwrap();
+    let resp = uniffi_api::tunnel_responder_new(
+        &HOST_X_SECRET,
+        &mobile_cert_json,
+        &identity_pub,
+        None,
+        0,
+        NOW,
+        "dev_host_01:12",
+        12,
+    )
+    .unwrap();
+
+    let msg1 = init.uniffi_write_message(vec![]).unwrap();
+    assert!(resp.uniffi_read_message(msg1).unwrap().is_empty());
+    let msg2 = resp.uniffi_write_message(vec![]).unwrap();
+    assert!(init.uniffi_read_message(msg2).unwrap().is_empty());
+
+    let client = init.uniffi_into_transport().unwrap();
+    let host = resp.uniffi_into_transport().unwrap();
+    // Second into_transport fails closed instead of panicking.
+    assert!(matches!(
+        init.uniffi_into_transport(),
+        Err(ProtocolError::Noise(_))
+    ));
+    assert!(matches!(
+        init.uniffi_write_message(vec![]),
+        Err(ProtocolError::Noise(_))
+    ));
+
+    assert_eq!(client.uniffi_stream_id(), "dev_host_01:12");
+    assert_eq!(client.uniffi_host_epoch(), 12);
+    assert!(client.uniffi_is_initiator());
+    assert!(!host.uniffi_is_initiator());
+    assert_eq!(client.uniffi_handshake_hash(), host.uniffi_handshake_hash());
+    assert_eq!(client.uniffi_handshake_hash().len(), 32);
+
+    let ct = client.uniffi_encrypt(b"hello-uniffi".to_vec()).unwrap();
+    assert_eq!(client.uniffi_send_seq(), 1);
+    let pt = host.uniffi_decrypt(ct).unwrap();
+    assert_eq!(pt, b"hello-uniffi");
+    assert_eq!(host.uniffi_recv_high_water(), 1);
 }
