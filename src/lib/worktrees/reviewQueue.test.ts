@@ -1,10 +1,17 @@
 import { describe, expect, it } from "vitest";
 import type { WorktreeInfo } from "../branches/types";
+import type { WorktreeMergeBatchOutcome, WorktreeMergeBatchResult } from "../workbench/attemptWorktree";
 import {
   buildBatchMergeLanes,
+  defaultWorktreeParentDir,
+  describeHeldReason,
   dirtyReviewQueue,
   eligibleLandWorktrees,
+  outcomeHasTeardownNotice,
+  sanitizeWorktreeBranchSlug,
   stepReviewQueue,
+  suggestWorktreePath,
+  summarizeBatchResult,
 } from "./reviewQueue";
 
 function wt(over: Partial<WorktreeInfo>): WorktreeInfo {
@@ -73,5 +80,121 @@ describe("worktree reviewQueue and batch land helpers", () => {
         verify_in_scratch: true,
       },
     ]);
+  });
+
+  it("generates sibling worktree paths and never suggests paths inside .gitpulse/worktrees/", () => {
+    expect(defaultWorktreeParentDir("/Users/dev/GitPulse")).toBe("/Users/dev");
+    expect(defaultWorktreeParentDir("/Users/dev/GitPulse/")).toBe("/Users/dev");
+    expect(defaultWorktreeParentDir("/Users/dev/GitPulse/.gitpulse/worktrees/lane-1")).toBe("/Users/dev");
+    expect(defaultWorktreeParentDir("C:\\work\\GitPulse\\.gitpulse\\worktrees\\lane-1")).toBe("C:\\work");
+    expect(defaultWorktreeParentDir(null)).toBe("");
+
+    expect(sanitizeWorktreeBranchSlug("feat/auth/login page")).toBe("feat-auth-login-page");
+    expect(sanitizeWorktreeBranchSlug("  ..fix--bug.. ")).toBe("fix-bug");
+
+    expect(suggestWorktreePath("/Users/dev/GitPulse", "feat/land-modal")).toBe(
+      "/Users/dev/GitPulse-feat-land-modal",
+    );
+    expect(suggestWorktreePath("/Users/dev/GitPulse", "")).toBe(
+      "/Users/dev/GitPulse-worktree",
+    );
+    expect(suggestWorktreePath("/Users/dev/GitPulse", "feat/land-modal", "/tmp/worktrees")).toBe(
+      "/tmp/worktrees/GitPulse-feat-land-modal",
+    );
+    const fromInternalLane = suggestWorktreePath(
+      "/Users/dev/GitPulse/.gitpulse/worktrees/attempt-42",
+      "fix/conflicts",
+    );
+    expect(fromInternalLane).toBe("/Users/dev/GitPulse-fix-conflicts");
+    expect(fromInternalLane).not.toContain(".gitpulse/worktrees");
+  });
+
+  it("describes held reasons in plain language and summarizes batch outcomes accurately", () => {
+    expect(describeHeldReason("checkout_dirty")).toContain("uncommitted changes");
+    expect(describeHeldReason("checkout_unreadable")).toContain("couldn't be inspected");
+    expect(describeHeldReason("checkout_locked")).toContain("locked");
+    expect(describeHeldReason("commit_hooks")).toContain("commit hooks");
+
+    const baseOutcome = (over: Partial<WorktreeMergeBatchOutcome>): WorktreeMergeBatchOutcome => ({
+      branch: "feat/a",
+      worktree_path: "/repo-a",
+      ok: true,
+      already_landed: false,
+      source_oid: "1111111",
+      landed_oid: "2222222",
+      before_oid: "0000000",
+      batch_tip: "2222222",
+      checkout_advanced: true,
+      checkout_note: null,
+      green_ref_note: null,
+      would_refuse: null,
+      worktree_removed: true,
+      removal_error: null,
+      branch_deleted: true,
+      branch_error: null,
+      error_code: null,
+      error: null,
+      conflict_paths: [],
+      held_reason: null,
+      ...over,
+    });
+
+    const cleanResult: WorktreeMergeBatchResult = {
+      target_branch: "main",
+      before_oid: "0000000",
+      after_oid: "2222222",
+      policy: { status: "allow", reason: null } as unknown as WorktreeMergeBatchResult["policy"],
+      outcomes: [baseOutcome({ branch: "feat/clean" })],
+    };
+    expect(outcomeHasTeardownNotice(cleanResult.outcomes[0])).toBe(false);
+    expect(summarizeBatchResult(cleanResult)).toEqual({
+      total: 1,
+      landed: 1,
+      failed: 0,
+      noticeCount: 0,
+      hasIssues: false,
+    });
+
+    const noticeResult: WorktreeMergeBatchResult = {
+      ...cleanResult,
+      outcomes: [
+        baseOutcome({
+          branch: "feat/teardown-warn",
+          worktree_removed: false,
+          removal_error: "directory busy",
+        }),
+      ],
+    };
+    expect(outcomeHasTeardownNotice(noticeResult.outcomes[0])).toBe(true);
+    expect(summarizeBatchResult(noticeResult)).toEqual({
+      total: 1,
+      landed: 1,
+      failed: 0,
+      noticeCount: 1,
+      hasIssues: true,
+    });
+
+    const mixedResult: WorktreeMergeBatchResult = {
+      ...cleanResult,
+      outcomes: [
+        baseOutcome({ branch: "feat/ok" }),
+        baseOutcome({
+          branch: "feat/conflict",
+          ok: false,
+          error_code: "conflict",
+          error: "Merge conflict in 2 files",
+          conflict_paths: ["src/a.ts", "src/b.ts"],
+          worktree_removed: false,
+          branch_deleted: false,
+        }),
+      ],
+    };
+    expect(summarizeBatchResult(mixedResult)).toEqual({
+      total: 2,
+      landed: 1,
+      failed: 1,
+      noticeCount: 0,
+      hasIssues: true,
+    });
   });
 });
