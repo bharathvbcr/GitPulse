@@ -484,3 +484,44 @@ describe("palette labels agree with the native menu", () => {
     expect(titleCased).toEqual([]);
   });
 });
+
+describe("git bisect palette commands", () => {
+  it("exposes all six bisect commands and gates them by active bisect state", () => {
+    const idleCommands = buildCommands(ready(), () => {});
+    const idleById = new Map(idleCommands.map((c) => [c.id, c]));
+
+    expect(idleById.get("bisect_start")?.label).toBe("Start git bisect");
+    expect(idleById.get("bisect_start")?.disabledReason).toBeUndefined();
+    for (const id of ["bisect_good", "bisect_bad", "bisect_skip", "bisect_run", "bisect_reset"]) {
+      expect(idleById.get(id), id).toBeDefined();
+      expect(idleById.get(id)?.disabledReason, id).toContain("bisect");
+    }
+
+    const bisecting = ready();
+    bisecting.operation = {
+      operation: {
+        kind: "Bisect",
+        current_step: 1,
+        total_steps: 4,
+        head_ref: "main",
+        incoming_ref: null,
+        conflicted_paths: [],
+        conflicted_total: 0,
+        available: ["abort"],
+      },
+      probeFailed: false,
+    };
+    const activeCommands = buildCommands(bisecting, () => {});
+    const activeById = new Map(activeCommands.map((c) => [c.id, c]));
+
+    expect(activeById.get("bisect_start")?.disabledReason).toContain("already in progress");
+    expect(activeById.get("bisect_good")?.label).toBe("Mark bisect good");
+    expect(activeById.get("bisect_bad")?.label).toBe("Mark bisect bad");
+    expect(activeById.get("bisect_skip")?.label).toBe("Skip bisect commit");
+    expect(activeById.get("bisect_run")?.label).toBe("Run automated bisect");
+    expect(activeById.get("bisect_reset")?.label).toBe("End bisect");
+    for (const id of ["bisect_good", "bisect_bad", "bisect_skip", "bisect_run", "bisect_reset"]) {
+      expect(activeById.get(id)?.disabledReason, id).toBeUndefined();
+    }
+  });
+});

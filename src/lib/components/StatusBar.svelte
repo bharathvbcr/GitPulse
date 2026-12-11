@@ -155,6 +155,16 @@
     };
   });
 
+  function openOperationSurface() {
+    if (operationState.operation?.kind === "Bisect") {
+      interfaceStore.setGlobalSurface("repository");
+      repoStore.setActiveTab("history", "graph");
+      repoStore.setHistoryList("commits");
+      return;
+    }
+    openConflicts();
+  }
+
   function openShortcuts() {
     if (onOpenShortcuts) {
       onOpenShortcuts();
@@ -231,7 +241,7 @@
     {#if operationMarker}
       <button
         type="button"
-        onclick={openConflicts}
+        onclick={openOperationSurface}
         class="inline-flex items-center gap-1 px-1.5 py-0.2 rounded border font-medium transition-colors {operationState.probeFailed
           ? 'border-warn/65 bg-warn/10 text-warn hover:bg-warn/20'
           : 'border-accent/35 bg-accent/10 text-accent hover:bg-accent/20'}"

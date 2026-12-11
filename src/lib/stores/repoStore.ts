@@ -66,10 +66,16 @@ import { hasUnstagedChanges } from "../files/fileStatus";
 import { indexSelectionPaths } from "../repos/bulkOps";
 import {
   operationStatesEqual,
+  type BisectInfo,
   type OperationAction,
   type OperationState,
   type RepoOperation,
 } from "../repos/operation";
+import type {
+  BisectOutcome,
+  BisectRunOutcome,
+  BisectVerdict,
+} from "../repos/bisect";
 import { shallowRecordListEqual } from "../repos/statusPoll";
 import { readBackgroundDocument } from "../runtime/foreground";
 import { decideCadence } from "../runtime/loadCadence";
@@ -161,7 +167,8 @@ export type {
   RepoStoreDeps,
 };
 export type { BranchInfo, TagInfo, ViewTab };
-export type { OperationAction, OperationState, RepoOperation };
+export type { BisectInfo, OperationAction, OperationState, RepoOperation };
+export type { BisectOutcome, BisectRunOutcome, BisectVerdict };
 export type { StashAction, StashEntry, RemoteChange, SubmoduleChange };
 export type { WatchState };
 export type { BulkRunReport, WorkspaceWip };
@@ -1235,6 +1242,85 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       runMutating(`operation-${action}`, action, (path) =>
         invokeFn("cmd_repo_operation_action", { repoPath: path, action }),
       ),
+    bisectStart: async (
+      badRev?: string,
+      goodRev?: string,
+      target?: MutationTarget | null,
+    ) =>
+      runMutating<BisectOutcome>(
+        "bisect-start",
+        badRev ?? "HEAD",
+        (path) =>
+          invokeFn("cmd_bisect_start", {
+            repoPath: path,
+            badRev: badRev ?? null,
+            goodRev: goodRev ?? null,
+          }),
+        { target },
+      ),
+    bisectMark: async (
+      verdict: BisectVerdict,
+      rev?: string,
+      target?: MutationTarget | null,
+    ) => {
+      const outcome = await runMutating<BisectOutcome>(
+        `bisect-${verdict}`,
+        rev ?? verdict,
+        (path) =>
+          invokeFn("cmd_bisect_mark", {
+            repoPath: path,
+            verdict,
+            rev: rev ?? null,
+          }),
+        { target },
+      );
+      if (outcome.ok && outcome.output?.culprit_oid) {
+        viewNav.selectHistoryCommit(outcome.output.culprit_oid);
+      }
+      return outcome;
+    },
+    bisectReset: async (commit?: string, target?: MutationTarget | null) =>
+      runMutating<BisectOutcome>(
+        "bisect-reset",
+        commit ?? "bisect",
+        (path) =>
+          invokeFn("cmd_bisect_reset", {
+            repoPath: path,
+            commit: commit ?? null,
+          }),
+        { target },
+      ),
+    bisectRun: async (
+      command: string,
+      timeoutSecs?: number,
+      runId?: string,
+      target?: MutationTarget | null,
+    ) => {
+      const outcome = await runMutating<BisectRunOutcome>(
+        "bisect-run",
+        command,
+        (path) =>
+          invokeFn("cmd_bisect_run", {
+            repoPath: path,
+            command,
+            timeoutSecs: timeoutSecs ?? null,
+            runId: runId ?? null,
+          }),
+        { target },
+      );
+      if (outcome.ok && outcome.output?.culprit_oid) {
+        viewNav.selectHistoryCommit(outcome.output.culprit_oid);
+      }
+      return outcome;
+    },
+    bisectRunCancel: async (): Promise<boolean> => {
+      const session = activeSession();
+      if (!session) return false;
+      const stopped = await invokeFn<unknown>("cmd_bisect_run_cancel", {
+        repoPath: session.path,
+      });
+      return Boolean(stopped);
+    },
     rebaseInteractive: (ontoCommit: string, steps: RebaseStep[]) =>
       runMutating("rebase", ontoCommit, (path) =>
         invokeFn("cmd_rebase_interactive", { repoPath: path, ontoCommit, steps }),

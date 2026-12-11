@@ -1,5 +1,6 @@
 pub mod agent_bus;
 pub mod best_of_n;
+pub mod bisect;
 pub mod budget;
 pub mod campaign_formal;
 pub mod churn_store;
@@ -53,6 +54,7 @@ pub use worktree_hooks::{
     HookOutcome, WorktreeHooksConfig, WorktreeHooksPreview,
 };
 
+pub use bisect::{BisectOutcome, BisectRunOutcome, BisectRunProgress, BisectVerdict};
 pub use commit_signature::{CommitSignature, CommitSignatureCheck, SignatureStatus};
 pub use deadbranch::{
     DeadbranchBackupInfo, DeadbranchCleanResult, DeadbranchConfig, DeadbranchRestoreResult,
@@ -74,7 +76,7 @@ pub use git_writer::{
 };
 pub use provenance::{ProvenanceFreshness, SessionEpisodeNote, VerificationNote};
 pub use remotes::{RemoteChange, RemoteInfo, RemoteList};
-pub use repo_op::{OperationAction, OperationKind, RepoOperation};
+pub use repo_op::{BisectInfo, OperationAction, OperationKind, RepoOperation};
 pub use stash::{StashAction, StashEntry};
 pub use submodules::{SubmoduleChange, SubmoduleInfo, SubmoduleList, SubmoduleState};
 pub use worktree::{

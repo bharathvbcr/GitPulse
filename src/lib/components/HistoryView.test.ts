@@ -127,6 +127,15 @@ describe("HistoryView", () => {
     expect(history).toContain('registerStandingFilter("history"');
     expect(history).toContain("filterStore.clear()");
   });
+
+  it("mounts the inline BisectBar directly above CommitTable inside the Graph commits pane", () => {
+    expect(history).toContain('import BisectBar from "./BisectBar.svelte"');
+    const commitsBranch = history.slice(history.indexOf("{:else}"));
+    const barIdx = commitsBranch.indexOf("<BisectBar />");
+    const tableIdx = commitsBranch.indexOf("<CommitTable />");
+    expect(barIdx).toBeGreaterThan(-1);
+    expect(tableIdx).toBeGreaterThan(barIdx);
+  });
 });
 
 describe("ViewSectionTabs", () => {

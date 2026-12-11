@@ -15,6 +15,7 @@
   } from "../search/pageSearch.svelte";
   import CommitTable from "./CommitTable.svelte";
   import GraphNotices from "./GraphNotices.svelte";
+  import BisectBar from "./BisectBar.svelte";
   import CommitDetails from "./CommitDetails.svelte";
   import CommitReconciler from "./CommitReconciler.svelte";
   import DiffViewer from "./DiffViewer.svelte";
@@ -135,6 +136,7 @@
           <LazyView load={loadSuspects} name="regression suspects" />
         {:else}
           <GraphNotices notices={$graphStore.notices} />
+          <BisectBar />
           <CommitTable />
         {/if}
         <!-- Under every list: the diff follows the selection whichever one

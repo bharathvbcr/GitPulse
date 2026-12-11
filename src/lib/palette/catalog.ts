@@ -1,9 +1,10 @@
 import { get } from "svelte/store";
-import { Bot, Bug, Compass, MessagesSquare, CircleUserRound, Download, FileCode, FolderGit2, FolderOpen, GitBranch, GitCommit, Keyboard, Layers, LayoutGrid, Lock, Moon, Percent, Plug, Plus, RefreshCw, Search, Settings, SquareArrowOutUpRight, Terminal, Trash2, Upload, Wrench, X } from "@lucide/svelte";
+import { Bot, Bug, Check, Compass, MessagesSquare, CircleUserRound, Download, FileCode, FolderGit2, FolderOpen, GitBranch, GitCommit, Keyboard, Layers, LayoutGrid, Lock, Moon, Percent, Play, Plug, Plus, RefreshCw, Search, Settings, SkipForward, SquareArrowOutUpRight, Terminal, Trash2, Upload, Wrench, X } from "@lucide/svelte";
 import { repoStore, type MutationTarget, type RepoState } from "../stores/repoStore";
 import { themeStore } from "../stores/themeStore";
 import { interfaceStore } from "../stores/interfaceStore";
-import { askText } from "../stores/modalStore";
+import { askConfirm, askText } from "../stores/modalStore";
+import { requestBisectRunPanelOpen } from "../repos/bisect";
 import { promptQuickCommit } from "../commit/quickCommit";
 import { VIEW_REGISTRY, describeDestination } from "../views/viewRegistry";
 import { featureReasonForItem } from "../features/clamp";
@@ -179,6 +180,14 @@ function agentSendCommands(state: RepoState, unavailable: string | undefined, ch
 export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) => void, host: PaletteHostActions = {}): PaletteItem[] {
   const unavailable = repoUnavailable(state);
   const worktree = worktreeUnavailable(state);
+  const bisectActive = state.operation.operation?.kind === "Bisect";
+  const notBisecting =
+    unavailable ??
+    (state.isBare
+      ? "This bare repository has no working tree."
+      : bisectActive
+        ? undefined
+        : "Start a git bisect session first.");
   const active = state.openTabs.find(tab => tab.isActive);
   // The repository this palette was built for. Every command that mutates it
   // passes this to the store, which runs there or refuses; a command that does
@@ -379,6 +388,34 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
     { id: "clean_branches", label: "Clean stale / dead branches…", description: "Identify and safely prune merged and stale branches with deadbranch", category: "Git actions", icon: Trash2, closeBefore: true, disabledReason: unavailable, action: () => dispatch("gitpulse:branch-cleanup") },
     { id: "stash", label: "Stash working tree", category: "Git actions", icon: Layers, disabledReason: worktree ?? (state.statuses.length ? undefined : "The working tree is clean."), action: () => repoStore.stashSave(undefined, undefined, target) },
     { id: "stash_pop", label: "Pop stash", description: state.stashEntries[0]?.subject ?? "Apply and remove the latest stash", category: "Git actions", icon: Layers, disabledReason: worktree ?? (state.stashFailed ? "Stash status is unavailable. Refresh first." : !state.stashEntries.length ? "No stash entries in this repository." : undefined), action: () => repoStore.stashPop(target) },
+    { id: "bisect_start", label: "Start git bisect", description: "Start a bisect session at HEAD (marked bad) and open the inline bisect bar in the commit graph", keywords: "git bisect start regression find bad commit", category: "Git actions", icon: GitCommit, disabledReason: bisectActive ? "A git bisect session is already in progress." : worktree, action: async () => {
+      const outcome = await repoStore.bisectStart(state.selectedCommitId ?? "HEAD", undefined, target);
+      if (outcome.ok) {
+        interfaceStore.setGlobalSurface("repository");
+        repoStore.setActiveTab("history", "graph");
+        repoStore.setHistoryList("commits");
+      }
+      return outcome;
+    } },
+    { id: "bisect_good", label: "Mark bisect good", description: "Mark the current bisect checkout as good (git bisect good)", keywords: "git bisect good working ok", category: "Git actions", icon: Check, disabledReason: notBisecting, action: () => repoStore.bisectMark("good", undefined, target) },
+    { id: "bisect_bad", label: "Mark bisect bad", description: "Mark the current bisect checkout as bad (git bisect bad)", keywords: "git bisect bad broken regression", category: "Git actions", icon: X, disabledReason: notBisecting, action: () => repoStore.bisectMark("bad", undefined, target) },
+    { id: "bisect_skip", label: "Skip bisect commit", description: "Skip the current untestable commit (git bisect skip)", keywords: "git bisect skip untestable", category: "Git actions", icon: SkipForward, disabledReason: notBisecting, action: () => repoStore.bisectMark("skip", undefined, target) },
+    { id: "bisect_run", label: "Run automated bisect", description: "Open the inline bisect bar to run a shell test command across the bisect range", keywords: "git bisect run automated test script command", category: "Git actions", icon: Play, disabledReason: notBisecting, action: () => {
+      interfaceStore.setGlobalSurface("repository");
+      repoStore.setActiveTab("history", "graph");
+      repoStore.setHistoryList("commits");
+      requestBisectRunPanelOpen();
+    } },
+    { id: "bisect_reset", label: "End bisect", description: "Finish the bisect session and return to your starting commit (git bisect reset)", keywords: "git bisect reset end abort stop", category: "Git actions", icon: X, closeBefore: true, disabledReason: notBisecting, action: async () => {
+      const confirmed = await askConfirm({
+        title: "End bisect",
+        message: "Returns you to the commit you were on before the bisect started.",
+        confirmLabel: "End bisect",
+        destructive: true,
+      });
+      if (!confirmed) return { ok: false };
+      return repoStore.bisectReset(undefined, target);
+    } },
     ...views,
     ...explorerToggles,
     ...PALETTE_MODES.filter(entry => entry.mode !== "commands").map(entry => ({ id: `search:${entry.mode}`, label: `Search ${entry.label.toLowerCase()}`, description: entry.hint, category: "Search", icon: Search, keepOpen: true, action: () => changeMode(entry.mode) })),

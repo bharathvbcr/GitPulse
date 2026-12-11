@@ -87,6 +87,10 @@ const DERIVED_ARGV = Object.freeze({
   cmd_move_path: "GitWriter::move_path hands the gate its MovePlan (the git mv argv, or the untracked delete and write) before executing it, so the judged lines are the lines that run",
   cmd_docs_rename: "docs::rename_doc hands the gate the same MovePlan GitWriter::move_path does, through guard_move, plus every path it will rewrite, each judged with guard_file, before it touches the filesystem",
   cmd_delete_path: "GitWriter::delete_path hands the gate every planned git rm / git clean argv before the first runs",
+  cmd_bisect_start: "engine::bisect::bisect_start_with builds and judges the exact git bisect start/bad/good argv under repo_mutation_lock before executing",
+  cmd_bisect_mark: "engine::bisect::bisect_mark_with builds and judges the exact git bisect good/bad/skip argv under repo_mutation_lock before executing",
+  cmd_bisect_run: "engine::bisect::bisect_run_with judges the git bisect run command argv under repo_mutation_lock before spawning any test step",
+  cmd_bisect_reset: "engine::bisect::bisect_reset_with builds and judges the exact git bisect reset argv under repo_mutation_lock before executing",
 });
 
 function production(source: string): string {

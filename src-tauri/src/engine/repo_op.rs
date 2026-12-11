@@ -117,6 +117,34 @@ impl OperationAction {
     }
 }
 
+/// Detailed state of an in-progress `git bisect` session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct BisectInfo {
+    /// Original branch or commit recorded in `BISECT_START`.
+    pub start_ref: Option<String>,
+    /// Full OID of the commit currently checked out for testing (`HEAD`).
+    pub current_commit: Option<String>,
+    /// Short OID and subject of the commit currently checked out.
+    pub current_summary: Option<String>,
+    /// Full OID of `refs/bisect/bad`, if marked.
+    pub bad_ref: Option<String>,
+    /// Full OIDs of `refs/bisect/good-*`, sorted deterministically.
+    #[serde(default)]
+    pub good_refs: Vec<String>,
+    /// Full OIDs of `refs/bisect/skip-*`, sorted deterministically.
+    #[serde(default)]
+    pub skip_refs: Vec<String>,
+    /// Estimated commits remaining to test in the active bisect window.
+    pub remaining_commits: Option<usize>,
+    /// Estimated bisect steps remaining (`ceil(log2(remaining_commits))`).
+    pub remaining_steps: Option<usize>,
+    /// Number of bisect verdict steps recorded so far in `BISECT_LOG`.
+    #[serde(default)]
+    pub completed_steps: usize,
+    /// Full OID of the first bad commit once `git bisect` has converged.
+    pub culprit: Option<String>,
+}
+
 /// A parked operation and everything the UI needs to describe and escape it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoOperation {
@@ -144,6 +172,9 @@ pub struct RepoOperation {
     /// never allowed to read as an honest empty one.
     #[serde(default)]
     pub warnings: Vec<String>,
+    /// Structured bisect range, progress, and refs when `kind == OperationKind::Bisect`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bisect: Option<BisectInfo>,
 }
 
 impl RepoOperation {
@@ -191,6 +222,7 @@ const IDX_SQUASH_MSG: usize = 3;
 const IDX_CHERRY_PICK_HEAD: usize = 4;
 const IDX_REVERT_HEAD: usize = 5;
 const IDX_SEQUENCER: usize = 6;
+const IDX_BISECT_LOG: usize = 7;
 
 /// Reports the operation `repo`'s worktree is parked in, or `None` when it is
 /// idle.
@@ -204,9 +236,16 @@ pub fn detect(repo: &Path) -> Result<Option<RepoOperation>, CommandError> {
         return Ok(None);
     };
 
-    let (current_step, total_steps) = progress(kind, &paths, marker, &mut warnings);
+    let bisect = if kind == OperationKind::Bisect {
+        Some(bisect_info_for(repo, &paths, &mut warnings))
+    } else {
+        None
+    };
+
+    let (current_step, total_steps) =
+        progress(kind, &paths, marker, bisect.as_ref(), &mut warnings);
     let head_ref = head_ref_for(repo, kind, &paths, &mut warnings);
-    let incoming_ref = incoming_ref_for(repo, kind, &paths, &mut warnings);
+    let incoming_ref = incoming_ref_for(repo, kind, &paths, bisect.as_ref(), &mut warnings);
     let (conflicted_paths, conflicted_total) = conflicted_files(repo, &mut warnings);
     let available = available_actions(kind, conflicted_total);
 
@@ -220,6 +259,7 @@ pub fn detect(repo: &Path) -> Result<Option<RepoOperation>, CommandError> {
         conflicted_total,
         available,
         warnings,
+        bisect,
     }))
 }
 
@@ -495,6 +535,7 @@ fn progress(
     kind: OperationKind,
     paths: &[PathBuf],
     marker: &Path,
+    bisect: Option<&BisectInfo>,
     warnings: &mut Vec<String>,
 ) -> (Option<usize>, Option<usize>) {
     match kind {
@@ -532,7 +573,185 @@ fn progress(
             }
             (Some(done + 1), Some(total))
         }
-        OperationKind::Merge | OperationKind::SquashMerge | OperationKind::Bisect => (None, None),
+        OperationKind::Bisect => {
+            let Some(info) = bisect else {
+                return (None, None);
+            };
+            if info.culprit.is_some() {
+                let total = info.completed_steps.max(1);
+                return (Some(total), Some(total));
+            }
+            let Some(remaining_steps) = info.remaining_steps else {
+                return (None, None);
+            };
+            let current = info.completed_steps + 1;
+            let total = info.completed_steps + remaining_steps.max(1);
+            (Some(current), Some(total.max(current)))
+        }
+        OperationKind::Merge | OperationKind::SquashMerge => (None, None),
+    }
+}
+
+/// Estimates the remaining bisect steps for `remaining_commits` untested commits.
+pub(crate) fn estimate_bisect_steps(remaining_commits: usize) -> usize {
+    match remaining_commits {
+        0 => 0,
+        1 => 1,
+        n => (usize::BITS - (n - 1).leading_zeros()) as usize,
+    }
+}
+
+/// Extracts a valid hex OID from `# first bad commit: [<oid>] ...` in `BISECT_LOG`.
+fn parse_bisect_log_culprit(log: &str) -> Option<String> {
+    log.lines().rev().find_map(|line| {
+        let rest = line.trim().strip_prefix("# first bad commit: [")?;
+        let oid = rest.split(']').next()?.trim();
+        if !oid.is_empty() && oid.len() <= 64 && oid.chars().all(|c| c.is_ascii_hexdigit()) {
+            Some(oid.to_string())
+        } else {
+            None
+        }
+    })
+}
+
+/// Counts bisect verdict commands (`good`, `bad`, `skip`) recorded in `BISECT_LOG`.
+fn count_bisect_log_verdicts(log: &str) -> usize {
+    log.lines()
+        .map(str::trim)
+        .filter(|line| {
+            line.starts_with("git bisect good")
+                || line.starts_with("git bisect bad")
+                || line.starts_with("git bisect skip")
+        })
+        .count()
+}
+
+/// Reads `BISECT_START`, `BISECT_LOG`, `refs/bisect/*`, and remaining commit count.
+fn bisect_info_for(repo: &Path, paths: &[PathBuf], warnings: &mut Vec<String>) -> BisectInfo {
+    let bisect_log_path = &paths[IDX_BISECT_LOG];
+    let start_ref = bisect_log_path
+        .parent()
+        .and_then(|dir| read_control(&dir.join("BISECT_START"), warnings))
+        .map(|raw| short_ref(&raw))
+        .filter(|name| !name.is_empty());
+
+    let log_raw = read_control(bisect_log_path, warnings).unwrap_or_default();
+    let culprit = parse_bisect_log_culprit(&log_raw);
+    let raw_verdicts = count_bisect_log_verdicts(&log_raw);
+
+    let mut bad_ref: Option<String> = None;
+    let mut good_refs: Vec<String> = Vec::new();
+    let mut skip_refs: Vec<String> = Vec::new();
+
+    match git_text(
+        repo,
+        &[
+            "for-each-ref",
+            "--format=%(objectname) %(refname)",
+            "refs/bisect",
+        ],
+    ) {
+        Ok(raw) => {
+            for line in raw.lines() {
+                let mut parts = line.trim().splitn(2, ' ');
+                let Some(oid) = parts.next().map(str::trim) else {
+                    continue;
+                };
+                let Some(refname) = parts.next().map(str::trim) else {
+                    continue;
+                };
+                if oid.is_empty() || oid.len() > 64 || !oid.chars().all(|c| c.is_ascii_hexdigit()) {
+                    continue;
+                }
+                if refname == "refs/bisect/bad" {
+                    bad_ref = Some(oid.to_string());
+                } else if refname.starts_with("refs/bisect/good-") {
+                    good_refs.push(oid.to_string());
+                } else if refname.starts_with("refs/bisect/skip-") {
+                    skip_refs.push(oid.to_string());
+                }
+            }
+            good_refs.sort();
+            good_refs.dedup();
+            skip_refs.sort();
+            skip_refs.dedup();
+        }
+        Err(err) => {
+            warnings.push(format!(
+                "cannot list refs/bisect/*: {err}",
+                err = err.message()
+            ));
+        }
+    }
+
+    let current_commit = git_text(repo, &["rev-parse", "--verify", "HEAD"])
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|oid| {
+            !oid.is_empty() && oid.len() <= 64 && oid.chars().all(|c| c.is_ascii_hexdigit())
+        });
+    let current_summary = current_commit
+        .as_deref()
+        .and_then(|oid| describe_oid(repo, oid));
+
+    let has_bounds = bad_ref.is_some() && !good_refs.is_empty();
+    let completed_steps = if has_bounds {
+        raw_verdicts.saturating_sub(2)
+    } else {
+        0
+    };
+
+    let (remaining_commits, remaining_steps) = if culprit.is_some() {
+        (Some(0), Some(0))
+    } else if let Some(bad) = bad_ref.as_deref() {
+        if !good_refs.is_empty() {
+            let mut args: Vec<&str> = Vec::with_capacity(3 + good_refs.len());
+            args.push("rev-list");
+            args.push("--count");
+            args.push(bad);
+            args.push("--not");
+            for good in &good_refs {
+                args.push(good.as_str());
+            }
+            match git_text(repo, &args) {
+                Ok(raw) => match raw.trim().parse::<usize>() {
+                    Ok(count) => {
+                        let remaining = count.saturating_sub(1).saturating_sub(skip_refs.len());
+                        (Some(remaining), Some(estimate_bisect_steps(remaining)))
+                    }
+                    Err(_) => {
+                        warnings.push(
+                            "git rev-list --count returned a non-numeric bisect count".into(),
+                        );
+                        (None, None)
+                    }
+                },
+                Err(err) => {
+                    warnings.push(format!(
+                        "cannot compute remaining bisect commits: {err}",
+                        err = err.message()
+                    ));
+                    (None, None)
+                }
+            }
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    };
+
+    BisectInfo {
+        start_ref,
+        current_commit,
+        current_summary,
+        bad_ref,
+        good_refs,
+        skip_refs,
+        remaining_commits,
+        remaining_steps,
+        completed_steps,
+        culprit,
     }
 }
 
@@ -562,11 +781,16 @@ fn head_ref_for(
 ) -> Option<String> {
     // A rebase detaches HEAD, so the checked-out "branch" during one is the
     // rebase's own `head-name` record, not what `symbolic-ref` reports.
+    // A bisect also detaches HEAD and records the starting branch/commit in
+    // `BISECT_START`.
     let marker_head_name = match kind {
         OperationKind::Rebase => Some(paths[IDX_REBASE_MERGE].join("head-name")),
         OperationKind::RebaseApply | OperationKind::ApplyMailbox => {
             Some(paths[IDX_REBASE_APPLY].join("head-name"))
         }
+        OperationKind::Bisect => paths[IDX_BISECT_LOG]
+            .parent()
+            .map(|dir| dir.join("BISECT_START")),
         _ => None,
     };
     if let Some(path) = marker_head_name {
@@ -600,6 +824,7 @@ fn incoming_ref_for(
     repo: &Path,
     kind: OperationKind,
     paths: &[PathBuf],
+    bisect: Option<&BisectInfo>,
     warnings: &mut Vec<String>,
 ) -> Option<String> {
     match kind {
@@ -640,7 +865,18 @@ fn incoming_ref_for(
                     .and_then(|oid| describe_oid(repo, oid))
             })
         }
-        OperationKind::Bisect => None,
+        OperationKind::Bisect => {
+            let info = bisect?;
+            if let Some(culprit) = info.culprit.as_deref() {
+                return describe_oid(repo, culprit);
+            }
+            if let (Some(bad), Some(good)) = (info.bad_ref.as_deref(), info.good_refs.first()) {
+                let good_short: String = good.chars().take(7).collect();
+                let bad_short: String = bad.chars().take(7).collect();
+                return Some(format!("{good_short}..{bad_short}"));
+            }
+            info.current_summary.clone()
+        }
     }
 }
 
@@ -872,6 +1108,7 @@ mod tests {
         assert_eq!(PROBE_ORDER[IDX_CHERRY_PICK_HEAD], "CHERRY_PICK_HEAD");
         assert_eq!(PROBE_ORDER[IDX_REVERT_HEAD], "REVERT_HEAD");
         assert_eq!(PROBE_ORDER[IDX_SEQUENCER], "sequencer");
+        assert_eq!(PROBE_ORDER[IDX_BISECT_LOG], "BISECT_LOG");
     }
 
     #[test]

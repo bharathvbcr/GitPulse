@@ -289,3 +289,39 @@ describe("CommitRow GitHub profile picture", () => {
     }
   });
 });
+
+describe("CommitRow bisect badges and context menu", () => {
+  it("renders inline good, bad, skip, bisect HEAD, and culprit badges", () => {
+    const { body } = render(CommitRow, {
+      props: {
+        row,
+        bisectActive: true,
+        bisectBadges: [
+          { kind: "culprit", label: "culprit", title: "First bad commit" },
+          { kind: "bisect-head", label: "bisect HEAD", title: "Current bisect checkout" },
+          { kind: "bad", label: "bad", title: "Marked bad" },
+          { kind: "good", label: "good", title: "Marked good" },
+          { kind: "skip", label: "skip", title: "Skipped commit" },
+        ],
+      },
+    });
+    expect(body).toContain('data-bisect-badge="culprit"');
+    expect(body).toContain('data-bisect-badge="bisect-head"');
+    expect(body).toContain('data-bisect-badge="bad"');
+    expect(body).toContain('data-bisect-badge="good"');
+    expect(body).toContain('data-bisect-badge="skip"');
+    expect(body).toContain("bisect HEAD");
+  });
+
+  it("exposes bisect start and verdict actions in the commit context menu", () => {
+    expect(source).toContain("Start bisect (mark bad)");
+    expect(source).toContain("Mark as good");
+    expect(source).toContain("Mark as bad");
+    expect(source).toContain("Skip commit");
+    expect(source).toContain("repoStore.bisectStart(row.id)");
+    expect(source).toContain("repoStore.bisectMark(verdict, row.id)");
+    expect(source).toContain('markBisectHere("good")');
+    expect(source).toContain('markBisectHere("bad")');
+    expect(source).toContain('markBisectHere("skip")');
+  });
+});
