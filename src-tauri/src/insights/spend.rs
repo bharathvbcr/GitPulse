@@ -683,7 +683,7 @@ fn spend_summary_in_dir_for_session(
     period_override: Option<&str>,
     active_session_id: Option<&str>,
 ) -> Result<SpendSummary, CommandError> {
-    let resolved = crate::engine::git_cli::validate_repo(repo_path)?;
+    let resolved = crate::engine::git_cli::validate_repo_git_safe(repo_path)?;
     let repo_str = resolved.to_string_lossy().into_owned();
     let (default_today, default_period) = utc_today_and_period();
     let today_prefix = today_override.unwrap_or(&default_today);
@@ -868,6 +868,9 @@ fn hook_refusal_for_repo_root(
     ) {
         Ok(summary) => summary,
         Err(err) => {
+            if err.contains(crate::repository_trust::REQUIRED) {
+                return None;
+            }
             return Some(format!(
                 "spend_breaker_tripped: Could not verify local AI spend ledger ({}). Raise or disable the solo spend circuit breaker in Settings to resume.",
                 err.message()
@@ -899,7 +902,11 @@ fn hook_refusal_for_repo_root(
     None
 }
 
-/// Fail-closed PreToolUse circuit-breaker gate.
+/// Fail-closed PreToolUse circuit-breaker gate for repository paths.
+///
+/// Outside a Git repository there is no per-repository `.devcouncil/ledger.sqlite`
+/// to evaluate, so non-repository paths return `None`. Inside a repository, ledger
+/// read failures fail closed when breakers are enabled.
 pub fn hook_refusal_in_dir(
     cwd: &str,
     session_id: &str,
@@ -909,12 +916,7 @@ pub fn hook_refusal_in_dir(
     if !breakers.enabled {
         return None;
     }
-    let Some(repo_root) = resolve_git_root_from_path(cwd) else {
-        return Some(
-            "spend_breaker_tripped: Could not resolve git repository root to verify AI spend limits. Raise or disable the solo spend circuit breaker in Settings to resume."
-                .to_string(),
-        );
-    };
+    let repo_root = resolve_git_root_from_path(cwd)?;
     hook_refusal_for_repo_root(&repo_root, session_id, &breakers, config_dir)
 }
 
@@ -962,10 +964,7 @@ pub fn hook_refusal_for_target_in_dir(
         (None, Some(f_root)) => {
             hook_refusal_for_repo_root(&f_root, session_id, &breakers, config_dir)
         }
-        (None, None) => Some(
-            "spend_breaker_tripped: Could not resolve git repository root to verify AI spend limits. Raise or disable the solo spend circuit breaker in Settings to resume."
-                .to_string(),
-        ),
+        (None, None) => None,
     }
 }
 
@@ -1175,7 +1174,7 @@ mod tests {
     }
 
     #[test]
-    fn hook_refusal_fails_closed_on_missing_git_root_and_ledger_read_error() {
+    fn hook_refusal_fails_closed_on_ledger_read_error_and_allows_non_git_paths() {
         let cfg_dir = tempfile::tempdir().unwrap();
         save_breaker_config_in_dir(
             cfg_dir.path(),
@@ -1187,14 +1186,12 @@ mod tests {
         )
         .unwrap();
 
-        // Missing git root while armed must fail closed.
+        // Outside any git repository there is no per-repo spend ledger.
         let non_git = tempfile::tempdir().unwrap();
         let non_git_str = non_git.path().to_string_lossy().into_owned();
-        let root_refusal = hook_refusal_in_dir(&non_git_str, "sess-1", Some(cfg_dir.path()))
-            .expect("armed breaker must fail closed when git root cannot be resolved");
         assert!(
-            root_refusal.contains("spend_breaker_tripped"),
-            "{root_refusal}"
+            hook_refusal_in_dir(&non_git_str, "sess-1", Some(cfg_dir.path())).is_none(),
+            "non-git directory has no repository ledger and must not be blocked"
         );
 
         // Corrupt ledger while armed must fail closed rather than returning None.

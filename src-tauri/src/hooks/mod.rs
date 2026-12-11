@@ -8369,23 +8369,6 @@ mod tests {
 
     #[test]
     fn a_cwd_outside_any_repository_reports_a_non_check_rather_than_a_clean_pass() {
-        // When the solo spend breaker is armed it fails closed on non-git paths;
-        // disable it here so this test exercises collision-guard's own non-repo notice.
-        let serial = crate::harness::sidecar::test_serial();
-        let cfg_dir = tempfile::tempdir().unwrap();
-        crate::insights::spend::save_breaker_config_in_dir(
-            cfg_dir.path(),
-            &crate::insights::spend::SpendBreakerConfig {
-                enabled: false,
-                daily_cap_usd: None,
-                session_cap_usd: None,
-            },
-        )
-        .unwrap();
-        let _cfg = crate::test_support::env::bind_env(&serial).set(
-            "WAYLODE_TOOL_CONFIG",
-            cfg_dir.path().join("tool-config.json"),
-        );
         let output = run_collision_guard(&HookInput {
             hook_event_name: PRE_TOOL_USE.to_string(),
             tool_name: "Edit".to_string(),
