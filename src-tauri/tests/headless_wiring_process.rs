@@ -197,6 +197,8 @@ fn a_kickoff_on_a_host_with_no_desktop_says_no_desktop_on_host() {
             "task_id=wiring-probe",
             "spawn=terminal",
             "provider=agy",
+            "caller_session_id=term-1-1",
+            "caller_token=gpst_wiring_probe_token",
             "isolate_worktree=false",
             "--write",
         ])
