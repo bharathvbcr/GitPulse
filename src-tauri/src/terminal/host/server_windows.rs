@@ -6,13 +6,16 @@
 //! [`LayoutTreeStore`].
 
 use super::layout::LayoutTreeStore;
-use super::proto::{self, Envelope, Hello, HostFrame, Request, Retired, PROTOCOL};
+use super::proto::{Envelope, Hello, HostFrame, Request, Retired, PROTOCOL};
 use super::windows_pipe::{self, FramedPipeStream, TransportEndpoint};
 use crate::terminal::TerminalListing;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+
+/// Wire error text returned when a host is retiring; matched by value by clients.
+pub(super) const RETIRING: &str = "This terminal host is retiring.";
 
 /// How long a write to a peer may block before that peer is taken to be gone.
 pub const WRITE_DEADLINE: Duration = Duration::from_secs(5);
@@ -74,29 +77,28 @@ pub fn serve(config: ServeConfig) -> i32 {
         if let Some(wakeups) = &config.wakeups {
             wakeups.fetch_add(1, Ordering::AcqRel);
         }
-        let pipe = match windows_pipe::native::accept_named_pipe_instance(&endpoint, first_instance)
-        {
-            Ok(file) => {
-                first_instance = false;
-                file
-            }
-            Err(err) => {
-                log::error!(
-                    target: "terminal::host",
-                    "waylode-ptyd: failed to accept Windows named pipe instance: {err}"
-                );
-                return if first_instance {
-                    exit_code::BUSY
-                } else {
-                    exit_code::FAILED
-                };
-            }
-        };
+        let mut stream =
+            match windows_pipe::native::accept_named_pipe_instance(&endpoint, first_instance) {
+                Ok(framed) => {
+                    first_instance = false;
+                    framed
+                }
+                Err(err) => {
+                    log::error!(
+                        target: "terminal::host",
+                        "waylode-ptyd: failed to accept Windows named pipe instance: {err}"
+                    );
+                    return if first_instance {
+                        exit_code::BUSY
+                    } else {
+                        exit_code::FAILED
+                    };
+                }
+            };
 
         let layouts = Arc::clone(&layouts);
         let retiring = Arc::clone(&retiring);
         std::thread::spawn(move || {
-            let mut stream = FramedPipeStream::new(pipe);
             handle_pipe_connection(&mut stream, &layouts, &retiring);
         });
     }
@@ -110,25 +112,20 @@ fn handle_pipe_connection<S: std::io::Read + std::io::Write>(
     retiring: &AtomicBool,
 ) {
     loop {
-        let raw = match stream.read_raw_frame() {
-            Ok(Some(bytes)) => bytes,
+        let env: Envelope = match stream.read_envelope() {
+            Ok(Some((env, _payload))) => env,
             Ok(None) => break,
             Err(err) => {
                 log::warn!(target: "terminal::host", "named pipe read error: {err}");
                 break;
             }
         };
-        let env: Envelope = match serde_json::from_slice(&raw) {
-            Ok(env) => env,
-            Err(err) => {
-                log::warn!(target: "terminal::host", "named pipe invalid frame: {err}");
-                break;
-            }
-        };
 
         let answer: Result<serde_json::Value, String> = match env.request {
             Request::Hello { protocol, .. } | Request::HelloPeer { protocol, .. } => {
-                if protocol != PROTOCOL {
+                if retiring.load(Ordering::Acquire) {
+                    Err(RETIRING.to_owned())
+                } else if protocol != PROTOCOL {
                     Err(format!(
                         "protocol mismatch: client {protocol}, host {PROTOCOL}"
                     ))
@@ -142,7 +139,6 @@ fn handle_pipe_connection<S: std::io::Read + std::io::Write>(
                     .map_err(|e| e.to_string())
                 }
             }
-            Request::Ping => Ok(serde_json::Value::Null),
             Request::List => {
                 let sessions: Vec<TerminalListing> = Vec::new();
                 serde_json::to_value(sessions).map_err(|e| e.to_string())
@@ -209,18 +205,118 @@ fn handle_pipe_connection<S: std::io::Read + std::io::Write>(
                 error: Some(error),
             },
         };
-        let encoded = match serde_json::to_vec(&frame) {
-            Ok(bytes) => bytes,
-            Err(_) => break,
-        };
-        if encoded.len() > proto::MAX_FRAME {
-            break;
-        }
-        if stream.write_raw_frame(&encoded).is_err() {
+        if stream.write_host_frame(&frame, b"").is_err() {
             break;
         }
         if retiring.load(Ordering::Acquire) {
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{self, Cursor, Read, Write};
+
+    struct DuplexBuf {
+        input: Cursor<Vec<u8>>,
+        output: Vec<u8>,
+    }
+
+    impl Read for DuplexBuf {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.input.read(buf)
+        }
+    }
+
+    impl Write for DuplexBuf {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.output.write(buf)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.output.flush()
+        }
+    }
+
+    #[test]
+    fn windows_pipe_handler_serves_hello_layout_and_retire() {
+        let mut wire = Vec::new();
+        {
+            let mut tx = FramedPipeStream::new(&mut wire);
+            tx.write_envelope(
+                &Envelope {
+                    id: 1,
+                    request: Request::Hello {
+                        protocol: PROTOCOL,
+                        build: "test".into(),
+                    },
+                },
+                b"",
+            )
+            .unwrap();
+            tx.write_envelope(
+                &Envelope {
+                    id: 2,
+                    request: Request::CreateWindow {
+                        workspace_id: "ws-1".into(),
+                        window_id: Some("win-1".into()),
+                        pane_id: Some("pane-1".into()),
+                        session_id: "term-1".into(),
+                        title: Some("Main".into()),
+                    },
+                },
+                b"",
+            )
+            .unwrap();
+            tx.write_envelope(
+                &Envelope {
+                    id: 3,
+                    request: Request::Retire,
+                },
+                b"",
+            )
+            .unwrap();
+        }
+
+        let layouts = LayoutTreeStore::new();
+        let retiring = AtomicBool::new(false);
+        let mut stream = FramedPipeStream::new(DuplexBuf {
+            input: Cursor::new(wire),
+            output: Vec::new(),
+        });
+        handle_pipe_connection(&mut stream, &layouts, &retiring);
+        assert!(retiring.load(Ordering::Acquire));
+
+        let mut rx = FramedPipeStream::new(Cursor::new(stream.into_inner().output));
+        let (f1, _) = rx.read_host_frame().unwrap().unwrap();
+        assert!(matches!(
+            f1,
+            HostFrame::Reply {
+                id: 1,
+                ok: Some(_),
+                error: None
+            }
+        ));
+        let (f2, _) = rx.read_host_frame().unwrap().unwrap();
+        assert!(matches!(
+            f2,
+            HostFrame::Reply {
+                id: 2,
+                ok: Some(_),
+                error: None
+            }
+        ));
+        let (f3, _) = rx.read_host_frame().unwrap().unwrap();
+        assert!(matches!(
+            f3,
+            HostFrame::Reply {
+                id: 3,
+                ok: Some(_),
+                error: None
+            }
+        ));
+        assert!(rx.read_host_frame().unwrap().is_none());
     }
 }

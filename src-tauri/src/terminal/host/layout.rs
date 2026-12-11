@@ -233,9 +233,8 @@ impl LayoutTreeStore {
             })?;
 
         let (closed_session_id, remaining_root) =
-            remove_pane_from_node(&ws.windows[win_idx].root, pane_id).ok_or_else(|| {
-                format!("Pane '{pane_id}' not found in window '{window_id}'")
-            })?;
+            remove_pane_from_node(&ws.windows[win_idx].root, pane_id)
+                .ok_or_else(|| format!("Pane '{pane_id}' not found in window '{window_id}'"))?;
 
         let updated_window = match remaining_root {
             Some(new_root) => {
@@ -307,10 +306,7 @@ impl LayoutTreeStore {
 }
 
 fn validate_id(field: &str, value: &str) -> Result<(), String> {
-    if value.is_empty()
-        || value.len() > 128
-        || value.bytes().any(|b| b < 0x20 || b == 0x7f)
-    {
+    if value.is_empty() || value.len() > 128 || value.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return Err(format!("Invalid {field}"));
     }
     Ok(())
@@ -368,7 +364,10 @@ fn split_node(
 }
 
 /// Removes `target_pane_id` from `node`, returning `(closed_session_id, remaining_subtree)`.
-fn remove_pane_from_node(node: &PaneNode, target_pane_id: &str) -> Option<(String, Option<PaneNode>)> {
+fn remove_pane_from_node(
+    node: &PaneNode,
+    target_pane_id: &str,
+) -> Option<(String, Option<PaneNode>)> {
     match node {
         PaneNode::Leaf {
             pane_id,

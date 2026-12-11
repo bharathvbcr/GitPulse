@@ -53,7 +53,7 @@ pub const DEFAULT_IDLE_EXIT: Duration = Duration::from_secs(30);
 /// make the reader wait on the app's read loop for each one.
 const SEND_BUFFER_BYTES: libc::c_int = 1024 * 1024;
 
-    /// How `serve` was started.
+/// How `serve` was started.
 #[derive(Debug, Clone)]
 pub struct ServeConfig {
     /// The host directory: socket, lock and receipts.
@@ -582,7 +582,10 @@ impl Host {
                 workspace_id,
                 window_id,
                 pane_id,
-            } => json(self.layouts.close_pane(&workspace_id, &window_id, &pane_id)?),
+            } => json(
+                self.layouts
+                    .close_pane(&workspace_id, &window_id, &pane_id)?,
+            ),
             Request::GetLayoutSnapshot { workspace_id } => {
                 json(self.layouts.snapshot(workspace_id.as_deref()))
             }
@@ -979,14 +982,11 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
     if recovered > 0 {
         log::warn!(target: "terminal_host", "{recovered} session(s) outlived by an earlier host were recorded as ended with it");
     }
-    let endpoint = resolve_serve_endpoint(&config.dir).unwrap_or_else(|_| {
-        TransportEndpoint::unix_socket(&config.dir, PROTOCOL)
-    });
+    let endpoint = resolve_serve_endpoint(&config.dir)
+        .unwrap_or_else(|_| TransportEndpoint::unix_socket(&config.dir, PROTOCOL));
     let socket = match &endpoint {
         TransportEndpoint::UnixSocket { path, .. } => path.clone(),
-        TransportEndpoint::WindowsNamedPipe { .. } => {
-            config.dir.join(super::socket_name(PROTOCOL))
-        }
+        TransportEndpoint::WindowsNamedPipe { .. } => config.dir.join(super::socket_name(PROTOCOL)),
     };
     let listener = match crate::local_socket::bind_private(&socket, "terminal host socket") {
         Ok(listener) => listener,
