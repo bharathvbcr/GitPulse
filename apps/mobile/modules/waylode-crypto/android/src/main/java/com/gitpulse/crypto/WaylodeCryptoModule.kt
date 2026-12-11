@@ -1,7 +1,9 @@
 package com.gitpulse.crypto
 
 import android.content.Context
+import android.content.RestrictionsManager
 import android.os.Build
+import android.os.Bundle
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.security.keystore.StrongBoxUnavailableException
@@ -311,12 +313,62 @@ class WaylodeCryptoModule : Module() {
             }
         }
 
+        AsyncFunction("getManagedAppConfig") {
+            readManagedAppConfig()
+        }
+
         View(WaylodeApprovalSheetView::class) {
             Prop("request") { view: WaylodeApprovalSheetView, request: Map<String, Any?> ->
                 view.configure(request)
             }
             Events("onOutcome")
         }
+    }
+
+    private fun readManagedAppConfig(): Map<String, Any>? {
+        val restrictionsManager =
+            reactContext.getSystemService(Context.RESTRICTIONS_SERVICE) as? RestrictionsManager
+                ?: return null
+        val bundle: Bundle = restrictionsManager.applicationRestrictions ?: return null
+        if (bundle.isEmpty) {
+            return null
+        }
+        val allowedKeys = setOf(
+            "allowed_relay_origins",
+            "enterprise_ca_pem",
+            "tls_spki_pins_sha256",
+            "oidc_issuer_url",
+            "oidc_client_id",
+            "oidc_redirect_uri",
+            "oidc_scopes",
+            "oidc_required",
+            "ssh_ca_endpoint",
+            "updates_url",
+            "enterprise_ssh_cert_only",
+            "org_id",
+        )
+        val result = mutableMapOf<String, Any>()
+        for (key in allowedKeys) {
+            if (!bundle.containsKey(key)) continue
+            @Suppress("DEPRECATION")
+            val raw = bundle.get(key) ?: continue
+            when (raw) {
+                is String -> {
+                    val trimmed = raw.trim()
+                    if (trimmed.isNotEmpty()) result[key] = trimmed
+                }
+                is Boolean -> result[key] = raw
+                is Array<*> -> {
+                    val cleaned = raw.filterIsInstance<String>().map { it.trim() }.filter { it.isNotEmpty() }
+                    if (cleaned.isNotEmpty()) result[key] = cleaned
+                }
+                is List<*> -> {
+                    val cleaned = raw.filterIsInstance<String>().map { it.trim() }.filter { it.isNotEmpty() }
+                    if (cleaned.isNotEmpty()) result[key] = cleaned
+                }
+            }
+        }
+        return result.ifEmpty { null }
     }
 
     private fun ensureOrCreateDeviceKeys(): Map<String, Any> {

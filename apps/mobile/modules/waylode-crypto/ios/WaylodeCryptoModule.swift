@@ -290,6 +290,10 @@ public final class WaylodeCryptoModule: Module {
             }
         }
 
+        AsyncFunction("getManagedAppConfig") { () -> [String: Any]? in
+            return self.readManagedAppConfig()
+        }
+
         View(WaylodeApprovalSheetView.self) {
             Prop("request") { (view: WaylodeApprovalSheetView, request: [String: Any]) in
                 view.configure(request: request)
@@ -467,5 +471,51 @@ public final class WaylodeCryptoModule: Module {
             throw NSError(domain: "WaylodeCrypto", code: Int(status))
         }
         return generated
+    }
+
+    // MARK: - Enterprise MDM AppConfig (com.apple.configuration.managed)
+
+    private static let managedAppConfigKey = "com.apple.configuration.managed"
+
+    private static let allowedManagedConfigKeys: Set<String> = [
+        "allowed_relay_origins",
+        "enterprise_ca_pem",
+        "tls_spki_pins_sha256",
+        "oidc_issuer_url",
+        "oidc_client_id",
+        "oidc_redirect_uri",
+        "oidc_scopes",
+        "oidc_required",
+        "ssh_ca_endpoint",
+        "updates_url",
+        "enterprise_ssh_cert_only",
+        "org_id",
+    ]
+
+    private func readManagedAppConfig() -> [String: Any]? {
+        guard let raw = UserDefaults.standard.dictionary(forKey: Self.managedAppConfigKey),
+              !raw.isEmpty else {
+            return nil
+        }
+        var sanitized: [String: Any] = [:]
+        for key in Self.allowedManagedConfigKeys {
+            guard let value = raw[key] else { continue }
+            if let str = value as? String {
+                let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    sanitized[key] = trimmed
+                }
+            } else if let boolVal = value as? Bool {
+                sanitized[key] = boolVal
+            } else if let arr = value as? [String] {
+                let cleaned = arr
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                if !cleaned.isEmpty {
+                    sanitized[key] = cleaned
+                }
+            }
+        }
+        return sanitized.isEmpty ? nil : sanitized
     }
 }

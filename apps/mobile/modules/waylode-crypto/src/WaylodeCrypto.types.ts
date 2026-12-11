@@ -195,6 +195,26 @@ export interface NativeWaylodeCryptoBinding {
   signDenyDecision(request: DenyOnlySignRequest): Promise<SignedApprovalDecision>;
   verifyApprovalDecision(params: VerifyApprovalDecisionParams): Promise<ApprovalDecisionKind>;
   authenticateBiometricStepUp(reason: string): Promise<BiometricStepUpResult>;
+  getManagedAppConfig?(): Promise<ManagedAppConfig | null>;
+}
+
+/**
+ * Enterprise MDM Managed App Configuration read from iOS `com.apple.configuration.managed`
+ * or Android `RestrictionsManager.applicationRestrictions`.
+ */
+export interface ManagedAppConfig {
+  readonly allowed_relay_origins?: readonly string[] | string;
+  readonly enterprise_ca_pem?: readonly string[] | string;
+  readonly tls_spki_pins_sha256?: readonly string[] | string;
+  readonly oidc_issuer_url?: string;
+  readonly oidc_client_id?: string;
+  readonly oidc_redirect_uri?: string;
+  readonly oidc_scopes?: readonly string[] | string;
+  readonly oidc_required?: boolean;
+  readonly ssh_ca_endpoint?: string;
+  readonly updates_url?: string;
+  readonly enterprise_ssh_cert_only?: boolean;
+  readonly org_id?: string;
 }
 
 const FORBIDDEN_KEY_FIELD_PATTERNS = [
