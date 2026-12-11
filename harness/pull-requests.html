@@ -30,7 +30,44 @@
         head_ref: "feat/search", base_ref: "main", head_oid: HEAD,
         body: number === 8 ? LONG_BODY : number === 9 ? "" : "Adds repository search.", body_truncated: number === 8,
         additions: 12, deletions: 3, changed_files: 2, mergeable: "MERGEABLE", merge_state: "CLEAN",
-        review_decision: number === 7 ? "" : "APPROVED", ci_status: "success",
+        review_decision: number === 7 ? "" : "APPROVED", ci_status: number === 7 ? "failure" : "success",
+        checks: number === 7 ? [
+          {
+            name: "rust-tests", workflow_name: "CI", status: "failure", conclusion: "FAILURE",
+            url: "https://github.com/acme/gitpulse/actions/runs/987654/job/1", run_id: 987654,
+          },
+          {
+            name: "Vercel Preview", workflow_name: "", status: "failure", conclusion: "FAILURE",
+            url: "https://vercel.com/acme/gitpulse/deploy/abc", run_id: null,
+          },
+          {
+            name: "lint", workflow_name: "CI", status: "success", conclusion: "SUCCESS",
+            url: "https://github.com/acme/gitpulse/actions/runs/987654/job/2", run_id: 987654,
+          },
+        ] : [],
+        checks_truncated: false,
+        comments: number === 7 ? [
+          {
+            author: "bob", body: "Looks promising, checking CI failure.",
+            created_at: new Date(Date.now() - 20 * 60_000).toISOString(),
+            url: "https://github.com/acme/gitpulse/pull/7#issuecomment-1",
+          },
+        ] : number === 8 ? [
+          {
+            author: "bob", body: "Latest comment on long thread.",
+            created_at: new Date(Date.now() - 10 * 60_000).toISOString(),
+            url: "https://github.com/acme/gitpulse/pull/8#issuecomment-20",
+          },
+        ] : [],
+        comments_truncated: number === 8,
+        reviews: number === 7 ? [
+          {
+            author: "carol", state: "CHANGES_REQUESTED", body: "Please handle empty queries.",
+            submitted_at: new Date(Date.now() - 10 * 60_000).toISOString(),
+            url: "https://github.com/acme/gitpulse/pull/7#pullrequestreview-1",
+          },
+        ] : [],
+        reviews_truncated: false,
       });
       const sent = [];
       let views = 0;
@@ -67,6 +104,13 @@
           case "cmd_github_checkout_pr":
             sent.push({ kind: "checkout", number: args.number });
             return { policy: null, output: `Switched to pr/${args.number}` };
+          case "cmd_github_run_failed_log":
+            return {
+              run_id: args.runId,
+              log: "test github::tests::parse_pr_view ... FAILED\nassertion left == right failed",
+              truncated: true,
+              total_bytes: 256 * 1024,
+            };
           default: throw new Error(`Unimplemented fixture: ${cmd}`);
         }
       }, { shouldMockEvents: true });
@@ -127,6 +171,34 @@
           check("a draft cannot be merged", () => button(pane(8), "Merge…").disabled);
           check("comment and request-changes wait for review text", () =>
             button(open, "Comment…").disabled && button(open, "Request changes…").disabled && !button(open, "Approve…").disabled);
+
+          // --- Overview Checks, Recent discussion, and RunLogModal ------------
+          const checksSection = open.querySelector('[data-testid="pr-overview-checks"]');
+          const discussionSection = open.querySelector('[data-testid="pr-overview-discussion"]');
+          check("Checks expands automatically when a check is failing", () =>
+            checksSection?.querySelector("button")?.getAttribute("aria-expanded") === "true" &&
+            open.querySelectorAll('[data-testid="pr-check-row"]').length === 3);
+          check("failing Actions check offers View failed log while external check offers Open", () =>
+            open.querySelectorAll('[data-testid="pr-check-view-log"]').length === 1 &&
+            open.querySelectorAll('[data-testid="pr-check-external-link"]').length === 2);
+          check("short Recent discussion expands while capped discussion collapses by default", () =>
+            discussionSection?.querySelector("button")?.getAttribute("aria-expanded") === "true" &&
+            !discussionSection.textContent.includes("NaN") &&
+            pane(8).querySelector('[data-testid="pr-overview-discussion"] button')?.getAttribute("aria-expanded") === "false");
+          pane(8).querySelector('[data-testid="pr-overview-discussion"] button').click();
+          await tick();
+          check("expanding a capped discussion shows the GitHub link notice", () =>
+            !!pane(8).querySelector('[data-testid="pr-discussion-truncated"]') &&
+            pane(8).textContent.includes("View full thread on GitHub"));
+
+          open.querySelector('[data-testid="pr-check-view-log"]').click();
+          await until(() => !!document.querySelector('[data-testid="run-log-content"]'));
+          check("View failed log opens RunLogModal with bounded output", () =>
+            document.querySelector('[data-testid="run-log-content"]').textContent.includes("parse_pr_view ... FAILED") &&
+            !!document.querySelector('[data-testid="run-log-truncated"]'));
+          document.querySelector('[role="dialog"]').dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+          await until(() => !document.querySelector('[role="dialog"]'));
+          check("Escape closes RunLogModal", () => !document.querySelector('[role="dialog"]'));
 
           // --- merge: asked first, cancel sends nothing ---------------------
           button(open, "Merge…").click();

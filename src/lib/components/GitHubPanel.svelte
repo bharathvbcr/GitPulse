@@ -32,6 +32,7 @@
     FolderGit2,
     GitPullRequest,
     ExternalLink,
+    FileText,
     Play,
     GitBranch,
     Tag,
@@ -50,6 +51,7 @@
   import { openExternal as openExternalUrl } from "../desktop/openExternal";
   import PullRequestDetail from "./github/PullRequestDetail.svelte";
   import PullRequestCreate from "./github/PullRequestCreate.svelte";
+  import RunLogModal from "./github/RunLogModal.svelte";
   import FreshnessBadge from "./FreshnessBadge.svelte";
   import FirebasePanel from "./FirebasePanel.svelte";
   import OutgoingCommitReview from "./OutgoingCommitReview.svelte";
@@ -118,6 +120,17 @@
   const loadForgeImportModal = () => import("./forge/ForgeImportModal.svelte");
   let forgeModalOpen = $state(false);
   let forgeModalMounted = $state(false);
+  let runLogOpen = $state(false);
+  let runLogTarget = $state<{ runId: number; title: string; url: string } | null>(null);
+
+  function openRunLog(run: WorkflowRunInfo) {
+    runLogTarget = {
+      runId: run.id,
+      title: run.title || run.name,
+      url: run.url,
+    };
+    runLogOpen = true;
+  }
   let discoveredForge = $state<ForgeRepoRef | null>(null);
   $effect(() => {
     if (forgeModalOpen) forgeModalMounted = true;
@@ -1634,6 +1647,18 @@
                     </div>
                   </div>
                   <div class="flex items-center gap-1 shrink-0">
+                    {#if run.outcome === "failed"}
+                      <button
+                        type="button"
+                        onclick={() => openRunLog(run)}
+                        class="gp-icon-btn" data-tone="danger"
+                        data-testid="run-view-failed-log"
+                        title="View failed log"
+                        aria-label={`View failed log for ${run.title || run.name}`}
+                      >
+                        <FileText size={13} />
+                      </button>
+                    {/if}
                     {#if canCancelRun(run)}
                       <button
                         type="button"
@@ -1789,4 +1814,11 @@
       }}
     />
   {/if}
+  <RunLogModal
+    bind:open={runLogOpen}
+    repoPath={$repoStore.currentPath ?? ""}
+    runId={runLogTarget?.runId ?? null}
+    title={runLogTarget?.title ?? ""}
+    url={runLogTarget?.url ?? ""}
+  />
 </div>
