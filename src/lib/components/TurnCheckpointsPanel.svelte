@@ -1,18 +1,24 @@
 <script lang="ts">
-  import { ArrowLeft, Filter, History, RefreshCw, ShieldAlert } from "@lucide/svelte";
+  import { ArrowLeft, CheckCircle2, Filter, History, RefreshCw, RotateCcw, ShieldAlert, X } from "@lucide/svelte";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { describeError } from "../ui/copy/describeFailure";
   import { shortHash } from "../format";
+  import Checkbox from "./Checkbox.svelte";
   import UnifiedPatchView from "./UnifiedPatchView.svelte";
   import {
     diffTurnCheckpoint,
     filterTurnCheckpoints,
     formatOmissionSummary,
     formatRelativeTurnTime,
+    getTurnCheckpointSettings,
+    isDirtyWorktreeRestoreError,
     listTurnCheckpoints,
+    restoreTurnCheckpoint,
+    saveTurnCheckpointSettings,
     totalOmittedFiles,
     type TurnCheckpointDiff,
     type TurnCheckpointList,
+    type TurnCheckpointRestore,
     type TurnCheckpointSummary,
   } from "../diff/turnCheckpoints";
 
@@ -27,11 +33,22 @@
   let loadError = $state<string | null>(null);
   let query = $state("");
 
+  let checkpointsEnabled = $state<boolean | null>(null);
+  let enablingCheckpoints = $state(false);
+  let settingsError = $state<string | null>(null);
+
   let selected = $state<TurnCheckpointSummary | null>(null);
   let againstPrevious = $state(false);
   let diffData = $state<TurnCheckpointDiff | null>(null);
   let diffLoading = $state(false);
   let diffError = $state<string | null>(null);
+
+  let restoreConfirmOpen = $state(false);
+  let restoreForce = $state(false);
+  let restoring = $state(false);
+  let restoreError = $state<string | null>(null);
+  let restoreDirtyPrompt = $state(false);
+  let lastRestore = $state<TurnCheckpointRestore | null>(null);
 
   let listGuard: AsyncGuard | null = null;
   let diffGuard: AsyncGuard | null = null;
@@ -46,6 +63,31 @@
   }
 
   const previousTurnId = $derived(selected ? previousIdFor(selected.id) : null);
+
+  async function loadSettings() {
+    settingsError = null;
+    try {
+      const settings = await getTurnCheckpointSettings();
+      checkpointsEnabled = settings.enabled;
+    } catch {
+      checkpointsEnabled = null;
+    }
+  }
+
+  async function enableTurnCheckpoints() {
+    if (enablingCheckpoints) return;
+    enablingCheckpoints = true;
+    settingsError = null;
+    try {
+      const saved = await saveTurnCheckpointSettings({ enabled: true });
+      checkpointsEnabled = saved.enabled;
+      void refresh();
+    } catch (err) {
+      settingsError = describeError(err, "history");
+    } finally {
+      enablingCheckpoints = false;
+    }
+  }
 
   async function refresh() {
     if (!repoPath) {
@@ -98,8 +140,18 @@
     }
   }
 
+  function resetRestoreState() {
+    restoreConfirmOpen = false;
+    restoreForce = false;
+    restoring = false;
+    restoreError = null;
+    restoreDirtyPrompt = false;
+  }
+
   function selectTurn(entry: TurnCheckpointSummary) {
     selected = entry;
+    resetRestoreState();
+    lastRestore = null;
     const hasPrev = previousIdFor(entry.id) !== null;
     againstPrevious = hasPrev;
     diffData = null;
@@ -116,6 +168,7 @@
     selected = null;
     diffData = null;
     diffError = null;
+    resetRestoreState();
   }
 
   function setCompareMode(comparePrev: boolean) {
@@ -123,10 +176,48 @@
     void loadDiffForSelected(comparePrev);
   }
 
+  function openRestoreConfirm() {
+    restoreConfirmOpen = true;
+    restoreError = null;
+    restoreDirtyPrompt = false;
+  }
+
+  function cancelRestoreConfirm() {
+    if (restoring) return;
+    resetRestoreState();
+  }
+
+  async function confirmRestore() {
+    if (!repoPath || !selected || restoring) return;
+    restoring = true;
+    restoreError = null;
+    restoreDirtyPrompt = false;
+    try {
+      const result = await restoreTurnCheckpoint(repoPath, selected.ref_name, {
+        force: restoreForce,
+      });
+      lastRestore = result;
+      resetRestoreState();
+      await refresh();
+    } catch (err) {
+      if (!restoreForce && isDirtyWorktreeRestoreError(err)) {
+        restoreDirtyPrompt = true;
+        restoreError =
+          "Worktree has uncommitted changes. Enable 'Force overwrite dirty worktree' to proceed, or commit or stash your edits first.";
+      } else {
+        restoreError = describeError(err, "history");
+      }
+    } finally {
+      restoring = false;
+    }
+  }
+
   $effect(() => {
     void repoPath;
     backToList();
+    lastRestore = null;
     listData = null;
+    void loadSettings();
     void refresh();
     return () => {
       listGuard?.cancel();
@@ -140,7 +231,11 @@
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
-        backToList();
+        if (restoreConfirmOpen && !restoring) {
+          cancelRestoreConfirm();
+        } else {
+          backToList();
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown, true);
@@ -152,18 +247,32 @@
   {#if !repoPath}
     <div class="p-3 text-textMuted text-micro">Open a repository to inspect agent turn checkpoints.</div>
   {:else if selected}
-    <div class="shrink-0 flex items-center justify-between gap-1.5 px-2 py-1.5">
-      <button type="button" class="gp-btn text-micro!" data-size="sm" onclick={backToList}>
-        <ArrowLeft size={11} />
-        <span>Turns</span>
+    <div class="shrink-0 flex items-center justify-between gap-1.5 px-2 py-1.5 bg-surface/40">
+      <div class="flex items-center gap-1.5 min-w-0">
+        <button type="button" class="gp-btn text-micro!" data-size="sm" onclick={backToList}>
+          <ArrowLeft size={11} />
+          <span>Turns</span>
+        </button>
+        <span class="font-mono text-micro text-textMuted truncate">
+          {#if diffData}
+            {shortHash(diffData.base_commit)} → {shortHash(diffData.commit)}
+          {:else}
+            {shortHash(selected.commit)}
+          {/if}
+        </span>
+      </div>
+      <button
+        type="button"
+        class="gp-btn text-micro! shrink-0"
+        data-variant="primary"
+        data-size="sm"
+        data-testid="restore-checkpoint-btn"
+        disabled={restoring}
+        onclick={openRestoreConfirm}
+      >
+        <RotateCcw size={11} />
+        <span>Restore checkpoint</span>
       </button>
-      <span class="font-mono text-micro text-textMuted truncate">
-        {#if diffData}
-          {shortHash(diffData.base_commit)} → {shortHash(diffData.commit)}
-        {:else}
-          {shortHash(selected.commit)}
-        {/if}
-      </span>
     </div>
 
     <div class="flex-1 min-h-0 overflow-y-auto p-2 space-y-2">
@@ -205,6 +314,85 @@
           >
             Since HEAD
           </button>
+        </div>
+      {/if}
+
+      {#if restoreConfirmOpen}
+        <div
+          class="rounded border border-warn/35 bg-warn/10 p-2.5 text-micro space-y-2"
+          data-testid="restore-confirm-bar"
+          role="region"
+          aria-label="Confirm checkpoint restore"
+        >
+          <p class="text-text leading-snug">
+            Restore worktree to <span class="font-mono text-warn">{shortHash(selected.commit)}</span>? A pre-restore safety snapshot will be saved automatically.
+          </p>
+          {#if restoreError}
+            <div
+              class="rounded border border-danger/35 bg-danger/10 px-2 py-1.5 text-text leading-snug"
+              data-testid={restoreDirtyPrompt ? "restore-dirty-warning" : "restore-error"}
+              role="alert"
+            >
+              {restoreError}
+            </div>
+          {/if}
+          <Checkbox
+            label="Force overwrite dirty worktree"
+            checked={restoreForce}
+            disabled={restoring}
+            testId="restore-force-checkbox"
+            onchange={(next) => {
+              restoreForce = next;
+            }}
+          />
+          <div class="flex items-center justify-end gap-1.5 pt-0.5">
+            <button
+              type="button"
+              class="gp-btn text-micro!"
+              data-size="sm"
+              disabled={restoring}
+              onclick={cancelRestoreConfirm}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              class="gp-btn text-micro!"
+              data-variant="primary"
+              data-size="sm"
+              data-testid="confirm-restore-btn"
+              disabled={restoring}
+              onclick={() => void confirmRestore()}
+            >
+              {restoring ? "Restoring…" : "Confirm restore"}
+            </button>
+          </div>
+        </div>
+      {/if}
+
+      {#if lastRestore}
+        <div
+          class="rounded border border-ok/35 bg-ok/10 px-2.5 py-2 text-micro space-y-1"
+          data-testid="restore-success-banner"
+          role="status"
+        >
+          <div class="flex items-start justify-between gap-1.5">
+            <div class="flex items-center gap-1.5 font-medium text-text">
+              <CheckCircle2 size={12} class="text-ok shrink-0" />
+              <span>Restored worktree to <code class="font-mono">{shortHash(lastRestore.commit)}</code></span>
+            </div>
+            <button
+              type="button"
+              class="gp-icon-btn"
+              aria-label="Dismiss restore notice"
+              onclick={() => (lastRestore = null)}
+            >
+              <X size={11} />
+            </button>
+          </div>
+          <div class="text-textMuted break-all">
+            Undo snapshot: <code class="font-mono text-text" data-testid="restore-op-snapshot-ref">{lastRestore.op_snapshot_ref}</code>
+          </div>
         </div>
       {/if}
 
@@ -266,6 +454,32 @@
     </div>
 
     <div class="flex-1 min-h-0 overflow-y-auto p-1.5 space-y-1">
+      {#if checkpointsEnabled === false}
+        <div
+          class="rounded border border-warn/35 bg-warn/10 p-2.5 text-micro space-y-2 mb-1.5"
+          data-testid="turn-checkpoints-disabled-banner"
+        >
+          <div class="text-text font-medium">Turn checkpoints are off</div>
+          <p class="text-textMuted leading-snug">
+            Enable turn checkpoints to snapshot local Mavi and CLI worktrees at turn boundaries so you can diff and restore earlier turns.
+          </p>
+          {#if settingsError}
+            <div class="text-danger">{settingsError}</div>
+          {/if}
+          <button
+            type="button"
+            class="gp-btn text-micro!"
+            data-variant="primary"
+            data-size="sm"
+            data-testid="enable-turn-checkpoints-btn"
+            disabled={enablingCheckpoints}
+            onclick={() => void enableTurnCheckpoints()}
+          >
+            {enablingCheckpoints ? "Enabling…" : "Enable turn checkpoints"}
+          </button>
+        </div>
+      {/if}
+
       {#if loading && !listData}
         <div class="p-2 text-micro text-textMuted">Loading turn checkpoints…</div>
       {:else if loadError}
@@ -311,6 +525,16 @@
           </div>
         {/if}
       {/if}
+    </div>
+  {/if}
+
+  {#if repoPath && checkpointsEnabled === true}
+    <div
+      class="shrink-0 bg-surface/40 px-2.5 py-1 flex items-center gap-1.5 text-micro text-textMuted"
+      data-testid="turn-checkpoints-status-footer"
+    >
+      <span class="w-1.5 h-1.5 rounded-full bg-ok shrink-0"></span>
+      <span class="truncate">Turn checkpoints enabled · Capturing local Mavi &amp; CLI turns</span>
     </div>
   {/if}
 </div>

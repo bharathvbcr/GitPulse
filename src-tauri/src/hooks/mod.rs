@@ -71,7 +71,7 @@ pub mod permission_bridge;
 pub(crate) fn build_is_leased(program: &str, args: &[String]) -> bool {
     heavy_commands::leased(program, args)
 }
-mod load_gate;
+pub(crate) mod load_gate;
 pub(crate) mod notify_drops;
 mod notify_input;
 mod notify_outcome;

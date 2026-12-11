@@ -11,8 +11,11 @@ import {
   filterTurnCheckpoints,
   formatOmissionSummary,
   formatRelativeTurnTime,
+  getTurnCheckpointSettings,
+  isDirtyWorktreeRestoreError,
   listTurnCheckpoints,
   restoreTurnCheckpoint,
+  saveTurnCheckpointSettings,
   totalOmittedFiles,
   type Omissions,
   type TurnCheckpointSummary,
@@ -80,6 +83,24 @@ describe("turnCheckpoints IPC wrappers", () => {
         },
       ],
     ]);
+  });
+
+  it("calls turn checkpoint settings get and save commands", async () => {
+    invoke.mockClear();
+    await getTurnCheckpointSettings();
+    await saveTurnCheckpointSettings({ enabled: true });
+    expect(invoke.mock.calls).toEqual([
+      ["cmd_turn_checkpoint_settings"],
+      ["cmd_turn_checkpoint_settings_save", { settings: { enabled: true } }],
+    ]);
+  });
+});
+
+describe("isDirtyWorktreeRestoreError", () => {
+  it("recognizes dirty-worktree restore refusals", () => {
+    expect(isDirtyWorktreeRestoreError("Refusing to restore over a dirty worktree (pass force=true)")).toBe(true);
+    expect(isDirtyWorktreeRestoreError("uncommitted changes would be overwritten")).toBe(true);
+    expect(isDirtyWorktreeRestoreError("Permission denied")).toBe(false);
   });
 });
 

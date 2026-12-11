@@ -561,6 +561,20 @@ function onMavi(state: ThreadState, line: Json): void {
       }
       break;
     }
+    case "mavi_gate_blocked": {
+      const rule = str(line.rule) ?? "policy";
+      const reason = str(line.reason) ?? "Command was blocked by policy.";
+      const toolName = str(line.tool_name);
+      const prefix = toolName ? `${toolName} blocked` : "Blocked";
+      push(state, {
+        kind: "notice",
+        id: `gate:${uid(state)}`,
+        turn: state.turn,
+        tone: "warn",
+        text: `${prefix} [${rule}]: ${reason}`,
+      });
+      break;
+    }
     case "mavi_mode": {
       const mode = str(line.mode);
       if (!mode) break;

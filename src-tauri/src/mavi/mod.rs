@@ -27,6 +27,7 @@
 
 pub(crate) mod alerts;
 pub mod codex;
+pub(crate) mod gate;
 pub mod history;
 pub mod session;
 pub mod ssh;
