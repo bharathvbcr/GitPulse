@@ -200,15 +200,19 @@ tool_args! {
     }
 }
 
-/// The options both name queries run with on this surface: the caller's
-/// filters, a verified freshness verdict, and (for `explore`) the neighbourhood.
-fn name_query_options(
+struct NameQueryFilters {
     paths: Option<Vec<String>>,
     path: Option<String>,
     languages: Option<Vec<String>>,
     language: Option<String>,
     kinds: Option<Vec<String>>,
     kind: Option<String>,
+}
+
+/// The options both name queries run with on this surface: the caller's
+/// filters, a verified freshness verdict, and (for `explore`) the neighbourhood.
+fn name_query_options(
+    filters: NameQueryFilters,
     neighborhood: bool,
     semantic: bool,
 ) -> NameQueryOptions {
@@ -216,9 +220,9 @@ fn name_query_options(
         list.into_iter().flatten().chain(one).collect()
     };
     NameQueryOptions {
-        paths: joined(paths, path),
-        languages: joined(languages, language),
-        kinds: joined(kinds, kind),
+        paths: joined(filters.paths, filters.path),
+        languages: joined(filters.languages, filters.language),
+        kinds: joined(filters.kinds, filters.kind),
         verify_freshness: true,
         neighborhood,
         semantic,
@@ -652,12 +656,14 @@ pub fn handle(name: &str, arguments: &Value) -> Result<Value, CommandError> {
         "devmap_search" => {
             let a: SearchArgs = parse(name, arguments)?;
             let options = name_query_options(
-                a.paths,
-                a.path,
-                a.languages,
-                a.language,
-                a.kinds,
-                a.kind,
+                NameQueryFilters {
+                    paths: a.paths,
+                    path: a.path,
+                    languages: a.languages,
+                    language: a.language,
+                    kinds: a.kinds,
+                    kind: a.kind,
+                },
                 false,
                 a.semantic.unwrap_or(false),
             );
@@ -765,12 +771,14 @@ pub fn handle(name: &str, arguments: &Value) -> Result<Value, CommandError> {
         "devmap_explore" => {
             let a: ExploreArgs = parse(name, arguments)?;
             let options = name_query_options(
-                a.paths,
-                a.path,
-                a.languages,
-                a.language,
-                a.kinds,
-                a.kind,
+                NameQueryFilters {
+                    paths: a.paths,
+                    path: a.path,
+                    languages: a.languages,
+                    language: a.language,
+                    kinds: a.kinds,
+                    kind: a.kind,
+                },
                 true,
                 false,
             );
