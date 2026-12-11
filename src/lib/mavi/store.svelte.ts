@@ -32,6 +32,7 @@ import {
 } from "./threads";
 import type {
   MaviAttachmentDraft,
+  MaviBackend,
   MaviEntry,
   MaviSummary,
   MaviSummaryEngine,
@@ -194,6 +195,10 @@ export interface NewThreadOptions {
   attachments?: readonly MaviAttachmentDraft[];
   /** The pane the thread opens in; the focused one when absent. */
   paneId?: string;
+  /** Backend runtime (`claude`, `codex`, or `acp`). */
+  backend?: MaviBackend;
+  /** Saved ACP custom launcher ID from `tools.json` when `backend === "acp"`. */
+  launcherId?: string;
 }
 
 class MaviStore {
@@ -580,6 +585,9 @@ class MaviStore {
         : { host: options.target.host, dir: options.target.dir, mode: options.mode };
     if (options.acknowledged) request.acknowledged = true;
     if (options.model) request.model = options.model;
+    const launcherId = options.launcherId?.trim() || undefined;
+    if (options.backend) request.backend = options.backend;
+    if (launcherId) request.launcherId = launcherId;
     // The key exists before the agent does: the host names the agent's tabs by it.
     const threadKey = newKey();
     request.threadKey = threadKey;
@@ -598,6 +606,8 @@ class MaviStore {
       lastActivityAt: now,
       seenAt: now,
       movedToTerminalAt: null,
+      ...(options.backend ? { backend: options.backend } : {}),
+      ...(launcherId ? { launcherId } : {}),
     };
     this.records = [record, ...this.records];
     this.summaries[summary.id] = summary;
@@ -630,6 +640,8 @@ class MaviStore {
         : { host: record.target.host, dir: record.target.dir, mode: record.mode as MaviModeId };
     if (record.conversationId) base.resume = record.conversationId;
     if (record.model) base.model = record.model;
+    if (record.backend) base.backend = record.backend;
+    if (record.launcherId) base.launcherId = record.launcherId;
     if (acknowledged) base.acknowledged = true;
     base.threadKey = key;
     delete this.errors[key];

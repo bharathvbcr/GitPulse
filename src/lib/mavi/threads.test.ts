@@ -35,6 +35,21 @@ describe("thread records in storage", () => {
     expect(readThreadRecords(storage).map((r) => r.key)).toEqual(["new", "old"]);
   });
 
+  it("preserves optional ACP backend and launcherId across storage round-trips", () => {
+    const storage = new MemoryStorage();
+    writeThreadRecords(storage, [
+      record("acp-thread", { backend: "acp", launcherId: "opencode" }),
+      record("default-thread"),
+    ]);
+    const loaded = readThreadRecords(storage);
+    const acp = loaded.find((r) => r.key === "acp-thread")!;
+    const def = loaded.find((r) => r.key === "default-thread")!;
+    expect(acp.backend).toBe("acp");
+    expect(acp.launcherId).toBe("opencode");
+    expect("backend" in def).toBe(false);
+    expect("launcherId" in def).toBe(false);
+  });
+
   it("drops unusable records and fields rather than repairing them", () => {
     const storage = new MemoryStorage();
     storage.setItem(

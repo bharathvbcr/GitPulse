@@ -9,7 +9,7 @@
  * transcript. A resumed thread says so instead of pretending to remember.
  */
 import { isPermissionMode } from "../terminal/agentDefaults";
-import type { MaviPhase, MaviSummary, MaviTarget, ThreadState, ThreadWorkSummary, TimelineItem } from "./types";
+import type { MaviBackend, MaviPhase, MaviSummary, MaviTarget, ThreadState, ThreadWorkSummary, TimelineItem } from "./types";
 
 export const THREADS_STORAGE_KEY = "gitpulse.mavi.threads.v1";
 export const MAX_THREAD_RECORDS = 60;
@@ -34,6 +34,10 @@ export interface ThreadRecord {
    */
   movedToTerminalAt: number | null;
   workSummary?: ThreadWorkSummary | null;
+  /** Backend runtime powering this thread when not the default `claude` backend. */
+  backend?: MaviBackend;
+  /** Saved ACP custom launcher ID from `tools.json` when `backend === "acp"`. */
+  launcherId?: string;
 }
 
 function parseWorkSummary(value: unknown): ThreadWorkSummary | undefined {
@@ -81,6 +85,12 @@ export function readThreadRecords(storage: StorageLike | null): ThreadRecord[] {
       const r = item as Record<string, unknown>;
       if (typeof r.key !== "string" || !isTarget(r.target)) continue;
       const workSummary = parseWorkSummary(r.workSummary);
+      const backend: MaviBackend | undefined =
+        r.backend === "claude" || r.backend === "codex" || r.backend === "acp" ? r.backend : undefined;
+      const launcherId =
+        typeof r.launcherId === "string" && r.launcherId.trim().length > 0 && r.launcherId.trim().length <= 64
+          ? r.launcherId.trim()
+          : undefined;
       out.push({
         key: r.key,
         // Kept so a reloaded page reattaches to an agent that is still running;
@@ -97,6 +107,8 @@ export function readThreadRecords(storage: StorageLike | null): ThreadRecord[] {
         seenAt: typeof r.seenAt === "number" ? r.seenAt : 0,
         movedToTerminalAt: typeof r.movedToTerminalAt === "number" ? r.movedToTerminalAt : null,
         ...(workSummary ? { workSummary } : {}),
+        ...(backend ? { backend } : {}),
+        ...(launcherId ? { launcherId } : {}),
       });
       if (out.length >= MAX_THREAD_RECORDS) break;
     }

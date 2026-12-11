@@ -20,6 +20,7 @@ describe("Settings Wave-3 Platform Ops & Custom Launchers UI", () => {
     expect(body).toContain('data-testid="custom-launchers-editor"');
     expect(body).toContain('data-testid="launcher-id-input"');
     expect(body).toContain('data-testid="launcher-binary-input"');
+    expect(body).toContain('data-testid="draft-add-env-btn"');
     expect(body).toContain('data-testid="custom-launchers-save-btn"');
   });
 

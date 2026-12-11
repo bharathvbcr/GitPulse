@@ -3,6 +3,11 @@
   import { continueInMavi } from "../mavi/handoff";
   import { MAVI_MODES } from "../mavi/client";
   import { onDestroy, onMount, tick, untrack } from "svelte";
+  import {
+    listCustomLaunchers,
+    onCustomLaunchersUpdated,
+    type CustomLauncherProfile,
+  } from "../settings/platformOps";
   import { hostPlatform } from "../stores/platformStore";
   import { platformChord, shortcutTextLabel } from "../ui/platformCopy";
   import { get } from "svelte/store";
@@ -261,6 +266,7 @@
     tabFor,
     paneOnScreen,
     setTabAutoWake,
+    setTabCustomLauncher,
     setTabPermissionMode,
     setTabPurpose,
     setTabResume,
@@ -452,6 +458,10 @@
     // The session limit is an agent default; read it before the first
     // session so the panel stops where the backend does.
     void loadAgentDefaults().catch(() => {});
+    void loadCustomTerminalLaunchers();
+    const unsubCustomLaunchers = onCustomLaunchersUpdated(() => {
+      void loadCustomTerminalLaunchers();
+    });
     const adoptionFallbackTimer = isTauri()
       ? setTimeout(() => {
           adoptionTimedOut = true;
@@ -504,6 +514,7 @@
       window.removeEventListener("pagehide", flushPendingSplitPersist);
       flushPendingSplitPersist();
       releaseLastSurface();
+      unsubCustomLaunchers();
       unsubAgentPanel();
       unsubSessionLedger();
       if (adoptionFallbackTimer !== null) clearTimeout(adoptionFallbackTimer);
@@ -623,6 +634,29 @@
   const codeViewClick = $derived(platformChord("⌘/Ctrl+Click", "Ctrl+Click", $hostPlatform.os));
   /** All dock tab kinds selectable in Session Typer, including File Explorer. */
   const dockTabTypes = $derived(dockTabTypesFor($hostPlatform.browser_sessions));
+  /** Saved BYO CLI launchers configured for `terminal` mode in `tools.json`. */
+  let customTerminalLaunchers = $state<CustomLauncherProfile[]>([]);
+  let chosenCustomLauncherId = $state<string | null>(null);
+  const activeCustomLauncher = $derived(
+    chosenCustomLauncherId
+      ? (customTerminalLaunchers.find((p) => p.id === chosenCustomLauncherId) ?? null)
+      : null,
+  );
+  async function loadCustomTerminalLaunchers() {
+    if (!isTauri()) {
+      customTerminalLaunchers = [];
+      return;
+    }
+    try {
+      const all = await listCustomLaunchers();
+      customTerminalLaunchers = all.filter((p) => p.mode === "terminal");
+      if (chosenCustomLauncherId && !customTerminalLaunchers.some((p) => p.id === chosenCustomLauncherId)) {
+        chosenCustomLauncherId = null;
+      }
+    } catch {
+      customTerminalLaunchers = [];
+    }
+  }
   /** What the reader chose last; shown as `nextLauncher` once this host is known to offer it. */
   let chosenLauncher = $state<TabKind>(get(interfaceStore).terminalLauncher);
   const nextLauncher = $derived(offeredDockTabKind(chosenLauncher, $hostPlatform.browser_sessions));
@@ -2054,6 +2088,17 @@
     return focused >= 0 ? focused : 0;
   });
   const filteredLaunchers = $derived(filterLaunchers(dockTabTypes, launcherQuery));
+  const filteredCustomLaunchers = $derived.by(() => {
+    const q = launcherQuery.trim().toLowerCase();
+    if (!q) return customTerminalLaunchers;
+    return customTerminalLaunchers.filter(
+      (p) =>
+        p.label.toLowerCase().includes(q) ||
+        p.id.toLowerCase().includes(q) ||
+        p.binary.toLowerCase().includes(q),
+    );
+  });
+  const totalFilteredLauncherCount = $derived(filteredLaunchers.length + filteredCustomLaunchers.length);
   /**
    * Compact overlay, not an in-flow chrome row. A full-width `terminal-popover`
    * shoved the PTY down by the height of the type list. The other chrome
@@ -2064,7 +2109,7 @@
     anchor: { kind: "element" as const, element: launcherTriggerEl, gap: 6 },
     estimate: { width: 240, height: 320 },
     inset: 8,
-    revision: `${launcherQuery}:${filteredLaunchers.length}:${explorerSidebarOpen}`,
+    revision: `${launcherQuery}:${totalFilteredLauncherCount}:${explorerSidebarOpen}`,
     dismiss: {
       inside: "[data-terminal-launcher], [data-terminal-launcher-popup]",
       resize: true,
@@ -2313,18 +2358,31 @@
 
   function openLauncherMenu() {
     launcherQuery = "";
-    launcherHighlight = Math.max(0, dockTabTypes.findIndex((launcher) => launcher.kind === nextLauncher));
+    const customIdx = activeCustomLauncher
+      ? customTerminalLaunchers.findIndex((p) => p.id === activeCustomLauncher.id)
+      : -1;
+    launcherHighlight =
+      customIdx >= 0
+        ? dockTabTypes.length + customIdx
+        : Math.max(0, dockTabTypes.findIndex((launcher) => launcher.kind === nextLauncher));
     closeChrome();
     launcherMenuOpen = true;
     void tick().then(() => launcherSearchInput?.focus());
   }
 
   function chooseLauncher(kind: TabKind) {
+    chosenCustomLauncherId = null;
     chosenLauncher = kind;
     if (kind !== "file") {
       interfaceStore.setTerminalLauncher(kind);
     }
     launcherMenuOpen = false;
+  }
+
+  function chooseCustomLauncher(profile: CustomLauncherProfile) {
+    chosenCustomLauncherId = profile.id;
+    launcherMenuOpen = false;
+    void openBesideCustom(profile);
   }
 
   function preferredPresetAgent(): LauncherKind {
@@ -2625,13 +2683,18 @@
     }
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
-      launcherHighlight = stepSearchIndex(filteredLaunchers.length, launcherHighlight, event.key === "ArrowDown" ? 1 : -1);
+      launcherHighlight = stepSearchIndex(totalFilteredLauncherCount, launcherHighlight, event.key === "ArrowDown" ? 1 : -1);
       return;
     }
     if (event.key === "Enter") {
       event.preventDefault();
-      const launcher = filteredLaunchers[launcherHighlight] ?? filteredLaunchers[0];
-      if (launcher) chooseLauncher(launcher.kind);
+      if (launcherHighlight < filteredLaunchers.length) {
+        const launcher = filteredLaunchers[launcherHighlight] ?? filteredLaunchers[0];
+        if (launcher) chooseLauncher(launcher.kind);
+      } else {
+        const custom = filteredCustomLaunchers[launcherHighlight - filteredLaunchers.length] ?? filteredCustomLaunchers[0];
+        if (custom) chooseCustomLauncher(custom);
+      }
     }
   }
 
@@ -2644,7 +2707,7 @@
   });
 
   $effect(() => {
-    const length = filteredLaunchers.length;
+    const length = totalFilteredLauncherCount;
     untrack(() => {
       if (length <= 0) launcherHighlight = 0;
       else if (launcherHighlight >= length) launcherHighlight = length - 1;
@@ -2855,6 +2918,7 @@
     customName?: string,
     purpose?: "commit",
     permissionMode?: PermissionMode,
+    customLauncher?: { id: string; label?: string },
   ): string | null {
     if (!repoPath || !canCreateKind(launcher)) return null;
     focusTabStrip = false;
@@ -2866,7 +2930,19 @@
     if (purpose) tabState = setTabPurpose(tabState, created.id, purpose);
     if (permissionMode) tabState = setTabPermissionMode(tabState, created.id, permissionMode);
     if (resume) tabState = setTabResume(tabState, created.id, resume, customName);
+    if (customLauncher?.id) {
+      tabState = setTabCustomLauncher(tabState, created.id, customLauncher.id, customLauncher.label);
+    }
     return created.id;
+  }
+
+  async function openBesideCustom(profile: CustomLauncherProfile): Promise<boolean> {
+    if (!repoPath || !canCreateKind("shell")) return false;
+    const createdId = newTab("shell", undefined, false, undefined, undefined, undefined, undefined, {
+      id: profile.id,
+      label: profile.label,
+    });
+    return Boolean(createdId);
   }
 
   /**
@@ -3050,6 +3126,9 @@
         claimed.name,
         claimed.purpose,
         claimed.permissionMode,
+        claimed.customLauncherId
+          ? { id: claimed.customLauncherId, label: claimed.customLauncherLabel }
+          : undefined,
       );
       // Only a prompt-carrying launch is an AGENT session; a plain shell
       // started from the palette must not appear in the agent list that
@@ -6274,8 +6353,12 @@
             title="Choose what the next session or tab opens"
             onclick={() => launcherMenuOpen ? closeChrome() : openLauncherMenu()}
           >
-            <LauncherIcon kind={nextLauncher} size={12} class="shrink-0" />
-            <span class="terminal-launcher-label truncate">{nextLauncher === "file" ? "Files" : launcherLabel(nextLauncher)}</span>
+            {#if activeCustomLauncher}
+              <LauncherIcon kind="shell" size={12} class="shrink-0" />
+            {:else}
+              <LauncherIcon kind={nextLauncher} size={12} class="shrink-0" />
+            {/if}
+            <span class="terminal-launcher-label truncate">{activeCustomLauncher ? activeCustomLauncher.label : nextLauncher === "file" ? "Files" : launcherLabel(nextLauncher)}</span>
             <ChevronDown size={11} class="shrink-0" />
           </button>
         </div>
@@ -6283,14 +6366,14 @@
           type="button"
           class="gp-icon-btn"
           data-terminal-new
-          disabled={!repoPath || !canCreateKind(nextLauncher)}
-          onclick={() => void openBeside(nextLauncher)}
+          disabled={!repoPath || !canCreateKind(activeCustomLauncher ? "shell" : nextLauncher)}
+          onclick={() => void (activeCustomLauncher ? openBesideCustom(activeCustomLauncher) : openBeside(nextLauncher))}
           oncontextmenu={(event) => {
             if (!repoPath || !activeId) return;
             openSplitContextMenu("row", event, event.currentTarget as HTMLElement);
           }}
-          aria-label={nextLauncher === "file" ? "New Files tab" : `New ${launcherLabel(nextLauncher)} session`}
-          title={capacityTitleFor(nextLauncher)}
+          aria-label={activeCustomLauncher ? `New ${activeCustomLauncher.label} session` : nextLauncher === "file" ? "New Files tab" : `New ${launcherLabel(nextLauncher)} session`}
+          title={capacityTitleFor(activeCustomLauncher ? "shell" : nextLauncher)}
         ><Plus size={14} /></button>
       </div>
     </div>
@@ -6324,19 +6407,44 @@
             <button
               type="button"
               role="option"
-              aria-selected={launcher.kind === nextLauncher}
+              aria-selected={!activeCustomLauncher && launcher.kind === nextLauncher}
               class="gp-menu-item {index === launcherHighlight ? 'bg-accent/15 text-textPrimary' : 'text-textMuted'}"
               onclick={() => chooseLauncher(launcher.kind)}
             >
               <LauncherIcon kind={launcher.kind} size={13} class="shrink-0" />
               <span class="truncate">{launcher.label}</span>
-              {#if launcher.kind === nextLauncher}
+              {#if !activeCustomLauncher && launcher.kind === nextLauncher}
                 <Check size={12} class="ml-auto text-accent shrink-0" />
               {/if}
             </button>
-          {:else}
-            <span class="block px-2.5 py-1.5 text-textMuted">No session types match.</span>
           {/each}
+          {#if filteredCustomLaunchers.length > 0}
+            {#if filteredLaunchers.length > 0}
+              <div class="gp-menu-sep my-1" role="presentation"></div>
+            {/if}
+            <span class="gp-label block px-2.5 py-0.5" role="presentation" data-testid="terminal-launcher-custom-heading">Custom</span>
+            {#each filteredCustomLaunchers as profile, cIndex (profile.id)}
+              {@const flatIndex = filteredLaunchers.length + cIndex}
+              <button
+                type="button"
+                role="option"
+                aria-selected={activeCustomLauncher?.id === profile.id}
+                data-testid="terminal-launcher-custom-option"
+                data-custom-launcher={profile.id}
+                class="gp-menu-item {flatIndex === launcherHighlight ? 'bg-accent/15 text-textPrimary' : 'text-textMuted'}"
+                onclick={() => chooseCustomLauncher(profile)}
+              >
+                <LauncherIcon kind="shell" size={13} class="shrink-0" />
+                <span class="truncate">{profile.label}</span>
+                {#if activeCustomLauncher?.id === profile.id}
+                  <Check size={12} class="ml-auto text-accent shrink-0" />
+                {/if}
+              </button>
+            {/each}
+          {/if}
+          {#if filteredLaunchers.length === 0 && filteredCustomLaunchers.length === 0}
+            <span class="block px-2.5 py-1.5 text-textMuted">No session types match.</span>
+          {/if}
         </div>
         <div class="gp-menu-sep my-1"></div>
         <!-- Mavi is a view, not a session kind: this starts no process here. -->
@@ -8235,6 +8343,7 @@
               onRefused={() => refuseTab(tab.id)}
               tabId={tab.id}
               launcher={tab.launcher}
+              customLauncherId={tab.customLauncherId}
               initialPrompt={tab.initialPrompt}
               initialCommand={tab.initialCommand}
               initialAutoWake={tab.autoWake ?? false}

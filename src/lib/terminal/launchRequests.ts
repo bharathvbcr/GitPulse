@@ -104,6 +104,10 @@ interface LaunchRequest {
   purpose?: LaunchPurpose;
   /** Explicit permission mode from unattended kickoff requests (`waylode_kickoff_agent`). */
   permissionMode?: PermissionMode;
+  /** Saved custom CLI launcher ID from `tools.json` for `terminal`-mode spawns. */
+  customLauncherId?: string;
+  /** Display label for the custom CLI launcher tab. */
+  customLauncherLabel?: string;
   complete(error?: string): void;
 }
 
@@ -195,7 +199,15 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
       launcher: SessionKind,
       prompt?: string,
       signal?: AbortSignal,
-      options?: { autoWake?: boolean; resume?: ResumeLaunch; name?: string; purpose?: LaunchPurpose; permissionMode?: PermissionMode },
+      options?: {
+        autoWake?: boolean;
+        resume?: ResumeLaunch;
+        name?: string;
+        purpose?: LaunchPurpose;
+        permissionMode?: PermissionMode;
+        customLauncherId?: string;
+        customLauncherLabel?: string;
+      },
     ): Promise<void> {
       // Validates here, at the boundary, so a bad prompt is refused before a
       // panel is asked to open a tab for it. A promptless launch returns null
@@ -234,6 +246,8 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
         if (trusted === null) throw new Error(TERMINAL_NOT_TRUSTED);
       }
       const trimmedName = options?.name?.trim();
+      const trimmedCustomId = options?.customLauncherId?.trim();
+      const trimmedCustomLabel = options?.customLauncherLabel?.trim();
       return enqueue(
         {
           repoPath,
@@ -243,6 +257,8 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
           ...(options?.resume ? { resume: { ...options.resume } } : {}),
           ...(trimmedName ? { name: trimmedName } : {}),
           ...(options?.purpose ? { purpose: options.purpose } : {}),
+          ...(trimmedCustomId ? { customLauncherId: trimmedCustomId } : {}),
+          ...(trimmedCustomLabel ? { customLauncherLabel: trimmedCustomLabel } : {}),
         },
         signal,
       );

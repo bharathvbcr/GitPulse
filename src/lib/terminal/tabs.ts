@@ -167,6 +167,10 @@ export interface TerminalTab {
   autoWake?: boolean;
   /** What the session was launched for; sent with every spawn of this tab so a restart keeps its model. */
   purpose?: "commit";
+  /** Saved custom CLI launcher ID from `tools.json` when this tab spawns a custom terminal profile. */
+  customLauncherId?: string;
+  /** Display label for a custom CLI launcher tab (never carries secrets or env entries). */
+  customLauncherLabel?: string;
 }
 
 /**
@@ -366,7 +370,7 @@ function resolveTabPrimaryTitle(tab: TerminalTab): { raw: string; source: TabTit
     const host = cleanTabName(browserHostLabel(tab.url), 120);
     if (host) return { raw: host, source: "url" };
   }
-  return { raw: launcherLabel(tab.launcher), source: "launcher" };
+  return { raw: tab.customLauncherLabel?.trim() || launcherLabel(tab.launcher), source: "launcher" };
 }
 
 /**
@@ -375,7 +379,7 @@ function resolveTabPrimaryTitle(tab: TerminalTab): { raw: string; source: TabTit
  */
 export function tabLabel(tab: TerminalTab): string {
   const { raw } = resolveTabPrimaryTitle(tab);
-  if (!raw) return launcherLabel(tab.launcher);
+  if (!raw) return tab.customLauncherLabel?.trim() || launcherLabel(tab.launcher);
   return clipCodepoints(raw, 28);
 }
 
@@ -399,7 +403,7 @@ export function tabDisplayTitle(
       ? Math.floor(tab.revealColumn)
       : null;
 
-  const baseFullTitle = cleanTabName(raw, 256) || launcherLabel(tab.launcher);
+  const baseFullTitle = cleanTabName(raw, 256) || tab.customLauncherLabel?.trim() || launcherLabel(tab.launcher);
   const fullTitle =
     source === "file" && tab.filePath && fileLine !== null
       ? `${cleanTabName(tab.filePath, 240)}:${fileLine}${fileCol !== null ? `:${fileCol}` : ""}`
@@ -816,6 +820,30 @@ export function setTabInitialCommand(state: TabState, id: string, initialCommand
 export function setTabAutoWake(state: TabState, id: string, autoWake: boolean): TabState {
   if (!state.tabs.some((tab) => tab.id === id)) return state;
   return { ...state, tabs: state.tabs.map((tab) => (tab.id === id ? { ...tab, autoWake } : tab)) };
+}
+
+/** Records a saved custom terminal launcher profile (`tools.json`) on a newly opened shell tab. */
+export function setTabCustomLauncher(
+  state: TabState,
+  id: string,
+  customLauncherId: string,
+  customLauncherLabel?: string | null,
+): TabState {
+  const trimmedId = customLauncherId.trim();
+  if (!trimmedId || !state.tabs.some((tab) => tab.id === id)) return state;
+  const cleanedLabel = customLauncherLabel ? cleanTabName(customLauncherLabel, 80) : "";
+  return {
+    ...state,
+    tabs: state.tabs.map((tab) =>
+      tab.id === id
+        ? {
+            ...tab,
+            customLauncherId: trimmedId,
+            ...(cleanedLabel ? { customLauncherLabel: cleanedLabel } : {}),
+          }
+        : tab,
+    ),
+  };
 }
 
 /** Records what a newly opened tab was launched for (`purpose` of `cmd_terminal_spawn`). */

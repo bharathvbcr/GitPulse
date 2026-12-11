@@ -11,6 +11,66 @@ use crate::ipc_error::CommandError;
 // harness::guard_command. See `terminal/mod.rs` for the full story.
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, PartialEq, Eq)]
+struct ResolvedTerminalSpawn {
+    is_custom: bool,
+    program: Option<String>,
+    args: Option<Vec<String>>,
+    env: Option<std::collections::HashMap<String, String>>,
+}
+
+/// Resolves an optional `custom_launcher_id` against `tools.json` profiles,
+/// enforcing `CustomLauncherMode::Terminal` and all `tool_config` security
+/// checks (binary path safety and forbidden environment variables).
+fn resolve_custom_terminal_spawn_with(
+    custom_launcher_id: Option<&str>,
+    program: Option<String>,
+    args: Option<Vec<String>>,
+    env: Option<std::collections::HashMap<String, String>>,
+    lookup: impl FnOnce(&str) -> Option<crate::tool_config::CustomLauncherProfile>,
+) -> Result<ResolvedTerminalSpawn, String> {
+    let Some(raw_id) = custom_launcher_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(ResolvedTerminalSpawn {
+            is_custom: false,
+            program,
+            args,
+            env,
+        });
+    };
+    let profile = lookup(raw_id)
+        .ok_or_else(|| format!("Unknown custom launcher '{raw_id}'."))?
+        .validated()?;
+    if profile.mode != crate::tool_config::CustomLauncherMode::Terminal {
+        return Err(format!(
+            "Custom launcher '{raw_id}' is configured for ACP mode, not Terminal."
+        ));
+    }
+    let mut merged_args = profile.args;
+    if let Some(extra) = args {
+        merged_args.extend(extra);
+    }
+    let merged_args = if merged_args.is_empty() {
+        None
+    } else {
+        Some(merged_args)
+    };
+    let merged_env = if profile.env.is_empty() {
+        env
+    } else {
+        let mut combined = env.unwrap_or_default();
+        for (key, value) in profile.env {
+            combined.insert(key, value);
+        }
+        Some(combined)
+    };
+    Ok(ResolvedTerminalSpawn {
+        is_custom: true,
+        program: Some(profile.binary),
+        args: merged_args,
+        env: merged_env,
+    })
+}
+
 /// Spawns an interactive shell in the open repository inside a real PTY.
 /// Output streams back on `on_output`, a channel of raw bytes that belongs to
 /// this session alone and is open before the shell starts, so its first prompt
@@ -34,6 +94,7 @@ pub async fn cmd_terminal_spawn(
     session_id: Option<String>,
     reopen_row_id: Option<String>,
     purpose: Option<String>,
+    custom_launcher_id: Option<String>,
     on_output: crate::terminal::OutputChannel,
 ) -> Result<crate::terminal::TerminalSpawned, IpcError> {
     let state = state.inner().clone();
@@ -43,6 +104,18 @@ pub async fn cmd_terminal_spawn(
         // model (`model_for_launch`) and nothing else below.
         let purpose = crate::tool_config::LaunchPurpose::parse(purpose.as_deref())
             .map_err(CommandError::plain)?;
+        let resolved = resolve_custom_terminal_spawn_with(
+            custom_launcher_id.as_deref(),
+            program,
+            args,
+            env,
+            crate::tool_config::custom_launcher,
+        )
+        .map_err(CommandError::plain)?;
+        let is_custom = resolved.is_custom;
+        let program = resolved.program;
+        let args = resolved.args;
+        let env = resolved.env;
         // Expanded here, at the boundary, rather than in the caller: the flags
         // for a mode and for resuming/starting a conversation are the
         // workbench's single table (`terminal_command::interactive_args`) and
@@ -53,9 +126,13 @@ pub async fn cmd_terminal_spawn(
         // `async fn` doing either parks a Tauri async-runtime worker.
         let defaults = crate::tool_config::agent_defaults();
         let sources = defaults.claude_setting_sources_arg();
-        let hook = match program.as_deref() {
-            Some(provider) => crate::workbench::claude_hook::for_launch(provider.trim()),
-            None => crate::workbench::claude_hook::HookInjection::NotApplicable,
+        let hook = if is_custom {
+            crate::workbench::claude_hook::HookInjection::NotApplicable
+        } else {
+            match program.as_deref() {
+                Some(provider) => crate::workbench::claude_hook::for_launch(provider.trim()),
+                None => crate::workbench::claude_hook::HookInjection::NotApplicable,
+            }
         };
         let checkout_for_resume = {
             let base = std::path::PathBuf::from(&repo_path);
@@ -74,11 +151,15 @@ pub async fn cmd_terminal_spawn(
             permission_mode.as_deref(),
             acknowledged.unwrap_or(false),
             &crate::workbench::terminal_command::LaunchOptions {
-                notify: crate::tool_config::session_alerts().configure_agents,
-                setting_sources: sources.as_deref(),
-                model: program
-                    .as_deref()
-                    .and_then(|launcher| defaults.model_for_launch(launcher, purpose)),
+                notify: !is_custom && crate::tool_config::session_alerts().configure_agents,
+                setting_sources: if is_custom { None } else { sources.as_deref() },
+                model: if is_custom {
+                    None
+                } else {
+                    program
+                        .as_deref()
+                        .and_then(|launcher| defaults.model_for_launch(launcher, purpose))
+                },
                 hook: hook.binary(),
             },
             &checkout_for_resume,
@@ -134,11 +215,16 @@ pub async fn cmd_terminal_spawn(
                 mode: permission_mode,
                 reopen_row_id: reopen_row_id.clone(),
                 // The launcher the tab strip asked for, by name. A program that
-                // is not one of those names is a shell, whatever it is called.
-                launcher: program
-                    .as_deref()
-                    .map(str::trim)
-                    .and_then(crate::terminal::session_identity::Launcher::from_name),
+                // is not one of those names (or any custom BYO launcher) is a
+                // shell in the fixed 6-variant `Launcher` identity enum.
+                launcher: if is_custom {
+                    None
+                } else {
+                    program
+                        .as_deref()
+                        .map(str::trim)
+                        .and_then(crate::terminal::session_identity::Launcher::from_name)
+                },
                 placement: None,
             },
             isolation,
@@ -897,4 +983,96 @@ pub async fn cmd_terminal_grant_to_parent(
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+mod custom_terminal_spawn_tests {
+    use super::*;
+    use crate::tool_config::{CustomLauncherMode, CustomLauncherProfile};
+    use std::collections::{BTreeMap, HashMap};
+
+    fn sample_terminal_profile() -> CustomLauncherProfile {
+        let mut env = BTreeMap::new();
+        env.insert("OPENCODE_PROFILE".into(), "work".into());
+        CustomLauncherProfile {
+            id: "opencode".into(),
+            label: "OpenCode".into(),
+            binary: "opencode".into(),
+            args: vec!["--model".into(), "sonnet".into()],
+            env,
+            mode: CustomLauncherMode::Terminal,
+            ready_pattern: None,
+        }
+    }
+
+    #[test]
+    fn custom_terminal_spawn_applies_binary_args_and_env() {
+        let profile = sample_terminal_profile();
+        let mut caller_env = HashMap::new();
+        caller_env.insert("EXISTING".into(), "1".into());
+        let resolved = resolve_custom_terminal_spawn_with(
+            Some("opencode"),
+            None,
+            Some(vec!["--extra".into()]),
+            Some(caller_env),
+            |id| (id == "opencode").then(|| profile.clone()),
+        )
+        .expect("terminal profile should resolve");
+
+        assert!(resolved.is_custom);
+        assert_eq!(resolved.program.as_deref(), Some("opencode"));
+        assert_eq!(
+            resolved.args,
+            Some(vec![
+                "--model".to_string(),
+                "sonnet".to_string(),
+                "--extra".to_string()
+            ])
+        );
+        let env = resolved.env.expect("env map should be populated");
+        assert_eq!(
+            env.get("OPENCODE_PROFILE").map(String::as_str),
+            Some("work")
+        );
+        assert_eq!(env.get("EXISTING").map(String::as_str), Some("1"));
+    }
+
+    #[test]
+    fn custom_terminal_spawn_rejects_acp_profile_with_mode_mismatch() {
+        let mut profile = sample_terminal_profile();
+        profile.id = "gemini-acp".into();
+        profile.mode = CustomLauncherMode::Acp;
+        let err = resolve_custom_terminal_spawn_with(Some("gemini-acp"), None, None, None, |_| {
+            Some(profile.clone())
+        })
+        .expect_err("ACP profile must be rejected by cmd_terminal_spawn");
+
+        assert!(
+            err.contains("ACP") && err.contains("Terminal"),
+            "unexpected mode mismatch error: {err}"
+        );
+    }
+
+    #[test]
+    fn custom_terminal_spawn_rejects_unknown_profile() {
+        let err = resolve_custom_terminal_spawn_with(Some("missing"), None, None, None, |_| None)
+            .expect_err("unknown profile must fail");
+        assert!(
+            err.contains("Unknown custom launcher 'missing'"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn custom_terminal_spawn_enforces_forbidden_env_validation() {
+        let mut profile = sample_terminal_profile();
+        profile
+            .env
+            .insert("LD_PRELOAD".into(), "/tmp/evil.so".into());
+        let err = resolve_custom_terminal_spawn_with(Some("opencode"), None, None, None, |_| {
+            Some(profile.clone())
+        })
+        .expect_err("forbidden env var must be rejected");
+        assert!(err.contains("LD_PRELOAD"), "got: {err}");
+    }
 }

@@ -9,7 +9,12 @@
   import { LAYERS } from "../ui/layers";
   import { ChevronDown, ChevronUp, MessagesSquare, Plus, Search, SquareTerminal, X } from "@lucide/svelte";
   import { interfaceStore } from "../stores/interfaceStore";
-  import { onDestroy, tick } from "svelte";
+  import { onDestroy, onMount, tick } from "svelte";
+  import {
+    listCustomLaunchers,
+    onCustomLaunchersUpdated,
+    type CustomLauncherProfile,
+  } from "../settings/platformOps";
   import { portal } from "../dom/portal";
   import { invoke } from "../ipc/invoke";
   import { isImeComposition } from "../keyboard/imeGuard";
@@ -91,6 +96,27 @@
     return sessionFilter;
   });
   let quickLaunchers = $derived(sessionTypesFor($hostPlatform.browser_sessions));
+  let customTerminalLaunchers = $state<CustomLauncherProfile[]>([]);
+
+  async function loadCustomTerminalLaunchers() {
+    if (!isTauri()) {
+      customTerminalLaunchers = [];
+      return;
+    }
+    try {
+      const all = await listCustomLaunchers();
+      customTerminalLaunchers = all.filter((profile) => profile.mode === "terminal");
+    } catch {
+      customTerminalLaunchers = [];
+    }
+  }
+
+  onMount(() => {
+    void loadCustomTerminalLaunchers();
+    return onCustomLaunchersUpdated(() => {
+      void loadCustomTerminalLaunchers();
+    });
+  });
   let defaultLauncherKind = $derived(
     offeredSessionKind($interfaceStore.terminalLauncher, $hostPlatform.browser_sessions),
   );
@@ -299,6 +325,7 @@
   async function newTerminal(
     targetPath: string | null = $repoStore.currentPath,
     launcher: SessionKind = $interfaceStore.terminalLauncher,
+    custom?: { customLauncherId: string; customLauncherLabel: string },
   ) {
     if (!targetPath || launching) return;
     launching = true;
@@ -336,7 +363,13 @@
       }
       // Request first, then show the dock: the panel claims the request once
       // it is visible, which may be this open. Same order as the palette.
-      const launched = terminalLaunchRequests.request(launchPath, launcher);
+      const launched = terminalLaunchRequests.request(
+        launchPath,
+        launcher,
+        undefined,
+        undefined,
+        custom ? { customLauncherId: custom.customLauncherId, customLauncherLabel: custom.customLauncherLabel } : undefined,
+      );
       repoStore.setTerminalOpen(true);
       await launched;
       closeMenu();
@@ -781,6 +814,33 @@
           </button>
         {/each}
       </div>
+      {#if customTerminalLaunchers.length > 0}
+        <div class="gp-menu-sep my-1.5" role="separator"></div>
+        <div class="flex flex-col gap-1" role="group" aria-label="Custom launchers" data-testid="terminal-pill-custom-launchers">
+          <span class="gp-label px-1">Custom</span>
+          <div class="flex flex-wrap items-center gap-1">
+            {#each customTerminalLaunchers as profile (profile.id)}
+              <button
+                type="button"
+                class="gp-btn h-6! gap-1! px-2! text-micro!"
+                data-size="sm"
+                data-testid="terminal-pill-custom-launcher"
+                data-custom-launcher={profile.id}
+                disabled={launching}
+                title={`Start ${profile.label} (${profile.binary}) in this repository`}
+                onclick={() =>
+                  void newTerminal($repoStore.currentPath, "shell", {
+                    customLauncherId: profile.id,
+                    customLauncherLabel: profile.label,
+                  })}
+              >
+                <SquareTerminal size={11} class="shrink-0 text-textMuted" />
+                <span>{profile.label}</span>
+              </button>
+            {/each}
+          </div>
+        </div>
+      {/if}
     </div>
     {#if maviLive.length > 0}
       <div class="gp-menu-sep" role="separator"></div>

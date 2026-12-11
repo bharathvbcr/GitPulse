@@ -46,6 +46,11 @@
     type TriggerKind,
   } from "../../mavi/composerTriggers";
   import { isTauri } from "../../platform";
+  import {
+    listCustomLaunchers,
+    onCustomLaunchersUpdated,
+    type CustomLauncherProfile,
+  } from "../../settings/platformOps";
   import { terminalDropZones } from "../../terminal/dropZoneRegistry";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { agentDefaults, agentDefaultsStore, saveAgentDefaults } from "../../stores/agentDefaultsStore";
@@ -122,6 +127,30 @@
 
   let agentChosen = false;
   let agent = $state<"claude" | "agy">(untrack(() => initialAgent ?? maviPrefs.defaultAgent));
+  let customAcpLaunchers = $state<CustomLauncherProfile[]>([]);
+  let selectedAcpLauncherId = $state<string | null>(null);
+  let activeAcpLauncher = $derived(
+    selectedAcpLauncherId
+      ? (customAcpLaunchers.find((p) => p.id === selectedAcpLauncherId) ?? null)
+      : null,
+  );
+
+  async function loadCustomAcpLaunchers() {
+    if (!isTauri()) {
+      customAcpLaunchers = [];
+      return;
+    }
+    try {
+      const all = await listCustomLaunchers();
+      customAcpLaunchers = all.filter((p) => p.mode === "acp");
+      if (selectedAcpLauncherId && !customAcpLaunchers.some((p) => p.id === selectedAcpLauncherId)) {
+        selectedAcpLauncherId = null;
+      }
+    } catch {
+      customAcpLaunchers = [];
+    }
+  }
+
   $effect(() => {
     const pref = maviPrefs.defaultAgent;
     if (!initialAgent && !agentChosen) {
@@ -144,6 +173,7 @@
   // The mode picker offers only the remote modes while `where` is ssh, so the
   // one way to hold a refused mode over ssh is this move.
   function chooseSsh() {
+    if (activeAcpLauncher || agent === "agy") return;
     where = "ssh";
     if (!MAVI_SSH_MODES.includes(mode)) {
       mode = "ask";
@@ -327,10 +357,17 @@
 
   onMount(() => {
     void maviClient.sshHosts().then((list) => (hosts = list)).catch(() => (hosts = []));
+    void loadCustomAcpLaunchers();
+    const stopCustomListener = onCustomLaunchersUpdated(() => {
+      void loadCustomAcpLaunchers();
+    });
     if (message) fit();
     if (typeof document !== "undefined" && !document.querySelector("[data-dialog-scrim]")) {
       promptEl?.focus();
     }
+    return () => {
+      stopCustomListener();
+    };
   });
 
   let defaultForAgent = $derived(agent === "claude" ? defaultClaudeModel : defaultAgyModel);
@@ -345,10 +382,12 @@
   let probeOk = $derived(probe?.kind === "ok" || probe?.kind === "not_a_repo");
   let ready = $derived(
     (message.trim().length > 0 || attachments.length > 0) &&
-      (agent === "agy"
-        ? !!$currentRepoPath
-        : (mode !== "bypass" || acknowledged) &&
-          (where === "local" ? !!$currentRepoPath : host.trim().length > 0 && dir.trim().length > 0 && probeOk)),
+      (activeAcpLauncher
+        ? (mode !== "bypass" || acknowledged) && where === "local" && !!$currentRepoPath
+        : agent === "agy"
+          ? !!$currentRepoPath
+          : (mode !== "bypass" || acknowledged) &&
+            (where === "local" ? !!$currentRepoPath : host.trim().length > 0 && dir.trim().length > 0 && probeOk)),
   );
 
   $effect(() => {
@@ -412,6 +451,7 @@
 
   async function selectAgentModel(opt: AgentModelOption) {
     agentChosen = true;
+    selectedAcpLauncherId = null;
     agent = opt.agent;
     model = opt.model ?? (opt.agent === "claude" ? defaultClaudeModel : defaultAgyModel);
     if (opt.agent === "agy") {
@@ -448,14 +488,24 @@
   }
 
   function switchAgent(nextAgent: "claude" | "agy") {
-    if (agent === nextAgent) return;
+    if (!selectedAcpLauncherId && agent === nextAgent) return;
     agentChosen = true;
+    selectedAcpLauncherId = null;
     agent = nextAgent;
     model = nextAgent === "claude" ? defaultClaudeModel : defaultAgyModel;
     if (nextAgent === "agy") {
       where = "local";
       acknowledged = false;
     }
+  }
+
+  function selectAcpLauncher(profile: CustomLauncherProfile) {
+    agentChosen = true;
+    agent = "claude";
+    selectedAcpLauncherId = profile.id;
+    where = "local";
+    model = "";
+    openPopover = null;
   }
 
   async function check() {
@@ -648,6 +698,10 @@
         return;
       }
 
+      if (activeAcpLauncher && where !== "local") {
+        error = "ACP custom launchers require a local repository.";
+        return;
+      }
       let repoPath = $currentRepoPath;
       if (where === "local" && newWorktree && repoPath) {
         repoPath = await createWorktree(repoPath);
@@ -663,6 +717,7 @@
         model: model.trim() || undefined,
         firstMessage: finalMessage,
         attachments: attachments.length > 0 ? [...attachments] : undefined,
+        ...(activeAcpLauncher ? { backend: "acp" as const, launcherId: activeAcpLauncher.id } : {}),
       });
       onStarted(key);
     } catch (e) {
@@ -841,9 +896,13 @@
             data-testid="mavi-start-agent-pill"
             onclick={() => togglePopover("agent")}
           >
-            <LauncherIcon kind={agent} size={13} />
-            <span class="font-medium text-textPrimary">{agent === "agy" ? "Antigravity" : "Claude Code"}</span>
-            <span class="text-textMuted font-mono truncate">{model.trim() || "Default"}</span>
+            <LauncherIcon kind={activeAcpLauncher ? "shell" : agent} size={13} />
+            <span class="font-medium text-textPrimary">
+              {activeAcpLauncher ? activeAcpLauncher.label : agent === "agy" ? "Antigravity" : "Claude Code"}
+            </span>
+            <span class="text-textMuted font-mono truncate">
+              {activeAcpLauncher ? "acp" : model.trim() || "Default"}
+            </span>
             <ChevronDown size={11} class="text-textMuted" aria-hidden="true" />
           </button>
 
@@ -864,8 +923,8 @@
                   <button
                     type="button"
                     class="gp-seg-btn flex-1 inline-flex items-center justify-center gap-1.5"
-                    data-active={agent === "claude"}
-                    aria-pressed={agent === "claude"}
+                    data-active={!activeAcpLauncher && agent === "claude"}
+                    aria-pressed={!activeAcpLauncher && agent === "claude"}
                     onclick={() => switchAgent("claude")}
                   >
                     <LauncherIcon kind="claude" size={12} />
@@ -874,14 +933,41 @@
                   <button
                     type="button"
                     class="gp-seg-btn flex-1 inline-flex items-center justify-center gap-1.5"
-                    data-active={agent === "agy"}
-                    aria-pressed={agent === "agy"}
+                    data-active={!activeAcpLauncher && agent === "agy"}
+                    aria-pressed={!activeAcpLauncher && agent === "agy"}
                     onclick={() => switchAgent("agy")}
                   >
                     <LauncherIcon kind="agy" size={12} />
                     <span>Antigravity</span>
                   </button>
                 </div>
+
+                {#if customAcpLaunchers.length > 0}
+                  <div class="flex flex-col gap-1 pt-1.5" role="group" aria-label="Custom ACP launchers" data-testid="mavi-acp-launchers">
+                    <span class="gp-label px-1">Custom ACP</span>
+                    <div class="flex flex-col gap-0.5 max-h-32 overflow-y-auto">
+                      {#each customAcpLaunchers as profile (profile.id)}
+                        <button
+                          type="button"
+                          class="gp-menu-item justify-between"
+                          class:bg-surfaceHover={activeAcpLauncher?.id === profile.id}
+                          data-testid="mavi-acp-launcher-option"
+                          data-acp-launcher={profile.id}
+                          onclick={() => selectAcpLauncher(profile)}
+                        >
+                          <span class="flex items-center gap-1.5 min-w-0">
+                            <LauncherIcon kind="shell" size={12} class="shrink-0" />
+                            <span class="truncate text-xs text-textPrimary">{profile.label}</span>
+                            <span class="gp-chip shrink-0" data-tone="neutral">acp</span>
+                          </span>
+                          {#if activeAcpLauncher?.id === profile.id}
+                            <Check size={12} class="text-accent shrink-0" aria-hidden="true" />
+                          {/if}
+                        </button>
+                      {/each}
+                    </div>
+                  </div>
+                {/if}
 
                 <div class="flex items-center justify-between gap-2 px-1">
                   <span class="gp-label">Models</span>
@@ -982,7 +1068,7 @@
             data-testid="mavi-start-target-pill"
             onclick={() => togglePopover("target")}
           >
-            {#if where === "ssh" && agent === "claude"}
+            {#if where === "ssh" && agent === "claude" && !activeAcpLauncher}
               <Server size={12} class="text-textMuted" aria-hidden="true" />
               <span class="text-textPrimary truncate max-w-36">{host.trim() || "SSH host"}</span>
             {:else}
@@ -1026,8 +1112,12 @@
                     class="gp-seg-btn flex-1 inline-flex items-center justify-center gap-1.5"
                     data-active={where === "ssh"}
                     aria-pressed={where === "ssh"}
-                    disabled={agent === "agy"}
-                    title={agent === "agy" ? "Antigravity sessions run locally in the terminal dock" : "Run on an SSH host"}
+                    disabled={agent === "agy" || Boolean(activeAcpLauncher)}
+                    title={activeAcpLauncher
+                      ? "ACP custom launchers require a local repository"
+                      : agent === "agy"
+                        ? "Antigravity sessions run locally in the terminal dock"
+                        : "Run on an SSH host"}
                     onclick={chooseSsh}
                   >
                     <Server size={12} aria-hidden="true" />
@@ -1141,7 +1231,7 @@
     <p class="gp-notice gp-notice-error text-meta w-full mx-0" role="alert">{error}</p>
   {/if}
 
-  {#if where === "ssh" && agent === "claude"}
+  {#if where === "ssh" && agent === "claude" && !activeAcpLauncher}
     <div class="mavi-ssh w-full flex flex-col gap-2.5 px-1">
       {#if attachments.some((a) => a.kind !== "image")}
         <p class="gp-notice text-meta w-full mx-0" data-tone="warn" role="status">
