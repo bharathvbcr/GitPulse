@@ -78,6 +78,13 @@ const CATALOG: &[Prompt] = &[
         arguments: &[REPO_ARG],
         facets: &["insights"],
     },
+    Prompt {
+        name: "waylode_coverage_brief",
+        title: "Coverage brief",
+        description: "Current local coverage snapshot for this repository: overall and per-language totals, artifact freshness, planned generator commands, uncovered file gaps, and delta against the local ledger baseline. Follow up with waylode_coverage_diff to verify changed lines.",
+        arguments: &[REPO_ARG],
+        facets: &["coverage"],
+    },
 ];
 
 pub fn capability() -> Value {
@@ -375,15 +382,21 @@ mod tests {
             let _off = crate::test_support::env::bind_env(&serial)
                 .remove(super::super::EXPOSE_LEGACY_ENV)
                 .remove(super::super::LEGACY_EXPOSE_LEGACY_ENV);
-            assert_eq!(list().len(), 4);
+            assert_eq!(list().len(), 5);
         }
 
         let _on =
             crate::test_support::env::bind_env(&serial).set(super::super::EXPOSE_LEGACY_ENV, "1");
         let expanded = list();
-        assert_eq!(expanded.len(), 8);
+        assert_eq!(expanded.len(), 10);
         assert!(expanded.iter().any(|p| p["name"] == "gitpulse_preflight"));
         assert!(expanded.iter().any(|p| p["name"] == "waylode_preflight"));
+        assert!(expanded
+            .iter()
+            .any(|p| p["name"] == "gitpulse_coverage_brief"));
+        assert!(expanded
+            .iter()
+            .any(|p| p["name"] == "waylode_coverage_brief"));
     }
 
     #[test]

@@ -66,6 +66,26 @@ The launch syntax uses the interactive positional prompt supported by
 [Codex](https://developers.openai.com/codex/cli/reference/) and
 [Claude Code](https://code.claude.com/docs/en/cli-usage).
 
+## Programmatic MCP coverage loop
+
+Coding agents can also inspect coverage, compute changed-line coverage deltas,
+and run planned coverage commands directly through `waylode-mcp` without manual
+UI rescans:
+
+- Read-only tools (`readOnlyHint: true`): `waylode_coverage_report`,
+  `waylode_coverage_file`, and `waylode_coverage_diff` (intersects `git diff`
+  added/modified lines with `CoverageScanner::file_coverage` and compares
+  against local ledger baselines in `.devcouncil/ledger.sqlite`).
+- Resource & prompt: `waylode://coverage{+repo_path}` and
+  `waylode_coverage_brief`.
+- Policy-gated execution (`readOnlyHint: false`): `waylode_coverage_run` runs a
+  planner-generated command from `CoverageFamilyStatus.suggested_commands` with
+  a bounded timeout, rescans artifacts immediately, and records a local ledger
+  baseline snapshot. It starts off until `"mcp": {"coverage_run": true}` is
+  enabled in `tools.json`, requires explicit repository trust and
+  `harness::guard_command`, rejects arbitrary shell strings, and defers cleanly
+  under high host load.
+
 ## Verification
 
 Run `bun run test -- src/lib/coverage src/lib/terminal src/lib/components/CoverageViewer.test.ts`
