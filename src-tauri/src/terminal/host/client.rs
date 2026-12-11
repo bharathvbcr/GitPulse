@@ -14,7 +14,8 @@
 //! released as abandoned.
 
 use super::proto::{
-    self, Envelope, Hello, HostFrame, Request, Retired, SpawnReply, WireEnded, PROTOCOL,
+    self, Envelope, Hello, HostFrame, Request, Retired, SessionEnvelope, SessionHostFrame,
+    SessionRequest, SpawnReply, WireEnded, PROTOCOL,
 };
 use crate::terminal::executor::Executor;
 use crate::terminal::sink::OutputSlot;
@@ -34,6 +35,9 @@ use std::time::{Duration, Instant};
 
 /// What a call that lost its connection is told.
 const LOST: &str = "The connection to the terminal host was lost; the terminal kept running there.";
+/// What a per-session data call that lost its session socket is told.
+const SESSION_DATA_LOST: &str =
+    "The data stream for this terminal session closed; the terminal kept running in the host.";
 /// What a connect that the app's quit overtook is told.
 const QUIT: &str = "Waylode is quitting and has let the terminal host go.";
 /// The longest an ordinary request waits for its answer.
@@ -129,13 +133,14 @@ impl HostConfig {
     }
 }
 
-/// Runs a waiter with the answer to its call.
-type Waiter = Box<dyn FnOnce(Result<serde_json::Value, String>) + Send>;
+/// Runs a waiter with the answer to its call (and any attached session data
+/// socket passed via `SCM_RIGHTS`).
+type Waiter = Box<dyn FnOnce(Result<(serde_json::Value, Option<UnixStream>), String>) + Send>;
 /// Makes the run observer for a task run whose own observer died with an
 /// earlier app.
 pub(crate) type Adopter = Arc<dyn Fn(&str) -> Option<Arc<dyn SessionObserver>> + Send + Sync>;
 
-/// One open connection to the host.
+/// One open control connection to the host.
 struct Connection {
     writer: Mutex<UnixStream>,
     control: UnixStream,
@@ -144,15 +149,6 @@ struct Connection {
     closed: AtomicBool,
     /// The host's pid, from its hello; 0 until it has answered.
     host_pid: std::sync::atomic::AtomicU32,
-    /// Frames the reader has queued for delivery, and how many the delivery
-    /// thread has finished. A reply is resolved on the reader, so a call
-    /// whose answer must not overtake what the host sent before it (an
-    /// attach, whose replay comes first) waits for delivery to catch up.
-    queued: AtomicU64,
-    delivered: Mutex<u64>,
-    caught_up: std::sync::Condvar,
-    /// The delivery thread, which never waits on itself.
-    delivery: std::sync::OnceLock<std::thread::ThreadId>,
     /// What the deadline sweeper sleeps on, with `pending`'s lock.
     sweep_wake: std::sync::Condvar,
     /// When the sweeper next wakes of its own accord, in milliseconds after
@@ -162,6 +158,10 @@ struct Connection {
     epoch: Instant,
     /// How many times the sweeper has looked. Idle, that is almost never.
     sweeps: AtomicU64,
+    /// Number of non-reply control frames (`Exit`, `ScanDrops`) processed by
+    /// `read_loop`, used by unit tests to wait until `note_ended` has run.
+    #[cfg(test)]
+    delivered: Mutex<u64>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -178,14 +178,12 @@ impl Connection {
             pending: Mutex::default(),
             closed: AtomicBool::new(false),
             host_pid: std::sync::atomic::AtomicU32::new(0),
-            queued: AtomicU64::new(0),
-            delivered: Mutex::new(0),
-            caught_up: std::sync::Condvar::new(),
-            delivery: std::sync::OnceLock::new(),
             sweep_wake: std::sync::Condvar::new(),
             sweep_at_ms: AtomicU64::new(0),
             epoch: Instant::now(),
             sweeps: AtomicU64::new(0),
+            #[cfg(test)]
+            delivered: Mutex::new(0),
         }))
     }
 
@@ -220,12 +218,12 @@ impl Connection {
         Ok(())
     }
 
-    fn call(
+    fn call_with_fd(
         &self,
         request: Request,
         payload: &[u8],
         within: Duration,
-    ) -> Result<serde_json::Value, String> {
+    ) -> Result<(serde_json::Value, Option<UnixStream>), String> {
         let (answer, answered) = mpsc::sync_channel(1);
         self.send(
             request,
@@ -244,40 +242,17 @@ impl Connection {
             .unwrap_or_else(|_| Err(LOST.into()))
     }
 
-    /// [`Connection::call`], answered only once everything the host sent
-    /// before its reply has been delivered.
-    fn call_in_order(
+    fn call(
         &self,
         request: Request,
         payload: &[u8],
         within: Duration,
     ) -> Result<serde_json::Value, String> {
-        let answer = self.call(request, payload, within)?;
-        if self.delivery.get() != Some(&std::thread::current().id()) {
-            let target = self.queued.load(Ordering::Acquire);
-            let deadline = Instant::now() + within;
-            let mut delivered = lock(&self.delivered);
-            while *delivered < target && !self.is_closed() {
-                let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    return Err("The terminal host answered, but what it sent first was not delivered in time.".into());
-                }
-                delivered = self
-                    .caught_up
-                    .wait_timeout(delivered, left.min(SWEEP_EVERY))
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .0;
-            }
-        }
-        Ok(answer)
+        self.call_with_fd(request, payload, within)
+            .map(|(value, _)| value)
     }
 
-    fn mark_delivered(&self) {
-        *lock(&self.delivered) += 1;
-        self.caught_up.notify_all();
-    }
-
-    fn resolve(&self, id: u64, result: Result<serde_json::Value, String>) {
+    fn resolve(&self, id: u64, result: Result<(serde_json::Value, Option<UnixStream>), String>) {
         let waiter = lock(&self.pending).remove(&id);
         if let Some((_, waiter)) = waiter {
             waiter(result);
@@ -351,6 +326,226 @@ impl Connection {
     }
 }
 
+/// One attached session's dedicated Unix data socket.
+///
+/// Carries `Write`, `Resize`, and `Ack` to the host and receives `Reply`,
+/// `Output`, `End`, `Loss`, `Notice`, and `ReplayDone` directly for this
+/// session's [`OutputSlot`] without touching `Inner.proxies` or any sibling
+/// session's stream.
+struct SessionDataClient {
+    session: String,
+    writer: Mutex<UnixStream>,
+    control: UnixStream,
+    next_id: AtomicU64,
+    pending: Mutex<HashMap<u64, mpsc::SyncSender<Result<serde_json::Value, String>>>>,
+    closed: AtomicBool,
+    replay_done: (Mutex<bool>, std::sync::Condvar),
+    delivery_drained: (Mutex<bool>, std::sync::Condvar),
+}
+
+impl SessionDataClient {
+    fn start(
+        inner: Weak<Inner>,
+        session: String,
+        stream: UnixStream,
+        output: Arc<OutputSlot>,
+        failing: Arc<AtomicBool>,
+        end_sent: Arc<AtomicBool>,
+    ) -> Result<Arc<Self>, String> {
+        stream
+            .set_write_timeout(Some(super::server::WRITE_DEADLINE))
+            .map_err(|e| e.to_string())?;
+        let data = Arc::new(Self {
+            session: session.clone(),
+            writer: Mutex::new(stream.try_clone().map_err(|e| e.to_string())?),
+            control: stream.try_clone().map_err(|e| e.to_string())?,
+            next_id: AtomicU64::new(1),
+            pending: Mutex::default(),
+            closed: AtomicBool::new(false),
+            replay_done: (Mutex::new(false), std::sync::Condvar::new()),
+            delivery_drained: (Mutex::new(false), std::sync::Condvar::new()),
+        });
+        let (deliver_tx, deliver_rx) = mpsc::channel::<(SessionHostFrame, Vec<u8>)>();
+        {
+            let inner = inner.clone();
+            let data_delivery = data.clone();
+            let session_delivery = session.clone();
+            let spawned = crate::supervisor::spawn_one_of_many(
+                "terminal-session-delivery",
+                "terminal session delivery",
+                move || {
+                    for (frame, payload) in deliver_rx {
+                        let Some(inner) = inner.upgrade() else {
+                            break;
+                        };
+                        if let Err(panic) = catch_unwind(AssertUnwindSafe(|| {
+                            inner.deliver_session_frame(
+                                &data_delivery,
+                                &session_delivery,
+                                &output,
+                                &failing,
+                                &end_sent,
+                                frame,
+                                &payload,
+                            );
+                        })) {
+                            crate::supervisor::note_stopped(
+                                "terminal session delivery frame panic",
+                                panic.as_ref(),
+                            );
+                        }
+                    }
+                    data_delivery.mark_replay_done();
+                    data_delivery.mark_delivery_drained();
+                },
+            );
+            if let Err(error) = spawned {
+                data.mark_delivery_drained();
+                data.close();
+                return Err(format!(
+                    "The terminal session data delivery could not start: {error}"
+                ));
+            }
+        }
+        {
+            let data_reader = data.clone();
+            let spawned = crate::supervisor::spawn_one_of_many(
+                "terminal-session-reader",
+                "terminal session reader",
+                move || session_read_loop(inner, data_reader, BufReader::new(stream), deliver_tx),
+            );
+            if let Err(error) = spawned {
+                data.close();
+                return Err(format!(
+                    "The terminal session data reader could not start: {error}"
+                ));
+            }
+        }
+        Ok(data)
+    }
+
+    fn send(&self, request: SessionRequest, payload: &[u8]) -> Result<(), String> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(SESSION_DATA_LOST.into());
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let mut writer = lock(&self.writer);
+        if let Err(error) =
+            proto::write_frame(&mut *writer, &SessionEnvelope { id, request }, payload)
+        {
+            drop(writer);
+            self.close();
+            return Err(format!("{SESSION_DATA_LOST} ({error})"));
+        }
+        Ok(())
+    }
+
+    fn call(
+        &self,
+        request: SessionRequest,
+        payload: &[u8],
+        within: Duration,
+    ) -> Result<serde_json::Value, String> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(SESSION_DATA_LOST.into());
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::sync_channel(1);
+        lock(&self.pending).insert(id, tx);
+        {
+            let mut writer = lock(&self.writer);
+            if let Err(error) =
+                proto::write_frame(&mut *writer, &SessionEnvelope { id, request }, payload)
+            {
+                drop(writer);
+                lock(&self.pending).remove(&id);
+                self.close();
+                return Err(format!("{SESSION_DATA_LOST} ({error})"));
+            }
+        }
+        match rx.recv_timeout(within) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                lock(&self.pending).remove(&id);
+                Err("The terminal host did not answer in time.".into())
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(SESSION_DATA_LOST.into()),
+        }
+    }
+
+    fn resolve(&self, id: u64, result: Result<serde_json::Value, String>) {
+        if let Some(tx) = lock(&self.pending).remove(&id) {
+            let _ = tx.send(result);
+        }
+    }
+
+    fn mark_replay_done(&self) {
+        let (done_lock, cond) = &self.replay_done;
+        let mut done = lock(done_lock);
+        *done = true;
+        cond.notify_all();
+    }
+
+    fn wait_replay_done(&self, within: Duration) -> Result<(), String> {
+        let (done_lock, cond) = &self.replay_done;
+        let deadline = Instant::now() + within;
+        let mut done = lock(done_lock);
+        while !*done && !self.is_closed() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(
+                    "The terminal host answered, but what it sent first was not delivered in time."
+                        .into(),
+                );
+            }
+            done = cond
+                .wait_timeout(done, left.min(SWEEP_EVERY))
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        Ok(())
+    }
+
+    fn mark_delivery_drained(&self) {
+        let (done_lock, cond) = &self.delivery_drained;
+        let mut done = lock(done_lock);
+        *done = true;
+        cond.notify_all();
+    }
+
+    fn wait_delivery_drained(&self, within: Duration) {
+        let (done_lock, cond) = &self.delivery_drained;
+        let deadline = Instant::now() + within;
+        let mut done = lock(done_lock);
+        while !*done {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            done = cond
+                .wait_timeout(done, left.min(SWEEP_EVERY))
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+
+    fn close(&self) {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let _ = self.control.shutdown(std::net::Shutdown::Both);
+        let pending: Vec<_> = lock(&self.pending).drain().map(|(_, tx)| tx).collect();
+        for tx in pending {
+            let _ = tx.send(Err(SESSION_DATA_LOST.into()));
+        }
+        self.mark_replay_done();
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+}
+
 /// A session the host holds, as this app knows it.
 struct Proxy {
     /// Where its output goes in this app: the view's channel, or nowhere.
@@ -365,12 +560,22 @@ struct Proxy {
     /// Sending its output to the view is failing (logged once per run).
     failing: Arc<AtomicBool>,
     /// The host's end marker has been passed to the view.
-    end_sent: bool,
+    end_sent: Arc<AtomicBool>,
+    /// Dedicated Unix data socket while attached, `None` when detached.
+    data: Option<Arc<SessionDataClient>>,
     /// This session's keystrokes and resizes, in order, one at a time — the
     /// app's own lanes, as in-process: a full queue is refused at once, and a
     /// call dropped before its turn is skipped rather than sent.
     input: Executor,
     geometry: Executor,
+}
+
+impl Drop for Proxy {
+    fn drop(&mut self) {
+        if let Some(data) = self.data.take() {
+            data.close();
+        }
+    }
 }
 
 impl Proxy {
@@ -390,7 +595,8 @@ impl Proxy {
             starting,
             deferred_exit: None,
             failing: Arc::default(),
-            end_sent: false,
+            end_sent: Arc::default(),
+            data: None,
             input,
             geometry,
         }
@@ -835,6 +1041,7 @@ impl HostClient {
         if let Some(conn) = conn {
             conn.close();
         }
+        self.inner.close_all_session_data();
     }
 
     fn conn(&self) -> Result<Arc<Connection>, String> {
@@ -872,13 +1079,14 @@ impl HostClient {
             .starting
             .insert(session.clone(), Instant::now());
         let reply = conn
-            .call(Request::Spawn { request }, &[], SPAWN_DEADLINE)
-            .and_then(|value| {
-                serde_json::from_value::<SpawnReply>(value).map_err(|e| {
+            .call_with_fd(Request::Spawn { request }, &[], SPAWN_DEADLINE)
+            .and_then(|(value, fd)| {
+                let parsed = serde_json::from_value::<SpawnReply>(value).map_err(|e| {
                     format!("The terminal host answered in a form this app cannot read: {e}")
-                })
+                })?;
+                Ok((parsed, fd))
             });
-        let reply = match reply {
+        let (reply, data_stream) = match reply {
             Ok(reply) => reply,
             Err(error) => {
                 lock(&self.inner.vouched).starting.remove(&session);
@@ -888,12 +1096,17 @@ impl HostClient {
                 }
                 // A process that started after all (the answer was lost) still
                 // reports its exit; with no proxy it is filed by its run.
-                if let Some(ended) = proxy.and_then(|p| p.deferred_exit) {
+                if let Some(ended) = proxy.and_then(|mut p| p.deferred_exit.take()) {
                     self.inner.record_exit(ended);
                 }
                 return Err(error);
             }
         };
+        if let Some(stream) = data_stream {
+            if let Err(error) = self.inner.bind_session_data(&session, stream) {
+                log::warn!(target: "terminal", "could not bind session data socket for '{session}': {error}");
+            }
+        }
         let process = match (reply.process, reply.process_error) {
             (Some(process), _) => Ok(process),
             (None, error) => Err(error.unwrap_or_else(|| "PTY did not report a process ID".into())),
@@ -952,14 +1165,8 @@ impl HostClient {
         bytes: &[u8],
         origin: crate::terminal::InputOrigin,
     ) -> Result<(), String> {
-        self.conn()?
-            .call(
-                Request::Write {
-                    session: session.to_owned(),
-                },
-                bytes,
-                CALL_DEADLINE,
-            )
+        let data = self.inner.session_data(session)?;
+        data.call(SessionRequest::Write, bytes, CALL_DEADLINE)
             .map(|_| ())?;
         // Every keystroke into a hosted session passes here; only human
         // keystrokes dismiss standing dialogs or latch a human draft.
@@ -971,15 +1178,9 @@ impl HostClient {
 
     /// Resizes `session`'s PTY and keeps the app's headless `vt100` parser in sync.
     pub fn resize_blocking(&self, session: &str, rows: u16, cols: u16) -> Result<(), String> {
-        self.call::<serde_json::Value>(
-            Request::Resize {
-                session: session.to_owned(),
-                rows,
-                cols,
-            },
-            CALL_DEADLINE,
-        )
-        .map(|_| ())?;
+        let data = self.inner.session_data(session)?;
+        data.call(SessionRequest::Resize { rows, cols }, &[], CALL_DEADLINE)
+            .map(|_| ())?;
         self.inner.orchestration.resize(session, rows, cols);
         Ok(())
     }
@@ -987,21 +1188,24 @@ impl HostClient {
     /// Repays credit for output the view has painted, and says when the
     /// window refused it.
     pub fn ack(&self, session: &str, bytes: usize) -> Result<(), String> {
-        // An acknowledgement after the connection went is for a window the
-        // host has already reset when it detached the session; there is
-        // nothing left to repay.
-        let Some(conn) = self.inner.current() else {
+        // An acknowledgement after the session detached or connection went is
+        // for a window the host has already reset; there is nothing left to
+        // repay.
+        let Some(data) = lock(&self.inner.proxies)
+            .get(session)
+            .and_then(|p| p.data.clone())
+            .filter(|d| !d.is_closed())
+        else {
             return Ok(());
         };
-        conn.call(
-            Request::Ack {
-                session: session.to_owned(),
-                bytes,
-            },
-            &[],
-            CALL_DEADLINE,
-        )
-        .map(|_| ())
+        match data.call(SessionRequest::Ack { bytes }, &[], CALL_DEADLINE) {
+            Ok(_) => Ok(()),
+            // If the session's data socket closed while this ack was in flight
+            // (e.g., the process exited right after emitting its final output),
+            // there is no window left to repay.
+            Err(_) if data.is_closed() => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     /// `HostClient::ack` sent without waiting for the host's answer: the
@@ -1012,17 +1216,18 @@ impl HostClient {
         session: &str,
         bytes: usize,
     ) -> Result<(), String> {
-        let Some(conn) = self.inner.current() else {
+        let Some(data) = lock(&self.inner.proxies)
+            .get(session)
+            .and_then(|p| p.data.clone())
+            .filter(|d| !d.is_closed())
+        else {
             return Ok(());
         };
-        conn.send(
-            Request::Ack {
-                session: session.to_owned(),
-                bytes,
-            },
-            &[],
-            None,
-        )
+        match data.send(SessionRequest::Ack { bytes }, &[]) {
+            Ok(()) => Ok(()),
+            Err(_) if data.is_closed() => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     /// The lane that carries `session`'s keystrokes.
@@ -1164,8 +1369,14 @@ impl HostClient {
     }
 
     pub fn detach(&self, session: &str) -> Result<bool, String> {
-        if let Some(proxy) = lock(&self.inner.proxies).get_mut(session) {
-            proxy.viewed = false;
+        let old_data = lock(&self.inner.proxies)
+            .get_mut(session)
+            .and_then(|proxy| {
+                proxy.viewed = false;
+                proxy.data.take()
+            });
+        if let Some(data) = old_data {
+            data.close();
         }
         self.call(
             Request::Detach {
@@ -1176,8 +1387,15 @@ impl HostClient {
     }
 
     pub fn detach_all(&self) -> Result<usize, String> {
-        for proxy in lock(&self.inner.proxies).values_mut() {
-            proxy.viewed = false;
+        let old_data: Vec<_> = lock(&self.inner.proxies)
+            .values_mut()
+            .filter_map(|proxy| {
+                proxy.viewed = false;
+                proxy.data.take()
+            })
+            .collect();
+        for data in old_data {
+            data.close();
         }
         if !self.inner.is_live_or_socket_present() {
             return Ok(0);
@@ -1186,7 +1404,8 @@ impl HostClient {
     }
 
     /// Hands a detached session to `output`. The ring's replay is the first
-    /// thing the host sends it, so the slot is switched before the request.
+    /// thing the host sends it on its dedicated data socket, so the slot is
+    /// switched before the request and this waits for `ReplayDone`.
     pub fn attach(
         &self,
         session: &str,
@@ -1212,7 +1431,7 @@ impl HostClient {
             .orchestration
             .reset_parser_for_attach_replay(session, rows, cols);
         let attached = conn
-            .call_in_order(
+            .call_with_fd(
                 Request::Attach {
                     session: session.to_owned(),
                     rows,
@@ -1221,11 +1440,26 @@ impl HostClient {
                 &[],
                 CALL_DEADLINE,
             )
-            .and_then(|value| serde_json::from_value(value).map_err(|e| e.to_string()));
+            .and_then(|(value, fd)| {
+                let spawned =
+                    serde_json::from_value::<TerminalSpawned>(value).map_err(|e| e.to_string())?;
+                let stream = fd.ok_or_else(|| {
+                    "The terminal host did not provide a session data socket.".to_string()
+                })?;
+                let data = self.inner.bind_session_data(session, stream)?;
+                data.wait_replay_done(CALL_DEADLINE)?;
+                Ok(spawned)
+            });
         if attached.is_err() {
             slot.replace(previous);
-            if let Some(proxy) = lock(&self.inner.proxies).get_mut(session) {
-                proxy.viewed = false;
+            let old = lock(&self.inner.proxies)
+                .get_mut(session)
+                .and_then(|proxy| {
+                    proxy.viewed = false;
+                    proxy.data.take()
+                });
+            if let Some(data) = old {
+                data.close();
             }
             self.inner
                 .orchestration
@@ -1256,7 +1490,7 @@ impl HostClient {
             .orchestration
             .reset_parser_for_attach_replay(&session, rows, cols);
         let attached = conn
-            .call_in_order(
+            .call_with_fd(
                 Request::AttachTracked {
                     run_id: run_id.to_owned(),
                     rows,
@@ -1265,17 +1499,47 @@ impl HostClient {
                 &[],
                 CALL_DEADLINE,
             )
-            .and_then(|value| {
-                serde_json::from_value::<Option<TerminalSpawned>>(value).map_err(|e| e.to_string())
+            .and_then(|(value, fd)| {
+                let parsed = serde_json::from_value::<Option<TerminalSpawned>>(value)
+                    .map_err(|e| e.to_string())?;
+                Ok((parsed, fd))
             });
         match attached {
-            Ok(Some(spawned)) if spawned.id == session => Some(spawned),
-            Ok(other) => {
+            Ok((Some(spawned), Some(stream))) if spawned.id == session => {
+                match self
+                    .inner
+                    .bind_session_data(&session, stream)
+                    .and_then(|data| data.wait_replay_done(CALL_DEADLINE))
+                {
+                    Ok(()) => Some(spawned),
+                    Err(error) => {
+                        slot.replace(previous);
+                        let old = lock(&self.inner.proxies)
+                            .get_mut(&session)
+                            .and_then(|proxy| {
+                                proxy.viewed = false;
+                                proxy.data.take()
+                            });
+                        if let Some(data) = old {
+                            data.close();
+                        }
+                        log::warn!(target: "terminal", "a task terminal data stream could not be attached: {error}");
+                        None
+                    }
+                }
+            }
+            Ok((other, _)) => {
                 slot.replace(previous);
+                if let Some(proxy) = lock(&self.inner.proxies).get_mut(&session) {
+                    proxy.viewed = false;
+                }
                 other
             }
             Err(error) => {
                 slot.replace(previous);
+                if let Some(proxy) = lock(&self.inner.proxies).get_mut(&session) {
+                    proxy.viewed = false;
+                }
                 log::warn!(target: "terminal", "a task terminal could not be taken over: {error}");
                 None
             }
@@ -1439,12 +1703,92 @@ impl Drop for Inner {
         if let Some(conn) = lock(&self.conn).take() {
             conn.close();
         }
+        self.close_all_session_data();
     }
 }
 
 impl Inner {
     fn current(&self) -> Option<Arc<Connection>> {
         lock(&self.conn).clone().filter(|c| !c.is_closed())
+    }
+
+    fn session_data(&self, session: &str) -> Result<Arc<SessionDataClient>, String> {
+        let proxies = lock(&self.proxies);
+        let proxy = proxies
+            .get(session)
+            .ok_or_else(|| format!("Terminal session '{session}' not found"))?;
+        proxy
+            .data
+            .clone()
+            .filter(|d| !d.is_closed())
+            .ok_or_else(|| format!("Terminal session '{session}' is not attached"))
+    }
+
+    fn bind_session_data(
+        self: &Arc<Self>,
+        session: &str,
+        stream: UnixStream,
+    ) -> Result<Arc<SessionDataClient>, String> {
+        let (output, failing, end_sent) = {
+            let proxies = lock(&self.proxies);
+            let proxy = proxies
+                .get(session)
+                .ok_or_else(|| format!("Terminal session '{session}' has ended"))?;
+            (
+                proxy.output.clone(),
+                proxy.failing.clone(),
+                proxy.end_sent.clone(),
+            )
+        };
+        let data = SessionDataClient::start(
+            Arc::downgrade(self),
+            session.to_owned(),
+            stream,
+            output,
+            failing,
+            end_sent,
+        )?;
+        let replaced = {
+            let mut proxies = lock(&self.proxies);
+            if let Some(proxy) = proxies.get_mut(session) {
+                proxy.data.replace(data.clone())
+            } else {
+                drop(proxies);
+                data.close();
+                return Err(format!("Terminal session '{session}' has ended"));
+            }
+        };
+        if let Some(old) = replaced {
+            old.close();
+        }
+        Ok(data)
+    }
+
+    fn close_all_session_data(&self) {
+        let all: Vec<_> = lock(&self.proxies)
+            .values_mut()
+            .filter_map(|p| p.data.take())
+            .collect();
+        for data in all {
+            data.close();
+        }
+    }
+
+    /// Called when one session's dedicated data socket closes unexpectedly
+    /// (e.g., host-side `WRITE_DEADLINE` stall detach). Detaches only that
+    /// session while leaving the control socket and sibling sessions untouched.
+    fn session_data_lost(&self, data: &Arc<SessionDataClient>) {
+        let mut proxies = lock(&self.proxies);
+        if let Some(proxy) = proxies.get_mut(&data.session) {
+            if proxy
+                .data
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, data))
+            {
+                proxy.data = None;
+                proxy.viewed = false;
+            }
+        }
     }
 
     fn events(&self) -> Option<Arc<dyn SessionEvents>> {
@@ -1684,7 +2028,7 @@ impl Inner {
             crate::supervisor::spawn_one_of_many(
                 "terminal-host-reader",
                 "terminal host reader",
-                move || read_loop(inner, conn, BufReader::new(stream)),
+                move || read_loop(inner, conn, stream),
             )
         };
         if let Err(error) = reader {
@@ -1921,19 +2265,26 @@ impl Inner {
     /// Takes `conn` out of use if it is still the open connection, and says
     /// nothing is vouched for until a connection lists the host's sessions again.
     fn drop_connection(&self, conn: &Arc<Connection>) {
-        {
+        let dropped = {
             let mut current = lock(&self.conn);
             if current.as_ref().is_some_and(|open| Arc::ptr_eq(open, conn)) {
                 *current = None;
                 lock(&self.vouched).revoke();
+                true
+            } else {
+                false
             }
-        }
+        };
         conn.close();
+        if dropped {
+            self.close_all_session_data();
+        }
     }
 
     /// Shows a session again in the view that showed it before the connection
-    /// was lost: the host replays its ring into that view.
-    fn reattach(&self, conn: &Arc<Connection>, session: &str) {
+    /// was lost: the host replays its ring into that view over a fresh session
+    /// data socket.
+    fn reattach(self: &Arc<Self>, conn: &Arc<Connection>, session: &str) {
         let size = conn
             .call(
                 Request::Size {
@@ -1961,18 +2312,31 @@ impl Inner {
         }
         self.orchestration
             .reset_parser_for_attach_replay(session, rows, cols);
-        if let Err(error) = conn.call(
-            Request::Attach {
-                session: session.to_owned(),
-                rows,
-                cols,
-            },
-            &[],
-            CALL_DEADLINE,
-        ) {
+        let attached = conn
+            .call_with_fd(
+                Request::Attach {
+                    session: session.to_owned(),
+                    rows,
+                    cols,
+                },
+                &[],
+                CALL_DEADLINE,
+            )
+            .and_then(|(_, fd)| {
+                let stream = fd.ok_or_else(|| {
+                    "The terminal host did not provide a session data socket.".to_string()
+                })?;
+                let data = self.bind_session_data(session, stream)?;
+                data.wait_replay_done(CALL_DEADLINE)
+            });
+        if let Err(error) = attached {
             log::warn!(target: "terminal", "a terminal could not be shown again after the host reconnected: {error}");
-            if let Some(proxy) = lock(&self.proxies).get_mut(session) {
+            let old = lock(&self.proxies).get_mut(session).and_then(|proxy| {
                 proxy.viewed = false;
+                proxy.data.take()
+            });
+            if let Some(data) = old {
+                data.close();
             }
         }
     }
@@ -2037,6 +2401,12 @@ impl Inner {
                 return;
             }
         }
+        // Wait for any in-flight final Output/End frames on this session's
+        // dedicated data socket to finish delivering before emitting exit.
+        let data_to_drain = lock(&self.proxies).get(&id).and_then(|p| p.data.clone());
+        if let Some(data) = data_to_drain {
+            data.wait_delivery_drained(EXIT_RECORD_DEADLINE);
+        }
         // Taken before the claim, so the winner has them whatever a loser does
         // to the proxy afterwards.
         let (observer, slot) = {
@@ -2044,7 +2414,9 @@ impl Inner {
             let proxy = proxies.get(&id);
             (
                 proxy.and_then(|p| p.observer.clone()),
-                proxy.filter(|p| !p.end_sent).map(|p| p.output.clone()),
+                proxy
+                    .filter(|p| !p.end_sent.load(Ordering::Acquire))
+                    .map(|p| p.output.clone()),
             )
         };
         let (mine, _recording) = match self.claim_exit(&id) {
@@ -2103,58 +2475,91 @@ impl Inner {
         }
     }
 
-    fn output(&self, conn: &Connection, session: &str, bytes: &[u8]) {
-        self.orchestration.observe_output_from_host(session, bytes);
-        let target = lock(&self.proxies)
-            .get(session)
-            .map(|p| (p.output.clone(), p.failing.clone()));
-        // Whether a view here that answers the program's queries was shown it.
-        let mut answering = false;
-        let delivered = match &target {
-            Some((slot, failing)) => {
-                let sink = slot.current();
-                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    sink.bytes(session, bytes)
-                })) {
-                    Ok(Ok(())) => {
-                        failing.store(false, Ordering::Release);
-                        answering = sink.answers_queries();
-                        true
-                    }
-                    Ok(Err(error)) => {
-                        if !failing.swap(true, Ordering::AcqRel) {
-                            log::warn!(target: "terminal", "terminal output could not be sent to its view, skipping output: {error}");
-                            if let Some(events) = self.events() {
-                                events.loss(TerminalLossPayload {
-                                    id: session.to_owned(),
-                                    message: SHED_NOTICE.into(),
-                                });
-                            }
-                        }
-                        false
-                    }
-                    Err(panic) => {
-                        crate::supervisor::note_stopped(
-                            "terminal output delivery panic",
-                            panic.as_ref(),
-                        );
-                        if !failing.swap(true, Ordering::AcqRel) {
-                            log::warn!(target: "terminal", "terminal output delivery panicked, skipping output");
-                            if let Some(events) = self.events() {
-                                let _ =
-                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                        events.loss(TerminalLossPayload {
-                                            id: session.to_owned(),
-                                            message: SHED_NOTICE.into(),
-                                        });
-                                    }));
-                            }
-                        }
-                        false
-                    }
+    #[allow(clippy::too_many_arguments)]
+    fn deliver_session_frame(
+        &self,
+        data: &SessionDataClient,
+        session: &str,
+        output: &OutputSlot,
+        failing: &AtomicBool,
+        end_sent: &AtomicBool,
+        frame: SessionHostFrame,
+        payload: &[u8],
+    ) {
+        match frame {
+            SessionHostFrame::Output => {
+                self.deliver_session_output(data, session, output, failing, payload)
+            }
+            SessionHostFrame::End => {
+                end_sent.store(true, Ordering::Release);
+                if let Err(error) = output.current().end(session) {
+                    log::warn!(target: "terminal", "could not mark the end of a terminal's output: {error}");
                 }
             }
-            None => false,
+            SessionHostFrame::Loss { loss } => {
+                if let Some(events) = self.events() {
+                    events.loss(loss);
+                }
+            }
+            SessionHostFrame::Notice { notice } => match notice.into_notice() {
+                Ok(notice) => {
+                    self.orchestration.note_prompt_notice(&notice);
+                    crate::alerts::offer(notice);
+                }
+                Err(error) => log::warn!(target: "terminal", "{error}"),
+            },
+            SessionHostFrame::ReplayDone => data.mark_replay_done(),
+            SessionHostFrame::Reply { id, .. } => {
+                log::warn!(target: "terminal", "session reply {id} reached delivery; it is answered on the reader");
+            }
+        }
+    }
+
+    fn deliver_session_output(
+        &self,
+        data: &SessionDataClient,
+        session: &str,
+        output: &OutputSlot,
+        failing: &AtomicBool,
+        bytes: &[u8],
+    ) {
+        self.orchestration.observe_output_from_host(session, bytes);
+        // Whether a view here that answers the program's queries was shown it.
+        let mut answering = false;
+        let sink = output.current();
+        let delivered = match catch_unwind(AssertUnwindSafe(|| sink.bytes(session, bytes))) {
+            Ok(Ok(())) => {
+                failing.store(false, Ordering::Release);
+                answering = sink.answers_queries();
+                true
+            }
+            Ok(Err(error)) => {
+                if !failing.swap(true, Ordering::AcqRel) {
+                    log::warn!(target: "terminal", "terminal output could not be sent to its view, skipping output: {error}");
+                    if let Some(events) = self.events() {
+                        events.loss(TerminalLossPayload {
+                            id: session.to_owned(),
+                            message: SHED_NOTICE.into(),
+                        });
+                    }
+                }
+                false
+            }
+            Err(panic) => {
+                crate::supervisor::note_stopped("terminal output delivery panic", panic.as_ref());
+                if !failing.swap(true, Ordering::AcqRel) {
+                    log::warn!(target: "terminal", "terminal output delivery panicked, skipping output");
+                    if let Some(events) = self.events() {
+                        let _ = catch_unwind(AssertUnwindSafe(|| {
+                            events.loss(TerminalLossPayload {
+                                id: session.to_owned(),
+                                message: SHED_NOTICE.into(),
+                            });
+                        }));
+                    }
+                }
+                false
+            }
         };
         // The host's reader leaves a hosted session's cursor-position requests
         // to this app (its link is `relayed_to_views`), and each arrives whole
@@ -2164,10 +2569,7 @@ impl Inner {
         let requests = crate::terminal::cursor_query::count(bytes);
         if let Some(report) = crate::terminal::cursor_query::report_for(requests) {
             if !answering {
-                let request = Request::Write {
-                    session: session.to_owned(),
-                };
-                if let Err(error) = conn.send(request, &report, None) {
+                if let Err(error) = data.send(SessionRequest::Write, &report) {
                     log::warn!(target: "terminal", "a hosted terminal's cursor report was not sent: {error}");
                 }
             }
@@ -2176,68 +2578,13 @@ impl Inner {
         // host's reader does not wait out a stall for a view that is not
         // there.
         if !delivered {
-            let _ = conn.send(
-                Request::Ack {
-                    session: session.to_owned(),
-                    bytes: bytes.len(),
-                },
-                &[],
-                None,
-            );
+            let _ = data.send(SessionRequest::Ack { bytes: bytes.len() }, &[]);
         }
     }
 
-    /// One frame a session sent, on the delivery thread, in the order sent.
-    fn deliver(self: &Arc<Self>, conn: &Connection, frame: HostFrame, payload: &[u8]) {
-        match frame {
-            HostFrame::Output { session } => self.output(conn, &session, payload),
-            HostFrame::End { session } => self.end(&session),
-            HostFrame::Loss { loss } => {
-                if let Some(events) = self.events() {
-                    events.loss(loss);
-                }
-            }
-            HostFrame::Notice { notice } => match notice.into_notice() {
-                Ok(notice) => {
-                    self.orchestration.note_prompt_notice(&notice);
-                    crate::alerts::offer(notice);
-                }
-                Err(error) => log::warn!(target: "terminal", "{error}"),
-            },
-            HostFrame::ScanDrops { dropped } => crate::alerts::record_scan_drops(dropped),
-            // Off this thread too: a run's receipt is a store write, and the
-            // output of every other session waits behind delivery.
-            HostFrame::Exit { ended } => {
-                self.note_ended(&ended.payload.id);
-                let inner = self.clone();
-                if let Err(error) = crate::supervisor::spawn_one_of_many(
-                    "terminal-host-exit",
-                    "terminal host exit",
-                    move || inner.record_exit(ended),
-                ) {
-                    log::error!(target: "terminal", "a terminal exit could not be recorded now; the host keeps it for the next connect: {error}");
-                }
-            }
-            HostFrame::Reply { id, .. } => {
-                log::warn!(target: "terminal", "reply {id} reached delivery; it is answered on the reader");
-            }
-        }
-    }
-
-    fn end(&self, session: &str) {
-        let slot = lock(&self.proxies).get_mut(session).map(|p| {
-            p.end_sent = true;
-            p.output.clone()
-        });
-        if let Some(slot) = slot {
-            if let Err(error) = slot.current().end(session) {
-                log::warn!(target: "terminal", "could not mark the end of a terminal's output: {error}");
-            }
-        }
-    }
-
-    /// The connection ended. Calls in flight fail; the sessions are the
-    /// host's, and are found again by reconnecting, unless the app is leaving.
+    /// The connection ended. Calls in flight fail; every per-session data
+    /// socket is closed cleanly; the sessions are the host's and are found
+    /// again by reconnecting, unless the app is leaving.
     fn lost(self: &Arc<Self>, conn: &Arc<Connection>) {
         conn.close();
         {
@@ -2251,6 +2598,7 @@ impl Inner {
                 return;
             }
         }
+        self.close_all_session_data();
         if self.leaving.load(Ordering::Acquire) {
             return;
         }
@@ -2671,51 +3019,12 @@ fn probe(path: &std::path::Path, request: Request) -> Result<serde_json::Value, 
         .ok_or_else(|| "the host's answer carried nothing".into())
 }
 
-/// Reads the host's frames. Replies are resolved here and nothing else is
-/// done here: everything a session sends — output, its end, a loss, a notice,
-/// its exit — goes, in order, to the connection's delivery thread. A listener
-/// that answers output with a call to the host (an acknowledgement, a write)
-/// then waits on a reply this thread is free to read; done here, it would wait
-/// on itself.
-fn read_loop(inner: Weak<Inner>, conn: Arc<Connection>, mut reader: BufReader<UnixStream>) {
-    let (deliver, deliveries) = mpsc::channel::<(HostFrame, Vec<u8>)>();
-    let delivering = {
-        let (inner, conn) = (inner.clone(), conn.clone());
-        crate::supervisor::spawn_one_of_many(
-            "terminal-host-delivery",
-            "terminal host delivery",
-            move || {
-                let _ = conn.delivery.set(std::thread::current().id());
-                for (frame, payload) in deliveries {
-                    let Some(inner) = inner.upgrade() else {
-                        break;
-                    };
-                    if let Err(panic) =
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            inner.deliver(&conn, frame, &payload);
-                        }))
-                    {
-                        crate::supervisor::note_stopped(
-                            "terminal host delivery frame panic",
-                            panic.as_ref(),
-                        );
-                    }
-                    conn.mark_delivered();
-                }
-            },
-        )
-    };
-    if let Err(error) = delivering {
-        log::error!(target: "terminal", "the terminal host connection could not deliver output: {error}");
-        if let Some(inner) = inner.upgrade() {
-            inner.lost(&conn);
-        } else {
-            conn.close();
-        }
-        return;
-    }
+/// Reads the host's control frames (and any attached `SCM_RIGHTS` session data
+/// socket fds). Must read directly from `UnixStream` without a `BufReader` so
+/// ancillary fds are never misattributed or discarded.
+fn read_loop(inner: Weak<Inner>, conn: Arc<Connection>, stream: UnixStream) {
     loop {
-        let frame = match proto::read_frame(&mut reader) {
+        let frame = match proto::read_frame_with_fd(&stream) {
             Ok(Some(frame)) => frame,
             Ok(None) => break,
             Err(error) => {
@@ -2725,19 +3034,40 @@ fn read_loop(inner: Weak<Inner>, conn: Arc<Connection>, mut reader: BufReader<Un
                 break;
             }
         };
-        let (header, payload) = frame;
+        let (header, _payload, fd) = frame;
         match proto::decode::<HostFrame>(&header) {
-            Ok(HostFrame::Reply { id, ok, error }) => conn.resolve(
-                id,
-                match error {
-                    Some(error) => Err(error),
-                    None => Ok(ok.unwrap_or(serde_json::Value::Null)),
-                },
-            ),
-            Ok(frame) => {
-                conn.queued.fetch_add(1, Ordering::AcqRel);
-                if deliver.send((frame, payload)).is_err() {
-                    break;
+            Ok(HostFrame::Reply { id, ok, error }) => {
+                let data_stream = fd.map(UnixStream::from);
+                conn.resolve(
+                    id,
+                    match error {
+                        Some(error) => Err(error),
+                        None => Ok((ok.unwrap_or(serde_json::Value::Null), data_stream)),
+                    },
+                );
+            }
+            Ok(HostFrame::ScanDrops { dropped }) => {
+                crate::alerts::record_scan_drops(dropped);
+                #[cfg(test)]
+                {
+                    *lock(&conn.delivered) += 1;
+                }
+            }
+            Ok(HostFrame::Exit { ended }) => {
+                if let Some(inner) = inner.upgrade() {
+                    inner.note_ended(&ended.payload.id);
+                    let recording = inner.clone();
+                    if let Err(error) = crate::supervisor::spawn_one_of_many(
+                        "terminal-host-exit",
+                        "terminal host exit",
+                        move || recording.record_exit(ended),
+                    ) {
+                        log::error!(target: "terminal", "a terminal exit could not be recorded now; the host keeps it for the next connect: {error}");
+                    }
+                }
+                #[cfg(test)]
+                {
+                    *lock(&conn.delivered) += 1;
                 }
             }
             Err(error) => {
@@ -2746,12 +3076,61 @@ fn read_loop(inner: Weak<Inner>, conn: Arc<Connection>, mut reader: BufReader<Un
             }
         }
     }
-    // What was read is still delivered; the delivery thread ends after it.
-    drop(deliver);
     if let Some(inner) = inner.upgrade() {
         inner.lost(&conn);
     } else {
         conn.close();
+    }
+}
+
+/// Reads one session's dedicated data socket. Replies are resolved here;
+/// `Output`, `End`, `Loss`, `Notice`, and `ReplayDone` are forwarded in order
+/// to this session's own delivery thread so synchronous `OutputSink` listeners
+/// (e.g. `ack`) never deadlock on this reader thread.
+fn session_read_loop(
+    inner: Weak<Inner>,
+    data: Arc<SessionDataClient>,
+    mut reader: BufReader<UnixStream>,
+    deliver: mpsc::Sender<(SessionHostFrame, Vec<u8>)>,
+) {
+    loop {
+        let frame = match proto::read_frame(&mut reader) {
+            Ok(Some(frame)) => frame,
+            Ok(None) => break,
+            Err(error) => {
+                if !data.is_closed() {
+                    log::warn!(target: "terminal", "session '{}' data stream failed: {error}", data.session);
+                }
+                break;
+            }
+        };
+        let (header, payload) = frame;
+        match proto::decode::<SessionHostFrame>(&header) {
+            Ok(SessionHostFrame::Reply { id, ok, error }) => data.resolve(
+                id,
+                match error {
+                    Some(error) => Err(error),
+                    None => Ok(ok.unwrap_or(serde_json::Value::Null)),
+                },
+            ),
+            Ok(frame) => {
+                if deliver.send((frame, payload)).is_err() {
+                    break;
+                }
+            }
+            Err(error) => {
+                log::warn!(target: "terminal", "session '{}' sent an unreadable data frame; detaching: {error}", data.session);
+                break;
+            }
+        }
+    }
+    let unexpected = !data.is_closed();
+    drop(deliver);
+    data.close();
+    if unexpected {
+        if let Some(inner) = inner.upgrade() {
+            inner.session_data_lost(&data);
+        }
     }
 }
 

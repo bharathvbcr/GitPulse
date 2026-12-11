@@ -12,7 +12,8 @@
 //! stopped reading for [`WRITE_DEADLINE`] — the next is welcome.
 
 use super::proto::{
-    self, Envelope, Hello, HostFrame, Request, Retired, WireEnded, WireNotice, PROTOCOL,
+    self, Envelope, Hello, HostFrame, Request, Retired, SessionEnvelope, SessionHostFrame,
+    SessionRequest, WireEnded, WireNotice, PROTOCOL,
 };
 use super::receipts::Receipts;
 use super::transcripts::{ArmError, Limits, Transcripts};
@@ -23,7 +24,7 @@ use crate::terminal::{
 use serde::Serialize;
 use std::collections::HashMap;
 use std::io::BufReader;
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -133,11 +134,20 @@ impl Conn {
     }
 
     fn send(&self, header: &HostFrame, payload: &[u8]) -> Result<(), String> {
+        self.send_with_fd(header, payload, None)
+    }
+
+    fn send_with_fd(
+        &self,
+        header: &HostFrame,
+        payload: &[u8],
+        fd: Option<RawFd>,
+    ) -> Result<(), String> {
         if self.closed.load(Ordering::Acquire) {
             return Err("the app's connection is closed".into());
         }
         let mut writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
-        proto::write_frame(&mut *writer, header, payload).map_err(|error| {
+        proto::write_frame_with_fd(&mut writer, header, payload, fd).map_err(|error| {
             drop(writer);
             self.close();
             format!("the app's connection failed: {error}")
@@ -145,6 +155,15 @@ impl Conn {
     }
 
     fn reply(&self, id: u64, result: Result<serde_json::Value, String>) {
+        let _ = self.reply_with_fd(id, result, None);
+    }
+
+    fn reply_with_fd(
+        &self,
+        id: u64,
+        result: Result<serde_json::Value, String>,
+        fd: Option<OwnedFd>,
+    ) -> Result<(), String> {
         let frame = match result {
             Ok(ok) => HostFrame::Reply {
                 id,
@@ -157,9 +176,15 @@ impl Conn {
                 error: Some(error),
             },
         };
-        if let Err(error) = self.send(&frame, &[]) {
+        let raw_fd = fd.as_ref().map(AsRawFd::as_raw_fd);
+        let outcome = self.send_with_fd(&frame, &[], raw_fd);
+        // Explicitly drop the transferred descriptor now that `sendmsg` has
+        // handed it to the kernel, so the host never retains the app's end.
+        drop(fd);
+        if let Err(error) = &outcome {
             log::debug!(target: "terminal_host", "a reply was not delivered: {error}");
         }
+        outcome
     }
 
     fn close(&self) {
@@ -290,25 +315,184 @@ impl Link {
     }
 }
 
-/// Every session's output goes to whichever app is connected. With none, the
-/// engine has detached every session and holds instead of sending, and its
-/// reader answers the program's queries. The app answers them otherwise: its
-/// views, as they did before the host existed, or the app itself for a
-/// request no view there was shown (`HostClient`'s `output`).
-fn link_sink(link: Arc<Link>) -> OutputSink {
-    OutputSink::from_fn(move |session, data| match data {
-        Some(bytes) => link.send(
-            &HostFrame::Output {
-                session: session.to_owned(),
+/// Writer state of one attached session's dedicated Unix stream.
+///
+/// Starts in `Staging` while `Spawn` / `Attach` / `AttachTracked` is running
+/// (so ring replay chunks never block on a full kernel socket buffer before
+/// the control reply delivers the app's end via `SCM_RIGHTS`), then switches
+/// to `Live` in [`SessionDataConn::activate`].
+enum SessionDataWriter {
+    Staging {
+        stream: UnixStream,
+        queued: Vec<(SessionHostFrame, Vec<u8>)>,
+        close_after_flush: bool,
+    },
+    Live(UnixStream),
+}
+
+/// One attached session's dedicated host-side Unix data socket.
+///
+/// A `WRITE_DEADLINE` or broken-pipe failure on this socket closes only this
+/// session's data connection and detaches only this session; the shared
+/// control socket and sibling sessions stay connected.
+struct SessionDataConn {
+    writer: Mutex<SessionDataWriter>,
+    control: UnixStream,
+    closed: AtomicBool,
+}
+
+impl SessionDataConn {
+    fn new_staged(stream: &UnixStream) -> std::io::Result<Self> {
+        prepare(stream)?;
+        Ok(Self {
+            writer: Mutex::new(SessionDataWriter::Staging {
+                stream: stream.try_clone()?,
+                queued: Vec::new(),
+                close_after_flush: false,
+            }),
+            control: stream.try_clone()?,
+            closed: AtomicBool::new(false),
+        })
+    }
+
+    fn send(&self, header: &SessionHostFrame, payload: &[u8]) -> Result<(), String> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err("the session's data socket is closed".into());
+        }
+        let mut writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        match &mut *writer {
+            SessionDataWriter::Staging { queued, .. } => {
+                queued.push((header.clone(), payload.to_vec()));
+                Ok(())
+            }
+            SessionDataWriter::Live(stream) => {
+                proto::write_frame(stream, header, payload).map_err(|error| {
+                    drop(writer);
+                    self.close();
+                    format!("the session's data socket failed: {error}")
+                })
+            }
+        }
+    }
+
+    /// Flushes any frames staged during `Spawn` / `Attach` / `AttachTracked`
+    /// (plus an optional `ReplayDone` marker) in exact FIFO order and switches
+    /// to direct live writes.
+    fn activate(&self, send_replay_done: bool) -> Result<(), String> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err("the session's data socket is closed".into());
+        }
+        let mut writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        let (queued, close_after_flush) = match &mut *writer {
+            SessionDataWriter::Staging {
+                stream,
+                queued,
+                close_after_flush,
+            } => {
+                let queued = std::mem::take(queued);
+                let close_after = *close_after_flush;
+                let live = stream.try_clone().map_err(|e| {
+                    self.close();
+                    format!("the session's data socket failed: {e}")
+                })?;
+                *writer = SessionDataWriter::Live(live);
+                (queued, close_after)
+            }
+            SessionDataWriter::Live(_) => return Ok(()),
+        };
+        let SessionDataWriter::Live(stream) = &mut *writer else {
+            unreachable!();
+        };
+        for (frame, payload) in queued {
+            if let Err(error) = proto::write_frame(stream, &frame, &payload) {
+                drop(writer);
+                self.close();
+                return Err(format!("the session's data socket failed: {error}"));
+            }
+        }
+        if send_replay_done {
+            if let Err(error) = proto::write_frame(stream, &SessionHostFrame::ReplayDone, &[]) {
+                drop(writer);
+                self.close();
+                return Err(format!("the session's data socket failed: {error}"));
+            }
+        }
+        drop(writer);
+        if close_after_flush {
+            self.close();
+        }
+        Ok(())
+    }
+
+    fn reply(&self, id: u64, result: Result<serde_json::Value, String>) {
+        let frame = match result {
+            Ok(ok) => SessionHostFrame::Reply {
+                id,
+                ok: Some(ok),
+                error: None,
             },
-            bytes,
-        ),
-        None => link.send(
-            &HostFrame::End {
-                session: session.to_owned(),
+            Err(error) => SessionHostFrame::Reply {
+                id,
+                ok: None,
+                error: Some(error),
             },
-            &[],
-        ),
+        };
+        if let Err(error) = self.send(&frame, &[]) {
+            log::debug!(target: "terminal_host", "a session reply was not delivered: {error}");
+        }
+    }
+
+    fn close(&self) {
+        if !self.closed.swap(true, Ordering::AcqRel) {
+            let _ = self.control.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    /// Closes the socket immediately if live, or schedules close right after
+    /// staged frames (such as a fast-exiting command's `Output` + `End`) flush.
+    fn close_after_flush(&self) {
+        let mut writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        if let SessionDataWriter::Staging {
+            close_after_flush, ..
+        } = &mut *writer
+        {
+            *close_after_flush = true;
+            return;
+        }
+        drop(writer);
+        self.close();
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+}
+
+type SessionDataSlot = Arc<Mutex<Option<Arc<SessionDataConn>>>>;
+
+/// Data socket handoff returned by `Host::control` for `Spawn`, `Attach`, and
+/// `AttachTracked`, sent with the control reply via `SCM_RIGHTS` and activated
+/// immediately afterwards.
+struct PendingDataAttach {
+    session: String,
+    app_fd: OwnedFd,
+    host_stream: UnixStream,
+    data_conn: Arc<SessionDataConn>,
+    send_replay_done: bool,
+}
+
+/// Output sink bound directly to one session's dedicated Unix data socket.
+/// A write failure (including `WRITE_DEADLINE`) detaches only this session.
+fn session_sink(host: Arc<Host>, session: String, data_conn: Arc<SessionDataConn>) -> OutputSink {
+    OutputSink::from_fn(move |_, data| {
+        let result = match data {
+            Some(bytes) => data_conn.send(&SessionHostFrame::Output, bytes),
+            None => data_conn.send(&SessionHostFrame::End, &[]),
+        };
+        if result.is_err() {
+            host.detach_stalled_session(&session, &data_conn);
+        }
+        result
     })
     .relayed_to_views()
 }
@@ -328,8 +512,13 @@ fn mark_signalled(payload: &mut crate::terminal::TerminalExitPayload, signalled:
     }
 }
 
-/// One session's events, as frames to the app, and its exit on disk first.
+/// One session's events: `loss` and `notice` travel exclusively on the
+/// session's dedicated data socket; `scan_drops` and `exit` travel on the
+/// shared control socket (with exit recorded on disk first).
 struct HostEvents {
+    session: String,
+    host: std::sync::Weak<Host>,
+    data_slot: SessionDataSlot,
     link: Arc<Link>,
     receipts: Arc<Receipts>,
     run_id: Option<String>,
@@ -339,12 +528,37 @@ struct HostEvents {
 
 impl SessionEvents for HostEvents {
     fn loss(&self, loss: TerminalLossPayload) {
-        let _ = self.link.send(&HostFrame::Loss { loss }, &[]);
+        let conn = self
+            .data_slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(conn) = conn {
+            if conn.send(&SessionHostFrame::Loss { loss }, &[]).is_err() {
+                if let Some(host) = self.host.upgrade() {
+                    host.detach_stalled_session(&self.session, &conn);
+                }
+            }
+        }
     }
 
     fn notice(&self, notice: crate::alerts::Notice) {
-        let notice = WireNotice::from_notice(&notice);
-        let _ = self.link.send(&HostFrame::Notice { notice }, &[]);
+        let conn = self
+            .data_slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(conn) = conn {
+            let notice = WireNotice::from_notice(&notice);
+            if conn
+                .send(&SessionHostFrame::Notice { notice }, &[])
+                .is_err()
+            {
+                if let Some(host) = self.host.upgrade() {
+                    host.detach_stalled_session(&self.session, &conn);
+                }
+            }
+        }
     }
 
     fn scan_drops(&self, dropped: u64) {
@@ -366,6 +580,16 @@ impl SessionEvents for HostEvents {
         if let Err(error) = self.receipts.exited(&ended) {
             log::error!(target: "terminal_host", "a session's exit could not be recorded: {error}");
         }
+        if let Some(host) = self.host.upgrade() {
+            host.remove_session_slot(&self.session);
+        } else if let Some(conn) = self
+            .data_slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            conn.close_after_flush();
+        }
         if let Err(error) = self.link.send(&HostFrame::Exit { ended }, &[]) {
             log::info!(target: "terminal_host", "a session ended with no app to tell; its receipt is kept: {error}");
         }
@@ -375,6 +599,8 @@ impl SessionEvents for HostEvents {
 struct Host {
     engine: Engine,
     link: Arc<Link>,
+    /// Per-session active data sockets, keyed by session id.
+    session_slots: Mutex<HashMap<String, SessionDataSlot>>,
     receipts: Arc<Receipts>,
     /// Each session's saved output, or why the store could not be opened: a
     /// host that cannot keep transcripts still holds terminals, and says so
@@ -399,11 +625,93 @@ impl Host {
         self.engine.lock_sessions().len()
     }
 
-    fn sink(&self) -> OutputSink {
-        link_sink(self.link.clone())
+    fn session_slot(&self, session: &str) -> Option<SessionDataSlot> {
+        self.session_slots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(session)
+            .cloned()
     }
 
-    fn control(&self, request: Request) -> Result<serde_json::Value, String> {
+    fn close_session_data(&self, session: &str) {
+        if let Some(slot) = self.session_slot(session) {
+            let old = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+            if let Some(conn) = old {
+                conn.close();
+            }
+        }
+    }
+
+    fn remove_session_slot(&self, session: &str) {
+        let removed = self
+            .session_slots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(session);
+        if let Some(slot) = removed {
+            let old = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+            if let Some(conn) = old {
+                conn.close_after_flush();
+            }
+        }
+    }
+
+    fn close_all_session_data(&self) {
+        let slots: Vec<SessionDataSlot> = self
+            .session_slots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect();
+        for slot in slots {
+            let old = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+            if let Some(conn) = old {
+                conn.close();
+            }
+        }
+    }
+
+    /// Closes a stalled or broken session data socket and detaches ONLY that
+    /// session asynchronously (avoiding any lock inversion with the session's
+    /// ring lock). Never closes the shared control socket.
+    fn detach_stalled_session(self: &Arc<Self>, session: &str, failed: &Arc<SessionDataConn>) {
+        failed.close();
+        let cleared = if let Some(slot) = self.session_slot(session) {
+            let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.as_ref().is_some_and(|c| Arc::ptr_eq(c, failed)) {
+                *guard = None;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !cleared {
+            return;
+        }
+        let host = self.clone();
+        let session_owned = session.to_owned();
+        if let Err(error) = self.engine.control.spawn("host_detach_stalled", move || {
+            let still_unattached = host.session_slot(&session_owned).is_none_or(|slot| {
+                slot.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .is_none()
+            });
+            if still_unattached {
+                let _ = engine::detach_session(&host.engine, &session_owned);
+            }
+            Ok(())
+        }) {
+            log::warn!(target: "terminal_host", "could not schedule detach for stalled session {session}: {error}");
+        }
+    }
+
+    fn control(
+        self: &Arc<Self>,
+        request: Request,
+    ) -> Result<(serde_json::Value, Option<PendingDataAttach>), String> {
         match request {
             Request::Spawn { request } => {
                 let session = request.session_id.clone();
@@ -438,29 +746,56 @@ impl Host {
                         }
                     }
                 }
+                let (host_stream, app_stream) = proto::create_session_socketpair()
+                    .map_err(|e| format!("could not allocate session data socketpair: {e}"))?;
+                let data_conn = Arc::new(
+                    SessionDataConn::new_staged(&host_stream)
+                        .map_err(|e| format!("could not prepare session data socket: {e}"))?,
+                );
+                let data_slot: SessionDataSlot = Arc::new(Mutex::new(Some(data_conn.clone())));
+                self.session_slots
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(session.clone(), data_slot.clone());
                 let events = Arc::new(HostEvents {
+                    session: session.clone(),
+                    host: Arc::downgrade(self),
+                    data_slot,
                     link: self.link.clone(),
                     receipts: self.receipts.clone(),
                     run_id: request.run_id.clone(),
                     signalled: self.signalled.clone(),
                 });
-                match engine::start_unobserved(&self.engine, request, self.sink(), events) {
+                let sink = session_sink(self.clone(), session.clone(), data_conn.clone());
+                match engine::start_unobserved(&self.engine, request, sink, events) {
                     Ok(started) => {
                         let (process, process_error) = match started.process {
                             Ok(process) => (Some(process), None),
                             Err(error) => (None, Some(error)),
                         };
-                        json(proto::SpawnReply {
+                        let value = json(proto::SpawnReply {
                             spawned: started.spawned,
                             process,
                             process_error,
-                        })
+                        })?;
+                        Ok((
+                            value,
+                            Some(PendingDataAttach {
+                                session,
+                                app_fd: app_stream.into(),
+                                host_stream,
+                                data_conn,
+                                send_replay_done: false,
+                            }),
+                        ))
                     }
                     Err(error) => {
                         // Only a session whose reader never started has no
                         // exit coming; one that started reports its own.
                         self.engine.ring_taps.disarm(&session);
                         if !self.engine.lock_sessions().contains_key(&session) {
+                            self.remove_session_slot(&session);
+                            data_conn.close();
                             self.receipts.discard(&session);
                             if let Ok(transcripts) = &self.transcripts {
                                 transcripts.discard(&session);
@@ -470,60 +805,177 @@ impl Host {
                     }
                 }
             }
-            Request::Detach { session } => json(engine::detach_session(&self.engine, &session)?),
-            Request::DetachAll => json(engine::detach_all(&self.engine)),
+            Request::Detach { session } => {
+                let detached = engine::detach_session(&self.engine, &session)?;
+                self.close_session_data(&session);
+                Ok((json(detached)?, None))
+            }
+            Request::DetachAll => {
+                let detached = engine::detach_all(&self.engine);
+                self.close_all_session_data();
+                Ok((json(detached)?, None))
+            }
             Request::Attach {
                 session,
                 rows,
                 cols,
-            } => json(engine::attach_session(
-                &self.engine,
-                &session,
-                rows,
-                cols,
-                self.sink(),
-            )?),
-            Request::AttachTracked { run_id, rows, cols } => json(engine::attach_tracked_session(
-                &self.engine,
-                &run_id,
-                rows,
-                cols,
-                self.sink(),
-            )),
-            Request::Kill { session } => json(engine::kill_session(&self.engine, &session)?),
-            Request::StopAll => json(engine::shutdown_sessions(&self.engine)?),
-            Request::List => json(engine::list_sessions(&self.engine)?),
-            Request::Context { session } => json(engine::session_context(&self.engine, &session)?),
-            Request::Foreground { session } => json(crate::terminal::engine_foreground_fast(
-                &self.engine,
-                &session,
-            )?),
-            Request::ListeningPorts { session } => {
-                json(engine::session_listening_ports(&self.engine, &session)?)
+            } => {
+                let data_slot = self
+                    .session_slot(&session)
+                    .ok_or_else(|| format!("Terminal session '{session}' has ended"))?;
+                {
+                    let guard = data_slot.lock().unwrap_or_else(PoisonError::into_inner);
+                    if guard.as_ref().is_some_and(|c| !c.is_closed()) {
+                        return Err("This terminal is already shown in a tab.".into());
+                    }
+                }
+                let (host_stream, app_stream) = proto::create_session_socketpair()
+                    .map_err(|e| format!("could not allocate session data socketpair: {e}"))?;
+                let data_conn = Arc::new(
+                    SessionDataConn::new_staged(&host_stream)
+                        .map_err(|e| format!("could not prepare session data socket: {e}"))?,
+                );
+                {
+                    let mut guard = data_slot.lock().unwrap_or_else(PoisonError::into_inner);
+                    if guard.as_ref().is_some_and(|c| !c.is_closed()) {
+                        data_conn.close();
+                        return Err("This terminal is already shown in a tab.".into());
+                    }
+                    *guard = Some(data_conn.clone());
+                }
+                let sink = session_sink(self.clone(), session.clone(), data_conn.clone());
+                match engine::attach_session(&self.engine, &session, rows, cols, sink) {
+                    Ok(spawned) => Ok((
+                        json(spawned)?,
+                        Some(PendingDataAttach {
+                            session,
+                            app_fd: app_stream.into(),
+                            host_stream,
+                            data_conn,
+                            send_replay_done: true,
+                        }),
+                    )),
+                    Err(error) => {
+                        let mut guard = data_slot.lock().unwrap_or_else(PoisonError::into_inner);
+                        if guard.as_ref().is_some_and(|c| Arc::ptr_eq(c, &data_conn)) {
+                            *guard = None;
+                        }
+                        data_conn.close();
+                        Err(error)
+                    }
+                }
             }
-            Request::Receipts => json(self.receipts.pending()),
-            Request::Forget { session } => json(self.receipts.forget(&session)?),
+            Request::AttachTracked { run_id, rows, cols } => {
+                let target_session = engine::list_sessions(&self.engine).ok().and_then(|listed| {
+                    listed
+                        .into_iter()
+                        .find(|l| l.run_id.as_deref() == Some(run_id.as_str()) && !l.ending)
+                        .map(|l| l.id)
+                });
+                let Some(session) = target_session else {
+                    return Ok((serde_json::Value::Null, None));
+                };
+                let Some(data_slot) = self.session_slot(&session) else {
+                    return Ok((serde_json::Value::Null, None));
+                };
+                let (host_stream, app_stream) = proto::create_session_socketpair()
+                    .map_err(|e| format!("could not allocate session data socketpair: {e}"))?;
+                let data_conn = Arc::new(
+                    SessionDataConn::new_staged(&host_stream)
+                        .map_err(|e| format!("could not prepare session data socket: {e}"))?,
+                );
+                let previous = data_slot
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .replace(data_conn.clone());
+                let sink = session_sink(self.clone(), session.clone(), data_conn.clone());
+                match engine::attach_tracked_session(&self.engine, &run_id, rows, cols, sink) {
+                    Some(spawned) if spawned.id == session => {
+                        if let Some(prev) = previous {
+                            prev.close();
+                        }
+                        Ok((
+                            json(Some(spawned))?,
+                            Some(PendingDataAttach {
+                                session,
+                                app_fd: app_stream.into(),
+                                host_stream,
+                                data_conn,
+                                send_replay_done: true,
+                            }),
+                        ))
+                    }
+                    other => {
+                        let mut guard = data_slot.lock().unwrap_or_else(PoisonError::into_inner);
+                        if guard.as_ref().is_some_and(|c| Arc::ptr_eq(c, &data_conn)) {
+                            *guard = previous;
+                        }
+                        data_conn.close();
+                        Ok((json(other)?, None))
+                    }
+                }
+            }
+            Request::Kill { session } => {
+                engine::kill_session(&self.engine, &session)?;
+                self.close_session_data(&session);
+                Ok((json(())?, None))
+            }
+            Request::StopAll => {
+                engine::shutdown_sessions(&self.engine)?;
+                self.close_all_session_data();
+                Ok((json(())?, None))
+            }
+            Request::List => Ok((json(engine::list_sessions(&self.engine)?)?, None)),
+            Request::Context { session } => Ok((
+                json(engine::session_context(&self.engine, &session)?)?,
+                None,
+            )),
+            Request::Foreground { session } => Ok((
+                json(crate::terminal::engine_foreground_fast(
+                    &self.engine,
+                    &session,
+                )?)?,
+                None,
+            )),
+            Request::ListeningPorts { session } => Ok((
+                json(engine::session_listening_ports(&self.engine, &session)?)?,
+                None,
+            )),
+            Request::Receipts => Ok((json(self.receipts.pending())?, None)),
+            Request::Forget { session } => Ok((json(self.receipts.forget(&session)?)?, None)),
             Request::Transcript {
                 session,
                 max_bytes,
                 redact,
                 run_id,
-            } => json(match &self.transcripts {
-                Ok(transcripts) => transcripts.read(&session, max_bytes, redact, run_id.as_deref()),
-                Err(why) => TranscriptRead::Unreadable {
-                    reason: format!("this host could not open its transcript store: {why}"),
-                },
-            }),
-            Request::Telemetry { session } => {
-                json(engine::session_telemetry(&self.engine, &session))
-            }
+            } => Ok((
+                json(match &self.transcripts {
+                    Ok(transcripts) => {
+                        transcripts.read(&session, max_bytes, redact, run_id.as_deref())
+                    }
+                    Err(why) => TranscriptRead::Unreadable {
+                        reason: format!("this host could not open its transcript store: {why}"),
+                    },
+                })?,
+                None,
+            )),
+            Request::Telemetry { session } => Ok((
+                json(engine::session_telemetry(&self.engine, &session))?,
+                None,
+            )),
             Request::SetAgentMeta { session, meta } => {
                 self.engine.record_agent_meta_local(&session, meta);
-                json(())
+                Ok((json(())?, None))
             }
-            Request::OrchestrationSnapshot => json(engine::hosted_session_snapshot(&self.engine)),
-            Request::Wakeups { session } => json(engine::reader_wakeups(&self.engine, &session)),
-            Request::Size { session } => json(engine::pty_size(&self.engine, &session)?),
+            Request::OrchestrationSnapshot => {
+                Ok((json(engine::hosted_session_snapshot(&self.engine))?, None))
+            }
+            Request::Wakeups { session } => {
+                Ok((json(engine::reader_wakeups(&self.engine, &session))?, None))
+            }
+            Request::Size { session } => {
+                Ok((json(engine::pty_size(&self.engine, &session)?)?, None))
+            }
             Request::Hold { session } => {
                 let hold = engine::hold_master(&self.engine, &session)?;
                 if let Some(earlier) = self
@@ -534,7 +986,7 @@ impl Host {
                 {
                     earlier.release();
                 }
-                json(())
+                Ok((json(())?, None))
             }
             Request::Release { session } => {
                 let hold = self
@@ -545,38 +997,25 @@ impl Host {
                 if let Some(hold) = hold {
                     hold.release();
                 }
-                json(())
+                Ok((json(())?, None))
             }
             Request::Hello { .. }
             | Request::Retire
-            | Request::Write { .. }
-            | Request::Resize { .. }
-            | Request::Ack { .. }
             | Request::Background { .. }
             | Request::Limit { .. }
             | Request::Stall { .. } => Err("not a control request".into()),
         }
     }
 
-    /// One request: keystrokes and resizes on the session's own lanes, the
-    /// cheap bookkeeping inline, everything else on the control pool, so a
-    /// close waiting out its hangup grace never holds up typing.
-    fn dispatch(self: &Arc<Self>, conn: &Arc<Conn>, id: u64, request: Request, payload: Vec<u8>) {
+    /// One global control request on `ptyd-v7.sock`: cheap bookkeeping inline,
+    /// lifecycle RPCs on the control pool. Per-session `Write`, `Resize`, and
+    /// `Ack` arrive on each session's dedicated data socket (`serve_session_data`).
+    fn dispatch(self: &Arc<Self>, conn: &Arc<Conn>, id: u64, request: Request, _payload: Vec<u8>) {
         match request {
             Request::Hello { .. } | Request::Retire => conn.reply(
                 id,
                 Err("this connection has already introduced itself".into()),
             ),
-            // Inline: a counter update under a short lock. Answered, so an
-            // acknowledgement the window refuses is refused to the view, as
-            // in-process.
-            Request::Ack { session, bytes } => {
-                conn.reply(
-                    id,
-                    engine::acknowledge_output(&self.engine, &session, bytes)
-                        .map(|()| serde_json::Value::Null),
-                );
-            }
             Request::Background { sessions } => {
                 engine::set_background_sessions(&self.engine, &sessions);
                 conn.reply(id, json(()));
@@ -590,48 +1029,65 @@ impl Host {
                     .set_output_stall_timeout(Duration::from_millis(ms));
                 conn.reply(id, json(()));
             }
-            Request::Write { session } => {
-                let lane = match self.engine.input_lane(&session) {
-                    Ok(lane) => lane,
-                    Err(error) => return conn.reply(id, Err(error)),
-                };
-                let (host, reply_to) = (self.clone(), conn.clone());
-                let queued = lane.spawn("terminal_write", move || {
-                    let written = engine::write_pty_bytes(&host.engine, &session, &payload);
-                    reply_to.reply(id, written.clone().map(|()| serde_json::Value::Null));
-                    written
-                });
-                if let Err(error) = queued {
-                    conn.reply(id, Err(error));
-                }
-            }
-            Request::Resize {
-                session,
-                rows,
-                cols,
-            } => {
-                let lane = match self.engine.geometry_lane(&session) {
-                    Ok(lane) => lane,
-                    Err(error) => return conn.reply(id, Err(error)),
-                };
-                let (host, reply_to) = (self.clone(), conn.clone());
-                let queued = lane.spawn("terminal_resize", move || {
-                    let resized = engine::resize_session(&host.engine, &session, rows, cols);
-                    reply_to.reply(id, resized.clone().map(|()| serde_json::Value::Null));
-                    resized
-                });
-                if let Err(error) = queued {
-                    conn.reply(id, Err(error));
-                }
-            }
             request => {
                 let operation = operation_label(&request);
                 let (host, reply_to) = (self.clone(), conn.clone());
                 let queued = self.engine.control.spawn(operation, move || {
-                    let result = host.control(request);
-                    let outcome = result.as_ref().map(|_| ()).map_err(Clone::clone);
-                    reply_to.reply(id, result);
-                    outcome
+                    match host.control(request) {
+                        Ok((value, Some(pending))) => {
+                            let PendingDataAttach {
+                                session,
+                                app_fd,
+                                host_stream,
+                                data_conn,
+                                send_replay_done,
+                            } = pending;
+                            let reader_host = host.clone();
+                            let reader_session = session.clone();
+                            let reader_conn = data_conn.clone();
+                            let spawned = crate::supervisor::spawn_one_of_many(
+                                format!("terminal-session-data-{session}"),
+                                "terminal session data reader",
+                                move || {
+                                    serve_session_data(
+                                        reader_host,
+                                        reader_session,
+                                        host_stream,
+                                        reader_conn,
+                                    )
+                                },
+                            );
+                            if let Err(error) = spawned {
+                                host.detach_stalled_session(&session, &data_conn);
+                                reply_to.reply(
+                                    id,
+                                    Err(format!("could not start session data reader: {error}")),
+                                );
+                                return Err(error.to_string());
+                            }
+                            if reply_to.reply_with_fd(id, Ok(value), Some(app_fd)).is_err() {
+                                // Control socket dropped before the app received the fd.
+                                host.detach_stalled_session(&session, &data_conn);
+                                return Err("control reply failed".into());
+                            }
+                            if let Err(error) = data_conn.activate(send_replay_done) {
+                                log::debug!(
+                                    target: "terminal_host",
+                                    "activating session data socket failed: {error}"
+                                );
+                                host.detach_stalled_session(&session, &data_conn);
+                            }
+                            Ok(())
+                        }
+                        Ok((value, None)) => {
+                            reply_to.reply(id, Ok(value));
+                            Ok(())
+                        }
+                        Err(error) => {
+                            reply_to.reply(id, Err(error.clone()));
+                            Err(error)
+                        }
+                    }
                 });
                 if let Err(error) = queued {
                     conn.reply(id, Err(error));
@@ -641,7 +1097,7 @@ impl Host {
     }
 
     /// The connection ended. If it was the current one, every session loses its
-    /// view, exactly as a page reload would, and keeps running.
+    /// view and its dedicated data socket closes cleanly, while PTYs stay alive.
     fn disconnected(&self, conn: &Arc<Conn>) {
         conn.close();
         {
@@ -677,11 +1133,97 @@ impl Host {
         }
         let _finish = Finish(self);
         let detached = engine::detach_all(&self.engine);
+        self.close_all_session_data();
         let holds = std::mem::take(&mut *self.holds.lock().unwrap_or_else(PoisonError::into_inner));
         for (_, hold) in holds {
             hold.release();
         }
         log::info!(target: "terminal_host", "the app disconnected; {detached} session(s) left running");
+    }
+}
+
+/// Serves one attached session's dedicated Unix data socket (`Write`, `Resize`,
+/// `Ack`). Runs on its own thread so heavy output or slow writes on another
+/// tab never block this session's input or acks.
+fn serve_session_data(
+    host: Arc<Host>,
+    session: String,
+    stream: UnixStream,
+    data_conn: Arc<SessionDataConn>,
+) {
+    struct DataGuard<'a>(&'a Arc<Host>, &'a str, &'a Arc<SessionDataConn>);
+    impl Drop for DataGuard<'_> {
+        fn drop(&mut self) {
+            self.0.detach_stalled_session(self.1, self.2);
+        }
+    }
+    let _guard = DataGuard(&host, &session, &data_conn);
+    let mut reader = BufReader::new(stream);
+    loop {
+        let frame = match proto::read_frame(&mut reader) {
+            Ok(Some(frame)) => frame,
+            Ok(None) => break,
+            Err(error) => {
+                if !data_conn.is_closed() {
+                    log::debug!(target: "terminal_host", "session {session} data socket ended: {error}");
+                }
+                break;
+            }
+        };
+        let (header, payload) = frame;
+        let envelope = match proto::decode::<SessionEnvelope>(&header) {
+            Ok(envelope) => envelope,
+            Err(error) => {
+                log::warn!(target: "terminal_host", "unreadable session frame on {session}; detaching: {error}");
+                break;
+            }
+        };
+        let id = envelope.id;
+        match envelope.request {
+            SessionRequest::Ack { bytes } => {
+                data_conn.reply(
+                    id,
+                    engine::acknowledge_output(&host.engine, &session, bytes)
+                        .map(|()| serde_json::Value::Null),
+                );
+            }
+            SessionRequest::Write => {
+                let lane = match host.engine.input_lane(&session) {
+                    Ok(lane) => lane,
+                    Err(error) => {
+                        data_conn.reply(id, Err(error));
+                        continue;
+                    }
+                };
+                let (host, reply_to, session) = (host.clone(), data_conn.clone(), session.clone());
+                let queued = lane.spawn("terminal_write", move || {
+                    let written = engine::write_pty_bytes(&host.engine, &session, &payload);
+                    reply_to.reply(id, written.clone().map(|()| serde_json::Value::Null));
+                    written
+                });
+                if let Err(error) = queued {
+                    data_conn.reply(id, Err(error));
+                }
+            }
+            SessionRequest::Resize { rows, cols } => {
+                let lane = match host.engine.geometry_lane(&session) {
+                    Ok(lane) => lane,
+                    Err(error) => {
+                        data_conn.reply(id, Err(error));
+                        continue;
+                    }
+                };
+                let (host, reply_to, session) = (host.clone(), data_conn.clone(), session.clone());
+                let queued = lane.spawn("terminal_resize", move || {
+                    let resized = engine::resize_session(&host.engine, &session, rows, cols);
+                    reply_to.reply(id, resized.clone().map(|()| serde_json::Value::Null));
+                    resized
+                });
+                if let Err(error) = queued {
+                    data_conn.reply(id, Err(error));
+                }
+            }
+        }
     }
 }
 
@@ -923,6 +1465,7 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
     let host = Arc::new(Host {
         engine,
         link: Arc::default(),
+        session_slots: Mutex::default(),
         receipts,
         transcripts,
         holds: Mutex::default(),

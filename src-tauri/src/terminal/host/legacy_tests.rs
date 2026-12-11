@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// The protocol the app under test pretends to speak.
-const PRETEND: u32 = 6;
+const PRETEND: u32 = 7;
 /// A deadline short enough for a test to wait out and long enough not to flake.
 const SHORT: Duration = Duration::from_millis(400);
 
@@ -309,7 +309,9 @@ fn a_protocol_without_a_dialect_is_reported_and_never_connected_to() {
     assert_eq!(scan.hosts[0].protocol, 3);
     assert_eq!(scan.hosts[0].status, LegacyStatus::NoCompat);
     assert_eq!(fake.accepts.load(Ordering::Acquire), 0);
-    assert!(!has_compat(PRETEND) && !has_compat(3) && has_compat(4) && has_compat(5));
+    assert!(
+        !has_compat(PRETEND) && !has_compat(3) && has_compat(4) && has_compat(5) && has_compat(6)
+    );
 }
 
 #[test]
@@ -656,4 +658,68 @@ fn discover_with_legacy_scans_legacy_dir_alongside_primary() {
         fake_legacy.dir().join(super::super::socket_name(4))
     );
     assert!(matches!(scan.hosts[0].status, LegacyStatus::Listed { .. }));
+}
+
+#[test]
+fn a_protocol_six_host_is_discovered_inspected_and_stopped_by_protocol_seven() {
+    const { assert!(proto::PROTOCOL == 7, "this build must speak protocol 7") };
+    let v6_handler: Handler = Arc::new(|stream, header| match header["op"].as_str().unwrap() {
+        "hello" => reply(
+            stream,
+            header,
+            json!({"protocol": 6, "build": "0.9.6", "pid": 6060, "sessions": 1}),
+        ),
+        "list" => reply(stream, header, json!([listing("term-v6-a")])),
+        "kill" => reply(stream, header, Value::Null),
+        "transcript" => reply(
+            stream,
+            header,
+            serde_json::to_value(TranscriptRead::Found(TranscriptTail {
+                data_b64: "djY=".into(),
+                bytes: 2,
+                retained: 2,
+                total_bytes: 2,
+                truncated: false,
+                rotated: false,
+                clipped: false,
+                gap_markers: 0,
+                unrecorded_bytes: 0,
+                redacted: false,
+                live: true,
+                settled: true,
+                recording_error: None,
+                run_id: None,
+            }))
+            .unwrap(),
+        ),
+        _ => false,
+    });
+    let fake = Fake::on(6, v6_handler);
+    let scan = discover(fake.dir(), proto::PROTOCOL);
+    assert_eq!(scan.hosts.len(), 1, "{:?}", scan.hosts);
+    assert_eq!(scan.hosts[0].protocol, 6);
+    assert!(
+        matches!(
+            &scan.hosts[0].status,
+            LegacyStatus::Listed { info, sessions }
+                if info.protocol == 6 && sessions.len() == 1 && sessions[0].id == "term-v6-a"
+        ),
+        "{:?}",
+        scan.hosts[0].status
+    );
+    let mut host = LegacyHost::connect(fake.dir(), 6).unwrap();
+    let sessions = host.list().unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].id, "term-v6-a");
+    let crate::terminal::TranscriptRead::Found(tail) =
+        host.transcript_tail("term-v6-a", 4096, false).unwrap()
+    else {
+        panic!("expected transcript");
+    };
+    assert_eq!(tail.data_b64, "djY=");
+    host.kill("term-v6-a").unwrap();
+    assert_eq!(
+        fake.ops(),
+        ["hello", "list", "hello", "list", "transcript", "kill"]
+    );
 }

@@ -705,3 +705,580 @@ fn a_missing_host_binary_fails_closed_instead_of_running_in_process() {
         "failed host launch must record a trouble message"
     );
 }
+
+#[cfg(target_os = "linux")]
+fn count_open_fds(pid: u32) -> usize {
+    std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .expect("read /proc/<pid>/fd")
+        .count()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn count_open_fds(_pid: u32) -> usize {
+    0
+}
+
+/// AC1 (Stress test): flooding 4 sessions must not delay `write_to_session`
+/// (`write_blocking`) or `OutputSink` delivery on a 5th interactive session.
+#[test]
+fn flooding_four_sessions_does_not_delay_fifth_interactive_session() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tauri::ipc::{Channel, InvokeResponseBody};
+
+    let dir = host_dir();
+    let repo = repo();
+    let app = App::new(dir.path());
+    let _stop = Stop(app.state.clone());
+
+    let flood_bytes: Vec<Arc<AtomicUsize>> =
+        (0..4).map(|_| Arc::new(AtomicUsize::new(0))).collect();
+    let mut flood_ids = Vec::new();
+    for (i, counter) in flood_bytes.iter().enumerate() {
+        let counter = counter.clone();
+        let acks = app.state.clone();
+        let session_id_holder: Arc<Mutex<Option<String>>> = Arc::default();
+        let sid_ref = session_id_holder.clone();
+        let ch = Channel::new(move |body| {
+            if let InvokeResponseBody::Raw(bytes) = body {
+                counter.fetch_add(bytes.len(), Ordering::Relaxed);
+                if let Some(id) = sid_ref.lock().unwrap().as_deref() {
+                    let _ = waylode_lib::terminal::acknowledge_output(&acks, id, bytes.len());
+                }
+            }
+            Ok(())
+        });
+        let spawned = spawn_session(
+            app.app.handle(),
+            &app.state,
+            repo.path().to_str().unwrap(),
+            24,
+            80,
+            Some("/bin/sh".into()),
+            Some(vec![
+                "-c".into(),
+                format!(
+                    "while true; do printf 'FLOOD-{i}-0123456789abcdef0123456789abcdef0123456789abcdef\\n'; done"
+                ),
+            ]),
+            None,
+            OutputSink::channel(ch),
+        )
+        .unwrap();
+        *session_id_holder.lock().unwrap() = Some(spawned.id.clone());
+        flood_ids.push(spawned.id);
+    }
+
+    // Confirm all 4 flooders are actively streaming output over their dedicated data sockets.
+    for (i, counter) in flood_bytes.iter().enumerate() {
+        assert!(
+            wait_for(Duration::from_secs(10), || {
+                counter.load(Ordering::Relaxed) >= 4096
+            }),
+            "flooder {i} never produced output"
+        );
+    }
+
+    // Spawn 5th interactive session with its own dedicated OutputSink::channel.
+    let (echo_tx, echo_rx) = mpsc::channel::<Vec<u8>>();
+    let acks = app.state.clone();
+    let interactive_id_holder: Arc<Mutex<Option<String>>> = Arc::default();
+    let interactive_id_ref = interactive_id_holder.clone();
+    let interactive_ch = Channel::new(move |body| {
+        if let InvokeResponseBody::Raw(bytes) = body {
+            if let Some(id) = interactive_id_ref.lock().unwrap().as_deref() {
+                let _ = waylode_lib::terminal::acknowledge_output(&acks, id, bytes.len());
+            }
+            let _ = echo_tx.send(bytes);
+        }
+        Ok(())
+    });
+    let interactive = spawn_session(
+        app.app.handle(),
+        &app.state,
+        repo.path().to_str().unwrap(),
+        24,
+        80,
+        Some("/bin/sh".into()),
+        Some(vec![
+            "-c".into(),
+            "printf 'READY\\n'; while IFS= read -r line; do printf 'ECHO:%s\\n' \"$line\"; done"
+                .into(),
+        ]),
+        None,
+        OutputSink::channel(interactive_ch),
+    )
+    .unwrap()
+    .id;
+    *interactive_id_holder.lock().unwrap() = Some(interactive.clone());
+
+    let wait_for_marker =
+        |rx: &mpsc::Receiver<Vec<u8>>, marker: &str, within: Duration| -> Duration {
+            let started = Instant::now();
+            let mut buf = String::new();
+            while !buf.contains(marker) {
+                let left = within.saturating_sub(started.elapsed());
+                assert!(
+                    !left.is_zero(),
+                    "timed out after {within:?} waiting for {marker:?} (got {buf:?})"
+                );
+                let chunk = rx
+                    .recv_timeout(left)
+                    .unwrap_or_else(|_| panic!("timed out waiting for {marker:?} (got {buf:?})"));
+                buf.push_str(&String::from_utf8_lossy(&chunk));
+            }
+            started.elapsed()
+        };
+
+    wait_for_marker(&echo_rx, "READY", Duration::from_secs(10));
+
+    let mut worst_write = Duration::ZERO;
+    let mut worst_rtt = Duration::ZERO;
+    for step in 0..20 {
+        let token = format!("ping-{step:02}");
+        let t0 = Instant::now();
+        write_to_session(&app.state, &interactive, &format!("{token}\n")).unwrap();
+        let write_took = t0.elapsed();
+        worst_write = worst_write.max(write_took);
+        let expected = format!("ECHO:{token}");
+        let rtt = t0.elapsed() + wait_for_marker(&echo_rx, &expected, Duration::from_secs(5));
+        worst_rtt = worst_rtt.max(rtt);
+    }
+
+    assert!(
+        worst_write < Duration::from_secs(1),
+        "write_blocking on interactive session was delayed by flooders: {worst_write:?}"
+    );
+    assert!(
+        worst_rtt < Duration::from_secs(2),
+        "interactive echo round-trip was delayed by flooders: {worst_rtt:?}"
+    );
+}
+
+/// AC2 (Fault-injection test): blocking one session's data socket past
+/// `WRITE_DEADLINE` (5s) detaches only that session while the control socket
+/// and sibling sessions stay connected and interactive.
+#[test]
+fn stalled_session_data_socket_detaches_only_that_session() {
+    use std::io::BufReader;
+    use std::os::unix::net::UnixStream;
+    use waylode_lib::terminal::host::proto::{
+        self, Envelope, HostFrame, Request, SessionEnvelope, SessionHostFrame, SessionRequest,
+        PROTOCOL,
+    };
+    use waylode_lib::terminal::{Place, SpawnRequest, TerminalListing};
+
+    let dir = host_dir();
+    let repo = repo();
+    // Bootstrap a real waylode-ptyd host via a temporary App, then disconnect
+    // so our raw protocol-7 test client can take the single-app control slot.
+    {
+        let boot = App::new(dir.path());
+        boot.state.connect_host().unwrap();
+        boot.state.disconnect_host();
+    }
+
+    let socket = dir
+        .path()
+        .join(waylode_lib::terminal::host::socket_name(PROTOCOL));
+    let mut ctrl = UnixStream::connect(&socket).expect("connect to waylode-ptyd");
+    ctrl.set_read_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
+    ctrl.set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+
+    let mut next_id = 1u64;
+    let mut call_ctrl =
+        |ctrl: &mut UnixStream, request: Request| -> (serde_json::Value, Option<UnixStream>) {
+            let id = next_id;
+            next_id += 1;
+            proto::write_frame(ctrl, &Envelope { id, request }, &[]).unwrap();
+            loop {
+                let (header, _payload, fd) = proto::read_frame_with_fd(ctrl)
+                    .unwrap()
+                    .expect("control EOF");
+                match proto::decode::<HostFrame>(&header).unwrap() {
+                    HostFrame::Reply {
+                        id: got, ok, error, ..
+                    } if got == id => {
+                        assert!(error.is_none(), "control RPC failed: {error:?}");
+                        return (
+                            ok.unwrap_or(serde_json::Value::Null),
+                            fd.map(UnixStream::from),
+                        );
+                    }
+                    HostFrame::ScanDrops { .. } | HostFrame::Exit { .. } => continue,
+                    other => panic!("unexpected control frame: {other:?}"),
+                }
+            }
+        };
+
+    // Handshake.
+    let _ = call_ctrl(
+        &mut ctrl,
+        Request::Hello {
+            protocol: PROTOCOL,
+            build: "test".into(),
+        },
+    );
+
+    let make_spawn = |id: &str, script: &str| SpawnRequest {
+        session_id: id.to_owned(),
+        place: Place::Task {
+            cwd: repo.path().to_str().unwrap().to_owned(),
+        },
+        rows: 24,
+        cols: 80,
+        program: Some("/bin/sh".into()),
+        args: Some(vec!["-c".into(), script.into()]),
+        env: None,
+        run_id: None,
+        parent_session_id: None,
+        child_launcher: None,
+        child_title: None,
+        token_hash_hex: None,
+        isolation: None,
+    };
+
+    // Spawn Session A (floods continuously; we intentionally NEVER read from its data socket).
+    let (_, data_a) = call_ctrl(
+        &mut ctrl,
+        Request::Spawn {
+            request: make_spawn(
+                "term-1-a",
+                "while true; do printf 'STALL-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\\n'; done",
+            ),
+        },
+    );
+    let mut stalled_socket = data_a.expect("Session A must receive SCM_RIGHTS fd");
+    {
+        use std::os::fd::AsRawFd;
+        let small: libc::c_int = 4096;
+        // SAFETY: valid socket fd and c_int buffer length.
+        unsafe {
+            libc::setsockopt(
+                stalled_socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                (&small as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+    // Keep OutputFlow credit open in the background while never reading from
+    // `stalled_socket`, so the host's Unix socket send buffer fills completely
+    // and hits `SO_SNDTIMEO` (`WRITE_DEADLINE = 5s`).
+    let _ack_feeder = std::thread::spawn(move || {
+        for ack_id in 1u64..=40 {
+            let _ = proto::write_frame(
+                &mut stalled_socket,
+                &SessionEnvelope {
+                    id: ack_id,
+                    request: SessionRequest::Ack { bytes: 65536 },
+                },
+                &[],
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        // Keep the fd open (unread) past WRITE_DEADLINE.
+        std::thread::sleep(Duration::from_secs(15));
+    });
+
+    // Spawn Session B (healthy interactive sibling).
+    let (_, data_b) = call_ctrl(
+        &mut ctrl,
+        Request::Spawn {
+            request: make_spawn(
+                "term-2-b",
+                "printf 'B-READY\\n'; while IFS= read -r line; do printf 'B-GOT:%s\\n' \"$line\"; done",
+            ),
+        },
+    );
+    let mut stream_b = data_b.expect("Session B must receive SCM_RIGHTS fd");
+    stream_b
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut reader_b = BufReader::new(stream_b.try_clone().unwrap());
+
+    // Wait for Session A to hit WRITE_DEADLINE (5s) and be detached by the host.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut detached_a = false;
+    while Instant::now() < deadline {
+        let (val, _) = call_ctrl(&mut ctrl, Request::List);
+        let list: Vec<TerminalListing> = serde_json::from_value(val).unwrap();
+        let a = list.iter().find(|s| s.id == "term-1-a").unwrap();
+        let b = list.iter().find(|s| s.id == "term-2-b").unwrap();
+        assert!(
+            !b.detached,
+            "sibling session B must stay attached while session A stalls"
+        );
+        if a.detached {
+            detached_a = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(
+        detached_a,
+        "stalled session A was not detached after WRITE_DEADLINE"
+    );
+
+    // Sibling Session B's data socket must still be live and interactive.
+    proto::write_frame(
+        &mut stream_b,
+        &SessionEnvelope {
+            id: 1,
+            request: SessionRequest::Write,
+        },
+        b"still-alive\n",
+    )
+    .unwrap();
+    let mut seen_b = String::new();
+    let b_deadline = Instant::now() + Duration::from_secs(10);
+    while !seen_b.contains("B-GOT:still-alive") {
+        assert!(
+            Instant::now() < b_deadline,
+            "sibling session B stopped delivering output: {seen_b:?}"
+        );
+        let (h, payload) = proto::read_frame(&mut reader_b)
+            .unwrap()
+            .expect("sibling B data socket must not close");
+        match proto::decode::<SessionHostFrame>(&h).unwrap() {
+            SessionHostFrame::Output => {
+                seen_b.push_str(&String::from_utf8_lossy(&payload));
+            }
+            SessionHostFrame::Reply { .. } => {}
+            other => panic!("unexpected sibling frame: {other:?}"),
+        }
+    }
+
+    // Clean up both sessions over the still-healthy control socket.
+    let _ = call_ctrl(&mut ctrl, Request::StopAll);
+}
+
+/// AC3 (Lifecycle test): spawn, detach, reattach, and kill 50 sessions in
+/// sequence with zero open FD leaks in both the app and host processes.
+#[test]
+fn fifty_sessions_spawn_detach_reattach_kill_with_zero_fd_leaks() {
+    let dir = host_dir();
+    let repo = repo();
+    let app = App::new(dir.path());
+    let _stop = Stop(app.state.clone());
+
+    // Warm up one session so host process, logs, and control socket are live.
+    let warmup = app.shell(repo.path(), "printf 'warm\\n'; read x");
+    assert!(wait_for(Duration::from_secs(10), || app
+        .text(&warmup)
+        .contains("warm")));
+    kill_session(&app.state, &warmup, KillOrigin::Unspecified).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+
+    let app_pid = std::process::id();
+    let host_pid = app.state.host_pid().expect("host pid");
+    let baseline_app_fds = count_open_fds(app_pid);
+    let baseline_host_fds = count_open_fds(host_pid);
+
+    for i in 0..50 {
+        let marker = format!("iter-{i:02}");
+        let id = app.shell(repo.path(), &format!("printf '{marker}\\n'; read x"));
+        assert!(
+            wait_for(Duration::from_secs(10), || app.text(&id).contains(&marker)),
+            "iteration {i}: initial output missing"
+        );
+        assert!(
+            waylode_lib::terminal::detach_session(&app.state, &id).unwrap(),
+            "iteration {i}: detach returned false"
+        );
+        attach_session(&app.state, &id, 24, 80, app.sink()).unwrap();
+        assert!(
+            app.text(&id).contains(&marker),
+            "iteration {i}: reattach replay missing"
+        );
+        kill_session(&app.state, &id, KillOrigin::Unspecified).unwrap();
+    }
+
+    assert!(list_sessions(&app.state).unwrap().is_empty());
+
+    // Allow detached session threads to finish exiting and drop their streams.
+    let settled = wait_for(Duration::from_secs(10), || {
+        let app_fds = count_open_fds(app_pid);
+        let host_fds = count_open_fds(host_pid);
+        app_fds <= baseline_app_fds + 2 && host_fds <= baseline_host_fds + 2
+    });
+    let final_app_fds = count_open_fds(app_pid);
+    let final_host_fds = count_open_fds(host_pid);
+    assert!(
+        settled,
+        "FD leak after 50 sessions: app {baseline_app_fds} -> {final_app_fds}, host {baseline_host_fds} -> {final_host_fds}"
+    );
+}
+
+/// AC4 (Reconnect test): killing the app connection closes all per-session
+/// sockets cleanly in the host, and reattaching replays each session's ring.
+#[test]
+fn disconnect_closes_all_session_sockets_and_reattach_replays_ring() {
+    let dir = host_dir();
+    let repo = repo();
+    let first = App::new(dir.path());
+
+    let ids: Vec<String> = (0..3)
+        .map(|i| {
+            let id = first.shell(
+                repo.path(),
+                &format!("printf 'ring-session-{i}\\n'; read line; printf 'after-{i}-%s\\n' \"$line\"; read again"),
+            );
+            assert!(wait_for(Duration::from_secs(10), || first
+                .text(&id)
+                .contains(&format!("ring-session-{i}"))));
+            id
+        })
+        .collect();
+
+    let host_pid = first.state.host_pid().expect("host pid");
+    let fds_while_attached = count_open_fds(host_pid);
+
+    // Drop the app connection while leaving all 3 PTY sessions alive.
+    waylode_lib::teardown::close_terminals(&first.state);
+    drop(first);
+
+    // On Linux, verify the host closed the control socket + all 3 per-session sockets.
+    #[cfg(target_os = "linux")]
+    {
+        let closed = wait_for(Duration::from_secs(5), || {
+            count_open_fds(host_pid) + 4 <= fds_while_attached
+        });
+        assert!(
+            closed,
+            "host did not close control + 3 session data sockets on disconnect: attached={fds_while_attached}, after={}",
+            count_open_fds(host_pid)
+        );
+    }
+
+    let next = App::new(dir.path());
+    let _stop = Stop(next.state.clone());
+    let listed = list_sessions(&next.state).unwrap();
+    assert_eq!(listed.len(), 3, "{listed:?}");
+    assert!(listed.iter().all(|s| s.detached));
+
+    for (i, id) in ids.iter().enumerate() {
+        attach_session(&next.state, id, 24, 80, next.sink()).unwrap();
+        assert!(
+            next.text(id).contains(&format!("ring-session-{i}")),
+            "session {i} ring replay missing: {:?}",
+            next.text(id)
+        );
+        write_to_session(&next.state, id, "ok\n").unwrap();
+        assert!(
+            wait_for(Duration::from_secs(10), || next
+                .text(id)
+                .contains(&format!("after-{i}-ok"))),
+            "session {i} not interactive after reattach: {:?}",
+            next.text(id)
+        );
+    }
+}
+
+/// AC5 (Compatibility test): a protocol-7 client discovers, inspects, and
+/// stops sessions on a running protocol-6 host alongside its own protocol-7 host.
+#[test]
+fn protocol_seven_client_discovers_inspects_and_stops_protocol_six_host() {
+    use std::os::unix::net::UnixListener;
+    use waylode_lib::terminal::host::compat_v4::{self, Listing, TranscriptRead, TranscriptTail};
+    use waylode_lib::terminal::host::legacy::LegacyStatus;
+
+    let dir = host_dir();
+    let v6_socket = dir.path().join(waylode_lib::terminal::host::socket_name(6));
+    let listener = UnixListener::bind(&v6_socket).unwrap();
+    let killed = Arc::new(Mutex::new(Vec::<String>::new()));
+    let killed_srv = killed.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            while let Ok(Some((header, _))) = compat_v4::read_frame(&mut stream) {
+                let req: serde_json::Value = serde_json::from_slice(&header).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                let ok = match req["op"].as_str().unwrap() {
+                    "hello" => serde_json::json!({
+                        "protocol": 6,
+                        "build": "0.9.6",
+                        "pid": 6060,
+                        "sessions": 1
+                    }),
+                    "list" => serde_json::json!([Listing {
+                        id: "term-v6-live".into(),
+                        shell: "sh".into(),
+                        cwd: "/work".into(),
+                        repo: "/work".into(),
+                        launcher: None,
+                        run_id: None,
+                        detached: true,
+                        ending: false,
+                        parent_session_id: None,
+                        title: Some("legacy-v6".into()),
+                        quiet_ms: Some(5),
+                    }]),
+                    "transcript" => serde_json::to_value(TranscriptRead::Found(TranscriptTail {
+                        data_b64: STANDARD.encode(b"hello-from-v6"),
+                        bytes: 13,
+                        retained: 13,
+                        total_bytes: 13,
+                        truncated: false,
+                        rotated: false,
+                        clipped: false,
+                        gap_markers: 0,
+                        unrecorded_bytes: 0,
+                        redacted: false,
+                        live: true,
+                        settled: true,
+                        recording_error: None,
+                        run_id: None,
+                    }))
+                    .unwrap(),
+                    "kill" => {
+                        if let Some(session) = req["session"].as_str() {
+                            killed_srv.lock().unwrap().push(session.to_owned());
+                        }
+                        serde_json::Value::Null
+                    }
+                    _ => serde_json::Value::Null,
+                };
+                let reply = compat_v4::HostFrame::Reply {
+                    id,
+                    ok: Some(ok),
+                    error: None,
+                };
+                if compat_v4::write_frame(&mut stream, &reply, b"").is_err() {
+                    break;
+                }
+            }
+        }
+    });
+
+    let app = App::new(dir.path());
+    let _stop = Stop(app.state.clone());
+    app.state.connect_host().unwrap();
+
+    let legacy = app.state.legacy_hosts();
+    assert_eq!(legacy.len(), 1, "{legacy:?}");
+    assert_eq!(legacy[0].protocol, 6);
+    assert!(
+        matches!(
+            &legacy[0].status,
+            LegacyStatus::Listed { info, sessions }
+                if info.protocol == 6 && sessions.len() == 1 && sessions[0].id == "term-v6-live"
+        ),
+        "{:?}",
+        legacy[0].status
+    );
+
+    let waylode_lib::terminal::TranscriptRead::Found(tail) = app
+        .state
+        .legacy_transcript(6, "term-v6-live", 4096, false)
+        .unwrap()
+    else {
+        panic!("expected transcript from protocol-6 host");
+    };
+    assert_eq!(STANDARD.decode(&tail.data_b64).unwrap(), b"hello-from-v6");
+
+    app.state.legacy_kill(6, "term-v6-live").unwrap();
+    assert_eq!(*killed.lock().unwrap(), vec!["term-v6-live".to_string()]);
+}

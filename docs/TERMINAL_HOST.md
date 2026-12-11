@@ -4,7 +4,7 @@ Card: *Terminal sessions survive a Waylode app exit or crash: move PTY
 ownership into a separate PTY host process* (`ft-1c36bec1d71ba700f65fbfbb12015e71`,
 lane L6 of the 2026-10-12 terminal crash-resilience audit, wave 11 of the
 audit-2026-10-13 plan). Originally written against `main` at `8026dd7e` and
-updated for `waylode-ptyd` / protocol 5 (`5fcea3dbc`).
+updated for `waylode-ptyd` / protocol 7 (per-session Unix data sockets).
 
 ## The problem
 
@@ -50,20 +50,22 @@ itself dying. Only moving the masters out of the app can.
 
 ## Protocol
 
-A unix-domain `SOCK_STREAM` socket, one frame at a time in each direction (currently
-`PROTOCOL = 5` in `src-tauri/src/terminal/host/proto.rs`):
+A shared unix-domain `SOCK_STREAM` control socket (`ptyd-v7.sock`) paired with
+one dedicated `socketpair(AF_UNIX, SOCK_STREAM)` per attached session
+(currently `PROTOCOL = 7` in `src-tauri/src/terminal/host/proto.rs`):
 
 * **Protocol versions:** `3` added `Transcript` ([Saved transcripts](#saved-transcripts));
   `4` added child-orchestration lineage (`Telemetry`, `SetAgentMeta`,
-  `OrchestrationSnapshot`, `TranscriptTail::total_bytes`); **`5`** added the
+  `OrchestrationSnapshot`, `TranscriptTail::total_bytes`); `5` added the
   `screen` notice channel (agent permission dialogs read off rendered terminal
   output via `note_prompt_notice`, alongside hooked `permission_prompt` reports)
-  and the prompt fields on `Telemetry`. `ListeningPorts` also scopes agent CLI
-  exclusions at `SHELL_PROCESS_NAMES` (`src-tauri/src/terminal/port_probe.rs`)
-  so dev servers started through an agent's shell remain visible. A protocol-4
-  host left running across an update (`compat_v4.rs`) cannot report `screen`
-  prompts, so it is treated as another protocol's host (list/read/stop-only,
-  retired when idle).
+  and the prompt fields on `Telemetry`; `6` added `Foreground` and session
+  isolation metadata; **`7`** splits per-session data traffic off the shared
+  control socket onto dedicated Unix `socketpair` streams passed over the
+  control socket via `SCM_RIGHTS` during `Spawn`, `Attach`, and `AttachTracked`
+  (with `FD_CLOEXEC` set under `procguard::with_inheritance_lock`). Protocol-4,
+  5, and 6 hosts left running across an update (`legacy.rs`) remain discoverable,
+  inspectable, and stoppable, and are retired automatically when idle.
 * A frame is a 4-byte big-endian header length, that many bytes of JSON (the
   typed header, at most 512 KiB — a spawn request carries argv and environment,
   each bounded at 128 KiB by `validate_pty_options`), a 4-byte big-endian
@@ -72,29 +74,27 @@ A unix-domain `SOCK_STREAM` socket, one frame at a time in each direction (curre
   `3b1cf774` removed from the webview hop is not reintroduced on this one).
   A frame out of these bounds, or a header that does not decode, ends the
   connection. (`terminal/host/proto.rs`)
-* App → host requests carry an `id` and get exactly one reply
-  `{"kind":"reply","id":…,"ok":…}` or `{"kind":"reply","id":…,"error":"…"}`.
-  `ack` is answered too, inline in the host's read loop, so an acknowledgement
-  the window refuses (a late one, for a window a detach already forgave) is
-  refused to the view exactly as in-process. The cost is the "second
-  flow-control layer" the card warned of: an acknowledgement is a round trip
-  (`cmd_terminal_ack` runs it on the control pool, not on an async-runtime
-  worker). Requests: `hello`, `retire`,
-  `spawn`, `write`, `resize`, `ack`, `detach`, `detach_all`, `attach`,
-  `attach_tracked`, `kill`, `stop_all`, `list`, `context`, `listening_ports`,
-  `background`, `limit`, `stall`, `receipts`, `forget`, `transcript` (protocol 3),
-  `telemetry`, `set_agent_meta`, `orchestration_snapshot` (protocol 4+),
-  and the test-only `wakeups`, `size`, `hold`, `release`.
+* **Control socket (`ptyd-v7.sock`):** Restricted to global host lifecycle and
+  metadata RPCs (`hello`, `retire`, `spawn`, `attach`, `attach_tracked`,
+  `detach`, `detach_all`, `kill`, `stop_all`, `list`, `context`, `foreground`,
+  `listening_ports`, `background`, `limit`, `stall`, `receipts`, `forget`,
+  `transcript`, `telemetry`, `set_agent_meta`, `orchestration_snapshot`, and
+  test-only `wakeups`, `size`, `hold`, `release`) and global host → app events
+  (`reply`, `scan_drops`, `exit`). Control replies for `spawn`, `attach`, and
+  `attach_tracked` attach the app end of a newly allocated `socketpair` via
+  `SCM_RIGHTS`.
+* **Per-session data sockets:** Each attached session carries `write`, `resize`,
+  and `ack` requests (app → host) and `reply`, `output`, `end`, `loss`,
+  `notice`, and `replay_done` frames (host → app) exclusively on its own Unix
+  stream. On the app side, each attached session binds its own reader and
+  delivery thread directly to its `OutputSlot` (no global delivery thread and
+  no `Inner.proxies` mutex lookup per output frame). Detached sessions hold
+  zero data sockets and zero reader threads.
 * The app keeps each session's input and geometry lanes in front of the host,
   as in-process: a session's keystrokes go one at a time in order, a full
   queue is refused at once, and a call dropped before its turn is skipped
   rather than sent. The host queues what arrives on its own lanes for the
   session, so a close waiting out its hangup grace never holds up typing.
-* Host → app events: `output` (raw bytes for a session's current view),
-  `end` (the session's last byte has been sent), `loss` (output a live view
-  will never see), `notice` (an alert the reader's scanner raised, its
-  `event` and `channel` read back against their closed vocabularies),
-  `scan_drops`, and `exit` (the authoritative exit payload).
 * `hello` and `retire`, and the reply to each, are the only frames whose
   layout is frozen across versions: `{"id":…,"op":"hello","protocol":N,"build":"…"}`
   answered with `{"protocol":N,"build":"…","pid":…,"sessions":…}`, and
@@ -103,9 +103,11 @@ A unix-domain `SOCK_STREAM` socket, one frame at a time in each direction (curre
 * The app's calls are bounded: a deadline per call (10 s; 30 s for a spawn,
   15 s for a close, 30 s to stop everything), failed by a sweeper when it
   passes, and every call in flight fails at once when the connection drops.
-  The host's writes to the app are bounded too: a write blocked for 5 s
-  (`WRITE_DEADLINE`) means a stopped or wedged app, and its connection is
-  closed — which detaches every view, as the app's death would.
+  The host's writes to the app are bounded too (`WRITE_DEADLINE = 5s`):
+  a write timeout on a session's dedicated data socket detaches **only that
+  session** (closing its `socketpair`) while leaving the control socket and all
+  sibling sessions connected; a write timeout on the control socket closes the
+  control connection and detaches every view, keeping PTYs alive in `waylode-ptyd`.
 * One app at a time. A second `hello` while one is connected is refused with
   a reason; the next is welcome once the first's connection ends.
 

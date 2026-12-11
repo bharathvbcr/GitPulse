@@ -16,8 +16,12 @@
 //! committed (`3a1c9f73`) and why; a case marked BREAK is predicted to fail.
 
 use super::*;
-use crate::terminal::host::proto::{decode, read_frame, write_frame};
-use crate::terminal::{Place, TerminalExitPayload, TerminalSessions};
+use crate::terminal::host::proto::{
+    create_session_socketpair, decode, read_frame, write_frame, write_frame_with_fd,
+    SessionHostFrame,
+};
+use crate::terminal::{Place, TerminalExitPayload, TerminalSessions, TerminalSpawned};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixListener;
 use std::sync::atomic::AtomicBool;
 use tauri::Manager as _;
@@ -34,6 +38,8 @@ struct Shared {
     /// The sessions the host lists: id and run.
     sessions: Mutex<Held>,
     writers: Mutex<Vec<Writer>>,
+    /// Per-session data socket host ends keyed by session id.
+    session_writers: Mutex<HashMap<String, Writer>>,
     /// Connections accepted.
     accepts: AtomicUsize,
     /// Lists and receipts answered (or begun), across connections.
@@ -154,6 +160,10 @@ impl FakeHost {
         for writer in writers {
             let _ = writer.lock().unwrap().shutdown(std::net::Shutdown::Both);
         }
+        let session_writers = std::mem::take(&mut *self.shared.session_writers.lock().unwrap());
+        for (_, writer) in session_writers {
+            let _ = writer.lock().unwrap().shutdown(std::net::Shutdown::Both);
+        }
     }
 
     /// The host is gone for good: nothing answers a new connection.
@@ -197,15 +207,18 @@ impl Drop for FakeHost {
     }
 }
 
-/// `frames` one-byte output frames for `session`, to every connection.
+/// `frames` one-byte output frames for `session`, over its dedicated data socket.
 fn flood(shared: &Shared, session: &str, frames: usize) {
-    let frame = HostFrame::Output {
-        session: session.to_owned(),
-    };
+    let frame = SessionHostFrame::Output;
+    let writer = shared
+        .session_writers
+        .lock()
+        .unwrap()
+        .get(session)
+        .cloned()
+        .expect("session must be attached before flooding");
     for _ in 0..frames {
-        for writer in shared.writers.lock().unwrap().iter() {
-            let _ = write_frame(&mut *writer.lock().unwrap(), &frame, b"x");
-        }
+        let _ = write_frame(&mut *writer.lock().unwrap(), &frame, b"x");
     }
 }
 
@@ -295,6 +308,44 @@ fn serve(stream: UnixStream, writer: Writer, shared: &Shared) {
                     Ok(serde_json::to_value(Vec::<WireEnded>::new()).unwrap())
                 }
             }
+            Request::Attach { session, .. } => {
+                let (host_end, app_end) = create_session_socketpair().unwrap();
+                let data_writer: Writer = Arc::new(Mutex::new(host_end));
+                shared
+                    .session_writers
+                    .lock()
+                    .unwrap()
+                    .insert(session.clone(), data_writer.clone());
+                let reply = HostFrame::Reply {
+                    id,
+                    ok: Some(
+                        serde_json::to_value(TerminalSpawned {
+                            id: session,
+                            shell: "sh".into(),
+                            cwd: "/".into(),
+                            isolation: None,
+                        })
+                        .unwrap(),
+                    ),
+                    error: None,
+                };
+                if write_frame_with_fd(
+                    &mut *writer.lock().unwrap(),
+                    &reply,
+                    &[],
+                    Some(app_end.as_raw_fd()),
+                )
+                .is_err()
+                {
+                    return;
+                }
+                let _ = write_frame(
+                    &mut *data_writer.lock().unwrap(),
+                    &SessionHostFrame::ReplayDone,
+                    &[],
+                );
+                continue;
+            }
             Request::Spawn { request } => {
                 if shared.hang_spawn.load(Ordering::Acquire) {
                     continue;
@@ -309,11 +360,32 @@ fn serve(stream: UnixStream, writer: Writer, shared: &Shared) {
                         .lock()
                         .unwrap()
                         .push((request.session_id.clone(), None));
-                    Ok(serde_json::json!({
-                        "spawned": {"id": request.session_id, "shell": "sh", "cwd": "/"},
-                        "process": [4242, "born"],
-                        "process_error": null,
-                    }))
+                    let (host_end, app_end) = create_session_socketpair().unwrap();
+                    shared
+                        .session_writers
+                        .lock()
+                        .unwrap()
+                        .insert(request.session_id.clone(), Arc::new(Mutex::new(host_end)));
+                    let reply = HostFrame::Reply {
+                        id,
+                        ok: Some(serde_json::json!({
+                            "spawned": {"id": request.session_id, "shell": "sh", "cwd": "/"},
+                            "process": [4242, "born"],
+                            "process_error": null,
+                        })),
+                        error: None,
+                    };
+                    if write_frame_with_fd(
+                        &mut *writer.lock().unwrap(),
+                        &reply,
+                        &[],
+                        Some(app_end.as_raw_fd()),
+                    )
+                    .is_err()
+                    {
+                        return;
+                    }
+                    continue;
                 } else {
                     Ok(serde_json::Value::Null)
                 }
@@ -906,6 +978,10 @@ fn an_output_flood_does_not_stall_the_check() {
     let fake = FakeHost::start(&[("term-live", None)]);
     let app = fixture(fake.config());
     app.sessions.connect_host().unwrap();
+    app.sessions
+        .host
+        .attach("term-live", 24, 80, OutputSink::from_fn(|_, _| Ok(())))
+        .unwrap();
 
     let shared = fake.shared.clone();
     let flooding = std::thread::spawn(move || flood(&shared, "term-live", 20_000));
