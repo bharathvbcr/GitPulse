@@ -869,15 +869,26 @@ mod tests {
         for template in templates() {
             let raw = template["uriTemplate"].as_str().unwrap();
             let name = template["name"].as_str().unwrap();
-            // The only variable is `{+repo_path}`; expanding it by hand is what
-            // a client does, so it is what the test does.
-            let expanded = raw.replace("{+repo_path}", &uri::encode_path("/tmp/example repo"));
-            match uri::parse(&expanded).expect("expands to a valid URI") {
-                Target::Repo { facet, path } => {
-                    assert_eq!(facet, name);
-                    assert_eq!(path, "/tmp/example repo");
+            if raw.contains("{name}") {
+                let expanded = raw.replace("{name}", "waylode_insights");
+                match uri::parse(&expanded).expect("expands to a valid tool schema URI") {
+                    Target::ToolSchema(tool_name) => {
+                        assert_eq!(name, "tool_schema");
+                        assert_eq!(tool_name, "waylode_insights");
+                    }
+                    other => panic!("{other:?}"),
                 }
-                other => panic!("{other:?}"),
+            } else {
+                // Repository facet templates use `{+repo_path}`; expanding it
+                // by hand is what a client does, so it is what the test does.
+                let expanded = raw.replace("{+repo_path}", &uri::encode_path("/tmp/example repo"));
+                match uri::parse(&expanded).expect("expands to a valid URI") {
+                    Target::Repo { facet, path } => {
+                        assert_eq!(facet, name);
+                        assert_eq!(path, "/tmp/example repo");
+                    }
+                    other => panic!("{other:?}"),
+                }
             }
         }
     }
