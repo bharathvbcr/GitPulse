@@ -3416,6 +3416,10 @@ const UNGATED_TOOLS: &[(&str, &str)] = &[
         "waylode_inbox_withdraw",
         "the attention inbox, not a repository capability",
     ),
+    (
+        "waylode_tools_manage",
+        "session toolset discovery and profile activation meta-tool, not a repository capability",
+    ),
 ];
 
 /// The gate for `tool_name`, or None for a name nobody has classified (a new
@@ -3502,6 +3506,15 @@ pub fn mcp_tool_refusal(tool_name: &str) -> Option<String> {
     let gate = mcp_tool_gate(tool_name)?;
     let family = mcp_gate_refusal(gate, &load_or_default().mcp)?;
     Some(refusal_message("tool", tool_name, family))
+}
+
+/// Why an entire MCP tool family is currently refused by `tools.json`, or
+/// `None` when that family is enabled.
+pub fn mcp_family_refusal(family: McpFamily) -> Option<String> {
+    if family.allowed(&load_or_default().mcp) {
+        return None;
+    }
+    Some(refusal_message("family", family.key(), family))
 }
 
 /// Whether completion may list the repository's worktree paths: that listing is
