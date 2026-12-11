@@ -110,12 +110,29 @@ pub struct ProviderRateSnapshot {
     pub backoff_remaining_ms: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProviderQuota {
+    pub remaining: u64,
+    pub limit: u64,
+    pub reset_epoch: Option<u64>,
+    pub updated_at_epoch: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct QuotaPause {
+    pub remaining: u64,
+    pub limit: u64,
+    pub resume_at_epoch: u64,
+    pub retry_after_secs: u64,
+}
+
 #[derive(Debug, Default)]
 struct ProviderState {
     in_flight: usize,
     cap_override: Option<usize>,
     consecutive_429s: u32,
     blocked_until: Option<Instant>,
+    quota: Option<ProviderQuota>,
 }
 
 #[derive(Debug)]
@@ -419,6 +436,92 @@ impl RateGovernor {
         self.inner.changed.notify_all();
     }
 
+    /// Records the latest observed API quota headers / GraphQL `rateLimit` for `provider`.
+    pub fn record_quota(
+        &self,
+        provider: &str,
+        remaining: u64,
+        limit: u64,
+        reset_epoch: Option<u64>,
+    ) {
+        let now_epoch = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        self.record_quota_at(provider, remaining, limit, reset_epoch, now_epoch);
+    }
+
+    pub fn record_quota_at(
+        &self,
+        provider: &str,
+        remaining: u64,
+        limit: u64,
+        reset_epoch: Option<u64>,
+        now_epoch: u64,
+    ) {
+        let key = Self::canonical_provider(provider);
+        let mut guard = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let entry = guard.providers.entry(key).or_default();
+        entry.quota = Some(ProviderQuota {
+            remaining,
+            limit,
+            reset_epoch,
+            updated_at_epoch: now_epoch,
+        });
+        drop(guard);
+        self.inner.changed.notify_all();
+    }
+
+    /// Returns the most recently recorded API quota for `provider`, if any.
+    pub fn quota_snapshot(&self, provider: &str) -> Option<ProviderQuota> {
+        let key = Self::canonical_provider(provider);
+        let guard = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.providers.get(&key).and_then(|e| e.quota.clone())
+    }
+
+    /// Checks whether `provider` has enough remaining API quota above `safety_floor`
+    /// to safely issue a background sync call at `now_epoch`.
+    ///
+    /// If the observed quota is at or below `safety_floor` and the reset window has
+    /// not yet passed, returns `Err(QuotaPause)` with the scheduled resume timestamp.
+    pub fn check_quota_budget(
+        &self,
+        provider: &str,
+        safety_floor: u64,
+        now_epoch: u64,
+    ) -> Result<Option<ProviderQuota>, QuotaPause> {
+        let key = Self::canonical_provider(provider);
+        let guard = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(quota) = guard.providers.get(&key).and_then(|e| e.quota.clone()) else {
+            return Ok(None);
+        };
+        if quota.remaining <= safety_floor {
+            let resume_at = quota
+                .reset_epoch
+                .unwrap_or_else(|| now_epoch.saturating_add(60));
+            if resume_at > now_epoch {
+                return Err(QuotaPause {
+                    remaining: quota.remaining,
+                    limit: quota.limit,
+                    resume_at_epoch: resume_at,
+                    retry_after_secs: resume_at.saturating_sub(now_epoch),
+                });
+            }
+        }
+        Ok(Some(quota))
+    }
+
     pub fn backoff_remaining(&self, provider: &str) -> Option<Duration> {
         let key = Self::canonical_provider(provider);
         let now = Instant::now();
@@ -646,5 +749,35 @@ mod tests {
             RateGovernor::detect_rate_limit_signal("error: rate_limit_error"),
             Some(Duration::ZERO)
         );
+    }
+
+    #[test]
+    fn quota_budget_pauses_below_threshold_and_resumes_after_reset() {
+        let gov = RateGovernor::new(RateGovernorConfig::default());
+        let provider = "forge-sync:github.com";
+
+        // Unknown quota allows proceeding.
+        assert_eq!(gov.check_quota_budget(provider, 100, 1_000), Ok(None));
+
+        // Healthy quota above safety floor proceeds.
+        gov.record_quota_at(provider, 4_910, 5_000, Some(1_600), 1_000);
+        let snap = gov
+            .check_quota_budget(provider, 100, 1_000)
+            .expect("healthy quota should proceed")
+            .expect("snapshot present");
+        assert_eq!(snap.remaining, 4_910);
+        assert_eq!(snap.limit, 5_000);
+
+        // Low quota at or below floor pauses until reset_epoch.
+        gov.record_quota_at(provider, 80, 5_000, Some(1_600), 1_100);
+        let pause = gov
+            .check_quota_budget(provider, 100, 1_100)
+            .expect_err("low quota must pause");
+        assert_eq!(pause.remaining, 80);
+        assert_eq!(pause.resume_at_epoch, 1_600);
+        assert_eq!(pause.retry_after_secs, 500);
+
+        // Once now_epoch reaches reset_epoch, sync resumes cleanly.
+        assert!(gov.check_quota_budget(provider, 100, 1_600).is_ok());
     }
 }

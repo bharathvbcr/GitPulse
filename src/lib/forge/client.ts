@@ -1,5 +1,5 @@
 import { invoke } from "../ipc/invoke";
-import type { GitHubContext } from "../github/types";
+import type { GitHubContext, PullRequestInfo } from "../github/types";
 import { taskWrite, type Task, type TaskDraft, type TaskStatus } from "../workbench/client";
 
 /** Mirrors Rust `ForgeKind` (`#[serde(rename_all = "snake_case")]`). */
@@ -17,6 +17,51 @@ export interface ForgeNoteReceipt {
   id: string;
   url: string | null;
   body: string;
+}
+
+/** Mirrors Rust `PrBacklogQuery` in `src-tauri/src/github/forge/backlog_cache.rs`. */
+export interface PrBacklogQuery {
+  offset?: number;
+  limit?: number;
+  facet?: string;
+  search?: string;
+}
+
+/** Mirrors Rust `PrBacklogFacetCounts` in `src-tauri/src/github/forge/backlog_cache.rs`. */
+export interface PrBacklogFacetCounts {
+  all: number;
+  awaiting_review: number;
+  failing: number;
+  ready: number;
+  drafts: number;
+}
+
+/** Mirrors Rust `PrBacklogSyncStatus` in `src-tauri/src/github/forge/backlog_cache.rs`. */
+export interface PrBacklogSyncStatus {
+  forge_kind: ForgeKind;
+  host: string;
+  full_path: string;
+  status: string;
+  synced_count: number;
+  total_count: number | null;
+  complete: boolean;
+  last_synced_at: string | null;
+  resume_at_epoch: number | null;
+  quota_remaining: number | null;
+  quota_limit: number | null;
+  last_error: string | null;
+}
+
+/** Mirrors Rust `PrBacklogPage` in `src-tauri/src/github/forge/backlog_cache.rs`. */
+export interface PrBacklogPage {
+  items: PullRequestInfo[];
+  total_cached: number;
+  total_remote: number | null;
+  matching_count: number;
+  offset: number;
+  limit: number;
+  facet_counts: PrBacklogFacetCounts;
+  sync: PrBacklogSyncStatus;
 }
 
 export type TrackerKind = "linear" | "jira";
@@ -78,6 +123,45 @@ export function postForgeNote(
     repo,
     prNumber,
     body,
+  });
+}
+
+export function queryPrBacklog(params: {
+  repoPath?: string | null;
+  repo?: ForgeRepoRef | null;
+  query?: PrBacklogQuery;
+}): Promise<PrBacklogPage> {
+  return invoke<PrBacklogPage>("cmd_forge_pr_backlog_query", {
+    repoPath: params.repoPath ?? null,
+    repo: params.repo ?? null,
+    query: {
+      offset: params.query?.offset ?? 0,
+      limit: params.query?.limit ?? 50,
+      facet: params.query?.facet ?? "all",
+      search: params.query?.search ?? "",
+    },
+  });
+}
+
+export function triggerPrBacklogSync(params: {
+  repoPath?: string | null;
+  repo?: ForgeRepoRef | null;
+  forceFull?: boolean;
+}): Promise<PrBacklogSyncStatus> {
+  return invoke<PrBacklogSyncStatus>("cmd_forge_pr_backlog_sync", {
+    repoPath: params.repoPath ?? null,
+    repo: params.repo ?? null,
+    forceFull: params.forceFull ?? false,
+  });
+}
+
+export function getPrBacklogStatus(params: {
+  repoPath?: string | null;
+  repo?: ForgeRepoRef | null;
+}): Promise<PrBacklogSyncStatus> {
+  return invoke<PrBacklogSyncStatus>("cmd_forge_pr_backlog_status", {
+    repoPath: params.repoPath ?? null,
+    repo: params.repo ?? null,
   });
 }
 

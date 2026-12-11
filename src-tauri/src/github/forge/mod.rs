@@ -4,6 +4,8 @@
 //! 100% local / BYOK in Waylode Primary: uses standard direct HTTPS (`reqwest`) with
 //! zero corporate proxy hooks, zero relay dependency, and zero sign-in gating.
 
+pub mod backlog_cache;
+pub mod backlog_sync;
 pub mod bitbucket;
 pub mod gitlab;
 pub mod keychain;
@@ -181,6 +183,25 @@ impl From<ForgeIssue> for IssueInfo {
             author: issue.author,
         }
     }
+}
+
+/// API rate-limit quota observed from a forge HTTP response or GraphQL `rateLimit` object.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForgeQuotaSnapshot {
+    pub remaining: u64,
+    pub limit: u64,
+    pub reset_epoch: Option<u64>,
+}
+
+/// One paginated page of open pull/merge requests fetched from a forge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForgePrPage {
+    pub items: Vec<backlog_cache::CachedPullRequest>,
+    pub next_cursor: Option<String>,
+    pub total_count: Option<u64>,
+    pub etag: Option<String>,
+    pub not_modified: bool,
+    pub quota: Option<ForgeQuotaSnapshot>,
 }
 
 /// Receipt returned when posting a comment / note to a PR or MR.
@@ -395,6 +416,8 @@ pub fn load_non_github_forge_context(repo: &ForgeRepoRef) -> GitHubContext {
                 html_url: repo.html_url(),
                 pull_requests: Vec::new(),
                 prs_truncated: false,
+                prs_total_count: None,
+                prs_sync_complete: false,
                 prs_error: None,
                 issues: Vec::new(),
                 issues_truncated: false,
@@ -412,13 +435,46 @@ pub fn load_non_github_forge_context(repo: &ForgeRepoRef) -> GitHubContext {
     };
 
     let mut warnings = Vec::new();
-    let (pull_requests, prs_error) = match provider.list_pull_requests(repo) {
-        Ok(prs) => (prs.into_iter().map(PullRequestInfo::from).collect(), None),
-        Err(err) => {
-            let msg = err.into_message();
-            warnings.push(format!("{} pull requests: {msg}", repo.kind.label()));
-            (Vec::new(), Some(msg))
+    let (pull_requests, prs_truncated, prs_total_count, prs_sync_complete, prs_error) = match repo
+        .kind
+    {
+        ForgeKind::GitLab => match gitlab::GitLabProvider::new().fetch_pr_page(repo, None, None) {
+            Ok(page) => {
+                let truncated = page.next_cursor.is_some()
+                    || page
+                        .total_count
+                        .is_some_and(|total| total > page.items.len() as u64);
+                let total = page.total_count.or(Some(page.items.len() as u64));
+                let sync_complete = !truncated;
+                let prs = page.items.into_iter().map(PullRequestInfo::from).collect();
+                (prs, truncated, total, sync_complete, None)
+            }
+            Err(err) => {
+                let msg = err.into_message();
+                warnings.push(format!("{} pull requests: {msg}", repo.kind.label()));
+                (Vec::new(), false, None, false, Some(msg))
+            }
+        },
+        ForgeKind::Bitbucket => {
+            match bitbucket::BitbucketProvider::new().fetch_pr_page(repo, None, None) {
+                Ok(page) => {
+                    let truncated = page.next_cursor.is_some()
+                        || page
+                            .total_count
+                            .is_some_and(|total| total > page.items.len() as u64);
+                    let total = page.total_count.or(Some(page.items.len() as u64));
+                    let sync_complete = !truncated;
+                    let prs = page.items.into_iter().map(PullRequestInfo::from).collect();
+                    (prs, truncated, total, sync_complete, None)
+                }
+                Err(err) => {
+                    let msg = err.into_message();
+                    warnings.push(format!("{} pull requests: {msg}", repo.kind.label()));
+                    (Vec::new(), false, None, false, Some(msg))
+                }
+            }
         }
+        ForgeKind::GitHub => unreachable!(),
     };
     let (issues, issues_error) = match provider.list_issues(repo) {
         Ok(list) => (list.into_iter().map(IssueInfo::from).collect(), None),
@@ -452,7 +508,9 @@ pub fn load_non_github_forge_context(repo: &ForgeRepoRef) -> GitHubContext {
         repo: repo.name.clone(),
         html_url: repo.html_url(),
         pull_requests,
-        prs_truncated: false,
+        prs_truncated,
+        prs_total_count,
+        prs_sync_complete,
         prs_error,
         issues,
         issues_truncated: false,
@@ -602,6 +660,45 @@ pub(crate) fn lookup_forge_token(
 pub(crate) struct ForgeHttpResponse {
     pub status: u16,
     pub body: Vec<u8>,
+    pub etag: Option<String>,
+    pub x_next_page: Option<String>,
+    pub x_total: Option<u64>,
+    pub retry_after_secs: Option<u64>,
+    pub rate_limit_remaining: Option<u64>,
+    pub rate_limit_limit: Option<u64>,
+    pub rate_limit_reset: Option<u64>,
+}
+
+impl ForgeHttpResponse {
+    pub(crate) fn quota_snapshot(&self) -> Option<ForgeQuotaSnapshot> {
+        let remaining = self.rate_limit_remaining?;
+        let limit = self.rate_limit_limit.unwrap_or(remaining);
+        Some(ForgeQuotaSnapshot {
+            remaining,
+            limit,
+            reset_epoch: self.rate_limit_reset,
+        })
+    }
+}
+
+fn header_str(headers: &reqwest::header::HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn header_u64(headers: &reqwest::header::HeaderMap, names: &[&str]) -> Option<u64> {
+    for name in names {
+        if let Some(raw) = header_str(headers, name) {
+            if let Ok(val) = raw.parse::<u64>() {
+                return Some(val);
+            }
+        }
+    }
+    None
 }
 
 pub(crate) fn forge_http_request(
@@ -637,6 +734,7 @@ pub(crate) fn forge_http_request(
             .await
             .map_err(|_| CommandError::from("Forge network request failed or timed out"))?;
         let status = resp.status().as_u16();
+        let resp_headers = resp.headers().clone();
         let mut buf = Vec::new();
         while let Some(chunk) = resp
             .chunk()
@@ -650,7 +748,20 @@ pub(crate) fn forge_http_request(
             }
             buf.extend_from_slice(&chunk);
         }
-        Ok(ForgeHttpResponse { status, body: buf })
+        Ok(ForgeHttpResponse {
+            status,
+            body: buf,
+            etag: header_str(&resp_headers, "etag"),
+            x_next_page: header_str(&resp_headers, "x-next-page"),
+            x_total: header_u64(&resp_headers, &["x-total"]),
+            retry_after_secs: header_u64(&resp_headers, &["retry-after"]),
+            rate_limit_remaining: header_u64(
+                &resp_headers,
+                &["ratelimit-remaining", "x-ratelimit-remaining"],
+            ),
+            rate_limit_limit: header_u64(&resp_headers, &["ratelimit-limit", "x-ratelimit-limit"]),
+            rate_limit_reset: header_u64(&resp_headers, &["ratelimit-reset", "x-ratelimit-reset"]),
+        })
     };
 
     if let Ok(handle) = tokio::runtime::Handle::try_current() {

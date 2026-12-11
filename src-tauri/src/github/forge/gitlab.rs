@@ -4,8 +4,9 @@
 //! with `GITLAB_TOKEN` / `GL_TOKEN` environment fallback. Zero proxy/relay coupling.
 
 use super::{
-    forge_http_request, lookup_forge_token, validate_https_api_base, ForgeIssue, ForgeKind,
-    ForgeNoteReceipt, ForgePipelineRun, ForgeProvider, ForgePullRequest, ForgeRepoRef,
+    backlog_cache::CachedPullRequest, forge_http_request, lookup_forge_token,
+    validate_https_api_base, ForgeIssue, ForgeKind, ForgeNoteReceipt, ForgePipelineRun,
+    ForgePrPage, ForgeProvider, ForgePullRequest, ForgeRepoRef,
 };
 use crate::ipc_error::CommandError;
 use http::Method;
@@ -50,6 +51,81 @@ impl GitLabProvider {
 
     fn auth_token(host: &str) -> Option<zeroize::Zeroizing<String>> {
         lookup_forge_token(GITLAB_KEYCHAIN_SERVICE, host, GITLAB_TOKEN_ENVS)
+    }
+
+    /// Fetches one page of open GitLab merge requests (`per_page=50`) with optional
+    /// `If-None-Match` ETag validation and pagination/quota headers (`X-Next-Page`, `X-Total`).
+    pub fn fetch_pr_page(
+        &self,
+        repo: &ForgeRepoRef,
+        cursor: Option<&str>,
+        if_none_match: Option<&str>,
+    ) -> Result<ForgePrPage, CommandError> {
+        let page_num: u64 = cursor
+            .and_then(|c| c.trim().parse::<u64>().ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or(1);
+        let suffix = format!(
+            "merge_requests?state=opened&order_by=updated_at&sort=desc&per_page=50&page={page_num}"
+        );
+        let url = Self::project_endpoint(repo, &suffix)?;
+        let token = Self::auth_token(&repo.host);
+        let mut headers = Vec::new();
+        if let Some(ref tok) = token {
+            headers.push(("PRIVATE-TOKEN", tok.as_str(), true));
+        }
+        if page_num == 1 {
+            if let Some(etag) = if_none_match.map(str::trim).filter(|s| !s.is_empty()) {
+                headers.push(("If-None-Match", etag, false));
+            }
+        }
+        let resp = forge_http_request(Method::GET, url, &headers, None)?;
+        let quota = resp.quota_snapshot();
+        if resp.status == 304 {
+            return Ok(ForgePrPage {
+                items: Vec::new(),
+                next_cursor: None,
+                total_count: resp.x_total,
+                etag: resp.etag.or_else(|| if_none_match.map(str::to_owned)),
+                not_modified: true,
+                quota,
+            });
+        }
+        if resp.status == 429 {
+            let retry_hint = resp
+                .retry_after_secs
+                .map(|s| format!(" Retry-After: {s}"))
+                .unwrap_or_default();
+            return Err(CommandError::from(format!(
+                "GitLab API rate limited (HTTP 429) for {}.{}",
+                repo.full_path, retry_hint
+            )));
+        }
+        if resp.status == 401 || resp.status == 403 {
+            return Err(CommandError::from(format!(
+                "GitLab authentication required for {} (HTTP {}). Store a token in Keychain or set GITLAB_TOKEN.",
+                repo.host, resp.status
+            )));
+        }
+        if !(200..300).contains(&resp.status) {
+            return Err(CommandError::from(format!(
+                "GitLab API returned HTTP {} for {}",
+                resp.status, repo.full_path
+            )));
+        }
+        let items = parse_gitlab_mrs(&resp.body)?
+            .into_iter()
+            .map(CachedPullRequest::from)
+            .collect();
+        let next_cursor = resp.x_next_page.filter(|p| !p.is_empty() && p != "0");
+        Ok(ForgePrPage {
+            items,
+            next_cursor,
+            total_count: resp.x_total,
+            etag: resp.etag,
+            not_modified: false,
+            quota,
+        })
     }
 
     fn get_json(&self, repo: &ForgeRepoRef, suffix: &str) -> Result<Vec<u8>, CommandError> {
