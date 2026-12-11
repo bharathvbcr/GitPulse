@@ -29,6 +29,7 @@ fn page(root: &str, max: usize, known: Option<&str>) -> Result<CommitGraphPayloa
         None,
         None,
         known.map(str::to_string),
+        None,
     )
 }
 
@@ -91,6 +92,7 @@ fn a_graph_token_does_not_answer_for_a_state_or_view_it_was_not_issued_for() {
             None,
             None,
             Some(token.clone()),
+            None,
         )
         .unwrap();
         assert!(!other_query.unchanged, "query");
@@ -102,6 +104,7 @@ fn a_graph_token_does_not_answer_for_a_state_or_view_it_was_not_issued_for() {
             None,
             None,
             Some(token.clone()),
+            None,
         )
         .unwrap();
         assert!(
@@ -230,7 +233,7 @@ fn a_stale_token_is_turned_away_before_the_probes_and_does_the_work_of_no_token(
         let holder = graph_token_repo();
         let root = holder.path().to_string_lossy().into_owned();
         let token = page(&root, 100, None).unwrap().graph_token.unwrap();
-        let view = view_key(&root, 100, None, RefScope::Named);
+        let view = view_key(&root, 100, None, RefScope::Named, None);
         let stamp = graph_stamp(&root, RefScope::Named).expect("a settled stamp");
 
         assert!(token_may_hold(&token, view, stamp), "the state it names");
@@ -580,6 +583,7 @@ fn a_filtered_view_is_never_answered_refs_only() {
                 None,
                 None,
                 known.map(str::to_string),
+                None,
             )
             .unwrap()
         };
@@ -631,5 +635,62 @@ fn a_token_in_the_old_48_character_format_is_refused() {
         let answer = page(&root, 100, Some(&old)).unwrap();
         assert!(!answer.unchanged && !answer.window_unchanged);
         assert!(!answer.rows.is_empty());
+    });
+}
+
+#[test]
+fn view_key_isolates_different_utc_offsets_for_local_day_queries() {
+    let pst = view_key(
+        "/repo",
+        100,
+        Some("date:2026-11-15"),
+        RefScope::Named,
+        Some(-480),
+    );
+    let ist = view_key(
+        "/repo",
+        100,
+        Some("date:2026-11-15"),
+        RefScope::Named,
+        Some(330),
+    );
+    let utc = view_key(
+        "/repo",
+        100,
+        Some("date:2026-11-15"),
+        RefScope::Named,
+        Some(0),
+    );
+    assert_ne!(pst, ist);
+    assert_ne!(pst, utc);
+    assert_ne!(ist, utc);
+}
+
+#[test]
+fn invalid_regex_returns_user_facing_notice_without_crashing() {
+    crate::engine::ref_cache::eager(|| {
+        let repo = graph_token_repo();
+        let root = repo.path().to_string_lossy().into_owned();
+        let payload = commit_graph_page(
+            root,
+            100,
+            Some("regex:true grep:(unclosed".to_string()),
+            None,
+            None,
+            None,
+            None,
+            Some(0),
+        )
+        .expect("invalid regex must return Ok with a notice");
+        assert!(payload.rows.is_empty());
+        assert!(payload.graph_token.is_none());
+        assert!(
+            payload
+                .notices
+                .iter()
+                .any(|n| n.contains("Invalid regular expression")),
+            "expected regex notice, got {:?}",
+            payload.notices
+        );
     });
 }

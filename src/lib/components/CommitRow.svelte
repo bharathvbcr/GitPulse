@@ -28,6 +28,7 @@
   import { reportFailure } from "../stores/mutationOutcome";
   import { repoStore } from "../stores/repoStore";
   import { filterStore } from "../stores/filterStore";
+  import { formatFilterToken } from "../filter/queryTokens";
   import { createBranchAt, resetKeepTo } from "../branches/commitActions";
   import { shortRefLabel } from "../graph/refScope";
   import { portal } from "../dom/portal";
@@ -184,7 +185,7 @@
   function filterByAuthor() {
     closeMenu();
     if (row.author_name) {
-      filterStore.setSearch(`author:${row.author_name}`);
+      filterStore.setSearch(formatFilterToken("author", row.author_name));
     }
   }
 

@@ -127,6 +127,13 @@ describe("HistoryView", () => {
     expect(history).toContain('registerStandingFilter("history"');
     expect(history).toContain("filterStore.clear()");
   });
+
+  it("mounts inline Date, Topology, and More filter controls inside the existing ViewContextBar", () => {
+    const bar = history.slice(history.indexOf("<ViewContextBar"), history.indexOf("</ViewContextBar>"));
+    expect(bar).toContain("<HistoryFilterControls />");
+    expect(history).toContain("caseSensitive:");
+    expect(history).toContain("regex:");
+  });
 });
 
 describe("ViewSectionTabs", () => {
