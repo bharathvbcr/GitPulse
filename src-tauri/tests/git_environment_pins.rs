@@ -271,8 +271,8 @@ fn textconv_drivers_never_run_for_diffs_or_blame() {
     let worktree = GitReader::get_file_diff(path, "a.bin", false, false).expect("file diff");
     let commit = GitReader::get_commit_file_diff(path, &second, "a.bin").expect("commit file diff");
     let range = GitReader::get_range_diff(path, &first, &second).expect("range diff");
-    let blame = GitReader::get_file_blame(path, "a.bin", None).expect("blame");
-    let blame_at = GitReader::get_file_blame(path, "a.bin", Some(&second)).expect("blame at");
+    let blame = GitReader::get_file_blame(path, "a.bin", None, None).expect("blame");
+    let blame_at = GitReader::get_file_blame(path, "a.bin", Some(&second), None).expect("blame at");
 
     assert!(!marker.exists(), "the textconv driver ran");
     for (label, text) in [

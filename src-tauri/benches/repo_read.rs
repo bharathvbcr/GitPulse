@@ -181,7 +181,7 @@ fn main() {
     let blame_old_bytes = blame_old().0.len() as u64;
     let blame_path = blame_dir.to_str().expect("utf-8").to_string();
     assert_eq!(
-        GitReader::get_file_blame(&blame_path, "big.txt", None)
+        GitReader::get_file_blame(&blame_path, "big.txt", None, None)
             .expect("blame")
             .len(),
         20_000
@@ -197,7 +197,8 @@ fn main() {
     cases.push(Case::new(
         "blame 20k lines x 41 commits, get_file_blame (--porcelain read and parse)",
         move || {
-            let lines = GitReader::get_file_blame(&blame_path, "big.txt", None).expect("blame");
+            let lines =
+                GitReader::get_file_blame(&blame_path, "big.txt", None, None).expect("blame");
             std::hint::black_box(&lines);
             Sample::default()
                 .counter("lines", lines.len() as u64)
