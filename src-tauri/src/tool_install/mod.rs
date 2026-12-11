@@ -3150,22 +3150,34 @@ mod tests {
     #[test]
     fn unpinned_ladder_omits_prebuilt_rung_and_pinned_table_restores_it() {
         for tool in [ExternalTool::Devmap, ExternalTool::Manvi] {
-            let status_ladder = assess_ladder_for_status(tool);
-            assert!(
-                status_ladder
-                    .rungs
-                    .iter()
-                    .all(|r| r.rung != InstallRung::PrebuiltRelease),
-                "assess_ladder_for_status({tool:?}) must omit PrebuiltRelease when unpinned"
-            );
-            let wizard_ladder = assess_ladder(tool);
-            assert!(
-                wizard_ladder
-                    .rungs
-                    .iter()
-                    .all(|r| r.rung != InstallRung::PrebuiltRelease),
-                "assess_ladder({tool:?}) must omit PrebuiltRelease when unpinned"
-            );
+            for probe in [ReleaseProbe::UrlsOnly, ReleaseProbe::Network] {
+                let empty_ladder = assess_ladder_with_pins(tool, probe, &[]);
+                assert!(
+                    empty_ladder
+                        .rungs
+                        .iter()
+                        .all(|r| r.rung != InstallRung::PrebuiltRelease),
+                    "assess_ladder_with_pins({tool:?}, &[]) must omit PrebuiltRelease"
+                );
+            }
+            if !release::has_pinned_release(tool) {
+                let status_ladder = assess_ladder_for_status(tool);
+                assert!(
+                    status_ladder
+                        .rungs
+                        .iter()
+                        .all(|r| r.rung != InstallRung::PrebuiltRelease),
+                    "assess_ladder_for_status({tool:?}) must omit PrebuiltRelease when unpinned"
+                );
+                let wizard_ladder = assess_ladder(tool);
+                assert!(
+                    wizard_ladder
+                        .rungs
+                        .iter()
+                        .all(|r| r.rung != InstallRung::PrebuiltRelease),
+                    "assess_ladder({tool:?}) must omit PrebuiltRelease when unpinned"
+                );
+            }
         }
 
         let pins = [
@@ -3187,7 +3199,7 @@ mod tests {
             },
         ];
         for tool in [ExternalTool::Devmap, ExternalTool::Manvi] {
-            if !release::has_pinned_release_in(&pins, tool) {
+            if release::platform_supported(tool).is_err() {
                 continue;
             }
             let ladder = assess_ladder_with_pins(tool, ReleaseProbe::UrlsOnly, &pins);
@@ -3247,7 +3259,7 @@ mod tests {
             },
         ];
         for tool in [ExternalTool::Devmap, ExternalTool::Manvi] {
-            if !release::has_pinned_release_in(&pins, tool) {
+            if release::platform_supported(tool).is_err() {
                 continue;
             }
             let pinned = preflight_with(tool, &pins, |prog| match prog {
