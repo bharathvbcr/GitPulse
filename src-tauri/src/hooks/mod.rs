@@ -1250,12 +1250,16 @@ pub fn collision_decision_with_claims(facts: &CollisionFacts, claims: &ClaimNoti
         reason.push_str(&format!("\n(Scan was incomplete: {}.)", facts.partial));
     }
 
-    // Same file, but the symbols do not overlap (or the index could not say):
+    // Same file, and both sides resolved to disjoint symbols that do not touch:
     // an Ask would turn an edit that cannot conflict into a refusal, because a
     // headless agent's Ask is a deny. The agent is told instead.
-    if facts.entity.as_ref().is_some_and(|e| {
-        e.kind == crate::insights::EntityCollisionKind::DisjointSymbols || e.index_stale()
-    }) {
+    // A stale index (`e.index_stale()`) cannot confirm disjointness, so it
+    // stays fail-safe (`Ask`) with a remediation hint to refresh DevMap.
+    if facts
+        .entity
+        .as_ref()
+        .is_some_and(|e| e.kind == crate::insights::EntityCollisionKind::DisjointSymbols)
+    {
         let summary = format!(
             "GitPulse: {} is also changed in another worktree, but this edit is not known to conflict.",
             or_unknown(&facts.target)
@@ -1468,6 +1472,16 @@ fn entity_collision_tail(facts: &CollisionFacts) -> String {
                 "Same file, distinct symbols on the old-side ranges — file overlap, not a merge promise. {}",
                 entity.reason
             )
+        }
+        Some(entity) if entity.index_stale() => {
+            if entity.reason.is_empty() {
+                "Editing it here will conflict when these branches meet. (DevMap index is stale; refresh DevMap with `devmap build --manifest` for symbol-level checks.)".into()
+            } else {
+                format!(
+                    "Editing it here will conflict when these branches meet. (Symbol check stayed at file level because the DevMap index is stale: {}. Refresh DevMap with `devmap build --manifest` for symbol-level checks.)",
+                    entity.reason
+                )
+            }
         }
         Some(entity)
             if matches!(entity.kind, crate::insights::EntityCollisionKind::FileLevel)
@@ -8048,7 +8062,7 @@ mod tests {
     }
 
     #[test]
-    fn head_sha_mismatch_entity_keeps_file_level_wording_as_a_notice() {
+    fn head_sha_mismatch_entity_keeps_ask_with_devmap_refresh_hint() {
         let output = collision_decision(&CollisionFacts {
             ok: true,
             error: String::new(),
@@ -8069,12 +8083,16 @@ mod tests {
                 stale: true,
             }),
         });
-        let specific = output.hook_specific_output.as_ref().expect("a notice");
+        let specific = output.hook_specific_output.as_ref().expect("an Ask output");
         assert_eq!(
-            specific.permission_decision, None,
-            "a stale index says nothing about the symbols, so it informs and does not Ask"
+            specific.permission_decision,
+            Some(PermissionDecision::Ask),
+            "a stale index cannot prove disjoint symbols, so it must stay fail-safe with Ask"
         );
-        let reason = specific.additional_context.as_deref().unwrap_or_default();
+        let reason = specific
+            .permission_decision_reason
+            .as_deref()
+            .unwrap_or_default();
         assert!(
             reason.contains("will conflict when these branches meet"),
             "{reason}"
@@ -8084,6 +8102,10 @@ mod tests {
             "mismatch must not use disjoint wording: {reason}"
         );
         assert!(reason.contains("head_sha"), "{reason}");
+        assert!(
+            reason.contains("devmap build --manifest"),
+            "stale Ask must include a DevMap refresh remediation hint: {reason}"
+        );
     }
 
     #[test]

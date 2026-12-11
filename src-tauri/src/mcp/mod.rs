@@ -2841,7 +2841,26 @@ fn collision_risk_output() -> Value {
                 "description": "Registered, unlocked worktrees whose directory no longer exists (git lists them as prunable). They hold no files, so they cannot collide: they are neither failed nor unscanned and do not set `truncated`. `git worktree prune` clears them. A locked worktree whose directory is gone may be on a volume that is not mounted, so it counts in `failed_worktrees` instead."
             },
             "truncated": { "type": "boolean" },
-            "items": { "type": "array" },
+            "items": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "entity": {
+                            "type": ["object", "null"],
+                            "properties": {
+                                "kind": { "type": "string" },
+                                "stale": {
+                                    "type": "boolean",
+                                    "description": "True when entity verification failed because the DevMap index head_sha did not match git HEAD."
+                                }
+                            },
+                            "additionalProperties": true
+                        }
+                    },
+                    "additionalProperties": true
+                }
+            },
             "shared_worktree_files": { "type": "integer" },
             "shared_worktrees": { "type": "array" },
             "sessions_ok": { "type": "boolean" },
@@ -4555,6 +4574,8 @@ fn build_tools() -> Vec<Value> {
                     "lanes_registered": { "type": "integer", "minimum": 0 },
                     "csr_graph_available": { "type": "boolean" },
                     "csr_generation": { "type": ["integer", "null"] },
+                    "csr_head_sha": { "type": ["string", "null"] },
+                    "csr_stale": { "type": "boolean" },
                     "claim_conflicts": {
                         "type": "array",
                         "items": {
@@ -4629,6 +4650,7 @@ fn build_tools() -> Vec<Value> {
                 "required": [
                     "ok", "repo_path", "worktrees_scanned", "worktrees_unscanned",
                     "lanes_registered", "csr_graph_available", "csr_generation",
+                    "csr_head_sha", "csr_stale",
                     "claim_conflicts", "semantic_conflicts", "odb_merge_conflicts", "truncated", "scan_errors"
                 ]
             }),
@@ -5705,6 +5727,132 @@ fn with_current_board_status<'a>(name: &str, arguments: &'a Value) -> std::borro
     std::borrow::Cow::Borrowed(arguments)
 }
 
+/// Collects the distinct worktree paths that participate in any overlapping
+/// `CollisionRisk` item whose `entity` verdict fell back due to a stale DevMap
+/// index, falling back to `fallback_repo` if a stale item lists no worktrees.
+fn stale_collision_worktrees(val: &Value, fallback_repo: &str) -> Vec<String> {
+    let mut targets = Vec::new();
+    let Some(items) = val.get("items").and_then(Value::as_array) else {
+        return targets;
+    };
+    let mut saw_stale = false;
+    for item in items {
+        let is_stale = item
+            .get("entity")
+            .and_then(|e| e.get("stale"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !is_stale {
+            continue;
+        }
+        saw_stale = true;
+        if let Some(worktrees) = item.get("worktrees").and_then(Value::as_array) {
+            for wt in worktrees {
+                if let Some(path) = wt.get("path").and_then(Value::as_str) {
+                    if !path.is_empty() && !targets.iter().any(|t| t == path) {
+                        targets.push(path.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if saw_stale && targets.is_empty() {
+        targets.push(fallback_repo.to_string());
+    }
+    targets
+}
+
+/// Resolves the anchor worktree path whose CSR graph `scan_parallel_agent_radar`
+/// reads, falling back to `repo_path` when worktree discovery fails.
+fn resolve_radar_anchor_path(repo_path: &str) -> String {
+    crate::engine::worktree::list_worktrees_lite(repo_path)
+        .ok()
+        .and_then(|worktrees| {
+            worktrees
+                .into_iter()
+                .find(|w| !w.is_bare && w.is_main)
+                .map(|w| w.path)
+        })
+        .unwrap_or_else(|| repo_path.to_string())
+}
+
+#[cfg(test)]
+static TEST_SCHEDULED_DEVMAP_REFRESHES: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> =
+    std::sync::OnceLock::new();
+
+#[cfg(test)]
+fn scheduled_devmap_refresh_count(repo_path: &str) -> usize {
+    let lock = TEST_SCHEDULED_DEVMAP_REFRESHES.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    guard.iter().filter(|p| p.as_str() == repo_path).count()
+}
+
+static IN_FLIGHT_DEVMAP_REFRESHES: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::OnceLock::new();
+
+struct InFlightRefreshGuard(String);
+
+impl Drop for InFlightRefreshGuard {
+    fn drop(&mut self) {
+        if let Some(lock) = IN_FLIGHT_DEVMAP_REFRESHES.get() {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(&self.0);
+        }
+    }
+}
+
+/// Schedules a non-blocking `devmap::live::start_refresh(&repo_path, true)` on a
+/// background thread when a read-only MCP tool detects a stale DevMap index.
+///
+/// Coalesces per-repository in-flight refresh threads so repeated stale calls
+/// cannot accumulate OS threads, never blocks the MCP response (even for
+/// `PROBE_GRACE`), never mutates git or task state, and logs spawn or refresh
+/// failures for operators.
+fn schedule_stale_devmap_refresh(repo_path: &str) {
+    if crate::devmap::live::process_is_short_lived() {
+        log::debug!(
+            "waylode-mcp skipping background devmap refresh for {repo_path} in short-lived one-shot process"
+        );
+        return;
+    }
+    let repo = repo_path.to_string();
+    #[cfg(test)]
+    {
+        let lock =
+            TEST_SCHEDULED_DEVMAP_REFRESHES.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.push(repo.clone());
+    }
+    let inflight = IN_FLIGHT_DEVMAP_REFRESHES
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    {
+        let mut guard = inflight.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.insert(repo.clone()) {
+            return;
+        }
+    }
+    let spawn_repo = repo.clone();
+    if let Err(err) = crate::supervisor::spawn_one_of_many(
+        "waylode-mcp-devmap-refresh",
+        "waylode-mcp-devmap-refresh",
+        move || {
+            let _guard = InFlightRefreshGuard(spawn_repo.clone());
+            let outcome = crate::devmap::live::start_refresh(&spawn_repo, true);
+            if let Some(reason) = outcome.reason.as_deref() {
+                log::warn!(
+                    "waylode-mcp devmap refresh for {spawn_repo} finished with {:?}: {reason}",
+                    outcome.decision
+                );
+            }
+        },
+    ) {
+        let mut guard = inflight.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&repo);
+        log::warn!("waylode-mcp failed to spawn devmap refresh thread for {repo}: {err}");
+    }
+}
+
 pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Value, String> {
     // Read an alias as the listed name before anything keys on it: schema
     // validation is skipped for a name the catalog does not list, so mapping
@@ -5755,7 +5903,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         }
         "waylode_collision_risk" => {
             let a: CollisionRiskArgs = parse(name, arguments)?;
-            Ok(with_production_retry(|retry| {
+            let out = with_production_retry(|retry| {
                 read_insights(
                     || match a.path.as_deref() {
                         Some(path) => json!(insights::collision_row_for_path(&a.repo_path, path)),
@@ -5763,7 +5911,11 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     },
                     retry,
                 )
-            }))
+            });
+            for stale_repo in stale_collision_worktrees(&out, &a.repo_path) {
+                schedule_stale_devmap_refresh(&stale_repo);
+            }
+            Ok(out)
         }
         "waylode_merge_conflicts" => {
             let a: RepoArgs = parse(name, arguments)?;
@@ -7195,6 +7347,10 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             let a: RepoArgs = parse(name, arguments)?;
             let report = crate::engine::agent_bus::scan_parallel_agent_radar(&a.repo_path)
                 .map_err(CommandError::into_message)?;
+            if report.csr_stale {
+                let anchor_repo = resolve_radar_anchor_path(&a.repo_path);
+                schedule_stale_devmap_refresh(&anchor_repo);
+            }
             Ok(json!({
                 "ok": true,
                 "repo_path": a.repo_path,
@@ -7203,6 +7359,8 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 "lanes_registered": report.lanes_registered,
                 "csr_graph_available": report.csr_graph_available,
                 "csr_generation": report.csr_generation,
+                "csr_head_sha": report.csr_head_sha,
+                "csr_stale": report.csr_stale,
                 "claim_conflicts": report.claim_conflicts,
                 "semantic_conflicts": report.semantic_conflicts,
                 "odb_merge_conflicts": report.odb_merge_conflicts,
@@ -18403,6 +18561,201 @@ mod deferral_retry_tests {
         )
         .expect("decide held");
         assert_eq!(held["decision"]["allowed"], false, "{held}");
+    }
+
+    #[test]
+    fn stale_collision_risk_and_radar_report_staleness_and_schedule_refresh_without_blocking() {
+        let _missing_cli = crate::devmap::cli::bind_test_binary(
+            crate::test_support::absent_absolute_path("/nonexistent/devmap"),
+        );
+
+        // Build a repo with a valid DevMap SQLite store + CSR sidecar at the initial commit.
+        let sandbox = tempfile::tempdir().expect("sandbox");
+        let anchor_raw = sandbox.path().join("anchor");
+        std::fs::create_dir_all(anchor_raw.join("src")).unwrap();
+        std::fs::write(anchor_raw.join(".gitignore"), ".devmap/\n.devcouncil/\n").unwrap();
+        let file_body = "pub fn alpha() -> i32 { 1 }\npub fn beta() -> i32 { 2 }\n";
+        std::fs::write(anchor_raw.join("src/lib.rs"), file_body).unwrap();
+        crate::test_support::git_in(&anchor_raw, &["init", "-q", "-b", "main"]);
+        crate::test_support::git_in(&anchor_raw, &["add", "."]);
+        crate::test_support::git_in(&anchor_raw, &["commit", "-q", "-m", "initial"]);
+
+        let anchor = crate::engine::process::canonicalize_plain(&anchor_raw).unwrap();
+        crate::test_support::trust_repo(&anchor);
+        crate::devmap::ensure_state_dir_excluded(&anchor);
+        let anchor_str = anchor.to_string_lossy().into_owned();
+        let initial_head = crate::engine::git_reader::GitReader::head_id(&anchor_str).unwrap();
+
+        // Seed a DevMap store + CSR sidecar stamped with `initial_head`.
+        let scanned = devmap_extract::scan_tree(&anchor).unwrap();
+        let raw_hash = scanned
+            .file_hashes()
+            .into_iter()
+            .find(|(p, _)| *p == "src/lib.rs")
+            .map(|(_, h)| h)
+            .expect("scanned src/lib.rs hash");
+        let (grammar_ver, analyzer_ver) = devmap_extract::cache::current_payload_identity("rust");
+        let engine_json = serde_json::to_string(&devmap_extract::ExtractionEngine::TreeSitter {
+            grammar: "rust".to_string(),
+            grammar_version: grammar_ver.parse::<u32>().unwrap_or(1),
+        })
+        .unwrap();
+
+        // Helper to seed a valid DevMap SQLite store + CSR sidecar stamped with `initial_head`
+        // and bound to `repo_dir`.
+        let seed_stale_store = |repo_dir: &std::path::Path, with_csr: bool| {
+            let repo_str = repo_dir.to_string_lossy().into_owned();
+            let db = devmap_query::paths::store_path(repo_dir);
+            std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+            {
+                let store = devmap_store::Store::open(&db).unwrap();
+                store.bind_repo_root(repo_dir).unwrap();
+            }
+            {
+                let conn = rusqlite::Connection::open(&db).unwrap();
+                conn.execute(
+                    "INSERT INTO generations (id, created_at, head_sha, analysis_json, repo_root)
+                     VALUES (1, 0.0, ?1, ?2, ?3)",
+                    (
+                        &initial_head,
+                        r#"{"total_files":1,"total_symbols":2,"total_edges":0,"dead_symbols":[],"communities":[],"status":"Ok","unresolved_calls":0}"#,
+                        &repo_str,
+                    ),
+                )
+                .unwrap();
+                crate::test_support::stamp_current_resolver_epoch(&conn);
+                conn.execute("INSERT INTO paths (id, path) VALUES (1, 'src/lib.rs')", [])
+                    .unwrap();
+                let extraction_json = serde_json::json!({
+                    "file_path": "src/lib.rs",
+                    "language": "rust",
+                    "content_hash": raw_hash,
+                    "parse_outcome": "Clean",
+                    "symbols": [
+                        {
+                            "name": "alpha",
+                            "qualified_name": "src/lib.rs::alpha",
+                            "kind": "Function",
+                            "span": { "start_byte": 0, "end_byte": 27, "start_line": 1, "end_line": 1 },
+                            "is_exported": true
+                        },
+                        {
+                            "name": "beta",
+                            "qualified_name": "src/lib.rs::beta",
+                            "kind": "Function",
+                            "span": { "start_byte": 28, "end_byte": file_body.len(), "start_line": 2, "end_line": 2 },
+                            "is_exported": true
+                        }
+                    ],
+                    "imports": [],
+                    "calls": []
+                })
+                .to_string();
+                conn.execute(
+                    "INSERT INTO file_payloads
+                       (payload_id, file_id, content_hash, language,
+                        parse_outcome_json, engine_json, extraction_json,
+                        entry_wiring_json, grammar_version, analyzer_version)
+                     VALUES (1, 1, ?1, 'rust', '\"Clean\"', ?2, ?3, '[]', ?4, ?5)",
+                    (
+                        raw_hash as i64,
+                        &engine_json,
+                        &extraction_json,
+                        &grammar_ver,
+                        &analyzer_ver,
+                    ),
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO file_rows (file_id, payload_id, valid_from, valid_to) VALUES (1, 1, 1, NULL)",
+                    [],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO payload_nodes
+                       (payload_id, ord_in_file, name, qualified_name, kind, span_start, span_end, is_exported)
+                     VALUES (1, 0, 'alpha', 'src/lib.rs::alpha', 'Function', 0, 27, 1)",
+                    [],
+                )
+                .unwrap();
+            }
+            if with_csr {
+                let store = devmap_store::Store::open(&db).unwrap();
+                let (_, edge_index) = store.generation_edges_with_id().unwrap().unwrap();
+                let csr_path = devmap_store::Store::csr_sidecar_path(&db);
+                edge_index.to_csr_writer().write_to_file(&csr_path).unwrap();
+            }
+        };
+
+        seed_stale_store(&anchor, true);
+
+        // Advance HEAD so the store and CSR become stale.
+        std::fs::write(anchor.join("src/extra.rs"), "pub fn extra() {}\n").unwrap();
+        crate::test_support::git_in(&anchor, &["add", "src/extra.rs"]);
+        crate::test_support::git_in(&anchor, &["commit", "-q", "-m", "advance head"]);
+
+        // Add a sibling worktree and create overlapping edits to src/lib.rs so
+        // waylode_collision_risk produces a stale EntityCollisionVerdict.
+        let wt_raw = sandbox.path().join("wt-stale");
+        let wt_raw_str = wt_raw.to_string_lossy().into_owned();
+        crate::test_support::git_in(
+            &anchor,
+            &["worktree", "add", "-q", "-b", "stale-wt", &wt_raw_str],
+        );
+        let wt = crate::engine::process::canonicalize_plain(&wt_raw).unwrap();
+        crate::devmap::ensure_state_dir_excluded(&wt);
+        // Give the sibling worktree its own stale store stamped with `initial_head`.
+        seed_stale_store(&wt, false);
+        std::fs::write(
+            anchor.join("src/lib.rs"),
+            "pub fn alpha() -> i32 { 10 }\npub fn beta() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            wt.join("src/lib.rs"),
+            "pub fn alpha() -> i32 { 1 }\npub fn beta() -> i32 { 20 }\n",
+        )
+        .unwrap();
+
+        let before_radar = scheduled_devmap_refresh_count(&anchor_str);
+        let started = std::time::Instant::now();
+        let radar = handle_tool_call(
+            "waylode_worktree_radar",
+            &json!({ "repo_path": anchor_str }),
+        )
+        .expect("radar must not fail when devmap CLI is absent");
+        assert_eq!(radar["csr_stale"], json!(true), "{radar}");
+        assert_eq!(radar["csr_head_sha"], json!(initial_head), "{radar}");
+        let after_radar = scheduled_devmap_refresh_count(&anchor_str);
+        assert_eq!(
+            after_radar,
+            before_radar + 1,
+            "stale radar must schedule devmap refresh once for {anchor_str}"
+        );
+
+        let risk = handle_tool_call(
+            "waylode_collision_risk",
+            &json!({ "repo_path": anchor_str, "path": "src/lib.rs" }),
+        )
+        .expect("collision_risk must not fail when devmap CLI is absent");
+        assert!(
+            started.elapsed()
+                < crate::test_support::env::coverage_relaxed(std::time::Duration::from_secs(10)),
+            "stale MCP calls must remain non-blocking"
+        );
+        let items = risk["items"].as_array().expect("items array");
+        assert!(
+            items
+                .iter()
+                .any(|item| item["entity"]["stale"] == json!(true)),
+            "expected stale: true on EntityCollisionVerdict in collision_risk: {risk}"
+        );
+        let after_risk = scheduled_devmap_refresh_count(&anchor_str);
+        assert_eq!(
+            after_risk,
+            after_radar + 1,
+            "stale collision_risk must schedule devmap refresh once for {anchor_str}"
+        );
     }
 }
 

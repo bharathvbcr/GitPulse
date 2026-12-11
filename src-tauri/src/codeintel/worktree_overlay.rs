@@ -1652,17 +1652,39 @@ pub(super) fn open_verified_stacked_csr(
         .map_err(|e| CommandError::from(format!("Failed to open CSR graph: {e}")))
 }
 
+/// Reads the recorded `head_sha` only when `store`'s latest generation matches
+/// the `gen` opened by the CSR reader both before and after the query, so a
+/// concurrent DevMap build publishing a newer generation cannot pair an older
+/// CSR reader with the newer generation's `head_sha`.
+fn head_sha_for_csr_generation(store: &devmap_store::Store, gen: u64) -> Option<String> {
+    let before = store.latest_generation_id().ok().flatten()?;
+    if u64::from(before) != gen {
+        return None;
+    }
+    let sha = store.latest_generation_head_sha().ok().flatten()?;
+    let after = store.latest_generation_id().ok().flatten()?;
+    if u64::from(after) != gen {
+        return None;
+    }
+    Some(sha)
+}
+
 /// Opens the mmap [`devmap_store::CsrGraphReader`] for `repo`, preferring the
 /// verified `StackedStore` base snapshot in sparse checkouts (`F2`).
+///
+/// Returns `(reader, generation, indexed_head_sha)` where `indexed_head_sha` is
+/// the git `HEAD` SHA recorded for the opened CSR generation (or `StackedBaseMeta.base_head_sha`),
+/// or `None` if the generation's `head_sha` could not be matched to `generation`.
 pub(crate) fn open_worktree_or_anchor_csr(
     repo: &Path,
-) -> Option<(devmap_store::CsrGraphReader, u64)> {
+) -> Option<(devmap_store::CsrGraphReader, u64, Option<String>)> {
     let prefer_stacked = is_sparse_worktree(repo) && has_stack_lease_or_legacy_ref(repo);
     if !prefer_stacked {
         if let Ok(store) = super::open_local_indexed_store(repo) {
             if let Ok(Some(reader)) = store.open_latest_csr_sidecar() {
                 let gen = reader.generation();
-                return Some((reader, gen));
+                let head_sha = head_sha_for_csr_generation(&store, gen);
+                return Some((reader, gen, head_sha));
             }
         }
     }
@@ -1670,12 +1692,18 @@ pub(crate) fn open_worktree_or_anchor_csr(
         match open_verified_stacked_csr(&meta, &stacked) {
             Ok(Some(reader)) => {
                 let gen = reader.generation();
-                return Some((reader, gen));
+                let head_sha = meta
+                    .base_head_sha
+                    .clone()
+                    .or_else(|| head_sha_for_csr_generation(&base_store, gen));
+                return Some((reader, gen, head_sha));
             }
             Ok(None) => {
                 if let Ok(Some(reader)) = base_store.open_latest_csr_sidecar() {
                     let gen = reader.generation();
-                    return Some((reader, gen));
+                    let head_sha = head_sha_for_csr_generation(&base_store, gen)
+                        .or_else(|| meta.base_head_sha.clone());
+                    return Some((reader, gen, head_sha));
                 }
             }
             Err(_) => return None,
@@ -1685,7 +1713,8 @@ pub(crate) fn open_worktree_or_anchor_csr(
         if let Ok(store) = super::open_local_indexed_store(repo) {
             if let Ok(Some(reader)) = store.open_latest_csr_sidecar() {
                 let gen = reader.generation();
-                return Some((reader, gen));
+                let head_sha = head_sha_for_csr_generation(&store, gen);
+                return Some((reader, gen, head_sha));
             }
         }
     }
@@ -1798,7 +1827,11 @@ pub fn sync_worktree_overlay(repo_path: &str) -> Result<WorktreeOverlayReport, C
             .ok_or_else(|| CommandError::from("stacked store missing after sync"))?;
         let mut ov = reopened_stacked.overlay().clone();
         let csr_opt = open_worktree_or_anchor_csr(&repo);
-        enrich_stacked_overlay_with_csr(&mut ov, &reopened_base, csr_opt.as_ref().map(|(r, _)| r));
+        enrich_stacked_overlay_with_csr(
+            &mut ov,
+            &reopened_base,
+            csr_opt.as_ref().map(|(r, _, _)| r),
+        );
 
         return Ok(WorktreeOverlayReport {
             overlay_path: delta_path.to_string_lossy().into_owned(),
@@ -1923,7 +1956,7 @@ pub fn load_worktree_overlay(repo_path: &str) -> Result<Option<WorktreeOverlay>,
     }
     let mut ov = stacked.overlay().clone();
     let csr_opt = open_worktree_or_anchor_csr(&repo);
-    enrich_stacked_overlay_with_csr(&mut ov, &base_store, csr_opt.as_ref().map(|(r, _)| r));
+    enrich_stacked_overlay_with_csr(&mut ov, &base_store, csr_opt.as_ref().map(|(r, _, _)| r));
     Ok(Some(ov))
 }
 
@@ -2525,8 +2558,9 @@ mod tests {
             assert_eq!(mode, 0o444, "sealed base snapshot must be read-only 0444");
         }
 
-        let (csr, gen) = open_worktree_or_anchor_csr(&wt).expect("base CSR mmap");
+        let (csr, gen, head_sha) = open_worktree_or_anchor_csr(&wt).expect("base CSR mmap");
         assert_eq!(gen, u64::from(lease.generation_id));
+        assert!(head_sha.is_some(), "stacked CSR must report base_head_sha");
         assert!(csr.node_count() > 0);
 
         let wt_str = wt.to_str().unwrap();
