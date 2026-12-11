@@ -1906,7 +1906,7 @@ fn primary_offline_and_tier_crypto_gates_enforce_zero_calls() {
     assert_eq!(LEGACY_CLOUD_RELAY_URL, "wss://relay.gitpulse.dev");
     assert_eq!(DEFAULT_KEYCHAIN_ACCESS_GROUP, "dev.vbcr.waylode.shared");
     assert_eq!(LEGACY_KEYCHAIN_ACCESS_GROUP, "com.gitpulse.desktop.shared");
-    assert!(!CRYPTO_AUDIT_APPROVED);
+    const { assert!(!CRYPTO_AUDIT_APPROVED) };
 
     // 1. Default Primary config is offline -> exit 4 before any network/socket call.
     let default_cfg = RemoteControlConfig::default();
