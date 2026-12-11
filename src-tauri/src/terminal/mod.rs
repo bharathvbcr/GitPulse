@@ -5141,6 +5141,16 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
         return Err("Invalid task run id".into());
     }
     validate_pty_options(program.as_deref(), args.as_deref(), env.as_ref())?;
+    let requested = program.filter(|p| !p.trim().is_empty());
+    let enforced_isolation =
+        crate::isolation::effective::effective_isolation_policy_with_floor()
+            .map_err(|err| CommandError::plain(format!("isolation policy violation: {err}")))?;
+    crate::isolation::effective::validate_spawn_spec_against_policy(
+        isolation.as_ref(),
+        requested.as_deref(),
+        &enforced_isolation,
+    )
+    .map_err(CommandError::plain)?;
     let (repo, start) = place.resolve()?;
     if engine.lock_sessions().contains_key(&session_id) {
         return Err(format!("Terminal session '{session_id}' already exists").into());
@@ -5156,7 +5166,6 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
     let pair = crate::procguard::with_inheritance_lock(|| pty_system.openpty(size))
         .map_err(|e| format!("Failed to open PTY: {e}"))?;
 
-    let requested = program.filter(|p| !p.trim().is_empty());
     // A caller-supplied program is an agent CLI (`claude`, `codex`, …); no
     // program means the user's own shell, and only that starts as a login
     // shell.
