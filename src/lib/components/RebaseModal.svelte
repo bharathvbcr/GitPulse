@@ -63,8 +63,9 @@
         : null,
   );
 
+  const branchesStore = repoStore.branches;
   const branchOptions = $derived(
-    $repoStore.branches
+    $branchesStore
       .filter((b) => !b.is_head)
       .map((b) => ({
         value: b.name,
@@ -122,7 +123,7 @@
       items = [];
       rangeTruncated = false;
       rangeHasMerges = false;
-      const reported = reportPanelError("rebase-range", err);
+      const reported = reportPanelError("rebase", err);
       rangeError = `Couldn't load commits for ${trimmed}..HEAD. ${reported}`;
     } finally {
       if (seq === loadSeq) {
