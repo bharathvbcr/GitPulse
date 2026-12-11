@@ -101,6 +101,9 @@ export interface NativeMenuHandlers {
   reopenRepoTab: () => void;
   /** Digit 1–8 selects that repository tab; 9 selects the last one. */
   jumpRepoTab: (digit: number) => void;
+  focusWindow?: (label: string) => void;
+  redockFocusedWindow?: () => void;
+  detachActivePane?: () => void;
   openError: (message: string) => void;
   setDropActive?: (active: boolean) => void;
 }
@@ -304,6 +307,16 @@ export function dispatchNativeMenu(
       return true;
     case "repo-tab-9":
       handlers.jumpRepoTab(9);
+      return true;
+    case "focus-window":
+      if (!payload.path) return false;
+      handlers.focusWindow?.(payload.path);
+      return true;
+    case "redock-focused-window":
+      handlers.redockFocusedWindow?.();
+      return true;
+    case "detach-active-pane":
+      handlers.detachActivePane?.();
       return true;
     default: {
       // Match the complete destination against the live registry. Unknown or

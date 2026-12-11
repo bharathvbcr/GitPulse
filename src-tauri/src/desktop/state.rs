@@ -207,6 +207,7 @@ pub fn checkable(id: &str) -> bool {
     id.starts_with("tab-")
         || id.starts_with("section:")
         || id.starts_with(actions::REPOSITORY_PREFIX)
+        || id.starts_with(actions::FOCUS_WINDOW_PREFIX)
         || matches!(
             id,
             actions::THEME_SYSTEM
@@ -230,6 +231,9 @@ impl MenuState {
         }
         if let Some(agent_id) = id.strip_prefix(actions::FOCUS_AGENT_PREFIX) {
             return self.agent_requests.iter().any(|req| req.id == agent_id);
+        }
+        if id.starts_with(actions::FOCUS_WINDOW_PREFIX) || id == actions::REDOCK_FOCUSED_WINDOW {
+            return true;
         }
         self.enabled.iter().any(|entry| entry == id)
     }

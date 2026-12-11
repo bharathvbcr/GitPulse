@@ -19,7 +19,7 @@
   import LanguageLogo from "./LanguageLogo.svelte";
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
   import MissingToolNotice from "./MissingToolNotice.svelte";
-  import { buildCommands, helpCommands, repoUnavailable, worktreeUnavailable, type PaletteHostActions } from "../palette/catalog";
+  import { buildCommands, buildPopoutCommands, helpCommands, repoUnavailable, worktreeUnavailable, type PaletteHostActions, type PopoutPaletteScope } from "../palette/catalog";
   import { featureStore } from "../features/featureStore";
   import { buildModPaletteItems } from "../palette/actionRegistry";
   import { activeModPaletteCommands, modStore } from "../mods/modStore";
@@ -44,7 +44,22 @@
     onactive?: (id: string | undefined) => void;
   }
 
-  let { openSignal = 0, onClone, onRebase, dropdown = null }: { openSignal?: number; dropdown?: DropdownHost | null } & PaletteHostActions = $props();
+  let {
+    openSignal = 0,
+    onClone,
+    onRebase,
+    openWindows,
+    currentWindowLabel,
+    onFocusWindow,
+    onRedockWindow,
+    onDetachPane,
+    dropdown = null,
+    popoutScope = null,
+  }: {
+    openSignal?: number;
+    dropdown?: DropdownHost | null;
+    popoutScope?: PopoutPaletteScope | null;
+  } & PaletteHostActions = $props();
   /** Ids differ per presentation: the inline card and the ⌘K dialog can both be on screen. */
   const idp = untrack(() => (dropdown ? "page-palette" : "palette"));
   const listboxId = untrack(() => (dropdown ? "page-palette-listbox" : "command-palette-listbox"));
@@ -73,19 +88,31 @@
     try { return window.localStorage; } catch { return null; }
   }
 
-  let parsed = $derived(parsePaletteQuery(query));
+  let parsed = $derived(popoutScope ? { mode: "commands" as PaletteMode, text: query.trim(), semantic: false } : parsePaletteQuery(query));
   let mode = $derived.by(() => parsed.mode);
   let effectiveSearchText = $derived(parsed.text);
   let currentMode = $derived(PALETTE_MODES.find(entry => entry.mode === mode) ?? PALETTE_MODES[0]);
-  let repoPath = $derived($currentRepoPath);
-  let commands = $derived([
-    ...buildCommands($repoStore, changeMode, { onClone, onRebase }),
-    ...buildModPaletteItems(
-      activeModPaletteCommands($modStore),
-      $featureStore.disabled,
-    ),
-  ]);
-  let isRemoteSearch = $derived(mode === "files" || mode === "symbols" || mode === "workspace");
+  let repoPath = $derived(popoutScope ? popoutScope.repoPath : $currentRepoPath);
+  let commands = $derived(
+    popoutScope
+      ? buildPopoutCommands(popoutScope)
+      : [
+          ...buildCommands($repoStore, changeMode, {
+            onClone,
+            onRebase,
+            openWindows,
+            currentWindowLabel,
+            onFocusWindow,
+            onRedockWindow,
+            onDetachPane,
+          }),
+          ...buildModPaletteItems(
+            activeModPaletteCommands($modStore),
+            $featureStore.disabled,
+          ),
+        ],
+  );
+  let isRemoteSearch = $derived(!popoutScope && (mode === "files" || mode === "symbols" || mode === "workspace"));
   let symbolSearchNote = $derived(mode === "symbols" ? searchResult.note : null);
   let workspaceSearchNote = $derived(mode === "workspace" ? searchResult.note : null);
 
@@ -100,7 +127,7 @@
     const searchText = searchMode === "files" ? "" : effectiveSearchText;
     const semantic = searchMode === "workspace" ? parsed.semantic : false;
     void generation; void retrySignal;
-    if (!open || !path || !(searchMode === "files" || searchMode === "symbols" || searchMode === "workspace") || (searchMode !== "files" && !searchText)) {
+    if (popoutScope || !open || !path || !(searchMode === "files" || searchMode === "symbols" || searchMode === "workspace") || (searchMode !== "files" && !searchText)) {
       searchResult = emptySearch();
       return;
     }
@@ -129,6 +156,7 @@
   }
 
   let allAvailableItems = $derived.by<PaletteItem[]>(() => {
+    if (popoutScope) return commands;
     if (mode === "help") return helpCommands(changeMode);
     if (mode === "repositories") return commands.filter(command => ["Repositories", "Open repositories", "Recent repositories"].includes(command.category));
     if (mode === "files") return searchResult.files.map(path => ({ id: `file:${repoPath}:${path}`, label: path.split("/").pop() ?? path, description: path, filePath: path, category: "Repository files", icon: FileCode, action: () => selectFile(path) }));
@@ -147,13 +175,17 @@
 
   // Remote providers own relevance (including TF-IDF); do not refilter their
   // results by the literal query or reorder them by local usage counts.
-  let matchedItems = $derived(mode === "symbols" || mode === "workspace"
-    ? allAvailableItems.filter((item, index, items) => items.findIndex(other => other.id === item.id) === index)
-    : rankItems(allAvailableItems, effectiveSearchText, history));
+  let matchedItems = $derived(
+    popoutScope
+      ? (effectiveSearchText ? rankItems(allAvailableItems, effectiveSearchText, new Map()) : allAvailableItems)
+      : mode === "symbols" || mode === "workspace"
+        ? allAvailableItems.filter((item, index, items) => items.findIndex(other => other.id === item.id) === index)
+        : rankItems(allAvailableItems, effectiveSearchText, history),
+  );
   let pageCount = $derived(Math.max(1, Math.ceil(matchedItems.length / PAGE_SIZE)));
   let filteredCommands = $derived(matchedItems.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE));
   let activeCommand = $derived(filteredCommands[highlighted]);
-  let requiresRepo = $derived(!["commands", "help", "repositories"].includes(mode));
+  let requiresRepo = $derived(!popoutScope && !["commands", "help", "repositories"].includes(mode));
   let unavailable = $derived(requiresRepo ? repoUnavailable($repoStore) : undefined);
   let searchNote = $derived(symbolSearchNote ?? workspaceSearchNote ?? (mode === "files" ? searchResult.note : null));
   let historyNote = $derived(mode === "commits" ?
@@ -215,8 +247,8 @@
         if (isOpen && openEpoch === epoch) actionError = failure;
         return;
       }
-      if (lands) showRepositoryPage();
-      if (!command.keepOpen) history = recordFrecency(history, command.id, storage());
+      if (lands && !popoutScope) showRepositoryPage();
+      if (!command.keepOpen && !popoutScope) history = recordFrecency(history, command.id, storage());
       if (!command.keepOpen && openEpoch === epoch) close();
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -232,7 +264,7 @@
   function requestOpen() {
     if (modalOccupied()) return;
     openEpoch += 1;
-    history = readFrecency(storage());
+    history = popoutScope ? new Map() : readFrecency(storage());
     dialogQuery = ""; page = 0; highlighted = 0; actionError = null; actionNotice = null;
     dialogOpen = true;
     inputEl?.focus();
@@ -405,6 +437,68 @@
       {@render cardBody()}
     </div>
   {/if}
+{:else if isOpen && popoutScope}
+  <div role="dialog" aria-modal="true" aria-labelledby="command-palette-title" data-command-palette data-popout-palette tabindex="-1"
+    onclick={event => { if (event.target === event.currentTarget) close(); }}
+    onkeydown={event => event.stopPropagation()}
+    in:fade={backdropFade()} out:fade={handingOff ? { duration: 0 } : backdropFadeOut()} class="gp-scrim palette-scrim bg-black/50" style="z-index: {LAYERS.MODAL}">
+    <div use:trapFocus={{ initial: () => inputEl ?? null }} in:scale={cardScale()} out:scale={handingOff ? { duration: 0 } : cardScaleOut()} class="palette-card palette-popout-card gp-card bg-surface text-textPrimary border border-edgeStrong shadow-float">
+      <h2 id="command-palette-title" class="sr-only">Window switcher and commands</h2>
+      <div class="palette-popout-search">
+        <Search size={18} class="text-textMuted shrink-0" />
+        <input bind:this={inputEl} bind:value={dialogQuery} type="text" maxlength={MAX_QUERY_LENGTH} autocomplete="off" spellcheck="false"
+          placeholder="Search open windows or window actions..." aria-label="Search open windows or window actions" role="combobox" aria-expanded="true" aria-autocomplete="list"
+          aria-controls={listboxId} aria-activedescendant={activeCommand ? `${idp}-option-${highlighted}` : undefined} />
+        {#if query}<button type="button" class="palette-clear" onclick={() => { dialogQuery = ""; inputEl?.focus(); }} aria-label="Clear search"><X size={14} /></button>{/if}
+        <kbd class="gp-keycap shrink-0">Esc</kbd>
+      </div>
+      <div bind:this={listEl} id={listboxId} class="palette-results palette-popout-results scroll-py-6" use:scrollEdgeFade role="listbox" aria-label="Window commands" aria-busy={Boolean(pendingAction)}>
+        {#each filteredCommands as cmd, i (cmd.id)}
+          {#if i === 0 || filteredCommands[i - 1].category !== cmd.category}
+            <div class="palette-group-heading" role="presentation">{cmd.category}</div>
+          {/if}
+          <button id={`${idp}-option-${i}`} type="button" role="option" aria-selected={i === highlighted} aria-disabled={Boolean(cmd.disabledReason) || Boolean(pendingAction)} aria-label={cmd.label} aria-describedby={`${idp}-description-${i}`}
+            tabindex="-1" data-highlighted={i === highlighted ? "true" : "false"} class="palette-option" class:palette-disabled={Boolean(cmd.disabledReason)}
+            onclick={() => void run(i)} onpointermove={() => setHighlight(i)}>
+            <span class="palette-icon">{#if pendingAction === cmd.id}<LoaderCircle size={16} class="palette-spinner" />{:else}<cmd.icon size={16} />{/if}</span>
+            <span class="palette-copy">
+              <span class="palette-label">{#each highlightMatches(cmd.label, effectiveSearchText) as part}{#if part.matched}<b>{part.text}</b>{:else}{part.text}{/if}{/each}</span>
+              {#if cmd.description && cmd.category === "Open Windows"}
+                <span class="palette-description font-mono" id={`${idp}-description-${i}`}>{cmd.description}</span>
+              {:else}
+                <span class="sr-only" id={`${idp}-description-${i}`}>{cmd.disabledReason ?? cmd.description ?? cmd.category}</span>
+              {/if}
+            </span>
+            <span class="palette-trailing">
+              {#if cmd.badge}
+                <span class="gp-chip shrink-0" data-kind="label" data-tone="accent" data-palette-badge="">{cmd.badge}</span>
+              {:else if cmd.shortcut}
+                <kbd class="gp-keycap">{shortcutTextLabel(cmd.shortcut, $hostPlatform.os)}</kbd>
+              {:else if i === highlighted && !cmd.disabledReason}
+                <kbd class="gp-keycap">Enter</kbd>
+              {/if}
+            </span>
+          </button>
+        {/each}
+        {#if filteredCommands.length === 0}
+          <div class="palette-empty"><Search size={22} /><strong>No matching windows or actions</strong><span>Try a different search query.</span></div>
+        {/if}
+      </div>
+      {#if actionError}<div role="alert" class="palette-notice palette-warning">{actionError}</div>{/if}
+      {#if actionNotice}
+        <div class="palette-feedback">
+          <div role="status" aria-live="polite" class="gp-notice items-center" data-tone="info" data-palette-notice="">
+            <Info size={14} class="shrink-0" style="color: var(--gp-notice-ink)" aria-hidden="true" />
+            <span class="min-w-0 flex-1">{actionNotice}</span>
+          </div>
+        </div>
+      {/if}
+      <footer class="palette-footer">
+        <span><kbd>↑↓</kbd> Navigate <kbd>↵</kbd> Run <kbd>Esc</kbd> Close</span>
+        <kbd>{platformChord("⌘K", "Ctrl+K", $hostPlatform.os)}</kbd>
+      </footer>
+    </div>
+  </div>
 {:else if isOpen}
   <div role="dialog" aria-modal="true" aria-labelledby="command-palette-title" data-command-palette tabindex="-1"
     onclick={event => { if (event.target === event.currentTarget) close(); }}
@@ -476,6 +570,12 @@
   .palette-pages button { padding:0 6px; }
   button:focus-visible { outline:2px solid var(--color-accent); outline-offset:-2px; }
   button:disabled { opacity:.4; }
+  .palette-popout-card { width: min(560px, 100%); }
+  .palette-popout-search { display:flex; align-items:center; gap:11px; padding:14px 16px; border-bottom:1px solid var(--color-border); }
+  .palette-popout-search input { font-size: var(--text-sm); }
+  .palette-popout-results { padding: 8px 10px 10px; max-height: 420px; }
+  .palette-group-heading { padding: 10px 10px 5px; font-size: 11px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--color-textMuted); }
+  .palette-group-heading:first-child { padding-top: 4px; }
   .palette-card :global(.palette-spinner) { animation:palette-spin calc(var(--gp-dur-emphasis) * 2) linear infinite; }
   @keyframes palette-spin { to { transform:rotate(360deg); } }
   @media (prefers-reduced-motion:reduce) { .palette-card :global(.palette-spinner) { animation:none; } }

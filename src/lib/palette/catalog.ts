@@ -31,6 +31,7 @@ import { sendToAgentFromPage } from "../terminal/sendFromPage";
 import { openInPreferredEditor } from "../desktop/openInEditor";
 import { checkUpdatesFromMenu } from "../desktop/menuCommands";
 import { toastStore } from "../stores/toastStore";
+import type { PopoutKind, WindowEntry } from "../windowing/popout";
 
 /** The most Mavi threads the palette lists by name. */
 const MAX_PALETTE_THREADS = 12;
@@ -84,6 +85,127 @@ export function worktreeUnavailable(state: RepoState): string | undefined {
 export interface PaletteHostActions {
   onClone?: () => void;
   onRebase?: () => void;
+  openWindows?: readonly WindowEntry[];
+  currentWindowLabel?: string;
+  onFocusWindow?: (label: string) => void | Promise<void>;
+  onRedockWindow?: (label?: string) => void | Promise<void>;
+  onDetachPane?: (kind?: PopoutKind) => void | Promise<void>;
+}
+
+export interface PopoutPaletteScope {
+  kind: PopoutKind;
+  repoPath: string | null;
+  currentWindowLabel: string;
+  openWindows: readonly WindowEntry[];
+  onFocusWindow: (label: string) => void | Promise<void>;
+  onRedock: () => void | Promise<void>;
+  onFind?: () => void | Promise<void>;
+  onRefresh: () => void | Promise<void>;
+  onToggleTheme: () => void | Promise<void>;
+  onZoomIn: () => void | Promise<void>;
+  onZoomOut: () => void | Promise<void>;
+  onResetZoom: () => void | Promise<void>;
+}
+
+function windowIcon(kind: WindowEntry["kind"]) {
+  if (kind === "terminal") return Terminal;
+  if (kind === "diff") return FileCode;
+  return LayoutGrid;
+}
+
+export function buildPopoutCommands(scope: PopoutPaletteScope): PaletteItem[] {
+  const windowItems: PaletteItem[] = scope.openWindows.map((win) => {
+    const isCurrent = win.label === scope.currentWindowLabel;
+    return {
+      id: `popout:window:${win.label}`,
+      label: win.title,
+      description: win.repoPath ?? (win.kind === "main" ? "Main workspace" : "Detached window"),
+      keywords: `window switch focus ${win.kind} ${win.label} ${win.repoPath ?? ""}`,
+      category: "Open Windows",
+      icon: windowIcon(win.kind),
+      badge: isCurrent ? "Current" : undefined,
+      disabledReason: isCurrent ? "This window is already focused." : undefined,
+      action: () => scope.onFocusWindow(win.label),
+    };
+  });
+
+  const actions: PaletteItem[] = [
+    {
+      id: "popout:redock",
+      label: "Re-dock This Window",
+      description: "Close this detached window and return focus to the main workspace",
+      keywords: "redock dock close return main window",
+      category: "Window Actions",
+      icon: Layers,
+      shortcut: "⌘⇧D",
+      action: () => scope.onRedock(),
+    },
+    ...(scope.kind === "diff" && scope.onFind
+      ? [
+          {
+            id: "popout:find",
+            label: "Find in Diff",
+            description: "Search changed files or lines in this detached diff",
+            keywords: "find search filter diff",
+            category: "Window Actions",
+            icon: Search,
+            shortcut: "⌘F",
+            action: () => scope.onFind?.(),
+          } satisfies PaletteItem,
+        ]
+      : []),
+    {
+      id: "popout:refresh",
+      label: "Refresh Repository",
+      description: scope.repoPath ? `Reload status for ${displayName(scope.repoPath)}` : "Reload repository status",
+      keywords: "refresh reload status diff",
+      category: "Window Actions",
+      icon: RefreshCw,
+      shortcut: "⌘R",
+      action: () => scope.onRefresh(),
+    },
+    {
+      id: "popout:zoom-in",
+      label: "Zoom In",
+      description: "Increase zoom in this window only",
+      keywords: "zoom in larger text scale",
+      category: "Window Actions",
+      icon: Plus,
+      shortcut: "⌘+",
+      action: () => scope.onZoomIn(),
+    },
+    {
+      id: "popout:zoom-out",
+      label: "Zoom Out",
+      description: "Decrease zoom in this window only",
+      keywords: "zoom out smaller text scale",
+      category: "Window Actions",
+      icon: Search,
+      shortcut: "⌘−",
+      action: () => scope.onZoomOut(),
+    },
+    {
+      id: "popout:zoom-reset",
+      label: "Actual Size",
+      description: "Reset zoom in this window to 100%",
+      keywords: "zoom reset actual size 100%",
+      category: "Window Actions",
+      icon: RefreshCw,
+      shortcut: "⌘0",
+      action: () => scope.onResetZoom(),
+    },
+    {
+      id: "popout:theme",
+      label: "Toggle Window Theme",
+      description: "Switch dark / light theme for this window only",
+      keywords: "theme dark light appearance color",
+      category: "Window Actions",
+      icon: Moon,
+      action: () => scope.onToggleTheme(),
+    },
+  ];
+
+  return [...windowItems, ...actions];
 }
 
 /**
@@ -297,6 +419,40 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
     { id: "fleet", label: "Open Fleet — every repository at a glance", category: "Workspace", icon: LayoutGrid, action: () => interfaceStore.setFleetOpen(true) },
     { id: "agents", label: "Open Agents — sessions, worktrees, and what needs you", category: "Workspace", icon: Bot, shortcut: "⌘⇧A", action: () => interfaceStore.setAgentsOpen(true) },
     { id: "terminal-dock", label: "Toggle dock — shell, agents and files under this repository", keywords: "terminal shell console files agents", category: "Workspace", icon: Terminal, shortcut: "⌃`", disabledReason: unavailable, action: () => repoStore.toggleTerminal() },
+    {
+      id: "window:detach-diff",
+      label: "Detach Diff into Popout Window",
+      description: "Open the diff viewer for this repository in a separate desktop window",
+      keywords: "window detach popout diff separate float",
+      category: "Windows",
+      icon: SquareArrowOutUpRight,
+      disabledReason: unavailable ?? (host.onDetachPane ? undefined : "Detaching panes is unavailable in this window."),
+      action: () => host.onDetachPane?.("diff"),
+    },
+    {
+      id: "window:detach-terminal",
+      label: "Detach Terminal into Popout Window",
+      description: "Open the terminal panel for this repository in a separate desktop window",
+      keywords: "window detach popout terminal shell separate float",
+      category: "Windows",
+      icon: Terminal,
+      disabledReason: unavailable ?? (host.onDetachPane ? undefined : "Detaching panes is unavailable in this window."),
+      action: () => host.onDetachPane?.("terminal"),
+    },
+    ...(host.openWindows ?? []).map((win) => {
+      const isCurrent = win.label === (host.currentWindowLabel ?? "main");
+      return {
+        id: `window:focus:${win.label}`,
+        label: `Switch Window: ${win.title}`,
+        description: win.repoPath ?? (win.kind === "main" ? "Main workspace" : "Detached window"),
+        keywords: `window switch focus ${win.kind} ${win.label} ${win.repoPath ?? ""}`,
+        category: "Open Windows",
+        icon: windowIcon(win.kind),
+        badge: isCurrent ? "Current" : undefined,
+        disabledReason: isCurrent ? "This window is already focused." : undefined,
+        action: () => host.onFocusWindow?.(win.label),
+      };
+    }),
     { id: "mavi:new", label: "New Mavi thread — ask an agent in a conversation", category: "Mavi", icon: MessagesSquare, keywords: "agent chat claude conversation", disabledReason: unavailable, action: () => composeMaviThread() },
     {
       id: "mavi:ask-file",

@@ -104,6 +104,9 @@ export const KEY_ACTION_CATALOG: readonly KeyActionDescriptor[] = [
   { id: "zoom.in", label: "Zoom in", scope: "global", description: "Increase interface zoom" },
   { id: "zoom.out", label: "Zoom out", scope: "global", description: "Decrease interface zoom" },
   { id: "zoom.reset", label: "Actual size", scope: "global", description: "Reset interface zoom" },
+  { id: "window.redock", label: "Re-dock focused window", scope: "global", description: "Close the detached popout and return focus to the main window (⌘⇧D)" },
+  { id: "window.detach", label: "Detach active pane", scope: "global", description: "Open the active Diff or Terminal pane in a detached window" },
+  { id: "window.switch", label: "Switch window", scope: "global", description: "Open the window switcher in the command palette" },
 ];
 
 export const DEFAULT_KEYS: UserKeysConfig = {
@@ -129,6 +132,7 @@ export const DEFAULT_KEYS: UserKeysConfig = {
     "CmdOrCtrl+=": "zoom.in",
     "CmdOrCtrl+-": "zoom.out",
     "CmdOrCtrl+0": "zoom.reset",
+    "CmdOrCtrl+Shift+D": "window.redock",
   },
   terminal: {},
   tasks: {},
@@ -223,6 +227,11 @@ const ALIAS_MAP: Readonly<Record<string, string>> = {
   "zoom-in": "zoom.in",
   "zoom-out": "zoom.out",
   "reset-zoom": "zoom.reset",
+  "redock-focused-window": "window.redock",
+  "window-redock": "window.redock",
+  "detach-active-pane": "window.detach",
+  "window-detach": "window.detach",
+  "focus-window": "window.switch",
 };
 
 export function canonicalAction(raw: string): string {

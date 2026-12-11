@@ -574,7 +574,7 @@ export function buildMenuState(
   // ⌘9 needs any, because it selects the last. `jumpStops` counts stops as the
   // strip draws them (a folded worktree stack is one), never open tabs.
   REPO_TAB_JUMP_IDS.forEach((id, index) => allow(id, jumpTargetIndex(index + 1, jumpStops) !== null));
-  for (const id of ["copy-repo-path", "reveal-repo", "focus-filter"]) allow(id, hasRepo);
+  for (const id of ["copy-repo-path", "reveal-repo", "focus-filter", "detach-active-pane"]) allow(id, hasRepo);
   allow("terminal-dock", hasRepo && !elementHidden("terminal", disabledFeatures));
   allow("copy-branch", loaded && !!repo.currentBranch);
   allow("copy-commit", loaded);

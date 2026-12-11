@@ -25,12 +25,17 @@ mod tray;
 #[cfg(target_os = "macos")]
 pub mod webcrash;
 pub mod webview_perf;
+pub mod windows;
 
 pub use hibernate::{
     cmd_idle_memory_status, cmd_main_hibernate, cmd_main_ready, cmd_webview_idle_hint,
 };
 pub use state::MenuState;
 pub use tray::build_tray_menu;
+pub use windows::{
+    cmd_dispatch_window_command, cmd_focus_window, cmd_list_windows, cmd_redock_window,
+    cmd_register_popout_window,
+};
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -49,6 +54,8 @@ pub const OPEN_ERROR_EVENT: &str = "gitpulse-open-error";
 pub const EXIT_REQUESTED_EVENT: &str = "gitpulse-exit-requested";
 pub const PEER_INBOX_EVENT: &str = "gitpulse-peer-inbox";
 pub const AGENT_KICKOFF_EVENT: &str = "gitpulse-agent-kickoff";
+pub const WINDOWS_CHANGED_EVENT: &str = "gitpulse-windows-changed";
+pub const REDOCK_EVENT: &str = "gitpulse-redock";
 
 #[derive(Default)]
 pub struct DesktopState {
@@ -61,6 +68,7 @@ pub struct DesktopState {
     popover: popover::Presence,
     pub hibernation: hibernate::HibernationState,
     pub peer_wakes: peer_wake::PeerWakeQueue,
+    pub windows: windows::WindowRegistry,
 }
 
 #[derive(Clone, Serialize)]
@@ -78,9 +86,108 @@ pub fn install_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
         .map(|g| g.clone())
         .unwrap_or_default();
     let state = menu_state(app);
-    let menu = build_native_menu(app, &recents, &state)?;
+    let windows = app.state::<DesktopState>().windows.list();
+    let menu = build_native_menu(app, &recents, &state, &windows)?;
     app.set_menu(menu)?;
     Ok(())
+}
+
+/// Unified Rust command dispatcher for both native menu events and frontend
+/// window IPC commands (`cmd_dispatch_window_command`).
+pub fn dispatch_command<R: Runtime>(
+    app: &AppHandle<R>,
+    action: NativeAction,
+    from_tray: bool,
+    explicit_target: Option<&str>,
+) -> Result<(), String> {
+    let policy = match explicit_target {
+        Some(label) if !label.is_empty() => {
+            windows::CommandRoutingPolicy::SpecificWindow(label.to_string())
+        }
+        _ => windows::routing_policy(&action),
+    };
+
+    if matches!(policy, windows::CommandRoutingPolicy::NativeWindowControl) {
+        return match action {
+            NativeAction::FocusWindow(label) => windows::focus_window(app, &label),
+            NativeAction::RedockFocusedWindow => windows::redock_window(app, None).map(|_| ()),
+            _ => Ok(()),
+        };
+    }
+
+    let state = menu_state(app);
+    let event_payload = NativeEvent {
+        id: action.event_id().to_string(),
+        path: action.path().map(str::to_string),
+        repo_path: state.active_path.clone(),
+    };
+    let main_hibernated = app
+        .try_state::<DesktopState>()
+        .is_some_and(|d| d.hibernation.is_hibernated_or_absent());
+    let popout_focused = app
+        .try_state::<DesktopState>()
+        .is_some_and(|d| d.windows.is_popout_focused());
+
+    // Refresh, switching, copy and appearance stay in the status menu when
+    // triggered from the tray and `"main"` is already live.
+    let quiet_tray_action = matches!(
+        action,
+        NativeAction::Refresh
+            | NativeAction::ActivateRepo(_)
+            | NativeAction::ToggleTheme
+            | NativeAction::CopyBranch
+            | NativeAction::CopyRepoPath
+            | NativeAction::CopyCommit
+            | NativeAction::RevealRepo
+            | NativeAction::OpenRemote
+    );
+
+    match policy {
+        windows::CommandRoutingPolicy::FocusedWindow => {
+            if let Some(focused) = app
+                .try_state::<DesktopState>()
+                .and_then(|d| d.windows.focused_popout())
+            {
+                if app.get_webview_window(&focused.label).is_some() {
+                    return app
+                        .emit_to(&focused.label, MENU_EVENT, event_payload)
+                        .map_err(|e| e.to_string());
+                }
+            }
+            let should_reveal = from_tray && (!quiet_tray_action || main_hibernated);
+            deliver_to_main(app, MENU_EVENT, event_payload, should_reveal)
+        }
+        windows::CommandRoutingPolicy::MainWindowAndReveal => {
+            let should_reveal =
+                popout_focused || (from_tray && (!quiet_tray_action || main_hibernated));
+            deliver_to_main(app, MENU_EVENT, event_payload, should_reveal)
+        }
+        windows::CommandRoutingPolicy::SpecificWindow(label) => {
+            if label == windows::MAIN_WINDOW_LABEL {
+                deliver_to_main(app, MENU_EVENT, event_payload, true)
+            } else if app.get_webview_window(&label).is_some() {
+                app.emit_to(&label, MENU_EVENT, event_payload)
+                    .map_err(|e| e.to_string())
+            } else {
+                Err(format!("Window '{label}' is no longer open"))
+            }
+        }
+        windows::CommandRoutingPolicy::Broadcast => {
+            let should_reveal = from_tray && (!quiet_tray_action || main_hibernated);
+            let main_res = deliver_to_main(app, MENU_EVENT, event_payload.clone(), should_reveal);
+            if let Some(desktop) = app.try_state::<DesktopState>() {
+                for entry in desktop.windows.list() {
+                    if entry.label != windows::MAIN_WINDOW_LABEL
+                        && app.get_webview_window(&entry.label).is_some()
+                    {
+                        let _ = app.emit_to(&entry.label, MENU_EVENT, event_payload.clone());
+                    }
+                }
+            }
+            main_res
+        }
+        windows::CommandRoutingPolicy::NativeWindowControl => Ok(()),
+    }
 }
 
 pub fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, id: &str) {
@@ -111,32 +218,15 @@ pub fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, id: &str) {
     let recent = id
         .strip_prefix(actions::RECENT_PREFIX)
         .is_some_and(|path| recent_menu_entries(app).iter().any(|entry| entry == path));
-    if !recent && !state.enabled(id) {
+    let window_control = matches!(
+        action,
+        NativeAction::FocusWindow(_) | NativeAction::RedockFocusedWindow
+    );
+    if !recent && !window_control && !state.enabled(id) {
         return;
     }
-    // Refresh, switching, copy and appearance stay in the status menu. Reveal and
-    // remote website run in the background so Finder or a browser can take over.
-    let should_reveal = from_tray
-        && (!matches!(
-            action,
-            NativeAction::Refresh
-                | NativeAction::ActivateRepo(_)
-                | NativeAction::ToggleTheme
-                | NativeAction::CopyBranch
-                | NativeAction::CopyRepoPath
-                | NativeAction::CopyCommit
-                | NativeAction::RevealRepo
-                | NativeAction::OpenRemote
-        ) || app
-            .try_state::<DesktopState>()
-            .is_some_and(|d| d.hibernation.is_hibernated_or_absent()));
-    let event_payload = NativeEvent {
-        id: action.event_id().to_string(),
-        path: action.path().map(str::to_string),
-        repo_path: state.active_path.clone(),
-    };
-    if let Err(e) = deliver_to_main(app, MENU_EVENT, event_payload, should_reveal) {
-        log::warn!(target: "desktop", "menu event {id} emit failed: {e}");
+    if let Err(e) = dispatch_command(app, action, from_tray, None) {
+        log::warn!(target: "desktop", "menu event {id} dispatch failed: {e}");
     }
     if from_tray {
         if let Err(error) = tray::apply(app, &state) {
@@ -153,6 +243,15 @@ pub fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, id: &str) {
 }
 
 pub fn handle_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
+    if let WindowEvent::Focused(focused) = event {
+        let app = window.app_handle();
+        if let Some(desktop) = app.try_state::<DesktopState>() {
+            if desktop.windows.set_focused(window.label(), *focused) {
+                windows::sync_window_submenu(app);
+                windows::emit_windows_changed(app);
+            }
+        }
+    }
     // A window that has just taken focus is on screen. (Losing focus says
     // nothing: the window may still be showing.)
     if matches!(event, WindowEvent::Focused(true)) && window.label() == "main" {
@@ -165,9 +264,21 @@ pub fn handle_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) 
             }
         }
     }
+    if matches!(event, WindowEvent::Destroyed) {
+        let app = window.app_handle();
+        if window.label() != "main" && window.label() != popover::LABEL {
+            if let Some(desktop) = app.try_state::<DesktopState>() {
+                if desktop.windows.unregister(window.label()).is_some() {
+                    windows::sync_window_submenu(app);
+                    windows::emit_windows_changed(app);
+                }
+            }
+        }
+    }
     if matches!(event, WindowEvent::Destroyed) && window.label() == "main" {
         let app = window.app_handle();
         if let Some(desktop) = app.try_state::<DesktopState>() {
+            desktop.windows.unregister("main");
             desktop.hibernation.set_main_ready(false);
             let lifecycle = desktop.hibernation.lifecycle();
             if lifecycle == hibernate::MainWindowLifecycle::Hibernating {
@@ -1547,6 +1658,11 @@ pub fn set_menu_state<R: Runtime>(app: &AppHandle<R>, next: MenuState) -> Result
         awake: previous.awake.clone(),
         ..next
     };
+    let main_repo_changed = app
+        .state::<DesktopState>()
+        .windows
+        .set_main_repo_path(next.active_path.clone());
+    let windows = app.state::<DesktopState>().windows.list();
     let rebuild_menu = previous
         .repositories
         .iter()
@@ -1554,13 +1670,17 @@ pub fn set_menu_state<R: Runtime>(app: &AppHandle<R>, next: MenuState) -> Result
         .ne(next.repositories.iter().map(state::repository_switcher_key))
         || previous.repositories_hidden != next.repositories_hidden;
     let menu = if rebuild_menu {
-        let menu = build_native_menu(app, &recent_menu_entries(app), &next)
+        let menu = build_native_menu(app, &recent_menu_entries(app), &next, &windows)
             .map_err(|error| error.to_string())?;
         app.set_menu(menu.clone())
             .map_err(|error| error.to_string())?;
         menu
     } else {
-        app.menu().ok_or("Native menu is unavailable")?
+        let menu = app.menu().ok_or("Native menu is unavailable")?;
+        if main_repo_changed {
+            let _ = menu::update_window_submenu(app, &menu, &windows, &next);
+        }
+        menu
     };
     menu::apply_presentation(&menu, &next).map_err(|error| error.to_string())?;
     if tray::needs_apply(&previous, &next) {
@@ -1825,7 +1945,8 @@ pub fn set_recent_menu<R: Runtime>(app: &AppHandle<R>, paths: Vec<String>) -> Re
         .take(RECENT_MENU_LIMIT)
         .collect();
     let state = menu_state(app);
-    let menu = build_native_menu(app, &capped, &state).map_err(|e| e.to_string())?;
+    let windows = app.state::<DesktopState>().windows.list();
+    let menu = build_native_menu(app, &capped, &state, &windows).map_err(|e| e.to_string())?;
     app.set_menu(menu).map_err(|e| e.to_string())?;
     {
         let state = app.state::<DesktopState>();

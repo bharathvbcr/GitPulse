@@ -18,6 +18,10 @@ pub const ACTIVATE_REPO: &str = "activate-repo";
 pub const REPOSITORY_PREFIX: &str = "activate-repo:";
 pub const FOCUS_AGENT: &str = "focus-agent";
 pub const FOCUS_AGENT_PREFIX: &str = "focus-agent:";
+pub const FOCUS_WINDOW: &str = "focus-window";
+pub const FOCUS_WINDOW_PREFIX: &str = "focus-window:";
+pub const REDOCK_FOCUSED_WINDOW: &str = "redock-focused-window";
+pub const DETACH_ACTIVE_PANE: &str = "detach-active-pane";
 
 pub const OPEN: &str = "open";
 pub const CLONE: &str = "clone";
@@ -139,6 +143,9 @@ pub const SECTION_MENUS: &[SectionMenu] = &[
 pub enum NativeAction {
     ActivateRepo(String),
     FocusAgent(String),
+    FocusWindow(String),
+    RedockFocusedWindow,
+    DetachActivePane,
     ClearRecents,
     CheckUpdates,
     StageAll,
@@ -210,6 +217,9 @@ impl NativeAction {
         if let Some(agent_id) = id.strip_prefix(FOCUS_AGENT_PREFIX) {
             return (!agent_id.is_empty()).then(|| Self::FocusAgent(agent_id.to_string()));
         }
+        if let Some(label) = id.strip_prefix(FOCUS_WINDOW_PREFIX) {
+            return (!label.is_empty()).then(|| Self::FocusWindow(label.to_string()));
+        }
         if id.starts_with("section:") {
             return SECTION_MENUS
                 .iter()
@@ -280,6 +290,8 @@ impl NativeAction {
             NEXT_REPO_TAB => Self::NextRepoTab,
             PREV_REPO_TAB => Self::PrevRepoTab,
             REOPEN_REPO_TAB => Self::ReopenRepoTab,
+            REDOCK_FOCUSED_WINDOW => Self::RedockFocusedWindow,
+            DETACH_ACTIVE_PANE => Self::DetachActivePane,
             REPO_TAB_1 => Self::RepoTab(REPO_TAB_1),
             REPO_TAB_2 => Self::RepoTab(REPO_TAB_2),
             REPO_TAB_3 => Self::RepoTab(REPO_TAB_3),
@@ -298,6 +310,9 @@ impl NativeAction {
         match self {
             Self::ActivateRepo(_) => ACTIVATE_REPO,
             Self::FocusAgent(_) => FOCUS_AGENT,
+            Self::FocusWindow(_) => FOCUS_WINDOW,
+            Self::RedockFocusedWindow => REDOCK_FOCUSED_WINDOW,
+            Self::DetachActivePane => DETACH_ACTIVE_PANE,
             Self::ClearRecents => CLEAR_RECENTS,
             Self::CheckUpdates => CHECK_UPDATES,
             Self::StageAll => STAGE_ALL,
@@ -362,9 +377,10 @@ impl NativeAction {
 
     pub fn path(&self) -> Option<&str> {
         match self {
-            Self::OpenRecent(path) | Self::ActivateRepo(path) | Self::FocusAgent(path) => {
-                Some(path)
-            }
+            Self::OpenRecent(path)
+            | Self::ActivateRepo(path)
+            | Self::FocusAgent(path)
+            | Self::FocusWindow(path) => Some(path),
             _ => None,
         }
     }
@@ -375,6 +391,10 @@ impl NativeAction {
 
     pub fn focus_agent_menu_id(id: &str) -> String {
         format!("{FOCUS_AGENT_PREFIX}{id}")
+    }
+
+    pub fn focus_window_menu_id(label: &str) -> String {
+        format!("{FOCUS_WINDOW_PREFIX}{label}")
     }
 }
 
@@ -572,5 +592,25 @@ mod tests {
         assert_eq!(parsed_colon.path(), Some("run:with:colon"));
 
         assert_eq!(NativeAction::parse(FOCUS_AGENT_PREFIX), None);
+    }
+
+    #[test]
+    fn window_actions_round_trip_and_reject_empty_label() {
+        let main_id = NativeAction::focus_window_menu_id("main");
+        assert_eq!(main_id, "focus-window:main");
+        let parsed = NativeAction::parse(&main_id).expect("focus-window parses");
+        assert_eq!(parsed, NativeAction::FocusWindow("main".into()));
+        assert_eq!(parsed.event_id(), FOCUS_WINDOW);
+        assert_eq!(parsed.path(), Some("main"));
+
+        assert_eq!(NativeAction::parse(FOCUS_WINDOW_PREFIX), None);
+        assert_eq!(
+            NativeAction::parse(REDOCK_FOCUSED_WINDOW),
+            Some(NativeAction::RedockFocusedWindow)
+        );
+        assert_eq!(
+            NativeAction::parse(DETACH_ACTIVE_PANE),
+            Some(NativeAction::DetachActivePane)
+        );
     }
 }

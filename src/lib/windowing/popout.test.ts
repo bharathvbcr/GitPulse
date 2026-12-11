@@ -68,4 +68,84 @@ describe("popout window through Tauri's own WebviewWindow", () => {
     expect(popoutWindowTitle("diff", "C:\\work\\app\\")).toBe("Waylode Diff — app");
     expect(buildPopoutUrl("terminal", "  ", "http://localhost/?repo=old")).toBe("http://localhost/?popout=terminal");
   });
+
+  it("registers created popout metadata with Rust via registerWindow", async () => {
+    const registered: Array<{ label: string; kind: string; title: string; repoPath: string | null }> = [];
+    const result = await openPopoutWindow("diff", "/code/waylode", {
+      tauri: true,
+      baseHref: "http://localhost:1420/",
+      registerWindow: (entry) => {
+        registered.push(entry);
+      },
+    });
+    expect(result.opened).toBe(true);
+    expect(registered).toEqual([
+      {
+        label: result.label,
+        kind: "diff",
+        title: "Waylode Diff — waylode",
+        repoPath: "/code/waylode",
+      },
+    ]);
+  });
+});
+
+import { buildPopoutCommands } from "../palette/catalog";
+import { dispatchNativeMenu, type NativeMenuHandlers } from "../desktop/nativeActions";
+
+describe("popout command palette & window action dispatch", () => {
+  it("builds popout-scoped Open Windows and Window Actions entries", () => {
+    const focused: string[] = [];
+    let redocked = false;
+    const items = buildPopoutCommands({
+      kind: "diff",
+      repoPath: "/code/waylode",
+      currentWindowLabel: "waylode-popout-diff-1",
+      openWindows: [
+        { label: "main", kind: "main", title: "Waylode — Main Window", repoPath: "/code/waylode", focused: false },
+        { label: "waylode-popout-diff-1", kind: "diff", title: "Detached Diff — waylode", repoPath: "/code/waylode", focused: true },
+        { label: "waylode-popout-terminal-2", kind: "terminal", title: "Detached Terminal — waylode", repoPath: "/code/waylode", focused: false },
+      ],
+      onFocusWindow: (label) => { focused.push(label); },
+      onRedock: () => { redocked = true; },
+      onFind: () => {},
+      onRefresh: () => {},
+      onToggleTheme: () => {},
+      onZoomIn: () => {},
+      onZoomOut: () => {},
+      onResetZoom: () => {},
+    });
+
+    const openWindowItems = items.filter((item) => item.category === "Open Windows");
+    expect(openWindowItems).toHaveLength(3);
+    expect(openWindowItems[1].badge).toBe("Current");
+    expect(openWindowItems[1].disabledReason).toBeTruthy();
+    expect(openWindowItems[0].disabledReason).toBeUndefined();
+
+    openWindowItems[0].action();
+    expect(focused).toEqual(["main"]);
+
+    const redockItem = items.find((item) => item.id === "popout:redock");
+    expect(redockItem?.shortcut).toBe("⌘⇧D");
+    redockItem?.action();
+    expect(redocked).toBe(true);
+
+    expect(items.some((item) => item.id === "popout:find")).toBe(true);
+    expect(items.some((item) => item.id === "popout:refresh")).toBe(true);
+  });
+
+  it("routes focus-window, redock-focused-window, and detach-active-pane in dispatchNativeMenu", () => {
+    const calls: string[] = [];
+    const handlers = {
+      focusWindow: (label: string) => calls.push(`focus:${label}`),
+      redockFocusedWindow: () => calls.push("redock"),
+      detachActivePane: () => calls.push("detach"),
+    } as unknown as NativeMenuHandlers;
+
+    expect(dispatchNativeMenu({ id: "focus-window", path: "waylode-popout-diff-1" }, handlers)).toBe(true);
+    expect(dispatchNativeMenu({ id: "focus-window" }, handlers)).toBe(false);
+    expect(dispatchNativeMenu({ id: "redock-focused-window" }, handlers)).toBe(true);
+    expect(dispatchNativeMenu({ id: "detach-active-pane" }, handlers)).toBe(true);
+    expect(calls).toEqual(["focus:waylode-popout-diff-1", "redock", "detach"]);
+  });
 });
