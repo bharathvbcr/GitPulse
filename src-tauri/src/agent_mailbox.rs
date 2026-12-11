@@ -294,9 +294,7 @@ impl HumanIssuanceVerifier for LedgerHumanVerifier {
 }
 
 /// Verifier that rejects every `HumanConfirmed` claim (simulates an owner
-/// restart, or a broker that answers and refuses). A broker nobody listens on is
-/// not this: the default mailbox keeps a sidecar's trust then (see
-/// `HumanIssuanceVerifier` callers in `authenticate_provenance`).
+/// restart, a missing broker, or a broker that answers and refuses).
 #[cfg(test)]
 pub(crate) struct RejectAllHumanVerifier;
 
@@ -928,11 +926,11 @@ impl Mailbox {
             return true;
         }
         if self.query_broker_socket {
-            // No release starts the approval broker yet. While nothing listens on its
-            // socket, a HumanConfirmed sidecar the app wrote into this private mailbox
-            // keeps the trust it had before the control plane, so a person's message
-            // claimed by `gitpulse-hook deliver` in another process still reads as
-            // theirs. Only a broker that answers and does not verify downgrades it.
+            // Cross-process `HumanConfirmed` claims (e.g. `waylode-hook deliver`
+            // reading a message deposited by the desktop app) must be verified by
+            // the live approval broker over `approval-broker.sock`. Fail closed on
+            // both `Refused` and `NoBroker` so a forged `0600` sidecar can never
+            // obtain human framing when no broker is listening.
             #[cfg(unix)]
             {
                 use crate::alerts::approval_broker::{
@@ -942,11 +940,12 @@ impl Mailbox {
                     session_uuid,
                     request_id,
                     text_sha256,
-                ) != IssuanceAnswer::Refused;
+                ) == IssuanceAnswer::Verified;
             }
             #[cfg(not(unix))]
             {
-                return true;
+                // Fail closed until a Windows approval-broker transport exists.
+                return false;
             }
         }
         false
@@ -954,10 +953,10 @@ impl Mailbox {
 
     /// Authenticates `provenance` for `(session_uuid, request_id, text)`.
     ///
-    /// A `HumanConfirmed` sidecar that the issuance ledger or a listening broker
-    /// refuses is downgraded to untrusted `PeerAgent` framing
-    /// (`human_verified = false`). The default mailbox with no broker listening
-    /// keeps the sidecar's trust (see [`Self::verify_human_issuance`]).
+    /// Any `HumanConfirmed` sidecar that cannot be verified by the issuance
+    /// ledger or a live approval broker (including when no broker is listening)
+    /// fails closed and is downgraded to untrusted `PeerAgent` framing
+    /// (`human_verified = false`; see [`Self::verify_human_issuance`]).
     fn authenticate_provenance(
         &self,
         session_uuid: &str,
