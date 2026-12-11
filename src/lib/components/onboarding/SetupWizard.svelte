@@ -245,14 +245,27 @@
             <span><span class="font-mono text-textSecondary">{$wizard.tool}</span> — {t("setup.subtitle")}</span>
           </p>
         </div>
-        <button
-          type="button"
-          class="rounded-md p-1.5 text-textMuted hover:bg-surfaceHover hover:text-textPrimary"
-          onclick={closeSetupWizard}
-          aria-label={t("setup.close")}
-        >
-          <X size={14} />
-        </button>
+        <div class="flex items-center gap-1.5 shrink-0">
+          {#if $wizard.step !== "connect"}
+            <button
+              type="button"
+              class="gp-btn text-micro"
+              data-size="sm"
+              data-testid="setup-jump-connect"
+              onclick={() => setWizardStep("connect")}
+            >
+              Skip to Connect agents
+            </button>
+          {/if}
+          <button
+            type="button"
+            class="rounded-md p-1.5 text-textMuted hover:bg-surfaceHover hover:text-textPrimary"
+            onclick={closeSetupWizard}
+            aria-label={t("setup.close")}
+          >
+            <X size={14} />
+          </button>
+        </div>
       </div>
 
       <!-- Stepper & Tool Switcher -->
@@ -389,6 +402,14 @@
                 </button>
                 <button type="button" class="gp-btn text-meta" onclick={() => setWizardStep("preflight")}>
                   Check prerequisites
+                </button>
+                <button
+                  type="button"
+                  class="gp-btn text-meta"
+                  data-testid="setup-explain-jump-connect"
+                  onclick={() => setWizardStep("connect")}
+                >
+                  Connect your agent now
                 </button>
               </div>
               {#if $status && !anyMissingInstallReady}

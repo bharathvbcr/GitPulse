@@ -25,6 +25,7 @@
     "opener:allow-default-urls",
     "autostart:default",
     "allow-cmd-add-worktree",
+    "allow-cmd-agent-cli-availability",
     "allow-cmd-agent-connect-apply",
     "allow-cmd-agent-connect-plan",
     "allow-cmd-agent-defaults",

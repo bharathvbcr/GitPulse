@@ -8,9 +8,59 @@
  */
 import { invoke } from "../ipc/invoke";
 import { buildDevcouncilInstallCommand } from "./devcouncilInstall";
+import type { SessionKind, TabKind } from "../terminal/tabs";
 
 export type ConnectActionKind = "link" | "register";
 export type ConnectActionState = "todo" | "done" | "blocked";
+export type PathProbeStatus = "ok" | "missing" | "shadowed" | "unknown";
+export type McpHealthStatus = "ok" | "failed" | "timeout" | "skipped";
+
+export interface PathProbeResult {
+  status: PathProbeStatus;
+  shell: string | null;
+  local_bin_dir: string;
+  local_bin_on_path: boolean;
+  cargo_bin_shadows: boolean;
+  shadowed_binaries: string[];
+  detail: string;
+  remediation_commands: string[];
+}
+
+export interface McpHealthResult {
+  status: McpHealthStatus;
+  binary_path: string;
+  protocol_version: string | null;
+  server_name: string | null;
+  server_version: string | null;
+  latency_ms: number;
+  detail: string;
+}
+
+export interface ConnectVerification {
+  path_probe: PathProbeResult;
+  mcp_health: McpHealthResult;
+}
+
+export interface AgentCliStatus {
+  kind: string;
+  label: string;
+  program: string;
+  installed: boolean;
+  path: string | null;
+}
+
+export interface AgentCliAvailability {
+  launchers: AgentCliStatus[];
+  timed_out: boolean;
+}
+
+export interface DockAgentLauncher {
+  kind: SessionKind;
+  label: string;
+  disabled: boolean;
+  title: string;
+  installed?: boolean;
+}
 
 export interface ConnectAction {
   id: string;
@@ -45,6 +95,7 @@ export interface ConnectPlan {
   agents_found: string[];
   agent_commands: AgentCommand[];
   actions: ConnectAction[];
+  verification?: ConnectVerification;
 }
 
 export interface ConnectResult {
@@ -56,6 +107,7 @@ export interface ConnectResult {
 export interface ConnectOutcome {
   results: ConnectResult[];
   plan: ConnectPlan;
+  verification?: ConnectVerification;
 }
 
 export function getAgentConnectPlan(): Promise<ConnectPlan> {
@@ -64,6 +116,61 @@ export function getAgentConnectPlan(): Promise<ConnectPlan> {
 
 export function applyAgentConnect(): Promise<ConnectOutcome> {
   return invoke<ConnectOutcome>("cmd_agent_connect_apply");
+}
+
+export function getAgentCliAvailability(refresh = false): Promise<AgentCliAvailability> {
+  return invoke<AgentCliAvailability>("cmd_agent_cli_availability", { refresh });
+}
+
+/**
+ * True only when the app binaries are available, at least one host registration
+ * is complete, and the bounded `waylode-mcp` stdio health probe succeeded.
+ */
+export function hasVerifiedAgentConnection(plan: ConnectPlan | null): boolean {
+  if (!plan || !plan.available) return false;
+  const hasRegisteredAgent = plan.actions.some(
+    (action) => action.kind === "register" && action.state === "done",
+  );
+  if (!hasRegisteredAgent) return false;
+  return plan.verification?.mcp_health.status === "ok";
+}
+
+/**
+ * Maps dock agent session launchers with cached CLI availability so missing
+ * agent CLIs are disabled and clearly labeled before `mavi/mod.rs` fails at launch.
+ */
+export function resolveDockAgentLaunchers(
+  launchers: readonly { kind: SessionKind; label: string }[],
+  availability: AgentCliAvailability | null,
+  repoPath: string | null | undefined,
+  canCreateKind: (kind: TabKind) => boolean,
+  capacityTitleFor: (kind: TabKind) => string,
+): DockAgentLauncher[] {
+  const byKind = new Map<string, AgentCliStatus>();
+  if (availability && !availability.timed_out) {
+    for (const entry of availability.launchers) {
+      byKind.set(entry.kind, entry);
+    }
+  }
+  return launchers.map((type) => {
+    const cli = byKind.get(type.kind);
+    if (cli && !cli.installed) {
+      return {
+        kind: type.kind,
+        label: type.label,
+        disabled: true,
+        installed: false,
+        title: `${type.label} (${cli.program}) is not installed — install it or open Settings → Agents to set up.`,
+      };
+    }
+    return {
+      kind: type.kind,
+      label: type.label,
+      disabled: !repoPath || !canCreateKind(type.kind),
+      installed: cli ? true : undefined,
+      title: capacityTitleFor(type.kind),
+    };
+  });
 }
 
 /** Applying is only offered when something would change. */

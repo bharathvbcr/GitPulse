@@ -87,6 +87,25 @@ describe("DockAgentsSection", () => {
     expect(source).toContain("onclick={() => onLaunch(launcher.kind)}");
   });
 
+  it("labels missing agent CLIs as Not installed with setup tooltip before session launch", () => {
+    const body = html({
+      launchers: [
+        { kind: "claude", label: "Claude", disabled: false, installed: true, title: "Start Claude" },
+        {
+          kind: "codex",
+          label: "Codex",
+          disabled: true,
+          installed: false,
+          title: "Codex (codex) is not installed — install it or open Settings → Agents to set up.",
+        },
+      ],
+    });
+    expect(body).toContain('data-testid="dock-agents-launch-missing-codex"');
+    expect(body).toContain('data-installed="false"');
+    expect(body).toContain("Not installed");
+    expect(body).not.toContain('data-testid="dock-agents-launch-missing-claude"');
+  });
+
   it("shows the empty state only when nothing runs anywhere", () => {
     const body = html({ here: [], elsewhere: [] });
     expect(body).toContain('data-testid="dock-agents-empty"');

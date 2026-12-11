@@ -59,6 +59,8 @@
   } from "../../desktop/permissions";
   import Logo from "../Logo.svelte";
   import BrandMark from "../BrandMark.svelte";
+  import AgentConnectPanel from "../AgentConnectPanel.svelte";
+  import { hasVerifiedAgentConnection, type ConnectPlan } from "../../tools/agentConnect";
 
   let {
     tour = productTour,
@@ -116,6 +118,8 @@
   let workspaceVisited = $state(false);
   let tasksVisited = $state(false);
   let tipsVisited = $state(false);
+  let agentConnectVerified = $state(false);
+  let agentsSetupSkipped = $state(false);
   let permissionsSnapshot = $state<SystemPermissionsSnapshot | null>(null);
   let permissionsLoading = $state(false);
   let permissionsLoaded = $state(false);
@@ -171,7 +175,7 @@
           : step === "tasks"
             ? tasksOpen
             : step === "agents-setup"
-              ? agentsOpen || stackReady
+              ? agentConnectVerified || agentsSetupSkipped
               : step === "permissions"
                 ? settingsVisited
                 : step === "tips" && tipsVisited,
@@ -213,6 +217,7 @@
     { id: "views", label: "Views", done: viewsVisited || (!!repositoryPath && repositoryVisible && step === "views") },
     { id: "workspace", label: "Workspace", done: workspaceVisited || fleetOpen || agentsOpen || terminalOpen },
     { id: "tasks", label: "Tasks", done: tasksVisited || tasksOpen },
+    { id: "agents-setup", label: "Agents", done: agentConnectVerified || agentsSetupSkipped },
     { id: "permissions", label: "Permissions", done: settingsVisited },
   ]);
 
@@ -325,10 +330,20 @@
 
   async function move(forward: boolean) {
     actionError = null;
-    if (forward) tour.next();
-    else tour.back();
+    if (forward) {
+      if (step === "agents-setup" && !agentConnectVerified) {
+        agentsSetupSkipped = true;
+      }
+      tour.next();
+    } else {
+      tour.back();
+    }
     await tick();
     heading?.focus();
+  }
+
+  function handleAgentConnectPlanChange(plan: ConnectPlan | null) {
+    agentConnectVerified = hasVerifiedAgentConnection(plan);
   }
 
   async function jumpTo(index: number) {
@@ -625,9 +640,22 @@
           </p>
         {:else if step === "agents-setup"}
           <p>
-            Waylode works out of the box and pairs with bundled MCP tools plus optional native CLIs when you want
-            deeper automation.
+            Connect your coding agents to Waylode's bundled MCP server and verify shell PATH and startup health
+            before starting a session. Optional native CLIs below can wait until you want deeper automation.
           </p>
+          <div class="tour-tile" data-testid="tour-agent-connect">
+            <AgentConnectPanel
+              active={step === "agents-setup"}
+              {repositoryPath}
+              onOpenRepoIntegration={openAgentSettingsPanel}
+              onPlanChange={handleAgentConnectPlanChange}
+            />
+          </div>
+          {#if agentConnectVerified}
+            <p role="status" class="tour-success text-xs" data-testid="tour-agent-connect-verified">
+              <Check size={15} /> At least one coding agent is connected and waylode-mcp health is verified.
+            </p>
+          {/if}
           <div class="tour-tile space-y-2" data-testid="tour-tools-install">
             <div class="flex flex-wrap items-center justify-between gap-2">
               <span class="text-xs font-semibold text-textPrimary">Install DevCouncil &amp; Manvi</span>
@@ -680,7 +708,7 @@
             {/if}
           </div>
           <div class="space-y-2">
-            {#each AGENT_TOOL_HIGHLIGHTS as tool (tool.id)}
+            {#each AGENT_TOOL_HIGHLIGHTS.filter((tool) => tool.id !== "mcp") as tool (tool.id)}
               {@const isDevcouncil = tool.id === "devmap"}
               {@const isManvi = tool.id === "manvi"}
               {@const isReady = isDevcouncil ? devcouncilReady : isManvi ? manviReady : false}
