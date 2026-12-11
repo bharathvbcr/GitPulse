@@ -3903,35 +3903,59 @@ mod observation_cache_tests {
         let scans = Arc::new(AtomicUsize::new(0));
         let ttl = Duration::from_secs(60);
 
-        let workers: Vec<_> = (0..8)
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let leader = {
+            let (cache, scans) = (Arc::clone(&cache), Arc::clone(&scans));
+            std::thread::spawn(move || {
+                cache.get_or_scan(ttl, || {
+                    scans.fetch_add(1, Ordering::SeqCst);
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Ok(ok_obs("first"))
+                })
+            })
+        };
+
+        // Wait until the leader holds the cache lock inside `scan`.
+        entered_rx.recv().unwrap();
+
+        let arrived = Arc::new(AtomicUsize::new(0));
+        let followers: Vec<_> = (0..7)
             .map(|_| {
-                let (cache, scans) = (Arc::clone(&cache), Arc::clone(&scans));
+                let (cache, scans, arrived) =
+                    (Arc::clone(&cache), Arc::clone(&scans), Arc::clone(&arrived));
                 std::thread::spawn(move || {
+                    arrived.fetch_add(1, Ordering::SeqCst);
                     cache.get_or_scan(ttl, || {
                         scans.fetch_add(1, Ordering::SeqCst);
-                        std::thread::sleep(Duration::from_millis(30));
-                        Ok(ok_obs("first"))
+                        Ok(ok_obs("follower"))
                     })
                 })
             })
             .collect();
 
-        let mut fresh_count = 0usize;
-        for worker in workers {
+        while arrived.load(Ordering::SeqCst) < followers.len() {
+            std::thread::yield_now();
+        }
+        release_tx.send(()).unwrap();
+
+        let (leader_obs, leader_age) = leader.join().unwrap();
+        assert_eq!(leader_obs.len(), 1);
+        assert_eq!(leader_obs[0].kind, "first");
+        assert_eq!(leader_age, Duration::ZERO, "leader must observe zero age");
+
+        for worker in followers {
             let (obs, age) = worker.join().unwrap();
             assert_eq!(obs.len(), 1);
             assert_eq!(obs[0].kind, "first");
             assert!(age < ttl);
-            if age == Duration::ZERO {
-                fresh_count += 1;
-            }
         }
         assert_eq!(
             scans.load(Ordering::SeqCst),
             1,
             "concurrent callers must coalesce onto one underlying scan"
         );
-        assert_eq!(fresh_count, 1, "only the leader observes zero age");
 
         // A failed scan when expired is never cached and evicts the stale entry.
         let (failed, fail_age) = cache.get_or_scan(Duration::ZERO, || {
