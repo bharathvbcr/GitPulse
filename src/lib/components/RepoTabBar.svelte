@@ -988,7 +988,7 @@
     if (!bare) return;
     if ((e.key === "Delete" || e.key === "Backspace") && !info.isExpanded) {
       e.preventDefault();
-      const tabIdx = $repoStore.openTabs.findIndex((t) => t.id === info.current.id);
+      const tabIdx = $openTabsStore.findIndex((t) => t.id === info.current.id);
       void closeTabFromKeyboard(info.current.id, Math.max(tabIdx, 0));
       return;
     }
