@@ -1341,11 +1341,11 @@
     class="{surfaceChipClass(spec.open)} pr-1!"
     data-testid="{spec.id}-tab-chip"
     data-surface={spec.id}
+    data-tour={spec.tour}
     triggerClass="flex items-center gap-1.5 flex-1 bg-transparent border-0 p-0 text-inherit font-medium"
     aria-label={surfaceCount > 0 ? `${spec.label}, ${surfaceCount} ${spec.countNoun ?? ""}`.trim() : spec.label}
     triggerProps={{
       "data-surface-tab": spec.id,
-      "data-tour": spec.tour,
       title: spec.title,
     }}
     onclick={spec.onselect}
