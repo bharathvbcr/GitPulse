@@ -71,7 +71,13 @@ fn arguments_for(tool: &Value, repo: &Path) -> Value {
             ("commit", _) => json!("HEAD"),
             ("since", _) => json!("HEAD"),
             ("file" | "file_path" | "path", _) => json!("a.rs"),
-            (_, Some("array")) => json!(["x"]),
+            (_, Some("array")) => {
+                if schema["items"]["type"].as_str() == Some("integer") {
+                    json!([1])
+                } else {
+                    json!(["x"])
+                }
+            }
             (_, Some("integer")) => json!(1),
             _ => json!("x"),
         };

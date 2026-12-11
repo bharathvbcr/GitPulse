@@ -1251,7 +1251,13 @@ fn every_read_tool_answers_in_an_inert_repository_and_the_listed_ones_do_not() {
                     ("commit", _) => serde_json::json!("HEAD"),
                     ("since", _) => serde_json::json!("HEAD"),
                     ("file" | "file_path" | "path", _) => serde_json::json!("a.rs"),
-                    (_, Some("array")) => serde_json::json!(["x"]),
+                    (_, Some("array")) => {
+                        if schema["items"]["type"].as_str() == Some("integer") {
+                            serde_json::json!([1])
+                        } else {
+                            serde_json::json!(["x"])
+                        }
+                    }
                     (_, Some("integer")) => serde_json::json!(1),
                     _ => serde_json::json!("x"),
                 };
