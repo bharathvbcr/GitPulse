@@ -255,234 +255,276 @@ fn the_links_are_made_repaired_by_rename_and_refused_without_a_hook_to_point_at(
     assert_eq!(std::fs::read_link(&cargo).unwrap(), hook);
     assert_eq!(std::fs::read_link(&go).unwrap(), hook);
     let leftovers = std::fs::read_dir(bin_dir(config)).unwrap().count();
-    assert_eq!(leftovers, 2, "no temporary link is left behind");
+    assert_eq!(
+        leftovers,
+        LINKED_PROGRAMS.len(),
+        "every linked build tool is present and no temporary link is left behind"
+    );
+    for name in LINKED_PROGRAMS {
+        assert_eq!(
+            std::fs::read_link(bin_dir(config).join(name)).unwrap(),
+            hook,
+            "{name} links to hook"
+        );
+    }
 }
 
-#[cfg(unix)]
-mod disk {
+mod broker {
     use super::*;
-    use crate::procguard::LockedSpawn;
-    use std::io::{BufRead, BufReader, Write};
-    use std::process::{Child, Command, Stdio};
+    use crate::sysload::lease_broker::{
+        acquire_via_ipc, query_status, start_with_ports, AcquirePolicy, BrokerAcquireOutcome,
+        BrokerPorts, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_STATUS_TIMEOUT,
+    };
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
 
-    const HOLD_ENV: &str = "GITPULSE_LEASE_TEST_HOLD";
-
-    /// The body of the process that holds a slot or a ticket for a test: a
-    /// record lock is invisible to its own process, so another one must hold
-    /// it. Under a normal test run (no [`HOLD_ENV`]) it returns at once.
-    #[test]
-    fn hold_a_slot_or_a_ticket_process() {
-        let Ok(spec) = std::env::var(HOLD_ENV) else {
-            return;
-        };
-        let (root, what) = spec.split_once('|').unwrap();
-        let dir = Dir::open(std::path::Path::new(root)).unwrap();
-        let me = i32::try_from(std::process::id()).unwrap();
-        let rec = record(me, "agent:held", Priority::Observed, 1);
-        let held: Box<dyn std::any::Any> = match what {
-            "ticket" => Box::new(dir.enqueue(&rec).unwrap()),
-            "overflow" => Box::new(
-                dir.take_overflow(&rec)
-                    .unwrap()
-                    .expect("the overflow slot is free"),
-            ),
-            "bare-slot" => {
-                // A lock with no record beside it.
-                use std::os::fd::AsRawFd;
-                let file =
-                    crate::fs_entry::open_private_record(&dir.root().join("slot-2")).unwrap();
-                // SAFETY: plain data, valid zeroed.
-                let mut lock: libc::flock = unsafe { std::mem::zeroed() };
-                lock.l_type = libc::F_WRLCK as _;
-                lock.l_whence = libc::SEEK_SET as _;
-                lock.l_len = 1;
-                // SAFETY: an open descriptor and a valid `flock`.
-                assert_eq!(
-                    unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &mut lock) },
-                    0
-                );
-                Box::new(file)
-            }
-            slot => Box::new(
-                dir.take(slot.parse().unwrap(), &rec)
-                    .unwrap()
-                    .expect("the slot is free"),
-            ),
-        };
-        println!("held");
-        std::io::stdout().flush().unwrap();
-        // Until the parent closes our stdin or kills us.
-        let mut sink = String::new();
-        let _ = std::io::stdin().read_line(&mut sink);
-        drop(held);
+    struct TestPorts {
+        load: Mutex<Load>,
+        slots: Mutex<u32>,
+        steward_cwd: Mutex<Option<(String, String)>>,
     }
 
-    struct Holding {
-        child: Child,
-    }
-
-    impl Holding {
-        fn start(root: &std::path::Path, what: &str) -> Self {
-            let mut child = Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "sysload::lease::tests::disk::hold_a_slot_or_a_ticket_process",
-                    "--nocapture",
-                    "--test-threads=1",
-                    "-q",
-                ])
-                .env(HOLD_ENV, format!("{}|{what}", root.display()))
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn_locked()
-                .unwrap();
-            let mut lines = BufReader::new(child.stdout.take().unwrap());
-            let mut line = String::new();
-            loop {
-                line.clear();
-                assert!(
-                    lines.read_line(&mut line).unwrap() > 0,
-                    "the holder exited before it held"
-                );
-                if line.trim() == "held" {
-                    break;
-                }
-            }
-            Self { child }
-        }
-
-        fn pid(&self) -> i32 {
-            i32::try_from(self.child.id()).unwrap()
-        }
-
-        fn kill(mut self) {
-            self.child.kill().unwrap();
-            self.child.wait().unwrap();
+    impl TestPorts {
+        fn new(load: Load, slots: u32) -> Arc<Self> {
+            Arc::new(Self {
+                load: Mutex::new(load),
+                slots: Mutex::new(slots),
+                steward_cwd: Mutex::new(None),
+            })
         }
     }
 
-    fn dir() -> (tempfile::TempDir, Dir) {
-        let temp = tempfile::tempdir().unwrap();
-        let dir = Dir::open(&temp.path().join("leases")).unwrap();
-        (temp, dir)
+    impl BrokerPorts for TestPorts {
+        fn load(&self) -> Load {
+            self.load.lock().unwrap().clone()
+        }
+
+        fn configured_slots(&self) -> u32 {
+            *self.slots.lock().unwrap()
+        }
+
+        fn steward_refusal(&self, cwd: &str) -> Option<String> {
+            let guard = self.steward_cwd.lock().unwrap();
+            guard
+                .as_ref()
+                .filter(|(covered, _)| covered == cwd)
+                .map(|(_, msg)| msg.clone())
+        }
+
+        fn now_ns(&self) -> u64 {
+            crate::sysload::Clock::now().mono_ns
+        }
     }
 
-    #[test]
-    fn a_record_without_a_lock_is_not_a_holder() {
-        let (_temp, dir) = dir();
-        // The slot file exists and so does a record naming a build, but no
-        // process holds the lock: the build died, or this is a leftover.
-        crate::fs_entry::open_private_record(&dir.root().join("slot-1")).unwrap();
-        std::fs::write(
-            dir.root().join("slot-1.json"),
-            serde_json::to_vec(&record(999_999, "agent:gone", Priority::Observed, 1)).unwrap(),
-        )
-        .unwrap();
-        let board = dir.board(&Own::default());
-        assert!(board.holders.is_empty(), "{:?}", board.holders);
-        assert!(board.unreadable.is_empty());
-        assert_eq!(Dir::lowest_free(&board, &Own::default()), Some(1));
-    }
-
-    #[test]
-    fn a_lock_with_a_record_is_a_holder_and_one_without_is_a_holder_with_no_name() {
-        let (_temp, dir) = dir();
-        let named = Holding::start(dir.root(), "1");
-        let bare = Holding::start(dir.root(), "bare-slot");
-        // A record left by an earlier holder of the bare slot names another
-        // pid: it is not shown as this holder's.
-        std::fs::write(
-            dir.root().join("slot-2.json"),
-            serde_json::to_vec(&record(31337, "agent:earlier", Priority::Observed, 1)).unwrap(),
-        )
-        .unwrap();
-        let board = dir.board(&Own::default());
-        assert_eq!(board.holders.len(), 2, "{:?}", board.holders);
-        let one = board.holders.iter().find(|h| h.slot == 1).unwrap();
-        assert_eq!(one.pid, named.pid());
-        assert_eq!(one.record.as_ref().unwrap().session_key, "agent:held");
-        let two = board.holders.iter().find(|h| h.slot == 2).unwrap();
-        assert_eq!((two.pid, two.record.as_ref()), (bare.pid(), None));
-        assert_eq!(Dir::lowest_free(&board, &Own::default()), Some(3));
-        named.kill();
-        bare.kill();
-        assert!(
-            dir.board(&Own::default()).holders.is_empty(),
-            "locks die with the holder"
-        );
-    }
-
-    #[test]
-    fn a_dead_waiters_ticket_is_removed() {
-        let (_temp, dir) = dir();
-        let alive = Holding::start(dir.root(), "ticket");
-        let queue = dir.root().join(QUEUE_DIR);
-        // Another waiter's ticket nobody holds the lock on.
-        let dead = queue.join("00000000000000000005-31337.json");
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            let dead_file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&dead)
-                .unwrap();
-            serde_json::to_writer(
-                &dead_file,
-                &record(31337, "agent:dead", Priority::Observed, 5),
-            )
+    fn test_config() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::Builder::new()
+            .prefix("lb")
+            .tempdir_in(std::env::temp_dir())
             .unwrap();
+        let config = dir.path().join("cfg");
+        std::fs::create_dir_all(&config).unwrap();
+        (dir, config)
+    }
+
+    fn policy(slots: usize, wait_max_ms: u64, wait_hard_ms: u64) -> AcquirePolicy {
+        AcquirePolicy {
+            slots,
+            wait_max_ms,
+            wait_hard_ms,
+            announce_ms: 100,
         }
-        assert!(dead.exists());
-        let board = dir.board(&Own::default());
-        assert_eq!(board.waiters.len(), 1, "{:?}", board.waiters);
-        assert_eq!(board.waiters[0].record.session_key, "agent:held");
-        assert!(!dead.exists(), "the dead ticket is deleted by the reader");
-        assert!(board.unreadable.is_empty());
-        // And when the live waiter is killed its place is freed too.
-        alive.kill();
-        assert!(dir.board(&Own::default()).waiters.is_empty());
-        assert_eq!(std::fs::read_dir(&queue).unwrap().count(), 0);
     }
 
     #[test]
-    fn a_ticket_that_enqueue_made_is_in_the_queue_and_never_probed_by_its_owner() {
-        let (_temp, dir) = dir();
-        let mut mine = record(std::process::id() as i32, "agent:me", Priority::Observed, 3);
-        mine.start_us = 2;
-        let ticket = dir.enqueue(&mine).unwrap();
-        assert!(dir.still_queued(&ticket));
-        // Read as another process would see it, from this one: its own
-        // ticket is skipped, which is what keeps the lock.
-        let board = dir.board(&ticket.own());
-        assert!(board.waiters.is_empty());
-        // A reader that did not skip it would find it unlocked (a process's
-        // own lock never conflicts with itself) and delete a live ticket.
-        let naive = dir.board(&Own::default());
+    fn dropping_a_holder_connection_wakes_the_next_waiter_immediately() {
+        let (_dir, config) = test_config();
+        let ports = TestPorts::new(verdict(Tier::Clear, true), 1);
+        let _broker = start_with_ports(&config, ports).expect("start broker");
+
+        let mut rec1 = record(1001, "agent:a", Priority::Observed, 1);
+        rec1.label = "cargo build".into();
+        let outcome1 = acquire_via_ipc(
+            &config,
+            &rec1,
+            &policy(1, 5_000, 10_000),
+            DEFAULT_HANDSHAKE_TIMEOUT,
+            |_| {},
+        )
+        .expect("acquire 1");
+        let BrokerAcquireOutcome::Granted(grant1) = outcome1 else {
+            panic!("expected immediate grant");
+        };
+        assert_eq!((grant1.slot, grant1.overflow), (1, false));
+
+        // Verify Health status reports the active holder.
+        let snap = query_status(&config, DEFAULT_STATUS_TIMEOUT).expect("status");
+        assert_eq!(snap.holders.len(), 1);
+        assert_eq!(snap.holders[0].pid, 1001);
+        assert!(snap.waiters.is_empty());
+
+        // Start a second waiter on another thread; it must wait until grant1 drops.
+        let config2 = config.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let rec2 = record(1002, "agent:b", Priority::Observed, 2);
+            let started = Instant::now();
+            let outcome2 = acquire_via_ipc(
+                &config2,
+                &rec2,
+                &policy(1, 10_000, 20_000),
+                DEFAULT_HANDSHAKE_TIMEOUT,
+                |_| {},
+            )
+            .expect("acquire 2");
+            tx.send((outcome2, started.elapsed())).unwrap();
+        });
+
+        // Wait until waiter 2 is visible in status.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let st = query_status(&config, DEFAULT_STATUS_TIMEOUT).expect("status");
+            if st.waiters.len() == 1 {
+                assert_eq!(st.waiters[0].record.pid, 1002);
+                break;
+            }
+            assert!(Instant::now() < deadline, "waiter 2 never queued");
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        // Drop holder 1 and verify waiter 2 wakes up immediately (no 2s poll).
+        let dropped_at = Instant::now();
+        drop(grant1);
+        let (outcome2, _) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let wakeup = dropped_at.elapsed();
+        handle.join().unwrap();
         assert!(
-            naive.waiters.is_empty(),
-            "own lock is invisible to own probe"
+            matches!(
+                outcome2,
+                BrokerAcquireOutcome::Granted(ref g) if g.slot == 1 && !g.overflow
+            ),
+            "expected slot 1 grant"
         );
-        assert!(!dir.still_queued(&ticket), "so the naive read deleted it");
-        ticket.withdraw();
+        assert!(
+            wakeup < Duration::from_millis(1_000),
+            "expected immediate wakeup on disconnect, took {wakeup:?}"
+        );
     }
 
     #[test]
-    fn a_directory_another_user_could_write_is_refused() {
-        use std::os::unix::fs::PermissionsExt;
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("leases");
-        std::fs::create_dir(&root).unwrap();
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let error = Dir::open(&root).unwrap_err();
-        assert!(error.contains("not a private directory"), "{error}");
-        // A symlink in its place is refused too.
-        let real = temp.path().join("real");
-        std::fs::create_dir(&real).unwrap();
-        let link = temp.path().join("link");
-        std::os::unix::fs::symlink(&real, &link).unwrap();
-        assert!(Dir::open(&link).is_err());
+    fn broker_enforces_steward_refusal_per_cwd_and_unblocks_when_cleared() {
+        let (_dir, config) = test_config();
+        let ports = TestPorts::new(verdict(Tier::Clear, true), 2);
+        *ports.steward_cwd.lock().unwrap() = Some((
+            "/covered/repo".into(),
+            "Manvi system steward critical slowdown is active".into(),
+        ));
+        let _broker = start_with_ports(&config, Arc::clone(&ports)).expect("start broker");
+
+        // Uncovered cwd is granted immediately.
+        let mut uncovered = record(2001, "agent:u", Priority::Observed, 1);
+        uncovered.cwd = "/other/repo".into();
+        let out_u = acquire_via_ipc(
+            &config,
+            &uncovered,
+            &policy(2, 5_000, 10_000),
+            DEFAULT_HANDSHAKE_TIMEOUT,
+            |_| {},
+        )
+        .expect("uncovered acquire");
+        assert!(matches!(out_u, BrokerAcquireOutcome::Granted(_)));
+
+        // Covered cwd is held back until steward refusal clears.
+        let config_c = config.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let mut covered = record(2002, "agent:c", Priority::Observed, 2);
+            covered.cwd = "/covered/repo".into();
+            let mut notes = Vec::new();
+            let out = acquire_via_ipc(
+                &config_c,
+                &covered,
+                &policy(2, 5_000, 10_000),
+                DEFAULT_HANDSHAKE_TIMEOUT,
+                |line| notes.push(line.to_string()),
+            )
+            .expect("covered acquire");
+            tx.send((out, notes)).unwrap();
+        });
+
+        // Wait until queued, then clear steward refusal.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while query_status(&config, DEFAULT_STATUS_TIMEOUT)
+            .map(|s| s.waiters.len())
+            .unwrap_or(0)
+            == 0
+        {
+            assert!(Instant::now() < deadline, "covered waiter never queued");
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        *ports.steward_cwd.lock().unwrap() = None;
+
+        let (out_c, notes) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        waiter.join().unwrap();
+        assert!(matches!(out_c, BrokerAcquireOutcome::Granted(_)));
+        assert!(
+            notes.iter().any(|n| n.contains("Manvi system steward")),
+            "expected steward refusal note, got {notes:?}"
+        );
+    }
+
+    #[test]
+    fn health_status_reads_live_broker_state_and_handles_offline_gracefully() {
+        let (_dir, config) = test_config();
+        let settings = crate::tool_config::HostLoadLeases::default();
+        let load = verdict(Tier::Clear, true);
+
+        // Offline broker: no error crash, empty holders/waiters, clear message.
+        let offline = status(Some(&config), &settings, &load, Ok((0, false)), false);
+        assert!(offline.holders.is_empty());
+        assert!(offline.waiters.is_empty());
+        assert!(offline.overflow.is_none());
+
+        // Start broker and hold a slot -> status reports it live.
+        let ports = TestPorts::new(load.clone(), 2);
+        let _broker = start_with_ports(&config, ports).expect("start broker");
+        let rec = record(3001, "agent:h", Priority::Observed, 1);
+        let BrokerAcquireOutcome::Granted(_held) = acquire_via_ipc(
+            &config,
+            &rec,
+            &policy(2, 5_000, 10_000),
+            DEFAULT_HANDSHAKE_TIMEOUT,
+            |_| {},
+        )
+        .expect("acquire") else {
+            panic!("expected grant");
+        };
+
+        let live = status(Some(&config), &settings, &load, Ok((0, false)), false);
+        assert_eq!(live.holders.len(), 1);
+        assert_eq!(live.holders[0].pid, 3001);
+        assert_eq!(live.error, None);
+    }
+
+    #[test]
+    fn resolve_hook_binary_in_prefers_waylode_hook_and_falls_back_to_gitpulse_hook() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = dir
+            .path()
+            .join(format!("waylode-hook{}", std::env::consts::EXE_SUFFIX));
+        let legacy = dir
+            .path()
+            .join(format!("gitpulse-hook{}", std::env::consts::EXE_SUFFIX));
+
+        // Neither exists -> defaults to primary path.
+        assert_eq!(resolve_hook_binary_in(dir.path()), primary);
+
+        // Only legacy exists -> resolves to legacy.
+        std::fs::write(&legacy, b"").unwrap();
+        assert_eq!(resolve_hook_binary_in(dir.path()), legacy);
+
+        // Both exist -> prefers primary.
+        std::fs::write(&primary, b"").unwrap();
+        assert_eq!(resolve_hook_binary_in(dir.path()), primary);
     }
 }
 
@@ -602,11 +644,13 @@ fn a_hook_that_is_not_a_lease_wrapper_is_never_linked_and_takes_its_stale_links_
     std::fs::copy(&stale, &other).unwrap();
     let refused = ensure_links(&config, &stale).unwrap_err();
     assert!(
-        refused.contains("removed the cargo and go link(s)"),
+        refused.contains("removed the")
+            && refused.contains("link(s) that did not reach a lease wrapper"),
         "{refused}"
     );
-    assert!(cargo.symlink_metadata().is_err());
-    assert!(bin_dir(&config).join("go").symlink_metadata().is_err());
+    for name in LINKED_PROGRAMS {
+        assert!(bin_dir(&config).join(name).symlink_metadata().is_err());
+    }
 }
 
 #[cfg(unix)]
@@ -671,13 +715,13 @@ fn a_hook_that_cannot_be_asked_makes_and_takes_away_no_link() {
         "a working link is not replaced by one that could not be checked: {first}"
     );
     // Links whose own target could not be asked are not taken away either.
-    for name in ["cargo", "go"] {
+    for name in LINKED_PROGRAMS {
         let link = bin_dir(&config).join(name);
-        std::fs::remove_file(&link).unwrap();
+        let _ = std::fs::remove_file(&link);
         std::os::unix::fs::symlink(&silent, &link).unwrap();
     }
     let second = ensure_links(&config, &silent).unwrap_err();
-    for name in ["cargo", "go"] {
+    for name in LINKED_PROGRAMS {
         assert_eq!(
             std::fs::read_link(bin_dir(&config).join(name)).ok(),
             Some(silent.clone()),

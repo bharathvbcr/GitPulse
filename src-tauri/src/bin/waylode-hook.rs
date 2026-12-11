@@ -45,11 +45,10 @@ fn main() {
     // spawn budget the app and the agent servers spend. First, before any
     // spawn builds the gate; this only records the choice and blocks on nothing.
     waylode_lib::engine::process::run_process_with_shared_spawn_budget();
-    // A build leased through this binary (`cargo` or `go` through the app's
-    // `lease-bin` links, or `gitpulse-hook lease -- <program>`) may wait for a
-    // slot for hours and then becomes the build. It must start no hook
-    // deadline and install no signal handler, so it is decided before either.
-    #[cfg(unix)]
+    // A build leased through this binary (`lease-bin` links/shims, or
+    // `waylode-hook lease -- <program>`) may wait for a slot and then runs the
+    // build while holding the local IPC connection open. It must start no hook
+    // deadline and install no hook signal handler, so it is decided first.
     if let Some(code) = hooks::lease_wrapper::maybe_run() {
         std::process::exit(code);
     }

@@ -183,20 +183,16 @@ fn active_work_present(dir: &Path, procs: Option<&ProcView>) -> bool {
             return true;
         }
     }
-    #[cfg(unix)]
+    if let Ok(snapshot) =
+        super::lease_broker::query_status(dir, super::lease_broker::DEFAULT_STATUS_TIMEOUT)
     {
-        let lease_root = super::lease::lease_dir(dir);
-        if lease_root.is_dir() {
-            if let Ok(lease_dir) = super::lease::Dir::open(&lease_root) {
-                let board = lease_dir.board(&super::lease::Own::default());
-                if board.occupied() > 0 || !board.waiters.is_empty() {
-                    return true;
-                }
-            }
+        if !snapshot.holders.is_empty()
+            || snapshot.overflow.is_some()
+            || !snapshot.waiters.is_empty()
+        {
+            return true;
         }
     }
-    #[cfg(not(unix))]
-    let _ = dir;
     false
 }
 

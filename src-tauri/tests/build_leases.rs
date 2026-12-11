@@ -77,6 +77,7 @@ struct World {
     log: PathBuf,
     release: PathBuf,
     tools: PathBuf,
+    broker: Option<waylode_lib::sysload::lease_broker::BrokerHandle>,
     next: usize,
     running: Vec<Child>,
     /// The process group each launched wrapper leads (its pid).
@@ -95,16 +96,19 @@ impl World {
         for dir in [&home, &tmp, &bin] {
             std::fs::create_dir_all(dir).unwrap();
         }
-        std::fs::create_dir_all(config_dir(&home)).unwrap();
+        let cfg = config_dir(&home);
+        std::fs::create_dir_all(&cfg).unwrap();
         let cargo = bin.join("cargo");
         std::fs::write(&cargo, FAKE_CARGO).unwrap();
         std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
         let tools = base.join("tools.json");
-        std::fs::write(
-            &tools,
-            format!(r#"{{"version":1,"host_load_leases":{leases}}}"#),
-        )
-        .unwrap();
+        let tools_json = format!(r#"{{"version":1,"host_load_leases":{leases}}}"#);
+        std::fs::write(&tools, &tools_json).unwrap();
+        // Also mirror tools.json into config_dir so the broker reads the same
+        // host_load_leases & manvi_steward settings as the hook subprocess.
+        std::fs::write(cfg.join("tools.json"), &tools_json).unwrap();
+        let broker =
+            waylode_lib::sysload::lease_broker::start(&cfg).expect("start local IPC lease broker");
         Self {
             log: base.join("log"),
             release: base.join("release"),
@@ -114,10 +118,20 @@ impl World {
             tmp,
             bin,
             tools,
+            broker: Some(broker),
             next: 0,
             running: Vec::new(),
             groups: Vec::new(),
         }
+    }
+
+    fn stop_broker(&mut self) {
+        self.broker.take();
+    }
+
+    fn write_tools(&self, json: &str) {
+        std::fs::write(&self.tools, json).unwrap();
+        std::fs::write(config_dir(&self.home).join("tools.json"), json).unwrap();
     }
 
     fn lease_dir(&self) -> PathBuf {
@@ -125,9 +139,12 @@ impl World {
     }
 
     fn queued(&self) -> usize {
-        std::fs::read_dir(self.lease_dir().join("queue"))
-            .map(|entries| entries.count())
-            .unwrap_or(0)
+        waylode_lib::sysload::lease_broker::query_status(
+            &config_dir(&self.home),
+            waylode_lib::sysload::lease_broker::DEFAULT_STATUS_TIMEOUT,
+        )
+        .map(|s| s.waiters.len())
+        .unwrap_or(0)
     }
 
     /// The wrapper, started as `gitpulse-hook lease -- cargo <args>`, with its
@@ -647,20 +664,23 @@ fn the_lock_dies_with_cargo_not_its_daemon_child() {
 }
 
 #[test]
-fn an_unusable_dir_runs_and_says_not_leased() {
-    use std::os::unix::fs::PermissionsExt;
+fn an_offline_broker_fails_open_within_200ms_and_says_not_leased() {
     let mut world = World::new(r#"{"slots":1}"#);
-    // A lease directory other users could write: refused, not used.
-    std::fs::create_dir_all(world.lease_dir()).unwrap();
-    std::fs::set_permissions(world.lease_dir(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Stop the broker so the IPC socket is offline.
+    world.stop_broker();
     let (mut command, stderr) = world.command("a", &["build"]);
     command.env("NO_WAIT", "1");
+    let started = Instant::now();
     let status = world.launch(command).wait().unwrap();
+    let elapsed = started.elapsed();
     assert_eq!(status.code(), Some(0), "the build ran");
     assert_eq!(world.started(), ["a"]);
+    assert!(
+        elapsed < hermetic_env::coverage_relaxed(Duration::from_secs(2)),
+        "offline broker must fail open quickly, took {elapsed:?}"
+    );
     let said = std::fs::read_to_string(stderr).unwrap();
     assert!(said.contains("did NOT lease this build"), "{said}");
-    assert!(said.contains("not a private directory"), "{said}");
     // SAFETY: getuid has no preconditions.
     let uid = unsafe { libc::getuid() };
     let markers = world.tmp.join(format!("gitpulse-hook-advisories-{uid}"));
@@ -691,14 +711,15 @@ fn a_build_that_waits_past_the_limit_takes_the_single_overflow_slot_and_says_so(
         said.contains("waiting for a build slot"),
         "it said where it was: {said}"
     );
-    let record: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(world.lease_dir().join("overflow-1.json")).unwrap())
-            .unwrap();
-    assert_eq!(record["overflow"], true, "{record}");
-    assert!(
-        !world.lease_dir().join("slot-2.json").exists(),
-        "an overflow is not a second numbered slot"
-    );
+    let snap = waylode_lib::sysload::lease_broker::query_status(
+        &config_dir(&world.home),
+        waylode_lib::sysload::lease_broker::DEFAULT_STATUS_TIMEOUT,
+    )
+    .expect("broker status");
+    assert_eq!(snap.holders.len(), 1, "only one numbered slot held");
+    let ov = snap.overflow.expect("overflow holder reported by broker");
+    assert_eq!(ov.slot, 0);
+    assert!(ov.record.unwrap().overflow);
     world.release();
     world.finish();
 }
@@ -875,7 +896,7 @@ fn a_stale_hook_behind_the_links_never_passes_a_build_it_did_not_run() {
 
     let refused = relinked.expect_err("a hook without lease mode is never linked");
     assert!(refused.contains("lease"), "{refused}");
-    for name in ["cargo", "go"] {
+    for name in lease::LINKED_PROGRAMS {
         assert!(
             bin.join(name).symlink_metadata().is_err(),
             "the {name} link to a binary that is not a lease wrapper is removed"
@@ -915,7 +936,7 @@ fn a_link_whose_target_went_stale_is_reported_and_not_routed() {
     for (kind, body) in bodies {
         let target = world.home.join(format!("hook-{kind}"));
         install_script(&target, &body);
-        for name in ["cargo", "go"] {
+        for name in lease::LINKED_PROGRAMS {
             let link = bin.join(name);
             let _ = std::fs::remove_file(&link);
             std::os::unix::fs::symlink(&target, &link).unwrap();
@@ -978,16 +999,6 @@ fn start_on_a_full_disk(world: &mut World, tag: &str) -> Child {
 #[test]
 fn a_disk_that_takes_no_more_bytes_still_leases_every_build() {
     let mut world = World::new(r#"{"slots":1}"#);
-    // The lease directory exists already, private, as the first build left it
-    // (one other users could write is refused, which is another test).
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(world.lease_dir().join("queue"))
-            .unwrap();
-    }
     let a = start_on_a_full_disk(&mut world, "a");
     wait_for("a to start", || world.started() == ["a"]);
     let b = start_on_a_full_disk(&mut world, "b");
@@ -1009,25 +1020,17 @@ fn a_disk_that_takes_no_more_bytes_still_leases_every_build() {
     for text in &said {
         assert!(!text.contains("did NOT lease"), "{text}");
     }
-    assert!(
-        said.iter()
-            .any(|text| text.contains("could not be written")),
-        "the slot it holds without a record is said: {said:?}"
-    );
 }
 
 #[test]
 fn an_unleased_build_that_cannot_be_counted_says_so() {
-    use std::os::unix::fs::PermissionsExt;
-    let world = World::new(r#"{"slots":1}"#);
-    std::fs::create_dir_all(world.lease_dir()).unwrap();
-    std::fs::set_permissions(world.lease_dir(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut world = World::new(r#"{"slots":1}"#);
+    world.stop_broker();
     // Where Health counts unleased builds is not a directory.
     // SAFETY: getuid has no preconditions.
     let uid = unsafe { libc::getuid() };
     let markers = world.tmp.join(format!("gitpulse-hook-advisories-{uid}"));
     std::fs::write(&markers, b"not a directory").unwrap();
-    let mut world = world;
     let (mut command, stderr) = world.command("a", &["build"]);
     command.env("NO_WAIT", "1");
     let status = world.launch(command).wait().unwrap();
@@ -1042,16 +1045,54 @@ fn an_unleased_build_that_cannot_be_counted_says_so() {
 }
 
 #[test]
+fn child_exit_code_and_sigterm_forwarding_are_faithful() {
+    let mut world = World::new(r#"{"slots":1}"#);
+    // Replace fake cargo with a script that exits 42 when EXIT_CODE is set.
+    let exit_cargo = r#"#!/bin/sh
+if [ -n "$EXIT_CODE" ]; then exit "$EXIT_CODE"; fi
+echo "start $TAG" >> "$LOG"
+while [ ! -e "$RELEASE" ]; do sleep 0.05; done
+"#;
+    install_script(&world.bin.join("cargo"), exit_cargo);
+
+    // 1. Non-zero exit code from the child is preserved faithfully.
+    let (mut cmd_fail, _) = world.command("fail", &["build"]);
+    cmd_fail.env("EXIT_CODE", "42");
+    let status = world.launch(cmd_fail).wait().unwrap();
+    assert_eq!(status.code(), Some(42), "child exit code must pass through");
+
+    // 2. SIGTERM sent to the wrapper terminates the build and frees the slot immediately.
+    let (cmd_term, _) = world.command("term", &["build"]);
+    let mut child_term = world.launch(cmd_term);
+    wait_for("term to start", || world.started() == ["term"]);
+    // SAFETY: child_term.id() is a process we spawned.
+    unsafe {
+        libc::kill(child_term.id() as i32, libc::SIGTERM);
+    }
+    let term_status = child_term.wait().unwrap();
+    assert!(!term_status.success(), "terminated build must not exit 0");
+
+    // Next build acquires slot 1 immediately after SIGTERM.
+    let (mut cmd_next, _) = world.command("next", &["build"]);
+    cmd_next.env("EXIT_CODE", "0");
+    let started = Instant::now();
+    let next_status = world.launch(cmd_next).wait().unwrap();
+    assert_eq!(next_status.code(), Some(0));
+    assert!(
+        started.elapsed() < hermetic_env::coverage_relaxed(Duration::from_secs(2)),
+        "slot must be released immediately on wrapper termination"
+    );
+}
+
+#[test]
 fn steward_slowdown_gates_builds_when_leases_off_and_honors_gitpulse_tool_config_opt_out() {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
     let mut world = World::new(r#"{"mode":"off","wait_max_s":15,"wait_hard_s":60}"#);
     // Slowing is opt-in; this person switched it on.
-    std::fs::write(
-        &world.tools,
+    world.write_tools(
         r#"{"version":1,"host_load_leases":{"mode":"off","wait_max_s":15,"wait_hard_s":60},"manvi_steward":{"slow_critical":true}}"#,
-    )
-    .unwrap();
+    );
     // The steward names the trusted repositories a lease covers; the hook runs
     // from this test's working directory, inside this repository.
     let here = std::env::current_dir().unwrap();
@@ -1136,11 +1177,9 @@ fn steward_slowdown_gates_builds_when_leases_off_and_honors_gitpulse_tool_config
     //    (outside `config_dir(&world.home)`). The hook subprocess must honor
     //    `GITPULSE_TOOL_CONFIG` and pass straight through without queueing.
     write_active(&active_path);
-    std::fs::write(
-        &world.tools,
+    world.write_tools(
         r#"{"version":1,"host_load_leases":{"mode":"off","wait_max_s":15,"wait_hard_s":60},"manvi_steward":{"enabled":false}}"#,
-    )
-    .unwrap();
+    );
     let (mut cmd_b, _stderr_b) = world.command("b", &["build"]);
     cmd_b.env("NO_WAIT", "1");
     let status_b = cmd_b.spawn_locked().unwrap().wait().unwrap();

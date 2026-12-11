@@ -312,14 +312,11 @@ pub async fn cmd_host_load_leases(
         } else {
             crate::sysload::lease::Load::Unknown(verdict.message.clone())
         };
-        #[cfg(unix)]
         let misses = if full {
             crate::hooks::lease_wrapper::misses()
         } else {
             Err("not read: this was a queue-only read".to_string())
         };
-        #[cfg(not(unix))]
-        let misses = Err("build leases are not supported on this platform".to_string());
         Ok(crate::sysload::lease::status(
             crate::tool_config::default_config_dir().as_deref(),
             &crate::tool_config::host_load_leases(),

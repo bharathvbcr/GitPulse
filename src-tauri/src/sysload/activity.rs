@@ -484,33 +484,30 @@ pub fn report(state: &crate::terminal::TerminalSessions) -> IdleReport {
 
 /// The terminal sessions holding or waiting for a build slot, and whether the
 /// slot state could not be read.
-#[cfg(unix)]
 fn lease_sessions() -> (Vec<String>, bool) {
     let Some(config) = crate::tool_config::default_config_dir() else {
         return (Vec::new(), true);
     };
-    let dir = match super::lease::Dir::open(&super::lease::lease_dir(&config)) {
-        Ok(dir) => dir,
-        // No lease directory yet: nobody has ever taken a slot.
-        Err(_) if !super::lease::lease_dir(&config).exists() => return (Vec::new(), false),
-        Err(_) => return (Vec::new(), true),
+    let Ok(snapshot) =
+        super::lease_broker::query_status(&config, super::lease_broker::DEFAULT_STATUS_TIMEOUT)
+    else {
+        // No broker running for this profile: no active broker-held slots.
+        return (Vec::new(), false);
     };
-    let board = dir.board(&super::lease::Own::default());
-    let sessions = board
+    let sessions = snapshot
         .holders
         .iter()
+        .chain(snapshot.overflow.iter())
         .filter_map(|h| h.record.as_ref())
-        .chain(board.waiters.iter().map(|w| &w.record))
+        .chain(snapshot.waiters.iter().map(|w| &w.record))
         .filter_map(|r| r.terminal_session.clone())
         .collect();
-    // A holder with no record cannot be attributed to a session.
-    let unnamed = board.holders.iter().any(|h| h.record.is_none());
-    (sessions, !board.unreadable.is_empty() || unnamed)
-}
-
-#[cfg(not(unix))]
-fn lease_sessions() -> (Vec<String>, bool) {
-    (Vec::new(), false)
+    let unnamed = snapshot
+        .holders
+        .iter()
+        .chain(snapshot.overflow.iter())
+        .any(|h| h.record.is_none());
+    (sessions, unnamed)
 }
 
 /// Closes a parked session's terminal and marks its row to be offered for

@@ -377,6 +377,9 @@ fn a_heavy_command_with_all_slots_held_is_told_it_will_queue() {
         r#"{"version":1,"host_load_leases":{"slots":1}}"#,
     )
     .unwrap();
+    let cfg = config_dir(&world.home);
+    std::fs::create_dir_all(&cfg).unwrap();
+    let _broker = waylode_lib::sysload::lease_broker::start(&cfg).expect("start lease broker");
     let bin = world.home.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     std::fs::write(bin.join("cargo"), FAKE_CARGO).unwrap();
@@ -398,8 +401,14 @@ fn a_heavy_command_with_all_slots_held_is_told_it_will_queue() {
         .stderr(Stdio::null())
         .spawn_locked()
         .expect("spawn the holder");
-    let record = config_dir(&world.home).join("leases/slot-1.json");
-    wait_until("the holder's slot record", || record.exists());
+    wait_until("the holder's slot record", || {
+        waylode_lib::sysload::lease_broker::query_status(
+            &cfg,
+            waylode_lib::sysload::lease_broker::DEFAULT_STATUS_TIMEOUT,
+        )
+        .map(|s| s.holders.len() == 1)
+        .unwrap_or(false)
+    });
     let (code, out) = world.ask("cargo build", "default", "toolu_1");
     assert_eq!(code, Some(0));
     let context = parsed(&out)["hookSpecificOutput"]["additionalContext"]

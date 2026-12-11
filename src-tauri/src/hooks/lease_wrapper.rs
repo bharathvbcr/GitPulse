@@ -1,47 +1,39 @@
-//! The program a heavy `cargo` or `go` build goes through: it takes a build
-//! slot (`sysload::lease`), then becomes the build.
+//! The program a heavy build goes through: it acquires a build slot over
+//! local IPC (`sysload::lease_broker`), keeps the connection open while the
+//! child build runs (forwarding termination signals and exit codes faithfully),
+//! and releases the slot immediately when the child exits or crashes.
 //!
-//! # Why a wrapper on PATH and not the hook
-//!
-//! The `command-gate` hook runs under a 10 s timeout and can only answer
-//! allow, ask or deny: it cannot wait for a slot and it cannot rewrite the
-//! command. A wrapper can wait as long as it takes, and when it `exec`s the
-//! build it becomes the build, so the slot's lock belongs to the build's own
-//! process and is dropped by the kernel when that process ends.
-//!
-//! It runs as `gitpulse-hook lease -- <program> <args>`, or as `cargo` / `go`
-//! when the app's `lease-bin` folder (symlinks to this binary) is on PATH.
-//! `gitpulse-hook`'s `main` hands control here before it starts the hook
-//! deadline or installs a signal handler: neither belongs to a process that
-//! may wait for hours.
+//! It runs as `waylode-hook lease -- <program> <args>`, or via the symlinks
+//! (Unix) / `.cmd` shims (Windows) in `<config>/lease-bin` on PATH.
+//! `waylode-hook`'s `main` hands control here before starting the hook
+//! deadline or installing hook signal handlers.
 //!
 //! # What it never does
 //!
-//! * It never refuses a build on a guess. A lease directory it cannot use, a
-//!   verdict it cannot read, a program it cannot classify: the build runs, and
-//!   a line on stderr says it was **not** leased and why (and a marker counts
-//!   it for Health). A check that could not run is never silent.
-//! * It never leases a nested call (`GITPULSE_LEASE_HELD`, or the slot-gate
-//!   shim's `CARGO_SLOT_HELD`), a build the heavy-lane holder already booked
-//!   (`MAC_HEAVY_LABEL`), or a verb that builds nothing or never exits
-//!   (`cargo run`, `cargo clean`, `go env`; see `heavy_commands::leased`).
-//! * It never waits forever. After `wait_max_s` a build starts without a slot
-//!   and says so loudly, unless the governor refuses new work; then it keeps
-//!   waiting and gives up (exit 75, nothing built) at `wait_hard_s`.
+//! * It never hangs when Waylode is closed. If the local IPC broker is
+//!   unreachable or times out during handshake (<200 ms), it logs a clear
+//!   stderr notice, records a miss marker for Health, and executes the real
+//!   build tool immediately.
+//! * It never leases a nested call (`WAYLODE_LEASE_HELD`, `GITPULSE_LEASE_HELD`,
+//!   or the slot-gate shim's `CARGO_SLOT_HELD`), a build the heavy-lane holder
+//!   already booked (`MAC_HEAVY_LABEL`), or a verb that builds nothing or never
+//!   exits (`cargo run`, `cargo clean`, `go env`, `npm run dev`, etc.).
+//! * It never waits forever. After `wait_max_s` a build takes the single
+//!   overflow slot (capped to one job), unless the governor or Manvi steward
+//!   refuses new work; then it keeps waiting and gives up (exit 75, nothing
+//!   built) at `wait_hard_s`.
 
-use std::ffi::{CString, OsStr, OsString};
+use std::ffi::{OsStr, OsString};
 use std::io::Write;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::advisory_once::{marker_dir, private_dir, prune};
 use super::heavy_commands::leased;
-use super::load_gate::{availability_live, Availability};
-use crate::sysload::lease::{
-    self, capacity, may_take, order, session_of, Dir, Grant, LeaseCapacity, LeaseRecord,
-    LeaseWaiter, Load, Own,
+use crate::procguard::LockedSpawn;
+use crate::sysload::lease::{self, session_of, LeaseCapacity, LeaseRecord};
+use crate::sysload::lease_broker::{
+    self, AcquirePolicy, BrokerAcquireOutcome, BrokerGrant, DEFAULT_HANDSHAKE_TIMEOUT,
 };
 use crate::sysload::Clock;
 use crate::tool_config::LeaseMode;
@@ -104,9 +96,24 @@ fn is_dev_or_watch_script(script: Option<&str>) -> bool {
     )
 }
 
+/// Normalizes an executable path or filename (e.g. `/usr/local/bin/pytest` or
+/// `C:\...\cmake.exe`) to its lowercase base tool name (`pytest`, `cmake`).
+fn normalize_program_name(program: &str) -> String {
+    let base = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    let lower = base.to_ascii_lowercase();
+    for ext in [".exe", ".cmd", ".bat", ".com"] {
+        if let Some(stem) = lower.strip_suffix(ext) {
+            return stem.to_string();
+        }
+    }
+    lower
+}
+
 /// Whether `program` invoked with `words` is a heavy build/test/check command
 /// that should take a build lease.
 pub fn is_leased_command(program: &str, words: &[String]) -> bool {
+    let norm = normalize_program_name(program);
+    let program = norm.as_str();
     if matches!(program, "cargo" | "go") {
         return leased(program, words);
     }
@@ -230,30 +237,6 @@ pub fn is_leased_command(program: &str, words: &[String]) -> bool {
 /// The exit status of a build that waited the whole of `wait_hard_s`.
 pub const EXIT_GAVE_UP: i32 = 75;
 
-/// Everything a build waits by.
-#[derive(Debug, Clone)]
-pub struct Policy {
-    pub slots: u32,
-    pub wait_max: Duration,
-    pub wait_hard: Duration,
-    pub poll: Duration,
-    pub announce: Duration,
-}
-
-/// What the wrapper reads from outside itself while it waits.
-pub trait Ports {
-    fn load(&mut self) -> Load;
-    /// Active Manvi system steward critical slowdown reason for this build's
-    /// working directory, when in force. Holds capacity at 0 refusing slots
-    /// even if `host_load.govern_launches == false` or `LeaseMode::Off`.
-    fn steward_refusal(&mut self) -> Option<String> {
-        None
-    }
-    fn now_ns(&self) -> u64;
-    fn sleep(&mut self, how_long: Duration);
-    fn say(&mut self, line: &str);
-}
-
 pub(crate) fn steward_refusal_note(
     record: &crate::harness::steward::ActiveThrottleRecord,
 ) -> String {
@@ -263,7 +246,7 @@ pub(crate) fn steward_refusal_note(
     )
 }
 
-/// Whether an agent session launched by GitPulse should have `lease-bin`
+/// Whether an agent session launched by Waylode should have `lease-bin`
 /// prepended to its `PATH`. True when build leases are `On`, and also when
 /// `LeaseMode::Off` while Manvi steward critical slowdown is enabled so
 /// non-hook agents (such as Codex) pass straight through while calm (`0` slots
@@ -273,10 +256,10 @@ pub fn should_inject_lease_bin(mode: LeaseMode, steward_any_slow: bool) -> bool 
     mode == LeaseMode::On || steward_any_slow
 }
 
-/// Decides whether `run` enters the build-lease queue rather than `exec`-ing
+/// Decides whether `run` enters the build-lease queue rather than passing
 /// straight through. Even when `LeaseMode::Off`, an active Manvi steward
-/// critical slowdown lease gates heavy `cargo`/`go` builds for non-hook agents
-/// (such as Codex or direct CLI subshells).
+/// critical slowdown lease gates heavy builds for non-hook agents (such as
+/// Codex or direct CLI subshells).
 #[must_use]
 pub fn should_enter_wrapper(
     nested: bool,
@@ -286,26 +269,6 @@ pub fn should_enter_wrapper(
     steward_active: bool,
 ) -> bool {
     !nested && !booked && is_leased_cmd && (mode == LeaseMode::On || steward_active)
-}
-
-/// How a wait ended.
-#[derive(Debug)]
-pub enum Acquired {
-    Granted {
-        grant: Grant,
-        waited: Duration,
-        capacity: LeaseCapacity,
-    },
-    /// Waited past `wait_max` and started without a slot (or without a slot
-    /// record: every slot file was in use, `grant` is `None`).
-    Overflow {
-        grant: Option<Grant>,
-        waited: Duration,
-        /// The capacity in force when it started without a slot.
-        capacity: LeaseCapacity,
-    },
-    /// The governor refused new work for all of `wait_hard`.
-    GaveUp { waited: Duration },
 }
 
 /// The nth, spelled as a person says it.
@@ -397,183 +360,6 @@ pub fn waiting_line(
     )
 }
 
-/// Takes the lowest slot that can be had. A slot whose file cannot be used is
-/// passed over for the next one, so one bad file never aborts the wait: `Err`
-/// only when every free slot failed that way. `Ok(None)` is a lost race (or no
-/// free slot), which the caller answers by reading the board again.
-fn take_any(
-    dir: &Dir,
-    board: &lease::Board,
-    own: &lease::Own,
-    record: &LeaseRecord,
-) -> Result<Option<Grant>, String> {
-    let mut failed = None;
-    for slot in Dir::free_slots(board, own) {
-        match dir.take(slot, record) {
-            Ok(Some(grant)) => return Ok(Some(grant)),
-            Ok(None) => return Ok(None),
-            Err(why) => failed = Some(why),
-        }
-    }
-    match failed {
-        Some(why) => Err(why),
-        None => Ok(None),
-    }
-}
-
-/// Waits for a slot. `Err` only when the queue cannot be used at all, which
-/// the caller reports as "not leased" and runs the build anyway.
-pub fn acquire(
-    dir: &Dir,
-    template: &LeaseRecord,
-    policy: &Policy,
-    ports: &mut dyn Ports,
-) -> Result<Acquired, String> {
-    let started = ports.now_ns();
-    // A give-up time before the soft wait would give up before overflowing was
-    // ever allowed: the soft wait is the floor.
-    let wait_hard = policy.wait_hard.max(policy.wait_max);
-    let mut ticket = dir.enqueue(template)?;
-    say_record_error(ports, &ticket);
-    let mut last_said: Option<u64> = None;
-    let mut rounds: u64 = 0;
-    loop {
-        rounds += 1;
-        let now = ports.now_ns();
-        let waited = Duration::from_nanos(now.saturating_sub(started));
-        if !dir.still_queued(&ticket) {
-            // Deleted under us by a reader that raced the lock: queue again,
-            // keeping the original time, so the wait is not lost.
-            ticket = dir.enqueue(template)?;
-            say_record_error(ports, &ticket);
-        }
-        let load = ports.load();
-        let mut cap = capacity(policy.slots, &load);
-        if let Some(note) = ports.steward_refusal() {
-            cap = LeaseCapacity {
-                configured: cap.configured,
-                slots: 0,
-                refuses: true,
-                tier: Some(crate::sysload::Tier::Severe),
-                note: Some(note),
-            };
-        }
-        let own = ticket.own();
-        let mut board = dir.board(&own);
-        board.waiters.push(LeaseWaiter {
-            name: ticket.name.clone(),
-            record: template.clone(),
-        });
-        order(&mut board.waiters, &board.holders);
-        let rank = board
-            .waiters
-            .iter()
-            .position(|w| w.name == ticket.name)
-            .unwrap_or(0);
-        // A slot file nobody can read may be held: it counts as held.
-        let held = board.occupied();
-        let granted_at = |overflow: bool| LeaseRecord {
-            granted_mono_ns: Some(now),
-            tier_at_grant: cap.tier,
-            verdict_unavailable_reason: match &load {
-                Load::Unknown(why) => Some(why.clone()),
-                Load::Verdict(_) => None,
-            },
-            overflow,
-            ..template.clone()
-        };
-
-        if may_take(rank, held, &cap) {
-            if let Some(grant) = take_any(dir, &board, &own, &granted_at(false))? {
-                // Two waiters that read the same free slot at once cannot
-                // both keep it: the one that finds more held than the
-                // count allows lets go and asks again.
-                let after = dir.board(&Own {
-                    slot: Some(grant.slot),
-                    ticket: Some(ticket.name.clone()),
-                });
-                if after.occupied() < cap.slots as usize {
-                    ticket.withdraw();
-                    return Ok(Acquired::Granted {
-                        grant,
-                        waited,
-                        capacity: cap,
-                    });
-                }
-                drop(grant);
-            }
-        }
-
-        if cap.refuses {
-            if waited >= wait_hard {
-                ticket.withdraw();
-                return Ok(Acquired::GaveUp { waited });
-            }
-        } else if waited >= policy.wait_max {
-            // Past `wait_max` a build may use the single overflow slot, which is
-            // outside the numbered slots and the capacity. While another build
-            // holds it this one stays a waiter, and gives up at `wait_hard`
-            // like one the governor refuses. An overflow file that cannot be
-            // used at all does not fail the build: it starts unrecorded, still
-            // held to one job.
-            match dir.take_overflow(&granted_at(true)) {
-                Ok(Some(grant)) => {
-                    ticket.withdraw();
-                    return Ok(Acquired::Overflow {
-                        grant: Some(grant),
-                        waited,
-                        capacity: cap,
-                    });
-                }
-                Err(_) => {
-                    ticket.withdraw();
-                    return Ok(Acquired::Overflow {
-                        grant: None,
-                        waited,
-                        capacity: cap,
-                    });
-                }
-                Ok(None) if waited >= wait_hard => {
-                    ticket.withdraw();
-                    return Ok(Acquired::GaveUp { waited });
-                }
-                Ok(None) => {}
-            }
-        }
-
-        let due = match last_said {
-            None => true,
-            Some(at) => now.saturating_sub(at) >= policy.announce.as_nanos() as u64,
-        };
-        if due {
-            ports.say(&waiting_line(
-                rank,
-                board.waiters.len(),
-                &board.holders,
-                board.overflow.as_ref(),
-                &cap,
-                now,
-            ));
-            last_said = Some(now);
-        }
-        // A little per-process spread, so two waiters that woke together do
-        // not read the same board again together.
-        let spread =
-            Duration::from_millis((u64::try_from(template.pid).unwrap_or(0) * 37 + rounds) % 120);
-        ports.sleep(policy.poll + spread);
-    }
-}
-
-/// Says that a queue entry holds its place without a record (a full disk):
-/// the build still waits its turn, but other builds cannot see it waiting.
-fn say_record_error(ports: &mut dyn Ports, ticket: &lease::Ticket) {
-    if let Some(why) = &ticket.record_error {
-        ports.say(&format!(
-            "gitpulse: waiting for a build slot, but this build's queue entry could not be written ({why}): it keeps its place, and other builds cannot see it waiting."
-        ));
-    }
-}
-
 /// `CARGO_BUILD_JOBS`: the CPUs divided by the slots, at least 2,
 /// so N leased builds do not each assume the whole machine.
 pub fn jobs_for(cpus: usize, slots: u32) -> usize {
@@ -583,13 +369,11 @@ pub fn jobs_for(cpus: usize, slots: u32) -> usize {
 /// The slot count the jobs are divided by: the capacity in force when the
 /// build was granted (an overflow start included), not the configured count,
 /// which a load verdict may have halved. `configured` stands only when no
-/// capacity was read (the queue was not used).
-pub fn slots_in_force(acquired: Option<&Acquired>, configured: u32) -> u32 {
-    match acquired {
-        Some(Acquired::Granted { capacity, .. } | Acquired::Overflow { capacity, .. }) => {
-            capacity.slots.max(1)
-        }
-        _ => configured,
+/// capacity was read.
+pub fn slots_in_force(capacity: Option<&LeaseCapacity>, configured: u32) -> u32 {
+    match capacity {
+        Some(cap) => cap.slots.max(1),
+        None => configured,
     }
 }
 
@@ -748,85 +532,243 @@ pub fn resolve_program(
         if dir.as_os_str().is_empty() || skip.iter().any(|s| s == &dir) {
             continue;
         }
-        let candidate = dir.join(name);
-        let Ok(meta) = std::fs::metadata(&candidate) else {
-            continue;
-        };
-        if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
-            continue;
+        #[cfg(unix)]
+        let candidates = [dir.join(name)];
+        #[cfg(windows)]
+        let candidates = [
+            dir.join(format!("{name}.exe")),
+            dir.join(format!("{name}.cmd")),
+            dir.join(format!("{name}.bat")),
+            dir.join(format!("{name}.com")),
+            dir.join(name),
+        ];
+        #[cfg(not(any(unix, windows)))]
+        let candidates = [dir.join(name)];
+
+        for candidate in candidates {
+            let Ok(meta) = std::fs::metadata(&candidate) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if meta.permissions().mode() & 0o111 == 0 {
+                    continue;
+                }
+            }
+            let canonical = std::fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
+            let is_wrapper = Some(&canonical) == own.as_ref()
+                || canonical.file_name().is_some_and(|f| {
+                    let s = f.to_string_lossy().to_ascii_lowercase();
+                    s.starts_with("waylode-hook") || s.starts_with("gitpulse-hook")
+                });
+            if is_wrapper {
+                continue;
+            }
+            return Some(candidate);
         }
-        let canonical = std::fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
-        let is_wrapper = Some(&canonical) == own.as_ref()
-            || canonical.file_name().is_some_and(|f| {
-                let s = f.to_string_lossy();
-                s.starts_with("waylode-hook") || s.starts_with("gitpulse-hook")
-            });
-        if is_wrapper {
-            continue;
-        }
-        return Some(candidate);
     }
     None
 }
 
-/// Replaces this process with `program`. Returns only if that failed.
-fn exec(
+#[cfg(unix)]
+static RECEIVED_SIGNAL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+#[cfg(unix)]
+extern "C" fn record_received_signal(sig: libc::c_int) {
+    RECEIVED_SIGNAL.store(sig, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(unix)]
+fn install_child_signal_forwarding() {
+    for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        // SAFETY: zeroed `sigaction` with an async-signal-safe atomic store handler.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = record_received_signal as *const () as usize;
+            action.sa_flags = libc::SA_RESTART;
+            libc::sigemptyset(&mut action.sa_mask);
+            libc::sigaction(sig, &action, std::ptr::null_mut());
+        }
+    }
+}
+
+/// Spawns `program` as a child, keeps `grant` (if any) open until it exits,
+/// forwards termination signals on Unix via `procguard::signal`, and returns
+/// the child's exit code.
+fn run_child(
     program: &Path,
     argv0: &str,
     args: &[OsString],
     env: Vec<(OsString, OsString)>,
-) -> std::io::Error {
-    let cstr = |bytes: &[u8]| CString::new(bytes.to_vec());
-    let Ok(path) = cstr(program.as_os_str().as_bytes()) else {
-        return std::io::Error::from(std::io::ErrorKind::InvalidInput);
+    grant: Option<BrokerGrant>,
+) -> i32 {
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args)
+        .env_clear()
+        .envs(env)
+        .stdin(std::process::Stdio::inherit())
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.arg0(argv0);
+        // Restore default SIGPIPE in the child: Rust's runtime ignores SIGPIPE
+        // at startup, and an ignored signal survives exec.
+        // SAFETY: `libc::signal(SIGPIPE, SIG_DFL)` is async-signal-safe.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+                Ok(())
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = argv0;
+
+    #[cfg(unix)]
+    install_child_signal_forwarding();
+
+    let mut child = match cmd.spawn_locked() {
+        Ok(child) => child,
+        Err(error) => {
+            drop(grant);
+            return finish(error, program);
+        }
     };
-    let mut argv: Vec<CString> = Vec::with_capacity(args.len() + 1);
-    for word in std::iter::once(OsStr::new(argv0)).chain(args.iter().map(OsString::as_os_str)) {
-        match cstr(word.as_bytes()) {
-            Ok(word) => argv.push(word),
-            Err(_) => return std::io::Error::from(std::io::ErrorKind::InvalidInput),
+
+    #[cfg(unix)]
+    let (child_pid, child_started_us) = (
+        i32::try_from(child.id()).unwrap_or(0),
+        crate::sysload::process_start_us(child.id()).unwrap_or(0),
+    );
+
+    let status = loop {
+        #[cfg(unix)]
+        {
+            let sig = RECEIVED_SIGNAL.swap(0, std::sync::atomic::Ordering::Relaxed);
+            if sig > 0 && child_pid > 1 {
+                let _ = crate::procguard::signal::signal_process(
+                    child_pid,
+                    child_started_us,
+                    &|p| {
+                        u32::try_from(p)
+                            .ok()
+                            .and_then(crate::sysload::process_start_us)
+                    },
+                    sig,
+                    "waylode-hook lease wrapper signal forward",
+                );
+            }
         }
-    }
-    let mut envp: Vec<CString> = Vec::with_capacity(env.len());
-    for (name, value) in env {
-        let mut pair = name.into_vec();
-        pair.push(b'=');
-        pair.extend(value.into_vec());
-        if let Ok(pair) = CString::new(pair) {
-            envp.push(pair);
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(error) => break Err(error),
         }
+    };
+
+    // Explicitly drop the IPC grant right after the child exits so the
+    // coordinator frees the slot immediately before this process tears down.
+    drop(grant);
+
+    match status {
+        Ok(status) => {
+            if let Some(code) = status.code() {
+                code
+            } else {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::ExitStatusExt;
+                    status.signal().map_or(1, |sig| 128 + sig)
+                }
+                #[cfg(not(unix))]
+                {
+                    1
+                }
+            }
+        }
+        Err(error) => finish(error, program),
     }
-    let argv_ptrs: Vec<*const libc::c_char> = argv
-        .iter()
-        .map(|c| c.as_ptr())
-        .chain(std::iter::once(std::ptr::null()))
-        .collect();
-    let env_ptrs: Vec<*const libc::c_char> = envp
-        .iter()
-        .map(|c| c.as_ptr())
-        .chain(std::iter::once(std::ptr::null()))
-        .collect();
-    // SAFETY: `path`, every `argv` and `envp` entry are NUL-terminated and
-    // outlive the call, and both pointer arrays end in a null pointer. On
-    // success this never returns; on failure nothing was changed. Rust's
-    // runtime ignores SIGPIPE at start and an ignored signal survives `exec`,
-    // so the build would never die on a closed pipe the way a shell's child
-    // does (`cargo build | head`): put the default back first.
-    unsafe {
-        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
-        libc::execve(path.as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
+}
+
+/// Replaces this process with `program` on Unix (used only on passthrough /
+/// fail-open paths where no IPC slot is held). On non-Unix, spawns and waits.
+fn exec_passthrough(
+    program: &Path,
+    argv0: &str,
+    args: &[OsString],
+    env: Vec<(OsString, OsString)>,
+) -> i32 {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let cstr = |bytes: &[u8]| CString::new(bytes.to_vec());
+        let Ok(path) = cstr(program.as_os_str().as_bytes()) else {
+            return finish(
+                std::io::Error::from(std::io::ErrorKind::InvalidInput),
+                program,
+            );
+        };
+        let mut argv: Vec<CString> = Vec::with_capacity(args.len() + 1);
+        for word in std::iter::once(OsStr::new(argv0)).chain(args.iter().map(OsString::as_os_str)) {
+            match cstr(word.as_bytes()) {
+                Ok(word) => argv.push(word),
+                Err(_) => {
+                    return finish(
+                        std::io::Error::from(std::io::ErrorKind::InvalidInput),
+                        program,
+                    )
+                }
+            }
+        }
+        let mut envp: Vec<CString> = Vec::with_capacity(env.len());
+        for (name, value) in env {
+            let mut pair = name.into_vec();
+            pair.push(b'=');
+            pair.extend(value.into_vec());
+            if let Ok(pair) = CString::new(pair) {
+                envp.push(pair);
+            }
+        }
+        let argv_ptrs: Vec<*const libc::c_char> = argv
+            .iter()
+            .map(|c| c.as_ptr())
+            .chain(std::iter::once(std::ptr::null()))
+            .collect();
+        let env_ptrs: Vec<*const libc::c_char> = envp
+            .iter()
+            .map(|c| c.as_ptr())
+            .chain(std::iter::once(std::ptr::null()))
+            .collect();
+        // SAFETY: `path`, `argv`, and `envp` are NUL-terminated and outlive
+        // `execve`. Restore default SIGPIPE before exec.
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+            libc::execve(path.as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
+        }
+        finish(std::io::Error::last_os_error(), program)
     }
-    std::io::Error::last_os_error()
+    #[cfg(not(unix))]
+    {
+        run_child(program, argv0, args, env, None)
+    }
 }
 
 /// `(program, args)` when this process was started as a lease wrapper:
-/// as `cargo` / `go` (a link in `lease-bin`), or as
-/// `gitpulse-hook lease [--] <program> <args>`.
+/// as `<tool>` (a symlink/shim in `lease-bin`), or as
+/// `waylode-hook lease [--] <program> <args>`.
 pub fn invocation(argv: &[OsString]) -> Option<(String, Vec<OsString>)> {
-    let name = Path::new(argv.first()?)
+    let raw_name = Path::new(argv.first()?)
         .file_name()?
         .to_string_lossy()
         .into_owned();
+    let name = normalize_program_name(&raw_name);
     if PROGRAMS.contains(&name.as_str()) {
         return Some((name, argv[1..].to_vec()));
     }
@@ -838,51 +780,16 @@ pub fn invocation(argv: &[OsString]) -> Option<(String, Vec<OsString>)> {
         Some(first) if first == "--" => &rest[1..],
         _ => rest,
     };
-    let program = rest.first()?.to_string_lossy().into_owned();
-    let program = Path::new(&program)
-        .file_name()?
-        .to_string_lossy()
-        .into_owned();
+    let raw_program = rest.first()?.to_string_lossy().into_owned();
+    let program = normalize_program_name(&raw_program);
+    if program.is_empty() {
+        return None;
+    }
     Some((program, rest[1..].to_vec()))
 }
 
 fn say_stderr(line: &str) {
     let _ = writeln!(std::io::stderr(), "{line}");
-}
-
-struct LivePorts {
-    cwd: String,
-}
-
-impl Ports for LivePorts {
-    fn load(&mut self) -> Load {
-        match availability_live() {
-            Availability::Verdict { verdict, .. } => Load::Verdict(verdict),
-            Availability::Unavailable(why) => Load::Unknown(if why.is_empty() {
-                "the host-load verdict could not be read".into()
-            } else {
-                why
-            }),
-        }
-    }
-
-    fn steward_refusal(&mut self) -> Option<String> {
-        crate::harness::steward::active_throttle_for_cwd(&self.cwd)
-            .as_ref()
-            .map(steward_refusal_note)
-    }
-
-    fn now_ns(&self) -> u64 {
-        Clock::now().mono_ns
-    }
-
-    fn sleep(&mut self, how_long: Duration) {
-        std::thread::sleep(how_long);
-    }
-
-    fn say(&mut self, line: &str) {
-        say_stderr(line);
-    }
 }
 
 fn env_ms(primary: &str, legacy: &str, default: Duration, min: u64, max: u64) -> Duration {
@@ -895,13 +802,19 @@ fn env_ms(primary: &str, legacy: &str, default: Duration, min: u64, max: u64) ->
 /// environment.
 fn template(label: String) -> LeaseRecord {
     let me = i32::try_from(std::process::id()).unwrap_or(0);
-    let facts = crate::sysload::procscan::probe_one(me);
-    let start_us = facts.as_ref().map_or(0, |f| f.start_us);
-    let parent = facts
-        .as_ref()
-        .map(|f| f.ppid)
-        .and_then(|ppid| crate::sysload::procscan::probe_one(ppid).map(|p| (p.pid, p.start_us)))
-        .unwrap_or((0, 0));
+    #[cfg(unix)]
+    let (start_us, parent) = {
+        let facts = crate::sysload::procscan::probe_one(me);
+        let start_us = facts.as_ref().map_or(0, |f| f.start_us);
+        let parent = facts
+            .as_ref()
+            .map(|f| f.ppid)
+            .and_then(|ppid| crate::sysload::procscan::probe_one(ppid).map(|p| (p.pid, p.start_us)))
+            .unwrap_or((0, 0));
+        (start_us, parent)
+    };
+    #[cfg(not(unix))]
+    let (start_us, parent) = (0u64, (0i32, 0u64));
     let terminal = crate::env_compat::var_compat(
         crate::terminal::TERMINAL_SESSION_ENV,
         crate::terminal::LEGACY_TERMINAL_SESSION_ENV,
@@ -910,9 +823,12 @@ fn template(label: String) -> LeaseRecord {
         crate::sysload::RUN_ID_ENV,
         crate::sysload::LEGACY_RUN_ID_ENV,
     );
+    #[cfg(unix)]
     let ancestor = (terminal.is_none() && run.is_none())
         .then(|| agent_ancestor(me))
         .flatten();
+    #[cfg(not(unix))]
+    let ancestor = None;
     let (session_key, priority) = session_of(terminal.as_deref(), run.as_deref(), ancestor, parent);
     LeaseRecord {
         pid: me,
@@ -935,6 +851,7 @@ fn template(label: String) -> LeaseRecord {
 }
 
 /// The nearest agent session above `pid`, looked up among the sessions the scan sees.
+#[cfg(unix)]
 fn agent_ancestor(pid: i32) -> Option<(i32, u64)> {
     let sessions: Vec<(i32, u64)> = crate::sysload::observe_sessions()
         .ok()?
@@ -953,6 +870,8 @@ fn agent_ancestor(pid: i32) -> Option<(i32, u64)> {
 /// [`agent_ancestor`] over injected process links and sessions: the one ancestor walk
 /// ([`crate::sysload::procscan::agent_ancestor_of`]), so a recycled pid or a cycle ends it here as
 /// it does for every other caller.
+#[cfg(any(unix, test))]
+#[allow(dead_code)]
 fn agent_ancestor_among(
     pid: i32,
     (ppid, start_us): (i32, u64),
@@ -1038,41 +957,54 @@ fn run(program: &str, args: &[OsString]) -> i32 {
         && !booked
         && crate::harness::steward::active_throttle_for_cwd(&cwd).is_some();
     if !should_enter_wrapper(nested, booked, is_leased, settings.mode, steward_active) {
-        return finish(exec(&real, program, args, base_env()), &real);
+        return exec_passthrough(&real, program, args, base_env());
     }
 
     let label = label_of(program, args);
     let tpl = template(label);
-    let opened = match config.as_ref().map(|c| lease::lease_dir(c)) {
-        Some(path) => Dir::open(&path),
-        None => Err("there is no per-user config directory (HOME unset)".to_string()),
+    let Some(config_dir) = config.as_deref() else {
+        return unleased(
+            &real,
+            program,
+            args,
+            "there is no per-user config directory (HOME unset)",
+        );
     };
-    let dir = match opened {
-        Ok(dir) => dir,
-        Err(why) => return unleased(&real, program, args, &why),
-    };
-    let policy = Policy {
+    let announce = env_ms(
+        ANNOUNCE_ENV,
+        LEGACY_ANNOUNCE_ENV,
+        Duration::from_secs(30),
+        5,
+        3_600_000,
+    );
+    let policy = AcquirePolicy {
         slots: settings.slots,
-        wait_max: Duration::from_secs(settings.wait_max_s),
-        wait_hard: Duration::from_secs(settings.wait_hard_s),
-        poll: env_ms(POLL_ENV, LEGACY_POLL_ENV, Duration::from_secs(2), 5, 10_000),
-        announce: env_ms(
-            ANNOUNCE_ENV,
-            LEGACY_ANNOUNCE_ENV,
-            Duration::from_secs(30),
-            5,
-            3_600_000,
-        ),
+        wait_max_ms: settings.wait_max_s.saturating_mul(1_000),
+        wait_hard_ms: settings.wait_hard_s.saturating_mul(1_000),
+        announce_ms: u64::try_from(announce.as_millis()).unwrap_or(30_000),
     };
-    let mut ports = LivePorts {
-        cwd: tpl.cwd.clone(),
-    };
-    let acquired = match acquire(&dir, &tpl, &policy, &mut ports) {
-        Ok(acquired) => acquired,
+    let outcome = match lease_broker::acquire_via_ipc(
+        config_dir,
+        &tpl,
+        &policy,
+        DEFAULT_HANDSHAKE_TIMEOUT,
+        say_stderr,
+    ) {
+        Ok(outcome) => outcome,
         Err(why) => return unleased(&real, program, args, &why),
+    };
+    let grant = match outcome {
+        BrokerAcquireOutcome::Granted(grant) => grant,
+        BrokerAcquireOutcome::GaveUp { waited } => {
+            say_stderr(&format!(
+                "gitpulse: gave up after {}s: no build slot or overflow slot came free, or the host load stayed too high to start a build, and nothing was built. Try again when the load clears, or change Settings > Agents > Host load.",
+                waited.as_secs()
+            ));
+            return EXIT_GAVE_UP;
+        }
     };
     let cpus = std::thread::available_parallelism().map_or(2, usize::from);
-    let in_force = slots_in_force(Some(&acquired), settings.slots);
+    let in_force = slots_in_force(Some(&grant.capacity), settings.slots);
     let mut set: Vec<(&str, String)> = vec![(SHIM_HELD_ENV, "gitpulse-lease".into())];
     // What the build is run with. Only an overflow build's is ever changed.
     let mut forwarded: Vec<OsString> = args.to_vec();
@@ -1096,97 +1028,50 @@ fn run(program: &str, args: &[OsString]) -> i32 {
             jobs_for(cpus, in_force).to_string(),
         ));
     }
-    let grant = match acquired {
-        Acquired::Granted {
-            grant,
-            waited,
-            capacity,
-        } => {
-            if waited >= Duration::from_secs(1) {
-                say_stderr(&format!(
-                    "gitpulse: build slot {} granted after {}s{}.",
-                    grant.slot,
-                    waited.as_secs(),
-                    capacity
-                        .note
-                        .as_deref()
-                        .map(|n| format!(" ({n})"))
-                        .unwrap_or_default()
+    if grant.overflow {
+        let (jobs, preset) = overflow_env(&base_env());
+        set.extend(jobs);
+        let mut overridden: Vec<String> = preset.into_iter().collect();
+        if program == "cargo" {
+            let (kept, dropped) = strip_jobs_flags(args);
+            if !dropped.is_empty() {
+                overridden.push(format!(
+                    "dropping {} from the command line",
+                    dropped.join(" and ")
                 ));
             }
-            Some(grant)
+            forwarded = kept;
         }
-        Acquired::Overflow { grant, waited, .. } => {
-            let (jobs, preset) = overflow_env(&base_env());
-            set.extend(jobs);
-            // An explicit -j on the command line beats CARGO_BUILD_JOBS, so it
-            // is dropped for an overflow build.
-            let mut overridden: Vec<String> = preset.into_iter().collect();
-            if program == "cargo" {
-                let (kept, dropped) = strip_jobs_flags(args);
-                if !dropped.is_empty() {
-                    overridden.push(format!(
-                        "dropping {} from the command line",
-                        dropped.join(" and ")
-                    ));
-                }
-                forwarded = kept;
-            }
-            say_stderr(&format!(
-                "gitpulse: WARNING: no build slot freed in {}s, so this build is taking the single OVERFLOW slot{} and runs with CARGO_BUILD_JOBS=1, GOMAXPROCS=1 and CMAKE_BUILD_PARALLEL_LEVEL=1{}.",
-                waited.as_secs(),
-                if grant.is_some() {
-                    " (recorded as an overflow)"
-                } else {
-                    " (the overflow slot file cannot be used, so it is not recorded either)"
-                },
-                overridden
-                    .into_iter()
-                    .map(|note| format!("; {note}"))
-                    .collect::<String>()
-            ));
-            grant
-        }
-        Acquired::GaveUp { waited } => {
-            say_stderr(&format!(
-                "gitpulse: gave up after {}s: no build slot or overflow slot came free, or the host load stayed too high to start a build, and nothing was built. Try again when the load clears, or change Settings > Agents > Host load.",
-                waited.as_secs()
-            ));
-            return EXIT_GAVE_UP;
-        }
-    };
-    if let Some((slot, why)) = grant
-        .as_ref()
-        .and_then(|g| g.record_error.as_ref().map(|why| (g.slot, why)))
-    {
         say_stderr(&format!(
-            "gitpulse: holding build slot {slot}, but its record could not be written ({why}): Health shows the slot held by an unnamed process."
+            "gitpulse: WARNING: no build slot freed in {}s, so this build is taking the single OVERFLOW slot (recorded as an overflow) and runs with CARGO_BUILD_JOBS=1, GOMAXPROCS=1 and CMAKE_BUILD_PARALLEL_LEVEL=1{}.",
+            grant.waited.as_secs(),
+            overridden
+                .into_iter()
+                .map(|note| format!("; {note}"))
+                .collect::<String>()
+        ));
+    } else if grant.waited >= Duration::from_secs(1) {
+        say_stderr(&format!(
+            "gitpulse: build slot {} granted after {}s{}.",
+            grant.slot,
+            grant.waited.as_secs(),
+            grant
+                .capacity
+                .note
+                .as_deref()
+                .map(|n| format!(" ({n})"))
+                .unwrap_or_default()
         ));
     }
-    let slot = grant.as_ref().map_or_else(
-        || "overflow".to_string(),
-        |g| {
-            if g.record.overflow {
-                "overflow".to_string()
-            } else {
-                g.slot.to_string()
-            }
-        },
-    );
+    let slot = if grant.overflow {
+        "overflow".to_string()
+    } else {
+        grant.slot.to_string()
+    };
     set.push((HELD_ENV, slot.clone()));
     set.push((LEGACY_HELD_ENV, slot));
-    if let Some(grant) = &grant {
-        if let Err(error) = grant.keep_for_exec() {
-            // The descriptor would close at exec and take the lock with it:
-            // the build would run holding nothing. Say so.
-            say_stderr(&format!(
-                "waylode: did NOT keep the build slot across exec ({error}); this build runs without holding one"
-            ));
-        }
-    }
     let env = exec_env(base_env(), &set, &defaults);
-    let error = exec(&real, program, &forwarded, env);
-    finish(error, &real)
+    run_child(&real, program, &forwarded, env, Some(grant))
 }
 
 fn finish(error: std::io::Error, real: &Path) -> i32 {
@@ -1209,10 +1094,7 @@ fn unleased(real: &Path, program: &str, args: &[OsString], why: &str) -> i32 {
             "gitpulse: and this unleased build could NOT be counted for Health ({error}), so Health will not show it."
         ));
     }
-    finish(
-        exec(real, program, args, std::env::vars_os().collect()),
-        real,
-    )
+    exec_passthrough(real, program, args, std::env::vars_os().collect())
 }
 
 const MISS_PREFIX: &str = "leasemiss-";

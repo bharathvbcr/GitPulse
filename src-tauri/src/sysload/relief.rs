@@ -814,29 +814,23 @@ impl Probe for OsProbe {
         super::procscan::argv_of_pid(pid)
     }
 
-    #[cfg(unix)]
     fn lease_board(&self) -> Result<LeaseBoard, String> {
-        let root = super::lease::lease_dir(&self.config);
-        if !root.exists() {
-            // No build ever took a lease on this host.
+        let Ok(snapshot) = super::lease_broker::query_status(
+            &self.config,
+            super::lease_broker::DEFAULT_STATUS_TIMEOUT,
+        ) else {
+            // No broker running for this profile: no active broker-held builds.
             return Ok(LeaseBoard::default());
-        }
-        let board = super::lease::Dir::open(&root)?.board(&super::lease::Own::default());
-        if !board.unreadable.is_empty() || !board.unreadable_slots.is_empty() {
-            return Err(format!(
-                "{} lease entries could not be read, so a build may be running",
-                board.unreadable.len() + board.unreadable_slots.len()
-            ));
-        }
+        };
         Ok(LeaseBoard {
-            holders: board.holders.iter().map(|h| h.pid).collect(),
-            waiters: board.waiters.iter().map(|w| w.record.pid).collect(),
+            holders: snapshot
+                .holders
+                .iter()
+                .chain(snapshot.overflow.iter())
+                .map(|h| h.pid)
+                .collect(),
+            waiters: snapshot.waiters.iter().map(|w| w.record.pid).collect(),
         })
-    }
-
-    #[cfg(not(unix))]
-    fn lease_board(&self) -> Result<LeaseBoard, String> {
-        Err("build leases are not supported on this platform".into())
     }
 }
 

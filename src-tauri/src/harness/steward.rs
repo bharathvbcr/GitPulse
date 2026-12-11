@@ -1749,6 +1749,19 @@ fn active_throttle_for_cwd_with_settings(
     Some(record)
 }
 
+pub(crate) fn active_throttle_for_cwd_in(
+    config_dir: &Path,
+    cwd: &str,
+) -> Option<ActiveThrottleRecord> {
+    active_throttle_for_cwd_with_settings(
+        config_dir,
+        cwd,
+        now_epoch_ms(),
+        read_steward_env().as_deref(),
+        || crate::tool_config::manvi_steward_settings_in(config_dir),
+    )
+}
+
 pub(crate) fn active_throttle_for_cwd(cwd: &str) -> Option<ActiveThrottleRecord> {
     let dir = crate::tool_config::default_config_dir()?;
     active_throttle_for_cwd_with_settings(

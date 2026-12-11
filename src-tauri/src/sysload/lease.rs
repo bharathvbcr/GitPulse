@@ -1,43 +1,19 @@
-//! Build leases (load-governor card 1d): how many heavy builds run at once on
-//! this Mac, who holds the slots, and who waits.
+//! Build leases (load-governor card 1d): how many heavy builds run at once,
+//! who holds the slots, and who waits.
 //!
-//! # Why a lease and not a lock a shell script holds
+//! # Architecture: local IPC coordinator
 //!
-//! On 2026-10-17 four to seven release builds from separate agent worktrees
-//! starved the window server, and on 2026-11-14 sixteen runs queued for two
-//! slots of a shell shim while the host was healthy. The shim cannot see what
-//! GitPulse sees: which session a build belongs to, the governor's verdict, or
-//! who is waiting. This module is the one owner of that state, and
-//! [`crate::hooks::lease_wrapper`] is the program a build goes through.
-//!
-//! # State, all under `<config>/GitPulse/leases/`
-//!
-//! * `slot-1` .. `slot-16` are lock files. A holder takes a POSIX record lock
-//!   (`fcntl(F_SETLK)`) on its slot and then `exec`s the build, so the lock is
-//!   owned by the build's own process: a record lock is **not inherited by a
-//!   child**, so a daemon a build leaves behind (a compile server, a watcher)
-//!   cannot keep the slot after the build has exited, and the kernel drops the
-//!   lock when the process dies, crashes included. `F_GETLK` names the holder.
-//! * `slot-N.json` is display only (written tmp + rename): who holds the slot,
-//!   for which session, since when. **A record without a lock is never a
-//!   holder**, and a lock without a record is a holder with no name.
-//! * `queue/<mono_ns>-<pid>.json` is a waiter's ticket, locked by the waiter.
-//!   A ticket nobody locks is dead and is deleted by any reader.
-//!
-//! # The one trap in POSIX record locks
-//!
-//! A process loses **every** lock it holds on a file when it closes **any**
-//! descriptor for that file. So a process that holds a slot (or a ticket) must
-//! never open that file again, and [`Own`] is how every reader here is told
-//! which slot and ticket to leave alone. A second descriptor opened and closed
-//! by the holder itself would silently free its own slot. For the same reason
-//! a lock held by the calling process is invisible to its own `F_GETLK`, and a
-//! test that needs a slot held starts another process to hold it.
+//! Slot ownership lives in memory inside the local Waylode control plane
+//! ([`super::lease_broker`], hosted by `waylode` and `wayloded`) over a
+//! per-user Unix domain socket on macOS/Linux and a per-user Windows Named
+//! Pipe on Windows. Each active slot grant is bound to its open IPC
+//! connection so the operating system releases the slot immediately when the
+//! build exits or crashes, waking the next queued waiter without polling.
 //!
 //! # Order
 //!
 //! A waiter's rank is `(priority, slots its session already holds, enqueue
-//! time, pid)`: someone in a GitPulse terminal before a background task run
+//! time, pid)`: someone in a Waylode terminal before a background task run
 //! before an observed session, a session that holds none before one that holds
 //! one, and then first come first served. A waiter takes a free slot only when
 //! its rank is below the number of free slots, so the order is the order of
@@ -140,16 +116,16 @@ impl LeaseRecord {
 }
 
 /// A slot some process holds.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeaseHolder {
     pub slot: usize,
     pub pid: i32,
-    /// `None` is a lock with no record, or a record another process wrote.
+    /// `None` is a slot with no metadata record.
     pub record: Option<LeaseRecord>,
 }
 
-/// A live ticket.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// A live queued waiter.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeaseWaiter {
     pub name: String,
     pub record: LeaseRecord,
@@ -190,7 +166,7 @@ pub enum Load {
 }
 
 /// How many builds may run now, and why.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeaseCapacity {
     pub configured: u32,
     pub slots: u32,
@@ -441,26 +417,18 @@ pub fn status(
         return out;
     };
     let bin = bin_dir(config);
-    let hook = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("gitpulse-hook")));
+    let hook = resolve_hook_binary();
     out.links_missing = links_problem(&bin, hook.as_deref());
-    #[cfg(unix)]
-    {
-        match Dir::open(&lease_dir(config)) {
-            Ok(dir) => {
-                let board = dir.board(&Own::default());
-                out.holders = board.holders;
-                out.overflow = board.overflow;
-                out.queue = board.waiters;
-                out.unreadable = board.unreadable;
-            }
-            Err(why) => out.error = Some(why),
+    match super::lease_broker::query_status(config, super::lease_broker::DEFAULT_STATUS_TIMEOUT) {
+        Ok(snap) => {
+            out.holders = snap.holders;
+            out.overflow = snap.overflow;
+            out.queue = snap.waiters;
+            out.now_mono_ns = snap.now_mono_ns;
         }
-    }
-    #[cfg(not(unix))]
-    {
-        out.error = Some("build leases are not supported on this platform".into());
+        Err(why) => {
+            out.error = Some(why);
+        }
     }
     if scan_processes {
         match unleased_running(&out.holders, &out.queue) {
@@ -480,29 +448,57 @@ pub fn lease_dir(config_dir: &Path) -> PathBuf {
     config_dir.join(DIR_NAME)
 }
 
-/// `<config>/lease-bin`: the folder of `cargo` and `go` links an agent's PATH
+/// `<config>/lease-bin`: the folder of build-tool links/shims an agent's PATH
 /// starts with.
 pub fn bin_dir(config_dir: &Path) -> PathBuf {
     config_dir.join("lease-bin")
 }
 
-#[cfg(unix)]
-fn slot_name(slot: usize) -> String {
-    format!("slot-{slot}")
+/// Resolves the `waylode-hook` binary sitting beside the current executable,
+/// falling back to the legacy `gitpulse-hook` name when present.
+pub fn resolve_hook_binary() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    resolve_hook_binary_in(dir)
 }
 
-#[cfg(unix)]
-fn parse_record(bytes: &[u8]) -> Option<LeaseRecord> {
-    if bytes.len() > RECORD_MAX_BYTES {
-        return None;
+/// [`resolve_hook_binary`] rooted at an explicit directory (for tests).
+pub fn resolve_hook_binary_in(dir: &Path) -> Option<PathBuf> {
+    let ext = std::env::consts::EXE_SUFFIX;
+    let primary = dir.join(format!("waylode-hook{ext}"));
+    if primary.exists() {
+        return Some(primary);
     }
-    serde_json::from_slice::<LeaseRecord>(bytes)
-        .ok()
-        .map(LeaseRecord::bounded)
+    let legacy = dir.join(format!("gitpulse-hook{ext}"));
+    if legacy.exists() {
+        return Some(legacy);
+    }
+    Some(primary)
 }
 
-/// The programs the app links into [`bin_dir`].
-pub const LINKED_PROGRAMS: [&str; 2] = ["cargo", "go"];
+/// The programs the app links into [`bin_dir`]: all 10 classified build tools
+/// on macOS, and the 9 cross-platform tools (excluding `xcodebuild`) on Linux
+/// and Windows.
+#[cfg(target_os = "macos")]
+pub const LINKED_PROGRAMS: [&str; 10] = [
+    "cargo",
+    "go",
+    "bun",
+    "npm",
+    "pnpm",
+    "vitest",
+    "tsc",
+    "pytest",
+    "cmake",
+    "xcodebuild",
+];
+
+/// The programs the app links into [`bin_dir`]: all 9 non-macOS classified
+/// build tools.
+#[cfg(not(target_os = "macos"))]
+pub const LINKED_PROGRAMS: [&str; 9] = [
+    "cargo", "go", "bun", "npm", "pnpm", "vitest", "tsc", "pytest", "cmake",
+];
 
 /// How long `gitpulse-hook --version` may take before the binary is taken as
 /// unverified. It answers from a constant, so this is only ever spent on a
@@ -666,11 +662,55 @@ enum LinkState {
     Unverified(String),
 }
 
+/// File name for a tool's wrapper link/shim inside [`bin_dir`].
+pub fn shim_filename(name: &str) -> String {
+    #[cfg(windows)]
+    {
+        format!("{name}.cmd")
+    }
+    #[cfg(not(windows))]
+    {
+        name.to_string()
+    }
+}
+
+#[cfg(windows)]
+fn render_windows_shim(hook: &Path, name: &str) -> String {
+    format!("@echo off\r\n\"{}\" lease -- {name} %*\r\n", hook.display())
+}
+
+#[cfg(windows)]
+fn parse_windows_shim_target(shim: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(shim).ok()?;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix('"') {
+            if let Some(end) = rest.find('"') {
+                return Some(PathBuf::from(&rest[..end]));
+            }
+        }
+    }
+    None
+}
+
 fn link_state(link: &Path, want: Option<&Path>) -> LinkState {
     if link.symlink_metadata().is_err() {
         return LinkState::Broken(format!("{} does not exist", link.display()));
     }
-    let Ok(target) = std::fs::canonicalize(link) else {
+    #[cfg(windows)]
+    let target_raw = match parse_windows_shim_target(link) {
+        Some(path) => path,
+        None => {
+            return LinkState::Broken(format!(
+                "{} is not a valid Waylode lease shim",
+                link.display()
+            ));
+        }
+    };
+    #[cfg(not(windows))]
+    let target_raw = link.to_path_buf();
+
+    let Ok(target) = std::fs::canonicalize(&target_raw) else {
         return LinkState::Broken(format!(
             "{} points at something that does not exist",
             link.display()
@@ -716,7 +756,7 @@ pub fn links_problem(bin: &Path, hook: Option<&Path>) -> Option<String> {
     let want = hook.map(|h| std::fs::canonicalize(h).unwrap_or_else(|_| h.to_path_buf()));
     LINKED_PROGRAMS
         .iter()
-        .find_map(|name| link_problem(&bin.join(name), want.as_deref()))
+        .find_map(|name| link_problem(&bin.join(shim_filename(name)), want.as_deref()))
 }
 
 /// `PATH` with `bin` first, once: an entry already there is moved to the
@@ -729,11 +769,12 @@ pub fn path_with_bin_first(bin: &Path, existing: Option<&std::ffi::OsStr>) -> st
     std::env::join_paths(&entries).unwrap_or_else(|_| bin.as_os_str().to_os_string())
 }
 
-/// What a session GitPulse launches is given so its builds go through the
-/// wrapper: `PATH` led by [`bin_dir`] and `GITPULSE_LEASE_BIN`. `None` for a
-/// value means "remove it": a stale one inherited from a parent GitPulse must
-/// not claim a gate this session does not have. Nothing is added unless the
-/// links exist, so a session is never pointed at a folder with nothing in it.
+/// What a session Waylode launches is given so its builds go through the
+/// wrapper: `PATH` led by [`bin_dir`] and `WAYLODE_LEASE_BIN` /
+/// `GITPULSE_LEASE_BIN`. `None` for a value means "remove it": a stale one
+/// inherited from a parent Waylode must not claim a gate this session does not
+/// have. Nothing is added unless the links exist, so a session is never
+/// pointed at a folder with nothing in it.
 pub fn launch_env(
     config_dir: Option<&Path>,
     existing_path: Option<&std::ffi::OsStr>,
@@ -763,20 +804,59 @@ pub fn launch_env(
     }
 }
 
-/// Makes `<config>/lease-bin/{cargo,go}` symlinks to `hook`, replacing a
-/// wrong or missing one by rename so a build never finds the folder half made.
-/// `Err` says what could not be done; links already right are left alone.
+/// Whether agent sessions launched by Waylode should currently inject
+/// `lease-bin` onto their `PATH` (either build leases are `On`, or Manvi
+/// steward critical slowdown is active with Manvi ready).
+pub fn agent_leases_enabled() -> bool {
+    let steward_settings = crate::tool_config::manvi_steward_settings();
+    let (steward_forced, _) = crate::harness::steward::env_override_of(
+        std::env::var(crate::harness::steward::STEWARD_ENV)
+            .ok()
+            .as_deref(),
+    );
+    crate::hooks::lease_wrapper::should_inject_lease_bin(
+        crate::tool_config::host_load_leases().mode,
+        crate::harness::steward::any_slow_policy_enabled(&steward_settings, steward_forced)
+            && crate::harness::steward::manvi_ready_cached(),
+    )
+}
+
+/// Shared lease environment computation for all agent launchers (terminal,
+/// local Mavi, Codex app-server, ACP, and Manvi sidecar).
+pub fn agent_launch_env(
+    existing_path: Option<&std::ffi::OsStr>,
+) -> Vec<(&'static str, Option<std::ffi::OsString>)> {
+    let config = crate::tool_config::default_config_dir();
+    launch_env(config.as_deref(), existing_path, agent_leases_enabled())
+}
+
+/// Applies [`agent_launch_env`] to a `std::process::Command`, preserving any
+/// `PATH` already configured on `cmd` (such as `extended_child_path`).
+pub fn apply_agent_lease_env(cmd: &mut std::process::Command) {
+    let configured_path = cmd
+        .get_envs()
+        .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+        .and_then(|(_, v)| v.map(std::ffi::OsStr::to_os_string));
+    let existing = configured_path.or_else(|| std::env::var_os("PATH"));
+    for (name, value) in agent_launch_env(existing.as_deref()) {
+        match value {
+            Some(value) => {
+                cmd.env(name, value);
+            }
+            None => {
+                cmd.env_remove(name);
+            }
+        }
+    }
+}
+
+/// Makes `<config>/lease-bin/<tool>` symlinks (Unix) or `<tool>.cmd` shims
+/// (Windows) pointing at `hook`, replacing wrong or missing ones atomically.
+/// `Err` says what could not be done; entries already right are left alone.
 ///
 /// `hook` must answer `--version` as a build-lease wrapper ([`check_hook`]).
-/// When it does not, nothing is linked to it, and every link already in the
-/// folder that certainly does not reach a wrapper is removed: a session whose
-/// PATH already starts with the folder then finds the real `cargo` behind it
-/// instead of a binary that answers `cargo test` with exit 0 and no build. A
-/// link that reaches another install's working wrapper stays. A hook or a link
-/// target that could not be asked (a spawn deferred under load) changes
-/// nothing: a probe that did not run is not grounds to take a working link
-/// away, nor to make one.
-#[cfg(unix)]
+/// When it does not, nothing is linked to it, and every entry already in the
+/// folder that certainly does not reach a wrapper is removed.
 pub fn ensure_links(config_dir: &Path, hook: &Path) -> Result<(), String> {
     let bin = bin_dir(config_dir);
     std::fs::create_dir_all(config_dir)
@@ -787,7 +867,7 @@ pub fn ensure_links(config_dir: &Path, hook: &Path) -> Result<(), String> {
         check_hook(hook)
     } else {
         HookCheck::NotAWrapper(format!(
-            "{} does not exist, so there is nothing for the cargo and go links to point at",
+            "{} does not exist, so there is nothing for the build-lease links to point at",
             hook.display()
         ))
     };
@@ -803,7 +883,7 @@ pub fn ensure_links(config_dir: &Path, hook: &Path) -> Result<(), String> {
         let mut removed = Vec::new();
         let mut kept = Vec::new();
         for name in LINKED_PROGRAMS {
-            let link = bin.join(name);
+            let link = bin.join(shim_filename(name));
             if link.symlink_metadata().is_err()
                 || !matches!(link_state(&link, None), LinkState::Broken(_))
             {
@@ -818,7 +898,7 @@ pub fn ensure_links(config_dir: &Path, hook: &Path) -> Result<(), String> {
         if !removed.is_empty() {
             message.push_str(&format!(
                 "; removed the {} link(s) that did not reach a lease wrapper, so those builds run unleased",
-                removed.join(" and ")
+                removed.join(", ")
             ));
         }
         if !kept.is_empty() {
@@ -830,480 +910,38 @@ pub fn ensure_links(config_dir: &Path, hook: &Path) -> Result<(), String> {
         return Err(message);
     }
     for name in LINKED_PROGRAMS {
-        let link = bin.join(name);
-        if std::fs::read_link(&link).is_ok_and(|target| target == hook) {
-            continue;
-        }
-        let tmp = bin.join(format!(".{name}.{}.tmp", std::process::id()));
-        let _ = std::fs::remove_file(&tmp);
-        std::os::unix::fs::symlink(hook, &tmp)
-            .map_err(|e| format!("cannot link {}: {e}", tmp.display()))?;
-        std::fs::rename(&tmp, &link).map_err(|e| {
+        let link = bin.join(shim_filename(name));
+        #[cfg(unix)]
+        {
+            if std::fs::read_link(&link).is_ok_and(|target| target == hook) {
+                continue;
+            }
+            let tmp = bin.join(format!(".{name}.{}.tmp", std::process::id()));
             let _ = std::fs::remove_file(&tmp);
-            format!("cannot replace {}: {e}", link.display())
-        })?;
+            std::os::unix::fs::symlink(hook, &tmp)
+                .map_err(|e| format!("cannot link {}: {e}", tmp.display()))?;
+            std::fs::rename(&tmp, &link).map_err(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                format!("cannot replace {}: {e}", link.display())
+            })?;
+        }
+        #[cfg(windows)]
+        {
+            let content = render_windows_shim(hook, name);
+            if std::fs::read_to_string(&link).is_ok_and(|existing| existing == content) {
+                continue;
+            }
+            let tmp = bin.join(format!(".{name}.{}.tmp", std::process::id()));
+            let _ = std::fs::remove_file(&tmp);
+            std::fs::write(&tmp, content.as_bytes())
+                .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+            std::fs::rename(&tmp, &link).map_err(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                format!("cannot replace {}: {e}", link.display())
+            })?;
+        }
     }
     Ok(())
-}
-
-#[cfg(unix)]
-pub use unix::{Dir, Grant, Own, Ticket};
-
-#[cfg(unix)]
-mod unix {
-    use std::fs::{File, OpenOptions};
-    use std::io::{self, Write};
-    use std::os::fd::AsRawFd;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    use std::path::{Path, PathBuf};
-
-    use crate::fs_entry;
-
-    use super::{
-        order, parse_record, slot_name, Board, LeaseHolder, LeaseRecord, LeaseWaiter,
-        MAX_QUEUE_SCAN, QUEUE_DIR, SLOT_FILES,
-    };
-
-    /// What a lock probe saw.
-    #[derive(Debug, PartialEq, Eq)]
-    enum Probe {
-        Free,
-        Held(i32),
-    }
-
-    fn flock(kind: i32) -> libc::flock {
-        // SAFETY: `flock` is plain data, valid when zeroed.
-        let mut lock: libc::flock = unsafe { std::mem::zeroed() };
-        lock.l_type = kind as libc::c_short;
-        lock.l_whence = libc::SEEK_SET as libc::c_short;
-        lock.l_start = 0;
-        lock.l_len = 1;
-        lock
-    }
-
-    /// Takes the write lock on byte 0. `Ok(false)` when another process holds it.
-    fn try_lock(file: &File) -> io::Result<bool> {
-        // F_WRLCK is a c_short on macOS and a c_int on Linux, so the cast is
-        // needed on one and a no-op on the other.
-        #[allow(clippy::unnecessary_cast)]
-        let mut lock = flock(libc::F_WRLCK as i32);
-        // SAFETY: the descriptor is open for the life of `file`, and `lock`
-        // is a valid `flock` the kernel only reads.
-        let result = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &mut lock) };
-        if result == 0 {
-            return Ok(true);
-        }
-        let error = io::Error::last_os_error();
-        match error.raw_os_error() {
-            Some(libc::EAGAIN) | Some(libc::EACCES) => Ok(false),
-            _ => Err(error),
-        }
-    }
-
-    /// Who holds a conflicting lock. A read lock is asked about, because the
-    /// descriptor may be read-only and a holder holds the write lock, which
-    /// conflicts with it. The calling process's own locks never conflict.
-    fn probe(file: &File) -> io::Result<Probe> {
-        // As in `try_lock`: c_short on macOS, c_int on Linux.
-        #[allow(clippy::unnecessary_cast)]
-        let mut lock = flock(libc::F_RDLCK as i32);
-        // SAFETY: as in `try_lock`; the kernel writes the answer into `lock`.
-        let result = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut lock) };
-        if result != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if lock.l_type == libc::F_UNLCK as libc::c_short {
-            Ok(Probe::Free)
-        } else {
-            Ok(Probe::Held(lock.l_pid))
-        }
-    }
-
-    /// Keeps `file` open across `exec`, which is what keeps the lock: a lock
-    /// is dropped when the descriptor it was taken on is closed, and `exec`
-    /// closes every close-on-exec descriptor.
-    fn keep_across_exec(file: &File) -> io::Result<()> {
-        // SAFETY: F_SETFD on an open descriptor.
-        let result = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFD, 0) };
-        if result == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
-    }
-
-    /// The slot and ticket the calling process holds, which no reader may open.
-    #[derive(Debug, Default, Clone)]
-    pub struct Own {
-        pub slot: Option<usize>,
-        pub ticket: Option<String>,
-    }
-
-    /// A waiter's place in the queue, held for as long as this value lives.
-    #[derive(Debug)]
-    pub struct Ticket {
-        pub name: String,
-        /// Why the ticket's record could not be written, when it could not
-        /// (a full disk). The ticket still holds its place: its lock is what
-        /// makes it a waiter. Other readers cannot order it until it is.
-        pub record_error: Option<String>,
-        path: PathBuf,
-        file: File,
-    }
-
-    impl Ticket {
-        /// Takes this waiter out of the queue.
-        pub fn withdraw(self) {
-            let _ = std::fs::remove_file(&self.path);
-        }
-
-        pub fn own(&self) -> Own {
-            Own {
-                slot: None,
-                ticket: Some(self.name.clone()),
-            }
-        }
-    }
-
-    /// A slot this process holds: the lock lives as long as `file` is open,
-    /// which the wrapper arranges to be until the build it runs has exited.
-    #[derive(Debug)]
-    pub struct Grant {
-        pub slot: usize,
-        pub record: LeaseRecord,
-        /// Why the slot's record could not be written, when it could not (a
-        /// full disk). The slot is held all the same: the lock is the slot,
-        /// and a reader counts a held slot with no record of its holder as
-        /// held. Giving it back would run the build unleased beside every
-        /// other one, on the machine least able to take it.
-        pub record_error: Option<String>,
-        file: File,
-    }
-
-    impl Grant {
-        /// Leaves the descriptor open through `exec` and returns its number.
-        pub fn keep_for_exec(&self) -> io::Result<i32> {
-            keep_across_exec(&self.file)?;
-            Ok(self.file.as_raw_fd())
-        }
-    }
-
-    /// The lease directory.
-    #[derive(Debug, Clone)]
-    pub struct Dir {
-        root: PathBuf,
-    }
-
-    fn private_dir(dir: &Path) -> Result<(), String> {
-        crate::hooks::advisory_once::private_dir(dir)
-            .map_err(|why| format!("cannot use the lease directory {}: {why}", dir.display()))
-    }
-
-    impl Dir {
-        /// Opens (making it when it is absent) the lease directory under
-        /// `root`, which must be a real directory this user alone can write.
-        pub fn open(root: &Path) -> Result<Self, String> {
-            if let Some(parent) = root.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
-            }
-            private_dir(root)?;
-            private_dir(&root.join(QUEUE_DIR))?;
-            Ok(Self {
-                root: root.to_path_buf(),
-            })
-        }
-
-        pub fn root(&self) -> &Path {
-            &self.root
-        }
-
-        fn slot_path(&self, slot: usize) -> PathBuf {
-            self.root.join(slot_name(slot))
-        }
-
-        fn queue(&self) -> PathBuf {
-            self.root.join(QUEUE_DIR)
-        }
-
-        /// The holders and the live queue, in service order. A dead ticket is
-        /// deleted here. The calling process's own slot and ticket are never
-        /// opened (see the module docs); the caller accounts for them.
-        ///
-        /// The queue is read before the slots, on purpose. A waiter that takes
-        /// a slot locks it and only then removes its ticket, so a reader that
-        /// sees the ticket gone sees the slot held; read the other way round
-        /// it could see neither, and serve one waiter too many.
-        pub fn board(&self, own: &Own) -> Board {
-            let mut board = Board::default();
-            self.read_queue(own, &mut board);
-            self.read_slots(own, &mut board);
-            order(&mut board.waiters, &board.holders);
-            board
-        }
-
-        /// Who holds the lock file `name`: `Ok(None)` when nobody does (or it
-        /// does not exist), `Err` when it could not be read or probed.
-        fn read_holder(&self, name: &str) -> Result<Option<(i32, Option<LeaseRecord>)>, String> {
-            let path = self.root.join(name);
-            let Some(file) = fs_entry::open_private_record_readonly(&path)? else {
-                return Ok(None);
-            };
-            match probe(&file) {
-                Ok(Probe::Free) => Ok(None),
-                Ok(Probe::Held(pid)) => {
-                    let record = fs_entry::read_bounded_nofollow(
-                        &self.root.join(format!("{name}.json")),
-                        super::RECORD_MAX_BYTES,
-                    )
-                    .ok()
-                    .and_then(|bytes| parse_record(&bytes))
-                    // A record another holder wrote is not this holder's.
-                    .filter(|record| record.pid == pid);
-                    Ok(Some((pid, record)))
-                }
-                Err(error) => Err(format!("could not probe {}: {error}", path.display())),
-            }
-        }
-
-        fn read_slots(&self, own: &Own, board: &mut Board) {
-            for slot in 1..=SLOT_FILES {
-                if own.slot == Some(slot) {
-                    continue;
-                }
-                match self.read_holder(&slot_name(slot)) {
-                    Ok(Some((pid, record))) => {
-                        board.holders.push(LeaseHolder { slot, pid, record })
-                    }
-                    Ok(None) => {}
-                    Err(why) => {
-                        board.unreadable.push(why);
-                        board.unreadable_slots.push(slot);
-                    }
-                }
-            }
-            // The overflow slot is read apart: a holder here is beyond the
-            // capacity, and an unreadable file here blocks nobody (the next
-            // overflow build finds out for itself).
-            match self.read_holder(super::OVERFLOW_SLOT) {
-                Ok(Some((pid, record))) => {
-                    board.overflow = Some(LeaseHolder {
-                        slot: 0,
-                        pid,
-                        record,
-                    });
-                }
-                Ok(None) => {}
-                Err(why) => board.unreadable.push(why),
-            }
-        }
-
-        fn read_queue(&self, own: &Own, board: &mut Board) {
-            let Ok(entries) = std::fs::read_dir(self.queue()) else {
-                board
-                    .unreadable
-                    .push(format!("could not read {}", self.queue().display()));
-                return;
-            };
-            for entry in entries.take(MAX_QUEUE_SCAN).flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if own.ticket.as_deref() == Some(name.as_str()) || !name.ends_with(".json") {
-                    continue;
-                }
-                let path = entry.path();
-                let file = match fs_entry::open_private_record_readonly(&path) {
-                    Ok(Some(file)) => file,
-                    Ok(None) => continue,
-                    Err(why) => {
-                        board.unreadable.push(why);
-                        continue;
-                    }
-                };
-                match probe(&file) {
-                    // Nobody holds the lock: the waiter died.
-                    Ok(Probe::Free) => {
-                        let _ = std::fs::remove_file(&path);
-                    }
-                    Ok(Probe::Held(_)) => {
-                        use std::io::Read;
-                        let mut bytes = Vec::new();
-                        let read = (&file)
-                            .take(super::RECORD_MAX_BYTES as u64 + 1)
-                            .read_to_end(&mut bytes);
-                        // Locked, but its record is not written yet: it shows
-                        // on the next read.
-                        if let (Ok(_), Some(record)) = (read, parse_record(&bytes)) {
-                            board.waiters.push(LeaseWaiter { name, record });
-                        }
-                    }
-                    Err(error) => board
-                        .unreadable
-                        .push(format!("could not probe {}: {error}", path.display())),
-                }
-            }
-        }
-
-        /// Puts `record` in the queue. The ticket is locked by this process
-        /// from the moment it exists.
-        pub fn enqueue(&self, record: &LeaseRecord) -> Result<Ticket, String> {
-            let body = serde_json::to_vec(record).map_err(|e| e.to_string())?;
-            for attempt in 0..3u64 {
-                let name = format!(
-                    "{:020}-{}.json",
-                    record.enqueued_mono_ns.saturating_add(attempt),
-                    record.pid
-                );
-                let path = self.queue().join(&name);
-                let mut file = match OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .custom_flags(libc::O_NOFOLLOW)
-                    .open(&path)
-                {
-                    Ok(file) => file,
-                    // The same instant, by a process with the same pid: a
-                    // leftover of an earlier run. Take the next name.
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                    Err(error) => {
-                        return Err(format!(
-                            "could not create a ticket in {}: {error}",
-                            path.display()
-                        ))
-                    }
-                };
-                if !try_lock(&file).map_err(|e| format!("could not lock a ticket: {e}"))? {
-                    return Err("another process holds this process's own ticket".into());
-                }
-                // A ticket whose record cannot be written (a full disk) keeps
-                // its place: the lock makes it a waiter, and a waiter that gave
-                // up here would run its build unleased. Emptied, so no reader
-                // parses half a record; readers skip it until it has one.
-                let record_error = file.write_all(&body).err().map(|e| {
-                    let _ = file.set_len(0);
-                    format!("could not write the queue entry {}: {e}", path.display())
-                });
-                // A reader that saw the file in the instant before the lock
-                // took it for dead and deleted it: this ticket is then in no
-                // queue, so make another.
-                let same = std::fs::metadata(&path)
-                    .map(|meta| {
-                        file.metadata()
-                            .map(|mine| mine.ino() == meta.ino() && mine.dev() == meta.dev())
-                            .unwrap_or(false)
-                    })
-                    .unwrap_or(false);
-                if same {
-                    return Ok(Ticket {
-                        name,
-                        record_error,
-                        path,
-                        file,
-                    });
-                }
-            }
-            Err("a ticket was deleted three times as it was made".into())
-        }
-
-        /// Whether `ticket`'s file is still in the queue. A waiter that finds
-        /// it gone queues again rather than waiting in no line.
-        pub fn still_queued(&self, ticket: &Ticket) -> bool {
-            match (std::fs::metadata(&ticket.path), ticket.file.metadata()) {
-                (Ok(path), Ok(file)) => path.ino() == file.ino() && path.dev() == file.dev(),
-                _ => false,
-            }
-        }
-
-        /// Tries to take `slot`. `Ok(None)` when another process holds it (the
-        /// race was lost: ask again after the next read), `Err` when the file
-        /// cannot be used at all. Once the lock is taken the slot is this
-        /// process's, whether or not its record could be written
-        /// ([`Grant::record_error`]).
-        pub fn take(&self, slot: usize, record: &LeaseRecord) -> Result<Option<Grant>, String> {
-            let path = self.slot_path(slot);
-            let file = fs_entry::open_private_record(&path)?;
-            match try_lock(&file) {
-                Ok(true) => {}
-                Ok(false) => return Ok(None),
-                Err(error) => return Err(format!("could not lock {}: {error}", path.display())),
-            }
-            let record_error = self.write_record(slot, record).err();
-            Ok(Some(Grant {
-                slot,
-                record: record.clone(),
-                record_error,
-                file,
-            }))
-        }
-
-        /// Takes the single overflow slot (`overflow-1`): the one place a build
-        /// that waited past `wait_max` may start beyond the capacity. Its file is
-        /// not one of the numbered slots, so no reader counts it as held against
-        /// the capacity. `Ok(None)` when another process holds it, `Err` when the
-        /// file cannot be used at all.
-        pub fn take_overflow(&self, record: &LeaseRecord) -> Result<Option<Grant>, String> {
-            let path = self.root.join(super::OVERFLOW_SLOT);
-            let file = fs_entry::open_private_record(&path)?;
-            match try_lock(&file) {
-                Ok(true) => {}
-                Ok(false) => return Ok(None),
-                Err(error) => return Err(format!("could not lock {}: {error}", path.display())),
-            }
-            let record_error = self.write_record_as(super::OVERFLOW_SLOT, record).err();
-            Ok(Some(Grant {
-                slot: 0,
-                record: record.clone(),
-                record_error,
-                file,
-            }))
-        }
-
-        /// The lowest slot file nobody holds, among the ones `board` saw and
-        /// the calling process's own.
-        pub fn lowest_free(board: &Board, own: &Own) -> Option<usize> {
-            Self::free_slots(board, own).next()
-        }
-
-        /// Every slot file nobody holds and that could be read, lowest first.
-        pub fn free_slots<'a>(board: &'a Board, own: &'a Own) -> impl Iterator<Item = usize> + 'a {
-            (1..=SLOT_FILES).filter(move |slot| {
-                own.slot != Some(*slot)
-                    && !board.holders.iter().any(|h| h.slot == *slot)
-                    && !board.unreadable_slots.contains(slot)
-            })
-        }
-
-        fn write_record(&self, slot: usize, record: &LeaseRecord) -> Result<(), String> {
-            self.write_record_as(&slot_name(slot), record)
-        }
-
-        fn write_record_as(&self, name: &str, record: &LeaseRecord) -> Result<(), String> {
-            let body = serde_json::to_vec(record).map_err(|e| e.to_string())?;
-            let tmp = self.root.join(format!("{name}.json.{}.tmp", record.pid));
-            let target = self.root.join(format!("{name}.json"));
-            let _ = std::fs::remove_file(&tmp);
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(&tmp)
-                .map_err(|e| format!("could not write {}: {e}", tmp.display()))?;
-            let written = file
-                .write_all(&body)
-                .and_then(|()| file.flush())
-                .map_err(|e| format!("could not write {}: {e}", tmp.display()))
-                .and_then(|()| {
-                    std::fs::rename(&tmp, &target)
-                        .map_err(|e| format!("could not publish {}: {e}", target.display()))
-                });
-            if written.is_err() {
-                let _ = std::fs::remove_file(&tmp);
-            }
-            written
-        }
-    }
 }
 
 #[cfg(test)]

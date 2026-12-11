@@ -1943,6 +1943,7 @@ fn sidecar_command(
             command.env("PATH", child_path);
         }
     }
+    crate::sysload::lease::apply_agent_lease_env(&mut command);
     // Always pin or clear model env. An ambient shell `MANVI_*` would otherwise
     // leak into a GUI-launched child and contradict the Local model servers card.
     match selection {

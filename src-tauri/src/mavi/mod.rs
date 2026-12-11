@@ -333,6 +333,7 @@ fn command_for(program: &str, path: Option<std::ffi::OsString>) -> Command {
     ] {
         command.env_remove(name);
     }
+    crate::sysload::lease::apply_agent_lease_env(&mut command);
     command
 }
 
