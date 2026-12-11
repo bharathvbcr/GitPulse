@@ -8,6 +8,13 @@
 
   async function choose(preset: WorkspacePresetSpec) {
     error = null;
+    if (!$featureStore.loaded) {
+      await featureStore.load();
+      if (!$featureStore.loaded) {
+        error = $featureStore.error ?? "Feature settings could not be loaded.";
+        return;
+      }
+    }
     // What is turned off is Rust's to store; when it is refused the preset is
     // not applied half way.
     if (!(await featureStore.save(preset.disabledFeatures))) {

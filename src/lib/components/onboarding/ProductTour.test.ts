@@ -45,4 +45,19 @@ describe("ProductTour scroll edge", () => {
     expect(source).toContain("runInstallStack");
     expect(source).toContain("Install DevCouncil &amp; Manvi");
   });
+
+  it("mounts the workspace preset picker lazily in the welcome step", () => {
+    expect(source).toContain('import LazyMount from "../LazyMount.svelte";');
+    expect(source).toContain('import { loadWorkspacePresetPicker } from "../lazyLoaders";');
+    expect(source).not.toMatch(/import\s+[^;]*WorkspacePresetPicker\.svelte/);
+
+    const welcomeStart = source.indexOf('{#if step === "welcome"}');
+    const repositoryStart = source.indexOf('{:else if step === "repository"}');
+    expect(welcomeStart).toBeGreaterThan(-1);
+    expect(repositoryStart).toBeGreaterThan(welcomeStart);
+    const welcomeBlock = source.slice(welcomeStart, repositoryStart);
+    expect(welcomeBlock).toContain(
+      '<LazyMount load={loadWorkspacePresetPicker} name="the workspace preset picker" />',
+    );
+  });
 });

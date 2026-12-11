@@ -537,3 +537,85 @@ describe("bestInstallRung & stack install", () => {
     expect(get(onboardingStore.stackInstall).failed).toEqual({ tool: "devmap", reason: "cargo failed" });
   });
 });
+
+describe("firstRunPending & showFirstRunCard", () => {
+  beforeEach(() => {
+    onboardingStore.status.set(null);
+    onboardingStore.config.set(null);
+  });
+
+  const makeConfig = (onboarding: { dismissed: boolean; completed_at?: string; skipped_tools?: string[] }) =>
+    ({
+      config: {
+        version: 1,
+        devmap: {},
+        manvi: {},
+        onboarding: {
+          skipped_tools: onboarding.skipped_tools ?? [],
+          dismissed: onboarding.dismissed,
+          ...(onboarding.completed_at ? { completed_at: onboarding.completed_at } : {}),
+        },
+      },
+      path: "/tmp/tools.json",
+      stale: [],
+    }) as never;
+
+  const makeStatus = (devmapInstalled: boolean, manviInstalled: boolean) =>
+    ({
+      devmap: { tool: "devmap", installed: devmapInstalled },
+      manvi: { tool: "manvi", installed: manviInstalled },
+    }) as never;
+
+  it("stays false until tool config is loaded", () => {
+    onboardingStore.status.set(makeStatus(true, true));
+    expect(get(onboardingStore.firstRunPending)).toBe(false);
+    expect(get(onboardingStore.showFirstRunCard)).toBe(false);
+  });
+
+  it("stays true when DevMap and Manvi are both installed and onboarding is not dismissed", () => {
+    onboardingStore.status.set(makeStatus(true, true));
+    onboardingStore.config.set(makeConfig({ dismissed: false }));
+    expect(get(onboardingStore.firstRunPending)).toBe(true);
+    expect(get(onboardingStore.showFirstRunCard)).toBe(false);
+  });
+
+  it("is true alongside showFirstRunCard when a tool is missing", () => {
+    onboardingStore.status.set(makeStatus(true, false));
+    onboardingStore.config.set(makeConfig({ dismissed: false }));
+    expect(get(onboardingStore.firstRunPending)).toBe(true);
+    expect(get(onboardingStore.showFirstRunCard)).toBe(true);
+  });
+
+  it("becomes false when onboarding is dismissed or completed", () => {
+    onboardingStore.status.set(makeStatus(true, true));
+    onboardingStore.config.set(makeConfig({ dismissed: true }));
+    expect(get(onboardingStore.firstRunPending)).toBe(false);
+
+    onboardingStore.config.set(makeConfig({ dismissed: false, completed_at: "2026-01-01T00:00:00.000Z" }));
+    expect(get(onboardingStore.firstRunPending)).toBe(false);
+  });
+
+  it("ignores a stale refreshToolConfig response that resolves after dismissFirstRun", async () => {
+    const { refreshToolConfig } = await import("./onboardingStore");
+    let releaseRead!: (value: unknown) => void;
+    vi.mocked(invoke).mockImplementation((cmd: string) => {
+      if (cmd === "cmd_tool_config_get") {
+        return new Promise((resolve) => {
+          releaseRead = resolve;
+        }) as never;
+      }
+      if (cmd === "cmd_tool_config_save") {
+        return Promise.resolve(makeConfig({ dismissed: true })) as never;
+      }
+      return Promise.resolve({}) as never;
+    });
+
+    const staleRead = refreshToolConfig();
+    await dismissFirstRun();
+    expect(get(onboardingStore.firstRunPending)).toBe(false);
+
+    releaseRead(makeConfig({ dismissed: false }));
+    await staleRead;
+    expect(get(onboardingStore.firstRunPending)).toBe(false);
+  });
+});
