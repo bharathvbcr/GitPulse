@@ -306,6 +306,7 @@ pub async fn cmd_create_capability_grant(
     argv_prefixes: Vec<String>,
     reason: String,
     granted_by: Option<String>,
+    terminal_teardown: Option<crate::grants::TerminalTeardownGrant>,
 ) -> Result<crate::grants::CapabilityGrant, IpcError> {
     off_thread(move || {
         let canon = validate_repo(&repo_path)?;
@@ -315,6 +316,7 @@ pub async fn cmd_create_capability_grant(
             argv_prefixes,
             reason,
             granted_by,
+            terminal_teardown,
         };
         crate::grants::create_grant(&canon.to_string_lossy(), req).map_err(CommandError::from)
     })
@@ -371,6 +373,7 @@ mod policy_command_tests {
                 argv_prefixes: vec!["cargo check".into()],
                 reason: "verify build".into(),
                 granted_by: Some("ui-operator".into()),
+                terminal_teardown: None,
             },
         )
         .unwrap();

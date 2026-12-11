@@ -494,6 +494,11 @@ pub(crate) fn reach_desktop_teardown(
     target_id: Option<&str>,
     caller_session_id: Option<&str>,
 ) -> Option<Result<Value, String>> {
+    if op != "teardown:managed" {
+        return Some(Err(format!(
+            "unauthenticated desktop mailbox teardown operation {op:?} is disabled; terminal teardown must route through Request::TerminalOrchestrate"
+        )));
+    }
     reach_desktop_agent_deliver(
         repo_root,
         op,

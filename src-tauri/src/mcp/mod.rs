@@ -1441,15 +1441,15 @@ tool_args! {
     struct TerminalCloseArgs {
         repo_path: String = repo_spec(),
         child_session_id: String = Spec::bytes(
-            "Terminal session id to close (owned child session by default, or any idle repo-scoped session when allow_repo_session is true)",
+            "Terminal session id to close (owned child session by default; non-owned agent session requires allow_repo_session: true, valid caller_token, and an active terminal_teardown capability grant; human shell tabs are always excluded)",
             1,
             64,
         ),
         allow_repo_session: Option<bool> = Spec::flag(
-            "Allow closing a repo-scoped terminal session in this trusted repository that was not spawned as a direct child (default false)",
+            "Allow closing a non-owned agent terminal session when an active terminal_teardown capability grant matches the repository/worktree (default false; never closes human shell tabs)",
         ),
         force_busy: Option<bool> = Spec::flag(
-            "When allow_repo_session is true, close even if a command is currently running (default false)",
+            "When allow_repo_session is true, close even if a command is currently running — requires an active terminal_teardown capability grant with allow_force_busy: true (default false)",
         ),
         caller_session_id: Option<String> = Spec::bytes(
             "Optional parent session id override; defaults to WAYLODE_TERMINAL_SESSION (or GITPULSE_TERMINAL_SESSION) from the environment",
@@ -3906,8 +3906,8 @@ fn build_tools() -> Vec<Value> {
         )),
         open_world(mutating_tool(
             "waylode_terminal_close",
-            "Close an owned child or idle repo terminal session",
-            "Terminate a child terminal session spawned by this parent (accepts id or alias name, or with allow_repo_session: true, an idle non-caller terminal session in the same trusted repository), release its concurrency slot immediately, and close its pane in the Waylode window",
+            "Close an owned child or grant-authorized agent terminal session",
+            "Terminate a child terminal session spawned by this parent (accepts id or alias name). With allow_repo_session: true, an authenticated caller with a valid caller_token may close a non-owned agent session covered by an active terminal_teardown capability grant in <repo>/.waylode/capability-grants.json; human-opened shell tabs are always excluded",
             TerminalCloseArgs::properties(),
             &TerminalCloseArgs::required(),
             json!({
@@ -4814,7 +4814,7 @@ fn build_tools() -> Vec<Value> {
         open_world(destructive_tool(
             "waylode_session_teardown",
             "Wrap up idle/kickoff terminal sessions, managed runs, and peer registrations",
-            "Safely tear down sessions in a trusted repository on wrap-up: stop a Manvi managed run (run_id), close a repo-scoped terminal session (terminal_session_id) or all idle non-caller terminal sessions (mode: 'idle_repo_sessions', with optional dry_run and force_busy), and/or deregister a peer from peers.json and release its lane claim",
+            "Safely tear down sessions in a trusted repository on wrap-up: stop a Manvi managed run (run_id), close an authenticated caller's terminal session (terminal_session_id) or idle sessions (mode: 'idle_repo_sessions', with optional dry_run and force_busy), and/or deregister a peer from peers.json and release its lane claim. Terminal teardown authenticates caller_token via TerminalOrchestrate, restricts ungranted calls to caller-owned worktree children, requires an active terminal_teardown capability grant for non-owned agent sessions, and never targets human-opened shell tabs",
             SessionTeardownArgs::properties(),
             &SessionTeardownArgs::required(),
             json!({
@@ -6741,40 +6741,34 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         }
         "waylode_terminal_close" => {
             let a: TerminalCloseArgs = parse(name, arguments)?;
+            let allow_repo_session = a.allow_repo_session.unwrap_or(false);
             let (repo_path, caller_session_id, caller_token, external_caller_id) =
-                resolve_orchestrate_context(&a.repo_path, a.caller_session_id, a.caller_token)?;
-            if a.allow_repo_session.unwrap_or(false) {
-                if !cfg!(target_os = "macos") {
-                    return Err(
-                        "Terminal orchestration over the desktop mailbox is available on macOS only for now"
-                            .to_string(),
-                    );
-                }
-                let op = if a.force_busy.unwrap_or(false) {
-                    "teardown:terminal:force"
+                if allow_repo_session {
+                    let (repo_path, sid, tok) = resolve_authenticated_teardown_context(
+                        &a.repo_path,
+                        a.caller_session_id,
+                        a.caller_token,
+                    )?;
+                    (repo_path, Some(sid), Some(tok), None)
                 } else {
-                    "teardown:terminal"
+                    resolve_orchestrate_context(&a.repo_path, a.caller_session_id, a.caller_token)
+                        .map_err(|err| {
+                        if err.starts_with("partial terminal caller credentials:") {
+                            crate::terminal::orchestrate::CREDENTIAL_REFUSAL.to_string()
+                        } else {
+                            err
+                        }
+                    })?
                 };
-                return match a2a::reach_desktop_teardown(
-                    &repo_path,
-                    op,
-                    Some(&a.child_session_id),
-                    caller_session_id.as_deref(),
-                ) {
-                    Some(Ok(reply)) => Ok(reply),
-                    Some(Err(err)) => Err(err),
-                    None => Err(
-                        "Waylode is not running, so there is no terminal orchestrator to reach"
-                            .to_string(),
-                    ),
-                };
-            }
             ask_app_to_orchestrate(crate::terminal::orchestrate::OrchestrateCall::Close {
                 repo_path,
                 caller_session_id,
                 caller_token,
                 external_caller_id,
                 child_session_id: a.child_session_id,
+                allow_repo_session: a.allow_repo_session,
+                force_busy: a.force_busy,
+                dry_run: None,
             })
         }
         "waylode_worktree_inbox" => {
@@ -7715,6 +7709,25 @@ fn handle_host_load(a: HostLoadArgs) -> Result<Value, String> {
     }))
 }
 
+fn resolve_authenticated_teardown_context(
+    repo_path: &str,
+    caller_session_id: Option<String>,
+    caller_token: Option<String>,
+) -> Result<(String, String, String), String> {
+    let (repo, sid, tok, _external) =
+        resolve_orchestrate_context(repo_path, caller_session_id, caller_token).map_err(|err| {
+            if err.starts_with("partial terminal caller credentials:") {
+                crate::terminal::orchestrate::CREDENTIAL_REFUSAL.to_string()
+            } else {
+                err
+            }
+        })?;
+    match (sid, tok) {
+        (Some(sid), Some(tok)) => Ok((repo, sid, tok)),
+        _ => Err(crate::terminal::orchestrate::CREDENTIAL_REFUSAL.to_string()),
+    }
+}
+
 fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
     crate::repository_trust::require(std::path::Path::new(&a.repo_path))
         .map_err(CommandError::into_message)?;
@@ -7723,22 +7736,6 @@ fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
     let mode = a.mode.as_deref().unwrap_or("single");
     let dry_run = a.dry_run.unwrap_or(false);
     let force_busy = a.force_busy.unwrap_or(false);
-    let _ = &a.caller_token;
-    let caller_sid = read_caller_env(|| {
-        a.caller_session_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| {
-                crate::env_compat::var_compat(
-                    crate::terminal::TERMINAL_SESSION_ENV,
-                    crate::terminal::LEGACY_TERMINAL_SESSION_ENV,
-                )
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-            })
-    });
 
     if mode == "single"
         && a.terminal_session_id.is_none()
@@ -7751,9 +7748,42 @@ fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
         );
     }
 
-    let repo_root = crate::engine::git_cli::find_git_root(std::path::Path::new(&a.repo_path))
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|| a.repo_path.clone());
+    let terminal_target = a
+        .terminal_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let needs_terminal_auth = mode == "idle_repo_sessions" || terminal_target.is_some();
+
+    let (repo_root, auth_sid, auth_tok) = if needs_terminal_auth {
+        let (repo, sid, tok) = resolve_authenticated_teardown_context(
+            &a.repo_path,
+            a.caller_session_id.clone(),
+            a.caller_token.clone(),
+        )?;
+        (repo, Some(sid), Some(tok))
+    } else {
+        let root = crate::engine::git_cli::find_git_root(std::path::Path::new(&a.repo_path))
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| a.repo_path.clone());
+        let caller_sid = read_caller_env(|| {
+            a.caller_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    crate::env_compat::var_compat(
+                        crate::terminal::TERMINAL_SESSION_ENV,
+                        crate::terminal::LEGACY_TERMINAL_SESSION_ENV,
+                    )
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                })
+        });
+        (root, caller_sid, None)
+    };
 
     let mut closed_terminals: Vec<String> = Vec::new();
     let mut skipped_terminals: Vec<Value> = Vec::new();
@@ -7763,15 +7793,17 @@ fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
     let mut errors: Vec<String> = Vec::new();
 
     if mode == "idle_repo_sessions" {
-        let mut op = String::from("teardown:idle");
-        if force_busy {
-            op.push_str(":force");
-        }
-        if dry_run {
-            op.push_str(":dry");
-        }
-        match a2a::reach_desktop_teardown(&repo_root, &op, None, caller_sid.as_deref()) {
-            Some(Ok(reply)) => {
+        match ask_app_to_orchestrate(
+            crate::terminal::orchestrate::OrchestrateCall::TeardownIdle {
+                repo_path: repo_root.clone(),
+                caller_session_id: auth_sid.clone(),
+                caller_token: auth_tok.clone(),
+                external_caller_id: None,
+                force_busy: Some(force_busy),
+                dry_run: Some(dry_run),
+            },
+        ) {
+            Ok(reply) => {
                 if let Some(arr) = reply["closed_terminals"].as_array() {
                     closed_terminals
                         .extend(arr.iter().filter_map(Value::as_str).map(str::to_string));
@@ -7780,35 +7812,34 @@ fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
                     skipped_terminals.extend(arr.iter().cloned());
                 }
             }
-            Some(Err(err)) => errors.push(format!("idle terminal teardown failed: {err}")),
-            None => errors.push(
-                "Waylode desktop app is not running; cannot sweep idle terminal sessions"
-                    .to_string(),
-            ),
+            Err(err) if err == crate::terminal::orchestrate::CREDENTIAL_REFUSAL => {
+                return Err(err);
+            }
+            Err(err) => errors.push(format!("idle terminal teardown failed: {err}")),
         }
     } else {
-        if let Some(tid) = a
-            .terminal_session_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            if dry_run {
-                skipped_terminals.push(json!({ "session_id": tid, "reason": "dry_run" }));
-            } else {
-                let op = if force_busy {
-                    "teardown:terminal:force"
-                } else {
-                    "teardown:terminal"
-                };
-                match a2a::reach_desktop_teardown(&repo_root, op, Some(tid), caller_sid.as_deref())
-                {
-                    Some(Ok(_)) => closed_terminals.push(tid.to_string()),
-                    Some(Err(err)) => errors.push(format!("terminal teardown {tid}: {err}")),
-                    None => errors.push(format!(
-                        "Waylode desktop app is not running; cannot close terminal session {tid}"
-                    )),
+        if let Some(tid) = terminal_target.as_deref() {
+            match ask_app_to_orchestrate(crate::terminal::orchestrate::OrchestrateCall::Close {
+                repo_path: repo_root.clone(),
+                caller_session_id: auth_sid.clone(),
+                caller_token: auth_tok.clone(),
+                external_caller_id: None,
+                child_session_id: tid.to_string(),
+                allow_repo_session: Some(true),
+                force_busy: Some(force_busy),
+                dry_run: Some(dry_run),
+            }) {
+                Ok(_) => {
+                    if dry_run {
+                        skipped_terminals.push(json!({ "session_id": tid, "reason": "dry_run" }));
+                    } else {
+                        closed_terminals.push(tid.to_string());
+                    }
                 }
+                Err(err) if err == crate::terminal::orchestrate::CREDENTIAL_REFUSAL => {
+                    return Err(err);
+                }
+                Err(err) => errors.push(format!("terminal teardown {tid}: {err}")),
             }
         }
         if let Some(rid) = a.run_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -7817,7 +7848,7 @@ fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
                     &repo_root,
                     "teardown:managed",
                     Some(rid),
-                    caller_sid.as_deref(),
+                    auth_sid.as_deref(),
                 ) {
                     Some(Ok(_)) => stopped_run_id = Some(rid.to_string()),
                     Some(Err(err)) => errors.push(format!("managed run stop {rid}: {err}")),
@@ -18403,6 +18434,101 @@ mod deferral_retry_tests {
         )
         .expect("decide held");
         assert_eq!(held["decision"]["allowed"], false, "{held}");
+    }
+
+    #[test]
+    fn terminal_close_and_session_teardown_require_caller_token_and_reject_mailbox_bypass() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        crate::test_support::git_in(dir.path(), &["init", "-q"]);
+        crate::test_support::trust_repo(dir.path());
+        let repo_path = dir
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let serial = crate::test_support::env::env_serial();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .remove(crate::terminal::TERMINAL_SESSION_ENV)
+            .remove(crate::terminal::LEGACY_TERMINAL_SESSION_ENV)
+            .remove(crate::alerts::bridge::SESSION_ENV)
+            .remove(crate::alerts::bridge::LEGACY_SESSION_ENV)
+            .remove(crate::terminal::orchestrate::SESSION_TOKEN_ENV)
+            .remove(crate::terminal::orchestrate::LEGACY_SESSION_TOKEN_ENV);
+
+        // waylode_terminal_close with allow_repo_session: true fails with CREDENTIAL_REFUSAL when caller_token is missing.
+        let err_close_cross = handle_tool_call(
+            "waylode_terminal_close",
+            &json!({
+                "repo_path": repo_path,
+                "child_session_id": "term-99999-abc",
+                "allow_repo_session": true,
+            }),
+        )
+        .expect_err("missing caller_token must fail");
+        assert_eq!(
+            err_close_cross,
+            crate::terminal::orchestrate::CREDENTIAL_REFUSAL
+        );
+
+        // Partial credentials (caller_session_id without caller_token) also fail with CREDENTIAL_REFUSAL.
+        let err_close_partial = handle_tool_call(
+            "waylode_terminal_close",
+            &json!({
+                "repo_path": repo_path,
+                "child_session_id": "term-99999-abc",
+                "caller_session_id": "term-10000-sup",
+            }),
+        )
+        .expect_err("partial credentials must fail");
+        assert_eq!(
+            err_close_partial,
+            crate::terminal::orchestrate::CREDENTIAL_REFUSAL
+        );
+
+        // waylode_session_teardown in idle_repo_sessions mode fails with CREDENTIAL_REFUSAL when caller_token is missing.
+        let err_teardown_idle = handle_tool_call(
+            "waylode_session_teardown",
+            &json!({
+                "repo_path": repo_path,
+                "mode": "idle_repo_sessions",
+            }),
+        )
+        .expect_err("missing caller_token on idle teardown must fail");
+        assert_eq!(
+            err_teardown_idle,
+            crate::terminal::orchestrate::CREDENTIAL_REFUSAL
+        );
+
+        // waylode_session_teardown with terminal_session_id fails with CREDENTIAL_REFUSAL even on dry_run.
+        let err_teardown_single = handle_tool_call(
+            "waylode_session_teardown",
+            &json!({
+                "repo_path": repo_path,
+                "terminal_session_id": "term-99999-abc",
+                "dry_run": true,
+            }),
+        )
+        .expect_err("missing caller_token on terminal teardown must fail");
+        assert_eq!(
+            err_teardown_single,
+            crate::terminal::orchestrate::CREDENTIAL_REFUSAL
+        );
+
+        // Unauthenticated desktop mailbox teardown ops are disabled in a2a::reach_desktop_teardown.
+        for op in [
+            "teardown:terminal",
+            "teardown:terminal:force",
+            "teardown:idle",
+            "teardown:idle:force",
+        ] {
+            let res = a2a::reach_desktop_teardown(&repo_path, op, Some("term-99999-abc"), None);
+            let err = res
+                .expect("should return Some(Err)")
+                .expect_err("unauthenticated teardown op must be refused");
+            assert!(err.contains("disabled"), "{op}: {err}");
+        }
     }
 }
 

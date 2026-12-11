@@ -18,14 +18,54 @@ const MAX_TTL_SECS: u64 = 7 * 86_400;
 static GRANT_SEQ: AtomicU64 = AtomicU64::new(1);
 static GRANTS_IO_LOCK: Mutex<()> = Mutex::new(());
 
+/// Scope of terminal sessions a `terminal_teardown` capability grant covers.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalTeardownScope {
+    /// Only non-owned agent sessions whose canonical `repo_path` equals the
+    /// caller's canonical worktree root.
+    WorktreeOnly,
+    /// Non-owned agent sessions across any worktree in the same Git repository
+    /// family.
+    RepoFamily,
+}
+
+/// Optional terminal-teardown capability carried by a [`CapabilityGrant`].
+///
+/// Human-opened shell tabs (`parent_session_id.is_none() && launcher == "shell"`)
+/// are always hard-excluded regardless of `scope` or `allow_force_busy`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TerminalTeardownGrant {
+    pub scope: TerminalTeardownScope,
+    #[serde(default)]
+    pub allow_force_busy: bool,
+}
+
+/// Match details returned when an active grant authorizes cross-session
+/// terminal teardown.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TerminalTeardownGrantMatch {
+    pub grant_id: String,
+    pub granted_by: String,
+    pub reason: String,
+    pub scope: TerminalTeardownScope,
+    pub allow_force_busy: bool,
+    pub expires_at_epoch_secs: u64,
+    pub expires_at: String,
+}
+
 /// Parameters for creating a local scoped capability grant.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateGrantRequest {
     pub ttl_secs: u64,
+    #[serde(default)]
     pub path_globs: Vec<String>,
+    #[serde(default)]
     pub argv_prefixes: Vec<String>,
     pub reason: String,
     pub granted_by: Option<String>,
+    #[serde(default)]
+    pub terminal_teardown: Option<TerminalTeardownGrant>,
 }
 
 /// One persisted scoped capability grant.
@@ -37,6 +77,8 @@ pub struct CapabilityGrant {
     pub reason: String,
     pub path_globs: Vec<String>,
     pub argv_prefixes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_teardown: Option<TerminalTeardownGrant>,
     pub created_at_epoch_secs: u64,
     pub expires_at_epoch_secs: u64,
     pub created_at: String,
@@ -517,8 +559,14 @@ pub(crate) fn create_grant_at(
         }
         normalized_prefixes.push(trimmed.to_string());
     }
-    if normalized_globs.is_empty() && normalized_prefixes.is_empty() {
-        return Err("capability grant must specify at least one path_glob or argv_prefix".into());
+    if normalized_globs.is_empty()
+        && normalized_prefixes.is_empty()
+        && request.terminal_teardown.is_none()
+    {
+        return Err(
+            "capability grant must specify at least one path_glob, argv_prefix, or terminal_teardown scope"
+                .into(),
+        );
     }
 
     let repo_root = validate_repo_root(repo_path)?;
@@ -547,6 +595,7 @@ pub(crate) fn create_grant_at(
         reason: request.reason.trim().to_string(),
         path_globs: normalized_globs,
         argv_prefixes: normalized_prefixes,
+        terminal_teardown: request.terminal_teardown,
         created_at_epoch_secs: now_secs,
         expires_at_epoch_secs: expires,
         created_at: epoch_secs_to_iso8601(now_secs),
@@ -722,6 +771,9 @@ pub(crate) fn check_grant_match_at(
 
     let grants = list_active_grants_at(repo_path, now_secs)?;
     for grant in grants {
+        if grant.path_globs.is_empty() && grant.argv_prefixes.is_empty() {
+            continue;
+        }
         let matched_argv_prefix = if grant.argv_prefixes.is_empty() {
             None
         } else {
@@ -785,6 +837,104 @@ pub(crate) fn check_grant_match_at(
     Ok(None)
 }
 
+fn canonical_path_buf(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn same_git_repo_family(a: &Path, b: &Path) -> bool {
+    if canonical_path_buf(a) == canonical_path_buf(b) {
+        return true;
+    }
+    let common = |p: &Path| {
+        crate::engine::git_cli::resolve_git_common_dir(p)
+            .ok()
+            .map(|c| canonical_path_buf(&c))
+    };
+    match (common(a), common(b)) {
+        (Some(ca), Some(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+/// Checks whether an active, unexpired `terminal_teardown` capability grant
+/// authorizes closing a non-owned agent terminal in `target_repo_path` on
+/// behalf of a caller in `caller_repo_path`.
+///
+/// Fails closed (returns `Ok(None)`) when no active grant covers the target
+/// worktree/family or when `require_force_busy` is `true` and the matching
+/// grant does not set `allow_force_busy: true`.
+pub fn check_terminal_teardown_grant(
+    caller_repo_path: &str,
+    target_repo_path: &str,
+    require_force_busy: bool,
+) -> Result<Option<TerminalTeardownGrantMatch>, String> {
+    check_terminal_teardown_grant_at(
+        caller_repo_path,
+        target_repo_path,
+        require_force_busy,
+        now_epoch_secs(),
+    )
+}
+
+pub(crate) fn check_terminal_teardown_grant_at(
+    caller_repo_path: &str,
+    target_repo_path: &str,
+    require_force_busy: bool,
+    now_secs: u64,
+) -> Result<Option<TerminalTeardownGrantMatch>, String> {
+    let caller_root = canonical_path_buf(&validate_repo_root(caller_repo_path)?);
+    let target_root = canonical_path_buf(Path::new(target_repo_path));
+
+    let mut search_roots = vec![caller_root.clone()];
+    if let Ok(common_dir) = crate::engine::git_cli::resolve_git_common_dir(&caller_root) {
+        let common_canon = canonical_path_buf(&common_dir);
+        if common_canon.file_name().and_then(|n| n.to_str()) == Some(".git") {
+            if let Some(main_root) = common_canon.parent() {
+                let main_canon = canonical_path_buf(main_root);
+                if main_canon != caller_root {
+                    search_roots.push(main_canon);
+                }
+            }
+        }
+    }
+
+    for root in search_roots {
+        let root_str = root.to_string_lossy().into_owned();
+        let grants = list_active_grants_at(&root_str, now_secs)?;
+        for grant in grants {
+            let Some(ref td) = grant.terminal_teardown else {
+                continue;
+            };
+            if require_force_busy && !td.allow_force_busy {
+                continue;
+            }
+            let grant_root = canonical_path_buf(Path::new(&grant.repo_path));
+            let scope_matches = match td.scope {
+                TerminalTeardownScope::WorktreeOnly => {
+                    grant_root == caller_root && target_root == caller_root
+                }
+                TerminalTeardownScope::RepoFamily => {
+                    same_git_repo_family(&grant_root, &caller_root)
+                        && same_git_repo_family(&caller_root, &target_root)
+                }
+            };
+            if scope_matches {
+                return Ok(Some(TerminalTeardownGrantMatch {
+                    grant_id: grant.id,
+                    granted_by: grant.granted_by,
+                    reason: grant.reason,
+                    scope: td.scope,
+                    allow_force_busy: td.allow_force_busy,
+                    expires_at_epoch_secs: grant.expires_at_epoch_secs,
+                    expires_at: grant.expires_at,
+                }));
+            }
+        }
+    }
+
+    Ok(None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -814,6 +964,7 @@ mod tests {
                 argv_prefixes: vec!["cargo test".into()],
                 reason: "run unit tests".into(),
                 granted_by: Some("alice".into()),
+                terminal_teardown: None,
             },
             1_700_000_000,
         )
@@ -869,6 +1020,7 @@ mod tests {
                     argv_prefixes: vec![],
                     reason: "bad".into(),
                     granted_by: None,
+                    terminal_teardown: None,
                 },
                 1_700_000_000,
             );
@@ -884,6 +1036,7 @@ mod tests {
                 argv_prefixes: vec!["touch".into(), "cp".into()],
                 reason: "broad test".into(),
                 granted_by: None,
+                terminal_teardown: None,
             },
             1_700_000_000,
         )
@@ -929,6 +1082,7 @@ mod tests {
                 argv_prefixes: vec!["cargo test".into()],
                 reason: "tests".into(),
                 granted_by: None,
+                terminal_teardown: None,
             },
             1_700_000_000,
         )
@@ -969,9 +1123,162 @@ mod tests {
                 argv_prefixes: vec![],
                 reason: "symlink attack".into(),
                 granted_by: None,
+                terminal_teardown: None,
             },
             1_700_000_000,
         );
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn terminal_teardown_grant_worktree_vs_repo_family_force_busy_expiry_and_revoke() {
+        let base = tempfile::tempdir().expect("tempdir");
+        let main_dir = base.path().join("main");
+        let sibling_dir = base.path().join("sibling");
+        std::fs::create_dir_all(&main_dir).unwrap();
+
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .status_locked()
+                .expect("git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run_git(&main_dir, &["init", "--quiet"]);
+        run_git(&main_dir, &["config", "user.email", "test@example.com"]);
+        run_git(&main_dir, &["config", "user.name", "Test"]);
+        std::fs::write(main_dir.join("README.md"), "hi\n").unwrap();
+        run_git(&main_dir, &["add", "README.md"]);
+        run_git(&main_dir, &["commit", "--quiet", "-m", "init"]);
+        run_git(
+            &main_dir,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "-b",
+                "sib",
+                sibling_dir.to_str().unwrap(),
+            ],
+        );
+
+        let main_str = main_dir.canonicalize().unwrap();
+        let main_str = main_str.to_str().unwrap();
+        let sib_str = sibling_dir.canonicalize().unwrap();
+        let sib_str = sib_str.to_str().unwrap();
+
+        // Backwards-compatible deserialization of legacy JSON without terminal_teardown.
+        let legacy_json = serde_json::json!([{
+            "id": "cap-legacy-1",
+            "repo_path": main_str,
+            "granted_by": "alice",
+            "reason": "legacy",
+            "path_globs": ["src/**"],
+            "argv_prefixes": ["cargo test"],
+            "created_at_epoch_secs": 1_700_000_000u64,
+            "expires_at_epoch_secs": 1_700_000_600u64,
+            "created_at": "2023-11-14T22:13:20Z",
+            "expires_at": "2023-11-14T22:23:20Z",
+            "ttl_secs": 600u64
+        }]);
+        let parsed: Vec<CapabilityGrant> = serde_json::from_value(legacy_json).expect("legacy");
+        assert_eq!(parsed.len(), 1);
+        assert!(parsed[0].terminal_teardown.is_none());
+
+        // Create worktree_only grant without allow_force_busy.
+        let wt_grant = create_grant_at(
+            main_str,
+            CreateGrantRequest {
+                ttl_secs: 60,
+                path_globs: vec![],
+                argv_prefixes: vec![],
+                reason: "sweep idle workers".into(),
+                granted_by: Some("operator".into()),
+                terminal_teardown: Some(TerminalTeardownGrant {
+                    scope: TerminalTeardownScope::WorktreeOnly,
+                    allow_force_busy: false,
+                }),
+            },
+            1_700_000_000,
+        )
+        .expect("create worktree_only grant");
+
+        // Teardown-only grant MUST NOT authorize shell commands in check_grant_match.
+        assert!(
+            check_grant_match_at(main_str, "rm -rf src", None, 1_700_000_010)
+                .unwrap()
+                .is_none()
+        );
+
+        // Matches same worktree when require_force_busy=false.
+        let matched = check_terminal_teardown_grant_at(main_str, main_str, false, 1_700_000_010)
+            .unwrap()
+            .expect("worktree_only matches main");
+        assert_eq!(matched.grant_id, wt_grant.id);
+        assert!(!matched.allow_force_busy);
+
+        // Refuses force_busy when allow_force_busy=false.
+        assert!(
+            check_terminal_teardown_grant_at(main_str, main_str, true, 1_700_000_010)
+                .unwrap()
+                .is_none()
+        );
+
+        // Refuses sibling worktree under worktree_only scope.
+        assert!(
+            check_terminal_teardown_grant_at(main_str, sib_str, false, 1_700_000_010)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            check_terminal_teardown_grant_at(sib_str, sib_str, false, 1_700_000_010)
+                .unwrap()
+                .is_none()
+        );
+
+        // Expired at t = created + 60.
+        assert!(
+            check_terminal_teardown_grant_at(main_str, main_str, false, 1_700_000_060)
+                .unwrap()
+                .is_none()
+        );
+
+        // Revoked grant immediately stops matching.
+        assert!(revoke_grant(main_str, &wt_grant.id).unwrap());
+        assert!(
+            check_terminal_teardown_grant_at(main_str, main_str, false, 1_700_000_010)
+                .unwrap()
+                .is_none()
+        );
+
+        // RepoFamily grant with allow_force_busy=true covers sibling worktrees.
+        let fam_grant = create_grant_at(
+            main_str,
+            CreateGrantRequest {
+                ttl_secs: 120,
+                path_globs: vec![],
+                argv_prefixes: vec![],
+                reason: "fleet cleanup".into(),
+                granted_by: Some("operator".into()),
+                terminal_teardown: Some(TerminalTeardownGrant {
+                    scope: TerminalTeardownScope::RepoFamily,
+                    allow_force_busy: true,
+                }),
+            },
+            1_700_000_000,
+        )
+        .expect("create repo_family grant");
+
+        let fam_match = check_terminal_teardown_grant_at(main_str, sib_str, true, 1_700_000_010)
+            .unwrap()
+            .expect("repo_family matches sibling");
+        assert_eq!(fam_match.grant_id, fam_grant.id);
+        assert!(fam_match.allow_force_busy);
+        assert!(
+            check_terminal_teardown_grant_at(sib_str, main_str, true, 1_700_000_010)
+                .unwrap()
+                .is_some()
+        );
     }
 }

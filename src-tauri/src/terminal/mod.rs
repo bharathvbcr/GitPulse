@@ -6902,6 +6902,18 @@ pub fn kill_session_as(
     origin: KillOrigin,
     caller: Option<&str>,
 ) -> Result<KillOutcome, String> {
+    kill_session_with_grant(state, session_id, origin, caller, None)
+}
+
+/// [`kill_session_as`] with an optional `grant_id` recorded in the lifecycle
+/// ledger whenever a capability grant authorizes a cross-session teardown.
+pub fn kill_session_with_grant(
+    state: &TerminalSessions,
+    session_id: &str,
+    origin: KillOrigin,
+    caller: Option<&str>,
+    grant_id: Option<&str>,
+) -> Result<KillOutcome, String> {
     let ledger = state.session_ledger();
     let brief = ledger.brief(session_id);
     // A session the ledger never recorded (an orchestrated child) is described
@@ -6920,38 +6932,55 @@ pub fn kill_session_as(
     // string no session could have been named must not reach the log verbatim.
     let who = loggable_id(session_id);
     let caller_text = caller.map_or("none", loggable_caller);
+    let grant_id_clean = grant_id.map(str::trim).filter(|s| !s.is_empty());
     if origin.respects_protection() && brief.as_ref().is_some_and(|b| b.protected) {
-        log::info!(
-            target: "terminal",
-            "terminal close skipped, session is protected: session={who} origin={origin} caller={caller_text} launcher={launcher} repo={repo}"
-        );
-        ledger.record_lifecycle(
-            "kill_skipped_protected",
-            serde_json::json!({
-                "session_id": who,
-                "origin": origin,
-                "caller": caller_text,
-                "launcher": launcher,
-                "repo": repo,
-            }),
-        );
-        return Ok(KillOutcome::SkippedProtected);
-    }
-    log::info!(
-        target: "terminal",
-        "terminal close requested: session={who} origin={origin} caller={caller_text} launcher={launcher} repo={repo}"
-    );
-    ledger.set_closed_by(session_id, origin);
-    ledger.record_lifecycle(
-        "kill_request",
-        serde_json::json!({
+        if let Some(gid) = grant_id_clean {
+            log::info!(
+                target: "terminal",
+                "terminal close skipped, session is protected: session={who} origin={origin} caller={caller_text} grant_id={gid} launcher={launcher} repo={repo}"
+            );
+        } else {
+            log::info!(
+                target: "terminal",
+                "terminal close skipped, session is protected: session={who} origin={origin} caller={caller_text} launcher={launcher} repo={repo}"
+            );
+        }
+        let mut fields = serde_json::json!({
             "session_id": who,
             "origin": origin,
             "caller": caller_text,
             "launcher": launcher,
             "repo": repo,
-        }),
-    );
+        });
+        if let Some(gid) = grant_id_clean {
+            fields["grant_id"] = serde_json::Value::String(gid.to_owned());
+        }
+        ledger.record_lifecycle("kill_skipped_protected", fields);
+        return Ok(KillOutcome::SkippedProtected);
+    }
+    if let Some(gid) = grant_id_clean {
+        log::info!(
+            target: "terminal",
+            "terminal close requested: session={who} origin={origin} caller={caller_text} grant_id={gid} launcher={launcher} repo={repo}"
+        );
+    } else {
+        log::info!(
+            target: "terminal",
+            "terminal close requested: session={who} origin={origin} caller={caller_text} launcher={launcher} repo={repo}"
+        );
+    }
+    ledger.set_closed_by(session_id, origin);
+    let mut fields = serde_json::json!({
+        "session_id": who,
+        "origin": origin,
+        "caller": caller_text,
+        "launcher": launcher,
+        "repo": repo,
+    });
+    if let Some(gid) = grant_id_clean {
+        fields["grant_id"] = serde_json::Value::String(gid.to_owned());
+    }
+    ledger.record_lifecycle("kill_request", fields);
     #[cfg(unix)]
     {
         state.host.kill(session_id)?;

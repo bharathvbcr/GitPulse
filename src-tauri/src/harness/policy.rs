@@ -807,6 +807,7 @@ mod tests {
                 argv_prefixes: vec!["touch".into()],
                 reason: "wildcard test".into(),
                 granted_by: None,
+                terminal_teardown: None,
             },
         )
         .unwrap();
@@ -840,6 +841,7 @@ mod tests {
                 argv_prefixes: vec!["cargo test".into()],
                 reason: "allow tests".into(),
                 granted_by: Some("tester".into()),
+                terminal_teardown: None,
             },
         )
         .unwrap();
@@ -896,6 +898,7 @@ mod tests {
                 argv_prefixes: vec!["git".into()],
                 reason: "allow git push".into(),
                 granted_by: Some("operator".into()),
+                terminal_teardown: None,
             },
         )
         .unwrap();

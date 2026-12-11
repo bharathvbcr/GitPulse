@@ -26,6 +26,13 @@ export interface PolicyDryRunResult {
   sandbox_detail: string;
 }
 
+export type TerminalTeardownScope = "worktree_only" | "repo_family";
+
+export interface TerminalTeardownGrant {
+  scope: TerminalTeardownScope;
+  allow_force_busy: boolean;
+}
+
 export interface CapabilityGrant {
   id: string;
   repo_path: string;
@@ -33,6 +40,7 @@ export interface CapabilityGrant {
   reason: string;
   path_globs: string[];
   argv_prefixes: string[];
+  terminal_teardown?: TerminalTeardownGrant;
   created_at_epoch_secs: number;
   expires_at_epoch_secs: number;
   created_at: string;
