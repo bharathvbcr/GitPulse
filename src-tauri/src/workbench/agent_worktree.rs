@@ -169,22 +169,36 @@ pub(super) fn provision(
     title: &str,
     accepted: bool,
 ) -> Result<Provisioned, WorkbenchError> {
-    provision_with(
+    provision_with_sparse(
         selected,
         run_id,
         title,
         accepted,
-        &crate::engine::cow_clone::CacheSelection::default(),
+        &crate::engine::cow_clone::CacheSelection::for_new_worktree(),
+        None,
     )
 }
 
 /// [`provision`] with the cache copy's bounds and free-space reader given.
+#[cfg_attr(not(test), allow(dead_code))]
 fn provision_with(
     selected: &str,
     run_id: &str,
     title: &str,
     accepted: bool,
     caches: &crate::engine::cow_clone::CacheSelection,
+) -> Result<Provisioned, WorkbenchError> {
+    provision_with_sparse(selected, run_id, title, accepted, caches, None)
+}
+
+/// [`provision`] with explicit cache selection and optional sparse-cone paths.
+pub(super) fn provision_with_sparse(
+    selected: &str,
+    run_id: &str,
+    title: &str,
+    accepted: bool,
+    caches: &crate::engine::cow_clone::CacheSelection,
+    sparse_paths: Option<&[String]>,
 ) -> Result<Provisioned, WorkbenchError> {
     let source = Path::new(selected);
     let root = main_checkout(source)?;
@@ -240,21 +254,25 @@ fn provision_with(
     // publishes an immutable `0444` shared base snapshot + `stack_lease.json`
     // (`StackedStore::open_if_leased`) without copying `devmap.sqlite`. If the
     // anchor's store is unready or stacked leasing is unsupported,
-    // `add_worktree_with_devmap` automatically falls back to `DevmapMode::Copy`
+    // `provision_worktree` automatically falls back to `DevmapMode::Copy`
     // (APFS `clonefile` / Linux `FICLONE`, `repo_root` rebound to the lane) so
     // lanes never fall back to a cold `devmap build`.
-    let created = crate::engine::worktree::add_worktree_with_devmap(
-        selected,
-        &path_text,
-        Some(&branch),
-        None,
-        false,
-        Some(caches),
-        // Approved hooks only: an unapproved file is reported, not run.
-        true,
-        crate::engine::worktree::DevmapMode::Stacked,
-    )
-    .map_err(|e| refused(e.into_message()))?;
+    let mut req = crate::engine::worktree::WorktreeProvisionRequest::new(selected, &path_text);
+    req.new_branch = Some(&branch);
+    req.caches = Some(*caches);
+    // Approved hooks only: an unapproved file is reported, not run.
+    req.run_hooks = true;
+    req.devmap = crate::engine::worktree::DevmapMode::Stacked;
+    req.sparse_paths = sparse_paths;
+    req.allow_lane_target = true;
+    let mut gate = |args: &[&str]| -> Result<(), CommandError> {
+        let argv: Vec<&str> = std::iter::once("git").chain(args.iter().copied()).collect();
+        crate::harness::guard_command(selected, &argv)
+            .map(|_| ())
+            .map_err(CommandError::plain)
+    };
+    let created = crate::engine::worktree::provision_worktree(&req, &mut gate)
+        .map_err(|e| refused(e.into_message()))?;
     let provisioned = Provisioned {
         source: selected.into(),
         path: path_text,

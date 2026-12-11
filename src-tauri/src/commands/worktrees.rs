@@ -76,20 +76,21 @@ pub async fn cmd_add_worktree(
     .await
 }
 
-/// The DevMap state a new worktree is asked for. The zero-copy pointer, when
-/// asked for, wins; otherwise `seed_devmap` asks for a CoW-cloned store; a
-/// caller that names neither gets none, as before either field existed.
+/// The DevMap state a new worktree is asked for. Defaults to
+/// `DevmapMode::Stacked` (zero-copy shared base snapshot with automatic `Copy`
+/// fallback) when neither flag is supplied; explicit `zero_copy_devmap: true`
+/// selects `Stacked`, explicit `seed_devmap: true` selects `Copy`, and
+/// explicit `false` opts out (`DevmapMode::None`).
 fn devmap_mode(
     zero_copy_devmap: Option<bool>,
     seed_devmap: Option<bool>,
 ) -> crate::engine::worktree::DevmapMode {
     use crate::engine::worktree::DevmapMode;
-    if zero_copy_devmap.unwrap_or(false) {
-        DevmapMode::ZeroCopy
-    } else if seed_devmap.unwrap_or(false) {
-        DevmapMode::Copy
-    } else {
-        DevmapMode::None
+    match (zero_copy_devmap, seed_devmap) {
+        (Some(true), _) => DevmapMode::Stacked,
+        (_, Some(true)) => DevmapMode::Copy,
+        (Some(false), _) | (_, Some(false)) => DevmapMode::None,
+        (None, None) => DevmapMode::Stacked,
     }
 }
 
@@ -135,20 +136,19 @@ pub(crate) fn add_worktree_guarded(
         policy.get_or_insert(verdict);
         Ok(())
     };
-    let created = crate::engine::worktree::add_worktree_configured(
-        repo_path,
-        target_path,
-        new_branch,
-        start_point,
-        detach,
-        cow_caches,
-        // Off unless asked for; and even then only hooks a person
-        // approved for this exact file run.
-        run_hooks,
-        devmap,
-        sparse_paths,
-        &mut judge,
-    )?;
+    let selection = crate::engine::cow_clone::CacheSelection::for_new_worktree();
+    let mut req = crate::engine::worktree::WorktreeProvisionRequest::new(repo_path, target_path);
+    req.new_branch = new_branch;
+    req.start_point = start_point;
+    req.detach = detach;
+    req.caches = cow_caches.then_some(selection);
+    // Off unless asked for; and even then only hooks a person
+    // approved for this exact file run.
+    req.run_hooks = run_hooks;
+    req.devmap = devmap;
+    req.sparse_paths = sparse_paths;
+    req.allow_lane_target = false;
+    let created = crate::engine::worktree::provision_worktree(&req, &mut judge)?;
     // A seeded store is the main checkout's generation; bring it to this
     // worktree's own tree (the pointer leaves no local store to build).
     if matches!(
@@ -938,7 +938,7 @@ pub async fn cmd_worktree_cow_sync(
         crate::engine::cow_clone::reflink_ignored_caches(
             &repo,
             &family.worktree,
-            &crate::engine::cow_clone::CacheSelection::default(),
+            &crate::engine::cow_clone::CacheSelection::for_new_worktree(),
         )
     })
     .await
@@ -1783,10 +1783,14 @@ mod tests {
         );
         assert_eq!(
             devmap_mode(Some(true), Some(true)),
-            crate::engine::worktree::DevmapMode::ZeroCopy
+            crate::engine::worktree::DevmapMode::Stacked
         );
         assert_eq!(
             devmap_mode(None, None),
+            crate::engine::worktree::DevmapMode::Stacked
+        );
+        assert_eq!(
+            devmap_mode(Some(false), Some(false)),
             crate::engine::worktree::DevmapMode::None
         );
 

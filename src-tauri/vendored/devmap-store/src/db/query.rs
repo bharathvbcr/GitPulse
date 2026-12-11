@@ -424,8 +424,58 @@ impl Store {
         let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
             return Ok(None);
         };
-        let (predicate, mut params) = literal_predicate(generation, query, exact);
-        let count_sql = format!("SELECT COUNT(*) FROM {LITERAL_SITES} WHERE {predicate}");
+        let (count_sql, page_sql, mut params) = if exact {
+            let bucket_size = crate::schema::LITERAL_VALUE_BUCKET_SIZE;
+            let cte = format!(
+                "WITH literal_buckets(bucket) AS (
+                    SELECT DISTINCT r.payload_id / {bucket_size}
+                      FROM file_rows r
+                      JOIN generations g
+                        ON g.id = ? AND g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
+                 )"
+            );
+            let count_sql = format!(
+                "{cte}
+                 SELECT COUNT(*)
+                   FROM literal_buckets b
+                   JOIN payload_literals l
+                     ON (l.payload_id / {bucket_size}) = b.bucket AND l.value = ?
+                   JOIN file_rows r ON r.payload_id = l.payload_id
+                   JOIN generations g
+                     ON g.id = ? AND g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)"
+            );
+            let page_sql = format!(
+                "{cte}
+                 SELECT p.path, l.line, l.span_start, l.value, l.qualified_name, l.symbol_name
+                   FROM literal_buckets b
+                   JOIN payload_literals l
+                     ON (l.payload_id / {bucket_size}) = b.bucket AND l.value = ?
+                   JOIN file_rows r ON r.payload_id = l.payload_id
+                   JOIN generations g
+                     ON g.id = ? AND g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
+                   JOIN paths p ON p.id = r.file_id
+                  ORDER BY p.path, l.line, l.span_start
+                  LIMIT ?"
+            );
+            let params: Vec<Box<dyn ToSql>> = vec![
+                Box::new(i64::from(generation)),
+                Box::new(query.to_string()),
+                Box::new(i64::from(generation)),
+            ];
+            (count_sql, page_sql, params)
+        } else {
+            let (predicate, params) = literal_predicate(generation, query, false);
+            let count_sql = format!("SELECT COUNT(*) FROM {LITERAL_SITES} WHERE {predicate}");
+            let page_sql = format!(
+                "SELECT p.path, l.line, l.span_start, l.value, l.qualified_name, l.symbol_name
+                 FROM {LITERAL_SITES}
+                 JOIN paths p ON p.id = r.file_id
+                 WHERE {predicate}
+                 ORDER BY p.path, l.line, l.span_start
+                 LIMIT ?"
+            );
+            (count_sql, page_sql, params)
+        };
         // These statements read the literal sites and never `nodes_fts`, so a
         // corrupt read here is not index damage and is not worded as such.
         let count: i64 =
@@ -434,14 +484,6 @@ impl Store {
             })?;
         let total =
             u32::try_from(count).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, count))?;
-        let page_sql = format!(
-            "SELECT p.path, l.line, l.span_start, l.value, l.qualified_name, l.symbol_name
-             FROM {LITERAL_SITES}
-             JOIN paths p ON p.id = r.file_id
-             WHERE {predicate}
-             ORDER BY p.path, l.line, l.span_start
-             LIMIT ?"
-        );
         let limit = i64::try_from(page_cap.max(1)).unwrap_or(i64::MAX);
         params.push(Box::new(limit));
         let mut stmt = snapshot.prepare(&page_sql)?;

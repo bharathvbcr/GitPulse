@@ -230,7 +230,7 @@
         "repo": "devcouncil",
         "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
         "path": "rust/devmap-analyze",
-        "commit": "50c59247868fa3ffa0a9958ffefe97ce8e29e918"
+        "commit": "27c2e1b58f1dfb4e7c40986c504c8b7d130fad05"
       },
       "omitted": [
         "tests/",
@@ -273,7 +273,7 @@
         "repo": "devcouncil",
         "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
         "path": "rust/devmap-extract",
-        "commit": "50c59247868fa3ffa0a9958ffefe97ce8e29e918"
+        "commit": "27c2e1b58f1dfb4e7c40986c504c8b7d130fad05"
       },
       "omitted": [
         "tests/",
@@ -402,7 +402,7 @@
         "src/langimports/swift.rs": "7e7e09d2a5557f886724cd538e8a0abebc41a5292f4d3538f3e2ae5b56da538f",
         "src/languages.rs": "54d59dfec7c8bc468b13fcc540cb6d374000a3bcee93d046d5bb7e70d618eb90",
         "src/lean.rs": "9c1d668f89acfc7790b87f8ab46b60f80a646d849c3429427e84e56b594c94c0",
-        "src/lib.rs": "94f26af7f26c20896f7b0d4f84ff258ae25b1314d75f8441faff2e2e3a8c49af",
+        "src/lib.rs": "b6b6e56a334f600855a07c96075c5954cab495ecd5491f595be88f7012a94f9b",
         "src/literals.rs": "0819af8a5190d2643c32673b0dd11d203ffb75c13ab017f1d553a4b659e3c309",
         "src/markup.rs": "523018ecf091b703c6fa30f488d742c05957b641ab35919c97036c6a38e074a2",
         "src/model.rs": "c8302d96393b76d7aedff388dd36e52398f4c00cb389e35b0e356ad1d1c72d0b",
@@ -452,7 +452,7 @@
         "repo": "devcouncil",
         "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
         "path": "rust/devmap-query",
-        "commit": "50c59247868fa3ffa0a9958ffefe97ce8e29e918"
+        "commit": "27c2e1b58f1dfb4e7c40986c504c8b7d130fad05"
       },
       "omitted": [
         "tests/",
@@ -579,7 +579,7 @@
         "repo": "devcouncil",
         "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
         "path": "rust/devmap-resolve",
-        "commit": "50c59247868fa3ffa0a9958ffefe97ce8e29e918"
+        "commit": "27c2e1b58f1dfb4e7c40986c504c8b7d130fad05"
       },
       "omitted": [
         "tests/",
@@ -644,7 +644,7 @@
         "repo": "devcouncil",
         "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
         "path": "rust/devmap-store",
-        "commit": "50c59247868fa3ffa0a9958ffefe97ce8e29e918"
+        "commit": "27c2e1b58f1dfb4e7c40986c504c8b7d130fad05"
       },
       "omitted": [
         "tests/",
@@ -676,10 +676,10 @@
         "src/db/generation.rs": "fb3dd6b82fbf6ee2a6806cf9ee4afbcd5cb90dcf53ff492ebffc6c3605899c51",
         "src/db/integrity.rs": "d67907fcfd6eb3dd180e8beb9fa6bd7a50df1fb287580b4333e642b7a2a73d31",
         "src/db/maintenance.rs": "dcafd7ea494dc975e8650f99123cb66c63a87462e32bf2ea164f3dc27f9ff114",
-        "src/db/migrate.rs": "34e3581918be9e5ec75cfd3b19cf699d24e8b9a59d97836c26d0fa89fa3c8e42",
+        "src/db/migrate.rs": "827ef5edd286a63089ed54baf671691d1dcdfa15671bc2e0f8fe53d4c04fc7d9",
         "src/db/open.rs": "a128c9f4787ef68f9681ce520b0026fb46874be46d2b06f167eb34c676e76f56",
         "src/db/pending.rs": "ee6abdc78d58d25cd8c649538ffc4ea40a02fe1e5104109a413b8d123332eb08",
-        "src/db/query.rs": "7fd0f2bd5d21c4a2153a7c62a269653ecf72571a3478789627708efd15ddbdbb",
+        "src/db/query.rs": "c70e5ca79a122c9322c9e9d71ff1e156185e0fabaffc598ef0e1b3e26666cd7b",
         "src/db/tests/agentic_queue_regressions.rs": "285efe484891a5b18b095b48691f797063d74acaa26bd5a3bb4fadbe42f38af9",
         "src/db/tests/attack2_persist_serialize_tests.rs": "612894815db0b555d7fc1aa3a0bdd456980200827df977ce0c594280b272f4fb",
         "src/db/tests/bounded_claim_tests.rs": "1dd9565af4032afc5322421ca3fceab4db3a5a02ddcbe06dcc3523b396d11eff",
@@ -699,7 +699,7 @@
         "src/extract_cache.rs": "b8cdf05c24b49477bf898da23290bef4b5347da3190e704679baf668c4bc1b18",
         "src/lib.rs": "25f2b74fd29658e3f4161df789c5324a37b55feeeb21f670398e69edc0edeaab",
         "src/payload_codec.rs": "862de96c2c1b7d918831ad54898b3b2c05084b915896d11d65139bfefc7f0876",
-        "src/schema.rs": "136ae65f37eeaa9b28dbc611337208a85e87ae2785734feaa704c482f3625b1a",
+        "src/schema.rs": "e4e396aa58d18a28f58b0eb44307c713f45ea93048b8edbb9584fb106e738915",
         "src/seed.rs": "c9a1ed22470d869f1026dac02ab2b9bd36636954e597ea53b1c329d9637bad46"
       }
     },
