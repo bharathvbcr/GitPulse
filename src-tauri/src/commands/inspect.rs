@@ -393,6 +393,24 @@ pub async fn cmd_get_reflog(
     off_thread(move || GitReader::get_reflog(&repo_path, max_entries.unwrap_or(200))).await
 }
 
+#[tauri::command(async)]
+pub async fn cmd_get_reflog_cursor(
+    repo_path: String,
+    cursor: Option<String>,
+    limit: Option<usize>,
+    query: Option<String>,
+) -> Result<ReflogPage, IpcError> {
+    off_thread(move || {
+        GitReader::get_reflog_cursor(
+            &repo_path,
+            cursor.as_deref(),
+            limit.unwrap_or(100),
+            query.as_deref(),
+        )
+    })
+    .await
+}
+
 /// Repository-wide content search (using `dcgrep` when installed for the
 /// working tree, falling back to `git grep`) over the working tree or one
 /// revision. Bounded, with the reason named when the answer is partial.

@@ -3,31 +3,32 @@ import { describe, expect, it } from "vitest";
 import { functionBody } from "../stores/sourceScan";
 
 const source = readFileSync(new URL("./ReflogViewer.svelte", import.meta.url), "utf8");
+const virtualSource = readFileSync(new URL("./VirtualHistoryList.svelte", import.meta.url), "utf8");
 
 describe("ReflogViewer interaction contract", () => {
-  it("keeps the entry table inside a scrollable body", () => {
+  it("keeps the entry table inside a scrollable virtualized body with sticky headers", () => {
     const tableBranch = source.slice(
-      source.indexOf("{:else if entries.length === 0}"),
-      source.indexOf("</table>"),
+      source.indexOf("{:else if entries.length === 0 && !activeQuery}"),
+      source.indexOf("</VirtualHistoryList>"),
     );
 
-    expect(tableBranch).toContain('class="flex-1 min-h-0 overflow-auto"');
-    expect(tableBranch).toContain('<thead class="sticky top-0');
+    expect(tableBranch).toContain("<VirtualHistoryList");
+    expect(tableBranch).toContain('mode="table"');
+    expect(virtualSource).toContain('class="flex-1 min-h-0 overflow-auto"');
+    expect(virtualSource).toContain('<thead class="sticky top-0');
   });
 
   it("provides a real action control without assigning interactive behavior to a table row", () => {
-    const row = source.slice(
-      source.indexOf("{#each shown as entry (entry.selector)}"),
-      source.indexOf("{/each}", source.indexOf("{#each shown as entry (entry.selector)}")),
-    );
+    const rowStart = source.indexOf("{#snippet row(entry)}");
+    const row = source.slice(rowStart, source.indexOf("{/snippet}", rowStart));
 
-    expect(row).toContain('<button\n                    type="button"');
+    expect(row).toContain('<button\n                  type="button"');
     expect(row).toContain("aria-label={`Inspect ${entry.selector}");
     expect(row).toContain("onclick={() => inspectEntry(entry)}");
     expect(row).toContain("focus-visible:ring-accent");
     expect(row).not.toContain('tabindex="0"');
     expect(row).not.toContain("onkeydown=");
-    expect(row).not.toContain('<tr\n                aria-label=');
+    expect(row).not.toContain('<tr\n              aria-label=');
   });
 
   it("leaves branch-here and reset-here to the details pane below", () => {
@@ -58,12 +59,12 @@ describe("ReflogViewer interaction contract", () => {
     expect(source).toContain("if (prev && prev.repo === repo && prev.head && head && prev.head !== head) void load();");
   });
 
-  it("discloses when the 200-entry request ceiling may hide older history", () => {
-    expect(source).toContain("const REFLOG_ENTRY_LIMIT = 200;");
-    expect(source).toContain("maxEntries: REFLOG_ENTRY_LIMIT");
-    expect(source).toContain("entries.length >= REFLOG_ENTRY_LIMIT");
-    expect(source).toContain("Showing the 200 most recent reflog entries");
-    expect(source).toContain("Older reflog history may exist");
+  it("pages through reflog history with cursor pagination and debounced backend search", () => {
+    expect(source).toContain('invoke<ReflogPage>("cmd_get_reflog_cursor"');
+    expect(source).toContain("loadMoreLabel=\"Load older entries\"");
+    expect(source).toContain("onLoadMore={() => void loadMore()}");
+    expect(source).toContain("SEARCH_DEBOUNCE_MS");
+    expect(source).not.toContain("Showing the 200 most recent reflog entries");
   });
 
   it("offers Agent ops snapshot listing and CAS undo review without auto-overwriting dirty worktrees", () => {

@@ -81,6 +81,22 @@ describe("turnCheckpoints IPC wrappers", () => {
       ],
     ]);
   });
+
+  it("passes beforeId and query options to cmd_list_turn_checkpoints when set", async () => {
+    invoke.mockClear();
+    await listTurnCheckpoints("/tmp/repo", 50, { beforeId: "0000170000000000", query: "auth" });
+    expect(invoke.mock.calls).toEqual([
+      [
+        "cmd_list_turn_checkpoints",
+        {
+          repoPath: "/tmp/repo",
+          limit: 50,
+          beforeId: "0000170000000000",
+          query: "auth",
+        },
+      ],
+    ]);
+  });
 });
 
 describe("turnCheckpoints helpers", () => {

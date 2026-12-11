@@ -42,6 +42,9 @@ export interface TurnCheckpointList {
   key: string;
   entries: TurnCheckpointSummary[];
   total: number;
+  filtered_total: number;
+  next_cursor: string | null;
+  has_more: boolean;
   truncated: boolean;
 }
 
@@ -67,11 +70,24 @@ export interface TurnCheckpointRestore {
   forced: boolean;
 }
 
+export interface ListTurnCheckpointsOptions {
+  beforeId?: string | null;
+  cursor?: string | null;
+  query?: string | null;
+}
+
 export async function listTurnCheckpoints(
   repoPath: string,
   limit = 50,
+  options: ListTurnCheckpointsOptions = {},
 ): Promise<TurnCheckpointList> {
-  return invoke<TurnCheckpointList>("cmd_list_turn_checkpoints", { repoPath, limit });
+  const payload: Record<string, unknown> = { repoPath, limit };
+  if (options.beforeId) payload.beforeId = options.beforeId;
+  if (options.cursor) payload.cursor = options.cursor;
+  if (options.query !== undefined && options.query !== null && options.query.trim().length > 0) {
+    payload.query = options.query;
+  }
+  return invoke<TurnCheckpointList>("cmd_list_turn_checkpoints", payload);
 }
 
 export async function diffTurnCheckpoint(

@@ -1446,3 +1446,77 @@ fn restore_turn_checkpoint_works_for_linked_worktree_without_detaching_head() {
         "refs/heads/other"
     );
 }
+
+#[test]
+fn list_turn_checkpoints_cursor_pages_stably_and_preserves_predecessor_numstat() {
+    let dir = init();
+    let root = dir.path();
+    let repo_str = root.to_str().unwrap();
+
+    // Create 4 turn checkpoints with distinct file mutations so we can verify
+    // each checkpoint's numstat is computed against its true predecessor.
+    let turns = [
+        (1_000_000u64, "turn-1-setup", "f1.txt", "line1\n"),
+        (2_000_000u64, "turn-2-needle-fix", "f2.txt", "a\nb\nc\n"),
+        (3_000_000u64, "turn-3-refactor", "f3.txt", "x\n"),
+        (4_000_000u64, "turn-4-polish", "f4.txt", "y\nz\n"),
+    ];
+    for (ts, label, file, content) in turns {
+        std::fs::write(root.join(file), content).unwrap();
+        let rig = rig(ts);
+        let res = capture_turn_checkpoint(
+            repo_str,
+            &CaptureRequest {
+                event: TurnEvent::TurnEnd,
+                session_id: Some("sess-cursor"),
+                label: Some(label),
+            },
+            &rig.cfg,
+        );
+        assert_eq!(res.outcome, CaptureOutcome::Captured, "{res:?}");
+    }
+
+    let page1 = list_turn_checkpoints_cursor(repo_str, None, 2, None).expect("page 1");
+    assert_eq!(page1.total, 4);
+    assert_eq!(page1.filtered_total, 4);
+    assert_eq!(page1.entries.len(), 2);
+    assert_eq!(page1.entries[0].label, "turn-4-polish");
+    assert_eq!(page1.entries[1].label, "turn-3-refactor");
+    assert!(page1.has_more);
+    let cursor1 = page1.next_cursor.as_deref().expect("cursor 1");
+
+    // Concurrent turn checkpoint arrives before page 2 is fetched.
+    std::fs::write(root.join("f5.txt"), "extra\n").unwrap();
+    let rig5 = rig(5_000_000);
+    let res5 = capture_turn_checkpoint(
+        repo_str,
+        &CaptureRequest {
+            event: TurnEvent::TurnEnd,
+            session_id: Some("sess-cursor"),
+            label: Some("turn-5-concurrent"),
+        },
+        &rig5.cfg,
+    );
+    assert_eq!(res5.outcome, CaptureOutcome::Captured, "{res5:?}");
+
+    let page2 = list_turn_checkpoints_cursor(repo_str, Some(cursor1), 2, None).expect("page 2");
+    assert_eq!(page2.total, 5);
+    assert_eq!(page2.entries.len(), 2);
+    assert_eq!(page2.entries[0].label, "turn-2-needle-fix");
+    assert_eq!(page2.entries[1].label, "turn-1-setup");
+    assert!(!page2.has_more);
+    assert!(page2.next_cursor.is_none());
+
+    // Filtered query finds turn-2 directly and preserves its numstat against
+    // its true chronological predecessor (turn-1): 1 file (f2.txt), +3 lines.
+    let filtered =
+        list_turn_checkpoints_cursor(repo_str, None, 2, Some("needle-fix")).expect("filtered");
+    assert_eq!(filtered.total, 5);
+    assert_eq!(filtered.filtered_total, 1);
+    assert_eq!(filtered.entries.len(), 1);
+    assert_eq!(filtered.entries[0].label, "turn-2-needle-fix");
+    assert_eq!(filtered.entries[0].files, 1);
+    assert_eq!(filtered.entries[0].additions, 3);
+    assert_eq!(filtered.entries[0].deletions, 0);
+    assert!(!filtered.has_more);
+}

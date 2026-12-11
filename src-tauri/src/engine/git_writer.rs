@@ -5313,7 +5313,26 @@ pub struct OpSnapshotSummary {
 pub struct OpSnapshotList {
     pub entries: Vec<OpSnapshotSummary>,
     pub total: usize,
+    pub filtered_total: usize,
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
     pub truncated: bool,
+}
+
+fn op_snapshot_matches_terms(summary: &OpSnapshotSummary, terms: &[String]) -> bool {
+    let mut haystack = format!(
+        "#{}\n{}\n{}\n{}",
+        summary.seq,
+        summary.command,
+        summary.op_ref,
+        summary.head_ref.as_deref().unwrap_or(""),
+    );
+    for r in &summary.refs {
+        haystack.push('\n');
+        haystack.push_str(&r.refname);
+    }
+    let lowered = haystack.to_lowercase();
+    terms.iter().all(|term| lowered.contains(term.as_str()))
 }
 
 /// Caller's reviewed expectation for a single ref during CAS undo.
@@ -6484,6 +6503,21 @@ impl GitWriter {
         repo_path: &str,
         limit: usize,
     ) -> Result<OpSnapshotList, CommandError> {
+        Self::list_op_snapshots_cursor(repo_path, None, limit, None)
+    }
+
+    /// Cursor-paginated listing of recorded snapshots under `refs/gitpulse/ops/*`,
+    /// newest first, with optional `before_seq` keyset cursor and case-insensitive
+    /// `query` filtering across `command`, `op_ref`, `#<seq>`, `head_ref`, and `refs`.
+    pub fn list_op_snapshots_cursor(
+        repo_path: &str,
+        before_seq: Option<u64>,
+        limit: usize,
+        query: Option<&str>,
+    ) -> Result<OpSnapshotList, CommandError> {
+        const OP_SCAN_CAP: usize = 1_000;
+        const OP_SCAN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
         let repo = validate_repo(repo_path)?;
         let live_refs = read_heads_and_tags(&repo)?;
         let live_map: HashMap<String, String> =
@@ -6491,13 +6525,49 @@ impl GitWriter {
         let mut tips = list_op_ref_tips(&repo)?;
         tips.reverse();
 
+        let total = tips.len();
         let cap = limit.clamp(1, OP_MAX_LIST_LIMIT);
-        let mut parsed = Vec::new();
-        for (seq, op_ref, snapshot_oid) in tips {
+        let terms: Vec<String> = query
+            .unwrap_or("")
+            .trim()
+            .to_lowercase()
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
+        let has_query = !terms.is_empty();
+
+        // Filter tips by `seq < before_seq` before parsing any payloads so paging
+        // backward skips newer snapshots without extra git object reads.
+        let eligible_tips: Vec<(u64, String, String)> = match before_seq {
+            Some(bound) => tips
+                .into_iter()
+                .filter(|(seq, _, _)| *seq < bound)
+                .collect(),
+            None => tips,
+        };
+
+        let deadline = std::time::Instant::now() + OP_SCAN_TIMEOUT;
+        let mut entries = Vec::with_capacity(cap);
+        let mut filtered_total = 0usize;
+        let mut has_more = false;
+        let mut scanned = 0usize;
+
+        for (seq, op_ref, snapshot_oid) in eligible_tips {
+            if scanned >= OP_SCAN_CAP || std::time::Instant::now() >= deadline {
+                if entries.len() >= cap {
+                    has_more = true;
+                }
+                break;
+            }
+            if !has_query && entries.len() >= cap {
+                has_more = true;
+                break;
+            }
+            scanned += 1;
             let Ok(payload) = read_op_payload(&repo, seq, &op_ref, &snapshot_oid) else {
                 continue;
             };
-            let refs = payload
+            let refs: Vec<OpRefEntry> = payload
                 .refs
                 .into_iter()
                 .map(|r| {
@@ -6509,7 +6579,7 @@ impl GitWriter {
                     }
                 })
                 .collect();
-            parsed.push(OpSnapshotSummary {
+            let summary = OpSnapshotSummary {
                 seq,
                 op_ref,
                 snapshot_oid,
@@ -6519,15 +6589,31 @@ impl GitWriter {
                 head_oid: payload.head_oid,
                 stash_oid: payload.stash_oid,
                 refs,
-            });
+            };
+            if has_query && !op_snapshot_matches_terms(&summary, &terms) {
+                continue;
+            }
+            filtered_total += 1;
+            if entries.len() < cap {
+                entries.push(summary);
+            } else {
+                has_more = true;
+            }
         }
-        let total = parsed.len();
-        let truncated = total > cap;
-        parsed.truncate(cap);
+
+        let final_filtered_total = if has_query { filtered_total } else { total };
+        let next_cursor = if has_more {
+            entries.last().map(|entry| entry.seq.to_string())
+        } else {
+            None
+        };
         Ok(OpSnapshotList {
-            entries: parsed,
+            entries,
             total,
-            truncated,
+            filtered_total: final_filtered_total,
+            next_cursor,
+            has_more,
+            truncated: has_more,
         })
     }
 
@@ -12458,6 +12544,83 @@ mod bound_to_checked_state {
                 .all(|row| row.object.as_deref() != Some("unsnapshotted")),
             "an existing snapshot must not be logged as unsnapshotted"
         );
+    }
+
+    #[test]
+    fn list_op_snapshots_cursor_pages_stably_and_filters() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        let repo_str = root.to_str().unwrap();
+        run_git(root, &["init", "-q", "-b", "main"]);
+        run_git(root, &["config", "user.name", "Test"]);
+        run_git(root, &["config", "user.email", "test@example.com"]);
+        std::fs::write(root.join("a.txt"), "hello\n").unwrap();
+        run_git(root, &["add", "a.txt"]);
+        run_git(root, &["commit", "-q", "-m", "init"]);
+
+        for (i, cmd) in [
+            "git rebase origin/main",
+            "git reset --hard needle-target",
+            "git checkout -b feat/one",
+            "git merge feat/two",
+            "git cherry-pick abc123",
+        ]
+        .iter()
+        .enumerate()
+        {
+            GitWriter::record_op_snapshot_with_limits(
+                repo_str,
+                cmd,
+                None,
+                None,
+                crate::ledger::ids::now_millis() + (i as u64) * 1000,
+                MAX_OPS,
+                OP_EXPIRY_SECS,
+            )
+            .expect("record snapshot");
+        }
+
+        let page1 = GitWriter::list_op_snapshots_cursor(repo_str, None, 2, None).expect("page 1");
+        assert_eq!(page1.total, 5);
+        assert_eq!(page1.filtered_total, 5);
+        assert_eq!(
+            page1.entries.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![5, 4]
+        );
+        assert!(page1.has_more);
+        assert_eq!(page1.next_cursor.as_deref(), Some("4"));
+
+        // Concurrent op snapshot arrives mid-session.
+        GitWriter::record_op_snapshot_with_limits(
+            repo_str,
+            "git branch -D stale",
+            None,
+            None,
+            crate::ledger::ids::now_millis() + 10_000,
+            MAX_OPS,
+            OP_EXPIRY_SECS,
+        )
+        .expect("concurrent snapshot");
+
+        let page2 =
+            GitWriter::list_op_snapshots_cursor(repo_str, Some(4), 2, None).expect("page 2");
+        assert_eq!(page2.total, 6);
+        assert_eq!(
+            page2.entries.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![3, 2]
+        );
+        assert!(page2.has_more);
+        assert_eq!(page2.next_cursor.as_deref(), Some("2"));
+
+        // Query search finds older snapshot directly across full history.
+        let filtered =
+            GitWriter::list_op_snapshots_cursor(repo_str, None, 2, Some("needle-target"))
+                .expect("filtered");
+        assert_eq!(filtered.total, 6);
+        assert_eq!(filtered.filtered_total, 1);
+        assert_eq!(filtered.entries.len(), 1);
+        assert_eq!(filtered.entries[0].seq, 2);
+        assert!(!filtered.has_more);
     }
 
     #[cfg(target_os = "macos")]

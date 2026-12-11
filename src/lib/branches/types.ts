@@ -200,6 +200,17 @@ export interface ReflogEntry {
   timestamp: number;
 }
 
+/**
+ * Cursor-paginated slice of `HEAD`'s reflog (Rust `git_reader::ReflogPage`).
+ */
+export interface ReflogPage {
+  entries: ReflogEntry[];
+  total: number;
+  filtered_total: number;
+  next_cursor: string | null;
+  has_more: boolean;
+}
+
 /** One commit named in a `ResetPreview` (Rust `git_reader::PreviewCommit`). */
 export interface PreviewCommit {
   commit_id: string;

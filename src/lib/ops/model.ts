@@ -224,6 +224,9 @@ export interface OpSnapshotSummary {
 export interface OpSnapshotList {
   entries: OpSnapshotSummary[];
   total: number;
+  filtered_total: number;
+  next_cursor: string | null;
+  has_more: boolean;
   truncated: boolean;
 }
 
